@@ -1,0 +1,868 @@
+# v8-ci Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use `subagent-driven-development` (recommended) or `executing-plans` to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Создать кроссплатформенный Rust CLI `v8-ci`, который исполняет короткие CI-pipeline проектов 1С через публичный CLI `v8-runner`, подготавливает файловые и серверные ИБ и публикует результаты.
+
+**Architecture:** Один binary crate с небольшими модулями по границам ответственности: typed config, planner/scheduler, process/executor, `v8-runner` contract, infobase providers и встроенные steps. Все внешние процессы проходят через один cancellable process port; Docker используется через установленный Docker CLI, без SDK и plugin framework.
+
+**Tech Stack:** Rust 2021, Tokio/tokio-util, async-trait, Clap, Serde/serde_yaml/serde_json, camino+serde, thiserror, tracing, reqwest+rustls, uuid, chrono, sha2, fs2, semver; `process-wrap` и `windows-sys` для Windows Job Object; assert_cmd, predicates и tempfile для тестов.
+
+**Spec:** `docs/specs/2026-08-22-v8-ci-design.md`
+
+## Global Constraints
+
+- `v8-runner` вызывается только как внешний процесс с `--json-message --no-color`; его Rust-модули не подключаются как crate.
+- Первая версия использует `max_parallel: 1`, но planner и scheduler хранят готовые узлы независимо от этого значения.
+- Внешний DSL остаётся коротким; внутренние safety-настройки не переносятся в каждый step.
+- File provider поддерживает `Empty`, `.1CD` и `.dt`; server provider принимает только `.dt` и три заранее зарегистрированных CI Ref.
+- `.dt` обрабатывается Designer `/RestoreIB` и `/DumpIB`; CF для `* / IBCMD` выпускается через `v8-runner build` + `ibcmd infobase config save`.
+- Исходный проект монтируется read-only; все изменяемые данные находятся в `build/v8-ci/<run-id>`.
+- Секреты не попадают в plan, логи, diagnostics и `run.json`; repository env/mount requests ограничиваются внешней host policy.
+- Неизвестный JSON contract `v8-runner`, несовпадение envelope/process status и неуспешный `external_epf_wait` являются infrastructure failure.
+- Код runtime boundaries возвращает `Result`; runtime `unwrap`/`expect` запрещены.
+- После каждой задачи выполняются `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` и релевантные тесты.
+
+---
+
+## File Map
+
+```text
+Cargo.toml, Cargo.lock                 crate и зафиксированные зависимости
+src/main.rs                           process exit и запуск CLI
+src/lib.rs                            публичные модули для integration tests
+src/cli.rs                            clap contract validate/plan/run
+src/config/{mod,model,load,validate}.rs typed DSL, env interpolation, host policy
+src/domain/{mod,step,plan,state}.rs    IDs, DAG, состояния и exit aggregation
+src/planner.rs                        построение зависимостей и terminal fan-in
+src/scheduler.rs                      ready queue, StepOrdinal, cancellation
+src/run_store.rs                      run root, atomic JSON и артефакты
+src/process/{mod,port,system}.rs       argv-only process contract и process tree
+src/executor/{mod,local,docker}.rs     executor contexts и path mapping
+src/runner/{mod,envelope,compat,effective}.rs JSON contract и effective config
+src/infobase/{mod,file,bsp,designer,server,lock}.rs providers и lifecycle ИБ
+src/steps/{mod,prepare,test,make_cf,exec}.rs built-in step implementations
+src/integrations/{mod,allure,gitflic,telegram}.rs начальные adapters
+src/metrics.rs                         duration/outcome metrics из run state
+tests/                                 CLI, contract и provider integration tests
+```
+
+Не создавать отдельные crates, dynamic plugin API, Docker SDK, database или web server: в первой версии они не дают проверяемой пользы.
+
+### Task 1: Binary crate и стабильный CLI contract
+
+**Files:**
+- Create: `Cargo.toml`
+- Create: `src/lib.rs`
+- Create: `src/main.rs`
+- Create: `src/cli.rs`
+- Create: `tests/cli.rs`
+
+**Interfaces:**
+- Produces: `cli::Cli`, `cli::Command::{Validate, Plan, Run}`, `pub async fn run_cli(Cli) -> Result<ExitCode, AppError>`.
+
+- [ ] **Step 1: Написать падающие CLI-тесты**
+
+```rust
+#[test]
+fn exposes_three_commands() {
+    for name in ["validate", "plan", "run"] {
+        Command::cargo_bin("v8-ci").unwrap()
+            .arg(name).arg("--help")
+            .assert().success();
+    }
+}
+
+#[test]
+fn run_requires_pipeline_without_default_config() {
+    Command::cargo_bin("v8-ci").unwrap().arg("run")
+        .assert().failure().code(2);
+}
+```
+
+- [ ] **Step 2: Запустить тест и подтвердить RED**
+
+Run: `cargo test --test cli`
+Expected: FAIL, binary `v8-ci` отсутствует.
+
+- [ ] **Step 3: Добавить минимальный crate и Clap-модель**
+
+```rust
+#[derive(clap::Parser)]
+pub struct Cli {
+    #[arg(long, default_value = "v8ci.yaml")]
+    pub config: PathBuf,
+    #[arg(long, env = "V8_CI_POLICY")]
+    pub policy: Option<PathBuf>,
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(clap::Subcommand)]
+pub enum Command {
+    Validate { #[arg(long)] profile: Option<String> },
+    Plan { pipeline: String, #[arg(long)] profile: Option<String> },
+    Run { pipeline: Option<String>, #[arg(long)] profile: Option<String> },
+}
+```
+
+`Cargo.toml` сразу фиксирует `tokio-util`, `async-trait`, `semver`, `camino` с `serde1`, а в `target.'cfg(windows)'.dependencies` — `process-wrap` с `job-object` и `windows-sys`. Он также объявляет feature `docker-integration` для реального non-1C Docker suite. `main` преобразует `ExitCode::{SUCCESS, CONFIG, TEST, INFRA, CANCELLED}` в `0/2/1/3/130`; до появления runtime `validate` возвращает понятную typed error, а не panic. Если `--policy`/`V8_CI_POLICY` не заданы, действует `HostPolicy::deny_all()`; policy-файл никогда не ищется внутри workspace автоматически.
+
+- [ ] **Step 4: Проверить CLI и качество**
+
+Run: `cargo test --test cli`
+
+Run: `cargo fmt --check`
+
+Run: `cargo clippy --all-targets -- -D warnings`
+
+Expected: каждая команда завершается успешно.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add Cargo.toml Cargo.lock src tests/cli.rs
+git commit -m "feat: add v8-ci command line shell"
+```
+
+### Task 2: Typed config, interpolation и host policy
+
+**Files:**
+- Create: `src/config/mod.rs`
+- Create: `src/config/model.rs`
+- Create: `src/config/load.rs`
+- Create: `src/config/validate.rs`
+- Create: `tests/config.rs`
+- Create: `tests/fixtures/config/minimal-file.yaml`
+- Create: `tests/fixtures/config/server.yaml`
+
+**Interfaces:**
+- Produces: `load_config(path: &Path, env: &dyn EnvSource) -> Result<RawConfig, ConfigError>`.
+- Produces: `resolve_config(raw: RawConfig, request: Selection, policy: &HostPolicy) -> Result<ResolvedConfig, ConfigError>`.
+- Produces: `validate_static(&ResolvedConfig) -> Result<(), ConfigError>` и async `validate_runtime(&ResolvedConfig, &ExecutorContext, CancellationToken) -> Result<(), ConfigError>`.
+- Produces: `SecretString` с redacted `Debug`/`Display`, `SeedLocator::{Host(PathBuf), Image(Utf8PathBuf)}`, `InfobaseSource::{Empty, File1Cd(SeedLocator), DumpDt(SeedLocator)}`, `ExecutorConfig::{Local, Docker}`.
+
+- [ ] **Step 1: Написать тесты короткой/расширенной записи и секретов**
+
+```rust
+#[test]
+fn resolves_short_steps_and_redacts_secrets() {
+    let raw = load_fixture("server.yaml", &env([
+        ("SERVER_PASSWORD_1C", "one-secret"),
+        ("SERVER_PASSWORD_PG", "db-secret"),
+    ])).unwrap();
+    let cfg = resolve_config(raw, Selection::profile("server"), &policy()).unwrap();
+    assert_eq!(cfg.pipeline("ci").steps[0].kind, StepKind::Prepare);
+    assert!(!format!("{cfg:?}").contains("one-secret"));
+}
+
+#[test]
+fn repository_mount_must_be_allowed_by_host_policy() {
+    assert_matches!(resolve_fixture("host-mount.yaml", HostPolicy::deny_all()),
+        Err(ConfigError::MountDenied { .. }));
+}
+
+#[test]
+fn accepts_only_absolute_image_seed_for_docker() {
+    assert_eq!(parse_seed("image:/opt/seeds/base.dt").unwrap().scope(), SeedScope::Image);
+    assert!(parse_seed("image:relative/base.dt").is_err());
+}
+```
+
+- [ ] **Step 2: Подтвердить RED**
+
+Run: `cargo test --test config`
+Expected: FAIL, модуль `config` отсутствует.
+
+- [ ] **Step 3: Реализовать deserialize → interpolate → validate**
+
+```rust
+pub struct HostPolicy {
+    pub allowed_env: BTreeSet<String>,
+    pub mount_roots: Vec<PathBuf>,
+}
+
+pub enum StepSpec {
+    BuiltIn { step: StepKind, timeout: Option<Duration>, retry: u8 },
+    Exec(ExecSpec),
+}
+```
+
+`RawConfig` и `ResolvedConfig` полностью объявляются в этой задаче и содержат: `default_pipeline`; profiles; `ExecutorConfig` с env/mount requests; `InfobaseConfig::{File, Server}` с seed, DBMS, `cluster_auth`, тремя databases и `LockConfig`; `PrepareConfig { migration: MigrationConfig { close_epf, timeout, use_hw_licenses }, after: Vec<ExecSpec> }`; pipelines/steps; `AllureConfig` с service URL, project ID, request timeout и lock config; `GitFlicConfig` с API/project/token/timeouts; `TelegramConfig` с API/chat/token/timeouts. Последующие задачи эти DTO только потребляют и не изменяют `src/config/model.rs`.
+
+Resolve отклоняет `default_pipeline`, ссылающийся на отсутствующий pipeline. Интерполяция принимает только полную форму `${NAME}`, собирает значения секретных полей в `RedactionSet`, canonicalize-ит только `SeedLocator::Host`, валидирует абсолютный POSIX container path у `SeedLocator::Image` и отклоняет image locator для local executor. После пересечения `executor.env` с policy resolver читает только разрешённые значения и также добавляет их в `RedactionSet`. Остальные ошибки: server seed кроме `.dt`, retry не-test step, пересекающиеся Docker targets и незарегистрированные имена шагов.
+
+`validate_static` проверяет schema, locator syntax/mapping, graph inputs и policy без процессов. `validate_runtime`, вызываемый только `validate`/`run`, проверяет binary versions, registered server Ref и наличие image-scoped seed/EPF через bounded ephemeral Docker context с уникальным label и гарантированным stop/kill cleanup.
+
+- [ ] **Step 4: Проверить fixtures и schema errors**
+
+Run: `cargo test --test config`
+Expected: PASS для file/server/image/integration fixtures и round-trip всех DTO; missing env, denied mount, invalid retry и неизвестный `default_pipeline` дают конкретные `ConfigError`; static validation не вызывает `ProcessPort`.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/config tests/config.rs tests/fixtures/config
+git commit -m "feat: load and validate v8-ci configuration"
+```
+
+### Task 3: Typed DAG и детерминированный planner
+
+**Files:**
+- Create: `src/domain/mod.rs`
+- Create: `src/domain/step.rs`
+- Create: `src/domain/plan.rs`
+- Create: `src/planner.rs`
+- Create: `tests/planner.rs`
+
+**Interfaces:**
+- Consumes: `ResolvedConfig`, `StepKind` из Task 2.
+- Produces: `StepId`, `StepOrdinal`, `Dependency::{Artifact, AllSelectedTestsTerminal, PipelineTerminal}`, `Plan`, `Planner::build`.
+
+- [ ] **Step 1: Зафиксировать граф CI тестом**
+
+```rust
+#[test]
+fn plans_parallel_tests_and_terminal_report_fan_in() {
+    let plan = Planner::build(ci_config()).unwrap();
+    assert_eq!(plan.dependencies("yaxunit"), [Dependency::artifact("prepare")]);
+    assert_eq!(plan.dependencies("va"), [Dependency::artifact("prepare")]);
+    assert_eq!(plan.dependencies("report"), [Dependency::all_selected_tests_terminal()]);
+    assert_eq!(plan.ready_after(["prepare"]), vec!["yaxunit", "va"]);
+}
+```
+
+- [ ] **Step 2: Подтвердить RED**
+
+Run: `cargo test --test planner`
+Expected: FAIL, `Planner` отсутствует.
+
+- [ ] **Step 3: Реализовать registry и graph validation**
+
+```rust
+pub struct PlanNode {
+    pub id: StepId,
+    pub ordinal: StepOrdinal,
+    pub kind: StepKind,
+    pub dependencies: Vec<Dependency>,
+}
+```
+
+Статический registry содержит семь шагов спецификации. Planner ничего не вставляет, отклоняет duplicate identity, missing artifact producer, cycle, report без выбранных test steps и release без release artifact.
+
+- [ ] **Step 4: Проверить JSON plan и стабильный порядок**
+
+Run: `cargo test --test planner`
+Expected: PASS; повторное построение даёт byte-identical JSON и ready order `(ordinal, identity)`.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/domain src/planner.rs tests/planner.rs
+git commit -m "feat: build deterministic typed pipeline plans"
+```
+
+### Task 4: Run state, artifact store и exit aggregation
+
+**Files:**
+- Create: `src/domain/state.rs`
+- Create: `src/run_store.rs`
+- Create: `tests/run_store.rs`
+
+**Interfaces:**
+- Produces: `StepState::{Pending, Ready, Running, Succeeded, TestFailed, InfraFailed, Cancelled, Skipped}`.
+- Produces: `RunStore::create`, `write_plan`, `transition`, `publish_artifact`, `finish`.
+- Produces: `aggregate_exit(cancelled: bool, states: &[StepState]) -> ExitCode`.
+
+- [ ] **Step 1: Написать тест atomic publication и приоритетов**
+
+```rust
+#[test]
+fn cancellation_wins_then_infra_then_tests() {
+    assert_eq!(aggregate_exit(true, &[StepState::InfraFailed]), ExitCode::CANCELLED);
+    assert_eq!(aggregate_exit(false, &[StepState::InfraFailed, StepState::TestFailed]), ExitCode::INFRA);
+    assert_eq!(aggregate_exit(false, &[StepState::TestFailed]), ExitCode::TEST);
+}
+
+#[test]
+fn failed_staging_never_replaces_prepared_artifact() { /* tempdir + injected rename failure */ }
+
+#[test]
+fn rewrites_existing_run_json_atomically() { /* записать три последовательных state version */ }
+```
+
+- [ ] **Step 2: Подтвердить RED**
+
+Run: `cargo test --test run_store`
+Expected: FAIL, state/store отсутствуют.
+
+- [ ] **Step 3: Реализовать run root и atomic sibling rename**
+
+`RunStore` создаёт `build/v8-ci/<uuid>/`, пишет JSON через sibling `.tmp`, fsync-ит file и parent directory, где это поддержано, запрещает publication из path вне run root и сохраняет причины `Skipped`/`Cancelled`. Повторная запись использует POSIX atomic rename и Windows `ReplaceFileW` через малый target-specific helper, поэтому существующий `run.json` не удаляется отдельным шагом. Prepared artifact stage создаётся на том же filesystem, что target.
+
+- [ ] **Step 4: Проверить store**
+
+Run: `cargo test --test run_store`
+Expected: PASS; в сериализованном `run.json` отсутствуют debug secret values.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/domain/state.rs src/run_store.rs tests/run_store.rs
+git commit -m "feat: persist atomic pipeline run state"
+```
+
+### Task 5: Единый cancellable process boundary
+
+**Files:**
+- Create: `src/process/mod.rs`
+- Create: `src/process/port.rs`
+- Create: `src/process/system.rs`
+- Create: `tests/process.rs`
+- Modify: `tests/process.rs` (current-test-exe helper mode)
+
+**Interfaces:**
+- Produces: `ProcessRequest { executable, args, cwd, env, timeout, sensitivity }`.
+- Produces: `ProcessOutput { status, stdout, stderr, duration }`.
+- Produces object-safe `#[async_trait] ProcessPort: Send + Sync` с `async fn run(&self, request, CancellationToken) -> Result<ProcessOutput, ProcessError>`; consumers хранят `Arc<dyn ProcessPort>`.
+
+- [ ] **Step 1: Написать timeout/cancellation/redaction tests**
+
+```rust
+#[tokio::test]
+async fn cancellation_terminates_owned_process_tree() {
+    let token = CancellationToken::new();
+    let running = tokio::spawn(system().run(spawning_child_request(), token.clone()));
+    token.cancel();
+    assert_matches!(running.await.unwrap(), Err(ProcessError::Cancelled));
+    assert!(!owned_child_is_alive());
+}
+
+#[test]
+fn redacts_secret_split_between_output_chunks() { /* fake child пишет две половины секрета */ }
+```
+
+Helper использует `std::env::current_exe()` и специальную env-переменную в начале test binary; отдельный неисполняемый файл под `tests/helpers` не создаётся.
+
+- [ ] **Step 2: Подтвердить RED**
+
+Run: `cargo test --test process`
+Expected: FAIL, `ProcessPort` отсутствует.
+
+- [ ] **Step 3: Реализовать argv-only spawn и bounded shutdown**
+
+На POSIX создать process group и посылать TERM→KILL; на Windows использовать `process-wrap` Job Object с kill-on-close. `SensitiveProcess` запрещает печатать argv. stdout/stderr проходят chunk-boundary-safe streaming redaction до записи; full host environment не наследуется. Тестовые разрешённые `executor.env` проверяются на отсутствие значений в stdout, stderr, diagnostics и `run.json`.
+
+- [ ] **Step 4: Проверить обе ветви текущей ОС и fake port**
+
+Run: `cargo test --test process`
+Expected: PASS; timeout и cancellation не оставляют helper process.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/process tests/process.rs
+git commit -m "feat: add cancellable process execution boundary"
+```
+
+### Task 6: Local/Docker executor contexts и RunnerIdentity
+
+**Files:**
+- Create: `src/executor/mod.rs`
+- Create: `src/executor/local.rs`
+- Create: `src/executor/docker.rs`
+- Create: `tests/executor.rs`
+- Create: `tests/docker_integration.rs`
+
+**Interfaces:**
+- Consumes: `ProcessPort`, `ExecutorConfig`, `HostPolicy`.
+- Produces: `ExecutorContext::map_path`, `run`, `probe_runner`.
+- Produces: `RunnerIdentity { executable: Option<PathBuf>, image_id: Option<String>, version: Version }`.
+
+- [ ] **Step 1: Написать fake-Docker contract tests**
+
+```rust
+#[tokio::test]
+async fn docker_probes_runner_inside_pinned_image() {
+    let port = RecordingProcessPort::new([
+        output("sha256:image"), output(r#"{"ok":true,"command":"version","duration_ms":1,"data":{"name":"v8-runner","version":"0.5.5"},"warnings":[],"steps":[],"error":null}"#),
+    ]);
+    let ctx = DockerExecutor::prepare(config(), policy(), &port).await.unwrap();
+    assert_eq!(ctx.identity().image_id.as_deref(), Some("sha256:image"));
+    assert_eq!(port.requests()[1].args[0..2], ["run", "--rm"]);
+}
+
+
+#[tokio::test]
+async fn cancellation_stops_then_kills_named_container() { /* fake Docker CLI trace */ }
+```
+
+- [ ] **Step 2: Подтвердить RED**
+
+Run: `cargo test --test executor`
+Expected: FAIL, executors отсутствуют.
+
+- [ ] **Step 3: Реализовать local и Docker CLI adapters**
+
+Docker сначала выполняет `docker image inspect --format {{.Id}}`, затем во всех requests использует ID. Каждый container получает уникальные `--name v8-ci-<run>-<step>-<attempt>` и labels run/step. При cancel/timeout executor выполняет bounded `docker stop`, затем `docker kill`, проверяет `docker inspect`/label query и только потом сообщает terminal state. Project mount `ro`, run root `rw`; env/mount requests пересекаются с host policy. Windows host paths передаются Docker CLI отдельными argv без shell/MSYS. `SeedLocator::Image` не монтируется и передаётся как container path; host seed отображается через разрешённый read-only mount.
+
+- [ ] **Step 4: Проверить mapping и policy**
+
+Run: `cargo test --test executor`
+Expected: PASS для local, Windows→Linux mapping, host/image seeds, denied root, overlapping target, pinned-image probe и отсутствующего контейнера после cancel/timeout.
+
+- [ ] **Step 5: Проверить реальный Docker lifecycle без 1С**
+
+`tests/docker_integration.rs` компилируется feature-ом `docker-integration`, использует заранее зафиксированный digest маленького image и проверяет реальные `ro` project/`rw` run mounts, allowlisted env, image ID, timeout/cancel и отсутствие containers с test label.
+
+Run in Docker-capable CI: `cargo test --features docker-integration --test docker_integration -- --test-threads=1`
+Expected: PASS; `docker ps -a --filter label=v8-ci.test=<id>` пуст.
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add src/executor tests/executor.rs tests/docker_integration.rs
+git commit -m "feat: execute pipeline work locally or in Docker"
+```
+
+### Task 7: v8-runner JSON contract и effective configuration
+
+**Files:**
+- Create: `src/runner/mod.rs`
+- Create: `src/runner/envelope.rs`
+- Create: `src/runner/compat.rs`
+- Create: `src/runner/effective.rs`
+- Create: `tests/runner_contract.rs`
+- Create: `tests/fixtures/runner/`
+
+**Interfaces:**
+- Consumes: `ExecutorContext`, `ProcessPort`, `RunStore`.
+- Produces: `RunnerClient::version`, `build`, `launch`, `test_yaxunit`, `test_va`, `make`.
+- Produces: `classify(command, process_status, envelope) -> Result<CommandOutcome, UnsupportedContract>`.
+- Produces: `EffectiveConfigBuilder::for_step`.
+
+- [ ] **Step 1: Написать envelope matrix tests**
+
+```rust
+#[test]
+fn launch_requires_successful_external_epf_wait() {
+    for fixture in ["launch-missing-wait.json", "launch-exit-1.json", "launch-timeout.json"] {
+        assert_matches!(classify_launch(load(fixture), success_status()),
+            Err(UnsupportedContract::LaunchWait(_)));
+    }
+}
+```
+
+- [ ] **Step 2: Подтвердить RED**
+
+Run: `cargo test --test runner_contract`
+Expected: FAIL, runner contract отсутствует.
+
+- [ ] **Step 3: Реализовать strict envelope и compatibility table**
+
+Первая compatibility entry принимает только точно проверенный `v8-runner 0.5.5`; новая версия добавляется вместе с отдельным contract fixture. Unknown version/enum и process/envelope disagreement дают `UnsupportedContract`. Команды строятся как `v8-runner --config <path> --json-message --no-color <command...>`.
+
+- [ ] **Step 4: Реализовать effective config mapping**
+
+Загрузить primary + sibling local overlay с recursive merge-семантикой `v8-runner`, разрешить все path-bearing поля от primary directory, заменить connection, `infobase.dbms.name` на назначенную server database и `workPath` на step run root, затем сериализовать executor paths. Effective YAML создаётся owner-only (`0600` POSIX; user-only ACL Windows), регистрируется как private temporary resource, никогда не попадает в artifact walk и удаляется guard-ом после success/error/cancel. Добавить fixtures nested project, server rewrites, все `infobase.*`/`tools.*`/`tests.*` paths и Windows host→Linux container.
+
+Каждый вызов `v8-runner` до классификации сохраняет после redaction четыре файла: `v8-runner.json` с raw envelope bytes, `stdout.log`, `stderr.log`, `result.json` с typed outcome. Даже malformed JSON сохраняется как raw diagnostics; `run.json` содержит SHA-256 опубликованных diagnostic files, но private effective YAML исключён.
+
+- [ ] **Step 5: Проверить полный contract suite**
+
+Run: `cargo test --test runner_contract`
+Expected: PASS для success/test-failure/infra/cancel/malformed/unknown, четырёх diagnostic files, owner-only effective config, cleanup после трёх terminal branches и всех path fixtures.
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add src/runner tests/runner_contract.rs tests/fixtures/runner
+git commit -m "feat: integrate the public v8-runner contract"
+```
+
+### Task 8: Scheduler с terminal fan-in и безопасным retry
+
+**Files:**
+- Create: `src/scheduler.rs`
+- Create: `tests/scheduler.rs`
+
+**Interfaces:**
+- Consumes: `Plan`, `RunStore`, `CancellationToken`, `StepExecutor`.
+- Produces: `Scheduler::run(plan, max_parallel) -> RunSummary`.
+
+- [ ] **Step 1: Написать сценарии продолжения**
+
+```rust
+#[tokio::test]
+async fn failed_yaxunit_does_not_block_va_and_report() {
+    let summary = run_with([("yaxunit", TestFailed), ("va", Succeeded)]).await;
+    assert_eq!(summary.start_order(), ["prepare", "yaxunit", "va", "report"]);
+    assert_eq!(summary.exit_code(), ExitCode::TEST);
+}
+
+#[tokio::test]
+async fn skipped_tests_satisfy_report_terminal_fan_in() { /* prepare infra-failed */ }
+```
+
+- [ ] **Step 2: Подтвердить RED**
+
+Run: `cargo test --test scheduler`
+Expected: FAIL, scheduler отсутствует.
+
+- [ ] **Step 3: Реализовать stable ready queue**
+
+Использовать ordered collection по `(StepOrdinal, StepId)`. Artifact dependency требует success; terminal dependency принимает все terminal states. Перед test retry executor выполняет owned-process/container quiescence guard; найденный `1cv8`, `1cv8c` или labelled container предыдущей попытки переводит step в `InfraFailed` без новой materialization. Только после чистого guard retry создаёт новую attempt identity и reset-копию ИБ; остальные step kinds retry отклонены config validator-ом.
+
+- [ ] **Step 4: Реализовать cancellation terminalization**
+
+После token cancellation не запускать ready nodes, дождаться executor shutdown, атомарно записать states, затем release resources. Проверить `max_parallel: 2` только на fake steps, не включая это значение в пользовательский default.
+
+- [ ] **Step 5: Проверить scheduler**
+
+Run: `cargo test --test scheduler`
+Expected: PASS, включая partial results, deterministic order и fake orphan, блокирующий retry.
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add src/scheduler.rs tests/scheduler.rs
+git commit -m "feat: schedule typed pipeline steps"
+```
+
+### Task 9: File provider, BSP detection и v8.prepare
+
+**Files:**
+- Create: `src/infobase/mod.rs`
+- Create: `src/infobase/file.rs`
+- Create: `src/infobase/bsp.rs`
+- Create: `src/infobase/designer.rs`
+- Create: `src/steps/mod.rs`
+- Create: `src/steps/prepare.rs`
+- Create: `tests/file_prepare.rs`
+
+**Interfaces:**
+- Produces: `InfobaseProvider::stage`, `publish_prepared`, `materialize_for_test`.
+- Produces: `detect_bsp(source_set: &SourceSet) -> Result<BspMode, PrepareError>`.
+- Produces: `PrepareStep::execute` returning `PreparedInfobase::File`.
+
+- [ ] **Step 1: Написать empty/1CD/DT/isolation tests**
+
+```rust
+#[tokio::test]
+async fn prepares_once_and_clones_for_each_test() {
+    let result = harness(FileSeed::OneCd("seed/1Cv8.1CD")).prepare().await.unwrap();
+    let yax = result.materialize("yaxunit").unwrap();
+    let va = result.materialize("va").unwrap();
+    assert_ne!(yax.path(), va.path());
+    mutate(&yax); assert!(!same_bytes(&yax, &va));
+}
+
+#[tokio::test]
+async fn accepts_image_scoped_onecd_and_dt_without_host_canonicalization() { /* fake Docker port */ }
+```
+
+- [ ] **Step 2: Подтвердить RED**
+
+Run: `cargo test --test file_prepare`
+Expected: FAIL, file provider отсутствует.
+
+- [ ] **Step 3: Реализовать staging и BSP detector**
+
+Empty создаёт ИБ через runner init, `.1CD` копируется, `.dt` восстанавливается sensitive Designer adapter-ом. Для `SeedLocator::Image` copy/restore выполняются внутри pinned container из абсолютного container path; local executor отклоняет этот locator. Detector проверяет фиксированный модуль в EDT/Designer path и отклоняет неоднозначный CONFIGURATION source set.
+
+- [ ] **Step 4: Реализовать migration gate**
+
+`MigrationConfig.close_epf` — project/image locator с коротким default `tools/epf/ЗакрытьПредприятие.epf`; validation проверяет regular file в выбранном executor context. После build точный argv:
+
+```text
+v8-runner --config <effective> --json-message --no-color launch thin
+  --wait-for-exit --wait-timeout-ms <bounded-ms>
+  --c "ЗапуститьОбновлениеИнформационнойБазы;ЗавершитьРаботуСистемы;exitCodePath=<step>/result.exit"
+  --execute <close-epf>
+  --output <step>/platform.out.log
+  --stderr-output <step>/platform.stderr.log
+```
+
+Для server profile adapter при необходимости добавляет отдельный `--raw-key /UseHwLicenses-`. Последовательность gate: проверить `external_epf_wait` → для BSP проверить marker `0` → `prepare.after` через общий `ExecSpec` → atomic publication. Ошибка любого барьера не публикует artifact. Тест сравнивает argv поэлементно и отдельно ломает wait outcome и BSP marker.
+
+- [ ] **Step 5: Проверить providers и failure injection**
+
+Run: `cargo test --test file_prepare`
+Expected: PASS для empty/1CD/DT, BSP/non-BSP, missing marker, exit 1, timeout, copy failure и независимых test copies.
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add src/infobase src/steps tests/file_prepare.rs
+git commit -m "feat: prepare reusable file infobases"
+```
+
+### Task 10: YAxUnit и Vanessa Automation steps
+
+**Files:**
+- Create: `src/steps/test.rs`
+- Create: `tests/test_steps.rs`
+
+**Interfaces:**
+- Consumes: `PreparedInfobase`, `EffectiveConfigBuilder`, `RunnerClient`.
+- Produces: `TestStep::Yaxunit`, `TestStep::Vanessa`, `TestOutcome` и optional result artifacts.
+
+- [ ] **Step 1: Написать exact-command и classification tests**
+
+```rust
+#[tokio::test]
+async fn tests_use_prepared_copy_without_rebuild() {
+    let yax = run_step(StepKind::Yaxunit).await;
+    assert_eq!(yax.runner_args(), ["test", "--no-build", "yaxunit", "--junit-output", yax.junit(), "all"]);
+    let va = run_step(StepKind::Vanessa).await;
+    assert_eq!(va.runner_args(), ["test", "--no-build", "va"]);
+}
+```
+
+- [ ] **Step 2: Подтвердить RED**
+
+Run: `cargo test --test test_steps`
+Expected: FAIL, test step отсутствует.
+
+- [ ] **Step 3: Реализовать оба steps и attempt directories**
+
+Каждая попытка получает новую materialized ИБ и `steps/<id>/attempt-N`. Подтверждённый `test_failures` создаёт `TestFailed`, а spawn/timeout/malformed results — `InfraFailed`. YAxUnit сохраняет JUnit; VA копирует только обычные top-level Allure JSON/files из configured output.
+
+- [ ] **Step 4: Проверить retry и частичные artifacts**
+
+Run: `cargo test --test test_steps`
+Expected: PASS для success, test failure, infra failure, retry success и результатов при ненулевом test outcome.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/steps/test.rs tests/test_steps.rs
+git commit -m "feat: run YAxUnit and Vanessa on prepared copies"
+```
+
+### Task 11: Server provider, locks и quiescence
+
+**Files:**
+- Create: `src/infobase/lock.rs`
+- Create: `src/infobase/server.rs`
+- Create: `tests/server_provider.rs`
+
+**Interfaces:**
+- Consumes: sensitive Designer/RAC process adapters, `RunStore`, three assigned database names.
+- Produces: `ServerProvider::validate`, `restore_prepare`, `snapshot_prepared`, `restore_consumer`.
+- Produces: `DatabaseLockKey::new(cluster_endpoint, database)`.
+
+- [ ] **Step 1: Написать lifecycle contract test**
+
+```rust
+#[tokio::test]
+async fn server_prepare_is_locked_quiesced_and_dumped() {
+    let trace = harness().prepare_server().await.unwrap().trace;
+    assert_eq!(trace, ["lock", "probe-ref", "deny-sessions", "terminate", "restore",
+        "allow-sessions", "build", "migrate", "deny-sessions", "terminate", "dump",
+        "allow-sessions", "unlock"]);
+}
+```
+
+- [ ] **Step 2: Подтвердить RED**
+
+Run: `cargo test --test server_provider`
+Expected: FAIL, server provider отсутствует.
+
+- [ ] **Step 3: Реализовать lock и prerequisites**
+
+`fs2` exclusive lock хранит owner JSON `{run_id, host, pid, timestamp}`; key включает нормализованный cluster endpoint и Ref. Validation делает probe общего root/atomic lock и RAC probe всех трёх зарегистрированных Ref. `locks.mode: local` использует run-host root и явно маркируется в diagnostics.
+
+- [ ] **Step 4: Реализовать restore/dump lifecycle**
+
+Под lock: запрет новых сеансов → terminate/verify → Designer `/RestoreIB` → снять запрет → build/migrate → снова запрет/terminate/verify → `/DumpIB` → снять запрет. При ошибке база получает dirty marker; consumer restore очищает его только после полного успеха и держит lock до terminal test state.
+
+- [ ] **Step 5: Проверить failure/cancellation branches**
+
+Run: `cargo test --test server_provider`
+Expected: PASS для protected/unprotected cluster, missing Ref, collision, timeout, stale sessions, failed restore, pre-dump activity и cancellation cleanup.
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add src/infobase/lock.rs src/infobase/server.rs tests/server_provider.rs
+git commit -m "feat: prepare and isolate assigned server infobases"
+```
+
+### Task 12: exec, CF и provider integrations
+
+**Files:**
+- Create: `src/steps/exec.rs`
+- Create: `src/steps/make_cf.rs`
+- Create: `src/integrations/mod.rs`
+- Create: `src/integrations/allure.rs`
+- Create: `src/integrations/gitflic.rs`
+- Create: `src/integrations/telegram.rs`
+- Create: `src/steps/publish.rs`
+- Create: `src/metrics.rs`
+- Create: `tests/release_and_integrations.rs`
+
+**Interfaces:**
+- Produces: `ExecStep`, `MakeCfStep`, `PublishStep::{Report, Release, Notify}`.
+- Produces async `ReportPublisher`, `ReleasePublisher`, `Notifier`, каждый метод которых принимает `CancellationToken` и absolute deadline.
+- Produces typed outcomes `CfArtifact`, `ReportPublication`, `ReleasePublication`, `NotificationOutcome`.
+
+- [ ] **Step 1: Написать security/matrix/idempotency tests**
+
+```rust
+#[tokio::test]
+async fn ibcmd_builder_uses_build_then_config_save() {
+    let trace = harness(ProjectMatrix::EdtIbcmd).make_cf().await.unwrap().trace;
+    assert_eq!(trace, ["v8-runner build", "ibcmd infobase config save"]);
+}
+
+#[tokio::test]
+async fn ambiguous_post_is_not_retried() { /* server accepts body then closes */ }
+
+#[tokio::test]
+async fn cancellation_aborts_hanging_http_request() { /* fake server не завершает response */ }
+```
+
+- [ ] **Step 2: Подтвердить RED**
+
+Run: `cargo test --test release_and_integrations`
+Expected: FAIL, steps/adapters отсутствуют.
+
+- [ ] **Step 3: Реализовать exec и CF matrix**
+
+`ExecStep` запускает canonical executable внутри project root без shell и только с policy env. `DESIGNER/DESIGNER` вызывает runner make; `*/IBCMD` вызывает runner build, затем sensitive argv `ibcmd infobase config save <absolute-cf-artifact-path>`; тест сравнивает все argv поэлементно. Иная комбинация отклоняется до запуска.
+
+- [ ] **Step 4: Реализовать три минимальных adapters**
+
+Один bounded reqwest client задаёт connect timeout и request deadline; каждый await обёрнут `tokio::select!` с общим cancellation token. Allure валидирует YAxUnit/VA result filenames, объединяет partial results и под общим `DatabaseLock` с key по нормализованному project ID выполняет всю последовательность `clean-results → send-results → generate-report`. GitFlic повторяет существующий GET/reconcile contract по tag/release/artifact: upload POST после потерянного ответа не повторяется в том же запуске, а следующий запуск сначала сверяет удалённое состояние. Telegram отправляет best-effort summary и bounded diagnostics archive. `PublishStep` преобразует terminal fan-in/artifacts в вызов выбранного adapter-а; обязательные report/release failures дают `InfraFailed`, notification сохраняет `NotificationOutcome` и по умолчанию не меняет exit code. `metrics.rs` формирует JSON из уже сохранённых duration/state без отдельной БД.
+
+- [ ] **Step 5: Проверить adapters fake HTTP server-ом**
+
+Run: `cargo test --test release_and_integrations`
+Expected: PASS для partial report, duplicate filename, двух concurrent Allure publishers, GitFlic GET/reconcile и ambiguous POST, Telegram `ok=false`, HTTP cancellation/deadline, oversized attachment и redaction.
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add src/steps src/integrations tests/release_and_integrations.rs
+git commit -m "feat: publish CF releases reports and notifications"
+```
+
+### Task 13: End-to-end CLI, SPPR migration contour и release pipeline
+
+**Files:**
+- Modify: `src/lib.rs`
+- Modify: `src/main.rs`
+- Modify: `src/cli.rs`
+- Create: `tests/e2e_cli.rs`
+- Create: `tests/fixtures/fake-v8-runner.rs`
+- Create: `v8ci.example.yaml`
+- Create: `.gitflic-ci.yml`
+- Create: `README.md`
+- Modify in acceptance checkout: `F:/1C/Projects/RT_VT/sppr_gitflic/v8ci.yaml`
+- Modify after equivalence only: SPPR GitFlic entrypoints and replaced `tools/ci` files.
+
+**Interfaces:**
+- Consumes: все предыдущие modules.
+- Produces: рабочие `validate`, `plan`, `run`; portable release artifacts; SPPR migration evidence.
+
+- [ ] **Step 1: Написать black-box E2E tests**
+
+```rust
+#[test]
+fn cli_runs_partial_failure_pipeline_to_exit_one() {
+    let fixture = fixture().fake_runner("yaxunit-test-failed-va-passed");
+    fixture
+        .command(["run", "ci"])
+        .assert().code(1);
+    assert_json(fixture.single_created_run_root().join("run.json"), |run| {
+        run.step("yaxunit").is_test_failed() && run.step("va").is_succeeded()
+    });
+}
+
+#[test]
+fn run_without_name_uses_only_existing_default_pipeline() {
+    fixture().without_config().command(["run"]).assert().code(2);
+    fixture().config_without_default().command(["run"]).assert().code(2);
+    fixture().config_with_default("ci").command(["run"]).assert().success();
+}
+
+#[test]
+fn plan_never_starts_external_processes() {
+    let fixture = fixture().with_path_sentinel_executables();
+    fixture.command(["plan", "ci"]).assert().success();
+    assert!(!fixture.sentinel_request_log().exists());
+}
+```
+
+Black-box fixture подставляет через `PATH` исполняемые sentinel scripts/binaries, которые пишут argv в temp file; in-memory trait object между test process и `cargo_bin` не используется.
+
+- [ ] **Step 2: Подтвердить RED**
+
+Run: `cargo test --test e2e_cli`
+Expected: FAIL, CLI ещё не связывает runtime modules.
+
+- [ ] **Step 3: Связать validate/plan/run**
+
+До любого preflight CLI создаёт `CancellationToken` и устанавливает OS signal guard: Ctrl-C на всех платформах, SIGTERM на Unix; token передаётся runtime validation, Docker/RAC/runner/process и HTTP adapters. `validate`: config + host policy + executor RunnerIdentity + server prerequisites без mutations. `plan`: только статические load/resolve/validation + JSON/text DAG, без запуска `v8-runner`, Docker, RAC или иных процессов. `run`: cancellable runtime preflight, затем run store + scheduler + final exit aggregation. Optional CLI pipeline разрешается через `default_pipeline` только после проверки его существования.
+
+Добавить subprocess tests: Unix посылает SIGTERM зависшему sentinel preflight; Windows вызывает общий cancel path, которым пользуется Ctrl-C handler. Оба ожидают exit `130`, terminal `run.json` при уже созданном run root и отсутствие owned processes/containers.
+
+- [ ] **Step 4: Добавить проектную и release документацию**
+
+README содержит установку portable binary, короткие file/server примеры, host policy, exit codes и диагностику. GitFlic matrix собирает Windows x86_64, Linux GNU/musl и публикует SHA-256; версии зависимостей фиксируются `Cargo.lock`.
+
+- [ ] **Step 5: Выполнить fake E2E и полный quality gate**
+
+Run: `cargo test --all-targets`
+
+Run: `cargo fmt --check`
+
+Run: `cargo clippy --all-targets -- -D warnings`
+
+Expected: каждая команда завершается успешно, contract tests не ignored.
+
+- [ ] **Step 6: Создать SPPR `v8ci.yaml`, не удаляя старый CI**
+
+File profile повторяет текущие image/license inputs; server profile перечисляет `sppr_ci_prepare`, `sppr_ci_yaxunit`, `sppr_ci_va`. Запустить старый и новый pipeline на одном commit и сохранить в migration evidence: outcomes, exit codes, JUnit/Allure, prepared hash, CF hash, diagnostics и dry-run публикаций.
+
+- [ ] **Step 7: Провести live acceptance**
+
+Run: `v8-ci validate`
+
+Run: `v8-ci plan ci`
+
+Run: `v8-ci run ci`
+Expected: prepare выполняется один раз; YAxUnit и VA используют независимые копии; итог совпадает со старым file pipeline.
+
+Run: `v8-ci validate --profile server`
+
+Run: `v8-ci run ci --profile server`
+Expected: три Ref проверены, restore/dump/quiescence проходят под locks, тесты используют закреплённые базы.
+
+- [ ] **Step 8: Переключить SPPR entrypoints только после сравнения**
+
+Заменить команды GitFlic на получение `v8-ci` + `v8-ci run ci`; удалить только scripts/tests, чьи функции покрыты migration matrix. Оставить административную очистку runner и удалённый PowerShell SSH wrapper, как требует спецификация.
+
+- [ ] **Step 9: Commit по репозиториям**
+
+```bash
+# v8-ci
+git add src tests README.md v8ci.example.yaml .gitflic-ci.yml Cargo.lock
+git commit -m "feat: deliver the v8-ci MVP"
+
+# SPPR после live acceptance
+git add v8ci.yaml gitflic-ci_linux.yaml gitflic-ci_windows.yaml tools/ci
+git commit -m "ci: migrate SPPR pipelines to v8-ci"
+```
+
+## Final Verification
+
+- [ ] `cargo test --all-targets` — все unit/contract/E2E tests проходят.
+- [ ] `cargo fmt --check` — форматирование чистое.
+- [ ] `cargo clippy --all-targets -- -D warnings` — предупреждений нет.
+- [ ] `cargo audit` — нет известных уязвимостей; если tool отсутствует, установить в release job и повторить.
+- [ ] `v8-ci validate`, `plan ci`, file `run ci` и server `run ci --profile server` прошли на SPPR acceptance contour.
+- [ ] В артефактах и логах отсутствуют значения всех test secrets из `RedactionSet`.
+- [ ] Windows, Linux GNU и Linux musl release archives запускают `v8-ci --help`; SHA-256 проверяются.
+- [ ] Удаление старых SPPR scripts выполнено только после документированной эквивалентности.
