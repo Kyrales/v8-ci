@@ -14,6 +14,7 @@ use crate::infobase::{InfobaseProvider, PreparedInfobase, StagedInfobase};
 use crate::integrations::allure::AllurePublisher;
 use crate::integrations::gitflic::GitFlicPublisher;
 use crate::integrations::telegram::TelegramNotifier;
+use crate::integrations::{NotificationOutcome, ReleasePublication, ReportPublication};
 use crate::integrations::{NotificationRequest, ReleaseRequest, ReportRequest};
 use crate::process::{resolve_executable, ProcessError, ProcessSensitivity, ProcessStatus};
 use crate::run_store::{ArtifactDestination, ArtifactMetadata, DatabasePayloadKind, RunStore};
@@ -280,7 +281,12 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         cancellation: CancellationToken,
     ) -> StepExecutionOutcome {
         let Some(config) = &self.config.allure else {
-            return StepExecutionOutcome::Succeeded;
+            return persist_disabled_publication(
+                store,
+                "report.publish",
+                crate::steps::publish::PublishOutcome::Report(ReportPublication::Disabled),
+                &self.config.redactions,
+            );
         };
         let publisher = match AllurePublisher::new(
             config.service_url.clone(),
@@ -324,7 +330,12 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         cancellation: CancellationToken,
     ) -> StepExecutionOutcome {
         let Some(config) = &self.config.gitflic else {
-            return StepExecutionOutcome::Succeeded;
+            return persist_disabled_publication(
+                store,
+                "release.publish",
+                crate::steps::publish::PublishOutcome::Release(ReleasePublication::Disabled),
+                &self.config.redactions,
+            );
         };
         let Some(artifact) = self.cf_artifact.as_ref() else {
             return StepExecutionOutcome::InfraFailed;
@@ -379,7 +390,12 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         cancellation: CancellationToken,
     ) -> StepExecutionOutcome {
         let Some(config) = &self.config.telegram else {
-            return StepExecutionOutcome::Succeeded;
+            return persist_disabled_publication(
+                store,
+                "notify.send",
+                crate::steps::publish::PublishOutcome::Notify(NotificationOutcome::Disabled),
+                &self.config.redactions,
+            );
         };
         let notifier = match TelegramNotifier::new(
             config.api_url.clone(),
@@ -769,6 +785,32 @@ fn persist_publication(
     execution: &PublishExecution,
     redactions: &crate::config::RedactionSet,
 ) -> Result<(), crate::run_store::RunStoreError> {
+    if let Some(evidence) = publication_evidence(execution) {
+        let relative = evidence.strip_prefix(store.root()).map_err(|_| {
+            crate::run_store::RunStoreError::PathEscape {
+                path: evidence.to_path_buf(),
+            }
+        })?;
+        let destination = ArtifactDestination::new(relative)?;
+        let staging = store
+            .root()
+            .join("staging/publication-evidence")
+            .join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&staging).map_err(|source| {
+            crate::run_store::RunStoreError::Io {
+                operation: "stage publication evidence",
+                path: staging.clone(),
+                source,
+            }
+        })?;
+        let staged = staging.join("evidence.json");
+        std::fs::copy(evidence, &staged).map_err(|source| crate::run_store::RunStoreError::Io {
+            operation: "copy publication evidence",
+            path: evidence.to_path_buf(),
+            source,
+        })?;
+        store.publish_artifact(&staged, &destination)?;
+    }
     let staging = store
         .root()
         .join("staging/publications")
@@ -794,6 +836,33 @@ fn persist_publication(
     )?;
     store.publish_artifact(&staged, &destination)?;
     Ok(())
+}
+
+fn publication_evidence(execution: &PublishExecution) -> Option<&Path> {
+    match execution.publication.as_ref()? {
+        crate::steps::publish::PublishOutcome::Report(ReportPublication::DryRun { evidence })
+        | crate::steps::publish::PublishOutcome::Release(ReleasePublication::DryRun { evidence })
+        | crate::steps::publish::PublishOutcome::Notify(NotificationOutcome::DryRun { evidence }) => {
+            Some(evidence)
+        }
+        _ => None,
+    }
+}
+
+fn persist_disabled_publication(
+    store: &mut RunStore,
+    step: &str,
+    publication: crate::steps::publish::PublishOutcome,
+    redactions: &crate::config::RedactionSet,
+) -> StepExecutionOutcome {
+    let execution = PublishExecution {
+        command: CommandOutcome::Succeeded,
+        publication: Some(publication),
+    };
+    persist_publication(store, step, &execution, redactions)
+        .map_or(StepExecutionOutcome::InfraFailed, |_| {
+            StepExecutionOutcome::Succeeded
+        })
 }
 
 pub(crate) async fn validate_runtime(
@@ -1124,6 +1193,105 @@ impl From<CommandOutcome> for StepExecutionOutcome {
             CommandOutcome::TestFailed => Self::TestFailed,
             CommandOutcome::InfraFailed => Self::InfraFailed,
             CommandOutcome::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::RedactionSet;
+    use crate::integrations::{NotificationOutcome, ReleasePublication, ReportPublication};
+    use sha2::{Digest, Sha256};
+
+    #[test]
+    fn publication_persistence_registers_typed_result_and_dry_run_evidence() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+        let evidence = store.root().join("results/evidence/report.json");
+        std::fs::create_dir_all(evidence.parent().unwrap()).unwrap();
+        std::fs::write(&evidence, b"{\"evidence\":true}").unwrap();
+        let execution = PublishExecution {
+            command: CommandOutcome::Succeeded,
+            publication: Some(crate::steps::publish::PublishOutcome::Report(
+                ReportPublication::DryRun {
+                    evidence: evidence.clone(),
+                },
+            )),
+        };
+
+        persist_publication(
+            &mut store,
+            "report.publish",
+            &execution,
+            &RedactionSet::default(),
+        )
+        .unwrap();
+
+        let record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(store.root().join("run.json")).unwrap()).unwrap();
+        for path in [
+            "results/publications/report.publish/result.json",
+            "results/evidence/report.json",
+        ] {
+            assert_eq!(
+                record["artifacts"][path]["sha256"].as_str().unwrap().len(),
+                64
+            );
+        }
+        assert_eq!(
+            record["artifacts"]["results/evidence/report.json"]["sha256"],
+            format!("{:x}", Sha256::digest(b"{\"evidence\":true}"))
+        );
+        assert_eq!(std::fs::read(evidence).unwrap(), b"{\"evidence\":true}");
+    }
+
+    #[test]
+    fn publication_persistence_hashes_live_shaped_typed_results() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+        let executions = [
+            (
+                "report.publish",
+                crate::steps::publish::PublishOutcome::Report(ReportPublication::Published {
+                    report_url: "https://reports.example/run/1".into(),
+                    files: vec!["result.json".into()],
+                }),
+            ),
+            (
+                "release.publish",
+                crate::steps::publish::PublishOutcome::Release(ReleasePublication::Published {
+                    release_id: "release-1".into(),
+                    uploaded: true,
+                }),
+            ),
+            (
+                "notify.send",
+                crate::steps::publish::PublishOutcome::Notify(NotificationOutcome::Sent),
+            ),
+        ];
+        for (step, publication) in executions {
+            persist_publication(
+                &mut store,
+                step,
+                &PublishExecution {
+                    command: CommandOutcome::Succeeded,
+                    publication: Some(publication),
+                },
+                &RedactionSet::default(),
+            )
+            .unwrap();
+        }
+
+        let record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(store.root().join("run.json")).unwrap()).unwrap();
+        for step in ["report.publish", "release.publish", "notify.send"] {
+            let path = format!("results/publications/{step}/result.json");
+            let bytes = std::fs::read(store.root().join(&path)).unwrap();
+            assert_eq!(
+                record["artifacts"][&path]["sha256"],
+                format!("{:x}", Sha256::digest(bytes))
+            );
         }
     }
 }

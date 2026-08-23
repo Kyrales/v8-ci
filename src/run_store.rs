@@ -22,6 +22,7 @@ pub struct RunStore {
     dir: Dir,
     record: RunRecord,
     redactions: RedactionSet,
+    pending_attempt_reason: Option<RunMessage>,
     _lease: RunLease,
     #[cfg(test)]
     fail_after_publication: bool,
@@ -57,6 +58,7 @@ impl RunStore {
                 ..RunRecord::default()
             },
             redactions,
+            pending_attempt_reason: None,
             _lease: lease,
             #[cfg(test)]
             fail_after_publication: false,
@@ -121,7 +123,49 @@ impl RunStore {
                 attempt,
                 outcome: self.redactions.redact(outcome),
                 duration_ms,
+                reason: self.pending_attempt_reason.take().or_else(|| {
+                    default_attempt_reason(outcome).map(|(code, message)| RunMessage {
+                        step: Some(step.as_str().to_owned()),
+                        code: code.to_owned(),
+                        message: message.to_owned(),
+                    })
+                }),
             });
+        self.persist()
+    }
+
+    pub fn record_error(
+        &mut self,
+        step: Option<&str>,
+        code: &str,
+        message: &str,
+    ) -> Result<(), RunStoreError> {
+        let issue = self.issue(step, code, message);
+        self.record.errors.push(issue);
+        self.persist()
+    }
+
+    pub fn record_attempt_error(
+        &mut self,
+        step: &str,
+        code: &str,
+        message: &str,
+    ) -> Result<(), RunStoreError> {
+        let issue = self.issue(Some(step), code, message);
+        self.record.errors.push(issue.clone());
+        self.pending_attempt_reason = Some(issue);
+        self.persist()
+    }
+
+    pub fn record_attempt_warning(
+        &mut self,
+        step: &str,
+        code: &str,
+        message: &str,
+    ) -> Result<(), RunStoreError> {
+        let issue = self.issue(Some(step), code, message);
+        self.record.warnings.push(issue.clone());
+        self.pending_attempt_reason = Some(issue);
         self.persist()
     }
 
@@ -594,6 +638,7 @@ impl RunStore {
                 dir,
                 record,
                 redactions: RedactionSet::default(),
+                pending_attempt_reason: None,
                 _lease: lease,
                 #[cfg(test)]
                 fail_after_publication: false,
@@ -773,10 +818,18 @@ impl RunStore {
             _ => return,
         };
         target.push(RunMessage {
-            step: step.as_str().to_owned(),
+            step: Some(step.as_str().to_owned()),
             code: code.to_owned(),
             message: self.redactions.redact(message),
         });
+    }
+
+    fn issue(&self, step: Option<&str>, code: &str, message: &str) -> RunMessage {
+        RunMessage {
+            step: step.map(ToOwned::to_owned),
+            code: code.to_owned(),
+            message: self.redactions.redact(message),
+        }
     }
 }
 
@@ -1151,13 +1204,26 @@ struct AttemptRecord {
     attempt: u32,
     outcome: String,
     duration_ms: u128,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<RunMessage>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct RunMessage {
-    step: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    step: Option<String>,
     code: String,
     message: String,
+}
+
+fn default_attempt_reason(outcome: &str) -> Option<(&'static str, &'static str)> {
+    match outcome {
+        "test-failed" => Some(("attempt.test-failed", "tests failed")),
+        "infra-failed" => Some(("attempt.infra-failed", "infrastructure failed")),
+        "cancelled" => Some(("attempt.cancelled", "attempt cancelled")),
+        "skipped" => Some(("attempt.skipped", "attempt skipped")),
+        _ => None,
+    }
 }
 
 fn step_state_name(state: &StepState) -> &'static str {

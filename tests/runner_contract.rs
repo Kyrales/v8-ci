@@ -370,6 +370,16 @@ async fn malformed_and_cancelled_calls_retain_diagnostics_and_cleanup_config() {
                 "missing {name}"
             );
         }
+        let record: serde_json::Value =
+            serde_json::from_slice(&fs::read(store.root().join("run.json")).expect("run record"))
+                .expect("run record JSON");
+        if matches!(expected, ExpectedCall::Unsupported) {
+            assert_eq!(record["errors"][0]["code"], "runner.contract");
+            assert!(record["errors"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("malformed v8-runner JSON"));
+        }
     }
 }
 

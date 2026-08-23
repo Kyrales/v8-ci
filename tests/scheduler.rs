@@ -381,6 +381,14 @@ async fn clean_quiescence_guard_allows_test_retry_to_succeed() {
             .collect::<Vec<_>>(),
         ["test-failed", "succeeded"]
     );
+    assert_eq!(
+        record["attempt_history"]["v8.test.yaxunit"][0]["reason"]["code"],
+        "attempt.test-failed"
+    );
+    assert_eq!(
+        record["attempt_history"]["v8.test.yaxunit"][0]["reason"]["message"],
+        "tests failed"
+    );
     assert_eq!(summary.exit_code(), AppExitCode::Success);
 }
 
