@@ -967,14 +967,22 @@ git add v8ci.yaml gitflic-ci_linux.yaml gitflic-ci_windows.yaml tools/ci
 git commit -m "ci: migrate SPPR pipelines to v8-ci"
 ```
 
+## Review evidence
+
+- [x] Архитектура описана отдельно в `docs/architecture.md` и прошла два раунда review/fix: round 1 — `9e522b8`; round 2 и его scoped residual fixes — `1639943`, `141a6c0`, `1021fc9`.
+- [x] Финальный review/fix round 1 завершён в `682be31`.
+- [x] Финальный review/fix round 2 завершён в `5fec961`, `5d3507a`, `dfc0625`, `11eb800`; итоговая scoped-перепроверка вернула `CLEAN`.
+- [x] Третий финальный раунд отменён явным решением пользователя 2026-08-23 для экономии времени и токенов.
+- [x] README, configuration guide, operations guide и архитектурный обзор синхронизированы с итоговыми runtime-контрактами.
+
 ## Final Verification
 
 ### Обязательные проверки v8-ci
 
-- [x] `cargo test --all-targets` — все unit/contract/E2E tests проходят.
-- [x] `cargo fmt --check` — форматирование чистое.
-- [x] `cargo clippy --all-targets -- -D warnings` — предупреждений нет.
-- [ ] `cargo audit` — нет известных уязвимостей; release CI/tooling использует заранее закреплённый `cargo-audit 0.21.2`, без ad-hoc установки в host environment.
+- [x] `cargo test --locked --all-targets --all-features` — все unit/contract/E2E tests проходят.
+- [x] `cargo fmt --all -- --check` — форматирование чистое.
+- [x] `cargo clippy --locked --all-targets --all-features -- -D warnings` — предупреждений нет.
+- [ ] `cargo audit` — локально команда отсутствует; release CI/tooling использует заранее закреплённый `cargo-audit 0.21.2`, без ad-hoc установки в host environment.
 - [x] `v8-ci validate`, `plan ci` и fake/file `run ci` прошли; `Disabled`/`DryRun` integrations не сделали HTTP request и сохранили evidence.
 - [ ] Два последовательных live file run используют разные `<run-id>`, создают базы только под `build/v8-ci/<run-id>` и после успеха не оставляют `1Cv8.1CD`, `.dt` или `ibcmd-data`.
 - [ ] SHA-256 `F:\1C\Projects\v8-ci\build\ib\1Cv8.1CD` до и после EDT/Designer acceptance совпадает; effective configs содержат `Admin` и не содержат password.
