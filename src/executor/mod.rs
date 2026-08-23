@@ -1,0 +1,393 @@
+mod docker;
+mod local;
+
+pub use docker::DockerExecutor;
+pub use local::LocalExecutor;
+
+use crate::config::{
+    ConfigError, DockerExecutorConfig, ExecutorConfig, HostPolicy, RuntimeProbe, RuntimeVersion,
+    SeedLocator, ServerInfobaseConfig,
+};
+use crate::process::{
+    ProcessError, ProcessOutput, ProcessPort, ProcessRequest, ProcessSensitivity, ProcessStatus,
+};
+use async_trait::async_trait;
+use camino::{Utf8Path, Utf8PathBuf};
+use semver::Version;
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use thiserror::Error;
+use tokio_util::sync::CancellationToken;
+
+pub const PROJECT_CONTAINER_ROOT: &str = "/workspace";
+pub const RUN_CONTAINER_ROOT: &str = "/v8-ci-run";
+
+#[derive(Clone, Debug)]
+pub struct ExecutorLayout {
+    pub project_root: PathBuf,
+    pub run_root: PathBuf,
+    pub docker_executable: PathBuf,
+    pub runner_executable: PathBuf,
+    pub run_id: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RunnerVersionEnvelope {
+    pub name: String,
+    pub version: Version,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RunnerIdentity {
+    pub executable: Option<PathBuf>,
+    pub image_id: Option<String>,
+    pub version: Version,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExecutionId {
+    step: String,
+    attempt: u32,
+}
+
+impl ExecutionId {
+    pub fn new(step: impl Into<String>, attempt: u32) -> Self {
+        Self {
+            step: sanitize(&step.into()),
+            attempt,
+        }
+    }
+
+    pub fn step(&self) -> &str {
+        &self.step
+    }
+}
+
+#[derive(Clone)]
+pub struct ExecutorCommand {
+    pub executable: PathBuf,
+    pub args: Vec<OsString>,
+    pub cwd: PathBuf,
+    pub env: BTreeMap<OsString, OsString>,
+    pub timeout: Duration,
+    pub sensitivity: ProcessSensitivity,
+    pub id: ExecutionId,
+}
+
+pub enum ExecutorContext<'a> {
+    Local(LocalExecutor<'a>),
+    Docker(DockerExecutor<'a>),
+}
+
+impl<'a> ExecutorContext<'a> {
+    pub async fn prepare(
+        config: ExecutorConfig,
+        policy: HostPolicy,
+        layout: ExecutorLayout,
+        port: &'a dyn ProcessPort,
+        cancellation: CancellationToken,
+    ) -> Result<Self, ExecutorError> {
+        match config {
+            ExecutorConfig::Local(config) => {
+                LocalExecutor::prepare(config, policy, layout, port, cancellation)
+                    .await
+                    .map(Self::Local)
+            }
+            ExecutorConfig::Docker(config) => {
+                DockerExecutor::prepare(config, policy, layout, port, cancellation)
+                    .await
+                    .map(Self::Docker)
+            }
+        }
+    }
+
+    pub fn identity(&self) -> &RunnerIdentity {
+        match self {
+            Self::Local(context) => context.identity(),
+            Self::Docker(context) => context.identity(),
+        }
+    }
+
+    pub fn map_path(&self, path: &Path) -> Result<Utf8PathBuf, ExecutorError> {
+        match self {
+            Self::Local(context) => context.map_path(path),
+            Self::Docker(context) => context.map_path(path),
+        }
+    }
+
+    pub fn map_locator(&self, locator: &SeedLocator) -> Result<Utf8PathBuf, ExecutorError> {
+        match self {
+            Self::Local(context) => context.map_locator(locator),
+            Self::Docker(context) => context.map_locator(locator),
+        }
+    }
+
+    pub async fn run(
+        &self,
+        command: ExecutorCommand,
+        cancellation: CancellationToken,
+    ) -> Result<ProcessOutput, ExecutorError> {
+        match self {
+            Self::Local(context) => context.run(command, cancellation).await,
+            Self::Docker(context) => context.run(command, cancellation).await,
+        }
+    }
+
+    pub fn runtime_probe(&self) -> &dyn RuntimeProbe {
+        self
+    }
+
+    pub fn probe_runner(&self) -> &RunnerIdentity {
+        self.identity()
+    }
+}
+
+#[async_trait]
+impl RuntimeProbe for ExecutorContext<'_> {
+    async fn runner_version(
+        &self,
+        _executor: &ExecutorConfig,
+        cancellation: CancellationToken,
+    ) -> Result<RuntimeVersion, ConfigError> {
+        if cancellation.is_cancelled() {
+            return Err(ConfigError::Cancelled);
+        }
+        Ok(RuntimeVersion {
+            name: "v8-runner".to_owned(),
+            version: self.identity().version.clone(),
+        })
+    }
+
+    async fn server_ref_exists(
+        &self,
+        _config: &ServerInfobaseConfig,
+        _reference: &str,
+        cancellation: CancellationToken,
+    ) -> Result<bool, ConfigError> {
+        if cancellation.is_cancelled() {
+            return Err(ConfigError::Cancelled);
+        }
+        Err(ConfigError::RuntimeProbe {
+            message: "server Ref probing requires the server provider adapter".to_owned(),
+        })
+    }
+
+    async fn image_path_exists(
+        &self,
+        _executor: &DockerExecutorConfig,
+        path: &Utf8Path,
+        cancellation: CancellationToken,
+    ) -> Result<bool, ConfigError> {
+        let Self::Docker(context) = self else {
+            return Err(ConfigError::RuntimeProbe {
+                message: "image path probe requires Docker executor".to_owned(),
+            });
+        };
+        context
+            .image_path_exists(path, cancellation)
+            .await
+            .map_err(config_probe_error)
+    }
+}
+
+fn config_probe_error(error: ExecutorError) -> ConfigError {
+    match error {
+        ExecutorError::Process(ProcessError::Cancelled) => ConfigError::Cancelled,
+        error => ConfigError::RuntimeProbe {
+            message: error.to_string(),
+        },
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum ExecutorError {
+    #[error(transparent)]
+    Process(#[from] ProcessError),
+    #[error("executor path is outside configured mounts: {path}")]
+    PathNotMapped { path: PathBuf },
+    #[error("path is not valid UTF-8: {path}")]
+    NonUtf8Path { path: PathBuf },
+    #[error("image-scoped path cannot be used with local executor")]
+    ImagePathOnLocal,
+    #[error("mount source is outside host policy: {path}")]
+    MountDenied { path: PathBuf },
+    #[error("mount targets overlap: {first} and {second}")]
+    OverlappingMountTarget {
+        first: Utf8PathBuf,
+        second: Utf8PathBuf,
+    },
+    #[error("container mount target must be an absolute normalized POSIX path: {path}")]
+    InvalidContainerPath { path: Utf8PathBuf },
+    #[error("invalid or empty Docker image identity")]
+    InvalidImageIdentity,
+    #[error("invalid runner version envelope: {message}")]
+    InvalidVersionEnvelope { message: String },
+    #[error("runner probe exited unsuccessfully: {status:?}")]
+    RunnerProbeFailed { status: ProcessStatus },
+    #[error("Docker container {name} ownership could not be verified")]
+    ContainerOwnershipMismatch { name: String },
+    #[error("Docker container {name} survived bounded cleanup")]
+    ContainerStillPresent { name: String },
+}
+
+#[derive(Deserialize)]
+struct VersionMessage {
+    ok: bool,
+    data: VersionData,
+}
+
+#[derive(Deserialize)]
+struct VersionData {
+    name: String,
+    version: String,
+}
+
+pub(crate) fn parse_version(
+    output: &ProcessOutput,
+) -> Result<RunnerVersionEnvelope, ExecutorError> {
+    if output.status != ProcessStatus::Exited(0) {
+        return Err(ExecutorError::RunnerProbeFailed {
+            status: output.status,
+        });
+    }
+    let message: VersionMessage = serde_json::from_str(&output.stdout.text).map_err(|error| {
+        ExecutorError::InvalidVersionEnvelope {
+            message: error.to_string(),
+        }
+    })?;
+    if !message.ok || message.data.name != "v8-runner" {
+        return Err(ExecutorError::InvalidVersionEnvelope {
+            message: "unexpected unsuccessful runner identity".to_owned(),
+        });
+    }
+    let version = Version::parse(&message.data.version).map_err(|error| {
+        ExecutorError::InvalidVersionEnvelope {
+            message: error.to_string(),
+        }
+    })?;
+    Ok(RunnerVersionEnvelope {
+        name: message.data.name,
+        version,
+    })
+}
+
+pub(crate) fn process_request(
+    executable: PathBuf,
+    args: Vec<OsString>,
+    cwd: PathBuf,
+    env: BTreeMap<OsString, OsString>,
+    timeout: Duration,
+    sensitivity: ProcessSensitivity,
+) -> ProcessRequest {
+    ProcessRequest {
+        executable,
+        args,
+        cwd,
+        env,
+        timeout,
+        sensitivity,
+    }
+}
+
+pub(crate) fn filtered_env(
+    configured: &BTreeMap<String, crate::config::SecretString>,
+    policy: &HostPolicy,
+) -> BTreeMap<OsString, OsString> {
+    configured
+        .iter()
+        .filter(|(name, _)| policy.allowed_env.contains(*name))
+        .map(|(name, value)| (OsString::from(name), OsString::from(value.expose_secret())))
+        .collect()
+}
+
+pub(crate) fn merge_filtered_env(
+    mut base: BTreeMap<OsString, OsString>,
+    requested: BTreeMap<OsString, OsString>,
+    policy: &HostPolicy,
+) -> BTreeMap<OsString, OsString> {
+    base.extend(requested.into_iter().filter(|(name, _)| {
+        name.to_str()
+            .is_some_and(|name| policy.allowed_env.contains(name))
+    }));
+    base
+}
+
+pub(crate) fn with_env_redactions(
+    sensitivity: ProcessSensitivity,
+    configured: &BTreeMap<String, crate::config::SecretString>,
+    requested: &BTreeMap<OsString, OsString>,
+    policy: &HostPolicy,
+) -> ProcessSensitivity {
+    let (mut redactions, sensitive) = match sensitivity {
+        ProcessSensitivity::Normal(redactions) => (redactions, false),
+        ProcessSensitivity::Sensitive(redactions) => (redactions, true),
+    };
+    for (name, value) in configured {
+        if policy.allowed_env.contains(name) {
+            redactions.insert(value.clone());
+        }
+    }
+    for (name, value) in requested {
+        if name
+            .to_str()
+            .is_some_and(|name| policy.allowed_env.contains(name))
+        {
+            redactions.insert(crate::config::SecretString::new(
+                value.to_string_lossy().into_owned(),
+            ));
+        }
+    }
+    if sensitive {
+        ProcessSensitivity::sensitive(redactions)
+    } else {
+        ProcessSensitivity::normal(redactions)
+    }
+}
+
+pub(crate) fn canonical(path: &Path) -> Result<PathBuf, ExecutorError> {
+    let mut ancestor = path;
+    let mut tail = Vec::new();
+    while !ancestor.exists() {
+        let name = ancestor
+            .file_name()
+            .ok_or_else(|| ExecutorError::PathNotMapped {
+                path: path.to_path_buf(),
+            })?;
+        tail.push(name.to_owned());
+        ancestor = ancestor
+            .parent()
+            .ok_or_else(|| ExecutorError::PathNotMapped {
+                path: path.to_path_buf(),
+            })?;
+    }
+    let mut resolved = ancestor
+        .canonicalize()
+        .map_err(|_| ExecutorError::PathNotMapped {
+            path: path.to_path_buf(),
+        })?;
+    for component in tail.into_iter().rev() {
+        resolved.push(component);
+    }
+    Ok(resolved)
+}
+
+pub(crate) fn utf8(path: PathBuf) -> Result<Utf8PathBuf, ExecutorError> {
+    Utf8PathBuf::from_path_buf(path).map_err(|path| ExecutorError::NonUtf8Path { path })
+}
+
+pub(crate) fn sanitize(value: &str) -> String {
+    let value: String = value
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '-' | '_') {
+                character.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    value.trim_matches('-').chars().take(32).collect::<String>()
+}

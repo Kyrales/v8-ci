@@ -1,6 +1,7 @@
 pub mod cli;
 pub mod config;
 pub mod domain;
+pub mod executor;
 pub mod planner;
 pub mod process;
 pub mod run_store;
