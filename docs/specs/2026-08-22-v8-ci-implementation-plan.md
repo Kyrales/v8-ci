@@ -696,7 +696,7 @@ git commit -m "feat: run YAxUnit and Vanessa on prepared copies"
 - Produces: `ServerProvider::validate`, `restore_prepare`, `snapshot_prepared`, `restore_consumer`; modifies prepare/test wiring to implement `PreparedInfobase::Server` and retain its resource lease to terminal state.
 - Produces: `DatabaseLockKey::new(cluster_endpoint, database)`.
 
-- [ ] **Step 1: Написать lifecycle contract test**
+- [x] **Step 1: Написать lifecycle contract test**
 
 ```rust
 #[tokio::test]
@@ -714,25 +714,25 @@ async fn common_step_executor_runs_prepared_server_infobase() {
 }
 ```
 
-- [ ] **Step 2: Подтвердить RED**
+- [x] **Step 2: Подтвердить RED**
 
 Run: `cargo test --test server_provider`
 Expected: FAIL, server provider отсутствует.
 
-- [ ] **Step 3: Реализовать lock и prerequisites**
+- [x] **Step 3: Реализовать lock и prerequisites**
 
 `fs2` exclusive lock хранит owner JSON `{run_id, host, pid, timestamp}`; key включает нормализованный cluster endpoint и Ref. Durable dirty marker записывается atomically под shared `locks.root` при удержании того же database lock и читается/очищается только под ним. Межхостовый режим требует filesystem/environment с проверенной exclusive-lock semantics; validation документирует и проверяет этот precondition, не пытаясь угадать число hosts. `locks.mode: local` использует run-host root, явно single-host и маркируется в diagnostics.
 
-- [ ] **Step 4: Реализовать restore/dump lifecycle**
+- [x] **Step 4: Реализовать restore/dump lifecycle**
 
 Под lock: запрет новых сеансов → terminate/verify → Designer `/RestoreIB` → снять запрет → build/migrate → снова запрет/terminate/verify → `/DumpIB` → снять запрет. При ошибке база получает durable dirty marker; consumer restore atomically очищает его только после полного success и держит database/resource lease до terminal test state.
 
-- [ ] **Step 5: Проверить failure/cancellation branches**
+- [x] **Step 5: Проверить failure/cancellation branches**
 
 Run: `cargo test --test server_provider`
 Expected: PASS для protected/unprotected cluster, missing Ref, collision, timeout, stale sessions, failed restore, pre-dump activity, common `StepExecutor` with `PreparedInfobase::Server` и cancellation cleanup.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add src/infobase/lock.rs src/infobase/server.rs src/steps/prepare.rs src/steps/test.rs tests/server_provider.rs
