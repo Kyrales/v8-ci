@@ -190,9 +190,14 @@ fn resolve_allowed_env(
     policy: &HostPolicy,
     redactions: &mut RedactionSet,
 ) -> Result<BTreeMap<String, SecretString>, ConfigError> {
+    if let Some(name) = names
+        .iter()
+        .find(|name| !policy.allowed_env.contains(*name))
+    {
+        return Err(ConfigError::EnvNotAllowed { name: name.clone() });
+    }
     names
         .iter()
-        .filter(|name| policy.allowed_env.contains(*name))
         .map(|name| {
             let value = env
                 .get(name)

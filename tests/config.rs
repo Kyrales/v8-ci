@@ -306,6 +306,46 @@ fn interpolation_is_full_form_policy_gated_and_lazy() {
     ));
 }
 
+#[test]
+fn local_executor_env_rejects_denied_name_before_reading_environment() {
+    let temp = tempfile::tempdir().expect("config directory");
+    let path = temp.path().join("v8ci.yaml");
+    fs::write(
+        &path,
+        "version: 1\nexecutor:\n  type: local\n  env: [ALLOWED, DENIED]\ninfobase: { type: file }\npipelines: { ci: [v8.prepare] }\n",
+    )
+    .expect("local executor config");
+    let env = TestEnv::new(&[("ALLOWED", "allowed-value"), ("DENIED", "denied-value")]);
+    let raw = load_config(&path, &env).expect("load local executor config");
+    let mut host_policy = HostPolicy::deny_all();
+    host_policy.allowed_env.insert("ALLOWED".to_owned());
+
+    let error = resolve_config(raw, Selection::default(), &host_policy)
+        .expect_err("denied executor env must fail");
+    assert!(matches!(error, ConfigError::EnvNotAllowed { ref name } if name == "DENIED"));
+    assert!(env.reads().is_empty(), "environment must not be read");
+}
+
+#[test]
+fn docker_executor_env_rejects_denied_name_before_reading_environment() {
+    let temp = tempfile::tempdir().expect("config directory");
+    let path = temp.path().join("v8ci.yaml");
+    fs::write(
+        &path,
+        "version: 1\nexecutor:\n  type: docker\n  image: example/image@sha256:1234\n  env: [ALLOWED, DENIED]\ninfobase: { type: file }\npipelines: { ci: [v8.prepare] }\n",
+    )
+    .expect("Docker executor config");
+    let env = TestEnv::new(&[("ALLOWED", "allowed-value"), ("DENIED", "denied-value")]);
+    let raw = load_config(&path, &env).expect("load Docker executor config");
+    let mut host_policy = HostPolicy::deny_all();
+    host_policy.allowed_env.insert("ALLOWED".to_owned());
+
+    let error = resolve_config(raw, Selection::default(), &host_policy)
+        .expect_err("denied executor env must fail");
+    assert!(matches!(error, ConfigError::EnvNotAllowed { ref name } if name == "DENIED"));
+    assert!(env.reads().is_empty(), "environment must not be read");
+}
+
 #[derive(Clone)]
 struct AccessErrorEnv;
 
