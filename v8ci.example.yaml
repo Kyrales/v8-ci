@@ -1,0 +1,75 @@
+# Copy to v8ci.yaml and replace placeholders through an administrator-approved host policy.
+version: 1
+default_profile: file
+default_pipeline: ci
+
+profiles:
+  file:
+    executor:
+      type: local
+    infobase:
+      type: file
+      seed: ${V8_CI_FILE_SEED}
+      user: Admin
+
+  docker-file:
+    executor:
+      type: docker
+      image: ${V8_CI_IMAGE}
+    infobase:
+      type: file
+      seed: image:/opt/seeds/base.dt
+      user: Admin
+
+  server:
+    executor:
+      type: docker
+      image: ${V8_CI_IMAGE}
+    infobase:
+      type: server
+      seed: ${V8_CI_SERVER_SEED}
+      server: onec.example.invalid
+      user: ${V8_CI_1C_USER}
+      password: ${V8_CI_1C_PASSWORD}
+      dbms:
+        kind: postgresql
+        server: postgres.example.invalid
+        user: ${V8_CI_DB_USER}
+        password: ${V8_CI_DB_PASSWORD}
+      databases:
+        prepare: project_ci_prepare
+        yaxunit: project_ci_yaxunit
+        va: project_ci_va
+      locks:
+        mode: local
+        root: build/locks
+        timeout: 30s
+
+allure:
+  service_url: https://allure.example.invalid/api
+  project_id: example
+  publish_mode: disabled
+  request_timeout: 30s
+  locks:
+    mode: local
+    root: build/locks/allure
+
+gitflic:
+  api_url: https://gitflic.example.invalid/api/v1
+  project: group/project
+  token: ${V8_CI_GITFLIC_TOKEN}
+  publish_mode: dry-run
+  connect_timeout: 5s
+  request_timeout: 30s
+
+pipelines:
+  ci:
+    - v8.prepare
+    - step: v8.test.yaxunit
+      timeout: 20m
+      retry: 1
+    - v8.test.va
+    - report.publish
+  release:
+    - v8.make.cf
+    - release.publish

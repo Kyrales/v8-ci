@@ -1,0 +1,52 @@
+stages: [quality, build, release]
+
+quality:
+  stage: quality
+  image: rust:1.85
+  script:
+    - cargo test --locked --all-targets --all-features
+    - cargo fmt -- --check
+    - cargo clippy --locked --all-targets --all-features -- -D warnings
+    - cargo install cargo-audit --version 0.21.2 --locked
+    - cargo audit
+
+.release:
+  stage: build
+  script:
+    - rustup target add "$TARGET"
+    - cargo build --locked --release --target "$TARGET"
+    - mkdir -p dist
+    - cp "target/$TARGET/release/$BINARY" "dist/$BINARY"
+    - tar -czf "v8-ci-$TARGET.tar.gz" -C dist "$BINARY"
+    - sha256sum "v8-ci-$TARGET.tar.gz" > "v8-ci-$TARGET.tar.gz.sha256"
+    - mkdir smoke && tar -xzf "v8-ci-$TARGET.tar.gz" -C smoke
+    - "smoke/$BINARY --help"
+  artifacts:
+    paths: ["v8-ci-*.tar.gz", "v8-ci-*.sha256"]
+
+linux-gnu:
+  extends: .release
+  image: rust:1.85
+  variables: { TARGET: x86_64-unknown-linux-gnu, BINARY: v8-ci }
+
+linux-musl:
+  extends: .release
+  image: rust:1.85
+  before_script: ["apt-get update && apt-get install -y musl-tools"]
+  variables: { TARGET: x86_64-unknown-linux-musl, BINARY: v8-ci }
+
+windows-x86_64:
+  stage: build
+  tags: [windows]
+  variables: { TARGET: x86_64-pc-windows-msvc, BINARY: v8-ci.exe }
+  script:
+    - rustup target add $env:TARGET
+    - cargo build --locked --release --target $env:TARGET
+    - New-Item -ItemType Directory -Force dist, smoke
+    - Copy-Item "target/$env:TARGET/release/$env:BINARY" "dist/$env:BINARY"
+    - Compress-Archive -Path "dist/$env:BINARY" -DestinationPath "v8-ci-$env:TARGET.zip"
+    - (Get-FileHash "v8-ci-$env:TARGET.zip" -Algorithm SHA256).Hash.ToLower() + "  v8-ci-$env:TARGET.zip" | Set-Content "v8-ci-$env:TARGET.zip.sha256"
+    - Expand-Archive "v8-ci-$env:TARGET.zip" smoke
+    - "& smoke/$env:BINARY --help"
+  artifacts:
+    paths: ["v8-ci-*.zip", "v8-ci-*.sha256"]
