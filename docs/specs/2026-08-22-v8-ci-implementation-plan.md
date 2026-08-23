@@ -365,7 +365,7 @@ git commit -m "feat: persist atomic pipeline run state"
 - Produces: `ProcessOutput { status, stdout, stderr, duration }`.
 - Produces object-safe `#[async_trait] ProcessPort: Send + Sync` с `async fn run(&self, request, CancellationToken) -> Result<ProcessOutput, ProcessError>`; consumers хранят `Arc<dyn ProcessPort>`.
 
-- [ ] **Step 1: Написать timeout/cancellation/redaction tests**
+- [x] **Step 1: Написать timeout/cancellation/redaction tests**
 
 ```rust
 #[tokio::test]
@@ -383,21 +383,21 @@ fn redacts_secret_split_between_output_chunks() { /* fake child пишет дв�
 
 Helper использует `std::env::current_exe()` и специальную env-переменную в начале test binary; отдельный неисполняемый файл под `tests/helpers` не создаётся.
 
-- [ ] **Step 2: Подтвердить RED**
+- [x] **Step 2: Подтвердить RED**
 
 Run: `cargo test --test process`
 Expected: FAIL, `ProcessPort` отсутствует.
 
-- [ ] **Step 3: Реализовать argv-only spawn и bounded shutdown**
+- [x] **Step 3: Реализовать argv-only spawn и bounded shutdown**
 
 На POSIX создать process group и посылать TERM→KILL; на Windows использовать `process-wrap` Job Object с kill-on-close. `SensitiveProcess` запрещает печатать argv. stdout/stderr проходят chunk-boundary-safe streaming redaction до записи; full host environment не наследуется. Тестовые разрешённые `executor.env` проверяются на отсутствие значений в stdout, stderr, diagnostics и `run.json`.
 
-- [ ] **Step 4: Проверить обе ветви текущей ОС и fake port**
+- [x] **Step 4: Проверить обе ветви текущей ОС и fake port**
 
 Run: `cargo test --test process`
 Expected: PASS; timeout и cancellation не оставляют helper process.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/process tests/process.rs
