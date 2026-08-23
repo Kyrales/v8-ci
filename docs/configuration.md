@@ -83,10 +83,11 @@ infobase:
     timeout: 30s
 ```
 
-Также доступен `cluster_auth: { user, password }`. Серверный контур покрыт контрактными тестами,
-но реальная серверная база этим репозиторием не запускалась. Текущий публичный `run` отклоняет
-server profile и image-scoped seed как недоступный runtime; это не мешает заранее проверять
-статический план.
+Также доступен `cluster_auth: { user, password }`. Публичный `run` передаёт server profile
+серверному провайдеру, а image-scoped seed — файловому провайдеру в Docker execution scope. Для
+server используются назначенные Ref, lock/dirty-marker lifecycle и операции RAC; для image seed
+копирование идёт внутри execution image. Контракты покрыты тестами, но реальный серверный контур
+в этой сессии не запускался.
 
 ## Подготовка
 
@@ -143,6 +144,11 @@ pipelines:
 ```
 
 У `exec` обязательна `command`, а `retry` запрещён. У встроенного шага поля команды запрещены.
+
+Production composition направляет `v8.prepare` в `PrepareStep` и `RunnerClient`, тестовые шаги —
+в `TestStep`, `exec` — в прямой `ExecStep`, `v8.make.cf` — в сборщик CF, а три шага публикации —
+в настроенные Allure/GitFlic/Telegram adapters. Отсутствующая необязательная интеграция делает
+соответствующий шаг успешным no-op; для release с настроенным GitFlic сначала нужен созданный CF.
 
 ## Переменные и политика хоста
 
