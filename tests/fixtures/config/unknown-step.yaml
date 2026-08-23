@@ -1,0 +1,3 @@
+version: 1
+infobase: { type: file }
+pipelines: { ci: [v8.unknown] }

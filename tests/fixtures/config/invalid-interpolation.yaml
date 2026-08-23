@@ -1,0 +1,5 @@
+version: 1
+infobase:
+  type: file
+  seed: prefix-${FILE_SEED}
+pipelines: { ci: [v8.prepare] }

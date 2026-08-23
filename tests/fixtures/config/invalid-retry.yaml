@@ -1,0 +1,6 @@
+version: 1
+infobase: { type: file }
+pipelines:
+  ci:
+    - step: v8.prepare
+      retry: 1

@@ -1,0 +1,9 @@
+version: 1
+executor:
+  type: docker
+  image: ${V8_CI_IMAGE}
+  mounts:
+    - { source: ., target: /workspace }
+    - { source: ., target: /workspace/subdir }
+infobase: { type: file }
+pipelines: { ci: [v8.prepare] }

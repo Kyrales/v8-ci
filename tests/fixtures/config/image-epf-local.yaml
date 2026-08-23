@@ -1,0 +1,6 @@
+version: 1
+infobase: { type: file }
+prepare:
+  migration:
+    close_epf: image:/opt/tools/close.epf
+pipelines: { ci: [v8.prepare] }

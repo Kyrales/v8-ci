@@ -1,0 +1,37 @@
+version: 1
+default_profile: server
+default_pipeline: ci
+profiles:
+  server:
+    executor:
+      type: docker
+      image: ${V8_CI_IMAGE}
+    infobase:
+      type: server
+      seed: ${SERVER_SEED}
+      server: onec.example
+      user: Admin
+      password: ${SERVER_PASSWORD_1C}
+      dbms:
+        kind: postgresql
+        server: postgres.example
+        user: postgres
+        password: ${SERVER_PASSWORD_PG}
+      cluster_auth:
+        user: cluster-admin
+        password: ${CLUSTER_PASSWORD_1C}
+      databases:
+        prepare: sppr_ci_prepare
+        yaxunit: sppr_ci_yaxunit
+        va: sppr_ci_va
+      locks:
+        mode: local
+        root: locks
+        timeout: 30s
+pipelines:
+  ci:
+    - v8.prepare
+    - step: v8.test.yaxunit
+      timeout: 20m
+      retry: 1
+    - v8.test.va

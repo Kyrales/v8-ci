@@ -1,0 +1,9 @@
+version: 1
+infobase: { type: file }
+allure:
+  service_url: https://allure.example/api
+  project_id: sppr
+  request_timeout: 30s
+  publish_mode: live
+  locks: { mode: local, root: locks/allure }
+pipelines: { ci: [v8.prepare, report.publish] }

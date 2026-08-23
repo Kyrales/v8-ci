@@ -1,0 +1,11 @@
+version: 1
+default_pipeline: ci
+infobase:
+  type: file
+  seed: ${FILE_SEED}
+  user: Admin
+  password: ${FILE_PASSWORD}
+pipelines:
+  ci:
+    - v8.prepare
+    - v8.test.yaxunit
