@@ -55,13 +55,15 @@ fn edt_prepare_and_full_ci_cleanup_twice() {
     let seed_before = sha256(&inputs.seed);
     let source_before = tree_hash(&inputs.edt);
     let fixture = acceptance_fixture(&inputs, &inputs.edt);
-    run_cli(&fixture, &inputs.image);
-    run_cli(&fixture, &inputs.image);
-    let ids = run_ids(&fixture.temp);
-    assert_eq!(ids.len(), 2, "two CLI runs must have distinct run IDs");
+    let ids = vec![
+        run_cli(&fixture, &inputs.image),
+        run_cli(&fixture, &inputs.image),
+    ];
+    assert_ne!(ids[0], ids[1], "two CLI runs must have distinct run IDs");
     assert_eq!(seed_before, sha256(&inputs.seed));
     assert_eq!(source_before, tree_hash(&inputs.edt));
     assert_no_database_payloads(&fixture.temp);
+    assert_effective_connections(&fixture.temp);
     assert_no_owned_containers(&ids);
 }
 
@@ -76,12 +78,13 @@ fn designer_prepare_uses_same_seed_copy_and_cleans_it() {
     copy_tree(&inputs.xml, &copied);
     let copied_before = tree_hash(&copied);
     let fixture = acceptance_fixture_in(temp, &inputs, &copied);
-    run_cli(&fixture, &inputs.image);
+    let run_id = run_cli(&fixture, &inputs.image);
     assert_eq!(seed_before, sha256(&inputs.seed));
     assert_eq!(source_before, tree_hash(&inputs.xml));
     assert_eq!(copied_before, tree_hash(&copied));
     assert_no_database_payloads(&fixture.temp);
-    assert_no_owned_containers(&run_ids(&fixture.temp));
+    assert_effective_connections(&fixture.temp);
+    assert_no_owned_containers(&[run_id]);
 }
 
 struct AcceptanceFixture {
@@ -112,9 +115,10 @@ fn acceptance_fixture_in(
     fs::write(
         &config,
         format!(
-            "version: 1\ndefault_pipeline: ci\nproject: '{}'\nexecutor:\n  type: docker\n  image: '{}'\ninfobase:\n  type: file\n  seed: '{}'\n  user: Admin\npipelines:\n  ci:\n    - v8.prepare\n    - v8.test.yaxunit\n    - v8.test.va\n",
+            "version: 1\ndefault_pipeline: ci\nproject: '{}'\nexecutor:\n  type: docker\n  image: '{}'\n  mounts:\n    - source: '{}'\n      target: /v8-ci-seed/1Cv8.1CD\n      read_only: true\ninfobase:\n  type: file\n  seed: '{}'\n  user: Admin\npipelines:\n  ci:\n    - v8.prepare\n    - v8.test.yaxunit\n    - v8.test.va\n",
             slash(&project_config),
             inputs.image.replace('\\', "\\\\").replace('\'', "''"),
+            slash(&inputs.seed),
             slash(&inputs.seed),
         ),
     )
@@ -136,8 +140,8 @@ fn acceptance_fixture_in(
     }
 }
 
-fn run_cli(fixture: &AcceptanceFixture, image: &str) {
-    let status = Command::new(env!("CARGO_BIN_EXE_v8-ci"))
+fn run_cli(fixture: &AcceptanceFixture, image: &str) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_v8-ci"))
         .env("V8_CI_IMAGE", image)
         .args([
             "--config",
@@ -146,37 +150,81 @@ fn run_cli(fixture: &AcceptanceFixture, image: &str) {
             fixture.policy.to_str().unwrap(),
             "run",
         ])
-        .status()
+        .output()
         .expect("execute v8-ci acceptance contour");
-    assert!(status.success(), "v8-ci acceptance run failed: {status}");
-}
-
-fn run_ids(temp: &TempDir) -> Vec<String> {
-    fs::read_dir(temp.path().join("build/v8-ci"))
-        .expect("run roots")
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_name() != ".leases")
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .collect()
+    assert!(
+        output.status.success(),
+        "v8-ci acceptance run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("v8-ci run JSON output");
+    json["run_id"]
+        .as_str()
+        .expect("run_id in JSON output")
+        .to_owned()
 }
 
 fn assert_no_database_payloads(temp: &TempDir) {
+    const PAYLOAD_NAMES: [&str; 2] = ["1Cv8.1CD", "ibcmd-data"];
     fn visit(path: &Path) {
         for entry in fs::read_dir(path).expect("scan run") {
             let entry = entry.expect("entry");
+            assert!(
+                !PAYLOAD_NAMES.iter().any(|name| entry.file_name() == *name)
+                    && entry.path().extension().and_then(|value| value.to_str()) != Some("dt"),
+                "database payload leaked: {}",
+                entry.path().display()
+            );
             if entry.file_type().expect("type").is_dir() {
                 visit(&entry.path());
-            } else {
-                assert_ne!(
-                    entry.file_name(),
-                    "1Cv8.1CD",
-                    "database payload leaked: {}",
-                    entry.path().display()
-                );
             }
         }
     }
     visit(&temp.path().join("build/v8-ci"));
+}
+
+fn assert_effective_connections(temp: &TempDir) {
+    let roots = fs::read_dir(temp.path().join("build/v8-ci")).expect("run roots");
+    for root in roots
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name() != ".leases")
+    {
+        let mut connections = Vec::new();
+        visit_effective(&root.path(), &mut connections);
+        assert!(
+            connections.len() >= 3,
+            "prepare, YAxUnit and VA effective connections are required"
+        );
+        let unique = connections
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            unique.len(),
+            connections.len(),
+            "each effective connection must use its own database"
+        );
+    }
+}
+
+fn visit_effective(path: &Path, connections: &mut Vec<String>) {
+    for entry in fs::read_dir(path).expect("scan effective evidence") {
+        let entry = entry.expect("effective entry");
+        let child = entry.path();
+        if entry.file_type().expect("effective type").is_dir() {
+            visit_effective(&child, connections);
+        } else if entry.file_name() == "effective-connection.json" {
+            let evidence: serde_json::Value =
+                serde_json::from_slice(&fs::read(child).expect("effective evidence"))
+                    .expect("effective evidence JSON");
+            assert!(evidence["connection"]
+                .as_str()
+                .is_some_and(|value| value.starts_with("File=/v8-ci-run/")));
+            assert_eq!(evidence["user"], "Admin");
+            assert_eq!(evidence["password_present"], false);
+            connections.push(evidence["connection"].as_str().unwrap().to_owned());
+        }
+    }
 }
 
 fn assert_no_owned_containers(run_ids: &[String]) {

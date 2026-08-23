@@ -256,66 +256,91 @@ async fn run_pipeline(
         .join("build");
     let mut store = RunStore::create(&build_root, config.redactions.clone())
         .map_err(|error| AppError::Unavailable(error.to_string()))?;
-    let process = SystemProcessPort::new();
-    let project_root = config
-        .project
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."))
-        .to_path_buf();
-    let context = match ExecutorContext::prepare(
-        config.executor.clone(),
-        config.policy.clone(),
-        ExecutorLayout {
-            project_root: project_root.clone(),
-            run_root: store.root().to_path_buf(),
-            docker_executable: executable_from_env("V8_CI_DOCKER", "docker"),
-            runner_executable: executable_from_env("V8_CI_RUNNER", "v8-runner"),
-            run_id: store
-                .root()
-                .file_name()
-                .and_then(|value| value.to_str())
-                .unwrap_or("run")
-                .to_owned(),
-        },
-        &process,
-        cancellation.clone(),
-    )
-    .await
-    {
-        Ok(context) => context,
-        Err(executor::ExecutorError::Process(ProcessError::Cancelled)) => {
-            let _ = store.finish(AppExitCode::Cancelled, false);
-            return Err(AppError::Cancelled(
-                "pipeline cancellation requested".to_owned(),
-            ));
-        }
-        Err(error) => {
-            let _ = store.finish(AppExitCode::Infra, keep_failed_infobase);
-            return Err(AppError::Unavailable(error.to_string()));
-        }
-    };
-    composition::validate_runtime(config, &context, cancellation.clone())
-        .await
-        .map_err(config_error)?;
-    let plan =
-        Planner::build(config, pipeline).map_err(|error| AppError::Config(error.to_string()))?;
     let run_id = store
         .root()
         .file_name()
         .and_then(|value| value.to_str())
         .unwrap_or("run")
         .to_owned();
-    let mut executor = composition::PipelineStepExecutor::new(config, &context, run_id)
-        .map_err(|error| AppError::Unavailable(error.to_string()))?;
-    let summary = Scheduler::new(&mut store, cancellation)
-        .run_serial(&plan, &mut executor)
+    let result = async {
+        let process = SystemProcessPort::new();
+        let project_root = config
+            .project
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .to_path_buf();
+        let context = match ExecutorContext::prepare(
+            config.executor.clone(),
+            config.policy.clone(),
+            ExecutorLayout {
+                project_root: project_root.clone(),
+                run_root: store.root().to_path_buf(),
+                docker_executable: executable_from_env("V8_CI_DOCKER", "docker"),
+                runner_executable: executable_from_env("V8_CI_RUNNER", "v8-runner"),
+                run_id: run_id.clone(),
+            },
+            &process,
+            cancellation.clone(),
+        )
         .await
-        .map_err(|error| AppError::Unavailable(error.to_string()))?;
-    write_summary(store.root(), &summary)
-        .map_err(|error| AppError::Unavailable(error.to_string()))?;
-    store
-        .finish(summary.exit_code(), keep_failed_infobase)
-        .map_err(|error| AppError::Unavailable(error.to_string()))
+        {
+            Ok(context) => context,
+            Err(executor::ExecutorError::Process(ProcessError::Cancelled)) => {
+                return Err(AppError::Cancelled(
+                    "pipeline cancellation requested".to_owned(),
+                ));
+            }
+            Err(error) => return Err(AppError::Unavailable(error.to_string())),
+        };
+        composition::validate_runtime(config, &context, cancellation.clone())
+            .await
+            .map_err(config_error)?;
+        let plan = Planner::build(config, pipeline)
+            .map_err(|error| AppError::Config(error.to_string()))?;
+        let mut executor = composition::PipelineStepExecutor::new(config, &context, run_id.clone())
+            .map_err(|error| AppError::Unavailable(error.to_string()))?;
+        let summary = Scheduler::new(&mut store, cancellation)
+            .run_serial(&plan, &mut executor)
+            .await
+            .map_err(|error| AppError::Unavailable(error.to_string()))?;
+        write_summary(store.root(), &summary)
+            .map_err(|error| AppError::Unavailable(error.to_string()))?;
+        Ok(summary.exit_code())
+    }
+    .await;
+
+    let completed = finish_pipeline(&mut store, result, keep_failed_infobase);
+    if let Ok(exit) = &completed {
+        println!("{}", serde_json::json!({ "run_id": run_id, "exit": exit }));
+    }
+    completed
+}
+
+fn finish_pipeline(
+    store: &mut RunStore,
+    result: Result<AppExitCode, AppError>,
+    keep_failed_infobase: bool,
+) -> Result<AppExitCode, AppError> {
+    let requested = result
+        .as_ref()
+        .map_or_else(AppError::exit_code, |code| *code);
+    match store.finish(requested, keep_failed_infobase) {
+        Ok(actual) if actual == requested => result,
+        Ok(actual) => match result {
+            Ok(_) => Ok(actual),
+            Err(original) => Err(AppError::Unavailable(format!(
+                "{original}; run finalization changed exit to {actual:?}"
+            ))),
+        },
+        Err(finish_error) => match result {
+            Ok(_) => Err(AppError::Unavailable(format!(
+                "run finalization failed: {finish_error}"
+            ))),
+            Err(original) => Err(AppError::Unavailable(format!(
+                "{original}; run finalization failed: {finish_error}"
+            ))),
+        },
+    }
 }
 
 fn write_summary(root: &std::path::Path, summary: &scheduler::RunSummary) -> std::io::Result<()> {
@@ -326,4 +351,30 @@ fn write_summary(root: &std::path::Path, summary: &scheduler::RunSummary) -> std
         format!("{{\"exit\":\"{:?}\"}}", summary.exit_code()),
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finalization_failure_is_infra_without_losing_original_error() {
+        let temp = tempfile::tempdir().expect("build root");
+        let mut store =
+            RunStore::create(temp.path(), config::RedactionSet::default()).expect("run store");
+        store
+            .finish(AppExitCode::Success, false)
+            .expect("pre-finish store");
+
+        let error = finish_pipeline(
+            &mut store,
+            Err(AppError::Config("original configuration error".to_owned())),
+            false,
+        )
+        .expect_err("second finish must fail");
+
+        assert_eq!(error.exit_code(), AppExitCode::Infra);
+        assert!(error.to_string().contains("original configuration error"));
+        assert!(error.to_string().contains("run finalization failed"));
+    }
 }

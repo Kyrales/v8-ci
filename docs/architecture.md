@@ -353,13 +353,12 @@ Payload базы регистрируется вместе с допустимо
 `keep_failed_infobase` сохраняет базу только для неуспешного запуска и явно отражается
 в state. Reconciliation продолжает прерванную очистку, не трогая активный lease.
 
-Сейчас верхнеуровневый `run_pipeline` вызывает `finish` после результата scheduler и
-при ошибке подготовки executor, но не на всех последующих ранних возвратах: ошибки
-runtime validation, planner/composition, scheduler или записи summary могут оставить
-run в нетерминальном состоянии до отдельного исправления lifecycle. Стартовый
-reconciliation обрабатывает незавершённую публикацию и `Terminalizing`, но не заменяет
-гарантированный вызов finalizer для произвольного `Running` run; поэтому обещание
-cleanup/terminal `run.json` на каждой такой ветке пока является открытым пробелом.
+Верхнеуровневый `run_pipeline` после `RunStore::create` собирает все последующие
+результаты в единый terminalization path. Ошибки подготовки executor, runtime
+validation, planner/composition, scheduler и записи summary классифицируются своим
+`AppExitCode`, после чего `finish` обязательно выполняет cleanup с учётом
+`keep_failed_infobase`. Первичная ошибка сохраняется; ошибка finalization или повышение
+exit из-за cleanup классифицируется как infrastructure.
 
 ## 11. Интеграции и идемпотентность
 
@@ -431,13 +430,12 @@ all-or-none семантику: без всех переменных тесты 
 является ошибкой. Для EDT harness дважды запускает Docker file-профиль с одним seed,
 YAxUnit и VA и требует два разных run ID. Для Designer исходный проект сначала
 копируется во временный contour, после чего выполняется такой же prepare/test flow.
-Оба сценария сравнивают SHA-256 seed и tree hash исходников, проверяют отсутствие
-`1Cv8.1CD` во всех run roots и отсутствие оставшихся Docker containers с label
-соответствующих run ID. Однако сгенерированный Docker config пока не добавляет
-отдельный read-only mount для внешнего seed, а harness не проверяет effective
-connections, отсутствие password, `.dt` и `ibcmd-data`, хотя эти проверки заявлены в
-implementation plan. До устранения этих расхождений harness нельзя считать готовым
-доказательством live acceptance даже при наличии четырёх переменных.
+Оба сценария сравнивают SHA-256 seed и tree hash исходников, используют отдельный
+read-only file mount для seed, проверяют опубликованное безопасное evidence фактических
+connections (`Admin`, без password), отсутствие `1Cv8.1CD`, `.dt` и `ibcmd-data` во
+всех run roots и отсутствие оставшихся Docker containers с label соответствующих run
+ID. Run ID harness получает из JSON stdout публичной команды `run`, а не выводит из
+содержимого build-каталога.
 
 **Этот opt-in live harness не выполнялся против production image в данной сессии.**
 Поэтому фактическая совместимость с конкретной версией 1С/Docker image всё ещё

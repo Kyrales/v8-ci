@@ -288,7 +288,13 @@ async fn client_uses_direct_argv_and_publishes_redacted_hashed_diagnostics() {
     assert_eq!(argv[0], "--config");
     assert_eq!(PathBuf::from(&argv[1]), config_path);
     assert_eq!(&argv[2..], ["--json-message", "--no-color", "build"]);
-    for name in ["v8-runner.json", "stdout.log", "stderr.log", "result.json"] {
+    for name in [
+        "effective-connection.json",
+        "v8-runner.json",
+        "stdout.log",
+        "stderr.log",
+        "result.json",
+    ] {
         let path = store.root().join("steps/build").join(name);
         let contents = fs::read_to_string(&path).expect("diagnostic");
         assert!(!contents.contains("runner-secret"), "secret in {name}");
@@ -297,7 +303,7 @@ async fn client_uses_direct_argv_and_publishes_redacted_hashed_diagnostics() {
         serde_json::from_slice(&fs::read(store.root().join("run.json")).expect("run record"))
             .expect("run json");
     let artifacts = record["artifacts"].as_object().expect("artifacts");
-    assert_eq!(artifacts.len(), 4);
+    assert_eq!(artifacts.len(), 5);
     assert!(artifacts
         .values()
         .all(|item| item["sha256"].as_str().is_some_and(|hash| hash.len() == 64)));

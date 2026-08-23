@@ -114,6 +114,10 @@ fn main() {{
 }
 
 fn fake_docker(temp: &tempfile::TempDir) -> std::path::PathBuf {
+    fake_docker_with_seed_probe(temp, true)
+}
+
+fn fake_docker_with_seed_probe(temp: &tempfile::TempDir, seed_exists: bool) -> std::path::PathBuf {
     let source = temp.path().join("fake-docker.rs");
     let trace = temp.path().join("docker-calls.log");
     fs::write(
@@ -137,7 +141,10 @@ fn main() {{
     let image = args.iter().position(|value| value == "sha256:fake").unwrap();
     let command = &args[image + 1..];
     if command.iter().any(|value| value == "version") {{ println!("{{{{\"ok\":true,\"command\":\"version\",\"duration_ms\":1,\"data\":{{{{\"name\":\"v8-runner\",\"version\":\"0.5.5\"}}}},\"warnings\":[],\"steps\":[],\"error\":null}}}}"); return; }}
-    if command.first().map(String::as_str) == Some("/usr/bin/test") {{ return; }}
+    if command.first().map(String::as_str) == Some("/usr/bin/test") {{
+        if !{seed_exists} {{ std::process::exit(1); }}
+        return;
+    }}
     if command.first().map(String::as_str) == Some("cp") {{ let target = map(&command[2]); std::fs::write(target, b"image-seed").unwrap(); return; }}
     if command.iter().any(|value| value == "build") {{ println!("{{{{\"ok\":true,\"command\":\"build\",\"duration_ms\":1,\"data\":{{{{\"ok\":true,\"steps\":[{{{{\"source_set\":\"main\",\"mode\":\"full\",\"ok\":true,\"message\":null,\"duration_ms\":1}}}}],\"duration_ms\":1}}}},\"warnings\":[],\"steps\":[]}}}}"); return; }}
     if command.iter().any(|value| value == "test") {{
@@ -163,6 +170,56 @@ fn main() {{
         .unwrap()
         .success());
     executable
+}
+
+#[test]
+fn runtime_validation_failure_terminalizes_and_cleans_run() {
+    let (temp, config) = minimal_config();
+    fs::write(
+        &config,
+        "version: 1\ndefault_pipeline: ci\nexecutor:\n  type: docker\n  image: fake-image\ninfobase:\n  type: file\n  seed: image:/seed/base.1cd\npipelines:\n  ci:\n    - v8.prepare\n",
+    )
+    .unwrap();
+    let docker = fake_docker_with_seed_probe(&temp, false);
+
+    Command::cargo_bin("v8-ci")
+        .unwrap()
+        .env("V8_CI_DOCKER", docker)
+        .args(["--config", config.to_str().unwrap(), "run"])
+        .assert()
+        .code(3);
+
+    let run = single_run_root(&temp);
+    let record: serde_json::Value =
+        serde_json::from_slice(&fs::read(run.join("run.json")).unwrap()).unwrap();
+    assert_eq!(record["terminal_exit"], "infra");
+    assert_eq!(record["lifecycle"]["phase"], "terminal");
+    assert!(record["cleanup"].is_object());
+}
+
+#[test]
+fn summary_write_failure_terminalizes_and_cleans_prepared_database() {
+    let (temp, config) = minimal_config();
+    let runner = fake_runner(&temp, "summary-failure");
+
+    Command::cargo_bin("v8-ci")
+        .unwrap()
+        .env("V8_CI_RUNNER", runner)
+        .args(["--config", config.to_str().unwrap(), "run"])
+        .assert()
+        .code(3);
+
+    let run = single_run_root(&temp);
+    let record: serde_json::Value =
+        serde_json::from_slice(&fs::read(run.join("run.json")).unwrap()).unwrap();
+    assert_eq!(record["terminal_exit"], "infra");
+    assert_eq!(record["lifecycle"]["phase"], "terminal");
+    assert!(record["cleanup"]["removed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|path| path == "prepared/1Cv8.1CD"));
+    assert!(!run.join("prepared/1Cv8.1CD").exists());
 }
 
 #[test]
@@ -263,6 +320,31 @@ fn successful_file_run_keeps_results_and_removes_database_payloads() {
 }
 
 #[test]
+fn successful_run_prints_its_run_id_as_json() {
+    let (temp, config) = minimal_config();
+    let runner = fake_runner(&temp, "success");
+
+    let output = Command::cargo_bin("v8-ci")
+        .expect("v8-ci binary")
+        .env("V8_CI_RUNNER", runner)
+        .args(["--config", config.to_str().expect("UTF-8 config"), "run"])
+        .output()
+        .expect("run pipeline");
+
+    assert!(output.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).expect("run JSON output");
+    assert_eq!(
+        json["run_id"],
+        single_run_root(&temp)
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .as_ref()
+    );
+    assert_eq!(json["exit"], "success");
+}
+
+#[test]
 fn partial_test_failure_continues_to_va_and_exits_one() {
     let (temp, config) = minimal_config();
     write_pipeline(
@@ -313,6 +395,15 @@ fn public_run_routes_tests_through_runner_client_and_persists_its_contract() {
         "public run bypassed RunnerClient; missing {}",
         runner_contract.display()
     );
+    let effective_connection = find_file(&root, "effective-connection.json");
+    let effective: serde_json::Value =
+        serde_json::from_slice(&fs::read(effective_connection).expect("effective connection"))
+            .expect("effective connection JSON");
+    assert!(effective["connection"]
+        .as_str()
+        .is_some_and(|value| value.starts_with("File=")));
+    assert_eq!(effective["user"], "Admin");
+    assert_eq!(effective["password_present"], false);
     let trace = fs::read_to_string(temp.path().join("runner-calls.log")).unwrap();
     assert!(trace.contains("effective-user-admin=true;effective-password=false"));
 }
@@ -588,6 +679,38 @@ fn single_run_root(temp: &tempfile::TempDir) -> std::path::PathBuf {
         .collect::<Vec<_>>();
     assert_eq!(runs.len(), 1);
     runs[0].path()
+}
+
+fn find_file(root: &std::path::Path, name: &str) -> std::path::PathBuf {
+    for entry in fs::read_dir(root).expect("scan run root") {
+        let entry = entry.expect("run entry");
+        let path = entry.path();
+        if path.file_name().and_then(|value| value.to_str()) == Some(name) {
+            return path;
+        }
+        if entry.file_type().expect("entry type").is_dir() {
+            if let Some(found) = find_file_option(&path, name) {
+                return found;
+            }
+        }
+    }
+    panic!("missing {name} under {}", root.display());
+}
+
+fn find_file_option(root: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+    for entry in fs::read_dir(root).ok()? {
+        let entry = entry.ok()?;
+        let path = entry.path();
+        if path.file_name().and_then(|value| value.to_str()) == Some(name) {
+            return Some(path);
+        }
+        if entry.file_type().ok()?.is_dir() {
+            if let Some(found) = find_file_option(&path, name) {
+                return Some(found);
+            }
+        }
+    }
+    None
 }
 
 #[cfg(windows)]
