@@ -157,6 +157,16 @@ impl RunStore {
         self.persist()
     }
 
+    pub fn record_attempt_reason(
+        &mut self,
+        step: &str,
+        code: &str,
+        message: &str,
+    ) -> Result<(), RunStoreError> {
+        self.pending_attempt_reason = Some(self.issue(Some(step), code, message));
+        self.persist()
+    }
+
     pub fn record_attempt_warning(
         &mut self,
         step: &str,
@@ -802,6 +812,13 @@ impl RunStore {
     }
 
     fn record_message(&mut self, step: &StepId, state: &StepState) {
+        if matches!(state, StepState::InfraFailed)
+            && self.record.errors.last().is_some_and(|message| {
+                message.step.as_deref() == Some(step.as_str()) && message.code != "infra-failed"
+            })
+        {
+            return;
+        }
         let (target, code, message) = match state {
             StepState::InfraFailed => (&mut self.record.errors, "infra-failed", "step failed"),
             StepState::TestFailed => (&mut self.record.warnings, "test-failed", "tests failed"),

@@ -432,14 +432,43 @@ async fn fake_orphan_blocks_retry_without_new_materialization() {
     ]);
     executor.block_retry("v8.test.yaxunit");
 
-    let (summary, _) = run(&plan, &executor, 1, CancellationToken::new()).await;
+    let (summary, record) = run(&plan, &executor, 1, CancellationToken::new()).await;
 
     assert_eq!(executor.starts(), ["v8.prepare", "v8.test.yaxunit"]);
-    assert_eq!(
+    assert!(matches!(
         summary.outcome(&StepId::new("v8.test.yaxunit")),
-        Some(&StepExecutionOutcome::InfraFailed)
-    );
+        Some(StepExecutionOutcome::InfraFailedWithReason { reason })
+            if reason.code == "retry.quiescence"
+    ));
+    assert_eq!(record["errors"][0]["code"], "retry.quiescence");
+    assert!(record["errors"][0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("owned 1cv8 process remains"));
     assert_eq!(summary.exit_code(), AppExitCode::Infra);
+}
+
+#[tokio::test]
+async fn typed_infrastructure_reason_survives_attempt_and_terminal_audit() {
+    let plan = plan(vec![built_in(StepKind::Prepare)]);
+    let executor = FakeExecutor::scripted([(
+        "v8.prepare",
+        StepExecutionOutcome::infra("test.provider", "provider materialization failed"),
+    )]);
+
+    let (summary, record) = run(&plan, &executor, 1, CancellationToken::new()).await;
+
+    assert_eq!(summary.exit_code(), AppExitCode::Infra);
+    assert_eq!(
+        record["attempt_history"]["v8.prepare"][0]["reason"]["code"],
+        "test.provider"
+    );
+    assert_eq!(record["errors"].as_array().unwrap().len(), 1);
+    assert_eq!(record["errors"][0]["code"], "test.provider");
+    assert!(record["errors"][0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("materialization"));
 }
 
 #[tokio::test]

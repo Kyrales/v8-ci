@@ -130,7 +130,6 @@ async fn concurrent_allure_publishers_hold_one_lock_for_the_whole_sequence() {
     let request = ReportRequest {
         results_root: workspace.path().to_path_buf(),
         results: vec![result],
-        evidence_root: workspace.path().join("evidence"),
     };
     let first = publisher.publish(
         request.clone(),
@@ -188,7 +187,6 @@ async fn report_disabled_and_dry_run_do_not_need_a_server_and_dry_run_persists_e
     let request = ReportRequest {
         results_root: workspace.path().to_path_buf(),
         results: vec![result],
-        evidence_root: workspace.path().join("evidence"),
     };
     assert_eq!(
         publisher
@@ -214,7 +212,11 @@ async fn report_disabled_and_dry_run_do_not_need_a_server_and_dry_run_persists_e
     let ReportPublication::DryRun { evidence } = outcome else {
         panic!("dry-run outcome")
     };
-    let evidence = fs::read_to_string(evidence).expect("evidence");
+    assert!(
+        !workspace.path().join("evidence").exists(),
+        "adapter must return evidence bytes without touching a final path"
+    );
+    let evidence = String::from_utf8(evidence.bytes).expect("evidence");
     assert!(evidence.contains("allure-report") && !evidence.contains("token"));
 }
 
@@ -309,7 +311,6 @@ async fn gitflic_ambiguous_upload_is_not_retried_and_next_invocation_reconciles(
         artifact,
         tag: "v1".into(),
         title: "Version 1".into(),
-        evidence_root: workspace.path().join("evidence"),
     };
     let first = publisher
         .publish(
@@ -422,7 +423,6 @@ fn telegram_diagnostics_archive_is_regular_and_bounded() {
 
 #[tokio::test]
 async fn telegram_dry_run_redacts_and_ok_false_is_a_typed_best_effort_outcome() {
-    let workspace = tempdir().unwrap();
     let redactions = RedactionSet::from_secrets([SecretString::new("TOP-SECRET")]);
     let dry = TelegramNotifier::for_local_test(
         Url::parse("http://127.0.0.1:9/").unwrap(),
@@ -436,7 +436,6 @@ async fn telegram_dry_run_redacts_and_ok_false_is_a_typed_best_effort_outcome() 
     let request = NotificationRequest {
         summary: "failed TOP-SECRET".into(),
         diagnostics_archive: None,
-        evidence_root: workspace.path().join("evidence"),
     };
     let outcome = dry
         .notify(
@@ -450,7 +449,7 @@ async fn telegram_dry_run_redacts_and_ok_false_is_a_typed_best_effort_outcome() 
     let NotificationOutcome::DryRun { evidence } = outcome else {
         panic!("dry run")
     };
-    let evidence = fs::read_to_string(evidence).unwrap();
+    let evidence = String::from_utf8(evidence.bytes).unwrap();
     assert!(
         evidence.contains("[REDACTED]")
             && !evidence.contains("TOP-SECRET")
@@ -509,7 +508,6 @@ async fn hanging_http_notification_honors_one_absolute_deadline() {
             NotificationRequest {
                 summary: "summary".into(),
                 diagnostics_archive: None,
-                evidence_root: tempdir().unwrap().path().to_path_buf(),
             },
             PublishMode::Live,
             CancellationToken::new(),
@@ -557,7 +555,6 @@ async fn cancelled_http_notification_sends_nothing_and_oversize_is_typed() {
     let request = NotificationRequest {
         summary: "summary".into(),
         diagnostics_archive: None,
-        evidence_root: workspace.path().join("evidence"),
     };
     assert_eq!(
         notifier
@@ -577,7 +574,6 @@ async fn cancelled_http_notification_sends_nothing_and_oversize_is_typed() {
     let request = NotificationRequest {
         summary: "summary".into(),
         diagnostics_archive: Some(archive),
-        evidence_root: workspace.path().join("evidence"),
     };
     assert_eq!(
         notifier

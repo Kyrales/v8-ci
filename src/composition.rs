@@ -207,7 +207,10 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         if let Some(materialized) = result.materialized {
             self.materialized.push(materialized);
         }
-        result.outcome.into()
+        match result.failure {
+            Some(reason) => StepExecutionOutcome::InfraFailedWithReason { reason },
+            None => result.outcome.into(),
+        }
     }
 
     async fn make_cf(
@@ -305,7 +308,6 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                 .iter()
                 .map(|artifact| store.root().join(&artifact.relative_path))
                 .collect(),
-            evidence_root: store.root().join("results/evidence"),
         };
         let execution = PublishStep::Report(Box::new(publisher))
             .execute(
@@ -360,7 +362,6 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             artifact: artifact.metadata.clone(),
             tag: tag.clone(),
             title: tag,
-            evidence_root: store.root().join("results/evidence"),
         };
         let execution = PublishStep::Release(Box::new(publisher))
             .execute(
@@ -413,7 +414,6 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                 PublishInput::Notify(NotificationRequest {
                     summary: store.notification_summary(),
                     diagnostics_archive: Some(store.root().join("run.json")),
-                    evidence_root: store.root().join("results/evidence"),
                 }),
                 config.publish_mode,
                 cancellation,
@@ -786,12 +786,8 @@ fn persist_publication(
     redactions: &crate::config::RedactionSet,
 ) -> Result<(), crate::run_store::RunStoreError> {
     if let Some(evidence) = publication_evidence(execution) {
-        let relative = evidence.strip_prefix(store.root()).map_err(|_| {
-            crate::run_store::RunStoreError::PathEscape {
-                path: evidence.to_path_buf(),
-            }
-        })?;
-        let destination = ArtifactDestination::new(relative)?;
+        let destination =
+            ArtifactDestination::new(Path::new("results/evidence").join(&evidence.file_name))?;
         let staging = store
             .root()
             .join("staging/publication-evidence")
@@ -804,10 +800,12 @@ fn persist_publication(
             }
         })?;
         let staged = staging.join("evidence.json");
-        std::fs::copy(evidence, &staged).map_err(|source| crate::run_store::RunStoreError::Io {
-            operation: "copy publication evidence",
-            path: evidence.to_path_buf(),
-            source,
+        std::fs::write(&staged, &evidence.bytes).map_err(|source| {
+            crate::run_store::RunStoreError::Io {
+                operation: "stage publication evidence",
+                path: staged.clone(),
+                source,
+            }
         })?;
         store.publish_artifact(&staged, &destination)?;
     }
@@ -838,7 +836,9 @@ fn persist_publication(
     Ok(())
 }
 
-fn publication_evidence(execution: &PublishExecution) -> Option<&Path> {
+fn publication_evidence(
+    execution: &PublishExecution,
+) -> Option<&crate::integrations::PublicationEvidence> {
     match execution.publication.as_ref()? {
         crate::steps::publish::PublishOutcome::Report(ReportPublication::DryRun { evidence })
         | crate::steps::publish::PublishOutcome::Release(ReleasePublication::DryRun { evidence })
@@ -1201,7 +1201,9 @@ impl From<CommandOutcome> for StepExecutionOutcome {
 mod tests {
     use super::*;
     use crate::config::RedactionSet;
-    use crate::integrations::{NotificationOutcome, ReleasePublication, ReportPublication};
+    use crate::integrations::{
+        NotificationOutcome, PublicationEvidence, ReleasePublication, ReportPublication,
+    };
     use sha2::{Digest, Sha256};
 
     #[test]
@@ -1209,16 +1211,22 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
         let evidence = store.root().join("results/evidence/report.json");
-        std::fs::create_dir_all(evidence.parent().unwrap()).unwrap();
-        std::fs::write(&evidence, b"{\"evidence\":true}").unwrap();
         let execution = PublishExecution {
             command: CommandOutcome::Succeeded,
             publication: Some(crate::steps::publish::PublishOutcome::Report(
                 ReportPublication::DryRun {
-                    evidence: evidence.clone(),
+                    evidence: PublicationEvidence {
+                        file_name: "report.json".to_owned(),
+                        bytes: b"{\"evidence\":true}".to_vec(),
+                    },
                 },
             )),
         };
+
+        assert!(
+            !evidence.exists(),
+            "adapter DTO must not touch final evidence"
+        );
 
         persist_publication(
             &mut store,
@@ -1293,6 +1301,56 @@ mod tests {
                 format!("{:x}", Sha256::digest(bytes))
             );
         }
+    }
+
+    #[test]
+    fn publication_evidence_rejects_reparse_destination_without_touching_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+        let outside = temp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let results = store.root().join("results");
+        std::fs::create_dir_all(&results).unwrap();
+        create_directory_link(&outside, &results.join("evidence"));
+        let execution = PublishExecution {
+            command: CommandOutcome::Succeeded,
+            publication: Some(crate::steps::publish::PublishOutcome::Report(
+                ReportPublication::DryRun {
+                    evidence: PublicationEvidence {
+                        file_name: "allure-dry-run.json".to_owned(),
+                        bytes: b"private evidence".to_vec(),
+                    },
+                },
+            )),
+        };
+
+        assert!(persist_publication(
+            &mut store,
+            "report.publish",
+            &execution,
+            &RedactionSet::default(),
+        )
+        .is_err());
+        assert!(!outside.join("allure-dry-run.json").exists());
+        let record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(store.root().join("run.json")).unwrap()).unwrap();
+        assert!(record["artifacts"].as_object().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    fn create_directory_link(target: &Path, link: &Path) {
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    #[cfg(windows)]
+    fn create_directory_link(target: &Path, link: &Path) {
+        let status = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .status()
+            .unwrap();
+        assert!(status.success());
     }
 }
 
