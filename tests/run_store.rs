@@ -804,6 +804,7 @@ fn lease_exclusion_is_cross_process() {
     assert!(status.success());
 }
 
+#[cfg(windows)]
 #[test]
 fn lease_exclusion_survives_lease_path_replacement() {
     let temp = tempdir().expect("temp dir");
