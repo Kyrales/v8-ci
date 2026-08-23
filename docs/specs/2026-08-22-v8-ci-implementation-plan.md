@@ -19,6 +19,7 @@
 - `.dt` обрабатывается Designer `/RestoreIB` и `/DumpIB`; CF для `* / IBCMD` выпускается через `v8-runner build` + `ibcmd infobase config save`.
 - Исходный проект монтируется read-only; все изменяемые данные находятся в `build/v8-ci/<run-id>`.
 - Каждый file run заново разворачивает ИБ под своим `<run-id>`; перед exit `0` все `1Cv8.1CD`, `.dt` и `ibcmd-data` запуска обязательно удаляются, а seed остаётся неизменным.
+- Локальный live seed находится в `F:\1C\Projects\v8-ci\build\ib\1Cv8.1CD`; acceptance-пользователь — `Admin`, поле password отсутствует.
 - Секреты не попадают в plan, логи, diagnostics и `run.json`; repository env/mount requests ограничиваются внешней host policy.
 - Неизвестный JSON contract `v8-runner`, несовпадение envelope/process status и неуспешный `external_epf_wait` являются infrastructure failure.
 - Код runtime boundaries возвращает `Result`; runtime `unwrap`/`expect` запрещены.
@@ -855,7 +856,7 @@ Expected: каждая команда завершается успешно, con
 
 - [ ] **Step 6: Добавить opt-in live Docker harness для настоящей 1С**
 
-`tests/live_file_acceptance.rs` под feature `live-1c` читает четыре обязательные env-переменные, создаёт временные `v8ci.yaml`/host policy, но использует исходные проекты read-only. Seed монтируется отдельным read-only file mount. Harness до/после считает SHA-256 seed, получает run ID из JSON output, проверяет пути всех effective connections, отсутствие labelled containers и отсутствие `1Cv8.1CD`/`.dt`/`ibcmd-data` после cleanup.
+`tests/live_file_acceptance.rs` под feature `live-1c` читает четыре обязательные env-переменные, создаёт временные `v8ci.yaml`/host policy, но использует исходные проекты read-only. Seed монтируется отдельным read-only file mount. Acceptance effective config задаёт `infobase.user: Admin` и не сериализует `infobase.password`. Harness до/после считает SHA-256 seed, получает run ID из JSON output, проверяет пути всех effective connections, отсутствие labelled containers и отсутствие `1Cv8.1CD`/`.dt`/`ibcmd-data` после cleanup.
 
 ```rust
 #[test]
@@ -882,12 +883,12 @@ Expected: Docker client/server доступны; `v8-runner 0.5.5`, `ibcmd`, `ra
 ```powershell
 $env:V8_CI_ACCEPTANCE_EDT_PROJECT='F:\1C\Projects\RT_VT\sppr_gitflic'
 $env:V8_CI_ACCEPTANCE_XML_PROJECT='F:\1C\Projects\RT_VT\sppr_xml'
-$env:V8_CI_ACCEPTANCE_SEED='F:\1C\Projects\RT_VT\sppr_gitflic\build\ib\1Cv8.1CD'
+$env:V8_CI_ACCEPTANCE_SEED='F:\1C\Projects\v8-ci\build\ib\1Cv8.1CD'
 $env:V8_CI_ACCEPTANCE_IMAGE='registry.gitflic.ru/project/rt-vt/onec-images/sppr-ci:8.5.1.1423_2026.1.2'
 cargo test --features live-1c --test live_file_acceptance edt_prepare_and_full_ci_cleanup_twice -- --nocapture --test-threads=1
 ```
 
-Expected: оба запуска имеют разные run ID; build/migration выполняются по одному разу на запуск; YAxUnit и VA получают разные базы; seed SHA-256 не меняется; завершённые run roots не содержат database payloads.
+Expected: оба запуска используют `Admin` без пароля и имеют разные run ID; build/migration выполняются по одному разу на запуск; YAxUnit и VA получают разные базы; seed SHA-256 не меняется; завершённые run roots не содержат database payloads.
 
 - [ ] **Step 9: Запустить Designer compatibility acceptance**
 
@@ -939,7 +940,7 @@ git commit -m "ci: migrate SPPR pipelines to v8-ci"
 - [ ] `cargo audit` — нет известных уязвимостей; если tool отсутствует, установить в release job и повторить.
 - [ ] `v8-ci validate`, `plan ci`, file `run ci` и server `run ci --profile server` прошли на SPPR acceptance contour.
 - [ ] Два последовательных live file run используют разные `<run-id>`, создают базы только под `build/v8-ci/<run-id>` и после успеха не оставляют `1Cv8.1CD`, `.dt` или `ibcmd-data`.
-- [ ] SHA-256 `F:\1C\Projects\RT_VT\sppr_gitflic\build\ib\1Cv8.1CD` до и после EDT/Designer acceptance совпадает.
+- [ ] SHA-256 `F:\1C\Projects\v8-ci\build\ib\1Cv8.1CD` до и после EDT/Designer acceptance совпадает; effective configs содержат `Admin` и не содержат password.
 - [ ] Designer `v8.prepare` прошёл на `F:\1C\Projects\RT_VT\sppr_xml` без изменения его исходников.
 - [ ] В артефактах и логах отсутствуют значения всех test secrets из `RedactionSet`.
 - [ ] Windows, Linux GNU и Linux musl release archives запускают `v8-ci --help`; SHA-256 проверяются.
