@@ -373,7 +373,13 @@ async fn finish_session_barrier(
     if denied {
         let cleanup = operations.allow_sessions(reference).await;
         match (result, cleanup) {
-            (Err(error), _) => return Err(error),
+            (Err(primary), Err(cleanup)) => {
+                return Err(ServerProviderError::SessionBarrier {
+                    primary: Box::new(primary),
+                    cleanup,
+                });
+            }
+            (Err(error), Ok(())) => return Err(error),
             (Ok(()), Err(error)) => return Err(error.into()),
             (Ok(()), Ok(())) => {}
         }
@@ -476,6 +482,13 @@ pub enum ServerProviderError {
     WrongProvider,
     #[error("server operation was cancelled")]
     Cancelled,
+    #[error(
+        "primary server operation failed: {primary}; allow-sessions cleanup failed: {cleanup}"
+    )]
+    SessionBarrier {
+        primary: Box<ServerProviderError>,
+        cleanup: ServerOperationError,
+    },
     #[error(transparent)]
     Operation(ServerOperationError),
     #[error(transparent)]

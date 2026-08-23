@@ -31,6 +31,7 @@ struct FakeServer {
     probe_reference: Mutex<Option<String>>,
     sessions: Mutex<VecDeque<usize>>,
     fail_once: Mutex<Option<String>>,
+    failures: Mutex<BTreeSet<String>>,
     cancel_on: Mutex<Option<String>>,
 }
 
@@ -133,6 +134,11 @@ impl FakeServer {
         let mut fail = self.fail_once.lock().unwrap();
         if fail.as_deref() == Some(value) {
             fail.take();
+            return Err(ServerOperationError::Failed {
+                message: format!("injected {value} failure"),
+            });
+        }
+        if self.failures.lock().unwrap().remove(value) {
             return Err(ServerOperationError::Failed {
                 message: format!("injected {value} failure"),
             });
@@ -468,6 +474,39 @@ async fn restore_stale_dump_activity_and_cancellation_leave_dirty_and_allow_sess
         }
         assert!(!store.root().join("prepared/prepared.dt").exists());
     }
+}
+
+#[tokio::test]
+async fn session_barrier_retains_primary_and_allow_sessions_failures() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("locks");
+    fs::create_dir_all(&root).unwrap();
+    let seed = temp.path().join("seed.dt");
+    fs::write(&seed, b"seed").unwrap();
+    let operations = Arc::new(FakeServer::default());
+    operations
+        .failures
+        .lock()
+        .unwrap()
+        .extend(["restore".to_owned(), "allow-sessions".to_owned()]);
+    let provider = ServerProvider::new(config(&root), operations).unwrap();
+    let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+
+    let error = provider
+        .restore_prepare(
+            &mut store,
+            &InfobaseSource::DumpDt(SeedLocator::Host(seed)),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("both barrier failures must be retained");
+    let ServerProviderError::SessionBarrier { primary, cleanup } = error else {
+        panic!("expected typed combined barrier error");
+    };
+    assert!(primary.to_string().contains("injected restore failure"));
+    assert!(cleanup
+        .to_string()
+        .contains("injected allow-sessions failure"));
 }
 
 #[tokio::test]

@@ -18,7 +18,7 @@ use crate::integrations::{NotificationRequest, ReleaseRequest, ReportRequest};
 use crate::process::{
     ProcessError, ProcessPort, ProcessRequest, ProcessSensitivity, ProcessStatus, SystemProcessPort,
 };
-use crate::run_store::{ArtifactMetadata, RunStore};
+use crate::run_store::{ArtifactMetadata, DatabasePayloadKind, RunStore};
 use crate::runner::{
     AssignedCredentials, AssignedInfobase, CommandOutcome, EffectiveConfigBuilder, RunnerClient,
 };
@@ -209,13 +209,22 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         store: &mut RunStore,
         cancellation: CancellationToken,
     ) -> StepExecutionOutcome {
-        let Some(prepared) = self.prepared.as_ref() else {
+        let step_root = store.root().join("steps/v8-make-cf");
+        let infobase = step_root.join("infobase");
+        if std::fs::create_dir_all(&infobase).is_err()
+            || std::fs::File::create(infobase.join("1Cv8.1CD")).is_err()
+            || store
+                .register_infobase(DatabasePayloadKind::StepInfobase, &infobase)
+                .is_err()
+        {
             return StepExecutionOutcome::InfraFailed;
-        };
+        }
         let config = match EffectiveConfigBuilder::for_step(
             self.config.project.clone(),
-            store.root().join("steps/v8-make-cf"),
-            prepared_assignment(prepared),
+            step_root,
+            AssignedInfobase::File {
+                database: infobase.join("1Cv8.1CD"),
+            },
         )
         .with_credentials(credentials(self.config))
         .build(self.executor)
@@ -638,18 +647,6 @@ fn staged_assignment(staged: &StagedInfobase) -> AssignedInfobase {
     }
 }
 
-fn prepared_assignment(prepared: &PreparedInfobase) -> AssignedInfobase {
-    match prepared {
-        PreparedInfobase::File(file) => AssignedInfobase::File {
-            database: file.database().to_path_buf(),
-        },
-        PreparedInfobase::Server(server) => AssignedInfobase::Server {
-            connection: server.reference().to_owned(),
-            database_name: server.database_name().to_owned(),
-        },
-    }
-}
-
 fn project_root(config: &ResolvedConfig) -> PathBuf {
     config
         .project
@@ -842,7 +839,6 @@ impl ServerOperations for RuntimeServerOperations {
         #[derive(serde::Deserialize)]
         struct Probe {
             reference: String,
-            #[serde(default)]
             protected: bool,
         }
         serde_json::from_str::<Probe>(&output.stdout.text)
@@ -850,11 +846,8 @@ impl ServerOperations for RuntimeServerOperations {
                 reference: probe.reference,
                 protected: probe.protected,
             })
-            .or_else(|_| {
-                Ok(RefProbe {
-                    reference: reference.to_owned(),
-                    protected: false,
-                })
+            .map_err(|error| ServerOperationError::Failed {
+                message: format!("invalid server probe response: {error}"),
             })
     }
 

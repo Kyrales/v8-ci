@@ -113,6 +113,40 @@ fn main() {{
     executable
 }
 
+fn fake_server_probe(temp: &tempfile::TempDir, stdout: &str) -> std::path::PathBuf {
+    let source = temp.path().join("fake-server-probe.rs");
+    fs::write(
+        &source,
+        format!("fn main() {{ println!(\"{{}}\", {stdout:?}); }}\n"),
+    )
+    .expect("fake server probe source");
+    let executable = temp.path().join(if cfg!(windows) {
+        "server-probe.exe"
+    } else {
+        "server-probe"
+    });
+    assert!(StdCommand::new("rustc")
+        .args(["--edition=2021", "-o"])
+        .arg(&executable)
+        .arg(&source)
+        .status()
+        .expect("compile fake server probe")
+        .success());
+    executable
+}
+
+fn write_server_config(temp: &tempfile::TempDir, config: &std::path::Path) {
+    let root = temp.path().to_string_lossy().replace('\\', "/");
+    fs::write(temp.path().join("seed.dt"), b"seed").expect("server seed");
+    fs::write(
+        config,
+        format!(
+            "version: 1\ndefault_pipeline: ci\ninfobase:\n  type: server\n  seed: '{root}/seed.dt'\n  server: cluster.example:1545\n  user: Admin\n  dbms:\n    kind: postgresql\n    server: db.example\n    user: postgres\n    password: '${{PG_PASSWORD}}'\n  databases:\n    prepare: ci_prepare\n    yaxunit: ci_yaxunit\n    va: ci_va\n  locks:\n    mode: local\n    root: '{root}/locks'\n    timeout: 1s\npipelines:\n  ci:\n    - v8.prepare\n"
+        ),
+    )
+    .expect("server configuration");
+}
+
 fn fake_docker(temp: &tempfile::TempDir) -> std::path::PathBuf {
     fake_docker_with_seed_probe(temp, true)
 }
@@ -286,6 +320,59 @@ fn validate_runs_real_runner_preflight_without_mutating_the_project() {
         fs::read(temp.path().join("seed.1CD")).expect("seed"),
         b"immutable-seed"
     );
+}
+
+#[test]
+fn validate_rejects_successful_rac_with_malformed_probe_stdout() {
+    let (temp, config) = minimal_config();
+    write_server_config(&temp, &config);
+    let runner = fake_runner(&temp, "success");
+    let server_probe = fake_server_probe(&temp, "not-json");
+    let policy = temp.path().join("policy.yaml");
+    fs::write(&policy, "allowed_env: [PG_PASSWORD]\n").expect("policy");
+
+    Command::cargo_bin("v8-ci")
+        .expect("v8-ci binary")
+        .env("V8_CI_RUNNER", runner)
+        .env("V8_CI_RAC", server_probe)
+        .env("PG_PASSWORD", "secret")
+        .args([
+            "--config",
+            config.to_str().expect("UTF-8 config"),
+            "--policy",
+            policy.to_str().expect("UTF-8 policy"),
+            "validate",
+        ])
+        .assert()
+        .code(3);
+}
+
+#[test]
+fn run_rejects_protected_rac_ref_without_cluster_authentication() {
+    let (temp, config) = minimal_config();
+    write_server_config(&temp, &config);
+    let runner = fake_runner(&temp, "success");
+    let server_probe = fake_server_probe(
+        &temp,
+        r#"{"reference":"Srvr=cluster.example:1545;Ref=ci_prepare","protected":true}"#,
+    );
+    let policy = temp.path().join("policy.yaml");
+    fs::write(&policy, "allowed_env: [PG_PASSWORD]\n").expect("policy");
+
+    Command::cargo_bin("v8-ci")
+        .expect("v8-ci binary")
+        .env("V8_CI_RUNNER", runner)
+        .env("V8_CI_RAC", server_probe)
+        .env("PG_PASSWORD", "secret")
+        .args([
+            "--config",
+            config.to_str().expect("UTF-8 config"),
+            "--policy",
+            policy.to_str().expect("UTF-8 policy"),
+            "run",
+        ])
+        .assert()
+        .code(3);
 }
 
 #[test]
@@ -551,6 +638,59 @@ fn public_run_dispatches_exec_cf_and_all_publication_adapters_in_dry_run() {
             "{evidence}"
         );
     }
+}
+
+#[test]
+fn standalone_release_builds_cf_with_a_run_confined_file_assignment() {
+    let (temp, config) = minimal_config();
+    fs::write(temp.path().join("Configuration.xml"), "<Configuration/>").unwrap();
+    let runner = fake_runner(&temp, "success");
+    fs::write(
+        &config,
+        "version: 1\ndefault_pipeline: release\ninfobase:\n  type: file\ngitflic:\n  api_url: https://gitflic.example.invalid/api/\n  project: example/project\n  token: local-token\n  connect_timeout: 1s\n  request_timeout: 1s\n  publish_mode: dry-run\npipelines:\n  release:\n    - v8.make.cf\n    - release.publish\n",
+    )
+    .expect("standalone release config");
+    let policy = temp.path().join("policy.yaml");
+    fs::write(
+        &policy,
+        "trusted_endpoint_origins: [https://gitflic.example.invalid]\n",
+    )
+    .expect("policy");
+
+    Command::cargo_bin("v8-ci")
+        .expect("v8-ci binary")
+        .env("V8_CI_RUNNER", runner)
+        .env("V8_CI_RELEASE_TAG", "v1")
+        .args([
+            "--config",
+            config.to_str().expect("UTF-8 config"),
+            "--policy",
+            policy.to_str().expect("UTF-8 policy"),
+            "run",
+        ])
+        .assert()
+        .success();
+
+    let run = single_run_root(&temp);
+    assert!(run.join("results/release.cf").is_file());
+    assert!(run.join("results/evidence/gitflic-dry-run.json").is_file());
+    let effective: serde_json::Value = serde_json::from_slice(
+        &fs::read(find_file(&run, "effective-connection.json")).expect("effective connection"),
+    )
+    .expect("effective connection JSON");
+    let assigned = effective["connection"]
+        .as_str()
+        .and_then(|value| value.strip_prefix("File="))
+        .expect("file assignment");
+    let confined_root = run.canonicalize().expect("canonical run root");
+    assert!(
+        std::path::Path::new(assigned).starts_with(&confined_root),
+        "assignment {assigned} escaped {}",
+        confined_root.display()
+    );
+    assert!(assigned.replace('\\', "/").contains("/steps/v8-make-cf/"));
+    assert!(!run.join("prepared").exists());
+    assert!(!run.join("steps/v8-make-cf/infobase").exists());
 }
 
 #[test]

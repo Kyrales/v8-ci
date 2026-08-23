@@ -158,27 +158,26 @@ materialized базы, номера попыток, тестовые артеф�
   `TestStepExecutor`/`RunnerClient` с effective config и сохранением артефактов;
 - произвольный `exec` проходит через confined `ExecStep`;
 - `v8.make.cf` выбирает Designer builder для Designer sources и `ibcmd` для EDT,
-  сохраняет проверенный CF artifact;
+  создаёт зарегистрированную file-базу в `steps/v8-make-cf/infobase`, строит через
+  неё effective config и сохраняет проверенный CF artifact;
 - `report.publish`, `release.publish` и `notify.send` создают соответственно
   `AllurePublisher`, `GitFlicPublisher` и `TelegramNotifier` и вызывают
   `PublishStep` в разрешённом режиме.
 
-В текущей composition реализации `v8.make.cf` получает effective connection только
-из сохранённого результата `v8.prepare`. Planner при этом по согласованной модели
-разрешает отдельный release pipeline `v8.make.cf → release.publish`. Поэтому такой
-standalone pipeline сейчас завершается `InfraFailed`; до исправления composition
-рабочий pipeline выпуска CF только после явно включённого `v8.prepare`.
+Назначение file-базы для `v8.make.cf` принадлежит конкретному run root, проходит через
+обычные mapping/security contracts executor и регистрируется для terminal cleanup.
+Оно не зависит от prepared lease, поэтому planner и composition одинаково поддерживают
+отдельный release pipeline `v8.make.cf → release.publish` без `v8.prepare`.
 
 File provider получает scope `Local` или `Docker` из выбранного executor. Empty seed
 инициализируется локальной операцией, host dump восстанавливается Designer adapter,
 а image-scoped `.1CD` копируется внутри Docker-команды. Server provider собирается с
 назначениями баз, lock policy, owner metadata и runtime-операциями `rac`/Designer.
 Runtime validation использует тот же executor для версии runner и image path, а для
-server ref — production-адаптер `rac`. Сейчас он строго проверяет exit status, но при
-неразбираемом stdout подставляет запрошенный Ref и `protected = false`. Это означает,
-что успешный exit ещё не является доказательством существования и однозначности Ref;
-до строгого разбора ответа server profile нельзя считать безопасно подтверждённым для
-реального restore. E2E-тесты публичного CLI покрывают local file,
+server ref — production-адаптер `rac`. Успешный exit принимается только вместе с одним
+однозначным типизированным JSON-ответом, содержащим `reference` и `protected`;
+пустой, повреждённый или неоднозначный stdout становится typed runtime failure.
+E2E-тесты публичного CLI покрывают local file,
 Docker image seed, server operations, runner diagnostics, exec/CF и все три dry-run
 publication adapters через fake process binaries и локальные HTTP-конструкции; это не
 live-проверка Docker daemon, 1С, кластера или внешних сервисов.
@@ -205,11 +204,10 @@ executor (`Local`/`Docker`), базы (`File`/`Server`), seed, DBMS, lock mode,
 не обращаясь к сервису. `Live` требует одновременно доверенного HTTPS-origin и
 `trusted_pipeline = true`.
 
-Интерполяция `${NAME}` без `HostPolicy.allowed_env` действительно отклоняется.
-Однако текущий resolver для списка `executor.env` молча отбрасывает неразрешённые
-имена вместо обещанной configuration error. Это не выдаёт процессу лишних прав, но
-скрывает ошибку административной конфигурации; до исправления фактически передаются
-только имена из пересечения запроса и allowlist.
+Интерполяция `${NAME}` и каждое имя из `executor.env` без
+`HostPolicy.allowed_env` отклоняются typed `EnvNotAllowed`. Resolver сначала проверяет
+весь запрошенный список и только затем читает разрешённые значения, поэтому ошибочная
+конфигурация не вызывает даже частичного чтения environment.
 
 `RuntimeProbe` — единственная граница динамической валидации конфигурации. Поэтому
 `validate_static` доказуемо не пользуется процессами, Docker, сервером или сетью, а
@@ -332,10 +330,9 @@ YAxUnit и Vanessa Automation. Ключ блокировки — хеш норм
 оставляет marker как доказательство незавершённого состояния; следующий успешный
 restore восстанавливает базу и очищает marker. Порядок владения: lock → запрет новых
 сессий → завершение/restore или dump → разрешение сессий → unlock. Cleanup обязан
-попытаться вернуть сессии даже при первичной ошибке. Текущий barrier действительно
-делает эту попытку, но если одновременно провалились основная операция и
-`allow_sessions`, наружу возвращается только первичная ошибка. До объединения причин
-диагностика не доказывает, что запрет сессий был снят.
+попытаться вернуть сессии даже при первичной ошибке. Если одновременно провалились
+основная операция и `allow_sessions`, barrier возвращает typed combined error с обеими
+уже редактированными причинами; ошибка снятия запрета сессий не теряется.
 
 ## 10. Каталог запуска, артефакты и восстановление
 
