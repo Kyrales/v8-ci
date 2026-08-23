@@ -418,7 +418,7 @@ git commit -m "feat: add cancellable process execution boundary"
 - Produces: `ExecutorContext::map_path`, `run`, `probe_runner` и executor-backed `RuntimeProbe`.
 - Produces: минимальные `RunnerVersionEnvelope { name, version }` и `RunnerIdentity { executable: Option<PathBuf>, image_id: Option<String>, version: Version }`; строгая per-command compatibility остаётся Task 7.
 
-- [ ] **Step 1: Написать fake-Docker contract tests**
+- [x] **Step 1: Написать fake-Docker contract tests**
 
 ```rust
 #[tokio::test]
@@ -436,28 +436,28 @@ async fn docker_probes_runner_inside_pinned_image() {
 async fn cancellation_stops_then_kills_named_container() { /* fake Docker CLI trace */ }
 ```
 
-- [ ] **Step 2: Подтвердить RED**
+- [x] **Step 2: Подтвердить RED**
 
 Run: `cargo test --test executor`
 Expected: FAIL, executors отсутствуют.
 
-- [ ] **Step 3: Реализовать local и Docker CLI adapters**
+- [x] **Step 3: Реализовать local и Docker CLI adapters**
 
 Docker сначала выполняет `docker image inspect --format {{.Id}}`, затем во всех requests использует ID. `probe_runner` получает и проверяет минимальный JSON `RunnerVersionEnvelope`, создаёт `RunnerIdentity`; этот identity реализует объявленный в Task 2 runtime probe contract. Каждый container получает уникальные `--name v8-ci-<run>-<step>-<attempt>` и labels run/step. При cancel/timeout executor выполняет bounded `docker stop`, затем `docker kill`, проверяет `docker inspect`/label query и только потом сообщает terminal state. Project mount `ro`, run root `rw`; env/mount requests пересекаются с host policy. Windows host paths передаются Docker CLI отдельными argv без shell/MSYS. `SeedLocator::Image` не монтируется и передаётся как container path; host seed отображается через разрешённый read-only mount.
 
-- [ ] **Step 4: Проверить mapping и policy**
+- [x] **Step 4: Проверить mapping и policy**
 
 Run: `cargo test --test executor`
 Expected: PASS для local, Windows→Linux mapping, host/image seeds, denied root, overlapping target, pinned-image probe и отсутствующего контейнера после cancel/timeout.
 
-- [ ] **Step 5: Проверить реальный Docker lifecycle без 1С**
+- [x] **Step 5: Проверить реальный Docker lifecycle без 1С**
 
 `tests/docker_integration.rs` компилируется feature-ом `docker-integration`, использует заранее зафиксированный digest маленького image и проверяет реальные `ro` project/`rw` run mounts, allowlisted env, image ID, timeout/cancel и отсутствие containers с test label.
 
 Run in Docker-capable CI: `cargo test --features docker-integration --test docker_integration -- --test-threads=1`
 Expected: PASS; `docker ps -a --filter label=v8-ci.test=<id>` пуст.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add src/executor tests/executor.rs tests/docker_integration.rs
