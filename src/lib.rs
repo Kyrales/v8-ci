@@ -1,6 +1,7 @@
 pub mod cli;
 pub mod config;
 pub mod domain;
+pub mod planner;
 
 use cli::{Cli, Command};
 use domain::AppExitCode;
