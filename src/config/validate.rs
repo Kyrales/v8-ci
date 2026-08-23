@@ -1,6 +1,7 @@
 use super::*;
 use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -357,7 +358,7 @@ fn resolve_pipeline(
                 retry: 0,
             }),
             RawStepSpec::Extended(spec) if spec.step == "exec" => {
-                if spec.retry.is_some() {
+                if spec.retry.is_present() {
                     return Err(ConfigError::InvalidStepFields {
                         step: spec.step.clone(),
                         fields: vec!["retry".to_owned()],
@@ -365,16 +366,16 @@ fn resolve_pipeline(
                 }
                 let command = spec
                     .command
-                    .as_ref()
+                    .value()
                     .ok_or_else(|| ConfigError::UnknownStep {
                         step: "exec without command".to_owned(),
                     })?;
                 resolve_exec(
                     &RawExecSpec {
                         command: command.clone(),
-                        args: spec.args.clone().unwrap_or_default(),
-                        cwd: spec.cwd.clone(),
-                        env: spec.env.clone().unwrap_or_default(),
+                        args: spec.args.value().cloned().unwrap_or_default(),
+                        cwd: spec.cwd.value().cloned(),
+                        env: spec.env.value().cloned().unwrap_or_default(),
                         timeout: spec.timeout.clone(),
                     },
                     source_dir,
@@ -386,10 +387,10 @@ fn resolve_pipeline(
             }
             RawStepSpec::Extended(spec) => {
                 let invalid_fields = [
-                    (spec.command.is_some(), "command"),
-                    (spec.args.is_some(), "args"),
-                    (spec.cwd.is_some(), "cwd"),
-                    (spec.env.is_some(), "env"),
+                    (spec.command.is_present(), "command"),
+                    (spec.args.is_present(), "args"),
+                    (spec.cwd.is_present(), "cwd"),
+                    (spec.env.is_present(), "env"),
                 ]
                 .into_iter()
                 .filter(|(present, _)| *present)
@@ -402,7 +403,7 @@ fn resolve_pipeline(
                     });
                 }
                 let step = parse_step(&spec.step)?;
-                let retry = spec.retry.unwrap_or_default();
+                let retry = spec.retry.value().copied().unwrap_or_default();
                 if retry > 0 && !step.is_test() {
                     return Err(ConfigError::InvalidRetry {
                         step: spec.step.clone(),
@@ -959,10 +960,11 @@ pub async fn validate_runtime(
     cancellation: CancellationToken,
 ) -> Result<(), ConfigError> {
     check_cancelled(&cancellation)?;
-    let runner_version_envelope = tokio::select! {
-        result = probe.runner_version(&config.executor, cancellation.clone()) => result?,
-        _ = cancellation.cancelled() => return Err(ConfigError::Cancelled),
-    };
+    let runner_version_envelope = await_probe(
+        probe.runner_version(&config.executor, cancellation.clone()),
+        &cancellation,
+    )
+    .await?;
     if runner_version_envelope.name != "v8-runner" {
         return Err(ConfigError::RuntimeProbe {
             message: format!(
@@ -978,10 +980,11 @@ pub async fn validate_runtime(
             &server.databases.yaxunit,
             &server.databases.va,
         ] {
-            let exists = tokio::select! {
-                result = probe.server_ref_exists(server, reference, cancellation.clone()) => result?,
-                _ = cancellation.cancelled() => return Err(ConfigError::Cancelled),
-            };
+            let exists = await_probe(
+                probe.server_ref_exists(server, reference, cancellation.clone()),
+                &cancellation,
+            )
+            .await?;
             if !exists {
                 return Err(ConfigError::ServerRefMissing {
                     reference: reference.clone(),
@@ -1000,10 +1003,11 @@ pub async fn validate_runtime(
             paths.push(path);
         }
         for path in paths {
-            let exists = tokio::select! {
-                result = probe.image_path_exists(docker, path, cancellation.clone()) => result?,
-                _ = cancellation.cancelled() => return Err(ConfigError::Cancelled),
-            };
+            let exists = await_probe(
+                probe.image_path_exists(docker, path, cancellation.clone()),
+                &cancellation,
+            )
+            .await?;
             if !exists {
                 return Err(ConfigError::RuntimePathMissing {
                     path: path.to_string(),
@@ -1012,6 +1016,19 @@ pub async fn validate_runtime(
         }
     }
     Ok(())
+}
+
+async fn await_probe<T>(
+    future: impl Future<Output = Result<T, ConfigError>>,
+    cancellation: &CancellationToken,
+) -> Result<T, ConfigError> {
+    let result = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => return Err(ConfigError::Cancelled),
+        result = future => result,
+    };
+    check_cancelled(cancellation)?;
+    result
 }
 
 fn add_image_seed<'a>(source: &'a InfobaseSource, paths: &mut Vec<&'a Utf8Path>) {
