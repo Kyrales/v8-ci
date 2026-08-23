@@ -248,7 +248,7 @@ git commit -m "feat: load and validate v8-ci configuration"
 - Consumes: `ResolvedConfig`, `StepKind` из Task 2.
 - Produces: `StepId`, `StepOrdinal`, `Dependency::{Artifact, AllSelectedTestsTerminal, PipelineTerminal}`, `Plan`, `Planner::build`; `exec` — явный typed `PlanNode` с ordinal, но без неявной dependency.
 
-- [ ] **Step 1: Зафиксировать граф CI тестом**
+- [x] **Step 1: Зафиксировать граф CI тестом**
 
 ```rust
 #[test]
@@ -261,12 +261,12 @@ fn plans_parallel_tests_and_terminal_report_fan_in() {
 }
 ```
 
-- [ ] **Step 2: Подтвердить RED**
+- [x] **Step 2: Подтвердить RED**
 
 Run: `cargo test --test planner`
 Expected: FAIL, `Planner` отсутствует.
 
-- [ ] **Step 3: Реализовать registry и graph validation**
+- [x] **Step 3: Реализовать registry и graph validation**
 
 ```rust
 pub struct PlanNode {
@@ -279,12 +279,12 @@ pub struct PlanNode {
 
 Статический registry содержит семь шагов спецификации и `exec`. Planner ничего не вставляет: `exec` становится самостоятельным узлом, получает порядок из внешнего списка, но зависит только от явно объявленных typed inputs. Он отклоняет duplicate identity, missing artifact producer, cycle, report без выбранных test steps и release без release artifact.
 
-- [ ] **Step 4: Проверить JSON plan и стабильный порядок**
+- [x] **Step 4: Проверить JSON plan и стабильный порядок**
 
 Run: `cargo test --test planner`
 Expected: PASS; повторное построение даёт byte-identical JSON и ready order `(ordinal, identity)`.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/domain src/planner.rs tests/planner.rs
