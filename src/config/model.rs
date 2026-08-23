@@ -710,6 +710,18 @@ impl StepKind {
     pub fn is_test(self) -> bool {
         matches!(self, Self::Yaxunit | Self::Va)
     }
+
+    pub const fn identity(self) -> &'static str {
+        match self {
+            Self::Prepare => "v8.prepare",
+            Self::Yaxunit => "v8.test.yaxunit",
+            Self::Va => "v8.test.va",
+            Self::ReportPublish => "report.publish",
+            Self::MakeCf => "v8.make.cf",
+            Self::ReleasePublish => "release.publish",
+            Self::NotifySend => "notify.send",
+        }
+    }
 }
 
 #[derive(Clone, Debug)]

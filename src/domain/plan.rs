@@ -66,7 +66,7 @@ pub struct PlanNode {
 }
 
 impl PlanNode {
-    pub fn new(
+    pub(crate) fn new(
         id: StepId,
         ordinal: StepOrdinal,
         payload: StepPayload,
@@ -133,7 +133,7 @@ impl<'a> From<&'a StepPayload> for StablePayload<'a> {
                 timeout,
                 retry,
             } => Self::BuiltIn {
-                kind: canonical_id(*kind),
+                kind: kind.identity(),
                 timeout_ms: timeout.map(|value| value.as_millis()),
                 retry: *retry,
             },
@@ -145,28 +145,22 @@ impl<'a> From<&'a StepPayload> for StablePayload<'a> {
     }
 }
 
-fn canonical_id(kind: StepKind) -> &'static str {
-    match kind {
-        StepKind::Prepare => "v8.prepare",
-        StepKind::Yaxunit => "v8.test.yaxunit",
-        StepKind::Va => "v8.test.va",
-        StepKind::ReportPublish => "report.publish",
-        StepKind::MakeCf => "v8.make.cf",
-        StepKind::ReleasePublish => "release.publish",
-        StepKind::NotifySend => "notify.send",
-    }
-}
-
 #[derive(Clone, Debug, DeriveSerialize)]
 pub struct Plan {
     nodes: Vec<PlanNode>,
 }
 
 impl Plan {
-    pub fn try_new(mut nodes: Vec<PlanNode>) -> Result<Self, PlannerError> {
+    pub(crate) fn try_new(mut nodes: Vec<PlanNode>) -> Result<Self, PlannerError> {
         nodes.sort_by_key(|node| (node.ordinal, node.id.clone()));
         let mut positions = BTreeMap::new();
+        let mut ordinals = BTreeSet::new();
         for (position, node) in nodes.iter().enumerate() {
+            if !ordinals.insert(node.ordinal) {
+                return Err(PlannerError::DuplicateOrdinal {
+                    ordinal: node.ordinal,
+                });
+            }
             if positions.insert(node.id.clone(), position).is_some() {
                 return Err(PlannerError::DuplicateIdentity {
                     id: node.id.clone(),
@@ -188,6 +182,7 @@ impl Plan {
         if contains_cycle(&nodes, &positions) {
             return Err(PlannerError::Cycle);
         }
+        validate_semantics(&nodes)?;
         Ok(Self { nodes })
     }
 
@@ -236,6 +231,76 @@ impl Plan {
     }
 }
 
+fn validate_semantics(nodes: &[PlanNode]) -> Result<(), PlannerError> {
+    let selected_tests = nodes
+        .iter()
+        .filter_map(|node| match &node.payload {
+            StepPayload::BuiltIn { kind, .. } if kind.is_test() => Some(node.id.clone()),
+            StepPayload::BuiltIn { .. } | StepPayload::Exec(_) => None,
+        })
+        .collect::<Vec<_>>();
+
+    for (position, node) in nodes.iter().enumerate() {
+        let expected_id = match &node.payload {
+            StepPayload::BuiltIn { kind, .. } => StepId::new(kind.identity()),
+            StepPayload::Exec(_) => StepId::new(format!("exec.{}", node.ordinal.get())),
+        };
+        if node.id != expected_id {
+            return Err(PlannerError::InvalidNodeIdentity {
+                id: node.id.clone(),
+            });
+        }
+
+        let expected_dependencies = match &node.payload {
+            StepPayload::BuiltIn {
+                kind: StepKind::Yaxunit | StepKind::Va,
+                ..
+            } => vec![Dependency::artifact(
+                StepId::new(StepKind::Prepare.identity()),
+                ArtifactKind::PreparedInfobase,
+            )],
+            StepPayload::BuiltIn {
+                kind: StepKind::ReportPublish,
+                ..
+            } if !selected_tests.is_empty() => vec![Dependency::all_selected_tests_terminal(
+                selected_tests.clone(),
+            )],
+            StepPayload::BuiltIn {
+                kind: StepKind::ReleasePublish,
+                ..
+            } => vec![Dependency::artifact(
+                StepId::new(StepKind::MakeCf.identity()),
+                ArtifactKind::CfArtifact,
+            )],
+            StepPayload::BuiltIn {
+                kind: StepKind::NotifySend,
+                ..
+            } => vec![Dependency::pipeline_terminal(
+                nodes
+                    .iter()
+                    .take(position)
+                    .map(|preceding| preceding.id.clone())
+                    .collect(),
+            )],
+            StepPayload::BuiltIn {
+                kind: StepKind::Prepare | StepKind::MakeCf,
+                ..
+            }
+            | StepPayload::Exec(_) => Vec::new(),
+            StepPayload::BuiltIn {
+                kind: StepKind::ReportPublish,
+                ..
+            } => return Err(PlannerError::ReportWithoutTests),
+        };
+        if node.dependencies != expected_dependencies {
+            return Err(PlannerError::InvalidDependencies {
+                id: node.id.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
 fn contains_cycle(nodes: &[PlanNode], positions: &BTreeMap<StepId, usize>) -> bool {
     let mut states = vec![0_u8; nodes.len()];
     (0..nodes.len()).any(|position| visit(position, nodes, positions, &mut states))
@@ -272,6 +337,8 @@ fn visit(
 
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum PlannerError {
+    #[error("unknown pipeline {name}")]
+    UnknownPipeline { name: String },
     #[error("duplicate pipeline step identity {id}")]
     DuplicateIdentity { id: StepId },
     #[error("step {consumer} requires missing artifact {artifact:?}")]
@@ -289,4 +356,209 @@ pub enum PlannerError {
     Cycle,
     #[error("pipeline contains too many steps")]
     TooManySteps,
+    #[error("duplicate pipeline step ordinal {ordinal:?}")]
+    DuplicateOrdinal { ordinal: StepOrdinal },
+    #[error("pipeline node identity does not match its payload: {id}")]
+    InvalidNodeIdentity { id: StepId },
+    #[error("pipeline node has invalid typed dependencies: {id}")]
+    InvalidDependencies { id: StepId },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ExecSpec;
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    fn exec_node(id: &str, ordinal: u32, dependencies: Vec<Dependency>) -> PlanNode {
+        PlanNode::new(
+            StepId::new(id),
+            StepOrdinal::new(ordinal),
+            StepPayload::Exec(ExecSpec {
+                command: PathBuf::from("tools/check"),
+                args: Vec::new(),
+                cwd: PathBuf::from("project"),
+                env: BTreeMap::new(),
+                timeout: None,
+            }),
+            dependencies,
+        )
+    }
+
+    #[test]
+    fn rejects_duplicate_ordinals() {
+        let result = Plan::try_new(vec![
+            exec_node("exec.0", 0, Vec::new()),
+            exec_node("exec.1", 0, Vec::new()),
+        ]);
+
+        assert!(matches!(result, Err(PlannerError::DuplicateOrdinal { .. })));
+    }
+
+    #[test]
+    fn rejects_artifacts_from_an_incompatible_producer() {
+        let result = Plan::try_new(vec![
+            exec_node("exec.0", 0, Vec::new()),
+            PlanNode::new(
+                StepId::new("v8.test.yaxunit"),
+                StepOrdinal::new(1),
+                StepPayload::BuiltIn {
+                    kind: StepKind::Yaxunit,
+                    timeout: None,
+                    retry: 0,
+                },
+                vec![Dependency::artifact(
+                    StepId::new("exec.0"),
+                    ArtifactKind::PreparedInfobase,
+                )],
+            ),
+        ]);
+
+        assert!(matches!(
+            result,
+            Err(PlannerError::InvalidDependencies { .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_incomplete_test_terminal_membership() {
+        let prepare = PlanNode::new(
+            StepId::new("v8.prepare"),
+            StepOrdinal::new(0),
+            StepPayload::BuiltIn {
+                kind: StepKind::Prepare,
+                timeout: None,
+                retry: 0,
+            },
+            Vec::new(),
+        );
+        let test_dependency = vec![Dependency::artifact(
+            StepId::new("v8.prepare"),
+            ArtifactKind::PreparedInfobase,
+        )];
+        let yaxunit = PlanNode::new(
+            StepId::new("v8.test.yaxunit"),
+            StepOrdinal::new(1),
+            StepPayload::BuiltIn {
+                kind: StepKind::Yaxunit,
+                timeout: None,
+                retry: 0,
+            },
+            test_dependency.clone(),
+        );
+        let va = PlanNode::new(
+            StepId::new("v8.test.va"),
+            StepOrdinal::new(2),
+            StepPayload::BuiltIn {
+                kind: StepKind::Va,
+                timeout: None,
+                retry: 0,
+            },
+            test_dependency,
+        );
+        let report = PlanNode::new(
+            StepId::new("report.publish"),
+            StepOrdinal::new(3),
+            StepPayload::BuiltIn {
+                kind: StepKind::ReportPublish,
+                timeout: None,
+                retry: 0,
+            },
+            vec![Dependency::all_selected_tests_terminal(vec![StepId::new(
+                "v8.test.yaxunit",
+            )])],
+        );
+
+        assert!(matches!(
+            Plan::try_new(vec![prepare, yaxunit, va, report]),
+            Err(PlannerError::InvalidDependencies { .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_incomplete_pipeline_terminal_membership() {
+        let prepare = PlanNode::new(
+            StepId::new("v8.prepare"),
+            StepOrdinal::new(0),
+            StepPayload::BuiltIn {
+                kind: StepKind::Prepare,
+                timeout: None,
+                retry: 0,
+            },
+            Vec::new(),
+        );
+        let notify = PlanNode::new(
+            StepId::new("notify.send"),
+            StepOrdinal::new(1),
+            StepPayload::BuiltIn {
+                kind: StepKind::NotifySend,
+                timeout: None,
+                retry: 0,
+            },
+            vec![Dependency::pipeline_terminal(Vec::new())],
+        );
+
+        assert!(matches!(
+            Plan::try_new(vec![prepare, notify]),
+            Err(PlannerError::InvalidDependencies { .. })
+        ));
+    }
+
+    #[test]
+    fn graph_constructor_detects_cycles() {
+        let prepare = PlanNode::new(
+            StepId::new("v8.prepare"),
+            StepOrdinal::new(0),
+            StepPayload::BuiltIn {
+                kind: StepKind::Prepare,
+                timeout: None,
+                retry: 0,
+            },
+            vec![Dependency::artifact(
+                StepId::new("v8.test.yaxunit"),
+                ArtifactKind::PreparedInfobase,
+            )],
+        );
+        let yaxunit = PlanNode::new(
+            StepId::new("v8.test.yaxunit"),
+            StepOrdinal::new(1),
+            StepPayload::BuiltIn {
+                kind: StepKind::Yaxunit,
+                timeout: None,
+                retry: 0,
+            },
+            vec![Dependency::artifact(
+                StepId::new("v8.prepare"),
+                ArtifactKind::PreparedInfobase,
+            )],
+        );
+
+        assert!(matches!(
+            Plan::try_new(vec![prepare, yaxunit]),
+            Err(PlannerError::Cycle)
+        ));
+    }
+
+    #[test]
+    fn graph_constructor_rejects_a_missing_node_reference() {
+        let node = PlanNode::new(
+            StepId::new("v8.test.yaxunit"),
+            StepOrdinal::new(0),
+            StepPayload::BuiltIn {
+                kind: StepKind::Yaxunit,
+                timeout: None,
+                retry: 0,
+            },
+            vec![Dependency::artifact(
+                StepId::new("v8.prepare"),
+                ArtifactKind::PreparedInfobase,
+            )],
+        );
+
+        assert!(matches!(
+            Plan::try_new(vec![node]),
+            Err(PlannerError::MissingNodeReference { .. })
+        ));
+    }
 }

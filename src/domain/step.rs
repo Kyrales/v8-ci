@@ -44,7 +44,7 @@ pub enum ArtifactKind {
     CfArtifact,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum StepPayload {
     BuiltIn {
         kind: StepKind,
@@ -54,11 +54,20 @@ pub enum StepPayload {
     Exec(ExecSpec),
 }
 
-impl StepPayload {
-    pub fn built_in_kind(&self) -> Option<StepKind> {
+impl fmt::Debug for StepPayload {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            Self::BuiltIn { kind, .. } => Some(*kind),
-            Self::Exec(_) => None,
+            Self::BuiltIn {
+                kind,
+                timeout,
+                retry,
+            } => formatter
+                .debug_struct("BuiltIn")
+                .field("kind", kind)
+                .field("timeout", timeout)
+                .field("retry", retry)
+                .finish(),
+            Self::Exec(_) => formatter.write_str("Exec([REDACTED])"),
         }
     }
 }
