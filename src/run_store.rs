@@ -101,6 +101,33 @@ impl RunStore {
         self.persist()
     }
 
+    pub fn transition_many(
+        &mut self,
+        transitions: &[(StepId, StepState)],
+    ) -> Result<(), RunStoreError> {
+        self.ensure_running("transition steps")?;
+        for (step, state) in transitions {
+            let current = self
+                .record
+                .states
+                .get(step.as_str())
+                .ok_or_else(|| RunStoreError::UnknownStep { step: step.clone() })?;
+            if !legal_transition(current, state) {
+                return Err(RunStoreError::IllegalTransition {
+                    step: step.clone(),
+                    from: current.clone(),
+                    to: state.clone(),
+                });
+            }
+        }
+        for (step, state) in transitions {
+            let mut state = state.clone();
+            redact_reason(&mut state, &self.redactions);
+            self.record.states.insert(step.as_str().to_owned(), state);
+        }
+        self.persist()
+    }
+
     pub fn publish_artifact(
         &mut self,
         staged: &Path,
@@ -1112,6 +1139,7 @@ fn legal_transition(from: &StepState, to: &StepState) -> bool {
                 | StepState::TestFailed
                 | StepState::InfraFailed
                 | StepState::Cancelled { .. }
+                | StepState::Skipped { .. }
         )
     )
 }
