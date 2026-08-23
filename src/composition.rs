@@ -235,6 +235,9 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                 StepExecutionOutcome::InfraFailed
             };
         }
+        if store.verify_file_infobase(&database).is_err() {
+            return StepExecutionOutcome::InfraFailed;
+        }
         let config = match EffectiveConfigBuilder::for_step(
             self.config.project.clone(),
             step_root,

@@ -378,6 +378,55 @@ fn managed_file_infobase_allocation_rejects_junction_before_writing_or_registeri
 }
 
 #[test]
+fn managed_file_infobase_allocation_leaves_database_creation_to_initializer() {
+    let temp = tempdir().expect("temp dir");
+    let mut store = create_store(temp.path()).expect("store");
+    let database = store.root().join("steps/v8-make-cf/infobase/1Cv8.1CD");
+
+    store
+        .allocate_file_infobase(DatabasePayloadKind::StepInfobase, &database)
+        .expect("allocate managed infobase directory");
+
+    assert!(database.parent().expect("database parent").is_dir());
+    assert!(
+        !database.exists(),
+        "CREATEINFOBASE, not allocator, must create 1Cv8.1CD"
+    );
+    let record = run_json(&store);
+    let payloads = record["database_payloads"]
+        .as_array()
+        .expect("database payloads");
+    assert_eq!(payloads.len(), 1);
+    assert_eq!(payloads[0]["kind"], "step-infobase");
+    assert_eq!(
+        payloads[0]["relative"]
+            .as_str()
+            .expect("payload relative")
+            .replace('\\', "/"),
+        "steps/v8-make-cf/infobase"
+    );
+}
+
+#[test]
+fn managed_file_infobase_verification_requires_a_regular_database_file() {
+    let temp = tempdir().expect("temp dir");
+    let mut store = create_store(temp.path()).expect("store");
+    let database = store.root().join("steps/v8-make-cf/infobase/1Cv8.1CD");
+    store
+        .allocate_file_infobase(DatabasePayloadKind::StepInfobase, &database)
+        .expect("allocate managed infobase directory");
+
+    assert!(store.verify_file_infobase(&database).is_err());
+    fs::create_dir(&database).expect("invalid database directory");
+    assert!(store.verify_file_infobase(&database).is_err());
+    fs::remove_dir(&database).expect("remove invalid database directory");
+    fs::write(&database, b"initialized").expect("initialized database");
+    store
+        .verify_file_infobase(&database)
+        .expect("regular managed database");
+}
+
+#[test]
 fn run_json_never_contains_secret_bearing_exec_details() {
     let temp = tempdir().expect("temp dir");
     let mut config = resolved_config();
