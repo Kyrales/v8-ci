@@ -2,6 +2,7 @@ use async_trait::async_trait;
 use camino::Utf8PathBuf;
 use semver::Version;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -312,6 +313,8 @@ async fn client_uses_direct_argv_and_publishes_redacted_hashed_diagnostics() {
     )
     .expect("result diagnostic JSON");
     assert_eq!(result["runner_identity"]["version"], "0.5.5");
+    assert_eq!(result["command"], "build");
+    assert_eq!(result["argv"][4], "build");
     assert!(result["runner_identity"]["executable"].is_string());
     assert!(result["runner_identity"]["image_id"].is_null());
     assert!(!fs::read_to_string(store.root().join("run.json"))
@@ -368,6 +371,51 @@ async fn malformed_and_cancelled_calls_retain_diagnostics_and_cleanup_config() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn timeout_result_persists_redacted_command_and_argv() {
+    let temp = tempdir().expect("temp dir");
+    let project = temp.path().join("project");
+    fs::create_dir_all(&project).expect("project");
+    fs::write(project.join("v8project.yaml"), "basePath: .\n").expect("primary");
+    let runner = temp.path().join("v8-runner.exe");
+    fs::write(&runner, []).expect("runner");
+    let mut store = RunStore::create(temp.path(), RedactionSet::default()).expect("run store");
+    let port = RecordingPort::new([
+        Ok(process_output(
+            0,
+            String::from_utf8(load("version-ok.json")).expect("utf8"),
+            "",
+        )),
+        Err(ProcessError::Timeout),
+    ]);
+    let context = local_context(&port, &project, store.root(), &runner).await;
+    let config = effective(&project, store.root().join("steps/launch"));
+    let secret = "argv-secret";
+    let outcome = RunnerClient::new(
+        &context,
+        &mut store,
+        RedactionSet::from_secrets([SecretString::new(secret)]),
+    )
+    .launch(
+        "launch",
+        config,
+        &[OsString::from("--password"), OsString::from(secret)],
+        CancellationToken::new(),
+    )
+    .await
+    .expect("timeout is an infra outcome");
+    assert_eq!(outcome, CommandOutcome::InfraFailed);
+    let text = fs::read_to_string(store.root().join("steps/launch/result.json")).unwrap();
+    assert!(!text.contains(secret));
+    let result: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(result["command"], "launch");
+    assert!(result["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|arg| arg == "[REDACTED]"));
 }
 
 #[derive(Clone, Copy)]

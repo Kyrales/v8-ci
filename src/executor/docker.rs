@@ -59,6 +59,7 @@ impl<'a> DockerExecutor<'a> {
             &image_id,
             &probe_name,
             "runner-probe",
+            Utf8Path::new(PROJECT_CONTAINER_ROOT),
             Path::new("v8-runner"),
             &[OsString::from("--json-message"), OsString::from("version")],
         )?;
@@ -113,8 +114,18 @@ impl<'a> DockerExecutor<'a> {
         let mappings = self.path_mappings()?;
         for (host, container) in mappings {
             if let Ok(relative) = path.strip_prefix(&host) {
-                let relative = utf8(relative.to_path_buf())?;
-                return Ok(container.join(relative));
+                let mut mapped = container.as_str().trim_end_matches('/').to_owned();
+                for component in relative.components() {
+                    let std::path::Component::Normal(component) = component else {
+                        continue;
+                    };
+                    let component = component
+                        .to_str()
+                        .ok_or_else(|| ExecutorError::NonUtf8Path { path: path.clone() })?;
+                    mapped.push('/');
+                    mapped.push_str(component);
+                }
+                return Ok(Utf8PathBuf::from(mapped));
             }
         }
         Err(ExecutorError::PathNotMapped { path })
@@ -138,6 +149,7 @@ impl<'a> DockerExecutor<'a> {
             .as_deref()
             .ok_or(ExecutorError::InvalidImageIdentity)?;
         let name = container_name(&self.layout.run_id, command.id.step(), command.id.attempt);
+        let cwd = self.map_path(&command.cwd)?;
         let mut args = docker_run_args(
             &self.config,
             &self.policy,
@@ -146,6 +158,7 @@ impl<'a> DockerExecutor<'a> {
             image_id,
             &name,
             command.id.step(),
+            &cwd,
             &command.executable,
             &command.args,
         )?;
@@ -322,6 +335,7 @@ fn docker_run_args(
     image_id: &str,
     name: &str,
     step: &str,
+    cwd: &Utf8Path,
     executable: &Path,
     command_args: &[OsString],
 ) -> Result<Vec<OsString>, ExecutorError> {
@@ -338,6 +352,8 @@ fn docker_run_args(
     .into_iter()
     .map(OsString::from)
     .collect::<Vec<_>>();
+    args.push(OsString::from("--workdir"));
+    args.push(OsString::from(cwd.as_str()));
     push_mount(
         &mut args,
         &layout.project_root,

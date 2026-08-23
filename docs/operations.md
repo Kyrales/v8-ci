@@ -66,6 +66,9 @@ live-валидацию.
 1. Зафиксируйте код выхода и stderr.
 2. Откройте последний `build/v8-ci/<run-id>`.
 3. Проверьте lifecycle, шаг и cleanup в `run.json`, затем `plan.json` и `results/summary.json`.
+   Там сохраняются версия `v8-ci`, profile, duration, attempt history и structured errors/warnings.
+   Typed publication outcomes находятся в `results/publications/*/result.json` и зарегистрированы
+   с hash в artifact journal; notification использует persisted states и bounded `run.json` attachment.
 4. Повторите `validate` и `plan` с теми же profile/pipeline.
 5. Проверьте пути `V8_CI_RUNNER`/`V8_CI_DOCKER`, seed и разрешения policy.
 6. Для Docker проверьте daemon, digest image и mount roots.

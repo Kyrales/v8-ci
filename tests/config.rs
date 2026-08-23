@@ -823,6 +823,55 @@ async fn runtime_probe_contract_covers_version_server_refs_and_image_paths() {
     );
 }
 
+struct UnsupportedVersionProbe;
+
+#[async_trait]
+impl RuntimeProbe for UnsupportedVersionProbe {
+    async fn runner_version(
+        &self,
+        _executor: &ExecutorConfig,
+        _cancellation: CancellationToken,
+    ) -> Result<RuntimeVersion, ConfigError> {
+        Ok(RuntimeVersion {
+            name: "v8-runner".to_owned(),
+            version: Version::new(0, 5, 6),
+        })
+    }
+
+    async fn server_ref_exists(
+        &self,
+        _config: &ServerInfobaseConfig,
+        _reference: &str,
+        _cancellation: CancellationToken,
+    ) -> Result<bool, ConfigError> {
+        panic!("unsupported runner must stop validation before server probes")
+    }
+
+    async fn image_path_exists(
+        &self,
+        _executor: &DockerExecutorConfig,
+        _path: &Utf8Path,
+        _cancellation: CancellationToken,
+    ) -> Result<bool, ConfigError> {
+        panic!("unsupported runner must stop validation before image probes")
+    }
+}
+
+#[tokio::test]
+async fn runtime_validation_rejects_any_runner_version_except_the_shared_contract_version() {
+    let error = validate_runtime(
+        &resolved("minimal-file.yaml"),
+        &UnsupportedVersionProbe,
+        CancellationToken::new(),
+    )
+    .await
+    .expect_err("unsupported runner version");
+    assert_eq!(
+        error.to_string(),
+        "unsupported v8-runner version 0.5.6; expected 0.5.5"
+    );
+}
+
 #[tokio::test]
 async fn runtime_validation_honors_pre_cancelled_token() {
     let probe = FakeProbe::default();

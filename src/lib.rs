@@ -87,6 +87,7 @@ pub async fn run_cli_with_cancellation(
         }
         Command::Validate { .. } => {
             let process = SystemProcessPort::new();
+            let validation_root = ValidationRoot::create()?;
             let project_root = config
                 .project
                 .parent()
@@ -97,7 +98,7 @@ pub async fn run_cli_with_cancellation(
                 config.policy.clone(),
                 ExecutorLayout {
                     project_root: project_root.clone(),
-                    run_root: project_root,
+                    run_root: validation_root.path().to_path_buf(),
                     docker_executable: executable_from_env("V8_CI_DOCKER", "docker"),
                     runner_executable: executable_from_env("V8_CI_RUNNER", "v8-runner"),
                     run_id: "validate".to_owned(),
@@ -127,6 +128,28 @@ pub async fn run_cli_with_cancellation(
             )
             .await
         }
+    }
+}
+
+struct ValidationRoot(std::path::PathBuf);
+
+impl ValidationRoot {
+    fn create() -> Result<Self, AppError> {
+        let path = std::env::temp_dir().join(format!("v8-ci-validate-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&path).map_err(|error| {
+            AppError::Unavailable(format!("cannot create private validation root: {error}"))
+        })?;
+        Ok(Self(path))
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for ValidationRoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -265,6 +288,9 @@ async fn run_pipeline(
         .and_then(|value| value.to_str())
         .unwrap_or("run")
         .to_owned();
+    store
+        .write_profile(config.selected_profile.as_deref())
+        .map_err(|error| AppError::Unavailable(error.to_string()))?;
     let result = async {
         let process = SystemProcessPort::new();
         let project_root = config
@@ -309,7 +335,7 @@ async fn run_pipeline(
             .run_serial(&plan, &mut executor)
             .await
             .map_err(|error| AppError::Unavailable(error.to_string()))?;
-        write_summary(store.root(), &summary)
+        write_summary(&store, &summary)
             .map_err(|error| AppError::Unavailable(error.to_string()))?;
         Ok(summary.exit_code())
     }
@@ -349,12 +375,12 @@ fn finish_pipeline(
     }
 }
 
-fn write_summary(root: &std::path::Path, summary: &scheduler::RunSummary) -> std::io::Result<()> {
-    let results = root.join("results");
+fn write_summary(store: &RunStore, summary: &scheduler::RunSummary) -> std::io::Result<()> {
+    let results = store.root().join("results");
     std::fs::create_dir_all(&results)?;
     std::fs::write(
         results.join("summary.json"),
-        format!("{{\"exit\":\"{:?}\"}}", summary.exit_code()),
+        serde_json::to_vec_pretty(&store.summary_value(summary.exit_code()))?,
     )?;
     Ok(())
 }

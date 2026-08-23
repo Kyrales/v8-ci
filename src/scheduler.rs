@@ -136,9 +136,10 @@ impl<'store> Scheduler<'store> {
                     self.cancel_all(&mut active, &mut statuses, &mut outcomes).await?;
                     break;
                 }
-                (position, outcome) = next_completed(&mut active) => {
+                (position, result) = next_completed(&mut active) => {
                     let completed = active.swap_remove(position);
-                    self.terminalize(&completed.id, outcome, &mut statuses, &mut outcomes)?;
+                    self.record_attempts(&completed.id, &result.attempts)?;
+                    self.terminalize(&completed.id, result.outcome, &mut statuses, &mut outcomes)?;
                 }
             }
         }
@@ -321,7 +322,8 @@ impl<'store> Scheduler<'store> {
             execution.token.cancel();
         }
         while let Some(execution) = active.pop() {
-            let _shutdown_outcome = execution.future.await;
+            let result = execution.future.await;
+            self.record_attempts(&execution.id, &result.attempts)?;
         }
         let cancelled_ids = statuses
             .iter()
@@ -342,6 +344,22 @@ impl<'store> Scheduler<'store> {
         for id in cancelled_ids {
             statuses.insert(id.clone(), NodeStatus::Terminal);
             outcomes.insert(id, StepExecutionOutcome::Cancelled);
+        }
+        Ok(())
+    }
+
+    fn record_attempts(
+        &mut self,
+        step: &StepId,
+        attempts: &[AttemptObservation],
+    ) -> Result<(), SchedulerError> {
+        for attempt in attempts {
+            self.store.record_attempt(
+                step,
+                attempt.attempt,
+                &attempt.outcome,
+                attempt.duration_ms,
+            )?;
         }
         Ok(())
     }
@@ -403,7 +421,18 @@ fn dependency_status(
     DependencyStatus::Ready
 }
 
-type ExecutionFuture<'a> = Pin<Box<dyn Future<Output = StepExecutionOutcome> + Send + 'a>>;
+type ExecutionFuture<'a> = Pin<Box<dyn Future<Output = ExecutionResult> + Send + 'a>>;
+
+struct ExecutionResult {
+    outcome: StepExecutionOutcome,
+    attempts: Vec<AttemptObservation>,
+}
+
+struct AttemptObservation {
+    attempt: u32,
+    outcome: String,
+    duration_ms: u128,
+}
 
 struct ActiveExecution<'a> {
     id: StepId,
@@ -423,25 +452,43 @@ fn execute_with_retry<'a>(
             StepPayload::BuiltIn { .. } | StepPayload::Exec(_) => 0,
         };
         let mut retries_left = retries;
+        let mut attempts = Vec::new();
+        let mut attempt = 0;
         loop {
+            attempt += 1;
+            let started = std::time::Instant::now();
             let outcome = executor.execute(node, cancellation.clone()).await;
+            attempts.push(AttemptObservation {
+                attempt,
+                outcome: outcome_name(&outcome).to_owned(),
+                duration_ms: started.elapsed().as_millis(),
+            });
             if outcome != StepExecutionOutcome::TestFailed || retries_left == 0 {
-                return outcome;
+                return ExecutionResult { outcome, attempts };
             }
             retries_left -= 1;
             if cancellation.is_cancelled() {
-                return StepExecutionOutcome::Cancelled;
+                return ExecutionResult {
+                    outcome: StepExecutionOutcome::Cancelled,
+                    attempts,
+                };
             }
             let quiescence = executor
                 .quiesce_before_retry(node, cancellation.clone())
                 .await;
             if cancellation.is_cancelled() {
-                return StepExecutionOutcome::Cancelled;
+                return ExecutionResult {
+                    outcome: StepExecutionOutcome::Cancelled,
+                    attempts,
+                };
             }
             match quiescence {
                 RetryQuiescence::Clean => {}
                 RetryQuiescence::OwnedResourcesRemain { .. } => {
-                    return StepExecutionOutcome::InfraFailed;
+                    return ExecutionResult {
+                        outcome: StepExecutionOutcome::InfraFailed,
+                        attempts,
+                    };
                 }
             }
         }
@@ -459,8 +506,22 @@ async fn execute_with_retry_store(
         StepPayload::BuiltIn { .. } | StepPayload::Exec(_) => 0,
     };
     let mut retries_left = retries;
+    let mut attempt = 0;
     loop {
+        attempt += 1;
+        let started = std::time::Instant::now();
         let outcome = executor.execute(store, node, cancellation.clone()).await;
+        if store
+            .record_attempt(
+                node.id(),
+                attempt,
+                outcome_name(&outcome),
+                started.elapsed().as_millis(),
+            )
+            .is_err()
+        {
+            return StepExecutionOutcome::InfraFailed;
+        }
         if outcome != StepExecutionOutcome::TestFailed || retries_left == 0 {
             return outcome;
         }
@@ -483,7 +544,17 @@ async fn execute_with_retry_store(
     }
 }
 
-async fn next_completed(active: &mut [ActiveExecution<'_>]) -> (usize, StepExecutionOutcome) {
+fn outcome_name(outcome: &StepExecutionOutcome) -> &'static str {
+    match outcome {
+        StepExecutionOutcome::Succeeded => "succeeded",
+        StepExecutionOutcome::TestFailed => "test-failed",
+        StepExecutionOutcome::InfraFailed => "infra-failed",
+        StepExecutionOutcome::Cancelled => "cancelled",
+        StepExecutionOutcome::Skipped { .. } => "skipped",
+    }
+}
+
+async fn next_completed(active: &mut [ActiveExecution<'_>]) -> (usize, ExecutionResult) {
     poll_fn(|context| {
         for (position, execution) in active.iter_mut().enumerate() {
             if let Poll::Ready(outcome) = execution.future.as_mut().poll(context) {

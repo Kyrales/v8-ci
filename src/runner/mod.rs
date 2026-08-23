@@ -130,6 +130,10 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
         ];
         args.extend(command.argv().iter().map(OsString::from));
         args.extend_from_slice(extra_args);
+        let diagnostic_argv = args
+            .iter()
+            .map(|arg| self.redactions.redact(&arg.to_string_lossy()))
+            .collect::<Vec<_>>();
         let executable = self
             .executor
             .identity()
@@ -173,12 +177,24 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
                 );
                 match classified {
                     Ok(outcome) => {
-                        self.publish_result(&diagnostic_step, Some(outcome), None)?;
+                        self.publish_result(
+                            &diagnostic_step,
+                            command,
+                            &diagnostic_argv,
+                            Some(outcome),
+                            None,
+                        )?;
                         Ok(outcome)
                     }
                     Err(error) => {
                         let message = self.redactions.redact(&error.to_string());
-                        self.publish_result(&diagnostic_step, None, Some(&message))?;
+                        self.publish_result(
+                            &diagnostic_step,
+                            command,
+                            &diagnostic_argv,
+                            None,
+                            Some(&message),
+                        )?;
                         Err(RunnerClientError::Unsupported(error))
                     }
                 }
@@ -192,7 +208,13 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
                     _ => CommandOutcome::InfraFailed,
                 };
                 let message = self.redactions.redact(&error.to_string());
-                self.publish_result(&diagnostic_step, Some(outcome), Some(&message))?;
+                self.publish_result(
+                    &diagnostic_step,
+                    command,
+                    &diagnostic_argv,
+                    Some(outcome),
+                    Some(&message),
+                )?;
                 Ok(outcome)
             }
         }
@@ -230,11 +252,15 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
     fn publish_result(
         &mut self,
         step: &str,
+        command: RunnerCommand,
+        argv: &[String],
         outcome: Option<CommandOutcome>,
         error: Option<&str>,
     ) -> Result<(), RunnerClientError> {
         let identity = self.executor.identity();
         let bytes = serde_json::to_vec_pretty(&ResultDiagnostic {
+            command: command.envelope_name(),
+            argv,
             outcome,
             error,
             runner_identity: RunnerIdentityDiagnostic {
@@ -276,6 +302,8 @@ impl RunnerCommand {
 
 #[derive(Serialize)]
 struct ResultDiagnostic<'a> {
+    command: &'static str,
+    argv: &'a [String],
     outcome: Option<CommandOutcome>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<&'a str>,

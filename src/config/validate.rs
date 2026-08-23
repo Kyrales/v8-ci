@@ -978,6 +978,12 @@ pub async fn validate_runtime(
             ),
         });
     }
+    if runner_version_envelope.version.to_string() != crate::executor::SUPPORTED_RUNNER_VERSION {
+        return Err(ConfigError::UnsupportedRunnerVersion {
+            expected: crate::executor::SUPPORTED_RUNNER_VERSION,
+            actual: runner_version_envelope.version,
+        });
+    }
 
     if let InfobaseConfig::Server(server) = &config.infobase {
         for reference in [

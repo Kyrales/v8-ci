@@ -116,6 +116,9 @@ Acceptance-тест проверяет отсутствие вызова runner:
 `validate` создаёт выбранный executor и через его `RuntimeProbe` проверяет версию
 runner, существование серверных ссылок и image-scoped путей. Проба принимает общий
 `CancellationToken`; отмена имеет отдельную типизированную ошибку.
+Для Docker writable validation root создаётся во временном каталоге и удаляется после команды;
+project остаётся отдельным read-only mount. `ExecutorCommand.cwd` отображается в container path
+и передаётся Docker как `--workdir`.
 
 Целевой поток `run` выглядит так:
 
@@ -302,7 +305,8 @@ process status и версионированный envelope. Неизвестн�
 
 После executor preflight проверенная `RunnerIdentity` сразу записывается в `run.json`:
 для local это канонический абсолютный путь и версия, для Docker — pinned image ID и
-версия. Та же identity входит в `result.json` каждого runner-вызова. Host executable,
+версия. Та же identity, redacted command identifier и argv входят в `result.json` каждого
+runner-вызова, включая spawn error, timeout и cancellation. Host executable,
 заданный именем, сначала разрешается через `PATH`; process port получает только
 канонический абсолютный путь. Команды внутри Docker остаются путями пространства image.
 

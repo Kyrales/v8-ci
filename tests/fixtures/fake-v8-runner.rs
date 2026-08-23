@@ -25,9 +25,8 @@ fn main() {
         if SCENARIO == "hang" {
             std::thread::sleep(std::time::Duration::from_secs(30));
         }
-        println!(
-            "{{\"ok\":true,\"command\":\"version\",\"duration_ms\":1,\"data\":{{\"name\":\"v8-runner\",\"version\":\"0.5.5\"}},\"warnings\":[],\"steps\":[],\"error\":null}}"
-        );
+        let version = if SCENARIO == "unsupported-version" { "0.5.6" } else { "0.5.5" };
+        println!("{{\"ok\":true,\"command\":\"version\",\"duration_ms\":1,\"data\":{{\"name\":\"v8-runner\",\"version\":{version:?}}},\"warnings\":[],\"steps\":[],\"error\":null}}");
         return;
     }
     if SCENARIO == "infra" {

@@ -25,14 +25,15 @@ pub enum PublishInput {
     Notify(NotificationRequest),
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(tag = "kind", content = "result", rename_all = "kebab-case")]
 pub enum PublishOutcome {
     Report(ReportPublication),
     Release(ReleasePublication),
     Notify(NotificationOutcome),
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct PublishExecution {
     pub command: CommandOutcome,
     pub publication: Option<PublishOutcome>,
