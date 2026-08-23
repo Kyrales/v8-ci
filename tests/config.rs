@@ -2,9 +2,11 @@ use async_trait::async_trait;
 use camino::Utf8Path;
 use semver::Version;
 use std::collections::{BTreeMap, BTreeSet};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
@@ -437,6 +439,49 @@ fn mount_symlink_cannot_escape_approved_root() {
     assert!(matches!(result, Err(ConfigError::MountDenied { .. })));
 }
 
+#[cfg(windows)]
+#[test]
+fn mount_junction_cannot_escape_approved_root() {
+    let base = std::env::temp_dir().join(format!("v8-ci-junction-policy-{}", std::process::id()));
+    let approved = base.join("approved");
+    let outside = base.join("outside");
+    let junction = approved.join("escape");
+    let _ = fs::remove_dir(&junction);
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&approved).expect("approved root");
+    fs::create_dir_all(&outside).expect("outside root");
+
+    let creation = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&junction)
+        .arg(&outside)
+        .output()
+        .unwrap_or_else(|error| {
+            fs::remove_dir_all(&base).expect("remove test tree after junction command failure");
+            panic!("failed to run cmd /C mklink /J: {error}");
+        });
+    if !creation.status.success() {
+        fs::remove_dir_all(&base).expect("remove test tree after junction creation failure");
+        panic!(
+            "junction creation failed: {}",
+            String::from_utf8_lossy(&creation.stderr)
+        );
+    }
+
+    let yaml = format!(
+        "version: 1\nexecutor:\n  type: docker\n  image: image\n  mounts:\n    - source: {}\n      target: /workspace\ninfobase: {{ type: file }}\npipelines: {{ ci: [v8.prepare] }}\n",
+        junction.display()
+    );
+    let raw = serde_yaml::from_str(&yaml).expect("mount config");
+    let mut host_policy = HostPolicy::deny_all();
+    host_policy.mount_roots.push(approved);
+    let result = resolve_config(raw, Selection::default(), &host_policy);
+
+    fs::remove_dir(&junction).expect("remove junction");
+    fs::remove_dir_all(&base).expect("remove test tree");
+    assert!(matches!(result, Err(ConfigError::MountDenied { .. })));
+}
+
 #[test]
 fn accepts_only_absolute_image_seed_and_rejects_it_for_local_executor() {
     assert_eq!(
@@ -578,10 +623,15 @@ fn named_schema_and_policy_errors_are_preserved() {
 fn extended_steps_reject_fields_from_the_other_step_kind() {
     let cases = [
         ("exec", "retry: 1", "retry"),
+        ("exec", "retry: null", "retry"),
         ("v8.prepare", "command: tool", "command"),
+        ("v8.prepare", "command: null", "command"),
         ("v8.prepare", "args: [one]", "args"),
+        ("v8.prepare", "args: null", "args"),
         ("v8.prepare", "cwd: work", "cwd"),
+        ("v8.prepare", "cwd: null", "cwd"),
         ("v8.prepare", "env: [TOKEN]", "env"),
+        ("v8.prepare", "env: null", "env"),
     ];
     for (step, field_yaml, expected_field) in cases {
         let yaml = format!(
@@ -596,6 +646,15 @@ fn extended_steps_reject_fields_from_the_other_step_kind() {
             ConfigError::InvalidStepFields { ref fields, .. }
                 if fields == &[expected_field.to_owned()]
         ));
+    }
+
+    for yaml in [
+        "version: 1\ninfobase: { type: file }\npipelines:\n  ci:\n    - step: exec\n      command: tool\n",
+        "version: 1\ninfobase: { type: file }\npipelines:\n  ci:\n    - step: v8.prepare\n",
+    ] {
+        let raw = serde_yaml::from_str(yaml).expect("step config with omitted fields");
+        resolve_config(raw, Selection::default(), &HostPolicy::deny_all())
+            .expect("omitted cross-kind fields remain valid");
     }
 }
 
@@ -722,6 +781,54 @@ async fn runtime_validation_honors_pre_cancelled_token() {
         Err(ConfigError::Cancelled)
     ));
     assert!(probe.calls().is_empty());
+}
+
+struct CancellingVersionProbe;
+
+#[async_trait]
+impl RuntimeProbe for CancellingVersionProbe {
+    async fn runner_version(
+        &self,
+        _executor: &ExecutorConfig,
+        cancellation: CancellationToken,
+    ) -> Result<RuntimeVersion, ConfigError> {
+        cancellation.cancel();
+        Ok(RuntimeVersion {
+            name: "v8-runner".to_owned(),
+            version: Version::new(0, 5, 5),
+        })
+    }
+
+    async fn server_ref_exists(
+        &self,
+        _config: &ServerInfobaseConfig,
+        _reference: &str,
+        _cancellation: CancellationToken,
+    ) -> Result<bool, ConfigError> {
+        Ok(true)
+    }
+
+    async fn image_path_exists(
+        &self,
+        _executor: &DockerExecutorConfig,
+        _path: &Utf8Path,
+        _cancellation: CancellationToken,
+    ) -> Result<bool, ConfigError> {
+        Ok(true)
+    }
+}
+
+#[tokio::test]
+async fn runtime_version_completion_cannot_beat_simultaneous_cancellation() {
+    assert!(matches!(
+        validate_runtime(
+            &resolved("minimal-file.yaml"),
+            &CancellingVersionProbe,
+            CancellationToken::new(),
+        )
+        .await,
+        Err(ConfigError::Cancelled)
+    ));
 }
 
 struct PendingProbe {

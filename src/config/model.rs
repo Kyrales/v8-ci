@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use camino::{Utf8Path, Utf8PathBuf};
 use semver::Version;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Debug, Display, Formatter};
 use std::path::PathBuf;
@@ -304,22 +304,62 @@ pub enum RawStepSpec {
     Extended(RawExtendedStep),
 }
 
+#[derive(Clone, Debug, Default)]
+pub enum Presence<T> {
+    #[default]
+    Missing,
+    Null,
+    Value(T),
+}
+
+impl<T> Presence<T> {
+    pub fn is_missing(&self) -> bool {
+        matches!(self, Self::Missing)
+    }
+
+    pub fn is_present(&self) -> bool {
+        !self.is_missing()
+    }
+
+    pub fn value(&self) -> Option<&T> {
+        match self {
+            Self::Value(value) => Some(value),
+            Self::Missing | Self::Null => None,
+        }
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Presence<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Option::<T>::deserialize(deserializer)?.map_or(Self::Null, Self::Value))
+    }
+}
+
+impl<T: Serialize> Serialize for Presence<T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Missing | Self::Null => serializer.serialize_none(),
+            Self::Value(value) => value.serialize(serializer),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawExtendedStep {
     pub step: String,
     #[serde(default)]
     pub timeout: Option<String>,
-    #[serde(default)]
-    pub retry: Option<u8>,
-    #[serde(default)]
-    pub command: Option<String>,
-    #[serde(default)]
-    pub args: Option<Vec<String>>,
-    #[serde(default)]
-    pub cwd: Option<String>,
-    #[serde(default)]
-    pub env: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Presence::is_missing")]
+    pub retry: Presence<u8>,
+    #[serde(default, skip_serializing_if = "Presence::is_missing")]
+    pub command: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_missing")]
+    pub args: Presence<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Presence::is_missing")]
+    pub cwd: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_missing")]
+    pub env: Presence<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
