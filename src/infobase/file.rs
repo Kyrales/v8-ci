@@ -6,7 +6,7 @@ use crate::run_store::{ArtifactDestination, DatabasePayloadKind, RunStore};
 use async_trait::async_trait;
 use camino::Utf8PathBuf;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -148,19 +148,19 @@ impl InfobaseProvider for FileInfobaseProvider {
         prepared: &PreparedInfobase,
         identity: &str,
     ) -> Result<PreparedInfobase, InfobaseError> {
-        if identity.is_empty()
-            || !identity.chars().all(|character| {
-                character.is_ascii_alphanumeric() || matches!(character, '-' | '_')
-            })
-        {
+        let Some(identity_path) = safe_test_identity(identity) else {
             return Err(InfobaseError::InvalidTestIdentity {
                 identity: identity.to_owned(),
             });
-        }
+        };
         let PreparedInfobase::File(prepared) = prepared else {
             return Err(InfobaseError::WrongProvider);
         };
-        let directory = store.root().join("steps").join(identity).join("infobase");
+        let directory = store
+            .root()
+            .join("steps")
+            .join(identity_path)
+            .join("infobase");
         fs::create_dir_all(&directory)?;
         let payload = store.register_infobase(DatabasePayloadKind::StepInfobase, &directory)?;
         let database = directory.join("1Cv8.1CD");
@@ -170,4 +170,33 @@ impl InfobaseProvider for FileInfobaseProvider {
             prepared.lease().with(payload),
         )))
     }
+}
+
+fn safe_test_identity(identity: &str) -> Option<PathBuf> {
+    use std::path::Component;
+
+    let components = Path::new(identity).components().collect::<Vec<_>>();
+    if components.is_empty() || components.len() > 2 {
+        return None;
+    }
+    let segments = components
+        .iter()
+        .map(|component| match component {
+            Component::Normal(segment) => segment.to_str(),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    if !segments.iter().all(|segment| {
+        !segment.is_empty()
+            && segment.chars().all(|character| {
+                character.is_ascii_alphanumeric() || matches!(character, '-' | '_')
+            })
+    }) {
+        return None;
+    }
+    if segments.len() == 2 {
+        let attempt = segments[1].strip_prefix("attempt-")?;
+        attempt.parse::<u32>().ok().filter(|value| *value > 0)?;
+    }
+    Some(components.iter().collect())
 }

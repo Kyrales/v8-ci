@@ -75,10 +75,17 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
         &mut self,
         step: &str,
         config: EffectiveConfigGuard,
+        junit_output: &Path,
         cancellation: CancellationToken,
     ) -> Result<CommandOutcome, RunnerClientError> {
-        self.invoke(step, config, RunnerCommand::TestYaxunit, &[], cancellation)
-            .await
+        self.invoke(
+            step,
+            config,
+            RunnerCommand::TestYaxunit,
+            &[junit_output.as_os_str().to_owned(), OsString::from("all")],
+            cancellation,
+        )
+        .await
     }
 
     pub async fn test_va(
@@ -111,7 +118,7 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
         cancellation: CancellationToken,
     ) -> Result<CommandOutcome, RunnerClientError> {
         let execution_id = ExecutionId::new(step, 0);
-        let diagnostic_step = execution_id.step().to_owned();
+        let diagnostic_step = step.to_owned();
         let mapped_config = self.executor.map_path(config.path())?;
         let mut args = vec![
             OsString::from("--config"),
@@ -220,8 +227,8 @@ impl RunnerCommand {
             Self::Version => &["version"],
             Self::Build => &["build"],
             Self::Launch => &["launch"],
-            Self::TestYaxunit => &["test", "yaxunit", "all"],
-            Self::TestVa => &["test", "va"],
+            Self::TestYaxunit => &["test", "--no-build", "yaxunit", "--junit-output"],
+            Self::TestVa => &["test", "--no-build", "va"],
             Self::Make => &["make"],
         }
     }

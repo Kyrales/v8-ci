@@ -1,0 +1,471 @@
+use async_trait::async_trait;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ffi::OsString;
+use std::fs;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::Duration;
+use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
+use v8_ci::config::{HostPolicy, InfobaseSource, LocalExecutorConfig, RedactionSet};
+use v8_ci::executor::{ExecutorContext, ExecutorLayout, LocalExecutor};
+use v8_ci::infobase::{
+    FileInfobase, InfobaseError, InfobaseProvider, PreparedInfobase, ResourceLease, StagedInfobase,
+};
+use v8_ci::process::{
+    CapturedOutput, ProcessError, ProcessOutput, ProcessPort, ProcessRequest, ProcessStatus,
+};
+use v8_ci::run_store::{DatabasePayloadKind, RunStore};
+use v8_ci::scheduler::StepExecutionOutcome;
+use v8_ci::steps::test::{TestOutcome, TestRequest, TestStep, TestStepExecutor};
+
+#[test]
+fn test_step_builds_exact_public_runner_suffixes() {
+    assert_eq!(
+        TestStep::Yaxunit.command_suffix(Path::new("attempt-1/junit.xml")),
+        [
+            OsString::from("test"),
+            OsString::from("--no-build"),
+            OsString::from("yaxunit"),
+            OsString::from("--junit-output"),
+            OsString::from("attempt-1/junit.xml"),
+            OsString::from("all"),
+        ]
+    );
+    assert_eq!(
+        TestStep::Vanessa.command_suffix(Path::new("unused.xml")),
+        [
+            OsString::from("test"),
+            OsString::from("--no-build"),
+            OsString::from("va"),
+        ]
+    );
+}
+
+#[test]
+fn typed_test_outcomes_bridge_to_scheduler_without_losing_classification() {
+    for (test, scheduler) in [
+        (TestOutcome::Succeeded, StepExecutionOutcome::Succeeded),
+        (TestOutcome::TestFailed, StepExecutionOutcome::TestFailed),
+        (TestOutcome::InfraFailed, StepExecutionOutcome::InfraFailed),
+        (TestOutcome::Cancelled, StepExecutionOutcome::Cancelled),
+    ] {
+        assert_eq!(StepExecutionOutcome::from(test), scheduler);
+    }
+}
+
+#[test]
+fn run_store_accepts_only_confined_attempt_infobase_shape() {
+    let temp = tempfile::tempdir().expect("temp");
+    let mut store = RunStore::create(temp.path(), RedactionSet::default()).expect("store");
+    let nested = store.root().join("steps/yaxunit/attempt-1/infobase");
+    fs::create_dir_all(&nested).expect("nested infobase");
+    store
+        .register_infobase(DatabasePayloadKind::StepInfobase, &nested)
+        .expect("attempt payload");
+    let escaped_shape = store.root().join("steps/yaxunit/not-an-attempt/infobase");
+    fs::create_dir_all(&escaped_shape).expect("invalid shape");
+    assert!(store
+        .register_infobase(DatabasePayloadKind::StepInfobase, &escaped_shape)
+        .is_err());
+}
+
+#[tokio::test]
+async fn yaxunit_uses_isolated_copy_exact_argv_and_publishes_partial_junit() {
+    let mut harness = Harness::new([Ok(scripted(1, fixture("test-failed.json")))]);
+    harness.port.write_junit = true;
+    let result = harness.execute(TestStep::Yaxunit, 1, None).await;
+
+    assert_eq!(result.outcome, TestOutcome::TestFailed);
+    assert!(result.attempt_root.ends_with("steps/yaxunit/attempt-1"));
+    let PreparedInfobase::File(materialized) = result.materialized.expect("copy") else {
+        panic!("file copy")
+    };
+    assert_ne!(materialized.database(), harness.prepared_path);
+    assert_eq!(
+        fs::read(materialized.database()).expect("copy"),
+        b"prepared"
+    );
+    assert_eq!(result.artifacts.len(), 1);
+    assert!(harness
+        .store
+        .root()
+        .join("steps/yaxunit/attempt-1/artifacts/junit.xml")
+        .is_file());
+    assert_diagnostics(&harness.store, "yaxunit", 1);
+
+    let request = &harness.port.requests()[1];
+    let args = strings(&request.args);
+    assert_eq!(
+        &args[..4],
+        ["--config", args[1].as_str(), "--json-message", "--no-color"]
+    );
+    assert_eq!(args[4], "test");
+    assert_eq!(args[5], "--no-build");
+    assert_eq!(args[6], "yaxunit");
+    assert_eq!(args[7], "--junit-output");
+    assert_eq!(args[9], "all");
+}
+
+#[tokio::test]
+async fn retry_gets_fresh_attempt_and_can_succeed_after_confirmed_failure() {
+    let mut harness = Harness::new([
+        Ok(scripted(1, fixture("test-failed.json"))),
+        Ok(scripted(0, fixture("test-ok.json"))),
+    ]);
+    harness.port.write_junit = true;
+    let first = harness.execute(TestStep::Yaxunit, 1, None).await;
+    let second = harness.execute(TestStep::Yaxunit, 2, None).await;
+
+    assert_eq!(first.outcome, TestOutcome::TestFailed);
+    assert_eq!(second.outcome, TestOutcome::Succeeded);
+    assert_ne!(first.attempt_root, second.attempt_root);
+    assert_eq!(
+        harness
+            .provider
+            .identities
+            .lock()
+            .expect("identities")
+            .as_slice(),
+        ["yaxunit/attempt-1", "yaxunit/attempt-2"]
+    );
+    let first_db = materialized_path(first.materialized.as_ref().expect("first"));
+    let second_db = materialized_path(second.materialized.as_ref().expect("second"));
+    assert_ne!(first_db, second_db);
+}
+
+#[tokio::test]
+async fn runner_failures_map_to_infra_and_cancellation_stays_cancelled() {
+    for (script, expected) in [
+        (Ok(scripted(0, "{")), TestOutcome::InfraFailed),
+        (
+            Ok(scripted(1, fixture("unknown-enum.json"))),
+            TestOutcome::InfraFailed,
+        ),
+        (
+            Ok(scripted(1, fixture("test-ok.json"))),
+            TestOutcome::InfraFailed,
+        ),
+        (Err(ProcessError::Timeout), TestOutcome::InfraFailed),
+        (Err(ProcessError::Cancelled), TestOutcome::Cancelled),
+    ] {
+        let mut harness = Harness::new([script]);
+        let result = harness.execute(TestStep::Yaxunit, 1, None).await;
+        assert_eq!(result.outcome, expected);
+        assert_diagnostics(&harness.store, "yaxunit", 1);
+    }
+}
+
+#[tokio::test]
+async fn vanessa_publishes_only_regular_top_level_allure_files() {
+    let mut harness = Harness::new([Ok(scripted(1, fixture("test-failed.json")))]);
+    let allure = harness.store.root().join("steps/va/attempt-1/allure");
+    fs::create_dir_all(&allure).expect("allure");
+    fs::write(allure.join("one-result.json"), b"{}").expect("result");
+    fs::write(allure.join("attachment.txt"), b"safe").expect("attachment");
+    let result = harness.execute(TestStep::Vanessa, 1, Some(allure)).await;
+    assert_eq!(result.outcome, TestOutcome::TestFailed);
+    assert_eq!(result.artifacts.len(), 2);
+    assert_eq!(
+        &strings(&harness.port.requests()[1].args)[4..],
+        ["test", "--no-build", "va"]
+    );
+
+    let mut nested = Harness::new([Ok(scripted(0, fixture("test-ok.json")))]);
+    let allure = nested.store.root().join("steps/va/attempt-1/allure");
+    fs::create_dir_all(allure.join("nested")).expect("nested");
+    fs::write(allure.join("nested/result.json"), b"{}").expect("nested result");
+    let rejected = nested.execute(TestStep::Vanessa, 1, Some(allure)).await;
+    assert_eq!(rejected.outcome, TestOutcome::InfraFailed);
+    assert!(rejected.artifacts.is_empty());
+}
+
+#[tokio::test]
+async fn missing_nonregular_outside_and_reparse_artifacts_are_rejected() {
+    let mut missing = Harness::new([Ok(scripted(0, fixture("test-ok.json")))]);
+    let result = missing.execute(TestStep::Yaxunit, 1, None).await;
+    assert_eq!(result.outcome, TestOutcome::InfraFailed);
+    assert!(result.artifacts.is_empty());
+
+    let mut nonregular = Harness::new([Ok(scripted(0, fixture("test-ok.json")))]);
+    fs::create_dir_all(
+        nonregular
+            .store
+            .root()
+            .join("steps/yaxunit/attempt-1/junit.xml"),
+    )
+    .expect("directory masquerading as junit");
+    let result = nonregular.execute(TestStep::Yaxunit, 1, None).await;
+    assert_eq!(result.outcome, TestOutcome::InfraFailed);
+    assert!(result.artifacts.is_empty());
+
+    let mut outside = Harness::new([Ok(scripted(0, fixture("test-ok.json")))]);
+    let external = outside.temp.path().join("outside-allure");
+    fs::create_dir_all(&external).expect("external");
+    fs::write(external.join("result.json"), b"{}").expect("external result");
+    let result = outside.execute(TestStep::Vanessa, 1, Some(external)).await;
+    assert_eq!(result.outcome, TestOutcome::InfraFailed);
+    assert!(result.artifacts.is_empty());
+
+    let mut reparse = Harness::new([Ok(scripted(0, fixture("test-ok.json")))]);
+    let allure = reparse.store.root().join("steps/va/attempt-1/allure");
+    let target = reparse.temp.path().join("reparse-target");
+    fs::create_dir_all(&allure).expect("allure");
+    fs::create_dir_all(&target).expect("target");
+    fs::write(target.join("escaped.json"), b"{}").expect("escaped");
+    create_directory_link(&target, &allure.join("escape"));
+    let result = reparse.execute(TestStep::Vanessa, 1, Some(allure)).await;
+    assert_eq!(result.outcome, TestOutcome::InfraFailed);
+    assert!(result.artifacts.is_empty());
+}
+
+struct FakeProvider {
+    identities: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl InfobaseProvider for FakeProvider {
+    async fn stage(
+        &self,
+        _: &mut RunStore,
+        _: &InfobaseSource,
+        _: CancellationToken,
+    ) -> Result<StagedInfobase, InfobaseError> {
+        unreachable!("not used")
+    }
+
+    fn publish_prepared(
+        &self,
+        _: &mut RunStore,
+        _: StagedInfobase,
+    ) -> Result<PreparedInfobase, InfobaseError> {
+        unreachable!("not used")
+    }
+
+    fn materialize_for_test(
+        &self,
+        store: &mut RunStore,
+        prepared: &PreparedInfobase,
+        identity: &str,
+    ) -> Result<PreparedInfobase, InfobaseError> {
+        self.identities
+            .lock()
+            .expect("identities")
+            .push(identity.to_owned());
+        let source = materialized_path(prepared);
+        let directory = store.root().join("steps").join(identity).join("infobase");
+        fs::create_dir_all(&directory)?;
+        let database = directory.join("1Cv8.1CD");
+        fs::copy(source, &database)?;
+        Ok(PreparedInfobase::File(FileInfobase::new(
+            database,
+            ResourceLease::new(Vec::new()),
+        )))
+    }
+}
+
+struct RecordingPort {
+    results: Mutex<VecDeque<Result<ProcessOutput, ProcessError>>>,
+    requests: Mutex<Vec<ProcessRequest>>,
+    write_junit: bool,
+}
+
+#[async_trait]
+impl ProcessPort for RecordingPort {
+    async fn run(
+        &self,
+        request: ProcessRequest,
+        _: CancellationToken,
+    ) -> Result<ProcessOutput, ProcessError> {
+        if self.write_junit {
+            let args = strings(&request.args);
+            if let Some(index) = args.iter().position(|arg| arg == "--junit-output") {
+                fs::write(&args[index + 1], b"<testsuites/>").expect("fake junit");
+            }
+        }
+        self.requests.lock().expect("requests").push(request);
+        self.results
+            .lock()
+            .expect("results")
+            .pop_front()
+            .expect("script")
+    }
+}
+
+impl RecordingPort {
+    fn requests(&self) -> Vec<ProcessRequest> {
+        self.requests.lock().expect("requests").clone()
+    }
+}
+
+struct Harness {
+    temp: TempDir,
+    project: PathBuf,
+    prepared_path: PathBuf,
+    store: RunStore,
+    provider: FakeProvider,
+    port: RecordingPort,
+    runner: PathBuf,
+}
+
+impl Harness {
+    fn new<const N: usize>(scripts: [Result<ProcessOutput, ProcessError>; N]) -> Self {
+        let temp = tempfile::tempdir().expect("temp");
+        let project = temp.path().join("project");
+        fs::create_dir_all(&project).expect("project");
+        fs::write(
+            project.join("v8project.yaml"),
+            "basePath: .\nworkPath: old\ninfobase:\n  connection: File=old\n",
+        )
+        .expect("config");
+        let runner = temp.path().join("v8-runner.exe");
+        fs::write(&runner, []).expect("runner");
+        let store = RunStore::create(temp.path(), RedactionSet::default()).expect("store");
+        let prepared_path = store.root().join("prepared/source.1CD");
+        fs::create_dir_all(prepared_path.parent().expect("parent")).expect("prepared dir");
+        fs::write(&prepared_path, b"prepared").expect("prepared");
+        let mut results = VecDeque::new();
+        for script in scripts {
+            results.push_back(Ok(scripted(0, version_json())));
+            results.push_back(script);
+        }
+        Self {
+            temp,
+            project,
+            prepared_path,
+            store,
+            provider: FakeProvider {
+                identities: Mutex::new(Vec::new()),
+            },
+            port: RecordingPort {
+                results: Mutex::new(results),
+                requests: Mutex::new(Vec::new()),
+                write_junit: false,
+            },
+            runner,
+        }
+    }
+
+    async fn execute(
+        &mut self,
+        step: TestStep,
+        attempt: u32,
+        allure_directory: Option<PathBuf>,
+    ) -> v8_ci::steps::test::TestResult {
+        let context = ExecutorContext::Local(
+            LocalExecutor::prepare(
+                LocalExecutorConfig {
+                    env: BTreeMap::new(),
+                },
+                HostPolicy {
+                    allowed_env: BTreeSet::new(),
+                    mount_roots: vec![self.project.clone()],
+                    trusted_endpoint_origins: BTreeSet::new(),
+                    trusted_pipeline: false,
+                    approved_shared_lock_roots: BTreeSet::new(),
+                },
+                ExecutorLayout {
+                    project_root: self.project.clone(),
+                    run_root: self.store.root().to_path_buf(),
+                    docker_executable: self.runner.clone(),
+                    runner_executable: self.runner.clone(),
+                    run_id: "test".to_owned(),
+                },
+                &self.port,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("executor"),
+        );
+        let prepared = PreparedInfobase::File(FileInfobase::new(
+            self.prepared_path.clone(),
+            ResourceLease::new(Vec::new()),
+        ));
+        TestStepExecutor::new(&self.provider, &context, RedactionSet::default())
+            .execute(
+                &mut self.store,
+                TestRequest {
+                    id: match step {
+                        TestStep::Yaxunit => "yaxunit",
+                        TestStep::Vanessa => "va",
+                    },
+                    attempt,
+                    step,
+                    prepared: &prepared,
+                    primary_config: self.project.join("v8project.yaml"),
+                    allure_directory,
+                },
+                CancellationToken::new(),
+            )
+            .await
+    }
+}
+
+fn fixture(name: &str) -> &'static str {
+    match name {
+        "test-ok.json" => include_str!("fixtures/runner/test-ok.json"),
+        "test-failed.json" => include_str!("fixtures/runner/test-failed.json"),
+        "unknown-enum.json" => include_str!("fixtures/runner/unknown-enum.json"),
+        _ => panic!("fixture"),
+    }
+}
+
+fn version_json() -> &'static str {
+    include_str!("fixtures/runner/version-ok.json")
+}
+
+fn scripted(status: i32, stdout: &str) -> ProcessOutput {
+    ProcessOutput {
+        status: ProcessStatus::Exited(status),
+        stdout: CapturedOutput {
+            text: stdout.to_owned(),
+            truncated: false,
+        },
+        stderr: CapturedOutput::default(),
+        duration: Duration::from_millis(1),
+    }
+}
+
+fn strings(args: &[OsString]) -> Vec<String> {
+    args.iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect()
+}
+
+fn materialized_path(prepared: &PreparedInfobase) -> &Path {
+    match prepared {
+        PreparedInfobase::File(file) => file.database(),
+        PreparedInfobase::Server(_) => panic!("file expected"),
+    }
+}
+
+fn assert_diagnostics(store: &RunStore, id: &str, attempt: u32) {
+    for name in ["v8-runner.json", "stdout.log", "stderr.log", "result.json"] {
+        assert!(
+            store
+                .root()
+                .join("steps")
+                .join(id)
+                .join(format!("attempt-{attempt}/{name}"))
+                .is_file(),
+            "missing {name}"
+        );
+    }
+}
+
+#[cfg(unix)]
+fn create_directory_link(target: &Path, link: &Path) {
+    std::os::unix::fs::symlink(target, link).expect("directory symlink");
+}
+
+#[cfg(windows)]
+fn create_directory_link(target: &Path, link: &Path) {
+    let status = std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .status()
+        .expect("mklink process");
+    assert!(status.success(), "junction creation failed");
+}
