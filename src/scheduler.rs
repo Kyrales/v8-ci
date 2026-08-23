@@ -1,0 +1,403 @@
+use crate::domain::{
+    aggregate_exit, AppExitCode, Dependency, Plan, PlanNode, ReasonCode, StateReason, StepId,
+    StepOrdinal, StepPayload, StepState,
+};
+use crate::run_store::{RunStore, RunStoreError};
+use async_trait::async_trait;
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::{poll_fn, Future};
+use std::pin::Pin;
+use std::task::Poll;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum StepExecutionOutcome {
+    Succeeded,
+    TestFailed,
+    InfraFailed,
+    Cancelled,
+    Skipped { cause: StateReason },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RetryQuiescence {
+    Clean,
+    OwnedResourcesRemain { cause: StateReason },
+}
+
+#[async_trait]
+pub trait StepExecutor: Send + Sync {
+    async fn execute(
+        &self,
+        node: &PlanNode,
+        cancellation: CancellationToken,
+    ) -> StepExecutionOutcome;
+
+    async fn quiesce_before_retry(
+        &self,
+        _node: &PlanNode,
+        _cancellation: CancellationToken,
+    ) -> RetryQuiescence {
+        RetryQuiescence::Clean
+    }
+}
+
+pub struct Scheduler<'store> {
+    store: &'store mut RunStore,
+    cancellation: CancellationToken,
+}
+
+impl<'store> Scheduler<'store> {
+    pub fn new(store: &'store mut RunStore, cancellation: CancellationToken) -> Self {
+        Self {
+            store,
+            cancellation,
+        }
+    }
+
+    pub async fn run(
+        &mut self,
+        plan: &Plan,
+        executor: &dyn StepExecutor,
+        max_parallel: usize,
+    ) -> Result<RunSummary, SchedulerError> {
+        if max_parallel == 0 {
+            return Err(SchedulerError::ZeroParallelism);
+        }
+        self.store.write_plan(plan)?;
+        let mut statuses = plan
+            .nodes()
+            .iter()
+            .map(|node| (node.id().clone(), NodeStatus::Pending))
+            .collect::<BTreeMap<_, _>>();
+        let mut outcomes = BTreeMap::new();
+        let mut ready = BTreeSet::new();
+        let mut active = Vec::new();
+        let mut start_order = Vec::new();
+        let mut cancelled = false;
+
+        loop {
+            if self.cancellation.is_cancelled() {
+                cancelled = true;
+                self.cancel_all(&mut active, &mut statuses, &mut outcomes)
+                    .await?;
+                break;
+            }
+
+            self.update_readiness(plan, &mut statuses, &mut outcomes, &mut ready)?;
+            while active.len() < max_parallel {
+                let Some((ordinal, id)) = ready.pop_first() else {
+                    break;
+                };
+                let node = plan
+                    .node(&id)
+                    .ok_or_else(|| SchedulerError::MissingNode { step: id.clone() })?;
+                self.store.transition(&id, StepState::Running)?;
+                statuses.insert(id.clone(), NodeStatus::Running);
+                start_order.push(id.clone());
+                let token = self.cancellation.child_token();
+                active.push(ActiveExecution {
+                    id,
+                    _ordinal: ordinal,
+                    token: token.clone(),
+                    future: execute_with_retry(executor, node, token),
+                });
+            }
+
+            if statuses.values().all(NodeStatus::is_terminal) {
+                break;
+            }
+            if active.is_empty() {
+                return Err(SchedulerError::Stalled);
+            }
+
+            tokio::select! {
+                biased;
+                () = self.cancellation.cancelled() => {
+                    cancelled = true;
+                    self.cancel_all(&mut active, &mut statuses, &mut outcomes).await?;
+                    break;
+                }
+                (position, outcome) = next_completed(&mut active) => {
+                    let completed = active.swap_remove(position);
+                    self.terminalize(&completed.id, outcome, &mut statuses, &mut outcomes)?;
+                }
+            }
+        }
+
+        let states = plan
+            .nodes()
+            .iter()
+            .map(|node| {
+                outcomes
+                    .get(node.id())
+                    .map(outcome_state)
+                    .unwrap_or(StepState::InfraFailed)
+            })
+            .collect::<Vec<_>>();
+        Ok(RunSummary {
+            exit_code: aggregate_exit(cancelled, &states),
+            outcomes,
+            start_order,
+        })
+    }
+
+    fn update_readiness(
+        &mut self,
+        plan: &Plan,
+        statuses: &mut BTreeMap<StepId, NodeStatus>,
+        outcomes: &mut BTreeMap<StepId, StepExecutionOutcome>,
+        ready: &mut BTreeSet<(StepOrdinal, StepId)>,
+    ) -> Result<(), SchedulerError> {
+        loop {
+            let mut changed = false;
+            for node in plan.nodes() {
+                if statuses.get(node.id()) != Some(&NodeStatus::Pending) {
+                    continue;
+                }
+                match dependency_status(node, statuses, outcomes) {
+                    DependencyStatus::Waiting => {}
+                    DependencyStatus::Ready => {
+                        self.store.transition(node.id(), StepState::Ready)?;
+                        statuses.insert(node.id().clone(), NodeStatus::Ready);
+                        ready.insert((node.ordinal(), node.id().clone()));
+                        changed = true;
+                    }
+                    DependencyStatus::Blocked(producer) => {
+                        let cause = StateReason::new(
+                            ReasonCode::Dependency,
+                            format!("required artifact from {producer} is unavailable"),
+                        );
+                        let outcome = StepExecutionOutcome::Skipped {
+                            cause: cause.clone(),
+                        };
+                        self.store
+                            .transition(node.id(), StepState::Skipped { reason: cause })?;
+                        statuses.insert(node.id().clone(), NodeStatus::Terminal);
+                        outcomes.insert(node.id().clone(), outcome);
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                return Ok(());
+            }
+        }
+    }
+
+    fn terminalize(
+        &mut self,
+        id: &StepId,
+        outcome: StepExecutionOutcome,
+        statuses: &mut BTreeMap<StepId, NodeStatus>,
+        outcomes: &mut BTreeMap<StepId, StepExecutionOutcome>,
+    ) -> Result<(), SchedulerError> {
+        self.store.transition(id, outcome_state(&outcome))?;
+        statuses.insert(id.clone(), NodeStatus::Terminal);
+        outcomes.insert(id.clone(), outcome);
+        Ok(())
+    }
+
+    async fn cancel_all(
+        &mut self,
+        active: &mut Vec<ActiveExecution<'_>>,
+        statuses: &mut BTreeMap<StepId, NodeStatus>,
+        outcomes: &mut BTreeMap<StepId, StepExecutionOutcome>,
+    ) -> Result<(), SchedulerError> {
+        for execution in active.iter() {
+            execution.token.cancel();
+        }
+        while let Some(execution) = active.pop() {
+            let _shutdown_outcome = execution.future.await;
+        }
+        let cancelled_ids = statuses
+            .iter()
+            .filter_map(|(id, status)| (!status.is_terminal()).then_some(id.clone()))
+            .collect::<Vec<_>>();
+        let transitions = cancelled_ids
+            .iter()
+            .map(|id| {
+                (
+                    id.clone(),
+                    StepState::Cancelled {
+                        reason: cancellation_reason(),
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        self.store.transition_many(&transitions)?;
+        for id in cancelled_ids {
+            statuses.insert(id.clone(), NodeStatus::Terminal);
+            outcomes.insert(id, StepExecutionOutcome::Cancelled);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NodeStatus {
+    Pending,
+    Ready,
+    Running,
+    Terminal,
+}
+
+impl NodeStatus {
+    fn is_terminal(&self) -> bool {
+        matches!(self, Self::Terminal)
+    }
+}
+
+enum DependencyStatus {
+    Waiting,
+    Ready,
+    Blocked(StepId),
+}
+
+fn dependency_status(
+    node: &PlanNode,
+    statuses: &BTreeMap<StepId, NodeStatus>,
+    outcomes: &BTreeMap<StepId, StepExecutionOutcome>,
+) -> DependencyStatus {
+    for dependency in node.dependencies() {
+        match dependency {
+            Dependency::Artifact { producer, .. } => match statuses.get(producer) {
+                Some(NodeStatus::Terminal)
+                    if outcomes.get(producer) == Some(&StepExecutionOutcome::Succeeded) => {}
+                Some(NodeStatus::Terminal) => return DependencyStatus::Blocked(producer.clone()),
+                Some(NodeStatus::Pending | NodeStatus::Ready | NodeStatus::Running) | None => {
+                    return DependencyStatus::Waiting;
+                }
+            },
+            Dependency::AllSelectedTestsTerminal { tests } => {
+                if !tests
+                    .iter()
+                    .all(|id| statuses.get(id).is_some_and(NodeStatus::is_terminal))
+                {
+                    return DependencyStatus::Waiting;
+                }
+            }
+            Dependency::PipelineTerminal { nodes } => {
+                if !nodes
+                    .iter()
+                    .all(|id| statuses.get(id).is_some_and(NodeStatus::is_terminal))
+                {
+                    return DependencyStatus::Waiting;
+                }
+            }
+        }
+    }
+    DependencyStatus::Ready
+}
+
+type ExecutionFuture<'a> = Pin<Box<dyn Future<Output = StepExecutionOutcome> + Send + 'a>>;
+
+struct ActiveExecution<'a> {
+    id: StepId,
+    _ordinal: StepOrdinal,
+    token: CancellationToken,
+    future: ExecutionFuture<'a>,
+}
+
+fn execute_with_retry<'a>(
+    executor: &'a dyn StepExecutor,
+    node: &'a PlanNode,
+    cancellation: CancellationToken,
+) -> ExecutionFuture<'a> {
+    Box::pin(async move {
+        let retries = match node.payload() {
+            StepPayload::BuiltIn { kind, retry, .. } if kind.is_test() => *retry,
+            StepPayload::BuiltIn { .. } | StepPayload::Exec(_) => 0,
+        };
+        let mut retries_left = retries;
+        loop {
+            let outcome = executor.execute(node, cancellation.clone()).await;
+            if outcome != StepExecutionOutcome::TestFailed || retries_left == 0 {
+                return outcome;
+            }
+            retries_left -= 1;
+            if cancellation.is_cancelled() {
+                return StepExecutionOutcome::Cancelled;
+            }
+            let quiescence = executor
+                .quiesce_before_retry(node, cancellation.clone())
+                .await;
+            if cancellation.is_cancelled() {
+                return StepExecutionOutcome::Cancelled;
+            }
+            match quiescence {
+                RetryQuiescence::Clean => {}
+                RetryQuiescence::OwnedResourcesRemain { .. } => {
+                    return StepExecutionOutcome::InfraFailed;
+                }
+            }
+        }
+    })
+}
+
+async fn next_completed(active: &mut [ActiveExecution<'_>]) -> (usize, StepExecutionOutcome) {
+    poll_fn(|context| {
+        for (position, execution) in active.iter_mut().enumerate() {
+            if let Poll::Ready(outcome) = execution.future.as_mut().poll(context) {
+                return Poll::Ready((position, outcome));
+            }
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+fn outcome_state(outcome: &StepExecutionOutcome) -> StepState {
+    match outcome {
+        StepExecutionOutcome::Succeeded => StepState::Succeeded,
+        StepExecutionOutcome::TestFailed => StepState::TestFailed,
+        StepExecutionOutcome::InfraFailed => StepState::InfraFailed,
+        StepExecutionOutcome::Cancelled => StepState::Cancelled {
+            reason: cancellation_reason(),
+        },
+        StepExecutionOutcome::Skipped { cause } => StepState::Skipped {
+            reason: cause.clone(),
+        },
+    }
+}
+
+fn cancellation_reason() -> StateReason {
+    StateReason::new(ReasonCode::Cancelled, "pipeline cancellation requested")
+}
+
+#[derive(Clone, Debug)]
+pub struct RunSummary {
+    exit_code: AppExitCode,
+    outcomes: BTreeMap<StepId, StepExecutionOutcome>,
+    start_order: Vec<StepId>,
+}
+
+impl RunSummary {
+    pub const fn exit_code(&self) -> AppExitCode {
+        self.exit_code
+    }
+
+    pub fn outcome(&self, id: &StepId) -> Option<&StepExecutionOutcome> {
+        self.outcomes.get(id)
+    }
+
+    pub fn outcomes(&self) -> &BTreeMap<StepId, StepExecutionOutcome> {
+        &self.outcomes
+    }
+
+    pub fn start_order(&self) -> &[StepId] {
+        &self.start_order
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SchedulerError {
+    #[error("max_parallel must be greater than zero")]
+    ZeroParallelism,
+    #[error("scheduler plan is missing node {step}")]
+    MissingNode { step: StepId },
+    #[error("scheduler made no progress on a valid plan")]
+    Stalled,
+    #[error(transparent)]
+    Store(#[from] RunStoreError),
+}

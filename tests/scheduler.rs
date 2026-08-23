@@ -1,0 +1,474 @@
+use async_trait::async_trait;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::Duration;
+use tempfile::tempdir;
+use tokio_util::sync::CancellationToken;
+use v8_ci::config::{
+    load_config, resolve_config, EnvError, EnvSource, ExecSpec, HostPolicy, PipelineConfig,
+    RedactionSet, Selection, StepKind, StepSpec,
+};
+use v8_ci::domain::{AppExitCode, PlanNode, ReasonCode, StateReason, StepId};
+use v8_ci::planner::{Planner, PlannerError};
+use v8_ci::run_store::RunStore;
+use v8_ci::scheduler::{RetryQuiescence, Scheduler, StepExecutionOutcome, StepExecutor};
+
+fn built_in(step: StepKind) -> StepSpec {
+    built_in_with_retry(step, 0)
+}
+
+fn built_in_with_retry(step: StepKind, retry: u8) -> StepSpec {
+    StepSpec::BuiltIn {
+        step,
+        timeout: None,
+        retry,
+    }
+}
+
+fn exec(name: &str) -> StepSpec {
+    StepSpec::Exec(ExecSpec {
+        command: PathBuf::from(name),
+        args: Vec::new(),
+        cwd: PathBuf::from("project"),
+        env: BTreeMap::new(),
+        timeout: None,
+    })
+}
+
+#[derive(Clone)]
+struct TestEnv(BTreeMap<String, String>);
+
+impl EnvSource for TestEnv {
+    fn get(&self, name: &str) -> Result<Option<String>, EnvError> {
+        Ok(self.0.get(name).cloned())
+    }
+
+    fn clone_box(&self) -> Box<dyn EnvSource> {
+        Box::new(self.clone())
+    }
+}
+
+fn plan(steps: Vec<StepSpec>) -> v8_ci::domain::Plan {
+    let fixture_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/config");
+    let env = TestEnv(BTreeMap::from([
+        (
+            "FILE_SEED".to_owned(),
+            fixture_root.join("base.1CD").to_string_lossy().into_owned(),
+        ),
+        ("FILE_PASSWORD".to_owned(), "test-secret".to_owned()),
+    ]));
+    let mut policy = HostPolicy::deny_all();
+    policy.allowed_env = BTreeSet::from(["FILE_SEED".to_owned(), "FILE_PASSWORD".to_owned()]);
+    let raw = load_config(&fixture_root.join("minimal-file.yaml"), &env).expect("load fixture");
+    let mut config =
+        resolve_config(raw, Selection::default(), &policy).expect("resolve fixture config");
+    config
+        .pipelines
+        .insert("ci".to_owned(), PipelineConfig { steps });
+    Planner::build(&config, "ci").expect("valid plan")
+}
+
+#[derive(Default)]
+struct FakeExecutor {
+    scripts: Mutex<BTreeMap<String, VecDeque<StepExecutionOutcome>>>,
+    delays: Mutex<BTreeMap<String, Duration>>,
+    starts: Mutex<Vec<String>>,
+    active: AtomicUsize,
+    maximum_active: AtomicUsize,
+    guard: Mutex<BTreeMap<String, RetryQuiescence>>,
+    guard_delays: Mutex<BTreeMap<String, Duration>>,
+    guard_calls: AtomicUsize,
+    guard_entered: AtomicBool,
+}
+
+impl FakeExecutor {
+    fn scripted(entries: impl IntoIterator<Item = (&'static str, StepExecutionOutcome)>) -> Self {
+        let scripts = entries.into_iter().fold(
+            BTreeMap::<String, VecDeque<StepExecutionOutcome>>::new(),
+            |mut scripts, (id, outcome)| {
+                scripts.entry(id.to_owned()).or_default().push_back(outcome);
+                scripts
+            },
+        );
+        Self {
+            scripts: Mutex::new(scripts),
+            ..Self::default()
+        }
+    }
+
+    fn delay(&self, id: &str, delay: Duration) {
+        self.delays
+            .lock()
+            .expect("delays lock")
+            .insert(id.to_owned(), delay);
+    }
+
+    fn block_retry(&self, id: &str) {
+        self.guard.lock().expect("guard lock").insert(
+            id.to_owned(),
+            RetryQuiescence::OwnedResourcesRemain {
+                cause: StateReason::new(ReasonCode::Other, "owned 1cv8 process remains"),
+            },
+        );
+    }
+
+    fn delay_guard(&self, id: &str, delay: Duration) {
+        self.guard_delays
+            .lock()
+            .expect("guard delays lock")
+            .insert(id.to_owned(), delay);
+    }
+
+    fn starts(&self) -> Vec<String> {
+        self.starts.lock().expect("starts lock").clone()
+    }
+
+    fn maximum_active(&self) -> usize {
+        self.maximum_active.load(Ordering::SeqCst)
+    }
+}
+
+struct ActiveGuard<'a>(&'a AtomicUsize);
+
+impl Drop for ActiveGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl StepExecutor for FakeExecutor {
+    async fn execute(
+        &self,
+        node: &PlanNode,
+        cancellation: CancellationToken,
+    ) -> StepExecutionOutcome {
+        self.starts
+            .lock()
+            .expect("starts lock")
+            .push(node.id().as_str().to_owned());
+        let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+        self.maximum_active.fetch_max(active, Ordering::SeqCst);
+        let _active = ActiveGuard(&self.active);
+        let delay = self
+            .delays
+            .lock()
+            .expect("delays lock")
+            .get(node.id().as_str())
+            .copied()
+            .unwrap_or_default();
+        tokio::select! {
+            () = cancellation.cancelled() => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                StepExecutionOutcome::Cancelled
+            }
+            () = tokio::time::sleep(delay) => self
+                .scripts
+                .lock()
+                .expect("scripts lock")
+                .get_mut(node.id().as_str())
+                .and_then(VecDeque::pop_front)
+                .unwrap_or(StepExecutionOutcome::Succeeded),
+        }
+    }
+
+    async fn quiesce_before_retry(
+        &self,
+        node: &PlanNode,
+        _cancellation: CancellationToken,
+    ) -> RetryQuiescence {
+        self.guard_calls.fetch_add(1, Ordering::SeqCst);
+        self.guard_entered.store(true, Ordering::SeqCst);
+        let delay = self
+            .guard_delays
+            .lock()
+            .expect("guard delays lock")
+            .get(node.id().as_str())
+            .copied()
+            .unwrap_or_default();
+        tokio::time::sleep(delay).await;
+        self.guard
+            .lock()
+            .expect("guard lock")
+            .get(node.id().as_str())
+            .cloned()
+            .unwrap_or(RetryQuiescence::Clean)
+    }
+}
+
+async fn run(
+    plan: &v8_ci::domain::Plan,
+    executor: &FakeExecutor,
+    max_parallel: usize,
+    cancellation: CancellationToken,
+) -> (v8_ci::scheduler::RunSummary, serde_json::Value) {
+    let temp = tempdir().expect("temporary build root");
+    let mut store = RunStore::create(temp.path(), RedactionSet::default()).expect("run store");
+    let summary = Scheduler::new(&mut store, cancellation)
+        .run(plan, executor, max_parallel)
+        .await
+        .expect("scheduler run");
+    let record = serde_json::from_slice(
+        &fs::read(store.root().join("run.json")).expect("durable run record"),
+    )
+    .expect("run JSON");
+    (summary, record)
+}
+
+#[tokio::test]
+async fn failed_yaxunit_does_not_block_va_and_report() {
+    let plan = plan(vec![
+        built_in(StepKind::Prepare),
+        built_in(StepKind::Yaxunit),
+        built_in(StepKind::Va),
+        built_in(StepKind::ReportPublish),
+    ]);
+    let executor = FakeExecutor::scripted([
+        ("v8.test.yaxunit", StepExecutionOutcome::TestFailed),
+        ("v8.test.va", StepExecutionOutcome::Succeeded),
+    ]);
+
+    let (summary, _) = run(&plan, &executor, 1, CancellationToken::new()).await;
+
+    assert_eq!(
+        summary
+            .start_order()
+            .iter()
+            .map(StepId::as_str)
+            .collect::<Vec<_>>(),
+        [
+            "v8.prepare",
+            "v8.test.yaxunit",
+            "v8.test.va",
+            "report.publish"
+        ]
+    );
+    assert_eq!(summary.exit_code(), AppExitCode::Test);
+}
+
+#[tokio::test]
+async fn skipped_tests_satisfy_report_terminal_fan_in() {
+    let plan = plan(vec![
+        built_in(StepKind::Prepare),
+        built_in(StepKind::Yaxunit),
+        built_in(StepKind::Va),
+        built_in(StepKind::ReportPublish),
+    ]);
+    let executor = FakeExecutor::scripted([("v8.prepare", StepExecutionOutcome::InfraFailed)]);
+
+    let (summary, record) = run(&plan, &executor, 1, CancellationToken::new()).await;
+
+    assert!(matches!(
+        summary.outcome(&StepId::new("v8.test.yaxunit")),
+        Some(StepExecutionOutcome::Skipped { cause })
+            if cause.code == ReasonCode::Dependency
+    ));
+    assert!(matches!(
+        summary.outcome(&StepId::new("v8.test.va")),
+        Some(StepExecutionOutcome::Skipped { cause })
+            if cause.code == ReasonCode::Dependency
+    ));
+    assert_eq!(executor.starts(), ["v8.prepare", "report.publish"]);
+    assert_eq!(record["states"]["v8.test.va"]["state"], "skipped");
+    assert_eq!(summary.exit_code(), AppExitCode::Infra);
+}
+
+#[tokio::test]
+async fn ready_nodes_start_in_stable_ordinal_order_under_concurrency() {
+    let plan = plan(vec![exec("zero"), exec("one"), exec("two"), exec("three")]);
+    let executor = FakeExecutor::default();
+    for id in ["exec.0", "exec.1", "exec.2", "exec.3"] {
+        executor.delay(id, Duration::from_millis(20));
+    }
+
+    let (summary, _) = run(&plan, &executor, 2, CancellationToken::new()).await;
+
+    assert_eq!(executor.starts(), ["exec.0", "exec.1", "exec.2", "exec.3"]);
+    assert_eq!(summary.exit_code(), AppExitCode::Success);
+}
+
+#[tokio::test]
+async fn max_parallel_bounds_active_executions() {
+    let plan = plan(vec![exec("zero"), exec("one"), exec("two"), exec("three")]);
+    let executor = FakeExecutor::default();
+    for id in ["exec.0", "exec.1", "exec.2", "exec.3"] {
+        executor.delay(id, Duration::from_millis(20));
+    }
+
+    run(&plan, &executor, 2, CancellationToken::new()).await;
+
+    assert_eq!(executor.maximum_active(), 2);
+}
+
+#[tokio::test]
+async fn partial_results_are_retained_deterministically() {
+    let plan = plan(vec![
+        built_in(StepKind::Prepare),
+        built_in(StepKind::Yaxunit),
+        built_in(StepKind::Va),
+        built_in(StepKind::ReportPublish),
+    ]);
+    let executor = FakeExecutor::scripted([
+        ("v8.test.yaxunit", StepExecutionOutcome::TestFailed),
+        ("v8.test.va", StepExecutionOutcome::InfraFailed),
+    ]);
+
+    let (summary, _) = run(&plan, &executor, 2, CancellationToken::new()).await;
+
+    assert_eq!(
+        summary.outcome(&StepId::new("v8.test.yaxunit")),
+        Some(&StepExecutionOutcome::TestFailed)
+    );
+    assert_eq!(
+        summary.outcome(&StepId::new("v8.test.va")),
+        Some(&StepExecutionOutcome::InfraFailed)
+    );
+    assert_eq!(
+        summary.outcome(&StepId::new("report.publish")),
+        Some(&StepExecutionOutcome::Succeeded)
+    );
+    assert_eq!(summary.exit_code(), AppExitCode::Infra);
+}
+
+#[tokio::test]
+async fn cancellation_starts_no_new_work_and_awaits_owned_shutdown() {
+    let plan = plan(vec![exec("running"), exec("pending")]);
+    let executor = FakeExecutor::default();
+    executor.delay("exec.0", Duration::from_secs(30));
+    let cancellation = CancellationToken::new();
+    let trigger = cancellation.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        trigger.cancel();
+    });
+
+    let (summary, record) = run(&plan, &executor, 1, cancellation).await;
+
+    assert_eq!(executor.starts(), ["exec.0"]);
+    assert_eq!(executor.active.load(Ordering::SeqCst), 0);
+    assert_eq!(summary.exit_code(), AppExitCode::Cancelled);
+    assert_eq!(record["states"]["exec.0"]["state"], "cancelled");
+    assert_eq!(record["states"]["exec.1"]["state"], "cancelled");
+}
+
+#[tokio::test]
+async fn clean_quiescence_guard_allows_test_retry_to_succeed() {
+    let plan = plan(vec![
+        built_in(StepKind::Prepare),
+        built_in_with_retry(StepKind::Yaxunit, 1),
+    ]);
+    let executor = FakeExecutor::scripted([
+        ("v8.test.yaxunit", StepExecutionOutcome::TestFailed),
+        ("v8.test.yaxunit", StepExecutionOutcome::Succeeded),
+    ]);
+
+    let (summary, _) = run(&plan, &executor, 1, CancellationToken::new()).await;
+
+    assert_eq!(
+        executor.starts(),
+        ["v8.prepare", "v8.test.yaxunit", "v8.test.yaxunit"]
+    );
+    assert_eq!(executor.guard_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(summary.exit_code(), AppExitCode::Success);
+}
+
+#[tokio::test]
+async fn planner_refuses_retry_for_non_test_steps() {
+    let fixture_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/config");
+    let env = TestEnv(BTreeMap::from([
+        (
+            "FILE_SEED".to_owned(),
+            fixture_root.join("base.1CD").to_string_lossy().into_owned(),
+        ),
+        ("FILE_PASSWORD".to_owned(), "test-secret".to_owned()),
+    ]));
+    let mut policy = HostPolicy::deny_all();
+    policy.allowed_env = BTreeSet::from(["FILE_SEED".to_owned(), "FILE_PASSWORD".to_owned()]);
+    let raw = load_config(&fixture_root.join("minimal-file.yaml"), &env).expect("load fixture");
+    let mut config =
+        resolve_config(raw, Selection::default(), &policy).expect("resolve fixture config");
+    config.pipelines.insert(
+        "ci".to_owned(),
+        PipelineConfig {
+            steps: vec![built_in_with_retry(StepKind::Prepare, 1)],
+        },
+    );
+
+    assert!(matches!(
+        Planner::build(&config, "ci"),
+        Err(PlannerError::InvalidRetry { step }) if step == StepId::new("v8.prepare")
+    ));
+}
+
+#[tokio::test]
+async fn fake_orphan_blocks_retry_without_new_materialization() {
+    let plan = plan(vec![
+        built_in(StepKind::Prepare),
+        built_in_with_retry(StepKind::Yaxunit, 1),
+    ]);
+    let executor = FakeExecutor::scripted([
+        ("v8.test.yaxunit", StepExecutionOutcome::TestFailed),
+        ("v8.test.yaxunit", StepExecutionOutcome::Succeeded),
+    ]);
+    executor.block_retry("v8.test.yaxunit");
+
+    let (summary, _) = run(&plan, &executor, 1, CancellationToken::new()).await;
+
+    assert_eq!(executor.starts(), ["v8.prepare", "v8.test.yaxunit"]);
+    assert_eq!(
+        summary.outcome(&StepId::new("v8.test.yaxunit")),
+        Some(&StepExecutionOutcome::InfraFailed)
+    );
+    assert_eq!(summary.exit_code(), AppExitCode::Infra);
+}
+
+#[tokio::test]
+async fn executor_skip_is_persisted_with_its_typed_cause() {
+    let plan = plan(vec![exec("policy-controlled")]);
+    let executor = FakeExecutor::scripted([(
+        "exec.0",
+        StepExecutionOutcome::Skipped {
+            cause: StateReason::new(ReasonCode::Policy, "disabled by host policy"),
+        },
+    )]);
+
+    let (summary, record) = run(&plan, &executor, 1, CancellationToken::new()).await;
+
+    assert!(matches!(
+        summary.outcome(&StepId::new("exec.0")),
+        Some(StepExecutionOutcome::Skipped { cause }) if cause.code == ReasonCode::Policy
+    ));
+    assert_eq!(record["states"]["exec.0"]["state"], "skipped");
+    assert_eq!(record["states"]["exec.0"]["reason"]["code"], "policy");
+}
+
+#[tokio::test]
+async fn cancellation_during_quiescence_does_not_start_a_retry_attempt() {
+    let plan = plan(vec![
+        built_in(StepKind::Prepare),
+        built_in_with_retry(StepKind::Yaxunit, 1),
+    ]);
+    let executor = FakeExecutor::scripted([
+        ("v8.test.yaxunit", StepExecutionOutcome::TestFailed),
+        ("v8.test.yaxunit", StepExecutionOutcome::Succeeded),
+    ]);
+    executor.delay_guard("v8.test.yaxunit", Duration::from_millis(100));
+    let cancellation = CancellationToken::new();
+    let trigger = cancellation.clone();
+    let guard_entered = &executor.guard_entered;
+    let cancellation_future = async move {
+        while !guard_entered.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+        trigger.cancel();
+    };
+    tokio::pin!(cancellation_future);
+    let run_future = run(&plan, &executor, 1, cancellation);
+    let ((summary, _), ()) = tokio::join!(run_future, cancellation_future);
+
+    assert_eq!(executor.starts(), ["v8.prepare", "v8.test.yaxunit"]);
+    assert_eq!(summary.exit_code(), AppExitCode::Cancelled);
+}

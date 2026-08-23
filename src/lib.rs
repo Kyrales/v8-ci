@@ -6,6 +6,7 @@ pub mod planner;
 pub mod process;
 pub mod run_store;
 pub mod runner;
+pub mod scheduler;
 
 use cli::{Cli, Command};
 use domain::AppExitCode;
