@@ -70,7 +70,7 @@ impl<'executor, 'context> ExecStep<'executor, 'context> {
             Ok(output) if output.status == ProcessStatus::Exited(0) => {
                 Ok(CommandOutcome::Succeeded)
             }
-            Ok(_) => Ok(CommandOutcome::InfraFailed),
+            Ok(output) => Err(ExecError::ExitStatus(format!("{:?}", output.status))),
             Err(ExecutorError::Process(crate::process::ProcessError::Cancelled)) => {
                 Ok(CommandOutcome::Cancelled)
             }
@@ -143,6 +143,8 @@ fn windows_reparse(_: &fs::Metadata) -> bool {
 pub enum ExecError {
     #[error("exec path is outside the canonical project or is a reparse point: {0}")]
     DeniedPath(PathBuf),
+    #[error("exec command exited unsuccessfully: {0}")]
+    ExitStatus(String),
     #[error(transparent)]
     Executor(#[from] ExecutorError),
 }

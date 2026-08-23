@@ -21,7 +21,7 @@ use crate::run_store::{ArtifactDestination, ArtifactMetadata, DatabasePayloadKin
 use crate::runner::{
     AssignedCredentials, AssignedInfobase, CommandOutcome, EffectiveConfigBuilder, RunnerClient,
 };
-use crate::scheduler::{StepExecutionOutcome, StoreStepExecutor};
+use crate::scheduler::{FailureReason, StepExecutionOutcome, StoreStepExecutor};
 use crate::steps::exec::ExecStep;
 use crate::steps::make_cf::{CfArtifact, CfBuilder, MakeCfStep, ProjectMatrix};
 use crate::steps::prepare::{PrepareError, PrepareOperations, PrepareRequest, PrepareStep};
@@ -114,16 +114,16 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         cancellation: CancellationToken,
     ) -> StepExecutionOutcome {
         let root = store.root().join("steps/v8-prepare");
-        if std::fs::create_dir_all(&root).is_err() {
-            return StepExecutionOutcome::InfraFailed;
+        if let Err(error) = std::fs::create_dir_all(&root) {
+            return infra(&self.config.redactions, "prepare.root", error);
         }
         let mapped_root = match self.executor.map_path(&root) {
             Ok(path) => path,
-            Err(_) => return StepExecutionOutcome::InfraFailed,
+            Err(error) => return infra(&self.config.redactions, "prepare.map-root", error),
         };
         let mapped_config = match self.executor.map_path(&self.config.project) {
             Ok(path) => path,
-            Err(_) => return StepExecutionOutcome::InfraFailed,
+            Err(error) => return infra(&self.config.redactions, "prepare.map-config", error),
         };
         let close_epf = match self.config.prepare.migration.close_epf.as_ref() {
             Some(SeedLocator::Host(path)) => self.executor.map_path(path).ok(),
@@ -163,7 +163,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                 StepExecutionOutcome::Succeeded
             }
             Err(PrepareError::Cancelled) => StepExecutionOutcome::Cancelled,
-            Err(_) => StepExecutionOutcome::InfraFailed,
+            Err(error) => infra(&self.config.redactions, "prepare.failed", error),
         }
     }
 
@@ -175,7 +175,10 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         cancellation: CancellationToken,
     ) -> StepExecutionOutcome {
         let Some(prepared) = self.prepared.as_ref() else {
-            return StepExecutionOutcome::InfraFailed;
+            return StepExecutionOutcome::infra(
+                "test.precondition",
+                "prepared infobase is unavailable",
+            );
         };
         let safe_id = match (&self.config.infobase, step) {
             (InfobaseConfig::Server(_), TestStep::Yaxunit) => "yaxunit".to_owned(),
@@ -221,26 +224,24 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         let step_root = store.root().join("steps/v8-make-cf");
         let infobase = step_root.join("infobase");
         let database = infobase.join("1Cv8.1CD");
-        if store
-            .allocate_file_infobase(DatabasePayloadKind::StepInfobase, &database)
-            .is_err()
+        if let Err(error) =
+            store.allocate_file_infobase(DatabasePayloadKind::StepInfobase, &database)
         {
-            return StepExecutionOutcome::InfraFailed;
+            return infra(&self.config.redactions, "make-cf.allocate", error);
         }
-        if self
+        if let Err(error) = self
             .seed_operations
             .initialize_empty(&database, cancellation.clone())
             .await
-            .is_err()
         {
             return if cancellation.is_cancelled() {
                 StepExecutionOutcome::Cancelled
             } else {
-                StepExecutionOutcome::InfraFailed
+                infra(&self.config.redactions, "make-cf.initialize", error)
             };
         }
-        if store.verify_file_infobase(&database).is_err() {
-            return StepExecutionOutcome::InfraFailed;
+        if let Err(error) = store.verify_file_infobase(&database) {
+            return infra(&self.config.redactions, "make-cf.verify", error);
         }
         let config = match EffectiveConfigBuilder::for_step(
             self.config.project.clone(),
@@ -251,7 +252,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         .build(self.executor)
         {
             Ok(config) => config,
-            Err(_) => return StepExecutionOutcome::InfraFailed,
+            Err(error) => return infra(&self.config.redactions, "make-cf.effective-config", error),
         };
         let (matrix, ibcmd) = match source_format(self.config) {
             SourceFormat::Designer => (
@@ -261,7 +262,9 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             SourceFormat::Edt => {
                 let ibcmd = match executor_executable(self.config, "V8_CI_IBCMD", "ibcmd") {
                     Ok(executable) => executable,
-                    Err(_) => return StepExecutionOutcome::InfraFailed,
+                    Err(error) => {
+                        return infra(&self.config.redactions, "make-cf.executable", error)
+                    }
                 };
                 (ProjectMatrix::edt(CfBuilder::Ibcmd), ibcmd)
             }
@@ -274,7 +277,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                 self.cf_artifact = Some(artifact);
                 StepExecutionOutcome::Succeeded
             }
-            Err(_) => StepExecutionOutcome::InfraFailed,
+            Err(error) => infra(&self.config.redactions, "make-cf.failed", error),
         }
     }
 
@@ -299,7 +302,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             config.locks.timeout,
         ) {
             Ok(publisher) => publisher,
-            Err(_) => return StepExecutionOutcome::InfraFailed,
+            Err(error) => return infra(&self.config.redactions, "report.configure", error),
         };
         let request = ReportRequest {
             results_root: store.root().to_path_buf(),
@@ -320,10 +323,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                 tokio::time::Instant::now() + config.request_timeout,
             )
             .await;
-        persist_publication(store, "report.publish", &execution, &self.config.redactions)
-            .map_or(StepExecutionOutcome::InfraFailed, |_| {
-                execution.command.into()
-            })
+        finish_publication(store, "report.publish", &execution, &self.config.redactions)
     }
 
     async fn release(
@@ -340,13 +340,17 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             );
         };
         let Some(artifact) = self.cf_artifact.as_ref() else {
-            return StepExecutionOutcome::InfraFailed;
+            return StepExecutionOutcome::infra(
+                "release.artifact",
+                "release CF artifact is unavailable",
+            );
         };
-        let tag =
-            match std::env::var("V8_CI_RELEASE_TAG").or_else(|_| std::env::var("CI_COMMIT_TAG")) {
-                Ok(tag) if !tag.trim().is_empty() => tag,
-                _ => return StepExecutionOutcome::InfraFailed,
-            };
+        let tag = match std::env::var("V8_CI_RELEASE_TAG")
+            .or_else(|_| std::env::var("CI_COMMIT_TAG"))
+        {
+            Ok(tag) if !tag.trim().is_empty() => tag,
+            _ => return StepExecutionOutcome::infra("release.tag", "release tag is unavailable"),
+        };
         let publisher = match GitFlicPublisher::new(
             config.api_url.clone(),
             config.project.clone(),
@@ -354,7 +358,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             config.connect_timeout,
         ) {
             Ok(publisher) => publisher,
-            Err(_) => return StepExecutionOutcome::InfraFailed,
+            Err(error) => return infra(&self.config.redactions, "release.configure", error),
         };
         let request = ReleaseRequest {
             run_root: store.root().to_path_buf(),
@@ -374,15 +378,12 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                 tokio::time::Instant::now() + config.request_timeout,
             )
             .await;
-        persist_publication(
+        finish_publication(
             store,
             "release.publish",
             &execution,
             &self.config.redactions,
         )
-        .map_or(StepExecutionOutcome::InfraFailed, |_| {
-            execution.command.into()
-        })
     }
 
     async fn notify(
@@ -420,10 +421,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                 tokio::time::Instant::now() + config.request_timeout,
             )
             .await;
-        persist_publication(store, "notify.send", &execution, &self.config.redactions)
-            .map_or(StepExecutionOutcome::InfraFailed, |_| {
-                execution.command.into()
-            })
+        finish_publication(store, "notify.send", &execution, &self.config.redactions)
     }
 }
 
@@ -439,15 +437,16 @@ impl StoreStepExecutor for PipelineStepExecutor<'_, '_, '_> {
             return StepExecutionOutcome::Cancelled;
         }
         match node.payload() {
-            StepPayload::Exec(spec) => map_command(
-                ExecStep::new(
+            StepPayload::Exec(spec) => {
+                let result = ExecStep::new(
                     self.executor,
                     project_root(self.config),
                     self.config.redactions.clone(),
                 )
                 .execute(spec, cancellation)
-                .await,
-            ),
+                .await;
+                map_command(result, &self.config.redactions, "exec.failed")
+            }
             StepPayload::BuiltIn { kind, .. } => match kind {
                 StepKind::Prepare => self.prepare(store, cancellation).await,
                 StepKind::Yaxunit => {
@@ -770,12 +769,49 @@ fn process_outcome(
     }
 }
 
-fn map_command<E>(result: Result<CommandOutcome, E>) -> StepExecutionOutcome {
+fn map_command<E: std::fmt::Display>(
+    result: Result<CommandOutcome, E>,
+    redactions: &crate::config::RedactionSet,
+    code: &'static str,
+) -> StepExecutionOutcome {
     match result {
         Ok(CommandOutcome::Succeeded) => StepExecutionOutcome::Succeeded,
         Ok(CommandOutcome::TestFailed) => StepExecutionOutcome::TestFailed,
-        Ok(CommandOutcome::InfraFailed) | Err(_) => StepExecutionOutcome::InfraFailed,
+        Ok(CommandOutcome::InfraFailed) => {
+            StepExecutionOutcome::infra(code, "command reported infrastructure failure")
+        }
+        Err(error) => infra(redactions, code, error),
         Ok(CommandOutcome::Cancelled) => StepExecutionOutcome::Cancelled,
+    }
+}
+
+fn infra(
+    redactions: &crate::config::RedactionSet,
+    code: impl Into<String>,
+    error: impl std::fmt::Display,
+) -> StepExecutionOutcome {
+    StepExecutionOutcome::InfraFailedWithReason {
+        reason: FailureReason::new(code, redactions.redact(&error.to_string())),
+    }
+}
+
+fn finish_publication(
+    store: &mut RunStore,
+    step: &str,
+    execution: &PublishExecution,
+    redactions: &crate::config::RedactionSet,
+) -> StepExecutionOutcome {
+    if let Err(error) = persist_publication(store, step, execution, redactions) {
+        return infra(redactions, "publication.persist", error);
+    }
+    match (&execution.command, &execution.failure) {
+        (CommandOutcome::InfraFailed, Some(reason)) => {
+            infra(redactions, &reason.code, &reason.message)
+        }
+        (CommandOutcome::InfraFailed, None) => {
+            StepExecutionOutcome::infra("publication.required", "required publication failed")
+        }
+        _ => execution.command.into(),
     }
 }
 
@@ -800,7 +836,8 @@ fn persist_publication(
             }
         })?;
         let staged = staging.join("evidence.json");
-        std::fs::write(&staged, &evidence.bytes).map_err(|source| {
+        let evidence = redactions.redact(&String::from_utf8_lossy(&evidence.bytes));
+        std::fs::write(&staged, evidence.as_bytes()).map_err(|source| {
             crate::run_store::RunStoreError::Io {
                 operation: "stage publication evidence",
                 path: staged.clone(),
@@ -858,11 +895,9 @@ fn persist_disabled_publication(
     let execution = PublishExecution {
         command: CommandOutcome::Succeeded,
         publication: Some(publication),
+        failure: None,
     };
-    persist_publication(store, step, &execution, redactions)
-        .map_or(StepExecutionOutcome::InfraFailed, |_| {
-            StepExecutionOutcome::Succeeded
-        })
+    finish_publication(store, step, &execution, redactions)
 }
 
 pub(crate) async fn validate_runtime(
@@ -1221,6 +1256,7 @@ mod tests {
                     },
                 },
             )),
+            failure: None,
         };
 
         assert!(
@@ -1255,6 +1291,42 @@ mod tests {
     }
 
     #[test]
+    fn publication_evidence_is_redacted_before_staging_hash_and_final_write() {
+        let temp = tempfile::tempdir().unwrap();
+        let secret = "evidence-secret";
+        let redactions = RedactionSet::from_secrets([crate::config::SecretString::new(secret)]);
+        let mut store = RunStore::create(temp.path(), redactions.clone()).unwrap();
+        let execution = PublishExecution {
+            command: CommandOutcome::Succeeded,
+            publication: Some(crate::steps::publish::PublishOutcome::Report(
+                ReportPublication::DryRun {
+                    evidence: PublicationEvidence {
+                        file_name: "redacted.json".to_owned(),
+                        bytes: format!("{{\"token\":\"{secret}\"}}").into_bytes(),
+                    },
+                },
+            )),
+            failure: None,
+        };
+
+        persist_publication(&mut store, "report.publish", &execution, &redactions).unwrap();
+
+        let final_bytes =
+            std::fs::read(store.root().join("results/evidence/redacted.json")).unwrap();
+        assert!(!final_bytes
+            .windows(secret.len())
+            .any(|part| part == secret.as_bytes()));
+        assert!(String::from_utf8_lossy(&final_bytes).contains("[REDACTED]"));
+        let journal = std::fs::read_to_string(store.root().join("run.json")).unwrap();
+        assert!(!journal.contains(secret));
+        let record: serde_json::Value = serde_json::from_str(&journal).unwrap();
+        assert_eq!(
+            record["artifacts"]["results/evidence/redacted.json"]["sha256"],
+            format!("{:x}", Sha256::digest(&final_bytes))
+        );
+    }
+
+    #[test]
     fn publication_persistence_hashes_live_shaped_typed_results() {
         let temp = tempfile::tempdir().unwrap();
         let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
@@ -1285,6 +1357,7 @@ mod tests {
                 &PublishExecution {
                     command: CommandOutcome::Succeeded,
                     publication: Some(publication),
+                    failure: None,
                 },
                 &RedactionSet::default(),
             )
@@ -1322,6 +1395,7 @@ mod tests {
                     },
                 },
             )),
+            failure: None,
         };
 
         assert!(persist_publication(
@@ -1335,6 +1409,26 @@ mod tests {
         let record: serde_json::Value =
             serde_json::from_slice(&std::fs::read(store.root().join("run.json")).unwrap()).unwrap();
         assert!(record["artifacts"].as_object().unwrap().is_empty());
+    }
+
+    #[test]
+    fn exec_mapping_keeps_a_redacted_typed_failure_reason() {
+        let redactions =
+            RedactionSet::from_secrets([crate::config::SecretString::new("exec-secret")]);
+        let outcome = map_command(
+            Err::<CommandOutcome, _>(crate::steps::exec::ExecError::DeniedPath(PathBuf::from(
+                "exec-secret/tool",
+            ))),
+            &redactions,
+            "exec.failed",
+        );
+
+        let StepExecutionOutcome::InfraFailedWithReason { reason } = outcome else {
+            panic!("typed infrastructure outcome")
+        };
+        assert_eq!(reason.code, "exec.failed");
+        assert!(reason.message.contains("[REDACTED]"));
+        assert!(!reason.message.contains("exec-secret"));
     }
 
     #[cfg(unix)]
