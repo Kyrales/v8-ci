@@ -7,5 +7,5 @@ infobase:
   user: Admin
   dbms: { kind: postgresql, server: postgres.example, user: postgres, password: "${SERVER_PASSWORD_PG}" }
   databases: { prepare: prep, yaxunit: yax, va: va }
-  locks: { mode: shared, root: locks }
+  locks: { mode: shared, root: . }
 pipelines: { ci: [v8.prepare] }

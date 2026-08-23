@@ -10,8 +10,22 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 pub trait EnvSource: Send + Sync {
-    fn get(&self, name: &str) -> Option<String>;
+    fn get(&self, name: &str) -> Result<Option<String>, EnvError>;
     fn clone_box(&self) -> Box<dyn EnvSource>;
+}
+
+#[derive(Clone, Debug, thiserror::Error)]
+#[error("{message}")]
+pub struct EnvError {
+    message: String,
+}
+
+impl EnvError {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
 }
 
 impl Clone for Box<dyn EnvSource> {
@@ -24,8 +38,8 @@ impl Clone for Box<dyn EnvSource> {
 pub(crate) struct EmptyEnv;
 
 impl EnvSource for EmptyEnv {
-    fn get(&self, _name: &str) -> Option<String> {
-        None
+    fn get(&self, _name: &str) -> Result<Option<String>, EnvError> {
+        Ok(None)
     }
 
     fn clone_box(&self) -> Box<dyn EnvSource> {
@@ -113,7 +127,7 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 // Configuration is built once; keeping the documented enum shape is clearer than boxing one case.
 #[allow(clippy::large_enum_variant)]
@@ -140,7 +154,40 @@ pub enum RawInfobaseConfig {
     },
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+impl Debug for RawInfobaseConfig {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::File { seed, user, .. } => formatter
+                .debug_struct("File")
+                .field("seed", seed)
+                .field("user", user)
+                .field("password", &"[REDACTED]")
+                .finish(),
+            Self::Server {
+                seed,
+                server,
+                user,
+                dbms,
+                cluster_auth,
+                databases,
+                locks,
+                ..
+            } => formatter
+                .debug_struct("Server")
+                .field("seed", seed)
+                .field("server", server)
+                .field("user", user)
+                .field("password", &"[REDACTED]")
+                .field("dbms", dbms)
+                .field("cluster_auth", cluster_auth)
+                .field("databases", databases)
+                .field("locks", locks)
+                .finish(),
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawDbmsConfig {
     pub kind: DbmsKind,
@@ -149,11 +196,33 @@ pub struct RawDbmsConfig {
     pub password: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+impl Debug for RawDbmsConfig {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RawDbmsConfig")
+            .field("kind", &self.kind)
+            .field("server", &self.server)
+            .field("user", &self.user)
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawCredentials {
     pub user: String,
     pub password: String,
+}
+
+impl Debug for RawCredentials {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RawCredentials")
+            .field("user", &self.user)
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -242,15 +311,15 @@ pub struct RawExtendedStep {
     #[serde(default)]
     pub timeout: Option<String>,
     #[serde(default)]
-    pub retry: u8,
+    pub retry: Option<u8>,
     #[serde(default)]
     pub command: Option<String>,
     #[serde(default)]
-    pub args: Vec<String>,
+    pub args: Option<Vec<String>>,
     #[serde(default)]
     pub cwd: Option<String>,
     #[serde(default)]
-    pub env: Vec<String>,
+    pub env: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -286,7 +355,7 @@ pub struct RawAllureConfig {
     pub publish_mode: PublishMode,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawGitFlicConfig {
     pub api_url: String,
@@ -298,7 +367,21 @@ pub struct RawGitFlicConfig {
     pub publish_mode: PublishMode,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+impl Debug for RawGitFlicConfig {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RawGitFlicConfig")
+            .field("api_url", &self.api_url)
+            .field("project", &self.project)
+            .field("token", &"[REDACTED]")
+            .field("connect_timeout", &self.connect_timeout)
+            .field("request_timeout", &self.request_timeout)
+            .field("publish_mode", &self.publish_mode)
+            .finish()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawTelegramConfig {
     pub api_url: String,
@@ -307,6 +390,19 @@ pub struct RawTelegramConfig {
     pub request_timeout: String,
     #[serde(default)]
     pub publish_mode: PublishMode,
+}
+
+impl Debug for RawTelegramConfig {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RawTelegramConfig")
+            .field("api_url", &self.api_url)
+            .field("chat_id", &self.chat_id)
+            .field("token", &"[REDACTED]")
+            .field("request_timeout", &self.request_timeout)
+            .field("publish_mode", &self.publish_mode)
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -388,9 +484,13 @@ impl RedactionSet {
     }
 
     pub fn redact(&self, text: &str) -> String {
-        self.0.iter().fold(text.to_owned(), |redacted, secret| {
-            redacted.replace(secret.expose_secret(), "[REDACTED]")
-        })
+        let mut secrets = self.0.iter().collect::<Vec<_>>();
+        secrets.sort_by_key(|secret| std::cmp::Reverse(secret.expose_secret().len()));
+        secrets
+            .into_iter()
+            .fold(text.to_owned(), |redacted, secret| {
+                redacted.replace(secret.expose_secret(), "[REDACTED]")
+            })
     }
 }
 
@@ -650,8 +750,10 @@ pub enum ConfigError {
     EnvNotAllowed { name: String },
     #[error("required environment variable {name} is missing")]
     MissingEnv { name: String },
-    #[error("interpolation must use the complete form ${{NAME}}: {value}")]
-    InvalidInterpolation { value: String },
+    #[error("cannot access environment variable {name}: {message}")]
+    EnvAccess { name: String, message: String },
+    #[error("{field} interpolation must use the complete form ${{NAME}}")]
+    InvalidInterpolation { field: String },
     #[error("profile {name} does not exist")]
     UnknownProfile { name: String },
     #[error("default pipeline {name} does not exist")]
@@ -660,16 +762,30 @@ pub enum ConfigError {
     MissingInfobase,
     #[error("mount source {path} is outside allowed roots")]
     MountDenied { path: PathBuf },
+    #[error("configured {category} {path} cannot be resolved: {message}")]
+    PolicyPathUnavailable {
+        category: String,
+        path: PathBuf,
+        message: String,
+    },
+    #[error("requested {category} {path} cannot be resolved: {message}")]
+    HostPathUnavailable {
+        category: String,
+        path: PathBuf,
+        message: String,
+    },
     #[error("image path must be an absolute POSIX path: {path}")]
     InvalidImagePath { path: String },
-    #[error("image-scoped seed requires the Docker executor")]
-    ImageSeedWithLocalExecutor,
+    #[error("image-scoped locator requires the Docker executor")]
+    ImageLocatorWithLocalExecutor,
     #[error("server infobase requires a seed")]
     ServerSeedRequired,
     #[error("server infobase seed must be a .dt dump")]
     ServerSeedMustBeDump,
     #[error("retry is allowed only for test step {step}")]
     InvalidRetry { step: String },
+    #[error("step {step} has invalid fields: {fields:?}")]
+    InvalidStepFields { step: String, fields: Vec<String> },
     #[error("publication {integration} is not trusted")]
     UntrustedPublication { integration: String },
     #[error("shared lock root {root} is not administratively approved")]
@@ -685,8 +801,12 @@ pub enum ConfigError {
     InvalidGraphInput { step: String, required: String },
     #[error("invalid duration {value}")]
     InvalidDuration { value: String },
-    #[error("invalid URL {value}")]
-    InvalidUrl { value: String },
+    #[error("invalid URL in {field}")]
+    InvalidUrl { field: String },
+    #[error("invalid {integration} endpoint: {reason}")]
+    InvalidIntegrationEndpoint { integration: String, reason: String },
+    #[error("invalid trusted endpoint origin: {reason}")]
+    InvalidTrustedEndpoint { reason: String },
     #[error("host seed {path} cannot be resolved: {message}")]
     InvalidHostSeed { path: PathBuf, message: String },
     #[error("runtime validation was cancelled")]

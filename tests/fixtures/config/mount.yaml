@@ -3,7 +3,7 @@ executor:
   type: docker
   image: ${V8_CI_IMAGE}
   mounts:
-    - source: ../../outside
+    - source: ../../../
       target: /workspace/outside
 infobase: { type: file }
 pipelines: { ci: [v8.prepare] }

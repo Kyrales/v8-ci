@@ -2,15 +2,19 @@ use async_trait::async_trait;
 use camino::Utf8Path;
 use semver::Version;
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(unix)]
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 use v8_ci::config::{
     load_config, parse_seed, resolve_config, validate_runtime, validate_static, ConfigError,
-    DbmsKind, DockerExecutorConfig, EnvSource, ExecutorConfig, HostPolicy, InfobaseConfig,
-    InfobaseSource, PublishMode, RuntimeProbe, RuntimeVersion, SecretString, SeedScope, Selection,
-    ServerInfobaseConfig, StepKind, StepSpec,
+    DbmsKind, DockerExecutorConfig, EnvError, EnvSource, ExecutorConfig, HostPolicy,
+    InfobaseConfig, InfobaseSource, PublishMode, RawCredentials, RawDbmsConfig, RawGitFlicConfig,
+    RawInfobaseConfig, RawTelegramConfig, RuntimeProbe, RuntimeVersion, SecretString, SeedScope,
+    Selection, ServerInfobaseConfig, StepKind, StepSpec,
 };
 
 #[derive(Clone, Default)]
@@ -36,12 +40,12 @@ impl TestEnv {
 }
 
 impl EnvSource for TestEnv {
-    fn get(&self, name: &str) -> Option<String> {
+    fn get(&self, name: &str) -> Result<Option<String>, EnvError> {
         self.reads
             .lock()
             .expect("read trace lock")
             .push(name.to_owned());
-        self.values.get(name).cloned()
+        Ok(self.values.get(name).cloned())
     }
 
     fn clone_box(&self) -> Box<dyn EnvSource> {
@@ -150,6 +154,69 @@ fn resolves_short_and_extended_steps_and_redacts_secrets() {
 }
 
 #[test]
+fn redaction_replaces_prefix_overlapping_secrets_longest_first() {
+    let env = TestEnv::new(&[
+        (
+            "SERVER_SEED",
+            fixture("base.dt").to_str().expect("utf-8 path"),
+        ),
+        ("V8_CI_IMAGE", "registry.example/v8-ci@sha256:1234"),
+        ("SERVER_PASSWORD_1C", "token"),
+        ("SERVER_PASSWORD_PG", "token-secret"),
+        ("CLUSTER_PASSWORD_1C", "cluster-secret"),
+    ]);
+    let raw = load_config(&fixture("server.yaml"), &env).expect("load fixture");
+    let cfg = resolve_config(raw, Selection::default(), &policy()).expect("resolve fixture");
+
+    assert_eq!(
+        cfg.redactions.redact("token-secret and token"),
+        "[REDACTED] and [REDACTED]"
+    );
+}
+
+#[test]
+fn nested_raw_secret_dtos_and_malformed_secret_errors_are_redacted() {
+    let credentials: RawCredentials =
+        serde_yaml::from_str("user: admin\npassword: literal-password\n").expect("credentials");
+    let dbms: RawDbmsConfig = serde_yaml::from_str(
+        "kind: postgresql\nserver: localhost\nuser: postgres\npassword: db-password\n",
+    )
+    .expect("dbms");
+    let gitflic: RawGitFlicConfig = serde_yaml::from_str(
+        "api_url: https://gitflic.example\nproject: group/project\ntoken: git-token\nconnect_timeout: 5s\nrequest_timeout: 30s\n",
+    )
+    .expect("gitflic");
+    let telegram: RawTelegramConfig = serde_yaml::from_str(
+        "api_url: https://api.telegram.example\nchat_id: chat\ntoken: telegram-token\nrequest_timeout: 30s\n",
+    )
+    .expect("telegram");
+    let infobase: RawInfobaseConfig =
+        serde_yaml::from_str("type: file\nuser: user\npassword: infobase-password\n")
+            .expect("infobase");
+    for (debug, secret) in [
+        (format!("{credentials:?}"), "literal-password"),
+        (format!("{dbms:?}"), "db-password"),
+        (format!("{gitflic:?}"), "git-token"),
+        (format!("{telegram:?}"), "telegram-token"),
+        (format!("{infobase:?}"), "infobase-password"),
+    ] {
+        assert!(!debug.contains(secret), "nested DTO leaked {secret}");
+        assert!(debug.contains("[REDACTED]"));
+    }
+
+    let raw: v8_ci::config::RawConfig = serde_yaml::from_str(
+        "version: 1\ninfobase:\n  type: file\n  password: literal-${BROKEN}-password\npipelines:\n  ci: [v8.prepare]\n",
+    )
+    .expect("raw config");
+    let error = resolve_config(raw, Selection::default(), &HostPolicy::deny_all())
+        .expect_err("malformed secret interpolation must fail");
+    let diagnostic = error.to_string();
+    assert!(matches!(error, ConfigError::InvalidInterpolation { .. }));
+    assert!(diagnostic.contains("password"));
+    assert!(!diagnostic.contains("literal-${BROKEN}-password"));
+}
+
+#[test]
 fn raw_yaml_round_trips_every_dto_group() {
     let env = env_for_fixtures();
     let raw = load_config(&fixture("integrations.yaml"), &env).expect("load fixture");
@@ -237,6 +304,39 @@ fn interpolation_is_full_form_policy_gated_and_lazy() {
     ));
 }
 
+#[derive(Clone)]
+struct AccessErrorEnv;
+
+impl EnvSource for AccessErrorEnv {
+    fn get(&self, _name: &str) -> Result<Option<String>, EnvError> {
+        Err(EnvError::new("environment backend unavailable"))
+    }
+
+    fn clone_box(&self) -> Box<dyn EnvSource> {
+        Box::new(self.clone())
+    }
+}
+
+#[test]
+fn environment_backend_access_error_is_distinct_from_missing() {
+    let raw: v8_ci::config::RawConfig = serde_yaml::from_str(
+        "version: 1\ninfobase:\n  type: file\n  password: ${PASSWORD}\npipelines: { ci: [v8.prepare] }\n",
+    )
+    .expect("environment config");
+    let yaml = serde_yaml::to_string(&raw).expect("serialize environment config");
+    let path = std::env::temp_dir().join(format!("v8-ci-env-{}.yaml", std::process::id()));
+    std::fs::write(&path, yaml).expect("write environment config");
+    let loaded = load_config(&path, &AccessErrorEnv).expect("load environment config");
+    std::fs::remove_file(path).expect("remove environment config");
+    let mut host_policy = HostPolicy::deny_all();
+    host_policy.allowed_env.insert("PASSWORD".to_owned());
+
+    assert!(matches!(
+        resolve_config(loaded, Selection::default(), &host_policy),
+        Err(ConfigError::EnvAccess { ref name, .. }) if name == "PASSWORD"
+    ));
+}
+
 #[test]
 fn repository_mount_must_be_allowed_by_host_policy() {
     let env = env_for_fixtures();
@@ -244,6 +344,97 @@ fn repository_mount_must_be_allowed_by_host_policy() {
     let error = resolve_config(raw, Selection::default(), &policy())
         .expect_err("mount outside allowed root must fail");
     assert!(matches!(error, ConfigError::MountDenied { .. }));
+}
+
+#[test]
+fn mount_and_shared_lock_use_canonical_filesystem_identity() {
+    let mount_raw: v8_ci::config::RawConfig = serde_yaml::from_str(
+        "version: 1\nexecutor:\n  type: docker\n  image: image\n  mounts:\n    - source: .\n      target: /workspace\ninfobase: { type: file }\npipelines: { ci: [v8.prepare] }\n",
+    )
+    .expect("mount config");
+    let mut mount_policy = HostPolicy::deny_all();
+    mount_policy.mount_roots = vec![std::env::current_dir()
+        .expect("current directory")
+        .join(".")];
+    let mount_cfg = resolve_config(mount_raw, Selection::default(), &mount_policy)
+        .expect("canonical mount equality");
+    let ExecutorConfig::Docker(docker) = mount_cfg.executor else {
+        panic!("expected Docker executor");
+    };
+    assert_eq!(
+        docker.mounts[0].source,
+        std::env::current_dir()
+            .expect("current directory")
+            .canonicalize()
+            .expect("canonical current directory")
+    );
+
+    let lock_raw: v8_ci::config::RawConfig = serde_yaml::from_str(
+        "version: 1\ninfobase: { type: file }\npipelines: { ci: [v8.prepare] }\nallure:\n  service_url: https://allure.example\n  project_id: project\n  request_timeout: 30s\n  locks: { mode: shared, root: . }\n",
+    )
+    .expect("lock config");
+    let mut lock_policy = HostPolicy::deny_all();
+    lock_policy
+        .trusted_endpoint_origins
+        .insert(Url::parse("https://allure.example").expect("trusted origin"));
+    lock_policy.approved_shared_lock_roots.insert(
+        std::env::current_dir()
+            .expect("current directory")
+            .join("."),
+    );
+    let lock_cfg = resolve_config(lock_raw, Selection::default(), &lock_policy)
+        .expect("canonical lock equality");
+    assert_eq!(
+        lock_cfg.allure.expect("allure").locks.root,
+        std::env::current_dir()
+            .expect("current directory")
+            .canonicalize()
+            .expect("canonical current directory")
+    );
+}
+
+#[test]
+fn missing_configured_policy_root_is_a_typed_error() {
+    let raw: v8_ci::config::RawConfig = serde_yaml::from_str(
+        "version: 1\nexecutor:\n  type: docker\n  image: image\n  mounts:\n    - source: .\n      target: /workspace\ninfobase: { type: file }\npipelines: { ci: [v8.prepare] }\n",
+    )
+    .expect("mount config");
+    let missing = std::env::current_dir()
+        .expect("current directory")
+        .join("missing-policy-root");
+    let mut host_policy = HostPolicy::deny_all();
+    host_policy.mount_roots.push(missing.clone());
+
+    assert!(matches!(
+        resolve_config(raw, Selection::default(), &host_policy),
+        Err(ConfigError::PolicyPathUnavailable { ref path, .. }) if path == &missing
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn mount_symlink_cannot_escape_approved_root() {
+    use std::os::unix::fs::symlink;
+
+    let base = std::env::temp_dir().join(format!("v8-ci-policy-{}", std::process::id()));
+    let approved = base.join("approved");
+    let outside = base.join("outside");
+    let link = approved.join("escape");
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&approved).expect("approved root");
+    fs::create_dir_all(&outside).expect("outside root");
+    symlink(&outside, &link).expect("escape symlink");
+    let yaml = format!(
+        "version: 1\nexecutor:\n  type: docker\n  image: image\n  mounts:\n    - source: {}\n      target: /workspace\ninfobase: {{ type: file }}\npipelines: {{ ci: [v8.prepare] }}\n",
+        link.display()
+    );
+    let raw = serde_yaml::from_str(&yaml).expect("mount config");
+    let mut host_policy = HostPolicy::deny_all();
+    host_policy.mount_roots.push(approved);
+
+    let result = resolve_config(raw, Selection::default(), &host_policy);
+    fs::remove_dir_all(base).expect("remove test tree");
+    assert!(matches!(result, Err(ConfigError::MountDenied { .. })));
 }
 
 #[test]
@@ -263,13 +454,13 @@ fn accepts_only_absolute_image_seed_and_rejects_it_for_local_executor() {
     let raw = load_config(&fixture("image-local.yaml"), &env).expect("load fixture");
     assert!(matches!(
         resolve_config(raw, Selection::default(), &HostPolicy::deny_all()),
-        Err(ConfigError::ImageSeedWithLocalExecutor)
+        Err(ConfigError::ImageLocatorWithLocalExecutor)
     ));
 
     let raw = load_config(&fixture("image-epf-local.yaml"), &env).expect("load fixture");
     assert!(matches!(
         resolve_config(raw, Selection::default(), &HostPolicy::deny_all()),
-        Err(ConfigError::ImageSeedWithLocalExecutor)
+        Err(ConfigError::ImageLocatorWithLocalExecutor)
     ));
 }
 
@@ -290,6 +481,68 @@ fn rejects_live_publication_without_trusted_origin_or_pipeline() {
     assert!(matches!(
         resolve_config(raw, Selection::default(), &untrusted_origin),
         Err(ConfigError::UntrustedPublication { .. })
+    ));
+}
+
+#[test]
+fn integrations_require_credential_free_fragment_free_https_origins() {
+    for invalid_url in [
+        "mailto:allure@example.com",
+        "http://allure.example",
+        "https://user:password@allure.example",
+        "https://allure.example/results#fragment",
+    ] {
+        let yaml = format!(
+            "version: 1\ninfobase: {{ type: file }}\npipelines: {{ ci: [v8.prepare] }}\nallure:\n  service_url: {invalid_url}\n  project_id: project\n  request_timeout: 30s\n  locks: {{ mode: local, root: . }}\n"
+        );
+        let raw = serde_yaml::from_str(&yaml).expect("integration config");
+        let mut host_policy = HostPolicy::deny_all();
+        host_policy
+            .trusted_endpoint_origins
+            .insert(Url::parse(invalid_url).expect("parse invalid trust case"));
+        assert!(
+            resolve_config(raw, Selection::default(), &host_policy).is_err(),
+            "accepted invalid integration URL {invalid_url}"
+        );
+    }
+
+    let yaml = "version: 1\ninfobase: { type: file }\npipelines: { ci: [v8.prepare] }\nallure:\n  service_url: https://allure.example:443/results\n  project_id: project\n  request_timeout: 30s\n  locks: { mode: local, root: . }\n";
+    let raw = serde_yaml::from_str(yaml).expect("integration config");
+    let mut host_policy = HostPolicy::deny_all();
+    host_policy
+        .trusted_endpoint_origins
+        .insert(Url::parse("https://allure.example").expect("trusted origin"));
+    resolve_config(raw, Selection::default(), &host_policy)
+        .expect("default HTTPS port must be origin-equivalent");
+
+    let raw = serde_yaml::from_str(yaml).expect("integration config");
+    let mut invalid_trust_policy = HostPolicy::deny_all();
+    invalid_trust_policy
+        .trusted_endpoint_origins
+        .insert(Url::parse("https://user:password@allure.example").expect("invalid trusted URL"));
+    assert!(
+        resolve_config(raw, Selection::default(), &invalid_trust_policy).is_err(),
+        "accepted credentials in a trusted URL"
+    );
+
+    let raw = serde_yaml::from_str(yaml).expect("integration config");
+    let mut port_mismatch = HostPolicy::deny_all();
+    port_mismatch
+        .trusted_endpoint_origins
+        .insert(Url::parse("https://allure.example:444").expect("trusted origin"));
+    assert!(matches!(
+        resolve_config(raw, Selection::default(), &port_mismatch),
+        Err(ConfigError::UntrustedPublication { .. })
+    ));
+
+    let raw = serde_yaml::from_str(yaml).expect("integration config");
+    let mut scheme_mismatch = HostPolicy::deny_all();
+    scheme_mismatch
+        .trusted_endpoint_origins
+        .insert(Url::parse("http://allure.example").expect("trusted origin"));
+    assert!(matches!(
+        resolve_config(raw, Selection::default(), &scheme_mismatch),
+        Err(ConfigError::InvalidTrustedEndpoint { .. })
     ));
 }
 
@@ -318,6 +571,31 @@ fn named_schema_and_policy_errors_are_preserved() {
                 | ("lock", ConfigError::UnapprovedSharedLockRoot { .. })
         );
         assert!(matched, "unexpected error for {fixture_name}");
+    }
+}
+
+#[test]
+fn extended_steps_reject_fields_from_the_other_step_kind() {
+    let cases = [
+        ("exec", "retry: 1", "retry"),
+        ("v8.prepare", "command: tool", "command"),
+        ("v8.prepare", "args: [one]", "args"),
+        ("v8.prepare", "cwd: work", "cwd"),
+        ("v8.prepare", "env: [TOKEN]", "env"),
+    ];
+    for (step, field_yaml, expected_field) in cases {
+        let yaml = format!(
+            "version: 1\ninfobase: {{ type: file }}\npipelines:\n  ci:\n    - step: {step}\n      {field_yaml}\n{}",
+            if step == "exec" { "      command: tool\n" } else { "" }
+        );
+        let raw = serde_yaml::from_str(&yaml).expect("step config");
+        let error = resolve_config(raw, Selection::default(), &HostPolicy::deny_all())
+            .expect_err("invalid field combination must fail");
+        assert!(matches!(
+            error,
+            ConfigError::InvalidStepFields { ref fields, .. }
+                if fields == &[expected_field.to_owned()]
+        ));
     }
 }
 
@@ -444,4 +722,67 @@ async fn runtime_validation_honors_pre_cancelled_token() {
         Err(ConfigError::Cancelled)
     ));
     assert!(probe.calls().is_empty());
+}
+
+struct PendingProbe {
+    started: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl RuntimeProbe for PendingProbe {
+    async fn runner_version(
+        &self,
+        _executor: &ExecutorConfig,
+        _cancellation: CancellationToken,
+    ) -> Result<RuntimeVersion, ConfigError> {
+        self.started.store(true, Ordering::SeqCst);
+        std::future::pending().await
+    }
+
+    async fn server_ref_exists(
+        &self,
+        _config: &ServerInfobaseConfig,
+        _reference: &str,
+        _cancellation: CancellationToken,
+    ) -> Result<bool, ConfigError> {
+        std::future::pending().await
+    }
+
+    async fn image_path_exists(
+        &self,
+        _executor: &DockerExecutorConfig,
+        _path: &Utf8Path,
+        _cancellation: CancellationToken,
+    ) -> Result<bool, ConfigError> {
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn runtime_validation_cancels_a_non_cooperative_pending_probe() {
+    let started = Arc::new(AtomicBool::new(false));
+    let probe = PendingProbe {
+        started: Arc::clone(&started),
+    };
+    let cancellation = CancellationToken::new();
+    let task_cancellation = cancellation.clone();
+    let task = tokio::spawn(async move {
+        validate_runtime(&resolved("minimal-file.yaml"), &probe, task_cancellation).await
+    });
+    while !started.load(Ordering::SeqCst) {
+        tokio::task::yield_now().await;
+    }
+
+    cancellation.cancel();
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    if !task.is_finished() {
+        task.abort();
+        panic!("validation remained blocked on a non-cooperative probe");
+    }
+    assert!(matches!(
+        task.await.expect("validation task joins"),
+        Err(ConfigError::Cancelled)
+    ));
 }

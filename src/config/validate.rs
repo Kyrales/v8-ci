@@ -68,7 +68,7 @@ pub fn resolve_config(
             Some(SeedLocator::Image(_))
         )
     {
-        return Err(ConfigError::ImageSeedWithLocalExecutor);
+        return Err(ConfigError::ImageLocatorWithLocalExecutor);
     }
     let pipelines = raw
         .pipelines
@@ -149,6 +149,7 @@ fn resolve_executor(
             env: names,
             mounts,
         }) => {
+            let allowed_roots = canonicalize_policy_paths(&policy.mount_roots, "mount root")?;
             let mounts = mounts
                 .iter()
                 .map(|mount| {
@@ -157,12 +158,11 @@ fn resolve_executor(
                             path: mount.target.to_string(),
                         });
                     }
-                    let source = resolve_path(source_dir, &mount.source);
-                    let allowed = policy
-                        .mount_roots
-                        .iter()
-                        .map(|root| normalize_path(root))
-                        .any(|root| source.starts_with(root));
+                    let source = canonicalize_requested_path(
+                        &resolve_path(source_dir, &mount.source),
+                        "mount source",
+                    )?;
+                    let allowed = allowed_roots.iter().any(|root| source.starts_with(root));
                     if !allowed {
                         return Err(ConfigError::MountDenied { path: source });
                     }
@@ -195,6 +195,10 @@ fn resolve_allowed_env(
         .map(|name| {
             let value = env
                 .get(name)
+                .map_err(|error| ConfigError::EnvAccess {
+                    name: name.clone(),
+                    message: error.to_string(),
+                })?
                 .ok_or_else(|| ConfigError::MissingEnv { name: name.clone() })?;
             let secret = SecretString::new(value);
             redactions.insert(secret.clone());
@@ -230,7 +234,9 @@ fn resolve_infobase(
                     .transpose()?,
                 password: password
                     .as_ref()
-                    .map(|value| resolve_secret(value, env, policy, redactions))
+                    .map(|value| {
+                        resolve_secret(value, "infobase.password", env, policy, redactions)
+                    })
                     .transpose()?,
             }))
         }
@@ -255,20 +261,34 @@ fn resolve_infobase(
                 user: interpolate(user, env, policy)?,
                 password: password
                     .as_ref()
-                    .map(|value| resolve_secret(value, env, policy, redactions))
+                    .map(|value| {
+                        resolve_secret(value, "infobase.password", env, policy, redactions)
+                    })
                     .transpose()?,
                 dbms: DbmsConfig {
                     kind: dbms.kind,
                     server: interpolate(&dbms.server, env, policy)?,
                     user: interpolate(&dbms.user, env, policy)?,
-                    password: resolve_secret(&dbms.password, env, policy, redactions)?,
+                    password: resolve_secret(
+                        &dbms.password,
+                        "infobase.dbms.password",
+                        env,
+                        policy,
+                        redactions,
+                    )?,
                 },
                 cluster_auth: cluster_auth
                     .as_ref()
                     .map(|auth| {
                         Ok(Credentials {
                             user: interpolate(&auth.user, env, policy)?,
-                            password: resolve_secret(&auth.password, env, policy, redactions)?,
+                            password: resolve_secret(
+                                &auth.password,
+                                "infobase.cluster_auth.password",
+                                env,
+                                policy,
+                                redactions,
+                            )?,
                         })
                     })
                     .transpose()?,
@@ -289,7 +309,7 @@ fn reject_local_image_seed(
             | InfobaseSource::DumpDt(SeedLocator::Image(_))
     );
     if image_seed && matches!(executor, ExecutorConfig::Local(_)) {
-        Err(ConfigError::ImageSeedWithLocalExecutor)
+        Err(ConfigError::ImageLocatorWithLocalExecutor)
     } else {
         Ok(())
     }
@@ -337,6 +357,12 @@ fn resolve_pipeline(
                 retry: 0,
             }),
             RawStepSpec::Extended(spec) if spec.step == "exec" => {
+                if spec.retry.is_some() {
+                    return Err(ConfigError::InvalidStepFields {
+                        step: spec.step.clone(),
+                        fields: vec!["retry".to_owned()],
+                    });
+                }
                 let command = spec
                     .command
                     .as_ref()
@@ -346,9 +372,9 @@ fn resolve_pipeline(
                 resolve_exec(
                     &RawExecSpec {
                         command: command.clone(),
-                        args: spec.args.clone(),
+                        args: spec.args.clone().unwrap_or_default(),
                         cwd: spec.cwd.clone(),
-                        env: spec.env.clone(),
+                        env: spec.env.clone().unwrap_or_default(),
                         timeout: spec.timeout.clone(),
                     },
                     source_dir,
@@ -359,8 +385,25 @@ fn resolve_pipeline(
                 .map(StepSpec::Exec)
             }
             RawStepSpec::Extended(spec) => {
+                let invalid_fields = [
+                    (spec.command.is_some(), "command"),
+                    (spec.args.is_some(), "args"),
+                    (spec.cwd.is_some(), "cwd"),
+                    (spec.env.is_some(), "env"),
+                ]
+                .into_iter()
+                .filter(|(present, _)| *present)
+                .map(|(_, field)| field.to_owned())
+                .collect::<Vec<_>>();
+                if !invalid_fields.is_empty() {
+                    return Err(ConfigError::InvalidStepFields {
+                        step: spec.step.clone(),
+                        fields: invalid_fields,
+                    });
+                }
                 let step = parse_step(&spec.step)?;
-                if spec.retry > 0 && !step.is_test() {
+                let retry = spec.retry.unwrap_or_default();
+                if retry > 0 && !step.is_test() {
                     return Err(ConfigError::InvalidRetry {
                         step: spec.step.clone(),
                     });
@@ -372,7 +415,7 @@ fn resolve_pipeline(
                         .as_ref()
                         .map(|value| parse_duration(value))
                         .transpose()?,
-                    retry: spec.retry,
+                    retry,
                 })
             }
         })
@@ -416,7 +459,10 @@ fn resolve_allure(
     policy: &HostPolicy,
     _redactions: &mut RedactionSet,
 ) -> Result<AllureConfig, ConfigError> {
-    let service_url = parse_url(&interpolate(&raw.service_url, env, policy)?)?;
+    let service_url = parse_url(
+        &interpolate(&raw.service_url, env, policy)?,
+        "allure.service_url",
+    )?;
     validate_publication("allure", &service_url, raw.publish_mode, policy)?;
     Ok(AllureConfig {
         service_url,
@@ -433,12 +479,12 @@ fn resolve_gitflic(
     policy: &HostPolicy,
     redactions: &mut RedactionSet,
 ) -> Result<GitFlicConfig, ConfigError> {
-    let api_url = parse_url(&interpolate(&raw.api_url, env, policy)?)?;
+    let api_url = parse_url(&interpolate(&raw.api_url, env, policy)?, "gitflic.api_url")?;
     validate_publication("gitflic", &api_url, raw.publish_mode, policy)?;
     Ok(GitFlicConfig {
         api_url,
         project: interpolate(&raw.project, env, policy)?,
-        token: resolve_secret(&raw.token, env, policy, redactions)?,
+        token: resolve_secret(&raw.token, "gitflic.token", env, policy, redactions)?,
         connect_timeout: parse_duration(&raw.connect_timeout)?,
         request_timeout: parse_duration(&raw.request_timeout)?,
         publish_mode: raw.publish_mode,
@@ -451,12 +497,12 @@ fn resolve_telegram(
     policy: &HostPolicy,
     redactions: &mut RedactionSet,
 ) -> Result<TelegramConfig, ConfigError> {
-    let api_url = parse_url(&interpolate(&raw.api_url, env, policy)?)?;
+    let api_url = parse_url(&interpolate(&raw.api_url, env, policy)?, "telegram.api_url")?;
     validate_publication("telegram", &api_url, raw.publish_mode, policy)?;
     Ok(TelegramConfig {
         api_url,
         chat_id: interpolate(&raw.chat_id, env, policy)?,
-        token: resolve_secret(&raw.token, env, policy, redactions)?,
+        token: resolve_secret(&raw.token, "telegram.token", env, policy, redactions)?,
         request_timeout: parse_duration(&raw.request_timeout)?,
         publish_mode: raw.publish_mode,
     })
@@ -468,11 +514,20 @@ fn validate_publication(
     mode: PublishMode,
     policy: &HostPolicy,
 ) -> Result<(), ConfigError> {
-    let origin = url.origin().ascii_serialization();
-    let trusted_origin = policy
+    let origin = https_origin(url).map_err(|reason| ConfigError::InvalidIntegrationEndpoint {
+        integration: integration.to_owned(),
+        reason: reason.to_owned(),
+    })?;
+    let trusted_origins = policy
         .trusted_endpoint_origins
         .iter()
-        .any(|trusted| trusted.origin().ascii_serialization() == origin);
+        .map(|trusted| {
+            https_origin(trusted).map_err(|reason| ConfigError::InvalidTrustedEndpoint {
+                reason: reason.to_owned(),
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let trusted_origin = trusted_origins.iter().any(|trusted| trusted == &origin);
     if !trusted_origin || (mode == PublishMode::Live && !policy.trusted_pipeline) {
         return Err(ConfigError::UntrustedPublication {
             integration: integration.to_owned(),
@@ -481,22 +536,47 @@ fn validate_publication(
     Ok(())
 }
 
+fn https_origin(url: &Url) -> Result<(&str, &str, u16), &'static str> {
+    if url.scheme() != "https" {
+        return Err("scheme must be HTTPS");
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("credentials are not allowed");
+    }
+    if url.fragment().is_some() {
+        return Err("fragments are not allowed");
+    }
+    let host = url.host_str().ok_or("host is required")?;
+    let port = url
+        .port_or_known_default()
+        .ok_or("effective port is required")?;
+    Ok((url.scheme(), host, port))
+}
+
 fn resolve_lock(
     raw: &RawLockConfig,
     source_dir: &Path,
     env: &dyn EnvSource,
     policy: &HostPolicy,
 ) -> Result<LockConfig, ConfigError> {
-    let root = resolve_path(source_dir, &interpolate(&raw.root, env, policy)?);
-    if raw.mode == LockMode::Shared
-        && !policy
-            .approved_shared_lock_roots
-            .iter()
-            .map(|path| normalize_path(path))
-            .any(|approved| approved == root)
-    {
-        return Err(ConfigError::UnapprovedSharedLockRoot { root });
-    }
+    let requested_root = resolve_path(source_dir, &interpolate(&raw.root, env, policy)?);
+    let root = if raw.mode == LockMode::Shared {
+        let approved_roots = canonicalize_policy_paths(
+            &policy
+                .approved_shared_lock_roots
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>(),
+            "shared lock root",
+        )?;
+        let root = canonicalize_requested_path(&requested_root, "shared lock root")?;
+        if !approved_roots.iter().any(|approved| approved == &root) {
+            return Err(ConfigError::UnapprovedSharedLockRoot { root });
+        }
+        root
+    } else {
+        requested_root
+    };
     Ok(LockConfig {
         mode: raw.mode,
         root,
@@ -524,12 +604,21 @@ fn interpolate(
     env: &dyn EnvSource,
     policy: &HostPolicy,
 ) -> Result<String, ConfigError> {
+    interpolate_field(value, "configuration value", env, policy)
+}
+
+fn interpolate_field(
+    value: &str,
+    field: &str,
+    env: &dyn EnvSource,
+    policy: &HostPolicy,
+) -> Result<String, ConfigError> {
     if !value.contains("${") {
         return Ok(value.to_owned());
     }
     if !(value.starts_with("${") && value.ends_with('}') && value.matches("${").count() == 1) {
         return Err(ConfigError::InvalidInterpolation {
-            value: value.to_owned(),
+            field: field.to_owned(),
         });
     }
     let name = &value[2..value.len() - 1];
@@ -540,7 +629,7 @@ fn interpolate(
         && !name.starts_with(|character: char| character.is_ascii_digit());
     if !valid_name {
         return Err(ConfigError::InvalidInterpolation {
-            value: value.to_owned(),
+            field: field.to_owned(),
         });
     }
     if !policy.allowed_env.contains(name) {
@@ -548,18 +637,24 @@ fn interpolate(
             name: name.to_owned(),
         });
     }
-    env.get(name).ok_or_else(|| ConfigError::MissingEnv {
-        name: name.to_owned(),
-    })
+    env.get(name)
+        .map_err(|error| ConfigError::EnvAccess {
+            name: name.to_owned(),
+            message: error.to_string(),
+        })?
+        .ok_or_else(|| ConfigError::MissingEnv {
+            name: name.to_owned(),
+        })
 }
 
 fn resolve_secret(
     value: &str,
+    field: &str,
     env: &dyn EnvSource,
     policy: &HostPolicy,
     redactions: &mut RedactionSet,
 ) -> Result<SecretString, ConfigError> {
-    let secret = SecretString::new(interpolate(value, env, policy)?);
+    let secret = SecretString::new(interpolate_field(value, field, env, policy)?);
     redactions.insert(secret.clone());
     Ok(secret)
 }
@@ -652,9 +747,9 @@ fn parse_duration(value: &str) -> Result<Duration, ConfigError> {
         })
 }
 
-fn parse_url(value: &str) -> Result<Url, ConfigError> {
+fn parse_url(value: &str, field: &str) -> Result<Url, ConfigError> {
     Url::parse(value).map_err(|_| ConfigError::InvalidUrl {
-        value: value.to_owned(),
+        field: field.to_owned(),
     })
 }
 
@@ -704,6 +799,38 @@ fn normalize_path(path: &Path) -> PathBuf {
     normalized
 }
 
+fn canonicalize_policy_paths(
+    paths: &[PathBuf],
+    category: &str,
+) -> Result<Vec<PathBuf>, ConfigError> {
+    paths
+        .iter()
+        .map(|path| {
+            canonicalize_path(path).map_err(|error| ConfigError::PolicyPathUnavailable {
+                category: category.to_owned(),
+                path: path.clone(),
+                message: error.to_string(),
+            })
+        })
+        .collect()
+}
+
+fn canonicalize_requested_path(path: &Path, category: &str) -> Result<PathBuf, ConfigError> {
+    canonicalize_path(path).map_err(|error| ConfigError::HostPathUnavailable {
+        category: category.to_owned(),
+        path: path.to_path_buf(),
+        message: error.to_string(),
+    })
+}
+
+fn canonicalize_path(path: &Path) -> std::io::Result<PathBuf> {
+    if path.as_os_str().is_empty() {
+        Path::new(".").canonicalize()
+    } else {
+        path.canonicalize()
+    }
+}
+
 pub fn validate_static(config: &ResolvedConfig) -> Result<(), ConfigError> {
     if let Some(name) = config.default_pipeline.as_ref() {
         if !config.pipelines.contains_key(name) {
@@ -724,21 +851,16 @@ pub fn validate_static(config: &ResolvedConfig) -> Result<(), ConfigError> {
                 config.prepare.migration.close_epf.as_ref(),
                 Some(SeedLocator::Image(_))
             ) {
-                return Err(ConfigError::ImageSeedWithLocalExecutor);
+                return Err(ConfigError::ImageLocatorWithLocalExecutor);
             }
         }
         ExecutorConfig::Docker(docker) => {
+            let allowed_roots =
+                canonicalize_policy_paths(&config.policy.mount_roots, "mount root")?;
             for mount in &docker.mounts {
-                if !config
-                    .policy
-                    .mount_roots
-                    .iter()
-                    .map(|root| normalize_path(root))
-                    .any(|root| mount.source.starts_with(root))
-                {
-                    return Err(ConfigError::MountDenied {
-                        path: mount.source.clone(),
-                    });
+                let source = canonicalize_requested_path(&mount.source, "mount source")?;
+                if !allowed_roots.iter().any(|root| source.starts_with(root)) {
+                    return Err(ConfigError::MountDenied { path: source });
                 }
             }
             reject_overlapping_targets(&docker.mounts)?;
@@ -814,19 +936,21 @@ pub fn validate_static(config: &ResolvedConfig) -> Result<(), ConfigError> {
 }
 
 fn validate_resolved_lock(lock: &LockConfig, policy: &HostPolicy) -> Result<(), ConfigError> {
-    if lock.mode == LockMode::Shared
-        && !policy
-            .approved_shared_lock_roots
-            .iter()
-            .map(|root| normalize_path(root))
-            .any(|root| root == lock.root)
-    {
-        Err(ConfigError::UnapprovedSharedLockRoot {
-            root: lock.root.clone(),
-        })
-    } else {
-        Ok(())
+    if lock.mode == LockMode::Shared {
+        let approved_roots = canonicalize_policy_paths(
+            &policy
+                .approved_shared_lock_roots
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>(),
+            "shared lock root",
+        )?;
+        let root = canonicalize_requested_path(&lock.root, "shared lock root")?;
+        if !approved_roots.iter().any(|approved| approved == &root) {
+            return Err(ConfigError::UnapprovedSharedLockRoot { root });
+        }
     }
+    Ok(())
 }
 
 pub async fn validate_runtime(
@@ -835,13 +959,16 @@ pub async fn validate_runtime(
     cancellation: CancellationToken,
 ) -> Result<(), ConfigError> {
     check_cancelled(&cancellation)?;
-    let version = probe
-        .runner_version(&config.executor, cancellation.clone())
-        .await?;
-    check_cancelled(&cancellation)?;
-    if version.name != "v8-runner" {
+    let runner_version_envelope = tokio::select! {
+        result = probe.runner_version(&config.executor, cancellation.clone()) => result?,
+        _ = cancellation.cancelled() => return Err(ConfigError::Cancelled),
+    };
+    if runner_version_envelope.name != "v8-runner" {
         return Err(ConfigError::RuntimeProbe {
-            message: format!("unexpected runner identity {}", version.name),
+            message: format!(
+                "unexpected runner identity {}",
+                runner_version_envelope.name
+            ),
         });
     }
 
@@ -851,11 +978,11 @@ pub async fn validate_runtime(
             &server.databases.yaxunit,
             &server.databases.va,
         ] {
-            check_cancelled(&cancellation)?;
-            if !probe
-                .server_ref_exists(server, reference, cancellation.clone())
-                .await?
-            {
+            let exists = tokio::select! {
+                result = probe.server_ref_exists(server, reference, cancellation.clone()) => result?,
+                _ = cancellation.cancelled() => return Err(ConfigError::Cancelled),
+            };
+            if !exists {
                 return Err(ConfigError::ServerRefMissing {
                     reference: reference.clone(),
                 });
@@ -873,11 +1000,11 @@ pub async fn validate_runtime(
             paths.push(path);
         }
         for path in paths {
-            check_cancelled(&cancellation)?;
-            if !probe
-                .image_path_exists(docker, path, cancellation.clone())
-                .await?
-            {
+            let exists = tokio::select! {
+                result = probe.image_path_exists(docker, path, cancellation.clone()) => result?,
+                _ = cancellation.cancelled() => return Err(ConfigError::Cancelled),
+            };
+            if !exists {
                 return Err(ConfigError::RuntimePathMissing {
                     path: path.to_string(),
                 });
