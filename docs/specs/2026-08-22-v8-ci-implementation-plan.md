@@ -908,10 +908,12 @@ Run (PowerShell):
 ```powershell
 docker version
 docker run --rm registry.gitflic.ru/project/rt-vt/onec-images/sppr-ci:8.5.1.1423_2026.1.2 `
-  bash -lc 'v8-runner --version && test -x /opt/1cv8/current/ibcmd && test -x /opt/1cv8/current/rac && (test -x /opt/1cv8/current/1cv8 || test -x /opt/1cv8/current/1cv8c)'
+  bash -lc 'v8-runner --version && test -x /opt/1cv8/current/ibcmd && test -x /opt/1cv8/current/rac && (test -x /opt/1cv8/current/1cv8 || test -x /opt/1cv8/current/1cv8c) && /opt/1C/1CE/components/1cedt/1cedtcli --help'
 ```
 
-Expected: Docker client/server доступны; `v8-runner 0.5.5`, `ibcmd`, `rac` и клиент 1С существуют.
+Expected: Docker client/server доступны; `v8-runner 0.5.5`, `ibcmd`, `rac`, клиент 1С и EDT CLI
+с рабочим JRE/JDK существуют. Попытка 2026-08-24 подтвердила первые четыре условия, но `1cedtcli`
+сообщил `No Java virtual machine was found`; Step 7 остаётся незавершённым до исправления image.
 
 - [ ] **Step 8: External gate — запустить live EDT acceptance на эталонной базе**
 
@@ -925,6 +927,9 @@ cargo test --features live-1c --test live_file_acceptance edt_prepare_and_full_c
 
 Expected: оба запуска используют `Admin` без пароля и имеют разные run ID; build/migration выполняются по одному разу на запуск; YAxUnit и VA получают разные базы; seed SHA-256 не меняется; завершённые run roots не содержат database payloads.
 
+Попытка 2026-08-24 корректно завершилась `infra` на `edt_export`: отсутствующий JRE/JDK в image
+зафиксирован в EDT log. Seed SHA-256 до и после совпал; Step 8 остаётся незавершённым.
+
 - [ ] **Step 9: Запустить Designer compatibility acceptance**
 
 ```powershell
@@ -932,6 +937,10 @@ cargo test --features live-1c --test live_file_acceptance designer_prepare_uses_
 ```
 
 Expected: `sppr_xml` остаётся неизменным, build/migration выполняются на копии seed внутри нового run root, после успеха копия удалена. Если XML-исходники устарели относительно EDT, их актуализация оформляется отдельной утверждённой задачей, а не скрытым действием теста.
+
+Попытка 2026-08-24 завершилась `infra` до build: `sppr_xml/v8project.local.yaml` указывает на
+отсутствующий `build/tools/vanessa-automation-single.epf`. Оригинальный XML tree и seed не
+изменялись; Step 9 остаётся незавершённым до подготовки этого локального prerequisite.
 
 - [ ] **Step 10: Opt-in external gate — создать SPPR `v8ci.yaml`, не удаляя старый CI**
 
