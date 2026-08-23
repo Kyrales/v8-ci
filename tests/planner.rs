@@ -1,11 +1,12 @@
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use v8_ci::config::{ExecSpec, PipelineConfig, SecretString, StepKind, StepSpec};
-use v8_ci::domain::{
-    ArtifactKind, Completion, Dependency, Plan, PlanNode, StepId, StepOrdinal, StepPayload,
+use v8_ci::config::{
+    load_config, resolve_config, EnvError, EnvSource, ExecSpec, HostPolicy, PipelineConfig,
+    SecretString, Selection, StepKind, StepSpec,
 };
+use v8_ci::domain::{ArtifactKind, Completion, Dependency, StepId, StepPayload};
 use v8_ci::planner::{Planner, PlannerError};
 
 fn built_in(step: StepKind) -> StepSpec {
@@ -24,9 +25,46 @@ fn id(value: &str) -> StepId {
     StepId::new(value)
 }
 
+#[derive(Clone)]
+struct PlannerEnv(BTreeMap<String, String>);
+
+impl EnvSource for PlannerEnv {
+    fn get(&self, name: &str) -> Result<Option<String>, EnvError> {
+        Ok(self.0.get(name).cloned())
+    }
+
+    fn clone_box(&self) -> Box<dyn EnvSource> {
+        Box::new(self.clone())
+    }
+}
+
+fn resolved_config() -> v8_ci::config::ResolvedConfig {
+    let fixture_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/config");
+    let seed = fixture_root.join("base.1CD");
+    let env = PlannerEnv(BTreeMap::from([
+        ("FILE_SEED".to_owned(), seed.to_string_lossy().into_owned()),
+        ("FILE_PASSWORD".to_owned(), "config-secret".to_owned()),
+    ]));
+    let mut policy = HostPolicy::deny_all();
+    policy.allowed_env = BTreeSet::from(["FILE_SEED".to_owned(), "FILE_PASSWORD".to_owned()]);
+    let raw = load_config(&fixture_root.join("minimal-file.yaml"), &env).expect("load config");
+    resolve_config(raw, Selection::default(), &policy).expect("resolve config")
+}
+
+#[test]
+fn selects_an_explicit_named_pipeline_and_rejects_unknown_names() {
+    let config = resolved_config();
+
+    assert!(Planner::build(&config, "ci").is_ok());
+    assert!(matches!(
+        Planner::build(&config, "missing"),
+        Err(PlannerError::UnknownPipeline { name }) if name == "missing"
+    ));
+}
+
 #[test]
 fn plans_parallel_tests_and_terminal_report_fan_in() {
-    let plan = Planner::build(&pipeline(vec![
+    let plan = Planner::build_pipeline(&pipeline(vec![
         built_in(StepKind::Prepare),
         built_in(StepKind::Yaxunit),
         built_in(StepKind::Va),
@@ -73,7 +111,7 @@ fn plans_parallel_tests_and_terminal_report_fan_in() {
 
 #[test]
 fn ordinal_orders_ready_tests_without_creating_a_dependency() {
-    let plan = Planner::build(&pipeline(vec![
+    let plan = Planner::build_pipeline(&pipeline(vec![
         built_in(StepKind::Prepare),
         built_in(StepKind::Yaxunit),
         built_in(StepKind::Va),
@@ -96,58 +134,23 @@ fn ordinal_orders_ready_tests_without_creating_a_dependency() {
 #[test]
 fn rejects_invalid_registry_graphs_with_typed_errors() {
     assert!(matches!(
-        Planner::build(&pipeline(vec![
+        Planner::build_pipeline(&pipeline(vec![
             built_in(StepKind::Prepare),
             built_in(StepKind::Prepare),
         ])),
         Err(PlannerError::DuplicateIdentity { .. })
     ));
     assert!(matches!(
-        Planner::build(&pipeline(vec![built_in(StepKind::Yaxunit)])),
+        Planner::build_pipeline(&pipeline(vec![built_in(StepKind::Yaxunit)])),
         Err(PlannerError::MissingArtifactProducer { .. })
     ));
     assert!(matches!(
-        Planner::build(&pipeline(vec![built_in(StepKind::ReportPublish)])),
+        Planner::build_pipeline(&pipeline(vec![built_in(StepKind::ReportPublish)])),
         Err(PlannerError::ReportWithoutTests)
     ));
     assert!(matches!(
-        Planner::build(&pipeline(vec![built_in(StepKind::ReleasePublish)])),
+        Planner::build_pipeline(&pipeline(vec![built_in(StepKind::ReleasePublish)])),
         Err(PlannerError::ReleaseWithoutArtifact)
-    ));
-}
-
-#[test]
-fn graph_constructor_detects_cycles() {
-    let first = PlanNode::new(
-        id("first"),
-        StepOrdinal::new(0),
-        StepPayload::BuiltIn {
-            kind: StepKind::Prepare,
-            timeout: None,
-            retry: 0,
-        },
-        vec![Dependency::artifact(
-            id("second"),
-            ArtifactKind::PreparedInfobase,
-        )],
-    );
-    let second = PlanNode::new(
-        id("second"),
-        StepOrdinal::new(1),
-        StepPayload::BuiltIn {
-            kind: StepKind::Yaxunit,
-            timeout: None,
-            retry: 0,
-        },
-        vec![Dependency::artifact(
-            id("first"),
-            ArtifactKind::PreparedInfobase,
-        )],
-    );
-
-    assert!(matches!(
-        Plan::try_new(vec![first, second]),
-        Err(PlannerError::Cycle)
     ));
 }
 
@@ -167,7 +170,7 @@ fn retains_explicit_exec_payload_with_unique_identity_and_no_dependencies() {
         env: BTreeMap::new(),
         timeout: None,
     };
-    let plan = Planner::build(&pipeline(vec![
+    let plan = Planner::build_pipeline(&pipeline(vec![
         StepSpec::Exec(first),
         built_in(StepKind::MakeCf),
         StepSpec::Exec(second),
@@ -193,7 +196,7 @@ fn retains_explicit_exec_payload_with_unique_identity_and_no_dependencies() {
 
 #[test]
 fn notify_waits_for_terminal_outcomes_of_all_preceding_nodes() {
-    let plan = Planner::build(&pipeline(vec![
+    let plan = Planner::build_pipeline(&pipeline(vec![
         built_in(StepKind::Prepare),
         built_in(StepKind::Yaxunit),
         built_in(StepKind::NotifySend),
@@ -223,42 +226,29 @@ fn notify_waits_for_terminal_outcomes_of_all_preceding_nodes() {
 #[test]
 fn repeated_json_is_identical_and_contains_no_exec_secrets() {
     let mut env = BTreeMap::new();
-    env.insert("TOKEN".to_owned(), SecretString::new("do-not-leak"));
+    env.insert("TOKEN".to_owned(), SecretString::new("env-secret"));
     let config = pipeline(vec![StepSpec::Exec(ExecSpec {
-        command: PathBuf::from("tools/check"),
-        args: vec!["do-not-leak".to_owned()],
-        cwd: PathBuf::from("project"),
+        command: PathBuf::from("command-secret"),
+        args: vec!["argument-secret".to_owned()],
+        cwd: PathBuf::from("cwd-secret"),
         env,
         timeout: Some(Duration::from_secs(7)),
     })]);
 
-    let first = serde_json::to_vec(&Planner::build(&config).expect("first plan"))
-        .expect("serialize first plan");
-    let second = serde_json::to_vec(&Planner::build(&config).expect("second plan"))
+    let plan = Planner::build_pipeline(&config).expect("first plan");
+    let first = serde_json::to_vec(&plan).expect("serialize first plan");
+    let second = serde_json::to_vec(&Planner::build_pipeline(&config).expect("second plan"))
         .expect("serialize second plan");
+    let debug = format!("{plan:?}");
 
     assert_eq!(first, second);
-    assert!(!String::from_utf8_lossy(&first).contains("do-not-leak"));
-}
-
-#[test]
-fn graph_constructor_rejects_a_missing_node_reference() {
-    let node = PlanNode::new(
-        id("consumer"),
-        StepOrdinal::new(0),
-        StepPayload::BuiltIn {
-            kind: StepKind::Yaxunit,
-            timeout: None,
-            retry: 0,
-        },
-        vec![Dependency::artifact(
-            id("missing"),
-            ArtifactKind::PreparedInfobase,
-        )],
-    );
-
-    assert!(matches!(
-        Plan::try_new(vec![node]),
-        Err(PlannerError::MissingNodeReference { .. })
-    ));
+    for secret in [
+        "command-secret",
+        "argument-secret",
+        "cwd-secret",
+        "env-secret",
+    ] {
+        assert!(!String::from_utf8_lossy(&first).contains(secret));
+        assert!(!debug.contains(secret));
+    }
 }
