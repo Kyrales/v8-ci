@@ -759,7 +759,7 @@ git commit -m "feat: prepare and isolate assigned server infobases"
 - Produces async `ReportPublisher`, `ReleasePublisher`, `Notifier`, каждый метод которых принимает `CancellationToken`, absolute deadline и `PublishMode`.
 - Produces typed outcomes `CfArtifact`, `ReportPublication`, `ReleasePublication`, `NotificationOutcome`.
 
-- [ ] **Step 1: Написать security/matrix/idempotency tests**
+- [x] **Step 1: Написать security/matrix/idempotency tests**
 
 ```rust
 #[tokio::test]
@@ -778,25 +778,25 @@ async fn disabled_and_dry_run_send_no_http_and_dry_run_records_evidence() { /* r
 async fn cancellation_aborts_hanging_http_request() { /* fake server не завершает response */ }
 ```
 
-- [ ] **Step 2: Подтвердить RED**
+- [x] **Step 2: Подтвердить RED**
 
 Run: `cargo test --test release_and_integrations`
 Expected: FAIL, steps/adapters отсутствуют.
 
-- [ ] **Step 3: Реализовать exec и CF matrix**
+- [x] **Step 3: Реализовать exec и CF matrix**
 
 `ExecStep` запускает canonical executable внутри project root без shell и только с policy env. `DESIGNER/DESIGNER` вызывает runner make; `*/IBCMD` вызывает runner build, затем sensitive argv `ibcmd infobase config save <absolute-cf-artifact-path>`; тест сравнивает все argv поэлементно. Иная комбинация отклоняется до запуска.
 
-- [ ] **Step 4: Реализовать три минимальных adapters**
+- [x] **Step 4: Реализовать три минимальных adapters**
 
 Один bounded reqwest client задаёт connect timeout и request deadline; каждый await обёрнут `tokio::select!` с общим cancellation token. Adapter принимает только trusted endpoint origin из Task 2. Allure валидирует YAxUnit/VA result filenames, объединяет partial results и под общим `CrossProcessLock` с key по нормализованному project ID выполняет всю последовательность `clean-results → send-results → generate-report`. GitFlic повторяет существующий GET/reconcile contract по tag/release/artifact: upload POST после потерянного ответа не повторяется в том же запуске, а следующий запуск сначала сверяет удалённое состояние. Telegram отправляет best-effort summary и bounded diagnostics archive. `Disabled` не выполняет remote action; `DryRun` записывает intended action/evidence без сети; `Live` разрешён только trusted `HostPolicy`. `PublishStep` преобразует terminal fan-in/artifacts в вызов выбранного adapter-а; обязательные report/release failures дают `InfraFailed`, notification сохраняет `NotificationOutcome` и по умолчанию не меняет exit code. `metrics.rs` формирует JSON из уже сохранённых duration/state без отдельной БД.
 
-- [ ] **Step 5: Проверить adapters fake HTTP server-ом**
+- [x] **Step 5: Проверить adapters fake HTTP server-ом**
 
 Run: `cargo test --test release_and_integrations`
 Expected: PASS для partial report, duplicate filename, двух concurrent Allure publishers, GitFlic GET/reconcile и ambiguous POST, Telegram `ok=false`, HTTP cancellation/deadline, oversized attachment, redaction, zero HTTP requests for `Disabled`/`DryRun` и persisted DryRun intended-action evidence.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add src/steps src/integrations tests/release_and_integrations.rs
