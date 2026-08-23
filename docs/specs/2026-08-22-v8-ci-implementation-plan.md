@@ -18,6 +18,7 @@
 - File provider поддерживает `Empty`, `.1CD` и `.dt`; server provider принимает только `.dt` и три заранее зарегистрированных CI Ref.
 - `.dt` обрабатывается Designer `/RestoreIB` и `/DumpIB`; CF для `* / IBCMD` выпускается через `v8-runner build` + `ibcmd infobase config save`.
 - Исходный проект монтируется read-only; все изменяемые данные находятся в `build/v8-ci/<run-id>`.
+- Каждый file run заново разворачивает ИБ под своим `<run-id>`; перед exit `0` все `1Cv8.1CD`, `.dt` и `ibcmd-data` запуска обязательно удаляются, а seed остаётся неизменным.
 - Секреты не попадают в plan, логи, diagnostics и `run.json`; repository env/mount requests ограничиваются внешней host policy.
 - Неизвестный JSON contract `v8-runner`, несовпадение envelope/process status и неуспешный `external_epf_wait` являются infrastructure failure.
 - Код runtime boundaries возвращает `Result`; runtime `unwrap`/`expect` запрещены.
@@ -102,11 +103,15 @@ pub struct Cli {
 pub enum Command {
     Validate { #[arg(long)] profile: Option<String> },
     Plan { pipeline: String, #[arg(long)] profile: Option<String> },
-    Run { pipeline: Option<String>, #[arg(long)] profile: Option<String> },
+    Run {
+        pipeline: Option<String>,
+        #[arg(long)] profile: Option<String>,
+        #[arg(long)] keep_failed_infobase: bool,
+    },
 }
 ```
 
-`Cargo.toml` сразу фиксирует `tokio-util`, `async-trait`, `semver`, `camino` с `serde1`, а в `target.'cfg(windows)'.dependencies` — `process-wrap` с `job-object` и `windows-sys`. Он также объявляет feature `docker-integration` для реального non-1C Docker suite. `main` преобразует `ExitCode::{SUCCESS, CONFIG, TEST, INFRA, CANCELLED}` в `0/2/1/3/130`; до появления runtime `validate` возвращает понятную typed error, а не panic. Если `--policy`/`V8_CI_POLICY` не заданы, действует `HostPolicy::deny_all()`; policy-файл никогда не ищется внутри workspace автоматически.
+`Cargo.toml` сразу фиксирует `tokio-util`, `async-trait`, `semver`, `camino` с `serde1`, а в `target.'cfg(windows)'.dependencies` — `process-wrap` с `job-object` и `windows-sys`. Он также объявляет features `docker-integration` и `live-1c` для реальных suites. `main` преобразует `ExitCode::{SUCCESS, CONFIG, TEST, INFRA, CANCELLED}` в `0/2/1/3/130`; до появления runtime `validate` возвращает понятную typed error, а не panic. Если `--policy`/`V8_CI_POLICY` не заданы, действует `HostPolicy::deny_all()`; policy-файл никогда не ищется внутри workspace автоматически. `--keep-failed-infobase` действует только для неуспешного file run и никогда не отключает cleanup после успеха.
 
 - [ ] **Step 4: Проверить CLI и качество**
 
@@ -271,7 +276,7 @@ git commit -m "feat: build deterministic typed pipeline plans"
 
 **Interfaces:**
 - Produces: `StepState::{Pending, Ready, Running, Succeeded, TestFailed, InfraFailed, Cancelled, Skipped}`.
-- Produces: `RunStore::create`, `write_plan`, `transition`, `publish_artifact`, `finish`.
+- Produces: `RunStore::create`, `write_plan`, `transition`, `publish_artifact`, `cleanup_infobases`, `finish`.
 - Produces: `aggregate_exit(cancelled: bool, states: &[StepState]) -> ExitCode`.
 
 - [ ] **Step 1: Написать тест atomic publication и приоритетов**
@@ -289,6 +294,15 @@ fn failed_staging_never_replaces_prepared_artifact() { /* tempdir + injected ren
 
 #[test]
 fn rewrites_existing_run_json_atomically() { /* записать три последовательных state version */ }
+
+#[test]
+fn successful_run_deletes_only_registered_database_payloads() { /* seed и logs остаются */ }
+
+#[test]
+fn second_run_reconciles_terminal_payloads_without_touching_active_run() { /* lock fixture */ }
+
+#[test]
+fn cleanup_failure_changes_success_to_infra_and_records_remaining_path() { /* denied delete */ }
 ```
 
 - [ ] **Step 2: Подтвердить RED**
@@ -300,10 +314,12 @@ Expected: FAIL, state/store отсутствуют.
 
 `RunStore` создаёт `build/v8-ci/<uuid>/`, пишет JSON через sibling `.tmp`, fsync-ит file и parent directory, где это поддержано, запрещает publication из path вне run root и сохраняет причины `Skipped`/`Cancelled`. Повторная запись использует POSIX atomic rename и Windows `ReplaceFileW` через малый target-specific helper, поэтому существующий `run.json` не удаляется отдельным шагом. Prepared artifact stage создаётся на том же filesystem, что target.
 
+При создании database payload `RunStore` регистрирует его typed kind и canonical path. Finalizer после последнего consumer-а удаляет только зарегистрированные `staging/**/1Cv8.1CD`, `prepared/1Cv8.1CD`, `prepared/prepared.dt`, `steps/*/infobase` и `ibcmd-data` внутри текущего run root; seed, logs/results/diagnostics и весь parent root не являются допустимыми targets. После terminal success cleanup обязателен, а его ошибка заменяет exit `0` на `3`. При failure/cancel действует тот же cleanup, кроме явного `--keep-failed-infobase`. На старте safely повторяется cleanup terminal run-ов без активного lock, чтобы закрыть crash между terminal write и удалением.
+
 - [ ] **Step 4: Проверить store**
 
 Run: `cargo test --test run_store`
-Expected: PASS; в сериализованном `run.json` отсутствуют debug secret values.
+Expected: PASS; в сериализованном `run.json` отсутствуют secrets, присутствует cleanup outcome, после success нет database payloads, seed неизменён, active run не затронут.
 
 - [ ] **Step 5: Commit**
 
@@ -559,6 +575,9 @@ async fn prepares_once_and_clones_for_each_test() {
 
 #[tokio::test]
 async fn accepts_image_scoped_onecd_and_dt_without_host_canonicalization() { /* fake Docker port */ }
+
+#[tokio::test]
+async fn all_file_databases_are_created_below_current_run_root() { /* ни одной записи в seed/build/ib */ }
 ```
 
 - [ ] **Step 2: Подтвердить RED**
@@ -568,7 +587,7 @@ Expected: FAIL, file provider отсутствует.
 
 - [ ] **Step 3: Реализовать staging и BSP detector**
 
-Empty создаёт ИБ через runner init, `.1CD` копируется, `.dt` восстанавливается sensitive Designer adapter-ом. Для `SeedLocator::Image` copy/restore выполняются внутри pinned container из абсолютного container path; local executor отклоняет этот locator. Detector проверяет фиксированный модуль в EDT/Designer path и отклоняет неоднозначный CONFIGURATION source set.
+Empty создаёт ИБ через runner init, `.1CD` копируется, `.dt` восстанавливается sensitive Designer adapter-ом. Любая staging/prepared/test ИБ получает путь только от `RunStore` внутри текущего `build/v8-ci/<run-id>`; provider не принимает произвольный writable target. Для `SeedLocator::Image` copy/restore выполняются внутри pinned container из абсолютного container path; local executor отклоняет этот locator. Detector проверяет фиксированный модуль в EDT/Designer path и отклоняет неоднозначный CONFIGURATION source set.
 
 - [ ] **Step 4: Реализовать migration gate**
 
@@ -588,7 +607,7 @@ v8-runner --config <effective> --json-message --no-color launch thin
 - [ ] **Step 5: Проверить providers и failure injection**
 
 Run: `cargo test --test file_prepare`
-Expected: PASS для empty/1CD/DT, BSP/non-BSP, missing marker, exit 1, timeout, copy failure и независимых test copies.
+Expected: PASS для empty/1CD/DT, BSP/non-BSP, missing marker, exit 1, timeout, copy failure, независимых test copies, read-only seed и запрета writable path вне run root.
 
 - [ ] **Step 6: Commit**
 
@@ -755,6 +774,7 @@ git commit -m "feat: publish CF releases reports and notifications"
 - Modify: `src/main.rs`
 - Modify: `src/cli.rs`
 - Create: `tests/e2e_cli.rs`
+- Create: `tests/live_file_acceptance.rs`
 - Create: `tests/fixtures/fake-v8-runner.rs`
 - Create: `v8ci.example.yaml`
 - Create: `.gitflic-ci.yml`
@@ -793,6 +813,17 @@ fn plan_never_starts_external_processes() {
     fixture.command(["plan", "ci"]).assert().success();
     assert!(!fixture.sentinel_request_log().exists());
 }
+
+#[test]
+fn successful_file_pipeline_removes_payloads_but_keeps_results() {
+    let fixture = fixture().successful_file_pipeline();
+    fixture.command(["run", "ci"]).assert().success();
+    let root = fixture.single_created_run_root();
+    assert!(root.join("run.json").is_file());
+    assert!(root.join("results").is_dir());
+    assert!(find_database_payloads(&root).is_empty());
+    assert_eq!(fixture.seed_hash_before(), fixture.seed_hash_after());
+}
 ```
 
 Black-box fixture подставляет через `PATH` исполняемые sentinel scripts/binaries, которые пишут argv в temp file; in-memory trait object между test process и `cargo_bin` не используется.
@@ -822,11 +853,55 @@ Run: `cargo clippy --all-targets -- -D warnings`
 
 Expected: каждая команда завершается успешно, contract tests не ignored.
 
-- [ ] **Step 6: Создать SPPR `v8ci.yaml`, не удаляя старый CI**
+- [ ] **Step 6: Добавить opt-in live Docker harness для настоящей 1С**
+
+`tests/live_file_acceptance.rs` под feature `live-1c` читает четыре обязательные env-переменные, создаёт временные `v8ci.yaml`/host policy, но использует исходные проекты read-only. Seed монтируется отдельным read-only file mount. Harness до/после считает SHA-256 seed, получает run ID из JSON output, проверяет пути всех effective connections, отсутствие labelled containers и отсутствие `1Cv8.1CD`/`.dt`/`ibcmd-data` после cleanup.
+
+```rust
+#[test]
+fn edt_prepare_and_full_ci_cleanup_twice() { /* два run ID, один seed hash, ноль payloads */ }
+
+#[test]
+fn designer_prepare_uses_same_seed_copy_and_cleans_it() { /* format DESIGNER */ }
+```
+
+- [ ] **Step 7: Проверить локальный Docker и execution image**
+
+Run (PowerShell):
+
+```powershell
+docker version
+docker run --rm registry.gitflic.ru/project/rt-vt/onec-images/sppr-ci:8.5.1.1423_2026.1.2 `
+  bash -lc 'v8-runner --version && test -x /opt/1cv8/current/ibcmd && test -x /opt/1cv8/current/rac && (test -x /opt/1cv8/current/1cv8 || test -x /opt/1cv8/current/1cv8c)'
+```
+
+Expected: Docker client/server доступны; `v8-runner 0.5.5`, `ibcmd`, `rac` и клиент 1С существуют.
+
+- [ ] **Step 8: Запустить live EDT acceptance на эталонной базе**
+
+```powershell
+$env:V8_CI_ACCEPTANCE_EDT_PROJECT='F:\1C\Projects\RT_VT\sppr_gitflic'
+$env:V8_CI_ACCEPTANCE_XML_PROJECT='F:\1C\Projects\RT_VT\sppr_xml'
+$env:V8_CI_ACCEPTANCE_SEED='F:\1C\Projects\RT_VT\sppr_gitflic\build\ib\1Cv8.1CD'
+$env:V8_CI_ACCEPTANCE_IMAGE='registry.gitflic.ru/project/rt-vt/onec-images/sppr-ci:8.5.1.1423_2026.1.2'
+cargo test --features live-1c --test live_file_acceptance edt_prepare_and_full_ci_cleanup_twice -- --nocapture --test-threads=1
+```
+
+Expected: оба запуска имеют разные run ID; build/migration выполняются по одному разу на запуск; YAxUnit и VA получают разные базы; seed SHA-256 не меняется; завершённые run roots не содержат database payloads.
+
+- [ ] **Step 9: Запустить Designer compatibility acceptance**
+
+```powershell
+cargo test --features live-1c --test live_file_acceptance designer_prepare_uses_same_seed_copy_and_cleans_it -- --nocapture --test-threads=1
+```
+
+Expected: `sppr_xml` остаётся неизменным, build/migration выполняются на копии seed внутри нового run root, после успеха копия удалена. Если XML-исходники устарели относительно EDT, их актуализация оформляется отдельной утверждённой задачей, а не скрытым действием теста.
+
+- [ ] **Step 10: Создать SPPR `v8ci.yaml`, не удаляя старый CI**
 
 File profile повторяет текущие image/license inputs; server profile перечисляет `sppr_ci_prepare`, `sppr_ci_yaxunit`, `sppr_ci_va`. Запустить старый и новый pipeline на одном commit и сохранить в migration evidence: outcomes, exit codes, JUnit/Allure, prepared hash, CF hash, diagnostics и dry-run публикаций.
 
-- [ ] **Step 7: Провести live acceptance**
+- [ ] **Step 11: Провести ручную проверку публичных команд**
 
 Run: `v8-ci validate`
 
@@ -840,11 +915,11 @@ Run: `v8-ci validate --profile server`
 Run: `v8-ci run ci --profile server`
 Expected: три Ref проверены, restore/dump/quiescence проходят под locks, тесты используют закреплённые базы.
 
-- [ ] **Step 8: Переключить SPPR entrypoints только после сравнения**
+- [ ] **Step 12: Переключить SPPR entrypoints только после сравнения**
 
 Заменить команды GitFlic на получение `v8-ci` + `v8-ci run ci`; удалить только scripts/tests, чьи функции покрыты migration matrix. Оставить административную очистку runner и удалённый PowerShell SSH wrapper, как требует спецификация.
 
-- [ ] **Step 9: Commit по репозиториям**
+- [ ] **Step 13: Commit по репозиториям**
 
 ```bash
 # v8-ci
@@ -863,6 +938,9 @@ git commit -m "ci: migrate SPPR pipelines to v8-ci"
 - [ ] `cargo clippy --all-targets -- -D warnings` — предупреждений нет.
 - [ ] `cargo audit` — нет известных уязвимостей; если tool отсутствует, установить в release job и повторить.
 - [ ] `v8-ci validate`, `plan ci`, file `run ci` и server `run ci --profile server` прошли на SPPR acceptance contour.
+- [ ] Два последовательных live file run используют разные `<run-id>`, создают базы только под `build/v8-ci/<run-id>` и после успеха не оставляют `1Cv8.1CD`, `.dt` или `ibcmd-data`.
+- [ ] SHA-256 `F:\1C\Projects\RT_VT\sppr_gitflic\build\ib\1Cv8.1CD` до и после EDT/Designer acceptance совпадает.
+- [ ] Designer `v8.prepare` прошёл на `F:\1C\Projects\RT_VT\sppr_xml` без изменения его исходников.
 - [ ] В артефактах и логах отсутствуют значения всех test secrets из `RedactionSet`.
 - [ ] Windows, Linux GNU и Linux musl release archives запускают `v8-ci --help`; SHA-256 проверяются.
 - [ ] Удаление старых SPPR scripts выполнено только после документированной эквивалентности.
