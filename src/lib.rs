@@ -2,6 +2,7 @@ pub mod cli;
 pub mod config;
 pub mod domain;
 pub mod planner;
+pub mod process;
 pub mod run_store;
 
 use cli::{Cli, Command};

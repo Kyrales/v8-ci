@@ -517,6 +517,14 @@ impl Display for SecretString {
 pub struct RedactionSet(BTreeSet<SecretString>);
 
 impl RedactionSet {
+    pub fn from_secrets(values: impl IntoIterator<Item = SecretString>) -> Self {
+        let mut redactions = Self::default();
+        for value in values {
+            redactions.insert(value);
+        }
+        redactions
+    }
+
     pub(crate) fn insert(&mut self, value: SecretString) {
         if !value.expose_secret().is_empty() {
             self.0.insert(value);
@@ -531,6 +539,29 @@ impl RedactionSet {
             .fold(text.to_owned(), |redacted, secret| {
                 redacted.replace(secret.expose_secret(), "[REDACTED]")
             })
+    }
+
+    pub(crate) fn redact_output(&self, text: &str, truncated: bool) -> String {
+        let withheld = if truncated {
+            self.0
+                .iter()
+                .filter_map(|secret| {
+                    let secret = secret.expose_secret();
+                    (1..secret.len().min(text.len() + 1)).rev().find(|length| {
+                        text.is_char_boundary(text.len() - *length)
+                            && secret.starts_with(&text[text.len() - *length..])
+                    })
+                })
+                .max()
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let mut redacted = self.redact(&text[..text.len() - withheld]);
+        if withheld > 0 {
+            redacted.push_str("[REDACTED]");
+        }
+        redacted
     }
 }
 
