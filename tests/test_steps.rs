@@ -186,6 +186,8 @@ async fn missing_nonregular_outside_and_reparse_artifacts_are_rejected() {
     let mut missing = Harness::new([Ok(scripted(0, fixture("test-ok.json")))]);
     let result = missing.execute(TestStep::Yaxunit, 1, None).await;
     assert_eq!(result.outcome, TestOutcome::InfraFailed);
+    assert_eq!(result.failure.as_ref().unwrap().code, "test.artifact");
+    assert!(result.failure.as_ref().unwrap().message.contains("missing"));
     assert!(result.artifacts.is_empty());
 
     let mut nonregular = Harness::new([Ok(scripted(0, fixture("test-ok.json")))]);
@@ -217,11 +219,48 @@ async fn missing_nonregular_outside_and_reparse_artifacts_are_rejected() {
     create_directory_link(&target, &allure.join("escape"));
     let result = reparse.execute(TestStep::Vanessa, 1, Some(allure)).await;
     assert_eq!(result.outcome, TestOutcome::InfraFailed);
+    assert_eq!(result.failure.as_ref().unwrap().code, "test.artifact");
+    assert!(result
+        .failure
+        .as_ref()
+        .unwrap()
+        .message
+        .contains("safe regular file"));
     assert!(result.artifacts.is_empty());
+}
+
+#[tokio::test]
+async fn effective_config_and_provider_failures_keep_typed_reasons() {
+    let mut effective = Harness::new([Ok(scripted(0, fixture("test-ok.json")))]);
+    fs::write(effective.project.join("v8project.yaml"), "not: [valid").unwrap();
+    let result = effective.execute(TestStep::Yaxunit, 1, None).await;
+    assert_eq!(
+        result.failure.as_ref().unwrap().code,
+        "test.effective-config"
+    );
+    assert!(result.failure.as_ref().unwrap().message.contains("YAML"));
+
+    let mut provider = Harness::new([Ok(scripted(0, fixture("test-ok.json")))]);
+    provider.provider.fail = true;
+    let result = provider.execute(TestStep::Yaxunit, 1, None).await;
+    assert_eq!(result.failure.as_ref().unwrap().code, "test.provider");
+    assert!(!result
+        .failure
+        .as_ref()
+        .unwrap()
+        .message
+        .contains("provider-secret"));
+    assert!(result
+        .failure
+        .as_ref()
+        .unwrap()
+        .message
+        .contains("[REDACTED]"));
 }
 
 struct FakeProvider {
     identities: Mutex<Vec<String>>,
+    fail: bool,
 }
 
 #[async_trait]
@@ -251,6 +290,11 @@ impl InfobaseProvider for FakeProvider {
         identity: &str,
         _: CancellationToken,
     ) -> Result<PreparedInfobase, InfobaseError> {
+        if self.fail {
+            return Err(InfobaseError::Server {
+                message: "provider-secret failure".to_owned(),
+            });
+        }
         self.identities
             .lock()
             .expect("identities")
@@ -339,6 +383,7 @@ impl Harness {
             store,
             provider: FakeProvider {
                 identities: Mutex::new(Vec::new()),
+                fail: false,
             },
             port: RecordingPort {
                 results: Mutex::new(results),
@@ -384,24 +429,28 @@ impl Harness {
             self.prepared_path.clone(),
             ResourceLease::new(Vec::new()),
         ));
-        TestStepExecutor::new(&self.provider, &context, RedactionSet::default())
-            .execute(
-                &mut self.store,
-                TestRequest {
-                    id: match step {
-                        TestStep::Yaxunit => "yaxunit",
-                        TestStep::Vanessa => "va",
-                    },
-                    attempt,
-                    step,
-                    prepared: &prepared,
-                    primary_config: self.project.join("v8project.yaml"),
-                    allure_directory,
-                    credentials: None,
+        TestStepExecutor::new(
+            &self.provider,
+            &context,
+            RedactionSet::from_secrets([v8_ci::config::SecretString::new("provider-secret")]),
+        )
+        .execute(
+            &mut self.store,
+            TestRequest {
+                id: match step {
+                    TestStep::Yaxunit => "yaxunit",
+                    TestStep::Vanessa => "va",
                 },
-                CancellationToken::new(),
-            )
-            .await
+                attempt,
+                step,
+                prepared: &prepared,
+                primary_config: self.project.join("v8project.yaml"),
+                allure_directory,
+                credentials: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
     }
 }
 

@@ -1,6 +1,6 @@
 use super::{
-    reject_reparse_chain, BoundedHttpClient, IntegrationError, ReportPublication, ReportPublisher,
-    ReportRequest,
+    reject_reparse_chain, BoundedHttpClient, IntegrationError, PublicationEvidence,
+    ReportPublication, ReportPublisher, ReportRequest,
 };
 use crate::config::PublishMode;
 use crate::infobase::lock::{acquire_cancellable, DatabaseLockKey, LockOwner};
@@ -68,17 +68,17 @@ impl ReportPublisher for AllurePublisher {
         match mode {
             PublishMode::Disabled => return Ok(ReportPublication::Disabled),
             PublishMode::DryRun => {
-                fs::create_dir_all(&request.evidence_root)?;
-                let path = request.evidence_root.join("allure-dry-run.json");
-                fs::write(
-                    &path,
-                    serde_json::to_vec_pretty(&DryRunEvidence {
-                        action: "allure-report",
-                        project_id: &self.project_id,
-                        files: file_names(&files),
-                    })?,
-                )?;
-                return Ok(ReportPublication::DryRun { evidence: path });
+                let bytes = serde_json::to_vec_pretty(&DryRunEvidence {
+                    action: "allure-report",
+                    project_id: &self.project_id,
+                    files: file_names(&files),
+                })?;
+                return Ok(ReportPublication::DryRun {
+                    evidence: PublicationEvidence {
+                        file_name: "allure-dry-run.json".to_owned(),
+                        bytes,
+                    },
+                });
             }
             PublishMode::Live => {}
         }

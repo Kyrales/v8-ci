@@ -17,7 +17,13 @@ pub mod telegram;
 pub struct ReportRequest {
     pub results_root: PathBuf,
     pub results: Vec<PathBuf>,
-    pub evidence_root: PathBuf,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PublicationEvidence {
+    pub file_name: String,
+    #[serde(skip)]
+    pub bytes: Vec<u8>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -25,7 +31,7 @@ pub struct ReportRequest {
 pub enum ReportPublication {
     Disabled,
     DryRun {
-        evidence: PathBuf,
+        evidence: PublicationEvidence,
     },
     Published {
         report_url: String,
@@ -51,14 +57,13 @@ pub struct ReleaseRequest {
     pub artifact: crate::run_store::ArtifactMetadata,
     pub tag: String,
     pub title: String,
-    pub evidence_root: PathBuf,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "kebab-case")]
 pub enum ReleasePublication {
     Disabled,
-    DryRun { evidence: PathBuf },
+    DryRun { evidence: PublicationEvidence },
     Published { release_id: String, uploaded: bool },
     Ambiguous { operation: String },
 }
@@ -78,14 +83,13 @@ pub trait ReleasePublisher: Send + Sync {
 pub struct NotificationRequest {
     pub summary: String,
     pub diagnostics_archive: Option<PathBuf>,
-    pub evidence_root: PathBuf,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "kebab-case")]
 pub enum NotificationOutcome {
     Disabled,
-    DryRun { evidence: PathBuf },
+    DryRun { evidence: PublicationEvidence },
     Sent,
     Rejected { description: String },
     Oversized,

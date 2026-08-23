@@ -1,5 +1,6 @@
 use super::{
     BoundedHttpClient, IntegrationError, NotificationOutcome, NotificationRequest, Notifier,
+    PublicationEvidence,
 };
 use crate::config::{PublishMode, RedactionSet};
 use async_trait::async_trait;
@@ -81,18 +82,18 @@ impl Notifier for TelegramNotifier {
         match mode {
             PublishMode::Disabled => unreachable!("handled before local evidence inspection"),
             PublishMode::DryRun => {
-                fs::create_dir_all(&request.evidence_root)?;
-                let evidence = request.evidence_root.join("telegram-dry-run.json");
-                fs::write(
-                    &evidence,
-                    serde_json::to_vec_pretty(&DryRunEvidence {
-                        action: "telegram-notify",
-                        chat_id: &self.chat_id,
-                        summary: &summary,
-                        archive_bytes: archive.as_ref().map_or(0, Vec::len),
-                    })?,
-                )?;
-                return Ok(NotificationOutcome::DryRun { evidence });
+                let bytes = serde_json::to_vec_pretty(&DryRunEvidence {
+                    action: "telegram-notify",
+                    chat_id: &self.chat_id,
+                    summary: &summary,
+                    archive_bytes: archive.as_ref().map_or(0, Vec::len),
+                })?;
+                return Ok(NotificationOutcome::DryRun {
+                    evidence: PublicationEvidence {
+                        file_name: "telegram-dry-run.json".to_owned(),
+                        bytes,
+                    },
+                });
             }
             PublishMode::Live => {}
         }

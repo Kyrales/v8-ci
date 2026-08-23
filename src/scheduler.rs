@@ -15,8 +15,32 @@ pub enum StepExecutionOutcome {
     Succeeded,
     TestFailed,
     InfraFailed,
+    InfraFailedWithReason { reason: FailureReason },
     Cancelled,
     Skipped { cause: StateReason },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FailureReason {
+    pub code: String,
+    pub message: String,
+}
+
+impl FailureReason {
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+}
+
+impl StepExecutionOutcome {
+    pub fn infra(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::InfraFailedWithReason {
+            reason: FailureReason::new(code, message),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -306,6 +330,10 @@ impl<'store> Scheduler<'store> {
         statuses: &mut BTreeMap<StepId, NodeStatus>,
         outcomes: &mut BTreeMap<StepId, StepExecutionOutcome>,
     ) -> Result<(), SchedulerError> {
+        if let StepExecutionOutcome::InfraFailedWithReason { reason } = &outcome {
+            self.store
+                .record_error(Some(id.as_str()), &reason.code, &reason.message)?;
+        }
         self.store.transition(id, outcome_state(&outcome))?;
         statuses.insert(id.clone(), NodeStatus::Terminal);
         outcomes.insert(id.clone(), outcome);
@@ -354,6 +382,10 @@ impl<'store> Scheduler<'store> {
         attempts: &[AttemptObservation],
     ) -> Result<(), SchedulerError> {
         for attempt in attempts {
+            if let Some(reason) = &attempt.reason {
+                self.store
+                    .record_attempt_reason(step.as_str(), &reason.code, &reason.message)?;
+            }
             self.store.record_attempt(
                 step,
                 attempt.attempt,
@@ -432,6 +464,7 @@ struct AttemptObservation {
     attempt: u32,
     outcome: String,
     duration_ms: u128,
+    reason: Option<FailureReason>,
 }
 
 struct ActiveExecution<'a> {
@@ -462,6 +495,10 @@ fn execute_with_retry<'a>(
                 attempt,
                 outcome: outcome_name(&outcome).to_owned(),
                 duration_ms: started.elapsed().as_millis(),
+                reason: match &outcome {
+                    StepExecutionOutcome::InfraFailedWithReason { reason } => Some(reason.clone()),
+                    _ => None,
+                },
             });
             if outcome != StepExecutionOutcome::TestFailed || retries_left == 0 {
                 return ExecutionResult { outcome, attempts };
@@ -484,9 +521,9 @@ fn execute_with_retry<'a>(
             }
             match quiescence {
                 RetryQuiescence::Clean => {}
-                RetryQuiescence::OwnedResourcesRemain { .. } => {
+                RetryQuiescence::OwnedResourcesRemain { cause } => {
                     return ExecutionResult {
-                        outcome: StepExecutionOutcome::InfraFailed,
+                        outcome: StepExecutionOutcome::infra("retry.quiescence", cause.message),
                         attempts,
                     };
                 }
@@ -511,6 +548,14 @@ async fn execute_with_retry_store(
         attempt += 1;
         let started = std::time::Instant::now();
         let outcome = executor.execute(store, node, cancellation.clone()).await;
+        if let StepExecutionOutcome::InfraFailedWithReason { reason } = &outcome {
+            if store
+                .record_attempt_reason(node.id().as_str(), &reason.code, &reason.message)
+                .is_err()
+            {
+                return StepExecutionOutcome::InfraFailed;
+            }
+        }
         if store
             .record_attempt(
                 node.id(),
@@ -537,8 +582,8 @@ async fn execute_with_retry_store(
         }
         match quiescence {
             RetryQuiescence::Clean => {}
-            RetryQuiescence::OwnedResourcesRemain { .. } => {
-                return StepExecutionOutcome::InfraFailed;
+            RetryQuiescence::OwnedResourcesRemain { cause } => {
+                return StepExecutionOutcome::infra("retry.quiescence", cause.message);
             }
         }
     }
@@ -549,6 +594,7 @@ fn outcome_name(outcome: &StepExecutionOutcome) -> &'static str {
         StepExecutionOutcome::Succeeded => "succeeded",
         StepExecutionOutcome::TestFailed => "test-failed",
         StepExecutionOutcome::InfraFailed => "infra-failed",
+        StepExecutionOutcome::InfraFailedWithReason { .. } => "infra-failed",
         StepExecutionOutcome::Cancelled => "cancelled",
         StepExecutionOutcome::Skipped { .. } => "skipped",
     }
@@ -571,6 +617,7 @@ fn outcome_state(outcome: &StepExecutionOutcome) -> StepState {
         StepExecutionOutcome::Succeeded => StepState::Succeeded,
         StepExecutionOutcome::TestFailed => StepState::TestFailed,
         StepExecutionOutcome::InfraFailed => StepState::InfraFailed,
+        StepExecutionOutcome::InfraFailedWithReason { .. } => StepState::InfraFailed,
         StepExecutionOutcome::Cancelled => StepState::Cancelled {
             reason: cancellation_reason(),
         },

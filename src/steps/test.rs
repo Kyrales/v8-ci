@@ -5,7 +5,7 @@ use crate::run_store::{ArtifactDestination, ArtifactMetadata, RunStore};
 use crate::runner::{
     AssignedCredentials, AssignedInfobase, CommandOutcome, EffectiveConfigBuilder, RunnerClient,
 };
-use crate::scheduler::StepExecutionOutcome;
+use crate::scheduler::{FailureReason, StepExecutionOutcome};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -66,6 +66,7 @@ pub struct TestRequest<'prepared> {
 #[derive(Debug)]
 pub struct TestResult {
     pub outcome: TestOutcome,
+    pub failure: Option<FailureReason>,
     pub attempt_root: PathBuf,
     pub artifacts: Vec<ArtifactMetadata>,
     pub materialized: Option<PreparedInfobase>,
@@ -98,13 +99,23 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
     ) -> TestResult {
         let attempt_root = match attempt_root(store, request.id, request.attempt) {
             Some(root) => root,
-            None => return TestResult::infra(store.root().to_path_buf()),
+            None => {
+                return TestResult::infra(
+                    store.root().to_path_buf(),
+                    "test.request",
+                    "invalid test attempt identity",
+                )
+            }
         };
         if cancellation.is_cancelled() {
             return TestResult::cancelled(attempt_root);
         }
         if fs::create_dir_all(&attempt_root).is_err() {
-            return TestResult::infra(attempt_root);
+            return TestResult::infra(
+                attempt_root,
+                "test.attempt-root",
+                "failed to create test attempt directory",
+            );
         }
         let identity = format!("{}/attempt-{}", request.id, request.attempt);
         let materialized = match self
@@ -114,11 +125,18 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
         {
             Ok(value) => value,
             Err(InfobaseError::Cancelled) => return TestResult::cancelled(attempt_root),
-            Err(_) => return TestResult::infra(attempt_root),
+            Err(error) => {
+                return TestResult::infra(
+                    attempt_root,
+                    "test.provider",
+                    self.redactions.redact(&error.to_string()),
+                )
+            }
         };
         if cancellation.is_cancelled() {
             return TestResult {
                 outcome: TestOutcome::Cancelled,
+                failure: None,
                 attempt_root,
                 artifacts: Vec::new(),
                 materialized: Some(materialized),
@@ -132,9 +150,13 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
         }
         let config = match builder.build(self.executor) {
             Ok(config) => config,
-            Err(_) => {
+            Err(error) => {
                 return TestResult {
                     outcome: TestOutcome::InfraFailed,
+                    failure: Some(FailureReason::new(
+                        "test.effective-config",
+                        self.redactions.redact(&error.to_string()),
+                    )),
                     attempt_root,
                     artifacts: Vec::new(),
                     materialized: Some(materialized),
@@ -169,6 +191,7 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
             Ok(CommandOutcome::InfraFailed) | Err(_) => TestOutcome::InfraFailed,
             Ok(CommandOutcome::Cancelled) => TestOutcome::Cancelled,
         };
+        let mut failure = None;
         let artifacts = match request.step {
             TestStep::Yaxunit => publish_junit(store, &diagnostic_step, &junit),
             TestStep::Vanessa => request.allure_directory.as_deref().map_or_else(
@@ -178,15 +201,17 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
         };
         let artifacts = match artifacts {
             Ok(artifacts) => artifacts,
-            Err(()) => {
+            Err(message) => {
                 if outcome != TestOutcome::Cancelled {
                     outcome = TestOutcome::InfraFailed;
+                    failure = Some(FailureReason::new("test.artifact", message));
                 }
                 Vec::new()
             }
         };
         TestResult {
             outcome,
+            failure,
             attempt_root,
             artifacts,
             materialized: Some(materialized),
@@ -195,9 +220,10 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
 }
 
 impl TestResult {
-    fn infra(attempt_root: PathBuf) -> Self {
+    fn infra(attempt_root: PathBuf, code: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             outcome: TestOutcome::InfraFailed,
+            failure: Some(FailureReason::new(code, message)),
             attempt_root,
             artifacts: Vec::new(),
             materialized: None,
@@ -207,6 +233,7 @@ impl TestResult {
     fn cancelled(attempt_root: PathBuf) -> Self {
         Self {
             outcome: TestOutcome::Cancelled,
+            failure: None,
             attempt_root,
             artifacts: Vec::new(),
             materialized: None,
@@ -248,12 +275,12 @@ fn publish_junit(
     store: &mut RunStore,
     destination_root: &str,
     source: &Path,
-) -> Result<Vec<ArtifactMetadata>, ()> {
+) -> Result<Vec<ArtifactMetadata>, &'static str> {
     if !source.exists() {
-        return Err(());
+        return Err("required junit artifact is missing");
     }
     if !regular_nofollow(source) {
-        return Err(());
+        return Err("junit artifact is not a safe regular file");
     }
     publish_copy(store, source, destination_root, "junit.xml").map(|artifact| vec![artifact])
 }
@@ -263,31 +290,35 @@ fn publish_allure(
     attempt_root: &Path,
     destination_root: &str,
     source: &Path,
-) -> Result<Vec<ArtifactMetadata>, ()> {
-    let source = source.canonicalize().map_err(|_| ())?;
-    let attempt = attempt_root.canonicalize().map_err(|_| ())?;
+) -> Result<Vec<ArtifactMetadata>, &'static str> {
+    let source = source
+        .canonicalize()
+        .map_err(|_| "allure artifact root is missing")?;
+    let attempt = attempt_root
+        .canonicalize()
+        .map_err(|_| "test attempt root is missing")?;
     if !source.starts_with(&attempt)
         || source
             .strip_prefix(&attempt)
-            .map_err(|_| ())?
+            .map_err(|_| "allure artifact root escapes test attempt")?
             .components()
             .any(|component| component == Component::Normal("private".as_ref()))
     {
-        return Err(());
+        return Err("allure artifact root is unsafe or outside test attempt");
     }
     let mut entries = fs::read_dir(&source)
-        .map_err(|_| ())?
+        .map_err(|_| "failed to read allure artifact root")?
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| ())?;
+        .map_err(|_| "failed to enumerate allure artifacts")?;
     entries.sort_by_key(|entry| entry.file_name());
     let mut artifacts = Vec::new();
     for entry in entries {
         let path = entry.path();
         if !regular_nofollow(&path) {
-            return Err(());
+            return Err("allure artifact is not a safe regular file");
         }
         let name = entry.file_name();
-        let name = name.to_str().ok_or(())?;
+        let name = name.to_str().ok_or("allure artifact name is not UTF-8")?;
         artifacts.push(publish_copy(store, &path, destination_root, name)?);
     }
     Ok(artifacts)
@@ -304,25 +335,25 @@ fn publish_copy(
     source: &Path,
     destination_root: &str,
     name: &str,
-) -> Result<ArtifactMetadata, ()> {
+) -> Result<ArtifactMetadata, &'static str> {
     if name.is_empty() || Path::new(name).components().count() != 1 {
-        return Err(());
+        return Err("artifact name is unsafe");
     }
     let staged_dir = store
         .root()
         .join("staging/test-results")
         .join(Uuid::new_v4().to_string());
-    fs::create_dir_all(&staged_dir).map_err(|_| ())?;
+    fs::create_dir_all(&staged_dir).map_err(|_| "failed to create artifact staging")?;
     let staged = staged_dir.join(name);
-    fs::copy(source, &staged).map_err(|_| ())?;
+    fs::copy(source, &staged).map_err(|_| "failed to stage test artifact")?;
     let destination = ArtifactDestination::new(
         Path::new("steps")
             .join(destination_root)
             .join("artifacts")
             .join(name),
     )
-    .map_err(|_| ())?;
+    .map_err(|_| "artifact destination is unsafe")?;
     store
         .publish_artifact(&staged, &destination)
-        .map_err(|_| ())
+        .map_err(|_| "failed to publish test artifact")
 }

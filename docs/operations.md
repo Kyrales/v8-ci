@@ -72,6 +72,8 @@ live-валидацию.
    зарегистрированы с SHA-256 в artifact journal; notification использует persisted states и bounded
    `run.json` attachment. Ошибки содержат redacted code/message по фазе, а каждая неуспешная попытка —
    собственную typed reason, поэтому retry можно восстановить без чтения stdout/stderr.
+   Для non-runner failures ищите коды `test.provider`, `test.effective-config`,
+   `test.artifact` и `retry.quiescence`; их сообщения проходят общий redaction.
 4. Повторите `validate` и `plan` с теми же profile/pipeline.
 5. Проверьте пути `V8_CI_RUNNER`/`V8_CI_DOCKER`, seed и разрешения policy.
 6. Для Docker проверьте daemon, digest image и mount roots.

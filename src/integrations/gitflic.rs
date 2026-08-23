@@ -1,6 +1,6 @@
 use super::{
-    reject_reparse_chain, BoundedHttpClient, IntegrationError, ReleasePublication,
-    ReleasePublisher, ReleaseRequest,
+    reject_reparse_chain, BoundedHttpClient, IntegrationError, PublicationEvidence,
+    ReleasePublication, ReleasePublisher, ReleaseRequest,
 };
 use crate::config::PublishMode;
 use crate::run_store::ArtifactMetadata;
@@ -63,19 +63,19 @@ impl ReleasePublisher for GitFlicPublisher {
         match mode {
             PublishMode::Disabled => return Ok(ReleasePublication::Disabled),
             PublishMode::DryRun => {
-                fs::create_dir_all(&request.evidence_root)?;
-                let evidence = request.evidence_root.join("gitflic-dry-run.json");
-                fs::write(
-                    &evidence,
-                    serde_json::to_vec_pretty(&DryRunEvidence {
-                        action: "gitflic-release",
-                        project: &self.project,
-                        tag: &request.tag,
-                        artifact: &request.artifact.relative_path,
-                        sha256: &request.artifact.sha256,
-                    })?,
-                )?;
-                return Ok(ReleasePublication::DryRun { evidence });
+                let bytes = serde_json::to_vec_pretty(&DryRunEvidence {
+                    action: "gitflic-release",
+                    project: &self.project,
+                    tag: &request.tag,
+                    artifact: &request.artifact.relative_path,
+                    sha256: &request.artifact.sha256,
+                })?;
+                return Ok(ReleasePublication::DryRun {
+                    evidence: PublicationEvidence {
+                        file_name: "gitflic-dry-run.json".to_owned(),
+                        bytes,
+                    },
+                });
             }
             PublishMode::Live => {}
         }

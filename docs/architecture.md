@@ -381,9 +381,14 @@ Windows transient rename errors имеют ограниченный retry; fallb
 операции сохраняет исходную семантику.
 
 Typed результат создаётся для каждого publication adapter, включая `Disabled`, когда
-его конфигурация отсутствует. Dry-run evidence сначала переносится в `staging`, затем
-публикуется тем же journalled `RunStore` protocol; результат и evidence имеют SHA-256,
-поэтому mutable path сам по себе не считается доказательством публикации.
+его конфигурация отсутствует. Dry-run adapter возвращает immutable evidence DTO и не
+получает final path. Composition записывает bytes только в private `staging`, затем
+публикует тем же journalled `RunStore` protocol; result и evidence имеют SHA-256,
+поэтому crash до intent не оставляет final-файл, а symlink/reparse destination отклоняется.
+
+Infrastructure outcome может нести typed `FailureReason`. Для non-runner ошибок
+provider, effective config, artifact validation/publication и retry quiescence причина
+проходит через `TestResult`/`StepExecutionOutcome`, редактируется и сохраняется в audit.
 
 Payload базы регистрируется вместе с допустимой формой пути. `finish` сначала
 фиксирует `Terminalizing`, затем удаляет зарегистрированные базы и только после этого
