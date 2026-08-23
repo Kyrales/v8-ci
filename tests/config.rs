@@ -444,12 +444,16 @@ fn mount_symlink_cannot_escape_approved_root() {
 fn mount_junction_cannot_escape_approved_root() {
     let base = std::env::temp_dir().join(format!("v8-ci-junction-policy-{}", std::process::id()));
     let approved = base.join("approved");
-    let outside = base.join("outside");
+    let outside =
+        std::env::temp_dir().join(format!("v8-ci-junction-target-{}", std::process::id()));
+    let sentinel = outside.join("sentinel.txt");
     let junction = approved.join("escape");
     let _ = fs::remove_dir(&junction);
     let _ = fs::remove_dir_all(&base);
+    let _ = fs::remove_dir_all(&outside);
     fs::create_dir_all(&approved).expect("approved root");
     fs::create_dir_all(&outside).expect("outside root");
+    fs::write(&sentinel, b"must survive junction cleanup").expect("outside sentinel");
 
     let creation = Command::new("cmd")
         .args(["/C", "mklink", "/J"])
@@ -458,10 +462,13 @@ fn mount_junction_cannot_escape_approved_root() {
         .output()
         .unwrap_or_else(|error| {
             fs::remove_dir_all(&base).expect("remove test tree after junction command failure");
+            fs::remove_dir_all(&outside)
+                .expect("remove target tree after junction command failure");
             panic!("failed to run cmd /C mklink /J: {error}");
         });
     if !creation.status.success() {
         fs::remove_dir_all(&base).expect("remove test tree after junction creation failure");
+        fs::remove_dir_all(&outside).expect("remove target tree after junction creation failure");
         panic!(
             "junction creation failed: {}",
             String::from_utf8_lossy(&creation.stderr)
@@ -479,6 +486,11 @@ fn mount_junction_cannot_escape_approved_root() {
 
     fs::remove_dir(&junction).expect("remove junction");
     fs::remove_dir_all(&base).expect("remove test tree");
+    assert_eq!(
+        fs::read(&sentinel).expect("junction cleanup must preserve target"),
+        b"must survive junction cleanup"
+    );
+    fs::remove_dir_all(&outside).expect("remove target tree");
     assert!(matches!(result, Err(ConfigError::MountDenied { .. })));
 }
 
