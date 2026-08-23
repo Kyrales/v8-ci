@@ -1,0 +1,621 @@
+use async_trait::async_trait;
+use camino::Utf8PathBuf;
+use semver::Version;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Duration;
+use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
+use v8_ci::config::{
+    DockerExecutorConfig, ExecutorConfig, HostPolicy, LocalExecutorConfig, MountRequest,
+    RedactionSet, SecretString, SeedLocator,
+};
+use v8_ci::executor::{
+    DockerExecutor, ExecutionId, ExecutorCommand, ExecutorContext, ExecutorError, ExecutorLayout,
+    LocalExecutor, RunnerIdentity,
+};
+use v8_ci::process::{
+    CapturedOutput, ProcessError, ProcessOutput, ProcessPort, ProcessRequest, ProcessSensitivity,
+    ProcessStatus,
+};
+
+struct RecordingPort {
+    results: Mutex<VecDeque<Result<ProcessOutput, ProcessError>>>,
+    requests: Mutex<Vec<ProcessRequest>>,
+}
+
+impl RecordingPort {
+    fn new(results: impl IntoIterator<Item = Result<ProcessOutput, ProcessError>>) -> Self {
+        Self {
+            results: Mutex::new(results.into_iter().collect()),
+            requests: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn requests(&self) -> Vec<ProcessRequest> {
+        self.requests.lock().expect("requests lock").clone()
+    }
+}
+
+#[async_trait]
+impl ProcessPort for RecordingPort {
+    async fn run(
+        &self,
+        request: ProcessRequest,
+        _cancellation: CancellationToken,
+    ) -> Result<ProcessOutput, ProcessError> {
+        self.requests.lock().expect("requests lock").push(request);
+        self.results
+            .lock()
+            .expect("results lock")
+            .pop_front()
+            .expect("recording result")
+    }
+}
+
+fn output(stdout: &str) -> Result<ProcessOutput, ProcessError> {
+    Ok(ProcessOutput {
+        status: ProcessStatus::Exited(0),
+        stdout: CapturedOutput {
+            text: stdout.to_owned(),
+            truncated: false,
+        },
+        stderr: CapturedOutput::default(),
+        duration: Duration::from_millis(1),
+    })
+}
+
+fn failed() -> Result<ProcessOutput, ProcessError> {
+    Ok(ProcessOutput::exited(1))
+}
+
+fn version_json() -> &'static str {
+    r#"{"ok":true,"command":"version","duration_ms":1,"data":{"name":"v8-runner","version":"0.5.5"},"warnings":[],"steps":[],"error":null}"#
+}
+
+struct Harness {
+    _temp: TempDir,
+    project: PathBuf,
+    run_root: PathBuf,
+    docker: PathBuf,
+    runner: PathBuf,
+}
+
+impl Harness {
+    fn new() -> Self {
+        let temp = TempDir::new().expect("temp dir");
+        let project = temp.path().join("project");
+        let run_root = temp.path().join("run");
+        std::fs::create_dir_all(project.join("src")).expect("project tree");
+        std::fs::create_dir_all(run_root.join("steps")).expect("run tree");
+        let docker = temp.path().join("docker.exe");
+        let runner = temp.path().join("v8-runner.exe");
+        std::fs::write(&docker, []).expect("docker fixture");
+        std::fs::write(&runner, []).expect("runner fixture");
+        Self {
+            _temp: temp,
+            project,
+            run_root,
+            docker,
+            runner,
+        }
+    }
+
+    fn layout(&self) -> ExecutorLayout {
+        ExecutorLayout {
+            project_root: self.project.clone(),
+            run_root: self.run_root.clone(),
+            docker_executable: self.docker.clone(),
+            runner_executable: self.runner.clone(),
+            run_id: "run-42".to_owned(),
+        }
+    }
+
+    fn policy(&self) -> HostPolicy {
+        HostPolicy {
+            allowed_env: BTreeSet::from(["ALLOWED".to_owned()]),
+            mount_roots: vec![self.project.clone()],
+            trusted_endpoint_origins: BTreeSet::new(),
+            trusted_pipeline: false,
+            approved_shared_lock_roots: BTreeSet::new(),
+        }
+    }
+}
+
+fn docker_config() -> DockerExecutorConfig {
+    DockerExecutorConfig {
+        image: "registry.example/image:latest".to_owned(),
+        env: BTreeMap::from([
+            (
+                "ALLOWED".to_owned(),
+                SecretString::new("visible-to-container"),
+            ),
+            ("DENIED".to_owned(), SecretString::new("must-not-pass")),
+        ]),
+        mounts: Vec::new(),
+    }
+}
+
+fn args(request: &ProcessRequest) -> Vec<String> {
+    request
+        .args
+        .iter()
+        .map(|value| value.to_string_lossy().into_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn docker_probes_runner_inside_pinned_image() {
+    let harness = Harness::new();
+    let port = RecordingPort::new([output("sha256:image\n"), output(version_json())]);
+
+    let context = DockerExecutor::prepare(
+        docker_config(),
+        harness.policy(),
+        harness.layout(),
+        &port,
+        CancellationToken::new(),
+    )
+    .await
+    .expect("Docker prepare");
+
+    assert_eq!(context.identity().image_id.as_deref(), Some("sha256:image"));
+    assert_eq!(context.identity().version, Version::new(0, 5, 5));
+    let requests = port.requests();
+    assert_eq!(
+        args(&requests[0]),
+        [
+            "image",
+            "inspect",
+            "--format",
+            "{{.Id}}",
+            "registry.example/image:latest"
+        ]
+    );
+    let probe = args(&requests[1]);
+    assert_eq!(&probe[..2], ["run", "--rm"]);
+    assert!(probe.contains(&"sha256:image".to_owned()));
+    assert!(probe.ends_with(&[
+        "v8-runner".to_owned(),
+        "--json-message".to_owned(),
+        "version".to_owned()
+    ]));
+}
+
+#[tokio::test]
+async fn docker_maps_paths_mounts_and_policy_filtered_environment() {
+    let harness = Harness::new();
+    let port = RecordingPort::new([
+        output("sha256:image"),
+        output(version_json()),
+        output("command output"),
+    ]);
+    let mut config = docker_config();
+    config.mounts.push(MountRequest {
+        source: harness.project.join("src"),
+        target: Utf8PathBuf::from("/opt/source"),
+        read_only: true,
+    });
+    let context = DockerExecutor::prepare(
+        config,
+        harness.policy(),
+        harness.layout(),
+        &port,
+        CancellationToken::new(),
+    )
+    .await
+    .expect("Docker prepare");
+
+    assert_eq!(
+        context
+            .map_path(&harness.project.join("src/module.bsl"))
+            .expect("project mapping"),
+        Utf8PathBuf::from("/opt/source/module.bsl")
+    );
+    assert_eq!(
+        context
+            .map_path(&harness.run_root.join("steps/result.json"))
+            .expect("run mapping"),
+        Utf8PathBuf::from("/v8-ci-run/steps/result.json")
+    );
+    let image = context
+        .map_locator(&SeedLocator::Image(Utf8PathBuf::from("/opt/base.dt")))
+        .expect("image locator");
+    assert_eq!(image, Utf8PathBuf::from("/opt/base.dt"));
+
+    context
+        .run(
+            ExecutorCommand {
+                executable: PathBuf::from("/usr/bin/tool"),
+                args: vec![OsString::from("C:\\repo path\\file.txt")],
+                cwd: harness.project.clone(),
+                env: BTreeMap::new(),
+                timeout: Duration::from_secs(30),
+                sensitivity: ProcessSensitivity::normal(RedactionSet::default()),
+                id: ExecutionId::new("step yax", 2),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("Docker command");
+
+    let request = &port.requests()[2];
+    let run_args = args(request);
+    assert!(run_args
+        .windows(2)
+        .any(|pair| pair == ["--env", "ALLOWED=visible-to-container"]));
+    assert!(!run_args.iter().any(|value| value.contains("DENIED")));
+    assert!(run_args
+        .windows(2)
+        .any(|pair| pair[0] == "--volume" && pair[1].ends_with(":/workspace:ro")));
+    assert!(run_args
+        .windows(2)
+        .any(|pair| pair[0] == "--volume" && pair[1].ends_with(":/v8-ci-run:rw")));
+    #[cfg(windows)]
+    assert!(!run_args
+        .windows(2)
+        .filter(|pair| pair[0] == "--volume")
+        .any(|pair| pair[1].starts_with(r"\\?\")));
+    assert!(request
+        .args
+        .iter()
+        .any(|value| value == "C:\\repo path\\file.txt"));
+    assert_eq!(
+        run_args
+            .iter()
+            .filter(|value| *value == "sha256:image")
+            .count(),
+        1
+    );
+    assert!(format!("{:?}", request.sensitivity).contains("secret_count: 1"));
+}
+
+#[tokio::test]
+async fn local_runs_direct_argv_and_maps_host_paths() {
+    let harness = Harness::new();
+    let port = RecordingPort::new([output(version_json()), output("ok")]);
+    let config = LocalExecutorConfig {
+        env: BTreeMap::from([
+            ("ALLOWED".to_owned(), SecretString::new("allowed-value")),
+            ("DENIED".to_owned(), SecretString::new("denied-value")),
+        ]),
+    };
+    let context = LocalExecutor::prepare(
+        config,
+        harness.policy(),
+        harness.layout(),
+        &port,
+        CancellationToken::new(),
+    )
+    .await
+    .expect("local prepare");
+    assert_eq!(
+        context.identity(),
+        &RunnerIdentity {
+            executable: Some(harness.runner.clone()),
+            image_id: None,
+            version: Version::new(0, 5, 5),
+        }
+    );
+    assert_eq!(
+        context
+            .map_path(&harness.project.join("src/module.bsl"))
+            .expect("host path"),
+        Utf8PathBuf::from_path_buf(
+            harness
+                .project
+                .canonicalize()
+                .expect("canonical project")
+                .join("src/module.bsl"),
+        )
+        .expect("utf-8 test path")
+    );
+
+    context
+        .run(
+            ExecutorCommand {
+                executable: harness.runner.clone(),
+                args: vec![OsString::from("arg with spaces")],
+                cwd: harness.project.clone(),
+                env: BTreeMap::new(),
+                timeout: Duration::from_secs(5),
+                sensitivity: ProcessSensitivity::normal(RedactionSet::default()),
+                id: ExecutionId::new("local", 1),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("local command");
+    let request = &port.requests()[1];
+    assert_eq!(request.executable, harness.runner);
+    assert_eq!(request.args, [OsString::from("arg with spaces")]);
+    assert_eq!(request.env.len(), 1);
+    assert_eq!(
+        request.env.get(&OsString::from("ALLOWED")),
+        Some(&OsString::from("allowed-value"))
+    );
+    assert!(format!("{:?}", request.sensitivity).contains("secret_count: 1"));
+}
+
+#[tokio::test]
+async fn cancellation_verifies_ownership_then_stops_kills_and_confirms_absence() {
+    let harness = Harness::new();
+    let port = RecordingPort::new([
+        output("sha256:image"),
+        output(version_json()),
+        Err(ProcessError::Cancelled),
+        output("run-42|cancel-step"),
+        output("stopped"),
+        output("killed"),
+        failed(),
+    ]);
+    let context = DockerExecutor::prepare(
+        docker_config(),
+        harness.policy(),
+        harness.layout(),
+        &port,
+        CancellationToken::new(),
+    )
+    .await
+    .expect("Docker prepare");
+
+    let error = context
+        .run(
+            ExecutorCommand {
+                executable: PathBuf::from("tool"),
+                args: Vec::new(),
+                cwd: harness.project.clone(),
+                env: BTreeMap::new(),
+                timeout: Duration::from_secs(1),
+                sensitivity: ProcessSensitivity::normal(RedactionSet::default()),
+                id: ExecutionId::new("cancel step", 1),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("cancelled run");
+    assert!(matches!(
+        error,
+        ExecutorError::Process(ProcessError::Cancelled)
+    ));
+
+    let requests = port.requests();
+    let cleanup: Vec<_> = requests[3..]
+        .iter()
+        .map(|request| args(request)[0].clone())
+        .collect();
+    assert_eq!(cleanup, ["inspect", "stop", "kill", "inspect"]);
+}
+
+#[tokio::test]
+async fn cleanup_never_targets_container_with_wrong_owner_labels() {
+    let harness = Harness::new();
+    let port = RecordingPort::new([
+        output("sha256:image"),
+        output(version_json()),
+        Err(ProcessError::Timeout),
+        output("other-run|cancel-step"),
+    ]);
+    let context = DockerExecutor::prepare(
+        docker_config(),
+        harness.policy(),
+        harness.layout(),
+        &port,
+        CancellationToken::new(),
+    )
+    .await
+    .expect("Docker prepare");
+    let error = context
+        .run(
+            ExecutorCommand {
+                executable: PathBuf::from("tool"),
+                args: Vec::new(),
+                cwd: harness.project.clone(),
+                env: BTreeMap::new(),
+                timeout: Duration::from_secs(1),
+                sensitivity: ProcessSensitivity::normal(RedactionSet::default()),
+                id: ExecutionId::new("cancel step", 1),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("ownership mismatch");
+    assert!(matches!(
+        error,
+        ExecutorError::ContainerOwnershipMismatch { .. }
+    ));
+    assert_eq!(port.requests().len(), 4);
+}
+
+#[tokio::test]
+async fn cancelled_runner_probe_cleans_owned_ephemeral_container() {
+    let harness = Harness::new();
+    let port = RecordingPort::new([
+        output("sha256:image"),
+        Err(ProcessError::Cancelled),
+        output("run-42|runner-probe"),
+        output("stopped"),
+        output("killed"),
+        failed(),
+    ]);
+    let error = match DockerExecutor::prepare(
+        docker_config(),
+        harness.policy(),
+        harness.layout(),
+        &port,
+        CancellationToken::new(),
+    )
+    .await
+    {
+        Ok(_) => panic!("cancelled probe unexpectedly succeeded"),
+        Err(error) => error,
+    };
+    assert!(matches!(
+        error,
+        ExecutorError::Process(ProcessError::Cancelled)
+    ));
+    let actions: Vec<_> = port.requests()[2..]
+        .iter()
+        .map(|request| args(request)[0].clone())
+        .collect();
+    assert_eq!(actions, ["inspect", "stop", "kill", "inspect"]);
+}
+
+#[tokio::test]
+async fn generic_context_prepare_dispatches_resolved_executor_kind() {
+    let harness = Harness::new();
+    let port = RecordingPort::new([output(version_json())]);
+    let context = ExecutorContext::prepare(
+        ExecutorConfig::Local(LocalExecutorConfig {
+            env: BTreeMap::new(),
+        }),
+        harness.policy(),
+        harness.layout(),
+        &port,
+        CancellationToken::new(),
+    )
+    .await
+    .expect("generic local prepare");
+    assert!(matches!(context, ExecutorContext::Local(_)));
+}
+
+#[tokio::test]
+async fn typed_failures_cover_policy_mapping_image_and_version() {
+    let harness = Harness::new();
+    let outside = harness._temp.path().join("outside");
+    std::fs::create_dir(&outside).expect("outside root");
+    let mut denied = docker_config();
+    denied.mounts.push(MountRequest {
+        source: outside.clone(),
+        target: Utf8PathBuf::from("/external"),
+        read_only: true,
+    });
+    let port = RecordingPort::new([]);
+    assert!(matches!(
+        DockerExecutor::prepare(
+            denied,
+            harness.policy(),
+            harness.layout(),
+            &port,
+            CancellationToken::new()
+        )
+        .await,
+        Err(ExecutorError::MountDenied { .. })
+    ));
+
+    let mut overlap = docker_config();
+    overlap.mounts.push(MountRequest {
+        source: harness.project.join("src"),
+        target: Utf8PathBuf::from("/workspace/custom"),
+        read_only: true,
+    });
+    assert!(matches!(
+        DockerExecutor::prepare(
+            overlap,
+            harness.policy(),
+            harness.layout(),
+            &port,
+            CancellationToken::new()
+        )
+        .await,
+        Err(ExecutorError::OverlappingMountTarget { .. })
+    ));
+
+    let mut relative_target = docker_config();
+    relative_target.mounts.push(MountRequest {
+        source: harness.project.join("src"),
+        target: Utf8PathBuf::from("relative"),
+        read_only: true,
+    });
+    assert!(matches!(
+        DockerExecutor::prepare(
+            relative_target,
+            harness.policy(),
+            harness.layout(),
+            &port,
+            CancellationToken::new()
+        )
+        .await,
+        Err(ExecutorError::InvalidContainerPath { .. })
+    ));
+
+    let bad_version = RecordingPort::new([
+        output("sha256:image"),
+        output(r#"{"ok":true,"data":{"name":"not-runner","version":"bad"}}"#),
+    ]);
+    assert!(matches!(
+        DockerExecutor::prepare(
+            docker_config(),
+            harness.policy(),
+            harness.layout(),
+            &bad_version,
+            CancellationToken::new()
+        )
+        .await,
+        Err(ExecutorError::InvalidVersionEnvelope { .. })
+    ));
+
+    let local_port = RecordingPort::new([output(version_json())]);
+    let context = ExecutorContext::Local(
+        LocalExecutor::prepare(
+            LocalExecutorConfig {
+                env: BTreeMap::new(),
+            },
+            harness.policy(),
+            harness.layout(),
+            &local_port,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("local context"),
+    );
+    assert!(matches!(
+        context.map_path(&harness._temp.path().join("unmapped")),
+        Err(ExecutorError::PathNotMapped { .. })
+    ));
+    assert!(matches!(
+        context.map_locator(&SeedLocator::Image(Utf8PathBuf::from("/opt/base.dt"))),
+        Err(ExecutorError::ImagePathOnLocal)
+    ));
+}
+
+#[tokio::test]
+async fn executor_runtime_probe_returns_prepared_identity_and_checks_image_path() {
+    let harness = Harness::new();
+    let port = RecordingPort::new([
+        output("sha256:image"),
+        output(version_json()),
+        output("exists"),
+    ]);
+    let context = ExecutorContext::Docker(
+        DockerExecutor::prepare(
+            docker_config(),
+            harness.policy(),
+            harness.layout(),
+            &port,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("Docker context"),
+    );
+    let runtime = context.runtime_probe();
+    let version = runtime
+        .runner_version(
+            &ExecutorConfig::Docker(docker_config()),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("cached version");
+    assert_eq!(version.name, "v8-runner");
+    assert_eq!(version.version, Version::new(0, 5, 5));
+    assert!(runtime
+        .image_path_exists(
+            &docker_config(),
+            Path::new("/opt/base.dt").try_into().expect("UTF-8 path"),
+            CancellationToken::new()
+        )
+        .await
+        .expect("image path probe"));
+}
