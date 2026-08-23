@@ -71,15 +71,33 @@ pub trait ServerOperations: Send + Sync {
     ) -> Result<(), ServerOperationError>;
 }
 
-pub struct ServerProvider {
+pub struct ServerProvider<'operations> {
     config: ServerProviderConfig,
-    operations: Arc<dyn ServerOperations>,
+    operations: Arc<dyn ServerOperations + 'operations>,
+    lease_operations: Option<Arc<dyn ServerOperations>>,
 }
 
-impl ServerProvider {
+impl ServerProvider<'static> {
     pub fn new(
-        mut config: ServerProviderConfig,
+        config: ServerProviderConfig,
         operations: Arc<dyn ServerOperations>,
+    ) -> Result<Self, ServerProviderError> {
+        Self::construct(config, operations.clone(), Some(operations))
+    }
+}
+
+impl<'operations> ServerProvider<'operations> {
+    pub fn new_borrowed(
+        config: ServerProviderConfig,
+        operations: Arc<dyn ServerOperations + 'operations>,
+    ) -> Result<Self, ServerProviderError> {
+        Self::construct(config, operations, None)
+    }
+
+    fn construct(
+        mut config: ServerProviderConfig,
+        operations: Arc<dyn ServerOperations + 'operations>,
+        lease_operations: Option<Arc<dyn ServerOperations>>,
     ) -> Result<Self, ServerProviderError> {
         validate(&config)?;
         config.cluster_endpoint =
@@ -89,7 +107,11 @@ impl ServerProvider {
         config.assignments.prepare = config.assignments.prepare.trim().to_owned();
         config.assignments.yaxunit = config.assignments.yaxunit.trim().to_owned();
         config.assignments.va = config.assignments.va.trim().to_owned();
-        Ok(Self { config, operations })
+        Ok(Self {
+            config,
+            operations,
+            lease_operations,
+        })
     }
 
     pub fn validate(&self) -> Result<(), ServerProviderError> {
@@ -212,7 +234,7 @@ impl ServerProvider {
         self.operations.lifecycle_event("lock");
         Ok(ObservedLease {
             lock,
-            operations: self.operations.clone(),
+            operations: self.lease_operations.clone(),
         })
     }
 
@@ -309,7 +331,7 @@ impl ServerProvider {
 }
 
 #[async_trait]
-impl InfobaseProvider for ServerProvider {
+impl InfobaseProvider for ServerProvider<'_> {
     async fn stage(
         &self,
         store: &mut RunStore,
@@ -347,13 +369,15 @@ impl InfobaseProvider for ServerProvider {
 
 struct ObservedLease {
     lock: DatabaseLockLease,
-    operations: Arc<dyn ServerOperations>,
+    operations: Option<Arc<dyn ServerOperations>>,
 }
 
 impl Drop for ObservedLease {
     fn drop(&mut self) {
         let _ = self.lock.unlock();
-        self.operations.lifecycle_event("unlock");
+        if let Some(operations) = &self.operations {
+            operations.lifecycle_event("unlock");
+        }
     }
 }
 

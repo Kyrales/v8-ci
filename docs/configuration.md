@@ -83,8 +83,10 @@ infobase:
     timeout: 30s
 ```
 
-Также доступен `cluster_auth: { user, password }`. Публичный `run` передаёт server profile
-серверному провайдеру, а image-scoped seed — файловому провайдеру в Docker execution scope. Для
+Также доступен `cluster_auth: { user, password }`. Typed credentials добавляются ко всем
+RAC-вызовам, включая validation, как `--cluster-user`/`--cluster-pwd`, с redaction diagnostics.
+RAC и Designer идут через выбранный executor, поэтому Docker получает container paths.
+Image-scoped seed передаётся файловому провайдеру в Docker execution scope. Для
 server используются назначенные Ref, lock/dirty-marker lifecycle и операции RAC; для image seed
 копирование идёт внутри execution image. Контракты покрыты тестами, но реальный серверный контур
 в этой сессии не запускался.

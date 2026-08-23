@@ -365,13 +365,22 @@ async fn clean_quiescence_guard_allows_test_retry_to_succeed() {
         ("v8.test.yaxunit", StepExecutionOutcome::Succeeded),
     ]);
 
-    let (summary, _) = run(&plan, &executor, 1, CancellationToken::new()).await;
+    let (summary, record) = run(&plan, &executor, 1, CancellationToken::new()).await;
 
     assert_eq!(
         executor.starts(),
         ["v8.prepare", "v8.test.yaxunit", "v8.test.yaxunit"]
     );
     assert_eq!(executor.guard_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        record["attempt_history"]["v8.test.yaxunit"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|attempt| attempt["outcome"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["test-failed", "succeeded"]
+    );
     assert_eq!(summary.exit_code(), AppExitCode::Success);
 }
 

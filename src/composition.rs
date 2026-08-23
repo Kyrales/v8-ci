@@ -1,6 +1,6 @@
 use crate::config::{
-    ConfigError, ExecutorConfig, InfobaseConfig, InfobaseSource, ResolvedConfig, RuntimeProbe,
-    RuntimeVersion, SeedLocator, ServerInfobaseConfig, StepKind,
+    ConfigError, Credentials, ExecutorConfig, InfobaseConfig, InfobaseSource, ResolvedConfig,
+    RuntimeProbe, RuntimeVersion, SeedLocator, ServerInfobaseConfig, StepKind,
 };
 use crate::domain::{PlanNode, StepPayload};
 use crate::executor::{ExecutionId, ExecutorCommand, ExecutorContext};
@@ -15,11 +15,8 @@ use crate::integrations::allure::AllurePublisher;
 use crate::integrations::gitflic::GitFlicPublisher;
 use crate::integrations::telegram::TelegramNotifier;
 use crate::integrations::{NotificationRequest, ReleaseRequest, ReportRequest};
-use crate::process::{
-    resolve_executable, ProcessError, ProcessPort, ProcessRequest, ProcessSensitivity,
-    ProcessStatus, SystemProcessPort,
-};
-use crate::run_store::{ArtifactMetadata, DatabasePayloadKind, RunStore};
+use crate::process::{resolve_executable, ProcessError, ProcessSensitivity, ProcessStatus};
+use crate::run_store::{ArtifactDestination, ArtifactMetadata, DatabasePayloadKind, RunStore};
 use crate::runner::{
     AssignedCredentials, AssignedInfobase, CommandOutcome, EffectiveConfigBuilder, RunnerClient,
 };
@@ -27,7 +24,7 @@ use crate::scheduler::{StepExecutionOutcome, StoreStepExecutor};
 use crate::steps::exec::ExecStep;
 use crate::steps::make_cf::{CfArtifact, CfBuilder, MakeCfStep, ProjectMatrix};
 use crate::steps::prepare::{PrepareError, PrepareOperations, PrepareRequest, PrepareStep};
-use crate::steps::publish::{PublishInput, PublishStep};
+use crate::steps::publish::{PublishExecution, PublishInput, PublishStep};
 use crate::steps::test::{TestRequest, TestStep, TestStepExecutor};
 use async_trait::async_trait;
 use camino::Utf8PathBuf;
@@ -74,11 +71,13 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             }
             InfobaseConfig::Server(server) => {
                 let operations = Arc::new(RuntimeServerOperations::new(
+                    executor,
                     project_root(config),
                     config.redactions.clone(),
+                    server.cluster_auth.clone(),
                 ));
                 Box::new(
-                    ServerProvider::new(
+                    ServerProvider::new_borrowed(
                         ServerProviderConfig {
                             cluster_endpoint: server.server.clone(),
                             assignments: server.databases.clone(),
@@ -302,7 +301,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                 .collect(),
             evidence_root: store.root().join("results/evidence"),
         };
-        PublishStep::Report(Box::new(publisher))
+        let execution = PublishStep::Report(Box::new(publisher))
             .execute(
                 PublishInput::Report {
                     request,
@@ -312,9 +311,11 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                 cancellation,
                 tokio::time::Instant::now() + config.request_timeout,
             )
-            .await
-            .command
-            .into()
+            .await;
+        persist_publication(store, "report.publish", &execution, &self.config.redactions)
+            .map_or(StepExecutionOutcome::InfraFailed, |_| {
+                execution.command.into()
+            })
     }
 
     async fn release(
@@ -350,7 +351,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             title: tag,
             evidence_root: store.root().join("results/evidence"),
         };
-        PublishStep::Release(Box::new(publisher))
+        let execution = PublishStep::Release(Box::new(publisher))
             .execute(
                 PublishInput::Release {
                     request,
@@ -360,9 +361,16 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                 cancellation,
                 tokio::time::Instant::now() + config.request_timeout,
             )
-            .await
-            .command
-            .into()
+            .await;
+        persist_publication(
+            store,
+            "release.publish",
+            &execution,
+            &self.config.redactions,
+        )
+        .map_or(StepExecutionOutcome::InfraFailed, |_| {
+            execution.command.into()
+        })
     }
 
     async fn notify(
@@ -384,20 +392,22 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             Ok(notifier) => notifier,
             Err(_) => return StepExecutionOutcome::Succeeded,
         };
-        PublishStep::Notify(Box::new(notifier))
+        let execution = PublishStep::Notify(Box::new(notifier))
             .execute(
                 PublishInput::Notify(NotificationRequest {
-                    summary: format!("v8-ci run {} completed", run_id(store)),
-                    diagnostics_archive: None,
+                    summary: store.notification_summary(),
+                    diagnostics_archive: Some(store.root().join("run.json")),
                     evidence_root: store.root().join("results/evidence"),
                 }),
                 config.publish_mode,
                 cancellation,
                 tokio::time::Instant::now() + config.request_timeout,
             )
-            .await
-            .command
-            .into()
+            .await;
+        persist_publication(store, "notify.send", &execution, &self.config.redactions)
+            .map_or(StepExecutionOutcome::InfraFailed, |_| {
+                execution.command.into()
+            })
     }
 }
 
@@ -753,12 +763,37 @@ fn map_command<E>(result: Result<CommandOutcome, E>) -> StepExecutionOutcome {
     }
 }
 
-fn run_id(store: &RunStore) -> &str {
-    store
+fn persist_publication(
+    store: &mut RunStore,
+    step: &str,
+    execution: &PublishExecution,
+    redactions: &crate::config::RedactionSet,
+) -> Result<(), crate::run_store::RunStoreError> {
+    let staging = store
         .root()
-        .file_name()
-        .and_then(|value| value.to_str())
-        .unwrap_or("run")
+        .join("staging/publications")
+        .join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&staging).map_err(|source| crate::run_store::RunStoreError::Io {
+        operation: "stage publication outcome",
+        path: staging.clone(),
+        source,
+    })?;
+    let staged = staging.join("result.json");
+    let json = serde_json::to_string_pretty(execution)?;
+    std::fs::write(&staged, redactions.redact(&json)).map_err(|source| {
+        crate::run_store::RunStoreError::Io {
+            operation: "write publication outcome",
+            path: staged.clone(),
+            source,
+        }
+    })?;
+    let destination = ArtifactDestination::new(
+        Path::new("results/publications")
+            .join(step)
+            .join("result.json"),
+    )?;
+    store.publish_artifact(&staged, &destination)?;
+    Ok(())
 }
 
 pub(crate) async fn validate_runtime(
@@ -766,11 +801,20 @@ pub(crate) async fn validate_runtime(
     executor: &ExecutorContext<'_>,
     cancellation: CancellationToken,
 ) -> Result<(), ConfigError> {
-    crate::config::validate_runtime(config, &CompositionProbe { executor }, cancellation).await
+    crate::config::validate_runtime(
+        config,
+        &CompositionProbe {
+            executor,
+            cwd: project_root(config),
+        },
+        cancellation,
+    )
+    .await
 }
 
 struct CompositionProbe<'executor, 'context> {
     executor: &'executor ExecutorContext<'context>,
+    cwd: PathBuf,
 }
 
 #[async_trait]
@@ -785,13 +829,15 @@ impl RuntimeProbe for CompositionProbe<'_, '_> {
 
     async fn server_ref_exists(
         &self,
-        _config: &ServerInfobaseConfig,
+        config: &ServerInfobaseConfig,
         reference: &str,
         cancellation: CancellationToken,
     ) -> Result<bool, ConfigError> {
         let operations = RuntimeServerOperations::new(
-            std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            self.executor,
+            self.cwd.clone(),
             crate::config::RedactionSet::default(),
+            config.cluster_auth.clone(),
         );
         operations
             .probe_ref(reference, cancellation)
@@ -814,22 +860,32 @@ impl RuntimeProbe for CompositionProbe<'_, '_> {
     }
 }
 
-struct RuntimeServerOperations {
-    process: SystemProcessPort,
+struct RuntimeServerOperations<'executor, 'context> {
+    executor: &'executor ExecutorContext<'context>,
     cwd: PathBuf,
     redactions: crate::config::RedactionSet,
     rac: PathBuf,
     designer: PathBuf,
+    cluster_auth: Option<Credentials>,
 }
 
-impl RuntimeServerOperations {
-    fn new(cwd: PathBuf, redactions: crate::config::RedactionSet) -> Self {
+impl<'executor, 'context> RuntimeServerOperations<'executor, 'context> {
+    fn new(
+        executor: &'executor ExecutorContext<'context>,
+        cwd: PathBuf,
+        mut redactions: crate::config::RedactionSet,
+        cluster_auth: Option<Credentials>,
+    ) -> Self {
+        if let Some(credentials) = &cluster_auth {
+            redactions.insert(credentials.password.clone());
+        }
         Self {
-            process: SystemProcessPort::new(),
+            executor,
             cwd,
             redactions,
             rac: configured_executable("V8_CI_RAC", "rac"),
             designer: configured_executable("V8_CI_DESIGNER", "1cv8"),
+            cluster_auth,
         }
     }
 
@@ -839,13 +895,17 @@ impl RuntimeServerOperations {
         args: &[&str],
         cancellation: CancellationToken,
     ) -> Result<crate::process::ProcessOutput, ServerOperationError> {
-        self.command(
-            operation,
-            self.rac.clone(),
-            args.iter().map(OsString::from).collect(),
-            cancellation,
-        )
-        .await
+        let mut args = args.iter().map(OsString::from).collect::<Vec<_>>();
+        if let Some(credentials) = &self.cluster_auth {
+            args.extend([
+                OsString::from("--cluster-user"),
+                OsString::from(&credentials.user),
+                OsString::from("--cluster-pwd"),
+                OsString::from(credentials.password.expose_secret()),
+            ]);
+        }
+        self.command(operation, self.rac.clone(), args, cancellation)
+            .await
     }
 
     async fn command(
@@ -855,26 +915,32 @@ impl RuntimeServerOperations {
         args: Vec<OsString>,
         cancellation: CancellationToken,
     ) -> Result<crate::process::ProcessOutput, ServerOperationError> {
-        let executable =
+        let executable = if self.executor.identity().executable.is_some() {
             resolve_executable(&executable).map_err(|error| ServerOperationError::Failed {
                 message: error.to_string(),
-            })?;
+            })?
+        } else {
+            executable
+        };
         let output = self
-            .process
+            .executor
             .run(
-                ProcessRequest {
+                ExecutorCommand {
                     executable,
                     args,
                     cwd: self.cwd.clone(),
                     env: BTreeMap::new(),
                     timeout: Duration::from_secs(300),
                     sensitivity: ProcessSensitivity::sensitive(self.redactions.clone()),
+                    id: ExecutionId::new(operation, 0),
                 },
                 cancellation,
             )
             .await
             .map_err(|error| match error {
-                ProcessError::Cancelled => ServerOperationError::Cancelled,
+                crate::executor::ExecutorError::Process(ProcessError::Cancelled) => {
+                    ServerOperationError::Cancelled
+                }
                 error => ServerOperationError::Failed {
                     message: error.to_string(),
                 },
@@ -890,7 +956,7 @@ impl RuntimeServerOperations {
 }
 
 #[async_trait]
-impl ServerOperations for RuntimeServerOperations {
+impl ServerOperations for RuntimeServerOperations<'_, '_> {
     async fn probe_ref(
         &self,
         reference: &str,
@@ -990,11 +1056,12 @@ impl ServerOperations for RuntimeServerOperations {
         dump: &SeedLocator,
         cancellation: CancellationToken,
     ) -> Result<(), ServerOperationError> {
-        let SeedLocator::Host(dump) = dump else {
-            return Err(ServerOperationError::Failed {
-                message: "server Designer requires a host-scoped dump".into(),
-            });
-        };
+        let dump =
+            self.executor
+                .map_locator(dump)
+                .map_err(|error| ServerOperationError::Failed {
+                    message: error.to_string(),
+                })?;
         self.command(
             "server-restore",
             self.designer.clone(),
@@ -1003,7 +1070,7 @@ impl ServerOperations for RuntimeServerOperations {
                 "/S".into(),
                 reference.into(),
                 "/RestoreIB".into(),
-                dump.as_os_str().to_owned(),
+                dump.as_str().into(),
                 "/DisableStartupMessages".into(),
                 "/DisableStartupDialogs".into(),
             ],
@@ -1019,6 +1086,12 @@ impl ServerOperations for RuntimeServerOperations {
         destination: &Path,
         cancellation: CancellationToken,
     ) -> Result<(), ServerOperationError> {
+        let destination =
+            self.executor
+                .map_path(destination)
+                .map_err(|error| ServerOperationError::Failed {
+                    message: error.to_string(),
+                })?;
         self.command(
             "server-dump",
             self.designer.clone(),
@@ -1027,7 +1100,7 @@ impl ServerOperations for RuntimeServerOperations {
                 "/S".into(),
                 reference.into(),
                 "/DumpIB".into(),
-                destination.as_os_str().to_owned(),
+                destination.as_str().into(),
                 "/DisableStartupMessages".into(),
                 "/DisableStartupDialogs".into(),
             ],

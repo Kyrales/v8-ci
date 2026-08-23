@@ -180,6 +180,22 @@ fn main() {{
         return;
     }}
     if command.first().map(String::as_str) == Some("cp") {{ let target = map(&command[2]); std::fs::write(target, b"image-seed").unwrap(); return; }}
+    if command.first().map(String::as_str) == Some("rac") {{
+        if command.iter().any(|value| value == "count") {{ println!("0"); }}
+        if command.iter().any(|value| value == "info") {{
+            let position = command.iter().position(|value| value == "--reference").unwrap();
+            println!("{{{{\"reference\":{{:?}},\"protected\":true}}}}", command[position + 1]);
+        }}
+        return;
+    }}
+    if command.first().map(String::as_str) == Some("1cv8") {{
+        if let Some(position) = command.iter().position(|value| value == "/DumpIB") {{
+            let target = map(&command[position + 1]);
+            if let Some(parent) = target.parent() {{ std::fs::create_dir_all(parent).unwrap(); }}
+            std::fs::write(target, b"snapshot").unwrap();
+        }}
+        return;
+    }}
     if command.iter().any(|value| value == "build") {{ println!("{{{{\"ok\":true,\"command\":\"build\",\"duration_ms\":1,\"data\":{{{{\"ok\":true,\"steps\":[{{{{\"source_set\":\"main\",\"mode\":\"full\",\"ok\":true,\"message\":null,\"duration_ms\":1}}}}],\"duration_ms\":1}}}},\"warnings\":[],\"steps\":[]}}}}"); return; }}
     if command.iter().any(|value| value == "test") {{
         if let Some(position) = command.iter().position(|value| value == "--junit-output") {{ let target = map(&command[position + 1]); std::fs::write(target, b"<testsuites/>").unwrap(); }}
@@ -371,6 +387,64 @@ fn validate_resolves_the_default_runner_from_path() {
         ])
         .assert()
         .success();
+}
+
+#[test]
+fn unsupported_runner_preflight_does_not_touch_seed_or_start_pipeline_commands() {
+    let (temp, config) = minimal_config();
+    let runner = fake_runner(&temp, "unsupported-version");
+
+    Command::cargo_bin("v8-ci")
+        .expect("v8-ci binary")
+        .env("V8_CI_RUNNER", runner)
+        .args(["--config", config.to_str().expect("UTF-8 config"), "run"])
+        .assert()
+        .code(3);
+
+    assert_eq!(
+        fs::read(temp.path().join("seed.1CD")).unwrap(),
+        b"immutable-seed"
+    );
+    let calls = fs::read_to_string(temp.path().join("runner-calls.log")).unwrap();
+    assert_eq!(
+        calls.lines().count(),
+        1,
+        "unsupported runner started a mutating command"
+    );
+    assert!(calls.contains("version"));
+}
+
+#[test]
+fn docker_validate_uses_a_private_writable_root_and_read_only_project_mount() {
+    let (temp, config) = minimal_config();
+    fs::write(
+        &config,
+        "version: 1\nexecutor:\n  type: docker\n  image: fake-image\ninfobase:\n  type: file\n  seed: image:/seed/base.1cd\npipelines: {}\n",
+    )
+    .unwrap();
+    let docker = fake_docker(&temp);
+    let project_before = fs::read(temp.path().join("v8project.yaml")).unwrap();
+
+    Command::cargo_bin("v8-ci")
+        .unwrap()
+        .env("V8_CI_DOCKER", docker)
+        .args(["--config", config.to_str().unwrap(), "validate"])
+        .assert()
+        .success();
+
+    assert_eq!(
+        fs::read(temp.path().join("v8project.yaml")).unwrap(),
+        project_before
+    );
+    assert!(!temp.path().join("build").exists());
+    let trace = fs::read_to_string(temp.path().join("docker-calls.log")).unwrap();
+    let run = trace.lines().find(|line| line.starts_with("run ")).unwrap();
+    let volumes = run
+        .split_whitespace()
+        .skip_while(|arg| *arg != "--volume")
+        .collect::<Vec<_>>();
+    assert!(volumes.iter().any(|arg| arg.ends_with(":/workspace:ro")));
+    assert!(volumes.iter().any(|arg| arg.ends_with(":/v8-ci-run:rw")));
 }
 
 #[test]
@@ -702,6 +776,37 @@ fn public_run_dispatches_exec_cf_and_all_publication_adapters_in_dry_run() {
             "{evidence}"
         );
     }
+    for step in ["report.publish", "release.publish", "notify.send"] {
+        let outcome = run
+            .join("results/publications")
+            .join(step)
+            .join("result.json");
+        assert!(outcome.is_file(), "missing typed outcome for {step}");
+    }
+    let record: serde_json::Value =
+        serde_json::from_slice(&fs::read(run.join("run.json")).unwrap()).unwrap();
+    assert_eq!(record["v8_ci_version"], env!("CARGO_PKG_VERSION"));
+    assert!(record["duration_ms"].is_number());
+    assert!(record["attempt_history"].is_object());
+    assert!(record["errors"].is_array());
+    assert!(record["warnings"].is_array());
+    for step in ["report.publish", "release.publish", "notify.send"] {
+        let key = format!("results/publications/{step}/result.json");
+        assert_eq!(
+            record["artifacts"][key]["sha256"].as_str().unwrap().len(),
+            64
+        );
+    }
+    let summary: serde_json::Value =
+        serde_json::from_slice(&fs::read(run.join("results/summary.json")).unwrap()).unwrap();
+    assert_eq!(summary["v8_ci_version"], env!("CARGO_PKG_VERSION"));
+    assert!(
+        summary["states"]["v8.prepare"].is_object() || summary["states"]["v8.prepare"].is_string()
+    );
+    let notification =
+        fs::read_to_string(run.join("results/evidence/telegram-dry-run.json")).unwrap();
+    assert!(notification.contains("v8.prepare=succeeded"));
+    assert!(notification.contains("release.publish=succeeded"));
 }
 
 #[test]
@@ -823,12 +928,12 @@ fn public_run_composes_server_provider_with_rac_and_designer_ports() {
     fs::write(
         &config,
         format!(
-            "version: 1\ndefault_pipeline: ci\ninfobase:\n  type: server\n  seed: '{root}/seed.dt'\n  server: cluster.example:1545\n  user: Admin\n  dbms:\n    kind: postgresql\n    server: db.example\n    user: postgres\n    password: '${{PG_PASSWORD}}'\n  databases:\n    prepare: ci_prepare\n    yaxunit: ci_yaxunit\n    va: ci_va\n  locks:\n    mode: local\n    root: '{root}/locks'\n    timeout: 1s\npipelines:\n  ci:\n    - v8.prepare\n    - v8.test.yaxunit\n"
+            "version: 1\ndefault_pipeline: ci\ninfobase:\n  type: server\n  seed: '{root}/seed.dt'\n  server: cluster.example:1545\n  user: Admin\n  dbms:\n    kind: postgresql\n    server: db.example\n    user: postgres\n    password: '${{PG_PASSWORD}}'\n  cluster_auth:\n    user: cluster-admin\n    password: '${{CLUSTER_PASSWORD}}'\n  databases:\n    prepare: ci_prepare\n    yaxunit: ci_yaxunit\n    va: ci_va\n  locks:\n    mode: local\n    root: '{root}/locks'\n    timeout: 1s\npipelines:\n  ci:\n    - v8.prepare\n    - v8.test.yaxunit\n"
         ),
     )
     .unwrap();
     let policy = temp.path().join("policy.yaml");
-    fs::write(&policy, "allowed_env: [PG_PASSWORD]\n").unwrap();
+    fs::write(&policy, "allowed_env: [PG_PASSWORD, CLUSTER_PASSWORD]\n").unwrap();
 
     Command::cargo_bin("v8-ci")
         .unwrap()
@@ -836,6 +941,7 @@ fn public_run_composes_server_provider_with_rac_and_designer_ports() {
         .env("V8_CI_RAC", &server_tool)
         .env("V8_CI_DESIGNER", &server_tool)
         .env("PG_PASSWORD", "secret")
+        .env("CLUSTER_PASSWORD", "cluster-secret")
         .args([
             "--config",
             config.to_str().unwrap(),
@@ -857,6 +963,15 @@ fn public_run_composes_server_provider_with_rac_and_designer_ports() {
     ] {
         assert!(trace.contains(operation), "missing {operation} in {trace}");
     }
+    for call in trace.lines().filter(|call| !call.contains("/DESIGNER")) {
+        assert!(
+            call.contains("--cluster-user cluster-admin --cluster-pwd cluster-secret"),
+            "RAC credentials missing from {call}"
+        );
+    }
+    assert!(!fs::read_to_string(single_run_root(&temp).join("run.json"))
+        .unwrap()
+        .contains("cluster-secret"));
     assert!(single_run_root(&temp)
         .join("steps/yaxunit/attempt-1/v8-runner.json")
         .is_file());
@@ -899,6 +1014,50 @@ fn public_run_composes_docker_executor_and_image_seed_provider() {
     assert!(single_run_root(&temp)
         .join("steps/v8-test-yaxunit/attempt-1/v8-runner.json")
         .is_file());
+}
+
+#[test]
+fn docker_server_validation_and_restore_use_executor_paths_and_authenticated_rac() {
+    let (temp, config) = minimal_config();
+    let docker = fake_docker(&temp);
+    fs::write(temp.path().join("seed.dt"), b"seed").unwrap();
+    let root = temp.path().to_string_lossy().replace('\\', "/");
+    fs::write(
+        &config,
+        format!(
+            "version: 1\ndefault_pipeline: ci\nexecutor:\n  type: docker\n  image: fake-image\ninfobase:\n  type: server\n  seed: '{root}/seed.dt'\n  server: cluster.example:1545\n  user: Admin\n  dbms:\n    kind: postgresql\n    server: db.example\n    user: postgres\n    password: '${{PG_PASSWORD}}'\n  cluster_auth:\n    user: cluster-admin\n    password: '${{CLUSTER_PASSWORD}}'\n  databases:\n    prepare: ci_prepare\n    yaxunit: ci_yaxunit\n    va: ci_va\n  locks:\n    mode: local\n    root: '{root}/locks'\n    timeout: 1s\npipelines:\n  ci:\n    - v8.prepare\n"
+        ),
+    )
+    .unwrap();
+    let policy = temp.path().join("policy.yaml");
+    fs::write(&policy, "allowed_env: [PG_PASSWORD, CLUSTER_PASSWORD]\n").unwrap();
+
+    Command::cargo_bin("v8-ci")
+        .unwrap()
+        .env("V8_CI_DOCKER", docker)
+        .env("V8_CI_RAC", "rac")
+        .env("V8_CI_DESIGNER", "1cv8")
+        .env("PG_PASSWORD", "db-secret")
+        .env("CLUSTER_PASSWORD", "cluster-secret")
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "--policy",
+            policy.to_str().unwrap(),
+            "run",
+        ])
+        .assert()
+        .success();
+
+    let trace = fs::read_to_string(temp.path().join("docker-calls.log")).unwrap();
+    assert!(trace.contains("--workdir /workspace"));
+    assert!(trace.contains("rac infobase info"));
+    assert!(trace.contains("--cluster-user cluster-admin --cluster-pwd cluster-secret"));
+    assert!(trace.contains("/RestoreIB /workspace/seed.dt"));
+    assert!(trace.contains("/DumpIB /v8-ci-run/"));
+    assert!(!fs::read_to_string(single_run_root(&temp).join("run.json"))
+        .unwrap()
+        .contains("cluster-secret"));
 }
 
 #[test]

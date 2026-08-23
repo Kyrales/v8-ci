@@ -6,10 +6,9 @@ use v8_ci::{cli::Cli, domain::AppExitCode};
 async fn main() -> ExitCode {
     let cancellation = tokio_util::sync::CancellationToken::new();
     let signal_cancellation = cancellation.clone();
-    let shutdown_signal = shutdown_signal();
+    let shutdown = listen_for_shutdown(signal_cancellation);
     tokio::spawn(async move {
-        shutdown_signal.await;
-        signal_cancellation.cancel();
+        shutdown.await;
     });
     match v8_ci::run_cli_with_cancellation(Cli::parse(), cancellation).await {
         Ok(code) => exit_code(code),
@@ -21,45 +20,103 @@ async fn main() -> ExitCode {
 }
 
 #[cfg(unix)]
-fn shutdown_signal() -> impl std::future::Future<Output = ()> {
+fn listen_for_shutdown(
+    cancellation: tokio_util::sync::CancellationToken,
+) -> impl std::future::Future<Output = ()> {
     let terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate());
     let interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt());
     async move {
         match (terminate, interrupt) {
-            (Ok(mut terminate), Ok(mut interrupt)) => tokio::select! {
-                _ = interrupt.recv() => {}
-                _ = terminate.recv() => {}
-            },
-            (Ok(mut terminate), Err(_)) => {
-                terminate.recv().await;
+            (Ok(mut terminate), Ok(mut interrupt)) => {
+                let mut received = false;
+                loop {
+                    tokio::select! {
+                        _ = interrupt.recv() => {}
+                        _ = terminate.recv() => {}
+                    }
+                    if record_signal(&mut received) {
+                        std::process::exit(130);
+                    }
+                    cancellation.cancel();
+                }
             }
-            (Err(_), Ok(mut interrupt)) => {
-                interrupt.recv().await;
+            (Ok(mut signal), Err(_)) => {
+                let mut received = false;
+                loop {
+                    signal.recv().await;
+                    if record_signal(&mut received) {
+                        std::process::exit(130);
+                    }
+                    cancellation.cancel();
+                }
             }
-            (Err(_), Err(_)) => std::future::pending().await,
+            (Err(_), Ok(mut signal)) => {
+                let mut received = false;
+                loop {
+                    signal.recv().await;
+                    if record_signal(&mut received) {
+                        std::process::exit(130);
+                    }
+                    cancellation.cancel();
+                }
+            }
+            (Err(_), Err(_)) => {
+                std::future::pending::<()>().await;
+            }
         }
     }
 }
 
 #[cfg(windows)]
-fn shutdown_signal() -> impl std::future::Future<Output = ()> {
+fn listen_for_shutdown(
+    cancellation: tokio_util::sync::CancellationToken,
+) -> impl std::future::Future<Output = ()> {
     let ctrl_break = tokio::signal::windows::ctrl_break();
     let ctrl_c = tokio::signal::windows::ctrl_c();
     async move {
         match (ctrl_break, ctrl_c) {
-            (Ok(mut ctrl_break), Ok(mut ctrl_c)) => tokio::select! {
-                _ = ctrl_c.recv() => {}
-                _ = ctrl_break.recv() => {}
-            },
-            (Ok(mut ctrl_break), Err(_)) => {
-                ctrl_break.recv().await;
+            (Ok(mut ctrl_break), Ok(mut ctrl_c)) => {
+                let mut received = false;
+                loop {
+                    tokio::select! {
+                        _ = ctrl_c.recv() => {}
+                        _ = ctrl_break.recv() => {}
+                    }
+                    if record_signal(&mut received) {
+                        std::process::exit(130);
+                    }
+                    cancellation.cancel();
+                }
             }
-            (Err(_), Ok(mut ctrl_c)) => {
-                ctrl_c.recv().await;
+            (Ok(mut signal), Err(_)) => {
+                let mut received = false;
+                loop {
+                    signal.recv().await;
+                    if record_signal(&mut received) {
+                        std::process::exit(130);
+                    }
+                    cancellation.cancel();
+                }
             }
-            (Err(_), Err(_)) => std::future::pending().await,
+            (Err(_), Ok(mut signal)) => {
+                let mut received = false;
+                loop {
+                    signal.recv().await;
+                    if record_signal(&mut received) {
+                        std::process::exit(130);
+                    }
+                    cancellation.cancel();
+                }
+            }
+            (Err(_), Err(_)) => {
+                std::future::pending::<()>().await;
+            }
         }
     }
+}
+
+fn record_signal(received: &mut bool) -> bool {
+    std::mem::replace(received, true)
 }
 
 fn exit_code(code: AppExitCode) -> ExitCode {
@@ -69,5 +126,15 @@ fn exit_code(code: AppExitCode) -> ExitCode {
         AppExitCode::Config => ExitCode::from(2),
         AppExitCode::Infra => ExitCode::from(3),
         AppExitCode::Cancelled => ExitCode::from(130),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn first_signal_cancels_and_second_signal_escalates() {
+        let mut received = false;
+        assert!(!super::record_signal(&mut received));
+        assert!(super::record_signal(&mut received));
     }
 }

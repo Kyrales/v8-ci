@@ -896,6 +896,11 @@ pub enum ConfigError {
     Cancelled,
     #[error("runtime probe failed: {message}")]
     RuntimeProbe { message: String },
+    #[error("unsupported v8-runner version {actual}; expected {expected}")]
+    UnsupportedRunnerVersion {
+        expected: &'static str,
+        actual: Version,
+    },
     #[error("runtime path is missing: {path}")]
     RuntimePathMissing { path: String },
     #[error("registered server database Ref is missing: {reference}")]

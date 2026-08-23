@@ -273,6 +273,56 @@ async fn docker_maps_paths_mounts_and_policy_filtered_environment() {
 }
 
 #[tokio::test]
+async fn docker_maps_project_and_nested_command_working_directories() {
+    let harness = Harness::new();
+    let nested = harness.project.join("src");
+    let port = RecordingPort::new([
+        output("sha256:image"),
+        output(version_json()),
+        output("project"),
+        output("nested"),
+    ]);
+    let context = DockerExecutor::prepare(
+        docker_config(),
+        harness.policy(),
+        harness.layout(),
+        &port,
+        CancellationToken::new(),
+    )
+    .await
+    .expect("Docker prepare");
+
+    for (step, cwd) in [("project", harness.project.clone()), ("nested", nested)] {
+        context
+            .run(
+                ExecutorCommand {
+                    executable: PathBuf::from("tool"),
+                    args: Vec::new(),
+                    cwd,
+                    env: BTreeMap::new(),
+                    timeout: Duration::from_secs(1),
+                    sensitivity: ProcessSensitivity::normal(RedactionSet::default()),
+                    id: ExecutionId::new(step, 1),
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .expect("Docker command");
+    }
+
+    let requests = port.requests();
+    for (request, expected) in requests[2..].iter().zip(["/workspace", "/workspace/src"]) {
+        let actual = args(request);
+        assert!(
+            actual
+                .windows(2)
+                .any(|pair| pair == ["--workdir", expected]),
+            "argv: {actual:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn local_runs_direct_argv_and_maps_host_paths() {
     let harness = Harness::new();
     let port = RecordingPort::new([output(version_json()), output("ok")]);

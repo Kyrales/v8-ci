@@ -48,7 +48,14 @@ impl RunStore {
         let mut store = Self {
             root: runs_path.join(&id),
             dir,
-            record: RunRecord::default(),
+            record: RunRecord {
+                v8_ci_version: env!("CARGO_PKG_VERSION").to_owned(),
+                started_unix_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis(),
+                ..RunRecord::default()
+            },
             redactions,
             _lease: lease,
             #[cfg(test)]
@@ -66,6 +73,74 @@ impl RunStore {
 
     pub fn lease(&self) -> &RunLease {
         &self._lease
+    }
+
+    pub fn write_profile(&mut self, profile: Option<&str>) -> Result<(), RunStoreError> {
+        self.ensure_running("write profile")?;
+        self.record.profile = profile.map(ToOwned::to_owned);
+        self.persist()
+    }
+
+    pub fn notification_summary(&self) -> String {
+        let mut summary = format!(
+            "v8-ci run {}: ",
+            self.root
+                .file_name()
+                .and_then(|value| value.to_str())
+                .unwrap_or("run")
+        );
+        for (index, (step, state)) in self.record.states.iter().enumerate() {
+            if index > 0 {
+                summary.push_str(", ");
+            }
+            summary.push_str(step);
+            summary.push('=');
+            summary.push_str(step_state_name(state));
+            if summary.len() >= 4096 {
+                summary.truncate(4093);
+                summary.push_str("...");
+                break;
+            }
+        }
+        self.redactions.redact(&summary)
+    }
+
+    pub fn record_attempt(
+        &mut self,
+        step: &StepId,
+        attempt: u32,
+        outcome: &str,
+        duration_ms: u128,
+    ) -> Result<(), RunStoreError> {
+        self.ensure_running("record attempt")?;
+        self.record
+            .attempt_history
+            .entry(step.as_str().to_owned())
+            .or_default()
+            .push(AttemptRecord {
+                attempt,
+                outcome: self.redactions.redact(outcome),
+                duration_ms,
+            });
+        self.persist()
+    }
+
+    pub fn summary_value(&self, exit: AppExitCode) -> serde_json::Value {
+        let duration_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .saturating_sub(self.record.started_unix_ms);
+        serde_json::json!({
+            "v8_ci_version": self.record.v8_ci_version,
+            "profile": self.record.profile,
+            "duration_ms": duration_ms,
+            "exit": exit,
+            "states": self.record.states,
+            "attempt_history": self.record.attempt_history,
+            "errors": self.record.errors,
+            "warnings": self.record.warnings,
+        })
     }
 
     pub fn write_plan(&mut self, plan: &Plan) -> Result<(), RunStoreError> {
@@ -111,6 +186,7 @@ impl RunStore {
             });
         }
         redact_reason(&mut state, &self.redactions);
+        self.record_message(step, &state);
         self.record.states.insert(step.as_str().to_owned(), state);
         self.persist()
     }
@@ -137,6 +213,7 @@ impl RunStore {
         for (step, state) in transitions {
             let mut state = state.clone();
             redact_reason(&mut state, &self.redactions);
+            self.record_message(step, &state);
             self.record.states.insert(step.as_str().to_owned(), state);
         }
         self.persist()
@@ -453,6 +530,11 @@ impl RunStore {
         };
         self.record.cleanup = Some(cleanup);
         self.record.terminal_exit = Some(exit);
+        self.record.duration_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .saturating_sub(self.record.started_unix_ms);
         self.record.lifecycle = RunLifecycle::Terminal {
             exit,
             retained: retain,
@@ -672,6 +754,29 @@ impl RunStore {
         } else {
             Err(RunStoreError::NotRunning { operation })
         }
+    }
+
+    fn record_message(&mut self, step: &StepId, state: &StepState) {
+        let (target, code, message) = match state {
+            StepState::InfraFailed => (&mut self.record.errors, "infra-failed", "step failed"),
+            StepState::TestFailed => (&mut self.record.warnings, "test-failed", "tests failed"),
+            StepState::Cancelled { reason } => (
+                &mut self.record.errors,
+                "cancelled",
+                reason.message.as_str(),
+            ),
+            StepState::Skipped { reason } => (
+                &mut self.record.warnings,
+                "skipped",
+                reason.message.as_str(),
+            ),
+            _ => return,
+        };
+        target.push(RunMessage {
+            step: step.as_str().to_owned(),
+            code: code.to_owned(),
+            message: self.redactions.redact(message),
+        });
     }
 }
 
@@ -1013,6 +1118,20 @@ enum RunLifecycle {
 struct RunRecord {
     version: u64,
     #[serde(default)]
+    v8_ci_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    profile: Option<String>,
+    #[serde(default)]
+    started_unix_ms: u128,
+    #[serde(default)]
+    duration_ms: u128,
+    #[serde(default)]
+    attempt_history: BTreeMap<String, Vec<AttemptRecord>>,
+    #[serde(default)]
+    errors: Vec<RunMessage>,
+    #[serde(default)]
+    warnings: Vec<RunMessage>,
+    #[serde(default)]
     plan_written: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     runner_identity: Option<PersistedRunnerIdentity>,
@@ -1025,6 +1144,33 @@ struct RunRecord {
     publication: Option<PublicationIntent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     publication_failure: Option<PublicationFailure>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct AttemptRecord {
+    attempt: u32,
+    outcome: String,
+    duration_ms: u128,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct RunMessage {
+    step: String,
+    code: String,
+    message: String,
+}
+
+fn step_state_name(state: &StepState) -> &'static str {
+    match state {
+        StepState::Pending => "pending",
+        StepState::Ready => "ready",
+        StepState::Running => "running",
+        StepState::Succeeded => "succeeded",
+        StepState::TestFailed => "test-failed",
+        StepState::InfraFailed => "infra-failed",
+        StepState::Cancelled { .. } => "cancelled",
+        StepState::Skipped { .. } => "skipped",
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

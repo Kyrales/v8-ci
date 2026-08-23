@@ -2,12 +2,10 @@ use super::envelope::{
     BuildData, Envelope, ExecutionStatus, LaunchData, MakeData, TestData, TestErrorKind,
     VersionData,
 };
-use crate::executor::RunnerIdentity;
+use crate::executor::{RunnerIdentity, SUPPORTED_RUNNER_VERSION};
 use crate::process::ProcessStatus;
 use semver::Version;
 use serde::de::DeserializeOwned;
-
-const VERIFIED_VERSION: &str = "0.5.5";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RunnerCommand {
@@ -69,9 +67,9 @@ pub fn classify(
     bytes: &[u8],
     identity: &RunnerIdentity,
 ) -> Result<CommandOutcome, UnsupportedContract> {
-    if identity.version.to_string() != VERIFIED_VERSION {
+    if identity.version.to_string() != SUPPORTED_RUNNER_VERSION {
         return Err(UnsupportedContract::Version {
-            expected: VERIFIED_VERSION,
+            expected: SUPPORTED_RUNNER_VERSION,
             actual: identity.version.clone(),
         });
     }
