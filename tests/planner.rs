@@ -17,8 +17,8 @@ fn built_in(step: StepKind) -> StepSpec {
     }
 }
 
-fn pipeline(steps: Vec<StepSpec>) -> PipelineConfig {
-    PipelineConfig { steps }
+fn pipeline(steps: Vec<StepSpec>) -> v8_ci::config::ResolvedConfig {
+    config_with_steps(steps)
 }
 
 fn id(value: &str) -> StepId {
@@ -51,6 +51,14 @@ fn resolved_config() -> v8_ci::config::ResolvedConfig {
     resolve_config(raw, Selection::default(), &policy).expect("resolve config")
 }
 
+fn config_with_steps(steps: Vec<StepSpec>) -> v8_ci::config::ResolvedConfig {
+    let mut config = resolved_config();
+    config
+        .pipelines
+        .insert("ci".to_owned(), PipelineConfig { steps });
+    config
+}
+
 #[test]
 fn selects_an_explicit_named_pipeline_and_rejects_unknown_names() {
     let config = resolved_config();
@@ -63,13 +71,105 @@ fn selects_an_explicit_named_pipeline_and_rejects_unknown_names() {
 }
 
 #[test]
-fn plans_parallel_tests_and_terminal_report_fan_in() {
-    let plan = Planner::build_pipeline(&pipeline(vec![
+fn rejects_retry_for_every_non_test_built_in() {
+    let cases = [
+        (
+            StepKind::Prepare,
+            vec![built_in_with_retry(StepKind::Prepare, 1)],
+        ),
+        (
+            StepKind::ReportPublish,
+            vec![
+                built_in(StepKind::Prepare),
+                built_in(StepKind::Yaxunit),
+                built_in_with_retry(StepKind::ReportPublish, 1),
+            ],
+        ),
+        (
+            StepKind::MakeCf,
+            vec![built_in_with_retry(StepKind::MakeCf, 1)],
+        ),
+        (
+            StepKind::ReleasePublish,
+            vec![
+                built_in(StepKind::MakeCf),
+                built_in_with_retry(StepKind::ReleasePublish, 1),
+            ],
+        ),
+        (
+            StepKind::NotifySend,
+            vec![built_in_with_retry(StepKind::NotifySend, 1)],
+        ),
+    ];
+
+    for (kind, steps) in cases {
+        assert!(matches!(
+            Planner::build(&config_with_steps(steps), "ci"),
+            Err(PlannerError::InvalidRetry { step }) if step == id(kind.identity())
+        ));
+    }
+}
+
+#[test]
+fn allows_retry_only_for_yaxunit_and_va() {
+    for kind in [StepKind::Yaxunit, StepKind::Va] {
+        let config = config_with_steps(vec![
+            built_in(StepKind::Prepare),
+            built_in_with_retry(kind, 1),
+        ]);
+        assert!(Planner::build(&config, "ci").is_ok());
+    }
+}
+
+#[test]
+fn exposes_built_in_kind_without_exposing_mutation() {
+    let config = config_with_steps(vec![
         built_in(StepKind::Prepare),
-        built_in(StepKind::Yaxunit),
-        built_in(StepKind::Va),
-        built_in(StepKind::ReportPublish),
-    ]))
+        StepSpec::Exec(ExecSpec {
+            command: PathBuf::from("tools/check"),
+            args: Vec::new(),
+            cwd: PathBuf::from("project"),
+            env: BTreeMap::new(),
+            timeout: None,
+        }),
+    ]);
+    let plan = Planner::build(&config, "ci").expect("valid plan");
+
+    assert_eq!(
+        plan.node(&id("v8.prepare"))
+            .expect("prepare node")
+            .payload()
+            .built_in_kind(),
+        Some(StepKind::Prepare)
+    );
+    assert_eq!(
+        plan.node(&id("exec.1"))
+            .expect("exec node")
+            .payload()
+            .built_in_kind(),
+        None
+    );
+}
+
+fn built_in_with_retry(step: StepKind, retry: u8) -> StepSpec {
+    StepSpec::BuiltIn {
+        step,
+        timeout: None,
+        retry,
+    }
+}
+
+#[test]
+fn plans_parallel_tests_and_terminal_report_fan_in() {
+    let plan = Planner::build(
+        &pipeline(vec![
+            built_in(StepKind::Prepare),
+            built_in(StepKind::Yaxunit),
+            built_in(StepKind::Va),
+            built_in(StepKind::ReportPublish),
+        ]),
+        "ci",
+    )
     .expect("valid CI graph");
 
     assert_eq!(
@@ -111,11 +211,14 @@ fn plans_parallel_tests_and_terminal_report_fan_in() {
 
 #[test]
 fn ordinal_orders_ready_tests_without_creating_a_dependency() {
-    let plan = Planner::build_pipeline(&pipeline(vec![
-        built_in(StepKind::Prepare),
-        built_in(StepKind::Yaxunit),
-        built_in(StepKind::Va),
-    ]))
+    let plan = Planner::build(
+        &pipeline(vec![
+            built_in(StepKind::Prepare),
+            built_in(StepKind::Yaxunit),
+            built_in(StepKind::Va),
+        ]),
+        "ci",
+    )
     .expect("valid test graph");
 
     assert_eq!(
@@ -134,22 +237,25 @@ fn ordinal_orders_ready_tests_without_creating_a_dependency() {
 #[test]
 fn rejects_invalid_registry_graphs_with_typed_errors() {
     assert!(matches!(
-        Planner::build_pipeline(&pipeline(vec![
-            built_in(StepKind::Prepare),
-            built_in(StepKind::Prepare),
-        ])),
+        Planner::build(
+            &pipeline(vec![
+                built_in(StepKind::Prepare),
+                built_in(StepKind::Prepare),
+            ]),
+            "ci"
+        ),
         Err(PlannerError::DuplicateIdentity { .. })
     ));
     assert!(matches!(
-        Planner::build_pipeline(&pipeline(vec![built_in(StepKind::Yaxunit)])),
+        Planner::build(&pipeline(vec![built_in(StepKind::Yaxunit)]), "ci"),
         Err(PlannerError::MissingArtifactProducer { .. })
     ));
     assert!(matches!(
-        Planner::build_pipeline(&pipeline(vec![built_in(StepKind::ReportPublish)])),
+        Planner::build(&pipeline(vec![built_in(StepKind::ReportPublish)]), "ci"),
         Err(PlannerError::ReportWithoutTests)
     ));
     assert!(matches!(
-        Planner::build_pipeline(&pipeline(vec![built_in(StepKind::ReleasePublish)])),
+        Planner::build(&pipeline(vec![built_in(StepKind::ReleasePublish)]), "ci"),
         Err(PlannerError::ReleaseWithoutArtifact)
     ));
 }
@@ -170,11 +276,14 @@ fn retains_explicit_exec_payload_with_unique_identity_and_no_dependencies() {
         env: BTreeMap::new(),
         timeout: None,
     };
-    let plan = Planner::build_pipeline(&pipeline(vec![
-        StepSpec::Exec(first),
-        built_in(StepKind::MakeCf),
-        StepSpec::Exec(second),
-    ]))
+    let plan = Planner::build(
+        &pipeline(vec![
+            StepSpec::Exec(first),
+            built_in(StepKind::MakeCf),
+            StepSpec::Exec(second),
+        ]),
+        "ci",
+    )
     .expect("exec nodes are independent");
 
     assert_eq!(
@@ -196,11 +305,14 @@ fn retains_explicit_exec_payload_with_unique_identity_and_no_dependencies() {
 
 #[test]
 fn notify_waits_for_terminal_outcomes_of_all_preceding_nodes() {
-    let plan = Planner::build_pipeline(&pipeline(vec![
-        built_in(StepKind::Prepare),
-        built_in(StepKind::Yaxunit),
-        built_in(StepKind::NotifySend),
-    ]))
+    let plan = Planner::build(
+        &pipeline(vec![
+            built_in(StepKind::Prepare),
+            built_in(StepKind::Yaxunit),
+            built_in(StepKind::NotifySend),
+        ]),
+        "ci",
+    )
     .expect("valid notification graph");
 
     assert_eq!(
@@ -235,9 +347,9 @@ fn repeated_json_is_identical_and_contains_no_exec_secrets() {
         timeout: Some(Duration::from_secs(7)),
     })]);
 
-    let plan = Planner::build_pipeline(&config).expect("first plan");
+    let plan = Planner::build(&config, "ci").expect("first plan");
     let first = serde_json::to_vec(&plan).expect("serialize first plan");
-    let second = serde_json::to_vec(&Planner::build_pipeline(&config).expect("second plan"))
+    let second = serde_json::to_vec(&Planner::build(&config, "ci").expect("second plan"))
         .expect("serialize second plan");
     let debug = format!("{plan:?}");
 

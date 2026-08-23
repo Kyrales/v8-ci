@@ -339,6 +339,8 @@ fn visit(
 pub enum PlannerError {
     #[error("unknown pipeline {name}")]
     UnknownPipeline { name: String },
+    #[error("retry is allowed only for test step {step}")]
+    InvalidRetry { step: StepId },
     #[error("duplicate pipeline step identity {id}")]
     DuplicateIdentity { id: StepId },
     #[error("step {consumer} requires missing artifact {artifact:?}")]

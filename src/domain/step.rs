@@ -54,6 +54,15 @@ pub enum StepPayload {
     Exec(ExecSpec),
 }
 
+impl StepPayload {
+    pub fn built_in_kind(&self) -> Option<StepKind> {
+        match self {
+            Self::BuiltIn { kind, .. } => Some(*kind),
+            Self::Exec(_) => None,
+        }
+    }
+}
+
 impl fmt::Debug for StepPayload {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {

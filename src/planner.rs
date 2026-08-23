@@ -16,7 +16,8 @@ impl Planner {
         Self::build_pipeline(pipeline)
     }
 
-    pub fn build_pipeline(config: &PipelineConfig) -> Result<Plan, PlannerError> {
+    fn build_pipeline(config: &PipelineConfig) -> Result<Plan, PlannerError> {
+        validate_payloads(config)?;
         reject_duplicate_built_ins(config)?;
         let built_ins = config
             .steps
@@ -67,6 +68,20 @@ impl Planner {
         }
         Plan::try_new(nodes)
     }
+}
+
+fn validate_payloads(config: &PipelineConfig) -> Result<(), PlannerError> {
+    for spec in &config.steps {
+        match spec {
+            StepSpec::BuiltIn { step, retry, .. } if *retry > 0 && !step.is_test() => {
+                return Err(PlannerError::InvalidRetry {
+                    step: StepId::new(step.identity()),
+                });
+            }
+            StepSpec::BuiltIn { .. } | StepSpec::Exec(_) => {}
+        }
+    }
+    Ok(())
 }
 
 fn reject_duplicate_built_ins(config: &PipelineConfig) -> Result<(), PlannerError> {
