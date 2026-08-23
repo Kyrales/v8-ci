@@ -162,7 +162,7 @@ git commit -m "feat: add v8-ci command line shell"
 - Produces: `validate_static(&ResolvedConfig) -> Result<(), ConfigError>`, executor-independent `RuntimeProbe` и async `validate_runtime(&ResolvedConfig, &dyn RuntimeProbe, CancellationToken) -> Result<(), ConfigError>`.
 - Produces: `SecretString` с redacted `Debug`/`Display`, `SeedLocator::{Host(PathBuf), Image(Utf8PathBuf)}`, `InfobaseSource::{Empty, File1Cd(SeedLocator), DumpDt(SeedLocator)}`, `ExecutorConfig::{Local, Docker}`, `PublishMode::{Disabled, DryRun, Live}`.
 
-- [ ] **Step 1: Написать тесты короткой/расширенной записи и секретов**
+- [x] **Step 1: Написать тесты короткой/расширенной записи и секретов**
 
 ```rust
 #[test]
@@ -195,12 +195,12 @@ fn rejects_live_publication_without_trusted_origin_and_pipeline() {
 }
 ```
 
-- [ ] **Step 2: Подтвердить RED**
+- [x] **Step 2: Подтвердить RED**
 
 Run: `cargo test --test config`
 Expected: FAIL, модуль `config` отсутствует.
 
-- [ ] **Step 3: Реализовать deserialize → interpolate → validate**
+- [x] **Step 3: Реализовать deserialize → interpolate → validate**
 
 ```rust
 pub struct HostPolicy {
@@ -223,12 +223,12 @@ Resolve отклоняет `default_pipeline`, ссылающийся на от�
 
 `validate_static` проверяет schema, locator syntax/mapping, graph inputs, trusted origins и policy без процессов. Task 2 определяет только port `RuntimeProbe` для version, registered server Ref и image-scoped seed/EPF; его fake implementation покрывает contract tests. Executor-backed implementation появляется после Task 6 и сохраняет публичное поведение `validate_runtime`, вызываемого только `validate`/`run`: bounded ephemeral Docker context имеет unique label и гарантированный stop/kill cleanup.
 
-- [ ] **Step 4: Проверить fixtures и schema errors**
+- [x] **Step 4: Проверить fixtures и schema errors**
 
 Run: `cargo test --test config`
 Expected: PASS для file/server/image/integration fixtures и round-trip всех DTO; absent `publish_mode` даёт `Disabled`; missing env, denied mount, invalid retry, untrusted Live origin/pipeline, unapproved shared lock root и неизвестный `default_pipeline` дают конкретные `ConfigError`; static validation не вызывает `ProcessPort`, HTTP client или сеть.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/config tests/config.rs tests/fixtures/config
