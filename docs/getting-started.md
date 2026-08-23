@@ -1,0 +1,68 @@
+# Начало работы
+
+## Требования
+
+- Rust 1.85 или новее и Cargo — для сборки из исходников.
+- `v8-runner` с совместимым протоколом `0.5.5` — для `run`.
+- Docker CLI — только для профиля `docker`.
+- Платформа 1С и лицензии — только для реальной проверки, не для `validate` и `plan`.
+
+Путь к runner можно задать через `V8_CI_RUNNER`, путь к Docker CLI — через `V8_CI_DOCKER`.
+
+## Сборка
+
+```powershell
+cargo build --locked --release
+.\target\release\v8-ci.exe --help
+```
+
+В Linux бинарный файл называется `target/release/v8-ci`. Готовый архив проверяйте по соседнему
+файлу SHA-256 до распаковки.
+
+## Первый файловый запуск
+
+1. Скопируйте `v8ci.example.yaml` в `v8ci.yaml`.
+2. Оставьте профиль `file` и задайте существующий `.1CD` или `.dt` через
+   `V8_CI_FILE_SEED`. Пример также содержит GitFlic в `dry-run`, поэтому ему нужен формальный
+   `V8_CI_GITFLIC_TOKEN`; удалите неиспользуемый блок `gitflic` либо задайте переменную.
+3. Создайте политику хоста вне репозитория:
+
+```yaml
+allowed_env: [V8_CI_FILE_SEED, V8_CI_GITFLIC_TOKEN]
+mount_roots: []
+trusted_endpoint_origins: []
+trusted_pipeline: false
+approved_shared_lock_roots: []
+```
+
+4. Выполните команды по порядку:
+
+```powershell
+$env:V8_CI_FILE_SEED = 'C:\ci-data\base.dt'
+$env:V8_CI_GITFLIC_TOKEN = 'dry-run-placeholder'
+$env:V8_CI_RUNNER = 'C:\tools\v8-runner.exe'
+.\target\release\v8-ci.exe --config v8ci.yaml --policy C:\ci\host-policy.yaml validate --profile file
+.\target\release\v8-ci.exe --config v8ci.yaml --policy C:\ci\host-policy.yaml plan ci --profile file
+.\target\release\v8-ci.exe --config v8ci.yaml --policy C:\ci\host-policy.yaml run ci --profile file
+```
+
+`validate` разбирает конфигурацию и выполняет runtime-probe runner (а для Docker — контейнера).
+`plan` выполняет только статическую проверку и печатает DAG в JSON: Docker, runner и HTTP он не
+запускает. `run` создаёт отдельный каталог, копирует seed и вызывает
+внешний runner. Имя конвейера у `run` можно опустить при наличии `default_pipeline`; у `plan`
+оно обязательно.
+
+`--keep-failed-infobase` сохраняет базу после неуспешного запуска. После успеха payload базы
+удаляется независимо от флага.
+
+## Коды выхода
+
+| Код | Значение |
+| ---: | --- |
+| `0` | Успех |
+| `1` | Подтверждённое падение тестов |
+| `2` | Ошибка команды или конфигурации |
+| `3` | Инфраструктурная ошибка |
+| `130` | Отмена Ctrl-C, Ctrl-Break или SIGTERM |
+
+Далее: [настройка YAML](configuration.md) и [диагностика](operations.md).

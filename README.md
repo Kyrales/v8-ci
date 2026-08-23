@@ -1,69 +1,35 @@
 # v8-ci
 
-`v8-ci` is a portable Rust command-line runner for short 1C CI pipelines. It validates a typed
-YAML configuration, prints a deterministic plan, executes `v8-runner` as an external process,
-and keeps durable run state and diagnostics under `build/v8-ci/<run-id>`.
-
-## Install and quick start
-
-Download the archive for your platform, verify its published SHA-256, unpack it, and run:
+`v8-ci` — консольный оркестратор коротких CI-конвейеров для проектов 1С. Он читает
+типизированный YAML, проверяет его по политике хоста, строит воспроизводимый план и запускает
+`v8-runner` как внешний процесс. Состояние запуска сохраняется в `build/v8-ci/<run-id>`.
 
 ```text
-v8-ci --help
 v8-ci --config v8ci.yaml --policy host-policy.yaml validate
 v8-ci --config v8ci.yaml --policy host-policy.yaml plan ci
 v8-ci --config v8ci.yaml --policy host-policy.yaml run ci
 ```
 
-Start from `v8ci.example.yaml`. The repository configuration requests capabilities; the separate
-administrator-owned policy grants environment names, mount roots, trusted HTTPS origins, trusted
-live publication, and shared lock roots. With no explicit `--policy` or `V8_CI_POLICY`, policy is
-deny-all. `plan` performs only static parsing, resolution, validation, and DAG serialization; it
-does not start Docker, `v8-runner`, RAC, or network requests.
+Для первого файла конфигурации скопируйте [v8ci.example.yaml](v8ci.example.yaml). Без
+`--policy` или `V8_CI_POLICY` действует запрещающая всё политика: переменные окружения,
+монтирования, общие блокировки и live-публикации не разрешаются автоматически.
 
-## File, Docker, and server profiles
+## Документация
 
-A file profile copies `.1CD`/`.dt` seed data into its unique run directory. The seed is never
-modified, tests receive isolated copies, and successful completion removes database payloads.
-Docker project mounts are read-only and run storage is read-write. Server profiles use three
-pre-registered CI database Refs and shared/local lock policy; server restore remains an explicit
-operator action.
+- [Начало работы](docs/getting-started.md) — установка, первый файловый запуск и коды выхода.
+- [Конфигурация](docs/configuration.md) — YAML, профили, шаги, политика и интеграции.
+- [Эксплуатация](docs/operations.md) — состояние запуска, артефакты, отмена и диагностика.
+- [Безопасность](docs/security.md) — границы доверия, секреты, пути и внешние сервисы.
+- [Разработка](docs/development.md) — устройство репозитория, тесты и выпуск.
+- [Архитектурный обзор](docs/architecture.md) — компоненты и поток выполнения.
 
-Publication modes are `disabled`, `dry-run`, and `live`. Disabled and dry-run make no remote
-request; dry-run retains intended-action evidence. Live mode requires both a trusted pipeline and
-trusted credential-free HTTPS origin in host policy. Never put literal production credentials in
-repository YAML.
+## Что проверено
 
-## Exit codes and cancellation
+CLI и файловый сценарий проверены end-to-end тестами с поддельным внешним `v8-runner`.
+Контракты Docker, серверных баз, блокировок, HTTP-интеграций, очистки и восстановления после
+сбоя покрыты автоматическими тестами. Реальный запуск 1С, серверной базы, SPPR и
+production-образа в этом репозитории не выполнялся. `live-1c` сейчас только проверяет входные
+пути и неизменность seed; фактическую live-проверку оператор проводит отдельно.
 
-| Code | Meaning |
-| ---: | --- |
-| 0 | success |
-| 1 | confirmed test failure |
-| 2 | command/configuration error |
-| 3 | infrastructure failure |
-| 130 | Ctrl-C, Ctrl-Break, or SIGTERM cancellation |
-
-Cancellation is installed before runtime preflight and propagated to owned processes and
-containers. If a run directory already exists, `run.json` is terminalized before exit.
-
-## Diagnostics and security
-
-Inspect `run.json`, `plan.json`, `results/`, and `steps/*/` inside the run root. Effective runner
-configuration is private temporary data and is deleted. Secrets are redacted from diagnostics,
-plans, logs, and run records. External commands use direct argv, an allowlisted environment, and
-bounded cancellation; `v8-runner` remains an external executable, never a linked crate.
-
-## Acceptance and release
-
-Ordinary gates are `cargo test --all-targets --all-features`, `cargo fmt -- --check`, and
-`cargo clippy --all-targets --all-features -- -D warnings`. Release CI pins `cargo-audit 0.21.2`,
-builds Windows x86_64, Linux GNU, and Linux musl archives, publishes SHA-256 files, and smoke-tests
-the archived binary with `v8-ci --help`.
-
-Live file acceptance is opt-in. Set exactly
-`V8_CI_ACCEPTANCE_EDT_PROJECT`, `V8_CI_ACCEPTANCE_XML_PROJECT`, `V8_CI_ACCEPTANCE_SEED`, and
-`V8_CI_ACCEPTANCE_IMAGE`, then run the named `live_file_acceptance` tests with
-`--nocapture --test-threads=1`. First verify Docker and the image manually as documented in the
-implementation plan. Do not modify SPPR/server checkouts or switch CI entrypoints without a
-separate authorization, clean-tree checks, equivalence evidence, and rollback notes.
+Поддерживаемый протокол внешнего runner зафиксирован на версии `0.5.5`. Сам `v8-runner` не
+встраивается в бинарный файл.

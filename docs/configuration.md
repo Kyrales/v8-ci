@@ -1,0 +1,185 @@
+# Конфигурация
+
+Рабочий образец — [v8ci.example.yaml](../v8ci.example.yaml). Неизвестные поля отклоняются, что
+помогает найти опечатки до запуска.
+
+## Верхний уровень и профили
+
+```yaml
+version: 1
+project: .
+default_profile: file
+default_pipeline: ci
+profiles: {}
+prepare: {}
+pipelines: {}
+allure: null
+gitflic: null
+telegram: null
+```
+
+Поддерживается только `version: 1`. `project` разрешается относительно каталога YAML; по
+умолчанию это `v8project.yaml` в том же каталоге. `executor` и `infobase` можно задать наверху, а профиль может
+заменить каждый блок. После объединения нужны оба. `--profile NAME` имеет приоритет над
+`default_profile`; выбранный профиль должен существовать.
+
+## Исполнитель
+
+```yaml
+executor:
+  type: local
+  env: [V8_CI_LICENSE]
+```
+
+```yaml
+executor:
+  type: docker
+  image: registry.example/onec@sha256:...
+  env: [V8_CI_LICENSE]
+  mounts:
+    - source: C:\ci-data
+      target: /ci-data
+      read_only: true
+```
+
+Имена `env` должны быть разрешены политикой и существовать. Источник mount должен находиться
+под одним из `mount_roots`; target — абсолютный нормализованный путь контейнера. Фиксируйте
+image по digest. Проект монтируется read-only, каталог запуска — read-write.
+
+## Информационная база
+
+```yaml
+infobase:
+  type: file
+  seed: ${V8_CI_FILE_SEED}   # .1CD или .dt; поле можно опустить для пустой базы
+  user: Admin
+  password: ${V8_CI_1C_PASSWORD}
+```
+
+`image:/opt/seeds/base.dt` означает seed внутри Docker-образа и допустим только с Docker.
+Обычный относительный путь считается от YAML. Исходный seed не изменяется.
+
+Серверный вариант требует заранее выделенных Ref:
+
+```yaml
+infobase:
+  type: server
+  seed: ${V8_CI_SERVER_SEED}
+  server: onec.example
+  user: ${V8_CI_1C_USER}
+  password: ${V8_CI_1C_PASSWORD}
+  dbms:
+    kind: postgresql       # или mssql
+    server: postgres.example
+    user: ${V8_CI_DB_USER}
+    password: ${V8_CI_DB_PASSWORD}
+  databases:
+    prepare: project_ci_prepare
+    yaxunit: project_ci_yaxunit
+    va: project_ci_va
+  locks:
+    mode: local            # shared требует отдельного разрешения
+    root: build/locks
+    timeout: 30s
+```
+
+Также доступен `cluster_auth: { user, password }`. Серверный контур покрыт контрактными тестами,
+но реальная серверная база этим репозиторием не запускалась. Текущий публичный `run` отклоняет
+server profile и image-scoped seed как недоступный runtime; это не мешает заранее проверять
+статический план.
+
+## Подготовка
+
+```yaml
+prepare:
+  migration:
+    close_epf: tools/close.epf
+    timeout: 20m
+    use_hw_licenses: false
+  after:
+    - command: tools/post-prepare.exe
+      args: [--check]
+      cwd: .
+      env: [V8_CI_TOOL_TOKEN]
+      timeout: 30s
+```
+
+`after` запускает команду напрямую, без shell. Единицы времени: `ms`, `s`, `m`, `h`.
+
+## Конвейеры и шаги
+
+```yaml
+pipelines:
+  ci:
+    - v8.prepare
+    - v8.test.yaxunit
+    - v8.test.va
+    - report.publish
+```
+
+Встроенные шаги: `v8.prepare`, `v8.test.yaxunit`, `v8.test.va`, `report.publish`, `v8.make.cf`,
+`release.publish`, `notify.send`.
+
+Расширенная запись:
+
+```yaml
+- step: v8.test.yaxunit
+  timeout: 20m
+  retry: 1
+```
+
+`retry` допустим только для двух тестовых шагов. Повтор начинается после подтверждённой
+остановки ресурсов предыдущей попытки.
+
+Произвольная команда:
+
+```yaml
+- step: exec
+  command: tools/check.exe
+  args: [--strict]
+  cwd: .
+  env: [V8_CI_TOOL_TOKEN]
+  timeout: 2m
+```
+
+У `exec` обязательна `command`, а `retry` запрещён. У встроенного шага поля команды запрещены.
+
+## Переменные и политика хоста
+
+`${NAME}` подставляет переменную окружения. Имя должно входить в `allowed_env`; секретные поля
+и разрешённые значения попадают в набор редактирования. Политика передаётся через `--policy`
+или `V8_CI_POLICY`. Её относительные пути считаются от каталога policy.
+
+```yaml
+allowed_env: [V8_CI_FILE_SEED, V8_CI_1C_PASSWORD]
+mount_roots: [C:\ci-data]
+trusted_endpoint_origins: [https://gitflic.example]
+trusted_pipeline: false
+approved_shared_lock_roots: [C:\ci-locks]
+```
+
+Без policy действует deny-all.
+
+## Интеграции
+
+Доступны Allure (`allure`), GitFlic (`gitflic`) и Telegram (`telegram`). Поля Allure и GitFlic
+показаны в [примере](../v8ci.example.yaml); Telegram использует `api_url`, `chat_id`, `token`,
+`request_timeout`, `publish_mode`. Режимы:
+
+- `disabled` — запрос не отправляется;
+- `dry-run` — запрос не отправляется, сохраняется evidence;
+- `live` — нужны доверенный конвейер, HTTPS и разрешённый origin.
+
+`report.publish` использует Allure, `release.publish` — GitFlic, `notify.send` — Telegram.
+Токены храните в окружении.
+
+## Частые ошибки
+
+- Неизвестное поле, неверная версия, профиль или конвейер.
+- Нет итогового `executor`/`infobase`; переменная запрещена либо отсутствует.
+- Seed не существует, имеет неверное расширение или image-seed выбран для local.
+- Mount выходит за root, target относительный или пересекается с системным mount.
+- `retry` задан не тесту; поля `exec` смешаны со встроенным шагом.
+- URL не HTTPS или origin не доверен для `live`.
+
+Перед `run` выполняйте `validate`, затем `plan`.
