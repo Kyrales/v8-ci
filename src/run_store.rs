@@ -4,9 +4,10 @@ use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, OpenOptions as CapOpenOptions};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 use uuid::Uuid;
@@ -23,27 +24,25 @@ pub struct RunStore {
     _lease: RunLease,
     #[cfg(test)]
     fail_after_publication: bool,
+    #[cfg(test)]
+    fail_before_publication: bool,
 }
 
 impl RunStore {
-    pub fn create(build_root: &Path) -> Result<Self, RunStoreError> {
-        Self::create_with_redactions(build_root, RedactionSet::default())
-    }
-
-    pub fn create_with_redactions(
-        build_root: &Path,
-        redactions: RedactionSet,
-    ) -> Result<Self, RunStoreError> {
+    pub fn create(build_root: &Path, redactions: RedactionSet) -> Result<Self, RunStoreError> {
         let (runs_path, runs) = managed_runs(build_root, true)?;
         Self::reconcile_open(&runs_path, &runs)?;
         let id = Uuid::new_v4().to_string();
+        #[cfg(windows)]
+        let _runs_guard = windows_stabilize_parents(&runs, &runs_path, Path::new(&id))
+            .map_err(|source| io_error("stabilize managed root", &id, source))?;
         runs.create_dir(&id)
             .map_err(|source| io_error("create run directory", &id, source))?;
         let dir = runs
             .open_dir_nofollow(&id)
             .map_err(|source| io_error("pin run directory", &id, source))?;
-        let leases = open_leases(&runs)?;
-        let lease = RunLease::acquire(&leases, &id)?
+        let leases = open_leases(&runs, &runs_path)?;
+        let lease = RunLease::acquire(&leases, &runs_path, &id)?
             .ok_or_else(|| RunStoreError::LeaseBusy { run_id: id.clone() })?;
         let mut store = Self {
             root: runs_path.join(&id),
@@ -53,6 +52,8 @@ impl RunStore {
             _lease: lease,
             #[cfg(test)]
             fail_after_publication: false,
+            #[cfg(test)]
+            fail_before_publication: false,
         };
         store.persist()?;
         Ok(store)
@@ -67,6 +68,11 @@ impl RunStore {
     }
 
     pub fn write_plan(&mut self, plan: &Plan) -> Result<(), RunStoreError> {
+        self.ensure_running("write plan")?;
+        if self.record.plan_written {
+            return Err(RunStoreError::PlanAlreadyWritten);
+        }
+        self.record.plan_written = true;
         self.record.states = plan
             .nodes()
             .iter()
@@ -77,6 +83,7 @@ impl RunStore {
     }
 
     pub fn transition(&mut self, step: &StepId, mut state: StepState) -> Result<(), RunStoreError> {
+        self.ensure_running("transition step")?;
         let current = self
             .record
             .states
@@ -99,6 +106,7 @@ impl RunStore {
         staged: &Path,
         destination: &ArtifactDestination,
     ) -> Result<ArtifactMetadata, RunStoreError> {
+        self.ensure_running("publish artifact")?;
         let staged_relative =
             staged
                 .strip_prefix(&self.root)
@@ -111,17 +119,28 @@ impl RunStore {
                 path: staged_relative,
             });
         }
+        #[cfg(windows)]
+        let _source_guards = windows_stabilize_parents(&self.dir, &self.root, &staged_relative)
+            .map_err(|source| io_error("stabilize staged artifact", &staged_relative, source))?;
         reject_reparse_chain(&self.dir, &staged_relative)?;
-        let metadata = self
-            .dir
-            .metadata(&staged_relative)
-            .map_err(|source| io_error("inspect staged artifact", &staged_relative, source))?;
+        let (metadata, sha256) = sync_and_hash(&self.dir, &staged_relative)?;
         if !metadata.is_file() {
             return Err(RunStoreError::InvalidArtifactSource {
                 path: staged_relative,
             });
         }
-        ensure_parent_dirs(&self.dir, destination.relative())?;
+        ensure_parent_dirs(&self.dir, &self.root, destination.relative())?;
+        #[cfg(windows)]
+        let _target_guards =
+            windows_stabilize_parents(&self.dir, &self.root, destination.relative()).map_err(
+                |source| {
+                    io_error(
+                        "stabilize artifact destination",
+                        destination.relative(),
+                        source,
+                    )
+                },
+            )?;
         reject_reparse_parents(&self.dir, destination.relative())?;
         if let Ok(metadata) = self.dir.symlink_metadata(destination.relative()) {
             if metadata.file_type().is_symlink() {
@@ -133,7 +152,9 @@ impl RunStore {
         let artifact = ArtifactMetadata {
             relative_path: slash_path(destination.relative()),
             size: metadata.len(),
+            sha256,
         };
+        self.record.publication_failure = None;
         self.record.publication = Some(PublicationIntent {
             staged: staged_relative.clone(),
             destination: destination.clone(),
@@ -141,14 +162,20 @@ impl RunStore {
         });
         self.persist()?;
 
+        #[cfg(test)]
+        if self.fail_before_publication {
+            return Err(io_error(
+                "publish artifact",
+                destination.relative(),
+                io::Error::other("injected replacement failure"),
+            ));
+        }
         if let Err(source) = publish_replace(
             &self.dir,
             &self.root,
             &staged_relative,
             destination.relative(),
         ) {
-            self.record.publication = None;
-            self.persist()?;
             return Err(io_error("publish artifact", destination.relative(), source));
         }
         #[cfg(test)]
@@ -180,6 +207,7 @@ impl RunStore {
         kind: DatabasePayloadKind,
         path: &Path,
     ) -> Result<DatabasePayload, RunStoreError> {
+        self.ensure_running("register infobase")?;
         let relative = path
             .strip_prefix(&self.root)
             .map_err(|_| RunStoreError::PathEscape {
@@ -200,12 +228,27 @@ impl RunStore {
     }
 
     pub fn cleanup_infobases(&mut self) -> Result<CleanupOutcome, RunStoreError> {
+        self.ensure_running("cleanup infobases")?;
+        self.cleanup_infobases_unchecked()
+    }
+
+    fn cleanup_infobases_unchecked(&mut self) -> Result<CleanupOutcome, RunStoreError> {
         let mut entries = Vec::new();
         let mut remaining_payloads = Vec::new();
         for payload in self.record.database_payloads.clone() {
             let started = Instant::now();
             let path = slash_path(&payload.relative);
-            let bytes = payload_size(&self.dir, &payload.relative).unwrap_or(0);
+            let (bytes, size_error) = match payload_size(&self.dir, &payload.relative) {
+                Ok(bytes) => (bytes, None),
+                Err(source) => (
+                    0,
+                    Some(CleanupFailure {
+                        operation: CleanupOperation::InspectSize,
+                        kind: format!("{:?}", source.kind()),
+                        message: self.redactions.redact(&source.to_string()),
+                    }),
+                ),
+            };
             let error = match self.remove_payload(&payload) {
                 Ok(()) => None,
                 Err(source) if source.kind() == io::ErrorKind::NotFound => None,
@@ -227,6 +270,7 @@ impl RunStore {
                 path,
                 bytes,
                 duration_ms: started.elapsed().as_millis(),
+                size_error,
                 error,
             });
         }
@@ -252,11 +296,12 @@ impl RunStore {
             ));
         }
         reject_reparse_parents_io(&self.dir, &payload.relative)?;
-        if payload.kind.is_directory() {
-            self.dir.remove_dir_all(&payload.relative)
-        } else {
-            self.dir.remove_file(&payload.relative)
-        }
+        remove_payload_confined(
+            &self.dir,
+            &self.root,
+            &payload.relative,
+            payload.kind.is_directory(),
+        )
     }
 
     pub fn finish(
@@ -264,13 +309,14 @@ impl RunStore {
         requested: AppExitCode,
         keep_failed_infobase: bool,
     ) -> Result<AppExitCode, RunStoreError> {
+        self.ensure_running("finish run")?;
         let retain = keep_failed_infobase && requested != AppExitCode::Success;
         self.record.lifecycle = RunLifecycle::Terminalizing { requested, retain };
         self.persist()?;
         let cleanup = if retain {
             CleanupOutcome::retained(&self.record.database_payloads)
         } else {
-            self.cleanup_infobases()?
+            self.cleanup_infobases_unchecked()?
         };
         let exit = if cleanup.remaining.is_empty() || cleanup.retained {
             requested
@@ -296,7 +342,7 @@ impl RunStore {
     }
 
     fn reconcile_open(runs_path: &Path, runs: &Dir) -> Result<ReconcileReport, RunStoreError> {
-        let leases = open_leases(runs)?;
+        let leases = open_leases(runs, runs_path)?;
         let mut report = ReconcileReport::default();
         let entries = runs
             .entries()
@@ -315,7 +361,7 @@ impl RunStore {
                 report.failed += 1;
                 continue;
             }
-            let Some(lease) = RunLease::acquire(&leases, &id)? else {
+            let Some(lease) = RunLease::acquire(&leases, runs_path, &id)? else {
                 report.active += 1;
                 continue;
             };
@@ -341,6 +387,8 @@ impl RunStore {
                 _lease: lease,
                 #[cfg(test)]
                 fail_after_publication: false,
+                #[cfg(test)]
+                fail_before_publication: false,
             };
             if store.recover_publication().is_err() {
                 report.failed += 1;
@@ -361,14 +409,15 @@ impl RunStore {
                 store.persist()?;
                 continue;
             }
-            let needs_cleanup = matches!(
-                store.record.lifecycle,
-                RunLifecycle::Terminalizing { retain: false, .. }
-                    | RunLifecycle::Terminal {
-                        retained: false,
-                        ..
-                    }
-            ) && !store.record.database_payloads.is_empty();
+            let needs_cleanup = match store.record.lifecycle {
+                RunLifecycle::Terminalizing { retain: false, .. } => true,
+                RunLifecycle::Terminal {
+                    retained: false, ..
+                } => !store.record.database_payloads.is_empty(),
+                RunLifecycle::Running
+                | RunLifecycle::Terminalizing { retain: true, .. }
+                | RunLifecycle::Terminal { retained: true, .. } => false,
+            };
             if !needs_cleanup {
                 continue;
             }
@@ -377,7 +426,7 @@ impl RunStore {
                 RunLifecycle::Terminal { exit, .. } => exit,
                 RunLifecycle::Running => AppExitCode::Infra,
             };
-            let outcome = store.cleanup_infobases()?;
+            let outcome = store.cleanup_infobases_unchecked()?;
             let exit = if outcome.remaining.is_empty() {
                 requested
             } else {
@@ -402,22 +451,82 @@ impl RunStore {
         let Some(intent) = self.record.publication.clone() else {
             return Ok(());
         };
-        let staged_consumed = self
-            .dir
-            .symlink_metadata(&intent.staged)
-            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
-        if staged_consumed
-            && self
-                .dir
-                .metadata(intent.destination.relative())
-                .is_ok_and(|metadata| metadata.is_file() && metadata.len() == intent.metadata.size)
-        {
-            self.record
-                .artifacts
-                .insert(intent.metadata.relative_path.clone(), intent.metadata);
+        #[cfg(windows)]
+        let _source_guards =
+            windows_stabilize_existing_parents(&self.dir, &self.root, &intent.staged)
+                .map_err(|source| io_error("stabilize staged artifact", &intent.staged, source))?;
+        #[cfg(windows)]
+        let _target_guards = windows_stabilize_existing_parents(
+            &self.dir,
+            &self.root,
+            intent.destination.relative(),
+        )
+        .map_err(|source| {
+            io_error(
+                "stabilize artifact destination",
+                intent.destination.relative(),
+                source,
+            )
+        })?;
+        match sync_and_hash(&self.dir, &intent.staged) {
+            Ok((metadata, hash)) => {
+                if !metadata.is_file()
+                    || metadata.len() != intent.metadata.size
+                    || hash != intent.metadata.sha256
+                {
+                    return self.fail_publication_recovery(
+                        &intent,
+                        PublicationFailureKind::ContentMismatch,
+                    );
+                }
+                publish_replace(
+                    &self.dir,
+                    &self.root,
+                    &intent.staged,
+                    intent.destination.relative(),
+                )
+                .map_err(|source| {
+                    io_error(
+                        "recover artifact publication",
+                        intent.destination.relative(),
+                        source,
+                    )
+                })?;
+            }
+            Err(RunStoreError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+                let destination_hash = hash_file(&self.dir, intent.destination.relative());
+                if !matches!(destination_hash, Ok(ref hash) if hash == &intent.metadata.sha256) {
+                    return self.fail_publication_recovery(
+                        &intent,
+                        PublicationFailureKind::ContentMismatch,
+                    );
+                }
+            }
+            Err(error) => return Err(error),
         }
+        self.record
+            .artifacts
+            .insert(intent.metadata.relative_path.clone(), intent.metadata);
         self.record.publication = None;
+        self.record.publication_failure = None;
         self.persist()
+    }
+
+    fn fail_publication_recovery(
+        &mut self,
+        intent: &PublicationIntent,
+        kind: PublicationFailureKind,
+    ) -> Result<(), RunStoreError> {
+        self.record.publication_failure = Some(PublicationFailure {
+            classification: AppExitCode::Infra,
+            kind,
+            message: "publication outcome is ambiguous; staged content is unavailable or changed"
+                .to_owned(),
+        });
+        self.persist()?;
+        Err(RunStoreError::PublicationRecoveryAmbiguous {
+            destination: intent.destination.clone(),
+        })
     }
 
     fn persist(&mut self) -> Result<(), RunStoreError> {
@@ -428,14 +537,37 @@ impl RunStore {
             .ok_or(RunStoreError::VersionOverflow)?;
         atomic_json(&self.dir, &self.root, Path::new(RUN_FILE), &self.record)
     }
+
+    fn ensure_running(&self, operation: &'static str) -> Result<(), RunStoreError> {
+        if matches!(self.record.lifecycle, RunLifecycle::Running) {
+            Ok(())
+        } else {
+            Err(RunStoreError::NotRunning { operation })
+        }
+    }
 }
 
+/// Cross-process ownership of a run.
+///
+/// Windows uses a non-unlinkable named kernel mutex scoped by the canonical managed-root path and
+/// run id. Unix uses an advisory lock file; callers on Unix must treat the managed root as writable
+/// only by cooperating v8-ci processes because a same-user writer can replace advisory-lock paths.
 pub struct RunLease {
+    #[cfg(not(windows))]
     _file: File,
+    #[cfg(windows)]
+    mutex: std::os::windows::io::OwnedHandle,
+    #[cfg(windows)]
+    identity: String,
 }
 
 impl RunLease {
-    fn acquire(leases: &Dir, run_id: &str) -> Result<Option<Self>, RunStoreError> {
+    #[cfg(not(windows))]
+    fn acquire(
+        leases: &Dir,
+        _runs_path: &Path,
+        run_id: &str,
+    ) -> Result<Option<Self>, RunStoreError> {
         let path = format!("{run_id}.lock");
         let mut options = CapOpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
@@ -449,6 +581,96 @@ impl RunLease {
             Err(fs::TryLockError::WouldBlock) => Ok(None),
             Err(fs::TryLockError::Error(source)) => Err(io_error("lock run lease", path, source)),
         }
+    }
+
+    #[cfg(windows)]
+    fn acquire(
+        _leases: &Dir,
+        runs_path: &Path,
+        run_id: &str,
+    ) -> Result<Option<Self>, RunStoreError> {
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::io::{FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+
+        let mut hasher = Sha256::new();
+        hasher.update(runs_path.to_string_lossy().to_lowercase().as_bytes());
+        hasher.update([0]);
+        hasher.update(run_id.as_bytes());
+        let identity: String = hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        {
+            let mut held = windows_held_leases().lock().map_err(|_| {
+                io_error(
+                    "track named run lease",
+                    run_id,
+                    io::Error::other("lease registry poisoned"),
+                )
+            })?;
+            if !held.insert(identity.clone()) {
+                return Ok(None);
+            }
+        }
+        let name = std::ffi::OsString::from(format!("Local\\v8-ci-{identity}"))
+            .encode_wide()
+            .chain([0])
+            .collect::<Vec<_>>();
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        if handle.is_null() {
+            windows_release_lease_identity(&identity);
+            return Err(io_error(
+                "create named run lease",
+                run_id,
+                io::Error::last_os_error(),
+            ));
+        }
+        let mutex = unsafe { OwnedHandle::from_raw_handle(handle) };
+        match unsafe { WaitForSingleObject(handle, 0) } {
+            WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Some(Self { mutex, identity })),
+            WAIT_TIMEOUT => {
+                windows_release_lease_identity(&identity);
+                Ok(None)
+            }
+            _ => {
+                windows_release_lease_identity(&identity);
+                Err(io_error(
+                    "lock named run lease",
+                    run_id,
+                    io::Error::last_os_error(),
+                ))
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn windows_held_leases() -> &'static std::sync::Mutex<std::collections::BTreeSet<String>> {
+    static HELD: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeSet<String>>> =
+        std::sync::OnceLock::new();
+    HELD.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeSet::new()))
+}
+
+#[cfg(windows)]
+fn windows_release_lease_identity(identity: &str) {
+    if let Ok(mut held) = windows_held_leases().lock() {
+        held.remove(identity);
+    }
+}
+
+#[cfg(windows)]
+impl Drop for RunLease {
+    fn drop(&mut self) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Threading::ReleaseMutex;
+
+        unsafe {
+            ReleaseMutex(self.mutex.as_raw_handle());
+        }
+        windows_release_lease_identity(&self.identity);
     }
 }
 
@@ -486,6 +708,8 @@ impl ArtifactDestination {
 pub struct ArtifactMetadata {
     pub relative_path: String,
     pub size: u64,
+    #[serde(default)]
+    pub sha256: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -493,6 +717,19 @@ struct PublicationIntent {
     staged: PathBuf,
     destination: ArtifactDestination,
     metadata: ArtifactMetadata,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct PublicationFailure {
+    classification: AppExitCode,
+    kind: PublicationFailureKind,
+    message: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum PublicationFailureKind {
+    ContentMismatch,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -546,6 +783,7 @@ pub struct CleanupFailure {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum CleanupOperation {
+    InspectSize,
     RemoveFile,
     RemoveDirectory,
 }
@@ -556,6 +794,8 @@ pub struct CleanupEntry {
     pub path: String,
     pub bytes: u64,
     pub duration_ms: u128,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_error: Option<CleanupFailure>,
     pub error: Option<CleanupFailure>,
 }
 
@@ -581,7 +821,11 @@ impl CleanupOutcome {
             .filter(|entry| entry.error.is_some())
             .map(|entry| entry.path.clone())
             .collect();
-        let total_bytes = entries.iter().map(|entry| entry.bytes).sum();
+        let total_bytes = entries
+            .iter()
+            .filter(|entry| entry.error.is_none())
+            .map(|entry| entry.bytes)
+            .sum();
         let total_duration_ms = entries.iter().map(|entry| entry.duration_ms).sum();
         Self {
             removed,
@@ -630,6 +874,8 @@ enum RunLifecycle {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct RunRecord {
     version: u64,
+    #[serde(default)]
+    plan_written: bool,
     states: BTreeMap<String, StepState>,
     artifacts: BTreeMap<String, ArtifactMetadata>,
     database_payloads: Vec<DatabasePayload>,
@@ -637,6 +883,8 @@ struct RunRecord {
     terminal_exit: Option<AppExitCode>,
     lifecycle: RunLifecycle,
     publication: Option<PublicationIntent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    publication_failure: Option<PublicationFailure>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -667,6 +915,10 @@ pub enum RunStoreError {
     LeaseBusy { run_id: String },
     #[error("unknown plan step {step}")]
     UnknownStep { step: StepId },
+    #[error("the run plan has already been initialized")]
+    PlanAlreadyWritten,
+    #[error("cannot {operation} unless the run is running")]
+    NotRunning { operation: &'static str },
     #[error("illegal transition for {step}: {from:?} -> {to:?}")]
     IllegalTransition {
         step: StepId,
@@ -681,6 +933,8 @@ pub enum RunStoreError {
         #[source]
         source: Box<RunStoreError>,
     },
+    #[error("artifact publication recovery is ambiguous for {destination:?}")]
+    PublicationRecoveryAmbiguous { destination: ArtifactDestination },
     #[error("run state version overflow")]
     VersionOverflow,
 }
@@ -727,7 +981,7 @@ fn managed_runs(build_root: &Path, create: bool) -> Result<(PathBuf, Dir), RunSt
     Ok((canonical, dir))
 }
 
-fn open_leases(runs: &Dir) -> Result<Dir, RunStoreError> {
+fn open_leases(runs: &Dir, _runs_path: &Path) -> Result<Dir, RunStoreError> {
     match runs.symlink_metadata(LEASES_DIR) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
             return Err(RunStoreError::ReparsePoint {
@@ -735,9 +989,13 @@ fn open_leases(runs: &Dir) -> Result<Dir, RunStoreError> {
             });
         }
         Ok(_) => {}
-        Err(source) if source.kind() == io::ErrorKind::NotFound => runs
-            .create_dir(LEASES_DIR)
-            .map_err(|source| io_error("create lease directory", LEASES_DIR, source))?,
+        Err(source) if source.kind() == io::ErrorKind::NotFound => {
+            #[cfg(windows)]
+            let _guard = windows_stabilize_parents(runs, _runs_path, Path::new(LEASES_DIR))
+                .map_err(|source| io_error("stabilize lease directory", LEASES_DIR, source))?;
+            runs.create_dir(LEASES_DIR)
+                .map_err(|source| io_error("create lease directory", LEASES_DIR, source))?;
+        }
         Err(source) => return Err(io_error("inspect lease directory", LEASES_DIR, source)),
     }
     runs.open_dir_nofollow(LEASES_DIR)
@@ -759,10 +1017,42 @@ fn safe_relative(path: &Path) -> Result<PathBuf, RunStoreError> {
     }
 }
 
-fn ensure_parent_dirs(dir: &Dir, path: &Path) -> Result<(), RunStoreError> {
+#[cfg(not(windows))]
+fn ensure_parent_dirs(dir: &Dir, _root: &Path, path: &Path) -> Result<(), RunStoreError> {
     if let Some(parent) = path.parent() {
         dir.create_dir_all(parent)
             .map_err(|source| io_error("create artifact directory", parent, source))?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn ensure_parent_dirs(dir: &Dir, root: &Path, path: &Path) -> Result<(), RunStoreError> {
+    let mut current = PathBuf::new();
+    if let Some(parent) = path.parent() {
+        for component in parent.components() {
+            current.push(component);
+            match dir.symlink_metadata(&current) {
+                Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => continue,
+                Ok(_) => {
+                    return Err(RunStoreError::ReparsePoint {
+                        path: current.clone(),
+                    });
+                }
+                Err(source) if source.kind() == io::ErrorKind::NotFound => {
+                    let _guards =
+                        windows_stabilize_parents(dir, root, &current).map_err(|source| {
+                            io_error("stabilize artifact directory", &current, source)
+                        })?;
+                    dir.create_dir(&current).map_err(|source| {
+                        io_error("create artifact directory", &current, source)
+                    })?;
+                }
+                Err(source) => {
+                    return Err(io_error("inspect artifact directory", &current, source));
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -861,6 +1151,54 @@ fn payload_size(dir: &Dir, path: &Path) -> io::Result<u64> {
     Ok(total)
 }
 
+fn sync_and_hash(dir: &Dir, path: &Path) -> Result<(fs::Metadata, String), RunStoreError> {
+    let mut options = CapOpenOptions::new();
+    options.read(true).write(true).follow(FollowSymlinks::No);
+    let mut file = dir
+        .open_with(path, &options)
+        .map_err(|source| io_error("open artifact for hashing", path, source))?
+        .into_std();
+    let metadata = file
+        .metadata()
+        .map_err(|source| io_error("inspect artifact for hashing", path, source))?;
+    if !metadata.is_file() {
+        return Err(RunStoreError::InvalidArtifactSource {
+            path: path.to_path_buf(),
+        });
+    }
+    file.sync_all()
+        .map_err(|source| io_error("sync staged artifact", path, source))?;
+    let hash = hash_reader(&mut file).map_err(|source| io_error("hash artifact", path, source))?;
+    Ok((metadata, hash))
+}
+
+fn hash_file(dir: &Dir, path: &Path) -> Result<String, RunStoreError> {
+    let mut options = CapOpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    let mut file = dir
+        .open_with(path, &options)
+        .map_err(|source| io_error("open artifact for hashing", path, source))?
+        .into_std();
+    hash_reader(&mut file).map_err(|source| io_error("hash artifact", path, source))
+}
+
+fn hash_reader(reader: &mut File) -> io::Result<String> {
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; 8192];
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
 fn read_json<T: DeserializeOwned>(dir: &Dir, path: &Path) -> Result<T, RunStoreError> {
     let file = dir
         .open(path)
@@ -874,6 +1212,9 @@ fn atomic_json(
     path: &Path,
     value: &impl Serialize,
 ) -> Result<(), RunStoreError> {
+    #[cfg(windows)]
+    let _guards = windows_stabilize_parents(dir, ambient_root, path)
+        .map_err(|source| io_error("stabilize JSON path", path, source))?;
     let name = path
         .file_name()
         .ok_or_else(|| RunStoreError::PathEscape {
@@ -898,7 +1239,7 @@ fn atomic_json(
             .sync_all()
             .map_err(|source| io_error("sync JSON temporary", &temporary, source))?;
         drop(writer);
-        atomic_replace(&ambient_root.join(&temporary), &ambient_root.join(path))
+        replace_json(dir, ambient_root, &temporary, path)
             .map_err(|source| io_error("replace JSON", path, source))?;
         sync_directory(dir).map_err(|source| io_error("sync run directory", ".", source))?;
         Ok(())
@@ -922,53 +1263,296 @@ fn sync_directory(dir: &Dir) -> io::Result<()> {
 }
 
 #[cfg(not(windows))]
-fn publish_replace(dir: &Dir, _root: &Path, source: &Path, target: &Path) -> io::Result<()> {
+fn replace_json(dir: &Dir, _root: &Path, source: &Path, target: &Path) -> io::Result<()> {
     dir.rename(source, dir, target)
 }
 
 #[cfg(windows)]
-fn publish_replace(dir: &Dir, root: &Path, source: &Path, target: &Path) -> io::Result<()> {
-    let source_parent = dir.open_dir_nofollow(source.parent().unwrap_or(Path::new("")))?;
-    let target_parent = dir.open_dir_nofollow(target.parent().unwrap_or(Path::new("")))?;
-    let result = atomic_replace(&root.join(source), &root.join(target));
-    drop((source_parent, target_parent));
-    result
+fn replace_json(dir: &Dir, root: &Path, source: &Path, target: &Path) -> io::Result<()> {
+    windows_atomic_replace(dir, root, source, target)
 }
 
 #[cfg(not(windows))]
-fn atomic_replace(source: &Path, target: &Path) -> io::Result<()> {
-    fs::rename(source, target)
+fn publish_replace(dir: &Dir, _root: &Path, source: &Path, target: &Path) -> io::Result<()> {
+    dir.rename(source, dir, target)?;
+    sync_publication_parents(dir, source, target)
 }
 
 #[cfg(windows)]
-fn atomic_replace(source: &Path, target: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::ReplaceFileW;
+fn publish_replace(dir: &Dir, root: &Path, source: &Path, target: &Path) -> io::Result<()> {
+    windows_atomic_replace(dir, root, source, target)?;
+    sync_publication_parents(dir, source, target)
+}
 
-    if !target.exists() {
-        return fs::rename(source, target);
+fn sync_publication_parents(dir: &Dir, source: &Path, target: &Path) -> io::Result<()> {
+    let source_parent_path = match source.parent() {
+        Some(parent) => parent,
+        None => Path::new("."),
+    };
+    let source_parent = dir.open_dir_nofollow(source_parent_path)?;
+    sync_directory(&source_parent)?;
+    let target_parent_path = match target.parent() {
+        Some(parent) => parent,
+        None => Path::new("."),
+    };
+    let target_parent = dir.open_dir_nofollow(target_parent_path)?;
+    sync_directory(&target_parent)
+}
+
+#[cfg(not(windows))]
+fn remove_payload_confined(
+    dir: &Dir,
+    _root: &Path,
+    path: &Path,
+    is_directory: bool,
+) -> io::Result<()> {
+    if is_directory {
+        dir.remove_dir_all(path)
+    } else {
+        dir.remove_file(path)
     }
-    let target = target
+}
+
+#[cfg(windows)]
+fn remove_payload_confined(
+    dir: &Dir,
+    root: &Path,
+    path: &Path,
+    is_directory: bool,
+) -> io::Result<()> {
+    windows_remove_payload(dir, root, path, is_directory)
+}
+
+#[cfg(windows)]
+fn windows_stabilize_parents(dir: &Dir, root: &Path, path: &Path) -> io::Result<Vec<File>> {
+    windows_stabilize_parent_chain(dir, root, path, false)
+}
+
+#[cfg(windows)]
+fn windows_stabilize_existing_parents(
+    dir: &Dir,
+    root: &Path,
+    path: &Path,
+) -> io::Result<Vec<File>> {
+    windows_stabilize_parent_chain(dir, root, path, true)
+}
+
+#[cfg(windows)]
+fn windows_stabilize_parent_chain(
+    dir: &Dir,
+    root: &Path,
+    path: &Path,
+    stop_at_missing: bool,
+) -> io::Result<Vec<File>> {
+    let root_guard = windows_open_managed(root, true, false)?;
+    let pinned_root = dir.try_clone()?.into_std_file();
+    if windows_file_identity(&root_guard)? != windows_file_identity(&pinned_root)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "managed root identity changed",
+        ));
+    }
+    let mut guards = vec![root_guard];
+    let mut current = PathBuf::new();
+    if let Some(parent) = path.parent() {
+        for component in parent.components() {
+            if matches!(component, Component::CurDir) {
+                continue;
+            }
+            current.push(component);
+            match windows_open_managed(&root.join(&current), true, false) {
+                Ok(guard) => guards.push(guard),
+                Err(source) if stop_at_missing && source.kind() == io::ErrorKind::NotFound => {
+                    break;
+                }
+                Err(source) => return Err(source),
+            }
+        }
+    }
+    Ok(guards)
+}
+
+#[cfg(windows)]
+fn windows_atomic_replace(dir: &Dir, root: &Path, source: &Path, target: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileRenameInfo, FileRenameInfoEx, SetFileInformationByHandle, FILE_RENAME_INFO,
+    };
+    use windows_sys::Win32::System::WindowsProgramming::{
+        FILE_RENAME_FLAG_POSIX_SEMANTICS, FILE_RENAME_FLAG_REPLACE_IF_EXISTS,
+    };
+
+    // The source is renamed through its opened handle. Non-delete-sharing handles keep the
+    // canonical run root and every source/target ancestor bound while the kernel resolves the
+    // final target name, so replacing an ambient pathname cannot redirect the operation.
+    let _source_guards = windows_stabilize_parents(dir, root, source)?;
+    let _target_guards = windows_stabilize_parents(dir, root, target)?;
+    let source_file = windows_open_managed(&root.join(source), false, true)?;
+    let target_name = root
+        .join(target)
         .as_os_str()
         .encode_wide()
-        .chain([0])
         .collect::<Vec<_>>();
-    let source = source
-        .as_os_str()
-        .encode_wide()
-        .chain([0])
-        .collect::<Vec<_>>();
-    let replaced = unsafe {
-        ReplaceFileW(
-            target.as_ptr(),
-            source.as_ptr(),
-            std::ptr::null(),
-            0,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
+    let buffer_size = std::mem::offset_of!(FILE_RENAME_INFO, FileName) + target_name.len() * 2;
+    let mut buffer = vec![0_u8; buffer_size];
+    let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    unsafe {
+        (*info).Anonymous.Flags =
+            FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
+        (*info).RootDirectory = std::ptr::null_mut();
+        (*info).FileNameLength = (target_name.len() * 2) as u32;
+        std::ptr::copy_nonoverlapping(
+            target_name.as_ptr(),
+            std::ptr::addr_of_mut!((*info).FileName).cast::<u16>(),
+            target_name.len(),
+        );
+    }
+    let renamed = unsafe {
+        SetFileInformationByHandle(
+            source_file.as_raw_handle(),
+            FileRenameInfoEx,
+            buffer.as_ptr().cast(),
+            buffer.len() as u32,
         )
     };
-    if replaced == 0 {
+    if renamed != 0 {
+        return Ok(());
+    }
+    let extended_error = io::Error::last_os_error();
+    if extended_error.raw_os_error() != Some(87) {
+        return Err(extended_error);
+    }
+    unsafe {
+        (*info).Anonymous.ReplaceIfExists = 1;
+    }
+    if unsafe {
+        SetFileInformationByHandle(
+            source_file.as_raw_handle(),
+            FileRenameInfo,
+            buffer.as_ptr().cast(),
+            buffer.len() as u32,
+        )
+    } == 0
+    {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn windows_remove_payload(
+    dir: &Dir,
+    root: &Path,
+    path: &Path,
+    is_directory: bool,
+) -> io::Result<()> {
+    let _guards = windows_stabilize_parents(dir, root, path)?;
+    let payload = windows_open_managed(&root.join(path), is_directory, true)?;
+    if payload.metadata()?.is_dir() != is_directory {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "payload kind changed",
+        ));
+    }
+    if is_directory {
+        windows_remove_directory(payload, &root.join(path))
+    } else {
+        windows_mark_delete(&payload)
+    }
+}
+
+#[cfg(windows)]
+fn windows_remove_directory(directory: File, ambient_path: &Path) -> io::Result<()> {
+    let cap_dir = Dir::from_std_file(directory.try_clone()?);
+    let names = cap_dir
+        .entries()?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<io::Result<Vec<_>>>()?;
+    for name in names {
+        let child_path = ambient_path.join(&name);
+        let child = windows_open_managed(&child_path, true, true)
+            .or_else(|_| windows_open_managed(&child_path, false, true))?;
+        if child.metadata()?.is_dir() {
+            windows_remove_directory(child, &child_path)?;
+        } else {
+            windows_mark_delete(&child)?;
+        }
+    }
+    windows_mark_delete(&directory)
+}
+
+#[cfg(windows)]
+fn windows_open_managed(path: &Path, directory: bool, delete: bool) -> io::Result<File> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, SYNCHRONIZE,
+    };
+
+    let mut access = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    if directory {
+        access |= FILE_LIST_DIRECTORY;
+    }
+    if delete {
+        access |= DELETE;
+    }
+    let file = fs::OpenOptions::new()
+        .access_mode(access)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "reparse point rejected",
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn windows_file_identity(file: &File) -> io::Result<(u32, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+
+    let mut information = unsafe { std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut information) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((
+        information.dwVolumeSerialNumber,
+        (u64::from(information.nFileIndexHigh) << 32) | u64::from(information.nFileIndexLow),
+    ))
+}
+
+#[cfg(windows)]
+fn windows_mark_delete(file: &File) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileDispositionInfoEx, SetFileInformationByHandle, FILE_DISPOSITION_FLAG_DELETE,
+        FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+        FILE_DISPOSITION_INFO_EX,
+    };
+
+    let disposition = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_DELETE
+            | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
+            | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    };
+    if unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfoEx,
+            std::ptr::addr_of!(disposition).cast(),
+            std::mem::size_of_val(&disposition) as u32,
+        )
+    } == 0
+    {
         Err(io::Error::last_os_error())
     } else {
         Ok(())
@@ -983,7 +1567,7 @@ mod tests {
     #[test]
     fn post_replace_failure_is_distinct_and_leaves_recovery_intent() {
         let temp = tempdir().expect("temp dir");
-        let mut store = RunStore::create(temp.path()).expect("store");
+        let mut store = RunStore::create(temp.path(), RedactionSet::default()).expect("store");
         let stage = store.root().join("staging/stage.dt");
         fs::create_dir_all(stage.parent().expect("stage parent")).expect("stage directory");
         fs::write(&stage, b"artifact").expect("stage");
@@ -998,5 +1582,38 @@ mod tests {
         let record: RunRecord = read_json(&store.dir, Path::new(RUN_FILE)).expect("record");
         assert!(record.publication.is_some());
         assert!(record.artifacts.is_empty());
+    }
+
+    #[test]
+    fn injected_replace_failure_preserves_existing_artifact_with_valid_source() {
+        let temp = tempdir().expect("temp dir");
+        let mut store = RunStore::create(temp.path(), RedactionSet::default()).expect("store");
+        let stage = store.root().join("staging/stage.dt");
+        let target = store.root().join("prepared/prepared.dt");
+        fs::create_dir_all(stage.parent().expect("stage parent")).expect("stage directory");
+        fs::create_dir_all(target.parent().expect("target parent")).expect("target directory");
+        fs::write(&stage, b"current").expect("stage");
+        fs::write(&target, b"previous").expect("existing artifact");
+        let destination = ArtifactDestination::new("prepared/prepared.dt").expect("destination");
+        store.fail_before_publication = true;
+
+        assert!(store.publish_artifact(&stage, &destination).is_err());
+        assert_eq!(fs::read(&target).expect("existing artifact"), b"previous");
+        assert_eq!(fs::read(&stage).expect("staged artifact"), b"current");
+        let record: RunRecord = read_json(&store.dir, Path::new(RUN_FILE)).expect("record");
+        assert!(record.publication.is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_parent_guards_block_run_directory_swap() {
+        let temp = tempdir().expect("temp dir");
+        let store = RunStore::create(temp.path(), RedactionSet::default()).expect("store");
+        fs::create_dir(store.root().join("prepared")).expect("prepared directory");
+        let _guards =
+            windows_stabilize_parents(&store.dir, &store.root, Path::new("prepared/prepared.dt"))
+                .expect("stabilize parents");
+
+        assert!(fs::rename(store.root(), store.root().with_extension("swapped")).is_err());
     }
 }
