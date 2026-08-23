@@ -77,7 +77,7 @@ tests/                                 CLI, contract и provider integration tes
 **Interfaces:**
 - Produces: `cli::Cli`, `cli::Command::{Validate, Plan, Run}`, `domain::AppExitCode::{Success, Test, Config, Infra, Cancelled}`, `pub async fn run_cli(Cli) -> Result<AppExitCode, AppError>`; `AppError` определён в `src/lib.rs`.
 
-- [ ] **Step 1: Написать падающие CLI-тесты**
+- [x] **Step 1: Написать падающие CLI-тесты**
 
 ```rust
 #[test]
@@ -96,12 +96,12 @@ fn run_requires_pipeline_without_default_config() {
 }
 ```
 
-- [ ] **Step 2: Запустить тест и подтвердить RED**
+- [x] **Step 2: Запустить тест и подтвердить RED**
 
 Run: `cargo test --test cli`
 Expected: FAIL, binary `v8-ci` отсутствует.
 
-- [ ] **Step 3: Добавить минимальный crate и Clap-модель**
+- [x] **Step 3: Добавить минимальный crate и Clap-модель**
 
 ```rust
 #[derive(clap::Parser)]
@@ -128,7 +128,7 @@ pub enum Command {
 
 `Cargo.toml` сразу фиксирует `tokio-util`, `async-trait`, `semver`, `camino` с `serde1`, а в `target.'cfg(windows)'.dependencies` — `process-wrap` с `job-object` и `windows-sys`. Он также объявляет features `docker-integration` и `live-1c` для реальных suites. Только `main` преобразует `AppExitCode::{Success, Config, Test, Infra, Cancelled}` в `std::process::ExitCode` `0/2/1/3/130`; до появления runtime `validate` возвращает понятную typed error, а не panic. Task 1 лишь разбирает optional `--policy`/`V8_CI_POLICY` и никогда не ищет policy-файл внутри workspace; `HostPolicy::deny_all()` и загрузка policy начинаются в Task 2. `--keep-failed-infobase` действует только для неуспешного file run и никогда не отключает cleanup после успеха.
 
-- [ ] **Step 4: Проверить CLI и качество**
+- [x] **Step 4: Проверить CLI и качество**
 
 Run: `cargo test --test cli`
 
@@ -138,7 +138,7 @@ Run: `cargo clippy --all-targets -- -D warnings`
 
 Expected: каждая команда завершается успешно.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add Cargo.toml Cargo.lock src/lib.rs src/main.rs src/cli.rs src/domain/mod.rs tests/cli.rs
