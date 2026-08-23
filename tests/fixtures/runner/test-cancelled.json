@@ -1,0 +1,1 @@
+{"ok":false,"command":"test","duration_ms":20,"data":{"ok":false,"target":"all","mode":"compact","error_kind":null,"diagnostics":[],"retained_paths":null,"report":null,"execution":{"status":"cancelled","errors":[],"diagnostics":[],"payload":null}},"warnings":[],"steps":[],"error":{"code":"cancelled","kind":"cancelled","message":"cancelled"}}

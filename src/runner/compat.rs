@@ -1,0 +1,356 @@
+use super::envelope::{
+    BuildData, Envelope, ExecutionStatus, LaunchData, MakeData, TestData, TestErrorKind,
+    VersionData,
+};
+use crate::executor::RunnerIdentity;
+use crate::process::ProcessStatus;
+use semver::Version;
+use serde::de::DeserializeOwned;
+
+const VERIFIED_VERSION: &str = "0.5.5";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RunnerCommand {
+    Version,
+    Build,
+    Launch,
+    TestYaxunit,
+    TestVa,
+    Make,
+}
+
+impl RunnerCommand {
+    pub(crate) const fn envelope_name(self) -> &'static str {
+        match self {
+            Self::Version => "version",
+            Self::Build => "build",
+            Self::Launch => "launch",
+            Self::TestYaxunit | Self::TestVa => "test",
+            Self::Make => "make",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CommandOutcome {
+    Succeeded,
+    TestFailed,
+    InfraFailed,
+    Cancelled,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum UnsupportedContract {
+    #[error("unsupported v8-runner version {actual}; expected {expected}")]
+    Version {
+        expected: &'static str,
+        actual: Version,
+    },
+    #[error("malformed v8-runner JSON: {message}")]
+    MalformedJson { message: String },
+    #[error("unsupported {command} envelope: {message}")]
+    Envelope {
+        command: &'static str,
+        message: String,
+    },
+    #[error("v8-runner process status disagrees with {command} envelope")]
+    ProcessDisagreement {
+        command: &'static str,
+        status: ProcessStatus,
+    },
+    #[error("launch external EPF wait is incomplete: {message}")]
+    LaunchWait { message: String },
+}
+
+pub fn classify(
+    command: RunnerCommand,
+    process_status: ProcessStatus,
+    bytes: &[u8],
+    identity: &RunnerIdentity,
+) -> Result<CommandOutcome, UnsupportedContract> {
+    if identity.version.to_string() != VERIFIED_VERSION {
+        return Err(UnsupportedContract::Version {
+            expected: VERIFIED_VERSION,
+            actual: identity.version.clone(),
+        });
+    }
+    match command {
+        RunnerCommand::Version => classify_version(process_status, bytes, identity),
+        RunnerCommand::Launch => classify_launch(process_status, bytes),
+        RunnerCommand::Build => classify_build(process_status, bytes),
+        RunnerCommand::Make => classify_make(process_status, bytes),
+        RunnerCommand::TestYaxunit | RunnerCommand::TestVa => {
+            classify_test(command, process_status, bytes)
+        }
+    }
+}
+
+fn classify_version(
+    status: ProcessStatus,
+    bytes: &[u8],
+    identity: &RunnerIdentity,
+) -> Result<CommandOutcome, UnsupportedContract> {
+    let envelope: Envelope<VersionData> = parse(bytes, RunnerCommand::Version)?;
+    validate_common(&envelope, RunnerCommand::Version, status)?;
+    if envelope.data.name != "v8-runner" || envelope.data.version != identity.version.to_string() {
+        return Err(envelope_error(
+            RunnerCommand::Version,
+            "runner identity does not match version envelope",
+        ));
+    }
+    Ok(CommandOutcome::Succeeded)
+}
+
+fn classify_launch(
+    status: ProcessStatus,
+    bytes: &[u8],
+) -> Result<CommandOutcome, UnsupportedContract> {
+    let envelope: Envelope<LaunchData> = parse(bytes, RunnerCommand::Launch)?;
+    let wait = envelope.data.external_epf_wait.as_ref().ok_or_else(|| {
+        UnsupportedContract::LaunchWait {
+            message: "missing external_epf_wait".to_owned(),
+        }
+    })?;
+    if wait.timed_out || wait.exit_code != Some(0) {
+        return Err(UnsupportedContract::LaunchWait {
+            message: "wait timed out or returned nonzero/unknown exit code".to_owned(),
+        });
+    }
+    validate_common(&envelope, RunnerCommand::Launch, status)?;
+    if !envelope.data.ok {
+        return Err(envelope_error(
+            RunnerCommand::Launch,
+            "launch data is unsuccessful",
+        ));
+    }
+    let _launch_evidence = (
+        &envelope.data.mode,
+        envelope.data.pid,
+        &envelope.data.binary,
+        &envelope.data.platform_resolution.path,
+        &envelope.data.platform_resolution.version,
+        &envelope.data.platform_resolution.source,
+        &envelope.data.platform_resolution.installation_root,
+        &envelope.data.message,
+        wait.pid,
+        &wait.execute_path,
+        &wait.output_path,
+        &wait.stderr_path,
+    );
+    if envelope.data.binary.is_empty()
+        || envelope.data.platform_resolution.path.is_empty()
+        || envelope
+            .data
+            .platform_resolution
+            .installation_root
+            .is_empty()
+    {
+        return Err(envelope_error(
+            RunnerCommand::Launch,
+            "launch resolution is incomplete",
+        ));
+    }
+    if let Some(readiness) = &envelope.data.mcp_readiness {
+        let _mcp_evidence = (
+            readiness.ok,
+            &readiness.url,
+            &readiness.tools,
+            &readiness.missing_tools,
+            &readiness.message,
+        );
+    }
+    Ok(CommandOutcome::Succeeded)
+}
+
+fn classify_build(
+    status: ProcessStatus,
+    bytes: &[u8],
+) -> Result<CommandOutcome, UnsupportedContract> {
+    let command = RunnerCommand::Build;
+    let envelope: Envelope<BuildData> = parse(bytes, command)?;
+    validate_common(&envelope, command, status)?;
+    if envelope.data.ok != envelope.ok
+        || envelope
+            .data
+            .steps
+            .iter()
+            .any(|step| step.source_set.is_empty() || (envelope.data.ok && !step.ok))
+    {
+        return Err(envelope_error(command, "build status fields disagree"));
+    }
+    for step in &envelope.data.steps {
+        if let super::envelope::BuildMode::Partial { file_count } = step.mode {
+            if file_count == 0 {
+                return Err(envelope_error(command, "partial build has no files"));
+            }
+        }
+        let _build_evidence = (&step.mode, &step.message, step.duration_ms);
+    }
+    let _duration = envelope.data.duration_ms;
+    Ok(if envelope.data.ok {
+        CommandOutcome::Succeeded
+    } else {
+        CommandOutcome::InfraFailed
+    })
+}
+
+fn classify_make(
+    status: ProcessStatus,
+    bytes: &[u8],
+) -> Result<CommandOutcome, UnsupportedContract> {
+    let command = RunnerCommand::Make;
+    let envelope: Envelope<MakeData> = parse(bytes, command)?;
+    validate_common(&envelope, command, status)?;
+    let data = &envelope.data;
+    if data.ok != envelope.ok
+        || (data.ok
+            && (data.output_path.is_empty() || data.execution.status != ExecutionStatus::Succeeded))
+    {
+        return Err(envelope_error(command, "make status fields disagree"));
+    }
+    let _make_evidence = (
+        &data.mode,
+        &data.source_set,
+        &data.extension,
+        &data.platform_log_path,
+        &data.artifacts,
+        data.duration_ms,
+        &data.message,
+        &data.execution.errors,
+        &data.execution.diagnostics,
+        &data.execution.payload,
+        &data.execution.metrics,
+        &data.execution.artifacts,
+        &data.execution.interruption,
+    );
+    Ok(match data.execution.status {
+        ExecutionStatus::Succeeded if data.ok => CommandOutcome::Succeeded,
+        ExecutionStatus::Cancelled if !data.ok => CommandOutcome::Cancelled,
+        ExecutionStatus::Failed | ExecutionStatus::TimedOut | ExecutionStatus::InvalidOutput
+            if !data.ok =>
+        {
+            CommandOutcome::InfraFailed
+        }
+        _ => return Err(envelope_error(command, "make execution status disagrees")),
+    })
+}
+
+fn classify_test(
+    command: RunnerCommand,
+    status: ProcessStatus,
+    bytes: &[u8],
+) -> Result<CommandOutcome, UnsupportedContract> {
+    let envelope: Envelope<TestData> = parse(bytes, command)?;
+    validate_common(&envelope, command, status)?;
+    let data = &envelope.data;
+    if let super::envelope::TestTarget::Module { name } = &data.target {
+        if name.is_empty() {
+            return Err(envelope_error(command, "test module name is empty"));
+        }
+    }
+    let _diagnostic_evidence = (
+        &data.target,
+        &data.mode,
+        &data.diagnostics,
+        &data.retained_paths,
+        &data.report,
+        &data.execution.diagnostics,
+        &data.execution.payload,
+        &data.execution.metrics,
+        &data.execution.artifacts,
+        &data.execution.interruption,
+    );
+    for error in &data.execution.errors {
+        if error.code.is_empty() || error.message.is_empty() {
+            return Err(envelope_error(command, "execution error is incomplete"));
+        }
+        let _error_evidence = (&error.details, &error.artifact, error.retryable);
+    }
+    let outcome = match data.execution.status {
+        ExecutionStatus::Succeeded if data.ok && envelope.ok && data.error_kind.is_none() => {
+            CommandOutcome::Succeeded
+        }
+        ExecutionStatus::Cancelled if !data.ok && !envelope.ok => CommandOutcome::Cancelled,
+        ExecutionStatus::Failed
+            if !data.ok && !envelope.ok && data.error_kind == Some(TestErrorKind::TestFailures) =>
+        {
+            CommandOutcome::TestFailed
+        }
+        ExecutionStatus::Failed | ExecutionStatus::TimedOut | ExecutionStatus::InvalidOutput
+            if !data.ok && !envelope.ok =>
+        {
+            CommandOutcome::InfraFailed
+        }
+        _ => return Err(envelope_error(command, "test status fields disagree")),
+    };
+    Ok(outcome)
+}
+
+fn parse<T: DeserializeOwned>(
+    bytes: &[u8],
+    command: RunnerCommand,
+) -> Result<Envelope<T>, UnsupportedContract> {
+    serde_json::from_slice(bytes).map_err(|error| match error.classify() {
+        serde_json::error::Category::Syntax | serde_json::error::Category::Eof => {
+            UnsupportedContract::MalformedJson {
+                message: error.to_string(),
+            }
+        }
+        serde_json::error::Category::Data | serde_json::error::Category::Io => {
+            envelope_error(command, error.to_string())
+        }
+    })
+}
+
+fn validate_common<T>(
+    envelope: &Envelope<T>,
+    command: RunnerCommand,
+    status: ProcessStatus,
+) -> Result<(), UnsupportedContract> {
+    if envelope.command != command.envelope_name() {
+        return Err(envelope_error(command, "unexpected command name"));
+    }
+    let _common_evidence = (envelope.duration_ms, &envelope.warnings);
+    for step in &envelope.steps {
+        let expected_ok = matches!(
+            step.status,
+            super::envelope::StepStatus::Succeeded
+                | super::envelope::StepStatus::Skipped
+                | super::envelope::StepStatus::Degraded
+        );
+        if step.name.is_empty() || step.ok != expected_ok {
+            return Err(envelope_error(command, "invalid step result"));
+        }
+        let _step_evidence = (
+            &step.kind,
+            step.duration_ms,
+            &step.target,
+            &step.message,
+            &step.diagnostics,
+            &step.errors,
+            &step.artifacts,
+        );
+    }
+    if let Some(error) = &envelope.error {
+        if error.code.is_empty() || error.message.is_empty() {
+            return Err(envelope_error(command, "incomplete envelope error"));
+        }
+        let _error_kind = &error.kind;
+    }
+    let process_ok = status == ProcessStatus::Exited(0);
+    if process_ok != envelope.ok {
+        return Err(UnsupportedContract::ProcessDisagreement {
+            command: command.envelope_name(),
+            status,
+        });
+    }
+    Ok(())
+}
+
+fn envelope_error(command: RunnerCommand, message: impl Into<String>) -> UnsupportedContract {
+    UnsupportedContract::Envelope {
+        command: command.envelope_name(),
+        message: message.into(),
+    }
+}

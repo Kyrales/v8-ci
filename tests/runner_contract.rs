@@ -1,0 +1,511 @@
+use async_trait::async_trait;
+use camino::Utf8PathBuf;
+use semver::Version;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Duration;
+use tempfile::tempdir;
+use tokio_util::sync::CancellationToken;
+use v8_ci::config::{HostPolicy, LocalExecutorConfig, RedactionSet, SecretString};
+use v8_ci::executor::{ExecutorContext, ExecutorLayout, LocalExecutor, RunnerIdentity};
+use v8_ci::process::{
+    CapturedOutput, ProcessError, ProcessOutput, ProcessPort, ProcessRequest, ProcessStatus,
+};
+use v8_ci::run_store::RunStore;
+use v8_ci::runner::{
+    classify, AssignedInfobase, CommandOutcome, EffectiveConfigBuilder, RunnerClient,
+    RunnerClientError, RunnerCommand, UnsupportedContract,
+};
+
+const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/runner");
+
+#[test]
+fn exact_055_version_and_launch_envelopes_are_strictly_classified() {
+    let verified_identity = identity("0.5.5");
+    for (command, fixture) in [
+        (RunnerCommand::Version, "version-ok.json"),
+        (RunnerCommand::Launch, "launch-ok.json"),
+    ] {
+        assert_eq!(
+            classify(
+                command,
+                ProcessStatus::Exited(0),
+                &load(fixture),
+                &verified_identity
+            )
+            .expect("verified contract"),
+            CommandOutcome::Succeeded
+        );
+    }
+    assert!(matches!(
+        classify(
+            RunnerCommand::Version,
+            ProcessStatus::Exited(0),
+            &load("version-ok.json"),
+            &identity("0.5.6")
+        ),
+        Err(UnsupportedContract::Version { .. })
+    ));
+}
+
+#[test]
+fn launch_requires_successful_external_epf_wait() {
+    for fixture in [
+        "launch-missing-wait.json",
+        "launch-exit-1.json",
+        "launch-timeout.json",
+    ] {
+        assert!(matches!(
+            classify(
+                RunnerCommand::Launch,
+                ProcessStatus::Exited(1),
+                &load(fixture),
+                &identity("0.5.5")
+            ),
+            Err(UnsupportedContract::LaunchWait { .. })
+        ));
+    }
+}
+
+#[test]
+fn command_matrix_distinguishes_test_infra_and_cancelled_outcomes() {
+    for (command, fixture, status, expected) in [
+        (
+            RunnerCommand::Build,
+            "build-ok.json",
+            0,
+            CommandOutcome::Succeeded,
+        ),
+        (
+            RunnerCommand::Make,
+            "make-ok.json",
+            0,
+            CommandOutcome::Succeeded,
+        ),
+        (
+            RunnerCommand::TestYaxunit,
+            "test-ok.json",
+            0,
+            CommandOutcome::Succeeded,
+        ),
+        (
+            RunnerCommand::TestYaxunit,
+            "test-failed.json",
+            1,
+            CommandOutcome::TestFailed,
+        ),
+        (
+            RunnerCommand::TestVa,
+            "test-infra.json",
+            1,
+            CommandOutcome::InfraFailed,
+        ),
+        (
+            RunnerCommand::TestVa,
+            "test-cancelled.json",
+            1,
+            CommandOutcome::Cancelled,
+        ),
+    ] {
+        assert_eq!(
+            classify(
+                command,
+                ProcessStatus::Exited(status),
+                &load(fixture),
+                &identity("0.5.5")
+            )
+            .expect(fixture),
+            expected,
+            "{fixture}"
+        );
+    }
+}
+
+#[test]
+fn malformed_unknown_and_process_disagreement_are_rejected() {
+    assert!(matches!(
+        classify(
+            RunnerCommand::Build,
+            ProcessStatus::Exited(0),
+            b"{",
+            &identity("0.5.5")
+        ),
+        Err(UnsupportedContract::MalformedJson { .. })
+    ));
+    assert!(matches!(
+        classify(
+            RunnerCommand::TestVa,
+            ProcessStatus::Exited(1),
+            &load("unknown-enum.json"),
+            &identity("0.5.5")
+        ),
+        Err(UnsupportedContract::Envelope { .. })
+    ));
+    assert!(matches!(
+        classify(
+            RunnerCommand::Build,
+            ProcessStatus::Exited(1),
+            &load("build-ok.json"),
+            &identity("0.5.5")
+        ),
+        Err(UnsupportedContract::ProcessDisagreement { .. })
+    ));
+}
+
+#[test]
+fn effective_config_rewrites_assignment_and_guard_deletes_private_file() {
+    let temp = tempdir().expect("temp dir");
+    let step_root = temp.path().join("run/steps/prepare");
+    fs::create_dir_all(&step_root).expect("step root");
+    let path = {
+        let guard = EffectiveConfigBuilder::for_step(
+            fixture("effective/v8project.yaml"),
+            &step_root,
+            AssignedInfobase::Server {
+                connection: "Srvr=cluster;Ref=assigned".to_owned(),
+                database_name: "assigned_db".to_owned(),
+            },
+        )
+        .build_with_mapper(|path: &Path| {
+            Some(Utf8PathBuf::from(format!(
+                "/mapped/{}",
+                path.file_name()?.to_string_lossy()
+            )))
+        })
+        .expect("effective config");
+        let yaml: serde_yaml::Value =
+            serde_yaml::from_slice(&fs::read(guard.path()).expect("effective yaml")).expect("yaml");
+        assert_eq!(yaml["infobase"]["connection"], "Srvr=cluster;Ref=assigned");
+        assert_eq!(yaml["infobase"]["dbms"]["name"], "assigned_db");
+        assert_eq!(yaml["workPath"], "/mapped/prepare");
+        assert_eq!(yaml["infobase"]["password"], "local-secret");
+        assert_eq!(yaml["tools"]["va"]["epf_path"], "/mapped/va.epf");
+        assert_eq!(
+            yaml["tests"]["va"]["profiles"]["smoke"]["filter_tags"][0],
+            "local"
+        );
+        for keys in [
+            &["basePath"][..],
+            &["source-set", "0", "path"],
+            &["tools", "platform", "path"],
+            &["tools", "edt_cli", "path"],
+            &["tools", "client_mcp", "extension", "source", "path"],
+            &["tools", "client_mcp", "extension", "artifact", "path"],
+            &["tests", "va", "params_path"],
+            &["tests", "va", "profiles", "smoke", "feature_path"],
+            &["tests", "va", "profiles", "smoke", "features_to_run", "0"],
+            &["tests", "va", "profiles", "smoke", "features_to_run", "1"],
+        ] {
+            let value = yaml_at(&yaml, keys).as_str().expect("mapped path");
+            assert!(
+                value.starts_with("/mapped/"),
+                "{} was not mapped",
+                keys.join(".")
+            );
+        }
+        assert!(guard.path().starts_with(step_root.join("private")));
+        assert_private(guard.path());
+        guard.path().to_path_buf()
+    };
+    assert!(!path.exists());
+}
+
+#[test]
+fn file_assignment_is_resolved_from_primary_and_executor_mapped() {
+    let temp = tempdir().expect("temp dir");
+    let step_root = temp.path().join("run/steps/file");
+    fs::create_dir_all(&step_root).expect("step root");
+    let guard = EffectiveConfigBuilder::for_step(
+        fixture("effective/v8project.yaml"),
+        &step_root,
+        AssignedInfobase::File {
+            database: PathBuf::from("assigned/1Cv8.1CD"),
+        },
+    )
+    .build_with_mapper(|path| {
+        Some(Utf8PathBuf::from(format!(
+            "/container/{}",
+            path.strip_prefix(Path::new(FIXTURES).join("effective"))
+                .unwrap_or(path)
+                .to_string_lossy()
+                .replace('\\', "/")
+        )))
+    })
+    .expect("file effective config");
+    let yaml: serde_yaml::Value =
+        serde_yaml::from_slice(&fs::read(guard.path()).expect("effective yaml")).expect("yaml");
+    assert_eq!(
+        yaml["infobase"]["connection"],
+        "File=/container/assigned/1Cv8.1CD"
+    );
+}
+
+#[tokio::test]
+async fn client_uses_direct_argv_and_publishes_redacted_hashed_diagnostics() {
+    let temp = tempdir().expect("temp dir");
+    let project = temp.path().join("project");
+    fs::create_dir_all(&project).expect("project");
+    fs::write(project.join("v8project.yaml"), "basePath: .\n").expect("primary");
+    let runner = temp.path().join("v8-runner.exe");
+    fs::write(&runner, []).expect("runner");
+    let mut store = RunStore::create(temp.path(), RedactionSet::default()).expect("run store");
+    let port = RecordingPort::new([
+        Ok(process_output(
+            0,
+            String::from_utf8(load("version-ok.json")).expect("utf8"),
+            "",
+        )),
+        Ok(process_output(
+            0,
+            String::from_utf8(load("build-ok.json"))
+                .expect("utf8")
+                .replace("\"warnings\":[]", "\"warnings\":[\"runner-secret\"]"),
+            "runner-secret stderr",
+        )),
+    ]);
+    let context = local_context(&port, &project, store.root(), &runner).await;
+    let config = effective(&project, store.root().join("steps/build"));
+    let config_path = config.path().to_path_buf();
+    let redactions = RedactionSet::from_secrets([SecretString::new("runner-secret")]);
+    let outcome = RunnerClient::new(&context, &mut store, redactions)
+        .build("build", config, CancellationToken::new())
+        .await
+        .expect("runner build");
+    assert_eq!(outcome, CommandOutcome::Succeeded);
+    assert!(
+        !config_path.exists(),
+        "effective config guard must clean up"
+    );
+
+    let requests = port.requests();
+    let argv = requests[1]
+        .args
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(argv[0], "--config");
+    assert_eq!(PathBuf::from(&argv[1]), config_path);
+    assert_eq!(&argv[2..], ["--json-message", "--no-color", "build"]);
+    for name in ["v8-runner.json", "stdout.log", "stderr.log", "result.json"] {
+        let path = store.root().join("steps/build").join(name);
+        let contents = fs::read_to_string(&path).expect("diagnostic");
+        assert!(!contents.contains("runner-secret"), "secret in {name}");
+    }
+    let record: serde_json::Value =
+        serde_json::from_slice(&fs::read(store.root().join("run.json")).expect("run record"))
+            .expect("run json");
+    let artifacts = record["artifacts"].as_object().expect("artifacts");
+    assert_eq!(artifacts.len(), 4);
+    assert!(artifacts
+        .values()
+        .all(|item| item["sha256"].as_str().is_some_and(|hash| hash.len() == 64)));
+    assert!(!fs::read_to_string(store.root().join("run.json"))
+        .expect("record")
+        .contains("effective.yaml"));
+}
+
+#[tokio::test]
+async fn malformed_and_cancelled_calls_retain_diagnostics_and_cleanup_config() {
+    for (result, expected) in [
+        (
+            Ok(process_output(0, "{".to_owned(), "bad json")),
+            ExpectedCall::Unsupported,
+        ),
+        (Err(ProcessError::Cancelled), ExpectedCall::Cancelled),
+    ] {
+        let temp = tempdir().expect("temp dir");
+        let project = temp.path().join("project");
+        fs::create_dir_all(&project).expect("project");
+        fs::write(project.join("v8project.yaml"), "basePath: .\n").expect("primary");
+        let runner = temp.path().join("v8-runner.exe");
+        fs::write(&runner, []).expect("runner");
+        let mut store = RunStore::create(temp.path(), RedactionSet::default()).expect("run store");
+        let port = RecordingPort::new([
+            Ok(process_output(
+                0,
+                String::from_utf8(load("version-ok.json")).expect("utf8"),
+                "",
+            )),
+            result,
+        ]);
+        let context = local_context(&port, &project, store.root(), &runner).await;
+        let config = effective(&project, store.root().join("steps/check"));
+        let config_path = config.path().to_path_buf();
+        let actual = RunnerClient::new(&context, &mut store, RedactionSet::default())
+            .build("check", config, CancellationToken::new())
+            .await;
+        match expected {
+            ExpectedCall::Unsupported => assert!(matches!(
+                actual,
+                Err(RunnerClientError::Unsupported(
+                    UnsupportedContract::MalformedJson { .. }
+                ))
+            )),
+            ExpectedCall::Cancelled => {
+                assert_eq!(actual.expect("cancel outcome"), CommandOutcome::Cancelled)
+            }
+        }
+        assert!(!config_path.exists());
+        for name in ["v8-runner.json", "stdout.log", "stderr.log", "result.json"] {
+            assert!(
+                store.root().join("steps/check").join(name).is_file(),
+                "missing {name}"
+            );
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ExpectedCall {
+    Unsupported,
+    Cancelled,
+}
+
+struct RecordingPort {
+    results: Mutex<VecDeque<Result<ProcessOutput, ProcessError>>>,
+    requests: Mutex<Vec<ProcessRequest>>,
+}
+
+impl RecordingPort {
+    fn new(results: impl IntoIterator<Item = Result<ProcessOutput, ProcessError>>) -> Self {
+        Self {
+            results: Mutex::new(results.into_iter().collect()),
+            requests: Mutex::new(Vec::new()),
+        }
+    }
+    fn requests(&self) -> Vec<ProcessRequest> {
+        self.requests.lock().expect("requests").clone()
+    }
+}
+
+#[async_trait]
+impl ProcessPort for RecordingPort {
+    async fn run(
+        &self,
+        request: ProcessRequest,
+        _: CancellationToken,
+    ) -> Result<ProcessOutput, ProcessError> {
+        self.requests.lock().expect("requests").push(request);
+        self.results
+            .lock()
+            .expect("results")
+            .pop_front()
+            .expect("fake output")
+    }
+}
+
+fn process_output(status: i32, stdout: String, stderr: &str) -> ProcessOutput {
+    ProcessOutput {
+        status: ProcessStatus::Exited(status),
+        stdout: CapturedOutput {
+            text: stdout,
+            truncated: false,
+        },
+        stderr: CapturedOutput {
+            text: stderr.to_owned(),
+            truncated: false,
+        },
+        duration: Duration::from_millis(1),
+    }
+}
+
+async fn local_context<'a>(
+    port: &'a RecordingPort,
+    project: &Path,
+    run_root: &Path,
+    runner: &Path,
+) -> ExecutorContext<'a> {
+    ExecutorContext::Local(
+        LocalExecutor::prepare(
+            LocalExecutorConfig {
+                env: BTreeMap::new(),
+            },
+            HostPolicy {
+                allowed_env: BTreeSet::new(),
+                mount_roots: vec![project.to_path_buf()],
+                trusted_endpoint_origins: BTreeSet::new(),
+                trusted_pipeline: false,
+                approved_shared_lock_roots: BTreeSet::new(),
+            },
+            ExecutorLayout {
+                project_root: project.to_path_buf(),
+                run_root: run_root.to_path_buf(),
+                docker_executable: runner.to_path_buf(),
+                runner_executable: runner.to_path_buf(),
+                run_id: "test-run".to_owned(),
+            },
+            port,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("local executor"),
+    )
+}
+
+fn effective(project: &Path, step_root: PathBuf) -> v8_ci::runner::EffectiveConfigGuard {
+    EffectiveConfigBuilder::for_step(
+        project.join("v8project.yaml"),
+        &step_root,
+        AssignedInfobase::Server {
+            connection: "Srvr=cluster;Ref=assigned".to_owned(),
+            database_name: "assigned".to_owned(),
+        },
+    )
+    .build_with_mapper(|path| Utf8PathBuf::from_path_buf(path.to_path_buf()).ok())
+    .expect("effective config")
+}
+
+fn yaml_at<'a>(mut value: &'a serde_yaml::Value, keys: &[&str]) -> &'a serde_yaml::Value {
+    for key in keys {
+        value = match key.parse::<usize>() {
+            Ok(index) => &value[index],
+            Err(_) => &value[*key],
+        };
+    }
+    value
+}
+
+fn identity(version: &str) -> RunnerIdentity {
+    RunnerIdentity {
+        executable: Some(PathBuf::from("C:/tools/v8-runner.exe")),
+        image_id: None,
+        version: Version::parse(version).expect("version"),
+    }
+}
+
+fn fixture(path: &str) -> PathBuf {
+    Path::new(FIXTURES).join(path)
+}
+
+fn load(path: &str) -> Vec<u8> {
+    fs::read(fixture(path)).expect("fixture")
+}
+
+#[cfg(unix)]
+fn assert_private(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        fs::metadata(path).expect("metadata").permissions().mode() & 0o777,
+        0o600
+    );
+}
+
+#[cfg(windows)]
+fn assert_private(path: &Path) {
+    let acl = std::process::Command::new("icacls")
+        .arg(path)
+        .output()
+        .expect("inspect ACL");
+    assert!(acl.status.success());
+    let text = String::from_utf8_lossy(&acl.stdout);
+    assert!(
+        !text.contains("(I)"),
+        "inherited ACL entry remained: {text}"
+    );
+    assert!(
+        !text.contains("Everyone") && !text.contains("BUILTIN\\Users"),
+        "{text}"
+    );
+}

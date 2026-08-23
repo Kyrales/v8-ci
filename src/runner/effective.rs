@@ -1,0 +1,337 @@
+use crate::executor::ExecutorContext;
+use camino::Utf8PathBuf;
+use serde_yaml::{Mapping, Value};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use thiserror::Error;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AssignedInfobase {
+    File {
+        database: PathBuf,
+    },
+    Server {
+        connection: String,
+        database_name: String,
+    },
+}
+
+pub struct EffectiveConfigBuilder {
+    primary: PathBuf,
+    step_root: PathBuf,
+    assigned: AssignedInfobase,
+}
+
+impl EffectiveConfigBuilder {
+    pub fn for_step(
+        primary: impl Into<PathBuf>,
+        step_root: impl Into<PathBuf>,
+        assigned: AssignedInfobase,
+    ) -> Self {
+        Self {
+            primary: primary.into(),
+            step_root: step_root.into(),
+            assigned,
+        }
+    }
+
+    pub fn build_with_mapper(
+        self,
+        mut mapper: impl FnMut(&Path) -> Option<Utf8PathBuf>,
+    ) -> Result<EffectiveConfigGuard, EffectiveConfigError> {
+        let primary_dir = self
+            .primary
+            .parent()
+            .ok_or(EffectiveConfigError::MissingParent)?;
+        let mut config: Value = serde_yaml::from_slice(&fs::read(&self.primary).map_err(io)?)
+            .map_err(EffectiveConfigError::Yaml)?;
+        let overlay = primary_dir.join("v8project.local.yaml");
+        if overlay.is_file() {
+            let local = serde_yaml::from_slice(&fs::read(&overlay).map_err(io)?)
+                .map_err(EffectiveConfigError::Yaml)?;
+            merge(&mut config, local);
+        }
+
+        for path in [
+            &["basePath"][..],
+            &["source-set", "*", "path"],
+            &["tools", "platform", "path"],
+            &["tools", "edt_cli", "path"],
+            &["tools", "va", "epf_path"],
+            &["tools", "client_mcp", "extension", "source", "path"],
+            &["tools", "client_mcp", "extension", "artifact", "path"],
+            &["tests", "va", "params_path"],
+            &["tests", "va", "profiles", "*", "feature_path"],
+            &["tests", "va", "profiles", "*", "features_to_run", "*"],
+        ] {
+            map_paths(&mut config, path, primary_dir, &mut mapper)?;
+        }
+
+        let mapped_work =
+            mapper(&self.step_root).ok_or_else(|| EffectiveConfigError::Unmappable {
+                path: self.step_root.clone(),
+            })?;
+        set(
+            &mut config,
+            &["workPath"],
+            Value::String(mapped_work.into_string()),
+        )?;
+        match self.assigned {
+            AssignedInfobase::Server {
+                connection,
+                database_name,
+            } => {
+                set(
+                    &mut config,
+                    &["infobase", "connection"],
+                    Value::String(connection),
+                )?;
+                set(
+                    &mut config,
+                    &["infobase", "dbms", "name"],
+                    Value::String(database_name),
+                )?;
+            }
+            AssignedInfobase::File { database } => {
+                let absolute = if database.is_absolute() {
+                    database
+                } else {
+                    primary_dir.join(database)
+                };
+                let mapped = mapper(&absolute).ok_or_else(|| EffectiveConfigError::Unmappable {
+                    path: absolute.clone(),
+                })?;
+                set(
+                    &mut config,
+                    &["infobase", "connection"],
+                    Value::String(format!("File={mapped}")),
+                )?;
+            }
+        }
+
+        let private = self.step_root.join("private");
+        fs::create_dir_all(&private).map_err(io)?;
+        let path = private.join("effective.yaml");
+        write_private(
+            &path,
+            &serde_yaml::to_string(&config).map_err(EffectiveConfigError::Yaml)?,
+        )?;
+        Ok(EffectiveConfigGuard { path })
+    }
+
+    pub fn build(
+        self,
+        executor: &ExecutorContext<'_>,
+    ) -> Result<EffectiveConfigGuard, EffectiveConfigError> {
+        self.build_with_mapper(|path| executor.map_path(path).ok())
+    }
+}
+
+pub struct EffectiveConfigGuard {
+    path: PathBuf,
+}
+
+impl EffectiveConfigGuard {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for EffectiveConfigGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+        if let Some(parent) = self.path.parent() {
+            let _ = fs::remove_dir(parent);
+        }
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum EffectiveConfigError {
+    #[error("primary config has no parent directory")]
+    MissingParent,
+    #[error("effective config path cannot be mapped: {path}")]
+    Unmappable { path: PathBuf },
+    #[error("effective config must contain a mapping at {path}")]
+    InvalidShape { path: String },
+    #[error("effective config YAML is invalid: {0}")]
+    Yaml(#[from] serde_yaml::Error),
+    #[error("effective config I/O failed: {message}")]
+    Io { message: String },
+}
+
+fn io(error: std::io::Error) -> EffectiveConfigError {
+    EffectiveConfigError::Io {
+        message: error.to_string(),
+    }
+}
+
+fn merge(base: &mut Value, overlay: Value) {
+    match (base, overlay) {
+        (Value::Mapping(base), Value::Mapping(overlay)) => {
+            for (key, value) in overlay {
+                match base.get_mut(&key) {
+                    Some(existing) => merge(existing, value),
+                    None => {
+                        base.insert(key, value);
+                    }
+                }
+            }
+        }
+        (base, overlay) => *base = overlay,
+    }
+}
+
+fn set(root: &mut Value, keys: &[&str], value: Value) -> Result<(), EffectiveConfigError> {
+    let mut current = root;
+    for key in &keys[..keys.len() - 1] {
+        let mapping =
+            current
+                .as_mapping_mut()
+                .ok_or_else(|| EffectiveConfigError::InvalidShape {
+                    path: keys.join("."),
+                })?;
+        current = mapping
+            .entry(Value::String((*key).to_owned()))
+            .or_insert_with(|| Value::Mapping(Mapping::new()));
+    }
+    let mapping = current
+        .as_mapping_mut()
+        .ok_or_else(|| EffectiveConfigError::InvalidShape {
+            path: keys.join("."),
+        })?;
+    mapping.insert(Value::String(keys[keys.len() - 1].to_owned()), value);
+    Ok(())
+}
+
+fn map_paths(
+    value: &mut Value,
+    keys: &[&str],
+    primary_dir: &Path,
+    mapper: &mut impl FnMut(&Path) -> Option<Utf8PathBuf>,
+) -> Result<(), EffectiveConfigError> {
+    if keys.is_empty() {
+        let Some(raw) = value.as_str() else {
+            return Ok(());
+        };
+        let raw = Path::new(raw);
+        let absolute = if raw.is_absolute() {
+            raw.to_path_buf()
+        } else {
+            primary_dir.join(raw)
+        };
+        let mapped = mapper(&absolute).ok_or_else(|| EffectiveConfigError::Unmappable {
+            path: absolute.clone(),
+        })?;
+        *value = Value::String(mapped.into_string());
+        return Ok(());
+    }
+    if keys[0] == "*" {
+        match value {
+            Value::Sequence(values) => {
+                for value in values {
+                    map_paths(value, &keys[1..], primary_dir, mapper)?;
+                }
+            }
+            Value::Mapping(values) => {
+                for value in values.values_mut() {
+                    map_paths(value, &keys[1..], primary_dir, mapper)?;
+                }
+            }
+            _ => {}
+        }
+    } else if let Some(next) = value.as_mapping_mut().and_then(|map| map.get_mut(keys[0])) {
+        map_paths(next, &keys[1..], primary_dir, mapper)?;
+    }
+    Ok(())
+}
+
+fn write_private(path: &Path, contents: &str) -> Result<(), EffectiveConfigError> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path).map_err(io)?;
+    file.write_all(contents.as_bytes()).map_err(io)?;
+    file.sync_all().map_err(io)?;
+    drop(file);
+    #[cfg(windows)]
+    secure_windows_acl(path)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn secure_windows_acl(path: &Path) -> Result<(), EffectiveConfigError> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE,
+    };
+    use windows_sys::Win32::Security::Authorization::{SetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{
+        AddAccessAllowedAceEx, GetLengthSid, GetTokenInformation, InitializeAcl, TokenUser,
+        ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, DACL_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut token: HANDLE = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(io(std::io::Error::last_os_error()));
+    }
+    let result = (|| {
+        let mut needed = 0;
+        unsafe { GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed) };
+        if std::io::Error::last_os_error().raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32)
+        {
+            return Err(io(std::io::Error::last_os_error()));
+        }
+        let mut token_data = vec![0_u8; needed as usize];
+        if unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                token_data.as_mut_ptr().cast(),
+                needed,
+                &mut needed,
+            )
+        } == 0
+        {
+            return Err(io(std::io::Error::last_os_error()));
+        }
+        let sid = unsafe { (*(token_data.as_ptr().cast::<TOKEN_USER>())).User.Sid };
+        let acl_size = std::mem::size_of::<ACL>() + std::mem::size_of::<ACCESS_ALLOWED_ACE>()
+            - std::mem::size_of::<u32>()
+            + unsafe { GetLengthSid(sid) as usize };
+        let mut acl_data = vec![0_u8; acl_size];
+        let acl = acl_data.as_mut_ptr().cast::<ACL>();
+        if unsafe { InitializeAcl(acl, acl_size as u32, ACL_REVISION) } == 0
+            || unsafe { AddAccessAllowedAceEx(acl, ACL_REVISION, 0, FILE_ALL_ACCESS, sid) } == 0
+        {
+            return Err(io(std::io::Error::last_os_error()));
+        }
+        let mut wide = path.as_os_str().encode_wide().collect::<Vec<_>>();
+        wide.push(0);
+        let status = unsafe {
+            SetNamedSecurityInfoW(
+                wide.as_mut_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                acl,
+                std::ptr::null_mut(),
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(io(std::io::Error::from_raw_os_error(status as i32)));
+        }
+        Ok(())
+    })();
+    unsafe { CloseHandle(token) };
+    result
+}
