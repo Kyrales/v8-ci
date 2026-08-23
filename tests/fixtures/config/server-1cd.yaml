@@ -1,0 +1,11 @@
+version: 1
+executor: { type: docker, image: "${V8_CI_IMAGE}" }
+infobase:
+  type: server
+  seed: ${FILE_SEED}
+  server: onec.example
+  user: Admin
+  dbms: { kind: postgresql, server: postgres.example, user: postgres, password: "${SERVER_PASSWORD_PG}" }
+  databases: { prepare: prep, yaxunit: yax, va: va }
+  locks: { mode: local, root: locks }
+pipelines: { ci: [v8.prepare] }

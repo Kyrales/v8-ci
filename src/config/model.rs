@@ -1,0 +1,700 @@
+use async_trait::async_trait;
+use camino::{Utf8Path, Utf8PathBuf};
+use semver::Version;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::{self, Debug, Display, Formatter};
+use std::path::PathBuf;
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+use url::Url;
+
+pub trait EnvSource: Send + Sync {
+    fn get(&self, name: &str) -> Option<String>;
+    fn clone_box(&self) -> Box<dyn EnvSource>;
+}
+
+impl Clone for Box<dyn EnvSource> {
+    fn clone(&self) -> Self {
+        self.clone_box()
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct EmptyEnv;
+
+impl EnvSource for EmptyEnv {
+    fn get(&self, _name: &str) -> Option<String> {
+        None
+    }
+
+    fn clone_box(&self) -> Box<dyn EnvSource> {
+        Box::new(self.clone())
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawConfig {
+    pub version: u8,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub default_profile: Option<String>,
+    #[serde(default)]
+    pub default_pipeline: Option<String>,
+    #[serde(default)]
+    pub executor: Option<RawExecutorConfig>,
+    #[serde(default)]
+    pub infobase: Option<RawInfobaseConfig>,
+    #[serde(default)]
+    pub profiles: BTreeMap<String, RawProfileConfig>,
+    #[serde(default)]
+    pub prepare: RawPrepareConfig,
+    pub pipelines: BTreeMap<String, Vec<RawStepSpec>>,
+    #[serde(default)]
+    pub allure: Option<RawAllureConfig>,
+    #[serde(default)]
+    pub gitflic: Option<RawGitFlicConfig>,
+    #[serde(default)]
+    pub telegram: Option<RawTelegramConfig>,
+    #[serde(skip, default)]
+    pub(crate) source_dir: PathBuf,
+    #[serde(skip, default = "empty_env")]
+    pub(crate) env: Box<dyn EnvSource>,
+}
+
+fn empty_env() -> Box<dyn EnvSource> {
+    Box::new(EmptyEnv)
+}
+
+impl Debug for RawConfig {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RawConfig")
+            .field("version", &self.version)
+            .field("project", &self.project)
+            .field("default_profile", &self.default_profile)
+            .field("default_pipeline", &self.default_pipeline)
+            .field("profile_names", &self.profiles.keys().collect::<Vec<_>>())
+            .field("pipeline_names", &self.pipelines.keys().collect::<Vec<_>>())
+            .field("contains_sensitive_values", &"[REDACTED]")
+            .field("source_dir", &self.source_dir)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
+pub enum RawExecutorConfig {
+    Local {
+        #[serde(default)]
+        env: Vec<String>,
+    },
+    Docker {
+        image: String,
+        #[serde(default)]
+        env: Vec<String>,
+        #[serde(default)]
+        mounts: Vec<RawMountRequest>,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawMountRequest {
+    pub source: String,
+    pub target: Utf8PathBuf,
+    #[serde(default = "default_true")]
+    pub read_only: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
+// Configuration is built once; keeping the documented enum shape is clearer than boxing one case.
+#[allow(clippy::large_enum_variant)]
+pub enum RawInfobaseConfig {
+    File {
+        #[serde(default)]
+        seed: Option<String>,
+        #[serde(default)]
+        user: Option<String>,
+        #[serde(default)]
+        password: Option<String>,
+    },
+    Server {
+        seed: String,
+        server: String,
+        user: String,
+        #[serde(default)]
+        password: Option<String>,
+        dbms: RawDbmsConfig,
+        #[serde(default)]
+        cluster_auth: Option<RawCredentials>,
+        databases: DatabaseAssignments,
+        locks: RawLockConfig,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawDbmsConfig {
+    pub kind: DbmsKind,
+    pub server: String,
+    pub user: String,
+    pub password: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawCredentials {
+    pub user: String,
+    pub password: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DatabaseAssignments {
+    pub prepare: String,
+    pub yaxunit: String,
+    pub va: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DbmsKind {
+    Postgresql,
+    Mssql,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawProfileConfig {
+    #[serde(default)]
+    pub executor: Option<RawExecutorConfig>,
+    #[serde(default)]
+    pub infobase: Option<RawInfobaseConfig>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawPrepareConfig {
+    #[serde(default)]
+    pub migration: RawMigrationConfig,
+    #[serde(default)]
+    pub after: Vec<RawExecSpec>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawMigrationConfig {
+    #[serde(default)]
+    pub close_epf: Option<String>,
+    #[serde(default = "default_migration_timeout")]
+    pub timeout: String,
+    #[serde(default)]
+    pub use_hw_licenses: bool,
+}
+
+impl Default for RawMigrationConfig {
+    fn default() -> Self {
+        Self {
+            close_epf: None,
+            timeout: default_migration_timeout(),
+            use_hw_licenses: false,
+        }
+    }
+}
+
+fn default_migration_timeout() -> String {
+    "20m".to_owned()
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawExecSpec {
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub env: Vec<String>,
+    #[serde(default)]
+    pub timeout: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum RawStepSpec {
+    Short(String),
+    Extended(RawExtendedStep),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawExtendedStep {
+    pub step: String,
+    #[serde(default)]
+    pub timeout: Option<String>,
+    #[serde(default)]
+    pub retry: u8,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub env: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawLockConfig {
+    #[serde(default)]
+    pub mode: LockMode,
+    pub root: String,
+    #[serde(default = "default_lock_timeout")]
+    pub timeout: String,
+}
+
+fn default_lock_timeout() -> String {
+    "30s".to_owned()
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LockMode {
+    #[default]
+    Shared,
+    Local,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawAllureConfig {
+    pub service_url: String,
+    pub project_id: String,
+    pub request_timeout: String,
+    pub locks: RawLockConfig,
+    #[serde(default)]
+    pub publish_mode: PublishMode,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawGitFlicConfig {
+    pub api_url: String,
+    pub project: String,
+    pub token: String,
+    pub connect_timeout: String,
+    pub request_timeout: String,
+    #[serde(default)]
+    pub publish_mode: PublishMode,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawTelegramConfig {
+    pub api_url: String,
+    pub chat_id: String,
+    pub token: String,
+    pub request_timeout: String,
+    #[serde(default)]
+    pub publish_mode: PublishMode,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PublishMode {
+    #[default]
+    Disabled,
+    DryRun,
+    Live,
+}
+
+#[derive(Clone, Debug)]
+pub struct HostPolicy {
+    pub allowed_env: BTreeSet<String>,
+    pub mount_roots: Vec<PathBuf>,
+    pub trusted_endpoint_origins: BTreeSet<Url>,
+    pub trusted_pipeline: bool,
+    pub approved_shared_lock_roots: BTreeSet<PathBuf>,
+}
+
+impl HostPolicy {
+    pub fn deny_all() -> Self {
+        Self {
+            allowed_env: BTreeSet::new(),
+            mount_roots: Vec::new(),
+            trusted_endpoint_origins: BTreeSet::new(),
+            trusted_pipeline: false,
+            approved_shared_lock_roots: BTreeSet::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Selection {
+    pub profile: Option<String>,
+}
+
+impl Selection {
+    pub fn profile(name: impl Into<String>) -> Self {
+        Self {
+            profile: Some(name.into()),
+        }
+    }
+}
+
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
+pub struct SecretString(String);
+
+impl SecretString {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn expose_secret(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Debug for SecretString {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter.write_str("SecretString([REDACTED])")
+    }
+}
+
+impl Display for SecretString {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter.write_str("[REDACTED]")
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct RedactionSet(BTreeSet<SecretString>);
+
+impl RedactionSet {
+    pub(crate) fn insert(&mut self, value: SecretString) {
+        if !value.expose_secret().is_empty() {
+            self.0.insert(value);
+        }
+    }
+
+    pub fn redact(&self, text: &str) -> String {
+        self.0.iter().fold(text.to_owned(), |redacted, secret| {
+            redacted.replace(secret.expose_secret(), "[REDACTED]")
+        })
+    }
+}
+
+impl Debug for RedactionSet {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RedactionSet")
+            .field("secret_count", &self.0.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ResolvedConfig {
+    pub version: u8,
+    pub project: PathBuf,
+    pub selected_profile: Option<String>,
+    pub default_pipeline: Option<String>,
+    pub executor: ExecutorConfig,
+    pub infobase: InfobaseConfig,
+    pub prepare: PrepareConfig,
+    pub pipelines: BTreeMap<String, PipelineConfig>,
+    pub allure: Option<AllureConfig>,
+    pub gitflic: Option<GitFlicConfig>,
+    pub telegram: Option<TelegramConfig>,
+    pub redactions: RedactionSet,
+    pub policy: HostPolicy,
+}
+
+impl ResolvedConfig {
+    pub fn pipeline(&self, name: &str) -> Option<&PipelineConfig> {
+        self.pipelines.get(name)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum ExecutorConfig {
+    Local(LocalExecutorConfig),
+    Docker(DockerExecutorConfig),
+}
+
+#[derive(Clone, Debug)]
+pub struct LocalExecutorConfig {
+    pub env: BTreeMap<String, SecretString>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DockerExecutorConfig {
+    pub image: String,
+    pub env: BTreeMap<String, SecretString>,
+    pub mounts: Vec<MountRequest>,
+}
+
+#[derive(Clone, Debug)]
+pub struct MountRequest {
+    pub source: PathBuf,
+    pub target: Utf8PathBuf,
+    pub read_only: bool,
+}
+
+#[derive(Clone, Debug)]
+// Configuration is built once; keeping the documented enum shape is clearer than boxing one case.
+#[allow(clippy::large_enum_variant)]
+pub enum InfobaseConfig {
+    File(FileInfobaseConfig),
+    Server(ServerInfobaseConfig),
+}
+
+#[derive(Clone, Debug)]
+pub struct FileInfobaseConfig {
+    pub seed: InfobaseSource,
+    pub user: Option<String>,
+    pub password: Option<SecretString>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ServerInfobaseConfig {
+    pub seed: InfobaseSource,
+    pub server: String,
+    pub user: String,
+    pub password: Option<SecretString>,
+    pub dbms: DbmsConfig,
+    pub cluster_auth: Option<Credentials>,
+    pub databases: DatabaseAssignments,
+    pub locks: LockConfig,
+}
+
+#[derive(Clone, Debug)]
+pub struct DbmsConfig {
+    pub kind: DbmsKind,
+    pub server: String,
+    pub user: String,
+    pub password: SecretString,
+}
+
+#[derive(Clone, Debug)]
+pub struct Credentials {
+    pub user: String,
+    pub password: SecretString,
+}
+
+#[derive(Clone, Debug)]
+pub enum SeedLocator {
+    Host(PathBuf),
+    Image(Utf8PathBuf),
+}
+
+impl SeedLocator {
+    pub fn scope(&self) -> SeedScope {
+        match self {
+            Self::Host(_) => SeedScope::Host,
+            Self::Image(_) => SeedScope::Image,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SeedScope {
+    Host,
+    Image,
+}
+
+#[derive(Clone, Debug)]
+pub enum InfobaseSource {
+    Empty,
+    File1Cd(SeedLocator),
+    DumpDt(SeedLocator),
+}
+
+#[derive(Clone, Debug)]
+pub struct LockConfig {
+    pub mode: LockMode,
+    pub root: PathBuf,
+    pub timeout: Duration,
+}
+
+#[derive(Clone, Debug)]
+pub struct PrepareConfig {
+    pub migration: MigrationConfig,
+    pub after: Vec<ExecSpec>,
+}
+
+#[derive(Clone, Debug)]
+pub struct MigrationConfig {
+    pub close_epf: Option<SeedLocator>,
+    pub timeout: Duration,
+    pub use_hw_licenses: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct PipelineConfig {
+    pub steps: Vec<StepSpec>,
+}
+
+#[derive(Clone, Debug)]
+pub enum StepSpec {
+    BuiltIn {
+        step: StepKind,
+        timeout: Option<Duration>,
+        retry: u8,
+    },
+    Exec(ExecSpec),
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum StepKind {
+    Prepare,
+    Yaxunit,
+    Va,
+    ReportPublish,
+    MakeCf,
+    ReleasePublish,
+    NotifySend,
+}
+
+impl StepKind {
+    pub fn is_test(self) -> bool {
+        matches!(self, Self::Yaxunit | Self::Va)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ExecSpec {
+    pub command: PathBuf,
+    pub args: Vec<String>,
+    pub cwd: PathBuf,
+    pub env: BTreeMap<String, SecretString>,
+    pub timeout: Option<Duration>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AllureConfig {
+    pub service_url: Url,
+    pub project_id: String,
+    pub request_timeout: Duration,
+    pub locks: LockConfig,
+    pub publish_mode: PublishMode,
+}
+
+#[derive(Clone, Debug)]
+pub struct GitFlicConfig {
+    pub api_url: Url,
+    pub project: String,
+    pub token: SecretString,
+    pub connect_timeout: Duration,
+    pub request_timeout: Duration,
+    pub publish_mode: PublishMode,
+}
+
+#[derive(Clone, Debug)]
+pub struct TelegramConfig {
+    pub api_url: Url,
+    pub chat_id: String,
+    pub token: SecretString,
+    pub request_timeout: Duration,
+    pub publish_mode: PublishMode,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RuntimeVersion {
+    pub name: String,
+    pub version: Version,
+}
+
+#[async_trait]
+pub trait RuntimeProbe: Send + Sync {
+    async fn runner_version(
+        &self,
+        executor: &ExecutorConfig,
+        cancellation: CancellationToken,
+    ) -> Result<RuntimeVersion, ConfigError>;
+
+    async fn server_ref_exists(
+        &self,
+        config: &ServerInfobaseConfig,
+        reference: &str,
+        cancellation: CancellationToken,
+    ) -> Result<bool, ConfigError>;
+
+    async fn image_path_exists(
+        &self,
+        executor: &DockerExecutorConfig,
+        path: &Utf8Path,
+        cancellation: CancellationToken,
+    ) -> Result<bool, ConfigError>;
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("cannot read configuration {path}: {message}")]
+    Io { path: PathBuf, message: String },
+    #[error("invalid YAML configuration: {message}")]
+    Yaml { message: String },
+    #[error("unsupported configuration version {version}")]
+    UnsupportedVersion { version: u8 },
+    #[error("environment variable {name} is not administratively allowed")]
+    EnvNotAllowed { name: String },
+    #[error("required environment variable {name} is missing")]
+    MissingEnv { name: String },
+    #[error("interpolation must use the complete form ${{NAME}}: {value}")]
+    InvalidInterpolation { value: String },
+    #[error("profile {name} does not exist")]
+    UnknownProfile { name: String },
+    #[error("default pipeline {name} does not exist")]
+    UnknownDefaultPipeline { name: String },
+    #[error("configuration requires an infobase")]
+    MissingInfobase,
+    #[error("mount source {path} is outside allowed roots")]
+    MountDenied { path: PathBuf },
+    #[error("image path must be an absolute POSIX path: {path}")]
+    InvalidImagePath { path: String },
+    #[error("image-scoped seed requires the Docker executor")]
+    ImageSeedWithLocalExecutor,
+    #[error("server infobase requires a seed")]
+    ServerSeedRequired,
+    #[error("server infobase seed must be a .dt dump")]
+    ServerSeedMustBeDump,
+    #[error("retry is allowed only for test step {step}")]
+    InvalidRetry { step: String },
+    #[error("publication {integration} is not trusted")]
+    UntrustedPublication { integration: String },
+    #[error("shared lock root {root} is not administratively approved")]
+    UnapprovedSharedLockRoot { root: PathBuf },
+    #[error("Docker mount targets overlap: {first} and {second}")]
+    OverlappingDockerTarget {
+        first: Utf8PathBuf,
+        second: Utf8PathBuf,
+    },
+    #[error("unknown pipeline step {step}")]
+    UnknownStep { step: String },
+    #[error("invalid graph input for {step}: {required}")]
+    InvalidGraphInput { step: String, required: String },
+    #[error("invalid duration {value}")]
+    InvalidDuration { value: String },
+    #[error("invalid URL {value}")]
+    InvalidUrl { value: String },
+    #[error("host seed {path} cannot be resolved: {message}")]
+    InvalidHostSeed { path: PathBuf, message: String },
+    #[error("runtime validation was cancelled")]
+    Cancelled,
+    #[error("runtime probe failed: {message}")]
+    RuntimeProbe { message: String },
+    #[error("runtime path is missing: {path}")]
+    RuntimePathMissing { path: String },
+    #[error("registered server database Ref is missing: {reference}")]
+    ServerRefMissing { reference: String },
+}

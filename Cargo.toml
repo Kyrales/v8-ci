@@ -8,8 +8,12 @@ async-trait = "0.1"
 camino = { version = "1", features = ["serde1"] }
 clap = { version = "4", features = ["derive", "env"] }
 semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_yaml = "0.9"
 tokio = { version = "1", features = ["macros", "rt"] }
 tokio-util = "0.7"
+thiserror = "2"
+url = { version = "2", features = ["serde"] }
 
 [target.'cfg(windows)'.dependencies]
 process-wrap = { version = "8", features = ["job-object"] }

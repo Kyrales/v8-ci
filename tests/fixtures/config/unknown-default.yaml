@@ -1,0 +1,4 @@
+version: 1
+default_pipeline: absent
+infobase: { type: file }
+pipelines: { ci: [v8.prepare] }

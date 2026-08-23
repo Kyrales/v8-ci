@@ -1,0 +1,41 @@
+version: 1
+default_pipeline: ci
+executor:
+  type: docker
+  image: ${V8_CI_IMAGE}
+  env: [FILE_PASSWORD]
+infobase:
+  type: file
+prepare:
+  migration:
+    timeout: 15m
+    use_hw_licenses: true
+  after:
+    - command: tools/post-prepare
+      args: [--quiet]
+allure:
+  service_url: https://allure.example/api
+  project_id: sppr
+  request_timeout: 30s
+  locks:
+    mode: local
+    root: locks/allure
+gitflic:
+  api_url: https://gitflic.example/api/v1
+  project: rt-vt/sppr
+  token: ${GITFLIC_TOKEN}
+  connect_timeout: 5s
+  request_timeout: 30s
+telegram:
+  api_url: https://api.telegram.example/bot
+  chat_id: ci-chat
+  token: ${TELEGRAM_TOKEN}
+  request_timeout: 30s
+pipelines:
+  ci:
+    - v8.prepare
+    - v8.test.yaxunit
+    - report.publish
+    - v8.make.cf
+    - release.publish
+    - notify.send

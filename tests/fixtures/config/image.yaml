@@ -1,0 +1,14 @@
+version: 1
+executor:
+  type: docker
+  image: ${V8_CI_IMAGE}
+infobase:
+  type: file
+  seed: image:/opt/seeds/base.dt
+prepare:
+  migration:
+    close_epf: image:/opt/tools/close.epf
+    timeout: 10m
+    use_hw_licenses: false
+pipelines:
+  ci: [v8.prepare]
