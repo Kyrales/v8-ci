@@ -652,6 +652,21 @@ fn runner_infrastructure_failure_exits_three() {
         .args(["--config", config.to_str().expect("UTF-8 config"), "run"])
         .assert()
         .code(3);
+
+    let record: serde_json::Value = serde_json::from_slice(
+        &fs::read(single_run_root(&temp).join("run.json")).expect("run record"),
+    )
+    .expect("run record JSON");
+    assert_eq!(
+        record["attempt_history"]["v8.prepare"][0]["reason"]["code"],
+        "prepare.failed"
+    );
+    assert!(record["errors"].as_array().unwrap().iter().any(|error| {
+        error["code"] == "prepare.failed"
+            && error["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("runner build"))
+    }));
 }
 
 #[test]
@@ -979,6 +994,14 @@ fn standalone_release_rejects_successful_initialize_without_database_payload() {
     assert!(
         !trace.contains(" make "),
         "make must not run without 1Cv8.1CD"
+    );
+    let record: serde_json::Value = serde_json::from_slice(
+        &fs::read(single_run_root(&temp).join("run.json")).expect("run record"),
+    )
+    .expect("run record JSON");
+    assert_eq!(
+        record["attempt_history"]["v8.make.cf"][0]["reason"]["code"],
+        "make-cf.verify"
     );
 }
 

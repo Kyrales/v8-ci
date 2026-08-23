@@ -385,10 +385,13 @@ Typed результат создаётся для каждого publication ad
 получает final path. Composition записывает bytes только в private `staging`, затем
 публикует тем же journalled `RunStore` protocol; result и evidence имеют SHA-256,
 поэтому crash до intent не оставляет final-файл, а symlink/reparse destination отклоняется.
+Перед staging evidence проходит общий `RedactionSet`; hash вычисляется уже по очищенным
+bytes, поэтому секрет не появляется ни в final artifact, ни в artifact journal.
 
 Infrastructure outcome может нести typed `FailureReason`. Для non-runner ошибок
 provider, effective config, artifact validation/publication и retry quiescence причина
 проходит через `TestResult`/`StepExecutionOutcome`, редактируется и сохраняется в audit.
+Тот же typed transport применяется к prepare, exec, make-CF и required publication.
 
 Payload базы регистрируется вместе с допустимой формой пути. `finish` сначала
 фиксирует `Terminalizing`, затем удаляет зарегистрированные базы и только после этого
