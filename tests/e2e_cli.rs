@@ -711,6 +711,46 @@ fn standalone_release_builds_cf_with_a_run_confined_file_assignment() {
 }
 
 #[test]
+fn standalone_release_rejects_successful_initialize_without_database_payload() {
+    let (temp, config) = minimal_config();
+    fs::write(temp.path().join("Configuration.xml"), "<Configuration/>").unwrap();
+    let runner = fake_runner(&temp, "missing-init-payload");
+    fs::write(
+        &config,
+        "version: 1\ndefault_pipeline: release\ninfobase:\n  type: file\ngitflic:\n  api_url: https://gitflic.example.invalid/api/\n  project: example/project\n  token: local-token\n  connect_timeout: 1s\n  request_timeout: 1s\n  publish_mode: dry-run\npipelines:\n  release:\n    - v8.make.cf\n    - release.publish\n",
+    )
+    .expect("standalone release config");
+    let policy = temp.path().join("policy.yaml");
+    fs::write(
+        &policy,
+        "trusted_endpoint_origins: [https://gitflic.example.invalid]\n",
+    )
+    .expect("policy");
+
+    Command::cargo_bin("v8-ci")
+        .expect("v8-ci binary")
+        .env("V8_CI_RUNNER", &runner)
+        .env("V8_CI_DESIGNER", &runner)
+        .env("V8_CI_RELEASE_TAG", "v1")
+        .args([
+            "--config",
+            config.to_str().expect("UTF-8 config"),
+            "--policy",
+            policy.to_str().expect("UTF-8 policy"),
+            "run",
+        ])
+        .assert()
+        .code(3);
+
+    let trace = fs::read_to_string(temp.path().join("runner-calls.log")).expect("runner trace");
+    assert!(trace.contains("CREATEINFOBASE"));
+    assert!(
+        !trace.contains(" make "),
+        "make must not run without 1Cv8.1CD"
+    );
+}
+
+#[test]
 fn public_run_composes_server_provider_with_rac_and_designer_ports() {
     let (temp, config) = minimal_config();
     let runner = fake_runner(&temp, "success");

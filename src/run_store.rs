@@ -311,18 +311,34 @@ impl RunStore {
         self.persist()?;
 
         ensure_parent_dirs(&self.dir, &self.root, &database)?;
-        #[cfg(windows)]
-        let _guards = windows_stabilize_parents(&self.dir, &self.root, &database)
-            .map_err(|source| io_error("stabilize file infobase", &database, source))?;
-        let mut options = CapOpenOptions::new();
-        options
-            .write(true)
-            .create_new(true)
-            .follow(FollowSymlinks::No);
-        self.dir
-            .open_with(&database, &options)
-            .map_err(|source| io_error("create file infobase", &database, source))?;
         Ok(payload)
+    }
+
+    pub fn verify_file_infobase(&self, database: &Path) -> Result<(), RunStoreError> {
+        let relative =
+            database
+                .strip_prefix(&self.root)
+                .map_err(|_| RunStoreError::PathEscape {
+                    path: database.to_path_buf(),
+                })?;
+        let relative = safe_relative(relative)?;
+        if relative.file_name().is_none_or(|name| name != "1Cv8.1CD") {
+            return Err(RunStoreError::InvalidDatabasePath { path: relative });
+        }
+        reject_reparse_chain(&self.dir, &relative)?;
+        let mut options = CapOpenOptions::new();
+        options.read(true).follow(FollowSymlinks::No);
+        let file = self
+            .dir
+            .open_with(&relative, &options)
+            .map_err(|source| io_error("open initialized file infobase", &relative, source))?;
+        let metadata = file
+            .metadata()
+            .map_err(|source| io_error("inspect initialized file infobase", &relative, source))?;
+        if !metadata.is_file() {
+            return Err(RunStoreError::InvalidDatabaseFile { path: relative });
+        }
+        Ok(())
     }
 
     pub fn cleanup_infobases(&mut self) -> Result<CleanupOutcome, RunStoreError> {
@@ -1015,6 +1031,8 @@ pub enum RunStoreError {
     ReparsePoint { path: PathBuf },
     #[error("path is not an allowed database payload: {path}")]
     InvalidDatabasePath { path: PathBuf },
+    #[error("initialized database is not a regular file: {path}")]
+    InvalidDatabaseFile { path: PathBuf },
     #[error("artifact source is not a regular file: {path}")]
     InvalidArtifactSource { path: PathBuf },
     #[error("artifact destination is not in a public artifact namespace: {path}")]
@@ -1570,7 +1588,7 @@ fn windows_retry_rename(
     mut operation: impl FnMut() -> io::Result<()>,
     mut pause: impl FnMut(std::time::Duration),
 ) -> io::Result<()> {
-    const MAX_RETRIES: u32 = 6;
+    const MAX_RETRIES: u32 = 9;
     for attempt in 0..MAX_RETRIES {
         match operation() {
             Ok(()) => return Ok(()),
@@ -1739,14 +1757,14 @@ mod tests {
             },
             |_| {},
         );
-        assert_eq!(attempts, 7);
+        assert_eq!(attempts, 10);
         assert_eq!(result.expect_err("bounded retry").raw_os_error(), Some(5));
 
         let mut attempts = 0;
         windows_retry_rename(
             || {
                 attempts += 1;
-                if attempts < 6 {
+                if attempts < 9 {
                     Err(io::Error::from_raw_os_error(5))
                 } else {
                     Ok(())
@@ -1755,7 +1773,7 @@ mod tests {
             |_| {},
         )
         .expect("transient access denial can outlive the shortest backoff");
-        assert_eq!(attempts, 6);
+        assert_eq!(attempts, 9);
     }
 
     #[cfg(windows)]

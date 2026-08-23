@@ -37,6 +37,9 @@ fn main() {
         return;
     }
     if args.iter().any(|arg| arg == "CREATEINFOBASE") {
+        if SCENARIO == "missing-init-payload" {
+            return;
+        }
         let directory = args
             .iter()
             .find_map(|arg| arg.strip_prefix("File="))

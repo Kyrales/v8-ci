@@ -114,6 +114,7 @@ impl InfobaseProvider for FileInfobaseProvider<'_> {
             }
         }
         Self::ensure_active(&cancellation)?;
+        store.verify_file_infobase(&database)?;
         Ok(StagedInfobase::File(FileInfobase::new(
             database,
             ResourceLease::new(vec![payload]),
@@ -164,6 +165,7 @@ impl InfobaseProvider for FileInfobaseProvider<'_> {
         let database = directory.join("1Cv8.1CD");
         let payload = store.allocate_file_infobase(DatabasePayloadKind::StepInfobase, &database)?;
         fs::copy(prepared.database(), &database)?;
+        store.verify_file_infobase(&database)?;
         Ok(PreparedInfobase::File(FileInfobase::new(
             database,
             prepared.lease().with(payload),

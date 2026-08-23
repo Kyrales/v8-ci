@@ -167,10 +167,11 @@ materialized базы, номера попыток, тестовые артеф�
 
 Назначение file-базы для `v8.make.cf` принадлежит конкретному run root. `RunStore`
 сначала проверяет всю цепочку на symlink/reparse, сохраняет ownership, затем через
-закреплённую directory capability создаёт managed directory и `1Cv8.1CD` с
-no-follow/create-new semantics. После этого `SeedOperations::initialize_empty` создаёт
-рабочую ИБ до runner build/make. Путь проходит через обычный mapping contract executor
-и зарегистрирован для terminal cleanup. Назначение не зависит от prepared lease,
+закреплённую directory capability создаёт только managed directory. Затем
+`SeedOperations::initialize_empty` создаёт `1Cv8.1CD` до runner build/make, а
+`RunStore` с no-follow semantics проверяет, что результат — обычный файл внутри run
+root. Путь проходит через обычный mapping contract executor и зарегистрирован для
+terminal cleanup. Назначение не зависит от prepared lease,
 поэтому planner и composition одинаково поддерживают отдельный release pipeline
 `v8.make.cf → release.publish` без `v8.prepare`.
 
