@@ -480,7 +480,7 @@ git commit -m "feat: execute pipeline work locally or in Docker"
 - Produces: strict `classify(command, process_status, envelope, identity: &RunnerIdentity) -> Result<CommandOutcome, UnsupportedContract>`.
 - Produces: `EffectiveConfigBuilder::for_step`.
 
-- [ ] **Step 1: Написать envelope matrix tests**
+- [x] **Step 1: Написать envelope matrix tests**
 
 ```rust
 #[test]
@@ -492,27 +492,27 @@ fn launch_requires_successful_external_epf_wait() {
 }
 ```
 
-- [ ] **Step 2: Подтвердить RED**
+- [x] **Step 2: Подтвердить RED**
 
 Run: `cargo test --test runner_contract`
 Expected: FAIL, runner contract отсутствует.
 
-- [ ] **Step 3: Реализовать strict envelope и compatibility table**
+- [x] **Step 3: Реализовать strict envelope и compatibility table**
 
 Task 6 уже определил minimal version envelope и identity. Здесь первая compatibility entry принимает только точно проверенный `v8-runner 0.5.5` и расширяет identity исчерпывающей strict classification для каждой команды; новая версия добавляется вместе с отдельным contract fixture. Unknown version/enum и process/envelope disagreement дают `UnsupportedContract`. Команды строятся как `v8-runner --config <path> --json-message --no-color <command...>`.
 
-- [ ] **Step 4: Реализовать effective config mapping**
+- [x] **Step 4: Реализовать effective config mapping**
 
 Загрузить primary + sibling local overlay с recursive merge-семантикой `v8-runner`, разрешить все path-bearing поля от primary directory, заменить connection, `infobase.dbms.name` на назначенную server database и `workPath` на step run root, затем сериализовать executor paths. Effective YAML создаётся owner-only (`0600` POSIX; user-only ACL Windows), регистрируется как private temporary resource, никогда не попадает в artifact walk и удаляется guard-ом после success/error/cancel. Добавить fixtures nested project, server rewrites, все `infobase.*`/`tools.*`/`tests.*` paths и Windows host→Linux container.
 
 Каждый вызов `v8-runner` до классификации сохраняет после redaction четыре файла: `v8-runner.json` с raw envelope bytes, `stdout.log`, `stderr.log`, `result.json` с typed outcome. Даже malformed JSON сохраняется как raw diagnostics; `run.json` содержит SHA-256 опубликованных diagnostic files, но private effective YAML исключён.
 
-- [ ] **Step 5: Проверить полный contract suite**
+- [x] **Step 5: Проверить полный contract suite**
 
 Run: `cargo test --test runner_contract`
 Expected: PASS для success/test-failure/infra/cancel/malformed/unknown, четырёх diagnostic files, owner-only effective config, cleanup после трёх terminal branches и всех path fixtures.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add src/runner tests/runner_contract.rs tests/fixtures/runner
