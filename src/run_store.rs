@@ -1439,37 +1439,67 @@ fn windows_atomic_replace(dir: &Dir, root: &Path, source: &Path, target: &Path) 
             target_name.len(),
         );
     }
-    let renamed = unsafe {
-        SetFileInformationByHandle(
-            source_file.as_raw_handle(),
-            FileRenameInfoEx,
-            buffer.as_ptr().cast(),
-            buffer.len() as u32,
-        )
-    };
-    if renamed != 0 {
-        return Ok(());
-    }
-    let extended_error = io::Error::last_os_error();
-    if extended_error.raw_os_error() != Some(87) {
-        return Err(extended_error);
+    match windows_retry_rename(
+        || {
+            if unsafe {
+                SetFileInformationByHandle(
+                    source_file.as_raw_handle(),
+                    FileRenameInfoEx,
+                    buffer.as_ptr().cast(),
+                    buffer.len() as u32,
+                )
+            } == 0
+            {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        },
+        std::thread::sleep,
+    ) {
+        Ok(()) => return Ok(()),
+        Err(error) if error.raw_os_error() == Some(87) => {}
+        Err(error) => return Err(error),
     }
     unsafe {
         (*info).Anonymous.ReplaceIfExists = 1;
     }
-    if unsafe {
-        SetFileInformationByHandle(
-            source_file.as_raw_handle(),
-            FileRenameInfo,
-            buffer.as_ptr().cast(),
-            buffer.len() as u32,
-        )
-    } == 0
-    {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
+    windows_retry_rename(
+        || {
+            if unsafe {
+                SetFileInformationByHandle(
+                    source_file.as_raw_handle(),
+                    FileRenameInfo,
+                    buffer.as_ptr().cast(),
+                    buffer.len() as u32,
+                )
+            } == 0
+            {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        },
+        std::thread::sleep,
+    )
+}
+
+#[cfg(windows)]
+fn windows_retry_rename(
+    mut operation: impl FnMut() -> io::Result<()>,
+    mut pause: impl FnMut(std::time::Duration),
+) -> io::Result<()> {
+    const MAX_RETRIES: u32 = 3;
+    for attempt in 0..MAX_RETRIES {
+        match operation() {
+            Ok(()) => return Ok(()),
+            Err(error) if matches!(error.raw_os_error(), Some(5 | 32 | 33)) => {
+                pause(std::time::Duration::from_millis(2_u64 << attempt));
+            }
+            Err(error) => return Err(error),
+        }
     }
+    operation()
 }
 
 #[cfg(windows)]
@@ -1593,7 +1623,65 @@ fn windows_mark_delete(file: &File) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    use std::time::Duration;
     use tempfile::tempdir;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_rename_retries_only_transient_errors_with_a_bound() {
+        for code in [5, 32, 33] {
+            let mut attempts = 0;
+            let mut pauses = Vec::new();
+            let result = windows_retry_rename(
+                || {
+                    attempts += 1;
+                    if attempts < 3 {
+                        Err(io::Error::from_raw_os_error(code))
+                    } else {
+                        Ok(())
+                    }
+                },
+                |delay| pauses.push(delay),
+            );
+
+            assert!(result.is_ok());
+            assert_eq!(attempts, 3);
+            assert_eq!(pauses, [Duration::from_millis(2), Duration::from_millis(4)]);
+        }
+
+        let mut attempts = 0;
+        let result = windows_retry_rename(
+            || {
+                attempts += 1;
+                Err(io::Error::from_raw_os_error(5))
+            },
+            |_| {},
+        );
+        assert_eq!(attempts, 4);
+        assert_eq!(result.expect_err("bounded retry").raw_os_error(), Some(5));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_rename_does_not_retry_permanent_or_fallback_errors() {
+        for code in [2, 87] {
+            let mut attempts = 0;
+            let result = windows_retry_rename(
+                || {
+                    attempts += 1;
+                    Err(io::Error::from_raw_os_error(code))
+                },
+                |_| {},
+            );
+
+            assert_eq!(attempts, 1);
+            assert_eq!(
+                result.expect_err("original error").raw_os_error(),
+                Some(code)
+            );
+        }
+    }
 
     #[test]
     fn post_replace_failure_is_distinct_and_leaves_recovery_intent() {
