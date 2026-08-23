@@ -303,7 +303,7 @@ git commit -m "feat: build deterministic typed pipeline plans"
 - Produces: `RunStore::create`, `write_plan`, `transition`, `publish_artifact`, `cleanup_infobases`, `finish`, `RunLease`.
 - Produces: `aggregate_exit(cancelled: bool, states: &[StepState]) -> AppExitCode`.
 
-- [ ] **Step 1: Написать тест atomic publication и приоритетов**
+- [x] **Step 1: Написать тест atomic publication и приоритетов**
 
 ```rust
 #[test]
@@ -329,23 +329,23 @@ fn second_run_reconciles_terminal_payloads_without_touching_active_run() { /* lo
 fn cleanup_failure_changes_success_to_infra_and_records_remaining_path() { /* denied delete */ }
 ```
 
-- [ ] **Step 2: Подтвердить RED**
+- [x] **Step 2: Подтвердить RED**
 
 Run: `cargo test --test run_store`
 Expected: FAIL, state/store отсутствуют.
 
-- [ ] **Step 3: Реализовать run root и atomic sibling rename**
+- [x] **Step 3: Реализовать run root и atomic sibling rename**
 
 `RunStore` создаёт `build/v8-ci/<uuid>/`, пишет JSON через sibling `.tmp`, fsync-ит file и parent directory, где это поддержано, запрещает publication из path вне run root и сохраняет причины `Skipped`/`Cancelled`. Повторная запись использует POSIX atomic rename и Windows `ReplaceFileW` через малый target-specific helper, поэтому существующий `run.json` не удаляется отдельным шагом. Prepared artifact stage создаётся на том же filesystem, что target.
 
 `RunStore::create` берёт `RunLease` и хранит его до terminal write и cleanup. При создании database payload store регистрирует его typed kind и canonical path. Finalizer после последнего consumer-а удаляет только зарегистрированные `staging/**/1Cv8.1CD`, `prepared/1Cv8.1CD`, `prepared/prepared.dt`, `steps/*/infobase` и `ibcmd-data` внутри текущего run root; seed, logs/results/diagnostics и весь parent root не являются допустимыми targets. После terminal success cleanup обязателен, а его ошибка заменяет exit `0` на `3`. При failure/cancel действует тот же cleanup, кроме явного `--keep-failed-infobase`. На старте reconciliation может cleanup-ить terminal run только после успешного nonblocking exclusive захвата его `RunLease`; active run не трогается.
 
-- [ ] **Step 4: Проверить store**
+- [x] **Step 4: Проверить store**
 
 Run: `cargo test --test run_store`
 Expected: PASS; в сериализованном `run.json` отсутствуют secrets, присутствует cleanup outcome, после success нет database payloads, seed неизменён, active run не затронут.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/domain/state.rs src/run_store.rs tests/run_store.rs
