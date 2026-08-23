@@ -1,12 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 #[cfg(windows)]
 use std::process::Command;
 
 use tempfile::tempdir;
-use v8_ci::domain::{aggregate_exit, AppExitCode, StepState};
-use v8_ci::run_store::{DatabasePayloadKind, RunLease, RunStore, RunStoreError};
+use v8_ci::domain::{aggregate_exit, AppExitCode, ReasonCode, StateReason, StepId, StepState};
+use v8_ci::run_store::{
+    ArtifactDestination, DatabasePayloadKind, RunLease, RunStore, RunStoreError,
+};
 use v8_ci::{
     config::{
         load_config, resolve_config, EnvError, EnvSource, ExecSpec, HostPolicy, PipelineConfig,
@@ -25,7 +28,7 @@ fn cancellation_wins_then_infra_then_tests() {
         aggregate_exit(
             false,
             &[StepState::Cancelled {
-                reason: "signal".to_owned(),
+                reason: StateReason::new(ReasonCode::Cancelled, "signal"),
             }]
         ),
         AppExitCode::Cancelled
@@ -44,11 +47,15 @@ fn cancellation_wins_then_infra_then_tests() {
             &[
                 StepState::Succeeded,
                 StepState::Skipped {
-                    reason: "dependency".to_owned(),
+                    reason: StateReason::new(ReasonCode::Dependency, "dependency"),
                 }
             ]
         ),
         AppExitCode::Success
+    );
+    assert_eq!(
+        aggregate_exit(false, &[StepState::Running]),
+        AppExitCode::Infra
     );
 }
 
@@ -56,10 +63,10 @@ fn cancellation_wins_then_infra_then_tests() {
 fn skipped_and_cancelled_reasons_survive_json_round_trip() {
     for state in [
         StepState::Skipped {
-            reason: "prepare failed".to_owned(),
+            reason: StateReason::new(ReasonCode::Dependency, "prepare failed"),
         },
         StepState::Cancelled {
-            reason: "ctrl-c".to_owned(),
+            reason: StateReason::new(ReasonCode::Cancelled, "ctrl-c"),
         },
     ] {
         let json = serde_json::to_vec(&state).expect("serialize state");
@@ -74,10 +81,14 @@ fn skipped_and_cancelled_reasons_survive_json_round_trip() {
 fn rewrites_existing_run_json_with_monotonic_versions() {
     let temp = tempdir().expect("temp dir");
     let mut store = RunStore::create(temp.path()).expect("create store");
+    let plan = Planner::build(&resolved_config(), "ci").expect("plan");
+    store.write_plan(&plan).expect("write plan");
     let _: &RunLease = store.lease();
     let mut versions = Vec::new();
-    for state in [StepState::Pending, StepState::Ready, StepState::Running] {
-        store.transition("v8.prepare", state).expect("transition");
+    for state in [StepState::Ready, StepState::Running, StepState::Succeeded] {
+        store
+            .transition(&StepId::new("v8.prepare"), state)
+            .expect("transition");
         versions.push(run_json(&store)["version"].as_u64().expect("version"));
     }
     assert!(versions.windows(2).all(|pair| pair[0] < pair[1]));
@@ -98,9 +109,26 @@ fn failed_staged_publication_preserves_previous_artifact() {
     let missing_stage = store.root().join("staging/missing.dt");
 
     assert!(store
-        .publish_artifact(&missing_stage, Path::new("prepared/prepared.dt"))
+        .publish_artifact(&missing_stage, &destination("prepared/prepared.dt"))
         .is_err());
     assert_eq!(fs::read(&target).expect("preserved artifact"), b"published");
+}
+
+#[test]
+fn staged_publication_atomically_replaces_existing_artifact() {
+    let temp = tempdir().expect("temp dir");
+    let mut store = RunStore::create(temp.path()).expect("create store");
+    let target = store.root().join("prepared/prepared.dt");
+    write_file(&target, b"old");
+    let stage = store.root().join("staging/new.dt");
+    write_file(&stage, b"new artifact");
+
+    let metadata = store
+        .publish_artifact(&stage, &destination("prepared/prepared.dt"))
+        .expect("publish replacement");
+    assert_eq!(fs::read(&target).expect("new artifact"), b"new artifact");
+    assert_eq!(metadata.size, 12);
+    assert!(!stage.exists());
 }
 
 #[test]
@@ -109,17 +137,66 @@ fn publication_rejects_source_and_target_escape() {
     let outside = temp.path().join("outside.dt");
     fs::write(&outside, b"outside").expect("outside stage");
     let mut store = RunStore::create(&temp.path().join("build")).expect("create store");
-    let inside = store.root().join("inside.dt");
+    let inside = store.root().join("staging/inside.dt");
+    fs::create_dir_all(inside.parent().expect("staging parent")).expect("staging");
     fs::write(&inside, b"inside").expect("inside stage");
 
     assert!(matches!(
-        store.publish_artifact(&outside, Path::new("prepared/prepared.dt")),
+        store.publish_artifact(&outside, &destination("prepared/prepared.dt")),
         Err(RunStoreError::PathEscape { .. })
     ));
     assert!(matches!(
-        store.publish_artifact(&inside, Path::new("../escaped.dt")),
+        ArtifactDestination::new("../escaped.dt"),
         Err(RunStoreError::PathEscape { .. })
     ));
+    assert!(ArtifactDestination::new(".lease").is_err());
+}
+
+#[cfg(windows)]
+#[test]
+fn create_rejects_managed_root_junction() {
+    let temp = tempdir().expect("temp dir");
+    let build = temp.path().join("build");
+    let outside = temp.path().join("outside");
+    fs::create_dir_all(&build).expect("build dir");
+    fs::create_dir(&outside).expect("outside dir");
+    let status = Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(build.join("v8-ci"))
+        .arg(&outside)
+        .status()
+        .expect("create junction");
+    assert!(status.success());
+
+    assert!(RunStore::create(&build).is_err());
+    assert!(fs::read_dir(outside)
+        .expect("outside contents")
+        .next()
+        .is_none());
+}
+
+#[cfg(windows)]
+#[test]
+fn create_rejects_lease_directory_junction() {
+    let temp = tempdir().expect("temp dir");
+    let build = temp.path().join("build");
+    let runs = build.join("v8-ci");
+    let outside = temp.path().join("outside-leases");
+    fs::create_dir_all(&runs).expect("runs dir");
+    fs::create_dir(&outside).expect("outside leases");
+    let status = Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(runs.join(".leases"))
+        .arg(&outside)
+        .status()
+        .expect("lease junction");
+    assert!(status.success());
+
+    assert!(RunStore::create(&build).is_err());
+    assert!(fs::read_dir(outside)
+        .expect("outside contents")
+        .next()
+        .is_none());
 }
 
 #[cfg(windows)]
@@ -139,13 +216,12 @@ fn publication_rejects_junction_escape() {
         .expect("create junction");
     assert!(status.success());
 
-    assert!(matches!(
-        store.publish_artifact(
+    assert!(store
+        .publish_artifact(
             &junction.join("stage.dt"),
-            Path::new("prepared/prepared.dt")
-        ),
-        Err(RunStoreError::PathEscape { .. })
-    ));
+            &destination("prepared/prepared.dt")
+        )
+        .is_err());
 }
 
 #[test]
@@ -169,6 +245,8 @@ fn cleanup_deletes_only_registered_database_payloads() {
 
     let outcome = store.cleanup_infobases().expect("cleanup");
     assert!(outcome.remaining.is_empty());
+    assert_eq!(outcome.total_bytes, 16);
+    assert_eq!(outcome.entries[0].kind, DatabasePayloadKind::PreparedOneCd);
     assert!(!payload.exists());
     assert!(!ibcmd.exists());
     assert_eq!(fs::read(seed).expect("seed preserved"), b"seed");
@@ -196,10 +274,12 @@ fn cleanup_failure_changes_success_to_infra_and_records_remaining_path() {
     let json = run_json(&store);
     assert_eq!(json["terminal_exit"], "infra");
     assert_eq!(json["cleanup"]["remaining"][0], "prepared/prepared.dt");
+    assert_eq!(json["cleanup"]["entries"][0]["kind"], "prepared-dump");
+    assert!(json["cleanup"]["entries"][0]["error"]["operation"].is_string());
 }
 
 #[test]
-fn active_lease_blocks_reconciliation_then_terminal_run_is_cleaned() {
+fn active_lease_blocks_reconciliation_and_retention_survives_abandonment() {
     let temp = tempdir().expect("temp dir");
     let mut active = RunStore::create(temp.path()).expect("create store");
     let payload = active.root().join("prepared/prepared.dt");
@@ -216,8 +296,8 @@ fn active_lease_blocks_reconciliation_then_terminal_run_is_cleaned() {
     assert!(payload.exists());
     drop(active);
     let report = RunStore::reconcile(temp.path()).expect("abandoned reconcile");
-    assert_eq!(report.cleaned, 1);
-    assert!(!payload.exists());
+    assert_eq!(report.cleaned, 0);
+    assert!(payload.exists());
 }
 
 #[test]
@@ -249,7 +329,8 @@ fn run_json_never_contains_secret_bearing_exec_details() {
         },
     );
     let plan = Planner::build(&config, "ci").expect("plan");
-    let store = RunStore::create(temp.path()).expect("store");
+    let mut store =
+        RunStore::create_with_redactions(temp.path(), config.redactions.clone()).expect("store");
     store.write_plan(&plan).expect("write plan");
     let run = fs::read_to_string(store.root().join("run.json")).expect("run json");
     for secret in [
@@ -260,6 +341,245 @@ fn run_json_never_contains_secret_bearing_exec_details() {
     ] {
         assert!(!run.contains(secret));
     }
+}
+
+#[test]
+fn transitions_require_plan_identity_legal_edges_and_redact_reasons() {
+    let temp = tempdir().expect("temp dir");
+    let config = resolved_config();
+    let plan = Planner::build(&config, "ci").expect("plan");
+    let mut store =
+        RunStore::create_with_redactions(temp.path(), config.redactions.clone()).expect("store");
+    store.write_plan(&plan).expect("plan");
+    let prepare = StepId::new("v8.prepare");
+
+    assert!(matches!(
+        store.transition(&StepId::new("unknown"), StepState::Ready),
+        Err(RunStoreError::UnknownStep { .. })
+    ));
+    assert!(matches!(
+        store.transition(&prepare, StepState::Succeeded),
+        Err(RunStoreError::IllegalTransition { .. })
+    ));
+    store
+        .transition(
+            &prepare,
+            StepState::Cancelled {
+                reason: StateReason::new(ReasonCode::Cancelled, "config-secret stopped"),
+            },
+        )
+        .expect("legal terminal transition");
+    let json = fs::read_to_string(store.root().join("run.json")).expect("run json");
+    assert!(!json.contains("config-secret"));
+    assert!(json.contains("[REDACTED]"));
+}
+
+#[cfg(windows)]
+#[test]
+fn publication_rejects_destination_junction_escape() {
+    let temp = tempdir().expect("temp dir");
+    let outside = temp.path().join("outside");
+    fs::create_dir(&outside).expect("outside dir");
+    let mut store = RunStore::create(&temp.path().join("build")).expect("store");
+    let prepared = store.root().join("prepared");
+    fs::create_dir(&prepared).expect("prepared");
+    let status = Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(prepared.join("escape"))
+        .arg(&outside)
+        .status()
+        .expect("junction");
+    assert!(status.success());
+    let stage = store.root().join("staging/stage.dt");
+    fs::create_dir_all(stage.parent().expect("staging parent")).expect("staging");
+    fs::write(&stage, b"artifact").expect("stage");
+
+    assert!(store
+        .publish_artifact(&stage, &destination("prepared/escape/artifact.dt"))
+        .is_err());
+    assert!(!outside.join("artifact.dt").exists());
+}
+
+#[test]
+fn active_lease_is_checked_before_tampered_state_is_parsed() {
+    let temp = tempdir().expect("temp dir");
+    let store = RunStore::create(temp.path()).expect("store");
+    fs::write(store.root().join("run.json"), b"not json").expect("tamper state");
+
+    let report = RunStore::reconcile(temp.path()).expect("active run skipped");
+    assert_eq!(report.active, 1);
+    assert_eq!(report.failed, 0);
+}
+
+#[test]
+fn reconciliation_resumes_terminalizing_cleanup_after_crash() {
+    let temp = tempdir().expect("temp dir");
+    let mut store = RunStore::create(temp.path()).expect("store");
+    let payload = store.root().join("prepared/prepared.dt");
+    write_file(&payload, b"database");
+    store
+        .register_infobase(DatabasePayloadKind::PreparedDump, &payload)
+        .expect("register");
+    let mut json = run_json(&store);
+    json["lifecycle"] = serde_json::json!({
+        "phase": "terminalizing",
+        "requested": "test",
+        "retain": false
+    });
+    fs::write(
+        store.root().join("run.json"),
+        serde_json::to_vec_pretty(&json).expect("serialize crash state"),
+    )
+    .expect("write crash state");
+    drop(store);
+
+    let report = RunStore::reconcile(temp.path()).expect("resume cleanup");
+    assert_eq!(report.cleaned, 1);
+    assert!(!payload.exists());
+}
+
+#[test]
+fn reconciliation_preserves_terminalizing_retention_after_crash() {
+    let temp = tempdir().expect("temp dir");
+    let mut store = RunStore::create(temp.path()).expect("store");
+    let payload = store.root().join("prepared/prepared.dt");
+    write_file(&payload, b"database");
+    store
+        .register_infobase(DatabasePayloadKind::PreparedDump, &payload)
+        .expect("register");
+    let mut json = run_json(&store);
+    json["lifecycle"] = serde_json::json!({
+        "phase": "terminalizing",
+        "requested": "test",
+        "retain": true
+    });
+    fs::write(
+        store.root().join("run.json"),
+        serde_json::to_vec_pretty(&json).expect("serialize crash state"),
+    )
+    .expect("write crash state");
+    drop(store);
+
+    let report = RunStore::reconcile(temp.path()).expect("finalize retention");
+    assert_eq!(report.cleaned, 0);
+    assert!(payload.exists());
+    let json: serde_json::Value = serde_json::from_slice(
+        &fs::read(
+            payload
+                .parent()
+                .expect("parent")
+                .parent()
+                .expect("run")
+                .join("run.json"),
+        )
+        .expect("record"),
+    )
+    .expect("json");
+    assert_eq!(json["lifecycle"]["retained"], true);
+}
+
+#[test]
+fn reconciliation_recovers_published_artifact_from_durable_intent() {
+    let temp = tempdir().expect("temp dir");
+    let store = RunStore::create(temp.path()).expect("store");
+    let artifact = store.root().join("prepared/prepared.dt");
+    write_file(&artifact, b"artifact");
+    let mut json = run_json(&store);
+    json["publication"] = serde_json::json!({
+        "staged": "staging/stage.dt",
+        "destination": "prepared/prepared.dt",
+        "metadata": {"relative_path": "prepared/prepared.dt", "size": 8}
+    });
+    fs::write(
+        store.root().join("run.json"),
+        serde_json::to_vec_pretty(&json).expect("serialize intent"),
+    )
+    .expect("write intent");
+    let root = store.root().to_path_buf();
+    drop(store);
+
+    RunStore::reconcile(temp.path()).expect("recover intent");
+    let json: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("run.json")).expect("record")).expect("json");
+    assert!(json["publication"].is_null());
+    assert_eq!(json["artifacts"]["prepared/prepared.dt"]["size"], 8);
+}
+
+#[test]
+fn tampered_cleanup_target_cannot_escape_run_root() {
+    let temp = tempdir().expect("temp dir");
+    let outside = temp.path().join("outside.dt");
+    fs::write(&outside, b"preserve").expect("outside");
+    let store = RunStore::create(temp.path()).expect("store");
+    let mut json = run_json(&store);
+    json["database_payloads"] = serde_json::json!([{
+        "kind": "prepared-dump",
+        "relative": "../outside.dt"
+    }]);
+    json["lifecycle"] = serde_json::json!({
+        "phase": "terminalizing",
+        "requested": "success",
+        "retain": false
+    });
+    fs::write(
+        store.root().join("run.json"),
+        serde_json::to_vec_pretty(&json).expect("tampered json"),
+    )
+    .expect("write tampered record");
+    drop(store);
+
+    let report = RunStore::reconcile(temp.path()).expect("confined reconcile");
+    assert_eq!(report.failed, 1);
+    assert_eq!(fs::read(&outside).expect("outside preserved"), b"preserve");
+}
+
+#[cfg(windows)]
+#[test]
+fn reconciliation_rejects_run_directory_junction() {
+    let temp = tempdir().expect("temp dir");
+    let store = RunStore::create(temp.path()).expect("store");
+    let run_root = store.root().to_path_buf();
+    let record = fs::read(run_root.join("run.json")).expect("record");
+    drop(store);
+    let backup = temp.path().join("backup");
+    fs::rename(&run_root, &backup).expect("move original run");
+    let outside = temp.path().join("outside-run");
+    fs::create_dir(&outside).expect("outside run");
+    fs::write(outside.join("run.json"), record).expect("outside record");
+    let sentinel = outside.join("sentinel");
+    fs::write(&sentinel, b"preserve").expect("sentinel");
+    let status = Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(&run_root)
+        .arg(&outside)
+        .status()
+        .expect("run junction");
+    assert!(status.success());
+
+    let report = RunStore::reconcile(temp.path()).expect("reject junction");
+    assert_eq!(report.failed, 1);
+    assert_eq!(fs::read(sentinel).expect("sentinel preserved"), b"preserve");
+}
+
+#[test]
+fn child_process_lease_helper() {
+    let Ok(root) = env::var("V8_CI_LEASE_CHILD") else {
+        return;
+    };
+    let report = RunStore::reconcile(Path::new(&root)).expect("child reconcile");
+    assert_eq!(report.active, 1);
+}
+
+#[test]
+fn lease_exclusion_is_cross_process() {
+    let temp = tempdir().expect("temp dir");
+    let _store = RunStore::create(temp.path()).expect("store");
+    let status = std::process::Command::new(env::current_exe().expect("test executable"))
+        .args(["--exact", "child_process_lease_helper", "--nocapture"])
+        .env("V8_CI_LEASE_CHILD", temp.path())
+        .status()
+        .expect("child process");
+    assert!(status.success());
 }
 
 #[derive(Clone)]
@@ -298,4 +618,8 @@ fn run_json(store: &RunStore) -> serde_json::Value {
 fn write_file(path: &Path, contents: &[u8]) {
     fs::create_dir_all(path.parent().expect("parent")).expect("create parent");
     fs::write(path, contents).expect("write file");
+}
+
+fn destination(path: &str) -> ArtifactDestination {
+    ArtifactDestination::new(path).expect("valid artifact destination")
 }

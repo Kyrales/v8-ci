@@ -7,7 +7,8 @@ edition = "2021"
 async-trait = "0.1"
 camino = { version = "1", features = ["serde1"] }
 clap = { version = "4", features = ["derive", "env"] }
-fs2 = "0.4"
+cap-std = "4"
+cap-fs-ext = "4"
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
