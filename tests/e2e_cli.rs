@@ -323,6 +323,57 @@ fn validate_runs_real_runner_preflight_without_mutating_the_project() {
 }
 
 #[test]
+fn validate_does_not_require_a_default_pipeline() {
+    let (temp, config) = minimal_config();
+    let runner = fake_runner(&temp, "success");
+    let yaml = fs::read_to_string(&config)
+        .expect("config")
+        .replace("default_pipeline: ci\n", "");
+    fs::write(&config, yaml).expect("config without default pipeline");
+
+    Command::cargo_bin("v8-ci")
+        .expect("v8-ci binary")
+        .env("V8_CI_RUNNER", runner)
+        .args([
+            "--config",
+            config.to_str().expect("UTF-8 config"),
+            "validate",
+        ])
+        .assert()
+        .success();
+}
+
+#[test]
+fn validate_resolves_the_default_runner_from_path() {
+    let (temp, config) = minimal_config();
+    let compiled = fake_runner(&temp, "success");
+    let bin = temp.path().join("path-bin");
+    fs::create_dir(&bin).expect("PATH directory");
+    let runner = bin.join(if cfg!(windows) {
+        "v8-runner.exe"
+    } else {
+        "v8-runner"
+    });
+    fs::rename(compiled, &runner).expect("install fake runner on PATH");
+    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )))
+    .expect("joined PATH");
+
+    Command::cargo_bin("v8-ci")
+        .expect("v8-ci binary")
+        .env_remove("V8_CI_RUNNER")
+        .env("PATH", path)
+        .args([
+            "--config",
+            config.to_str().expect("UTF-8 config"),
+            "validate",
+        ])
+        .assert()
+        .success();
+}
+
+#[test]
 fn validate_rejects_successful_rac_with_malformed_probe_stdout() {
     let (temp, config) = minimal_config();
     write_server_config(&temp, &config);
@@ -429,6 +480,18 @@ fn successful_run_prints_its_run_id_as_json() {
             .as_ref()
     );
     assert_eq!(json["exit"], "success");
+    let record: serde_json::Value = serde_json::from_slice(
+        &fs::read(single_run_root(&temp).join("run.json")).expect("run record"),
+    )
+    .expect("run record JSON");
+    assert_eq!(record["runner_identity"]["version"], "0.5.5");
+    assert!(std::path::Path::new(
+        record["runner_identity"]["executable"]
+            .as_str()
+            .expect("runner executable")
+    )
+    .is_absolute());
+    assert!(record["runner_identity"]["image_id"].is_null());
 }
 
 #[test]

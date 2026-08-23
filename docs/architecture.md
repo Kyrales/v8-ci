@@ -300,6 +300,12 @@ process status и версионированный envelope. Неизвестн�
 обязательного wait/result и противоречие JSON с exit status считаются неподдержанным
 контрактом, а не успешным запуском.
 
+После executor preflight проверенная `RunnerIdentity` сразу записывается в `run.json`:
+для local это канонический абсолютный путь и версия, для Docker — pinned image ID и
+версия. Та же identity входит в `result.json` каждого runner-вызова. Host executable,
+заданный именем, сначала разрешается через `PATH`; process port получает только
+канонический абсолютный путь. Команды внутри Docker остаются путями пространства image.
+
 `EffectiveConfigBuilder` объединяет базовый `v8project.yaml`, локальный overlay и
 назначенную информационную базу, затем отображает пути для executor. Файл создаётся
 в приватном каталоге запуска, на Windows получает ограниченный ACL и удаляется

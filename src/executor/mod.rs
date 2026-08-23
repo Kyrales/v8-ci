@@ -9,7 +9,8 @@ use crate::config::{
     SeedLocator, ServerInfobaseConfig,
 };
 use crate::process::{
-    ProcessError, ProcessOutput, ProcessPort, ProcessRequest, ProcessSensitivity, ProcessStatus,
+    resolve_executable, ProcessError, ProcessOutput, ProcessPort, ProcessRequest,
+    ProcessSensitivity, ProcessStatus,
 };
 use async_trait::async_trait;
 use camino::{Utf8Path, Utf8PathBuf};
@@ -86,17 +87,19 @@ impl<'a> ExecutorContext<'a> {
     pub async fn prepare(
         config: ExecutorConfig,
         policy: HostPolicy,
-        layout: ExecutorLayout,
+        mut layout: ExecutorLayout,
         port: &'a dyn ProcessPort,
         cancellation: CancellationToken,
     ) -> Result<Self, ExecutorError> {
         match config {
             ExecutorConfig::Local(config) => {
+                layout.runner_executable = resolve_executable(&layout.runner_executable)?;
                 LocalExecutor::prepare(config, policy, layout, port, cancellation)
                     .await
                     .map(Self::Local)
             }
             ExecutorConfig::Docker(config) => {
+                layout.docker_executable = resolve_executable(&layout.docker_executable)?;
                 DockerExecutor::prepare(config, policy, layout, port, cancellation)
                     .await
                     .map(Self::Docker)

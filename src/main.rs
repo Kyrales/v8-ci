@@ -23,15 +23,20 @@ async fn main() -> ExitCode {
 #[cfg(unix)]
 fn shutdown_signal() -> impl std::future::Future<Output = ()> {
     let terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate());
-    let ctrl_c = tokio::signal::ctrl_c();
+    let interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt());
     async move {
-        if let Ok(mut terminate) = terminate {
-            tokio::select! {
-                _ = ctrl_c => {}
+        match (terminate, interrupt) {
+            (Ok(mut terminate), Ok(mut interrupt)) => tokio::select! {
+                _ = interrupt.recv() => {}
                 _ = terminate.recv() => {}
+            },
+            (Ok(mut terminate), Err(_)) => {
+                terminate.recv().await;
             }
-        } else {
-            let _ = ctrl_c.await;
+            (Err(_), Ok(mut interrupt)) => {
+                interrupt.recv().await;
+            }
+            (Err(_), Err(_)) => std::future::pending().await,
         }
     }
 }
@@ -39,15 +44,20 @@ fn shutdown_signal() -> impl std::future::Future<Output = ()> {
 #[cfg(windows)]
 fn shutdown_signal() -> impl std::future::Future<Output = ()> {
     let ctrl_break = tokio::signal::windows::ctrl_break();
-    let ctrl_c = tokio::signal::ctrl_c();
+    let ctrl_c = tokio::signal::windows::ctrl_c();
     async move {
-        if let Ok(mut ctrl_break) = ctrl_break {
-            tokio::select! {
-                _ = ctrl_c => {}
+        match (ctrl_break, ctrl_c) {
+            (Ok(mut ctrl_break), Ok(mut ctrl_c)) => tokio::select! {
+                _ = ctrl_c.recv() => {}
                 _ = ctrl_break.recv() => {}
+            },
+            (Ok(mut ctrl_break), Err(_)) => {
+                ctrl_break.recv().await;
             }
-        } else {
-            let _ = ctrl_c.await;
+            (Err(_), Ok(mut ctrl_c)) => {
+                ctrl_c.recv().await;
+            }
+            (Err(_), Err(_)) => std::future::pending().await,
         }
     }
 }

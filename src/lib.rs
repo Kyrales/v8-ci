@@ -63,33 +63,19 @@ pub async fn run_cli_with_cancellation(
     cli: Cli,
     cancellation: tokio_util::sync::CancellationToken,
 ) -> Result<AppExitCode, AppError> {
-    let (profile, requested_pipeline) = match &cli.command {
-        Command::Validate { profile } => (profile.clone(), None),
-        Command::Plan { pipeline, profile } => (profile.clone(), Some(pipeline.clone())),
-        Command::Run {
-            pipeline, profile, ..
-        } => (profile.clone(), pipeline.clone()),
+    let profile = match &cli.command {
+        Command::Validate { profile }
+        | Command::Plan { profile, .. }
+        | Command::Run { profile, .. } => profile.clone(),
     };
     let raw = load_config(&cli.config, &ProcessEnv).map_err(config_error)?;
     let policy = load_policy(cli.policy.as_deref())?;
     let config = resolve_config(raw, Selection { profile }, &policy).map_err(config_error)?;
     validate_static(&config).map_err(config_error)?;
-    let pipeline = match requested_pipeline.or_else(|| config.default_pipeline.clone()) {
-        Some(pipeline) if config.pipeline(&pipeline).is_some() => pipeline,
-        Some(pipeline) => {
-            return Err(AppError::Config(format!(
-                "pipeline {pipeline} does not exist"
-            )))
-        }
-        None => {
-            return Err(AppError::Config(
-                "no pipeline was selected and no default_pipeline is configured".to_owned(),
-            ))
-        }
-    };
 
     match cli.command {
-        Command::Plan { .. } => {
+        Command::Plan { pipeline, .. } => {
+            let pipeline = resolve_pipeline(&config, Some(pipeline))?;
             let plan = Planner::build(&config, &pipeline)
                 .map_err(|error| AppError::Config(error.to_string()))?;
             println!(
@@ -127,9 +113,11 @@ pub async fn run_cli_with_cancellation(
             Ok(AppExitCode::Success)
         }
         Command::Run {
+            pipeline,
             keep_failed_infobase,
             ..
         } => {
+            let pipeline = resolve_pipeline(&config, pipeline)?;
             run_pipeline(
                 &cli.config,
                 &config,
@@ -139,6 +127,21 @@ pub async fn run_cli_with_cancellation(
             )
             .await
         }
+    }
+}
+
+fn resolve_pipeline(
+    config: &config::ResolvedConfig,
+    requested: Option<String>,
+) -> Result<String, AppError> {
+    match requested.or_else(|| config.default_pipeline.clone()) {
+        Some(pipeline) if config.pipeline(&pipeline).is_some() => Ok(pipeline),
+        Some(pipeline) => Err(AppError::Config(format!(
+            "pipeline {pipeline} does not exist"
+        ))),
+        None => Err(AppError::Config(
+            "no pipeline was selected and no default_pipeline is configured".to_owned(),
+        )),
     }
 }
 
@@ -292,6 +295,9 @@ async fn run_pipeline(
             }
             Err(error) => return Err(AppError::Unavailable(error.to_string())),
         };
+        store
+            .write_runner_identity(context.identity())
+            .map_err(|error| AppError::Unavailable(error.to_string()))?;
         composition::validate_runtime(config, &context, cancellation.clone())
             .await
             .map_err(config_error)?;
