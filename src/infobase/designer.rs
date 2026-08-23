@@ -1,0 +1,118 @@
+use crate::config::{RedactionSet, SeedLocator};
+use crate::executor::{ExecutionId, ExecutorCommand, ExecutorContext, ExecutorError};
+use crate::process::{ProcessSensitivity, ProcessStatus};
+use camino::Utf8PathBuf;
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use thiserror::Error;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Clone, Debug)]
+pub struct DesignerRestoreCommand {
+    executable: PathBuf,
+    args: Vec<OsString>,
+    timeout: Duration,
+}
+
+impl DesignerRestoreCommand {
+    pub fn new(
+        executable: impl AsRef<OsStr>,
+        dump: Utf8PathBuf,
+        database_directory: Utf8PathBuf,
+        timeout: Duration,
+    ) -> Self {
+        Self {
+            executable: PathBuf::from(executable.as_ref()),
+            args: [
+                "/DESIGNER".to_owned(),
+                "/F".to_owned(),
+                database_directory.to_string(),
+                "/RestoreIB".to_owned(),
+                dump.to_string(),
+                "/DisableStartupMessages".to_owned(),
+                "/DisableStartupDialogs".to_owned(),
+            ]
+            .into_iter()
+            .map(OsString::from)
+            .collect(),
+            timeout,
+        }
+    }
+
+    pub fn args(&self) -> &[OsString] {
+        &self.args
+    }
+
+    pub const fn is_sensitive(&self) -> bool {
+        true
+    }
+
+    fn into_executor_command(self, cwd: PathBuf, redactions: RedactionSet) -> ExecutorCommand {
+        ExecutorCommand {
+            executable: self.executable,
+            args: self.args,
+            cwd,
+            env: BTreeMap::new(),
+            timeout: self.timeout,
+            sensitivity: ProcessSensitivity::sensitive(redactions),
+            id: ExecutionId::new("prepare-designer-restore", 0),
+        }
+    }
+}
+
+pub struct DesignerAdapter<'executor, 'context> {
+    executor: &'executor ExecutorContext<'context>,
+    executable: PathBuf,
+    cwd: PathBuf,
+    timeout: Duration,
+    redactions: RedactionSet,
+}
+
+impl<'executor, 'context> DesignerAdapter<'executor, 'context> {
+    pub fn new(
+        executor: &'executor ExecutorContext<'context>,
+        executable: PathBuf,
+        cwd: PathBuf,
+        timeout: Duration,
+        redactions: RedactionSet,
+    ) -> Self {
+        Self {
+            executor,
+            executable,
+            cwd,
+            timeout,
+            redactions,
+        }
+    }
+
+    pub async fn restore(
+        &self,
+        dump: &SeedLocator,
+        database_directory: &Path,
+        cancellation: CancellationToken,
+    ) -> Result<(), DesignerError> {
+        let dump = self.executor.map_locator(dump)?;
+        let database_directory = self.executor.map_path(database_directory)?;
+        let command =
+            DesignerRestoreCommand::new(&self.executable, dump, database_directory, self.timeout)
+                .into_executor_command(self.cwd.clone(), self.redactions.clone());
+        let output = self.executor.run(command, cancellation).await?;
+        if output.status == ProcessStatus::Exited(0) {
+            Ok(())
+        } else {
+            Err(DesignerError::Failed {
+                status: output.status,
+            })
+        }
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum DesignerError {
+    #[error(transparent)]
+    Executor(#[from] ExecutorError),
+    #[error("Designer restore failed with {status:?}")]
+    Failed { status: ProcessStatus },
+}
