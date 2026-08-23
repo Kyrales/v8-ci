@@ -42,6 +42,7 @@ pub(crate) struct PipelineStepExecutor<'config, 'executor, 'context> {
     config: &'config ResolvedConfig,
     executor: &'executor ExecutorContext<'context>,
     provider: Box<dyn InfobaseProvider + 'executor>,
+    seed_operations: Arc<dyn SeedOperations + 'executor>,
     prepared: Option<PreparedInfobase>,
     materialized: Vec<PreparedInfobase>,
     attempts: BTreeMap<String, u32>,
@@ -59,14 +60,17 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             ExecutorConfig::Local(_) => FileExecutionScope::Local,
             ExecutorConfig::Docker(_) => FileExecutionScope::Docker,
         };
-        let operations = Arc::new(RuntimeSeedOperations {
-            executor,
-            designer: executable("V8_CI_DESIGNER", "1cv8"),
-            project_root: project_root(config),
-            redactions: config.redactions.clone(),
-        });
+        let seed_operations: Arc<dyn SeedOperations + 'executor> =
+            Arc::new(RuntimeSeedOperations {
+                executor,
+                designer: executable("V8_CI_DESIGNER", "1cv8"),
+                project_root: project_root(config),
+                redactions: config.redactions.clone(),
+            });
         let provider: Box<dyn InfobaseProvider + 'executor> = match &config.infobase {
-            InfobaseConfig::File(_) => Box::new(FileInfobaseProvider::new(scope, operations)),
+            InfobaseConfig::File(_) => {
+                Box::new(FileInfobaseProvider::new(scope, seed_operations.clone()))
+            }
             InfobaseConfig::Server(server) => {
                 let operations = Arc::new(RuntimeServerOperations::new(
                     project_root(config),
@@ -94,6 +98,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             config,
             executor,
             provider,
+            seed_operations,
             prepared: None,
             materialized: Vec::new(),
             attempts: BTreeMap::new(),
@@ -211,20 +216,29 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
     ) -> StepExecutionOutcome {
         let step_root = store.root().join("steps/v8-make-cf");
         let infobase = step_root.join("infobase");
-        if std::fs::create_dir_all(&infobase).is_err()
-            || std::fs::File::create(infobase.join("1Cv8.1CD")).is_err()
-            || store
-                .register_infobase(DatabasePayloadKind::StepInfobase, &infobase)
-                .is_err()
+        let database = infobase.join("1Cv8.1CD");
+        if store
+            .allocate_file_infobase(DatabasePayloadKind::StepInfobase, &database)
+            .is_err()
         {
             return StepExecutionOutcome::InfraFailed;
+        }
+        if self
+            .seed_operations
+            .initialize_empty(&database, cancellation.clone())
+            .await
+            .is_err()
+        {
+            return if cancellation.is_cancelled() {
+                StepExecutionOutcome::Cancelled
+            } else {
+                StepExecutionOutcome::InfraFailed
+            };
         }
         let config = match EffectiveConfigBuilder::for_step(
             self.config.project.clone(),
             step_root,
-            AssignedInfobase::File {
-                database: infobase.join("1Cv8.1CD"),
-            },
+            AssignedInfobase::File { database },
         )
         .with_credentials(credentials(self.config))
         .build(self.executor)
@@ -435,7 +449,16 @@ impl SeedOperations for RuntimeSeedOperations<'_, '_> {
         if cancellation.is_cancelled() {
             return Err("cancelled".into());
         }
-        std::fs::write(target, []).map_err(|error| error.to_string())
+        DesignerAdapter::new(
+            self.executor,
+            self.designer.clone(),
+            self.project_root.clone(),
+            Duration::from_secs(600),
+            self.redactions.clone(),
+        )
+        .initialize_empty(target, cancellation)
+        .await
+        .map_err(|error| error.to_string())
     }
 
     async fn restore_dump(

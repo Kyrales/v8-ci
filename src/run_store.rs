@@ -254,6 +254,77 @@ impl RunStore {
         Ok(payload)
     }
 
+    pub fn allocate_file_infobase(
+        &mut self,
+        kind: DatabasePayloadKind,
+        database: &Path,
+    ) -> Result<DatabasePayload, RunStoreError> {
+        self.ensure_running("allocate file infobase")?;
+        let database =
+            database
+                .strip_prefix(&self.root)
+                .map_err(|_| RunStoreError::PathEscape {
+                    path: database.to_path_buf(),
+                })?;
+        let database = safe_relative(database)?;
+        if database.file_name().is_none_or(|name| name != "1Cv8.1CD") {
+            return Err(RunStoreError::InvalidDatabasePath { path: database });
+        }
+        let relative = match kind {
+            DatabasePayloadKind::StagingOneCd | DatabasePayloadKind::PreparedOneCd => {
+                database.clone()
+            }
+            DatabasePayloadKind::StepInfobase => database
+                .parent()
+                .ok_or_else(|| RunStoreError::InvalidDatabasePath {
+                    path: database.clone(),
+                })?
+                .to_path_buf(),
+            DatabasePayloadKind::PreparedDump | DatabasePayloadKind::IbcmdData => {
+                return Err(RunStoreError::InvalidDatabasePath { path: database });
+            }
+        };
+        if !kind.accepts(&relative) {
+            return Err(RunStoreError::InvalidDatabasePath { path: relative });
+        }
+        reject_reparse_parents(&self.dir, &database)?;
+        match self.dir.symlink_metadata(&relative) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(RunStoreError::ReparsePoint { path: relative });
+            }
+            Ok(_) => {
+                return Err(io_error(
+                    "allocate file infobase",
+                    &relative,
+                    io::Error::new(io::ErrorKind::AlreadyExists, "managed payload exists"),
+                ));
+            }
+            Err(source) if source.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(io_error("inspect managed payload", &relative, source));
+            }
+        }
+
+        let payload = DatabasePayload { kind, relative };
+        self.record.database_payloads.push(payload.clone());
+        self.record.database_payloads.sort();
+        self.persist()?;
+
+        ensure_parent_dirs(&self.dir, &self.root, &database)?;
+        #[cfg(windows)]
+        let _guards = windows_stabilize_parents(&self.dir, &self.root, &database)
+            .map_err(|source| io_error("stabilize file infobase", &database, source))?;
+        let mut options = CapOpenOptions::new();
+        options
+            .write(true)
+            .create_new(true)
+            .follow(FollowSymlinks::No);
+        self.dir
+            .open_with(&database, &options)
+            .map_err(|source| io_error("create file infobase", &database, source))?;
+        Ok(payload)
+    }
+
     pub fn cleanup_infobases(&mut self) -> Result<CleanupOutcome, RunStoreError> {
         self.ensure_running("cleanup infobases")?;
         self.cleanup_infobases_unchecked()

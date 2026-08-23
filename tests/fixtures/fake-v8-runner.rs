@@ -36,6 +36,16 @@ fn main() {
     if args == ["exec-probe"] {
         return;
     }
+    if args.iter().any(|arg| arg == "CREATEINFOBASE") {
+        let directory = args
+            .iter()
+            .find_map(|arg| arg.strip_prefix("File="))
+            .expect("CREATEINFOBASE file connection");
+        std::fs::create_dir_all(directory).expect("create infobase directory");
+        std::fs::write(std::path::Path::new(directory).join("1Cv8.1CD"), b"initialized")
+            .expect("initialize infobase");
+        return;
+    }
     if args.iter().any(|arg| arg == "build") {
         if SCENARIO == "summary-failure" {
             if let Some(position) = args.iter().position(|arg| arg == "--config") {

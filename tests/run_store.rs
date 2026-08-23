@@ -324,6 +324,59 @@ fn registration_rejects_arbitrary_database_paths() {
     ));
 }
 
+#[cfg(unix)]
+#[test]
+fn managed_file_infobase_allocation_rejects_symlink_before_writing_or_registering() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempdir().expect("temp dir");
+    let outside = temp.path().join("outside");
+    fs::create_dir(&outside).expect("outside directory");
+    let sentinel = outside.join("1Cv8.1CD");
+    fs::write(&sentinel, b"preserve").expect("outside sentinel");
+    let mut store = create_store(temp.path()).expect("store");
+    let step = store.root().join("steps/v8-make-cf");
+    fs::create_dir_all(&step).expect("step directory");
+    symlink(&outside, step.join("infobase")).expect("infobase symlink");
+    let database = step.join("infobase/1Cv8.1CD");
+
+    assert!(matches!(
+        store.allocate_file_infobase(DatabasePayloadKind::StepInfobase, &database),
+        Err(RunStoreError::ReparsePoint { .. }) | Err(RunStoreError::Io { .. })
+    ));
+    assert_eq!(fs::read(&sentinel).expect("outside sentinel"), b"preserve");
+    assert_eq!(run_json(&store)["database_payloads"], serde_json::json!([]));
+}
+
+#[cfg(windows)]
+#[test]
+fn managed_file_infobase_allocation_rejects_junction_before_writing_or_registering() {
+    let temp = tempdir().expect("temp dir");
+    let outside = temp.path().join("outside");
+    fs::create_dir(&outside).expect("outside directory");
+    let sentinel = outside.join("1Cv8.1CD");
+    fs::write(&sentinel, b"preserve").expect("outside sentinel");
+    let mut store = create_store(temp.path()).expect("store");
+    let step = store.root().join("steps/v8-make-cf");
+    fs::create_dir_all(&step).expect("step directory");
+    let junction = step.join("infobase");
+    let status = Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(&junction)
+        .arg(&outside)
+        .status()
+        .expect("create junction");
+    assert!(status.success());
+    let database = junction.join("1Cv8.1CD");
+
+    assert!(matches!(
+        store.allocate_file_infobase(DatabasePayloadKind::StepInfobase, &database),
+        Err(RunStoreError::ReparsePoint { .. }) | Err(RunStoreError::Io { .. })
+    ));
+    assert_eq!(fs::read(&sentinel).expect("outside sentinel"), b"preserve");
+    assert_eq!(run_json(&store)["database_payloads"], serde_json::json!([]));
+}
+
 #[test]
 fn run_json_never_contains_secret_bearing_exec_details() {
     let temp = tempdir().expect("temp dir");

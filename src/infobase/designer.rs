@@ -107,6 +107,43 @@ impl<'executor, 'context> DesignerAdapter<'executor, 'context> {
             })
         }
     }
+
+    pub async fn initialize_empty(
+        &self,
+        database: &Path,
+        cancellation: CancellationToken,
+    ) -> Result<(), DesignerError> {
+        let database_directory = database.parent().unwrap_or(database);
+        let database_directory = self.executor.map_path(database_directory)?;
+        let output = self
+            .executor
+            .run(
+                ExecutorCommand {
+                    executable: self.executable.clone(),
+                    args: [
+                        OsString::from("CREATEINFOBASE"),
+                        OsString::from(format!("File={database_directory}")),
+                        OsString::from("/DisableStartupMessages"),
+                        OsString::from("/DisableStartupDialogs"),
+                    ]
+                    .into(),
+                    cwd: self.cwd.clone(),
+                    env: BTreeMap::new(),
+                    timeout: self.timeout,
+                    sensitivity: ProcessSensitivity::sensitive(self.redactions.clone()),
+                    id: ExecutionId::new("initialize-empty-infobase", 0),
+                },
+                cancellation,
+            )
+            .await?;
+        if output.status == ProcessStatus::Exited(0) {
+            Ok(())
+        } else {
+            Err(DesignerError::Failed {
+                status: output.status,
+            })
+        }
+    }
 }
 
 #[derive(Debug, Error)]
