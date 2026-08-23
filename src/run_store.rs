@@ -781,9 +781,19 @@ impl DatabasePayloadKind {
             Self::PreparedDump => path == Path::new("prepared/prepared.dt"),
             Self::StepInfobase => {
                 let parts = path.components().collect::<Vec<_>>();
-                parts.len() == 3
-                    && parts[0].as_os_str() == "steps"
-                    && parts[2].as_os_str() == "infobase"
+                let legacy = parts.len() == 3 && parts[2].as_os_str() == "infobase";
+                let attempt = parts.len() == 4
+                    && parts[2]
+                        .as_os_str()
+                        .to_str()
+                        .and_then(|value| value.strip_prefix("attempt-"))
+                        .and_then(|value| value.parse::<u32>().ok())
+                        .is_some_and(|value| value > 0)
+                    && parts[3].as_os_str() == "infobase";
+                parts
+                    .first()
+                    .is_some_and(|part| part.as_os_str() == "steps")
+                    && (legacy || attempt)
             }
             Self::IbcmdData => path == Path::new("ibcmd-data"),
         }
