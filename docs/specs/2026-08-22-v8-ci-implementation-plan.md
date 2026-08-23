@@ -21,9 +21,22 @@
 - Каждый file run заново разворачивает ИБ под своим `<run-id>`; перед exit `0` все `1Cv8.1CD`, `.dt` и `ibcmd-data` запуска обязательно удаляются, а seed остаётся неизменным.
 - Локальный live seed находится в `F:\1C\Projects\v8-ci\build\ib\1Cv8.1CD`; acceptance-пользователь — `Admin`, поле password отсутствует.
 - Секреты не попадают в plan, логи, diagnostics и `run.json`; repository env/mount requests ограничиваются внешней host policy.
+- Подстановки конфигурации читают только имена переменных, административно разрешённые `HostPolicy`; origins интеграционных endpoint-ов должны быть доверенными. Недоверенный pipeline не может выполнять live publication.
+- Публикации используют `PublishMode::{Disabled, DryRun, Live}`: acceptance выполняется в `Disabled`/`DryRun`, а `Live` требует trusted host policy. `DryRun` записывает intended remote actions и evidence, не отправляя запросов.
 - Неизвестный JSON contract `v8-runner`, несовпадение envelope/process status и неуспешный `external_epf_wait` являются infrastructure failure.
 - Код runtime boundaries возвращает `Result`; runtime `unwrap`/`expect` запрещены.
 - После каждой задачи выполняются `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` и релевантные тесты.
+
+---
+
+## Preflight amendments
+
+- [x] Task 1 вводит domain `AppExitCode`; разрешение `HostPolicy` начинается в Task 2.
+- [x] Task 2 отделяет static validation и runtime-probe port от executor implementation; Task 6 вводит минимальный runner identity.
+- [x] `exec`, run lease, cancellable scheduler contracts и provider-neutral `PreparedInfobase` объявлены до их consumers.
+- [x] Уточнены trusted config interpolation/endpoints, `PublishMode`, CrossProcessLock, durable dirty markers и межхостовые lock semantics.
+- [x] Task 12 разбит на внутренние TDD slices, а Task 13 разделяет local deliverables от opt-in server/SPPR external actions.
+- [x] Исправлены ownership `AppError`, duplicate `tests/process.rs` и pinned `cargo-audit` release tooling.
 
 ---
 
@@ -61,7 +74,7 @@ tests/                                 CLI, contract и provider integration tes
 - Create: `tests/cli.rs`
 
 **Interfaces:**
-- Produces: `cli::Cli`, `cli::Command::{Validate, Plan, Run}`, `pub async fn run_cli(Cli) -> Result<ExitCode, AppError>`.
+- Produces: `cli::Cli`, `cli::Command::{Validate, Plan, Run}`, `domain::AppExitCode::{Success, Test, Config, Infra, Cancelled}`, `pub async fn run_cli(Cli) -> Result<AppExitCode, AppError>`; `AppError` определён в `src/lib.rs`.
 
 - [ ] **Step 1: Написать падающие CLI-тесты**
 
@@ -112,7 +125,7 @@ pub enum Command {
 }
 ```
 
-`Cargo.toml` сразу фиксирует `tokio-util`, `async-trait`, `semver`, `camino` с `serde1`, а в `target.'cfg(windows)'.dependencies` — `process-wrap` с `job-object` и `windows-sys`. Он также объявляет features `docker-integration` и `live-1c` для реальных suites. `main` преобразует `ExitCode::{SUCCESS, CONFIG, TEST, INFRA, CANCELLED}` в `0/2/1/3/130`; до появления runtime `validate` возвращает понятную typed error, а не panic. Если `--policy`/`V8_CI_POLICY` не заданы, действует `HostPolicy::deny_all()`; policy-файл никогда не ищется внутри workspace автоматически. `--keep-failed-infobase` действует только для неуспешного file run и никогда не отключает cleanup после успеха.
+`Cargo.toml` сразу фиксирует `tokio-util`, `async-trait`, `semver`, `camino` с `serde1`, а в `target.'cfg(windows)'.dependencies` — `process-wrap` с `job-object` и `windows-sys`. Он также объявляет features `docker-integration` и `live-1c` для реальных suites. Только `main` преобразует `AppExitCode::{Success, Config, Test, Infra, Cancelled}` в `std::process::ExitCode` `0/2/1/3/130`; до появления runtime `validate` возвращает понятную typed error, а не panic. Task 1 лишь разбирает optional `--policy`/`V8_CI_POLICY` и никогда не ищет policy-файл внутри workspace; `HostPolicy::deny_all()` и загрузка policy начинаются в Task 2. `--keep-failed-infobase` действует только для неуспешного file run и никогда не отключает cleanup после успеха.
 
 - [ ] **Step 4: Проверить CLI и качество**
 
@@ -145,7 +158,7 @@ git commit -m "feat: add v8-ci command line shell"
 **Interfaces:**
 - Produces: `load_config(path: &Path, env: &dyn EnvSource) -> Result<RawConfig, ConfigError>`.
 - Produces: `resolve_config(raw: RawConfig, request: Selection, policy: &HostPolicy) -> Result<ResolvedConfig, ConfigError>`.
-- Produces: `validate_static(&ResolvedConfig) -> Result<(), ConfigError>` и async `validate_runtime(&ResolvedConfig, &ExecutorContext, CancellationToken) -> Result<(), ConfigError>`.
+- Produces: `validate_static(&ResolvedConfig) -> Result<(), ConfigError>`, executor-independent `RuntimeProbe` и async `validate_runtime(&ResolvedConfig, &dyn RuntimeProbe, CancellationToken) -> Result<(), ConfigError>`.
 - Produces: `SecretString` с redacted `Debug`/`Display`, `SeedLocator::{Host(PathBuf), Image(Utf8PathBuf)}`, `InfobaseSource::{Empty, File1Cd(SeedLocator), DumpDt(SeedLocator)}`, `ExecutorConfig::{Local, Docker}`.
 
 - [ ] **Step 1: Написать тесты короткой/расширенной записи и секретов**
@@ -186,6 +199,8 @@ Expected: FAIL, модуль `config` отсутствует.
 pub struct HostPolicy {
     pub allowed_env: BTreeSet<String>,
     pub mount_roots: Vec<PathBuf>,
+    pub trusted_endpoint_origins: BTreeSet<Url>,
+    pub trusted_pipeline: bool,
 }
 
 pub enum StepSpec {
@@ -196,9 +211,9 @@ pub enum StepSpec {
 
 `RawConfig` и `ResolvedConfig` полностью объявляются в этой задаче и содержат: `default_pipeline`; profiles; `ExecutorConfig` с env/mount requests; `InfobaseConfig::{File, Server}` с seed, DBMS, `cluster_auth`, тремя databases и `LockConfig`; `PrepareConfig { migration: MigrationConfig { close_epf, timeout, use_hw_licenses }, after: Vec<ExecSpec> }`; pipelines/steps; `AllureConfig` с service URL, project ID, request timeout и lock config; `GitFlicConfig` с API/project/token/timeouts; `TelegramConfig` с API/chat/token/timeouts. Последующие задачи эти DTO только потребляют и не изменяют `src/config/model.rs`.
 
-Resolve отклоняет `default_pipeline`, ссылающийся на отсутствующий pipeline. Интерполяция принимает только полную форму `${NAME}`, собирает значения секретных полей в `RedactionSet`, canonicalize-ит только `SeedLocator::Host`, валидирует абсолютный POSIX container path у `SeedLocator::Image` и отклоняет image locator для local executor. После пересечения `executor.env` с policy resolver читает только разрешённые значения и также добавляет их в `RedactionSet`. Остальные ошибки: server seed кроме `.dt`, retry не-test step, пересекающиеся Docker targets и незарегистрированные имена шагов.
+Resolve отклоняет `default_pipeline`, ссылающийся на отсутствующий pipeline. Интерполяция принимает только полную форму `${NAME}` и только если `NAME` административно разрешён в `HostPolicy.allowed_env`; она собирает значения секретных полей в `RedactionSet`, canonicalize-ит только `SeedLocator::Host`, валидирует абсолютный POSIX container path у `SeedLocator::Image` и отклоняет image locator для local executor. После пересечения `executor.env` с policy resolver читает только разрешённые значения и также добавляет их в `RedactionSet`. Origins Allure/GitFlic/Telegram должны принадлежать `trusted_endpoint_origins`. Остальные ошибки: server seed кроме `.dt`, retry не-test step, пересекающиеся Docker targets и незарегистрированные имена шагов.
 
-`validate_static` проверяет schema, locator syntax/mapping, graph inputs и policy без процессов. `validate_runtime`, вызываемый только `validate`/`run`, проверяет binary versions, registered server Ref и наличие image-scoped seed/EPF через bounded ephemeral Docker context с уникальным label и гарантированным stop/kill cleanup.
+`validate_static` проверяет schema, locator syntax/mapping, graph inputs, trusted origins и policy без процессов. Task 2 определяет только port `RuntimeProbe` для version, registered server Ref и image-scoped seed/EPF; его fake implementation покрывает contract tests. Executor-backed implementation появляется после Task 6 и сохраняет публичное поведение `validate_runtime`, вызываемого только `validate`/`run`: bounded ephemeral Docker context имеет unique label и гарантированный stop/kill cleanup.
 
 - [ ] **Step 4: Проверить fixtures и schema errors**
 
@@ -223,7 +238,7 @@ git commit -m "feat: load and validate v8-ci configuration"
 
 **Interfaces:**
 - Consumes: `ResolvedConfig`, `StepKind` из Task 2.
-- Produces: `StepId`, `StepOrdinal`, `Dependency::{Artifact, AllSelectedTestsTerminal, PipelineTerminal}`, `Plan`, `Planner::build`.
+- Produces: `StepId`, `StepOrdinal`, `Dependency::{Artifact, AllSelectedTestsTerminal, PipelineTerminal}`, `Plan`, `Planner::build`; `exec` — явный typed `PlanNode` с ordinal, но без неявной dependency.
 
 - [ ] **Step 1: Зафиксировать граф CI тестом**
 
@@ -254,7 +269,7 @@ pub struct PlanNode {
 }
 ```
 
-Статический registry содержит семь шагов спецификации. Planner ничего не вставляет, отклоняет duplicate identity, missing artifact producer, cycle, report без выбранных test steps и release без release artifact.
+Статический registry содержит семь шагов спецификации и `exec`. Planner ничего не вставляет: `exec` становится самостоятельным узлом, получает порядок из внешнего списка, но зависит только от явно объявленных typed inputs. Он отклоняет duplicate identity, missing artifact producer, cycle, report без выбранных test steps и release без release artifact.
 
 - [ ] **Step 4: Проверить JSON plan и стабильный порядок**
 
@@ -277,17 +292,17 @@ git commit -m "feat: build deterministic typed pipeline plans"
 
 **Interfaces:**
 - Produces: `StepState::{Pending, Ready, Running, Succeeded, TestFailed, InfraFailed, Cancelled, Skipped}`.
-- Produces: `RunStore::create`, `write_plan`, `transition`, `publish_artifact`, `cleanup_infobases`, `finish`.
-- Produces: `aggregate_exit(cancelled: bool, states: &[StepState]) -> ExitCode`.
+- Produces: `RunStore::create`, `write_plan`, `transition`, `publish_artifact`, `cleanup_infobases`, `finish`, `RunLease`.
+- Produces: `aggregate_exit(cancelled: bool, states: &[StepState]) -> AppExitCode`.
 
 - [ ] **Step 1: Написать тест atomic publication и приоритетов**
 
 ```rust
 #[test]
 fn cancellation_wins_then_infra_then_tests() {
-    assert_eq!(aggregate_exit(true, &[StepState::InfraFailed]), ExitCode::CANCELLED);
-    assert_eq!(aggregate_exit(false, &[StepState::InfraFailed, StepState::TestFailed]), ExitCode::INFRA);
-    assert_eq!(aggregate_exit(false, &[StepState::TestFailed]), ExitCode::TEST);
+    assert_eq!(aggregate_exit(true, &[StepState::InfraFailed]), AppExitCode::Cancelled);
+    assert_eq!(aggregate_exit(false, &[StepState::InfraFailed, StepState::TestFailed]), AppExitCode::Infra);
+    assert_eq!(aggregate_exit(false, &[StepState::TestFailed]), AppExitCode::Test);
 }
 
 #[test]
@@ -315,7 +330,7 @@ Expected: FAIL, state/store отсутствуют.
 
 `RunStore` создаёт `build/v8-ci/<uuid>/`, пишет JSON через sibling `.tmp`, fsync-ит file и parent directory, где это поддержано, запрещает publication из path вне run root и сохраняет причины `Skipped`/`Cancelled`. Повторная запись использует POSIX atomic rename и Windows `ReplaceFileW` через малый target-specific helper, поэтому существующий `run.json` не удаляется отдельным шагом. Prepared artifact stage создаётся на том же filesystem, что target.
 
-При создании database payload `RunStore` регистрирует его typed kind и canonical path. Finalizer после последнего consumer-а удаляет только зарегистрированные `staging/**/1Cv8.1CD`, `prepared/1Cv8.1CD`, `prepared/prepared.dt`, `steps/*/infobase` и `ibcmd-data` внутри текущего run root; seed, logs/results/diagnostics и весь parent root не являются допустимыми targets. После terminal success cleanup обязателен, а его ошибка заменяет exit `0` на `3`. При failure/cancel действует тот же cleanup, кроме явного `--keep-failed-infobase`. На старте safely повторяется cleanup terminal run-ов без активного lock, чтобы закрыть crash между terminal write и удалением.
+`RunStore::create` берёт `RunLease` и хранит его до terminal write и cleanup. При создании database payload store регистрирует его typed kind и canonical path. Finalizer после последнего consumer-а удаляет только зарегистрированные `staging/**/1Cv8.1CD`, `prepared/1Cv8.1CD`, `prepared/prepared.dt`, `steps/*/infobase` и `ibcmd-data` внутри текущего run root; seed, logs/results/diagnostics и весь parent root не являются допустимыми targets. После terminal success cleanup обязателен, а его ошибка заменяет exit `0` на `3`. При failure/cancel действует тот же cleanup, кроме явного `--keep-failed-infobase`. На старте reconciliation может cleanup-ить terminal run только после успешного nonblocking exclusive захвата его `RunLease`; active run не трогается.
 
 - [ ] **Step 4: Проверить store**
 
@@ -336,7 +351,6 @@ git commit -m "feat: persist atomic pipeline run state"
 - Create: `src/process/port.rs`
 - Create: `src/process/system.rs`
 - Create: `tests/process.rs`
-- Modify: `tests/process.rs` (current-test-exe helper mode)
 
 **Interfaces:**
 - Produces: `ProcessRequest { executable, args, cwd, env, timeout, sensitivity }`.
@@ -393,8 +407,8 @@ git commit -m "feat: add cancellable process execution boundary"
 
 **Interfaces:**
 - Consumes: `ProcessPort`, `ExecutorConfig`, `HostPolicy`.
-- Produces: `ExecutorContext::map_path`, `run`, `probe_runner`.
-- Produces: `RunnerIdentity { executable: Option<PathBuf>, image_id: Option<String>, version: Version }`.
+- Produces: `ExecutorContext::map_path`, `run`, `probe_runner` и executor-backed `RuntimeProbe`.
+- Produces: минимальные `RunnerVersionEnvelope { name, version }` и `RunnerIdentity { executable: Option<PathBuf>, image_id: Option<String>, version: Version }`; строгая per-command compatibility остаётся Task 7.
 
 - [ ] **Step 1: Написать fake-Docker contract tests**
 
@@ -421,7 +435,7 @@ Expected: FAIL, executors отсутствуют.
 
 - [ ] **Step 3: Реализовать local и Docker CLI adapters**
 
-Docker сначала выполняет `docker image inspect --format {{.Id}}`, затем во всех requests использует ID. Каждый container получает уникальные `--name v8-ci-<run>-<step>-<attempt>` и labels run/step. При cancel/timeout executor выполняет bounded `docker stop`, затем `docker kill`, проверяет `docker inspect`/label query и только потом сообщает terminal state. Project mount `ro`, run root `rw`; env/mount requests пересекаются с host policy. Windows host paths передаются Docker CLI отдельными argv без shell/MSYS. `SeedLocator::Image` не монтируется и передаётся как container path; host seed отображается через разрешённый read-only mount.
+Docker сначала выполняет `docker image inspect --format {{.Id}}`, затем во всех requests использует ID. `probe_runner` получает и проверяет минимальный JSON `RunnerVersionEnvelope`, создаёт `RunnerIdentity`; этот identity реализует объявленный в Task 2 runtime probe contract. Каждый container получает уникальные `--name v8-ci-<run>-<step>-<attempt>` и labels run/step. При cancel/timeout executor выполняет bounded `docker stop`, затем `docker kill`, проверяет `docker inspect`/label query и только потом сообщает terminal state. Project mount `ro`, run root `rw`; env/mount requests пересекаются с host policy. Windows host paths передаются Docker CLI отдельными argv без shell/MSYS. `SeedLocator::Image` не монтируется и передаётся как container path; host seed отображается через разрешённый read-only mount.
 
 - [ ] **Step 4: Проверить mapping и policy**
 
@@ -455,7 +469,7 @@ git commit -m "feat: execute pipeline work locally or in Docker"
 **Interfaces:**
 - Consumes: `ExecutorContext`, `ProcessPort`, `RunStore`.
 - Produces: `RunnerClient::version`, `build`, `launch`, `test_yaxunit`, `test_va`, `make`.
-- Produces: `classify(command, process_status, envelope) -> Result<CommandOutcome, UnsupportedContract>`.
+- Produces: strict `classify(command, process_status, envelope, identity: &RunnerIdentity) -> Result<CommandOutcome, UnsupportedContract>`.
 - Produces: `EffectiveConfigBuilder::for_step`.
 
 - [ ] **Step 1: Написать envelope matrix tests**
@@ -477,7 +491,7 @@ Expected: FAIL, runner contract отсутствует.
 
 - [ ] **Step 3: Реализовать strict envelope и compatibility table**
 
-Первая compatibility entry принимает только точно проверенный `v8-runner 0.5.5`; новая версия добавляется вместе с отдельным contract fixture. Unknown version/enum и process/envelope disagreement дают `UnsupportedContract`. Команды строятся как `v8-runner --config <path> --json-message --no-color <command...>`.
+Task 6 уже определил minimal version envelope и identity. Здесь первая compatibility entry принимает только точно проверенный `v8-runner 0.5.5` и расширяет identity исчерпывающей strict classification для каждой команды; новая версия добавляется вместе с отдельным contract fixture. Unknown version/enum и process/envelope disagreement дают `UnsupportedContract`. Команды строятся как `v8-runner --config <path> --json-message --no-color <command...>`.
 
 - [ ] **Step 4: Реализовать effective config mapping**
 
@@ -505,7 +519,7 @@ git commit -m "feat: integrate the public v8-runner contract"
 
 **Interfaces:**
 - Consumes: `Plan`, `RunStore`, `CancellationToken`, `StepExecutor`.
-- Produces: `Scheduler::run(plan, max_parallel) -> RunSummary`.
+- Produces: cancellable `StepExecutor::execute(&PlanNode, CancellationToken) -> StepExecutionOutcome`, typed `StepExecutionOutcome::{Succeeded, TestFailed, InfraFailed, Cancelled, Skipped { cause }}` и `Scheduler::run(plan, max_parallel) -> RunSummary`.
 
 - [ ] **Step 1: Написать сценарии продолжения**
 
@@ -514,7 +528,7 @@ git commit -m "feat: integrate the public v8-runner contract"
 async fn failed_yaxunit_does_not_block_va_and_report() {
     let summary = run_with([("yaxunit", TestFailed), ("va", Succeeded)]).await;
     assert_eq!(summary.start_order(), ["prepare", "yaxunit", "va", "report"]);
-    assert_eq!(summary.exit_code(), ExitCode::TEST);
+    assert_eq!(summary.exit_code(), AppExitCode::Test);
 }
 
 #[tokio::test]
@@ -528,7 +542,7 @@ Expected: FAIL, scheduler отсутствует.
 
 - [ ] **Step 3: Реализовать stable ready queue**
 
-Использовать ordered collection по `(StepOrdinal, StepId)`. Artifact dependency требует success; terminal dependency принимает все terminal states. Перед test retry executor выполняет owned-process/container quiescence guard; найденный `1cv8`, `1cv8c` или labelled container предыдущей попытки переводит step в `InfraFailed` без новой materialization. Только после чистого guard retry создаёт новую attempt identity и reset-копию ИБ; остальные step kinds retry отклонены config validator-ом.
+Использовать ordered collection по `(StepOrdinal, StepId)`. Task 8 объявляет cancellable `StepExecutor` и его typed outcome, которые Task 9–12 реализуют для своих step kinds. Artifact dependency требует success; terminal dependency принимает все terminal states. Перед test retry executor выполняет owned-process/container quiescence guard; найденный `1cv8`, `1cv8c` или labelled container предыдущей попытки переводит step в `InfraFailed` без новой materialization. Только после чистого guard retry создаёт новую attempt identity и reset-копию ИБ; остальные step kinds retry отклонены config validator-ом.
 
 - [ ] **Step 4: Реализовать cancellation terminalization**
 
@@ -560,7 +574,7 @@ git commit -m "feat: schedule typed pipeline steps"
 **Interfaces:**
 - Produces: `InfobaseProvider::stage`, `publish_prepared`, `materialize_for_test`.
 - Produces: `detect_bsp(source_set: &SourceSet) -> Result<BspMode, PrepareError>`.
-- Produces: `PrepareStep::execute` returning `PreparedInfobase::File`.
+- Produces: provider-neutral `PreparedInfobase::{File, Server}` с resource lease, удерживаемым до terminal state; Task 9 реализует `File`.
 
 - [ ] **Step 1: Написать empty/1CD/DT/isolation tests**
 
@@ -588,7 +602,7 @@ Expected: FAIL, file provider отсутствует.
 
 - [ ] **Step 3: Реализовать staging и BSP detector**
 
-Empty создаёт ИБ через runner init, `.1CD` копируется, `.dt` восстанавливается sensitive Designer adapter-ом. Любая staging/prepared/test ИБ получает путь только от `RunStore` внутри текущего `build/v8-ci/<run-id>`; provider не принимает произвольный writable target. Для `SeedLocator::Image` copy/restore выполняются внутри pinned container из абсолютного container path; local executor отклоняет этот locator. Detector проверяет фиксированный модуль в EDT/Designer path и отклоняет неоднозначный CONFIGURATION source set.
+`PrepareStep::execute` возвращает `PreparedInfobase::File` вместе с resource lease. Empty создаёт ИБ через runner init, `.1CD` копируется, `.dt` восстанавливается sensitive Designer adapter-ом. Любая staging/prepared/test ИБ получает путь только от `RunStore` внутри текущего `build/v8-ci/<run-id>`; provider не принимает произвольный writable target. Для `SeedLocator::Image` copy/restore выполняются внутри pinned container из абсолютного container path; local executor отклоняет этот locator. Detector проверяет фиксированный модуль в EDT/Designer path и отклоняет неоднозначный CONFIGURATION source set.
 
 - [ ] **Step 4: Реализовать migration gate**
 
@@ -669,7 +683,7 @@ git commit -m "feat: run YAxUnit and Vanessa on prepared copies"
 
 **Interfaces:**
 - Consumes: sensitive Designer/RAC process adapters, `RunStore`, three assigned database names.
-- Produces: `ServerProvider::validate`, `restore_prepare`, `snapshot_prepared`, `restore_consumer`.
+- Produces: `ServerProvider::validate`, `restore_prepare`, `snapshot_prepared`, `restore_consumer`; modifies prepare/test wiring to implement `PreparedInfobase::Server` and retain its resource lease to terminal state.
 - Produces: `DatabaseLockKey::new(cluster_endpoint, database)`.
 
 - [ ] **Step 1: Написать lifecycle contract test**
@@ -691,11 +705,11 @@ Expected: FAIL, server provider отсутствует.
 
 - [ ] **Step 3: Реализовать lock и prerequisites**
 
-`fs2` exclusive lock хранит owner JSON `{run_id, host, pid, timestamp}`; key включает нормализованный cluster endpoint и Ref. Validation делает probe общего root/atomic lock и RAC probe всех трёх зарегистрированных Ref. `locks.mode: local` использует run-host root и явно маркируется в diagnostics.
+`fs2` exclusive lock хранит owner JSON `{run_id, host, pid, timestamp}`; key включает нормализованный cluster endpoint и Ref. Durable dirty marker записывается atomically под shared `locks.root` при удержании того же database lock и читается/очищается только под ним. Межхостовый режим требует filesystem/environment с проверенной exclusive-lock semantics; validation документирует и проверяет этот precondition, не пытаясь угадать число hosts. `locks.mode: local` использует run-host root, явно single-host и маркируется в diagnostics.
 
 - [ ] **Step 4: Реализовать restore/dump lifecycle**
 
-Под lock: запрет новых сеансов → terminate/verify → Designer `/RestoreIB` → снять запрет → build/migrate → снова запрет/terminate/verify → `/DumpIB` → снять запрет. При ошибке база получает dirty marker; consumer restore очищает его только после полного успеха и держит lock до terminal test state.
+Под lock: запрет новых сеансов → terminate/verify → Designer `/RestoreIB` → снять запрет → build/migrate → снова запрет/terminate/verify → `/DumpIB` → снять запрет. При ошибке база получает durable dirty marker; consumer restore atomically очищает его только после полного success и держит database/resource lease до terminal test state.
 
 - [ ] **Step 5: Проверить failure/cancellation branches**
 
@@ -711,6 +725,8 @@ git commit -m "feat: prepare and isolate assigned server infobases"
 
 ### Task 12: exec, CF и provider integrations
 
+Публичная scope этой задачи сохраняется, но реализация идёт внутренними TDD slices в данном порядке: `exec`/CF, report, release, notify/metrics. Каждая slice получает RED → minimal implementation → focused test до следующей.
+
 **Files:**
 - Create: `src/steps/exec.rs`
 - Create: `src/steps/make_cf.rs`
@@ -724,7 +740,7 @@ git commit -m "feat: prepare and isolate assigned server infobases"
 
 **Interfaces:**
 - Produces: `ExecStep`, `MakeCfStep`, `PublishStep::{Report, Release, Notify}`.
-- Produces async `ReportPublisher`, `ReleasePublisher`, `Notifier`, каждый метод которых принимает `CancellationToken` и absolute deadline.
+- Produces async `ReportPublisher`, `ReleasePublisher`, `Notifier`, каждый метод которых принимает `CancellationToken`, absolute deadline и `PublishMode`.
 - Produces typed outcomes `CfArtifact`, `ReportPublication`, `ReleasePublication`, `NotificationOutcome`.
 
 - [ ] **Step 1: Написать security/matrix/idempotency tests**
@@ -754,7 +770,7 @@ Expected: FAIL, steps/adapters отсутствуют.
 
 - [ ] **Step 4: Реализовать три минимальных adapters**
 
-Один bounded reqwest client задаёт connect timeout и request deadline; каждый await обёрнут `tokio::select!` с общим cancellation token. Allure валидирует YAxUnit/VA result filenames, объединяет partial results и под общим `DatabaseLock` с key по нормализованному project ID выполняет всю последовательность `clean-results → send-results → generate-report`. GitFlic повторяет существующий GET/reconcile contract по tag/release/artifact: upload POST после потерянного ответа не повторяется в том же запуске, а следующий запуск сначала сверяет удалённое состояние. Telegram отправляет best-effort summary и bounded diagnostics archive. `PublishStep` преобразует terminal fan-in/artifacts в вызов выбранного adapter-а; обязательные report/release failures дают `InfraFailed`, notification сохраняет `NotificationOutcome` и по умолчанию не меняет exit code. `metrics.rs` формирует JSON из уже сохранённых duration/state без отдельной БД.
+Один bounded reqwest client задаёт connect timeout и request deadline; каждый await обёрнут `tokio::select!` с общим cancellation token. Adapter принимает только trusted endpoint origin из Task 2. Allure валидирует YAxUnit/VA result filenames, объединяет partial results и под общим `CrossProcessLock` с key по нормализованному project ID выполняет всю последовательность `clean-results → send-results → generate-report`. GitFlic повторяет существующий GET/reconcile contract по tag/release/artifact: upload POST после потерянного ответа не повторяется в том же запуске, а следующий запуск сначала сверяет удалённое состояние. Telegram отправляет best-effort summary и bounded diagnostics archive. `Disabled` не выполняет remote action; `DryRun` записывает intended action/evidence без сети; `Live` разрешён только trusted `HostPolicy`. `PublishStep` преобразует terminal fan-in/artifacts в вызов выбранного adapter-а; обязательные report/release failures дают `InfraFailed`, notification сохраняет `NotificationOutcome` и по умолчанию не меняет exit code. `metrics.rs` формирует JSON из уже сохранённых duration/state без отдельной БД.
 
 - [ ] **Step 5: Проверить adapters fake HTTP server-ом**
 
@@ -780,12 +796,12 @@ git commit -m "feat: publish CF releases reports and notifications"
 - Create: `v8ci.example.yaml`
 - Create: `.gitflic-ci.yml`
 - Create: `README.md`
-- Modify in acceptance checkout: `F:/1C/Projects/RT_VT/sppr_gitflic/v8ci.yaml`
-- Modify after equivalence only: SPPR GitFlic entrypoints and replaced `tools/ci` files.
+- Opt-in external action only: modify `F:/1C/Projects/RT_VT/sppr_gitflic/v8ci.yaml`.
+- Opt-in external action only after equivalence: SPPR GitFlic entrypoints and replaced `tools/ci` files.
 
 **Interfaces:**
 - Consumes: все предыдущие modules.
-- Produces: рабочие `validate`, `plan`, `run`; portable release artifacts; SPPR migration evidence.
+- Produces: сначала рабочие `validate`, `plan`, `run`, portable release artifacts и fake/file acceptance deliverables; затем, только по explicit user authorization, server acceptance и SPPR migration evidence.
 
 - [ ] **Step 1: Написать black-box E2E tests**
 
@@ -866,7 +882,7 @@ fn edt_prepare_and_full_ci_cleanup_twice() { /* два run ID, один seed has
 fn designer_prepare_uses_same_seed_copy_and_cleans_it() { /* format DESIGNER */ }
 ```
 
-- [ ] **Step 7: Проверить локальный Docker и execution image**
+- [ ] **Step 7: External gate — проверить локальный Docker и execution image**
 
 Run (PowerShell):
 
@@ -878,7 +894,7 @@ docker run --rm registry.gitflic.ru/project/rt-vt/onec-images/sppr-ci:8.5.1.1423
 
 Expected: Docker client/server доступны; `v8-runner 0.5.5`, `ibcmd`, `rac` и клиент 1С существуют.
 
-- [ ] **Step 8: Запустить live EDT acceptance на эталонной базе**
+- [ ] **Step 8: External gate — запустить live EDT acceptance на эталонной базе**
 
 ```powershell
 $env:V8_CI_ACCEPTANCE_EDT_PROJECT='F:\1C\Projects\RT_VT\sppr_gitflic'
@@ -898,11 +914,11 @@ cargo test --features live-1c --test live_file_acceptance designer_prepare_uses_
 
 Expected: `sppr_xml` остаётся неизменным, build/migration выполняются на копии seed внутри нового run root, после успеха копия удалена. Если XML-исходники устарели относительно EDT, их актуализация оформляется отдельной утверждённой задачей, а не скрытым действием теста.
 
-- [ ] **Step 10: Создать SPPR `v8ci.yaml`, не удаляя старый CI**
+- [ ] **Step 10: Opt-in external gate — создать SPPR `v8ci.yaml`, не удаляя старый CI**
 
-File profile повторяет текущие image/license inputs; server profile перечисляет `sppr_ci_prepare`, `sppr_ci_yaxunit`, `sppr_ci_va`. Запустить старый и новый pipeline на одном commit и сохранить в migration evidence: outcomes, exit codes, JUnit/Allure, prepared hash, CF hash, diagnostics и dry-run публикаций.
+До действия проверить чистое дерево обоих checkout-ов, получить явную авторизацию пользователя, зафиксировать migration evidence и rollback notes. Только затем разрешено изменить внешний SPPR checkout: file profile повторяет текущие image/license inputs; server profile перечисляет `sppr_ci_prepare`, `sppr_ci_yaxunit`, `sppr_ci_va`. Запустить старый и новый pipeline на одном commit и сохранить в migration evidence: outcomes, exit codes, JUnit/Allure, prepared hash, CF hash, diagnostics и dry-run публикаций. Без этих gate никаких изменений/удалений в `F:/1C/Projects/RT_VT/sppr_gitflic` не выполняется.
 
-- [ ] **Step 11: Провести ручную проверку публичных команд**
+- [ ] **Step 11: Opt-in external gate — провести ручную server-проверку публичных команд**
 
 Run: `v8-ci validate`
 
@@ -916,18 +932,18 @@ Run: `v8-ci validate --profile server`
 Run: `v8-ci run ci --profile server`
 Expected: три Ref проверены, restore/dump/quiescence проходят под locks, тесты используют закреплённые базы.
 
-- [ ] **Step 12: Переключить SPPR entrypoints только после сравнения**
+- [ ] **Step 12: Opt-in external gate — переключить SPPR entrypoints только после сравнения**
 
-Заменить команды GitFlic на получение `v8-ci` + `v8-ci run ci`; удалить только scripts/tests, чьи функции покрыты migration matrix. Оставить административную очистку runner и удалённый PowerShell SSH wrapper, как требует спецификация.
+Только после clean-tree checks, successful server acceptance, migration evidence, rollback notes и отдельной explicit user authorization заменить команды GitFlic на получение `v8-ci` + `v8-ci run ci`; удалить только scripts/tests, чьи функции покрыты migration matrix. Эти mutations не являются автоматическим продолжением Task 13. Оставить административную очистку runner и удалённый PowerShell SSH wrapper, как требует спецификация.
 
-- [ ] **Step 13: Commit по репозиториям**
+- [ ] **Step 13: Commit v8-ci; SPPR commit — только opt-in external gate**
 
 ```bash
 # v8-ci
 git add src tests README.md v8ci.example.yaml .gitflic-ci.yml Cargo.lock
 git commit -m "feat: deliver the v8-ci MVP"
 
-# SPPR после live acceptance
+# SPPR только после clean-tree checks, server/migration evidence, rollback notes и explicit user authorization
 git add v8ci.yaml gitflic-ci_linux.yaml gitflic-ci_windows.yaml tools/ci
 git commit -m "ci: migrate SPPR pipelines to v8-ci"
 ```
@@ -937,7 +953,7 @@ git commit -m "ci: migrate SPPR pipelines to v8-ci"
 - [ ] `cargo test --all-targets` — все unit/contract/E2E tests проходят.
 - [ ] `cargo fmt --check` — форматирование чистое.
 - [ ] `cargo clippy --all-targets -- -D warnings` — предупреждений нет.
-- [ ] `cargo audit` — нет известных уязвимостей; если tool отсутствует, установить в release job и повторить.
+- [ ] `cargo audit` — нет известных уязвимостей; release CI/tooling использует заранее закреплённый `cargo-audit 0.21.2`, без ad-hoc установки в host environment.
 - [ ] `v8-ci validate`, `plan ci`, file `run ci` и server `run ci --profile server` прошли на SPPR acceptance contour.
 - [ ] Два последовательных live file run используют разные `<run-id>`, создают базы только под `build/v8-ci/<run-id>` и после успеха не оставляют `1Cv8.1CD`, `.dt` или `ibcmd-data`.
 - [ ] SHA-256 `F:\1C\Projects\v8-ci\build\ib\1Cv8.1CD` до и после EDT/Designer acceptance совпадает; effective configs содержат `Admin` и не содержат password.
