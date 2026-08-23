@@ -15,7 +15,7 @@
 - воспроизводимый DAG и журнал переходов состояний;
 - ограничение доступа конфигурации к окружению, файловой системе и сети политикой
   администратора хоста;
-- безопасная отмена всего дерева процессов и гарантированная попытка очистки;
+- безопасная отмена всего дерева процессов и централизованная финализация с очисткой;
 - атомарная публикация локальных артефактов и восстановление после прерывания.
 
 Не являются целями: замена `v8-runner`, универсальный workflow-язык, управление
@@ -57,10 +57,15 @@ flowchart TD
     CLI --> SCH[scheduler]
     CMP --> EXE[executor]
     CMP --> STEP[steps]
+    CMP --> RUNNER[runner client]
+    CMP --> IB[infobase providers]
+    CMP --> INT[integrations]
+    CMP --> STORE[run_store]
     SCH --> DOM[domain]
     PLN --> DOM
     EXE --> PROC[process port]
-    STEP[steps] --> RUNNER[runner client]
+    STEP --> EXE
+    STEP --> RUNNER
     STEP --> IB[infobase providers]
     STEP --> INT[integrations]
     RUNNER --> EXE
@@ -121,14 +126,18 @@ sequenceDiagram
     participant P as Provider/steps
     participant Q as Scheduler
     participant E as Executor/process
-    C->>S: create + reconcile, write plan
+    participant I as Integration/HTTP
+    C->>S: create (с reconciliation старых run)
     C->>P: compose executor/provider/services
     C->>Q: run_serial(plan, StoreStepExecutor)
+    Q->>S: write plan
     loop готовые узлы
         Q->>S: Pending → Ready → Running
         Q->>P: execute(store, node, cancellation)
-        P->>E: runner/tool/HTTP operation
+        P->>E: runner/tool operation
+        P->>I: publication operation
         E-->>P: typed outcome
+        I-->>P: typed outcome
         P-->>Q: step outcome
         Q->>S: terminal state
     end
@@ -161,7 +170,8 @@ File provider получает scope `Local` или `Docker` из выбранн
 Runtime validation использует тот же executor для версии runner и image path, а для
 server ref — фактический `rac` probe. E2E-тесты публичного CLI покрывают local file,
 Docker image seed, server operations, runner diagnostics, exec/CF и все три dry-run
-publication adapters.
+publication adapters через fake process binaries и локальные HTTP-конструкции; это не
+live-проверка Docker daemon, 1С, кластера или внешних сервисов.
 
 ## 5. Конфигурация и `HostPolicy`
 
@@ -343,6 +353,14 @@ Payload базы регистрируется вместе с допустимо
 `keep_failed_infobase` сохраняет базу только для неуспешного запуска и явно отражается
 в state. Reconciliation продолжает прерванную очистку, не трогая активный lease.
 
+Сейчас верхнеуровневый `run_pipeline` вызывает `finish` после результата scheduler и
+при ошибке подготовки executor, но не на всех последующих ранних возвратах: ошибки
+runtime validation, planner/composition, scheduler или записи summary могут оставить
+run в нетерминальном состоянии до отдельного исправления lifecycle. Стартовый
+reconciliation обрабатывает незавершённую публикацию и `Terminalizing`, но не заменяет
+гарантированный вызов finalizer для произвольного `Running` run; поэтому обещание
+cleanup/terminal `run.json` на каждой такой ветке пока является открытым пробелом.
+
 ## 11. Интеграции и идемпотентность
 
 Интеграции реализованы за портами `ReportPublisher`, `ReleasePublisher` и `Notifier`:
@@ -415,7 +433,11 @@ YAxUnit и VA и требует два разных run ID. Для Designer ис
 копируется во временный contour, после чего выполняется такой же prepare/test flow.
 Оба сценария сравнивают SHA-256 seed и tree hash исходников, проверяют отсутствие
 `1Cv8.1CD` во всех run roots и отсутствие оставшихся Docker containers с label
-соответствующих run ID.
+соответствующих run ID. Однако сгенерированный Docker config пока не добавляет
+отдельный read-only mount для внешнего seed, а harness не проверяет effective
+connections, отсутствие password, `.dt` и `ibcmd-data`, хотя эти проверки заявлены в
+implementation plan. До устранения этих расхождений harness нельзя считать готовым
+доказательством live acceptance даже при наличии четырёх переменных.
 
 **Этот opt-in live harness не выполнялся против production image в данной сессии.**
 Поэтому фактическая совместимость с конкретной версией 1С/Docker image всё ещё
