@@ -71,6 +71,7 @@ tests/                                 CLI, contract и provider integration tes
 - Create: `src/lib.rs`
 - Create: `src/main.rs`
 - Create: `src/cli.rs`
+- Create: `src/domain/mod.rs`
 - Create: `tests/cli.rs`
 
 **Interfaces:**
@@ -140,7 +141,7 @@ Expected: каждая команда завершается успешно.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add Cargo.toml Cargo.lock src tests/cli.rs
+git add Cargo.toml Cargo.lock src/lib.rs src/main.rs src/cli.rs src/domain/mod.rs tests/cli.rs
 git commit -m "feat: add v8-ci command line shell"
 ```
 
@@ -159,7 +160,7 @@ git commit -m "feat: add v8-ci command line shell"
 - Produces: `load_config(path: &Path, env: &dyn EnvSource) -> Result<RawConfig, ConfigError>`.
 - Produces: `resolve_config(raw: RawConfig, request: Selection, policy: &HostPolicy) -> Result<ResolvedConfig, ConfigError>`.
 - Produces: `validate_static(&ResolvedConfig) -> Result<(), ConfigError>`, executor-independent `RuntimeProbe` и async `validate_runtime(&ResolvedConfig, &dyn RuntimeProbe, CancellationToken) -> Result<(), ConfigError>`.
-- Produces: `SecretString` с redacted `Debug`/`Display`, `SeedLocator::{Host(PathBuf), Image(Utf8PathBuf)}`, `InfobaseSource::{Empty, File1Cd(SeedLocator), DumpDt(SeedLocator)}`, `ExecutorConfig::{Local, Docker}`.
+- Produces: `SecretString` с redacted `Debug`/`Display`, `SeedLocator::{Host(PathBuf), Image(Utf8PathBuf)}`, `InfobaseSource::{Empty, File1Cd(SeedLocator), DumpDt(SeedLocator)}`, `ExecutorConfig::{Local, Docker}`, `PublishMode::{Disabled, DryRun, Live}`.
 
 - [ ] **Step 1: Написать тесты короткой/расширенной записи и секретов**
 
@@ -186,6 +187,12 @@ fn accepts_only_absolute_image_seed_for_docker() {
     assert_eq!(parse_seed("image:/opt/seeds/base.dt").unwrap().scope(), SeedScope::Image);
     assert!(parse_seed("image:relative/base.dt").is_err());
 }
+
+#[test]
+fn rejects_live_publication_without_trusted_origin_and_pipeline() {
+    assert_matches!(resolve_fixture("live-untrusted.yaml", policy()),
+        Err(ConfigError::UntrustedPublication { .. }));
+}
 ```
 
 - [ ] **Step 2: Подтвердить RED**
@@ -201,6 +208,7 @@ pub struct HostPolicy {
     pub mount_roots: Vec<PathBuf>,
     pub trusted_endpoint_origins: BTreeSet<Url>,
     pub trusted_pipeline: bool,
+    pub approved_shared_lock_roots: BTreeSet<PathBuf>,
 }
 
 pub enum StepSpec {
@@ -209,16 +217,16 @@ pub enum StepSpec {
 }
 ```
 
-`RawConfig` и `ResolvedConfig` полностью объявляются в этой задаче и содержат: `default_pipeline`; profiles; `ExecutorConfig` с env/mount requests; `InfobaseConfig::{File, Server}` с seed, DBMS, `cluster_auth`, тремя databases и `LockConfig`; `PrepareConfig { migration: MigrationConfig { close_epf, timeout, use_hw_licenses }, after: Vec<ExecSpec> }`; pipelines/steps; `AllureConfig` с service URL, project ID, request timeout и lock config; `GitFlicConfig` с API/project/token/timeouts; `TelegramConfig` с API/chat/token/timeouts. Последующие задачи эти DTO только потребляют и не изменяют `src/config/model.rs`.
+`RawConfig` и `ResolvedConfig` полностью объявляются в этой задаче и содержат: `default_pipeline`; profiles; `ExecutorConfig` с env/mount requests; `InfobaseConfig::{File, Server}` с seed, DBMS, `cluster_auth`, тремя databases и `LockConfig`; `PrepareConfig { migration: MigrationConfig { close_epf, timeout, use_hw_licenses }, after: Vec<ExecSpec> }`; pipelines/steps; `AllureConfig` с service URL, project ID, request timeout, lock config и `#[serde(default)] publish_mode`; `GitFlicConfig` с API/project/token/timeouts и `#[serde(default)] publish_mode`; `TelegramConfig` с API/chat/token/timeouts и `#[serde(default)] publish_mode`. Default каждого `publish_mode` — `PublishMode::Disabled`. Последующие задачи эти immutable DTO только потребляют и не изменяют `src/config/model.rs`.
 
-Resolve отклоняет `default_pipeline`, ссылающийся на отсутствующий pipeline. Интерполяция принимает только полную форму `${NAME}` и только если `NAME` административно разрешён в `HostPolicy.allowed_env`; она собирает значения секретных полей в `RedactionSet`, canonicalize-ит только `SeedLocator::Host`, валидирует абсолютный POSIX container path у `SeedLocator::Image` и отклоняет image locator для local executor. После пересечения `executor.env` с policy resolver читает только разрешённые значения и также добавляет их в `RedactionSet`. Origins Allure/GitFlic/Telegram должны принадлежать `trusted_endpoint_origins`. Остальные ошибки: server seed кроме `.dt`, retry не-test step, пересекающиеся Docker targets и незарегистрированные имена шагов.
+Resolve отклоняет `default_pipeline`, ссылающийся на отсутствующий pipeline. Интерполяция принимает только полную форму `${NAME}` и только если `NAME` административно разрешён в `HostPolicy.allowed_env`; она собирает значения секретных полей в `RedactionSet`, canonicalize-ит только `SeedLocator::Host`, валидирует абсолютный POSIX container path у `SeedLocator::Image` и отклоняет image locator для local executor. После пересечения `executor.env` с policy resolver читает только разрешённые значения и также добавляет их в `RedactionSet`. Origins Allure/GitFlic/Telegram должны принадлежать `trusted_endpoint_origins`; `PublishMode::Live` отклоняется без trusted pipeline или trusted origin. Shared `locks.root` обязан точно совпадать с attested `HostPolicy.approved_shared_lock_roots`; `locks.mode: local` остаётся явным single-host исключением. Остальные ошибки: server seed кроме `.dt`, retry не-test step, пересекающиеся Docker targets и незарегистрированные имена шагов.
 
 `validate_static` проверяет schema, locator syntax/mapping, graph inputs, trusted origins и policy без процессов. Task 2 определяет только port `RuntimeProbe` для version, registered server Ref и image-scoped seed/EPF; его fake implementation покрывает contract tests. Executor-backed implementation появляется после Task 6 и сохраняет публичное поведение `validate_runtime`, вызываемого только `validate`/`run`: bounded ephemeral Docker context имеет unique label и гарантированный stop/kill cleanup.
 
 - [ ] **Step 4: Проверить fixtures и schema errors**
 
 Run: `cargo test --test config`
-Expected: PASS для file/server/image/integration fixtures и round-trip всех DTO; missing env, denied mount, invalid retry и неизвестный `default_pipeline` дают конкретные `ConfigError`; static validation не вызывает `ProcessPort`.
+Expected: PASS для file/server/image/integration fixtures и round-trip всех DTO; absent `publish_mode` даёт `Disabled`; missing env, denied mount, invalid retry, untrusted Live origin/pipeline, unapproved shared lock root и неизвестный `default_pipeline` дают конкретные `ConfigError`; static validation не вызывает `ProcessPort`, HTTP client или сеть.
 
 - [ ] **Step 5: Commit**
 
@@ -230,7 +238,7 @@ git commit -m "feat: load and validate v8-ci configuration"
 ### Task 3: Typed DAG и детерминированный planner
 
 **Files:**
-- Create: `src/domain/mod.rs`
+- Modify: `src/domain/mod.rs` (re-export `AppExitCode` from Task 1 with plan/state types)
 - Create: `src/domain/step.rs`
 - Create: `src/domain/plan.rs`
 - Create: `src/planner.rs`
@@ -518,8 +526,8 @@ git commit -m "feat: integrate the public v8-runner contract"
 - Create: `tests/scheduler.rs`
 
 **Interfaces:**
-- Consumes: `Plan`, `RunStore`, `CancellationToken`, `StepExecutor`.
-- Produces: cancellable `StepExecutor::execute(&PlanNode, CancellationToken) -> StepExecutionOutcome`, typed `StepExecutionOutcome::{Succeeded, TestFailed, InfraFailed, Cancelled, Skipped { cause }}` и `Scheduler::run(plan, max_parallel) -> RunSummary`.
+- Consumes: `Plan`, `RunStore`, `CancellationToken` и implementation value `&dyn StepExecutor`.
+- Produces: declaration cancellable `StepExecutor::execute(&PlanNode, CancellationToken) -> StepExecutionOutcome`, typed `StepExecutionOutcome::{Succeeded, TestFailed, InfraFailed, Cancelled, Skipped { cause }}` и `Scheduler::run(plan, executor: &dyn StepExecutor, max_parallel) -> RunSummary`.
 
 - [ ] **Step 1: Написать сценарии продолжения**
 
@@ -679,6 +687,8 @@ git commit -m "feat: run YAxUnit and Vanessa on prepared copies"
 **Files:**
 - Create: `src/infobase/lock.rs`
 - Create: `src/infobase/server.rs`
+- Modify: `src/steps/prepare.rs`
+- Modify: `src/steps/test.rs`
 - Create: `tests/server_provider.rs`
 
 **Interfaces:**
@@ -695,6 +705,12 @@ async fn server_prepare_is_locked_quiesced_and_dumped() {
     assert_eq!(trace, ["lock", "probe-ref", "deny-sessions", "terminate", "restore",
         "allow-sessions", "build", "migrate", "deny-sessions", "terminate", "dump",
         "allow-sessions", "unlock"]);
+}
+
+#[tokio::test]
+async fn common_step_executor_runs_prepared_server_infobase() {
+    let outcome = harness().scheduler_with_server().run_test("yaxunit").await;
+    assert_matches!(outcome, StepExecutionOutcome::Succeeded);
 }
 ```
 
@@ -714,12 +730,12 @@ Expected: FAIL, server provider отсутствует.
 - [ ] **Step 5: Проверить failure/cancellation branches**
 
 Run: `cargo test --test server_provider`
-Expected: PASS для protected/unprotected cluster, missing Ref, collision, timeout, stale sessions, failed restore, pre-dump activity и cancellation cleanup.
+Expected: PASS для protected/unprotected cluster, missing Ref, collision, timeout, stale sessions, failed restore, pre-dump activity, common `StepExecutor` with `PreparedInfobase::Server` и cancellation cleanup.
 
 - [ ] **Step 6: Commit**
 
 ```bash
-git add src/infobase/lock.rs src/infobase/server.rs tests/server_provider.rs
+git add src/infobase/lock.rs src/infobase/server.rs src/steps/prepare.rs src/steps/test.rs tests/server_provider.rs
 git commit -m "feat: prepare and isolate assigned server infobases"
 ```
 
@@ -756,6 +772,9 @@ async fn ibcmd_builder_uses_build_then_config_save() {
 async fn ambiguous_post_is_not_retried() { /* server accepts body then closes */ }
 
 #[tokio::test]
+async fn disabled_and_dry_run_send_no_http_and_dry_run_records_evidence() { /* recording server */ }
+
+#[tokio::test]
 async fn cancellation_aborts_hanging_http_request() { /* fake server не завершает response */ }
 ```
 
@@ -775,7 +794,7 @@ Expected: FAIL, steps/adapters отсутствуют.
 - [ ] **Step 5: Проверить adapters fake HTTP server-ом**
 
 Run: `cargo test --test release_and_integrations`
-Expected: PASS для partial report, duplicate filename, двух concurrent Allure publishers, GitFlic GET/reconcile и ambiguous POST, Telegram `ok=false`, HTTP cancellation/deadline, oversized attachment и redaction.
+Expected: PASS для partial report, duplicate filename, двух concurrent Allure publishers, GitFlic GET/reconcile и ambiguous POST, Telegram `ok=false`, HTTP cancellation/deadline, oversized attachment, redaction, zero HTTP requests for `Disabled`/`DryRun` и persisted DryRun intended-action evidence.
 
 - [ ] **Step 6: Commit**
 
@@ -950,14 +969,20 @@ git commit -m "ci: migrate SPPR pipelines to v8-ci"
 
 ## Final Verification
 
+### Обязательные проверки v8-ci
+
 - [ ] `cargo test --all-targets` — все unit/contract/E2E tests проходят.
 - [ ] `cargo fmt --check` — форматирование чистое.
 - [ ] `cargo clippy --all-targets -- -D warnings` — предупреждений нет.
 - [ ] `cargo audit` — нет известных уязвимостей; release CI/tooling использует заранее закреплённый `cargo-audit 0.21.2`, без ad-hoc установки в host environment.
-- [ ] `v8-ci validate`, `plan ci`, file `run ci` и server `run ci --profile server` прошли на SPPR acceptance contour.
+- [ ] `v8-ci validate`, `plan ci` и fake/file `run ci` прошли; `Disabled`/`DryRun` integrations не сделали HTTP request и сохранили evidence.
 - [ ] Два последовательных live file run используют разные `<run-id>`, создают базы только под `build/v8-ci/<run-id>` и после успеха не оставляют `1Cv8.1CD`, `.dt` или `ibcmd-data`.
 - [ ] SHA-256 `F:\1C\Projects\v8-ci\build\ib\1Cv8.1CD` до и после EDT/Designer acceptance совпадает; effective configs содержат `Admin` и не содержат password.
 - [ ] Designer `v8.prepare` прошёл на `F:\1C\Projects\RT_VT\sppr_xml` без изменения его исходников.
 - [ ] В артефактах и логах отсутствуют значения всех test secrets из `RedactionSet`.
 - [ ] Windows, Linux GNU и Linux musl release archives запускают `v8-ci --help`; SHA-256 проверяются.
-- [ ] Удаление старых SPPR scripts выполнено только после документированной эквивалентности.
+
+### Только отдельно авторизованные server/SPPR migration checks
+
+- [ ] После clean-tree checks, server evidence, rollback notes и explicit user authorization выполнены server `validate`/`run ci --profile server`; restore остаётся opt-in external action.
+- [ ] После документированной эквивалентности и отдельной explicit user authorization изменены SPPR entrypoints; удалены только покрытые migration matrix scripts/tests.
