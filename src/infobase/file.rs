@@ -124,11 +124,13 @@ impl InfobaseProvider for FileInfobaseProvider {
         )))
     }
 
-    fn publish_prepared(
+    async fn publish_prepared(
         &self,
         store: &mut RunStore,
         staged: StagedInfobase,
+        cancellation: CancellationToken,
     ) -> Result<PreparedInfobase, InfobaseError> {
+        Self::ensure_active(&cancellation)?;
         let StagedInfobase::File(staged) = staged else {
             return Err(InfobaseError::WrongProvider);
         };
@@ -142,12 +144,14 @@ impl InfobaseProvider for FileInfobaseProvider {
         )))
     }
 
-    fn materialize_for_test(
+    async fn materialize_for_test(
         &self,
         store: &mut RunStore,
         prepared: &PreparedInfobase,
         identity: &str,
+        cancellation: CancellationToken,
     ) -> Result<PreparedInfobase, InfobaseError> {
+        Self::ensure_active(&cancellation)?;
         let Some(identity_path) = safe_test_identity(identity) else {
             return Err(InfobaseError::InvalidTestIdentity {
                 identity: identity.to_owned(),

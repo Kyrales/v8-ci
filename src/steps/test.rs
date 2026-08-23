@@ -104,15 +104,15 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
             return TestResult::infra(attempt_root);
         }
         let identity = format!("{}/attempt-{}", request.id, request.attempt);
-        let materialized =
-            match self
-                .provider
-                .materialize_for_test(store, request.prepared, &identity)
-            {
-                Ok(value) => value,
-                Err(InfobaseError::Cancelled) => return TestResult::cancelled(attempt_root),
-                Err(_) => return TestResult::infra(attempt_root),
-            };
+        let materialized = match self
+            .provider
+            .materialize_for_test(store, request.prepared, &identity, cancellation.clone())
+            .await
+        {
+            Ok(value) => value,
+            Err(InfobaseError::Cancelled) => return TestResult::cancelled(attempt_root),
+            Err(_) => return TestResult::infra(attempt_root),
+        };
         if cancellation.is_cancelled() {
             return TestResult {
                 outcome: TestOutcome::Cancelled,
@@ -234,12 +234,7 @@ fn assignment(infobase: &PreparedInfobase) -> AssignedInfobase {
         },
         PreparedInfobase::Server(server) => AssignedInfobase::Server {
             connection: server.reference().to_owned(),
-            database_name: server
-                .reference()
-                .split(';')
-                .find_map(|part| part.trim().strip_prefix("Ref="))
-                .unwrap_or(server.reference())
-                .to_owned(),
+            database_name: server.database_name().to_owned(),
         },
     }
 }
