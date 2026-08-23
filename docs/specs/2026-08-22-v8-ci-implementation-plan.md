@@ -584,7 +584,7 @@ git commit -m "feat: schedule typed pipeline steps"
 - Produces: `detect_bsp(source_set: &SourceSet) -> Result<BspMode, PrepareError>`.
 - Produces: provider-neutral `PreparedInfobase::{File, Server}` с resource lease, удерживаемым до terminal state; Task 9 реализует `File`.
 
-- [ ] **Step 1: Написать empty/1CD/DT/isolation tests**
+- [x] **Step 1: Написать empty/1CD/DT/isolation tests**
 
 ```rust
 #[tokio::test]
@@ -603,16 +603,16 @@ async fn accepts_image_scoped_onecd_and_dt_without_host_canonicalization() { /* 
 async fn all_file_databases_are_created_below_current_run_root() { /* ни одной записи в seed/build/ib */ }
 ```
 
-- [ ] **Step 2: Подтвердить RED**
+- [x] **Step 2: Подтвердить RED**
 
 Run: `cargo test --test file_prepare`
 Expected: FAIL, file provider отсутствует.
 
-- [ ] **Step 3: Реализовать staging и BSP detector**
+- [x] **Step 3: Реализовать staging и BSP detector**
 
 `PrepareStep::execute` возвращает `PreparedInfobase::File` вместе с resource lease. Empty создаёт ИБ через runner init, `.1CD` копируется, `.dt` восстанавливается sensitive Designer adapter-ом. Любая staging/prepared/test ИБ получает путь только от `RunStore` внутри текущего `build/v8-ci/<run-id>`; provider не принимает произвольный writable target. Для `SeedLocator::Image` copy/restore выполняются внутри pinned container из абсолютного container path; local executor отклоняет этот locator. Detector проверяет фиксированный модуль в EDT/Designer path и отклоняет неоднозначный CONFIGURATION source set.
 
-- [ ] **Step 4: Реализовать migration gate**
+- [x] **Step 4: Реализовать migration gate**
 
 `MigrationConfig.close_epf` — project/image locator с коротким default `tools/epf/ЗакрытьПредприятие.epf`; validation проверяет regular file в выбранном executor context. После build точный argv:
 
@@ -627,12 +627,12 @@ v8-runner --config <effective> --json-message --no-color launch thin
 
 Для server profile adapter при необходимости добавляет отдельный `--raw-key /UseHwLicenses-`. Последовательность gate: проверить `external_epf_wait` → для BSP проверить marker `0` → `prepare.after` через общий `ExecSpec` → atomic publication. Ошибка любого барьера не публикует artifact. Тест сравнивает argv поэлементно и отдельно ломает wait outcome и BSP marker.
 
-- [ ] **Step 5: Проверить providers и failure injection**
+- [x] **Step 5: Проверить providers и failure injection**
 
 Run: `cargo test --test file_prepare`
 Expected: PASS для empty/1CD/DT, BSP/non-BSP, missing marker, exit 1, timeout, copy failure, независимых test copies, read-only seed и запрета writable path вне run root.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add src/infobase src/steps tests/file_prepare.rs
