@@ -85,14 +85,7 @@ impl InfobaseProvider for FileInfobaseProvider<'_> {
             .join("staging/prepare")
             .join(Uuid::new_v4().to_string())
             .join("1Cv8.1CD");
-        let parent = database
-            .parent()
-            .ok_or_else(|| InfobaseError::SeedOperation {
-                message: "managed staging path has no parent".to_owned(),
-            })?;
-        fs::create_dir_all(parent)?;
-        fs::File::create(&database)?;
-        let payload = store.register_infobase(DatabasePayloadKind::StagingOneCd, &database)?;
+        let payload = store.allocate_file_infobase(DatabasePayloadKind::StagingOneCd, &database)?;
         match source {
             InfobaseSource::Empty => self
                 .operations
@@ -168,9 +161,8 @@ impl InfobaseProvider for FileInfobaseProvider<'_> {
             .join("steps")
             .join(identity_path)
             .join("infobase");
-        fs::create_dir_all(&directory)?;
-        let payload = store.register_infobase(DatabasePayloadKind::StepInfobase, &directory)?;
         let database = directory.join("1Cv8.1CD");
+        let payload = store.allocate_file_infobase(DatabasePayloadKind::StepInfobase, &database)?;
         fs::copy(prepared.database(), &database)?;
         Ok(PreparedInfobase::File(FileInfobase::new(
             database,

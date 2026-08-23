@@ -158,19 +158,24 @@ materialized базы, номера попыток, тестовые артеф�
   `TestStepExecutor`/`RunnerClient` с effective config и сохранением артефактов;
 - произвольный `exec` проходит через confined `ExecStep`;
 - `v8.make.cf` выбирает Designer builder для Designer sources и `ibcmd` для EDT,
-  создаёт зарегистрированную file-базу в `steps/v8-make-cf/infobase`, строит через
-  неё effective config и сохраняет проверенный CF artifact;
+  capability-relative выделяет file-базу в `steps/v8-make-cf/infobase`, инициализирует
+  её через typed Designer operation, строит через неё effective config и сохраняет
+  проверенный CF artifact;
 - `report.publish`, `release.publish` и `notify.send` создают соответственно
   `AllurePublisher`, `GitFlicPublisher` и `TelegramNotifier` и вызывают
   `PublishStep` в разрешённом режиме.
 
-Назначение file-базы для `v8.make.cf` принадлежит конкретному run root, проходит через
-обычные mapping/security contracts executor и регистрируется для terminal cleanup.
-Оно не зависит от prepared lease, поэтому planner и composition одинаково поддерживают
-отдельный release pipeline `v8.make.cf → release.publish` без `v8.prepare`.
+Назначение file-базы для `v8.make.cf` принадлежит конкретному run root. `RunStore`
+сначала проверяет всю цепочку на symlink/reparse, сохраняет ownership, затем через
+закреплённую directory capability создаёт managed directory и `1Cv8.1CD` с
+no-follow/create-new semantics. После этого `SeedOperations::initialize_empty` создаёт
+рабочую ИБ до runner build/make. Путь проходит через обычный mapping contract executor
+и зарегистрирован для terminal cleanup. Назначение не зависит от prepared lease,
+поэтому planner и composition одинаково поддерживают отдельный release pipeline
+`v8.make.cf → release.publish` без `v8.prepare`.
 
 File provider получает scope `Local` или `Docker` из выбранного executor. Empty seed
-инициализируется локальной операцией, host dump восстанавливается Designer adapter,
+инициализируется Designer adapter в выбранном executor, host dump восстанавливается им же,
 а image-scoped `.1CD` копируется внутри Docker-команды. Server provider собирается с
 назначениями баз, lock policy, owner metadata и runtime-операциями `rac`/Designer.
 Runtime validation использует тот же executor для версии runner и image path, а для
@@ -313,10 +318,11 @@ RAII-guard после команды. Исходные project-файлы не �
 как зарегистрированные payload, так и внешний ресурс. Потеря значения не должна
 оставлять lock: освобождение реализовано через RAII.
 
-Файловый провайдер никогда не изменяет seed. Host-scoped `.1CD`/`.dt` копируется или
-восстанавливается в `staging`, затем публикуется в `prepared`; каждому тесту выдаётся
-своя копия в `steps/<identity>/infobase`. Image-scoped seed допустим только в Docker.
-Все пути должны оставаться в управляемом run root.
+Файловый провайдер никогда не изменяет seed. Writable staging и test-копии он выделяет
+через тот же capability-backed `RunStore` API до первой записи. Host-scoped `.1CD`/`.dt`
+копируется или восстанавливается в `staging`, затем публикуется в `prepared`; каждому
+тесту выдаётся своя копия в `steps/<identity>/infobase`. Image-scoped seed допустим
+только в Docker. Все пути должны оставаться в управляемом run root.
 
 Серверный провайдер использует три явно назначенные базы: подготовительную,
 YAxUnit и Vanessa Automation. Ключ блокировки — хеш нормализованных endpoint и ref;

@@ -615,6 +615,7 @@ fn public_run_dispatches_exec_cf_and_all_publication_adapters_in_dry_run() {
     Command::cargo_bin("v8-ci")
         .unwrap()
         .env("V8_CI_RUNNER", &runner)
+        .env("V8_CI_DESIGNER", &runner)
         .env("V8_CI_RELEASE_TAG", "v1")
         .args([
             "--config",
@@ -659,7 +660,8 @@ fn standalone_release_builds_cf_with_a_run_confined_file_assignment() {
 
     Command::cargo_bin("v8-ci")
         .expect("v8-ci binary")
-        .env("V8_CI_RUNNER", runner)
+        .env("V8_CI_RUNNER", &runner)
+        .env("V8_CI_DESIGNER", &runner)
         .env("V8_CI_RELEASE_TAG", "v1")
         .args([
             "--config",
@@ -691,6 +693,21 @@ fn standalone_release_builds_cf_with_a_run_confined_file_assignment() {
     assert!(assigned.replace('\\', "/").contains("/steps/v8-make-cf/"));
     assert!(!run.join("prepared").exists());
     assert!(!run.join("steps/v8-make-cf/infobase").exists());
+    let record: serde_json::Value =
+        serde_json::from_slice(&fs::read(run.join("run.json")).expect("run record"))
+            .expect("run record JSON");
+    assert!(record["cleanup"]["removed"]
+        .as_array()
+        .expect("removed payloads")
+        .iter()
+        .any(|path| path == "steps/v8-make-cf/infobase"));
+    let trace = fs::read_to_string(temp.path().join("runner-calls.log")).expect("runner trace");
+    let initialize = trace.find("CREATEINFOBASE").expect("initialize command");
+    let make = trace.find(" make ").expect("make command");
+    assert!(
+        initialize < make,
+        "initialization must precede make: {trace}"
+    );
 }
 
 #[test]
