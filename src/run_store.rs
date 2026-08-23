@@ -1,5 +1,6 @@
 use crate::config::RedactionSet;
 use crate::domain::{AppExitCode, Plan, StepId, StepState};
+use crate::executor::RunnerIdentity;
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, OpenOptions as CapOpenOptions};
@@ -80,6 +81,19 @@ impl RunStore {
             .collect();
         self.persist()?;
         atomic_json(&self.dir, &self.root, Path::new(PLAN_FILE), plan)
+    }
+
+    pub fn write_runner_identity(
+        &mut self,
+        identity: &RunnerIdentity,
+    ) -> Result<(), RunStoreError> {
+        self.ensure_running("write runner identity")?;
+        self.record.runner_identity = Some(PersistedRunnerIdentity {
+            executable: identity.executable.clone(),
+            image_id: identity.image_id.clone(),
+            version: identity.version.to_string(),
+        });
+        self.persist()
     }
 
     pub fn transition(&mut self, step: &StepId, mut state: StepState) -> Result<(), RunStoreError> {
@@ -1000,6 +1014,8 @@ struct RunRecord {
     version: u64,
     #[serde(default)]
     plan_written: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runner_identity: Option<PersistedRunnerIdentity>,
     states: BTreeMap<String, StepState>,
     artifacts: BTreeMap<String, ArtifactMetadata>,
     database_payloads: Vec<DatabasePayload>,
@@ -1009,6 +1025,13 @@ struct RunRecord {
     publication: Option<PublicationIntent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     publication_failure: Option<PublicationFailure>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct PersistedRunnerIdentity {
+    executable: Option<PathBuf>,
+    image_id: Option<String>,
+    version: String,
 }
 
 #[derive(Debug, thiserror::Error)]

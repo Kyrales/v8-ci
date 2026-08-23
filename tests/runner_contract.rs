@@ -307,6 +307,13 @@ async fn client_uses_direct_argv_and_publishes_redacted_hashed_diagnostics() {
     assert!(artifacts
         .values()
         .all(|item| item["sha256"].as_str().is_some_and(|hash| hash.len() == 64)));
+    let result: serde_json::Value = serde_json::from_slice(
+        &fs::read(store.root().join("steps/build/result.json")).expect("result diagnostic"),
+    )
+    .expect("result diagnostic JSON");
+    assert_eq!(result["runner_identity"]["version"], "0.5.5");
+    assert!(result["runner_identity"]["executable"].is_string());
+    assert!(result["runner_identity"]["image_id"].is_null());
     assert!(!fs::read_to_string(store.root().join("run.json"))
         .expect("record")
         .contains("effective.yaml"));

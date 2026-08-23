@@ -233,7 +233,16 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
         outcome: Option<CommandOutcome>,
         error: Option<&str>,
     ) -> Result<(), RunnerClientError> {
-        let bytes = serde_json::to_vec_pretty(&ResultDiagnostic { outcome, error })?;
+        let identity = self.executor.identity();
+        let bytes = serde_json::to_vec_pretty(&ResultDiagnostic {
+            outcome,
+            error,
+            runner_identity: RunnerIdentityDiagnostic {
+                executable: identity.executable.clone(),
+                image_id: identity.image_id.clone(),
+                version: identity.version.to_string(),
+            },
+        })?;
         self.publish(step, "result.json", &bytes)
     }
 
@@ -270,6 +279,14 @@ struct ResultDiagnostic<'a> {
     outcome: Option<CommandOutcome>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<&'a str>,
+    runner_identity: RunnerIdentityDiagnostic,
+}
+
+#[derive(Serialize)]
+struct RunnerIdentityDiagnostic {
+    executable: Option<PathBuf>,
+    image_id: Option<String>,
+    version: String,
 }
 
 #[derive(Debug, Error)]

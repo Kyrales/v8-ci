@@ -16,7 +16,8 @@ use crate::integrations::gitflic::GitFlicPublisher;
 use crate::integrations::telegram::TelegramNotifier;
 use crate::integrations::{NotificationRequest, ReleaseRequest, ReportRequest};
 use crate::process::{
-    ProcessError, ProcessPort, ProcessRequest, ProcessSensitivity, ProcessStatus, SystemProcessPort,
+    resolve_executable, ProcessError, ProcessPort, ProcessRequest, ProcessSensitivity,
+    ProcessStatus, SystemProcessPort,
 };
 use crate::run_store::{ArtifactMetadata, DatabasePayloadKind, RunStore};
 use crate::runner::{
@@ -63,7 +64,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         let seed_operations: Arc<dyn SeedOperations + 'executor> =
             Arc::new(RuntimeSeedOperations {
                 executor,
-                designer: executable("V8_CI_DESIGNER", "1cv8"),
+                designer: configured_executable("V8_CI_DESIGNER", "1cv8"),
                 project_root: project_root(config),
                 redactions: config.redactions.clone(),
             });
@@ -249,17 +250,22 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             Ok(config) => config,
             Err(_) => return StepExecutionOutcome::InfraFailed,
         };
-        let matrix = match source_format(self.config) {
-            SourceFormat::Designer => ProjectMatrix::designer(CfBuilder::Designer),
-            SourceFormat::Edt => ProjectMatrix::edt(CfBuilder::Ibcmd),
+        let (matrix, ibcmd) = match source_format(self.config) {
+            SourceFormat::Designer => (
+                ProjectMatrix::designer(CfBuilder::Designer),
+                configured_executable("V8_CI_IBCMD", "ibcmd"),
+            ),
+            SourceFormat::Edt => {
+                let ibcmd = match executor_executable(self.config, "V8_CI_IBCMD", "ibcmd") {
+                    Ok(executable) => executable,
+                    Err(_) => return StepExecutionOutcome::InfraFailed,
+                };
+                (ProjectMatrix::edt(CfBuilder::Ibcmd), ibcmd)
+            }
         };
-        match MakeCfStep::new(
-            self.executor,
-            executable("V8_CI_IBCMD", "ibcmd"),
-            self.config.redactions.clone(),
-        )
-        .execute(store, matrix, config, cancellation)
-        .await
+        match MakeCfStep::new(self.executor, ibcmd, self.config.redactions.clone())
+            .execute(store, matrix, config, cancellation)
+            .await
         {
             Ok(artifact) => {
                 self.cf_artifact = Some(artifact);
@@ -442,6 +448,16 @@ struct RuntimeSeedOperations<'executor, 'context> {
     redactions: crate::config::RedactionSet,
 }
 
+impl RuntimeSeedOperations<'_, '_> {
+    fn designer(&self) -> Result<PathBuf, String> {
+        if self.executor.identity().executable.is_some() {
+            resolve_executable(&self.designer).map_err(|error| error.to_string())
+        } else {
+            Ok(self.designer.clone())
+        }
+    }
+}
+
 #[async_trait]
 impl SeedOperations for RuntimeSeedOperations<'_, '_> {
     async fn initialize_empty(
@@ -454,7 +470,7 @@ impl SeedOperations for RuntimeSeedOperations<'_, '_> {
         }
         DesignerAdapter::new(
             self.executor,
-            self.designer.clone(),
+            self.designer()?,
             self.project_root.clone(),
             Duration::from_secs(600),
             self.redactions.clone(),
@@ -472,7 +488,7 @@ impl SeedOperations for RuntimeSeedOperations<'_, '_> {
     ) -> Result<(), String> {
         DesignerAdapter::new(
             self.executor,
-            self.designer.clone(),
+            self.designer()?,
             self.project_root.clone(),
             Duration::from_secs(600),
             self.redactions.clone(),
@@ -496,7 +512,7 @@ impl SeedOperations for RuntimeSeedOperations<'_, '_> {
             .executor
             .run(
                 ExecutorCommand {
-                    executable: executable("V8_CI_IMAGE_COPY", "cp"),
+                    executable: configured_executable("V8_CI_IMAGE_COPY", "cp"),
                     args: vec![source.as_str().into(), target.as_str().into()],
                     cwd: self.project_root.clone(),
                     env: BTreeMap::new(),
@@ -690,10 +706,30 @@ fn source_format(config: &ResolvedConfig) -> SourceFormat {
     }
 }
 
-fn executable(variable: &str, fallback: &str) -> PathBuf {
+fn configured_executable(variable: &str, fallback: &str) -> PathBuf {
     std::env::var_os(variable)
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(fallback))
+}
+
+fn executor_executable(
+    config: &ResolvedConfig,
+    variable: &'static str,
+    fallback: &'static str,
+) -> Result<PathBuf, CompositionError> {
+    let executable = configured_executable(variable, fallback);
+    match config.executor {
+        ExecutorConfig::Local(_) => resolve_host_executable(variable, executable),
+        ExecutorConfig::Docker(_) => Ok(executable),
+    }
+}
+
+fn resolve_host_executable(
+    variable: &'static str,
+    executable: PathBuf,
+) -> Result<PathBuf, CompositionError> {
+    resolve_executable(&executable)
+        .map_err(|source| CompositionError::Executable { variable, source })
 }
 
 fn process_outcome(
@@ -753,16 +789,17 @@ impl RuntimeProbe for CompositionProbe<'_, '_> {
         reference: &str,
         cancellation: CancellationToken,
     ) -> Result<bool, ConfigError> {
-        RuntimeServerOperations::new(
+        let operations = RuntimeServerOperations::new(
             std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             crate::config::RedactionSet::default(),
-        )
-        .probe_ref(reference, cancellation)
-        .await
-        .map(|probe| probe.reference == reference)
-        .map_err(|error| ConfigError::RuntimeProbe {
-            message: error.to_string(),
-        })
+        );
+        operations
+            .probe_ref(reference, cancellation)
+            .await
+            .map(|probe| probe.reference == reference)
+            .map_err(|error| ConfigError::RuntimeProbe {
+                message: error.to_string(),
+            })
     }
 
     async fn image_path_exists(
@@ -791,8 +828,8 @@ impl RuntimeServerOperations {
             process: SystemProcessPort::new(),
             cwd,
             redactions,
-            rac: executable("V8_CI_RAC", "rac"),
-            designer: executable("V8_CI_DESIGNER", "1cv8"),
+            rac: configured_executable("V8_CI_RAC", "rac"),
+            designer: configured_executable("V8_CI_DESIGNER", "1cv8"),
         }
     }
 
@@ -818,6 +855,10 @@ impl RuntimeServerOperations {
         args: Vec<OsString>,
         cancellation: CancellationToken,
     ) -> Result<crate::process::ProcessOutput, ServerOperationError> {
+        let executable =
+            resolve_executable(&executable).map_err(|error| ServerOperationError::Failed {
+                message: error.to_string(),
+            })?;
         let output = self
             .process
             .run(
@@ -1018,4 +1059,10 @@ impl From<CommandOutcome> for StepExecutionOutcome {
 pub(crate) enum CompositionError {
     #[error("server composition failed: {0}")]
     Server(String),
+    #[error("{variable} executable is invalid: {source}")]
+    Executable {
+        variable: &'static str,
+        #[source]
+        source: ProcessError,
+    },
 }
