@@ -7,6 +7,7 @@ edition = "2021"
 async-trait = "0.1"
 camino = { version = "1", features = ["serde1"] }
 clap = { version = "4", features = ["derive", "env"] }
+fs2 = "0.4"
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -15,13 +16,15 @@ tokio = { version = "1", features = ["macros", "rt"] }
 tokio-util = "0.7"
 thiserror = "2"
 url = { version = "2", features = ["serde"] }
+uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(windows)'.dependencies]
 process-wrap = { version = "8", features = ["job-object"] }
-windows-sys = "0.59"
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 assert_cmd = "2"
+tempfile = "3"
 
 [features]
 docker-integration = []
