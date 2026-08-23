@@ -168,29 +168,36 @@ fn classify_build(
     let command = RunnerCommand::Build;
     let envelope: Envelope<BuildData> = parse(bytes, command)?;
     validate_common(&envelope, command, status)?;
-    if envelope.data.ok != envelope.ok
-        || envelope
-            .data
-            .steps
-            .iter()
-            .any(|step| step.source_set.is_empty() || (envelope.data.ok && !step.ok))
-    {
-        return Err(envelope_error(command, "build status fields disagree"));
-    }
-    for step in &envelope.data.steps {
-        if let super::envelope::BuildMode::Partial { file_count } = step.mode {
-            if file_count == 0 {
-                return Err(envelope_error(command, "partial build has no files"));
+    match &envelope.data {
+        BuildData::Success(data) => {
+            if data.ok != envelope.ok
+                || data
+                    .steps
+                    .iter()
+                    .any(|step| step.source_set.is_empty() || (data.ok && !step.ok))
+            {
+                return Err(envelope_error(command, "build status fields disagree"));
             }
+            for step in &data.steps {
+                if let super::envelope::BuildMode::Partial { file_count } = step.mode {
+                    if file_count == 0 {
+                        return Err(envelope_error(command, "partial build has no files"));
+                    }
+                }
+                let _build_evidence = (&step.mode, &step.message, step.duration_ms);
+            }
+            let _duration = data.duration_ms;
+            Ok(if data.ok {
+                CommandOutcome::Succeeded
+            } else {
+                CommandOutcome::InfraFailed
+            })
         }
-        let _build_evidence = (&step.mode, &step.message, step.duration_ms);
+        BuildData::Failure(data) if !envelope.ok && !data.message.is_empty() => {
+            Ok(CommandOutcome::InfraFailed)
+        }
+        BuildData::Failure(_) => Err(envelope_error(command, "build failure fields disagree")),
     }
-    let _duration = envelope.data.duration_ms;
-    Ok(if envelope.data.ok {
-        CommandOutcome::Succeeded
-    } else {
-        CommandOutcome::InfraFailed
-    })
 }
 
 fn classify_make(

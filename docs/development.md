@@ -53,10 +53,19 @@ Designer-копию один раз. Затем проверяются разн�
 cargo test --locked --features live-1c --test live_file_acceptance -- --nocapture --test-threads=1
 ```
 
-Harness не запускался в этой сессии с production image/реальной 1С. External Steps 7–12 —
-проверка Docker/image, EDT/Designer acceptance, server validation и миграция/переключение SPPR —
-остаются невыполненными. Перед ними нужны чистые деревья, неизменяемые входы, права, evidence,
-план отката и отдельная авторизация; SPPR/server нельзя менять автоматически.
+В этой сессии production image и оба file acceptance contours были запущены: базовый Docker
+preflight прошёл, но EDT и Designer остановились на внешних prerequisites, описанных ниже.
+External Steps 7–12 — проверка Docker/image, EDT/Designer acceptance, server validation и
+миграция/переключение SPPR — остаются незавершёнными. Перед повтором нужны чистые деревья,
+неизменяемые входы, права и evidence; SPPR/server нельзя менять автоматически.
+
+Для EDT image обязательны исполняемый `1cedtcli` **и** доступный ему JRE/JDK. Проверяйте оба
+до acceptance: `1cedtcli --help` не должен сообщать `No Java virtual machine was found`.
+Проверка 2026-08-24 подтвердила Docker, runner, `ibcmd`, `rac` и client в указанном production
+image, но выявила отсутствие JRE/JDK для EDT. Designer contour также требует существующий VA EPF
+по пути из `v8project.local.yaml`; в `sppr_xml` отсутствовал
+`build/tools/vanessa-automation-single.epf`. Эти prerequisites не создаются harness-ом и не дают
+права менять исходные проекты.
 
 ## Выпуск
 

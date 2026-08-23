@@ -1,0 +1,1 @@
+{"ok":false,"command":"build","duration_ms":12,"data":{"ok":false,"steps":[{"source_set":"main","mode":"edt_export","ok":false,"message":"platform failed","duration_ms":12}],"duration_ms":12},"warnings":[],"steps":[],"error":{"code":"platform_failure","kind":"platform","message":"platform failed"}}

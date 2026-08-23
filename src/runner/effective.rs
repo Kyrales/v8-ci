@@ -70,7 +70,6 @@ impl EffectiveConfigBuilder {
             &["basePath"][..],
             &["source-set", "*", "path"],
             &["tools", "platform", "path"],
-            &["tools", "edt_cli", "path"],
             &["tools", "va", "epf_path"],
             &["tools", "client_mcp", "extension", "source", "path"],
             &["tools", "client_mcp", "extension", "artifact", "path"],
@@ -80,6 +79,12 @@ impl EffectiveConfigBuilder {
         ] {
             map_paths(&mut config, path, primary_dir, &mut mapper)?;
         }
+        map_optional_path(
+            &mut config,
+            &["tools", "edt_cli", "path"],
+            primary_dir,
+            &mut mapper,
+        )?;
 
         let mapped_work =
             mapper(&self.step_root).ok_or_else(|| EffectiveConfigError::Unmappable {
@@ -278,6 +283,44 @@ fn map_paths(
         map_paths(next, &keys[1..], primary_dir, mapper)?;
     }
     Ok(())
+}
+
+fn map_optional_path(
+    value: &mut Value,
+    keys: &[&str],
+    primary_dir: &Path,
+    mapper: &mut impl FnMut(&Path) -> Option<Utf8PathBuf>,
+) -> Result<bool, EffectiveConfigError> {
+    if keys.is_empty() {
+        let Some(raw) = value.as_str() else {
+            return Ok(false);
+        };
+        let raw = Path::new(raw);
+        let absolute = if raw.is_absolute() {
+            raw.to_path_buf()
+        } else {
+            primary_dir.join(raw)
+        };
+        let Some(mapped) = mapper(&absolute) else {
+            return Ok(true);
+        };
+        *value = Value::String(mapped.into_string());
+        return Ok(false);
+    }
+
+    let Some(mapping) = value.as_mapping_mut() else {
+        return Ok(false);
+    };
+    let key = Value::String(keys[0].to_owned());
+    let remove = mapping
+        .get_mut(&key)
+        .map(|next| map_optional_path(next, &keys[1..], primary_dir, mapper))
+        .transpose()?
+        .unwrap_or(false);
+    if remove {
+        mapping.remove(&key);
+    }
+    Ok(mapping.is_empty())
 }
 
 fn write_private(path: &Path, contents: &str) -> Result<(), EffectiveConfigError> {

@@ -80,6 +80,18 @@ fn command_matrix_distinguishes_test_infra_and_cancelled_outcomes() {
             CommandOutcome::Succeeded,
         ),
         (
+            RunnerCommand::Build,
+            "build-platform-failed.json",
+            1,
+            CommandOutcome::InfraFailed,
+        ),
+        (
+            RunnerCommand::Build,
+            "build-validation-failed.json",
+            1,
+            CommandOutcome::InfraFailed,
+        ),
+        (
             RunnerCommand::Make,
             "make-ok.json",
             0,
@@ -211,6 +223,40 @@ fn effective_config_rewrites_assignment_and_guard_deletes_private_file() {
         guard.path().to_path_buf()
     };
     assert!(!path.exists());
+}
+
+#[test]
+fn docker_effective_config_drops_an_unmappable_host_edt_override() {
+    let temp = tempdir().expect("temp dir");
+    let step_root = temp.path().join("run/steps/prepare");
+    fs::create_dir_all(&step_root).expect("step root");
+
+    let guard = EffectiveConfigBuilder::for_step(
+        fixture("effective/v8project.yaml"),
+        &step_root,
+        AssignedInfobase::Server {
+            connection: "Srvr=cluster;Ref=assigned".to_owned(),
+            database_name: "assigned_db".to_owned(),
+        },
+    )
+    .build_with_mapper(|path| {
+        if path.ends_with("tools/edt") {
+            None
+        } else {
+            Some(Utf8PathBuf::from(format!(
+                "/mapped/{}",
+                path.file_name()?.to_string_lossy()
+            )))
+        }
+    })
+    .expect("Docker uses its image-default EDT CLI when host override is unmappable");
+
+    let yaml: serde_yaml::Value =
+        serde_yaml::from_slice(&fs::read(guard.path()).expect("effective yaml")).expect("yaml");
+    assert!(
+        yaml["tools"]["edt_cli"].is_null(),
+        "host EDT override must not be passed into Docker"
+    );
 }
 
 #[test]

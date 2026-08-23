@@ -69,6 +69,7 @@ pub(crate) enum StepKind {
 pub(crate) enum ErrorKind {
     Test,
     Runtime,
+    Platform,
     Validation,
     Cancelled,
 }
@@ -144,11 +145,24 @@ pub(crate) struct ExternalEpfWait {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum BuildData {
+    Success(BuildSuccessData),
+    Failure(BuildFailureData),
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct BuildData {
+pub(crate) struct BuildSuccessData {
     pub ok: bool,
     pub steps: Vec<BuildStep>,
     pub duration_ms: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BuildFailureData {
+    pub message: String,
 }
 
 #[derive(Debug, Deserialize)]
