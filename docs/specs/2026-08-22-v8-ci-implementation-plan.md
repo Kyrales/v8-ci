@@ -649,7 +649,7 @@ git commit -m "feat: prepare reusable file infobases"
 - Consumes: `PreparedInfobase`, `EffectiveConfigBuilder`, `RunnerClient`.
 - Produces: `TestStep::Yaxunit`, `TestStep::Vanessa`, `TestOutcome` и optional result artifacts.
 
-- [ ] **Step 1: Написать exact-command и classification tests**
+- [x] **Step 1: Написать exact-command и classification tests**
 
 ```rust
 #[tokio::test]
@@ -661,21 +661,21 @@ async fn tests_use_prepared_copy_without_rebuild() {
 }
 ```
 
-- [ ] **Step 2: Подтвердить RED**
+- [x] **Step 2: Подтвердить RED**
 
 Run: `cargo test --test test_steps`
 Expected: FAIL, test step отсутствует.
 
-- [ ] **Step 3: Реализовать оба steps и attempt directories**
+- [x] **Step 3: Реализовать оба steps и attempt directories**
 
 Каждая попытка получает новую materialized ИБ и `steps/<id>/attempt-N`. Подтверждённый `test_failures` создаёт `TestFailed`, а spawn/timeout/malformed results — `InfraFailed`. YAxUnit сохраняет JUnit; VA копирует только обычные top-level Allure JSON/files из configured output.
 
-- [ ] **Step 4: Проверить retry и частичные artifacts**
+- [x] **Step 4: Проверить retry и частичные artifacts**
 
 Run: `cargo test --test test_steps`
 Expected: PASS для success, test failure, infra failure, retry success и результатов при ненулевом test outcome.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/steps/test.rs tests/test_steps.rs
