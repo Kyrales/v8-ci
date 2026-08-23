@@ -5,6 +5,7 @@ pub mod executor;
 pub mod planner;
 pub mod process;
 pub mod run_store;
+pub mod runner;
 
 use cli::{Cli, Command};
 use domain::AppExitCode;

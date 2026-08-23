@@ -1394,7 +1394,10 @@ fn windows_atomic_replace(dir: &Dir, root: &Path, source: &Path, target: &Path) 
         .as_os_str()
         .encode_wide()
         .collect::<Vec<_>>();
-    let buffer_size = std::mem::offset_of!(FILE_RENAME_INFO, FileName) + target_name.len() * 2;
+    // Keep a trailing UTF-16 NUL in the variable-length rename buffer. Although
+    // FileNameLength excludes it, some Windows filesystems inspect the terminator.
+    let buffer_size =
+        std::mem::offset_of!(FILE_RENAME_INFO, FileName) + (target_name.len() + 1) * 2;
     let mut buffer = vec![0_u8; buffer_size];
     let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
     unsafe {

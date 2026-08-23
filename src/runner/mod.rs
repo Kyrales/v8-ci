@@ -1,0 +1,251 @@
+mod compat;
+mod effective;
+mod envelope;
+
+pub use compat::{classify, CommandOutcome, RunnerCommand, UnsupportedContract};
+pub use effective::{
+    AssignedInfobase, EffectiveConfigBuilder, EffectiveConfigError, EffectiveConfigGuard,
+};
+
+use crate::config::RedactionSet;
+use crate::executor::{ExecutionId, ExecutorCommand, ExecutorContext, ExecutorError};
+use crate::process::{ProcessError, ProcessSensitivity};
+use crate::run_store::{ArtifactDestination, RunStore, RunStoreError};
+use serde::Serialize;
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use thiserror::Error;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+pub struct RunnerClient<'executor, 'context, 'store> {
+    executor: &'executor ExecutorContext<'context>,
+    store: &'store mut RunStore,
+    redactions: RedactionSet,
+}
+
+impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
+    pub fn new(
+        executor: &'executor ExecutorContext<'context>,
+        store: &'store mut RunStore,
+        redactions: RedactionSet,
+    ) -> Self {
+        Self {
+            executor,
+            store,
+            redactions,
+        }
+    }
+
+    pub async fn version(
+        &mut self,
+        step: &str,
+        config: EffectiveConfigGuard,
+        cancellation: CancellationToken,
+    ) -> Result<CommandOutcome, RunnerClientError> {
+        self.invoke(step, config, RunnerCommand::Version, &[], cancellation)
+            .await
+    }
+
+    pub async fn build(
+        &mut self,
+        step: &str,
+        config: EffectiveConfigGuard,
+        cancellation: CancellationToken,
+    ) -> Result<CommandOutcome, RunnerClientError> {
+        self.invoke(step, config, RunnerCommand::Build, &[], cancellation)
+            .await
+    }
+
+    pub async fn launch(
+        &mut self,
+        step: &str,
+        config: EffectiveConfigGuard,
+        args: &[OsString],
+        cancellation: CancellationToken,
+    ) -> Result<CommandOutcome, RunnerClientError> {
+        self.invoke(step, config, RunnerCommand::Launch, args, cancellation)
+            .await
+    }
+
+    pub async fn test_yaxunit(
+        &mut self,
+        step: &str,
+        config: EffectiveConfigGuard,
+        cancellation: CancellationToken,
+    ) -> Result<CommandOutcome, RunnerClientError> {
+        self.invoke(step, config, RunnerCommand::TestYaxunit, &[], cancellation)
+            .await
+    }
+
+    pub async fn test_va(
+        &mut self,
+        step: &str,
+        config: EffectiveConfigGuard,
+        cancellation: CancellationToken,
+    ) -> Result<CommandOutcome, RunnerClientError> {
+        self.invoke(step, config, RunnerCommand::TestVa, &[], cancellation)
+            .await
+    }
+
+    pub async fn make(
+        &mut self,
+        step: &str,
+        config: EffectiveConfigGuard,
+        args: &[OsString],
+        cancellation: CancellationToken,
+    ) -> Result<CommandOutcome, RunnerClientError> {
+        self.invoke(step, config, RunnerCommand::Make, args, cancellation)
+            .await
+    }
+
+    async fn invoke(
+        &mut self,
+        step: &str,
+        config: EffectiveConfigGuard,
+        command: RunnerCommand,
+        extra_args: &[OsString],
+        cancellation: CancellationToken,
+    ) -> Result<CommandOutcome, RunnerClientError> {
+        let execution_id = ExecutionId::new(step, 0);
+        let diagnostic_step = execution_id.step().to_owned();
+        let mapped_config = self.executor.map_path(config.path())?;
+        let mut args = vec![
+            OsString::from("--config"),
+            OsString::from(mapped_config.as_str()),
+            OsString::from("--json-message"),
+            OsString::from("--no-color"),
+        ];
+        args.extend(command.argv().iter().map(OsString::from));
+        args.extend_from_slice(extra_args);
+        let executable = self
+            .executor
+            .identity()
+            .executable
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("v8-runner"));
+        let cwd = config
+            .path()
+            .parent()
+            .ok_or(RunnerClientError::InvalidEffectiveConfig)?
+            .to_path_buf();
+        let result = self
+            .executor
+            .run(
+                ExecutorCommand {
+                    executable,
+                    args,
+                    cwd,
+                    env: BTreeMap::new(),
+                    timeout: Duration::from_secs(300),
+                    sensitivity: ProcessSensitivity::normal(self.redactions.clone()),
+                    id: execution_id,
+                },
+                cancellation,
+            )
+            .await;
+
+        match result {
+            Ok(output) => {
+                let raw = self.redactions.redact(&output.stdout.text);
+                let stdout = self.redactions.redact(&output.stdout.text);
+                let stderr = self.redactions.redact(&output.stderr.text);
+                self.publish(&diagnostic_step, "v8-runner.json", raw.as_bytes())?;
+                self.publish(&diagnostic_step, "stdout.log", stdout.as_bytes())?;
+                self.publish(&diagnostic_step, "stderr.log", stderr.as_bytes())?;
+                let classified = classify(
+                    command,
+                    output.status,
+                    output.stdout.text.as_bytes(),
+                    self.executor.identity(),
+                );
+                match classified {
+                    Ok(outcome) => {
+                        self.publish_result(&diagnostic_step, Some(outcome), None)?;
+                        Ok(outcome)
+                    }
+                    Err(error) => {
+                        let message = self.redactions.redact(&error.to_string());
+                        self.publish_result(&diagnostic_step, None, Some(&message))?;
+                        Err(RunnerClientError::Unsupported(error))
+                    }
+                }
+            }
+            Err(error) => {
+                self.publish(&diagnostic_step, "v8-runner.json", b"")?;
+                self.publish(&diagnostic_step, "stdout.log", b"")?;
+                self.publish(&diagnostic_step, "stderr.log", b"")?;
+                let outcome = match &error {
+                    ExecutorError::Process(ProcessError::Cancelled) => CommandOutcome::Cancelled,
+                    _ => CommandOutcome::InfraFailed,
+                };
+                let message = self.redactions.redact(&error.to_string());
+                self.publish_result(&diagnostic_step, Some(outcome), Some(&message))?;
+                Ok(outcome)
+            }
+        }
+    }
+
+    fn publish_result(
+        &mut self,
+        step: &str,
+        outcome: Option<CommandOutcome>,
+        error: Option<&str>,
+    ) -> Result<(), RunnerClientError> {
+        let bytes = serde_json::to_vec_pretty(&ResultDiagnostic { outcome, error })?;
+        self.publish(step, "result.json", &bytes)
+    }
+
+    fn publish(&mut self, step: &str, name: &str, bytes: &[u8]) -> Result<(), RunnerClientError> {
+        let staged_dir = self
+            .store
+            .root()
+            .join("staging/runner")
+            .join(Uuid::new_v4().to_string());
+        fs::create_dir_all(&staged_dir).map_err(RunnerClientError::Io)?;
+        let staged = staged_dir.join(name);
+        fs::write(&staged, bytes).map_err(RunnerClientError::Io)?;
+        let destination = ArtifactDestination::new(Path::new("steps").join(step).join(name))?;
+        self.store.publish_artifact(&staged, &destination)?;
+        Ok(())
+    }
+}
+
+impl RunnerCommand {
+    fn argv(self) -> &'static [&'static str] {
+        match self {
+            Self::Version => &["version"],
+            Self::Build => &["build"],
+            Self::Launch => &["launch"],
+            Self::TestYaxunit => &["test", "yaxunit", "all"],
+            Self::TestVa => &["test", "va"],
+            Self::Make => &["make"],
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ResultDiagnostic<'a> {
+    outcome: Option<CommandOutcome>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<&'a str>,
+}
+
+#[derive(Debug, Error)]
+pub enum RunnerClientError {
+    #[error(transparent)]
+    Unsupported(#[from] UnsupportedContract),
+    #[error(transparent)]
+    Executor(#[from] ExecutorError),
+    #[error(transparent)]
+    Store(#[from] RunStoreError),
+    #[error("effective config path has no parent")]
+    InvalidEffectiveConfig,
+    #[error("runner diagnostic I/O failed: {0}")]
+    Io(std::io::Error),
+    #[error("runner result serialization failed: {0}")]
+    Json(#[from] serde_json::Error),
+}

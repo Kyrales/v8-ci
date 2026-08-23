@@ -1,0 +1,38 @@
+basePath: project
+workPath: old-work
+format: EDT
+builder: IBCMD
+infobase:
+  connection: File=old/1Cv8.1CD
+  user: Admin
+  password: primary-secret
+  dbms:
+    kind: PostgreSQL
+    server: db
+    name: old_name
+source-set:
+  - name: main
+    type: CONFIGURATION
+    path: src/main
+tools:
+  platform:
+    path: tools/platform
+  edt_cli:
+    path: tools/edt
+  va:
+    epf_path: tools/va.epf
+  client_mcp:
+    extension:
+      name: mcp
+      source:
+        path: tools/mcp
+      artifact:
+        path: tools/mcp.cfe
+tests:
+  va:
+    params_path: tests/va.json
+    profiles:
+      smoke:
+        feature_path: features
+        features_to_run: [features/one.feature, features/two.feature]
+        filter_tags: [primary]

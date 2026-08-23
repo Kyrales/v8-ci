@@ -1,0 +1,10 @@
+infobase:
+  password: local-secret
+tools:
+  va:
+    epf_path: local/va.epf
+tests:
+  va:
+    profiles:
+      smoke:
+        filter_tags: [local]
