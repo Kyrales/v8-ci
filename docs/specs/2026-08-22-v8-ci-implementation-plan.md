@@ -822,7 +822,7 @@ git commit -m "feat: publish CF releases reports and notifications"
 - Consumes: все предыдущие modules.
 - Produces: сначала рабочие `validate`, `plan`, `run`, portable release artifacts и fake/file acceptance deliverables; затем, только по explicit user authorization, server acceptance и SPPR migration evidence.
 
-- [ ] **Step 1: Написать black-box E2E tests**
+- [x] **Step 1: Написать black-box E2E tests**
 
 ```rust
 #[test]
@@ -864,22 +864,22 @@ fn successful_file_pipeline_removes_payloads_but_keeps_results() {
 
 Black-box fixture подставляет через `PATH` исполняемые sentinel scripts/binaries, которые пишут argv в temp file; in-memory trait object между test process и `cargo_bin` не используется.
 
-- [ ] **Step 2: Подтвердить RED**
+- [x] **Step 2: Подтвердить RED**
 
 Run: `cargo test --test e2e_cli`
 Expected: FAIL, CLI ещё не связывает runtime modules.
 
-- [ ] **Step 3: Связать validate/plan/run**
+- [x] **Step 3: Связать validate/plan/run**
 
 До любого preflight CLI создаёт `CancellationToken` и устанавливает OS signal guard: Ctrl-C на всех платформах, SIGTERM на Unix; token передаётся runtime validation, Docker/RAC/runner/process и HTTP adapters. `validate`: config + host policy + executor RunnerIdentity + server prerequisites без mutations. `plan`: только статические load/resolve/validation + JSON/text DAG, без запуска `v8-runner`, Docker, RAC или иных процессов. `run`: cancellable runtime preflight, затем run store + scheduler + final exit aggregation. Optional CLI pipeline разрешается через `default_pipeline` только после проверки его существования.
 
 Добавить subprocess tests: Unix посылает SIGTERM зависшему sentinel preflight; Windows вызывает общий cancel path, которым пользуется Ctrl-C handler. Оба ожидают exit `130`, terminal `run.json` при уже созданном run root и отсутствие owned processes/containers.
 
-- [ ] **Step 4: Добавить проектную и release документацию**
+- [x] **Step 4: Добавить проектную и release документацию**
 
 README содержит установку portable binary, короткие file/server примеры, host policy, exit codes и диагностику. GitFlic matrix собирает Windows x86_64, Linux GNU/musl и публикует SHA-256; версии зависимостей фиксируются `Cargo.lock`.
 
-- [ ] **Step 5: Выполнить fake E2E и полный quality gate**
+- [x] **Step 5: Выполнить fake E2E и полный quality gate**
 
 Run: `cargo test --all-targets`
 
@@ -889,7 +889,7 @@ Run: `cargo clippy --all-targets -- -D warnings`
 
 Expected: каждая команда завершается успешно, contract tests не ignored.
 
-- [ ] **Step 6: Добавить opt-in live Docker harness для настоящей 1С**
+- [x] **Step 6: Добавить opt-in live Docker harness для настоящей 1С**
 
 `tests/live_file_acceptance.rs` под feature `live-1c` читает четыре обязательные env-переменные, создаёт временные `v8ci.yaml`/host policy, но использует исходные проекты read-only. Seed монтируется отдельным read-only file mount. Acceptance effective config задаёт `infobase.user: Admin` и не сериализует `infobase.password`. Harness до/после считает SHA-256 seed, получает run ID из JSON output, проверяет пути всех effective connections, отсутствие labelled containers и отсутствие `1Cv8.1CD`/`.dt`/`ibcmd-data` после cleanup.
 
@@ -955,7 +955,7 @@ Expected: три Ref проверены, restore/dump/quiescence проходя�
 
 Только после clean-tree checks, successful server acceptance, migration evidence, rollback notes и отдельной explicit user authorization заменить команды GitFlic на получение `v8-ci` + `v8-ci run ci`; удалить только scripts/tests, чьи функции покрыты migration matrix. Эти mutations не являются автоматическим продолжением Task 13. Оставить административную очистку runner и удалённый PowerShell SSH wrapper, как требует спецификация.
 
-- [ ] **Step 13: Commit v8-ci; SPPR commit — только opt-in external gate**
+- [x] **Step 13: Commit v8-ci; SPPR commit — только opt-in external gate**
 
 ```bash
 # v8-ci
