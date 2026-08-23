@@ -37,6 +37,21 @@ fn main() {
         return;
     }
     if args.iter().any(|arg| arg == "build") {
+        if SCENARIO == "summary-failure" {
+            if let Some(position) = args.iter().position(|arg| arg == "--config") {
+                let effective = std::path::Path::new(&args[position + 1]);
+                let run_root = effective
+                    .parent()
+                    .and_then(std::path::Path::parent)
+                    .and_then(std::path::Path::parent)
+                    .and_then(std::path::Path::parent)
+                    .and_then(std::path::Path::parent)
+                    .expect("run root");
+                std::fs::create_dir_all(run_root).expect("run root");
+                std::fs::write(run_root.join("results"), b"not a directory")
+                    .expect("summary failure sentinel");
+            }
+        }
         println!("{{\"ok\":true,\"command\":\"build\",\"duration_ms\":1,\"data\":{{\"ok\":true,\"steps\":[{{\"source_set\":\"main\",\"mode\":\"full\",\"ok\":true,\"message\":null,\"duration_ms\":1}}],\"duration_ms\":1}},\"warnings\":[],\"steps\":[]}}");
         return;
     }

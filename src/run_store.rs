@@ -1499,7 +1499,7 @@ fn windows_retry_rename(
     mut operation: impl FnMut() -> io::Result<()>,
     mut pause: impl FnMut(std::time::Duration),
 ) -> io::Result<()> {
-    const MAX_RETRIES: u32 = 3;
+    const MAX_RETRIES: u32 = 6;
     for attempt in 0..MAX_RETRIES {
         match operation() {
             Ok(()) => return Ok(()),
@@ -1668,8 +1668,23 @@ mod tests {
             },
             |_| {},
         );
-        assert_eq!(attempts, 4);
+        assert_eq!(attempts, 7);
         assert_eq!(result.expect_err("bounded retry").raw_os_error(), Some(5));
+
+        let mut attempts = 0;
+        windows_retry_rename(
+            || {
+                attempts += 1;
+                if attempts < 6 {
+                    Err(io::Error::from_raw_os_error(5))
+                } else {
+                    Ok(())
+                }
+            },
+            |_| {},
+        )
+        .expect("transient access denial can outlive the shortest backoff");
+        assert_eq!(attempts, 6);
     }
 
     #[cfg(windows)]

@@ -120,6 +120,7 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
     ) -> Result<CommandOutcome, RunnerClientError> {
         let execution_id = ExecutionId::new(step, 0);
         let diagnostic_step = step.to_owned();
+        self.publish_effective_connection(&diagnostic_step, config.path())?;
         let mapped_config = self.executor.map_path(config.path())?;
         let mut args = vec![
             OsString::from("--config"),
@@ -197,6 +198,35 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
         }
     }
 
+    fn publish_effective_connection(
+        &mut self,
+        step: &str,
+        config: &Path,
+    ) -> Result<(), RunnerClientError> {
+        let value: serde_yaml::Value =
+            serde_yaml::from_slice(&fs::read(config).map_err(RunnerClientError::Io)?)?;
+        let infobase = value
+            .get("infobase")
+            .and_then(serde_yaml::Value::as_mapping);
+        let connection = infobase
+            .and_then(|mapping| mapping.get("connection"))
+            .and_then(serde_yaml::Value::as_str)
+            .unwrap_or_default();
+        let user = infobase
+            .and_then(|mapping| mapping.get("user"))
+            .and_then(serde_yaml::Value::as_str)
+            .unwrap_or_default();
+        let password_present = infobase.is_some_and(|mapping| {
+            mapping.contains_key(serde_yaml::Value::String("password".to_owned()))
+        });
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "connection": self.redactions.redact(connection),
+            "user": self.redactions.redact(user),
+            "password_present": password_present,
+        }))?;
+        self.publish(step, "effective-connection.json", &bytes)
+    }
+
     fn publish_result(
         &mut self,
         step: &str,
@@ -254,6 +284,8 @@ pub enum RunnerClientError {
     InvalidEffectiveConfig,
     #[error("runner diagnostic I/O failed: {0}")]
     Io(std::io::Error),
+    #[error("effective config YAML failed: {0}")]
+    Yaml(#[from] serde_yaml::Error),
     #[error("runner result serialization failed: {0}")]
     Json(#[from] serde_json::Error),
 }
