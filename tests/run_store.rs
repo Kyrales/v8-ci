@@ -457,6 +457,43 @@ fn run_json_never_contains_secret_bearing_exec_details() {
 }
 
 #[test]
+fn attempt_failure_reason_is_typed_and_redacted() {
+    let temp = tempdir().expect("temp dir");
+    let secret = "attempt-secret";
+    let mut store = RunStore::create(
+        temp.path(),
+        RedactionSet::from_secrets([SecretString::new(secret)]),
+    )
+    .expect("store");
+    let step = StepId::new("v8.test.yaxunit");
+
+    store
+        .record_attempt_error(
+            step.as_str(),
+            "runner.contract",
+            &format!("malformed envelope contained {secret}"),
+        )
+        .expect("record attempt error");
+    store
+        .record_attempt(&step, 1, "infra-failed", 3)
+        .expect("record attempt");
+
+    let run = fs::read_to_string(store.root().join("run.json")).expect("run json");
+    assert!(!run.contains(secret));
+    let record: serde_json::Value = serde_json::from_str(&run).expect("run record");
+    assert_eq!(
+        record["attempt_history"][step.as_str()][0]["reason"]["code"],
+        "runner.contract"
+    );
+    assert!(
+        record["attempt_history"][step.as_str()][0]["reason"]["message"]
+            .as_str()
+            .expect("attempt message")
+            .contains("[REDACTED]")
+    );
+}
+
+#[test]
 fn transitions_require_plan_identity_legal_edges_and_redact_reasons() {
     let temp = tempdir().expect("temp dir");
     let config = resolved_config();

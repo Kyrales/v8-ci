@@ -315,28 +315,76 @@ async fn run_pipeline(
         {
             Ok(context) => context,
             Err(executor::ExecutorError::Process(ProcessError::Cancelled)) => {
+                let _ = store.record_error(
+                    None,
+                    "preflight.cancelled",
+                    "pipeline cancellation requested during executor preflight",
+                );
                 return Err(AppError::Cancelled(
                     "pipeline cancellation requested".to_owned(),
                 ));
             }
-            Err(error) => return Err(AppError::Unavailable(error.to_string())),
+            Err(error) => {
+                let message = error.to_string();
+                store
+                    .record_error(None, "preflight.executor", &message)
+                    .map_err(|audit| AppError::Unavailable(audit.to_string()))?;
+                return Err(AppError::Unavailable(message));
+            }
         };
         store
             .write_runner_identity(context.identity())
             .map_err(|error| AppError::Unavailable(error.to_string()))?;
-        composition::validate_runtime(config, &context, cancellation.clone())
-            .await
-            .map_err(config_error)?;
-        let plan = Planner::build(config, pipeline)
-            .map_err(|error| AppError::Config(error.to_string()))?;
-        let mut executor = composition::PipelineStepExecutor::new(config, &context, run_id.clone())
-            .map_err(|error| AppError::Unavailable(error.to_string()))?;
-        let summary = Scheduler::new(&mut store, cancellation)
+        if let Err(error) =
+            composition::validate_runtime(config, &context, cancellation.clone()).await
+        {
+            let message = error.to_string();
+            store
+                .record_error(None, "preflight.runtime", &message)
+                .map_err(|audit| AppError::Unavailable(audit.to_string()))?;
+            return Err(config_error(error));
+        }
+        let plan = match Planner::build(config, pipeline) {
+            Ok(plan) => plan,
+            Err(error) => {
+                let message = error.to_string();
+                store
+                    .record_error(None, "planner.build", &message)
+                    .map_err(|audit| AppError::Unavailable(audit.to_string()))?;
+                return Err(AppError::Config(message));
+            }
+        };
+        let mut executor =
+            match composition::PipelineStepExecutor::new(config, &context, run_id.clone()) {
+                Ok(executor) => executor,
+                Err(error) => {
+                    let message = error.to_string();
+                    store
+                        .record_error(None, "composition.initialize", &message)
+                        .map_err(|audit| AppError::Unavailable(audit.to_string()))?;
+                    return Err(AppError::Unavailable(message));
+                }
+            };
+        let summary = match Scheduler::new(&mut store, cancellation)
             .run_serial(&plan, &mut executor)
             .await
-            .map_err(|error| AppError::Unavailable(error.to_string()))?;
-        write_summary(&store, &summary)
-            .map_err(|error| AppError::Unavailable(error.to_string()))?;
+        {
+            Ok(summary) => summary,
+            Err(error) => {
+                let message = error.to_string();
+                store
+                    .record_error(None, "scheduler.run", &message)
+                    .map_err(|audit| AppError::Unavailable(audit.to_string()))?;
+                return Err(AppError::Unavailable(message));
+            }
+        };
+        if let Err(error) = write_summary(&store, &summary) {
+            let message = error.to_string();
+            store
+                .record_error(None, "summary.write", &message)
+                .map_err(|audit| AppError::Unavailable(audit.to_string()))?;
+            return Err(AppError::Unavailable(message));
+        }
         Ok(summary.exit_code())
     }
     .await;
@@ -364,14 +412,17 @@ fn finish_pipeline(
                 "{original}; run finalization changed exit to {actual:?}"
             ))),
         },
-        Err(finish_error) => match result {
-            Ok(_) => Err(AppError::Unavailable(format!(
-                "run finalization failed: {finish_error}"
-            ))),
-            Err(original) => Err(AppError::Unavailable(format!(
-                "{original}; run finalization failed: {finish_error}"
-            ))),
-        },
+        Err(finish_error) => {
+            let _ = store.record_error(None, "finalization.finish", &finish_error.to_string());
+            match result {
+                Ok(_) => Err(AppError::Unavailable(format!(
+                    "run finalization failed: {finish_error}"
+                ))),
+                Err(original) => Err(AppError::Unavailable(format!(
+                    "{original}; run finalization failed: {finish_error}"
+                ))),
+            }
+        }
     }
 }
 
@@ -392,15 +443,20 @@ mod tests {
     #[test]
     fn finalization_failure_is_infra_without_losing_original_error() {
         let temp = tempfile::tempdir().expect("build root");
-        let mut store =
-            RunStore::create(temp.path(), config::RedactionSet::default()).expect("run store");
+        let mut store = RunStore::create(
+            temp.path(),
+            config::RedactionSet::from_secrets([config::SecretString::new("final-secret")]),
+        )
+        .expect("run store");
         store
             .finish(AppExitCode::Success, false)
             .expect("pre-finish store");
 
         let error = finish_pipeline(
             &mut store,
-            Err(AppError::Config("original configuration error".to_owned())),
+            Err(AppError::Config(
+                "original configuration error final-secret".to_owned(),
+            )),
             false,
         )
         .expect_err("second finish must fail");
@@ -408,5 +464,14 @@ mod tests {
         assert_eq!(error.exit_code(), AppExitCode::Infra);
         assert!(error.to_string().contains("original configuration error"));
         assert!(error.to_string().contains("run finalization failed"));
+        let record: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(store.root().join("run.json")).expect("run record"),
+        )
+        .expect("run record JSON");
+        assert_eq!(
+            record["errors"].as_array().unwrap().last().unwrap()["code"],
+            "finalization.finish"
+        );
+        assert!(!record.to_string().contains("final-secret"));
     }
 }

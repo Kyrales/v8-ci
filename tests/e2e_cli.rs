@@ -412,6 +412,14 @@ fn unsupported_runner_preflight_does_not_touch_seed_or_start_pipeline_commands()
         "unsupported runner started a mutating command"
     );
     assert!(calls.contains("version"));
+    let record: serde_json::Value =
+        serde_json::from_slice(&fs::read(single_run_root(&temp).join("run.json")).unwrap())
+            .unwrap();
+    assert_eq!(record["errors"][0]["code"], "preflight.executor");
+    assert!(record["errors"][0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("unsupported v8-runner version 0.5.6"));
 }
 
 #[test]
@@ -723,6 +731,62 @@ fn dry_run_publication_writes_evidence_without_http() {
     assert!(evidence.contains("allure-report"));
     assert!(evidence.contains("\"project_id\": \"local\""));
     assert!(!evidence.contains("local-test-token"));
+}
+
+#[test]
+fn absent_publication_adapters_persist_typed_disabled_results() {
+    let (temp, config) = minimal_config();
+    fs::write(temp.path().join("Configuration.xml"), "<Configuration/>").unwrap();
+    let runner = fake_runner(&temp, "success");
+    write_pipeline(
+        &config,
+        true,
+        &[
+            "v8.prepare",
+            "v8.test.yaxunit",
+            "report.publish",
+            "v8.make.cf",
+            "release.publish",
+            "notify.send",
+        ],
+    );
+
+    Command::cargo_bin("v8-ci")
+        .unwrap()
+        .env("V8_CI_RUNNER", &runner)
+        .env("V8_CI_DESIGNER", &runner)
+        .args(["--config", config.to_str().unwrap(), "run"])
+        .assert()
+        .success();
+
+    let root = single_run_root(&temp);
+    let record: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("run.json")).unwrap()).unwrap();
+    for (step, kind) in [
+        ("report.publish", "report"),
+        ("release.publish", "release"),
+        ("notify.send", "notify"),
+    ] {
+        let result: serde_json::Value = serde_json::from_slice(
+            &fs::read(
+                root.join("results/publications")
+                    .join(step)
+                    .join("result.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(result["publication"]["kind"], kind);
+        assert_eq!(result["publication"]["result"]["outcome"], "disabled");
+        let relative = format!("results/publications/{step}/result.json");
+        assert_eq!(
+            record["artifacts"][&relative]["sha256"]
+                .as_str()
+                .unwrap()
+                .len(),
+            64
+        );
+    }
 }
 
 #[test]

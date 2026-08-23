@@ -380,6 +380,11 @@ lease только неактивных run, сравнивает staged/destina
 Windows transient rename errors имеют ограниченный retry; fallback для неподдержанной
 операции сохраняет исходную семантику.
 
+Typed результат создаётся для каждого publication adapter, включая `Disabled`, когда
+его конфигурация отсутствует. Dry-run evidence сначала переносится в `staging`, затем
+публикуется тем же journalled `RunStore` protocol; результат и evidence имеют SHA-256,
+поэтому mutable path сам по себе не считается доказательством публикации.
+
 Payload базы регистрируется вместе с допустимой формой пути. `finish` сначала
 фиксирует `Terminalizing`, затем удаляет зарегистрированные базы и только после этого
 записывает `Terminal`. Ошибка cleanup повышает итог до infrastructure. Флаг

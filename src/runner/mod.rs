@@ -184,6 +184,24 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
                             Some(outcome),
                             None,
                         )?;
+                        match outcome {
+                            CommandOutcome::TestFailed => self.store.record_attempt_warning(
+                                &diagnostic_step,
+                                "runner.test-failed",
+                                "v8-runner reported test failures",
+                            )?,
+                            CommandOutcome::InfraFailed => self.store.record_attempt_error(
+                                &diagnostic_step,
+                                "runner.infra-failed",
+                                "v8-runner reported an infrastructure failure",
+                            )?,
+                            CommandOutcome::Cancelled => self.store.record_attempt_error(
+                                &diagnostic_step,
+                                "runner.cancelled",
+                                "v8-runner reported cancellation",
+                            )?,
+                            CommandOutcome::Succeeded => {}
+                        }
                         Ok(outcome)
                     }
                     Err(error) => {
@@ -194,6 +212,11 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
                             &diagnostic_argv,
                             None,
                             Some(&message),
+                        )?;
+                        self.store.record_attempt_error(
+                            &diagnostic_step,
+                            "runner.contract",
+                            &message,
                         )?;
                         Err(RunnerClientError::Unsupported(error))
                     }
@@ -215,6 +238,8 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
                     Some(outcome),
                     Some(&message),
                 )?;
+                self.store
+                    .record_attempt_error(&diagnostic_step, "runner.process", &message)?;
                 Ok(outcome)
             }
         }
