@@ -42,6 +42,24 @@ pub trait StepExecutor: Send + Sync {
     }
 }
 
+#[async_trait]
+pub trait StoreStepExecutor: Send {
+    async fn execute(
+        &mut self,
+        store: &mut RunStore,
+        node: &PlanNode,
+        cancellation: CancellationToken,
+    ) -> StepExecutionOutcome;
+
+    async fn quiesce_before_retry(
+        &mut self,
+        _node: &PlanNode,
+        _cancellation: CancellationToken,
+    ) -> RetryQuiescence {
+        RetryQuiescence::Clean
+    }
+}
+
 pub struct Scheduler<'store> {
     store: &'store mut RunStore,
     cancellation: CancellationToken,
@@ -140,6 +158,101 @@ impl<'store> Scheduler<'store> {
             outcomes,
             start_order,
         })
+    }
+
+    pub async fn run_serial(
+        &mut self,
+        plan: &Plan,
+        executor: &mut dyn StoreStepExecutor,
+    ) -> Result<RunSummary, SchedulerError> {
+        self.store.write_plan(plan)?;
+        let mut statuses = plan
+            .nodes()
+            .iter()
+            .map(|node| (node.id().clone(), NodeStatus::Pending))
+            .collect::<BTreeMap<_, _>>();
+        let mut outcomes = BTreeMap::new();
+        let mut ready = BTreeSet::new();
+        let mut start_order = Vec::new();
+        let mut cancelled = false;
+
+        loop {
+            if self.cancellation.is_cancelled() {
+                cancelled = true;
+                self.cancel_pending(&mut statuses, &mut outcomes)?;
+                break;
+            }
+            self.update_readiness(plan, &mut statuses, &mut outcomes, &mut ready)?;
+            if statuses.values().all(NodeStatus::is_terminal) {
+                break;
+            }
+            let Some((_ordinal, id)) = ready.pop_first() else {
+                return Err(SchedulerError::Stalled);
+            };
+            let node = plan
+                .node(&id)
+                .ok_or_else(|| SchedulerError::MissingNode { step: id.clone() })?;
+            self.store.transition(&id, StepState::Running)?;
+            statuses.insert(id.clone(), NodeStatus::Running);
+            start_order.push(id.clone());
+            let outcome = execute_with_retry_store(
+                executor,
+                self.store,
+                node,
+                self.cancellation.child_token(),
+            )
+            .await;
+            if self.cancellation.is_cancelled() {
+                cancelled = true;
+                self.cancel_pending(&mut statuses, &mut outcomes)?;
+                break;
+            }
+            self.terminalize(&id, outcome, &mut statuses, &mut outcomes)?;
+        }
+
+        let states = plan
+            .nodes()
+            .iter()
+            .map(|node| {
+                outcomes
+                    .get(node.id())
+                    .map(outcome_state)
+                    .unwrap_or(StepState::InfraFailed)
+            })
+            .collect::<Vec<_>>();
+        Ok(RunSummary {
+            exit_code: aggregate_exit(cancelled, &states),
+            outcomes,
+            start_order,
+        })
+    }
+
+    fn cancel_pending(
+        &mut self,
+        statuses: &mut BTreeMap<StepId, NodeStatus>,
+        outcomes: &mut BTreeMap<StepId, StepExecutionOutcome>,
+    ) -> Result<(), SchedulerError> {
+        let cancelled_ids = statuses
+            .iter()
+            .filter_map(|(id, status)| (!status.is_terminal()).then_some(id.clone()))
+            .collect::<Vec<_>>();
+        let transitions = cancelled_ids
+            .iter()
+            .map(|id| {
+                (
+                    id.clone(),
+                    StepState::Cancelled {
+                        reason: cancellation_reason(),
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        self.store.transition_many(&transitions)?;
+        for id in cancelled_ids {
+            statuses.insert(id.clone(), NodeStatus::Terminal);
+            outcomes.insert(id, StepExecutionOutcome::Cancelled);
+        }
+        Ok(())
     }
 
     fn update_readiness(
@@ -333,6 +446,41 @@ fn execute_with_retry<'a>(
             }
         }
     })
+}
+
+async fn execute_with_retry_store(
+    executor: &mut dyn StoreStepExecutor,
+    store: &mut RunStore,
+    node: &PlanNode,
+    cancellation: CancellationToken,
+) -> StepExecutionOutcome {
+    let retries = match node.payload() {
+        StepPayload::BuiltIn { kind, retry, .. } if kind.is_test() => *retry,
+        StepPayload::BuiltIn { .. } | StepPayload::Exec(_) => 0,
+    };
+    let mut retries_left = retries;
+    loop {
+        let outcome = executor.execute(store, node, cancellation.clone()).await;
+        if outcome != StepExecutionOutcome::TestFailed || retries_left == 0 {
+            return outcome;
+        }
+        retries_left -= 1;
+        if cancellation.is_cancelled() {
+            return StepExecutionOutcome::Cancelled;
+        }
+        let quiescence = executor
+            .quiesce_before_retry(node, cancellation.clone())
+            .await;
+        if cancellation.is_cancelled() {
+            return StepExecutionOutcome::Cancelled;
+        }
+        match quiescence {
+            RetryQuiescence::Clean => {}
+            RetryQuiescence::OwnedResourcesRemain { .. } => {
+                return StepExecutionOutcome::InfraFailed;
+            }
+        }
+    }
 }
 
 async fn next_completed(active: &mut [ActiveExecution<'_>]) -> (usize, StepExecutionOutcome) {

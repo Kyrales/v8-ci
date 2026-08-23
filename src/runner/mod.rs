@@ -4,7 +4,8 @@ mod envelope;
 
 pub use compat::{classify, CommandOutcome, RunnerCommand, UnsupportedContract};
 pub use effective::{
-    AssignedInfobase, EffectiveConfigBuilder, EffectiveConfigError, EffectiveConfigGuard,
+    AssignedCredentials, AssignedInfobase, EffectiveConfigBuilder, EffectiveConfigError,
+    EffectiveConfigGuard,
 };
 
 use crate::config::RedactionSet;

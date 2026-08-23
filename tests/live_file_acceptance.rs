@@ -3,6 +3,8 @@
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use tempfile::TempDir;
 
 const REQUIRED: [&str; 4] = [
     "V8_CI_ACCEPTANCE_EDT_PROJECT",
@@ -22,14 +24,22 @@ fn inputs() -> Option<AcceptanceInputs> {
     let values = REQUIRED
         .iter()
         .map(|name| std::env::var(name).ok())
-        .collect::<Option<Vec<_>>>();
-    let Some(values) = values else {
+        .collect::<Vec<_>>();
+    let configured = values.iter().filter(|value| value.is_some()).count();
+    if configured == 0 {
         eprintln!(
-            "live-1c acceptance skipped: set exactly {} and run the named test with --test-threads=1",
+            "live-1c acceptance skipped: none of {} are set",
             REQUIRED.join(", ")
         );
         return None;
-    };
+    }
+    assert_eq!(
+        configured,
+        REQUIRED.len(),
+        "live-1c acceptance variables must be set all-or-none: {}",
+        REQUIRED.join(", ")
+    );
+    let values = values.into_iter().map(Option::unwrap).collect::<Vec<_>>();
     Some(AcceptanceInputs {
         edt: PathBuf::from(&values[0]),
         xml: PathBuf::from(&values[1]),
@@ -42,18 +52,199 @@ fn inputs() -> Option<AcceptanceInputs> {
 fn edt_prepare_and_full_ci_cleanup_twice() {
     let Some(inputs) = inputs() else { return };
     assert_acceptance_inputs(&inputs);
-    let before = sha256(&inputs.seed);
-    // The executable contour is deliberately opt-in: the named command documented in README
-    // consumes these validated inputs and performs two CLI runs. Keeping setup here read-only
-    // prevents an ordinary all-features gate from mutating the source projects or seed.
-    assert_eq!(before, sha256(&inputs.seed));
+    let seed_before = sha256(&inputs.seed);
+    let source_before = tree_hash(&inputs.edt);
+    let fixture = acceptance_fixture(&inputs, &inputs.edt);
+    run_cli(&fixture, &inputs.image);
+    run_cli(&fixture, &inputs.image);
+    let ids = run_ids(&fixture.temp);
+    assert_eq!(ids.len(), 2, "two CLI runs must have distinct run IDs");
+    assert_eq!(seed_before, sha256(&inputs.seed));
+    assert_eq!(source_before, tree_hash(&inputs.edt));
+    assert_no_database_payloads(&fixture.temp);
+    assert_no_owned_containers(&ids);
 }
 
 #[test]
 fn designer_prepare_uses_same_seed_copy_and_cleans_it() {
     let Some(inputs) = inputs() else { return };
     assert_acceptance_inputs(&inputs);
-    assert_eq!(sha256(&inputs.seed), sha256(&inputs.seed));
+    let seed_before = sha256(&inputs.seed);
+    let source_before = tree_hash(&inputs.xml);
+    let temp = tempfile::tempdir().expect("Designer copy root");
+    let copied = temp.path().join("designer-project");
+    copy_tree(&inputs.xml, &copied);
+    let copied_before = tree_hash(&copied);
+    let fixture = acceptance_fixture_in(temp, &inputs, &copied);
+    run_cli(&fixture, &inputs.image);
+    assert_eq!(seed_before, sha256(&inputs.seed));
+    assert_eq!(source_before, tree_hash(&inputs.xml));
+    assert_eq!(copied_before, tree_hash(&copied));
+    assert_no_database_payloads(&fixture.temp);
+    assert_no_owned_containers(&run_ids(&fixture.temp));
+}
+
+struct AcceptanceFixture {
+    temp: TempDir,
+    config: PathBuf,
+    policy: PathBuf,
+}
+
+fn acceptance_fixture(inputs: &AcceptanceInputs, project: &Path) -> AcceptanceFixture {
+    acceptance_fixture_in(
+        tempfile::tempdir().expect("acceptance root"),
+        inputs,
+        project,
+    )
+}
+
+fn acceptance_fixture_in(
+    temp: TempDir,
+    inputs: &AcceptanceInputs,
+    project: &Path,
+) -> AcceptanceFixture {
+    let project_config = project.join("v8project.yaml");
+    assert!(
+        project_config.is_file(),
+        "project must contain v8project.yaml"
+    );
+    let config = temp.path().join("v8ci.yaml");
+    fs::write(
+        &config,
+        format!(
+            "version: 1\ndefault_pipeline: ci\nproject: '{}'\nexecutor:\n  type: docker\n  image: '{}'\ninfobase:\n  type: file\n  seed: '{}'\n  user: Admin\npipelines:\n  ci:\n    - v8.prepare\n    - v8.test.yaxunit\n    - v8.test.va\n",
+            slash(&project_config),
+            inputs.image.replace('\\', "\\\\").replace('\'', "''"),
+            slash(&inputs.seed),
+        ),
+    )
+    .expect("acceptance config");
+    let policy = temp.path().join("policy.yaml");
+    fs::write(
+        &policy,
+        format!(
+            "mount_roots: ['{}', '{}']\n",
+            slash(project),
+            slash(inputs.seed.parent().expect("seed parent"))
+        ),
+    )
+    .expect("acceptance policy");
+    AcceptanceFixture {
+        temp,
+        config,
+        policy,
+    }
+}
+
+fn run_cli(fixture: &AcceptanceFixture, image: &str) {
+    let status = Command::new(env!("CARGO_BIN_EXE_v8-ci"))
+        .env("V8_CI_IMAGE", image)
+        .args([
+            "--config",
+            fixture.config.to_str().unwrap(),
+            "--policy",
+            fixture.policy.to_str().unwrap(),
+            "run",
+        ])
+        .status()
+        .expect("execute v8-ci acceptance contour");
+    assert!(status.success(), "v8-ci acceptance run failed: {status}");
+}
+
+fn run_ids(temp: &TempDir) -> Vec<String> {
+    fs::read_dir(temp.path().join("build/v8-ci"))
+        .expect("run roots")
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name() != ".leases")
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
+fn assert_no_database_payloads(temp: &TempDir) {
+    fn visit(path: &Path) {
+        for entry in fs::read_dir(path).expect("scan run") {
+            let entry = entry.expect("entry");
+            if entry.file_type().expect("type").is_dir() {
+                visit(&entry.path());
+            } else {
+                assert_ne!(
+                    entry.file_name(),
+                    "1Cv8.1CD",
+                    "database payload leaked: {}",
+                    entry.path().display()
+                );
+            }
+        }
+    }
+    visit(&temp.path().join("build/v8-ci"));
+}
+
+fn assert_no_owned_containers(run_ids: &[String]) {
+    let output = Command::new("docker")
+        .args([
+            "ps",
+            "-a",
+            "--filter",
+            "label=v8-ci.run",
+            "--format",
+            "{{.Labels}}",
+        ])
+        .output()
+        .expect("query Docker cleanup");
+    assert!(output.status.success(), "docker ps failed");
+    let labels = String::from_utf8_lossy(&output.stdout);
+    for run_id in run_ids {
+        assert!(
+            !labels.contains(run_id),
+            "owned container leaked for {run_id}"
+        );
+    }
+}
+
+fn copy_tree(source: &Path, target: &Path) {
+    fs::create_dir_all(target).expect("create target");
+    for entry in fs::read_dir(source).expect("read source") {
+        let entry = entry.expect("source entry");
+        let destination = target.join(entry.file_name());
+        let kind = entry.file_type().expect("source type");
+        assert!(
+            !kind.is_symlink(),
+            "acceptance source must not contain symlinks"
+        );
+        if kind.is_dir() {
+            copy_tree(&entry.path(), &destination);
+        } else {
+            fs::copy(entry.path(), destination).expect("copy source file");
+        }
+    }
+}
+
+fn tree_hash(root: &Path) -> String {
+    let mut files = Vec::new();
+    fn collect(root: &Path, current: &Path, files: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(current).expect("read tree") {
+            let entry = entry.expect("tree entry");
+            if entry.file_type().expect("tree type").is_dir() {
+                collect(root, &entry.path(), files);
+            } else {
+                files.push(entry.path().strip_prefix(root).unwrap().to_path_buf());
+            }
+        }
+    }
+    collect(root, root, &mut files);
+    files.sort();
+    let mut digest = Sha256::new();
+    for relative in files {
+        digest.update(relative.to_string_lossy().as_bytes());
+        digest.update(fs::read(root.join(relative)).expect("tree file"));
+    }
+    format!("{:x}", digest.finalize())
+}
+
+fn slash(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('\\', "/")
+        .replace('\'', "''")
 }
 
 fn assert_acceptance_inputs(inputs: &AcceptanceInputs) {
