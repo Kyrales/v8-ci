@@ -3,6 +3,8 @@ pub mod config;
 pub mod domain;
 pub mod executor;
 pub mod infobase;
+pub mod integrations;
+pub mod metrics;
 pub mod planner;
 pub mod process;
 pub mod run_store;
