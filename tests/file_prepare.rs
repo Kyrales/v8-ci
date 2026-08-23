@@ -109,12 +109,17 @@ async fn prepares_once_and_clones_for_each_test_without_mutating_seed() {
         .await
         .unwrap();
     assert!(file_path(&staged).starts_with(store.root()));
-    let prepared = provider.publish_prepared(&mut store, staged).unwrap();
+    let prepared = provider
+        .publish_prepared(&mut store, staged, CancellationToken::new())
+        .await
+        .unwrap();
     let yax = provider
-        .materialize_for_test(&mut store, &prepared, "yaxunit")
+        .materialize_for_test(&mut store, &prepared, "yaxunit", CancellationToken::new())
+        .await
         .unwrap();
     let va = provider
-        .materialize_for_test(&mut store, &prepared, "va")
+        .materialize_for_test(&mut store, &prepared, "va", CancellationToken::new())
+        .await
         .unwrap();
 
     assert_ne!(prepared_path(&yax), prepared_path(&va));

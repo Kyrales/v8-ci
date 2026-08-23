@@ -1,24 +1,40 @@
 pub mod bsp;
 pub mod designer;
 pub mod file;
+pub mod lock;
+pub mod server;
 
-use crate::config::InfobaseSource;
+use crate::config::{InfobaseSource, SeedLocator};
 use crate::run_store::{DatabasePayload, RunStore, RunStoreError};
 use async_trait::async_trait;
+use std::any::Any;
+use std::fmt::{self, Debug, Formatter};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
-#[derive(Clone, Debug)]
+trait HeldResource: Any + Send + Sync {
+    fn as_any(&self) -> &dyn Any;
+}
+
+impl<T: Any + Send + Sync> HeldResource for T {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+#[derive(Clone)]
 pub struct ResourceLease {
     payloads: Arc<[DatabasePayload]>,
+    held: Option<Arc<dyn HeldResource>>,
 }
 
 impl ResourceLease {
     pub fn new(payloads: Vec<DatabasePayload>) -> Self {
         Self {
             payloads: payloads.into(),
+            held: None,
         }
     }
 
@@ -29,7 +45,31 @@ impl ResourceLease {
     pub fn with(&self, payload: DatabasePayload) -> Self {
         let mut payloads = self.payloads.to_vec();
         payloads.push(payload);
-        Self::new(payloads)
+        Self {
+            payloads: payloads.into(),
+            held: self.held.clone(),
+        }
+    }
+
+    pub(crate) fn holding<T: Send + Sync + 'static>(resource: T) -> Self {
+        Self {
+            payloads: Arc::new([]),
+            held: Some(Arc::new(resource)),
+        }
+    }
+
+    pub(crate) fn held<T: 'static>(&self) -> Option<&T> {
+        self.held.as_deref()?.as_any().downcast_ref()
+    }
+}
+
+impl Debug for ResourceLease {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ResourceLease")
+            .field("payloads", &self.payloads)
+            .field("holds_external_resource", &self.held.is_some())
+            .finish()
     }
 }
 
@@ -56,12 +96,24 @@ impl FileInfobase {
 #[derive(Clone, Debug)]
 pub struct ServerInfobase {
     reference: String,
+    database_name: String,
+    snapshot: Option<SeedLocator>,
     lease: ResourceLease,
 }
 
 impl ServerInfobase {
-    pub fn placeholder(reference: String, lease: ResourceLease) -> Self {
-        Self { reference, lease }
+    pub fn new(
+        reference: String,
+        database_name: String,
+        snapshot: Option<SeedLocator>,
+        lease: ResourceLease,
+    ) -> Self {
+        Self {
+            reference,
+            database_name,
+            snapshot,
+            lease,
+        }
     }
 
     pub fn reference(&self) -> &str {
@@ -70,6 +122,14 @@ impl ServerInfobase {
 
     pub fn lease(&self) -> &ResourceLease {
         &self.lease
+    }
+
+    pub fn database_name(&self) -> &str {
+        &self.database_name
+    }
+
+    pub fn snapshot(&self) -> Option<&SeedLocator> {
+        self.snapshot.as_ref()
     }
 }
 
@@ -94,17 +154,19 @@ pub trait InfobaseProvider: Send + Sync {
         cancellation: CancellationToken,
     ) -> Result<StagedInfobase, InfobaseError>;
 
-    fn publish_prepared(
+    async fn publish_prepared(
         &self,
         store: &mut RunStore,
         staged: StagedInfobase,
+        cancellation: CancellationToken,
     ) -> Result<PreparedInfobase, InfobaseError>;
 
-    fn materialize_for_test(
+    async fn materialize_for_test(
         &self,
         store: &mut RunStore,
         prepared: &PreparedInfobase,
         identity: &str,
+        cancellation: CancellationToken,
     ) -> Result<PreparedInfobase, InfobaseError>;
 }
 
@@ -124,4 +186,6 @@ pub enum InfobaseError {
     WrongProvider,
     #[error("invalid test identity: {identity}")]
     InvalidTestIdentity { identity: String },
+    #[error("server provider failed: {message}")]
+    Server { message: String },
 }

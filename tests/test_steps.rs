@@ -235,19 +235,21 @@ impl InfobaseProvider for FakeProvider {
         unreachable!("not used")
     }
 
-    fn publish_prepared(
+    async fn publish_prepared(
         &self,
         _: &mut RunStore,
         _: StagedInfobase,
+        _: CancellationToken,
     ) -> Result<PreparedInfobase, InfobaseError> {
         unreachable!("not used")
     }
 
-    fn materialize_for_test(
+    async fn materialize_for_test(
         &self,
         store: &mut RunStore,
         prepared: &PreparedInfobase,
         identity: &str,
+        _: CancellationToken,
     ) -> Result<PreparedInfobase, InfobaseError> {
         self.identities
             .lock()

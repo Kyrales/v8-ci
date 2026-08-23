@@ -1,0 +1,679 @@
+use async_trait::async_trait;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs;
+use std::path::Path;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
+use v8_ci::config::{
+    Credentials, DatabaseAssignments, HostPolicy, InfobaseSource, LocalExecutorConfig, LockConfig,
+    LockMode, RedactionSet, SecretString, SeedLocator,
+};
+use v8_ci::executor::{ExecutorContext, ExecutorLayout, LocalExecutor};
+use v8_ci::infobase::lock::{self, DatabaseLockKey, LockOwner};
+use v8_ci::infobase::server::{
+    RefProbe, ServerOperationError, ServerOperations, ServerProvider, ServerProviderConfig,
+    ServerProviderError,
+};
+use v8_ci::infobase::{InfobaseProvider, PreparedInfobase};
+use v8_ci::process::{
+    CapturedOutput, ProcessError, ProcessOutput, ProcessPort, ProcessRequest, ProcessStatus,
+};
+use v8_ci::run_store::RunStore;
+use v8_ci::steps::test::{TestOutcome, TestRequest, TestStep, TestStepExecutor};
+
+#[derive(Default)]
+struct FakeServer {
+    trace: Mutex<Vec<String>>,
+    protected: Mutex<bool>,
+    probe_reference: Mutex<Option<String>>,
+    sessions: Mutex<VecDeque<usize>>,
+    fail_once: Mutex<Option<String>>,
+    cancel_on: Mutex<Option<String>>,
+}
+
+#[async_trait]
+impl ServerOperations for FakeServer {
+    fn lifecycle_event(&self, event: &'static str) {
+        self.push(event);
+    }
+
+    async fn probe_ref(
+        &self,
+        reference: &str,
+        cancellation: CancellationToken,
+    ) -> Result<RefProbe, ServerOperationError> {
+        self.action("probe-ref", &cancellation)?;
+        Ok(RefProbe {
+            reference: self
+                .probe_reference
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| reference.to_owned()),
+            protected: *self.protected.lock().unwrap(),
+        })
+    }
+
+    async fn deny_sessions(
+        &self,
+        _reference: &str,
+        _cancellation: CancellationToken,
+    ) -> Result<(), ServerOperationError> {
+        self.action("deny-sessions", &_cancellation)?;
+        Ok(())
+    }
+
+    async fn terminate_sessions(
+        &self,
+        _reference: &str,
+        _cancellation: CancellationToken,
+    ) -> Result<(), ServerOperationError> {
+        self.action("terminate", &_cancellation)?;
+        Ok(())
+    }
+
+    async fn active_sessions(
+        &self,
+        _reference: &str,
+        _cancellation: CancellationToken,
+    ) -> Result<usize, ServerOperationError> {
+        self.action("verify", &_cancellation)?;
+        Ok(self.sessions.lock().unwrap().pop_front().unwrap_or(0))
+    }
+
+    async fn allow_sessions(&self, _reference: &str) -> Result<(), ServerOperationError> {
+        self.action("allow-sessions", &CancellationToken::new())?;
+        Ok(())
+    }
+
+    async fn restore(
+        &self,
+        _reference: &str,
+        _dump: &SeedLocator,
+        _cancellation: CancellationToken,
+    ) -> Result<(), ServerOperationError> {
+        self.action("restore", &_cancellation)?;
+        Ok(())
+    }
+
+    async fn dump(
+        &self,
+        _reference: &str,
+        destination: &Path,
+        _cancellation: CancellationToken,
+    ) -> Result<(), ServerOperationError> {
+        self.action("dump", &_cancellation)?;
+        fs::create_dir_all(destination.parent().unwrap()).unwrap();
+        fs::write(destination, b"prepared dump").unwrap();
+        Ok(())
+    }
+}
+
+impl FakeServer {
+    fn push(&self, value: &str) {
+        self.trace.lock().unwrap().push(value.to_owned());
+    }
+
+    fn trace(&self) -> Vec<String> {
+        self.trace.lock().unwrap().clone()
+    }
+
+    fn action(
+        &self,
+        value: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<(), ServerOperationError> {
+        self.push(value);
+        if self.cancel_on.lock().unwrap().as_deref() == Some(value) {
+            cancellation.cancel();
+        }
+        let mut fail = self.fail_once.lock().unwrap();
+        if fail.as_deref() == Some(value) {
+            fail.take();
+            return Err(ServerOperationError::Failed {
+                message: format!("injected {value} failure"),
+            });
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn lock_key_is_normalized_and_collision_safe() {
+    let first = DatabaseLockKey::new(" HOST.Example:1545 ", "ci/prepare").unwrap();
+    let normalized = DatabaseLockKey::new("host.example:1545", "ci/prepare").unwrap();
+    let collision = DatabaseLockKey::new("host.example:1545/ci", "prepare").unwrap();
+
+    assert_eq!(first, normalized);
+    assert_ne!(first, collision);
+    assert!(first
+        .file_name()
+        .chars()
+        .all(|value| value.is_ascii_hexdigit()));
+}
+
+#[tokio::test]
+async fn server_prepare_is_locked_quiesced_dumped_and_consumers_are_isolated() {
+    let temp = tempfile::tempdir().unwrap();
+    let lock_root = temp.path().join("locks");
+    fs::create_dir_all(&lock_root).unwrap();
+    let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+    let seed = temp.path().join("seed.dt");
+    fs::write(&seed, b"seed").unwrap();
+    let operations = Arc::new(FakeServer::default());
+    let provider = ServerProvider::new(config(&lock_root), operations.clone()).unwrap();
+
+    let staged = provider
+        .stage(
+            &mut store,
+            &InfobaseSource::DumpDt(SeedLocator::Host(seed)),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    operations.push("build");
+    operations.push("migrate");
+    let prepared = provider
+        .publish_prepared(&mut store, staged, CancellationToken::new())
+        .await
+        .unwrap();
+    let yax = provider
+        .materialize_for_test(
+            &mut store,
+            &prepared,
+            "yaxunit/attempt-1",
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        server_ref(&prepared),
+        "Srvr=host.example:1545;Ref=ci_prepare"
+    );
+    assert_eq!(server_ref(&yax), "Srvr=host.example:1545;Ref=ci_yaxunit");
+    assert_eq!(
+        operations.trace(),
+        [
+            "lock",
+            "probe-ref",
+            "deny-sessions",
+            "terminate",
+            "verify",
+            "restore",
+            "allow-sessions",
+            "build",
+            "migrate",
+            "deny-sessions",
+            "terminate",
+            "verify",
+            "dump",
+            "allow-sessions",
+            "lock",
+            "probe-ref",
+            "deny-sessions",
+            "terminate",
+            "verify",
+            "restore",
+            "allow-sessions",
+        ]
+    );
+    assert!(store.root().join("prepared/prepared.dt").is_file());
+    drop(yax);
+    drop(prepared);
+    assert_eq!(&operations.trace()[21..], ["unlock", "unlock"]);
+}
+
+#[test]
+fn validation_rejects_assignment_collision_and_unverified_shared_locking() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("locks");
+    fs::create_dir_all(&root).unwrap();
+    let operations = Arc::new(FakeServer::default());
+
+    let mut collision = config(&root);
+    collision.assignments.va = collision.assignments.yaxunit.clone();
+    assert!(matches!(
+        ServerProvider::new(collision, operations.clone()),
+        Err(ServerProviderError::AssignmentCollision)
+    ));
+
+    let mut unattested = config(&root);
+    unattested.shared_lock_semantics_attested = false;
+    assert!(matches!(
+        ServerProvider::new(unattested, operations),
+        Err(ServerProviderError::UnverifiedSharedSemantics)
+    ));
+}
+
+#[tokio::test]
+async fn local_lock_mode_is_single_host_and_uses_run_diagnostics_root() {
+    let temp = tempfile::tempdir().unwrap();
+    let configured = temp.path().join("must-not-be-used");
+    let mut local = config(&temp.path().join("unused-shared-root"));
+    local.locks.mode = LockMode::Local;
+    local.locks.root = configured.clone();
+    local.shared_lock_semantics_attested = false;
+    local.policy.approved_shared_lock_roots.clear();
+    let operations = Arc::new(FakeServer::default());
+    let provider = ServerProvider::new(local, operations).unwrap();
+    let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+    let seed = temp.path().join("seed.dt");
+    fs::write(&seed, b"seed").unwrap();
+    let staged = provider
+        .restore_prepare(
+            &mut store,
+            &InfobaseSource::DumpDt(SeedLocator::Host(seed)),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    assert!(store.root().join("diagnostics/server-locks").is_dir());
+    assert!(!configured.exists());
+    drop(staged);
+}
+
+#[test]
+fn database_lock_excludes_a_competing_owner_until_release() {
+    let temp = tempfile::tempdir().unwrap();
+    let key = DatabaseLockKey::new("host:1545", "ci_prepare").unwrap();
+    let first = lock::acquire(
+        temp.path(),
+        &key,
+        &LockOwner {
+            run_id: "one".to_owned(),
+            host: "host-a".to_owned(),
+        },
+        Duration::from_millis(20),
+    )
+    .unwrap();
+    let owner: serde_json::Value = serde_json::from_slice(
+        &fs::read(temp.path().join(format!("{}.owner.json", key.file_name()))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(owner["run_id"], "one");
+    assert_eq!(owner["host"], "host-a");
+    assert!(owner["pid"].as_u64().is_some());
+    assert!(owner["timestamp"].as_u64().is_some());
+    assert!(matches!(
+        lock::acquire(
+            temp.path(),
+            &key,
+            &LockOwner {
+                run_id: "two".to_owned(),
+                host: "host-b".to_owned(),
+            },
+            Duration::from_millis(20),
+        ),
+        Err(lock::LockError::Timeout { .. })
+    ));
+    drop(first);
+    assert!(lock::acquire(
+        temp.path(),
+        &key,
+        &LockOwner {
+            run_id: "two".to_owned(),
+            host: "host-b".to_owned(),
+        },
+        Duration::from_millis(20),
+    )
+    .is_ok());
+}
+
+#[test]
+fn database_lock_is_exclusive_across_processes() {
+    let temp = tempfile::tempdir().unwrap();
+    let ready = temp.path().join("ready");
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "database_lock_child_helper", "--nocapture"])
+        .env("V8_CI_LOCK_TEST_ROOT", temp.path())
+        .env("V8_CI_LOCK_TEST_READY", &ready)
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    while !ready.is_file() && started.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(ready.is_file(), "child did not acquire lock");
+    let key = DatabaseLockKey::new("host:1545", "cross-process").unwrap();
+    assert!(matches!(
+        lock::acquire(
+            temp.path(),
+            &key,
+            &LockOwner {
+                run_id: "parent".to_owned(),
+                host: "parent".to_owned(),
+            },
+            Duration::from_millis(30),
+        ),
+        Err(lock::LockError::Timeout { .. })
+    ));
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn database_lock_child_helper() {
+    let Some(root) = std::env::var_os("V8_CI_LOCK_TEST_ROOT") else {
+        return;
+    };
+    let ready = PathBuf::from(std::env::var_os("V8_CI_LOCK_TEST_READY").unwrap());
+    let key = DatabaseLockKey::new("host:1545", "cross-process").unwrap();
+    let _lease = lock::acquire(
+        Path::new(&root),
+        &key,
+        &LockOwner {
+            run_id: "child".to_owned(),
+            host: "child".to_owned(),
+        },
+        Duration::from_millis(100),
+    )
+    .unwrap();
+    fs::write(ready, b"ready").unwrap();
+    std::thread::sleep(Duration::from_millis(250));
+}
+
+#[tokio::test]
+async fn protected_and_missing_refs_are_typed_prerequisite_failures() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("locks");
+    fs::create_dir_all(&root).unwrap();
+    let seed = temp.path().join("seed.dt");
+    fs::write(&seed, b"seed").unwrap();
+    let source = InfobaseSource::DumpDt(SeedLocator::Host(seed));
+
+    let protected = Arc::new(FakeServer::default());
+    *protected.protected.lock().unwrap() = true;
+    let provider = ServerProvider::new(config(&root), protected).unwrap();
+    let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+    assert!(matches!(
+        provider
+            .restore_prepare(&mut store, &source, CancellationToken::new())
+            .await,
+        Err(ServerProviderError::ClusterAuthRequired)
+    ));
+
+    let missing = Arc::new(FakeServer::default());
+    *missing.probe_reference.lock().unwrap() = Some("different-ref".to_owned());
+    let mut authenticated = config(&root);
+    authenticated.cluster_auth = Some(Credentials {
+        user: "cluster-admin".to_owned(),
+        password: SecretString::new("secret"),
+    });
+    let provider = ServerProvider::new(authenticated, missing).unwrap();
+    assert!(matches!(
+        provider
+            .restore_prepare(&mut store, &source, CancellationToken::new())
+            .await,
+        Err(ServerProviderError::MissingRef(_))
+    ));
+
+    let protected = Arc::new(FakeServer::default());
+    *protected.protected.lock().unwrap() = true;
+    let mut authenticated = config(&root);
+    authenticated.cluster_auth = Some(Credentials {
+        user: "cluster-admin".to_owned(),
+        password: SecretString::new("secret"),
+    });
+    let provider = ServerProvider::new(authenticated, protected).unwrap();
+    assert!(provider
+        .restore_prepare(&mut store, &source, CancellationToken::new())
+        .await
+        .is_ok());
+}
+
+#[tokio::test]
+async fn restore_stale_dump_activity_and_cancellation_leave_dirty_and_allow_sessions() {
+    for failure in ["restore", "stale-restore", "dump", "pre-dump", "cancel"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("locks");
+        fs::create_dir_all(&root).unwrap();
+        let seed = temp.path().join("seed.dt");
+        fs::write(&seed, b"seed").unwrap();
+        let source = InfobaseSource::DumpDt(SeedLocator::Host(seed));
+        let operations = Arc::new(FakeServer::default());
+        match failure {
+            "restore" => *operations.fail_once.lock().unwrap() = Some("restore".to_owned()),
+            "stale-restore" => operations.sessions.lock().unwrap().push_back(1),
+            "dump" => *operations.fail_once.lock().unwrap() = Some("dump".to_owned()),
+            "pre-dump" => operations.sessions.lock().unwrap().extend([0, 1]),
+            "cancel" => *operations.cancel_on.lock().unwrap() = Some("deny-sessions".to_owned()),
+            _ => unreachable!(),
+        }
+        let provider = ServerProvider::new(config(&root), operations.clone()).unwrap();
+        let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+        let staged = provider
+            .restore_prepare(&mut store, &source, CancellationToken::new())
+            .await;
+        let failed = if matches!(failure, "dump" | "pre-dump") {
+            match staged {
+                Ok(staged) => provider
+                    .snapshot_prepared(&mut store, staged, CancellationToken::new())
+                    .await
+                    .is_err(),
+                Err(_) => false,
+            }
+        } else {
+            staged.is_err()
+        };
+        assert!(failed, "{failure} must fail");
+        let key = DatabaseLockKey::new("host.example:1545", "ci_prepare").unwrap();
+        assert!(root.join(format!("{}.dirty", key.file_name())).is_file());
+        let trace = operations.trace();
+        if trace.contains(&"deny-sessions".to_owned()) {
+            assert!(trace.contains(&"allow-sessions".to_owned()));
+        }
+        assert!(!store.root().join("prepared/prepared.dt").exists());
+    }
+}
+
+#[tokio::test]
+async fn successful_consumer_restore_recovers_and_clears_a_dirty_marker() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("locks");
+    fs::create_dir_all(&root).unwrap();
+    let seed = temp.path().join("seed.dt");
+    fs::write(&seed, b"seed").unwrap();
+    let operations = Arc::new(FakeServer::default());
+    let provider = ServerProvider::new(config(&root), operations.clone()).unwrap();
+    let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+    let staged = provider
+        .restore_prepare(
+            &mut store,
+            &InfobaseSource::DumpDt(SeedLocator::Host(seed)),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let prepared = provider
+        .snapshot_prepared(&mut store, staged, CancellationToken::new())
+        .await
+        .unwrap();
+    *operations.fail_once.lock().unwrap() = Some("restore".to_owned());
+    assert!(provider
+        .restore_consumer(
+            &mut store,
+            &prepared,
+            "yaxunit/attempt-1",
+            CancellationToken::new(),
+        )
+        .await
+        .is_err());
+    let key = DatabaseLockKey::new("host.example:1545", "ci_yaxunit").unwrap();
+    let marker = root.join(format!("{}.dirty", key.file_name()));
+    assert!(marker.is_file());
+    let restored = provider
+        .restore_consumer(
+            &mut store,
+            &prepared,
+            "yaxunit/attempt-2",
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(!marker.exists());
+    drop(restored);
+}
+
+#[tokio::test]
+async fn common_test_executor_runs_yaxunit_on_a_prepared_server_infobase() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("locks");
+    let project = temp.path().join("project");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&project).unwrap();
+    fs::write(
+        project.join("v8project.yaml"),
+        "basePath: .\nworkPath: old\ninfobase:\n  connection: File=old\n",
+    )
+    .unwrap();
+    let seed = temp.path().join("seed.dt");
+    fs::write(&seed, b"seed").unwrap();
+    let operations = Arc::new(FakeServer::default());
+    let provider = ServerProvider::new(config(&root), operations).unwrap();
+    let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+    let staged = provider
+        .restore_prepare(
+            &mut store,
+            &InfobaseSource::DumpDt(SeedLocator::Host(seed)),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let prepared = provider
+        .snapshot_prepared(&mut store, staged, CancellationToken::new())
+        .await
+        .unwrap();
+    let runner = temp.path().join("v8-runner.exe");
+    fs::write(&runner, []).unwrap();
+    let port = FakeProcess::new();
+    let context = ExecutorContext::Local(
+        LocalExecutor::prepare(
+            LocalExecutorConfig {
+                env: BTreeMap::new(),
+            },
+            HostPolicy {
+                allowed_env: BTreeSet::new(),
+                mount_roots: vec![project.clone()],
+                trusted_endpoint_origins: BTreeSet::new(),
+                trusted_pipeline: false,
+                approved_shared_lock_roots: BTreeSet::new(),
+            },
+            ExecutorLayout {
+                project_root: project.clone(),
+                run_root: store.root().to_path_buf(),
+                docker_executable: runner.clone(),
+                runner_executable: runner,
+                run_id: "run-1".to_owned(),
+            },
+            &port,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap(),
+    );
+
+    let result = TestStepExecutor::new(&provider, &context, RedactionSet::default())
+        .execute(
+            &mut store,
+            TestRequest {
+                id: "yaxunit",
+                attempt: 1,
+                step: TestStep::Yaxunit,
+                prepared: &prepared,
+                primary_config: project.join("v8project.yaml"),
+                allure_directory: None,
+            },
+            CancellationToken::new(),
+        )
+        .await;
+
+    assert_eq!(result.outcome, TestOutcome::Succeeded);
+    let PreparedInfobase::Server(materialized) = result.materialized.unwrap() else {
+        panic!("server expected")
+    };
+    assert_eq!(materialized.database_name(), "ci_yaxunit");
+}
+
+struct FakeProcess {
+    results: Mutex<VecDeque<Result<ProcessOutput, ProcessError>>>,
+}
+
+impl FakeProcess {
+    fn new() -> Self {
+        Self {
+            results: Mutex::new(VecDeque::from([
+                Ok(output(include_str!("fixtures/runner/version-ok.json"))),
+                Ok(output(include_str!("fixtures/runner/test-ok.json"))),
+            ])),
+        }
+    }
+}
+
+#[async_trait]
+impl ProcessPort for FakeProcess {
+    async fn run(
+        &self,
+        request: ProcessRequest,
+        _cancellation: CancellationToken,
+    ) -> Result<ProcessOutput, ProcessError> {
+        let args = request
+            .args
+            .iter()
+            .map(|value| value.to_string_lossy())
+            .collect::<Vec<_>>();
+        if let Some(index) = args.iter().position(|value| value == "--junit-output") {
+            fs::write(PathBuf::from(args[index + 1].as_ref()), b"<testsuites/>").unwrap();
+        }
+        self.results.lock().unwrap().pop_front().unwrap()
+    }
+}
+
+fn output(stdout: &str) -> ProcessOutput {
+    ProcessOutput {
+        status: ProcessStatus::Exited(0),
+        stdout: CapturedOutput {
+            text: stdout.to_owned(),
+            truncated: false,
+        },
+        stderr: CapturedOutput::default(),
+        duration: Duration::from_millis(1),
+    }
+}
+
+fn config(lock_root: &Path) -> ServerProviderConfig {
+    ServerProviderConfig {
+        cluster_endpoint: "host.example:1545".to_owned(),
+        assignments: DatabaseAssignments {
+            prepare: "ci_prepare".to_owned(),
+            yaxunit: "ci_yaxunit".to_owned(),
+            va: "ci_va".to_owned(),
+        },
+        locks: LockConfig {
+            mode: LockMode::Shared,
+            root: lock_root.to_path_buf(),
+            timeout: Duration::from_millis(100),
+        },
+        policy: HostPolicy {
+            allowed_env: BTreeSet::new(),
+            mount_roots: Vec::new(),
+            trusted_endpoint_origins: BTreeSet::new(),
+            trusted_pipeline: false,
+            approved_shared_lock_roots: BTreeSet::from([lock_root.to_path_buf()]),
+        },
+        shared_lock_semantics_attested: true,
+        cluster_auth: None,
+        run_id: "run-1".to_owned(),
+        host: "test-host".to_owned(),
+    }
+}
+
+fn server_ref(value: &PreparedInfobase) -> &str {
+    match value {
+        PreparedInfobase::Server(server) => server.reference(),
+        PreparedInfobase::File(_) => panic!("server expected"),
+    }
+}

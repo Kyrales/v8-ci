@@ -107,7 +107,8 @@ impl<'provider, 'operations> PrepareStep<'provider, 'operations> {
         }
         ensure_active(&cancellation)?;
         self.provider
-            .publish_prepared(store, staged)
+            .publish_prepared(store, staged, cancellation)
+            .await
             .map_err(PrepareError::from)
     }
 }
