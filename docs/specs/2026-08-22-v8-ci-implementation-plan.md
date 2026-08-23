@@ -971,15 +971,15 @@ git commit -m "ci: migrate SPPR pipelines to v8-ci"
 
 ### Обязательные проверки v8-ci
 
-- [ ] `cargo test --all-targets` — все unit/contract/E2E tests проходят.
-- [ ] `cargo fmt --check` — форматирование чистое.
-- [ ] `cargo clippy --all-targets -- -D warnings` — предупреждений нет.
+- [x] `cargo test --all-targets` — все unit/contract/E2E tests проходят.
+- [x] `cargo fmt --check` — форматирование чистое.
+- [x] `cargo clippy --all-targets -- -D warnings` — предупреждений нет.
 - [ ] `cargo audit` — нет известных уязвимостей; release CI/tooling использует заранее закреплённый `cargo-audit 0.21.2`, без ad-hoc установки в host environment.
-- [ ] `v8-ci validate`, `plan ci` и fake/file `run ci` прошли; `Disabled`/`DryRun` integrations не сделали HTTP request и сохранили evidence.
+- [x] `v8-ci validate`, `plan ci` и fake/file `run ci` прошли; `Disabled`/`DryRun` integrations не сделали HTTP request и сохранили evidence.
 - [ ] Два последовательных live file run используют разные `<run-id>`, создают базы только под `build/v8-ci/<run-id>` и после успеха не оставляют `1Cv8.1CD`, `.dt` или `ibcmd-data`.
 - [ ] SHA-256 `F:\1C\Projects\v8-ci\build\ib\1Cv8.1CD` до и после EDT/Designer acceptance совпадает; effective configs содержат `Admin` и не содержат password.
 - [ ] Designer `v8.prepare` прошёл на `F:\1C\Projects\RT_VT\sppr_xml` без изменения его исходников.
-- [ ] В артефактах и логах отсутствуют значения всех test secrets из `RedactionSet`.
+- [x] В артефактах и логах отсутствуют значения всех test secrets из `RedactionSet`.
 - [ ] Windows, Linux GNU и Linux musl release archives запускают `v8-ci --help`; SHA-256 проверяются.
 
 ### Только отдельно авторизованные server/SPPR migration checks
