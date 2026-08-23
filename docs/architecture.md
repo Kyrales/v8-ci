@@ -51,10 +51,12 @@
 
 ```mermaid
 flowchart TD
-    CLI[cli + lib: composition root] --> CFG[config]
+    CLI[cli + lib: composition root] --> CMP[composition]
+    CLI --> CFG[config]
     CLI --> PLN[planner]
     CLI --> SCH[scheduler]
-    CLI --> EXE[executor]
+    CMP --> EXE[executor]
+    CMP --> STEP[steps]
     SCH --> DOM[domain]
     PLN --> DOM
     EXE --> PROC[process port]
@@ -70,11 +72,13 @@ flowchart TD
 
 Роли модулей:
 
-- `cli` и `lib` — публичные команды, загрузка политики и композиция зависимостей;
+- `cli` и `lib` — публичные команды, загрузка политики и верхнеуровневый lifecycle;
+- `composition` — сборка runtime-сервисов и диспетчеризация узлов плана;
 - `config` — сырые и разрешённые DTO, интерполяция, статическая и runtime-проверка;
 - `domain` — идентификаторы шагов, DAG, зависимости, состояния и exit codes;
 - `planner` — чистое преобразование pipeline в стабильный `Plan`;
-- `scheduler` — единственный владелец переходов состояний и конкурентного запуска;
+- `scheduler` — единственный владелец переходов состояний, с параллельным и
+  последовательным режимами исполнения;
 - `process` — executor-независимый порт процесса и системная реализация;
 - `executor` — локальная/Docker-среда, отображение путей и реализация `RuntimeProbe`;
 - `runner` — эффективная конфигурация `v8-runner`, envelope и таблица совместимости;
@@ -118,26 +122,46 @@ sequenceDiagram
     participant Q as Scheduler
     participant E as Executor/process
     C->>S: create + reconcile, write plan
-    C->>P: stage/publish prepared infobase
-    C->>Q: run(plan)
+    C->>P: compose executor/provider/services
+    C->>Q: run_serial(plan, StoreStepExecutor)
     loop готовые узлы
         Q->>S: Pending → Ready → Running
-        Q->>E: execute(cancellation)
-        E-->>Q: typed outcome
+        Q->>P: execute(store, node, cancellation)
+        P->>E: runner/tool/HTTP operation
+        E-->>P: typed outcome
+        P-->>Q: step outcome
         Q->>S: terminal state
     end
     C->>S: results, cleanup, finish(exit)
 ```
 
-В текущем публичном CLI этот поток подключён как минимальный файловый MVP:
-host-scoped `.1CD`/`.dt` копируется в run root, тестовые копии удаляются, runner
-вызывается через executor, итог и режимы публикации пишутся в `results`. Серверный
-runtime и image-scoped seed из `run` пока возвращают инфраструктурную ошибку;
-готовые `InfobaseProvider`, `RunnerClient`, специализированные шаги и реальные
-HTTP-публикаторы проверены отдельно, но ещё не собраны composition root в единый
-production flow. Встроенные `prepare`, `report.publish` и `notify.send` в этом MVP
-также являются упрощёнными узлами. Это текущий интеграционный разрыв, а не свойство
-целевой модели.
+Публичный `run` создаёт `ExecutorContext`, выполняет runtime validation, строит план
+и передаёт его вместе с `PipelineStepExecutor` в `Scheduler::run_serial`.
+`PipelineStepExecutor` — stateful composition service: он хранит prepared и
+materialized базы, номера попыток, тестовые артефакты и построенный `.cf`, а каждый
+узел диспетчеризует в реальную реализацию шага:
+
+- `v8.prepare` выбирает `FileInfobaseProvider` для file-профиля либо
+  `ServerProvider` для server-профиля, затем запускает `PrepareStep`; build проходит
+  через `RunnerClient`, migration — через runner/executor, `prepare.after` — через
+  `ExecStep`;
+- `v8.test.yaxunit` и `v8.test.va` материализуют назначенную базу и выполняются
+  `TestStepExecutor`/`RunnerClient` с effective config и сохранением артефактов;
+- произвольный `exec` проходит через confined `ExecStep`;
+- `v8.make.cf` выбирает Designer builder для Designer sources и `ibcmd` для EDT,
+  сохраняет проверенный CF artifact;
+- `report.publish`, `release.publish` и `notify.send` создают соответственно
+  `AllurePublisher`, `GitFlicPublisher` и `TelegramNotifier` и вызывают
+  `PublishStep` в разрешённом режиме.
+
+File provider получает scope `Local` или `Docker` из выбранного executor. Empty seed
+инициализируется локальной операцией, host dump восстанавливается Designer adapter,
+а image-scoped `.1CD` копируется внутри Docker-команды. Server provider собирается с
+назначениями баз, lock policy, owner metadata и runtime-операциями `rac`/Designer.
+Runtime validation использует тот же executor для версии runner и image path, а для
+server ref — фактический `rac` probe. E2E-тесты публичного CLI покрывают local file,
+Docker image seed, server operations, runner diagnostics, exec/CF и все три dry-run
+publication adapters.
 
 ## 5. Конфигурация и `HostPolicy`
 
@@ -187,11 +211,25 @@ Scheduler владеет автоматом:
 `Pending → Ready → Running → Succeeded | TestFailed | InfraFailed | Cancelled | Skipped`.
 
 Каждый переход сначала проверяется и сохраняется `RunStore`. Готовые узлы выбираются
-детерминированно, одновременно выполняется не больше заданного лимита. Retry теста
-происходит только после `quiesce_before_retry`, то есть после подтверждения, что
-предыдущая попытка перестала владеть процессами/ресурсами. При отмене scheduler
-отменяет дочерние токены, дожидается активных задач и одним сохранением переводит
-оставшиеся узлы в `Cancelled`.
+детерминированно по ordinal и identity. Универсальный `Scheduler::run` принимает
+потокобезопасный `StepExecutor`, соблюдает `max_parallel`, выдаёт каждой активной
+задаче дочерний token, а при отмене гасит и дожидается весь активный набор. Этот API
+остаётся доступным для независимых, не владеющих общим mutable state исполнителей.
+
+Публичный CLI использует `Scheduler::run_serial` и `StoreStepExecutor`. Такой
+executor получает `&mut RunStore` и сам является изменяемым: prepare должен передать
+prepared lease тестам, тесты накапливают attempts/materialized bases и report
+artifacts, а make передаёт CF в release. Последовательный запуск делает ownership и
+порядок атомарной регистрации этих ресурсов однозначными без внутреннего mutex или
+копирования state. Это осознанный composition boundary, а не ограничение DAG:
+readiness, dependency semantics, terminal fan-in, start order и классификация исхода
+в обоих режимах общие.
+
+Retry теста происходит только после `quiesce_before_retry`, то есть после
+подтверждения, что предыдущая попытка перестала владеть процессами/ресурсами. В
+параллельном режиме scheduler отменяет дочерние токены и дожидается активных задач;
+в serial mode текущий вызов получает cancellation, после его возврата оставшиеся
+нетерминальные узлы одним сохранением переходят в `Cancelled`.
 
 Итоговая классификация имеет приоритет: отмена — `130`, инфраструктура — `3`,
 ошибка конфигурации — `2`, тесты — `1`, успех — `0`. `Skipped` сам по себе не
@@ -322,9 +360,15 @@ redirect запрещён, сетевые ошибки не раскрывают
 Неоднозначный upload GitFlic не повторяется в той же попытке: следующий вызов сначала
 сверяет удалённое состояние. Уведомление Telegram — типизированный best-effort
 исход (`Sent`, `Rejected`, `Oversized`, `Cancelled`, `Deadline`), поэтому его отказ
-не должен менять уже установленный результат тестов. В текущем CLI реальные adapters
-ещё не подключены: `publication-evidence.json` доказывает выбранные режимы, но не
-является подтверждением удалённой публикации.
+не должен менять уже установленный результат тестов.
+
+Composition root создаёт реальные adapters только при достижении соответствующего
+узла. Report передаёт Allure список зарегистрированных тестовых артефактов. Release
+требует ранее построенный CF и непустой tag из `V8_CI_RELEASE_TAG` или
+`CI_COMMIT_TAG`; отсутствие любого из них — infrastructure outcome. Notification
+формирует итог запуска и остаётся best-effort. В `DryRun` каждый adapter пишет своё
+evidence (`allure-dry-run.json`, `gitflic-dry-run.json`,
+`telegram-dry-run.json`) без HTTP; E2E публичного CLI проверяет этот dispatch.
 
 ## 12. Инварианты и расширение
 
@@ -363,11 +407,20 @@ HTTP-серверы. Он проверяет контракты и отсутс�
 совместимость с конкретной установленной 1С, реальным кластером, Docker daemon,
 Allure, GitFlic или Telegram.
 
-**Opt-in live/SPPR gates не выполнялись.** Тесты с feature `live-1c` только
-валидируют явно переданные EDT/XML-проекты, seed и image и намеренно пропускаются без
-набора переменных `V8_CI_ACCEPTANCE_*`; текущий тестовый код не запускает полный
-внешний контур. Поэтому live prepare, два последовательных реальных прогона,
-неизменность seed после реальной 1С-операции, серверные блокировки на целевой shared
-FS и публикация в SPPR/внешние сервисы остаются отдельными приёмочными воротами.
-Также до завершения composition root нельзя считать библиотечные server/image/live
-компоненты end-to-end возможностями публичной команды `run`.
+Opt-in harness с feature `live-1c` теперь запускает скомпилированный публичный CLI,
+а не только проверяет входные hash. Четыре переменные `V8_CI_ACCEPTANCE_*` имеют
+all-or-none семантику: без всех переменных тесты пропускаются, частичная настройка
+является ошибкой. Для EDT harness дважды запускает Docker file-профиль с одним seed,
+YAxUnit и VA и требует два разных run ID. Для Designer исходный проект сначала
+копируется во временный contour, после чего выполняется такой же prepare/test flow.
+Оба сценария сравнивают SHA-256 seed и tree hash исходников, проверяют отсутствие
+`1Cv8.1CD` во всех run roots и отсутствие оставшихся Docker containers с label
+соответствующих run ID.
+
+**Этот opt-in live harness не выполнялся против production image в данной сессии.**
+Поэтому фактическая совместимость с конкретной версией 1С/Docker image всё ещё
+требует отдельного разрешённого запуска. Внешние SPPR actions, изменения или удаления
+в SPPR repository, реальная server acceptance с кластером/СУБД и shared lock FS, а
+также `Live`-публикации в Allure, GitFlic и Telegram остаются отдельными воротами с
+явной авторизацией, clean-tree/rollback evidence и доступными секретами. Обычные
+E2E с фейками доказывают composition и dispatch, но не заменяют эти внешние проверки.
