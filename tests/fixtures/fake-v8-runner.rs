@@ -1,10 +1,26 @@
 use std::env;
+use std::io::Write;
 
 fn main() {
     const SCENARIO: &str = "__SCENARIO__";
     const SENTINEL: &str = __SENTINEL__;
     let args = env::args().skip(1).collect::<Vec<_>>();
-    let _ = std::fs::write(SENTINEL, args.join(" "));
+    let mut trace = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(SENTINEL)
+        .expect("open trace");
+    writeln!(trace, "{}", args.join(" ")).expect("write trace");
+    if let Some(position) = args.iter().position(|arg| arg == "--config") {
+        let effective = std::fs::read_to_string(&args[position + 1]).unwrap_or_default();
+        writeln!(
+            trace,
+            "effective-user-admin={};effective-password={}",
+            effective.contains("user: Admin"),
+            effective.contains("password:")
+        )
+        .expect("write effective trace");
+    }
     if args.iter().any(|arg| arg == "version") {
         if SCENARIO == "hang" {
             std::thread::sleep(std::time::Duration::from_secs(30));
@@ -14,11 +30,40 @@ fn main() {
         );
         return;
     }
-    let step = args.last().map(String::as_str).unwrap_or_default();
-    let code = match (SCENARIO, step) {
-        ("partial", "v8.test.yaxunit") => 1,
-        ("infra", _) => 3,
-        _ => 0,
-    };
-    std::process::exit(code);
+    if SCENARIO == "infra" {
+        std::process::exit(3);
+    }
+    if args == ["exec-probe"] {
+        return;
+    }
+    if args.iter().any(|arg| arg == "build") {
+        println!("{{\"ok\":true,\"command\":\"build\",\"duration_ms\":1,\"data\":{{\"ok\":true,\"steps\":[{{\"source_set\":\"main\",\"mode\":\"full\",\"ok\":true,\"message\":null,\"duration_ms\":1}}],\"duration_ms\":1}},\"warnings\":[],\"steps\":[]}}");
+        return;
+    }
+    if args.iter().any(|arg| arg == "test") {
+        if let Some(position) = args.iter().position(|arg| arg == "--junit-output") {
+            std::fs::write(&args[position + 1], "<testsuites/>").expect("write junit");
+        }
+        let yaxunit = args.iter().any(|arg| arg == "yaxunit");
+        if SCENARIO == "partial" && yaxunit {
+            println!("{{\"ok\":false,\"command\":\"test\",\"duration_ms\":1,\"data\":{{\"ok\":false,\"target\":\"all\",\"mode\":\"compact\",\"error_kind\":\"test_failures\",\"diagnostics\":[\"tests failed\"],\"retained_paths\":null,\"report\":null,\"execution\":{{\"status\":\"failed\",\"errors\":[{{\"code\":\"test_failures\",\"message\":\"tests failed\",\"details\":[],\"artifact\":null,\"retryable\":false}}],\"diagnostics\":[],\"payload\":null}}}},\"warnings\":[],\"steps\":[],\"error\":{{\"code\":\"test_failures\",\"kind\":\"test\",\"message\":\"tests failed\"}}}}");
+            std::process::exit(1);
+        }
+        println!("{{\"ok\":true,\"command\":\"test\",\"duration_ms\":1,\"data\":{{\"ok\":true,\"target\":\"all\",\"mode\":\"compact\",\"error_kind\":null,\"diagnostics\":[],\"retained_paths\":null,\"report\":null,\"execution\":{{\"status\":\"succeeded\",\"errors\":[],\"diagnostics\":[],\"payload\":null}}}},\"warnings\":[],\"steps\":[]}}");
+        return;
+    }
+    if args.iter().any(|arg| arg == "make") {
+        let output = args
+            .iter()
+            .position(|arg| arg == "--output")
+            .map(|position| &args[position + 1])
+            .expect("make output");
+        if let Some(parent) = std::path::Path::new(output).parent() {
+            std::fs::create_dir_all(parent).expect("make parent");
+        }
+        std::fs::write(output, b"configuration").expect("make artifact");
+        println!("{{\"ok\":true,\"command\":\"make\",\"duration_ms\":1,\"data\":{{\"ok\":true,\"mode\":\"configuration_cf\",\"source_set\":\"main\",\"output_path\":\"release.cf\",\"duration_ms\":1,\"execution\":{{\"status\":\"succeeded\",\"errors\":[],\"diagnostics\":[],\"payload\":null}}}},\"warnings\":[],\"steps\":[]}}");
+        return;
+    }
+    std::process::exit(3);
 }

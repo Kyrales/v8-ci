@@ -40,13 +40,16 @@ pub trait SeedOperations: Send + Sync {
     ) -> Result<(), String>;
 }
 
-pub struct FileInfobaseProvider {
+pub struct FileInfobaseProvider<'operations> {
     scope: FileExecutionScope,
-    operations: Arc<dyn SeedOperations>,
+    operations: Arc<dyn SeedOperations + 'operations>,
 }
 
-impl FileInfobaseProvider {
-    pub fn new(scope: FileExecutionScope, operations: Arc<dyn SeedOperations>) -> Self {
+impl<'operations> FileInfobaseProvider<'operations> {
+    pub fn new(
+        scope: FileExecutionScope,
+        operations: Arc<dyn SeedOperations + 'operations>,
+    ) -> Self {
         Self { scope, operations }
     }
 
@@ -60,7 +63,7 @@ impl FileInfobaseProvider {
 }
 
 #[async_trait]
-impl InfobaseProvider for FileInfobaseProvider {
+impl InfobaseProvider for FileInfobaseProvider<'_> {
     async fn stage(
         &self,
         store: &mut RunStore,

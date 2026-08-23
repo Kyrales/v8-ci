@@ -17,10 +17,17 @@ pub enum AssignedInfobase {
     },
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AssignedCredentials {
+    pub user: String,
+    pub password: Option<String>,
+}
+
 pub struct EffectiveConfigBuilder {
     primary: PathBuf,
     step_root: PathBuf,
     assigned: AssignedInfobase,
+    credentials: Option<AssignedCredentials>,
 }
 
 impl EffectiveConfigBuilder {
@@ -33,7 +40,13 @@ impl EffectiveConfigBuilder {
             primary: primary.into(),
             step_root: step_root.into(),
             assigned,
+            credentials: None,
         }
+    }
+
+    pub fn with_credentials(mut self, credentials: AssignedCredentials) -> Self {
+        self.credentials = Some(credentials);
+        self
     }
 
     pub fn build_with_mapper(
@@ -107,6 +120,26 @@ impl EffectiveConfigBuilder {
                     &["infobase", "connection"],
                     Value::String(format!("File={mapped}")),
                 )?;
+            }
+        }
+        if let Some(credentials) = self.credentials {
+            set(
+                &mut config,
+                &["infobase", "user"],
+                Value::String(credentials.user),
+            )?;
+            if let Some(password) = credentials.password {
+                set(
+                    &mut config,
+                    &["infobase", "password"],
+                    Value::String(password),
+                )?;
+            } else if let Some(infobase) = config
+                .as_mapping_mut()
+                .and_then(|mapping| mapping.get_mut("infobase"))
+                .and_then(Value::as_mapping_mut)
+            {
+                infobase.remove("password");
             }
         }
 

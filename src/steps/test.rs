@@ -2,7 +2,9 @@ use crate::config::RedactionSet;
 use crate::executor::ExecutorContext;
 use crate::infobase::{InfobaseError, InfobaseProvider, PreparedInfobase};
 use crate::run_store::{ArtifactDestination, ArtifactMetadata, RunStore};
-use crate::runner::{AssignedInfobase, CommandOutcome, EffectiveConfigBuilder, RunnerClient};
+use crate::runner::{
+    AssignedCredentials, AssignedInfobase, CommandOutcome, EffectiveConfigBuilder, RunnerClient,
+};
 use crate::scheduler::StepExecutionOutcome;
 use std::ffi::OsString;
 use std::fs;
@@ -58,6 +60,7 @@ pub struct TestRequest<'prepared> {
     pub prepared: &'prepared PreparedInfobase,
     pub primary_config: PathBuf,
     pub allure_directory: Option<PathBuf>,
+    pub credentials: Option<AssignedCredentials>,
 }
 
 #[derive(Debug)]
@@ -122,20 +125,22 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
             };
         }
         let assigned = assignment(&materialized);
-        let config =
-            match EffectiveConfigBuilder::for_step(request.primary_config, &attempt_root, assigned)
-                .build(self.executor)
-            {
-                Ok(config) => config,
-                Err(_) => {
-                    return TestResult {
-                        outcome: TestOutcome::InfraFailed,
-                        attempt_root,
-                        artifacts: Vec::new(),
-                        materialized: Some(materialized),
-                    }
+        let mut builder =
+            EffectiveConfigBuilder::for_step(request.primary_config, &attempt_root, assigned);
+        if let Some(credentials) = request.credentials {
+            builder = builder.with_credentials(credentials);
+        }
+        let config = match builder.build(self.executor) {
+            Ok(config) => config,
+            Err(_) => {
+                return TestResult {
+                    outcome: TestOutcome::InfraFailed,
+                    attempt_root,
+                    artifacts: Vec::new(),
+                    materialized: Some(materialized),
                 }
-            };
+            }
+        };
         let diagnostic_step = format!("{}/attempt-{}", request.id, request.attempt);
         let junit = attempt_root.join("junit.xml");
         let runner_outcome = {

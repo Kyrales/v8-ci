@@ -16,7 +16,7 @@ pub struct PrepareRequest {
     pub source: InfobaseSource,
     pub source_set: SourceSet,
     pub effective_config: Utf8PathBuf,
-    pub close_epf: Utf8PathBuf,
+    pub close_epf: Option<Utf8PathBuf>,
     pub executor_step_root: Utf8PathBuf,
     pub host_step_root: PathBuf,
     pub migration_timeout: Duration,
@@ -28,6 +28,7 @@ pub struct PrepareRequest {
 pub trait PrepareOperations: Send + Sync {
     async fn build(
         &self,
+        store: &mut RunStore,
         staged: &StagedInfobase,
         cancellation: CancellationToken,
     ) -> Result<CommandOutcome, PrepareError>;
@@ -75,25 +76,30 @@ impl<'provider, 'operations> PrepareStep<'provider, 'operations> {
             .await?;
         require_success(
             "build",
-            self.operations.build(&staged, cancellation.clone()).await?,
+            self.operations
+                .build(store, &staged, cancellation.clone())
+                .await?,
         )?;
         ensure_active(&cancellation)?;
-        let argv = migration_argv(request)?;
-        require_success(
-            "migration external_epf_wait",
-            self.operations.migrate(&argv, cancellation.clone()).await?,
-        )?;
-        if bsp == BspMode::Bsp {
-            let marker = request.host_step_root.join("result.exit");
-            let contents = fs::read(&marker).map_err(|source| PrepareError::MigrationMarker {
-                path: marker.clone(),
-                message: source.to_string(),
-            })?;
-            if contents != b"0" {
-                return Err(PrepareError::MigrationMarker {
-                    path: marker,
-                    message: "expected exact marker content 0".to_owned(),
-                });
+        if request.close_epf.is_some() {
+            let argv = migration_argv(request)?;
+            require_success(
+                "migration external_epf_wait",
+                self.operations.migrate(&argv, cancellation.clone()).await?,
+            )?;
+            if bsp == BspMode::Bsp {
+                let marker = request.host_step_root.join("result.exit");
+                let contents =
+                    fs::read(&marker).map_err(|source| PrepareError::MigrationMarker {
+                        path: marker.clone(),
+                        message: source.to_string(),
+                    })?;
+                if contents != b"0" {
+                    return Err(PrepareError::MigrationMarker {
+                        path: marker,
+                        message: "expected exact marker content 0".to_owned(),
+                    });
+                }
             }
         }
         for spec in &request.after {
@@ -134,7 +140,11 @@ pub fn migration_argv(request: &PrepareRequest) -> Result<Vec<OsString>, Prepare
         "--c".to_owned(),
         format!("ЗапуститьОбновлениеИнформационнойБазы;ЗавершитьРаботуСистемы;exitCodePath={step}/result.exit"),
         "--execute".to_owned(),
-        request.close_epf.to_string(),
+        request
+            .close_epf
+            .as_ref()
+            .ok_or(PrepareError::MissingMigrationExecutable)?
+            .to_string(),
         "--output".to_owned(),
         format!("{step}/platform.out.log"),
         "--stderr-output".to_owned(),
@@ -183,6 +193,8 @@ pub enum PrepareError {
     },
     #[error("invalid migration wait timeout")]
     InvalidMigrationTimeout,
+    #[error("migration executable is not configured")]
+    MissingMigrationExecutable,
     #[error("invalid BSP migration marker {path}: {message}")]
     MigrationMarker { path: PathBuf, message: String },
     #[error("operation was cancelled")]

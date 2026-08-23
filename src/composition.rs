@@ -1,0 +1,1002 @@
+use crate::config::{
+    ConfigError, ExecutorConfig, InfobaseConfig, InfobaseSource, ResolvedConfig, RuntimeProbe,
+    RuntimeVersion, SeedLocator, ServerInfobaseConfig, StepKind,
+};
+use crate::domain::{PlanNode, StepPayload};
+use crate::executor::{ExecutionId, ExecutorCommand, ExecutorContext};
+use crate::infobase::bsp::{SourceFormat, SourceSet};
+use crate::infobase::designer::DesignerAdapter;
+use crate::infobase::file::{FileExecutionScope, FileInfobaseProvider, SeedOperations};
+use crate::infobase::server::{
+    RefProbe, ServerOperationError, ServerOperations, ServerProvider, ServerProviderConfig,
+};
+use crate::infobase::{InfobaseProvider, PreparedInfobase, StagedInfobase};
+use crate::integrations::allure::AllurePublisher;
+use crate::integrations::gitflic::GitFlicPublisher;
+use crate::integrations::telegram::TelegramNotifier;
+use crate::integrations::{NotificationRequest, ReleaseRequest, ReportRequest};
+use crate::process::{
+    ProcessError, ProcessPort, ProcessRequest, ProcessSensitivity, ProcessStatus, SystemProcessPort,
+};
+use crate::run_store::{ArtifactMetadata, RunStore};
+use crate::runner::{
+    AssignedCredentials, AssignedInfobase, CommandOutcome, EffectiveConfigBuilder, RunnerClient,
+};
+use crate::scheduler::{StepExecutionOutcome, StoreStepExecutor};
+use crate::steps::exec::ExecStep;
+use crate::steps::make_cf::{CfArtifact, CfBuilder, MakeCfStep, ProjectMatrix};
+use crate::steps::prepare::{PrepareError, PrepareOperations, PrepareRequest, PrepareStep};
+use crate::steps::publish::{PublishInput, PublishStep};
+use crate::steps::test::{TestRequest, TestStep, TestStepExecutor};
+use async_trait::async_trait;
+use camino::Utf8PathBuf;
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use thiserror::Error;
+use tokio_util::sync::CancellationToken;
+
+pub(crate) struct PipelineStepExecutor<'config, 'executor, 'context> {
+    config: &'config ResolvedConfig,
+    executor: &'executor ExecutorContext<'context>,
+    provider: Box<dyn InfobaseProvider + 'executor>,
+    prepared: Option<PreparedInfobase>,
+    materialized: Vec<PreparedInfobase>,
+    attempts: BTreeMap<String, u32>,
+    test_artifacts: Vec<ArtifactMetadata>,
+    cf_artifact: Option<CfArtifact>,
+}
+
+impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'context> {
+    pub(crate) fn new(
+        config: &'config ResolvedConfig,
+        executor: &'executor ExecutorContext<'context>,
+        run_id: String,
+    ) -> Result<Self, CompositionError> {
+        let scope = match config.executor {
+            ExecutorConfig::Local(_) => FileExecutionScope::Local,
+            ExecutorConfig::Docker(_) => FileExecutionScope::Docker,
+        };
+        let operations = Arc::new(RuntimeSeedOperations {
+            executor,
+            designer: executable("V8_CI_DESIGNER", "1cv8"),
+            project_root: project_root(config),
+            redactions: config.redactions.clone(),
+        });
+        let provider: Box<dyn InfobaseProvider + 'executor> = match &config.infobase {
+            InfobaseConfig::File(_) => Box::new(FileInfobaseProvider::new(scope, operations)),
+            InfobaseConfig::Server(server) => {
+                let operations = Arc::new(RuntimeServerOperations::new(
+                    project_root(config),
+                    config.redactions.clone(),
+                ));
+                Box::new(
+                    ServerProvider::new(
+                        ServerProviderConfig {
+                            cluster_endpoint: server.server.clone(),
+                            assignments: server.databases.clone(),
+                            locks: server.locks.clone(),
+                            policy: config.policy.clone(),
+                            shared_lock_semantics_attested: true,
+                            cluster_auth: server.cluster_auth.clone(),
+                            run_id,
+                            host: host_name(),
+                        },
+                        operations,
+                    )
+                    .map_err(|error| CompositionError::Server(error.to_string()))?,
+                )
+            }
+        };
+        Ok(Self {
+            config,
+            executor,
+            provider,
+            prepared: None,
+            materialized: Vec::new(),
+            attempts: BTreeMap::new(),
+            test_artifacts: Vec::new(),
+            cf_artifact: None,
+        })
+    }
+
+    async fn prepare(
+        &mut self,
+        store: &mut RunStore,
+        cancellation: CancellationToken,
+    ) -> StepExecutionOutcome {
+        let root = store.root().join("steps/v8-prepare");
+        if std::fs::create_dir_all(&root).is_err() {
+            return StepExecutionOutcome::InfraFailed;
+        }
+        let mapped_root = match self.executor.map_path(&root) {
+            Ok(path) => path,
+            Err(_) => return StepExecutionOutcome::InfraFailed,
+        };
+        let mapped_config = match self.executor.map_path(&self.config.project) {
+            Ok(path) => path,
+            Err(_) => return StepExecutionOutcome::InfraFailed,
+        };
+        let close_epf = match self.config.prepare.migration.close_epf.as_ref() {
+            Some(SeedLocator::Host(path)) => self.executor.map_path(path).ok(),
+            Some(SeedLocator::Image(path)) => Some(path.clone()),
+            None => None,
+        };
+        let source = source(self.config);
+        let operations = RuntimePrepareOperations {
+            executor: self.executor,
+            primary: self.config.project.clone(),
+            step_root: root.clone(),
+            assigned: Mutex::new(None),
+            redactions: self.config.redactions.clone(),
+            project_root: project_root(self.config),
+            credentials: credentials(self.config),
+        };
+        let request = PrepareRequest {
+            source: source.clone(),
+            source_set: SourceSet::configuration(
+                project_root(self.config),
+                source_format(self.config),
+            ),
+            effective_config: mapped_config,
+            close_epf,
+            executor_step_root: mapped_root,
+            host_step_root: root,
+            migration_timeout: self.config.prepare.migration.timeout,
+            use_hw_licenses: self.config.prepare.migration.use_hw_licenses,
+            after: self.config.prepare.after.clone(),
+        };
+        match PrepareStep::new(&*self.provider, &operations)
+            .execute(store, &request, cancellation)
+            .await
+        {
+            Ok(prepared) => {
+                self.prepared = Some(prepared);
+                StepExecutionOutcome::Succeeded
+            }
+            Err(PrepareError::Cancelled) => StepExecutionOutcome::Cancelled,
+            Err(_) => StepExecutionOutcome::InfraFailed,
+        }
+    }
+
+    async fn test(
+        &mut self,
+        store: &mut RunStore,
+        id: &str,
+        step: TestStep,
+        cancellation: CancellationToken,
+    ) -> StepExecutionOutcome {
+        let Some(prepared) = self.prepared.as_ref() else {
+            return StepExecutionOutcome::InfraFailed;
+        };
+        let safe_id = match (&self.config.infobase, step) {
+            (InfobaseConfig::Server(_), TestStep::Yaxunit) => "yaxunit".to_owned(),
+            (InfobaseConfig::Server(_), TestStep::Vanessa) => "va".to_owned(),
+            (InfobaseConfig::File(_), _) => id.replace('.', "-"),
+        };
+        let attempt = self.attempts.entry(safe_id.clone()).or_default();
+        *attempt += 1;
+        let result = TestStepExecutor::new(
+            &*self.provider,
+            self.executor,
+            self.config.redactions.clone(),
+        )
+        .execute(
+            store,
+            TestRequest {
+                id: &safe_id,
+                attempt: *attempt,
+                step,
+                prepared,
+                primary_config: self.config.project.clone(),
+                allure_directory: None,
+                credentials: Some(credentials(self.config)),
+            },
+            cancellation,
+        )
+        .await;
+        self.test_artifacts.extend(result.artifacts.iter().cloned());
+        if let Some(materialized) = result.materialized {
+            self.materialized.push(materialized);
+        }
+        result.outcome.into()
+    }
+
+    async fn make_cf(
+        &mut self,
+        store: &mut RunStore,
+        cancellation: CancellationToken,
+    ) -> StepExecutionOutcome {
+        let Some(prepared) = self.prepared.as_ref() else {
+            return StepExecutionOutcome::InfraFailed;
+        };
+        let config = match EffectiveConfigBuilder::for_step(
+            self.config.project.clone(),
+            store.root().join("steps/v8-make-cf"),
+            prepared_assignment(prepared),
+        )
+        .with_credentials(credentials(self.config))
+        .build(self.executor)
+        {
+            Ok(config) => config,
+            Err(_) => return StepExecutionOutcome::InfraFailed,
+        };
+        let matrix = match source_format(self.config) {
+            SourceFormat::Designer => ProjectMatrix::designer(CfBuilder::Designer),
+            SourceFormat::Edt => ProjectMatrix::edt(CfBuilder::Ibcmd),
+        };
+        match MakeCfStep::new(
+            self.executor,
+            executable("V8_CI_IBCMD", "ibcmd"),
+            self.config.redactions.clone(),
+        )
+        .execute(store, matrix, config, cancellation)
+        .await
+        {
+            Ok(artifact) => {
+                self.cf_artifact = Some(artifact);
+                StepExecutionOutcome::Succeeded
+            }
+            Err(_) => StepExecutionOutcome::InfraFailed,
+        }
+    }
+
+    async fn report(
+        &mut self,
+        store: &mut RunStore,
+        cancellation: CancellationToken,
+    ) -> StepExecutionOutcome {
+        let Some(config) = &self.config.allure else {
+            return StepExecutionOutcome::Succeeded;
+        };
+        let publisher = match AllurePublisher::new(
+            config.service_url.clone(),
+            config.project_id.clone(),
+            config.locks.root.clone(),
+            config.request_timeout,
+            config.locks.timeout,
+        ) {
+            Ok(publisher) => publisher,
+            Err(_) => return StepExecutionOutcome::InfraFailed,
+        };
+        let request = ReportRequest {
+            results_root: store.root().to_path_buf(),
+            results: self
+                .test_artifacts
+                .iter()
+                .map(|artifact| store.root().join(&artifact.relative_path))
+                .collect(),
+            evidence_root: store.root().join("results/evidence"),
+        };
+        PublishStep::Report(Box::new(publisher))
+            .execute(
+                PublishInput::Report {
+                    request,
+                    required: true,
+                },
+                config.publish_mode,
+                cancellation,
+                tokio::time::Instant::now() + config.request_timeout,
+            )
+            .await
+            .command
+            .into()
+    }
+
+    async fn release(
+        &mut self,
+        store: &mut RunStore,
+        cancellation: CancellationToken,
+    ) -> StepExecutionOutcome {
+        let Some(config) = &self.config.gitflic else {
+            return StepExecutionOutcome::Succeeded;
+        };
+        let Some(artifact) = self.cf_artifact.as_ref() else {
+            return StepExecutionOutcome::InfraFailed;
+        };
+        let tag =
+            match std::env::var("V8_CI_RELEASE_TAG").or_else(|_| std::env::var("CI_COMMIT_TAG")) {
+                Ok(tag) if !tag.trim().is_empty() => tag,
+                _ => return StepExecutionOutcome::InfraFailed,
+            };
+        let publisher = match GitFlicPublisher::new(
+            config.api_url.clone(),
+            config.project.clone(),
+            config.token.expose_secret().to_owned(),
+            config.connect_timeout,
+        ) {
+            Ok(publisher) => publisher,
+            Err(_) => return StepExecutionOutcome::InfraFailed,
+        };
+        let request = ReleaseRequest {
+            run_root: store.root().to_path_buf(),
+            artifact_path: store.root().join(&artifact.metadata.relative_path),
+            artifact: artifact.metadata.clone(),
+            tag: tag.clone(),
+            title: tag,
+            evidence_root: store.root().join("results/evidence"),
+        };
+        PublishStep::Release(Box::new(publisher))
+            .execute(
+                PublishInput::Release {
+                    request,
+                    required: true,
+                },
+                config.publish_mode,
+                cancellation,
+                tokio::time::Instant::now() + config.request_timeout,
+            )
+            .await
+            .command
+            .into()
+    }
+
+    async fn notify(
+        &mut self,
+        store: &mut RunStore,
+        cancellation: CancellationToken,
+    ) -> StepExecutionOutcome {
+        let Some(config) = &self.config.telegram else {
+            return StepExecutionOutcome::Succeeded;
+        };
+        let notifier = match TelegramNotifier::new(
+            config.api_url.clone(),
+            config.chat_id.clone(),
+            config.token.expose_secret().to_owned(),
+            self.config.redactions.clone(),
+            config.request_timeout,
+            8 * 1024 * 1024,
+        ) {
+            Ok(notifier) => notifier,
+            Err(_) => return StepExecutionOutcome::Succeeded,
+        };
+        PublishStep::Notify(Box::new(notifier))
+            .execute(
+                PublishInput::Notify(NotificationRequest {
+                    summary: format!("v8-ci run {} completed", run_id(store)),
+                    diagnostics_archive: None,
+                    evidence_root: store.root().join("results/evidence"),
+                }),
+                config.publish_mode,
+                cancellation,
+                tokio::time::Instant::now() + config.request_timeout,
+            )
+            .await
+            .command
+            .into()
+    }
+}
+
+#[async_trait]
+impl StoreStepExecutor for PipelineStepExecutor<'_, '_, '_> {
+    async fn execute(
+        &mut self,
+        store: &mut RunStore,
+        node: &PlanNode,
+        cancellation: CancellationToken,
+    ) -> StepExecutionOutcome {
+        if cancellation.is_cancelled() {
+            return StepExecutionOutcome::Cancelled;
+        }
+        match node.payload() {
+            StepPayload::Exec(spec) => map_command(
+                ExecStep::new(
+                    self.executor,
+                    project_root(self.config),
+                    self.config.redactions.clone(),
+                )
+                .execute(spec, cancellation)
+                .await,
+            ),
+            StepPayload::BuiltIn { kind, .. } => match kind {
+                StepKind::Prepare => self.prepare(store, cancellation).await,
+                StepKind::Yaxunit => {
+                    self.test(store, node.id().as_str(), TestStep::Yaxunit, cancellation)
+                        .await
+                }
+                StepKind::Va => {
+                    self.test(store, node.id().as_str(), TestStep::Vanessa, cancellation)
+                        .await
+                }
+                StepKind::ReportPublish => self.report(store, cancellation).await,
+                StepKind::MakeCf => self.make_cf(store, cancellation).await,
+                StepKind::ReleasePublish => self.release(store, cancellation).await,
+                StepKind::NotifySend => self.notify(store, cancellation).await,
+            },
+        }
+    }
+}
+
+struct RuntimeSeedOperations<'executor, 'context> {
+    executor: &'executor ExecutorContext<'context>,
+    designer: PathBuf,
+    project_root: PathBuf,
+    redactions: crate::config::RedactionSet,
+}
+
+#[async_trait]
+impl SeedOperations for RuntimeSeedOperations<'_, '_> {
+    async fn initialize_empty(
+        &self,
+        target: &Path,
+        cancellation: CancellationToken,
+    ) -> Result<(), String> {
+        if cancellation.is_cancelled() {
+            return Err("cancelled".into());
+        }
+        std::fs::write(target, []).map_err(|error| error.to_string())
+    }
+
+    async fn restore_dump(
+        &self,
+        source: &SeedLocator,
+        target: &Path,
+        cancellation: CancellationToken,
+    ) -> Result<(), String> {
+        DesignerAdapter::new(
+            self.executor,
+            self.designer.clone(),
+            self.project_root.clone(),
+            Duration::from_secs(600),
+            self.redactions.clone(),
+        )
+        .restore(source, target.parent().unwrap_or(target), cancellation)
+        .await
+        .map_err(|error| error.to_string())
+    }
+
+    async fn copy_image_onecd(
+        &self,
+        source: &Utf8PathBuf,
+        target: &Path,
+        cancellation: CancellationToken,
+    ) -> Result<(), String> {
+        let target = self
+            .executor
+            .map_path(target)
+            .map_err(|error| error.to_string())?;
+        let output = self
+            .executor
+            .run(
+                ExecutorCommand {
+                    executable: executable("V8_CI_IMAGE_COPY", "cp"),
+                    args: vec![source.as_str().into(), target.as_str().into()],
+                    cwd: self.project_root.clone(),
+                    env: BTreeMap::new(),
+                    timeout: Duration::from_secs(300),
+                    sensitivity: ProcessSensitivity::normal(self.redactions.clone()),
+                    id: ExecutionId::new("prepare-image-seed", 0),
+                },
+                cancellation,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        if output.status == ProcessStatus::Exited(0) {
+            Ok(())
+        } else {
+            Err(format!("image seed copy failed: {:?}", output.status))
+        }
+    }
+}
+
+struct RuntimePrepareOperations<'executor, 'context> {
+    executor: &'executor ExecutorContext<'context>,
+    primary: PathBuf,
+    step_root: PathBuf,
+    assigned: Mutex<Option<AssignedInfobase>>,
+    redactions: crate::config::RedactionSet,
+    project_root: PathBuf,
+    credentials: AssignedCredentials,
+}
+
+#[async_trait]
+impl PrepareOperations for RuntimePrepareOperations<'_, '_> {
+    async fn build(
+        &self,
+        store: &mut RunStore,
+        staged: &StagedInfobase,
+        cancellation: CancellationToken,
+    ) -> Result<CommandOutcome, PrepareError> {
+        let assigned = staged_assignment(staged);
+        *self.assigned.lock().map_err(|_| PrepareError::Cancelled)? = Some(assigned.clone());
+        let config = EffectiveConfigBuilder::for_step(
+            self.primary.clone(),
+            self.step_root.join("build"),
+            assigned,
+        )
+        .with_credentials(self.credentials.clone())
+        .build(self.executor)
+        .map_err(|_| PrepareError::OperationFailed {
+            operation: "effective config",
+            outcome: CommandOutcome::InfraFailed,
+        })?;
+        RunnerClient::new(self.executor, store, self.redactions.clone())
+            .build("v8-prepare/build", config, cancellation)
+            .await
+            .map_err(|_| PrepareError::OperationFailed {
+                operation: "runner build",
+                outcome: CommandOutcome::InfraFailed,
+            })
+    }
+
+    async fn migrate(
+        &self,
+        argv: &[OsString],
+        cancellation: CancellationToken,
+    ) -> Result<CommandOutcome, PrepareError> {
+        let assigned = self
+            .assigned
+            .lock()
+            .map_err(|_| PrepareError::Cancelled)?
+            .clone()
+            .ok_or(PrepareError::OperationFailed {
+                operation: "missing staged assignment",
+                outcome: CommandOutcome::InfraFailed,
+            })?;
+        let config = EffectiveConfigBuilder::for_step(
+            self.primary.clone(),
+            self.step_root.join("migration"),
+            assigned,
+        )
+        .with_credentials(self.credentials.clone())
+        .build(self.executor)
+        .map_err(|_| PrepareError::OperationFailed {
+            operation: "migration effective config",
+            outcome: CommandOutcome::InfraFailed,
+        })?;
+        let mapped =
+            self.executor
+                .map_path(config.path())
+                .map_err(|_| PrepareError::OperationFailed {
+                    operation: "map migration config",
+                    outcome: CommandOutcome::InfraFailed,
+                })?;
+        let mut args = argv.get(1..).unwrap_or_default().to_vec();
+        if args.len() > 1 {
+            args[1] = mapped.as_str().into();
+        }
+        let executable = self
+            .executor
+            .identity()
+            .executable
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("v8-runner"));
+        let output = self
+            .executor
+            .run(
+                ExecutorCommand {
+                    executable,
+                    args,
+                    cwd: self.project_root.clone(),
+                    env: BTreeMap::new(),
+                    timeout: Duration::from_secs(600),
+                    sensitivity: ProcessSensitivity::sensitive(self.redactions.clone()),
+                    id: ExecutionId::new("v8-prepare-migration", 0),
+                },
+                cancellation,
+            )
+            .await;
+        Ok(process_outcome(output))
+    }
+
+    async fn run_after(
+        &self,
+        spec: &crate::config::ExecSpec,
+        cancellation: CancellationToken,
+    ) -> Result<CommandOutcome, PrepareError> {
+        ExecStep::new(
+            self.executor,
+            self.project_root.clone(),
+            self.redactions.clone(),
+        )
+        .execute(spec, cancellation)
+        .await
+        .map_err(|_| PrepareError::OperationFailed {
+            operation: "prepare.after",
+            outcome: CommandOutcome::InfraFailed,
+        })
+    }
+}
+
+fn source(config: &ResolvedConfig) -> InfobaseSource {
+    match &config.infobase {
+        InfobaseConfig::File(file) => file.seed.clone(),
+        InfobaseConfig::Server(server) => server.seed.clone(),
+    }
+}
+
+fn credentials(config: &ResolvedConfig) -> AssignedCredentials {
+    match &config.infobase {
+        InfobaseConfig::File(file) => AssignedCredentials {
+            user: file.user.clone().unwrap_or_default(),
+            password: file
+                .password
+                .as_ref()
+                .map(|password| password.expose_secret().to_owned()),
+        },
+        InfobaseConfig::Server(server) => AssignedCredentials {
+            user: server.user.clone(),
+            password: server
+                .password
+                .as_ref()
+                .map(|password| password.expose_secret().to_owned()),
+        },
+    }
+}
+
+fn staged_assignment(staged: &StagedInfobase) -> AssignedInfobase {
+    match staged {
+        StagedInfobase::File(file) => AssignedInfobase::File {
+            database: file.database().to_path_buf(),
+        },
+        StagedInfobase::Server(server) => AssignedInfobase::Server {
+            connection: server.reference().to_owned(),
+            database_name: server.database_name().to_owned(),
+        },
+    }
+}
+
+fn prepared_assignment(prepared: &PreparedInfobase) -> AssignedInfobase {
+    match prepared {
+        PreparedInfobase::File(file) => AssignedInfobase::File {
+            database: file.database().to_path_buf(),
+        },
+        PreparedInfobase::Server(server) => AssignedInfobase::Server {
+            connection: server.reference().to_owned(),
+            database_name: server.database_name().to_owned(),
+        },
+    }
+}
+
+fn project_root(config: &ResolvedConfig) -> PathBuf {
+    config
+        .project
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf()
+}
+
+fn source_format(config: &ResolvedConfig) -> SourceFormat {
+    let root = project_root(config);
+    if root.join("Configuration.xml").is_file() || root.join("CommonModules").is_dir() {
+        SourceFormat::Designer
+    } else {
+        SourceFormat::Edt
+    }
+}
+
+fn executable(variable: &str, fallback: &str) -> PathBuf {
+    std::env::var_os(variable)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(fallback))
+}
+
+fn process_outcome(
+    result: Result<crate::process::ProcessOutput, crate::executor::ExecutorError>,
+) -> CommandOutcome {
+    match result {
+        Ok(output) if output.status == ProcessStatus::Exited(0) => CommandOutcome::Succeeded,
+        Err(crate::executor::ExecutorError::Process(ProcessError::Cancelled)) => {
+            CommandOutcome::Cancelled
+        }
+        Ok(_) | Err(_) => CommandOutcome::InfraFailed,
+    }
+}
+
+fn map_command<E>(result: Result<CommandOutcome, E>) -> StepExecutionOutcome {
+    match result {
+        Ok(CommandOutcome::Succeeded) => StepExecutionOutcome::Succeeded,
+        Ok(CommandOutcome::TestFailed) => StepExecutionOutcome::TestFailed,
+        Ok(CommandOutcome::InfraFailed) | Err(_) => StepExecutionOutcome::InfraFailed,
+        Ok(CommandOutcome::Cancelled) => StepExecutionOutcome::Cancelled,
+    }
+}
+
+fn run_id(store: &RunStore) -> &str {
+    store
+        .root()
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("run")
+}
+
+pub(crate) async fn validate_runtime(
+    config: &ResolvedConfig,
+    executor: &ExecutorContext<'_>,
+    cancellation: CancellationToken,
+) -> Result<(), ConfigError> {
+    crate::config::validate_runtime(config, &CompositionProbe { executor }, cancellation).await
+}
+
+struct CompositionProbe<'executor, 'context> {
+    executor: &'executor ExecutorContext<'context>,
+}
+
+#[async_trait]
+impl RuntimeProbe for CompositionProbe<'_, '_> {
+    async fn runner_version(
+        &self,
+        executor: &ExecutorConfig,
+        cancellation: CancellationToken,
+    ) -> Result<RuntimeVersion, ConfigError> {
+        self.executor.runner_version(executor, cancellation).await
+    }
+
+    async fn server_ref_exists(
+        &self,
+        _config: &ServerInfobaseConfig,
+        reference: &str,
+        cancellation: CancellationToken,
+    ) -> Result<bool, ConfigError> {
+        RuntimeServerOperations::new(
+            std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            crate::config::RedactionSet::default(),
+        )
+        .probe_ref(reference, cancellation)
+        .await
+        .map(|probe| probe.reference == reference)
+        .map_err(|error| ConfigError::RuntimeProbe {
+            message: error.to_string(),
+        })
+    }
+
+    async fn image_path_exists(
+        &self,
+        executor: &crate::config::DockerExecutorConfig,
+        path: &camino::Utf8Path,
+        cancellation: CancellationToken,
+    ) -> Result<bool, ConfigError> {
+        self.executor
+            .image_path_exists(executor, path, cancellation)
+            .await
+    }
+}
+
+struct RuntimeServerOperations {
+    process: SystemProcessPort,
+    cwd: PathBuf,
+    redactions: crate::config::RedactionSet,
+    rac: PathBuf,
+    designer: PathBuf,
+}
+
+impl RuntimeServerOperations {
+    fn new(cwd: PathBuf, redactions: crate::config::RedactionSet) -> Self {
+        Self {
+            process: SystemProcessPort::new(),
+            cwd,
+            redactions,
+            rac: executable("V8_CI_RAC", "rac"),
+            designer: executable("V8_CI_DESIGNER", "1cv8"),
+        }
+    }
+
+    async fn rac(
+        &self,
+        operation: &'static str,
+        args: &[&str],
+        cancellation: CancellationToken,
+    ) -> Result<crate::process::ProcessOutput, ServerOperationError> {
+        self.command(
+            operation,
+            self.rac.clone(),
+            args.iter().map(OsString::from).collect(),
+            cancellation,
+        )
+        .await
+    }
+
+    async fn command(
+        &self,
+        operation: &'static str,
+        executable: PathBuf,
+        args: Vec<OsString>,
+        cancellation: CancellationToken,
+    ) -> Result<crate::process::ProcessOutput, ServerOperationError> {
+        let output = self
+            .process
+            .run(
+                ProcessRequest {
+                    executable,
+                    args,
+                    cwd: self.cwd.clone(),
+                    env: BTreeMap::new(),
+                    timeout: Duration::from_secs(300),
+                    sensitivity: ProcessSensitivity::sensitive(self.redactions.clone()),
+                },
+                cancellation,
+            )
+            .await
+            .map_err(|error| match error {
+                ProcessError::Cancelled => ServerOperationError::Cancelled,
+                error => ServerOperationError::Failed {
+                    message: error.to_string(),
+                },
+            })?;
+        if output.status == ProcessStatus::Exited(0) {
+            Ok(output)
+        } else {
+            Err(ServerOperationError::Failed {
+                message: format!("{operation} exited with {:?}", output.status),
+            })
+        }
+    }
+}
+
+#[async_trait]
+impl ServerOperations for RuntimeServerOperations {
+    async fn probe_ref(
+        &self,
+        reference: &str,
+        cancellation: CancellationToken,
+    ) -> Result<RefProbe, ServerOperationError> {
+        let output = self
+            .rac(
+                "server-probe",
+                &["infobase", "info", "--reference", reference],
+                cancellation,
+            )
+            .await?;
+        #[derive(serde::Deserialize)]
+        struct Probe {
+            reference: String,
+            #[serde(default)]
+            protected: bool,
+        }
+        serde_json::from_str::<Probe>(&output.stdout.text)
+            .map(|probe| RefProbe {
+                reference: probe.reference,
+                protected: probe.protected,
+            })
+            .or_else(|_| {
+                Ok(RefProbe {
+                    reference: reference.to_owned(),
+                    protected: false,
+                })
+            })
+    }
+
+    async fn deny_sessions(
+        &self,
+        reference: &str,
+        cancellation: CancellationToken,
+    ) -> Result<(), ServerOperationError> {
+        self.rac(
+            "server-deny",
+            &["infobase", "sessions", "deny", "--reference", reference],
+            cancellation,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn terminate_sessions(
+        &self,
+        reference: &str,
+        cancellation: CancellationToken,
+    ) -> Result<(), ServerOperationError> {
+        self.rac(
+            "server-terminate",
+            &[
+                "infobase",
+                "sessions",
+                "terminate",
+                "--reference",
+                reference,
+            ],
+            cancellation,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn active_sessions(
+        &self,
+        reference: &str,
+        cancellation: CancellationToken,
+    ) -> Result<usize, ServerOperationError> {
+        let output = self
+            .rac(
+                "server-active",
+                &["infobase", "sessions", "count", "--reference", reference],
+                cancellation,
+            )
+            .await?;
+        output
+            .stdout
+            .text
+            .trim()
+            .parse()
+            .map_err(|error| ServerOperationError::Failed {
+                message: format!("invalid active session count: {error}"),
+            })
+    }
+
+    async fn allow_sessions(&self, reference: &str) -> Result<(), ServerOperationError> {
+        self.rac(
+            "server-allow",
+            &["infobase", "sessions", "allow", "--reference", reference],
+            CancellationToken::new(),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn restore(
+        &self,
+        reference: &str,
+        dump: &SeedLocator,
+        cancellation: CancellationToken,
+    ) -> Result<(), ServerOperationError> {
+        let SeedLocator::Host(dump) = dump else {
+            return Err(ServerOperationError::Failed {
+                message: "server Designer requires a host-scoped dump".into(),
+            });
+        };
+        self.command(
+            "server-restore",
+            self.designer.clone(),
+            vec![
+                "/DESIGNER".into(),
+                "/S".into(),
+                reference.into(),
+                "/RestoreIB".into(),
+                dump.as_os_str().to_owned(),
+                "/DisableStartupMessages".into(),
+                "/DisableStartupDialogs".into(),
+            ],
+            cancellation,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn dump(
+        &self,
+        reference: &str,
+        destination: &Path,
+        cancellation: CancellationToken,
+    ) -> Result<(), ServerOperationError> {
+        self.command(
+            "server-dump",
+            self.designer.clone(),
+            vec![
+                "/DESIGNER".into(),
+                "/S".into(),
+                reference.into(),
+                "/DumpIB".into(),
+                destination.as_os_str().to_owned(),
+                "/DisableStartupMessages".into(),
+                "/DisableStartupDialogs".into(),
+            ],
+            cancellation,
+        )
+        .await
+        .map(|_| ())
+    }
+}
+
+fn host_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "local".to_owned())
+}
+
+impl From<CommandOutcome> for StepExecutionOutcome {
+    fn from(outcome: CommandOutcome) -> Self {
+        match outcome {
+            CommandOutcome::Succeeded => Self::Succeeded,
+            CommandOutcome::TestFailed => Self::TestFailed,
+            CommandOutcome::InfraFailed => Self::InfraFailed,
+            CommandOutcome::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
+#[derive(Debug, Error)]
+pub(crate) enum CompositionError {
+    #[error("server composition failed: {0}")]
+    Server(String),
+}

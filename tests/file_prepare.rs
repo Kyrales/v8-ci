@@ -272,6 +272,7 @@ struct FakePrepare {
 impl PrepareOperations for FakePrepare {
     async fn build(
         &self,
+        _store: &mut RunStore,
         _staged: &StagedInfobase,
         cancellation: CancellationToken,
     ) -> Result<CommandOutcome, PrepareError> {
@@ -312,7 +313,9 @@ fn prepare_request(root: &Path, source_set: SourceSet) -> PrepareRequest {
         source: InfobaseSource::Empty,
         source_set,
         effective_config: Utf8PathBuf::from("/work/effective.yaml"),
-        close_epf: Utf8PathBuf::from("/project/tools/epf/ЗакрытьПредприятие.epf"),
+        close_epf: Some(Utf8PathBuf::from(
+            "/project/tools/epf/ЗакрытьПредприятие.epf",
+        )),
         executor_step_root: Utf8PathBuf::from("/work/steps/prepare"),
         host_step_root: root.join("steps/prepare"),
         migration_timeout: std::time::Duration::from_secs(42),

@@ -586,6 +586,7 @@ async fn common_test_executor_runs_yaxunit_on_a_prepared_server_infobase() {
                 prepared: &prepared,
                 primary_config: project.join("v8project.yaml"),
                 allure_directory: None,
+                credentials: None,
             },
             CancellationToken::new(),
         )

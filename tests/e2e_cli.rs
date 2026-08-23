@@ -7,6 +7,11 @@ fn minimal_config() -> (tempfile::TempDir, std::path::PathBuf) {
     let temp = tempdir().expect("temporary fixture");
     let seed = temp.path().join("seed.1CD");
     fs::write(&seed, b"immutable-seed").expect("seed fixture");
+    fs::write(
+        temp.path().join("v8project.yaml"),
+        "basePath: .\nworkPath: build\ninfobase:\n  connection: File=placeholder\n",
+    )
+    .expect("v8project fixture");
     let config = temp.path().join("v8ci.yaml");
     fs::write(
         &config,
@@ -67,6 +72,96 @@ fn fake_runner(temp: &tempfile::TempDir, scenario: &str) -> std::path::PathBuf {
         .status()
         .expect("compile fake runner");
     assert!(status.success(), "fake runner compilation failed");
+    executable
+}
+
+fn fake_server_tool(temp: &tempfile::TempDir) -> std::path::PathBuf {
+    let source = temp.path().join("fake-server-tool.rs");
+    let trace = temp.path().join("server-calls.log");
+    fs::write(
+        &source,
+        format!(
+            r#"use std::io::Write;
+fn main() {{
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    writeln!(std::fs::OpenOptions::new().create(true).append(true).open({trace:?}).unwrap(), "{{}}", args.join(" ")).unwrap();
+    if let Some(position) = args.iter().position(|value| value == "/DumpIB") {{
+        std::fs::write(&args[position + 1], b"snapshot").unwrap();
+    }}
+    if args.iter().any(|value| value == "count") {{ println!("0"); }}
+    if args.iter().any(|value| value == "info") {{
+        let position = args.iter().position(|value| value == "--reference").unwrap();
+        println!("{{{{\"reference\":{{:?}},\"protected\":false}}}}", args[position + 1]);
+    }}
+}}"#,
+            trace = trace
+        ),
+    )
+    .unwrap();
+    let executable = temp.path().join(if cfg!(windows) {
+        "server-tool.exe"
+    } else {
+        "server-tool"
+    });
+    assert!(StdCommand::new("rustc")
+        .args(["--edition=2021", "-o"])
+        .arg(&executable)
+        .arg(&source)
+        .status()
+        .unwrap()
+        .success());
+    executable
+}
+
+fn fake_docker(temp: &tempfile::TempDir) -> std::path::PathBuf {
+    let source = temp.path().join("fake-docker.rs");
+    let trace = temp.path().join("docker-calls.log");
+    fs::write(
+        &source,
+        format!(
+            r#"use std::io::Write;
+fn main() {{
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    writeln!(std::fs::OpenOptions::new().create(true).append(true).open({trace:?}).unwrap(), "{{}}", args.join(" ")).unwrap();
+    if args.starts_with(&["image".into(), "inspect".into()]) {{ println!("sha256:fake"); return; }}
+    let volumes = args.windows(2).filter(|pair| pair[0] == "--volume").map(|pair| pair[1].clone()).collect::<Vec<_>>();
+    let map = |value: &str| -> std::path::PathBuf {{
+        let normalized = value.replace('\\', "/");
+        for volume in &volumes {{
+            if let Some(marker) = volume.find(":/v8-ci-run:") {{
+                if let Some(relative) = normalized.strip_prefix("/v8-ci-run") {{ return std::path::PathBuf::from(&volume[..marker]).join(relative.trim_start_matches('/')); }}
+            }}
+        }}
+        std::path::PathBuf::from(value)
+    }};
+    let image = args.iter().position(|value| value == "sha256:fake").unwrap();
+    let command = &args[image + 1..];
+    if command.iter().any(|value| value == "version") {{ println!("{{{{\"ok\":true,\"command\":\"version\",\"duration_ms\":1,\"data\":{{{{\"name\":\"v8-runner\",\"version\":\"0.5.5\"}}}},\"warnings\":[],\"steps\":[],\"error\":null}}}}"); return; }}
+    if command.first().map(String::as_str) == Some("/usr/bin/test") {{ return; }}
+    if command.first().map(String::as_str) == Some("cp") {{ let target = map(&command[2]); std::fs::write(target, b"image-seed").unwrap(); return; }}
+    if command.iter().any(|value| value == "build") {{ println!("{{{{\"ok\":true,\"command\":\"build\",\"duration_ms\":1,\"data\":{{{{\"ok\":true,\"steps\":[{{{{\"source_set\":\"main\",\"mode\":\"full\",\"ok\":true,\"message\":null,\"duration_ms\":1}}}}],\"duration_ms\":1}}}},\"warnings\":[],\"steps\":[]}}}}"); return; }}
+    if command.iter().any(|value| value == "test") {{
+        if let Some(position) = command.iter().position(|value| value == "--junit-output") {{ let target = map(&command[position + 1]); std::fs::write(target, b"<testsuites/>").unwrap(); }}
+        println!("{{{{\"ok\":true,\"command\":\"test\",\"duration_ms\":1,\"data\":{{{{\"ok\":true,\"target\":\"all\",\"mode\":\"compact\",\"error_kind\":null,\"diagnostics\":[],\"retained_paths\":null,\"report\":null,\"execution\":{{{{\"status\":\"succeeded\",\"errors\":[],\"diagnostics\":[],\"payload\":null}}}}}}}},\"warnings\":[],\"steps\":[]}}}}"); return;
+    }}
+    std::process::exit(3);
+}}"#,
+            trace = trace
+        ),
+    )
+    .unwrap();
+    let executable = temp.path().join(if cfg!(windows) {
+        "docker.exe"
+    } else {
+        "docker"
+    });
+    assert!(StdCommand::new("rustc")
+        .args(["--edition=2021", "-o"])
+        .arg(&executable)
+        .arg(&source)
+        .status()
+        .unwrap()
+        .success());
     executable
 }
 
@@ -199,6 +294,30 @@ fn partial_test_failure_continues_to_va_and_exits_one() {
 }
 
 #[test]
+fn public_run_routes_tests_through_runner_client_and_persists_its_contract() {
+    let (temp, config) = minimal_config();
+    write_pipeline(&config, true, &["v8.prepare", "v8.test.yaxunit"]);
+    let runner = fake_runner(&temp, "success");
+
+    Command::cargo_bin("v8-ci")
+        .expect("v8-ci binary")
+        .env("V8_CI_RUNNER", runner)
+        .args(["--config", config.to_str().expect("UTF-8 config"), "run"])
+        .assert()
+        .success();
+
+    let root = single_run_root(&temp);
+    let runner_contract = root.join("steps/v8-test-yaxunit/attempt-1/v8-runner.json");
+    assert!(
+        runner_contract.is_file(),
+        "public run bypassed RunnerClient; missing {}",
+        runner_contract.display()
+    );
+    let trace = fs::read_to_string(temp.path().join("runner-calls.log")).unwrap();
+    assert!(trace.contains("effective-user-admin=true;effective-password=false"));
+}
+
+#[test]
 fn runner_infrastructure_failure_exits_three() {
     let (temp, config) = minimal_config();
     write_pipeline(&config, true, &["v8.prepare", "v8.test.yaxunit"]);
@@ -257,14 +376,15 @@ fn dry_run_publication_writes_evidence_without_http() {
     fs::write(
         &config,
         format!(
-            "version: 1\ndefault_pipeline: ci\ninfobase:\n  type: file\n  seed: '{seed}'\ngitflic:\n  api_url: https://gitflic.example.invalid/api/v1\n  project: example/project\n  token: local-test-token\n  publish_mode: dry-run\n  connect_timeout: 1s\n  request_timeout: 1s\npipelines:\n  ci:\n    - v8.prepare\n    - v8.test.yaxunit\n    - report.publish\n"
+            "version: 1\ndefault_pipeline: ci\ninfobase:\n  type: file\n  seed: '{seed}'\nallure:\n  service_url: https://allure.example.invalid/\n  project_id: local\n  request_timeout: 1s\n  locks:\n    mode: local\n    root: '{}'\n    timeout: 1s\n  publish_mode: dry-run\npipelines:\n  ci:\n    - v8.prepare\n    - v8.test.yaxunit\n    - report.publish\n",
+            temp.path().join("locks").to_string_lossy().replace('\\', "/")
         ),
     )
     .expect("dry-run config");
     let policy = temp.path().join("policy.yaml");
     fs::write(
         &policy,
-        "trusted_endpoint_origins: [https://gitflic.example.invalid]\n",
+        "trusted_endpoint_origins: [https://allure.example.invalid]\n",
     )
     .expect("policy");
     let runner = fake_runner(&temp, "success");
@@ -283,10 +403,151 @@ fn dry_run_publication_writes_evidence_without_http() {
         .success();
 
     let evidence =
-        fs::read_to_string(single_run_root(&temp).join("results/publication-evidence.json"))
+        fs::read_to_string(single_run_root(&temp).join("results/evidence/allure-dry-run.json"))
             .expect("dry-run evidence");
-    assert!(evidence.contains("dry-run"));
+    assert!(evidence.contains("allure-report"));
+    assert!(evidence.contains("\"project_id\": \"local\""));
     assert!(!evidence.contains("local-test-token"));
+}
+
+#[test]
+fn public_run_dispatches_exec_cf_and_all_publication_adapters_in_dry_run() {
+    let (temp, config) = minimal_config();
+    fs::write(temp.path().join("Configuration.xml"), "<Configuration/>").unwrap();
+    let runner = fake_runner(&temp, "success");
+    let root = temp.path().to_string_lossy().replace('\\', "/");
+    let seed = format!("{root}/seed.1CD");
+    let executable = runner.to_string_lossy().replace('\\', "/");
+    fs::write(
+        &config,
+        format!(
+            "version: 1\ndefault_pipeline: ci\ninfobase:\n  type: file\n  seed: '{seed}'\nallure:\n  service_url: https://allure.example.invalid/\n  project_id: local\n  request_timeout: 1s\n  locks:\n    mode: local\n    root: '{root}/locks'\n    timeout: 1s\n  publish_mode: dry-run\ngitflic:\n  api_url: https://gitflic.example.invalid/api/\n  project: example/project\n  token: local-token\n  connect_timeout: 1s\n  request_timeout: 1s\n  publish_mode: dry-run\ntelegram:\n  api_url: https://telegram.example.invalid/\n  chat_id: local-chat\n  token: local-token\n  request_timeout: 1s\n  publish_mode: dry-run\npipelines:\n  ci:\n    - v8.prepare\n    - step: exec\n      command: '{executable}'\n      args: [exec-probe]\n    - v8.test.yaxunit\n    - report.publish\n    - v8.make.cf\n    - release.publish\n    - notify.send\n"
+        ),
+    )
+    .unwrap();
+    let policy = temp.path().join("policy.yaml");
+    fs::write(
+        &policy,
+        format!(
+            "mount_roots: ['{root}']\ntrusted_endpoint_origins: [https://allure.example.invalid, https://gitflic.example.invalid, https://telegram.example.invalid]\n"
+        ),
+    )
+    .unwrap();
+
+    Command::cargo_bin("v8-ci")
+        .unwrap()
+        .env("V8_CI_RUNNER", &runner)
+        .env("V8_CI_RELEASE_TAG", "v1")
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "--policy",
+            policy.to_str().unwrap(),
+            "run",
+        ])
+        .assert()
+        .success();
+
+    let run = single_run_root(&temp);
+    assert!(run.join("results/release.cf").is_file());
+    for evidence in [
+        "allure-dry-run.json",
+        "gitflic-dry-run.json",
+        "telegram-dry-run.json",
+    ] {
+        assert!(
+            run.join("results/evidence").join(evidence).is_file(),
+            "{evidence}"
+        );
+    }
+}
+
+#[test]
+fn public_run_composes_server_provider_with_rac_and_designer_ports() {
+    let (temp, config) = minimal_config();
+    let runner = fake_runner(&temp, "success");
+    let server_tool = fake_server_tool(&temp);
+    let root = temp.path().to_string_lossy().replace('\\', "/");
+    fs::write(temp.path().join("seed.dt"), b"seed").unwrap();
+    fs::write(
+        &config,
+        format!(
+            "version: 1\ndefault_pipeline: ci\ninfobase:\n  type: server\n  seed: '{root}/seed.dt'\n  server: cluster.example:1545\n  user: Admin\n  dbms:\n    kind: postgresql\n    server: db.example\n    user: postgres\n    password: '${{PG_PASSWORD}}'\n  databases:\n    prepare: ci_prepare\n    yaxunit: ci_yaxunit\n    va: ci_va\n  locks:\n    mode: local\n    root: '{root}/locks'\n    timeout: 1s\npipelines:\n  ci:\n    - v8.prepare\n    - v8.test.yaxunit\n"
+        ),
+    )
+    .unwrap();
+    let policy = temp.path().join("policy.yaml");
+    fs::write(&policy, "allowed_env: [PG_PASSWORD]\n").unwrap();
+
+    Command::cargo_bin("v8-ci")
+        .unwrap()
+        .env("V8_CI_RUNNER", runner)
+        .env("V8_CI_RAC", &server_tool)
+        .env("V8_CI_DESIGNER", &server_tool)
+        .env("PG_PASSWORD", "secret")
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "--policy",
+            policy.to_str().unwrap(),
+            "run",
+        ])
+        .assert()
+        .success();
+
+    let trace = fs::read_to_string(temp.path().join("server-calls.log")).unwrap();
+    for operation in [
+        "info",
+        "deny",
+        "terminate",
+        "/RestoreIB",
+        "/DumpIB",
+        "allow",
+    ] {
+        assert!(trace.contains(operation), "missing {operation} in {trace}");
+    }
+    assert!(single_run_root(&temp)
+        .join("steps/yaxunit/attempt-1/v8-runner.json")
+        .is_file());
+}
+
+#[test]
+fn public_run_composes_docker_executor_and_image_seed_provider() {
+    let (temp, config) = minimal_config();
+    let docker = fake_docker(&temp);
+    fs::write(
+        &config,
+        "version: 1\ndefault_pipeline: ci\nexecutor:\n  type: docker\n  image: fake-image\ninfobase:\n  type: file\n  seed: image:/seed/base.1cd\npipelines:\n  ci:\n    - v8.prepare\n    - v8.test.yaxunit\n",
+    )
+    .unwrap();
+
+    let output = Command::cargo_bin("v8-ci")
+        .unwrap()
+        .env("V8_CI_DOCKER", docker)
+        .env("V8_CI_IMAGE_COPY", "cp")
+        .args(["--config", config.to_str().unwrap(), "run"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "status={:?}, trace={}",
+        output.status.code(),
+        fs::read_to_string(temp.path().join("docker-calls.log")).unwrap_or_default()
+    );
+
+    let trace = fs::read_to_string(temp.path().join("docker-calls.log")).unwrap();
+    for operation in [
+        "image inspect",
+        "/usr/bin/test -e /seed/base.1cd",
+        "cp /seed/base.1cd",
+        "build",
+        "test --no-build yaxunit",
+    ] {
+        assert!(trace.contains(operation), "missing {operation} in {trace}");
+    }
+    assert!(single_run_root(&temp)
+        .join("steps/v8-test-yaxunit/attempt-1/v8-runner.json")
+        .is_file());
 }
 
 #[test]

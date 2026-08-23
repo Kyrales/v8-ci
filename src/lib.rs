@@ -1,4 +1,5 @@
 pub mod cli;
+mod composition;
 pub mod config;
 pub mod domain;
 pub mod executor;
@@ -12,21 +13,17 @@ pub mod runner;
 pub mod scheduler;
 pub mod steps;
 
-use async_trait::async_trait;
 use cli::{Cli, Command};
 use config::{
-    load_config, resolve_config, validate_static, EnvError, EnvSource, HostPolicy, InfobaseConfig,
-    InfobaseSource, SeedLocator, Selection, StepKind,
+    load_config, resolve_config, validate_static, EnvError, EnvSource, HostPolicy, Selection,
 };
 use domain::AppExitCode;
-use executor::{ExecutionId, ExecutorCommand, ExecutorContext, ExecutorLayout};
+use executor::{ExecutorContext, ExecutorLayout};
 use planner::Planner;
-use process::{ProcessError, ProcessSensitivity, ProcessStatus, SystemProcessPort};
-use run_store::{DatabasePayloadKind, RunStore};
-use scheduler::{Scheduler, StepExecutionOutcome, StepExecutor};
-use std::collections::BTreeMap;
+use process::{ProcessError, SystemProcessPort};
+use run_store::RunStore;
+use scheduler::Scheduler;
 use std::error::Error;
-use std::ffi::OsString;
 use std::fmt::{self, Display, Formatter};
 
 #[derive(Debug)]
@@ -124,7 +121,7 @@ pub async fn run_cli_with_cancellation(
             )
             .await
             .map_err(|error| AppError::Unavailable(error.to_string()))?;
-            config::validate_runtime(&config, context.runtime_probe(), cancellation)
+            composition::validate_runtime(&config, &context, cancellation)
                 .await
                 .map_err(config_error)?;
             Ok(AppExitCode::Success)
@@ -259,7 +256,6 @@ async fn run_pipeline(
         .join("build");
     let mut store = RunStore::create(&build_root, config.redactions.clone())
         .map_err(|error| AppError::Unavailable(error.to_string()))?;
-    prepare_file_seed(&mut store, &config.infobase)?;
     let process = SystemProcessPort::new();
     let project_root = config
         .project
@@ -298,216 +294,36 @@ async fn run_pipeline(
             return Err(AppError::Unavailable(error.to_string()));
         }
     };
-    config::validate_runtime(config, context.runtime_probe(), cancellation.clone())
+    composition::validate_runtime(config, &context, cancellation.clone())
         .await
         .map_err(config_error)?;
     let plan =
         Planner::build(config, pipeline).map_err(|error| AppError::Config(error.to_string()))?;
-    let executor = LocalPipelineExecutor {
-        context: &context,
-        project_root,
-        run_root: store.root().to_path_buf(),
-        redactions: config.redactions.clone(),
-    };
+    let run_id = store
+        .root()
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("run")
+        .to_owned();
+    let mut executor = composition::PipelineStepExecutor::new(config, &context, run_id)
+        .map_err(|error| AppError::Unavailable(error.to_string()))?;
     let summary = Scheduler::new(&mut store, cancellation)
-        .run(&plan, &executor, 1)
+        .run_serial(&plan, &mut executor)
         .await
         .map_err(|error| AppError::Unavailable(error.to_string()))?;
-    remove_step_databases(store.root())
-        .map_err(|error| AppError::Unavailable(error.to_string()))?;
-    write_summary(store.root(), &summary, config)
+    write_summary(store.root(), &summary)
         .map_err(|error| AppError::Unavailable(error.to_string()))?;
     store
         .finish(summary.exit_code(), keep_failed_infobase)
         .map_err(|error| AppError::Unavailable(error.to_string()))
 }
 
-fn prepare_file_seed(store: &mut RunStore, infobase: &InfobaseConfig) -> Result<(), AppError> {
-    let InfobaseConfig::File(file) = infobase else {
-        return Err(AppError::Unavailable(
-            "server execution requires the opt-in server runtime".to_owned(),
-        ));
-    };
-    let (source, relative, kind) = match &file.seed {
-        InfobaseSource::Empty => (
-            None,
-            "prepared/1Cv8.1CD",
-            DatabasePayloadKind::PreparedOneCd,
-        ),
-        InfobaseSource::File1Cd(SeedLocator::Host(path)) => (
-            Some(path.as_path()),
-            "prepared/1Cv8.1CD",
-            DatabasePayloadKind::PreparedOneCd,
-        ),
-        InfobaseSource::DumpDt(SeedLocator::Host(path)) => (
-            Some(path.as_path()),
-            "prepared/prepared.dt",
-            DatabasePayloadKind::PreparedDump,
-        ),
-        InfobaseSource::File1Cd(SeedLocator::Image(_))
-        | InfobaseSource::DumpDt(SeedLocator::Image(_)) => {
-            return Err(AppError::Unavailable(
-                "image-scoped seeds require the Docker provider runtime".to_owned(),
-            ))
-        }
-    };
-    let destination = store.root().join(relative);
-    std::fs::create_dir_all(destination.parent().unwrap_or_else(|| store.root()))
-        .map_err(|error| AppError::Unavailable(error.to_string()))?;
-    match source {
-        Some(source) => {
-            std::fs::copy(source, &destination)
-                .map_err(|error| AppError::Unavailable(error.to_string()))?;
-        }
-        None => std::fs::write(&destination, [])
-            .map_err(|error| AppError::Unavailable(error.to_string()))?,
-    }
-    store
-        .register_infobase(kind, &destination)
-        .map_err(|error| AppError::Unavailable(error.to_string()))?;
-    Ok(())
-}
-
-struct LocalPipelineExecutor<'executor, 'context> {
-    context: &'executor ExecutorContext<'context>,
-    project_root: std::path::PathBuf,
-    run_root: std::path::PathBuf,
-    redactions: config::RedactionSet,
-}
-
-#[async_trait]
-impl StepExecutor for LocalPipelineExecutor<'_, '_> {
-    async fn execute(
-        &self,
-        node: &domain::PlanNode,
-        cancellation: tokio_util::sync::CancellationToken,
-    ) -> StepExecutionOutcome {
-        if cancellation.is_cancelled() {
-            return StepExecutionOutcome::Cancelled;
-        }
-        if node.payload().built_in_kind() == Some(StepKind::Prepare) {
-            return StepExecutionOutcome::Succeeded;
-        }
-        if matches!(
-            node.payload().built_in_kind(),
-            Some(StepKind::ReportPublish | StepKind::NotifySend)
-        ) {
-            return StepExecutionOutcome::Succeeded;
-        }
-        if matches!(
-            node.payload().built_in_kind(),
-            Some(StepKind::Yaxunit | StepKind::Va)
-        ) && materialize_test_database(&self.run_root, node.id().as_str()).is_err()
-        {
-            return StepExecutionOutcome::InfraFailed;
-        }
-        let executable = self
-            .context
-            .identity()
-            .executable
-            .clone()
-            .unwrap_or_else(|| executable_from_env("V8_CI_RUNNER", "v8-runner"));
-        let result = self
-            .context
-            .run(
-                ExecutorCommand {
-                    executable,
-                    args: vec![OsString::from(node.id().as_str())],
-                    cwd: self.project_root.clone(),
-                    env: BTreeMap::new(),
-                    timeout: std::time::Duration::from_secs(300),
-                    sensitivity: ProcessSensitivity::normal(self.redactions.clone()),
-                    id: ExecutionId::new(node.id().as_str(), 0),
-                },
-                cancellation,
-            )
-            .await;
-        match result {
-            Ok(output) if output.status == ProcessStatus::Exited(0) => {
-                StepExecutionOutcome::Succeeded
-            }
-            Ok(output)
-                if output.status == ProcessStatus::Exited(1)
-                    && node
-                        .payload()
-                        .built_in_kind()
-                        .is_some_and(StepKind::is_test) =>
-            {
-                StepExecutionOutcome::TestFailed
-            }
-            Err(executor::ExecutorError::Process(ProcessError::Cancelled)) => {
-                StepExecutionOutcome::Cancelled
-            }
-            Ok(_) | Err(_) => StepExecutionOutcome::InfraFailed,
-        }
-    }
-}
-
-fn materialize_test_database(root: &std::path::Path, id: &str) -> std::io::Result<()> {
-    let source = root.join("prepared/1Cv8.1CD");
-    if !source.exists() {
-        return Ok(());
-    }
-    let safe = id.replace('.', "-");
-    let destination = root.join("steps").join(safe).join("infobase/1Cv8.1CD");
-    std::fs::create_dir_all(destination.parent().unwrap_or(root))?;
-    std::fs::copy(source, destination)?;
-    Ok(())
-}
-
-fn remove_step_databases(root: &std::path::Path) -> std::io::Result<()> {
-    let steps = root.join("steps");
-    if !steps.exists() {
-        return Ok(());
-    }
-    for entry in std::fs::read_dir(steps)? {
-        let infobase = entry?.path().join("infobase");
-        if infobase.exists() {
-            std::fs::remove_dir_all(infobase)?;
-        }
-    }
-    Ok(())
-}
-
-fn write_summary(
-    root: &std::path::Path,
-    summary: &scheduler::RunSummary,
-    config: &config::ResolvedConfig,
-) -> std::io::Result<()> {
+fn write_summary(root: &std::path::Path, summary: &scheduler::RunSummary) -> std::io::Result<()> {
     let results = root.join("results");
     std::fs::create_dir_all(&results)?;
     std::fs::write(
         results.join("summary.json"),
         format!("{{\"exit\":\"{:?}\"}}", summary.exit_code()),
     )?;
-    let mut modes = Vec::new();
-    if let Some(allure) = &config.allure {
-        modes.push(("allure", allure.publish_mode));
-    }
-    if let Some(gitflic) = &config.gitflic {
-        modes.push(("gitflic", gitflic.publish_mode));
-    }
-    if let Some(telegram) = &config.telegram {
-        modes.push(("telegram", telegram.publish_mode));
-    }
-    if !modes.is_empty() {
-        let evidence = modes
-            .into_iter()
-            .map(|(name, mode)| format!("\"{name}\":\"{}\"", publish_mode_name(mode)))
-            .collect::<Vec<_>>()
-            .join(",");
-        std::fs::write(
-            results.join("publication-evidence.json"),
-            format!("{{{evidence}}}"),
-        )?;
-    }
     Ok(())
-}
-
-fn publish_mode_name(mode: config::PublishMode) -> &'static str {
-    match mode {
-        config::PublishMode::Disabled => "disabled",
-        config::PublishMode::DryRun => "dry-run",
-        config::PublishMode::Live => "live",
-    }
 }
