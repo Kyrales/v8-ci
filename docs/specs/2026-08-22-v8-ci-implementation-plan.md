@@ -529,7 +529,7 @@ git commit -m "feat: integrate the public v8-runner contract"
 - Consumes: `Plan`, `RunStore`, `CancellationToken` и implementation value `&dyn StepExecutor`.
 - Produces: declaration cancellable `StepExecutor::execute(&PlanNode, CancellationToken) -> StepExecutionOutcome`, typed `StepExecutionOutcome::{Succeeded, TestFailed, InfraFailed, Cancelled, Skipped { cause }}` и `Scheduler::run(plan, executor: &dyn StepExecutor, max_parallel) -> RunSummary`.
 
-- [ ] **Step 1: Написать сценарии продолжения**
+- [x] **Step 1: Написать сценарии продолжения**
 
 ```rust
 #[tokio::test]
@@ -543,25 +543,25 @@ async fn failed_yaxunit_does_not_block_va_and_report() {
 async fn skipped_tests_satisfy_report_terminal_fan_in() { /* prepare infra-failed */ }
 ```
 
-- [ ] **Step 2: Подтвердить RED**
+- [x] **Step 2: Подтвердить RED**
 
 Run: `cargo test --test scheduler`
 Expected: FAIL, scheduler отсутствует.
 
-- [ ] **Step 3: Реализовать stable ready queue**
+- [x] **Step 3: Реализовать stable ready queue**
 
 Использовать ordered collection по `(StepOrdinal, StepId)`. Task 8 объявляет cancellable `StepExecutor` и его typed outcome, которые Task 9–12 реализуют для своих step kinds. Artifact dependency требует success; terminal dependency принимает все terminal states. Перед test retry executor выполняет owned-process/container quiescence guard; найденный `1cv8`, `1cv8c` или labelled container предыдущей попытки переводит step в `InfraFailed` без новой materialization. Только после чистого guard retry создаёт новую attempt identity и reset-копию ИБ; остальные step kinds retry отклонены config validator-ом.
 
-- [ ] **Step 4: Реализовать cancellation terminalization**
+- [x] **Step 4: Реализовать cancellation terminalization**
 
 После token cancellation не запускать ready nodes, дождаться executor shutdown, атомарно записать states, затем release resources. Проверить `max_parallel: 2` только на fake steps, не включая это значение в пользовательский default.
 
-- [ ] **Step 5: Проверить scheduler**
+- [x] **Step 5: Проверить scheduler**
 
 Run: `cargo test --test scheduler`
 Expected: PASS, включая partial results, deterministic order и fake orphan, блокирующий retry.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add src/scheduler.rs tests/scheduler.rs
