@@ -22,6 +22,21 @@ use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+async fn read_after_bind_mount(path: &Path) -> Option<Vec<u8>> {
+    for attempt in 0..=80 {
+        if let Ok(bytes) = fs::read(path) {
+            if !bytes.is_empty() {
+                return Some(bytes);
+            }
+        }
+        if attempt == 80 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    None
+}
+
 pub struct RunnerClient<'executor, 'context, 'store> {
     executor: &'executor ExecutorContext<'context>,
     store: &'store mut RunStore,
@@ -54,8 +69,15 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
         config: EffectiveConfigGuard,
         cancellation: CancellationToken,
     ) -> Result<CommandOutcome, RunnerClientError> {
-        self.invoke(step, config, RunnerCommand::Version, &[], cancellation)
-            .await
+        self.invoke(
+            step,
+            config,
+            RunnerCommand::Version,
+            &[],
+            None,
+            cancellation,
+        )
+        .await
     }
 
     pub async fn build(
@@ -64,7 +86,7 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
         config: EffectiveConfigGuard,
         cancellation: CancellationToken,
     ) -> Result<CommandOutcome, RunnerClientError> {
-        self.invoke(step, config, RunnerCommand::Build, &[], cancellation)
+        self.invoke(step, config, RunnerCommand::Build, &[], None, cancellation)
             .await
     }
 
@@ -75,8 +97,15 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
         args: &[OsString],
         cancellation: CancellationToken,
     ) -> Result<CommandOutcome, RunnerClientError> {
-        self.invoke(step, config, RunnerCommand::Launch, args, cancellation)
-            .await
+        self.invoke(
+            step,
+            config,
+            RunnerCommand::Launch,
+            args,
+            None,
+            cancellation,
+        )
+        .await
     }
 
     pub async fn test_yaxunit(
@@ -86,11 +115,13 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
         junit_output: &Path,
         cancellation: CancellationToken,
     ) -> Result<CommandOutcome, RunnerClientError> {
+        let mapped = self.executor.map_path(junit_output)?;
         self.invoke(
             step,
             config,
             RunnerCommand::TestYaxunit,
-            &[junit_output.as_os_str().to_owned(), OsString::from("all")],
+            &[mapped.as_os_str().to_owned(), OsString::from("all")],
+            Some(junit_output),
             cancellation,
         )
         .await
@@ -102,7 +133,7 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
         config: EffectiveConfigGuard,
         cancellation: CancellationToken,
     ) -> Result<CommandOutcome, RunnerClientError> {
-        self.invoke(step, config, RunnerCommand::TestVa, &[], cancellation)
+        self.invoke(step, config, RunnerCommand::TestVa, &[], None, cancellation)
             .await
     }
 
@@ -113,7 +144,7 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
         args: &[OsString],
         cancellation: CancellationToken,
     ) -> Result<CommandOutcome, RunnerClientError> {
-        self.invoke(step, config, RunnerCommand::Make, args, cancellation)
+        self.invoke(step, config, RunnerCommand::Make, args, None, cancellation)
             .await
     }
 
@@ -123,6 +154,7 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
         config: EffectiveConfigGuard,
         command: RunnerCommand,
         extra_args: &[OsString],
+        preserve_output: Option<&Path>,
         cancellation: CancellationToken,
     ) -> Result<CommandOutcome, RunnerClientError> {
         let execution_id = ExecutionId::new(step, 0);
@@ -170,64 +202,77 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
 
         match result {
             Ok(output) => {
-                let raw = self.redactions.redact(&output.stdout.text);
-                let stdout = self.redactions.redact(&output.stdout.text);
-                let stderr = self.redactions.redact(&output.stderr.text);
-                self.publish(&diagnostic_step, "v8-runner.json", raw.as_bytes())?;
-                self.publish(&diagnostic_step, "stdout.log", stdout.as_bytes())?;
-                self.publish(&diagnostic_step, "stderr.log", stderr.as_bytes())?;
-                let classified = classify(
-                    command,
-                    output.status,
-                    output.stdout.text.as_bytes(),
-                    self.executor.identity(),
-                );
-                match classified {
-                    Ok(outcome) => {
-                        self.publish_result(
-                            &diagnostic_step,
-                            command,
-                            &diagnostic_argv,
-                            Some(outcome),
-                            None,
-                        )?;
-                        match outcome {
-                            CommandOutcome::TestFailed => self.store.record_attempt_warning(
+                let preserved = match preserve_output {
+                    Some(path) => read_after_bind_mount(path).await,
+                    None => None,
+                };
+                let handled = (|| {
+                    let raw = self.redactions.redact(&output.stdout.text);
+                    let stdout = self.redactions.redact(&output.stdout.text);
+                    let stderr = self.redactions.redact(&output.stderr.text);
+                    self.publish(&diagnostic_step, "v8-runner.json", raw.as_bytes())?;
+                    self.publish(&diagnostic_step, "stdout.log", stdout.as_bytes())?;
+                    self.publish(&diagnostic_step, "stderr.log", stderr.as_bytes())?;
+                    let classified = classify(
+                        command,
+                        output.status,
+                        output.stdout.text.as_bytes(),
+                        self.executor.identity(),
+                    );
+                    match classified {
+                        Ok(outcome) => {
+                            self.publish_result(
                                 &diagnostic_step,
-                                "runner.test-failed",
-                                "v8-runner reported test failures",
-                            )?,
-                            CommandOutcome::InfraFailed => self.store.record_attempt_error(
-                                &diagnostic_step,
-                                "runner.infra-failed",
-                                "v8-runner reported an infrastructure failure",
-                            )?,
-                            CommandOutcome::Cancelled => self.store.record_attempt_error(
-                                &diagnostic_step,
-                                "runner.cancelled",
-                                "v8-runner reported cancellation",
-                            )?,
-                            CommandOutcome::Succeeded => {}
+                                command,
+                                &diagnostic_argv,
+                                Some(outcome),
+                                None,
+                            )?;
+                            match outcome {
+                                CommandOutcome::TestFailed => self.store.record_attempt_warning(
+                                    &diagnostic_step,
+                                    "runner.test-failed",
+                                    "v8-runner reported test failures",
+                                )?,
+                                CommandOutcome::InfraFailed => self.store.record_attempt_error(
+                                    &diagnostic_step,
+                                    "runner.infra-failed",
+                                    "v8-runner reported an infrastructure failure",
+                                )?,
+                                CommandOutcome::Cancelled => self.store.record_attempt_error(
+                                    &diagnostic_step,
+                                    "runner.cancelled",
+                                    "v8-runner reported cancellation",
+                                )?,
+                                CommandOutcome::Succeeded => {}
+                            }
+                            Ok(outcome)
                         }
-                        Ok(outcome)
+                        Err(error) => {
+                            let message = self.redactions.redact(&error.to_string());
+                            self.publish_result(
+                                &diagnostic_step,
+                                command,
+                                &diagnostic_argv,
+                                None,
+                                Some(&message),
+                            )?;
+                            self.store.record_attempt_error(
+                                &diagnostic_step,
+                                "runner.contract",
+                                &message,
+                            )?;
+                            Err(RunnerClientError::Unsupported(error))
+                        }
                     }
-                    Err(error) => {
-                        let message = self.redactions.redact(&error.to_string());
-                        self.publish_result(
-                            &diagnostic_step,
-                            command,
-                            &diagnostic_argv,
-                            None,
-                            Some(&message),
-                        )?;
-                        self.store.record_attempt_error(
-                            &diagnostic_step,
-                            "runner.contract",
-                            &message,
-                        )?;
-                        Err(RunnerClientError::Unsupported(error))
+                })();
+                if let (Some(path), Some(bytes)) = (preserve_output, preserved) {
+                    if let Some(parent) = path.parent() {
+                        fs::create_dir_all(parent).map_err(RunnerClientError::Io)?;
                     }
+                    fs::write(path, bytes).map_err(RunnerClientError::Io)?;
                 }
+                handled
             }
             Err(error) => {
                 self.publish(&diagnostic_step, "v8-runner.json", b"")?;
