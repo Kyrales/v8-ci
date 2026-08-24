@@ -384,7 +384,7 @@ fn configure_ci_va_params(project: &Path) {
 fn stage_designer_tools(edt_project: &Path, designer_project: &Path) {
     let source = edt_project.join("tools/vanessa-automation-single.epf");
     assert!(source.is_file(), "EDT project must provide the VA EPF");
-    let target = designer_project.join("tools/vanessa-automation-single.epf");
+    let target = designer_project.join("build/tools/vanessa-automation-single.epf");
     fs::create_dir_all(target.parent().expect("VA target parent")).expect("create VA tools");
     fs::copy(source, target).expect("stage VA EPF in the disposable Designer project");
 
