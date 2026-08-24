@@ -188,20 +188,11 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
             let mut runner = RunnerClient::new(self.executor, store, self.redactions.clone())
                 .with_timeout(self.timeout);
             match request.step {
-                TestStep::Yaxunit => match self.executor.map_path(&junit_stage) {
-                    Ok(mapped_root) => {
-                        let mapped = mapped_root.join("junit.xml");
-                        runner
-                            .test_yaxunit(
-                                &diagnostic_step,
-                                config,
-                                mapped.as_std_path(),
-                                cancellation,
-                            )
-                            .await
-                    }
-                    Err(error) => Err(error.into()),
-                },
+                TestStep::Yaxunit => {
+                    runner
+                        .test_yaxunit(&diagnostic_step, config, &junit, cancellation)
+                        .await
+                }
                 TestStep::Vanessa => runner.test_va(&diagnostic_step, config, cancellation).await,
             }
         };
@@ -306,7 +297,23 @@ fn publish_junit(
     if !regular_nofollow(source) {
         return Err("junit artifact is not a safe regular file");
     }
-    publish_copy(store, source, destination_root, "junit.xml").map(|artifact| vec![artifact])
+    let stage = store
+        .root()
+        .join("staging/test-junit-publish")
+        .join(Uuid::new_v4().to_string())
+        .join("junit.xml");
+    fs::create_dir_all(stage.parent().expect("JUnit publication stage parent"))
+        .map_err(|_| "failed to stage junit artifact")?;
+    fs::copy(source, &stage).map_err(|_| "failed to stage junit artifact")?;
+    let result =
+        publish_copy(store, &stage, destination_root, "junit.xml").map(|artifact| vec![artifact]);
+    if let Some(uuid_dir) = stage.parent() {
+        let _ = fs::remove_dir_all(uuid_dir);
+        if let Some(parent) = uuid_dir.parent() {
+            let _ = fs::remove_dir(parent);
+        }
+    }
+    result
 }
 
 fn publish_allure(
