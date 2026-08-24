@@ -174,7 +174,7 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
         let diagnostic_step = format!("{}/attempt-{}", request.id, request.attempt);
         let junit_stage = store
             .root()
-            .join("staging/test-junit")
+            .join("scratch/test-junit")
             .join(Uuid::new_v4().to_string());
         let junit = junit_stage.join("junit.xml");
         if let Err(error) = fs::create_dir_all(&junit_stage) {
