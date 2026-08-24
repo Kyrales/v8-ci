@@ -915,7 +915,7 @@ Expected: Docker client/server доступны; `v8-runner 0.5.5`, `ibcmd`, `ra
 с рабочим JRE/JDK существуют. После пересборки 2026-08-24 все условия выполнены: EDT использует
 OpenJDK 17 из `/opt/1C/1CE/components`, `1cedtcli --help` успешно запускается.
 
-- [ ] **Step 8: External gate — запустить live EDT acceptance на эталонной базе**
+- [x] **Step 8: External gate — запустить live EDT acceptance на эталонной базе**
 
 ```powershell
 $env:V8_CI_ACCEPTANCE_EDT_PROJECT='F:\1C\Projects\RT_VT\sppr_gitflic'
@@ -943,6 +943,10 @@ export YAxUnit и загрузку расширения. Vanessa фактиче�
 Vanessa после выполнения сценариев зависла на закрытии последнего TESTCLIENT до часового timeout.
 Live harness использует штатный безопасный retry только для VA (`timeout: 20m`, `retry: 1`): новая
 попытка получает отдельную копию базы и стартует лишь после quiescence предыдущей.
+
+Финальный двойной запуск 2026-08-24 завершился успешно за 3862.73 с. Harness подтвердил разные
+run ID, неизменные SHA-256 seed и EDT tree, `Admin` без password, изолированные базы тестов,
+отсутствие database payloads в завершённых run roots и отсутствие owned containers после cleanup.
 
 - [ ] **Step 9: Запустить Designer compatibility acceptance**
 
@@ -1007,7 +1011,7 @@ git commit -m "ci: migrate SPPR pipelines to v8-ci"
 - [x] `cargo clippy --locked --all-targets --all-features -- -D warnings` — предупреждений нет.
 - [ ] `cargo audit` — локально команда отсутствует; release CI/tooling использует заранее закреплённый `cargo-audit 0.21.2`, без ad-hoc установки в host environment.
 - [x] `v8-ci validate`, `plan ci` и fake/file `run ci` прошли; `Disabled`/`DryRun` integrations не сделали HTTP request и сохранили evidence.
-- [ ] Два последовательных live file run используют разные `<run-id>`, создают базы только под `build/v8-ci/<run-id>` и после успеха не оставляют `1Cv8.1CD`, `.dt` или `ibcmd-data`.
+- [x] Два последовательных live file run используют разные `<run-id>`, создают базы только под `build/v8-ci/<run-id>` и после успеха не оставляют `1Cv8.1CD`, `.dt` или `ibcmd-data`.
 - [ ] SHA-256 `F:\1C\Projects\v8-ci\build\ib\1Cv8.1CD` до и после EDT/Designer acceptance совпадает; effective configs содержат `Admin` и не содержат password.
 - [ ] Designer `v8.prepare` прошёл на `F:\1C\Projects\RT_VT\sppr_xml` без изменения его исходников.
 - [x] В артефактах и логах отсутствуют значения всех test secrets из `RedactionSet`.
