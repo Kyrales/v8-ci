@@ -283,10 +283,7 @@ fn file_assignment_is_resolved_from_primary_and_executor_mapped() {
     .expect("file effective config");
     let yaml: serde_yaml::Value =
         serde_yaml::from_slice(&fs::read(guard.path()).expect("effective yaml")).expect("yaml");
-    assert_eq!(
-        yaml["infobase"]["connection"],
-        "File=/container/assigned/1Cv8.1CD"
-    );
+    assert_eq!(yaml["infobase"]["connection"], "File=/container/assigned");
 }
 
 #[tokio::test]
@@ -316,7 +313,9 @@ async fn client_uses_direct_argv_and_publishes_redacted_hashed_diagnostics() {
     let config = effective(&project, store.root().join("steps/build"));
     let config_path = config.path().to_path_buf();
     let redactions = RedactionSet::from_secrets([SecretString::new("runner-secret")]);
+    let runner_timeout = std::time::Duration::from_secs(3600);
     let outcome = RunnerClient::new(&context, &mut store, redactions)
+        .with_timeout(runner_timeout)
         .build("build", config, CancellationToken::new())
         .await
         .expect("runner build");
@@ -327,6 +326,7 @@ async fn client_uses_direct_argv_and_publishes_redacted_hashed_diagnostics() {
     );
 
     let requests = port.requests();
+    assert_eq!(requests[1].timeout, runner_timeout);
     let argv = requests[1]
         .args
         .iter()

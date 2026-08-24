@@ -9,6 +9,7 @@ use crate::scheduler::{FailureReason, StepExecutionOutcome};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -76,6 +77,7 @@ pub struct TestStepExecutor<'provider, 'executor, 'context> {
     provider: &'provider dyn InfobaseProvider,
     executor: &'executor ExecutorContext<'context>,
     redactions: RedactionSet,
+    timeout: Duration,
 }
 
 impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'context> {
@@ -88,7 +90,13 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
             provider,
             executor,
             redactions,
+            timeout: Duration::from_secs(300),
         }
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 
     pub async fn execute(
@@ -166,7 +174,8 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
         let diagnostic_step = format!("{}/attempt-{}", request.id, request.attempt);
         let junit = attempt_root.join("junit.xml");
         let runner_outcome = {
-            let mut runner = RunnerClient::new(self.executor, store, self.redactions.clone());
+            let mut runner = RunnerClient::new(self.executor, store, self.redactions.clone())
+                .with_timeout(self.timeout);
             match request.step {
                 TestStep::Yaxunit => match self.executor.map_path(&attempt_root) {
                     Ok(mapped_root) => {

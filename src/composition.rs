@@ -111,6 +111,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
     async fn prepare(
         &mut self,
         store: &mut RunStore,
+        timeout: Duration,
         cancellation: CancellationToken,
     ) -> StepExecutionOutcome {
         let root = store.root().join("steps/v8-prepare");
@@ -139,6 +140,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             redactions: self.config.redactions.clone(),
             project_root: project_root(self.config),
             credentials: credentials(self.config),
+            runner_timeout: timeout,
         };
         let request = PrepareRequest {
             source: source.clone(),
@@ -172,6 +174,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         store: &mut RunStore,
         id: &str,
         step: TestStep,
+        timeout: Duration,
         cancellation: CancellationToken,
     ) -> StepExecutionOutcome {
         let Some(prepared) = self.prepared.as_ref() else {
@@ -192,6 +195,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             self.executor,
             self.config.redactions.clone(),
         )
+        .with_timeout(timeout)
         .execute(
             store,
             TestRequest {
@@ -447,15 +451,34 @@ impl StoreStepExecutor for PipelineStepExecutor<'_, '_, '_> {
                 .await;
                 map_command(result, &self.config.redactions, "exec.failed")
             }
-            StepPayload::BuiltIn { kind, .. } => match kind {
-                StepKind::Prepare => self.prepare(store, cancellation).await,
+            StepPayload::BuiltIn { kind, timeout, .. } => match kind {
+                StepKind::Prepare => {
+                    self.prepare(
+                        store,
+                        timeout.unwrap_or(Duration::from_secs(300)),
+                        cancellation,
+                    )
+                    .await
+                }
                 StepKind::Yaxunit => {
-                    self.test(store, node.id().as_str(), TestStep::Yaxunit, cancellation)
-                        .await
+                    self.test(
+                        store,
+                        node.id().as_str(),
+                        TestStep::Yaxunit,
+                        timeout.unwrap_or(Duration::from_secs(300)),
+                        cancellation,
+                    )
+                    .await
                 }
                 StepKind::Va => {
-                    self.test(store, node.id().as_str(), TestStep::Vanessa, cancellation)
-                        .await
+                    self.test(
+                        store,
+                        node.id().as_str(),
+                        TestStep::Vanessa,
+                        timeout.unwrap_or(Duration::from_secs(300)),
+                        cancellation,
+                    )
+                    .await
                 }
                 StepKind::ReportPublish => self.report(store, cancellation).await,
                 StepKind::MakeCf => self.make_cf(store, cancellation).await,
@@ -565,6 +588,7 @@ struct RuntimePrepareOperations<'executor, 'context> {
     redactions: crate::config::RedactionSet,
     project_root: PathBuf,
     credentials: AssignedCredentials,
+    runner_timeout: Duration,
 }
 
 #[async_trait]
@@ -589,6 +613,7 @@ impl PrepareOperations for RuntimePrepareOperations<'_, '_> {
             outcome: CommandOutcome::InfraFailed,
         })?;
         RunnerClient::new(self.executor, store, self.redactions.clone())
+            .with_timeout(self.runner_timeout)
             .build("v8-prepare/build", config, cancellation)
             .await
             .map_err(|_| PrepareError::OperationFailed {

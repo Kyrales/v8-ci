@@ -117,8 +117,14 @@ impl EffectiveConfigBuilder {
                 } else {
                     primary_dir.join(database)
                 };
-                let mapped = mapper(&absolute).ok_or_else(|| EffectiveConfigError::Unmappable {
-                    path: absolute.clone(),
+                let directory =
+                    absolute
+                        .parent()
+                        .ok_or_else(|| EffectiveConfigError::InvalidFileDatabase {
+                            path: absolute.clone(),
+                        })?;
+                let mapped = mapper(directory).ok_or_else(|| EffectiveConfigError::Unmappable {
+                    path: directory.to_path_buf(),
                 })?;
                 set(
                     &mut config,
@@ -191,6 +197,8 @@ pub enum EffectiveConfigError {
     MissingParent,
     #[error("effective config path cannot be mapped: {path}")]
     Unmappable { path: PathBuf },
+    #[error("file infobase path has no parent directory: {path}")]
+    InvalidFileDatabase { path: PathBuf },
     #[error("effective config must contain a mapping at {path}")]
     InvalidShape { path: String },
     #[error("effective config YAML is invalid: {0}")]

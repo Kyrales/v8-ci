@@ -901,7 +901,7 @@ fn edt_prepare_and_full_ci_cleanup_twice() { /* два run ID, один seed has
 fn designer_prepare_uses_same_seed_copy_and_cleans_it() { /* format DESIGNER */ }
 ```
 
-- [ ] **Step 7: External gate — проверить локальный Docker и execution image**
+- [x] **Step 7: External gate — проверить локальный Docker и execution image**
 
 Run (PowerShell):
 
@@ -912,8 +912,8 @@ docker run --rm registry.gitflic.ru/project/rt-vt/onec-images/sppr-ci:8.5.1.1423
 ```
 
 Expected: Docker client/server доступны; `v8-runner 0.5.5`, `ibcmd`, `rac`, клиент 1С и EDT CLI
-с рабочим JRE/JDK существуют. Попытка 2026-08-24 подтвердила первые четыре условия, но `1cedtcli`
-сообщил `No Java virtual machine was found`; Step 7 остаётся незавершённым до исправления image.
+с рабочим JRE/JDK существуют. После пересборки 2026-08-24 все условия выполнены: EDT использует
+OpenJDK 17 из `/opt/1C/1CE/components`, `1cedtcli --help` успешно запускается.
 
 - [ ] **Step 8: External gate — запустить live EDT acceptance на эталонной базе**
 
@@ -927,8 +927,10 @@ cargo test --features live-1c --test live_file_acceptance edt_prepare_and_full_c
 
 Expected: оба запуска используют `Admin` без пароля и имеют разные run ID; build/migration выполняются по одному разу на запуск; YAxUnit и VA получают разные базы; seed SHA-256 не меняется; завершённые run roots не содержат database payloads.
 
-Попытка 2026-08-24 корректно завершилась `infra` на `edt_export`: отсутствующий JRE/JDK в image
-зафиксирован в EDT log. Seed SHA-256 до и после совпал; Step 8 остаётся незавершённым.
+После исправления JDK `v8.prepare` полностью выполнил EDT export, загрузку основной конфигурации,
+export YAxUnit и загрузку расширения. Затем оба теста завершились `infra`: клиент 1С не смог
+инициализировать GTK без `DISPLAY`. В `onec-images` добавлен entrypoint с Xvfb; Step 8 ожидает
+пересборки image и повторного запуска. Seed и исходники не изменились, временные базы удалены.
 
 - [ ] **Step 9: Запустить Designer compatibility acceptance**
 

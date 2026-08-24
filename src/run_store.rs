@@ -1840,7 +1840,7 @@ fn windows_retry_rename(
     mut operation: impl FnMut() -> io::Result<()>,
     mut pause: impl FnMut(std::time::Duration),
 ) -> io::Result<()> {
-    const MAX_RETRIES: u32 = 9;
+    const MAX_RETRIES: u32 = 12;
     for attempt in 0..MAX_RETRIES {
         match operation() {
             Ok(()) => return Ok(()),
@@ -2009,7 +2009,7 @@ mod tests {
             },
             |_| {},
         );
-        assert_eq!(attempts, 10);
+        assert_eq!(attempts, 13);
         assert_eq!(result.expect_err("bounded retry").raw_os_error(), Some(5));
 
         let mut attempts = 0;
@@ -2026,6 +2026,26 @@ mod tests {
         )
         .expect("transient access denial can outlive the shortest backoff");
         assert_eq!(attempts, 9);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_rename_outlasts_delayed_bind_mount_release() {
+        let mut attempts = 0;
+        let result = windows_retry_rename(
+            || {
+                attempts += 1;
+                if attempts < 13 {
+                    Err(io::Error::from_raw_os_error(5))
+                } else {
+                    Ok(())
+                }
+            },
+            |_| {},
+        );
+
+        assert!(result.is_ok());
+        assert_eq!(attempts, 13);
     }
 
     #[cfg(windows)]
