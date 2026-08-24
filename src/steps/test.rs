@@ -172,12 +172,23 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
             }
         };
         let diagnostic_step = format!("{}/attempt-{}", request.id, request.attempt);
-        let junit = attempt_root.join("junit.xml");
+        let junit_stage = store
+            .root()
+            .join("staging/test-junit")
+            .join(Uuid::new_v4().to_string());
+        let junit = junit_stage.join("junit.xml");
+        if let Err(error) = fs::create_dir_all(&junit_stage) {
+            return TestResult::infra(
+                attempt_root,
+                "test.artifact",
+                format!("failed to create JUnit staging directory: {error}"),
+            );
+        }
         let runner_outcome = {
             let mut runner = RunnerClient::new(self.executor, store, self.redactions.clone())
                 .with_timeout(self.timeout);
             match request.step {
-                TestStep::Yaxunit => match self.executor.map_path(&attempt_root) {
+                TestStep::Yaxunit => match self.executor.map_path(&junit_stage) {
                     Ok(mapped_root) => {
                         let mapped = mapped_root.join("junit.xml");
                         runner
@@ -201,13 +212,6 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
             Ok(CommandOutcome::Cancelled) => TestOutcome::Cancelled,
         };
         let mut failure = None;
-        if request.step == TestStep::Yaxunit && !junit.is_file() {
-            if let Some(discovered) = find_junit(&attempt_root) {
-                if discovered != junit {
-                    let _ = fs::copy(discovered, &junit);
-                }
-            }
-        }
         let artifacts = match request.step {
             TestStep::Yaxunit => publish_junit(store, &diagnostic_step, &junit),
             TestStep::Vanessa => request.allure_directory.as_deref().map_or_else(
@@ -225,6 +229,10 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
                 Vec::new()
             }
         };
+        let _ = fs::remove_dir_all(&junit_stage);
+        if let Some(parent) = junit_stage.parent() {
+            let _ = fs::remove_dir(parent);
+        }
         TestResult {
             outcome,
             failure,
@@ -299,35 +307,6 @@ fn publish_junit(
         return Err("junit artifact is not a safe regular file");
     }
     publish_copy(store, source, destination_root, "junit.xml").map(|artifact| vec![artifact])
-}
-
-fn find_junit(root: &Path) -> Option<PathBuf> {
-    fn visit(current: &Path) -> Option<PathBuf> {
-        let mut entries = fs::read_dir(current)
-            .ok()?
-            .filter_map(Result::ok)
-            .collect::<Vec<_>>();
-        entries.sort_by_key(|entry| entry.file_name());
-        for entry in entries {
-            let path = entry.path();
-            let kind = entry.file_type().ok()?;
-            if kind.is_symlink() {
-                continue;
-            }
-            if kind.is_dir() {
-                if let Some(found) = visit(&path) {
-                    return Some(found);
-                }
-            } else if kind.is_file()
-                && path.file_name().and_then(|name| name.to_str()) == Some("junit.xml")
-            {
-                return Some(path);
-            }
-        }
-        None
-    }
-
-    visit(root)
 }
 
 fn publish_allure(
