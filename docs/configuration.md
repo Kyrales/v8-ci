@@ -7,7 +7,7 @@
 
 ```yaml
 version: 1
-project: .
+project: v8project.yaml
 default_profile: file
 default_pipeline: ci
 profiles: {}
