@@ -956,9 +956,10 @@ cargo test --features live-1c --test live_file_acceptance designer_prepare_uses_
 
 Expected: `sppr_xml` остаётся неизменным, build/migration выполняются на копии seed внутри нового run root, после успеха копия удалена. Если XML-исходники устарели относительно EDT, их актуализация оформляется отдельной утверждённой задачей, а не скрытым действием теста.
 
-Harness копирует XML tree во временный каталог, добавляет туда VA EPF из EDT-проекта и запускает
-только `v8.prepare`, как требует этот gate. Оригинальные XML/EDT trees и seed остаются read-only.
-Step 9 ожидает пересборки execution image с Xvfb и live-запуска.
+Harness копирует XML tree во временный каталог, добавляет туда VA EPF, VAParams и features из
+EDT-проекта и запускает только `v8.prepare`. Disposable `designer-project/src` монтируется rw,
+поскольку Designer обновляет `ConfigDumpInfo.xml`; остальной проект и оригинальные XML/EDT trees,
+а также seed остаются read-only.
 
 - [ ] **Step 10: Opt-in external gate — создать SPPR `v8ci.yaml`, не удаляя старый CI**
 

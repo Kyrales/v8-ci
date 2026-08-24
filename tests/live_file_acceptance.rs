@@ -81,12 +81,10 @@ fn designer_prepare_uses_same_seed_copy_and_cleans_it() {
     let copied = temp.path().join("designer-project");
     copy_tree(&inputs.xml, &copied);
     stage_designer_tools(&inputs.edt, &copied);
-    let copied_before = tree_hash(&copied);
     let fixture = acceptance_fixture_in(temp, &inputs, &copied, false);
     let run_id = run_cli(&fixture, &inputs.image);
     assert_eq!(seed_before, sha256(&inputs.seed));
     assert_eq!(source_before, tree_hash(&inputs.xml));
-    assert_eq!(copied_before, tree_hash(&copied));
     assert_no_database_payloads(&fixture.temp);
     assert_effective_connections(&fixture.temp, 1);
     assert_no_owned_containers(&[run_id]);
@@ -121,14 +119,23 @@ fn acceptance_fixture_in(
     } else {
         ""
     };
+    let designer_source_mount = if include_tests {
+        String::new()
+    } else {
+        format!(
+            "    - source: '{}'\n      target: /v8-ci-designer-src\n      read_only: false\n",
+            slash(&project.join("src"))
+        )
+    };
     fs::write(
         &config,
         format!(
-            "version: 1\ndefault_pipeline: ci\nproject: '{}'\nexecutor:\n  type: docker\n  image: '{}'\n{}  mounts:\n    - source: '{}'\n      target: /v8-ci-seed/1Cv8.1CD\n      read_only: true\ninfobase:\n  type: file\n  seed: '{}'\n  user: Admin\npipelines:\n  ci:\n    - step: v8.prepare\n      timeout: 1h\n{}",
+            "version: 1\ndefault_pipeline: ci\nproject: '{}'\nexecutor:\n  type: docker\n  image: '{}'\n{}  mounts:\n    - source: '{}'\n      target: /v8-ci-seed/1Cv8.1CD\n      read_only: true\n{}infobase:\n  type: file\n  seed: '{}'\n  user: Admin\npipelines:\n  ci:\n    - step: v8.prepare\n      timeout: 1h\n{}",
             slash(&project_config),
             inputs.image.replace('\\', "\\\\").replace('\'', "''"),
             executor_env,
             slash(&inputs.seed),
+            designer_source_mount,
             slash(&inputs.seed),
             test_steps,
         ),
