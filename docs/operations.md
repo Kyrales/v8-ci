@@ -79,7 +79,9 @@ live-валидацию.
 4. Повторите `validate` и `plan` с теми же profile/pipeline.
 5. Проверьте пути `V8_CI_RUNNER`/`V8_CI_DOCKER`, seed и разрешения policy.
 6. Для Docker проверьте daemon, digest image и mount roots. Для EDT profile дополнительно
-   выполните `1cedtcli --help` внутри image: executable без JRE/JDK завершается до build.
+   выполните `1cedtcli --help` внутри image: executable без JRE/JDK завершается до build. Для
+   клиентских тестов проверьте Xvfb/`DISPLAY` и источник лицензии: `ONEC_HASP_SERVER` либо
+   разрешённый read-only mount лицензий/NETHASP.
 7. Для HTTP проверьте HTTPS-origin, режим и policy, не выводя секреты.
 8. При dirty серверной базе привлеките владельца контура, не обходите lock.
 

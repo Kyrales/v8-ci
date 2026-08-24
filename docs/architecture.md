@@ -361,6 +361,7 @@ build/v8-ci/<run-id>/
 ├── run.json
 ├── plan.json
 ├── staging/
+├── scratch/              # краткоживущие outputs внешнего runner
 ├── prepared/
 ├── steps/<step-id>/
 ├── results/
@@ -392,6 +393,12 @@ Infrastructure outcome может нести typed `FailureReason`. Для non-r
 provider, effective config, artifact validation/publication и retry quiescence причина
 проходит через `TestResult`/`StepExecutionOutcome`, редактируется и сохраняется в audit.
 Тот же typed transport применяется к prepare, exec, make-CF и required publication.
+
+YAxUnit сначала экспортирует JUnit в уникальный `scratch/test-junit/<uuid>`. На Windows
+RunnerClient ждёт видимость Docker bind-mount файла ограниченное время, сохраняет его bytes до
+атомарной публикации runner diagnostics, затем test-step копирует bytes в разрешённый `staging`,
+публикует JUnit через RunStore и удаляет scratch. Поэтому внешний runner не пишет напрямую в
+journalled `steps/`, а диагностическая публикация не может потерять ещё не зарегистрированный XML.
 
 Payload базы регистрируется вместе с допустимой формой пути. `finish` сначала
 фиксирует `Terminalizing`, затем удаляет зарегистрированные базы и только после этого
@@ -475,7 +482,9 @@ Opt-in harness с feature `live-1c` теперь запускает скомпи
 all-or-none семантику: без всех переменных тесты пропускаются, частичная настройка
 является ошибкой. Для EDT harness дважды запускает Docker file-профиль с одним seed,
 YAxUnit и VA и требует два разных run ID. Для Designer исходный проект сначала
-копируется во временный contour, после чего выполняется такой же prepare/test flow.
+копируется во временный contour, после чего выполняется только compatibility prepare. Disposable
+`src` монтируется отдельным rw mount, потому что Designer обновляет `ConfigDumpInfo.xml`; оригинал
+и остальная копия остаются read-only.
 Оба сценария сравнивают SHA-256 seed и tree hash исходников, используют отдельный
 read-only file mount для seed, проверяют опубликованное безопасное evidence фактических
 connections (`Admin`, без password), отсутствие `1Cv8.1CD`, `.dt` и `ibcmd-data` во
@@ -483,9 +492,8 @@ connections (`Admin`, без password), отсутствие `1Cv8.1CD`, `.dt` �
 ID. Run ID harness получает из JSON stdout публичной команды `run`, а не выводит из
 содержимого build-каталога.
 
-**Этот opt-in live harness не выполнялся против production image в данной сессии.**
-Поэтому фактическая совместимость с конкретной версией 1С/Docker image всё ещё
-требует отдельного разрешённого запуска. Внешние SPPR actions, изменения или удаления
+2026-08-24 opt-in harness успешно выполнил два EDT run и Designer prepare против локально
+проверенного image с OpenJDK 17, Xvfb и сетевой HASP-лицензией. Внешние SPPR actions, изменения или удаления
 в SPPR repository, реальная server acceptance с кластером/СУБД и shared lock FS, а
 также `Live`-публикации в Allure, GitFlic и Telegram остаются отдельными воротами с
 явной авторизацией, clean-tree/rollback evidence и доступными секретами. Обычные
