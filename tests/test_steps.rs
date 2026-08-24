@@ -105,9 +105,9 @@ async fn yaxunit_uses_isolated_copy_exact_argv_and_publishes_partial_junit() {
     assert_eq!(args[5], "--no-build");
     assert_eq!(args[6], "yaxunit");
     assert_eq!(args[7], "--junit-output");
-    assert!(args[8].replace('\\', "/").contains("staging/test-junit"));
+    assert!(args[8].replace('\\', "/").contains("scratch/test-junit"));
     assert_eq!(args[9], "all");
-    assert!(!harness.store.root().join("staging/test-junit").exists());
+    assert!(!harness.store.root().join("scratch/test-junit").exists());
 }
 
 #[tokio::test]
