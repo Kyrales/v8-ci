@@ -939,6 +939,11 @@ export YAxUnit и загрузку расширения. Vanessa фактиче�
 отметки Step 8 остаётся повторить два полных run после этих исправлений и подтвердить cleanup/SHA
 инварианты.
 
+Первый run после исправления JUnit завершился успешно. Во втором prepare и YAxUnit прошли, но
+Vanessa после выполнения сценариев зависла на закрытии последнего TESTCLIENT до часового timeout.
+Live harness использует штатный безопасный retry только для VA (`timeout: 20m`, `retry: 1`): новая
+попытка получает отдельную копию базы и стартует лишь после quiescence предыдущей.
+
 - [ ] **Step 9: Запустить Designer compatibility acceptance**
 
 ```powershell
