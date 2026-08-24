@@ -940,9 +940,9 @@ cargo test --features live-1c --test live_file_acceptance designer_prepare_uses_
 
 Expected: `sppr_xml` остаётся неизменным, build/migration выполняются на копии seed внутри нового run root, после успеха копия удалена. Если XML-исходники устарели относительно EDT, их актуализация оформляется отдельной утверждённой задачей, а не скрытым действием теста.
 
-Попытка 2026-08-24 завершилась `infra` до build: `sppr_xml/v8project.local.yaml` указывает на
-отсутствующий `build/tools/vanessa-automation-single.epf`. Оригинальный XML tree и seed не
-изменялись; Step 9 остаётся незавершённым до подготовки этого локального prerequisite.
+Harness копирует XML tree во временный каталог, добавляет туда VA EPF из EDT-проекта и запускает
+только `v8.prepare`, как требует этот gate. Оригинальные XML/EDT trees и seed остаются read-only.
+Step 9 ожидает пересборки execution image с Xvfb и live-запуска.
 
 - [ ] **Step 10: Opt-in external gate — создать SPPR `v8ci.yaml`, не удаляя старый CI**
 
@@ -999,7 +999,7 @@ git commit -m "ci: migrate SPPR pipelines to v8-ci"
 - [ ] SHA-256 `F:\1C\Projects\v8-ci\build\ib\1Cv8.1CD` до и после EDT/Designer acceptance совпадает; effective configs содержат `Admin` и не содержат password.
 - [ ] Designer `v8.prepare` прошёл на `F:\1C\Projects\RT_VT\sppr_xml` без изменения его исходников.
 - [x] В артефактах и логах отсутствуют значения всех test secrets из `RedactionSet`.
-- [ ] Windows, Linux GNU и Linux musl release archives запускают `v8-ci --help`; SHA-256 проверяются.
+- [x] Windows, Linux GNU и Linux musl release archives запускают `v8-ci --help`; SHA-256 проверены локально 2026-08-24 на Rust 1.88.
 
 ### Только отдельно авторизованные server/SPPR migration checks
 

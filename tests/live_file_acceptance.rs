@@ -63,7 +63,7 @@ fn edt_prepare_and_full_ci_cleanup_twice() {
     assert_eq!(seed_before, sha256(&inputs.seed));
     assert_eq!(source_before, tree_hash(&inputs.edt));
     assert_no_database_payloads(&fixture.temp);
-    assert_effective_connections(&fixture.temp);
+    assert_effective_connections(&fixture.temp, 3);
     assert_no_owned_containers(&ids);
 }
 
@@ -76,14 +76,15 @@ fn designer_prepare_uses_same_seed_copy_and_cleans_it() {
     let temp = tempfile::tempdir().expect("Designer copy root");
     let copied = temp.path().join("designer-project");
     copy_tree(&inputs.xml, &copied);
+    stage_designer_tools(&inputs.edt, &copied);
     let copied_before = tree_hash(&copied);
-    let fixture = acceptance_fixture_in(temp, &inputs, &copied);
+    let fixture = acceptance_fixture_in(temp, &inputs, &copied, false);
     let run_id = run_cli(&fixture, &inputs.image);
     assert_eq!(seed_before, sha256(&inputs.seed));
     assert_eq!(source_before, tree_hash(&inputs.xml));
     assert_eq!(copied_before, tree_hash(&copied));
     assert_no_database_payloads(&fixture.temp);
-    assert_effective_connections(&fixture.temp);
+    assert_effective_connections(&fixture.temp, 1);
     assert_no_owned_containers(&[run_id]);
 }
 
@@ -98,6 +99,7 @@ fn acceptance_fixture(inputs: &AcceptanceInputs, project: &Path) -> AcceptanceFi
         tempfile::tempdir().expect("acceptance root"),
         inputs,
         project,
+        true,
     )
 }
 
@@ -105,6 +107,7 @@ fn acceptance_fixture_in(
     temp: TempDir,
     inputs: &AcceptanceInputs,
     project: &Path,
+    include_tests: bool,
 ) -> AcceptanceFixture {
     let project_config = project.join("v8project.yaml");
     assert!(
@@ -112,14 +115,20 @@ fn acceptance_fixture_in(
         "project must contain v8project.yaml"
     );
     let config = temp.path().join("v8ci.yaml");
+    let test_steps = if include_tests {
+        "    - step: v8.test.yaxunit\n      timeout: 1h\n    - step: v8.test.va\n      timeout: 1h\n"
+    } else {
+        ""
+    };
     fs::write(
         &config,
         format!(
-            "version: 1\ndefault_pipeline: ci\nproject: '{}'\nexecutor:\n  type: docker\n  image: '{}'\n  mounts:\n    - source: '{}'\n      target: /v8-ci-seed/1Cv8.1CD\n      read_only: true\ninfobase:\n  type: file\n  seed: '{}'\n  user: Admin\npipelines:\n  ci:\n    - step: v8.prepare\n      timeout: 1h\n    - step: v8.test.yaxunit\n      timeout: 1h\n    - step: v8.test.va\n      timeout: 1h\n",
+            "version: 1\ndefault_pipeline: ci\nproject: '{}'\nexecutor:\n  type: docker\n  image: '{}'\n  mounts:\n    - source: '{}'\n      target: /v8-ci-seed/1Cv8.1CD\n      read_only: true\ninfobase:\n  type: file\n  seed: '{}'\n  user: Admin\npipelines:\n  ci:\n    - step: v8.prepare\n      timeout: 1h\n{}",
             slash(&project_config),
             inputs.image.replace('\\', "\\\\").replace('\'', "''"),
             slash(&inputs.seed),
             slash(&inputs.seed),
+            test_steps,
         ),
     )
     .expect("acceptance config");
@@ -184,7 +193,7 @@ fn assert_no_database_payloads(temp: &TempDir) {
     visit(&temp.path().join("build/v8-ci"));
 }
 
-fn assert_effective_connections(temp: &TempDir) {
+fn assert_effective_connections(temp: &TempDir, expected: usize) {
     let roots = fs::read_dir(temp.path().join("build/v8-ci")).expect("run roots");
     for root in roots
         .filter_map(Result::ok)
@@ -193,8 +202,8 @@ fn assert_effective_connections(temp: &TempDir) {
         let mut connections = Vec::new();
         visit_effective(&root.path(), &mut connections);
         assert!(
-            connections.len() >= 3,
-            "prepare, YAxUnit and VA effective connections are required"
+            connections.len() >= expected,
+            "at least {expected} effective connections are required"
         );
         let unique = connections
             .iter()
@@ -265,6 +274,14 @@ fn copy_tree(source: &Path, target: &Path) {
             fs::copy(entry.path(), destination).expect("copy source file");
         }
     }
+}
+
+fn stage_designer_tools(edt_project: &Path, designer_project: &Path) {
+    let source = edt_project.join("tools/vanessa-automation-single.epf");
+    assert!(source.is_file(), "EDT project must provide the VA EPF");
+    let target = designer_project.join("build/tools/vanessa-automation-single.epf");
+    fs::create_dir_all(target.parent().expect("VA target parent")).expect("create VA tools");
+    fs::copy(source, target).expect("stage VA EPF in the disposable Designer project");
 }
 
 fn tree_hash(root: &Path) -> String {

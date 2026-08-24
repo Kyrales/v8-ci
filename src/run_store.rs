@@ -879,10 +879,10 @@ impl RunLease {
             .open_with(&path, &options)
             .map_err(|source| io_error("open run lease", &path, source))?
             .into_std();
-        match file.try_lock() {
+        match fs2::FileExt::try_lock_exclusive(&file) {
             Ok(()) => Ok(Some(Self { _file: file })),
-            Err(fs::TryLockError::WouldBlock) => Ok(None),
-            Err(fs::TryLockError::Error(source)) => Err(io_error("lock run lease", path, source)),
+            Err(source) if source.kind() == io::ErrorKind::WouldBlock => Ok(None),
+            Err(source) => Err(io_error("lock run lease", path, source)),
         }
     }
 
