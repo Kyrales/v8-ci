@@ -26,6 +26,7 @@ pub struct RunnerClient<'executor, 'context, 'store> {
     executor: &'executor ExecutorContext<'context>,
     store: &'store mut RunStore,
     redactions: RedactionSet,
+    timeout: Duration,
 }
 
 impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
@@ -38,7 +39,13 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
             executor,
             store,
             redactions,
+            timeout: Duration::from_secs(300),
         }
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 
     pub async fn version(
@@ -153,7 +160,7 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
                     args,
                     cwd,
                     env: BTreeMap::new(),
-                    timeout: Duration::from_secs(300),
+                    timeout: self.timeout,
                     sensitivity: ProcessSensitivity::normal(self.redactions.clone()),
                     id: execution_id,
                 },

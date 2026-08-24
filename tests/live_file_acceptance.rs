@@ -115,7 +115,7 @@ fn acceptance_fixture_in(
     fs::write(
         &config,
         format!(
-            "version: 1\ndefault_pipeline: ci\nproject: '{}'\nexecutor:\n  type: docker\n  image: '{}'\n  mounts:\n    - source: '{}'\n      target: /v8-ci-seed/1Cv8.1CD\n      read_only: true\ninfobase:\n  type: file\n  seed: '{}'\n  user: Admin\npipelines:\n  ci:\n    - v8.prepare\n    - v8.test.yaxunit\n    - v8.test.va\n",
+            "version: 1\ndefault_pipeline: ci\nproject: '{}'\nexecutor:\n  type: docker\n  image: '{}'\n  mounts:\n    - source: '{}'\n      target: /v8-ci-seed/1Cv8.1CD\n      read_only: true\ninfobase:\n  type: file\n  seed: '{}'\n  user: Admin\npipelines:\n  ci:\n    - step: v8.prepare\n      timeout: 1h\n    - step: v8.test.yaxunit\n      timeout: 1h\n    - step: v8.test.va\n      timeout: 1h\n",
             slash(&project_config),
             inputs.image.replace('\\', "\\\\").replace('\'', "''"),
             slash(&inputs.seed),
