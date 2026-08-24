@@ -61,15 +61,15 @@ External Steps 7–12 — проверка Docker/image, EDT/Designer acceptance
 
 Для EDT image обязательны исполняемый `1cedtcli` **и** доступный ему JRE/JDK. Проверяйте оба
 до acceptance: `1cedtcli --help` не должен сообщать `No Java virtual machine was found`.
-Проверка 2026-08-24 подтвердила Docker, runner, `ibcmd`, `rac` и client в указанном production
-image, но выявила отсутствие JRE/JDK для EDT. Designer contour также требует существующий VA EPF
-по пути из `v8project.local.yaml`; в `sppr_xml` отсутствовал
-`build/tools/vanessa-automation-single.epf`. Эти prerequisites не создаются harness-ом и не дают
-права менять исходные проекты.
+Проверка 2026-08-24 подтвердила Docker, runner, `ibcmd`, `rac`, client и JDK в production image.
+Для запуска клиента 1С image также должен поднимать Xvfb и задавать `DISPLAY`. Designer contour
+берёт VA EPF из EDT-проекта и копирует его только во временную Designer-копию по пути из
+`v8project.local.yaml`; исходные EDT/XML-проекты harness не изменяет.
 
 ## Выпуск
 
 `.gitflic-ci.yml` запускает тесты, форматирование, Clippy и `cargo audit` версии `0.21.2`.
+Сборка закреплена на минимально поддерживаемом Rust 1.88 (`rust-version` в `Cargo.toml`).
 Матрица: `x86_64-pc-windows-msvc` (ZIP), `x86_64-unknown-linux-gnu` и
 `x86_64-unknown-linux-musl` (tar.gz). Для архива создаётся SHA-256; распакованный бинарный файл
 проходит `v8-ci --help`.
