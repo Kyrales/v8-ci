@@ -948,7 +948,7 @@ Live harness использует штатный безопасный retry то
 run ID, неизменные SHA-256 seed и EDT tree, `Admin` без password, изолированные базы тестов,
 отсутствие database payloads в завершённых run roots и отсутствие owned containers после cleanup.
 
-- [ ] **Step 9: Запустить Designer compatibility acceptance**
+- [x] **Step 9: Запустить Designer compatibility acceptance**
 
 ```powershell
 cargo test --features live-1c --test live_file_acceptance designer_prepare_uses_same_seed_copy_and_cleans_it -- --nocapture --test-threads=1
@@ -960,6 +960,10 @@ Harness копирует XML tree во временный каталог, доб
 EDT-проекта и запускает только `v8.prepare`. Disposable `designer-project/src` монтируется rw,
 поскольку Designer обновляет `ConfigDumpInfo.xml`; остальной проект и оригинальные XML/EDT trees,
 а также seed остаются read-only.
+
+Финальный Designer acceptance 2026-08-24 завершился успешно за 570.86 с. Проверены неизменность
+оригинального XML tree и seed SHA-256, `Admin` без password, отсутствие database payloads и owned
+containers после cleanup.
 
 - [ ] **Step 10: Opt-in external gate — создать SPPR `v8ci.yaml`, не удаляя старый CI**
 
@@ -1013,8 +1017,8 @@ git commit -m "ci: migrate SPPR pipelines to v8-ci"
 - [ ] `cargo audit` — локально команда отсутствует; release CI/tooling использует заранее закреплённый `cargo-audit 0.21.2`, без ad-hoc установки в host environment.
 - [x] `v8-ci validate`, `plan ci` и fake/file `run ci` прошли; `Disabled`/`DryRun` integrations не сделали HTTP request и сохранили evidence.
 - [x] Два последовательных live file run используют разные `<run-id>`, создают базы только под `build/v8-ci/<run-id>` и после успеха не оставляют `1Cv8.1CD`, `.dt` или `ibcmd-data`.
-- [ ] SHA-256 `F:\1C\Projects\v8-ci\build\ib\1Cv8.1CD` до и после EDT/Designer acceptance совпадает; effective configs содержат `Admin` и не содержат password.
-- [ ] Designer `v8.prepare` прошёл на `F:\1C\Projects\RT_VT\sppr_xml` без изменения его исходников.
+- [x] SHA-256 `F:\1C\Projects\v8-ci\build\ib\1Cv8.1CD` до и после EDT/Designer acceptance совпадает; effective configs содержат `Admin` и не содержат password.
+- [x] Designer `v8.prepare` прошёл на `F:\1C\Projects\RT_VT\sppr_xml` без изменения его исходников.
 - [x] В артефактах и логах отсутствуют значения всех test secrets из `RedactionSet`.
 - [x] Windows, Linux GNU и Linux musl release archives запускают `v8-ci --help`; SHA-256 проверены локально 2026-08-24 на Rust 1.88.
 

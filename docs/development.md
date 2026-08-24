@@ -48,23 +48,24 @@ cargo test --locked --features docker-integration --test docker_integration -- -
 только часть, они падают до запуска. Полный набор запускает CLI/Docker: EDT-конвейер дважды и
 Designer-копию один раз. Затем проверяются разные run ID, неизменность исходных деревьев и seed,
 отсутствие payload базы и принадлежащих запуску контейнеров.
+Для сетевой HASP-лицензии задайте `ONEC_HASP_SERVER`; harness добавит только имя этой переменной
+в executor config и разрешит его во временной host policy. Значение не записывается в файлы.
 
 ```powershell
 cargo test --locked --features live-1c --test live_file_acceptance -- --nocapture --test-threads=1
 ```
 
-В этой сессии production image и оба file acceptance contours были запущены: базовый Docker
-preflight прошёл, но EDT и Designer остановились на внешних prerequisites, описанных ниже.
-External Steps 7–12 — проверка Docker/image, EDT/Designer acceptance, server validation и
-миграция/переключение SPPR — остаются незавершёнными. Перед повтором нужны чистые деревья,
-неизменяемые входы, права и evidence; SPPR/server нельзя менять автоматически.
+2026-08-24 Docker preflight, двойной EDT acceptance и Designer acceptance прошли. External Steps
+10–12 — opt-in SPPR config, server validation и миграция/переключение entrypoints — требуют
+отдельной авторизации; SPPR/server нельзя менять автоматически.
 
 Для EDT image обязательны исполняемый `1cedtcli` **и** доступный ему JRE/JDK. Проверяйте оба
 до acceptance: `1cedtcli --help` не должен сообщать `No Java virtual machine was found`.
 Проверка 2026-08-24 подтвердила Docker, runner, `ibcmd`, `rac`, client и JDK в production image.
-Для запуска клиента 1С image также должен поднимать Xvfb и задавать `DISPLAY`. Designer contour
-берёт VA EPF из EDT-проекта и копирует его только во временную Designer-копию по пути из
-`v8project.local.yaml`; исходные EDT/XML-проекты harness не изменяет.
+Для запуска клиента 1С image также должен поднимать Xvfb, задавать `DISPLAY`, создавать
+`nethasp.ini` из `ONEC_HASP_SERVER` и разрешать безопасный запуск CI-обработок. Designer contour
+копирует VA EPF, VAParams и features только во временную Designer-копию; её `src` монтируется rw,
+поскольку Designer обновляет `ConfigDumpInfo.xml`. Исходные EDT/XML-проекты harness не изменяет.
 
 ## Выпуск
 

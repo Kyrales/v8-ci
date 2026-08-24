@@ -30,11 +30,10 @@ CLI и полный production dispatch проверены end-to-end теста
 зависимостями. Контракты Docker, серверных баз, блокировок, HTTP-интеграций, очистки и
 восстановления после сбоя покрыты автоматическими тестами. Opt-in harness `live-1c` при наличии
 всех входов действительно запускает CLI в Docker, дважды проверяет EDT-сценарий, один раз —
-Designer-копию, а затем проверяет неизменность исходников/seed и очистку. 2026-08-24 production
-image был проверен: Docker, `v8-runner 0.5.5`, `ibcmd`, `rac` и клиент 1С доступны, но EDT
-acceptance остановился, потому что image не содержит доступный JRE/JDK для `1cedtcli`; Designer
-acceptance остановился из-за отсутствующего `sppr_xml/build/tools/vanessa-automation-single.epf`.
-Исходники и seed не изменялись. Gate EDT/Designer/server и миграция SPPR остаются незавершёнными.
+Designer-копию, а затем проверяет неизменность исходников/seed и очистку. 2026-08-24 image был
+проверен с `v8-runner 0.5.5`, OpenJDK 17, EDT CLI, `ibcmd`, `rac`, клиентом 1С, Xvfb и сетевой
+HASP-лицензией. Два EDT run и Designer acceptance завершились успешно; YAxUnit дал 140 passed и
+4 skipped, Vanessa — 111/111. Server gate и opt-in миграция SPPR остаются незавершёнными.
 
 Поддерживаемый протокол внешнего runner зафиксирован на версии `0.5.5`. Сам `v8-runner` не
 встраивается в бинарный файл. Host-инструменты можно задавать абсолютным путём либо именем
