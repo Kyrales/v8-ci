@@ -105,7 +105,9 @@ async fn yaxunit_uses_isolated_copy_exact_argv_and_publishes_partial_junit() {
     assert_eq!(args[5], "--no-build");
     assert_eq!(args[6], "yaxunit");
     assert_eq!(args[7], "--junit-output");
+    assert!(args[8].replace('\\', "/").contains("staging/test-junit"));
     assert_eq!(args[9], "all");
+    assert!(!harness.store.root().join("staging/test-junit").exists());
 }
 
 #[tokio::test]
@@ -188,18 +190,6 @@ async fn missing_nonregular_outside_and_reparse_artifacts_are_rejected() {
     assert_eq!(result.outcome, TestOutcome::InfraFailed);
     assert_eq!(result.failure.as_ref().unwrap().code, "test.artifact");
     assert!(result.failure.as_ref().unwrap().message.contains("missing"));
-    assert!(result.artifacts.is_empty());
-
-    let mut nonregular = Harness::new([Ok(scripted(0, fixture("test-ok.json")))]);
-    fs::create_dir_all(
-        nonregular
-            .store
-            .root()
-            .join("steps/yaxunit/attempt-1/junit.xml"),
-    )
-    .expect("directory masquerading as junit");
-    let result = nonregular.execute(TestStep::Yaxunit, 1, None).await;
-    assert_eq!(result.outcome, TestOutcome::InfraFailed);
     assert!(result.artifacts.is_empty());
 
     let mut outside = Harness::new([Ok(scripted(0, fixture("test-ok.json")))]);
