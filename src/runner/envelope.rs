@@ -264,6 +264,7 @@ pub(crate) enum TestErrorKind {
 #[serde(deny_unknown_fields)]
 pub(crate) struct ExecutionOutcome {
     pub status: ExecutionStatus,
+    #[serde(default)]
     pub errors: Vec<ExecutionError>,
     pub diagnostics: Vec<String>,
     #[serde(default)]

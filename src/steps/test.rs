@@ -201,6 +201,13 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
             Ok(CommandOutcome::Cancelled) => TestOutcome::Cancelled,
         };
         let mut failure = None;
+        if request.step == TestStep::Yaxunit && !junit.is_file() {
+            if let Some(discovered) = find_junit(&attempt_root) {
+                if discovered != junit {
+                    let _ = fs::copy(discovered, &junit);
+                }
+            }
+        }
         let artifacts = match request.step {
             TestStep::Yaxunit => publish_junit(store, &diagnostic_step, &junit),
             TestStep::Vanessa => request.allure_directory.as_deref().map_or_else(
@@ -292,6 +299,35 @@ fn publish_junit(
         return Err("junit artifact is not a safe regular file");
     }
     publish_copy(store, source, destination_root, "junit.xml").map(|artifact| vec![artifact])
+}
+
+fn find_junit(root: &Path) -> Option<PathBuf> {
+    fn visit(current: &Path) -> Option<PathBuf> {
+        let mut entries = fs::read_dir(current)
+            .ok()?
+            .filter_map(Result::ok)
+            .collect::<Vec<_>>();
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let kind = entry.file_type().ok()?;
+            if kind.is_symlink() {
+                continue;
+            }
+            if kind.is_dir() {
+                if let Some(found) = visit(&path) {
+                    return Some(found);
+                }
+            } else if kind.is_file()
+                && path.file_name().and_then(|name| name.to_str()) == Some("junit.xml")
+            {
+                return Some(path);
+            }
+        }
+        None
+    }
+
+    visit(root)
 }
 
 fn publish_allure(

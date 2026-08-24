@@ -54,7 +54,11 @@ fn edt_prepare_and_full_ci_cleanup_twice() {
     assert_acceptance_inputs(&inputs);
     let seed_before = sha256(&inputs.seed);
     let source_before = tree_hash(&inputs.edt);
-    let fixture = acceptance_fixture(&inputs, &inputs.edt);
+    let temp = tempfile::tempdir().expect("EDT copy root");
+    let copied = temp.path().join("edt-project");
+    copy_project_tree(&inputs.edt, &copied);
+    configure_ci_va_params(&copied);
+    let fixture = acceptance_fixture_in(temp, &inputs, &copied, true);
     let ids = vec![
         run_cli(&fixture, &inputs.image),
         run_cli(&fixture, &inputs.image),
@@ -94,15 +98,6 @@ struct AcceptanceFixture {
     policy: PathBuf,
 }
 
-fn acceptance_fixture(inputs: &AcceptanceInputs, project: &Path) -> AcceptanceFixture {
-    acceptance_fixture_in(
-        tempfile::tempdir().expect("acceptance root"),
-        inputs,
-        project,
-        true,
-    )
-}
-
 fn acceptance_fixture_in(
     temp: TempDir,
     inputs: &AcceptanceInputs,
@@ -120,12 +115,19 @@ fn acceptance_fixture_in(
     } else {
         ""
     };
+    let has_hasp_server = std::env::var_os("ONEC_HASP_SERVER").is_some();
+    let executor_env = if has_hasp_server {
+        "  env: [ONEC_HASP_SERVER]\n"
+    } else {
+        ""
+    };
     fs::write(
         &config,
         format!(
-            "version: 1\ndefault_pipeline: ci\nproject: '{}'\nexecutor:\n  type: docker\n  image: '{}'\n  mounts:\n    - source: '{}'\n      target: /v8-ci-seed/1Cv8.1CD\n      read_only: true\ninfobase:\n  type: file\n  seed: '{}'\n  user: Admin\npipelines:\n  ci:\n    - step: v8.prepare\n      timeout: 1h\n{}",
+            "version: 1\ndefault_pipeline: ci\nproject: '{}'\nexecutor:\n  type: docker\n  image: '{}'\n{}  mounts:\n    - source: '{}'\n      target: /v8-ci-seed/1Cv8.1CD\n      read_only: true\ninfobase:\n  type: file\n  seed: '{}'\n  user: Admin\npipelines:\n  ci:\n    - step: v8.prepare\n      timeout: 1h\n{}",
             slash(&project_config),
             inputs.image.replace('\\', "\\\\").replace('\'', "''"),
+            executor_env,
             slash(&inputs.seed),
             slash(&inputs.seed),
             test_steps,
@@ -133,10 +135,16 @@ fn acceptance_fixture_in(
     )
     .expect("acceptance config");
     let policy = temp.path().join("policy.yaml");
+    let policy_env = if has_hasp_server {
+        "allowed_env: [ONEC_HASP_SERVER]\n"
+    } else {
+        ""
+    };
     fs::write(
         &policy,
         format!(
-            "mount_roots: ['{}', '{}']\n",
+            "{}mount_roots: ['{}', '{}']\n",
+            policy_env,
             slash(project),
             slash(inputs.seed.parent().expect("seed parent"))
         ),
@@ -163,8 +171,11 @@ fn run_cli(fixture: &AcceptanceFixture, image: &str) -> String {
         .expect("execute v8-ci acceptance contour");
     assert!(
         output.status.success(),
-        "v8-ci acceptance run failed: {}",
-        String::from_utf8_lossy(&output.stderr)
+        "v8-ci acceptance run failed with {:?}\nstdout:\n{}\nstderr:\n{}\nevidence:\n{}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+        failure_evidence(&fixture.temp),
     );
     let json: serde_json::Value =
         serde_json::from_slice(&output.stdout).expect("v8-ci run JSON output");
@@ -172,6 +183,56 @@ fn run_cli(fixture: &AcceptanceFixture, image: &str) -> String {
         .as_str()
         .expect("run_id in JSON output")
         .to_owned()
+}
+
+fn failure_evidence(temp: &TempDir) -> String {
+    fn collect(path: &Path, output: &mut String) {
+        let Ok(entries) = fs::read_dir(path) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let child = entry.path();
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                collect(&child, output);
+            } else if matches!(
+                entry.file_name().to_str(),
+                Some("run.json" | "v8-runner.json" | "stderr.log")
+            ) {
+                output.push_str(&format!("--- {}\n", child.display()));
+                match fs::read_to_string(&child) {
+                    Ok(content) => output.push_str(&content),
+                    Err(error) => output.push_str(&format!("<unreadable: {error}>")),
+                }
+                output.push('\n');
+                if output.len() > 64 * 1024 {
+                    let mut boundary = 64 * 1024;
+                    while !output.is_char_boundary(boundary) {
+                        boundary -= 1;
+                    }
+                    output.truncate(boundary);
+                    output.push_str("\n<truncated>\n");
+                    return;
+                }
+            }
+        }
+    }
+
+    let mut output = String::new();
+    collect(&temp.path().join("build/v8-ci"), &mut output);
+    output
+}
+
+#[test]
+fn failure_evidence_truncates_utf8_safely() {
+    let temp = tempfile::tempdir().expect("evidence root");
+    let logs = temp.path().join("build/v8-ci/run");
+    fs::create_dir_all(&logs).expect("evidence directory");
+    fs::write(logs.join("stderr.log"), "ошибка\n".repeat(16 * 1024)).expect("evidence log");
+
+    let evidence = failure_evidence(&temp);
+
+    assert!(evidence.ends_with("<truncated>\n"));
+    assert!(evidence.is_char_boundary(evidence.len()));
 }
 
 fn assert_no_database_payloads(temp: &TempDir) {
@@ -274,6 +335,50 @@ fn copy_tree(source: &Path, target: &Path) {
             fs::copy(entry.path(), destination).expect("copy source file");
         }
     }
+}
+
+fn copy_project_tree(source: &Path, target: &Path) {
+    fs::create_dir_all(target).expect("create project target");
+    for entry in fs::read_dir(source).expect("read project source") {
+        let entry = entry.expect("project source entry");
+        let name = entry.file_name();
+        if matches!(
+            name.to_str(),
+            Some(".git" | ".env" | "build" | "v8project.local.yaml")
+        ) {
+            continue;
+        }
+        let destination = target.join(&name);
+        let kind = entry.file_type().expect("project source type");
+        assert!(
+            !kind.is_symlink(),
+            "acceptance source must not contain symlinks"
+        );
+        if kind.is_dir() {
+            copy_project_tree(&entry.path(), &destination);
+        } else {
+            fs::copy(entry.path(), destination).expect("copy project source file");
+        }
+    }
+}
+
+fn configure_ci_va_params(project: &Path) {
+    let path = project.join("tools/VAParams.json");
+    let mut content = fs::read_to_string(&path).expect("read VA params");
+    for setting in [
+        "ИспользоватьКомпонентуVanessaExt",
+        "ИспользоватьПарсерGherkinИзКомпонентыVanessaExt",
+        "ПоискКартинокСПомощьюКомпонентыVanessaExt",
+    ] {
+        let enabled = format!("\"{setting}\": true");
+        let disabled = format!("\"{setting}\": false");
+        assert!(
+            content.contains(&enabled),
+            "VA setting must be enabled: {setting}"
+        );
+        content = content.replace(&enabled, &disabled);
+    }
+    fs::write(path, content).expect("write CI VA params");
 }
 
 fn stage_designer_tools(edt_project: &Path, designer_project: &Path) {
