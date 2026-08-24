@@ -111,7 +111,7 @@ fn acceptance_fixture_in(
     );
     let config = temp.path().join("v8ci.yaml");
     let test_steps = if include_tests {
-        "    - step: v8.test.yaxunit\n      timeout: 1h\n    - step: v8.test.va\n      timeout: 1h\n"
+        "    - step: v8.test.yaxunit\n      timeout: 1h\n    - step: v8.test.va\n      timeout: 20m\n      retry: 1\n"
     } else {
         ""
     };
