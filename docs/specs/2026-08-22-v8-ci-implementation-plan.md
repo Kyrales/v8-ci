@@ -973,8 +973,9 @@ containers после cleanup.
 дополнительных skip нового контура объяснены изоляцией workPath. Бинарные CF имеют разные SHA,
 но экспорт обеих CF дал одинаковые 11 985 прикладных файлов; различается только служебный
 `ConfigDumpInfo.xml` с пересозданными `configVersion`. Step остаётся открытым: старый wrapper
-теперь сохраняет prepared hash в diagnostics artifacts, но нужен один повторный старый GitFlic
-job для фактического значения; HTTP Allure и отсутствующая GitFlic dry-run конфигурация пока не дают
+теперь сохраняет prepared hash в diagnostics artifacts, но первый повторный job `1268` завершился
+внутренней ошибкой GitFlic runner после запуска YAxUnit; нужен новый чистый runner job для
+фактического значения. HTTP Allure и отсутствующая GitFlic dry-run конфигурация пока не дают
 полный dry-run publication evidence. Повторный live release после исправления регистрации
 `ibcmd-data` подтвердил полный cleanup. Подробности — во внешнем
 `doc/specs/21_v8_ci_migration_evidence.md`.
