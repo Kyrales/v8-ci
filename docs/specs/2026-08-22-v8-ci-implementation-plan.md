@@ -1033,12 +1033,18 @@ entrypoints не заменять.
 
 - [ ] **Step 11: Opt-in external gate — провести ручную server-проверку публичных команд**
 
-Перед live-run 2026-08-25 code audit обнаружил, что direct Designer-вызовы server provider
-не передавали application credentials в `/RestoreIB` и `/DumpIB`. TDD E2E сначала воспроизвёл
-отсутствие `/N Admin /P <password>`, затем adapter получил те же credentials, что private
-effective-конфигурация `v8-runner`; пароль добавлен в `RedactionSet`. Targeted server/E2E suites,
-полные `fmt`, `clippy -D warnings` и tests по всем targets/features прошли. Реальные server-базы
-до этого исправления не изменялись.
+Перед live-run 2026-08-25 code audit обнаружил две ошибки adapter: Designer-вызовы теряли
+application credentials, а RAC использовал несуществующий façade вместо native CLI. TDD E2E
+сначала воспроизвёл обе ошибки. Исправленный runtime передаёт credentials в Designer, умеет
+повторить restore без них для новой базы без пользователей, получает cluster/infobase UUID
+через native RAC и маскирует stdout/stderr внешних команд. Targeted server/E2E suites, полные
+`fmt`, `clippy -D warnings` и tests по всем targets/features прошли.
+
+Live `validate --profile server` с DT-образом успешно нашёл три Ref. Авторизованный `run`
+дошёл до session barrier и Designer, после чего доказал внешний blocker: локальный `_dt` image
+создан 2026-08-04 без headless entrypoint и обе попытки `/RestoreIB` завершаются сообщением
+`Unable to initialize GTK+`. Обычный тег от 2026-08-24 уже содержит headless entrypoint;
+нужно пересобрать именно `_dt` с `ServerMode1C=true`, затем повторить acceptance.
 
 Run: `v8-ci validate`
 
@@ -1049,7 +1055,7 @@ Expected: prepare выполняется один раз; YAxUnit и VA испо
 
 Run: `v8-ci validate --profile server`
 
-Run: `v8-ci run ci --profile server`
+Run: `v8-ci run --profile server ci`
 Expected: три Ref проверены, restore/dump/quiescence проходят под locks, тесты используют закреплённые базы.
 
 - [ ] **Step 12: Opt-in external gate — переключить SPPR entrypoints только после сравнения**
@@ -1093,5 +1099,5 @@ git commit -m "ci: migrate SPPR pipelines to v8-ci"
 
 ### Только отдельно авторизованные server/SPPR migration checks
 
-- [ ] После clean-tree checks, server evidence, rollback notes и explicit user authorization выполнены server `validate`/`run ci --profile server`; restore остаётся opt-in external action.
+- [ ] После clean-tree checks, server evidence, rollback notes и explicit user authorization выполнены server `validate --profile server`/`run --profile server ci`; restore остаётся opt-in external action.
 - [ ] После документированной эквивалентности и отдельной explicit user authorization изменены SPPR entrypoints; удалены только покрытые migration matrix scripts/tests.
