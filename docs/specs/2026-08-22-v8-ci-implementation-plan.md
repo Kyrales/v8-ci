@@ -974,8 +974,8 @@ containers после cleanup.
 но экспорт обеих CF дал одинаковые 11 985 прикладных файлов; различается только служебный
 `ConfigDumpInfo.xml` с пересозданными `configVersion`. Step остаётся открытым: старый wrapper не
 сохраняет prepared hash, а HTTP Allure и отсутствующая GitFlic dry-run конфигурация пока не дают
-полный dry-run publication evidence; после исправления регистрации `ibcmd-data` нужен повторный
-live release для доказательства полного cleanup. Подробности — во внешнем
+полный dry-run publication evidence. Повторный live release после исправления регистрации
+`ibcmd-data` подтвердил полный cleanup. Подробности — во внешнем
 `doc/specs/21_v8_ci_migration_evidence.md`.
 
 - [ ] **Step 11: Opt-in external gate — провести ручную server-проверку публичных команд**
