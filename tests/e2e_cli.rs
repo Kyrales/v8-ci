@@ -940,6 +940,7 @@ fn standalone_release_builds_cf_with_a_run_confined_file_assignment() {
     assert!(assigned.replace('\\', "/").contains("/steps/v8-make-cf/"));
     assert!(!run.join("prepared").exists());
     assert!(!run.join("steps/v8-make-cf/infobase").exists());
+    assert!(!run.join("ibcmd-data").exists());
     let record: serde_json::Value =
         serde_json::from_slice(&fs::read(run.join("run.json")).expect("run record"))
             .expect("run record JSON");
@@ -948,6 +949,11 @@ fn standalone_release_builds_cf_with_a_run_confined_file_assignment() {
         .expect("removed payloads")
         .iter()
         .any(|path| path == "steps/v8-make-cf/infobase"));
+    assert!(record["cleanup"]["removed"]
+        .as_array()
+        .expect("removed payloads")
+        .iter()
+        .any(|path| path == "ibcmd-data"));
     let trace = fs::read_to_string(temp.path().join("runner-calls.log")).expect("runner trace");
     let initialize = trace.find("CREATEINFOBASE").expect("initialize command");
     let make = trace.find(" make ").expect("make command");

@@ -968,6 +968,16 @@ containers после cleanup.
 
 До действия проверить чистое дерево обоих checkout-ов, получить явную авторизацию пользователя, зафиксировать migration evidence и rollback notes. Только затем разрешено изменить внешний SPPR checkout: file profile повторяет текущие image/license inputs; server profile перечисляет `sppr_ci_prepare`, `sppr_ci_yaxunit`, `sppr_ci_va`. Запустить старый и новый pipeline на одном commit и сохранить в migration evidence: outcomes, exit codes, JUnit/Allure, prepared hash, CF hash, diagnostics и dry-run публикаций. Без этих gate никаких изменений/удалений в `F:/1C/Projects/RT_VT/sppr_gitflic` не выполняется.
 
+2026-08-25: параллельный config и rollback/evidence добавлены, old/new file tests и release
+выполнены на SPPR commit `94d14f56`. VA совпал 111/111; YAxUnit не имеет падений, два
+дополнительных skip нового контура объяснены изоляцией workPath. Бинарные CF имеют разные SHA,
+но экспорт обеих CF дал одинаковые 11 985 прикладных файлов; различается только служебный
+`ConfigDumpInfo.xml` с пересозданными `configVersion`. Step остаётся открытым: старый wrapper не
+сохраняет prepared hash, а HTTP Allure и отсутствующая GitFlic dry-run конфигурация пока не дают
+полный dry-run publication evidence; после исправления регистрации `ibcmd-data` нужен повторный
+live release для доказательства полного cleanup. Подробности — во внешнем
+`doc/specs/21_v8_ci_migration_evidence.md`.
+
 - [ ] **Step 11: Opt-in external gate — провести ручную server-проверку публичных команд**
 
 Run: `v8-ci validate`
