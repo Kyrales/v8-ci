@@ -68,12 +68,34 @@ fn ibcmd_save_argv_is_exact_and_uses_absolute_cf_path() {
     fs::create_dir_all(artifact.parent().expect("parent")).expect("staging");
     fs::write(&artifact, []).expect("artifact");
     let artifact = artifact.canonicalize().expect("canonical");
+    let data = root.path().join("ibcmd-data");
+    let database = root.path().join("infobase");
     assert_eq!(
-        MakeCfStep::ibcmd_save_argv(&artifact).expect("argv"),
+        MakeCfStep::ibcmd_save_argv(&artifact, &data, &database).expect("argv"),
         [
             OsString::from("infobase"),
             OsString::from("config"),
             OsString::from("save"),
+            OsString::from(format!("--data={}", data.display())),
+            OsString::from(format!("--db-path={}", database.display())),
+            artifact.as_os_str().to_owned(),
+        ]
+    );
+}
+
+#[test]
+fn ibcmd_save_accepts_an_absolute_posix_container_path_on_every_host() {
+    let artifact = std::path::Path::new("/v8-ci-run/staging/cf/release.cf");
+    let data = std::path::Path::new("/v8-ci-run/staging/cf/ibcmd-data");
+    let database = std::path::Path::new("/v8-ci-run/steps/v8-make-cf/infobase");
+    assert_eq!(
+        MakeCfStep::ibcmd_save_argv(artifact, data, database).expect("container artifact path"),
+        [
+            OsString::from("infobase"),
+            OsString::from("config"),
+            OsString::from("save"),
+            OsString::from("--data=/v8-ci-run/staging/cf/ibcmd-data"),
+            OsString::from("--db-path=/v8-ci-run/steps/v8-make-cf/infobase"),
             artifact.as_os_str().to_owned(),
         ]
     );

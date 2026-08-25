@@ -223,6 +223,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
     async fn make_cf(
         &mut self,
         store: &mut RunStore,
+        timeout: Duration,
         cancellation: CancellationToken,
     ) -> StepExecutionOutcome {
         let step_root = store.root().join("steps/v8-make-cf");
@@ -250,9 +251,11 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         let config = match EffectiveConfigBuilder::for_step(
             self.config.project.clone(),
             step_root,
-            AssignedInfobase::File { database },
+            AssignedInfobase::File {
+                database: database.clone(),
+            },
         )
-        .with_credentials(credentials(self.config))
+        .without_credentials()
         .build(self.executor)
         {
             Ok(config) => config,
@@ -274,7 +277,8 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             }
         };
         match MakeCfStep::new(self.executor, ibcmd, self.config.redactions.clone())
-            .execute(store, matrix, config, cancellation)
+            .with_timeout(timeout)
+            .execute(store, matrix, &database, config, cancellation)
             .await
         {
             Ok(artifact) => {
@@ -481,7 +485,14 @@ impl StoreStepExecutor for PipelineStepExecutor<'_, '_, '_> {
                     .await
                 }
                 StepKind::ReportPublish => self.report(store, cancellation).await,
-                StepKind::MakeCf => self.make_cf(store, cancellation).await,
+                StepKind::MakeCf => {
+                    self.make_cf(
+                        store,
+                        timeout.unwrap_or(Duration::from_secs(300)),
+                        cancellation,
+                    )
+                    .await
+                }
                 StepKind::ReleasePublish => self.release(store, cancellation).await,
                 StepKind::NotifySend => self.notify(store, cancellation).await,
             },

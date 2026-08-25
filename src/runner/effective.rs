@@ -28,6 +28,7 @@ pub struct EffectiveConfigBuilder {
     step_root: PathBuf,
     assigned: AssignedInfobase,
     credentials: Option<AssignedCredentials>,
+    clear_credentials: bool,
 }
 
 impl EffectiveConfigBuilder {
@@ -41,11 +42,19 @@ impl EffectiveConfigBuilder {
             step_root: step_root.into(),
             assigned,
             credentials: None,
+            clear_credentials: false,
         }
     }
 
     pub fn with_credentials(mut self, credentials: AssignedCredentials) -> Self {
         self.credentials = Some(credentials);
+        self.clear_credentials = false;
+        self
+    }
+
+    pub fn without_credentials(mut self) -> Self {
+        self.credentials = None;
+        self.clear_credentials = true;
         self
     }
 
@@ -133,7 +142,16 @@ impl EffectiveConfigBuilder {
                 )?;
             }
         }
-        if let Some(credentials) = self.credentials {
+        if self.clear_credentials {
+            if let Some(infobase) = config
+                .as_mapping_mut()
+                .and_then(|mapping| mapping.get_mut("infobase"))
+                .and_then(Value::as_mapping_mut)
+            {
+                infobase.remove("user");
+                infobase.remove("password");
+            }
+        } else if let Some(credentials) = self.credentials {
             set(
                 &mut config,
                 &["infobase", "user"],

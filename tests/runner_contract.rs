@@ -286,6 +286,33 @@ fn file_assignment_is_resolved_from_primary_and_executor_mapped() {
     assert_eq!(yaml["infobase"]["connection"], "File=/container/assigned");
 }
 
+#[test]
+fn empty_file_assignment_can_remove_inherited_credentials() {
+    let temp = tempdir().expect("temp dir");
+    let step_root = temp.path().join("run/steps/release");
+    fs::create_dir_all(&step_root).expect("step root");
+    let guard = EffectiveConfigBuilder::for_step(
+        fixture("effective/v8project.yaml"),
+        &step_root,
+        AssignedInfobase::File {
+            database: PathBuf::from("empty/1Cv8.1CD"),
+        },
+    )
+    .without_credentials()
+    .build_with_mapper(|path| {
+        Some(Utf8PathBuf::from(format!(
+            "/container/{}",
+            path.file_name()?.to_string_lossy()
+        )))
+    })
+    .expect("effective config without inherited credentials");
+    let yaml: serde_yaml::Value =
+        serde_yaml::from_slice(&fs::read(guard.path()).expect("effective yaml")).expect("yaml");
+
+    assert!(yaml["infobase"]["user"].is_null());
+    assert!(yaml["infobase"]["password"].is_null());
+}
+
 #[tokio::test]
 async fn client_uses_direct_argv_and_publishes_redacted_hashed_diagnostics() {
     let temp = tempdir().expect("temp dir");

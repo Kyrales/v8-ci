@@ -85,5 +85,12 @@ live-валидацию.
 7. Для HTTP проверьте HTTPS-origin, режим и policy, не выводя секреты.
 8. При dirty серверной базе привлеките владельца контура, не обходите lock.
 
+Для сравнения release artifacts не требуйте равенства бинарных CF без проверки содержимого:
+внутренние `configVersion` могут отличаться при сборке из чистой и seed-базы. Загрузите обе CF в
+отдельные временные ИБ, выполните
+`ibcmd infobase config export --data=<data> --db-path=<ib> <output-directory>` и сравните
+относительные пути и SHA-256 файлов. `ConfigDumpInfo.xml` оценивайте отдельно как служебный индекс;
+metadata, modules, forms и binary payloads должны совпасть.
+
 К отчёту об ошибке приложите очищенные от секретов `run.json`, `plan.json`, stderr и версии
 `v8-ci`/`v8-runner`.

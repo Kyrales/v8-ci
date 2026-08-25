@@ -19,7 +19,9 @@ telegram: null
 ```
 
 Поддерживается только `version: 1`. `project` разрешается относительно каталога YAML; по
-умолчанию это `v8project.yaml` в том же каталоге. `executor` и `infobase` можно задать наверху, а профиль может
+умолчанию это `v8project.yaml` в том же каталоге. Это одинаково работает для абсолютного пути
+к config и обычного production-вызова `--config v8ci.yaml`: каталог config сначала приводится к
+абсолютному host path. `executor` и `infobase` можно задать наверху, а профиль может
 заменить каждый блок. После объединения нужны оба. `--profile NAME` имеет приоритет над
 `default_profile`; выбранный профиль должен существовать.
 
@@ -152,7 +154,11 @@ Production composition направляет `v8.prepare` в `PrepareStep` и `Ru
 в настроенные Allure/GitFlic/Telegram adapters. Отсутствующая необязательная интеграция делает
 соответствующий шаг успешным no-op; для release с настроенным GitFlic сначала нужен созданный CF.
 Pipeline `v8.make.cf → release.publish` можно запускать без `v8.prepare`: сборщик использует
-отдельную file-базу внутри каталога запуска и удаляет её при terminal cleanup.
+отдельную пустую file-базу внутри каталога запуска и удаляет её при terminal cleanup. Такая база
+не наследует `user`/`password` основной или server-ИБ: до загрузки конфигурации этих пользователей
+в ней ещё нет. Настроенный timeout `v8.make.cf` ограничивает и `v8-runner build`, и `ibcmd save`.
+Для EDT/IBCMD сборки save получает только run-confined `--data` и `--db-path`; наружные базы и
+profile seed при выпуске CF не изменяются.
 
 ## Переменные и политика хоста
 

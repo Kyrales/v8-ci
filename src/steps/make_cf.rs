@@ -1,7 +1,9 @@
 use crate::config::RedactionSet;
 use crate::executor::{ExecutionId, ExecutorCommand, ExecutorContext, ExecutorError};
 use crate::process::{ProcessError, ProcessSensitivity, ProcessStatus};
-use crate::run_store::{ArtifactDestination, ArtifactMetadata, RunStore, RunStoreError};
+use crate::run_store::{
+    ArtifactDestination, ArtifactMetadata, DatabasePayloadKind, RunStore, RunStoreError,
+};
 use crate::runner::{CommandOutcome, EffectiveConfigGuard, RunnerClient, RunnerClientError};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -68,6 +70,7 @@ pub struct MakeCfStep<'executor, 'context> {
     executor: &'executor ExecutorContext<'context>,
     ibcmd: PathBuf,
     redactions: RedactionSet,
+    timeout: Duration,
 }
 
 impl<'executor, 'context> MakeCfStep<'executor, 'context> {
@@ -80,26 +83,42 @@ impl<'executor, 'context> MakeCfStep<'executor, 'context> {
             executor,
             ibcmd,
             redactions,
+            timeout: Duration::from_secs(300),
         }
     }
 
-    pub fn ibcmd_save_argv(artifact: &Path) -> Result<Vec<OsString>, MakeCfError> {
-        if !artifact.is_absolute()
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    pub fn ibcmd_save_argv(
+        artifact: &Path,
+        data: &Path,
+        database: &Path,
+    ) -> Result<Vec<OsString>, MakeCfError> {
+        if !executor_absolute(artifact)
+            || !executor_absolute(data)
+            || !executor_absolute(database)
             || artifact.extension().and_then(|value| value.to_str()) != Some("cf")
         {
             return Err(MakeCfError::InvalidArtifact(artifact.to_path_buf()));
         }
-        Ok(["infobase", "config", "save"]
-            .into_iter()
-            .map(OsString::from)
-            .chain(std::iter::once(artifact.as_os_str().to_owned()))
-            .collect())
+        Ok(vec![
+            OsString::from("infobase"),
+            OsString::from("config"),
+            OsString::from("save"),
+            OsString::from(format!("--data={}", data.display())),
+            OsString::from(format!("--db-path={}", database.display())),
+            artifact.as_os_str().to_owned(),
+        ])
     }
 
     pub async fn execute(
         &self,
         store: &mut RunStore,
         matrix: ProjectMatrix,
+        database: &Path,
         config: EffectiveConfigGuard,
         cancellation: CancellationToken,
     ) -> Result<CfArtifact, MakeCfError> {
@@ -110,11 +129,26 @@ impl<'executor, 'context> MakeCfStep<'executor, 'context> {
             .join(Uuid::new_v4().to_string());
         fs::create_dir_all(&staged_dir).map_err(MakeCfError::Io)?;
         let artifact = staged_dir.join("release.cf");
+        let data = store.root().join("ibcmd-data");
+        fs::create_dir_all(&data).map_err(MakeCfError::Io)?;
+        store.register_infobase(DatabasePayloadKind::IbcmdData, &data)?;
         let mapped_dir = self.executor.map_path(&staged_dir)?;
-        let mapped_artifact = PathBuf::from(mapped_dir.join("release.cf").as_str());
+        let mapped_artifact = match self.executor {
+            ExecutorContext::Local(_) => PathBuf::from(mapped_dir.as_str()).join("release.cf"),
+            ExecutorContext::Docker(_) => PathBuf::from(format!(
+                "{}/release.cf",
+                mapped_dir.as_str().trim_end_matches('/')
+            )),
+        };
+        let mapped_data = self.executor.map_path(&data)?;
+        let database_dir = database
+            .parent()
+            .ok_or_else(|| MakeCfError::InvalidArtifact(database.to_path_buf()))?;
+        let mapped_database = self.executor.map_path(database_dir)?;
         let outcome = match strategy {
             CfStrategy::RunnerMake => {
                 RunnerClient::new(self.executor, store, self.redactions.clone())
+                    .with_timeout(self.timeout)
                     .make(
                         "make-cf",
                         config,
@@ -128,13 +162,20 @@ impl<'executor, 'context> MakeCfStep<'executor, 'context> {
             }
             CfStrategy::RunnerBuildThenIbcmd => {
                 let built = RunnerClient::new(self.executor, store, self.redactions.clone())
+                    .with_timeout(self.timeout)
                     .build("make-cf-build", config, cancellation.clone())
                     .await?;
                 if built != CommandOutcome::Succeeded {
                     built
                 } else {
-                    self.save_with_ibcmd(&mapped_artifact, &staged_dir, cancellation)
-                        .await?
+                    self.save_with_ibcmd(
+                        &mapped_artifact,
+                        mapped_data.as_std_path(),
+                        mapped_database.as_std_path(),
+                        &staged_dir,
+                        cancellation,
+                    )
+                    .await?
                 }
             }
         };
@@ -153,6 +194,8 @@ impl<'executor, 'context> MakeCfStep<'executor, 'context> {
     async fn save_with_ibcmd(
         &self,
         artifact: &Path,
+        data: &Path,
+        database: &Path,
         cwd: &Path,
         cancellation: CancellationToken,
     ) -> Result<CommandOutcome, MakeCfError> {
@@ -161,10 +204,10 @@ impl<'executor, 'context> MakeCfStep<'executor, 'context> {
             .run(
                 ExecutorCommand {
                     executable: self.ibcmd.clone(),
-                    args: Self::ibcmd_save_argv(artifact)?,
+                    args: Self::ibcmd_save_argv(artifact, data, database)?,
                     cwd: cwd.to_path_buf(),
                     env: BTreeMap::new(),
-                    timeout: Duration::from_secs(300),
+                    timeout: self.timeout,
                     sensitivity: ProcessSensitivity::sensitive(self.redactions.clone()),
                     id: ExecutionId::new("make-cf-ibcmd", 0),
                 },
@@ -180,6 +223,13 @@ impl<'executor, 'context> MakeCfStep<'executor, 'context> {
             Err(error) => Err(error.into()),
         }
     }
+}
+
+fn executor_absolute(path: &Path) -> bool {
+    path.is_absolute()
+        || path
+            .to_str()
+            .is_some_and(|value| value.starts_with('/') && !value.contains('\\'))
 }
 
 #[derive(Debug, Error)]
