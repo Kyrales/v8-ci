@@ -1022,6 +1022,13 @@ entrypoints не заменять.
 
 - [ ] **Step 11: Opt-in external gate — провести ручную server-проверку публичных команд**
 
+Перед live-run 2026-08-25 code audit обнаружил, что direct Designer-вызовы server provider
+не передавали application credentials в `/RestoreIB` и `/DumpIB`. TDD E2E сначала воспроизвёл
+отсутствие `/N Admin /P <password>`, затем adapter получил те же credentials, что private
+effective-конфигурация `v8-runner`; пароль добавлен в `RedactionSet`. Targeted server/E2E suites,
+полные `fmt`, `clippy -D warnings` и tests по всем targets/features прошли. Реальные server-базы
+до этого исправления не изменялись.
+
 Run: `v8-ci validate`
 
 Run: `v8-ci plan ci`

@@ -88,6 +88,9 @@ infobase:
 Также доступен `cluster_auth: { user, password }`. Typed credentials добавляются ко всем
 RAC-вызовам, включая validation, как `--cluster-user`/`--cluster-pwd`, с redaction diagnostics.
 RAC и Designer идут через выбранный executor, поэтому Docker получает container paths.
+Поля server `user`/`password` применяются не только к effective-конфигурации `v8-runner`:
+прямые Designer-команды `/RestoreIB` и `/DumpIB` получают их как `/N` и `/P`. Пустой
+пароль передаётся отдельным пустым аргументом; значения credentials входят в общий redaction set.
 Image-scoped seed передаётся файловому провайдеру в Docker execution scope. Для
 server используются назначенные Ref, lock/dirty-marker lifecycle и операции RAC; для image seed
 копирование идёт внутри execution image. Контракты покрыты тестами, но реальный серверный контур
