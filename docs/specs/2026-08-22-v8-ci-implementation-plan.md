@@ -993,6 +993,14 @@ job 1277 `test yaxunit` штатно завершён со статусом `SUC
 `9ddf5c46124bb1c15536b430a59505fd9430db7256a7cd82651669037d7a76e3`;
 JUnit: 144 tests, 0 failures, 0 errors, 2 skipped. Job 1278 Vanessa на момент записи выполняется.
 
+Позднее pipeline 307 штатно завершён полностью: job 1278 `test vanessa automation` —
+`SUCCESS`, exit code `0`, JUnit `111` tests / `0` failures / `0` errors / `0` skipped,
+prepared-infobase hash
+`dbe0bb42bb8325027bcd2c01abf03e0226801d27a942420b9481d11a65780567`.
+Job 1279 `allure generate` — `SUCCESS`; publication status `success`, generator exit code `0`,
+Allure publication duration 10 seconds. На сервере после завершения не осталось job-контейнеров;
+образ `sppr-ci:8.5.1.1423_2026.1.2` сохранён.
+
 **Сделано:** конфигурация `v8ci.yaml`, rollback notes, hash/diagnostics evidence,
 локальные проверки и сравнение old/new file contour.
 
