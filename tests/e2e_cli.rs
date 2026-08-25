@@ -1021,18 +1021,23 @@ fn public_run_composes_server_provider_with_rac_and_designer_ports() {
     fs::write(
         &config,
         format!(
-            "version: 1\ndefault_pipeline: ci\ninfobase:\n  type: server\n  seed: '{root}/seed.dt'\n  server: cluster.example:1545\n  user: Admin\n  dbms:\n    kind: postgresql\n    server: db.example\n    user: postgres\n    password: '${{PG_PASSWORD}}'\n  cluster_auth:\n    user: cluster-admin\n    password: '${{CLUSTER_PASSWORD}}'\n  databases:\n    prepare: ci_prepare\n    yaxunit: ci_yaxunit\n    va: ci_va\n  locks:\n    mode: local\n    root: '{root}/locks'\n    timeout: 1s\npipelines:\n  ci:\n    - v8.prepare\n    - v8.test.yaxunit\n"
+            "version: 1\ndefault_pipeline: ci\ninfobase:\n  type: server\n  seed: '{root}/seed.dt'\n  server: cluster.example:1545\n  user: Admin\n  password: '${{IB_PASSWORD}}'\n  dbms:\n    kind: postgresql\n    server: db.example\n    user: postgres\n    password: '${{PG_PASSWORD}}'\n  cluster_auth:\n    user: cluster-admin\n    password: '${{CLUSTER_PASSWORD}}'\n  databases:\n    prepare: ci_prepare\n    yaxunit: ci_yaxunit\n    va: ci_va\n  locks:\n    mode: local\n    root: '{root}/locks'\n    timeout: 1s\npipelines:\n  ci:\n    - v8.prepare\n    - v8.test.yaxunit\n"
         ),
     )
     .unwrap();
     let policy = temp.path().join("policy.yaml");
-    fs::write(&policy, "allowed_env: [PG_PASSWORD, CLUSTER_PASSWORD]\n").unwrap();
+    fs::write(
+        &policy,
+        "allowed_env: [IB_PASSWORD, PG_PASSWORD, CLUSTER_PASSWORD]\n",
+    )
+    .unwrap();
 
     Command::cargo_bin("v8-ci")
         .unwrap()
         .env("V8_CI_RUNNER", runner)
         .env("V8_CI_RAC", &server_tool)
         .env("V8_CI_DESIGNER", &server_tool)
+        .env("IB_PASSWORD", "infobase-secret")
         .env("PG_PASSWORD", "secret")
         .env("CLUSTER_PASSWORD", "cluster-secret")
         .args([
@@ -1062,9 +1067,15 @@ fn public_run_composes_server_provider_with_rac_and_designer_ports() {
             "RAC credentials missing from {call}"
         );
     }
-    assert!(!fs::read_to_string(single_run_root(&temp).join("run.json"))
-        .unwrap()
-        .contains("cluster-secret"));
+    for call in trace.lines().filter(|call| call.contains("/DESIGNER")) {
+        assert!(
+            call.contains("/N Admin /P infobase-secret"),
+            "infobase credentials missing from {call}"
+        );
+    }
+    let run_record = fs::read_to_string(single_run_root(&temp).join("run.json")).unwrap();
+    assert!(!run_record.contains("cluster-secret"));
+    assert!(!run_record.contains("infobase-secret"));
     assert!(single_run_root(&temp)
         .join("steps/yaxunit/attempt-1/v8-runner.json")
         .is_file());

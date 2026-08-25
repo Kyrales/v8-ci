@@ -342,6 +342,11 @@ YAxUnit и Vanessa Automation. Ключ блокировки — хеш норм
 разрешён лишь для утверждённого корня, после административного attest и проверки
 реальной exclusive-lock semantics файловой системы.
 
+Application credentials server-профиля принадлежат connection contract целиком. Они
+попадают в приватные effective-конфигурации `v8-runner` и в прямые Designer-вызовы
+`/RestoreIB`/`/DumpIB` как `/N`/`/P`; cluster credentials используются только RAC.
+Оба вида секретов регистрируются в `RedactionSet` до запуска процесса.
+
 Перед restore создаётся `.dirty` marker. Он снимается только после успешной операции
 и обязательного барьера восстановления сессий. Ошибка, stale activity или отмена
 оставляет marker как доказательство незавершённого состояния; следующий успешный
