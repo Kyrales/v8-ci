@@ -143,6 +143,8 @@ pub enum RawInfobaseConfig {
     Server {
         seed: String,
         server: String,
+        #[serde(default = "default_ras_port")]
+        ras_port: u16,
         user: String,
         #[serde(default)]
         password: Option<String>,
@@ -166,6 +168,7 @@ impl Debug for RawInfobaseConfig {
             Self::Server {
                 seed,
                 server,
+                ras_port,
                 user,
                 dbms,
                 cluster_auth,
@@ -176,6 +179,7 @@ impl Debug for RawInfobaseConfig {
                 .debug_struct("Server")
                 .field("seed", seed)
                 .field("server", server)
+                .field("ras_port", ras_port)
                 .field("user", user)
                 .field("password", &"[REDACTED]")
                 .field("dbms", dbms)
@@ -641,12 +645,17 @@ pub struct FileInfobaseConfig {
 pub struct ServerInfobaseConfig {
     pub seed: InfobaseSource,
     pub server: String,
+    pub ras_port: u16,
     pub user: String,
     pub password: Option<SecretString>,
     pub dbms: DbmsConfig,
     pub cluster_auth: Option<Credentials>,
     pub databases: DatabaseAssignments,
     pub locks: LockConfig,
+}
+
+fn default_ras_port() -> u16 {
+    1545
 }
 
 #[derive(Clone, Debug)]

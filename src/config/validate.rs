@@ -249,6 +249,7 @@ fn resolve_infobase(
         RawInfobaseConfig::Server {
             seed,
             server,
+            ras_port,
             user,
             password,
             dbms,
@@ -264,6 +265,7 @@ fn resolve_infobase(
             Ok(InfobaseConfig::Server(ServerInfobaseConfig {
                 seed,
                 server: interpolate(server, env, policy)?,
+                ras_port: *ras_port,
                 user: interpolate(user, env, policy)?,
                 password: password
                     .as_ref()

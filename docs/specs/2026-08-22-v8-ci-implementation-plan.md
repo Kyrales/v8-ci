@@ -739,6 +739,17 @@ git add src/infobase/lock.rs src/infobase/server.rs src/steps/prepare.rs src/ste
 git commit -m "feat: prepare and isolate assigned server infobases"
 ```
 
+Runtime acceptance follow-up (2026-08-25):
+
+- [x] Заменён тестовый RAC façade на native CLI: discovery cluster/infobase UUID,
+  `infobase update`, `session list/terminate`.
+- [x] Добавлен optional `ras_port`, default `1545`; host берётся из `server`.
+- [x] Live read-only `validate --profile server` нашёл три выделенных Ref.
+- [x] Ошибки внешних server-команд сохраняют redacted stdout/stderr; доказана причина
+  текущего restore failure: старый `_dt` image не имеет headless entrypoint и падает на GTK.
+- [ ] Пересобрать DT-тег с `ServerMode1C=true`, повторить destructive server pipeline,
+  проверить тестовые результаты, dirty markers и cleanup.
+
 ### Task 12: exec, CF и provider integrations
 
 Публичная scope этой задачи сохраняется, но реализация идёт внутренними TDD slices в данном порядке: `exec`/CF, report, release, notify/metrics. Каждая slice получает RED → minimal implementation → focused test до следующей.
