@@ -964,7 +964,7 @@ EDT-проекта и запускает только `v8.prepare`. Disposable `
 оригинального XML tree и seed SHA-256, `Admin` без password, отсутствие database payloads и owned
 containers после cleanup.
 
-- [ ] **Step 10: Opt-in external gate — создать SPPR `v8ci.yaml`, не удаляя старый CI**
+- [x] **Step 10: Opt-in external gate — создать SPPR `v8ci.yaml`, не удаляя старый CI**
 
 До действия проверить чистое дерево обоих checkout-ов, получить явную авторизацию пользователя, зафиксировать migration evidence и rollback notes. Только затем разрешено изменить внешний SPPR checkout: file profile повторяет текущие image/license inputs; server profile перечисляет `sppr_ci_prepare`, `sppr_ci_yaxunit`, `sppr_ci_va`. Запустить старый и новый pipeline на одном commit и сохранить в migration evidence: outcomes, exit codes, JUnit/Allure, prepared hash, CF hash, diagnostics и dry-run публикаций. Без этих gate никаких изменений/удалений в `F:/1C/Projects/RT_VT/sppr_gitflic` не выполняется.
 
@@ -1004,11 +1004,21 @@ Allure publication duration 10 seconds. На сервере после заве�
 **Сделано:** конфигурация `v8ci.yaml`, rollback notes, hash/diagnostics evidence,
 локальные проверки и сравнение old/new file contour.
 
-**Осталось:** сохранить CF hash и dry-run publication evidence для отдельного нового
-`v8.prepare`-pipeline; затем отдельно авторизовать server gate и возможное переключение
-SPPR entrypoints. Штатно завершённые jobs, prepared hashes и Allure publication evidence
-для текущего контура уже получены. До server gate старый SPPR CI не удалять и entrypoints
-не заменять.
+Новый публичный контур дополнительно проверен локальным evidence-run
+`bf2607ae-826b-4d33-b35b-365ad1417708` на том же прикладном tree, что pipeline 307:
+между `6cd82470` и текущим SPPR HEAD изменён только migration evidence, а `src`,
+`v8project.yaml` и `v8ci.yaml` совпадают. `v8.prepare` завершён за 748 887 мс;
+prepared SHA-256 — `cdb04f94dc9ec96fb0565bd814a76eb20cd3ac2c050e81af39e0dd1de86c46a8`.
+YAxUnit: 144 tests, 0 failures, 0 errors, 4 skipped. `report.publish` в режиме
+`dry-run` завершён за 25 мс и сохранил `allure-dry-run.json`; typed result имеет outcome
+`dry-run`, сетевой запрос не выполнялся. Terminal cleanup удалил 1 086 795 405 байт,
+`remaining=[]`; run-контейнеров не осталось, execution image сохранён.
+
+CF evidence остаётся применимым к этому tree: между commit `94d14f56`, где старый и новый
+CF сравнивались на уровне 11 985 прикладных файлов, и текущим HEAD нет изменений в `src`
+или `v8project.yaml`. Step 10 закрыт. **Осталось:** отдельно авторизовать server gate Step 11
+и возможное переключение SPPR entrypoints Step 12. До этого старый SPPR CI не удалять и
+entrypoints не заменять.
 
 - [ ] **Step 11: Opt-in external gate — провести ручную server-проверку публичных команд**
 
