@@ -987,6 +987,12 @@ Vanessa или JRE в execution image. Прерванный VA job остави�
 он остановлен вручную, image `sppr-ci:8.5.1.1423_2026.1.2` не удалялся. В результате
 доказательства успешного штатного завершения и публикации всё ещё не получены.
 
+Pipeline 307 (ветка `feature/21_component_ci`, commit `6cd8247066967533827af6d9980157fa67cb04c6`):
+job 1277 `test yaxunit` штатно завершён со статусом `SUCCESS`, exit code `0`.
+Из артефакта получен prepared-infobase hash
+`9ddf5c46124bb1c15536b430a59505fd9430db7256a7cd82651669037d7a76e3`;
+JUnit: 144 tests, 0 failures, 0 errors, 2 skipped. Job 1278 Vanessa на момент записи выполняется.
+
 **Сделано:** конфигурация `v8ci.yaml`, rollback notes, hash/diagnostics evidence,
 локальные проверки и сравнение old/new file contour.
 
