@@ -985,7 +985,7 @@ containers после cleanup.
 в финализации GitFlic Shell-agent 4.13 после прерывания и не является ошибкой YAxUnit,
 Vanessa или JRE в execution image. Прерванный VA job оставил контейнер `bold_pasteur`;
 он остановлен вручную, image `sppr-ci:8.5.1.1423_2026.1.2` не удалялся. В результате
-доказательства успешного штатного завершения и публикации всё ещё не получены.
+на тот момент доказательства успешного штатного завершения и публикации ещё не были получены.
 
 Pipeline 307 (ветка `feature/21_component_ci`, commit `6cd8247066967533827af6d9980157fa67cb04c6`):
 job 1277 `test yaxunit` штатно завершён со статусом `SUCCESS`, exit code `0`.
@@ -1004,10 +1004,11 @@ Allure publication duration 10 seconds. На сервере после заве�
 **Сделано:** конфигурация `v8ci.yaml`, rollback notes, hash/diagnostics evidence,
 локальные проверки и сравнение old/new file contour.
 
-**Осталось:** получить штатно завершённые GitFlic jobs без ручного прерывания,
-сохранить фактические prepared/CF hashes и Allure publication evidence; затем отдельно
-авторизовать server gate и возможное переключение SPPR entrypoints. До этих шагов старый
-SPPR CI не удалять и entrypoints не заменять.
+**Осталось:** сохранить CF hash и dry-run publication evidence для отдельного нового
+`v8.prepare`-pipeline; затем отдельно авторизовать server gate и возможное переключение
+SPPR entrypoints. Штатно завершённые jobs, prepared hashes и Allure publication evidence
+для текущего контура уже получены. До server gate старый SPPR CI не удалять и entrypoints
+не заменять.
 
 - [ ] **Step 11: Opt-in external gate — провести ручную server-проверку публичных команд**
 
