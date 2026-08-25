@@ -972,8 +972,9 @@ containers после cleanup.
 выполнены на SPPR commit `94d14f56`. VA совпал 111/111; YAxUnit не имеет падений, два
 дополнительных skip нового контура объяснены изоляцией workPath. Бинарные CF имеют разные SHA,
 но экспорт обеих CF дал одинаковые 11 985 прикладных файлов; различается только служебный
-`ConfigDumpInfo.xml` с пересозданными `configVersion`. Step остаётся открытым: старый wrapper не
-сохраняет prepared hash, а HTTP Allure и отсутствующая GitFlic dry-run конфигурация пока не дают
+`ConfigDumpInfo.xml` с пересозданными `configVersion`. Step остаётся открытым: старый wrapper
+теперь сохраняет prepared hash в diagnostics artifacts, но нужен один повторный старый GitFlic
+job для фактического значения; HTTP Allure и отсутствующая GitFlic dry-run конфигурация пока не дают
 полный dry-run publication evidence. Повторный live release после исправления регистрации
 `ibcmd-data` подтвердил полный cleanup. Подробности — во внешнем
 `doc/specs/21_v8_ci_migration_evidence.md`.
