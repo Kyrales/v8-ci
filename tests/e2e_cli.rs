@@ -78,6 +78,7 @@ fn fake_runner(temp: &tempfile::TempDir, scenario: &str) -> std::path::PathBuf {
 fn fake_server_tool(temp: &tempfile::TempDir) -> std::path::PathBuf {
     let source = temp.path().join("fake-server-tool.rs");
     let trace = temp.path().join("server-calls.log");
+    let terminated = temp.path().join("server-session-terminated");
     fs::write(
         &source,
         format!(
@@ -88,13 +89,24 @@ fn main() {{
     if let Some(position) = args.iter().position(|value| value == "/DumpIB") {{
         std::fs::write(&args[position + 1], b"snapshot").unwrap();
     }}
-    if args.iter().any(|value| value == "count") {{ println!("0"); }}
-    if args.iter().any(|value| value == "info") {{
-        let position = args.iter().position(|value| value == "--reference").unwrap();
-        println!("{{{{\"reference\":{{:?}},\"protected\":false}}}}", args[position + 1]);
+    if args.iter().any(|value| value == "/RestoreIB") && args.iter().any(|value| value == "/N") {{
+        std::process::exit(255);
+    }}
+    if args.starts_with(&["cluster".into(), "list".into()]) {{
+        println!("cluster : 11111111-1111-1111-1111-111111111111\nhost : cluster.example\nport : 1541");
+    }}
+    if args.starts_with(&["infobase".into(), "summary".into(), "list".into()]) {{
+        println!("infobase : aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa\nname : ci_prepare\n\ninfobase : bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb\nname : ci_yaxunit\n\ninfobase : cccccccc-cccc-cccc-cccc-cccccccccccc\nname : ci_va");
+    }}
+    if args.starts_with(&["session".into(), "list".into()]) && !std::path::Path::new({terminated:?}).exists() {{
+        println!("session : dddddddd-dddd-dddd-dddd-dddddddddddd\ninfobase : aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
+    }}
+    if args.starts_with(&["session".into(), "terminate".into()]) {{
+        std::fs::write({terminated:?}, []).unwrap();
     }}
 }}"#,
-            trace = trace
+            trace = trace,
+            terminated = terminated
         ),
     )
     .unwrap();
@@ -181,10 +193,11 @@ fn main() {{
     }}
     if command.first().map(String::as_str) == Some("cp") {{ let target = map(&command[2]); std::fs::write(target, b"image-seed").unwrap(); return; }}
     if command.first().map(String::as_str) == Some("rac") {{
-        if command.iter().any(|value| value == "count") {{ println!("0"); }}
-        if command.iter().any(|value| value == "info") {{
-            let position = command.iter().position(|value| value == "--reference").unwrap();
-            println!("{{{{\"reference\":{{:?}},\"protected\":true}}}}", command[position + 1]);
+        if command.get(1..3) == Some(&["cluster".into(), "list".into()]) {{
+            println!("cluster : 11111111-1111-1111-1111-111111111111\nhost : cluster.example\nport : 1541");
+        }}
+        if command.get(1..4) == Some(&["infobase".into(), "summary".into(), "list".into()]) {{
+            println!("infobase : aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa\nname : ci_prepare\n\ninfobase : bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb\nname : ci_yaxunit\n\ninfobase : cccccccc-cccc-cccc-cccc-cccccccccccc\nname : ci_va");
         }}
         return;
     }}
@@ -481,13 +494,13 @@ fn validate_rejects_successful_rac_with_malformed_probe_stdout() {
 }
 
 #[test]
-fn run_rejects_protected_rac_ref_without_cluster_authentication() {
+fn run_rejects_rac_output_without_matching_cluster() {
     let (temp, config) = minimal_config();
     write_server_config(&temp, &config);
     let runner = fake_runner(&temp, "success");
     let server_probe = fake_server_probe(
         &temp,
-        r#"{"reference":"Srvr=cluster.example:1545;Ref=ci_prepare","protected":true}"#,
+        "cluster : 11111111-1111-1111-1111-111111111111\\nhost : other.example\\nport : 1541",
     );
     let policy = temp.path().join("policy.yaml");
     fs::write(&policy, "allowed_env: [PG_PASSWORD]\n").expect("policy");
@@ -1021,7 +1034,7 @@ fn public_run_composes_server_provider_with_rac_and_designer_ports() {
     fs::write(
         &config,
         format!(
-            "version: 1\ndefault_pipeline: ci\ninfobase:\n  type: server\n  seed: '{root}/seed.dt'\n  server: cluster.example:1545\n  user: Admin\n  password: '${{IB_PASSWORD}}'\n  dbms:\n    kind: postgresql\n    server: db.example\n    user: postgres\n    password: '${{PG_PASSWORD}}'\n  cluster_auth:\n    user: cluster-admin\n    password: '${{CLUSTER_PASSWORD}}'\n  databases:\n    prepare: ci_prepare\n    yaxunit: ci_yaxunit\n    va: ci_va\n  locks:\n    mode: local\n    root: '{root}/locks'\n    timeout: 1s\npipelines:\n  ci:\n    - v8.prepare\n    - v8.test.yaxunit\n"
+            "version: 1\ndefault_pipeline: ci\ninfobase:\n  type: server\n  seed: '{root}/seed.dt'\n  server: cluster.example\n  user: Admin\n  password: '${{IB_PASSWORD}}'\n  dbms:\n    kind: postgresql\n    server: db.example\n    user: postgres\n    password: '${{PG_PASSWORD}}'\n  cluster_auth:\n    user: cluster-admin\n    password: '${{CLUSTER_PASSWORD}}'\n  databases:\n    prepare: ci_prepare\n    yaxunit: ci_yaxunit\n    va: ci_va\n  locks:\n    mode: local\n    root: '{root}/locks'\n    timeout: 1s\npipelines:\n  ci:\n    - v8.prepare\n    - v8.test.yaxunit\n"
         ),
     )
     .unwrap();
@@ -1052,27 +1065,41 @@ fn public_run_composes_server_provider_with_rac_and_designer_ports() {
 
     let trace = fs::read_to_string(temp.path().join("server-calls.log")).unwrap();
     for operation in [
-        "info",
-        "deny",
-        "terminate",
+        "cluster list cluster.example:1545",
+        "infobase summary list --cluster=11111111-1111-1111-1111-111111111111",
+        "infobase update --cluster=11111111-1111-1111-1111-111111111111",
+        "--sessions-deny=on",
+        "session terminate --cluster=11111111-1111-1111-1111-111111111111",
         "/RestoreIB",
         "/DumpIB",
-        "allow",
+        "--sessions-deny=off",
     ] {
         assert!(trace.contains(operation), "missing {operation} in {trace}");
     }
-    for call in trace.lines().filter(|call| !call.contains("/DESIGNER")) {
+    for call in trace
+        .lines()
+        .filter(|call| !call.contains("/DESIGNER") && !call.starts_with("cluster list"))
+    {
         assert!(
             call.contains("--cluster-user cluster-admin --cluster-pwd cluster-secret"),
             "RAC credentials missing from {call}"
         );
     }
-    for call in trace.lines().filter(|call| call.contains("/DESIGNER")) {
+    for call in trace
+        .lines()
+        .filter(|call| call.contains("/DESIGNER") && call.contains("/DumpIB"))
+    {
         assert!(
             call.contains("/N Admin /P infobase-secret"),
             "infobase credentials missing from {call}"
         );
     }
+    assert!(trace.lines().any(|call| {
+        call.contains("/RestoreIB") && call.contains("/N Admin /P infobase-secret")
+    }));
+    assert!(trace
+        .lines()
+        .any(|call| call.contains("/RestoreIB") && !call.contains("/N")));
     let run_record = fs::read_to_string(single_run_root(&temp).join("run.json")).unwrap();
     assert!(!run_record.contains("cluster-secret"));
     assert!(!run_record.contains("infobase-secret"));
@@ -1129,7 +1156,7 @@ fn docker_server_validation_and_restore_use_executor_paths_and_authenticated_rac
     fs::write(
         &config,
         format!(
-            "version: 1\ndefault_pipeline: ci\nexecutor:\n  type: docker\n  image: fake-image\ninfobase:\n  type: server\n  seed: '{root}/seed.dt'\n  server: cluster.example:1545\n  user: Admin\n  dbms:\n    kind: postgresql\n    server: db.example\n    user: postgres\n    password: '${{PG_PASSWORD}}'\n  cluster_auth:\n    user: cluster-admin\n    password: '${{CLUSTER_PASSWORD}}'\n  databases:\n    prepare: ci_prepare\n    yaxunit: ci_yaxunit\n    va: ci_va\n  locks:\n    mode: local\n    root: '{root}/locks'\n    timeout: 1s\npipelines:\n  ci:\n    - v8.prepare\n"
+            "version: 1\ndefault_pipeline: ci\nexecutor:\n  type: docker\n  image: fake-image\ninfobase:\n  type: server\n  seed: '{root}/seed.dt'\n  server: cluster.example\n  user: Admin\n  dbms:\n    kind: postgresql\n    server: db.example\n    user: postgres\n    password: '${{PG_PASSWORD}}'\n  cluster_auth:\n    user: cluster-admin\n    password: '${{CLUSTER_PASSWORD}}'\n  databases:\n    prepare: ci_prepare\n    yaxunit: ci_yaxunit\n    va: ci_va\n  locks:\n    mode: local\n    root: '{root}/locks'\n    timeout: 1s\npipelines:\n  ci:\n    - v8.prepare\n"
         ),
     )
     .unwrap();
@@ -1155,7 +1182,8 @@ fn docker_server_validation_and_restore_use_executor_paths_and_authenticated_rac
 
     let trace = fs::read_to_string(temp.path().join("docker-calls.log")).unwrap();
     assert!(trace.contains("--workdir /workspace"));
-    assert!(trace.contains("rac infobase info"));
+    assert!(trace.contains("rac cluster list cluster.example:1545"));
+    assert!(trace.contains("rac infobase summary list"));
     assert!(trace.contains("--cluster-user cluster-admin --cluster-pwd cluster-secret"));
     assert!(trace.contains("/RestoreIB /workspace/seed.dt"));
     assert!(trace.contains("/DumpIB /v8-ci-run/"));

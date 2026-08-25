@@ -342,9 +342,19 @@ YAxUnit и Vanessa Automation. Ключ блокировки — хеш норм
 разрешён лишь для утверждённого корня, после административного attest и проверки
 реальной exclusive-lock semantics файловой системы.
 
+Connection endpoint и administration endpoint разделены без дублирования host. Поле
+`server` содержит host и optional порт кластера 1С (default 1541), `ras_port` — только
+порт RAS (default 1545). Runtime получает единственный подходящий cluster UUID через
+native `rac cluster list`, строит case-insensitive map `Ref -> infobase UUID` из
+`rac infobase summary list` и кэширует каталог на время provider. Session barrier
+использует `rac infobase update --sessions-deny=on|off`, `rac session list` и
+`rac session terminate`; отсутствие или неоднозначность UUID является typed infra failure.
+
 Application credentials server-профиля принадлежат connection contract целиком. Они
-попадают в приватные effective-конфигурации `v8-runner` и в прямые Designer-вызовы
-`/RestoreIB`/`/DumpIB` как `/N`/`/P`; cluster credentials используются только RAC.
+попадают в приватные effective-конфигурации `v8-runner` и в прямые Designer-вызовы.
+`/DumpIB` всегда получает `/N`/`/P`. `/RestoreIB` сначала использует credentials, затем
+один раз повторяется без них для только что созданной базы без пользователей; cluster
+credentials используются только RAC.
 Оба вида секретов регистрируются в `RedactionSet` до запуска процесса.
 
 Перед restore создаётся `.dirty` marker. Он снимается только после успешной операции

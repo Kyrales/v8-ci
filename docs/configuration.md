@@ -68,6 +68,7 @@ infobase:
   type: server
   seed: ${V8_CI_SERVER_SEED}
   server: onec.example
+  ras_port: 1545             # optional; default 1545
   user: ${V8_CI_1C_USER}
   password: ${V8_CI_1C_PASSWORD}
   dbms:
@@ -85,16 +86,24 @@ infobase:
     timeout: 30s
 ```
 
-Также доступен `cluster_auth: { user, password }`. Typed credentials добавляются ко всем
-RAC-вызовам, включая validation, как `--cluster-user`/`--cluster-pwd`, с redaction diagnostics.
+`server` задаёт host 1С и optional порт кластера (default 1541). RAS работает на том же
+host; отдельное поле `ras_port` задаёт только его порт и по умолчанию равно `1545`.
+Адаптер получает UUID кластера через `rac cluster list`, UUID баз через
+`rac infobase summary list`, затем использует native `infobase update` и
+`session list/terminate`.
+
+Также доступен `cluster_auth: { user, password }`. Typed credentials добавляются к
+RAC-вызовам после discovery как `--cluster-user`/`--cluster-pwd`, с redaction diagnostics.
 RAC и Designer идут через выбранный executor, поэтому Docker получает container paths.
 Поля server `user`/`password` применяются не только к effective-конфигурации `v8-runner`:
-прямые Designer-команды `/RestoreIB` и `/DumpIB` получают их как `/N` и `/P`. Пустой
-пароль передаётся отдельным пустым аргументом; значения credentials входят в общий redaction set.
+прямой `/DumpIB` и первая попытка `/RestoreIB` получают их как `/N` и `/P`. Если новая
+пустая база ещё не содержит пользователя, restore один раз повторяется без application
+credentials; dump остаётся аутентифицированным. Пустой пароль передаётся отдельным пустым
+аргументом; значения credentials входят в общий redaction set.
 Image-scoped seed передаётся файловому провайдеру в Docker execution scope. Для
 server используются назначенные Ref, lock/dirty-marker lifecycle и операции RAC; для image seed
-копирование идёт внутри execution image. Контракты покрыты тестами, но реальный серверный контур
-в этой сессии не запускался.
+копирование идёт внутри execution image. Реальный read-only preflight проверен на трёх
+выделенных Ref; destructive acceptance требует актуального DT-образа с headless entrypoint.
 
 ## Подготовка
 

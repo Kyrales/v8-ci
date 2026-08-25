@@ -252,6 +252,7 @@ fn file_server_image_and_integration_fixtures_resolve() {
         server.infobase,
         InfobaseConfig::Server(ref config)
             if config.dbms.kind == DbmsKind::Postgresql
+                && config.ras_port == 1545
                 && config.databases.prepare == "sppr_ci_prepare"
     ));
 
@@ -276,6 +277,31 @@ fn file_server_image_and_integration_fixtures_resolve() {
         integrations.telegram.expect("telegram").publish_mode,
         PublishMode::Disabled
     );
+}
+
+#[test]
+fn server_ras_port_defaults_to_1545_and_accepts_override() {
+    let default = resolved("server.yaml");
+    assert!(matches!(
+        default.infobase,
+        InfobaseConfig::Server(ref config) if config.ras_port == 1545
+    ));
+
+    let yaml = serde_yaml::to_string(
+        &load_config(&fixture("server.yaml"), &env_for_fixtures()).expect("load server fixture"),
+    )
+    .expect("serialize server fixture")
+    .replace("ras_port: 1545", "ras_port: 2545");
+    let temp = tempfile::tempdir().expect("server override tempdir");
+    let path = temp.path().join("v8ci.yaml");
+    fs::write(&path, yaml).expect("write server override");
+    let raw = load_config(&path, &env_for_fixtures()).expect("load server override");
+    let overridden =
+        resolve_config(raw, Selection::default(), &policy()).expect("resolve server override");
+    assert!(matches!(
+        overridden.infobase,
+        InfobaseConfig::Server(ref config) if config.ras_port == 2545
+    ));
 }
 
 #[test]

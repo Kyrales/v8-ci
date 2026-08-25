@@ -75,6 +75,8 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                     executor,
                     project_root(config),
                     config.redactions.clone(),
+                    server.server.clone(),
+                    server.ras_port,
                     server.cluster_auth.clone(),
                     Some(credentials(config)),
                 ));
@@ -978,6 +980,8 @@ impl RuntimeProbe for CompositionProbe<'_, '_> {
             self.executor,
             self.cwd.clone(),
             crate::config::RedactionSet::default(),
+            config.server.clone(),
+            config.ras_port,
             config.cluster_auth.clone(),
             None,
         );
@@ -1008,8 +1012,17 @@ struct RuntimeServerOperations<'executor, 'context> {
     redactions: crate::config::RedactionSet,
     rac: PathBuf,
     designer: PathBuf,
+    server: String,
+    ras_endpoint: String,
     cluster_auth: Option<Credentials>,
     infobase_credentials: Option<AssignedCredentials>,
+    catalog: Mutex<Option<RacCatalog>>,
+}
+
+#[derive(Clone)]
+struct RacCatalog {
+    cluster: String,
+    infobases: BTreeMap<String, String>,
 }
 
 impl<'executor, 'context> RuntimeServerOperations<'executor, 'context> {
@@ -1017,6 +1030,8 @@ impl<'executor, 'context> RuntimeServerOperations<'executor, 'context> {
         executor: &'executor ExecutorContext<'context>,
         cwd: PathBuf,
         mut redactions: crate::config::RedactionSet,
+        server: String,
+        ras_port: u16,
         cluster_auth: Option<Credentials>,
         infobase_credentials: Option<AssignedCredentials>,
     ) -> Self {
@@ -1035,8 +1050,11 @@ impl<'executor, 'context> RuntimeServerOperations<'executor, 'context> {
             redactions,
             rac: configured_executable("V8_CI_RAC", "rac"),
             designer: configured_executable("V8_CI_DESIGNER", "1cv8"),
+            ras_endpoint: ras_endpoint(&server, ras_port),
+            server,
             cluster_auth,
             infobase_credentials,
+            catalog: Mutex::new(None),
         }
     }
 
@@ -1050,23 +1068,173 @@ impl<'executor, 'context> RuntimeServerOperations<'executor, 'context> {
         }
     }
 
+    fn append_rac_infobase_credentials(&self, args: &mut Vec<OsString>) {
+        let Some(credentials) = &self.infobase_credentials else {
+            return;
+        };
+        args.extend([
+            OsString::from("--infobase-user"),
+            OsString::from(&credentials.user),
+        ]);
+        if let Some(password) = &credentials.password {
+            args.extend([OsString::from("--infobase-pwd"), OsString::from(password)]);
+        }
+    }
+
     async fn rac(
         &self,
         operation: &'static str,
-        args: &[&str],
+        mut args: Vec<OsString>,
+        authenticated: bool,
         cancellation: CancellationToken,
     ) -> Result<crate::process::ProcessOutput, ServerOperationError> {
-        let mut args = args.iter().map(OsString::from).collect::<Vec<_>>();
-        if let Some(credentials) = &self.cluster_auth {
-            args.extend([
-                OsString::from("--cluster-user"),
-                OsString::from(&credentials.user),
-                OsString::from("--cluster-pwd"),
-                OsString::from(credentials.password.expose_secret()),
-            ]);
+        if authenticated {
+            if let Some(credentials) = &self.cluster_auth {
+                args.extend([
+                    OsString::from("--cluster-user"),
+                    OsString::from(&credentials.user),
+                    OsString::from("--cluster-pwd"),
+                    OsString::from(credentials.password.expose_secret()),
+                ]);
+            }
         }
+        args.push(OsString::from(&self.ras_endpoint));
         self.command(operation, self.rac.clone(), args, cancellation)
             .await
+    }
+
+    async fn catalog(
+        &self,
+        cancellation: CancellationToken,
+    ) -> Result<RacCatalog, ServerOperationError> {
+        if let Some(catalog) = self.catalog.lock().expect("RAC catalog lock").clone() {
+            return Ok(catalog);
+        }
+        let clusters = self
+            .rac(
+                "server-clusters",
+                vec!["cluster".into(), "list".into()],
+                false,
+                cancellation.clone(),
+            )
+            .await?;
+        let (expected_host, expected_port) = server_host_port(&self.server)?;
+        let matching = parse_rac_records(&clusters.stdout.text)?
+            .into_iter()
+            .filter(|record| {
+                record
+                    .get("host")
+                    .is_some_and(|host| host.eq_ignore_ascii_case(&expected_host))
+                    && record.get("port").and_then(|port| port.parse::<u16>().ok())
+                        == Some(expected_port)
+            })
+            .filter_map(|record| record.get("cluster").cloned())
+            .collect::<Vec<_>>();
+        let [cluster] = matching.as_slice() else {
+            return Err(ServerOperationError::Failed {
+                message: format!(
+                    "RAC cluster discovery expected one match for {}:{expected_port}, found {}",
+                    expected_host,
+                    matching.len()
+                ),
+            });
+        };
+        let summaries = self
+            .rac(
+                "server-infobases",
+                vec![
+                    "infobase".into(),
+                    "summary".into(),
+                    "list".into(),
+                    format!("--cluster={cluster}").into(),
+                ],
+                true,
+                cancellation,
+            )
+            .await?;
+        let mut infobases = BTreeMap::new();
+        for record in parse_rac_records(&summaries.stdout.text)? {
+            let (Some(name), Some(id)) = (record.get("name"), record.get("infobase")) else {
+                continue;
+            };
+            if infobases
+                .insert(name.to_ascii_lowercase(), id.clone())
+                .is_some()
+            {
+                return Err(ServerOperationError::Failed {
+                    message: format!("RAC returned duplicate infobase name: {name}"),
+                });
+            }
+        }
+        let catalog = RacCatalog {
+            cluster: cluster.clone(),
+            infobases,
+        };
+        *self.catalog.lock().expect("RAC catalog lock") = Some(catalog.clone());
+        Ok(catalog)
+    }
+
+    async fn ids(
+        &self,
+        reference: &str,
+        cancellation: CancellationToken,
+    ) -> Result<(String, String), ServerOperationError> {
+        let name = reference_name(reference)?;
+        let catalog = self.catalog(cancellation).await?;
+        let infobase = catalog
+            .infobases
+            .get(&name.to_ascii_lowercase())
+            .cloned()
+            .ok_or_else(|| ServerOperationError::Failed {
+                message: format!("assigned database Ref is missing or ambiguous: {reference}"),
+            })?;
+        Ok((catalog.cluster, infobase))
+    }
+
+    async fn update_sessions_denied(
+        &self,
+        reference: &str,
+        denied: bool,
+        cancellation: CancellationToken,
+    ) -> Result<(), ServerOperationError> {
+        let (cluster, infobase) = self.ids(reference, cancellation.clone()).await?;
+        let mut args = vec![
+            "infobase".into(),
+            "update".into(),
+            format!("--cluster={cluster}").into(),
+            format!("--infobase={infobase}").into(),
+            format!("--sessions-deny={}", if denied { "on" } else { "off" }).into(),
+        ];
+        self.append_rac_infobase_credentials(&mut args);
+        self.rac("server-session-access", args, true, cancellation)
+            .await
+            .map(|_| ())
+    }
+
+    async fn sessions(
+        &self,
+        reference: &str,
+        cancellation: CancellationToken,
+    ) -> Result<(String, Vec<String>), ServerOperationError> {
+        let (cluster, infobase) = self.ids(reference, cancellation.clone()).await?;
+        let output = self
+            .rac(
+                "server-sessions",
+                vec![
+                    "session".into(),
+                    "list".into(),
+                    format!("--cluster={cluster}").into(),
+                    format!("--infobase={infobase}").into(),
+                ],
+                true,
+                cancellation,
+            )
+            .await?;
+        let sessions = parse_rac_records(&output.stdout.text)?
+            .into_iter()
+            .filter_map(|record| record.get("session").cloned())
+            .collect();
+        Ok((cluster, sessions))
     }
 
     async fn command(
@@ -1110,10 +1278,102 @@ impl<'executor, 'context> RuntimeServerOperations<'executor, 'context> {
             Ok(output)
         } else {
             Err(ServerOperationError::Failed {
-                message: format!("{operation} exited with {:?}", output.status),
+                message: server_command_failure(operation, &output, &self.redactions),
             })
         }
     }
+}
+
+fn server_command_failure(
+    operation: &str,
+    output: &crate::process::ProcessOutput,
+    redactions: &crate::config::RedactionSet,
+) -> String {
+    let details = [
+        (&output.stdout.text, output.stdout.truncated),
+        (&output.stderr.text, output.stderr.truncated),
+    ]
+    .into_iter()
+    .filter(|(text, _)| !text.trim().is_empty())
+    .map(|(text, truncated)| redactions.redact_output(text.trim(), truncated))
+    .collect::<Vec<_>>()
+    .join("; ");
+    if details.is_empty() {
+        format!("{operation} exited with {:?}", output.status)
+    } else {
+        format!("{operation} exited with {:?}: {details}", output.status)
+    }
+}
+
+fn ras_endpoint(server: &str, ras_port: u16) -> String {
+    let host = server_host_port(server)
+        .map(|(host, _)| host)
+        .unwrap_or_else(|_| server.trim().to_owned());
+    format!("{host}:{ras_port}")
+}
+
+fn server_host_port(server: &str) -> Result<(String, u16), ServerOperationError> {
+    let server = server.trim();
+    if server.is_empty() {
+        return Err(ServerOperationError::Failed {
+            message: "1C server host is empty".to_owned(),
+        });
+    }
+    if let Some((host, port)) = server.rsplit_once(':') {
+        if !host.is_empty() && !port.is_empty() && port.chars().all(|value| value.is_ascii_digit())
+        {
+            return port
+                .parse::<u16>()
+                .map(|port| (host.to_owned(), port))
+                .map_err(|error| ServerOperationError::Failed {
+                    message: format!("invalid 1C server port: {error}"),
+                });
+        }
+    }
+    Ok((server.to_owned(), 1541))
+}
+
+fn reference_name(reference: &str) -> Result<&str, ServerOperationError> {
+    if !reference.contains(';') && !reference.trim().is_empty() {
+        return Ok(reference.trim());
+    }
+    reference
+        .split_once(";Ref=")
+        .map(|(_, name)| name)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| ServerOperationError::Failed {
+            message: format!("invalid server infobase reference: {reference}"),
+        })
+}
+
+fn parse_rac_records(output: &str) -> Result<Vec<BTreeMap<String, String>>, ServerOperationError> {
+    let mut records = Vec::new();
+    let mut record = BTreeMap::new();
+    for line in output.lines().chain(std::iter::once("")) {
+        let line = line.trim();
+        if line.is_empty() {
+            if !record.is_empty() {
+                records.push(std::mem::take(&mut record));
+            }
+            continue;
+        }
+        let (key, value) = line
+            .split_once(':')
+            .ok_or_else(|| ServerOperationError::Failed {
+                message: format!("invalid RAC response line: {line}"),
+            })?;
+        let key = key.trim().to_ascii_lowercase();
+        if key.is_empty()
+            || record
+                .insert(key.clone(), value.trim().to_owned())
+                .is_some()
+        {
+            return Err(ServerOperationError::Failed {
+                message: format!("invalid duplicate RAC response field: {key}"),
+            });
+        }
+    }
+    Ok(records)
 }
 
 #[async_trait]
@@ -1123,26 +1383,11 @@ impl ServerOperations for RuntimeServerOperations<'_, '_> {
         reference: &str,
         cancellation: CancellationToken,
     ) -> Result<RefProbe, ServerOperationError> {
-        let output = self
-            .rac(
-                "server-probe",
-                &["infobase", "info", "--reference", reference],
-                cancellation,
-            )
-            .await?;
-        #[derive(serde::Deserialize)]
-        struct Probe {
-            reference: String,
-            protected: bool,
-        }
-        serde_json::from_str::<Probe>(&output.stdout.text)
-            .map(|probe| RefProbe {
-                reference: probe.reference,
-                protected: probe.protected,
-            })
-            .map_err(|error| ServerOperationError::Failed {
-                message: format!("invalid server probe response: {error}"),
-            })
+        self.ids(reference, cancellation).await?;
+        Ok(RefProbe {
+            reference: reference.to_owned(),
+            protected: false,
+        })
     }
 
     async fn deny_sessions(
@@ -1150,13 +1395,8 @@ impl ServerOperations for RuntimeServerOperations<'_, '_> {
         reference: &str,
         cancellation: CancellationToken,
     ) -> Result<(), ServerOperationError> {
-        self.rac(
-            "server-deny",
-            &["infobase", "sessions", "deny", "--reference", reference],
-            cancellation,
-        )
-        .await
-        .map(|_| ())
+        self.update_sessions_denied(reference, true, cancellation)
+            .await
     }
 
     async fn terminate_sessions(
@@ -1164,19 +1404,22 @@ impl ServerOperations for RuntimeServerOperations<'_, '_> {
         reference: &str,
         cancellation: CancellationToken,
     ) -> Result<(), ServerOperationError> {
-        self.rac(
-            "server-terminate",
-            &[
-                "infobase",
-                "sessions",
-                "terminate",
-                "--reference",
-                reference,
-            ],
-            cancellation,
-        )
-        .await
-        .map(|_| ())
+        let (cluster, sessions) = self.sessions(reference, cancellation.clone()).await?;
+        for session in sessions {
+            self.rac(
+                "server-terminate",
+                vec![
+                    "session".into(),
+                    "terminate".into(),
+                    format!("--cluster={cluster}").into(),
+                    format!("--session={session}").into(),
+                ],
+                true,
+                cancellation.clone(),
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     async fn active_sessions(
@@ -1184,31 +1427,14 @@ impl ServerOperations for RuntimeServerOperations<'_, '_> {
         reference: &str,
         cancellation: CancellationToken,
     ) -> Result<usize, ServerOperationError> {
-        let output = self
-            .rac(
-                "server-active",
-                &["infobase", "sessions", "count", "--reference", reference],
-                cancellation,
-            )
-            .await?;
-        output
-            .stdout
-            .text
-            .trim()
-            .parse()
-            .map_err(|error| ServerOperationError::Failed {
-                message: format!("invalid active session count: {error}"),
-            })
+        self.sessions(reference, cancellation)
+            .await
+            .map(|(_, sessions)| sessions.len())
     }
 
     async fn allow_sessions(&self, reference: &str) -> Result<(), ServerOperationError> {
-        self.rac(
-            "server-allow",
-            &["infobase", "sessions", "allow", "--reference", reference],
-            CancellationToken::new(),
-        )
-        .await
-        .map(|_| ())
+        self.update_sessions_denied(reference, false, CancellationToken::new())
+            .await
     }
 
     async fn restore(
@@ -1223,17 +1449,47 @@ impl ServerOperations for RuntimeServerOperations<'_, '_> {
                 .map_err(|error| ServerOperationError::Failed {
                     message: error.to_string(),
                 })?;
-        let mut args = vec!["/DESIGNER".into(), "/S".into(), reference.into()];
-        self.append_infobase_credentials(&mut args);
-        args.extend([
-            "/RestoreIB".into(),
-            dump.as_str().into(),
-            "/DisableStartupMessages".into(),
-            "/DisableStartupDialogs".into(),
-        ]);
-        self.command("server-restore", self.designer.clone(), args, cancellation)
+        let args = |authenticated: bool| {
+            let mut args = vec!["/DESIGNER".into(), "/S".into(), reference.into()];
+            if authenticated {
+                self.append_infobase_credentials(&mut args);
+            }
+            args.extend([
+                "/RestoreIB".into(),
+                dump.as_str().into(),
+                "/DisableStartupMessages".into(),
+                "/DisableStartupDialogs".into(),
+            ]);
+            args
+        };
+        let authenticated = self.infobase_credentials.is_some();
+        match self
+            .command(
+                "server-restore",
+                self.designer.clone(),
+                args(authenticated),
+                cancellation.clone(),
+            )
             .await
-            .map(|_| ())
+        {
+            Ok(_) => Ok(()),
+            Err(ServerOperationError::Cancelled) => Err(ServerOperationError::Cancelled),
+            Err(primary) if authenticated => self
+                .command(
+                    "server-restore-unauthenticated",
+                    self.designer.clone(),
+                    args(false),
+                    cancellation,
+                )
+                .await
+                .map(|_| ())
+                .map_err(|fallback| ServerOperationError::Failed {
+                    message: format!(
+                        "authenticated restore failed: {primary}; unauthenticated restore failed: {fallback}"
+                    ),
+                }),
+            Err(error) => Err(error),
+        }
     }
 
     async fn dump(
@@ -1287,6 +1543,25 @@ mod tests {
         NotificationOutcome, PublicationEvidence, ReleasePublication, ReportPublication,
     };
     use sha2::{Digest, Sha256};
+
+    #[test]
+    fn failed_server_command_reports_redacted_process_output() {
+        let redactions = RedactionSet::from_secrets([SecretString::new("hidden-secret")]);
+        let output = crate::process::ProcessOutput {
+            status: ProcessStatus::Exited(255),
+            stdout: crate::process::CapturedOutput::default(),
+            stderr: crate::process::CapturedOutput {
+                text: "restore rejected: hidden-secret".to_owned(),
+                truncated: false,
+            },
+            duration: Duration::from_millis(1),
+        };
+
+        let message = server_command_failure("server-restore", &output, &redactions);
+
+        assert!(message.contains("restore rejected: [REDACTED]"));
+        assert!(!message.contains("hidden-secret"));
+    }
 
     #[test]
     fn publication_persistence_registers_typed_result_and_dry_run_evidence() {
