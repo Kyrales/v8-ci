@@ -3,8 +3,6 @@ name: portable
 on:
   workflow_dispatch:
   push:
-    branches:
-      - feat_main_v1
     tags:
       - "v*"
 
