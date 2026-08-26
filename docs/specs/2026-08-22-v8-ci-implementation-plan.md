@@ -1096,7 +1096,7 @@ Scoped `sol high` review 2026-08-26 выполнен. Исправлены об�
 
 При любом `WARNING`/`FAILED` Step остаётся открытым даже при `allow_failure: true`. После исправления запускать новый pipeline на новом commit; старый не считать доказательством. Rollback entrypoints сохранять до успешного закрытия этого gate.
 
-Текущий acceptance-run: GitFlic pipeline `#314`, SPPR commit `b9257d47`, portable release `v0.1.1-step12`; результат и проверка artifacts ещё не зафиксированы.
+Текущий acceptance-run: GitFlic pipeline `#314`, SPPR commit `b9257d47`, portable release `v0.1.2-step12`; результат и проверка artifacts ещё не зафиксированы.
 
 - [x] **Step 14: Commit v8-ci; SPPR commit — только opt-in external gate**
 

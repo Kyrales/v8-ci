@@ -146,6 +146,6 @@
 
 | Task | Обнаружено | Состояние | Результат |
 |---|---|---|---|
-| 1. Live progress | GitFlic pipeline `#318`, job `#1314` | Выполнено | `v8-ci` commit `ae037f7`, release `v0.1.1`, SPPR commit `8ec9a647`; step lifecycle и heartbeat раз в 60 секунд подтверждены в live-логе |
+| 1. Live progress | GitFlic pipeline `#318`, job `#1314` | Выполнено | `v8-ci` commit `ae037f7`, release `v0.1.1` (предыдущая версия), SPPR commit `8ec9a647`; step lifecycle и heartbeat раз в 60 секунд подтверждены в live-логе |
 | 2. Moscow time | GitFlic pipeline `#318`, job `#1314` | Выполнено локально | Root cause: timezone контейнера UTC; reporter переведён на фиксированный UTC+03:00; `fmt`, Clippy и полный test suite прошли |
 | 3. Test summaries | GitFlic pipeline `#318`, job `#1314` | Выполнено локально | Добавлен вывод structured counters YAxUnit/VA из `v8-runner` envelope; E2E покрывает оба test step, отсутствие optional summary сохраняет совместимость |
