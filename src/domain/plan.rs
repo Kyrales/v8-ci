@@ -1,7 +1,7 @@
 use super::{ArtifactKind, StepId, StepOrdinal, StepPayload};
 use crate::config::StepKind;
-use serde::ser::{Serialize, SerializeStruct, Serializer};
 use serde::Serialize as DeriveSerialize;
+use serde::ser::{Serialize, SerializeStruct, Serializer};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, DeriveSerialize)]

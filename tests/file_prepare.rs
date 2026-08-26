@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 use v8_ci::config::{InfobaseSource, RedactionSet, SeedLocator};
-use v8_ci::infobase::bsp::{detect_bsp, BspMode, SourceFormat, SourceSet};
+use v8_ci::infobase::bsp::{BspMode, SourceFormat, SourceSet, detect_bsp};
 use v8_ci::infobase::designer::DesignerRestoreCommand;
 use v8_ci::infobase::file::{FileExecutionScope, FileInfobaseProvider, SeedOperations};
 use v8_ci::infobase::{InfobaseProvider, PreparedInfobase, StagedInfobase};
@@ -168,25 +168,31 @@ async fn local_rejects_image_seed_and_failure_or_cancellation_never_publishes() 
     let operations = Arc::new(FakeSeeds::default());
     let provider = FileInfobaseProvider::new(FileExecutionScope::Local, operations.clone());
     let image = InfobaseSource::File1Cd(SeedLocator::Image(Utf8PathBuf::from("/seed/base.1cd")));
-    assert!(provider
-        .stage(&mut store, &image, CancellationToken::new())
-        .await
-        .is_err());
+    assert!(
+        provider
+            .stage(&mut store, &image, CancellationToken::new())
+            .await
+            .is_err()
+    );
     assert!(!store.root().join("prepared/1Cv8.1CD").exists());
 
     *operations.fail.lock().unwrap() = true;
-    assert!(provider
-        .stage(&mut store, &InfobaseSource::Empty, CancellationToken::new())
-        .await
-        .is_err());
+    assert!(
+        provider
+            .stage(&mut store, &InfobaseSource::Empty, CancellationToken::new())
+            .await
+            .is_err()
+    );
     let cleanup = store.cleanup_infobases().unwrap();
     assert_eq!(cleanup.removed.len(), 1);
     let cancelled = CancellationToken::new();
     cancelled.cancel();
-    assert!(provider
-        .stage(&mut store, &InfobaseSource::Empty, cancelled)
-        .await
-        .is_err());
+    assert!(
+        provider
+            .stage(&mut store, &InfobaseSource::Empty, cancelled)
+            .await
+            .is_err()
+    );
     assert!(!store.root().join("prepared/1Cv8.1CD").exists());
 }
 
@@ -195,12 +201,14 @@ fn run_store_rejects_an_outside_writable_database_path() {
     use v8_ci::run_store::DatabasePayloadKind;
     let (_root, mut store) = store();
     let outside = tempfile::tempdir().unwrap();
-    assert!(store
-        .register_infobase(
-            DatabasePayloadKind::StagingOneCd,
-            &outside.path().join("1Cv8.1CD")
-        )
-        .is_err());
+    assert!(
+        store
+            .register_infobase(
+                DatabasePayloadKind::StagingOneCd,
+                &outside.path().join("1Cv8.1CD")
+            )
+            .is_err()
+    );
 }
 
 #[test]
@@ -416,10 +424,12 @@ async fn failed_wait_missing_or_bad_bsp_marker_and_failed_after_never_publish() 
             *prepare.after_fails.lock().unwrap() = true;
         }
 
-        assert!(PrepareStep::new(&provider, &prepare)
-            .execute(&mut store, &request, CancellationToken::new())
-            .await
-            .is_err());
+        assert!(
+            PrepareStep::new(&provider, &prepare)
+                .execute(&mut store, &request, CancellationToken::new())
+                .await
+                .is_err()
+        );
         assert!(!store.root().join("prepared/1Cv8.1CD").exists());
     }
 }

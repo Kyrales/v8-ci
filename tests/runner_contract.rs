@@ -16,8 +16,8 @@ use v8_ci::process::{
 };
 use v8_ci::run_store::RunStore;
 use v8_ci::runner::{
-    classify, AssignedDbms, AssignedInfobase, CommandOutcome, EffectiveConfigBuilder, RunnerClient,
-    RunnerClientError, RunnerCommand, UnsupportedContract,
+    AssignedDbms, AssignedInfobase, CommandOutcome, EffectiveConfigBuilder, RunnerClient,
+    RunnerClientError, RunnerCommand, UnsupportedContract, classify,
 };
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/runner");
@@ -507,9 +507,11 @@ async fn client_uses_direct_argv_and_publishes_redacted_hashed_diagnostics() {
             .expect("run json");
     let artifacts = record["artifacts"].as_object().expect("artifacts");
     assert_eq!(artifacts.len(), 5);
-    assert!(artifacts
-        .values()
-        .all(|item| item["sha256"].as_str().is_some_and(|hash| hash.len() == 64)));
+    assert!(
+        artifacts
+            .values()
+            .all(|item| item["sha256"].as_str().is_some_and(|hash| hash.len() == 64))
+    );
     let result: serde_json::Value = serde_json::from_slice(
         &fs::read(store.root().join("steps/build/result.json")).expect("result diagnostic"),
     )
@@ -519,9 +521,11 @@ async fn client_uses_direct_argv_and_publishes_redacted_hashed_diagnostics() {
     assert_eq!(result["argv"][4], "build");
     assert!(result["runner_identity"]["executable"].is_string());
     assert!(result["runner_identity"]["image_id"].is_null());
-    assert!(!fs::read_to_string(store.root().join("run.json"))
-        .expect("record")
-        .contains("effective.yaml"));
+    assert!(
+        !fs::read_to_string(store.root().join("run.json"))
+            .expect("record")
+            .contains("effective.yaml")
+    );
 }
 
 #[tokio::test]
@@ -618,10 +622,12 @@ async fn malformed_and_cancelled_calls_retain_diagnostics_and_cleanup_config() {
                 .expect("run record JSON");
         if matches!(expected, ExpectedCall::Unsupported) {
             assert_eq!(record["errors"][0]["code"], "runner.contract");
-            assert!(record["errors"][0]["message"]
-                .as_str()
-                .unwrap()
-                .contains("malformed v8-runner JSON"));
+            assert!(
+                record["errors"][0]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("malformed v8-runner JSON")
+            );
         }
     }
 }
@@ -664,11 +670,13 @@ async fn timeout_result_persists_redacted_command_and_argv() {
     assert!(!text.contains(secret));
     let result: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert_eq!(result["command"], "launch");
-    assert!(result["argv"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|arg| arg == "[REDACTED]"));
+    assert!(
+        result["argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|arg| arg == "[REDACTED]")
+    );
 }
 
 #[derive(Clone, Copy)]

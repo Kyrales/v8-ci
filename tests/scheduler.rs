@@ -2,14 +2,14 @@ use async_trait::async_trait;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use tempfile::tempdir;
 use tokio_util::sync::CancellationToken;
 use v8_ci::config::{
-    load_config, resolve_config, EnvError, EnvSource, ExecSpec, HostPolicy, PipelineConfig,
-    RedactionSet, Selection, StepKind, StepSpec,
+    EnvError, EnvSource, ExecSpec, HostPolicy, PipelineConfig, RedactionSet, Selection, StepKind,
+    StepSpec, load_config, resolve_config,
 };
 use v8_ci::domain::{AppExitCode, PlanNode, ReasonCode, StateReason, StepId};
 use v8_ci::planner::{Planner, PlannerError};
@@ -441,10 +441,12 @@ async fn fake_orphan_blocks_retry_without_new_materialization() {
             if reason.code == "retry.quiescence"
     ));
     assert_eq!(record["errors"][0]["code"], "retry.quiescence");
-    assert!(record["errors"][0]["message"]
-        .as_str()
-        .unwrap()
-        .contains("owned 1cv8 process remains"));
+    assert!(
+        record["errors"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("owned 1cv8 process remains")
+    );
     assert_eq!(summary.exit_code(), AppExitCode::Infra);
 }
 
@@ -465,10 +467,12 @@ async fn typed_infrastructure_reason_survives_attempt_and_terminal_audit() {
     );
     assert_eq!(record["errors"].as_array().unwrap().len(), 1);
     assert_eq!(record["errors"][0]["code"], "test.provider");
-    assert!(record["errors"][0]["message"]
-        .as_str()
-        .unwrap()
-        .contains("materialization"));
+    assert!(
+        record["errors"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("materialization")
+    );
 }
 
 #[tokio::test]

@@ -6,15 +6,15 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use tempfile::tempdir;
-use v8_ci::domain::{aggregate_exit, AppExitCode, ReasonCode, StateReason, StepId, StepState};
+use v8_ci::domain::{AppExitCode, ReasonCode, StateReason, StepId, StepState, aggregate_exit};
 
 use v8_ci::run_store::{
     ArtifactDestination, DatabasePayloadKind, RunLease, RunStore, RunStoreError,
 };
 use v8_ci::{
     config::{
-        load_config, resolve_config, EnvError, EnvSource, ExecSpec, HostPolicy, PipelineConfig,
-        RedactionSet, SecretString, Selection, StepSpec,
+        EnvError, EnvSource, ExecSpec, HostPolicy, PipelineConfig, RedactionSet, SecretString,
+        Selection, StepSpec, load_config, resolve_config,
     },
     planner::Planner,
 };
@@ -93,10 +93,12 @@ fn rewrites_existing_run_json_with_monotonic_versions() {
         versions.push(run_json(&store)["version"].as_u64().expect("version"));
     }
     assert!(versions.windows(2).all(|pair| pair[0] < pair[1]));
-    assert!(!fs::read_dir(store.root())
-        .expect("run directory")
-        .filter_map(Result::ok)
-        .any(|entry| entry.file_name().to_string_lossy().ends_with(".tmp")));
+    assert!(
+        !fs::read_dir(store.root())
+            .expect("run directory")
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+    );
 }
 
 #[test]
@@ -155,10 +157,12 @@ fn create_rejects_managed_root_junction() {
     assert!(status.success());
 
     assert!(create_store(&build).is_err());
-    assert!(fs::read_dir(outside)
-        .expect("outside contents")
-        .next()
-        .is_none());
+    assert!(
+        fs::read_dir(outside)
+            .expect("outside contents")
+            .next()
+            .is_none()
+    );
 }
 
 #[cfg(windows)]
@@ -179,10 +183,12 @@ fn create_rejects_lease_directory_junction() {
     assert!(status.success());
 
     assert!(create_store(&build).is_err());
-    assert!(fs::read_dir(outside)
-        .expect("outside contents")
-        .next()
-        .is_none());
+    assert!(
+        fs::read_dir(outside)
+            .expect("outside contents")
+            .next()
+            .is_none()
+    );
 }
 
 #[cfg(windows)]
@@ -202,12 +208,14 @@ fn publication_rejects_junction_escape() {
         .expect("create junction");
     assert!(status.success());
 
-    assert!(store
-        .publish_artifact(
-            &junction.join("stage.dt"),
-            &destination("prepared/prepared.dt")
-        )
-        .is_err());
+    assert!(
+        store
+            .publish_artifact(
+                &junction.join("stage.dt"),
+                &destination("prepared/prepared.dt")
+            )
+            .is_err()
+    );
 }
 
 #[test]
@@ -585,9 +593,11 @@ fn publication_rejects_destination_junction_escape() {
     fs::create_dir_all(stage.parent().expect("staging parent")).expect("staging");
     fs::write(&stage, b"artifact").expect("stage");
 
-    assert!(store
-        .publish_artifact(&stage, &destination("prepared/escape/artifact.dt"))
-        .is_err());
+    assert!(
+        store
+            .publish_artifact(&stage, &destination("prepared/escape/artifact.dt"))
+            .is_err()
+    );
     assert!(!outside.join("artifact.dt").exists());
 }
 

@@ -1,12 +1,12 @@
 use crate::domain::{
-    aggregate_exit, AppExitCode, Dependency, Plan, PlanNode, ReasonCode, StateReason, StepId,
-    StepOrdinal, StepPayload, StepState,
+    AppExitCode, Dependency, Plan, PlanNode, ReasonCode, StateReason, StepId, StepOrdinal,
+    StepPayload, StepState, aggregate_exit,
 };
-use crate::progress::{format_duration, ProgressLevel, ProgressReporter};
+use crate::progress::{ProgressLevel, ProgressReporter, format_duration};
 use crate::run_store::{RunStore, RunStoreError};
 use async_trait::async_trait;
 use std::collections::{BTreeMap, BTreeSet};
-use std::future::{poll_fn, Future};
+use std::future::{Future, poll_fn};
 use std::pin::Pin;
 use std::task::Poll;
 use tokio_util::sync::CancellationToken;
@@ -696,13 +696,12 @@ async fn execute_with_retry_store(
                 ),
             );
         }
-        if let StepExecutionOutcome::InfraFailedWithReason { reason } = &outcome {
-            if store
+        if let StepExecutionOutcome::InfraFailedWithReason { reason } = &outcome
+            && store
                 .record_attempt_reason(node.id().as_str(), &reason.code, &reason.message)
                 .is_err()
-            {
-                return StepExecutionOutcome::InfraFailed;
-            }
+        {
+            return StepExecutionOutcome::InfraFailed;
         }
         if store
             .record_attempt(

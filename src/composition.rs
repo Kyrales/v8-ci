@@ -17,7 +17,7 @@ use crate::integrations::gitflic::GitFlicPublisher;
 use crate::integrations::telegram::TelegramNotifier;
 use crate::integrations::{NotificationOutcome, ReleasePublication, ReportPublication};
 use crate::integrations::{NotificationRequest, ReleaseRequest, ReportRequest};
-use crate::process::{resolve_executable, ProcessError, ProcessSensitivity, ProcessStatus};
+use crate::process::{ProcessError, ProcessSensitivity, ProcessStatus, resolve_executable};
 use crate::run_store::{ArtifactDestination, ArtifactMetadata, DatabasePayloadKind, RunStore};
 use crate::runner::{
     AssignedCredentials, AssignedDbms, AssignedInfobase, CommandOutcome, EffectiveConfigBuilder,
@@ -281,7 +281,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                 let ibcmd = match executor_executable(self.config, "V8_CI_IBCMD", "ibcmd") {
                     Ok(executable) => executable,
                     Err(error) => {
-                        return infra(&self.config.redactions, "make-cf.executable", error)
+                        return infra(&self.config.redactions, "make-cf.executable", error);
                     }
                 };
                 (ProjectMatrix::edt(CfBuilder::Ibcmd), ibcmd)
@@ -1157,15 +1157,13 @@ impl<'executor, 'context> RuntimeServerOperations<'executor, 'context> {
         authenticated: bool,
         cancellation: CancellationToken,
     ) -> Result<crate::process::ProcessOutput, ServerOperationError> {
-        if authenticated {
-            if let Some(credentials) = &self.cluster_auth {
-                args.extend([
-                    OsString::from("--cluster-user"),
-                    OsString::from(&credentials.user),
-                    OsString::from("--cluster-pwd"),
-                    OsString::from(credentials.password.expose_secret()),
-                ]);
-            }
+        if authenticated && let Some(credentials) = &self.cluster_auth {
+            args.extend([
+                OsString::from("--cluster-user"),
+                OsString::from(&credentials.user),
+                OsString::from("--cluster-pwd"),
+                OsString::from(credentials.password.expose_secret()),
+            ]);
         }
         args.push(OsString::from(&self.ras_endpoint));
         self.command(operation, self.rac.clone(), args, cancellation)
@@ -1391,16 +1389,17 @@ fn server_host_port(server: &str) -> Result<(String, u16), ServerOperationError>
             message: "1C server host is empty".to_owned(),
         });
     }
-    if let Some((host, port)) = server.rsplit_once(':') {
-        if !host.is_empty() && !port.is_empty() && port.chars().all(|value| value.is_ascii_digit())
-        {
-            return port
-                .parse::<u16>()
-                .map(|port| (host.to_owned(), port))
-                .map_err(|error| ServerOperationError::Failed {
-                    message: format!("invalid 1C server port: {error}"),
-                });
-        }
+    if let Some((host, port)) = server.rsplit_once(':')
+        && !host.is_empty()
+        && !port.is_empty()
+        && port.chars().all(|value| value.is_ascii_digit())
+    {
+        return port
+            .parse::<u16>()
+            .map(|port| (host.to_owned(), port))
+            .map_err(|error| ServerOperationError::Failed {
+                message: format!("invalid 1C server port: {error}"),
+            });
     }
     Ok((server.to_owned(), 1541))
 }
@@ -1716,9 +1715,11 @@ mod tests {
 
         let final_bytes =
             std::fs::read(store.root().join("results/evidence/redacted.json")).unwrap();
-        assert!(!final_bytes
-            .windows(secret.len())
-            .any(|part| part == secret.as_bytes()));
+        assert!(
+            !final_bytes
+                .windows(secret.len())
+                .any(|part| part == secret.as_bytes())
+        );
         assert!(String::from_utf8_lossy(&final_bytes).contains("[REDACTED]"));
         let journal = std::fs::read_to_string(store.root().join("run.json")).unwrap();
         assert!(!journal.contains(secret));
@@ -1801,13 +1802,15 @@ mod tests {
             failure: None,
         };
 
-        assert!(persist_publication(
-            &mut store,
-            "report.publish",
-            &execution,
-            &RedactionSet::default(),
-        )
-        .is_err());
+        assert!(
+            persist_publication(
+                &mut store,
+                "report.publish",
+                &execution,
+                &RedactionSet::default(),
+            )
+            .is_err()
+        );
         assert!(!outside.join("allure-dry-run.json").exists());
         let record: serde_json::Value =
             serde_json::from_slice(&std::fs::read(store.root().join("run.json")).unwrap()).unwrap();

@@ -243,25 +243,35 @@ async fn docker_maps_paths_mounts_and_policy_filtered_environment() {
 
     let request = &port.requests()[2];
     let run_args = args(request);
-    assert!(run_args
-        .windows(2)
-        .any(|pair| pair == ["--env", "ALLOWED=visible-to-container"]));
+    assert!(
+        run_args
+            .windows(2)
+            .any(|pair| pair == ["--env", "ALLOWED=visible-to-container"])
+    );
     assert!(!run_args.iter().any(|value| value.contains("DENIED")));
-    assert!(run_args
-        .windows(2)
-        .any(|pair| pair[0] == "--volume" && pair[1].ends_with(":/workspace:ro")));
-    assert!(run_args
-        .windows(2)
-        .any(|pair| pair[0] == "--volume" && pair[1].ends_with(":/v8-ci-run:rw")));
+    assert!(
+        run_args
+            .windows(2)
+            .any(|pair| pair[0] == "--volume" && pair[1].ends_with(":/workspace:ro"))
+    );
+    assert!(
+        run_args
+            .windows(2)
+            .any(|pair| pair[0] == "--volume" && pair[1].ends_with(":/v8-ci-run:rw"))
+    );
     #[cfg(windows)]
-    assert!(!run_args
-        .windows(2)
-        .filter(|pair| pair[0] == "--volume")
-        .any(|pair| pair[1].starts_with(r"\\?\")));
-    assert!(request
-        .args
-        .iter()
-        .any(|value| value == "C:\\repo path\\file.txt"));
+    assert!(
+        !run_args
+            .windows(2)
+            .filter(|pair| pair[0] == "--volume")
+            .any(|pair| pair[1].starts_with(r"\\?\"))
+    );
+    assert!(
+        request
+            .args
+            .iter()
+            .any(|value| value == "C:\\repo path\\file.txt")
+    );
     assert_eq!(
         run_args
             .iter()
@@ -660,12 +670,14 @@ async fn executor_runtime_probe_returns_prepared_identity_and_checks_image_path(
         .expect("cached version");
     assert_eq!(version.name, "v8-runner");
     assert_eq!(version.version, Version::new(0, 5, 5));
-    assert!(runtime
-        .image_path_exists(
-            &docker_config(),
-            Path::new("/opt/base.dt").try_into().expect("UTF-8 path"),
-            CancellationToken::new()
-        )
-        .await
-        .expect("image path probe"));
+    assert!(
+        runtime
+            .image_path_exists(
+                &docker_config(),
+                Path::new("/opt/base.dt").try_into().expect("UTF-8 path"),
+                CancellationToken::new()
+            )
+            .await
+            .expect("image path probe")
+    );
 }

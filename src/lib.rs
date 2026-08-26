@@ -16,13 +16,13 @@ pub mod steps;
 
 use cli::{Cli, Command};
 use config::{
-    load_config, resolve_config, validate_static, EnvError, EnvSource, HostPolicy, Selection,
+    EnvError, EnvSource, HostPolicy, Selection, load_config, resolve_config, validate_static,
 };
 use domain::AppExitCode;
 use executor::{ExecutorContext, ExecutorLayout};
 use planner::Planner;
 use process::{ProcessError, SystemProcessPort};
-use progress::{format_duration, ProgressLevel, ProgressReporter};
+use progress::{ProgressLevel, ProgressReporter, format_duration};
 use run_store::RunStore;
 use scheduler::Scheduler;
 use std::error::Error;

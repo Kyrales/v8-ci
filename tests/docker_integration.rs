@@ -91,11 +91,13 @@ async fn real_docker_lifecycle_without_1c() {
     let executor = DockerExecutor::prepare(config, policy, layout, &port, CancellationToken::new())
         .await
         .expect("prepare pinned Docker executor");
-    assert!(executor
-        .identity()
-        .image_id
-        .as_deref()
-        .is_some_and(|id| id.starts_with("sha256:")));
+    assert!(
+        executor
+            .identity()
+            .image_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("sha256:"))
+    );
 
     assert_eq!(
         run(

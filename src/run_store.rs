@@ -4,7 +4,7 @@ use crate::executor::RunnerIdentity;
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, OpenOptions as CapOpenOptions};
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -314,12 +314,12 @@ impl RunStore {
                 },
             )?;
         reject_reparse_parents(&self.dir, destination.relative())?;
-        if let Ok(metadata) = self.dir.symlink_metadata(destination.relative()) {
-            if metadata.file_type().is_symlink() {
-                return Err(RunStoreError::ReparsePoint {
-                    path: destination.relative().to_path_buf(),
-                });
-            }
+        if let Ok(metadata) = self.dir.symlink_metadata(destination.relative())
+            && metadata.file_type().is_symlink()
+        {
+            return Err(RunStoreError::ReparsePoint {
+                path: destination.relative().to_path_buf(),
+            });
         }
         let artifact = ArtifactMetadata {
             relative_path: slash_path(destination.relative()),
@@ -1763,7 +1763,7 @@ fn windows_atomic_replace(dir: &Dir, root: &Path, source: &Path, target: &Path) 
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        FileRenameInfo, FileRenameInfoEx, SetFileInformationByHandle, FILE_RENAME_INFO,
+        FILE_RENAME_INFO, FileRenameInfo, FileRenameInfoEx, SetFileInformationByHandle,
     };
     use windows_sys::Win32::System::WindowsProgramming::{
         FILE_RENAME_FLAG_POSIX_SEMANTICS, FILE_RENAME_FLAG_REPLACE_IF_EXISTS,
@@ -1936,7 +1936,7 @@ fn windows_open_managed(path: &Path, directory: bool, delete: bool) -> io::Resul
 fn windows_file_identity(file: &File) -> io::Result<(u32, u64)> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
     };
 
     let mut information = unsafe { std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>() };
@@ -1953,9 +1953,9 @@ fn windows_file_identity(file: &File) -> io::Result<(u32, u64)> {
 fn windows_mark_delete(file: &File) -> io::Result<()> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        FileDispositionInfoEx, SetFileInformationByHandle, FILE_DISPOSITION_FLAG_DELETE,
-        FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
-        FILE_DISPOSITION_INFO_EX,
+        FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+        FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO_EX, FileDispositionInfoEx,
+        SetFileInformationByHandle,
     };
 
     let disposition = FILE_DISPOSITION_INFO_EX {

@@ -155,10 +155,12 @@ fn lock_key_is_normalized_and_collision_safe() {
 
     assert_eq!(first, normalized);
     assert_ne!(first, collision);
-    assert!(first
-        .file_name()
-        .chars()
-        .all(|value| value.is_ascii_hexdigit()));
+    assert!(
+        first
+            .file_name()
+            .chars()
+            .all(|value| value.is_ascii_hexdigit())
+    );
 }
 
 #[tokio::test]
@@ -318,16 +320,18 @@ fn database_lock_excludes_a_competing_owner_until_release() {
         Err(lock::LockError::Timeout { .. })
     ));
     drop(first);
-    assert!(lock::acquire(
-        temp.path(),
-        &key,
-        &LockOwner {
-            run_id: "two".to_owned(),
-            host: "host-b".to_owned(),
-        },
-        Duration::from_millis(20),
-    )
-    .is_ok());
+    assert!(
+        lock::acquire(
+            temp.path(),
+            &key,
+            &LockOwner {
+                run_id: "two".to_owned(),
+                host: "host-b".to_owned(),
+            },
+            Duration::from_millis(20),
+        )
+        .is_ok()
+    );
 }
 
 #[test]
@@ -425,10 +429,12 @@ async fn protected_and_missing_refs_are_typed_prerequisite_failures() {
         password: SecretString::new("secret"),
     });
     let provider = ServerProvider::new(authenticated, protected).unwrap();
-    assert!(provider
-        .restore_prepare(&mut store, &source, CancellationToken::new())
-        .await
-        .is_ok());
+    assert!(
+        provider
+            .restore_prepare(&mut store, &source, CancellationToken::new())
+            .await
+            .is_ok()
+    );
 }
 
 #[tokio::test]
@@ -504,9 +510,11 @@ async fn session_barrier_retains_primary_and_allow_sessions_failures() {
         panic!("expected typed combined barrier error");
     };
     assert!(primary.to_string().contains("injected restore failure"));
-    assert!(cleanup
-        .to_string()
-        .contains("injected allow-sessions failure"));
+    assert!(
+        cleanup
+            .to_string()
+            .contains("injected allow-sessions failure")
+    );
 }
 
 #[tokio::test]
@@ -532,15 +540,17 @@ async fn successful_consumer_restore_recovers_and_clears_a_dirty_marker() {
         .await
         .unwrap();
     *operations.fail_once.lock().unwrap() = Some("restore".to_owned());
-    assert!(provider
-        .restore_consumer(
-            &mut store,
-            &prepared,
-            "yaxunit/attempt-1",
-            CancellationToken::new(),
-        )
-        .await
-        .is_err());
+    assert!(
+        provider
+            .restore_consumer(
+                &mut store,
+                &prepared,
+                "yaxunit/attempt-1",
+                CancellationToken::new(),
+            )
+            .await
+            .is_err()
+    );
     let key = DatabaseLockKey::new("host.example:1545", "ci_yaxunit").unwrap();
     let marker = root.join(format!("{}.dirty", key.file_name()));
     assert!(marker.is_file());

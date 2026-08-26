@@ -27,6 +27,8 @@ fn main() {
         return;
     }
 
+    // SAFETY: this standalone test binary has not started its runtime or any threads yet.
+    unsafe { env::set_var(HOST_ONLY, "must-not-leak") };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -127,7 +129,6 @@ fn helper_request(mode: &str, cwd: &Path) -> ProcessRequest {
 }
 
 async fn argv_env_and_streams_round_trip_without_shell() {
-    env::set_var(HOST_ONLY, "must-not-leak");
     let temp = TempDir::new().expect("temp directory must exist");
     let mut request = helper_request("echo", temp.path());
     request.args = ["space value", "&|$()", "quote\"value"]
@@ -152,7 +153,6 @@ async fn argv_env_and_streams_round_trip_without_shell() {
     assert_eq!(output.stderr.text, "stderr-ok\n");
     assert!(!output.stdout.truncated);
     assert!(!output.stderr.truncated);
-    env::remove_var(HOST_ONLY);
 }
 
 async fn split_and_overlapping_secrets_are_redacted_on_both_streams() {
@@ -291,7 +291,7 @@ async fn assert_eventually_dead(pid: u32) {
 fn process_is_alive(pid: u32) -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, WaitForSingleObject,
     };
 
     const SYNCHRONIZE_ACCESS: u32 = 0x0010_0000;

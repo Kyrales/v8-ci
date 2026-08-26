@@ -12,11 +12,11 @@ use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 use v8_ci::config::{
-    load_config, parse_seed, resolve_config, validate_runtime, validate_static, ConfigError,
-    DbmsKind, DockerExecutorConfig, EnvError, EnvSource, ExecutorConfig, HostPolicy,
+    ConfigError, DbmsKind, DockerExecutorConfig, EnvError, EnvSource, ExecutorConfig, HostPolicy,
     InfobaseConfig, InfobaseSource, PublishMode, RawCredentials, RawDbmsConfig, RawGitFlicConfig,
     RawInfobaseConfig, RawTelegramConfig, RuntimeProbe, RuntimeVersion, SecretString, SeedScope,
-    Selection, ServerInfobaseConfig, StepKind, StepSpec,
+    Selection, ServerInfobaseConfig, StepKind, StepSpec, load_config, parse_seed, resolve_config,
+    validate_runtime, validate_static,
 };
 
 #[derive(Clone, Default)]
@@ -421,9 +421,11 @@ fn mount_and_shared_lock_use_canonical_filesystem_identity() {
     )
     .expect("mount config");
     let mut mount_policy = HostPolicy::deny_all();
-    mount_policy.mount_roots = vec![std::env::current_dir()
-        .expect("current directory")
-        .join(".")];
+    mount_policy.mount_roots = vec![
+        std::env::current_dir()
+            .expect("current directory")
+            .join("."),
+    ];
     let mount_cfg = resolve_config(mount_raw, Selection::default(), &mount_policy)
         .expect("canonical mount equality");
     let ExecutorConfig::Docker(docker) = mount_cfg.executor else {
@@ -714,7 +716,11 @@ fn extended_steps_reject_fields_from_the_other_step_kind() {
     for (step, field_yaml, expected_field) in cases {
         let yaml = format!(
             "version: 1\ninfobase: {{ type: file }}\npipelines:\n  ci:\n    - step: {step}\n      {field_yaml}\n{}",
-            if step == "exec" { "      command: tool\n" } else { "" }
+            if step == "exec" {
+                "      command: tool\n"
+            } else {
+                ""
+            }
         );
         let raw = serde_yaml::from_str(&yaml).expect("step config");
         let error = resolve_config(raw, Selection::default(), &HostPolicy::deny_all())

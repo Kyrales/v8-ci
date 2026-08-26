@@ -116,7 +116,7 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
                     store.root().to_path_buf(),
                     "test.request",
                     "invalid test attempt identity",
-                )
+                );
             }
         };
         if cancellation.is_cancelled() {
@@ -142,7 +142,7 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
                     attempt_root,
                     "test.provider",
                     self.redactions.redact(&error.to_string()),
-                )
+                );
             }
         };
         if cancellation.is_cancelled() {
@@ -184,7 +184,7 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
                     artifacts: Vec::new(),
                     materialized: Some(materialized),
                     summary: None,
-                }
+                };
             }
         };
         let diagnostic_step = format!("{}/attempt-{}", request.id, request.attempt);

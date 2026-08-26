@@ -17,7 +17,14 @@ pub fn resolve_executable(executable: &Path) -> Result<PathBuf, ProcessError> {
         return Err(ProcessError::InvalidExecutable);
     }
     let path = std::env::var_os("PATH").ok_or(ProcessError::InvalidExecutable)?;
-    for directory in std::env::split_paths(&path) {
+    resolve_executable_in_path(executable, &path)
+}
+
+fn resolve_executable_in_path(
+    executable: &Path,
+    search_path: &std::ffi::OsStr,
+) -> Result<PathBuf, ProcessError> {
+    for directory in std::env::split_paths(search_path) {
         for candidate in executable_candidates(&directory, executable) {
             if let Ok(resolved) = canonical_executable(&candidate) {
                 return Ok(resolved);
@@ -73,13 +80,9 @@ fn executable_candidates(directory: &Path, executable: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
-
-    static PATH_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn path_resolution_skips_non_native_early_candidate() {
-        let _guard = PATH_LOCK.lock().unwrap();
         let temp = tempfile::tempdir().unwrap();
         let early = temp.path().join("early");
         let valid = temp.path().join("valid");
@@ -99,14 +102,8 @@ mod tests {
             std::fs::write(early.join(format!("{name}.BAT")), b"bad").unwrap();
             std::fs::write(valid.join(format!("{name}.EXE")), b"good").unwrap();
         }
-        let original = std::env::var_os("PATH");
-        std::env::set_var("PATH", std::env::join_paths([&early, &valid]).unwrap());
-        let resolved = resolve_executable(Path::new(name)).unwrap();
-        if let Some(original) = original {
-            std::env::set_var("PATH", original);
-        } else {
-            std::env::remove_var("PATH");
-        }
+        let search_path = std::env::join_paths([&early, &valid]).unwrap();
+        let resolved = resolve_executable_in_path(Path::new(name), &search_path).unwrap();
         assert!(resolved.starts_with(valid.canonicalize().unwrap()));
         #[cfg(windows)]
         assert_eq!(resolved.extension().unwrap().to_string_lossy(), "EXE");

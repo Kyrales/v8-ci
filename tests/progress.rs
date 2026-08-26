@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 use v8_ci::config::{RedactionSet, SecretString};
-use v8_ci::progress::{format_line, moscow_time, ProgressLevel};
+use v8_ci::progress::{ProgressLevel, format_line, moscow_time};
 
 #[test]
 fn formats_local_timestamp_with_millis_and_offset() {

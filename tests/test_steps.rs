@@ -66,9 +66,11 @@ fn run_store_accepts_only_confined_attempt_infobase_shape() {
         .expect("attempt payload");
     let escaped_shape = store.root().join("steps/yaxunit/not-an-attempt/infobase");
     fs::create_dir_all(&escaped_shape).expect("invalid shape");
-    assert!(store
-        .register_infobase(DatabasePayloadKind::StepInfobase, &escaped_shape)
-        .is_err());
+    assert!(
+        store
+            .register_infobase(DatabasePayloadKind::StepInfobase, &escaped_shape)
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -88,11 +90,13 @@ async fn yaxunit_uses_isolated_copy_exact_argv_and_publishes_partial_junit() {
         b"prepared"
     );
     assert_eq!(result.artifacts.len(), 1);
-    assert!(harness
-        .store
-        .root()
-        .join("steps/yaxunit/attempt-1/artifacts/junit.xml")
-        .is_file());
+    assert!(
+        harness
+            .store
+            .root()
+            .join("steps/yaxunit/attempt-1/artifacts/junit.xml")
+            .is_file()
+    );
     assert_diagnostics(&harness.store, "yaxunit", 1);
 
     let request = &harness.port.requests()[1];
@@ -172,11 +176,13 @@ async fn vanessa_publishes_only_regular_top_level_allure_files() {
     let result = harness.execute(TestStep::Vanessa, 1).await;
     assert_eq!(result.outcome, TestOutcome::TestFailed);
     assert_eq!(result.artifacts.len(), 2);
-    assert!(!harness
-        .store
-        .root()
-        .join("steps/va/attempt-1/private")
-        .exists());
+    assert!(
+        !harness
+            .store
+            .root()
+            .join("steps/va/attempt-1/private")
+            .exists()
+    );
     assert_eq!(
         &strings(&harness.port.requests()[1].args)[4..],
         ["test", "--no-build", "va"]
@@ -222,12 +228,14 @@ async fn missing_nonregular_and_reparse_artifacts_are_rejected() {
     let result = reparse.execute(TestStep::Vanessa, 1).await;
     assert_eq!(result.outcome, TestOutcome::InfraFailed);
     assert_eq!(result.failure.as_ref().unwrap().code, "test.artifact");
-    assert!(result
-        .failure
-        .as_ref()
-        .unwrap()
-        .message
-        .contains("safe regular file"));
+    assert!(
+        result
+            .failure
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("safe regular file")
+    );
     assert!(result.artifacts.is_empty());
 }
 
@@ -255,14 +263,18 @@ async fn invalid_allure_filename_registers_no_partial_artifacts() {
 
     assert_eq!(result.outcome, TestOutcome::InfraFailed);
     assert!(result.artifacts.is_empty());
-    assert!(!harness
-        .store
-        .root()
-        .join("steps/va/attempt-1/artifacts/a-result.json")
-        .exists());
-    assert!(!fs::read_to_string(harness.store.root().join("run.json"))
-        .expect("run record")
-        .contains("a-result.json"));
+    assert!(
+        !harness
+            .store
+            .root()
+            .join("steps/va/attempt-1/artifacts/a-result.json")
+            .exists()
+    );
+    assert!(
+        !fs::read_to_string(harness.store.root().join("run.json"))
+            .expect("run record")
+            .contains("a-result.json")
+    );
 }
 
 #[tokio::test]
@@ -280,18 +292,22 @@ async fn effective_config_and_provider_failures_keep_typed_reasons() {
     provider.provider.fail = true;
     let result = provider.execute(TestStep::Yaxunit, 1).await;
     assert_eq!(result.failure.as_ref().unwrap().code, "test.provider");
-    assert!(!result
-        .failure
-        .as_ref()
-        .unwrap()
-        .message
-        .contains("provider-secret"));
-    assert!(result
-        .failure
-        .as_ref()
-        .unwrap()
-        .message
-        .contains("[REDACTED]"));
+    assert!(
+        !result
+            .failure
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("provider-secret")
+    );
+    assert!(
+        result
+            .failure
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("[REDACTED]")
+    );
 }
 
 struct FakeProvider {

@@ -294,9 +294,11 @@ fn visit_effective(path: &Path, connections: &mut Vec<String>) {
             let evidence: serde_json::Value =
                 serde_json::from_slice(&fs::read(child).expect("effective evidence"))
                     .expect("effective evidence JSON");
-            assert!(evidence["connection"]
-                .as_str()
-                .is_some_and(|value| value.starts_with("File=/v8-ci-run/")));
+            assert!(
+                evidence["connection"]
+                    .as_str()
+                    .is_some_and(|value| value.starts_with("File=/v8-ci-run/"))
+            );
             assert_eq!(evidence["user"], "Admin");
             assert_eq!(evidence["password_present"], false);
             connections.push(evidence["connection"].as_str().unwrap().to_owned());
