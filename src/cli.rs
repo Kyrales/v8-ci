@@ -2,7 +2,7 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(name = "v8-ci")]
+#[command(name = "v8-ci", version)]
 pub struct Cli {
     #[arg(long, default_value = "v8ci.yaml")]
     pub config: PathBuf,
