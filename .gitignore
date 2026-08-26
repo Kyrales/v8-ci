@@ -2,3 +2,4 @@ build/
 target/
 .superpowers/live-acceptance-debug/
 
+.playwright-cli/
