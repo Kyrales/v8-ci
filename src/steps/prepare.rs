@@ -1,5 +1,5 @@
 use crate::config::{ExecSpec, InfobaseSource};
-use crate::infobase::bsp::{detect_bsp, BspMode, SourceSet};
+use crate::infobase::bsp::{BspMode, SourceSet, detect_bsp};
 use crate::infobase::{InfobaseError, InfobaseProvider, PreparedInfobase, StagedInfobase};
 use crate::run_store::RunStore;
 use crate::runner::CommandOutcome;

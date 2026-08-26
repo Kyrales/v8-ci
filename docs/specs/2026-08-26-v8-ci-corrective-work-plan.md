@@ -6,7 +6,7 @@
 
 **Architecture:** Исправления продолжают существующую архитектуру `v8-ci` и не заменяют исходный план реализации. Каждая новая проблема оформляется отдельной задачей с причиной, ожидаемым поведением, тестами и критерием завершения.
 
-**Tech Stack:** Rust 2021, Tokio, Chrono, GitFlic CI, Bash, `v8-runner`.
+**Tech Stack:** Rust 2024, Tokio, Chrono, GitFlic CI, Bash, `v8-runner`.
 
 **Parent plan:** [`2026-08-22-v8-ci-implementation-plan.md`](./2026-08-22-v8-ci-implementation-plan.md)
 

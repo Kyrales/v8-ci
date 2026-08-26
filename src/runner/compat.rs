@@ -1,8 +1,8 @@
+use super::TestSummary;
 use super::envelope::{
     BuildData, Envelope, ExecutionStatus, LaunchData, MakeData, TestData, TestErrorKind,
     VersionData,
 };
-use super::TestSummary;
 use crate::executor::{RunnerIdentity, SUPPORTED_RUNNER_VERSION};
 use crate::process::ProcessStatus;
 use semver::Version;
@@ -193,10 +193,10 @@ fn classify_build(
                 return Err(envelope_error(command, "build status fields disagree"));
             }
             for step in &data.steps {
-                if let super::envelope::BuildMode::Partial { file_count } = step.mode {
-                    if file_count == 0 {
-                        return Err(envelope_error(command, "partial build has no files"));
-                    }
+                if let super::envelope::BuildMode::Partial { file_count } = step.mode
+                    && file_count == 0
+                {
+                    return Err(envelope_error(command, "partial build has no files"));
                 }
                 let _build_evidence = (&step.mode, &step.message, step.duration_ms);
             }
@@ -263,10 +263,10 @@ fn classify_test(
     let envelope: Envelope<TestData> = parse(bytes, command)?;
     validate_common(&envelope, command, status)?;
     let data = &envelope.data;
-    if let super::envelope::TestTarget::Module { name } = &data.target {
-        if name.is_empty() {
-            return Err(envelope_error(command, "test module name is empty"));
-        }
+    if let super::envelope::TestTarget::Module { name } = &data.target
+        && name.is_empty()
+    {
+        return Err(envelope_error(command, "test module name is empty"));
     }
     let _diagnostic_evidence = (
         &data.target,

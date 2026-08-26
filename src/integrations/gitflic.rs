@@ -1,6 +1,6 @@
 use super::{
-    reject_reparse_chain, BoundedHttpClient, IntegrationError, PublicationEvidence,
-    ReleasePublication, ReleasePublisher, ReleaseRequest,
+    BoundedHttpClient, IntegrationError, PublicationEvidence, ReleasePublication, ReleasePublisher,
+    ReleaseRequest, reject_reparse_chain,
 };
 use crate::config::PublishMode;
 use crate::run_store::ArtifactMetadata;
@@ -132,7 +132,7 @@ impl ReleasePublisher for GitFlicPublisher {
                 Err(IntegrationError::Http) => {
                     return Ok(ReleasePublication::Ambiguous {
                         operation: "create-release".into(),
-                    })
+                    });
                 }
                 Err(error) => return Err(error),
             };

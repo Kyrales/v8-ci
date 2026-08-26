@@ -2,7 +2,7 @@ mod compat;
 mod effective;
 mod envelope;
 
-pub use compat::{classify, CommandOutcome, RunnerCommand, UnsupportedContract};
+pub use compat::{CommandOutcome, RunnerCommand, UnsupportedContract, classify};
 pub use effective::{
     AssignedCredentials, AssignedDbms, AssignedInfobase, EffectiveConfigBuilder,
     EffectiveConfigError, EffectiveConfigGuard,
@@ -43,10 +43,10 @@ impl std::fmt::Display for TestSummary {
 
 async fn read_after_bind_mount(path: &Path) -> Option<Vec<u8>> {
     for attempt in 0..=80 {
-        if let Ok(bytes) = fs::read(path) {
-            if !bytes.is_empty() {
-                return Some(bytes);
-            }
+        if let Ok(bytes) = fs::read(path)
+            && !bytes.is_empty()
+        {
+            return Some(bytes);
         }
         if attempt == 80 {
             break;

@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use v8_ci::config::{
-    load_config, resolve_config, EnvError, EnvSource, ExecSpec, HostPolicy, PipelineConfig,
-    SecretString, Selection, StepKind, StepSpec,
+    EnvError, EnvSource, ExecSpec, HostPolicy, PipelineConfig, SecretString, Selection, StepKind,
+    StepSpec, load_config, resolve_config,
 };
 use v8_ci::domain::{ArtifactKind, Completion, Dependency, StepId, StepPayload};
 use v8_ci::planner::{Planner, PlannerError};
@@ -194,19 +194,22 @@ fn plans_parallel_tests_and_terminal_report_fan_in() {
         plan.ready_after(&[Completion::artifact_succeeded(id("v8.prepare"))]),
         vec![id("v8.test.yaxunit"), id("v8.test.va")]
     );
-    assert!(!plan
-        .ready_after(&[
-            Completion::artifact_succeeded(id("v8.prepare")),
-            Completion::terminal(id("v8.test.yaxunit")),
-        ])
-        .contains(&id("report.publish")));
-    assert!(plan
-        .ready_after(&[
+    assert!(
+        !plan
+            .ready_after(&[
+                Completion::artifact_succeeded(id("v8.prepare")),
+                Completion::terminal(id("v8.test.yaxunit")),
+            ])
+            .contains(&id("report.publish"))
+    );
+    assert!(
+        plan.ready_after(&[
             Completion::artifact_succeeded(id("v8.prepare")),
             Completion::terminal(id("v8.test.yaxunit")),
             Completion::terminal(id("v8.test.va")),
         ])
-        .contains(&id("report.publish")));
+        .contains(&id("report.publish"))
+    );
 }
 
 #[test]
@@ -225,13 +228,15 @@ fn ordinal_orders_ready_tests_without_creating_a_dependency() {
         plan.ready_after(&[Completion::artifact_succeeded(id("v8.prepare"))]),
         vec![id("v8.test.yaxunit"), id("v8.test.va")]
     );
-    assert!(!plan
-        .dependencies(&id("v8.test.va"))
-        .unwrap_or_default()
-        .contains(&Dependency::artifact(
-            id("v8.test.yaxunit"),
-            ArtifactKind::PreparedInfobase
-        )));
+    assert!(
+        !plan
+            .dependencies(&id("v8.test.va"))
+            .unwrap_or_default()
+            .contains(&Dependency::artifact(
+                id("v8.test.yaxunit"),
+                ArtifactKind::PreparedInfobase
+            ))
+    );
 }
 
 #[test]
@@ -324,15 +329,18 @@ fn notify_waits_for_terminal_outcomes_of_all_preceding_nodes() {
             ])][..]
         )
     );
-    assert!(!plan
-        .ready_after(&[Completion::terminal(id("v8.prepare"))])
-        .contains(&id("notify.send")));
-    assert!(plan
-        .ready_after(&[
+    assert!(
+        !plan
+            .ready_after(&[Completion::terminal(id("v8.prepare"))])
+            .contains(&id("notify.send"))
+    );
+    assert!(
+        plan.ready_after(&[
             Completion::terminal(id("v8.prepare")),
             Completion::terminal(id("v8.test.yaxunit")),
         ])
-        .contains(&id("notify.send")));
+        .contains(&id("notify.send"))
+    );
 }
 
 #[test]

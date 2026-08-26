@@ -1,9 +1,9 @@
 use super::{
-    reject_reparse_chain, BoundedHttpClient, IntegrationError, PublicationEvidence,
-    ReportPublication, ReportPublisher, ReportRequest,
+    BoundedHttpClient, IntegrationError, PublicationEvidence, ReportPublication, ReportPublisher,
+    ReportRequest, reject_reparse_chain,
 };
 use crate::config::PublishMode;
-use crate::infobase::lock::{acquire_cancellable, DatabaseLockKey, LockOwner};
+use crate::infobase::lock::{DatabaseLockKey, LockOwner, acquire_cancellable};
 use async_trait::async_trait;
 use reqwest::Method;
 use serde::Serialize;

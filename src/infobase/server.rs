@@ -506,9 +506,7 @@ pub enum ServerProviderError {
     WrongProvider,
     #[error("server operation was cancelled")]
     Cancelled,
-    #[error(
-        "primary server operation failed: {primary}; allow-sessions cleanup failed: {cleanup}"
-    )]
+    #[error("primary server operation failed: {primary}; allow-sessions cleanup failed: {cleanup}")]
     SessionBarrier {
         primary: Box<ServerProviderError>,
         cleanup: ServerOperationError,

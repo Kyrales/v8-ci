@@ -12,10 +12,10 @@ use url::Url;
 use v8_ci::config::PublishMode;
 use v8_ci::config::{RedactionSet, SecretString};
 use v8_ci::domain::StepState;
-use v8_ci::integrations::allure::{collect_result_files, AllurePublisher};
-use v8_ci::integrations::gitflic::{validate_release_artifact, GitFlicPublisher};
-use v8_ci::integrations::telegram::bounded_diagnostics_archive;
+use v8_ci::integrations::allure::{AllurePublisher, collect_result_files};
+use v8_ci::integrations::gitflic::{GitFlicPublisher, validate_release_artifact};
 use v8_ci::integrations::telegram::TelegramNotifier;
+use v8_ci::integrations::telegram::bounded_diagnostics_archive;
 use v8_ci::integrations::{
     NotificationOutcome, NotificationRequest, Notifier, ReleasePublication, ReleasePublisher,
     ReleaseRequest, ReportPublication, ReportPublisher, ReportRequest,

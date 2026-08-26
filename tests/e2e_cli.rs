@@ -66,7 +66,7 @@ fn fake_runner(temp: &tempfile::TempDir, scenario: &str) -> std::path::PathBuf {
         "v8-runner"
     });
     let status = StdCommand::new("rustc")
-        .args(["--edition=2021", "-o"])
+        .args(["--edition=2024", "-o"])
         .arg(&executable)
         .arg(&source)
         .status()
@@ -115,13 +115,15 @@ fn main() {{
     } else {
         "server-tool"
     });
-    assert!(StdCommand::new("rustc")
-        .args(["--edition=2021", "-o"])
-        .arg(&executable)
-        .arg(&source)
-        .status()
-        .unwrap()
-        .success());
+    assert!(
+        StdCommand::new("rustc")
+            .args(["--edition=2024", "-o"])
+            .arg(&executable)
+            .arg(&source)
+            .status()
+            .unwrap()
+            .success()
+    );
     executable
 }
 
@@ -137,13 +139,15 @@ fn fake_server_probe(temp: &tempfile::TempDir, stdout: &str) -> std::path::PathB
     } else {
         "server-probe"
     });
-    assert!(StdCommand::new("rustc")
-        .args(["--edition=2021", "-o"])
-        .arg(&executable)
-        .arg(&source)
-        .status()
-        .expect("compile fake server probe")
-        .success());
+    assert!(
+        StdCommand::new("rustc")
+            .args(["--edition=2024", "-o"])
+            .arg(&executable)
+            .arg(&source)
+            .status()
+            .expect("compile fake server probe")
+            .success()
+    );
     executable
 }
 
@@ -225,13 +229,15 @@ fn main() {{
     } else {
         "docker"
     });
-    assert!(StdCommand::new("rustc")
-        .args(["--edition=2021", "-o"])
-        .arg(&executable)
-        .arg(&source)
-        .status()
-        .unwrap()
-        .success());
+    assert!(
+        StdCommand::new("rustc")
+            .args(["--edition=2024", "-o"])
+            .arg(&executable)
+            .arg(&source)
+            .status()
+            .unwrap()
+            .success()
+    );
     executable
 }
 
@@ -277,11 +283,13 @@ fn summary_write_failure_terminalizes_and_cleans_prepared_database() {
         serde_json::from_slice(&fs::read(run.join("run.json")).unwrap()).unwrap();
     assert_eq!(record["terminal_exit"], "infra");
     assert_eq!(record["lifecycle"]["phase"], "terminal");
-    assert!(record["cleanup"]["removed"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|path| path == "prepared/1Cv8.1CD"));
+    assert!(
+        record["cleanup"]["removed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|path| path == "prepared/1Cv8.1CD")
+    );
     assert!(!run.join("prepared/1Cv8.1CD").exists());
 }
 
@@ -429,10 +437,12 @@ fn unsupported_runner_preflight_does_not_touch_seed_or_start_pipeline_commands()
         serde_json::from_slice(&fs::read(single_run_root(&temp).join("run.json")).unwrap())
             .unwrap();
     assert_eq!(record["errors"][0]["code"], "preflight.executor");
-    assert!(record["errors"][0]["message"]
-        .as_str()
-        .unwrap()
-        .contains("unsupported v8-runner version 0.5.6"));
+    assert!(
+        record["errors"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("unsupported v8-runner version 0.5.6")
+    );
 }
 
 #[test]
@@ -584,12 +594,14 @@ fn successful_run_prints_its_run_id_as_json() {
     )
     .expect("run record JSON");
     assert_eq!(record["runner_identity"]["version"], "0.5.5");
-    assert!(std::path::Path::new(
-        record["runner_identity"]["executable"]
-            .as_str()
-            .expect("runner executable")
-    )
-    .is_absolute());
+    assert!(
+        std::path::Path::new(
+            record["runner_identity"]["executable"]
+                .as_str()
+                .expect("runner executable")
+        )
+        .is_absolute()
+    );
     assert!(record["runner_identity"]["image_id"].is_null());
 }
 
@@ -658,9 +670,11 @@ fn public_run_routes_tests_through_runner_client_and_persists_its_contract() {
     let effective: serde_json::Value =
         serde_json::from_slice(&fs::read(effective_connection).expect("effective connection"))
             .expect("effective connection JSON");
-    assert!(effective["connection"]
-        .as_str()
-        .is_some_and(|value| value.starts_with("File=")));
+    assert!(
+        effective["connection"]
+            .as_str()
+            .is_some_and(|value| value.starts_with("File="))
+    );
     assert_eq!(effective["user"], "Admin");
     assert_eq!(effective["password_present"], false);
     let trace = fs::read_to_string(temp.path().join("runner-calls.log")).unwrap();
@@ -1031,16 +1045,20 @@ fn standalone_release_builds_cf_with_a_run_confined_file_assignment() {
     let record: serde_json::Value =
         serde_json::from_slice(&fs::read(run.join("run.json")).expect("run record"))
             .expect("run record JSON");
-    assert!(record["cleanup"]["removed"]
-        .as_array()
-        .expect("removed payloads")
-        .iter()
-        .any(|path| path == "steps/v8-make-cf/infobase"));
-    assert!(record["cleanup"]["removed"]
-        .as_array()
-        .expect("removed payloads")
-        .iter()
-        .any(|path| path == "ibcmd-data"));
+    assert!(
+        record["cleanup"]["removed"]
+            .as_array()
+            .expect("removed payloads")
+            .iter()
+            .any(|path| path == "steps/v8-make-cf/infobase")
+    );
+    assert!(
+        record["cleanup"]["removed"]
+            .as_array()
+            .expect("removed payloads")
+            .iter()
+            .any(|path| path == "ibcmd-data")
+    );
     let trace = fs::read_to_string(temp.path().join("runner-calls.log")).expect("runner trace");
     let initialize = trace.find("CREATEINFOBASE").expect("initialize command");
     let make = trace.find(" make ").expect("make command");
@@ -1172,9 +1190,11 @@ fn public_run_composes_server_provider_with_rac_and_designer_ports() {
         call.contains("/RestoreIB") && call.contains("/N Admin /P infobase-secret")
     }));
     assert!(trace.contains("DESIGNER /S cluster.example\\ci_prepare"));
-    assert!(trace
-        .lines()
-        .any(|call| call.contains("/RestoreIB") && !call.contains("/N")));
+    assert!(
+        trace
+            .lines()
+            .any(|call| call.contains("/RestoreIB") && !call.contains("/N"))
+    );
     let permission_code = trace
         .lines()
         .find(|call| call.contains("--sessions-deny=on"))
@@ -1183,16 +1203,20 @@ fn public_run_composes_server_provider_with_rac_and_designer_ports() {
                 .find_map(|arg| arg.strip_prefix("--permission-code="))
         })
         .expect("RAC session barrier permission code");
-    assert!(trace
-        .lines()
-        .filter(|call| call.contains("DESIGNER"))
-        .all(|call| call.contains(&format!("/UC {permission_code}"))));
+    assert!(
+        trace
+            .lines()
+            .filter(|call| call.contains("DESIGNER"))
+            .all(|call| call.contains(&format!("/UC {permission_code}")))
+    );
     let run_record = fs::read_to_string(single_run_root(&temp).join("run.json")).unwrap();
     assert!(!run_record.contains("cluster-secret"));
     assert!(!run_record.contains("infobase-secret"));
-    assert!(single_run_root(&temp)
-        .join("steps/yaxunit/attempt-1/v8-runner.json")
-        .is_file());
+    assert!(
+        single_run_root(&temp)
+            .join("steps/yaxunit/attempt-1/v8-runner.json")
+            .is_file()
+    );
 }
 
 #[test]
@@ -1229,9 +1253,11 @@ fn public_run_composes_docker_executor_and_image_seed_provider() {
     ] {
         assert!(trace.contains(operation), "missing {operation} in {trace}");
     }
-    assert!(single_run_root(&temp)
-        .join("steps/v8-test-yaxunit/attempt-1/v8-runner.json")
-        .is_file());
+    assert!(
+        single_run_root(&temp)
+            .join("steps/v8-test-yaxunit/attempt-1/v8-runner.json")
+            .is_file()
+    );
 }
 
 #[test]
@@ -1277,9 +1303,11 @@ fn docker_server_validation_and_restore_use_executor_paths_and_authenticated_rac
     assert!(trace.contains("/RestoreIB /workspace/seed.dt"));
     assert!(trace.contains("/Out /dev/stderr"));
     assert!(trace.contains("/DumpIB /v8-ci-run/"));
-    assert!(!fs::read_to_string(single_run_root(&temp).join("run.json"))
-        .unwrap()
-        .contains("cluster-secret"));
+    assert!(
+        !fs::read_to_string(single_run_root(&temp).join("run.json"))
+            .unwrap()
+            .contains("cluster-secret")
+    );
 }
 
 #[test]
@@ -1329,10 +1357,10 @@ fn find_file(root: &std::path::Path, name: &str) -> std::path::PathBuf {
         if path.file_name().and_then(|value| value.to_str()) == Some(name) {
             return path;
         }
-        if entry.file_type().expect("entry type").is_dir() {
-            if let Some(found) = find_file_option(&path, name) {
-                return found;
-            }
+        if entry.file_type().expect("entry type").is_dir()
+            && let Some(found) = find_file_option(&path, name)
+        {
+            return found;
         }
     }
     panic!("missing {name} under {}", root.display());
@@ -1345,10 +1373,10 @@ fn find_file_option(root: &std::path::Path, name: &str) -> Option<std::path::Pat
         if path.file_name().and_then(|value| value.to_str()) == Some(name) {
             return Some(path);
         }
-        if entry.file_type().ok()?.is_dir() {
-            if let Some(found) = find_file_option(&path, name) {
-                return Some(found);
-            }
+        if entry.file_type().ok()?.is_dir()
+            && let Some(found) = find_file_option(&path, name)
+        {
+            return Some(found);
         }
     }
     None

@@ -17,10 +17,10 @@ pub fn resolve_config(
             version: raw.version,
         });
     }
-    if let Some(name) = raw.default_pipeline.as_ref() {
-        if !raw.pipelines.contains_key(name) {
-            return Err(ConfigError::UnknownDefaultPipeline { name: name.clone() });
-        }
+    if let Some(name) = raw.default_pipeline.as_ref()
+        && !raw.pipelines.contains_key(name)
+    {
+        return Err(ConfigError::UnknownDefaultPipeline { name: name.clone() });
     }
 
     let selected_profile = request.profile.or_else(|| raw.default_profile.clone());
@@ -840,10 +840,10 @@ fn canonicalize_path(path: &Path) -> std::io::Result<PathBuf> {
 }
 
 pub fn validate_static(config: &ResolvedConfig) -> Result<(), ConfigError> {
-    if let Some(name) = config.default_pipeline.as_ref() {
-        if !config.pipelines.contains_key(name) {
-            return Err(ConfigError::UnknownDefaultPipeline { name: name.clone() });
-        }
+    if let Some(name) = config.default_pipeline.as_ref()
+        && !config.pipelines.contains_key(name)
+    {
+        return Err(ConfigError::UnknownDefaultPipeline { name: name.clone() });
     }
     match &config.executor {
         ExecutorConfig::Local(_) => {

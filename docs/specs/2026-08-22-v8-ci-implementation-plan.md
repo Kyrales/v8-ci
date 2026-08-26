@@ -6,7 +6,7 @@
 
 **Architecture:** Один binary crate с небольшими модулями по границам ответственности: typed config, planner/scheduler, process/executor, `v8-runner` contract, infobase providers и встроенные steps. Все внешние процессы проходят через один cancellable process port; Docker используется через установленный Docker CLI, без SDK и plugin framework.
 
-**Tech Stack:** Rust 2021, Tokio/tokio-util, async-trait, Clap, Serde/serde_yaml/serde_json, camino+serde, thiserror, tracing, reqwest+rustls, uuid, chrono, sha2, fs2, semver; `process-wrap` и `windows-sys` для Windows Job Object; assert_cmd, predicates и tempfile для тестов.
+**Tech Stack:** Rust 2024, Tokio/tokio-util, async-trait, Clap, Serde/serde_yaml/serde_json, camino+serde, thiserror, tracing, reqwest+rustls, uuid, chrono, sha2, fs2, semver; `process-wrap` и `windows-sys` для Windows Job Object; assert_cmd, predicates и tempfile для тестов.
 
 **Spec:** `docs/specs/2026-08-22-v8-ci-design.md`
 

@@ -9,8 +9,8 @@ use crate::config::{
     SeedLocator, ServerInfobaseConfig,
 };
 use crate::process::{
-    resolve_executable, ProcessError, ProcessOutput, ProcessPort, ProcessRequest,
-    ProcessSensitivity, ProcessStatus,
+    ProcessError, ProcessOutput, ProcessPort, ProcessRequest, ProcessSensitivity, ProcessStatus,
+    resolve_executable,
 };
 use async_trait::async_trait;
 use camino::{Utf8Path, Utf8PathBuf};
