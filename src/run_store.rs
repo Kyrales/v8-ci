@@ -1631,6 +1631,13 @@ fn atomic_json(
 
 fn sync_directory(dir: &Dir) -> io::Result<()> {
     let result = dir.try_clone()?.into_std_file().sync_all();
+    #[cfg(unix)]
+    if let Err(error) = &result {
+        // Some overlay/network filesystems expose directory handles that cannot be fsynced.
+        if error.raw_os_error() == Some(libc::EBADF) {
+            return Ok(());
+        }
+    }
     #[cfg(windows)]
     if let Err(error) = &result {
         // Windows does not support flushing ordinary directory handles.
@@ -1977,6 +1984,14 @@ mod tests {
     #[cfg(windows)]
     use std::time::Duration;
     use tempfile::tempdir;
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_sync_tolerates_ebadf_from_directory_handle() {
+        let temp = tempdir().expect("temp dir");
+        let dir = Dir::open_ambient_dir(temp.path(), ambient_authority()).expect("open temp dir");
+        sync_directory(&dir).expect("directory fsync is optional on unsupported filesystems");
+    }
 
     #[cfg(windows)]
     #[test]

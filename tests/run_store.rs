@@ -7,6 +7,7 @@ use std::process::Command;
 
 use tempfile::tempdir;
 use v8_ci::domain::{aggregate_exit, AppExitCode, ReasonCode, StateReason, StepId, StepState};
+
 use v8_ci::run_store::{
     ArtifactDestination, DatabasePayloadKind, RunLease, RunStore, RunStoreError,
 };
