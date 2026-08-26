@@ -2,7 +2,7 @@ stages: [quality, build, release]
 
 quality:
   stage: quality
-  image: rust:1.88
+  image: rust:1.98
   script:
     - cargo test --locked --all-targets --all-features
     - cargo fmt -- --check
@@ -26,12 +26,12 @@ quality:
 
 linux-gnu:
   extends: .release
-  image: rust:1.88
+  image: rust:1.98
   variables: { TARGET: x86_64-unknown-linux-gnu, BINARY: v8-ci }
 
 linux-musl:
   extends: .release
-  image: rust:1.88
+  image: rust:1.98
   before_script: ["apt-get update && apt-get install -y musl-tools"]
   variables: { TARGET: x86_64-unknown-linux-musl, BINARY: v8-ci }
 
