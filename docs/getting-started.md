@@ -23,6 +23,10 @@ cargo build --locked --release
 В Linux бинарный файл называется `target/release/v8-ci`. Готовый архив проверяйте по соседнему
 файлу SHA-256 до распаковки.
 
+Workflow `.github/workflows/portable.yml` вручную собирает на GitHub-hosted runners три
+переносимых artifact: Linux GNU, Linux musl и Windows MSVC. Каждый artifact содержит архив и
+соседний `.sha256`; job обязательно распаковывает архив и выполняет `v8-ci --help` до загрузки.
+
 ## Первый файловый запуск
 
 1. Скопируйте `v8ci.example.yaml` в `v8ci.yaml`.
