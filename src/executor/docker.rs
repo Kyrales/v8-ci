@@ -269,7 +269,7 @@ impl<'a> DockerExecutor<'a> {
         for mount in &self.mounts {
             mappings.push((canonical(&mount.source)?, mount.target.clone()));
         }
-        mappings.sort_by(|left, right| right.0.as_os_str().len().cmp(&left.0.as_os_str().len()));
+        mappings.sort_by_key(|left| std::cmp::Reverse(left.0.as_os_str().len()));
         Ok(mappings)
     }
 }

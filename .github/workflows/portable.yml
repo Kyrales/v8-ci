@@ -24,15 +24,15 @@ jobs:
       - name: Install native packages
         if: matrix.packages != ''
         run: sudo apt-get update && sudo apt-get install -y ${{ matrix.packages }}
-      - name: Install Rust 1.88
-        run: rustup toolchain install 1.88.0 --profile minimal --target ${{ matrix.target }}
+      - name: Install Rust 1.98
+        run: rustup toolchain install 1.98.0 --profile minimal --target ${{ matrix.target }}
       - name: Build archive
         shell: bash
         run: |
           set -Eeuo pipefail
           target='${{ matrix.target }}'
           archive="v8-ci-${target}.tar.gz"
-          cargo +1.88.0 build --locked --release --target "${target}"
+          cargo +1.98.0 build --locked --release --target "${target}"
           mkdir -p dist smoke
           cp "target/${target}/release/v8-ci" dist/v8-ci
           tar -czf "${archive}" -C dist v8-ci
@@ -51,16 +51,16 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v6
-      - name: Install Rust 1.88
+      - name: Install Rust 1.98
         shell: pwsh
-        run: rustup toolchain install 1.88.0 --profile minimal --target x86_64-pc-windows-msvc
+        run: rustup toolchain install 1.98.0 --profile minimal --target x86_64-pc-windows-msvc
       - name: Build archive
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $target = 'x86_64-pc-windows-msvc'
           $archive = "v8-ci-$target.zip"
-          cargo +1.88.0 build --locked --release --target $target
+          cargo +1.98.0 build --locked --release --target $target
           New-Item -ItemType Directory -Force dist, smoke | Out-Null
           Copy-Item "target/$target/release/v8-ci.exe" dist/v8-ci.exe
           Compress-Archive -Path dist/v8-ci.exe -DestinationPath $archive

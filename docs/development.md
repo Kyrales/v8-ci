@@ -75,7 +75,7 @@ entrypoints выполняется отдельный `sol high` review/fix.
 ## Выпуск
 
 `.gitflic-ci.yml` запускает тесты, форматирование, Clippy и `cargo audit` версии `0.21.2`.
-Сборка закреплена на минимально поддерживаемом Rust 1.88 (`rust-version` в `Cargo.toml`).
+Сборка закреплена на минимально поддерживаемом Rust 1.98 (`rust-version` в `Cargo.toml`).
 Матрица: `x86_64-pc-windows-msvc` (ZIP), `x86_64-unknown-linux-gnu` и
 `x86_64-unknown-linux-musl` (tar.gz). Для архива создаётся SHA-256; распакованный бинарный файл
 проходит `v8-ci --help`.

@@ -1131,7 +1131,7 @@ git commit -m "ci: migrate SPPR pipelines to v8-ci"
 - [x] SHA-256 `F:\1C\Projects\v8-ci\build\ib\1Cv8.1CD` до и после EDT/Designer acceptance совпадает; effective configs содержат `Admin` и не содержат password.
 - [x] Designer `v8.prepare` прошёл на `F:\1C\Projects\RT_VT\sppr_xml` без изменения его исходников.
 - [x] В артефактах и логах отсутствуют значения всех test secrets из `RedactionSet`.
-- [x] Windows, Linux GNU и Linux musl release archives запускают `v8-ci --help`; SHA-256 проверены локально 2026-08-24 на Rust 1.88.
+- [x] Windows, Linux GNU и Linux musl release archives запускают `v8-ci --help`; SHA-256 проверены локально 2026-08-24 на Rust 1.98.
 
 ### Только отдельно авторизованные server/SPPR migration checks
 
