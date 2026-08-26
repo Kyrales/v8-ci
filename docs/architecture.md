@@ -360,9 +360,12 @@ credentials используются только RAC.
 Оба вида секретов регистрируются в `RedactionSet` до запуска процесса.
 
 Server assignment заменяет в effective-конфигурации весь DBMS connection contract, а не только
-имя базы: `kind`, `server`, `name`, `user`, `password`. Для Vanessa server-профиля orchestration
-добавляет `/UseHwLicenses-` в argv TestManager и в private-копию VAParams для дочерних TestClient.
-Проектный VAParams остаётся read-only; private-файлы живут не дольше внешнего вызова.
+имя базы: `kind`, `server`, `name`, `user`, `password`. Для Vanessa любой профиль создаёт
+private-копию VAParams и фиксирует оба Allure output в
+`private/build/out/allure/bdd` текущей попытки. Server-профиль дополнительно передаёт
+`/UseHwLicenses-` TestManager и дочерним TestClient. Проектный VAParams остаётся read-only.
+После runner обычные top-level Allure files проходят journalled-публикацию RunStore, попадают
+в `run.json` и список `report.publish`; успешная публикация удаляет весь private output.
 
 Перед restore создаётся `.dirty` marker. Он снимается только после успешной операции
 и обязательного барьера восстановления сессий. Ошибка, stale activity или отмена
@@ -421,6 +424,11 @@ RunnerClient ждёт видимость Docker bind-mount файла огран
 атомарной публикации runner diagnostics, затем test-step копирует bytes в разрешённый `staging`,
 публикует JUnit через RunStore и удаляет scratch. Поэтому внешний runner не пишет напрямую в
 journalled `steps/`, а диагностическая публикация не может потерять ещё не зарегистрированный XML.
+
+Vanessa пишет Allure не в рабочее дерево проекта, а в фиксированный private-каталог попытки.
+Произвольный caller path не принимается. До копирования весь top-level проверяется как набор
+обычных файлов без symlink/reparse и вложенных каталогов; пустой или отсутствующий output даёт
+typed `test.artifact`. Только после полной проверки файлы публикуются через staging/RunStore.
 
 Payload базы регистрируется вместе с допустимой формой пути. `finish` сначала
 фиксирует `Terminalizing`, затем удаляет зарегистрированные базы и только после этого

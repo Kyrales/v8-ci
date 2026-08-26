@@ -109,9 +109,11 @@ server используются назначенные Ref, lock/dirty-marker li
 копирование идёт внутри execution image. Реальный read-only preflight проверен на трёх
 выделенных Ref; destructive acceptance пройден на актуальном DT-образе с headless entrypoint.
 
-В server-профиле Vanessa запускает TestManager с `/UseHwLicenses-`. Исходный VAParams не
-изменяется: `v8-ci` создаёт private-копию внутри каталога попытки, добавляет тот же параметр
-дочерним TestClient и удаляет копию после завершения внешнего процесса.
+Во всех профилях Vanessa исходный VAParams не изменяется: `v8-ci` создаёт private-копию внутри
+каталога попытки, включает Allure и заменяет оба каталога выгрузки на
+`./build/out/allure/bdd` относительно этой копии. После регистрации результатов private-каталог
+удаляется. В server-профиле TestManager дополнительно запускается с `/UseHwLicenses-`, а тот же
+параметр добавляется дочерним TestClient в private-копии.
 
 ## Подготовка
 

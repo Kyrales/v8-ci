@@ -39,6 +39,7 @@ pub struct EffectiveConfigBuilder {
     assigned: AssignedInfobase,
     credentials: Option<AssignedCredentials>,
     clear_credentials: bool,
+    prepare_va_params: bool,
     disable_server_va_licenses: bool,
 }
 
@@ -54,6 +55,7 @@ impl EffectiveConfigBuilder {
             assigned,
             credentials: None,
             clear_credentials: false,
+            prepare_va_params: false,
             disable_server_va_licenses: false,
         }
     }
@@ -71,7 +73,13 @@ impl EffectiveConfigBuilder {
     }
 
     pub fn with_server_va_licenses_disabled(mut self) -> Self {
+        self.prepare_va_params = true;
         self.disable_server_va_licenses = true;
+        self
+    }
+
+    pub fn with_va_params(mut self) -> Self {
+        self.prepare_va_params = true;
         self
     }
 
@@ -93,9 +101,16 @@ impl EffectiveConfigBuilder {
         }
 
         let private = self.step_root.join("private");
-        let server_va_params = self
-            .disable_server_va_licenses
-            .then(|| prepare_server_va_params(&mut config, primary_dir, &private))
+        let va_params = self
+            .prepare_va_params
+            .then(|| {
+                prepare_va_params(
+                    &mut config,
+                    primary_dir,
+                    &private,
+                    self.disable_server_va_licenses,
+                )
+            })
             .transpose()?;
 
         for path in [
@@ -220,7 +235,7 @@ impl EffectiveConfigBuilder {
         let path = private.join("effective.yaml");
         let effective = serde_yaml::to_string(&config).map_err(EffectiveConfigError::Yaml)?;
         let mut files = Vec::new();
-        if let Some((params_path, params)) = server_va_params {
+        if let Some((params_path, params)) = va_params {
             write_private(&params_path, &params)?;
             files.push(params_path);
         }
@@ -279,18 +294,19 @@ pub enum EffectiveConfigError {
     Yaml(#[from] serde_yaml::Error),
     #[error("Vanessa params JSON is invalid: {0}")]
     Json(#[from] serde_json::Error),
-    #[error("tests.va.params_path is required for server Vanessa Automation")]
+    #[error("tests.va.params_path is required for Vanessa Automation")]
     MissingVanessaParams,
-    #[error("Vanessa params must contain an object at КлиентТестирования")]
+    #[error("Vanessa params root, ОтчетAllure, and КлиентТестирования values must be objects")]
     InvalidVanessaParams,
     #[error("effective config I/O failed: {message}")]
     Io { message: String },
 }
 
-fn prepare_server_va_params(
+fn prepare_va_params(
     config: &mut Value,
     primary_dir: &Path,
     private: &Path,
+    disable_server_va_licenses: bool,
 ) -> Result<(PathBuf, String), EffectiveConfigError> {
     let raw = config
         .as_mapping()
@@ -311,15 +327,33 @@ fn prepare_server_va_params(
     let root = params
         .as_object_mut()
         .ok_or(EffectiveConfigError::InvalidVanessaParams)?;
-    let client = root
-        .entry("КлиентТестирования")
+    root.insert(
+        "ДелатьОтчетВФорматеАллюр".to_owned(),
+        serde_json::Value::Bool(true),
+    );
+    let report = root
+        .entry("ОтчетAllure")
         .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
         .as_object_mut()
         .ok_or(EffectiveConfigError::InvalidVanessaParams)?;
-    client.insert(
-        "ДополнительныеПараметрыЗапускаКлиентаТестирования".to_owned(),
-        serde_json::Value::String("/UseHwLicenses-".to_owned()),
-    );
+    for key in ["КаталогВыгрузкиAllure", "КаталогВыгрузкиAllureБазовый"]
+    {
+        report.insert(
+            key.to_owned(),
+            serde_json::Value::String("./build/out/allure/bdd".to_owned()),
+        );
+    }
+    if disable_server_va_licenses {
+        let client = root
+            .entry("КлиентТестирования")
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
+            .as_object_mut()
+            .ok_or(EffectiveConfigError::InvalidVanessaParams)?;
+        client.insert(
+            "ДополнительныеПараметрыЗапускаКлиентаТестирования".to_owned(),
+            serde_json::Value::String("/UseHwLicenses-".to_owned()),
+        );
+    }
     let path = private.join("va-params.json");
     set(
         config,

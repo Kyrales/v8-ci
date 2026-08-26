@@ -75,7 +75,7 @@ fn run_store_accepts_only_confined_attempt_infobase_shape() {
 async fn yaxunit_uses_isolated_copy_exact_argv_and_publishes_partial_junit() {
     let mut harness = Harness::new([Ok(scripted(1, fixture("test-failed.json")))]);
     harness.port.write_junit = true;
-    let result = harness.execute(TestStep::Yaxunit, 1, None).await;
+    let result = harness.execute(TestStep::Yaxunit, 1).await;
 
     assert_eq!(result.outcome, TestOutcome::TestFailed);
     assert!(result.attempt_root.ends_with("steps/yaxunit/attempt-1"));
@@ -117,8 +117,8 @@ async fn retry_gets_fresh_attempt_and_can_succeed_after_confirmed_failure() {
         Ok(scripted(0, fixture("test-ok.json"))),
     ]);
     harness.port.write_junit = true;
-    let first = harness.execute(TestStep::Yaxunit, 1, None).await;
-    let second = harness.execute(TestStep::Yaxunit, 2, None).await;
+    let first = harness.execute(TestStep::Yaxunit, 1).await;
+    let second = harness.execute(TestStep::Yaxunit, 2).await;
 
     assert_eq!(first.outcome, TestOutcome::TestFailed);
     assert_eq!(second.outcome, TestOutcome::Succeeded);
@@ -153,7 +153,7 @@ async fn runner_failures_map_to_infra_and_cancellation_stays_cancelled() {
         (Err(ProcessError::Cancelled), TestOutcome::Cancelled),
     ] {
         let mut harness = Harness::new([script]);
-        let result = harness.execute(TestStep::Yaxunit, 1, None).await;
+        let result = harness.execute(TestStep::Yaxunit, 1).await;
         assert_eq!(result.outcome, expected);
         assert_diagnostics(&harness.store, "yaxunit", 1);
     }
@@ -162,52 +162,64 @@ async fn runner_failures_map_to_infra_and_cancellation_stays_cancelled() {
 #[tokio::test]
 async fn vanessa_publishes_only_regular_top_level_allure_files() {
     let mut harness = Harness::new([Ok(scripted(1, fixture("test-failed.json")))]);
-    let allure = harness.store.root().join("steps/va/attempt-1/allure");
+    let allure = harness
+        .store
+        .root()
+        .join("steps/va/attempt-1/private/build/out/allure/bdd");
     fs::create_dir_all(&allure).expect("allure");
     fs::write(allure.join("one-result.json"), b"{}").expect("result");
     fs::write(allure.join("attachment.txt"), b"safe").expect("attachment");
-    let result = harness.execute(TestStep::Vanessa, 1, Some(allure)).await;
+    let result = harness.execute(TestStep::Vanessa, 1).await;
     assert_eq!(result.outcome, TestOutcome::TestFailed);
     assert_eq!(result.artifacts.len(), 2);
+    assert!(!harness
+        .store
+        .root()
+        .join("steps/va/attempt-1/private")
+        .exists());
     assert_eq!(
         &strings(&harness.port.requests()[1].args)[4..],
         ["test", "--no-build", "va"]
     );
 
     let mut nested = Harness::new([Ok(scripted(0, fixture("test-ok.json")))]);
-    let allure = nested.store.root().join("steps/va/attempt-1/allure");
+    let allure = nested
+        .store
+        .root()
+        .join("steps/va/attempt-1/private/build/out/allure/bdd");
     fs::create_dir_all(allure.join("nested")).expect("nested");
     fs::write(allure.join("nested/result.json"), b"{}").expect("nested result");
-    let rejected = nested.execute(TestStep::Vanessa, 1, Some(allure)).await;
+    let rejected = nested.execute(TestStep::Vanessa, 1).await;
     assert_eq!(rejected.outcome, TestOutcome::InfraFailed);
     assert!(rejected.artifacts.is_empty());
 }
 
 #[tokio::test]
-async fn missing_nonregular_outside_and_reparse_artifacts_are_rejected() {
+async fn missing_nonregular_and_reparse_artifacts_are_rejected() {
     let mut missing = Harness::new([Ok(scripted(0, fixture("test-ok.json")))]);
-    let result = missing.execute(TestStep::Yaxunit, 1, None).await;
+    let result = missing.execute(TestStep::Yaxunit, 1).await;
     assert_eq!(result.outcome, TestOutcome::InfraFailed);
     assert_eq!(result.failure.as_ref().unwrap().code, "test.artifact");
     assert!(result.failure.as_ref().unwrap().message.contains("missing"));
     assert!(result.artifacts.is_empty());
 
-    let mut outside = Harness::new([Ok(scripted(0, fixture("test-ok.json")))]);
-    let external = outside.temp.path().join("outside-allure");
-    fs::create_dir_all(&external).expect("external");
-    fs::write(external.join("result.json"), b"{}").expect("external result");
-    let result = outside.execute(TestStep::Vanessa, 1, Some(external)).await;
+    let mut missing_va = Harness::new([Ok(scripted(0, fixture("test-ok.json")))]);
+    let result = missing_va.execute(TestStep::Vanessa, 1).await;
     assert_eq!(result.outcome, TestOutcome::InfraFailed);
+    assert!(result.failure.as_ref().unwrap().message.contains("missing"));
     assert!(result.artifacts.is_empty());
 
     let mut reparse = Harness::new([Ok(scripted(0, fixture("test-ok.json")))]);
-    let allure = reparse.store.root().join("steps/va/attempt-1/allure");
+    let allure = reparse
+        .store
+        .root()
+        .join("steps/va/attempt-1/private/build/out/allure/bdd");
     let target = reparse.temp.path().join("reparse-target");
     fs::create_dir_all(&allure).expect("allure");
     fs::create_dir_all(&target).expect("target");
     fs::write(target.join("escaped.json"), b"{}").expect("escaped");
     create_directory_link(&target, &allure.join("escape"));
-    let result = reparse.execute(TestStep::Vanessa, 1, Some(allure)).await;
+    let result = reparse.execute(TestStep::Vanessa, 1).await;
     assert_eq!(result.outcome, TestOutcome::InfraFailed);
     assert_eq!(result.failure.as_ref().unwrap().code, "test.artifact");
     assert!(result
@@ -219,11 +231,45 @@ async fn missing_nonregular_outside_and_reparse_artifacts_are_rejected() {
     assert!(result.artifacts.is_empty());
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn invalid_allure_filename_registers_no_partial_artifacts() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let mut harness = Harness::new([Ok(scripted(0, fixture("test-ok.json")))]);
+    let allure = harness
+        .store
+        .root()
+        .join("steps/va/attempt-1/private/build/out/allure/bdd");
+    fs::create_dir_all(&allure).expect("allure");
+    fs::write(allure.join("a-result.json"), b"{}").expect("valid result");
+    fs::write(
+        allure.join(std::ffi::OsString::from_vec(vec![
+            0xff, b'.', b'j', b's', b'o', b'n',
+        ])),
+        b"{}",
+    )
+    .expect("non-UTF-8 result");
+
+    let result = harness.execute(TestStep::Vanessa, 1).await;
+
+    assert_eq!(result.outcome, TestOutcome::InfraFailed);
+    assert!(result.artifacts.is_empty());
+    assert!(!harness
+        .store
+        .root()
+        .join("steps/va/attempt-1/artifacts/a-result.json")
+        .exists());
+    assert!(!fs::read_to_string(harness.store.root().join("run.json"))
+        .expect("run record")
+        .contains("a-result.json"));
+}
+
 #[tokio::test]
 async fn effective_config_and_provider_failures_keep_typed_reasons() {
     let mut effective = Harness::new([Ok(scripted(0, fixture("test-ok.json")))]);
     fs::write(effective.project.join("v8project.yaml"), "not: [valid").unwrap();
-    let result = effective.execute(TestStep::Yaxunit, 1, None).await;
+    let result = effective.execute(TestStep::Yaxunit, 1).await;
     assert_eq!(
         result.failure.as_ref().unwrap().code,
         "test.effective-config"
@@ -232,7 +278,7 @@ async fn effective_config_and_provider_failures_keep_typed_reasons() {
 
     let mut provider = Harness::new([Ok(scripted(0, fixture("test-ok.json")))]);
     provider.provider.fail = true;
-    let result = provider.execute(TestStep::Yaxunit, 1, None).await;
+    let result = provider.execute(TestStep::Yaxunit, 1).await;
     assert_eq!(result.failure.as_ref().unwrap().code, "test.provider");
     assert!(!result
         .failure
@@ -352,9 +398,14 @@ impl Harness {
         fs::create_dir_all(&project).expect("project");
         fs::write(
             project.join("v8project.yaml"),
-            "basePath: .\nworkPath: old\ninfobase:\n  connection: File=old\n",
+            "basePath: .\nworkPath: old\ninfobase:\n  connection: File=old\ntests:\n  va:\n    params_path: VAParams.json\n",
         )
         .expect("config");
+        fs::write(
+            project.join("VAParams.json"),
+            r#"{"ДелатьОтчетВФорматеАллюр":false,"ОтчетAllure":{"КаталогВыгрузкиAllure":"outside","КаталогВыгрузкиAllureБазовый":"outside"}}"#,
+        )
+        .expect("VA params");
         let runner = temp.path().join("v8-runner.exe");
         fs::write(&runner, []).expect("runner");
         let store = RunStore::create(temp.path(), RedactionSet::default()).expect("store");
@@ -384,12 +435,7 @@ impl Harness {
         }
     }
 
-    async fn execute(
-        &mut self,
-        step: TestStep,
-        attempt: u32,
-        allure_directory: Option<PathBuf>,
-    ) -> v8_ci::steps::test::TestResult {
+    async fn execute(&mut self, step: TestStep, attempt: u32) -> v8_ci::steps::test::TestResult {
         let context = ExecutorContext::Local(
             LocalExecutor::prepare(
                 LocalExecutorConfig {
@@ -435,7 +481,6 @@ impl Harness {
                 step,
                 prepared: &prepared,
                 primary_config: self.project.join("v8project.yaml"),
-                allure_directory,
                 credentials: None,
                 dbms: None,
             },

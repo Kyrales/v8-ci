@@ -668,7 +668,7 @@ Expected: FAIL, test step отсутствует.
 
 - [x] **Step 3: Реализовать оба steps и attempt directories**
 
-Каждая попытка получает новую materialized ИБ и `steps/<id>/attempt-N`. Подтверждённый `test_failures` создаёт `TestFailed`, а spawn/timeout/malformed results — `InfraFailed`. YAxUnit сохраняет JUnit; VA копирует только обычные top-level Allure JSON/files из configured output.
+Каждая попытка получает новую materialized ИБ и `steps/<id>/attempt-N`. Подтверждённый `test_failures` создаёт `TestFailed`, а spawn/timeout/malformed results — `InfraFailed`. YAxUnit сохраняет JUnit. VA создаёт private-копию VAParams, принудительно направляет оба Allure output в `private/build/out/allure/bdd`, копирует оттуда только обычные top-level files через RunStore и удаляет private output после успешной публикации.
 
 - [x] **Step 4: Проверить retry и частичные artifacts**
 
@@ -1078,6 +1078,10 @@ Expected: три Ref проверены, restore/dump/quiescence проходя�
 - [ ] **Step 12: Opt-in external gate — переключить SPPR entrypoints только после сравнения**
 
 Только после clean-tree checks, successful server acceptance, migration evidence, rollback notes и отдельной explicit user authorization заменить команды GitFlic на получение `v8-ci` + `v8-ci run ci`; удалить только scripts/tests, чьи функции покрыты migration matrix. Эти mutations не являются автоматическим продолжением Task 13. Оставить административную очистку runner и удалённый PowerShell SSH wrapper, как требует спецификация.
+
+Перед переключением закрыта обнаруженная на server evidence-run доработка VA Allure: production composition больше не передаёт `allure_directory: None`; file/server VA используют неизменяемый проектный VAParams только как источник для private-копии, оба Allure-каталога фиксируются внутри текущей попытки, top-level файлы регистрируются в `run.json` и поступают в `report.publish`, затем private output удаляется. Публичный E2E проверяет совместную передачу JUnit + VA result и отсутствие private-каталога. После изменения обязателен отдельный `sol high` review/fix до mutations SPPR entrypoints.
+
+Scoped `sol high` review 2026-08-26 выполнен. Исправлены оба важных замечания: Windows reparse attribute теперь отклоняется явно, а полный набор путей и UTF-8 имён валидируется до первой публикации, поэтому unsafe entry не оставляет частичный artifact journal. Также уточнена typed-диагностика неверной формы VAParams. Windows reparse regression прошёл mutation-check; Unix non-UTF-8 regression добавлен под `cfg(unix)`.
 
 - [x] **Step 13: Commit v8-ci; SPPR commit — только opt-in external gate**
 

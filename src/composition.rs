@@ -210,7 +210,6 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                 step,
                 prepared,
                 primary_config: self.config.project.clone(),
-                allure_directory: None,
                 credentials: Some(credentials(self.config)),
                 dbms: assigned_dbms(self.config),
             },
