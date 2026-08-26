@@ -98,12 +98,20 @@ RAC и Designer идут через выбранный executor, поэтому 
 Поля server `user`/`password` применяются не только к effective-конфигурации `v8-runner`:
 прямой `/DumpIB` и первая попытка `/RestoreIB` получают их как `/N` и `/P`. Если новая
 пустая база ещё не содержит пользователя, restore один раз повторяется без application
-credentials; dump остаётся аутентифицированным. Пустой пароль передаётся отдельным пустым
-аргументом; значения credentials входят в общий redaction set.
+credentials; dump остаётся аутентифицированным. Пустой пароль означает вход без пароля:
+аргументы `/P` и `--infobase-pwd` в этом случае не передаются. Значения credentials входят
+в общий redaction set.
+Для каждой назначенной server-базы private effective config полностью заменяет DBMS contract:
+`kind`, `server`, `name`, `user`, `password`. Поэтому `v8-runner` не может случайно использовать
+имя или credentials исходной базы из проектного `v8project.yaml`.
 Image-scoped seed передаётся файловому провайдеру в Docker execution scope. Для
 server используются назначенные Ref, lock/dirty-marker lifecycle и операции RAC; для image seed
 копирование идёт внутри execution image. Реальный read-only preflight проверен на трёх
-выделенных Ref; destructive acceptance требует актуального DT-образа с headless entrypoint.
+выделенных Ref; destructive acceptance пройден на актуальном DT-образе с headless entrypoint.
+
+В server-профиле Vanessa запускает TestManager с `/UseHwLicenses-`. Исходный VAParams не
+изменяется: `v8-ci` создаёт private-копию внутри каталога попытки, добавляет тот же параметр
+дочерним TestClient и удаляет копию после завершения внешнего процесса.
 
 ## Подготовка
 

@@ -3,7 +3,8 @@ use crate::executor::ExecutorContext;
 use crate::infobase::{InfobaseError, InfobaseProvider, PreparedInfobase};
 use crate::run_store::{ArtifactDestination, ArtifactMetadata, RunStore};
 use crate::runner::{
-    AssignedCredentials, AssignedInfobase, CommandOutcome, EffectiveConfigBuilder, RunnerClient,
+    AssignedCredentials, AssignedDbms, AssignedInfobase, CommandOutcome, EffectiveConfigBuilder,
+    RunnerClient,
 };
 use crate::scheduler::{FailureReason, StepExecutionOutcome};
 use std::ffi::OsString;
@@ -62,6 +63,7 @@ pub struct TestRequest<'prepared> {
     pub primary_config: PathBuf,
     pub allure_directory: Option<PathBuf>,
     pub credentials: Option<AssignedCredentials>,
+    pub dbms: Option<AssignedDbms>,
 }
 
 #[derive(Debug)]
@@ -150,9 +152,16 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
                 materialized: Some(materialized),
             };
         }
-        let assigned = assignment(&materialized);
+        let assigned = match assignment(&materialized, request.dbms) {
+            Ok(assigned) => assigned,
+            Err(message) => return TestResult::infra(attempt_root, "test.request", message),
+        };
         let mut builder =
             EffectiveConfigBuilder::for_step(request.primary_config, &attempt_root, assigned);
+        if request.step == TestStep::Vanessa && matches!(materialized, PreparedInfobase::Server(_))
+        {
+            builder = builder.with_server_va_licenses_disabled();
+        }
         if let Some(credentials) = request.credentials {
             builder = builder.with_credentials(credentials);
         }
@@ -193,7 +202,16 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
                         .test_yaxunit(&diagnostic_step, config, &junit, cancellation)
                         .await
                 }
-                TestStep::Vanessa => runner.test_va(&diagnostic_step, config, cancellation).await,
+                TestStep::Vanessa => {
+                    runner
+                        .test_va(
+                            &diagnostic_step,
+                            config,
+                            matches!(materialized, PreparedInfobase::Server(_)),
+                            cancellation,
+                        )
+                        .await
+                }
             }
         };
         let mut outcome = match runner_outcome {
@@ -274,15 +292,19 @@ fn attempt_root(store: &RunStore, id: &str, attempt: u32) -> Option<PathBuf> {
     )
 }
 
-fn assignment(infobase: &PreparedInfobase) -> AssignedInfobase {
+fn assignment(
+    infobase: &PreparedInfobase,
+    dbms: Option<AssignedDbms>,
+) -> Result<AssignedInfobase, &'static str> {
     match infobase {
-        PreparedInfobase::File(file) => AssignedInfobase::File {
+        PreparedInfobase::File(file) => Ok(AssignedInfobase::File {
             database: file.database().to_path_buf(),
-        },
-        PreparedInfobase::Server(server) => AssignedInfobase::Server {
+        }),
+        PreparedInfobase::Server(server) => Ok(AssignedInfobase::Server {
             connection: server.reference().to_owned(),
             database_name: server.database_name().to_owned(),
-        },
+            dbms: dbms.ok_or("server test requires DBMS assignment")?,
+        }),
     }
 }
 

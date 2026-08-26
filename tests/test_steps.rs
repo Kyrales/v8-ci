@@ -437,6 +437,7 @@ impl Harness {
                 primary_config: self.project.join("v8project.yaml"),
                 allure_directory,
                 credentials: None,
+                dbms: None,
             },
             CancellationToken::new(),
         )

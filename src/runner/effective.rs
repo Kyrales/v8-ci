@@ -1,3 +1,4 @@
+use crate::config::SecretString;
 use crate::executor::ExecutorContext;
 use camino::Utf8PathBuf;
 use serde_yaml::{Mapping, Value};
@@ -7,6 +8,14 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AssignedDbms {
+    pub kind: String,
+    pub server: String,
+    pub user: String,
+    pub password: SecretString,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AssignedInfobase {
     File {
         database: PathBuf,
@@ -14,6 +23,7 @@ pub enum AssignedInfobase {
     Server {
         connection: String,
         database_name: String,
+        dbms: AssignedDbms,
     },
 }
 
@@ -29,6 +39,7 @@ pub struct EffectiveConfigBuilder {
     assigned: AssignedInfobase,
     credentials: Option<AssignedCredentials>,
     clear_credentials: bool,
+    disable_server_va_licenses: bool,
 }
 
 impl EffectiveConfigBuilder {
@@ -43,6 +54,7 @@ impl EffectiveConfigBuilder {
             assigned,
             credentials: None,
             clear_credentials: false,
+            disable_server_va_licenses: false,
         }
     }
 
@@ -55,6 +67,11 @@ impl EffectiveConfigBuilder {
     pub fn without_credentials(mut self) -> Self {
         self.credentials = None;
         self.clear_credentials = true;
+        self
+    }
+
+    pub fn with_server_va_licenses_disabled(mut self) -> Self {
+        self.disable_server_va_licenses = true;
         self
     }
 
@@ -74,6 +91,12 @@ impl EffectiveConfigBuilder {
                 .map_err(EffectiveConfigError::Yaml)?;
             merge(&mut config, local);
         }
+
+        let private = self.step_root.join("private");
+        let server_va_params = self
+            .disable_server_va_licenses
+            .then(|| prepare_server_va_params(&mut config, primary_dir, &private))
+            .transpose()?;
 
         for path in [
             &["basePath"][..],
@@ -108,6 +131,7 @@ impl EffectiveConfigBuilder {
             AssignedInfobase::Server {
                 connection,
                 database_name,
+                dbms,
             } => {
                 set(
                     &mut config,
@@ -116,8 +140,28 @@ impl EffectiveConfigBuilder {
                 )?;
                 set(
                     &mut config,
+                    &["infobase", "dbms", "kind"],
+                    Value::String(dbms.kind),
+                )?;
+                set(
+                    &mut config,
+                    &["infobase", "dbms", "server"],
+                    Value::String(dbms.server),
+                )?;
+                set(
+                    &mut config,
                     &["infobase", "dbms", "name"],
                     Value::String(database_name),
+                )?;
+                set(
+                    &mut config,
+                    &["infobase", "dbms", "user"],
+                    Value::String(dbms.user),
+                )?;
+                set(
+                    &mut config,
+                    &["infobase", "dbms", "password"],
+                    Value::String(dbms.password.expose_secret().to_owned()),
                 )?;
             }
             AssignedInfobase::File { database } => {
@@ -172,14 +216,23 @@ impl EffectiveConfigBuilder {
             }
         }
 
-        let private = self.step_root.join("private");
         fs::create_dir_all(&private).map_err(io)?;
         let path = private.join("effective.yaml");
-        write_private(
-            &path,
-            &serde_yaml::to_string(&config).map_err(EffectiveConfigError::Yaml)?,
-        )?;
-        Ok(EffectiveConfigGuard { path })
+        let effective = serde_yaml::to_string(&config).map_err(EffectiveConfigError::Yaml)?;
+        let mut files = Vec::new();
+        if let Some((params_path, params)) = server_va_params {
+            write_private(&params_path, &params)?;
+            files.push(params_path);
+        }
+        if let Err(error) = write_private(&path, &effective) {
+            for file in &files {
+                let _ = fs::remove_file(file);
+            }
+            let _ = fs::remove_dir(&private);
+            return Err(error);
+        }
+        files.push(path.clone());
+        Ok(EffectiveConfigGuard { path, files })
     }
 
     pub fn build(
@@ -192,6 +245,7 @@ impl EffectiveConfigBuilder {
 
 pub struct EffectiveConfigGuard {
     path: PathBuf,
+    files: Vec<PathBuf>,
 }
 
 impl EffectiveConfigGuard {
@@ -202,7 +256,9 @@ impl EffectiveConfigGuard {
 
 impl Drop for EffectiveConfigGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        for file in &self.files {
+            let _ = fs::remove_file(file);
+        }
         if let Some(parent) = self.path.parent() {
             let _ = fs::remove_dir(parent);
         }
@@ -221,8 +277,56 @@ pub enum EffectiveConfigError {
     InvalidShape { path: String },
     #[error("effective config YAML is invalid: {0}")]
     Yaml(#[from] serde_yaml::Error),
+    #[error("Vanessa params JSON is invalid: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("tests.va.params_path is required for server Vanessa Automation")]
+    MissingVanessaParams,
+    #[error("Vanessa params must contain an object at КлиентТестирования")]
+    InvalidVanessaParams,
     #[error("effective config I/O failed: {message}")]
     Io { message: String },
+}
+
+fn prepare_server_va_params(
+    config: &mut Value,
+    primary_dir: &Path,
+    private: &Path,
+) -> Result<(PathBuf, String), EffectiveConfigError> {
+    let raw = config
+        .as_mapping()
+        .and_then(|mapping| mapping.get("tests"))
+        .and_then(Value::as_mapping)
+        .and_then(|mapping| mapping.get("va"))
+        .and_then(Value::as_mapping)
+        .and_then(|mapping| mapping.get("params_path"))
+        .and_then(Value::as_str)
+        .ok_or(EffectiveConfigError::MissingVanessaParams)?;
+    let source = Path::new(raw);
+    let source = if source.is_absolute() {
+        source.to_path_buf()
+    } else {
+        primary_dir.join(source)
+    };
+    let mut params: serde_json::Value = serde_json::from_slice(&fs::read(source).map_err(io)?)?;
+    let root = params
+        .as_object_mut()
+        .ok_or(EffectiveConfigError::InvalidVanessaParams)?;
+    let client = root
+        .entry("КлиентТестирования")
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
+        .as_object_mut()
+        .ok_or(EffectiveConfigError::InvalidVanessaParams)?;
+    client.insert(
+        "ДополнительныеПараметрыЗапускаКлиентаТестирования".to_owned(),
+        serde_json::Value::String("/UseHwLicenses-".to_owned()),
+    );
+    let path = private.join("va-params.json");
+    set(
+        config,
+        &["tests", "va", "params_path"],
+        Value::String(path.to_string_lossy().into_owned()),
+    )?;
+    Ok((path, serde_json::to_string_pretty(&params)?))
 }
 
 fn io(error: std::io::Error) -> EffectiveConfigError {

@@ -348,14 +348,21 @@ Connection endpoint и administration endpoint разделены без дуб�
 native `rac cluster list`, строит case-insensitive map `Ref -> infobase UUID` из
 `rac infobase summary list` и кэширует каталог на время provider. Session barrier
 использует `rac infobase update --sessions-deny=on|off`, `rac session list` и
-`rac session terminate`; отсутствие или неоднозначность UUID является typed infra failure.
+`rac session terminate`; при запрете создаётся run-private permission code, тот же код передаётся
+Designer через `/UC`. Отсутствие или неоднозначность UUID является typed infra failure.
 
 Application credentials server-профиля принадлежат connection contract целиком. Они
 попадают в приватные effective-конфигурации `v8-runner` и в прямые Designer-вызовы.
-`/DumpIB` всегда получает `/N`/`/P`. `/RestoreIB` сначала использует credentials, затем
+`/DumpIB` всегда получает `/N`, а `/P` — только для непустого пароля. `/RestoreIB` сначала
+использует credentials, затем
 один раз повторяется без них для только что созданной базы без пользователей; cluster
 credentials используются только RAC.
 Оба вида секретов регистрируются в `RedactionSet` до запуска процесса.
+
+Server assignment заменяет в effective-конфигурации весь DBMS connection contract, а не только
+имя базы: `kind`, `server`, `name`, `user`, `password`. Для Vanessa server-профиля orchestration
+добавляет `/UseHwLicenses-` в argv TestManager и в private-копию VAParams для дочерних TestClient.
+Проектный VAParams остаётся read-only; private-файлы живут не дольше внешнего вызова.
 
 Перед restore создаётся `.dirty` marker. Он снимается только после успешной операции
 и обязательного барьера восстановления сессий. Ошибка, stale activity или отмена
@@ -508,8 +515,8 @@ ID. Run ID harness получает из JSON stdout публичной кома
 содержимого build-каталога.
 
 2026-08-24 opt-in harness успешно выполнил два EDT run и Designer prepare против локально
-проверенного image с OpenJDK 17, Xvfb и сетевой HASP-лицензией. Внешние SPPR actions, изменения или удаления
-в SPPR repository, реальная server acceptance с кластером/СУБД и shared lock FS, а
-также `Live`-публикации в Allure, GitFlic и Telegram остаются отдельными воротами с
-явной авторизацией, clean-tree/rollback evidence и доступными секретами. Обычные
-E2E с фейками доказывают composition и dispatch, но не заменяют эти внешние проверки.
+проверенного image с OpenJDK 17, Xvfb и сетевой HASP-лицензией. 2026-08-26 реальный server
+acceptance прошёл с кластером, PostgreSQL и local locks. Непроверенными внешними воротами остаются
+shared lock FS, `Live`-публикации в Allure/GitFlic/Telegram и отдельно авторизуемое переключение
+SPPR entrypoints. Обычные E2E с фейками доказывают composition и dispatch, но не заменяют эти
+внешние проверки.

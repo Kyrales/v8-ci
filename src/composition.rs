@@ -1,6 +1,7 @@
 use crate::config::{
-    ConfigError, Credentials, ExecutorConfig, InfobaseConfig, InfobaseSource, ResolvedConfig,
-    RuntimeProbe, RuntimeVersion, SecretString, SeedLocator, ServerInfobaseConfig, StepKind,
+    ConfigError, Credentials, DbmsKind, ExecutorConfig, InfobaseConfig, InfobaseSource,
+    ResolvedConfig, RuntimeProbe, RuntimeVersion, SecretString, SeedLocator, ServerInfobaseConfig,
+    StepKind,
 };
 use crate::domain::{PlanNode, StepPayload};
 use crate::executor::{ExecutionId, ExecutorCommand, ExecutorContext};
@@ -19,7 +20,8 @@ use crate::integrations::{NotificationRequest, ReleaseRequest, ReportRequest};
 use crate::process::{resolve_executable, ProcessError, ProcessSensitivity, ProcessStatus};
 use crate::run_store::{ArtifactDestination, ArtifactMetadata, DatabasePayloadKind, RunStore};
 use crate::runner::{
-    AssignedCredentials, AssignedInfobase, CommandOutcome, EffectiveConfigBuilder, RunnerClient,
+    AssignedCredentials, AssignedDbms, AssignedInfobase, CommandOutcome, EffectiveConfigBuilder,
+    RunnerClient,
 };
 use crate::scheduler::{FailureReason, StepExecutionOutcome, StoreStepExecutor};
 use crate::steps::exec::ExecStep;
@@ -143,6 +145,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             redactions: self.config.redactions.clone(),
             project_root: project_root(self.config),
             credentials: credentials(self.config),
+            dbms: assigned_dbms(self.config),
             runner_timeout: timeout,
         };
         let request = PrepareRequest {
@@ -209,6 +212,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                 primary_config: self.config.project.clone(),
                 allure_directory: None,
                 credentials: Some(credentials(self.config)),
+                dbms: assigned_dbms(self.config),
             },
             cancellation,
         )
@@ -602,6 +606,7 @@ struct RuntimePrepareOperations<'executor, 'context> {
     redactions: crate::config::RedactionSet,
     project_root: PathBuf,
     credentials: AssignedCredentials,
+    dbms: Option<AssignedDbms>,
     runner_timeout: Duration,
 }
 
@@ -613,7 +618,11 @@ impl PrepareOperations for RuntimePrepareOperations<'_, '_> {
         staged: &StagedInfobase,
         cancellation: CancellationToken,
     ) -> Result<CommandOutcome, PrepareError> {
-        let assigned = staged_assignment(staged);
+        let assigned =
+            staged_assignment(staged, self.dbms.clone()).ok_or(PrepareError::OperationFailed {
+                operation: "missing server DBMS assignment",
+                outcome: CommandOutcome::InfraFailed,
+            })?;
         *self.assigned.lock().map_err(|_| PrepareError::Cancelled)? = Some(assigned.clone());
         let config = EffectiveConfigBuilder::for_step(
             self.primary.clone(),
@@ -741,16 +750,36 @@ fn credentials(config: &ResolvedConfig) -> AssignedCredentials {
     }
 }
 
-fn staged_assignment(staged: &StagedInfobase) -> AssignedInfobase {
+fn staged_assignment(
+    staged: &StagedInfobase,
+    dbms: Option<AssignedDbms>,
+) -> Option<AssignedInfobase> {
     match staged {
-        StagedInfobase::File(file) => AssignedInfobase::File {
+        StagedInfobase::File(file) => Some(AssignedInfobase::File {
             database: file.database().to_path_buf(),
-        },
-        StagedInfobase::Server(server) => AssignedInfobase::Server {
+        }),
+        StagedInfobase::Server(server) => Some(AssignedInfobase::Server {
             connection: server.reference().to_owned(),
             database_name: server.database_name().to_owned(),
-        },
+            dbms: dbms?,
+        }),
     }
+}
+
+fn assigned_dbms(config: &ResolvedConfig) -> Option<AssignedDbms> {
+    let InfobaseConfig::Server(server) = &config.infobase else {
+        return None;
+    };
+    Some(AssignedDbms {
+        kind: match server.dbms.kind {
+            DbmsKind::Postgresql => "PostgreSQL",
+            DbmsKind::Mssql => "MSSQLServer",
+        }
+        .to_owned(),
+        server: server.dbms.server.clone(),
+        user: server.dbms.user.clone(),
+        password: server.dbms.password.clone(),
+    })
 }
 
 fn project_root(config: &ResolvedConfig) -> PathBuf {
@@ -1016,6 +1045,7 @@ struct RuntimeServerOperations<'executor, 'context> {
     ras_endpoint: String,
     cluster_auth: Option<Credentials>,
     infobase_credentials: Option<AssignedCredentials>,
+    permission_code: SecretString,
     catalog: Mutex<Option<RacCatalog>>,
 }
 
@@ -1044,6 +1074,8 @@ impl<'executor, 'context> RuntimeServerOperations<'executor, 'context> {
         {
             redactions.insert(SecretString::new(password.clone()));
         }
+        let permission_code = SecretString::new(uuid::Uuid::new_v4().simple().to_string());
+        redactions.insert(permission_code.clone());
         Self {
             executor,
             cwd,
@@ -1054,6 +1086,7 @@ impl<'executor, 'context> RuntimeServerOperations<'executor, 'context> {
             server,
             cluster_auth,
             infobase_credentials,
+            permission_code,
             catalog: Mutex::new(None),
         }
     }
@@ -1064,8 +1097,32 @@ impl<'executor, 'context> RuntimeServerOperations<'executor, 'context> {
         };
         args.extend([OsString::from("/N"), OsString::from(&credentials.user)]);
         if let Some(password) = &credentials.password {
+            if password.is_empty() {
+                return;
+            }
             args.extend([OsString::from("/P"), OsString::from(password)]);
         }
+    }
+
+    fn append_designer_output(&self, args: &mut Vec<OsString>) {
+        if self.executor.identity().executable.is_none() {
+            args.extend([OsString::from("/Out"), OsString::from("/dev/stderr")]);
+        }
+    }
+
+    fn append_permission_code(&self, args: &mut Vec<OsString>) {
+        args.extend([
+            OsString::from("/UC"),
+            OsString::from(self.permission_code.expose_secret()),
+        ]);
+    }
+
+    fn designer_target(&self, reference: &str) -> Result<OsString, ServerOperationError> {
+        Ok(OsString::from(format!(
+            "{}\\{}",
+            self.server,
+            reference_name(reference)?
+        )))
     }
 
     fn append_rac_infobase_credentials(&self, args: &mut Vec<OsString>) {
@@ -1077,6 +1134,9 @@ impl<'executor, 'context> RuntimeServerOperations<'executor, 'context> {
             OsString::from(&credentials.user),
         ]);
         if let Some(password) = &credentials.password {
+            if password.is_empty() {
+                return;
+            }
             args.extend([OsString::from("--infobase-pwd"), OsString::from(password)]);
         }
     }
@@ -1205,6 +1265,9 @@ impl<'executor, 'context> RuntimeServerOperations<'executor, 'context> {
             format!("--infobase={infobase}").into(),
             format!("--sessions-deny={}", if denied { "on" } else { "off" }).into(),
         ];
+        if denied {
+            args.push(format!("--permission-code={}", self.permission_code.expose_secret()).into());
+        }
         self.append_rac_infobase_credentials(&mut args);
         self.rac("server-session-access", args, true, cancellation)
             .await
@@ -1449,17 +1512,20 @@ impl ServerOperations for RuntimeServerOperations<'_, '_> {
                 .map_err(|error| ServerOperationError::Failed {
                     message: error.to_string(),
                 })?;
+        let target = self.designer_target(reference)?;
         let args = |authenticated: bool| {
-            let mut args = vec!["/DESIGNER".into(), "/S".into(), reference.into()];
+            let mut args = vec!["DESIGNER".into(), "/S".into(), target.clone()];
             if authenticated {
                 self.append_infobase_credentials(&mut args);
             }
+            self.append_permission_code(&mut args);
             args.extend([
                 "/RestoreIB".into(),
                 dump.as_str().into(),
                 "/DisableStartupMessages".into(),
                 "/DisableStartupDialogs".into(),
             ]);
+            self.append_designer_output(&mut args);
             args
         };
         let authenticated = self.infobase_credentials.is_some();
@@ -1504,14 +1570,20 @@ impl ServerOperations for RuntimeServerOperations<'_, '_> {
                 .map_err(|error| ServerOperationError::Failed {
                     message: error.to_string(),
                 })?;
-        let mut args = vec!["/DESIGNER".into(), "/S".into(), reference.into()];
+        let mut args = vec![
+            "DESIGNER".into(),
+            "/S".into(),
+            self.designer_target(reference)?,
+        ];
         self.append_infobase_credentials(&mut args);
+        self.append_permission_code(&mut args);
         args.extend([
             "/DumpIB".into(),
             destination.as_str().into(),
             "/DisableStartupMessages".into(),
             "/DisableStartupDialogs".into(),
         ]);
+        self.append_designer_output(&mut args);
         self.command("server-dump", self.designer.clone(), args, cancellation)
             .await
             .map(|_| ())

@@ -626,6 +626,12 @@ async fn common_test_executor_runs_yaxunit_on_a_prepared_server_infobase() {
                 primary_config: project.join("v8project.yaml"),
                 allure_directory: None,
                 credentials: None,
+                dbms: Some(v8_ci::runner::AssignedDbms {
+                    kind: "PostgreSQL".to_owned(),
+                    server: "postgresql".to_owned(),
+                    user: "pg1cv8".to_owned(),
+                    password: v8_ci::config::SecretString::new("db-secret"),
+                }),
             },
             CancellationToken::new(),
         )

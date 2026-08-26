@@ -747,7 +747,7 @@ Runtime acceptance follow-up (2026-08-25):
 - [x] Live read-only `validate --profile server` нашёл три выделенных Ref.
 - [x] Ошибки внешних server-команд сохраняют redacted stdout/stderr; доказана причина
   текущего restore failure: старый `_dt` image не имеет headless entrypoint и падает на GTK.
-- [ ] Пересобрать DT-тег с `ServerMode1C=true`, повторить destructive server pipeline,
+- [x] Пересобрать DT-тег с `ServerMode1C=true`, повторить destructive server pipeline,
   проверить тестовые результаты, dirty markers и cleanup.
 
 ### Task 12: exec, CF и provider integrations
@@ -1027,11 +1027,11 @@ YAxUnit: 144 tests, 0 failures, 0 errors, 4 skipped. `report.publish` в реж�
 
 CF evidence остаётся применимым к этому tree: между commit `94d14f56`, где старый и новый
 CF сравнивались на уровне 11 985 прикладных файлов, и текущим HEAD нет изменений в `src`
-или `v8project.yaml`. Step 10 закрыт. **Осталось:** отдельно авторизовать server gate Step 11
-и возможное переключение SPPR entrypoints Step 12. До этого старый SPPR CI не удалять и
-entrypoints не заменять.
+или `v8project.yaml`. Step 10 закрыт. Server gate Step 11 позднее закрыт ниже. **Осталось:**
+возможное переключение SPPR entrypoints Step 12. До отдельной авторизации старый SPPR CI не
+удалять и entrypoints не заменять.
 
-- [ ] **Step 11: Opt-in external gate — провести ручную server-проверку публичных команд**
+- [x] **Step 11: Opt-in external gate — провести ручную server-проверку публичных команд**
 
 Перед live-run 2026-08-25 code audit обнаружил две ошибки adapter: Designer-вызовы теряли
 application credentials, а RAC использовал несуществующий façade вместо native CLI. TDD E2E
@@ -1045,6 +1045,23 @@ Live `validate --profile server` с DT-образом успешно нашёл 
 создан 2026-08-04 без headless entrypoint и обе попытки `/RestoreIB` завершаются сообщением
 `Unable to initialize GTK+`. Обычный тег от 2026-08-24 уже содержит headless entrypoint;
 нужно пересобрать именно `_dt` с `ServerMode1C=true`, затем повторить acceptance.
+
+После пересборки исправлены обнаруженные live-контракты: Docker Designer использует Linux argv
+`DESIGNER` и `/Out /dev/stderr`; session barrier передаёт один permission code в RAC и `/UC`;
+effective config заменяет полный DBMS contract каждой назначенной базы; server Vanessa получает
+`/UseHwLicenses-` для TestManager и через private-копию VAParams для дочерних TestClient.
+Исходный VAParams остался неизменным.
+
+Финальный run `61dba187-13fa-4c8e-bb12-b599d2c3994d` 2026-08-26 завершился `success` за
+1 711 120 мс. Prepare выполнен один раз за 815 332 мс; YAxUnit — 144 tests, 0 failures,
+0 errors, 4 skipped; Vanessa — 111 passed, 0 failed/errors/skipped. Три назначенных Ref прошли
+restore/dump/quiescence под locks. Cleanup удалил prepared DT (105 257 883 bytes),
+`remaining=[]`; owned containers отсутствуют. Execution image сохранён с ожидаемым image ID.
+
+Предыдущий run `da434f2c-4fd1-46cb-aeeb-bf44c9d1256c` был жёстко прерван контроллером после
+выполнения VA и потому намеренно остался lifecycle `running`; его единственный orphan payload
+`prepared/prepared.dt` не удалён, поскольку локальная tool policy дважды заблокировала точный
+`Remove-Item` до выполнения. Контейнеров этого run нет, server `sessions-deny=off`, image сохранён.
 
 Run: `v8-ci validate`
 
@@ -1099,5 +1116,5 @@ git commit -m "ci: migrate SPPR pipelines to v8-ci"
 
 ### Только отдельно авторизованные server/SPPR migration checks
 
-- [ ] После clean-tree checks, server evidence, rollback notes и explicit user authorization выполнены server `validate --profile server`/`run --profile server ci`; restore остаётся opt-in external action.
+- [x] После clean-tree checks, server evidence, rollback notes и explicit user authorization выполнены server `validate --profile server`/`run --profile server ci`; restore остаётся opt-in external action.
 - [ ] После документированной эквивалентности и отдельной explicit user authorization изменены SPPR entrypoints; удалены только покрытые migration matrix scripts/tests.

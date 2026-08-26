@@ -26,7 +26,7 @@ impl DesignerRestoreCommand {
         Self {
             executable: PathBuf::from(executable.as_ref()),
             args: [
-                "/DESIGNER".to_owned(),
+                "DESIGNER".to_owned(),
                 "/F".to_owned(),
                 database_directory.to_string(),
                 "/RestoreIB".to_owned(),

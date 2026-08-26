@@ -33,7 +33,10 @@ CLI и полный production dispatch проверены end-to-end теста
 Designer-копию, а затем проверяет неизменность исходников/seed и очистку. 2026-08-24 image был
 проверен с `v8-runner 0.5.5`, OpenJDK 17, EDT CLI, `ibcmd`, `rac`, клиентом 1С, Xvfb и сетевой
 HASP-лицензией. Два EDT run и Designer acceptance завершились успешно; YAxUnit дал 140 passed и
-4 skipped, Vanessa — 111/111. Server gate и opt-in миграция SPPR остаются незавершёнными.
+4 skipped, Vanessa — 111/111. Server acceptance 2026-08-26 также завершился успешно на трёх
+выделенных Ref: YAxUnit 144/0 failures/0 errors/4 skipped, Vanessa 111/111, owned containers и
+database payload успешного run очищены. Не выполнено только отдельно авторизуемое переключение
+SPPR entrypoints.
 
 Поддерживаемый протокол внешнего runner зафиксирован на версии `0.5.5`. Сам `v8-runner` не
 встраивается в бинарный файл. Host-инструменты можно задавать абсолютным путём либо именем
