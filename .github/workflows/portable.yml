@@ -1,0 +1,77 @@
+name: portable
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            packages: ""
+          - target: x86_64-unknown-linux-musl
+            packages: musl-tools
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install native packages
+        if: matrix.packages != ''
+        run: sudo apt-get update && sudo apt-get install -y ${{ matrix.packages }}
+      - name: Install Rust 1.88
+        run: rustup toolchain install 1.88.0 --profile minimal --target ${{ matrix.target }}
+      - name: Build archive
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          target='${{ matrix.target }}'
+          archive="v8-ci-${target}.tar.gz"
+          cargo +1.88.0 build --locked --release --target "${target}"
+          mkdir -p dist smoke
+          cp "target/${target}/release/v8-ci" dist/v8-ci
+          tar -czf "${archive}" -C dist v8-ci
+          sha256sum "${archive}" > "${archive}.sha256"
+          tar -xzf "${archive}" -C smoke
+          smoke/v8-ci --help
+      - uses: actions/upload-artifact@v7
+        with:
+          name: v8-ci-${{ matrix.target }}
+          path: |
+            v8-ci-${{ matrix.target }}.tar.gz
+            v8-ci-${{ matrix.target }}.tar.gz.sha256
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Rust 1.88
+        shell: pwsh
+        run: rustup toolchain install 1.88.0 --profile minimal --target x86_64-pc-windows-msvc
+      - name: Build archive
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $target = 'x86_64-pc-windows-msvc'
+          $archive = "v8-ci-$target.zip"
+          cargo +1.88.0 build --locked --release --target $target
+          New-Item -ItemType Directory -Force dist, smoke | Out-Null
+          Copy-Item "target/$target/release/v8-ci.exe" dist/v8-ci.exe
+          Compress-Archive -Path dist/v8-ci.exe -DestinationPath $archive
+          $hash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $archive" | Set-Content -Encoding ascii "$archive.sha256"
+          Expand-Archive $archive smoke
+          & smoke/v8-ci.exe --help
+      - uses: actions/upload-artifact@v7
+        with:
+          name: v8-ci-x86_64-pc-windows-msvc
+          path: |
+            v8-ci-x86_64-pc-windows-msvc.zip
+            v8-ci-x86_64-pc-windows-msvc.zip.sha256
+          if-no-files-found: error
