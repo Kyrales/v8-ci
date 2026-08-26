@@ -295,7 +295,8 @@ async fn run_pipeline(
     progress.emit(
         ProgressLevel::Info,
         format!(
-            "Run started: {run_id}; profile={}",
+            "Run started: {run_id}; version={}; profile={}",
+            env!("CARGO_PKG_VERSION"),
             config.selected_profile.as_deref().unwrap_or("default")
         ),
     );
