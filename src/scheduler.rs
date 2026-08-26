@@ -2,6 +2,7 @@ use crate::domain::{
     aggregate_exit, AppExitCode, Dependency, Plan, PlanNode, ReasonCode, StateReason, StepId,
     StepOrdinal, StepPayload, StepState,
 };
+use crate::progress::{format_duration, ProgressLevel, ProgressReporter};
 use crate::run_store::{RunStore, RunStoreError};
 use async_trait::async_trait;
 use std::collections::{BTreeMap, BTreeSet};
@@ -87,6 +88,7 @@ pub trait StoreStepExecutor: Send {
 pub struct Scheduler<'store> {
     store: &'store mut RunStore,
     cancellation: CancellationToken,
+    progress: Option<ProgressReporter>,
 }
 
 impl<'store> Scheduler<'store> {
@@ -94,6 +96,19 @@ impl<'store> Scheduler<'store> {
         Self {
             store,
             cancellation,
+            progress: None,
+        }
+    }
+
+    pub fn new_with_progress(
+        store: &'store mut RunStore,
+        cancellation: CancellationToken,
+        progress: ProgressReporter,
+    ) -> Self {
+        Self {
+            store,
+            cancellation,
+            progress: Some(progress),
         }
     }
 
@@ -135,6 +150,12 @@ impl<'store> Scheduler<'store> {
                     .node(&id)
                     .ok_or_else(|| SchedulerError::MissingNode { step: id.clone() })?;
                 self.store.transition(&id, StepState::Running)?;
+                if let Some(progress) = &self.progress {
+                    progress.emit(
+                        ProgressLevel::Info,
+                        format!("Step started: {}; attempt=1", id.as_str()),
+                    );
+                }
                 statuses.insert(id.clone(), NodeStatus::Running);
                 start_order.push(id.clone());
                 let token = self.cancellation.child_token();
@@ -142,7 +163,7 @@ impl<'store> Scheduler<'store> {
                     id,
                     _ordinal: ordinal,
                     token: token.clone(),
-                    future: execute_with_retry(executor, node, token),
+                    future: execute_with_retry(executor, node, token, self.progress.clone()),
                 });
             }
 
@@ -218,6 +239,12 @@ impl<'store> Scheduler<'store> {
                 .node(&id)
                 .ok_or_else(|| SchedulerError::MissingNode { step: id.clone() })?;
             self.store.transition(&id, StepState::Running)?;
+            if let Some(progress) = &self.progress {
+                progress.emit(
+                    ProgressLevel::Info,
+                    format!("Step started: {}; attempt=1", id.as_str()),
+                );
+            }
             statuses.insert(id.clone(), NodeStatus::Running);
             start_order.push(id.clone());
             let outcome = execute_with_retry_store(
@@ -225,6 +252,7 @@ impl<'store> Scheduler<'store> {
                 self.store,
                 node,
                 self.cancellation.child_token(),
+                self.progress.clone(),
             )
             .await;
             if self.cancellation.is_cancelled() {
@@ -275,7 +303,13 @@ impl<'store> Scheduler<'store> {
         self.store.transition_many(&transitions)?;
         for id in cancelled_ids {
             statuses.insert(id.clone(), NodeStatus::Terminal);
-            outcomes.insert(id, StepExecutionOutcome::Cancelled);
+            outcomes.insert(id.clone(), StepExecutionOutcome::Cancelled);
+            if let Some(progress) = &self.progress {
+                progress.emit(
+                    ProgressLevel::Error,
+                    format!("Step cancelled: {}", id.as_str()),
+                );
+            }
         }
         Ok(())
     }
@@ -313,6 +347,12 @@ impl<'store> Scheduler<'store> {
                             .transition(node.id(), StepState::Skipped { reason: cause })?;
                         statuses.insert(node.id().clone(), NodeStatus::Terminal);
                         outcomes.insert(node.id().clone(), outcome);
+                        if let Some(progress) = &self.progress {
+                            progress.emit(
+                                ProgressLevel::Info,
+                                format!("Step skipped: {}; reason=dependency", node.id().as_str()),
+                            );
+                        }
                         changed = true;
                     }
                 }
@@ -330,6 +370,7 @@ impl<'store> Scheduler<'store> {
         statuses: &mut BTreeMap<StepId, NodeStatus>,
         outcomes: &mut BTreeMap<StepId, StepExecutionOutcome>,
     ) -> Result<(), SchedulerError> {
+        let outcome_name = outcome_name(&outcome);
         if let StepExecutionOutcome::InfraFailedWithReason { reason } = &outcome {
             self.store
                 .record_error(Some(id.as_str()), &reason.code, &reason.message)?;
@@ -337,6 +378,16 @@ impl<'store> Scheduler<'store> {
         self.store.transition(id, outcome_state(&outcome))?;
         statuses.insert(id.clone(), NodeStatus::Terminal);
         outcomes.insert(id.clone(), outcome);
+        if let Some(progress) = &self.progress {
+            progress.emit(
+                if outcome_name == "succeeded" {
+                    ProgressLevel::Info
+                } else {
+                    ProgressLevel::Error
+                },
+                format!("Step completed: {}; outcome={outcome_name}", id.as_str()),
+            );
+        }
         Ok(())
     }
 
@@ -371,7 +422,13 @@ impl<'store> Scheduler<'store> {
         self.store.transition_many(&transitions)?;
         for id in cancelled_ids {
             statuses.insert(id.clone(), NodeStatus::Terminal);
-            outcomes.insert(id, StepExecutionOutcome::Cancelled);
+            outcomes.insert(id.clone(), StepExecutionOutcome::Cancelled);
+            if let Some(progress) = &self.progress {
+                progress.emit(
+                    ProgressLevel::Error,
+                    format!("Step cancelled: {}", id.as_str()),
+                );
+            }
         }
         Ok(())
     }
@@ -478,6 +535,7 @@ fn execute_with_retry<'a>(
     executor: &'a dyn StepExecutor,
     node: &'a PlanNode,
     cancellation: CancellationToken,
+    progress: Option<ProgressReporter>,
 ) -> ExecutionFuture<'a> {
     Box::pin(async move {
         let retries = match node.payload() {
@@ -489,8 +547,43 @@ fn execute_with_retry<'a>(
         let mut attempt = 0;
         loop {
             attempt += 1;
+            if let Some(progress) = &progress {
+                progress.emit(
+                    ProgressLevel::Info,
+                    format!(
+                        "Attempt started: {}; attempt={}/{}",
+                        node.id().as_str(),
+                        attempt,
+                        retries + 1
+                    ),
+                );
+            }
             let started = std::time::Instant::now();
-            let outcome = executor.execute(node, cancellation.clone()).await;
+            let outcome = if let Some(progress) = &progress {
+                let execution = executor.execute(node, cancellation.clone());
+                tokio::pin!(execution);
+                let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(60));
+                heartbeat.tick().await;
+                loop {
+                    tokio::select! {
+                        outcome = &mut execution => break outcome,
+                        _ = heartbeat.tick() => progress.emit(ProgressLevel::Info, format!("Step running: {}; attempt={}; elapsed={}", node.id().as_str(), attempt, format_duration(started.elapsed()))),
+                    }
+                }
+            } else {
+                executor.execute(node, cancellation.clone()).await
+            };
+            if let Some(progress) = &progress {
+                progress.emit(
+                    ProgressLevel::Info,
+                    format!(
+                        "Attempt completed: {}; attempt={}; outcome={}",
+                        node.id().as_str(),
+                        attempt,
+                        outcome_name(&outcome)
+                    ),
+                );
+            }
             attempts.push(AttemptObservation {
                 attempt,
                 outcome: outcome_name(&outcome).to_owned(),
@@ -504,6 +597,17 @@ fn execute_with_retry<'a>(
                 return ExecutionResult { outcome, attempts };
             }
             retries_left -= 1;
+            if let Some(progress) = &progress {
+                progress.emit(
+                    ProgressLevel::Info,
+                    format!(
+                        "Retry scheduled: {}; next-attempt={}/{}; reason=test-failed",
+                        node.id().as_str(),
+                        attempt + 1,
+                        retries + 1
+                    ),
+                );
+            }
             if cancellation.is_cancelled() {
                 return ExecutionResult {
                     outcome: StepExecutionOutcome::Cancelled,
@@ -537,6 +641,7 @@ async fn execute_with_retry_store(
     store: &mut RunStore,
     node: &PlanNode,
     cancellation: CancellationToken,
+    progress: Option<ProgressReporter>,
 ) -> StepExecutionOutcome {
     let retries = match node.payload() {
         StepPayload::BuiltIn { kind, retry, .. } if kind.is_test() => *retry,
@@ -546,8 +651,44 @@ async fn execute_with_retry_store(
     let mut attempt = 0;
     loop {
         attempt += 1;
+        if let Some(progress) = &progress {
+            progress.emit(
+                ProgressLevel::Info,
+                format!(
+                    "Attempt started: {}; attempt={}/{}",
+                    node.id().as_str(),
+                    attempt,
+                    retries + 1
+                ),
+            );
+        }
         let started = std::time::Instant::now();
-        let outcome = executor.execute(store, node, cancellation.clone()).await;
+        let outcome = if let Some(progress) = &progress {
+            let started = std::time::Instant::now();
+            let execution = executor.execute(store, node, cancellation.clone());
+            tokio::pin!(execution);
+            let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(60));
+            heartbeat.tick().await;
+            loop {
+                tokio::select! {
+                    outcome = &mut execution => break outcome,
+                    _ = heartbeat.tick() => progress.emit(ProgressLevel::Info, format!("Step running: {}; attempt={attempt}; elapsed={}", node.id().as_str(), format_duration(started.elapsed()))),
+                }
+            }
+        } else {
+            executor.execute(store, node, cancellation.clone()).await
+        };
+        if let Some(progress) = &progress {
+            progress.emit(
+                ProgressLevel::Info,
+                format!(
+                    "Attempt completed: {}; attempt={}; outcome={}",
+                    node.id().as_str(),
+                    attempt,
+                    outcome_name(&outcome)
+                ),
+            );
+        }
         if let StepExecutionOutcome::InfraFailedWithReason { reason } = &outcome {
             if store
                 .record_attempt_reason(node.id().as_str(), &reason.code, &reason.message)
@@ -571,6 +712,17 @@ async fn execute_with_retry_store(
             return outcome;
         }
         retries_left -= 1;
+        if let Some(progress) = &progress {
+            progress.emit(
+                ProgressLevel::Info,
+                format!(
+                    "Retry scheduled: {}; next-attempt={}/{}; reason=test-failed",
+                    node.id().as_str(),
+                    attempt + 1,
+                    retries + 1
+                ),
+            );
+        }
         if cancellation.is_cancelled() {
             return StepExecutionOutcome::Cancelled;
         }
