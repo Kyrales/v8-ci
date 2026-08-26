@@ -55,9 +55,10 @@ Designer-копию один раз. Затем проверяются разн�
 cargo test --locked --features live-1c --test live_file_acceptance -- --nocapture --test-threads=1
 ```
 
-2026-08-24 Docker preflight, двойной EDT acceptance и Designer acceptance прошли. External Steps
-10–12 — opt-in SPPR config, server validation и миграция/переключение entrypoints — требуют
-отдельной авторизации; SPPR/server нельзя менять автоматически.
+2026-08-24 Docker preflight, двойной EDT acceptance и Designer acceptance прошли. SPPR config и
+file migration evidence закрыты в Step 10; server acceptance закрыт 2026-08-26 в Step 11.
+Остался Step 12: переключение SPPR entrypoints требует отдельной авторизации и не выполняется
+автоматически.
 
 Для EDT image обязательны исполняемый `1cedtcli` **и** доступный ему JRE/JDK. Проверяйте оба
 до acceptance: `1cedtcli --help` не должен сообщать `No Java virtual machine was found`.

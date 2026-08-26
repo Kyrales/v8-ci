@@ -4,8 +4,8 @@ mod envelope;
 
 pub use compat::{classify, CommandOutcome, RunnerCommand, UnsupportedContract};
 pub use effective::{
-    AssignedCredentials, AssignedInfobase, EffectiveConfigBuilder, EffectiveConfigError,
-    EffectiveConfigGuard,
+    AssignedCredentials, AssignedDbms, AssignedInfobase, EffectiveConfigBuilder,
+    EffectiveConfigError, EffectiveConfigGuard,
 };
 
 use crate::config::RedactionSet;
@@ -131,10 +131,26 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
         &mut self,
         step: &str,
         config: EffectiveConfigGuard,
+        disable_hardware_licenses: bool,
         cancellation: CancellationToken,
     ) -> Result<CommandOutcome, RunnerClientError> {
-        self.invoke(step, config, RunnerCommand::TestVa, &[], None, cancellation)
-            .await
+        let mut args = vec![OsString::from("test"), OsString::from("--no-build")];
+        if disable_hardware_licenses {
+            args.extend([
+                OsString::from("--raw-key"),
+                OsString::from("/UseHwLicenses-"),
+            ]);
+        }
+        args.push(OsString::from("va"));
+        self.invoke_exact(
+            step,
+            config,
+            RunnerCommand::TestVa,
+            &args,
+            None,
+            cancellation,
+        )
+        .await
     }
 
     pub async fn make(
@@ -157,6 +173,25 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
         preserve_output: Option<&Path>,
         cancellation: CancellationToken,
     ) -> Result<CommandOutcome, RunnerClientError> {
+        let mut args = command
+            .argv()
+            .iter()
+            .map(OsString::from)
+            .collect::<Vec<_>>();
+        args.extend_from_slice(extra_args);
+        self.invoke_exact(step, config, command, &args, preserve_output, cancellation)
+            .await
+    }
+
+    async fn invoke_exact(
+        &mut self,
+        step: &str,
+        config: EffectiveConfigGuard,
+        command: RunnerCommand,
+        command_args: &[OsString],
+        preserve_output: Option<&Path>,
+        cancellation: CancellationToken,
+    ) -> Result<CommandOutcome, RunnerClientError> {
         let execution_id = ExecutionId::new(step, 0);
         let diagnostic_step = step.to_owned();
         self.publish_effective_connection(&diagnostic_step, config.path())?;
@@ -167,8 +202,7 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
             OsString::from("--json-message"),
             OsString::from("--no-color"),
         ];
-        args.extend(command.argv().iter().map(OsString::from));
-        args.extend_from_slice(extra_args);
+        args.extend_from_slice(command_args);
         let diagnostic_argv = args
             .iter()
             .map(|arg| self.redactions.redact(&arg.to_string_lossy()))

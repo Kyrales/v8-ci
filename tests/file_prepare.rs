@@ -248,7 +248,7 @@ fn designer_restore_is_sensitive_and_uses_direct_argv() {
     assert_eq!(
         command.args(),
         [
-            "/DESIGNER",
+            "DESIGNER",
             "/F",
             "/run/staging/prepare",
             "/RestoreIB",

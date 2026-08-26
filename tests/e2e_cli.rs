@@ -1078,7 +1078,7 @@ fn public_run_composes_server_provider_with_rac_and_designer_ports() {
     }
     for call in trace
         .lines()
-        .filter(|call| !call.contains("/DESIGNER") && !call.starts_with("cluster list"))
+        .filter(|call| !call.contains("DESIGNER") && !call.starts_with("cluster list"))
     {
         assert!(
             call.contains("--cluster-user cluster-admin --cluster-pwd cluster-secret"),
@@ -1087,7 +1087,7 @@ fn public_run_composes_server_provider_with_rac_and_designer_ports() {
     }
     for call in trace
         .lines()
-        .filter(|call| call.contains("/DESIGNER") && call.contains("/DumpIB"))
+        .filter(|call| call.contains("DESIGNER") && call.contains("/DumpIB"))
     {
         assert!(
             call.contains("/N Admin /P infobase-secret"),
@@ -1097,9 +1097,22 @@ fn public_run_composes_server_provider_with_rac_and_designer_ports() {
     assert!(trace.lines().any(|call| {
         call.contains("/RestoreIB") && call.contains("/N Admin /P infobase-secret")
     }));
+    assert!(trace.contains("DESIGNER /S cluster.example\\ci_prepare"));
     assert!(trace
         .lines()
         .any(|call| call.contains("/RestoreIB") && !call.contains("/N")));
+    let permission_code = trace
+        .lines()
+        .find(|call| call.contains("--sessions-deny=on"))
+        .and_then(|call| {
+            call.split_whitespace()
+                .find_map(|arg| arg.strip_prefix("--permission-code="))
+        })
+        .expect("RAC session barrier permission code");
+    assert!(trace
+        .lines()
+        .filter(|call| call.contains("DESIGNER"))
+        .all(|call| call.contains(&format!("/UC {permission_code}"))));
     let run_record = fs::read_to_string(single_run_root(&temp).join("run.json")).unwrap();
     assert!(!run_record.contains("cluster-secret"));
     assert!(!run_record.contains("infobase-secret"));
@@ -1182,10 +1195,13 @@ fn docker_server_validation_and_restore_use_executor_paths_and_authenticated_rac
 
     let trace = fs::read_to_string(temp.path().join("docker-calls.log")).unwrap();
     assert!(trace.contains("--workdir /workspace"));
+    assert!(trace.contains("1cv8 DESIGNER /S cluster.example\\ci_prepare"));
+    assert!(!trace.contains("1cv8 /DESIGNER /S"));
     assert!(trace.contains("rac cluster list cluster.example:1545"));
     assert!(trace.contains("rac infobase summary list"));
     assert!(trace.contains("--cluster-user cluster-admin --cluster-pwd cluster-secret"));
     assert!(trace.contains("/RestoreIB /workspace/seed.dt"));
+    assert!(trace.contains("/Out /dev/stderr"));
     assert!(trace.contains("/DumpIB /v8-ci-run/"));
     assert!(!fs::read_to_string(single_run_root(&temp).join("run.json"))
         .unwrap()

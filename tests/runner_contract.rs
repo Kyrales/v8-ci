@@ -16,7 +16,7 @@ use v8_ci::process::{
 };
 use v8_ci::run_store::RunStore;
 use v8_ci::runner::{
-    classify, AssignedInfobase, CommandOutcome, EffectiveConfigBuilder, RunnerClient,
+    classify, AssignedDbms, AssignedInfobase, CommandOutcome, EffectiveConfigBuilder, RunnerClient,
     RunnerClientError, RunnerCommand, UnsupportedContract,
 };
 
@@ -179,6 +179,12 @@ fn effective_config_rewrites_assignment_and_guard_deletes_private_file() {
             AssignedInfobase::Server {
                 connection: "Srvr=cluster;Ref=assigned".to_owned(),
                 database_name: "assigned_db".to_owned(),
+                dbms: AssignedDbms {
+                    kind: "PostgreSQL".to_owned(),
+                    server: "postgresql".to_owned(),
+                    user: "pg1cv8".to_owned(),
+                    password: SecretString::new("db-secret"),
+                },
             },
         )
         .build_with_mapper(|path: &Path| {
@@ -191,7 +197,11 @@ fn effective_config_rewrites_assignment_and_guard_deletes_private_file() {
         let yaml: serde_yaml::Value =
             serde_yaml::from_slice(&fs::read(guard.path()).expect("effective yaml")).expect("yaml");
         assert_eq!(yaml["infobase"]["connection"], "Srvr=cluster;Ref=assigned");
+        assert_eq!(yaml["infobase"]["dbms"]["kind"], "PostgreSQL");
+        assert_eq!(yaml["infobase"]["dbms"]["server"], "postgresql");
         assert_eq!(yaml["infobase"]["dbms"]["name"], "assigned_db");
+        assert_eq!(yaml["infobase"]["dbms"]["user"], "pg1cv8");
+        assert_eq!(yaml["infobase"]["dbms"]["password"], "db-secret");
         assert_eq!(yaml["workPath"], "/mapped/prepare");
         assert_eq!(yaml["infobase"]["password"], "local-secret");
         assert_eq!(yaml["tools"]["va"]["epf_path"], "/mapped/va.epf");
@@ -226,6 +236,63 @@ fn effective_config_rewrites_assignment_and_guard_deletes_private_file() {
 }
 
 #[test]
+fn server_va_uses_a_private_params_copy_with_hardware_license_search_disabled() {
+    let temp = tempdir().expect("temp dir");
+    let project = temp.path().join("project");
+    let step_root = temp.path().join("run/steps/va/attempt-1");
+    fs::create_dir_all(project.join("tools")).expect("tools");
+    fs::create_dir_all(&step_root).expect("step root");
+    fs::write(
+        project.join("v8project.yaml"),
+        "basePath: .\nworkPath: old\ninfobase:\n  connection: File=old\ntests:\n  va:\n    params_path: tools/VAParams.json\n",
+    )
+    .expect("config");
+    let original = serde_json::json!({
+        "КлиентТестирования": {
+            "ДополнительныеПараметрыЗапускаКлиентаТестирования": ""
+        }
+    });
+    fs::write(
+        project.join("tools/VAParams.json"),
+        serde_json::to_vec(&original).expect("params"),
+    )
+    .expect("params");
+
+    let guard = EffectiveConfigBuilder::for_step(
+        project.join("v8project.yaml"),
+        &step_root,
+        AssignedInfobase::Server {
+            connection: "Srvr=cluster;Ref=assigned".to_owned(),
+            database_name: "assigned".to_owned(),
+            dbms: assigned_dbms(),
+        },
+    )
+    .with_server_va_licenses_disabled()
+    .build_with_mapper(|path| Utf8PathBuf::from_path_buf(path.to_path_buf()).ok())
+    .expect("server VA config");
+
+    let yaml: serde_yaml::Value =
+        serde_yaml::from_slice(&fs::read(guard.path()).expect("effective yaml")).expect("yaml");
+    let params_path = PathBuf::from(
+        yaml["tests"]["va"]["params_path"]
+            .as_str()
+            .expect("private params path"),
+    );
+    assert!(params_path.starts_with(step_root.join("private")));
+    let params: serde_json::Value =
+        serde_json::from_slice(&fs::read(params_path).expect("private params")).expect("json");
+    assert_eq!(
+        params["КлиентТестирования"]["ДополнительныеПараметрыЗапускаКлиентаТестирования"],
+        "/UseHwLicenses-"
+    );
+    let unchanged: serde_json::Value = serde_json::from_slice(
+        &fs::read(project.join("tools/VAParams.json")).expect("original params"),
+    )
+    .expect("json");
+    assert_eq!(unchanged, original);
+}
+
+#[test]
 fn docker_effective_config_drops_an_unmappable_host_edt_override() {
     let temp = tempdir().expect("temp dir");
     let step_root = temp.path().join("run/steps/prepare");
@@ -237,6 +304,7 @@ fn docker_effective_config_drops_an_unmappable_host_edt_override() {
         AssignedInfobase::Server {
             connection: "Srvr=cluster;Ref=assigned".to_owned(),
             database_name: "assigned_db".to_owned(),
+            dbms: assigned_dbms(),
         },
     )
     .build_with_mapper(|path| {
@@ -393,6 +461,47 @@ async fn client_uses_direct_argv_and_publishes_redacted_hashed_diagnostics() {
     assert!(!fs::read_to_string(store.root().join("run.json"))
         .expect("record")
         .contains("effective.yaml"));
+}
+
+#[tokio::test]
+async fn server_va_disables_hardware_license_search_for_test_manager() {
+    let temp = tempdir().expect("temp dir");
+    let project = temp.path().join("project");
+    fs::create_dir_all(&project).expect("project");
+    fs::write(project.join("v8project.yaml"), "basePath: .\n").expect("primary");
+    let runner = temp.path().join("v8-runner.exe");
+    fs::write(&runner, []).expect("runner");
+    let mut store = RunStore::create(temp.path(), RedactionSet::default()).expect("run store");
+    let port = RecordingPort::new([
+        Ok(process_output(
+            0,
+            String::from_utf8(load("version-ok.json")).expect("version fixture"),
+            "",
+        )),
+        Ok(process_output(
+            0,
+            String::from_utf8(load("test-ok.json")).expect("test fixture"),
+            "",
+        )),
+    ]);
+    let context = local_context(&port, &project, store.root(), &runner).await;
+    let config = effective(&project, store.root().join("steps/va"));
+
+    let outcome = RunnerClient::new(&context, &mut store, RedactionSet::default())
+        .test_va("va", config, true, CancellationToken::new())
+        .await
+        .expect("server VA");
+
+    assert_eq!(outcome, CommandOutcome::Succeeded);
+    let args = port.requests()[1]
+        .args
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        &args[4..],
+        ["test", "--no-build", "--raw-key", "/UseHwLicenses-", "va"]
+    );
 }
 
 #[tokio::test]
@@ -595,6 +704,7 @@ fn effective(project: &Path, step_root: PathBuf) -> v8_ci::runner::EffectiveConf
         AssignedInfobase::Server {
             connection: "Srvr=cluster;Ref=assigned".to_owned(),
             database_name: "assigned".to_owned(),
+            dbms: assigned_dbms(),
         },
     )
     .build_with_mapper(|path| Utf8PathBuf::from_path_buf(path.to_path_buf()).ok())
@@ -609,6 +719,15 @@ fn yaml_at<'a>(mut value: &'a serde_yaml::Value, keys: &[&str]) -> &'a serde_yam
         };
     }
     value
+}
+
+fn assigned_dbms() -> AssignedDbms {
+    AssignedDbms {
+        kind: "PostgreSQL".to_owned(),
+        server: "postgresql".to_owned(),
+        user: "pg1cv8".to_owned(),
+        password: SecretString::new("db-secret"),
+    }
 }
 
 fn identity(version: &str) -> RunnerIdentity {
