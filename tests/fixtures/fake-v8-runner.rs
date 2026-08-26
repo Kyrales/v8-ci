@@ -72,6 +72,19 @@ fn main() {
             std::fs::write(&args[position + 1], "<testsuites/>").expect("write junit");
         }
         let yaxunit = args.iter().any(|arg| arg == "yaxunit");
+        if args.iter().any(|arg| arg == "va") {
+            let effective = args
+                .iter()
+                .position(|arg| arg == "--config")
+                .map(|position| std::path::Path::new(&args[position + 1]))
+                .expect("VA effective config");
+            let allure = effective
+                .parent()
+                .expect("effective config parent")
+                .join("build/out/allure/bdd");
+            std::fs::create_dir_all(&allure).expect("create VA Allure output");
+            std::fs::write(allure.join("va-result.json"), b"{}").expect("write VA Allure result");
+        }
         if SCENARIO == "partial" && yaxunit {
             println!("{{\"ok\":false,\"command\":\"test\",\"duration_ms\":1,\"data\":{{\"ok\":false,\"target\":\"all\",\"mode\":\"compact\",\"error_kind\":\"test_failures\",\"diagnostics\":[\"tests failed\"],\"retained_paths\":null,\"report\":null,\"execution\":{{\"status\":\"failed\",\"errors\":[{{\"code\":\"test_failures\",\"message\":\"tests failed\",\"details\":[],\"artifact\":null,\"retryable\":false}}],\"diagnostics\":[],\"payload\":null}}}},\"warnings\":[],\"steps\":[],\"error\":{{\"code\":\"test_failures\",\"kind\":\"test\",\"message\":\"tests failed\"}}}}");
             std::process::exit(1);

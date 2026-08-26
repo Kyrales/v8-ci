@@ -592,6 +592,16 @@ fn successful_run_prints_its_run_id_as_json() {
 #[test]
 fn partial_test_failure_continues_to_va_and_exits_one() {
     let (temp, config) = minimal_config();
+    fs::write(
+        temp.path().join("VAParams.json"),
+        r#"{"ОтчетAllure":{"КаталогВыгрузкиAllure":"outside","КаталогВыгрузкиAllureБазовый":"outside"}}"#,
+    )
+    .expect("VA params fixture");
+    fs::write(
+        temp.path().join("v8project.yaml"),
+        "basePath: .\nworkPath: build\ninfobase:\n  connection: File=placeholder\ntests:\n  va:\n    params_path: VAParams.json\n",
+    )
+    .expect("v8project fixture");
     write_pipeline(
         &config,
         true,
@@ -651,6 +661,58 @@ fn public_run_routes_tests_through_runner_client_and_persists_its_contract() {
     assert_eq!(effective["password_present"], false);
     let trace = fs::read_to_string(temp.path().join("runner-calls.log")).unwrap();
     assert!(trace.contains("effective-user-admin=true;effective-password=false"));
+}
+
+#[test]
+fn public_pipeline_publishes_va_allure_and_removes_private_output() {
+    let (temp, config) = minimal_config();
+    let root = temp.path().to_string_lossy().replace('\\', "/");
+    fs::write(
+        temp.path().join("VAParams.json"),
+        r#"{"ДелатьОтчетВФорматеАллюр":true,"ОтчетAllure":{"КаталогВыгрузкиAllure":"outside","КаталогВыгрузкиAllureБазовый":"outside"}}"#,
+    )
+    .expect("VA params fixture");
+    fs::write(
+        temp.path().join("v8project.yaml"),
+        "basePath: .\nworkPath: build\ninfobase:\n  connection: File=placeholder\ntests:\n  va:\n    params_path: VAParams.json\n",
+    )
+    .expect("v8project fixture");
+    fs::write(
+        &config,
+        format!(
+            "version: 1\ndefault_pipeline: ci\ninfobase:\n  type: file\n  seed: '{root}/seed.1CD'\n  user: Admin\nallure:\n  service_url: https://allure.example.invalid/\n  project_id: local\n  request_timeout: 1s\n  locks:\n    mode: local\n    root: '{root}/locks'\n    timeout: 1s\n  publish_mode: dry-run\npipelines:\n  ci:\n    - v8.prepare\n    - v8.test.yaxunit\n    - v8.test.va\n    - report.publish\n"
+        ),
+    )
+    .expect("pipeline fixture");
+    let policy = temp.path().join("policy.yaml");
+    fs::write(
+        &policy,
+        "trusted_endpoint_origins: [https://allure.example.invalid]\n",
+    )
+    .expect("policy fixture");
+    let runner = fake_runner(&temp, "success");
+
+    Command::cargo_bin("v8-ci")
+        .expect("v8-ci binary")
+        .env("V8_CI_RUNNER", runner)
+        .args([
+            "--config",
+            config.to_str().expect("UTF-8 config"),
+            "--policy",
+            policy.to_str().expect("UTF-8 policy"),
+            "run",
+        ])
+        .assert()
+        .success();
+
+    let run = single_run_root(&temp);
+    let record = fs::read_to_string(run.join("run.json")).expect("run record");
+    assert!(record.contains("va-result.json"), "VA artifact is absent");
+    let evidence = fs::read_to_string(run.join("results/evidence/allure-dry-run.json"))
+        .expect("Allure dry-run evidence");
+    assert!(evidence.contains("junit.xml"), "JUnit input is absent");
+    assert!(evidence.contains("va-result.json"), "VA input is absent");
+    assert!(!run.join("steps/v8-test-va/attempt-1/private").exists());
 }
 
 #[test]

@@ -92,6 +92,10 @@ session barrier, сначала проверьте `sessions-deny` через RA
 8. При dirty серверной базе привлеките владельца контура, не обходите lock.
 9. Для server Vanessa проверьте два уровня `/UseHwLicenses-`: raw key TestManager и private-копию
    VAParams для TestClient. Исходный VAParams должен остаться неизменным.
+10. Для любой Vanessa проверьте `steps/<va-id>/attempt-N/artifacts`: там должны быть top-level
+    Allure files, зарегистрированные в `run.json`. Успешная попытка не должна оставлять
+    `steps/<va-id>/attempt-N/private`; отсутствие Allure output классифицируется как
+    `test.artifact`.
 
 Для сравнения release artifacts не требуйте равенства бинарных CF без проверки содержимого:
 внутренние `configVersion` могут отличаться при сборке из чистой и seed-базы. Загрузите обе CF в

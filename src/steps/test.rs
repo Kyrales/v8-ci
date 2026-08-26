@@ -9,7 +9,9 @@ use crate::runner::{
 use crate::scheduler::{FailureReason, StepExecutionOutcome};
 use std::ffi::OsString;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+#[cfg(windows)]
+use std::os::windows::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -61,7 +63,6 @@ pub struct TestRequest<'prepared> {
     pub step: TestStep,
     pub prepared: &'prepared PreparedInfobase,
     pub primary_config: PathBuf,
-    pub allure_directory: Option<PathBuf>,
     pub credentials: Option<AssignedCredentials>,
     pub dbms: Option<AssignedDbms>,
 }
@@ -158,9 +159,12 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
         };
         let mut builder =
             EffectiveConfigBuilder::for_step(request.primary_config, &attempt_root, assigned);
-        if request.step == TestStep::Vanessa && matches!(materialized, PreparedInfobase::Server(_))
-        {
-            builder = builder.with_server_va_licenses_disabled();
+        if request.step == TestStep::Vanessa {
+            builder = if matches!(materialized, PreparedInfobase::Server(_)) {
+                builder.with_server_va_licenses_disabled()
+            } else {
+                builder.with_va_params()
+            };
         }
         if let Some(credentials) = request.credentials {
             builder = builder.with_credentials(credentials);
@@ -223,10 +227,7 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
         let mut failure = None;
         let artifacts = match request.step {
             TestStep::Yaxunit => publish_junit(store, &diagnostic_step, &junit),
-            TestStep::Vanessa => request.allure_directory.as_deref().map_or_else(
-                || Ok(Vec::new()),
-                |directory| publish_allure(store, &attempt_root, &diagnostic_step, directory),
-            ),
+            TestStep::Vanessa => publish_allure(store, &attempt_root, &diagnostic_step),
         };
         let artifacts = match artifacts {
             Ok(artifacts) => artifacts,
@@ -342,21 +343,17 @@ fn publish_allure(
     store: &mut RunStore,
     attempt_root: &Path,
     destination_root: &str,
-    source: &Path,
 ) -> Result<Vec<ArtifactMetadata>, &'static str> {
+    let private = attempt_root.join("private");
+    let source = private.join("build/out/allure/bdd");
     let source = source
         .canonicalize()
         .map_err(|_| "allure artifact root is missing")?;
     let attempt = attempt_root
         .canonicalize()
         .map_err(|_| "test attempt root is missing")?;
-    if !source.starts_with(&attempt)
-        || source
-            .strip_prefix(&attempt)
-            .map_err(|_| "allure artifact root escapes test attempt")?
-            .components()
-            .any(|component| component == Component::Normal("private".as_ref()))
-    {
+    let expected = attempt.join("private/build/out/allure/bdd");
+    if source != expected {
         return Err("allure artifact root is unsafe or outside test attempt");
     }
     let mut entries = fs::read_dir(&source)
@@ -364,23 +361,73 @@ fn publish_allure(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| "failed to enumerate allure artifacts")?;
     entries.sort_by_key(|entry| entry.file_name());
-    let mut artifacts = Vec::new();
-    for entry in entries {
-        let path = entry.path();
-        if !regular_nofollow(&path) {
-            return Err("allure artifact is not a safe regular file");
-        }
-        let name = entry.file_name();
-        let name = name.to_str().ok_or("allure artifact name is not UTF-8")?;
-        artifacts.push(publish_copy(store, &path, destination_root, name)?);
+    if entries.is_empty() {
+        return Err("allure artifact root contains no files");
     }
+    let entries = entries
+        .into_iter()
+        .map(|entry| {
+            let path = entry.path();
+            if !regular_nofollow(&path) {
+                return Err("allure artifact is not a safe regular file");
+            }
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| "allure artifact name is not UTF-8")?;
+            Ok((path, name))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut artifacts = Vec::new();
+    for (path, name) in entries {
+        artifacts.push(publish_copy(store, &path, destination_root, &name)?);
+    }
+    fs::remove_dir_all(private).map_err(|_| "failed to clean private Vanessa output")?;
     Ok(artifacts)
 }
 
 fn regular_nofollow(path: &Path) -> bool {
     fs::symlink_metadata(path)
-        .map(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
+        .map(|metadata| {
+            metadata.is_file() && !metadata.file_type().is_symlink() && !windows_reparse(&metadata)
+        })
         .unwrap_or(false)
+}
+
+#[cfg(windows)]
+fn windows_reparse(metadata: &fs::Metadata) -> bool {
+    metadata.file_attributes() & 0x400 != 0
+}
+
+#[cfg(not(windows))]
+fn windows_reparse(_: &fs::Metadata) -> bool {
+    false
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::{regular_nofollow, windows_reparse};
+    use std::fs;
+    use std::process::Command;
+
+    #[test]
+    fn windows_reparse_attribute_is_rejected() {
+        let temp = tempfile::tempdir().expect("temp");
+        let target = temp.path().join("target");
+        let junction = temp.path().join("junction");
+        fs::create_dir(&target).expect("target");
+        let status = Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&target)
+            .status()
+            .expect("create junction");
+        assert!(status.success());
+
+        let metadata = fs::symlink_metadata(&junction).expect("junction metadata");
+        assert!(windows_reparse(&metadata));
+        assert!(!regular_nofollow(&junction));
+    }
 }
 
 fn publish_copy(

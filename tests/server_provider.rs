@@ -624,7 +624,6 @@ async fn common_test_executor_runs_yaxunit_on_a_prepared_server_infobase() {
                 step: TestStep::Yaxunit,
                 prepared: &prepared,
                 primary_config: project.join("v8project.yaml"),
-                allure_directory: None,
                 credentials: None,
                 dbms: Some(v8_ci::runner::AssignedDbms {
                     kind: "PostgreSQL".to_owned(),
