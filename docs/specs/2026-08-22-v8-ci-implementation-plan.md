@@ -1083,7 +1083,22 @@ Expected: три Ref проверены, restore/dump/quiescence проходя�
 
 Scoped `sol high` review 2026-08-26 выполнен. Исправлены оба важных замечания: Windows reparse attribute теперь отклоняется явно, а полный набор путей и UTF-8 имён валидируется до первой публикации, поэтому unsafe entry не оставляет частичный artifact journal. Также уточнена typed-диагностика неверной формы VAParams. Windows reparse regression прошёл mutation-check; Unix non-UTF-8 regression добавлен под `cfg(unix)`.
 
-- [x] **Step 13: Commit v8-ci; SPPR commit — только opt-in external gate**
+- [ ] **Step 13: Провести приёмочное тестирование после переключения SPPR на GitFlic**
+
+Этот gate выполняется именно на уже переключённых GitFlic entrypoints, а не локальным запуском и не старым wrapper. Один pipeline на актуальном commit обязан пройти всю последовательность `test_ci → test v8-ci → allure generate`. Проверить и сохранить в migration evidence:
+
+- portable `v8-ci` скачан из закреплённого private GitHub release, SHA-256 совпал, `validate` и `plan ci` успешны;
+- `run ci` использовал настроенный file/server profile и завершил prepare, YAxUnit и Vanessa Automation без infrastructure failure;
+- `run.json` имеет terminal states и зарегистрированные artifacts; exporter передал в `build/allure-input` результаты YAxUnit и VA, diagnostics и job metrics;
+- job `allure generate` принял новый bundle и сформировал отчёт; статусы тестов и число результатов сопоставлены с migration evidence;
+- после job отсутствуют owned run-контейнеры и database payloads; выделенные server-базы остаются пригодны для следующего запуска; execution image не удаляется;
+- скачаны и проверены GitFlic artifacts, записаны pipeline/job IDs, commit, release version и выявленные/исправленные причины сбоев.
+
+При любом `WARNING`/`FAILED` Step остаётся открытым даже при `allow_failure: true`. После исправления запускать новый pipeline на новом commit; старый не считать доказательством. Rollback entrypoints сохранять до успешного закрытия этого gate.
+
+Текущий acceptance-run: GitFlic pipeline `#314`, SPPR commit `b9257d47`, portable release `v0.1.1-step12`; результат и проверка artifacts ещё не зафиксированы.
+
+- [x] **Step 14: Commit v8-ci; SPPR commit — только opt-in external gate**
 
 ```bash
 # v8-ci
@@ -1122,3 +1137,4 @@ git commit -m "ci: migrate SPPR pipelines to v8-ci"
 
 - [x] После clean-tree checks, server evidence, rollback notes и explicit user authorization выполнены server `validate --profile server`/`run --profile server ci`; restore остаётся opt-in external action.
 - [x] После документированной эквивалентности и отдельной explicit user authorization изменены SPPR entrypoints; покрытые функции переключены на v8-ci, rollback-функции сохранены.
+- [ ] После переключения актуальный GitFlic pipeline прошёл `test_ci → test v8-ci → allure generate`; его jobs, Allure bundle, diagnostics, metrics, cleanup и повторная пригодность server-баз проверены по Step 13.
