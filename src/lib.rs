@@ -8,6 +8,7 @@ pub mod integrations;
 pub mod metrics;
 pub mod planner;
 pub mod process;
+pub mod progress;
 pub mod run_store;
 pub mod runner;
 pub mod scheduler;
@@ -21,6 +22,7 @@ use domain::AppExitCode;
 use executor::{ExecutorContext, ExecutorLayout};
 use planner::Planner;
 use process::{ProcessError, SystemProcessPort};
+use progress::{format_duration, ProgressLevel, ProgressReporter};
 use run_store::RunStore;
 use scheduler::Scheduler;
 use std::error::Error;
@@ -288,6 +290,15 @@ async fn run_pipeline(
         .and_then(|value| value.to_str())
         .unwrap_or("run")
         .to_owned();
+    let progress = ProgressReporter::stderr(config.redactions.clone());
+    let started = std::time::Instant::now();
+    progress.emit(
+        ProgressLevel::Info,
+        format!(
+            "Run started: {run_id}; profile={}",
+            config.selected_profile.as_deref().unwrap_or("default")
+        ),
+    );
     store
         .write_profile(config.selected_profile.as_deref())
         .map_err(|error| AppError::Unavailable(error.to_string()))?;
@@ -320,12 +331,20 @@ async fn run_pipeline(
                     "preflight.cancelled",
                     "pipeline cancellation requested during executor preflight",
                 );
+                progress.emit(
+                    ProgressLevel::Error,
+                    "Preflight failed: cancellation requested",
+                );
                 return Err(AppError::Cancelled(
                     "pipeline cancellation requested".to_owned(),
                 ));
             }
             Err(error) => {
                 let message = error.to_string();
+                progress.emit(
+                    ProgressLevel::Error,
+                    "Preflight failed: executor unavailable",
+                );
                 store
                     .record_error(None, "preflight.executor", &message)
                     .map_err(|audit| AppError::Unavailable(audit.to_string()))?;
@@ -339,6 +358,7 @@ async fn run_pipeline(
             composition::validate_runtime(config, &context, cancellation.clone()).await
         {
             let message = error.to_string();
+            progress.emit(ProgressLevel::Error, "Preflight failed: runtime validation");
             store
                 .record_error(None, "preflight.runtime", &message)
                 .map_err(|audit| AppError::Unavailable(audit.to_string()))?;
@@ -365,13 +385,14 @@ async fn run_pipeline(
                     return Err(AppError::Unavailable(message));
                 }
             };
-        let summary = match Scheduler::new(&mut store, cancellation)
+        let summary = match Scheduler::new_with_progress(&mut store, cancellation, progress.clone())
             .run_serial(&plan, &mut executor)
             .await
         {
             Ok(summary) => summary,
             Err(error) => {
                 let message = error.to_string();
+                progress.emit(ProgressLevel::Error, "Scheduler failed");
                 store
                     .record_error(None, "scheduler.run", &message)
                     .map_err(|audit| AppError::Unavailable(audit.to_string()))?;
@@ -380,6 +401,7 @@ async fn run_pipeline(
         };
         if let Err(error) = write_summary(&store, &summary) {
             let message = error.to_string();
+            progress.emit(ProgressLevel::Error, "Finalization failed: summary write");
             store
                 .record_error(None, "summary.write", &message)
                 .map_err(|audit| AppError::Unavailable(audit.to_string()))?;
@@ -389,7 +411,30 @@ async fn run_pipeline(
     }
     .await;
 
+    progress.emit(ProgressLevel::Info, "Finalization started");
     let completed = finish_pipeline(&mut store, result, keep_failed_infobase);
+    if completed.is_ok() {
+        progress.emit(ProgressLevel::Info, "Finalization completed");
+    } else {
+        progress.emit(ProgressLevel::Error, "Finalization failed");
+    }
+    let exit = completed
+        .as_ref()
+        .map_or_else(|error| error.exit_code(), |code| *code);
+    progress.emit(
+        if completed.is_ok() {
+            ProgressLevel::Info
+        } else {
+            ProgressLevel::Error
+        },
+        format!(
+            "Run completed: {run_id}; exit={}; duration={}",
+            serde_json::to_string(&exit)
+                .unwrap_or_else(|_| "infra".to_owned())
+                .trim_matches('"'),
+            format_duration(started.elapsed())
+        ),
+    );
     if let Ok(exit) = &completed {
         println!("{}", serde_json::json!({ "run_id": run_id, "exit": exit }));
     }

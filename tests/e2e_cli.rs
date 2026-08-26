@@ -565,6 +565,10 @@ fn successful_run_prints_its_run_id_as_json() {
         .expect("run pipeline");
 
     assert!(output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("[v8-ci] [INFO] Run started:"));
+    assert!(stderr.contains("[v8-ci] [INFO] Run completed:"));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("[v8-ci]"));
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).expect("run JSON output");
     assert_eq!(
         json["run_id"],
