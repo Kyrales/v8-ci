@@ -4,7 +4,7 @@ use crate::infobase::{InfobaseError, InfobaseProvider, PreparedInfobase};
 use crate::run_store::{ArtifactDestination, ArtifactMetadata, RunStore};
 use crate::runner::{
     AssignedCredentials, AssignedDbms, AssignedInfobase, CommandOutcome, EffectiveConfigBuilder,
-    RunnerClient,
+    RunnerClient, TestSummary,
 };
 use crate::scheduler::{FailureReason, StepExecutionOutcome};
 use std::ffi::OsString;
@@ -74,6 +74,7 @@ pub struct TestResult {
     pub attempt_root: PathBuf,
     pub artifacts: Vec<ArtifactMetadata>,
     pub materialized: Option<PreparedInfobase>,
+    pub summary: Option<TestSummary>,
 }
 
 pub struct TestStepExecutor<'provider, 'executor, 'context> {
@@ -151,6 +152,7 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
                 attempt_root,
                 artifacts: Vec::new(),
                 materialized: Some(materialized),
+                summary: None,
             };
         }
         let assigned = match assignment(&materialized, request.dbms) {
@@ -181,6 +183,7 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
                     attempt_root,
                     artifacts: Vec::new(),
                     materialized: Some(materialized),
+                    summary: None,
                 }
             }
         };
@@ -197,10 +200,10 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
                 format!("failed to create JUnit staging directory: {error}"),
             );
         }
-        let runner_outcome = {
+        let (runner_outcome, summary) = {
             let mut runner = RunnerClient::new(self.executor, store, self.redactions.clone())
                 .with_timeout(self.timeout);
-            match request.step {
+            let outcome = match request.step {
                 TestStep::Yaxunit => {
                     runner
                         .test_yaxunit(&diagnostic_step, config, &junit, cancellation)
@@ -216,7 +219,8 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
                         )
                         .await
                 }
-            }
+            };
+            (outcome, runner.test_summary())
         };
         let mut outcome = match runner_outcome {
             Ok(CommandOutcome::Succeeded) => TestOutcome::Succeeded,
@@ -249,6 +253,7 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
             attempt_root,
             artifacts,
             materialized: Some(materialized),
+            summary,
         }
     }
 }
@@ -261,6 +266,7 @@ impl TestResult {
             attempt_root,
             artifacts: Vec::new(),
             materialized: None,
+            summary: None,
         }
     }
 
@@ -271,6 +277,7 @@ impl TestResult {
             attempt_root,
             artifacts: Vec::new(),
             materialized: None,
+            summary: None,
         }
     }
 }

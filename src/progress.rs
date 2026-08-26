@@ -1,5 +1,5 @@
 use crate::config::RedactionSet;
-use chrono::{DateTime, Local, SecondsFormat};
+use chrono::{DateTime, FixedOffset, SecondsFormat, Utc};
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
 
@@ -11,6 +11,10 @@ pub fn format_duration(duration: std::time::Duration) -> String {
         (seconds / 60) % 60,
         seconds % 60
     )
+}
+
+pub fn moscow_time(timestamp: DateTime<Utc>) -> DateTime<FixedOffset> {
+    timestamp.with_timezone(&FixedOffset::east_opt(3 * 60 * 60).expect("valid Moscow offset"))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -57,7 +61,7 @@ impl ProgressReporter {
 
     pub fn emit(&self, level: ProgressLevel, message: impl AsRef<str>) {
         let message = self.redactions.redact(message.as_ref());
-        let timestamp = Local::now().fixed_offset();
+        let timestamp = moscow_time(Utc::now());
         let line = format_line(timestamp, level, &message);
         if let Ok(mut writer) = self.writer.lock() {
             let _ = writer.write_all(line.as_bytes());

@@ -2,6 +2,7 @@ use super::envelope::{
     BuildData, Envelope, ExecutionStatus, LaunchData, MakeData, TestData, TestErrorKind,
     VersionData,
 };
+use super::TestSummary;
 use crate::executor::{RunnerIdentity, SUPPORTED_RUNNER_VERSION};
 use crate::process::ProcessStatus;
 use semver::Version;
@@ -15,6 +16,19 @@ pub enum RunnerCommand {
     TestYaxunit,
     TestVa,
     Make,
+}
+
+pub(crate) fn test_summary(
+    command: RunnerCommand,
+    bytes: &[u8],
+) -> Result<Option<TestSummary>, UnsupportedContract> {
+    let envelope: Envelope<TestData> = parse(bytes, command)?;
+    let summary = envelope
+        .data
+        .report
+        .and_then(|report| report.get("summary").cloned())
+        .or(envelope.data.execution.metrics);
+    Ok(summary.and_then(|summary| serde_json::from_value(summary).ok()))
 }
 
 impl RunnerCommand {
@@ -357,5 +371,25 @@ fn envelope_error(command: RunnerCommand, message: impl Into<String>) -> Unsuppo
     UnsupportedContract::Envelope {
         command: command.envelope_name(),
         message: message.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn extracts_structured_test_summary() {
+        let bytes = br#"{"ok":true,"command":"test","duration_ms":20,"data":{"ok":true,"target":"all","mode":"compact","error_kind":null,"diagnostics":[],"retained_paths":null,"report":{"summary":{"total":148,"passed":144,"failed":0,"skipped":4,"errors":0}},"execution":{"status":"succeeded","errors":[],"diagnostics":[],"payload":null}},"warnings":[],"steps":[]}"#;
+        let summary = super::test_summary(super::RunnerCommand::TestYaxunit, bytes).unwrap();
+        assert_eq!(
+            summary.unwrap().to_string(),
+            "total=148; passed=144; failed=0; errors=0; skipped=4"
+        );
+    }
+
+    #[test]
+    fn ignores_missing_or_unknown_test_summary() {
+        let bytes = br#"{"ok":true,"command":"test","duration_ms":20,"data":{"ok":true,"target":"all","mode":"compact","error_kind":null,"diagnostics":[],"retained_paths":null,"report":{},"execution":{"status":"succeeded","errors":[],"diagnostics":[],"payload":null,"metrics":{"duration_ms":20}}},"warnings":[],"steps":[]}"#;
+        let summary = super::test_summary(super::RunnerCommand::TestVa, bytes).unwrap();
+        assert_eq!(summary, None);
     }
 }

@@ -83,6 +83,10 @@ pub trait StoreStepExecutor: Send {
     ) -> RetryQuiescence {
         RetryQuiescence::Clean
     }
+
+    fn take_progress_message(&mut self) -> Option<String> {
+        None
+    }
 }
 
 pub struct Scheduler<'store> {
@@ -678,6 +682,9 @@ async fn execute_with_retry_store(
         } else {
             executor.execute(store, node, cancellation.clone()).await
         };
+        if let (Some(progress), Some(message)) = (&progress, executor.take_progress_message()) {
+            progress.emit(ProgressLevel::Info, message);
+        }
         if let Some(progress) = &progress {
             progress.emit(
                 ProgressLevel::Info,

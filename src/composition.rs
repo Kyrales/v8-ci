@@ -49,6 +49,7 @@ pub(crate) struct PipelineStepExecutor<'config, 'executor, 'context> {
     attempts: BTreeMap<String, u32>,
     test_artifacts: Vec<ArtifactMetadata>,
     cf_artifact: Option<CfArtifact>,
+    progress_message: Option<String>,
 }
 
 impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'context> {
@@ -110,6 +111,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             attempts: BTreeMap::new(),
             test_artifacts: Vec::new(),
             cf_artifact: None,
+            progress_message: None,
         })
     }
 
@@ -216,6 +218,9 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             cancellation,
         )
         .await;
+        self.progress_message = result
+            .summary
+            .map(|summary| format!("Test summary: {id}; {summary}"));
         self.test_artifacts.extend(result.artifacts.iter().cloned());
         if let Some(materialized) = result.materialized {
             self.materialized.push(materialized);
@@ -447,6 +452,7 @@ impl StoreStepExecutor for PipelineStepExecutor<'_, '_, '_> {
         node: &PlanNode,
         cancellation: CancellationToken,
     ) -> StepExecutionOutcome {
+        self.progress_message = None;
         if cancellation.is_cancelled() {
             return StepExecutionOutcome::Cancelled;
         }
@@ -503,6 +509,10 @@ impl StoreStepExecutor for PipelineStepExecutor<'_, '_, '_> {
                 StepKind::NotifySend => self.notify(store, cancellation).await,
             },
         }
+    }
+
+    fn take_progress_message(&mut self) -> Option<String> {
+        self.progress_message.take()
     }
 }
 

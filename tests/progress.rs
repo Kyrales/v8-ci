@@ -1,6 +1,6 @@
-use chrono::DateTime;
+use chrono::{DateTime, Utc};
 use v8_ci::config::{RedactionSet, SecretString};
-use v8_ci::progress::{format_line, ProgressLevel};
+use v8_ci::progress::{format_line, moscow_time, ProgressLevel};
 
 #[test]
 fn formats_local_timestamp_with_millis_and_offset() {
@@ -9,6 +9,17 @@ fn formats_local_timestamp_with_millis_and_offset() {
     assert_eq!(
         line,
         "[2026-08-26T15:42:18.317+03:00] [v8-ci] [INFO] Step started: v8.prepare\n"
+    );
+}
+
+#[test]
+fn converts_utc_to_moscow_time() {
+    let timestamp = DateTime::parse_from_rfc3339("2026-08-26T14:20:16.470+00:00")
+        .unwrap()
+        .with_timezone(&Utc);
+    assert_eq!(
+        moscow_time(timestamp).to_rfc3339(),
+        "2026-08-26T17:20:16.470+03:00"
     );
 }
 

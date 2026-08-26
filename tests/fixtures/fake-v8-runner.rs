@@ -89,7 +89,12 @@ fn main() {
             println!("{{\"ok\":false,\"command\":\"test\",\"duration_ms\":1,\"data\":{{\"ok\":false,\"target\":\"all\",\"mode\":\"compact\",\"error_kind\":\"test_failures\",\"diagnostics\":[\"tests failed\"],\"retained_paths\":null,\"report\":null,\"execution\":{{\"status\":\"failed\",\"errors\":[{{\"code\":\"test_failures\",\"message\":\"tests failed\",\"details\":[],\"artifact\":null,\"retryable\":false}}],\"diagnostics\":[],\"payload\":null}}}},\"warnings\":[],\"steps\":[],\"error\":{{\"code\":\"test_failures\",\"kind\":\"test\",\"message\":\"tests failed\"}}}}");
             std::process::exit(1);
         }
-        println!("{{\"ok\":true,\"command\":\"test\",\"duration_ms\":1,\"data\":{{\"ok\":true,\"target\":\"all\",\"mode\":\"compact\",\"error_kind\":null,\"diagnostics\":[],\"retained_paths\":null,\"report\":null,\"execution\":{{\"status\":\"succeeded\",\"errors\":[],\"diagnostics\":[],\"payload\":null}}}},\"warnings\":[],\"steps\":[]}}");
+        let summary = if yaxunit {
+            "{\"total\":148,\"passed\":144,\"failed\":0,\"skipped\":4,\"errors\":0}"
+        } else {
+            "{\"total\":111,\"passed\":111,\"failed\":0,\"skipped\":0,\"errors\":0}"
+        };
+        println!("{{\"ok\":true,\"command\":\"test\",\"duration_ms\":1,\"data\":{{\"ok\":true,\"target\":\"all\",\"mode\":\"compact\",\"error_kind\":null,\"diagnostics\":[],\"retained_paths\":null,\"report\":{{\"summary\":{summary}}},\"execution\":{{\"status\":\"succeeded\",\"errors\":[],\"diagnostics\":[],\"payload\":null}}}},\"warnings\":[],\"steps\":[]}}");
         return;
     }
     if args.iter().any(|arg| arg == "make") {

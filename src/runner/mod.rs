@@ -22,6 +22,25 @@ use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+#[derive(Clone, Copy, Debug, serde::Deserialize, Eq, PartialEq)]
+pub struct TestSummary {
+    pub total: u32,
+    pub passed: u32,
+    pub failed: u32,
+    pub skipped: u32,
+    pub errors: u32,
+}
+
+impl std::fmt::Display for TestSummary {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "total={}; passed={}; failed={}; errors={}; skipped={}",
+            self.total, self.passed, self.failed, self.errors, self.skipped
+        )
+    }
+}
+
 async fn read_after_bind_mount(path: &Path) -> Option<Vec<u8>> {
     for attempt in 0..=80 {
         if let Ok(bytes) = fs::read(path) {
@@ -42,6 +61,7 @@ pub struct RunnerClient<'executor, 'context, 'store> {
     store: &'store mut RunStore,
     redactions: RedactionSet,
     timeout: Duration,
+    test_summary: Option<TestSummary>,
 }
 
 impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
@@ -55,7 +75,12 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
             store,
             redactions,
             timeout: Duration::from_secs(300),
+            test_summary: None,
         }
+    }
+
+    pub(crate) const fn test_summary(&self) -> Option<TestSummary> {
+        self.test_summary
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
@@ -236,6 +261,7 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
 
         match result {
             Ok(output) => {
+                self.test_summary = None;
                 let preserved = match preserve_output {
                     Some(path) => read_after_bind_mount(path).await,
                     None => None,
@@ -255,6 +281,11 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
                     );
                     match classified {
                         Ok(outcome) => {
+                            if matches!(command, RunnerCommand::TestYaxunit | RunnerCommand::TestVa)
+                            {
+                                self.test_summary =
+                                    compat::test_summary(command, output.stdout.text.as_bytes())?;
+                            }
                             self.publish_result(
                                 &diagnostic_step,
                                 command,
