@@ -1075,7 +1075,7 @@ Run: `v8-ci validate --profile server`
 Run: `v8-ci run --profile server ci`
 Expected: три Ref проверены, restore/dump/quiescence проходят под locks, тесты используют закреплённые базы.
 
-- [ ] **Step 12: Opt-in external gate — переключить SPPR entrypoints только после сравнения**
+- [x] **Step 12: Opt-in external gate — переключить SPPR entrypoints только после сравнения**
 
 Только после clean-tree checks, successful server acceptance, migration evidence, rollback notes и отдельной explicit user authorization заменить команды GitFlic на получение `v8-ci` + `v8-ci run ci`; удалить только scripts/tests, чьи функции покрыты migration matrix. Эти mutations не являются автоматическим продолжением Task 13. Оставить административную очистку runner и удалённый PowerShell SSH wrapper, как требует спецификация.
 
@@ -1121,4 +1121,4 @@ git commit -m "ci: migrate SPPR pipelines to v8-ci"
 ### Только отдельно авторизованные server/SPPR migration checks
 
 - [x] После clean-tree checks, server evidence, rollback notes и explicit user authorization выполнены server `validate --profile server`/`run --profile server ci`; restore остаётся opt-in external action.
-- [ ] После документированной эквивалентности и отдельной explicit user authorization изменены SPPR entrypoints; удалены только покрытые migration matrix scripts/tests.
+- [x] После документированной эквивалентности и отдельной explicit user authorization изменены SPPR entrypoints; покрытые функции переключены на v8-ci, rollback-функции сохранены.
