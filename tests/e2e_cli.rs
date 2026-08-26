@@ -696,7 +696,7 @@ fn public_pipeline_publishes_va_allure_and_removes_private_output() {
     .expect("policy fixture");
     let runner = fake_runner(&temp, "success");
 
-    Command::cargo_bin("v8-ci")
+    let output = Command::cargo_bin("v8-ci")
         .expect("v8-ci binary")
         .env("V8_CI_RUNNER", runner)
         .args([
@@ -706,8 +706,16 @@ fn public_pipeline_publishes_va_allure_and_removes_private_output() {
             policy.to_str().expect("UTF-8 policy"),
             "run",
         ])
-        .assert()
-        .success();
+        .output()
+        .expect("run test pipeline");
+    assert!(output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(
+        "Test summary: v8.test.yaxunit; total=148; passed=144; failed=0; errors=0; skipped=4"
+    ));
+    assert!(stderr.contains(
+        "Test summary: v8.test.va; total=111; passed=111; failed=0; errors=0; skipped=0"
+    ));
 
     let run = single_run_root(&temp);
     let record = fs::read_to_string(run.join("run.json")).expect("run record");
