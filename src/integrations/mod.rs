@@ -27,6 +27,31 @@ pub struct PublicationEvidence {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "kebab-case")]
+pub enum EmailableReport {
+    Available {
+        #[serde(skip)]
+        bytes: Vec<u8>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        artifact: Option<String>,
+    },
+    Unavailable {
+        reason: EmailableUnavailableReason,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EmailableUnavailableReason {
+    HttpStatus,
+    ContentType,
+    Empty,
+    Oversized,
+    Cancelled,
+    Deadline,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "kebab-case")]
 pub enum ReportPublication {
     Disabled,
@@ -37,6 +62,7 @@ pub enum ReportPublication {
         project_id: String,
         report_url: String,
         files: Vec<String>,
+        emailable: EmailableReport,
     },
 }
 
@@ -203,6 +229,55 @@ impl BoundedHttpClient {
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body);
         self.send(builder, cancellation, deadline).await
+    }
+
+    pub(crate) async fn request_bounded_with_content_type(
+        &self,
+        method: Method,
+        path: &str,
+        max_body: usize,
+        cancellation: CancellationToken,
+        deadline: Instant,
+    ) -> Result<(StatusCode, Option<String>, Vec<u8>), IntegrationError> {
+        if cancellation.is_cancelled() {
+            return Err(IntegrationError::Cancelled);
+        }
+        if Instant::now() >= deadline {
+            return Err(IntegrationError::Deadline);
+        }
+        let builder = self.request_builder(method, path)?;
+        let mut response = await_http(builder.send(), &cancellation, deadline)
+            .await?
+            .map_err(|_| IntegrationError::Http)?;
+        if response.status().is_redirection() {
+            return Err(IntegrationError::OriginDrift);
+        }
+        if response
+            .content_length()
+            .is_some_and(|size| size > max_body as u64)
+        {
+            return Err(IntegrationError::BodyTooLarge);
+        }
+        let status = response.status();
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let mut body = Vec::new();
+        loop {
+            let chunk = await_http(response.chunk(), &cancellation, deadline)
+                .await?
+                .map_err(|_| IntegrationError::Http)?;
+            let Some(chunk) = chunk else {
+                break;
+            };
+            if body.len().saturating_add(chunk.len()) > max_body {
+                return Err(IntegrationError::BodyTooLarge);
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok((status, content_type, body))
     }
 
     fn request_builder(

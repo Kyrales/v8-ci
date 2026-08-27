@@ -1,6 +1,6 @@
 use super::{
-    BoundedHttpClient, IntegrationError, PublicationEvidence, ReportPublication, ReportPublisher,
-    ReportRequest, reject_reparse_chain,
+    BoundedHttpClient, EmailableReport, EmailableUnavailableReason, IntegrationError,
+    PublicationEvidence, ReportPublication, ReportPublisher, ReportRequest, reject_reparse_chain,
 };
 use crate::config::PublishMode;
 use crate::infobase::lock::{DatabaseLockKey, LockOwner, acquire_cancellable};
@@ -147,7 +147,6 @@ impl ReportPublisher for AllurePublisher {
                 deadline,
             )
             .await?;
-        drop(lease);
         let report_url = serde_json::from_slice::<serde_json::Value>(&body)
             .ok()
             .and_then(|value| {
@@ -158,15 +157,84 @@ impl ReportPublisher for AllurePublisher {
                     .map(str::to_owned)
             })
             .ok_or(IntegrationError::InvalidResponse("missing data.report_url"))?;
+        let emailable = self
+            .fetch_emailable(&project, &cancellation, deadline)
+            .await;
+        drop(lease);
         Ok(ReportPublication::Published {
             project_id: self.project_id.clone(),
             report_url,
             files: file_names(&files),
+            emailable,
         })
     }
 }
 
 impl AllurePublisher {
+    async fn fetch_emailable(
+        &self,
+        project: &str,
+        cancellation: &CancellationToken,
+        deadline: Instant,
+    ) -> EmailableReport {
+        const MAX_EMAILABLE_HTML: usize = 10 * 1024 * 1024;
+        let response = self
+            .client
+            .request_bounded_with_content_type(
+                Method::GET,
+                &format!("allure-docker-service/emailable-report/export?project_id={project}"),
+                MAX_EMAILABLE_HTML,
+                cancellation.clone(),
+                deadline,
+            )
+            .await;
+        let (status, content_type, bytes) = match response {
+            Ok(response) => response,
+            Err(IntegrationError::BodyTooLarge) => {
+                return EmailableReport::Unavailable {
+                    reason: EmailableUnavailableReason::Oversized,
+                };
+            }
+            Err(IntegrationError::Cancelled) => {
+                return EmailableReport::Unavailable {
+                    reason: EmailableUnavailableReason::Cancelled,
+                };
+            }
+            Err(IntegrationError::Deadline) => {
+                return EmailableReport::Unavailable {
+                    reason: EmailableUnavailableReason::Deadline,
+                };
+            }
+            Err(_) => {
+                return EmailableReport::Unavailable {
+                    reason: EmailableUnavailableReason::HttpStatus,
+                };
+            }
+        };
+        if !status.is_success() {
+            return EmailableReport::Unavailable {
+                reason: EmailableUnavailableReason::HttpStatus,
+            };
+        }
+        if !content_type.as_deref().is_some_and(|value| {
+            value.eq_ignore_ascii_case("text/html")
+                || value.to_ascii_lowercase().starts_with("text/html;")
+        }) {
+            return EmailableReport::Unavailable {
+                reason: EmailableUnavailableReason::ContentType,
+            };
+        }
+        if bytes.is_empty() {
+            return EmailableReport::Unavailable {
+                reason: EmailableUnavailableReason::Empty,
+            };
+        }
+        EmailableReport::Available {
+            bytes,
+            artifact: None,
+        }
+    }
+
     async fn ensure_project(
         &self,
         cancellation: &CancellationToken,
