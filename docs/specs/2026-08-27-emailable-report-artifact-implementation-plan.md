@@ -18,6 +18,8 @@
 - HTML is fetched before the Allure project lock is released.
 - Missing or invalid emailable HTML is non-fatal for report publication, but is represented explicitly as unavailable.
 - No HTML bytes are embedded in `result.json`; only registered artifact metadata/path is persisted.
+- Export uses its own 10 MiB streaming bound; the general 8 MiB integration response limit is unchanged.
+- Unavailable reasons are a bounded enum (`http-status`, `content-type`, `empty`, `oversized`, `cancelled`, `deadline`) and never contain a URL or response body.
 
 ---
 
@@ -49,8 +51,10 @@
 - [ ] Add a failing end-to-end assertion for `results/publications/report.publish/report.html` and its SHA-256 entry in `run.json`.
 - [ ] Run the focused test and verify RED.
 - [ ] Persist HTML through `RunStore` at the fixed path `results/publications/report.publish/report.html`.
-- [ ] Register the artifact and include only its relative path in `results/publications/report.publish/result.json`.
+- [ ] Preserve the fail-closed order: write and register HTML first, obtain the fixed relative path, then serialize `result.json`; a registration failure must never leave an HTML path in the result.
+- [ ] Register the artifact and include only its relative path or the typed unavailable reason in `results/publications/report.publish/result.json`.
 - [ ] Ensure unavailable HTML creates neither a file nor a stale artifact entry.
+- [ ] Add E2E coverage for unavailable HTML, artifact-registration failure and absence of raw HTML in serialized JSON.
 - [ ] Re-run focused and full tests, `cargo fmt --check`, and clippy with warnings denied.
 - [ ] Commit: `feat: register emailable report artifact`.
 
@@ -67,3 +71,17 @@
 - [ ] Verify all release workflow jobs and uploaded checksums.
 
 The downstream SPPR change must not select `v0.1.4` until all release assets are verified.
+
+### Task 4: Update current documentation
+
+**Files:**
+
+- Modify: `docs/architecture.md`
+- Modify: `docs/operations.md`
+- Modify: `docs/specs/2026-08-27-allure-publication-design.md`
+
+- [ ] Document the fixed registered HTML artifact path and public result contract.
+- [ ] Document best-effort unavailable semantics and the bounded, non-sensitive reason enum.
+- [ ] Document that exact HTML is captured while the Allure project lock is held.
+- [ ] Verify current documentation contains no claim that consumers fetch the latest report later.
+- [ ] Commit: `docs: describe emailable report artifact`.
