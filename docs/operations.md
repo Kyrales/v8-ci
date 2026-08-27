@@ -82,13 +82,21 @@ session barrier, сначала проверьте `sessions-deny` через RA
    `test.artifact` и `retry.quiescence`; их сообщения проходят общий redaction.
    Prepare, exec, make-CF и обязательная публикация аналогично сохраняют фазовые коды
    (`prepare.*`, `exec.failed`, `make-cf.*`, `publication.required`).
+   Для опубликованного Allure-отчёта проверьте
+   `results/publications/report.publish/report.html` и одноимённую запись с SHA-256 в
+   `run.json`. В `result.json` поле `emailable.state` равно `available` и содержит только
+   artifact path. Состояние `unavailable` допустимо и объясняется одной из bounded-причин:
+   `http-status`, `content-type`, `empty`, `oversized`, `cancelled`, `deadline`. Path при
+   `unavailable` отсутствует; заявленный path без зарегистрированного файла означает
+   инфраструктурное повреждение, а не best-effort отказ сервиса.
 4. Повторите `validate` и `plan` с теми же profile/pipeline.
 5. Проверьте пути `V8_CI_RUNNER`/`V8_CI_DOCKER`, seed и разрешения policy.
 6. Для Docker проверьте daemon, digest image и mount roots. Для EDT profile дополнительно
    выполните `1cedtcli --help` внутри image: executable без JRE/JDK завершается до build. Для
    клиентских тестов проверьте Xvfb/`DISPLAY` и источник лицензии: `ONEC_HASP_SERVER` либо
    разрешённый read-only mount лицензий/NETHASP.
-7. Для HTTP проверьте HTTPS-origin, режим и policy, не выводя секреты.
+7. Для HTTP проверьте HTTP/HTTPS base URL без credentials, query и fragment, режим и policy,
+   не выводя секреты.
 8. При dirty серверной базе привлеките владельца контура, не обходите lock.
 9. Для server Vanessa проверьте два уровня `/UseHwLicenses-`: raw key TestManager и private-копию
    VAParams для TestClient. Исходный VAParams должен остаться неизменным.
