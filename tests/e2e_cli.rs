@@ -1,5 +1,7 @@
 use assert_cmd::Command;
 use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::process::Command as StdCommand;
 use tempfile::tempdir;
 
@@ -736,6 +738,119 @@ fn public_pipeline_publishes_va_allure_and_removes_private_output() {
     assert!(evidence.contains("junit.xml"), "JUnit input is absent");
     assert!(evidence.contains("va-result.json"), "VA input is absent");
     assert!(!run.join("steps/v8-test-va/attempt-1/private").exists());
+}
+
+#[test]
+fn live_report_registers_exact_emailable_html() {
+    let (temp, config) = minimal_config();
+    let root = temp.path().to_string_lossy().replace('\\', "/");
+    let (service_url, server) = fake_allure_server();
+    fs::write(
+        &config,
+        format!(
+            "version: 1\ndefault_pipeline: ci\ninfobase:\n  type: file\n  seed: '{root}/seed.1CD'\n  user: Admin\nallure:\n  service_url: {service_url}\n  project_id: local\n  request_timeout: 3s\n  locks:\n    mode: local\n    root: '{root}/locks'\n    timeout: 1s\n  publish_mode: live\npipelines:\n  ci:\n    - v8.prepare\n    - v8.test.yaxunit\n    - report.publish\n"
+        ),
+    )
+    .expect("pipeline fixture");
+    let policy = temp.path().join("policy.yaml");
+    fs::write(&policy, "").expect("policy fixture");
+    let runner = fake_runner(&temp, "success");
+
+    Command::cargo_bin("v8-ci")
+        .expect("v8-ci binary")
+        .env("V8_CI_RUNNER", runner)
+        .args([
+            "--config",
+            config.to_str().expect("UTF-8 config"),
+            "--policy",
+            policy.to_str().expect("UTF-8 policy"),
+            "run",
+        ])
+        .assert()
+        .success();
+    server.join().expect("Allure server");
+
+    let run = single_run_root(&temp);
+    let html_path = "results/publications/report.publish/report.html";
+    assert_eq!(
+        fs::read(run.join(html_path)).expect("emailable artifact"),
+        b"<html>exact e2e report</html>"
+    );
+    let record: serde_json::Value =
+        serde_json::from_slice(&fs::read(run.join("run.json")).expect("run record"))
+            .expect("run JSON");
+    assert_eq!(record["artifacts"][html_path]["size"], 29);
+    let result = fs::read_to_string(run.join("results/publications/report.publish/result.json"))
+        .expect("publication result");
+    assert!(result.contains(html_path));
+    assert!(!result.contains("exact e2e report"));
+}
+
+fn fake_allure_server() -> (String, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("Allure listener");
+    let service_url = format!(
+        "http://{}/",
+        listener.local_addr().expect("listener address")
+    );
+    let server = std::thread::spawn(move || {
+        for _ in 0..6 {
+            let (mut stream, _) = listener.accept().expect("Allure request");
+            let request = read_e2e_http_request(&mut stream);
+            let line = String::from_utf8_lossy(&request);
+            let (content_type, body): (&str, &[u8]) =
+                if line.starts_with("GET /allure-docker-service/projects") {
+                    ("application/json", b"{\"data\":{\"projects\":{}}}")
+                } else if line.starts_with("GET /allure-docker-service/generate-report") {
+                    (
+                        "application/json",
+                        b"{\"data\":{\"report_url\":\"https://reports.invalid/e2e\"}}",
+                    )
+                } else if line.starts_with("GET /allure-docker-service/emailable-report/export") {
+                    ("text/html; charset=utf-8", b"<html>exact e2e report</html>")
+                } else {
+                    ("application/json", b"{}")
+                };
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .expect("Allure response headers");
+            stream.write_all(body).expect("Allure response body");
+        }
+    });
+    (service_url, server)
+}
+
+fn read_e2e_http_request(stream: &mut std::net::TcpStream) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut buffer = [0_u8; 4096];
+    let mut expected = None;
+    loop {
+        let read = stream.read(&mut buffer).expect("HTTP request");
+        if read == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&buffer[..read]);
+        if expected.is_none()
+            && let Some(header_end) = bytes.windows(4).position(|part| part == b"\r\n\r\n")
+        {
+            let headers = String::from_utf8_lossy(&bytes[..header_end]);
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+            expected = Some(header_end + 4 + content_length);
+        }
+        if expected.is_some_and(|length| bytes.len() >= length) {
+            break;
+        }
+    }
+    bytes
 }
 
 #[test]

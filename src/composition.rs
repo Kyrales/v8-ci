@@ -906,7 +906,9 @@ fn persist_publication(
     execution: &PublishExecution,
     redactions: &crate::config::RedactionSet,
 ) -> Result<(), crate::run_store::RunStoreError> {
-    if let Some(evidence) = publication_evidence(execution) {
+    let mut execution = execution.clone();
+    persist_emailable_report(store, step, &mut execution)?;
+    if let Some(evidence) = publication_evidence(&execution) {
         let destination =
             ArtifactDestination::new(Path::new("results/evidence").join(&evidence.file_name))?;
         let staging = store
@@ -941,7 +943,7 @@ fn persist_publication(
         source,
     })?;
     let staged = staging.join("result.json");
-    let json = serde_json::to_string_pretty(execution)?;
+    let json = serde_json::to_string_pretty(&execution)?;
     std::fs::write(&staged, redactions.redact(&json)).map_err(|source| {
         crate::run_store::RunStoreError::Io {
             operation: "write publication outcome",
@@ -955,6 +957,43 @@ fn persist_publication(
             .join("result.json"),
     )?;
     store.publish_artifact(&staged, &destination)?;
+    Ok(())
+}
+
+fn persist_emailable_report(
+    store: &mut RunStore,
+    step: &str,
+    execution: &mut PublishExecution,
+) -> Result<(), crate::run_store::RunStoreError> {
+    let Some(crate::steps::publish::PublishOutcome::Report(ReportPublication::Published {
+        emailable: crate::integrations::EmailableReport::Available { bytes, artifact },
+        ..
+    })) = execution.publication.as_mut()
+    else {
+        return Ok(());
+    };
+    let staging = store
+        .root()
+        .join("staging/publications")
+        .join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&staging).map_err(|source| crate::run_store::RunStoreError::Io {
+        operation: "stage emailable report",
+        path: staging.clone(),
+        source,
+    })?;
+    let staged = staging.join("report.html");
+    std::fs::write(&staged, bytes).map_err(|source| crate::run_store::RunStoreError::Io {
+        operation: "write emailable report",
+        path: staged.clone(),
+        source,
+    })?;
+    let destination = ArtifactDestination::new(
+        Path::new("results/publications")
+            .join(step)
+            .join("report.html"),
+    )?;
+    let metadata = store.publish_artifact(&staged, &destination)?;
+    *artifact = Some(metadata.relative_path);
     Ok(())
 }
 
@@ -1749,6 +1788,10 @@ mod tests {
                     project_id: "project".into(),
                     report_url: "https://reports.example/run/1".into(),
                     files: vec!["result.json".into()],
+                    emailable: crate::integrations::EmailableReport::Available {
+                        bytes: b"<html>exact report</html>".to_vec(),
+                        artifact: None,
+                    },
                 }),
             ),
             (
@@ -1787,6 +1830,103 @@ mod tests {
                 format!("{:x}", Sha256::digest(bytes))
             );
         }
+        let html_path = "results/publications/report.publish/report.html";
+        assert_eq!(
+            std::fs::read(store.root().join(html_path)).unwrap(),
+            b"<html>exact report</html>"
+        );
+        assert_eq!(
+            record["artifacts"][html_path]["sha256"],
+            format!("{:x}", Sha256::digest(b"<html>exact report</html>"))
+        );
+        let result = std::fs::read_to_string(
+            store
+                .root()
+                .join("results/publications/report.publish/result.json"),
+        )
+        .unwrap();
+        assert!(result.contains(html_path));
+        assert!(!result.contains("exact report"));
+    }
+
+    #[test]
+    fn unavailable_emailable_report_creates_no_html_artifact() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+        let execution = PublishExecution {
+            command: CommandOutcome::Succeeded,
+            publication: Some(crate::steps::publish::PublishOutcome::Report(
+                ReportPublication::Published {
+                    project_id: "project".into(),
+                    report_url: "https://reports.example/run/1".into(),
+                    files: vec![],
+                    emailable: crate::integrations::EmailableReport::Unavailable {
+                        reason: crate::integrations::EmailableUnavailableReason::ContentType,
+                    },
+                },
+            )),
+            failure: None,
+        };
+
+        persist_publication(
+            &mut store,
+            "report.publish",
+            &execution,
+            &RedactionSet::default(),
+        )
+        .unwrap();
+
+        let html_path = "results/publications/report.publish/report.html";
+        assert!(!store.root().join(html_path).exists());
+        let record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(store.root().join("run.json")).unwrap()).unwrap();
+        assert!(record["artifacts"].get(html_path).is_none());
+        let result = std::fs::read_to_string(
+            store
+                .root()
+                .join("results/publications/report.publish/result.json"),
+        )
+        .unwrap();
+        assert!(result.contains("content-type"));
+        assert!(!result.contains("report.html"));
+    }
+
+    #[test]
+    fn emailable_registration_failure_writes_no_result_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+        let outside = temp.path().join("outside-html");
+        std::fs::create_dir(&outside).unwrap();
+        let publications = store.root().join("results/publications");
+        std::fs::create_dir_all(&publications).unwrap();
+        create_directory_link(&outside, &publications.join("report.publish"));
+        let execution = PublishExecution {
+            command: CommandOutcome::Succeeded,
+            publication: Some(crate::steps::publish::PublishOutcome::Report(
+                ReportPublication::Published {
+                    project_id: "project".into(),
+                    report_url: "https://reports.example/run/1".into(),
+                    files: vec![],
+                    emailable: crate::integrations::EmailableReport::Available {
+                        bytes: b"<html>private</html>".to_vec(),
+                        artifact: None,
+                    },
+                },
+            )),
+            failure: None,
+        };
+
+        assert!(
+            persist_publication(
+                &mut store,
+                "report.publish",
+                &execution,
+                &RedactionSet::default(),
+            )
+            .is_err()
+        );
+        assert!(!outside.join("report.html").exists());
+        assert!(!outside.join("result.json").exists());
     }
 
     #[test]
