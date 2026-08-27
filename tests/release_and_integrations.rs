@@ -17,8 +17,9 @@ use v8_ci::integrations::gitflic::{GitFlicPublisher, validate_release_artifact};
 use v8_ci::integrations::telegram::TelegramNotifier;
 use v8_ci::integrations::telegram::bounded_diagnostics_archive;
 use v8_ci::integrations::{
-    NotificationOutcome, NotificationRequest, Notifier, ReleasePublication, ReleasePublisher,
-    ReleaseRequest, ReportPublication, ReportPublisher, ReportRequest,
+    EmailableReport, EmailableUnavailableReason, NotificationOutcome, NotificationRequest,
+    Notifier, ReleasePublication, ReleasePublisher, ReleaseRequest, ReportPublication,
+    ReportPublisher, ReportRequest,
 };
 use v8_ci::metrics::{MetricsDocument, PersistedStepMetric};
 use v8_ci::run_store::ArtifactMetadata;
@@ -137,9 +138,39 @@ fn report_rejects_result_traversal_before_publication() {
     assert!(collect_result_files(root.path(), &[escaped]).is_err());
 }
 
+#[test]
+fn emailable_report_serialization_never_contains_html_bytes() {
+    let publication = ReportPublication::Published {
+        project_id: "project".into(),
+        report_url: "https://reports.invalid/1".into(),
+        files: vec!["result.json".into()],
+        emailable: EmailableReport::Available {
+            bytes: b"<html>private</html>".to_vec(),
+            artifact: Some("results/publications/report.publish/report.html".into()),
+        },
+    };
+    let json = serde_json::to_string(&publication).expect("publication JSON");
+    assert!(json.contains("results/publications/report.publish/report.html"));
+    assert!(!json.contains("private"));
+
+    let unavailable = ReportPublication::Published {
+        project_id: "project".into(),
+        report_url: "https://reports.invalid/1".into(),
+        files: vec![],
+        emailable: EmailableReport::Unavailable {
+            reason: EmailableUnavailableReason::ContentType,
+        },
+    };
+    assert!(
+        serde_json::to_string(&unavailable)
+            .expect("unavailable JSON")
+            .contains("content-type")
+    );
+}
+
 #[tokio::test]
 async fn concurrent_allure_publishers_hold_one_lock_for_the_whole_sequence() {
-    let (endpoint, trace, server) = recording_server(10);
+    let (endpoint, trace, server) = recording_server(12);
     let workspace = tempdir().expect("workspace");
     let result = workspace.path().join("yaxunit.json");
     fs::write(&result, b"{}").expect("result");
@@ -194,11 +225,13 @@ async fn concurrent_allure_publishers_hold_one_lock_for_the_whole_sequence() {
             "GET /allure-docker-service/clean-results",
             "POST /allure-docker-service/send-results",
             "GET /allure-docker-service/generate-report",
+            "GET /allure-docker-service/emailable-report/export",
             "GET /allure-docker-service/projects",
             "POST /allure-docker-service/projects",
             "GET /allure-docker-service/clean-results",
             "POST /allure-docker-service/send-results",
             "GET /allure-docker-service/generate-report",
+            "GET /allure-docker-service/emailable-report/export",
         ]
     );
     for request in trace
@@ -212,6 +245,116 @@ async fn concurrent_allure_publishers_hold_one_lock_for_the_whole_sequence() {
         );
         assert!(request.contains("name=\"files[]\""));
         assert!(request.contains("filename=\"yaxunit.json\""));
+    }
+}
+
+#[tokio::test]
+async fn allure_captures_emailable_html_before_publication_returns() {
+    let (endpoint, _, server) = recording_server_with_emailable(
+        6,
+        "200 OK",
+        "text/html; charset=utf-8",
+        b"<html>exact report</html>".to_vec(),
+        None,
+    );
+    let workspace = tempdir().expect("workspace");
+    let result = workspace.path().join("result.json");
+    fs::write(&result, b"{}").expect("result");
+    let publisher = AllurePublisher::for_local_test(
+        endpoint,
+        "project".into(),
+        workspace.path().join("locks"),
+        Duration::from_secs(1),
+        Duration::from_secs(1),
+    )
+    .expect("publisher");
+    let publication = publisher
+        .publish(
+            ReportRequest {
+                results_root: workspace.path().to_path_buf(),
+                results: vec![result],
+            },
+            PublishMode::Live,
+            CancellationToken::new(),
+            Instant::now() + Duration::from_secs(3),
+        )
+        .await
+        .expect("publication");
+    server.join().expect("server");
+    let ReportPublication::Published { emailable, .. } = publication else {
+        panic!("published outcome")
+    };
+    assert_eq!(
+        emailable,
+        EmailableReport::Available {
+            bytes: b"<html>exact report</html>".to_vec(),
+            artifact: None,
+        }
+    );
+}
+
+#[tokio::test]
+async fn allure_keeps_publication_when_emailable_html_is_invalid() {
+    for (status, content_type, body, length, reason) in [
+        (
+            "503 Service Unavailable",
+            "text/html",
+            b"busy".to_vec(),
+            None,
+            EmailableUnavailableReason::HttpStatus,
+        ),
+        (
+            "200 OK",
+            "application/json",
+            b"{}".to_vec(),
+            None,
+            EmailableUnavailableReason::ContentType,
+        ),
+        (
+            "200 OK",
+            "text/html",
+            Vec::new(),
+            None,
+            EmailableUnavailableReason::Empty,
+        ),
+        (
+            "200 OK",
+            "text/html",
+            Vec::new(),
+            Some(10 * 1024 * 1024 + 1),
+            EmailableUnavailableReason::Oversized,
+        ),
+    ] {
+        let (endpoint, _, server) =
+            recording_server_with_emailable(6, status, content_type, body, length);
+        let workspace = tempdir().expect("workspace");
+        let result = workspace.path().join("result.json");
+        fs::write(&result, b"{}").expect("result");
+        let publisher = AllurePublisher::for_local_test(
+            endpoint,
+            "project".into(),
+            workspace.path().join("locks"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .expect("publisher");
+        let publication = publisher
+            .publish(
+                ReportRequest {
+                    results_root: workspace.path().to_path_buf(),
+                    results: vec![result],
+                },
+                PublishMode::Live,
+                CancellationToken::new(),
+                Instant::now() + Duration::from_secs(3),
+            )
+            .await
+            .expect("report remains published");
+        server.join().expect("server");
+        let ReportPublication::Published { emailable, .. } = publication else {
+            panic!("published outcome")
+        };
+        assert_eq!(emailable, EmailableReport::Unavailable { reason });
     }
 }
 
@@ -267,6 +410,22 @@ async fn report_disabled_and_dry_run_do_not_need_a_server_and_dry_run_persists_e
 fn recording_server(
     requests: usize,
 ) -> (Url, Arc<Mutex<Vec<String>>>, std::thread::JoinHandle<()>) {
+    recording_server_with_emailable(
+        requests,
+        "200 OK",
+        "text/html",
+        b"<html>report</html>".to_vec(),
+        None,
+    )
+}
+
+fn recording_server_with_emailable(
+    requests: usize,
+    emailable_status: &'static str,
+    emailable_content_type: &'static str,
+    emailable_body: Vec<u8>,
+    emailable_content_length: Option<usize>,
+) -> (Url, Arc<Mutex<Vec<String>>>, std::thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
     let endpoint = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
     let trace = Arc::new(Mutex::new(Vec::new()));
@@ -276,18 +435,35 @@ fn recording_server(
             let (mut stream, _) = listener.accept().expect("accept");
             let bytes = read_http_request(&mut stream);
             let request = String::from_utf8_lossy(&bytes);
-            let body: &[u8] = if request.starts_with("GET /allure-docker-service/projects") {
-                b"{\"data\":{\"projects\":{}}}"
+            let (status, content_type, body): (&str, &str, &[u8]) = if request
+                .starts_with("GET /allure-docker-service/projects")
+            {
+                (
+                    "200 OK",
+                    "application/json",
+                    b"{\"data\":{\"projects\":{}}}",
+                )
             } else if request.starts_with("GET /allure-docker-service/generate-report") {
-                b"{\"data\":{\"report_url\":\"https://reports.invalid/1\"}}"
+                (
+                    "200 OK",
+                    "application/json",
+                    b"{\"data\":{\"report_url\":\"https://reports.invalid/1\"}}",
+                )
+            } else if request.starts_with("GET /allure-docker-service/emailable-report/export") {
+                (emailable_status, emailable_content_type, &emailable_body)
             } else {
-                b"{}"
+                ("200 OK", "application/json", b"{}")
             };
+            let content_length =
+                if request.starts_with("GET /allure-docker-service/emailable-report/export") {
+                    emailable_content_length.unwrap_or(body.len())
+                } else {
+                    body.len()
+                };
             server_trace.lock().unwrap().push(request.into_owned());
             write!(
                 stream,
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
+                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {content_length}\r\nConnection: close\r\n\r\n"
             )
             .unwrap();
             stream.write_all(body).unwrap();
