@@ -704,11 +704,7 @@ fn public_pipeline_publishes_va_allure_and_removes_private_output() {
     )
     .expect("pipeline fixture");
     let policy = temp.path().join("policy.yaml");
-    fs::write(
-        &policy,
-        "trusted_endpoint_origins: [https://allure.example.invalid]\n",
-    )
-    .expect("policy fixture");
+    fs::write(&policy, "").expect("policy fixture");
     let runner = fake_runner(&temp, "success");
 
     let output = Command::cargo_bin("v8-ci")
@@ -822,11 +818,7 @@ fn dry_run_publication_writes_evidence_without_http() {
     )
     .expect("dry-run config");
     let policy = temp.path().join("policy.yaml");
-    fs::write(
-        &policy,
-        "trusted_endpoint_origins: [https://allure.example.invalid]\n",
-    )
-    .expect("policy");
+    fs::write(&policy, "").expect("policy");
     let runner = fake_runner(&temp, "success");
 
     Command::cargo_bin("v8-ci")
@@ -922,13 +914,7 @@ fn public_run_dispatches_exec_cf_and_all_publication_adapters_in_dry_run() {
     )
     .unwrap();
     let policy = temp.path().join("policy.yaml");
-    fs::write(
-        &policy,
-        format!(
-            "mount_roots: ['{root}']\ntrusted_endpoint_origins: [https://allure.example.invalid, https://gitflic.example.invalid, https://telegram.example.invalid]\n"
-        ),
-    )
-    .unwrap();
+    fs::write(&policy, format!("mount_roots: ['{root}']\n")).unwrap();
 
     Command::cargo_bin("v8-ci")
         .unwrap()
@@ -1001,11 +987,7 @@ fn standalone_release_builds_cf_with_a_run_confined_file_assignment() {
     )
     .expect("standalone release config");
     let policy = temp.path().join("policy.yaml");
-    fs::write(
-        &policy,
-        "trusted_endpoint_origins: [https://gitflic.example.invalid]\n",
-    )
-    .expect("policy");
+    fs::write(&policy, "").expect("policy");
 
     Command::cargo_bin("v8-ci")
         .expect("v8-ci binary")
@@ -1080,11 +1062,7 @@ fn standalone_release_rejects_successful_initialize_without_database_payload() {
     )
     .expect("standalone release config");
     let policy = temp.path().join("policy.yaml");
-    fs::write(
-        &policy,
-        "trusted_endpoint_origins: [https://gitflic.example.invalid]\n",
-    )
-    .expect("policy");
+    fs::write(&policy, "").expect("policy");
 
     Command::cargo_bin("v8-ci")
         .expect("v8-ci binary")

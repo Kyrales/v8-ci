@@ -37,8 +37,8 @@
 
 ## HTTP и внешние контуры
 
-`disabled` и `dry-run` не отправляют запрос. Для `live` нужны `trusted_pipeline: true`, HTTPS и
-точный origin из `trusted_endpoint_origins`. Redirect не должен расширять доверие. Сначала
+`disabled` и `dry-run` не отправляют запрос. `live` отправляет запрос по настроенному HTTP или
+HTTPS URL. Redirect не должен менять configured origin. Сначала
 используйте `dry-run`, а сервисным токенам выдавайте минимальные права.
 
 Shared lock разрешается только под `approved_shared_lock_roots`. Серверные Ref выделяются для

@@ -607,8 +607,6 @@ async fn common_test_executor_runs_yaxunit_on_a_prepared_server_infobase() {
             HostPolicy {
                 allowed_env: BTreeSet::new(),
                 mount_roots: vec![project.clone()],
-                trusted_endpoint_origins: BTreeSet::new(),
-                trusted_pipeline: false,
                 approved_shared_lock_roots: BTreeSet::new(),
             },
             ExecutorLayout {
@@ -715,8 +713,6 @@ fn config(lock_root: &Path) -> ServerProviderConfig {
         policy: HostPolicy {
             allowed_env: BTreeSet::new(),
             mount_roots: Vec::new(),
-            trusted_endpoint_origins: BTreeSet::new(),
-            trusted_pipeline: false,
             approved_shared_lock_roots: BTreeSet::from([lock_root.to_path_buf()]),
         },
         shared_lock_semantics_attested: true,

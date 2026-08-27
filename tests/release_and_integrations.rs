@@ -106,13 +106,17 @@ fn report_merges_safe_partial_results_and_rejects_duplicates() {
     let root = tempdir().expect("results");
     let yax = root.path().join("yaxunit.json");
     let va = root.path().join("vanessa.xml");
+    let attachment = root.path().join("screenshot.png");
     fs::write(&yax, b"{}").expect("yax");
     fs::write(&va, b"<testsuite/>").expect("va");
+    fs::write(&attachment, b"png").expect("attachment");
     assert_eq!(
-        collect_result_files(root.path(), &[yax.clone(), va.clone()]).expect("safe files"),
+        collect_result_files(root.path(), &[yax.clone(), va.clone(), attachment.clone()])
+            .expect("safe files"),
         vec![
             yax.canonicalize().expect("canonical yax"),
             va.canonicalize().expect("canonical va"),
+            attachment.canonicalize().expect("canonical attachment"),
         ]
     );
 
@@ -135,7 +139,7 @@ fn report_rejects_result_traversal_before_publication() {
 
 #[tokio::test]
 async fn concurrent_allure_publishers_hold_one_lock_for_the_whole_sequence() {
-    let (endpoint, trace, server) = recording_server(6);
+    let (endpoint, trace, server) = recording_server(10);
     let workspace = tempdir().expect("workspace");
     let result = workspace.path().join("yaxunit.json");
     fs::write(&result, b"{}").expect("result");
@@ -171,26 +175,44 @@ async fn concurrent_allure_publishers_hold_one_lock_for_the_whole_sequence() {
     let trace = trace.lock().expect("trace");
     let operations = trace
         .iter()
-        .map(|line| {
-            line.split_whitespace()
-                .nth(1)
-                .expect("path")
-                .split('?')
+        .map(|request| {
+            let mut parts = request
+                .lines()
                 .next()
-                .unwrap()
+                .expect("request line")
+                .split_whitespace();
+            let method = parts.next().expect("method");
+            let path = parts.next().expect("path").split('?').next().unwrap();
+            format!("{method} {path}")
         })
         .collect::<Vec<_>>();
     assert_eq!(
         operations,
         [
-            "/clean-results",
-            "/send-results",
-            "/generate-report",
-            "/clean-results",
-            "/send-results",
-            "/generate-report",
+            "GET /allure-docker-service/projects",
+            "POST /allure-docker-service/projects",
+            "GET /allure-docker-service/clean-results",
+            "POST /allure-docker-service/send-results",
+            "GET /allure-docker-service/generate-report",
+            "GET /allure-docker-service/projects",
+            "POST /allure-docker-service/projects",
+            "GET /allure-docker-service/clean-results",
+            "POST /allure-docker-service/send-results",
+            "GET /allure-docker-service/generate-report",
         ]
     );
+    for request in trace
+        .iter()
+        .filter(|request| request.starts_with("POST /allure-docker-service/send-results"))
+    {
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("content-type: multipart/form-data")
+        );
+        assert!(request.contains("name=\"files[]\""));
+        assert!(request.contains("filename=\"yaxunit.json\""));
+    }
 }
 
 #[tokio::test]
@@ -252,21 +274,16 @@ fn recording_server(
     let server = std::thread::spawn(move || {
         for _ in 0..requests {
             let (mut stream, _) = listener.accept().expect("accept");
-            let mut bytes = Vec::new();
-            let mut buffer = [0_u8; 4096];
-            loop {
-                let read = stream.read(&mut buffer).expect("read");
-                bytes.extend_from_slice(&buffer[..read]);
-                if read == 0 || bytes.windows(4).any(|window| window == b"\r\n\r\n") {
-                    break;
-                }
-            }
+            let bytes = read_http_request(&mut stream);
             let request = String::from_utf8_lossy(&bytes);
-            server_trace
-                .lock()
-                .unwrap()
-                .push(request.lines().next().unwrap().to_owned());
-            let body = b"{\"report_url\":\"https://reports.invalid/1\"}";
+            let body: &[u8] = if request.starts_with("GET /allure-docker-service/projects") {
+                b"{\"data\":{\"projects\":{}}}"
+            } else if request.starts_with("GET /allure-docker-service/generate-report") {
+                b"{\"data\":{\"report_url\":\"https://reports.invalid/1\"}}"
+            } else {
+                b"{}"
+            };
+            server_trace.lock().unwrap().push(request.into_owned());
             write!(
                 stream,
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -277,6 +294,38 @@ fn recording_server(
         }
     });
     (endpoint, trace, server)
+}
+
+fn read_http_request(stream: &mut std::net::TcpStream) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut buffer = [0_u8; 4096];
+    let mut expected = None;
+    loop {
+        let read = stream.read(&mut buffer).expect("read");
+        if read == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&buffer[..read]);
+        if expected.is_none()
+            && let Some(header_end) = bytes.windows(4).position(|window| window == b"\r\n\r\n")
+        {
+            let headers = String::from_utf8_lossy(&bytes[..header_end]);
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .map(str::trim)
+                        .and_then(|value| value.parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+            expected = Some(header_end + 4 + content_length);
+        }
+        if expected.is_some_and(|length| bytes.len() >= length) {
+            break;
+        }
+    }
+    bytes
 }
 
 #[test]

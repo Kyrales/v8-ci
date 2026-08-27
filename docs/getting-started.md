@@ -38,8 +38,6 @@ Workflow `.github/workflows/portable.yml` вручную собирает на G
 ```yaml
 allowed_env: [V8_CI_FILE_SEED, V8_CI_GITFLIC_TOKEN]
 mount_roots: []
-trusted_endpoint_origins: []
-trusted_pipeline: false
 approved_shared_lock_roots: []
 ```
 

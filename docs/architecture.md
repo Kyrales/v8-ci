@@ -30,15 +30,14 @@
 
 - `allowed_env` разрешает каждую переменную, используемую интерполяцией `${NAME}`;
 - `mount_roots` ограничивает исходные каталоги Docker-mount;
-- `trusted_endpoint_origins` задаёт точные доверенные HTTPS-origin для публикации;
-- `trusted_pipeline` отдельно разрешает режим публикации `Live`;
+- адрес публикации задаёт конфигурация интеграции; поддерживаются HTTP и HTTPS;
 - `approved_shared_lock_roots` ограничивает корни межхостовых блокировок серверных
   баз.
 
-Проект не может расширить эту политику. Проверки выполняются после разрешения
-относительных путей и до запуска процессов или сетевых запросов. Origin сравнивается
-как `(scheme, host, effective port)`; redirect, userinfo, fragment и уход запроса на
-другой origin запрещены. HTTP допустим только в локальных тестовых конструкторах.
+Проект не может расширить файловые и environment-разрешения policy. Проверки
+выполняются после разрешения относительных путей и до запуска процессов или сетевых
+запросов. Для HTTP-клиента redirect, userinfo, fragment и уход запроса на другой
+configured origin запрещены; исходный endpoint может использовать HTTP или HTTPS.
 
 Секреты представлены `SecretString`, не раскрываются через `Debug`/`Display` и
 собираются в `RedactionSet`. Редактирование применяется к диагностике, причинам
@@ -206,12 +205,11 @@ executor (`Local`/`Docker`), базы (`File`/`Server`), seed, DBMS, lock mode,
 - неизвестные profile/pipeline/step, неверные timeout и retry;
 - пересекающиеся Docker targets, mount вне разрешённого корня и локальный доступ к
   image-scoped seed;
-- небезопасные endpoint и `Live` без доверенного pipeline;
+- endpoint с неподдерживаемой схемой, credentials или fragment;
 - shared lock root вне административно утверждённого набора.
 
 `PublishMode` по умолчанию равен `Disabled`. `DryRun` формирует локальное evidence,
-не обращаясь к сервису. `Live` требует одновременно доверенного HTTPS-origin и
-`trusted_pipeline = true`.
+не обращаясь к сервису. `Live` выполняется при `publish_mode = live`.
 
 Интерполяция `${NAME}` и каждое имя из `executor.env` без
 `HostPolicy.allowed_env` отклоняются typed `EnvNotAllowed`. Resolver сначала проверяет

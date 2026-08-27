@@ -462,8 +462,6 @@ pub enum PublishMode {
 pub struct HostPolicy {
     pub allowed_env: BTreeSet<String>,
     pub mount_roots: Vec<PathBuf>,
-    pub trusted_endpoint_origins: BTreeSet<Url>,
-    pub trusted_pipeline: bool,
     pub approved_shared_lock_roots: BTreeSet<PathBuf>,
 }
 
@@ -472,8 +470,6 @@ impl HostPolicy {
         Self {
             allowed_env: BTreeSet::new(),
             mount_roots: Vec::new(),
-            trusted_endpoint_origins: BTreeSet::new(),
-            trusted_pipeline: false,
             approved_shared_lock_roots: BTreeSet::new(),
         }
     }
@@ -878,8 +874,6 @@ pub enum ConfigError {
     InvalidRetry { step: String },
     #[error("step {step} has invalid fields: {fields:?}")]
     InvalidStepFields { step: String, fields: Vec<String> },
-    #[error("publication {integration} is not trusted")]
-    UntrustedPublication { integration: String },
     #[error("shared lock root {root} is not administratively approved")]
     UnapprovedSharedLockRoot { root: PathBuf },
     #[error("Docker mount targets overlap: {first} and {second}")]
@@ -897,8 +891,6 @@ pub enum ConfigError {
     InvalidUrl { field: String },
     #[error("invalid {integration} endpoint: {reason}")]
     InvalidIntegrationEndpoint { integration: String, reason: String },
-    #[error("invalid trusted endpoint origin: {reason}")]
-    InvalidTrustedEndpoint { reason: String },
     #[error("host seed {path} cannot be resolved: {message}")]
     InvalidHostSeed { path: PathBuf, message: String },
     #[error("runtime validation was cancelled")]

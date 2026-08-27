@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use v8_ci::config::{
-    EnvError, EnvSource, ExecSpec, HostPolicy, PipelineConfig, SecretString, Selection, StepKind,
-    StepSpec, load_config, resolve_config,
+    AllureConfig, EnvError, EnvSource, ExecSpec, HostPolicy, LockConfig, LockMode, PipelineConfig,
+    PublishMode, SecretString, Selection, StepKind, StepSpec, load_config, resolve_config,
 };
 use v8_ci::domain::{ArtifactKind, Completion, Dependency, StepId, StepPayload};
 use v8_ci::planner::{Planner, PlannerError};
@@ -210,6 +210,44 @@ fn plans_parallel_tests_and_terminal_report_fan_in() {
         ])
         .contains(&id("report.publish"))
     );
+}
+
+#[test]
+fn plan_marks_unconfigured_report_publication_as_disabled() {
+    let config = pipeline(vec![
+        built_in(StepKind::Prepare),
+        built_in(StepKind::Yaxunit),
+        built_in(StepKind::ReportPublish),
+    ]);
+    let plan = Planner::build(&config, "ci").expect("valid CI graph");
+    let json = serde_json::to_value(plan).expect("plan JSON");
+
+    assert_eq!(json["nodes"][2]["step"]["publish_mode"], "disabled");
+    assert!(json["nodes"][0]["step"].get("publish_mode").is_none());
+}
+
+#[test]
+fn plan_uses_configured_report_publication_mode() {
+    let mut config = pipeline(vec![
+        built_in(StepKind::Prepare),
+        built_in(StepKind::Yaxunit),
+        built_in(StepKind::ReportPublish),
+    ]);
+    config.allure = Some(AllureConfig {
+        service_url: url::Url::parse("https://allure.example/api/").expect("Allure URL"),
+        project_id: "sppr".to_owned(),
+        request_timeout: Duration::from_secs(30),
+        locks: LockConfig {
+            mode: LockMode::Local,
+            root: PathBuf::from("build/locks/allure"),
+            timeout: Duration::from_secs(30),
+        },
+        publish_mode: PublishMode::DryRun,
+    });
+    let plan = Planner::build(&config, "ci").expect("valid CI graph");
+    let json = serde_json::to_value(plan).expect("plan JSON");
+
+    assert_eq!(json["nodes"][2]["step"]["publish_mode"], "dry-run");
 }
 
 #[test]
