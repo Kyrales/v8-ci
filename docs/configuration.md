@@ -192,8 +192,6 @@ profile seed при выпуске CF не изменяются.
 ```yaml
 allowed_env: [V8_CI_FILE_SEED, V8_CI_1C_PASSWORD]
 mount_roots: [C:\ci-data]
-trusted_endpoint_origins: [https://gitflic.example]
-trusted_pipeline: false
 approved_shared_lock_roots: [C:\ci-locks]
 ```
 
@@ -207,7 +205,7 @@ approved_shared_lock_roots: [C:\ci-locks]
 
 - `disabled` — запрос не отправляется;
 - `dry-run` — запрос не отправляется, сохраняется evidence;
-- `live` — нужны доверенный конвейер, HTTPS и разрешённый origin.
+- `live` — выполняется реальная публикация по настроенному HTTP или HTTPS URL.
 
 `report.publish` использует Allure, `release.publish` — GitFlic, `notify.send` — Telegram.
 Токены храните в окружении.

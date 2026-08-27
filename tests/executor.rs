@@ -117,8 +117,6 @@ impl Harness {
         HostPolicy {
             allowed_env: BTreeSet::from(["ALLOWED".to_owned()]),
             mount_roots: vec![self.project.clone()],
-            trusted_endpoint_origins: BTreeSet::new(),
-            trusted_pipeline: false,
             approved_shared_lock_roots: BTreeSet::new(),
         }
     }

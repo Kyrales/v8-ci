@@ -10,7 +10,6 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
-use url::Url;
 use v8_ci::config::{
     ConfigError, DbmsKind, DockerExecutorConfig, EnvError, EnvSource, ExecutorConfig, HostPolicy,
     InfobaseConfig, InfobaseSource, PublishMode, RawCredentials, RawDbmsConfig, RawGitFlicConfig,
@@ -98,23 +97,10 @@ fn allowed_names() -> BTreeSet<String> {
     .collect()
 }
 
-fn trusted_origins() -> BTreeSet<Url> {
-    [
-        "https://allure.example",
-        "https://gitflic.example",
-        "https://api.telegram.example",
-    ]
-    .into_iter()
-    .map(|value| Url::parse(value).expect("valid test origin"))
-    .collect()
-}
-
 fn policy() -> HostPolicy {
     HostPolicy {
         allowed_env: allowed_names(),
         mount_roots: vec![fixture("")],
-        trusted_endpoint_origins: trusted_origins(),
-        trusted_pipeline: true,
         approved_shared_lock_roots: BTreeSet::new(),
     }
 }
@@ -444,9 +430,6 @@ fn mount_and_shared_lock_use_canonical_filesystem_identity() {
     )
     .expect("lock config");
     let mut lock_policy = HostPolicy::deny_all();
-    lock_policy
-        .trusted_endpoint_origins
-        .insert(Url::parse("https://allure.example").expect("trusted origin"));
     lock_policy.approved_shared_lock_roots.insert(
         std::env::current_dir()
             .expect("current directory")
@@ -590,30 +573,17 @@ fn accepts_only_absolute_image_seed_and_rejects_it_for_local_executor() {
 }
 
 #[test]
-fn rejects_live_publication_without_trusted_origin_or_pipeline() {
+fn live_publication_does_not_require_network_trust_policy() {
     let env = env_for_fixtures();
     let raw = load_config(&fixture("live.yaml"), &env).expect("load fixture");
-    let mut untrusted_pipeline = policy();
-    untrusted_pipeline.trusted_pipeline = false;
-    assert!(matches!(
-        resolve_config(raw, Selection::default(), &untrusted_pipeline),
-        Err(ConfigError::UntrustedPublication { .. })
-    ));
-
-    let raw = load_config(&fixture("live.yaml"), &env).expect("reload fixture");
-    let mut untrusted_origin = policy();
-    untrusted_origin.trusted_endpoint_origins.clear();
-    assert!(matches!(
-        resolve_config(raw, Selection::default(), &untrusted_origin),
-        Err(ConfigError::UntrustedPublication { .. })
-    ));
+    resolve_config(raw, Selection::default(), &HostPolicy::deny_all())
+        .expect("live publication must be controlled by publish_mode only");
 }
 
 #[test]
-fn integrations_require_credential_free_fragment_free_https_origins() {
+fn integrations_accept_http_and_https_without_credentials_or_fragments() {
     for invalid_url in [
         "mailto:allure@example.com",
-        "http://allure.example",
         "https://user:password@allure.example",
         "https://allure.example/results#fragment",
     ] {
@@ -621,54 +591,23 @@ fn integrations_require_credential_free_fragment_free_https_origins() {
             "version: 1\ninfobase: {{ type: file }}\npipelines: {{ ci: [v8.prepare] }}\nallure:\n  service_url: {invalid_url}\n  project_id: project\n  request_timeout: 30s\n  locks: {{ mode: local, root: . }}\n"
         );
         let raw = serde_yaml::from_str(&yaml).expect("integration config");
-        let mut host_policy = HostPolicy::deny_all();
-        host_policy
-            .trusted_endpoint_origins
-            .insert(Url::parse(invalid_url).expect("parse invalid trust case"));
         assert!(
-            resolve_config(raw, Selection::default(), &host_policy).is_err(),
+            resolve_config(raw, Selection::default(), &HostPolicy::deny_all()).is_err(),
             "accepted invalid integration URL {invalid_url}"
         );
     }
 
-    let yaml = "version: 1\ninfobase: { type: file }\npipelines: { ci: [v8.prepare] }\nallure:\n  service_url: https://allure.example:443/results\n  project_id: project\n  request_timeout: 30s\n  locks: { mode: local, root: . }\n";
-    let raw = serde_yaml::from_str(yaml).expect("integration config");
-    let mut host_policy = HostPolicy::deny_all();
-    host_policy
-        .trusted_endpoint_origins
-        .insert(Url::parse("https://allure.example").expect("trusted origin"));
-    resolve_config(raw, Selection::default(), &host_policy)
-        .expect("default HTTPS port must be origin-equivalent");
-
-    let raw = serde_yaml::from_str(yaml).expect("integration config");
-    let mut invalid_trust_policy = HostPolicy::deny_all();
-    invalid_trust_policy
-        .trusted_endpoint_origins
-        .insert(Url::parse("https://user:password@allure.example").expect("invalid trusted URL"));
-    assert!(
-        resolve_config(raw, Selection::default(), &invalid_trust_policy).is_err(),
-        "accepted credentials in a trusted URL"
-    );
-
-    let raw = serde_yaml::from_str(yaml).expect("integration config");
-    let mut port_mismatch = HostPolicy::deny_all();
-    port_mismatch
-        .trusted_endpoint_origins
-        .insert(Url::parse("https://allure.example:444").expect("trusted origin"));
-    assert!(matches!(
-        resolve_config(raw, Selection::default(), &port_mismatch),
-        Err(ConfigError::UntrustedPublication { .. })
-    ));
-
-    let raw = serde_yaml::from_str(yaml).expect("integration config");
-    let mut scheme_mismatch = HostPolicy::deny_all();
-    scheme_mismatch
-        .trusted_endpoint_origins
-        .insert(Url::parse("http://allure.example").expect("trusted origin"));
-    assert!(matches!(
-        resolve_config(raw, Selection::default(), &scheme_mismatch),
-        Err(ConfigError::InvalidTrustedEndpoint { .. })
-    ));
+    for valid_url in [
+        "http://192.0.2.145:5050",
+        "https://allure.example:443/results",
+    ] {
+        let yaml = format!(
+            "version: 1\ninfobase: {{ type: file }}\npipelines: {{ ci: [v8.prepare] }}\nallure:\n  service_url: {valid_url}\n  project_id: project\n  request_timeout: 30s\n  locks: {{ mode: local, root: . }}\n"
+        );
+        let raw = serde_yaml::from_str(&yaml).expect("integration config");
+        resolve_config(raw, Selection::default(), &HostPolicy::deny_all())
+            .unwrap_or_else(|error| panic!("rejected valid integration URL {valid_url}: {error}"));
+    }
 }
 
 #[test]

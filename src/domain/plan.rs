@@ -1,5 +1,5 @@
 use super::{ArtifactKind, StepId, StepOrdinal, StepPayload};
-use crate::config::StepKind;
+use crate::config::{PublishMode, StepKind};
 use serde::Serialize as DeriveSerialize;
 use serde::ser::{Serialize, SerializeStruct, Serializer};
 use std::collections::{BTreeMap, BTreeSet};
@@ -62,6 +62,7 @@ pub struct PlanNode {
     id: StepId,
     ordinal: StepOrdinal,
     payload: StepPayload,
+    publish_mode: Option<PublishMode>,
     dependencies: Vec<Dependency>,
 }
 
@@ -76,8 +77,14 @@ impl PlanNode {
             id,
             ordinal,
             payload,
+            publish_mode: None,
             dependencies,
         }
+    }
+
+    pub(crate) fn with_publish_mode(mut self, publish_mode: Option<PublishMode>) -> Self {
+        self.publish_mode = publish_mode;
+        self
     }
 
     pub fn id(&self) -> &StepId {
@@ -105,7 +112,10 @@ impl Serialize for PlanNode {
         let mut node = serializer.serialize_struct("PlanNode", 4)?;
         node.serialize_field("id", &self.id)?;
         node.serialize_field("ordinal", &self.ordinal)?;
-        node.serialize_field("step", &StablePayload::from(&self.payload))?;
+        node.serialize_field(
+            "step",
+            &StablePayload::from((&self.payload, self.publish_mode)),
+        )?;
         node.serialize_field("dependencies", &self.dependencies)?;
         node.end()
     }
@@ -116,6 +126,8 @@ impl Serialize for PlanNode {
 enum StablePayload<'a> {
     BuiltIn {
         kind: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        publish_mode: Option<PublishMode>,
         timeout_ms: Option<u128>,
         retry: u8,
     },
@@ -125,8 +137,8 @@ enum StablePayload<'a> {
     },
 }
 
-impl<'a> From<&'a StepPayload> for StablePayload<'a> {
-    fn from(payload: &'a StepPayload) -> Self {
+impl<'a> From<(&'a StepPayload, Option<PublishMode>)> for StablePayload<'a> {
+    fn from((payload, publish_mode): (&'a StepPayload, Option<PublishMode>)) -> Self {
         match payload {
             StepPayload::BuiltIn {
                 kind,
@@ -134,6 +146,7 @@ impl<'a> From<&'a StepPayload> for StablePayload<'a> {
                 retry,
             } => Self::BuiltIn {
                 kind: kind.identity(),
+                publish_mode,
                 timeout_ms: timeout.map(|value| value.as_millis()),
                 retry: *retry,
             },

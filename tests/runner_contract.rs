@@ -747,8 +747,6 @@ async fn local_context<'a>(
             HostPolicy {
                 allowed_env: BTreeSet::new(),
                 mount_roots: vec![project.to_path_buf()],
-                trusted_endpoint_origins: BTreeSet::new(),
-                trusted_pipeline: false,
                 approved_shared_lock_roots: BTreeSet::new(),
             },
             ExecutorLayout {

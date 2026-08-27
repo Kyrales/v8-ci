@@ -342,6 +342,14 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                 tokio::time::Instant::now() + config.request_timeout,
             )
             .await;
+        if let Some(crate::steps::publish::PublishOutcome::Report(ReportPublication::Published {
+            project_id,
+            report_url,
+            ..
+        })) = execution.publication.as_ref()
+        {
+            println!("Report publication: published; project={project_id}; url={report_url}");
+        }
         finish_publication(store, "report.publish", &execution, &self.config.redactions)
     }
 
@@ -1738,6 +1746,7 @@ mod tests {
             (
                 "report.publish",
                 crate::steps::publish::PublishOutcome::Report(ReportPublication::Published {
+                    project_id: "project".into(),
                     report_url: "https://reports.example/run/1".into(),
                     files: vec!["result.json".into()],
                 }),

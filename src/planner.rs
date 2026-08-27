@@ -1,4 +1,4 @@
-use crate::config::{PipelineConfig, ResolvedConfig, StepKind, StepSpec};
+use crate::config::{PipelineConfig, PublishMode, ResolvedConfig, StepKind, StepSpec};
 use crate::domain::{ArtifactKind, Dependency, Plan, PlanNode, StepId, StepOrdinal, StepPayload};
 use std::collections::BTreeSet;
 
@@ -13,13 +13,16 @@ impl Planner {
             .ok_or_else(|| PlannerError::UnknownPipeline {
                 name: pipeline.to_owned(),
             })?;
-        Self::build_pipeline(pipeline)
+        Self::build_pipeline(config, pipeline)
     }
 
-    fn build_pipeline(config: &PipelineConfig) -> Result<Plan, PlannerError> {
-        validate_payloads(config)?;
-        reject_duplicate_built_ins(config)?;
-        let built_ins = config
+    fn build_pipeline(
+        resolved: &ResolvedConfig,
+        pipeline: &PipelineConfig,
+    ) -> Result<Plan, PlannerError> {
+        validate_payloads(pipeline)?;
+        reject_duplicate_built_ins(pipeline)?;
+        let built_ins = pipeline
             .steps
             .iter()
             .filter_map(|step| match step {
@@ -34,9 +37,9 @@ impl Planner {
             .collect::<Vec<_>>();
         let has_prepare = built_ins.contains(&StepKind::Prepare);
         let has_make_cf = built_ins.contains(&StepKind::MakeCf);
-        let mut nodes = Vec::with_capacity(config.steps.len());
+        let mut nodes = Vec::with_capacity(pipeline.steps.len());
 
-        for (position, step) in config.steps.iter().enumerate() {
+        for (position, step) in pipeline.steps.iter().enumerate() {
             let ordinal =
                 StepOrdinal::new(u32::try_from(position).map_err(|_| PlannerError::TooManySteps)?);
             let (id, payload, dependencies) = match step {
@@ -64,9 +67,38 @@ impl Planner {
                     Vec::new(),
                 ),
             };
-            nodes.push(PlanNode::new(id, ordinal, payload, dependencies));
+            let publish_mode = payload
+                .built_in_kind()
+                .and_then(|kind| publication_mode(resolved, kind));
+            nodes.push(
+                PlanNode::new(id, ordinal, payload, dependencies).with_publish_mode(publish_mode),
+            );
         }
         Plan::try_new(nodes)
+    }
+}
+
+fn publication_mode(config: &ResolvedConfig, kind: StepKind) -> Option<PublishMode> {
+    match kind {
+        StepKind::ReportPublish => Some(
+            config
+                .allure
+                .as_ref()
+                .map_or(PublishMode::Disabled, |allure| allure.publish_mode),
+        ),
+        StepKind::ReleasePublish => Some(
+            config
+                .gitflic
+                .as_ref()
+                .map_or(PublishMode::Disabled, |gitflic| gitflic.publish_mode),
+        ),
+        StepKind::NotifySend => Some(
+            config
+                .telegram
+                .as_ref()
+                .map_or(PublishMode::Disabled, |telegram| telegram.publish_mode),
+        ),
+        StepKind::Prepare | StepKind::Yaxunit | StepKind::Va | StepKind::MakeCf => None,
     }
 }
 

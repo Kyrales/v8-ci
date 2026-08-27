@@ -34,6 +34,7 @@ pub enum ReportPublication {
         evidence: PublicationEvidence,
     },
     Published {
+        project_id: String,
         report_url: String,
         files: Vec<String>,
     },
@@ -117,7 +118,7 @@ pub(crate) struct BoundedHttpClient {
 
 impl BoundedHttpClient {
     pub(crate) fn new(origin: Url, connect_timeout: Duration) -> Result<Self, IntegrationError> {
-        validate_origin(&origin, false)?;
+        validate_origin(&origin)?;
         Self::build(origin, connect_timeout)
     }
 
@@ -126,7 +127,7 @@ impl BoundedHttpClient {
         origin: Url,
         connect_timeout: Duration,
     ) -> Result<Self, IntegrationError> {
-        validate_origin(&origin, true)?;
+        validate_origin(&origin)?;
         Self::build(origin, connect_timeout)
     }
 
@@ -164,6 +165,51 @@ impl BoundedHttpClient {
         {
             return Err(IntegrationError::BodyTooLarge);
         }
+        let mut builder = self.request_builder(method, path)?;
+        if let Some(body) = body {
+            builder = builder.body(body);
+        }
+        if let Some(token) = bearer {
+            builder = builder.bearer_auth(token);
+        }
+        self.send(builder, cancellation, deadline).await
+    }
+
+    pub(crate) async fn request_multipart(
+        &self,
+        method: Method,
+        path: &str,
+        form: reqwest::multipart::Form,
+        cancellation: CancellationToken,
+        deadline: Instant,
+    ) -> Result<(StatusCode, Vec<u8>), IntegrationError> {
+        let builder = self.request_builder(method, path)?.multipart(form);
+        self.send(builder, cancellation, deadline).await
+    }
+
+    pub(crate) async fn request_json(
+        &self,
+        method: Method,
+        path: &str,
+        body: Vec<u8>,
+        cancellation: CancellationToken,
+        deadline: Instant,
+    ) -> Result<(StatusCode, Vec<u8>), IntegrationError> {
+        if body.len() > self.max_body {
+            return Err(IntegrationError::BodyTooLarge);
+        }
+        let builder = self
+            .request_builder(method, path)?
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body);
+        self.send(builder, cancellation, deadline).await
+    }
+
+    fn request_builder(
+        &self,
+        method: Method,
+        path: &str,
+    ) -> Result<reqwest::RequestBuilder, IntegrationError> {
         let url = self
             .origin
             .join(path)
@@ -175,12 +221,20 @@ impl BoundedHttpClient {
         {
             return Err(IntegrationError::OriginDrift);
         }
-        let mut builder = self.client.request(method, url);
-        if let Some(body) = body {
-            builder = builder.body(body);
+        Ok(self.client.request(method, url))
+    }
+
+    async fn send(
+        &self,
+        builder: reqwest::RequestBuilder,
+        cancellation: CancellationToken,
+        deadline: Instant,
+    ) -> Result<(StatusCode, Vec<u8>), IntegrationError> {
+        if cancellation.is_cancelled() {
+            return Err(IntegrationError::Cancelled);
         }
-        if let Some(token) = bearer {
-            builder = builder.bearer_auth(token);
+        if Instant::now() >= deadline {
+            return Err(IntegrationError::Deadline);
         }
         let response = await_http(builder.send(), &cancellation, deadline)
             .await?
@@ -220,11 +274,8 @@ where
     }
 }
 
-fn validate_origin(url: &Url, local_test: bool) -> Result<(), IntegrationError> {
-    let local_http = local_test
-        && url.scheme() == "http"
-        && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
-    if (url.scheme() != "https" && !local_http)
+fn validate_origin(url: &Url) -> Result<(), IntegrationError> {
+    if !matches!(url.scheme(), "http" | "https")
         || !url.username().is_empty()
         || url.password().is_some()
         || url.fragment().is_some()
@@ -281,7 +332,7 @@ pub enum IntegrationError {
     Cancelled,
     #[error("publication deadline elapsed")]
     Deadline,
-    #[error("endpoint origin is not trusted HTTPS")]
+    #[error("endpoint must be an HTTP or HTTPS base URL without credentials or fragment")]
     UntrustedOrigin,
     #[error("request escaped the configured endpoint origin")]
     OriginDrift,
@@ -295,6 +346,8 @@ pub enum IntegrationError {
     InvalidArtifact(PathBuf),
     #[error("remote service returned {0}")]
     Remote(StatusCode),
+    #[error("remote service returned an invalid response: {0}")]
+    InvalidResponse(&'static str),
     #[error("publication I/O failed: {0}")]
     Io(#[from] std::io::Error),
     #[error("HTTP request failed (details redacted)")]

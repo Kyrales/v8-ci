@@ -6,12 +6,14 @@ use crate::config::PublishMode;
 use crate::infobase::lock::{DatabaseLockKey, LockOwner, acquire_cancellable};
 use async_trait::async_trait;
 use reqwest::Method;
+use reqwest::multipart::{Form, Part};
 use serde::Serialize;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::time::Instant;
+use tokio_util::io::ReaderStream;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -31,7 +33,7 @@ impl AllurePublisher {
         lock_timeout: Duration,
     ) -> Result<Self, IntegrationError> {
         Ok(Self {
-            client: BoundedHttpClient::new(endpoint, connect_timeout)?,
+            client: BoundedHttpClient::new(allure_api_base(endpoint), connect_timeout)?,
             project_id,
             lock_root,
             lock_timeout,
@@ -47,7 +49,7 @@ impl AllurePublisher {
         lock_timeout: Duration,
     ) -> Result<Self, IntegrationError> {
         Ok(Self {
-            client: BoundedHttpClient::for_local_test(endpoint, connect_timeout)?,
+            client: BoundedHttpClient::for_local_test(allure_api_base(endpoint), connect_timeout)?,
             project_id,
             lock_root,
             lock_timeout,
@@ -106,40 +108,41 @@ impl ReportPublisher for AllurePublisher {
             }
             result = &mut acquisition => result.map_err(|_| IntegrationError::LockWorker)??,
         };
+        self.ensure_project(&cancellation, deadline).await?;
         let project = urlencoding(&self.project_id);
         self.expect_success(
-            Method::DELETE,
-            &format!("clean-results?project_id={project}"),
+            Method::GET,
+            &format!("allure-docker-service/clean-results?project_id={project}"),
             None,
             &cancellation,
             deadline,
         )
         .await?;
-        let upload_files = files
-            .iter()
-            .map(|path| {
-                Ok(UploadFile {
-                    name: path.file_name().unwrap().to_string_lossy().into_owned(),
-                    content: fs::read(path)?,
-                })
-            })
-            .collect::<Result<Vec<_>, IntegrationError>>()?;
-        let payload = serde_json::to_vec(&Upload {
-            files: upload_files,
-        })?;
-        self.expect_success(
-            Method::POST,
-            &format!("send-results?project_id={project}"),
-            Some(payload),
-            &cancellation,
-            deadline,
-        )
-        .await?;
+        for batch in files.chunks(100) {
+            let mut form = Form::new();
+            for path in batch {
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                let length = fs::metadata(path)?.len();
+                let file = tokio::fs::File::open(path).await?;
+                let body = reqwest::Body::wrap_stream(ReaderStream::new(file));
+                let part = Part::stream_with_length(body, length).file_name(name);
+                form = form.part("files[]", part);
+            }
+            self.expect_multipart_success(
+                &format!(
+                    "allure-docker-service/send-results?project_id={project}&force_project_creation=true"
+                ),
+                form,
+                &cancellation,
+                deadline,
+            )
+            .await?;
+        }
         let body = self
             .expect_success(
-                Method::POST,
-                &format!("generate-report?project_id={project}"),
-                Some(Vec::new()),
+                Method::GET,
+                &format!("allure-docker-service/generate-report?project_id={project}"),
+                None,
                 &cancellation,
                 deadline,
             )
@@ -149,12 +152,14 @@ impl ReportPublisher for AllurePublisher {
             .ok()
             .and_then(|value| {
                 value
-                    .get("report_url")
+                    .pointer("/data/report_url")
                     .and_then(|value| value.as_str())
+                    .filter(|value| !value.trim().is_empty())
                     .map(str::to_owned)
             })
-            .unwrap_or_default();
+            .ok_or(IntegrationError::InvalidResponse("missing data.report_url"))?;
         Ok(ReportPublication::Published {
+            project_id: self.project_id.clone(),
             report_url,
             files: file_names(&files),
         })
@@ -162,6 +167,62 @@ impl ReportPublisher for AllurePublisher {
 }
 
 impl AllurePublisher {
+    async fn ensure_project(
+        &self,
+        cancellation: &CancellationToken,
+        deadline: Instant,
+    ) -> Result<(), IntegrationError> {
+        let body = self
+            .expect_success(
+                Method::GET,
+                "allure-docker-service/projects",
+                None,
+                cancellation,
+                deadline,
+            )
+            .await?;
+        let exists = serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|value| value.pointer("/data/projects").cloned())
+            .and_then(|projects| projects.as_object().cloned())
+            .is_some_and(|projects| projects.contains_key(&self.project_id));
+        if exists {
+            return Ok(());
+        }
+        let payload = serde_json::to_vec(&serde_json::json!({ "id": self.project_id }))?;
+        let (status, _) = self
+            .client
+            .request_json(
+                Method::POST,
+                "allure-docker-service/projects",
+                payload,
+                cancellation.clone(),
+                deadline,
+            )
+            .await?;
+        if !status.is_success() {
+            return Err(IntegrationError::Remote(status));
+        }
+        Ok(())
+    }
+
+    async fn expect_multipart_success(
+        &self,
+        path: &str,
+        form: Form,
+        cancellation: &CancellationToken,
+        deadline: Instant,
+    ) -> Result<Vec<u8>, IntegrationError> {
+        let (status, body) = self
+            .client
+            .request_multipart(Method::POST, path, form, cancellation.clone(), deadline)
+            .await?;
+        if !status.is_success() {
+            return Err(IntegrationError::Remote(status));
+        }
+        Ok(body)
+    }
+
     async fn expect_success(
         &self,
         method: Method,
@@ -198,12 +259,7 @@ pub fn collect_result_files(
         let path = candidate
             .canonicalize()
             .map_err(|_| IntegrationError::UnsafeResult(candidate.clone()))?;
-        let extension = path.extension().and_then(|value| value.to_str());
-        if !path.starts_with(&root)
-            || !metadata.is_file()
-            || metadata.file_type().is_symlink()
-            || !matches!(extension, Some("json" | "xml"))
-        {
+        if !path.starts_with(&root) || !metadata.is_file() || metadata.file_type().is_symlink() {
             return Err(IntegrationError::UnsafeResult(candidate.clone()));
         }
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
@@ -225,18 +281,17 @@ fn urlencoding(value: &str) -> String {
     url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
 }
 
+fn allure_api_base(mut endpoint: Url) -> Url {
+    if !endpoint.path().ends_with('/') {
+        let path = format!("{}/", endpoint.path());
+        endpoint.set_path(&path);
+    }
+    endpoint
+}
+
 #[derive(Serialize)]
 struct DryRunEvidence<'a> {
     action: &'static str,
     project_id: &'a str,
     files: Vec<String>,
-}
-#[derive(Serialize)]
-struct Upload {
-    files: Vec<UploadFile>,
-}
-#[derive(Serialize)]
-struct UploadFile {
-    name: String,
-    content: Vec<u8>,
 }

@@ -76,8 +76,6 @@ async fn real_docker_lifecycle_without_1c() {
     let policy = HostPolicy {
         allowed_env: BTreeSet::from(["V8_CI_ALLOWED".to_owned()]),
         mount_roots: vec![temp.path().to_path_buf()],
-        trusted_endpoint_origins: BTreeSet::new(),
-        trusted_pipeline: false,
         approved_shared_lock_roots: BTreeSet::new(),
     };
     let layout = ExecutorLayout {

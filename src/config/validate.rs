@@ -471,7 +471,7 @@ fn resolve_allure(
         &interpolate(&raw.service_url, env, policy)?,
         "allure.service_url",
     )?;
-    validate_publication("allure", &service_url, raw.publish_mode, policy)?;
+    validate_publication("allure", &service_url)?;
     Ok(AllureConfig {
         service_url,
         project_id: interpolate(&raw.project_id, env, policy)?,
@@ -488,7 +488,7 @@ fn resolve_gitflic(
     redactions: &mut RedactionSet,
 ) -> Result<GitFlicConfig, ConfigError> {
     let api_url = parse_url(&interpolate(&raw.api_url, env, policy)?, "gitflic.api_url")?;
-    validate_publication("gitflic", &api_url, raw.publish_mode, policy)?;
+    validate_publication("gitflic", &api_url)?;
     Ok(GitFlicConfig {
         api_url,
         project: interpolate(&raw.project, env, policy)?,
@@ -506,7 +506,7 @@ fn resolve_telegram(
     redactions: &mut RedactionSet,
 ) -> Result<TelegramConfig, ConfigError> {
     let api_url = parse_url(&interpolate(&raw.api_url, env, policy)?, "telegram.api_url")?;
-    validate_publication("telegram", &api_url, raw.publish_mode, policy)?;
+    validate_publication("telegram", &api_url)?;
     Ok(TelegramConfig {
         api_url,
         chat_id: interpolate(&raw.chat_id, env, policy)?,
@@ -516,37 +516,16 @@ fn resolve_telegram(
     })
 }
 
-fn validate_publication(
-    integration: &str,
-    url: &Url,
-    mode: PublishMode,
-    policy: &HostPolicy,
-) -> Result<(), ConfigError> {
-    let origin = https_origin(url).map_err(|reason| ConfigError::InvalidIntegrationEndpoint {
+fn validate_publication(integration: &str, url: &Url) -> Result<(), ConfigError> {
+    validate_http_endpoint(url).map_err(|reason| ConfigError::InvalidIntegrationEndpoint {
         integration: integration.to_owned(),
         reason: reason.to_owned(),
-    })?;
-    let trusted_origins = policy
-        .trusted_endpoint_origins
-        .iter()
-        .map(|trusted| {
-            https_origin(trusted).map_err(|reason| ConfigError::InvalidTrustedEndpoint {
-                reason: reason.to_owned(),
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let trusted_origin = trusted_origins.iter().any(|trusted| trusted == &origin);
-    if !trusted_origin || (mode == PublishMode::Live && !policy.trusted_pipeline) {
-        return Err(ConfigError::UntrustedPublication {
-            integration: integration.to_owned(),
-        });
-    }
-    Ok(())
+    })
 }
 
-fn https_origin(url: &Url) -> Result<(&str, &str, u16), &'static str> {
-    if url.scheme() != "https" {
-        return Err("scheme must be HTTPS");
+fn validate_http_endpoint(url: &Url) -> Result<(), &'static str> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("scheme must be HTTP or HTTPS");
     }
     if !url.username().is_empty() || url.password().is_some() {
         return Err("credentials are not allowed");
@@ -554,11 +533,16 @@ fn https_origin(url: &Url) -> Result<(&str, &str, u16), &'static str> {
     if url.fragment().is_some() {
         return Err("fragments are not allowed");
     }
-    let host = url.host_str().ok_or("host is required")?;
-    let port = url
-        .port_or_known_default()
+    if url.query().is_some() {
+        return Err("query parameters are not allowed in a base endpoint");
+    }
+    url.host_str().ok_or("host is required")?;
+    url.port_or_known_default()
         .ok_or("effective port is required")?;
-    Ok((url.scheme(), host, port))
+    if url.cannot_be_a_base() {
+        return Err("URL must be a hierarchical base URL");
+    }
+    Ok(())
 }
 
 fn resolve_lock(
@@ -878,29 +862,14 @@ pub fn validate_static(config: &ResolvedConfig) -> Result<(), ConfigError> {
         validate_resolved_lock(&server.locks, &config.policy)?;
     }
     if let Some(allure) = &config.allure {
-        validate_publication(
-            "allure",
-            &allure.service_url,
-            allure.publish_mode,
-            &config.policy,
-        )?;
+        validate_publication("allure", &allure.service_url)?;
         validate_resolved_lock(&allure.locks, &config.policy)?;
     }
     if let Some(gitflic) = &config.gitflic {
-        validate_publication(
-            "gitflic",
-            &gitflic.api_url,
-            gitflic.publish_mode,
-            &config.policy,
-        )?;
+        validate_publication("gitflic", &gitflic.api_url)?;
     }
     if let Some(telegram) = &config.telegram {
-        validate_publication(
-            "telegram",
-            &telegram.api_url,
-            telegram.publish_mode,
-            &config.policy,
-        )?;
+        validate_publication("telegram", &telegram.api_url)?;
     }
     for pipeline in config.pipelines.values() {
         let kinds: BTreeSet<StepKind> = pipeline

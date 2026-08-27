@@ -200,15 +200,6 @@ fn load_policy(path: Option<&std::path::Path>) -> Result<HostPolicy, AppError> {
             let raw: RawHostPolicy = serde_yaml::from_str(&text)
                 .map_err(|error| AppError::Config(format!("invalid host policy: {error}")))?;
             let base = path.parent().unwrap_or_else(|| std::path::Path::new("."));
-            let trusted_endpoint_origins = raw
-                .trusted_endpoint_origins
-                .into_iter()
-                .map(|value| {
-                    url::Url::parse(&value).map_err(|error| {
-                        AppError::Config(format!("invalid trusted endpoint origin: {error}"))
-                    })
-                })
-                .collect::<Result<_, _>>()?;
             Ok(HostPolicy {
                 allowed_env: raw.allowed_env,
                 mount_roots: raw
@@ -222,8 +213,6 @@ fn load_policy(path: Option<&std::path::Path>) -> Result<HostPolicy, AppError> {
                         }
                     })
                     .collect(),
-                trusted_endpoint_origins,
-                trusted_pipeline: raw.trusted_pipeline,
                 approved_shared_lock_roots: raw
                     .approved_shared_lock_roots
                     .into_iter()
@@ -247,10 +236,6 @@ struct RawHostPolicy {
     allowed_env: std::collections::BTreeSet<String>,
     #[serde(default)]
     mount_roots: Vec<std::path::PathBuf>,
-    #[serde(default)]
-    trusted_endpoint_origins: Vec<String>,
-    #[serde(default)]
-    trusted_pipeline: bool,
     #[serde(default)]
     approved_shared_lock_roots: std::collections::BTreeSet<std::path::PathBuf>,
 }
