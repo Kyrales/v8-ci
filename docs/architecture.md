@@ -89,7 +89,7 @@ flowchart TD
 - `steps` — реализации prepare/test/make/exec/publish поверх портов;
 - `infobase` — файловый и серверный жизненный цикл баз;
 - `run_store` — каталог запуска, lease, журнал, артефакты, очистка и reconciliation;
-- `integrations` — Allure TestOps, GitFlic и Telegram;
+- `integrations` — Allure Docker Service, GitFlic и Telegram;
 - `metrics` — безопасные метрики и диагностические агрегаты.
 
 Внутреннее ядро не должно зависеть от CLI. Планировщик не выполняет I/O, scheduler
@@ -411,6 +411,11 @@ Typed результат создаётся для каждого publication ad
 поэтому crash до intent не оставляет final-файл, а symlink/reparse destination отклоняется.
 Перед staging evidence проходит общий `RedactionSet`; hash вычисляется уже по очищенным
 bytes, поэтому секрет не появляется ни в final artifact, ни в artifact journal.
+Для live Allure composition сначала регистрирует bounded emailable HTML по фиксированному
+пути `results/publications/report.publish/report.html`, а уже затем сериализует
+`result.json` с этим путём. Сырые HTML-байты в JSON не входят. Если export недоступен,
+результат остаётся `Published` с ограниченной typed-причиной `unavailable`, HTML-файл и
+artifact entry не создаются. Ошибка регистрации заявленного HTML остаётся fail-closed.
 
 Infrastructure outcome может нести typed `FailureReason`. Для non-runner ошибок
 provider, effective config, artifact validation/publication и retry quiescence причина
@@ -445,14 +450,16 @@ exit из-за cleanup классифицируется как infrastructure.
 
 Интеграции реализованы за портами `ReportPublisher`, `ReleasePublisher` и `Notifier`:
 
-- Allure собирает только безопасные уникальные файлы результатов и сериализует
-  публикацию lock-ом;
+- Allure собирает только безопасные уникальные файлы результатов, сериализует публикацию
+  project-lock-ом и до освобождения lock экспортирует соответствующий emailable HTML;
 - GitFlic проверяет путь, размер и SHA-256 `.cf`, создаёт/reconciles release и upload;
 - Telegram отправляет best-effort уведомление и ограниченный архив диагностики.
 
 У всех запросов есть cancellation и абсолютный deadline; HTTP body ограничен,
 redirect запрещён, сетевые ошибки не раскрывают чувствительные детали. `Disabled`
 не делает I/O, `DryRun` сохраняет редактированное evidence, `Live` выполняет запрос.
+Общий предел ответов интеграций равен 8 МиБ; emailable export использует отдельный
+потоковый предел 10 МиБ, не расширяя лимиты остальных API.
 
 Идемпотентность задаётся бизнес-ключом и локальным evidence, а не слепым retry.
 Неоднозначный upload GitFlic не повторяется в той же попытке: следующий вызов сначала

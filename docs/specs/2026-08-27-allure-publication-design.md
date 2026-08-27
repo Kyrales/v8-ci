@@ -38,8 +38,15 @@ Live-публикация под общей блокировкой выполн�
 проекта — `POST projects`, затем `GET clean-results`, multipart
 `POST send-results?project_id=...&force_project_creation=true` с полями `files[]`
 и пакетной/потоковой передачей файлов, после чего `GET generate-report` и
-извлекает непустой `.data.report_url`. Redirect и уход на другой origin
-запрещены.
+извлекает непустой `.data.report_url`. До освобождения той же project-lock
+выполняется `GET emailable-report/export?project_id=...`, поэтому HTML относится
+к только что созданному отчёту, а не к более позднему `latest`. Redirect и уход
+на другой origin запрещены.
+
+Emailable response принимается только при успешном HTTP-статусе,
+`Content-Type: text/html`, непустом теле и размере не более 10 МиБ. HTML
+потоково ограничивается отдельным лимитом, не меняющим общий 8-МиБ предел
+интеграционных ответов.
 
 Результат и лог:
 
@@ -50,10 +57,20 @@ Report publication: published; project=feature-21-component-ci; url=...
 `disabled` и `dry-run` не выполняют HTTP-запросов. Отсутствие узла
 `report.publish` означает отсутствие публикации.
 
+Успешный export сохраняется через `RunStore` как зарегистрированный артефакт
+`results/publications/report.publish/report.html`. В
+`results/publications/report.publish/result.json` записывается только его
+фиксированный относительный путь; сырые HTML-байты туда не сериализуются.
+Порядок fail-closed: сначала регистрация HTML, затем запись `result.json`.
+
+Недоступный export не отменяет уже выполненную публикацию отчёта. Поле
+`emailable` получает состояние `unavailable` и одну из bounded-причин:
+`http-status`, `content-type`, `empty`, `oversized`, `cancelled`, `deadline`.
+Причина не содержит URL или response body; HTML-файл и artifact entry в этом
+случае отсутствуют.
+
 ## Миграция
 
-Отдельная GitFlic-job публикации сохраняется до подтверждения реального
-pipeline с новой версией v8-ci. После подтверждения она удаляется, а метрики,
-уведомления и диагностика переходят на результат `report.publish`. Откат —
-возврат `publish_mode: disabled` и старой job.
-
+После подтверждения реального pipeline отдельный legacy publisher удаляется.
+GitFlic-job уведомления использует только зарегистрированные `result.json` и
+`report.html`, не обращается к Allure API и не генерирует отчёт повторно.

@@ -208,7 +208,10 @@ approved_shared_lock_roots: [C:\ci-locks]
 - `live` — выполняется реальная публикация по настроенному HTTP или HTTPS URL.
 
 `report.publish` использует Allure, `release.publish` — GitFlic, `notify.send` — Telegram.
-Токены храните в окружении.
+При live-публикации Allure дополнительно экспортирует emailable HTML под тем же project-lock.
+Успешный HTML регистрируется как `results/publications/report.publish/report.html`; отсутствие
+или некорректный ответ фиксируется typed-состоянием `unavailable` и не отменяет уже созданный
+Allure-отчёт. Токены храните в окружении.
 
 ## Частые ошибки
 
@@ -217,6 +220,6 @@ approved_shared_lock_roots: [C:\ci-locks]
 - Seed не существует, имеет неверное расширение или image-seed выбран для local.
 - Mount выходит за root, target относительный или пересекается с системным mount.
 - `retry` задан не тесту; поля `exec` смешаны со встроенным шагом.
-- URL не HTTPS или origin не доверен для `live`.
+- URL не является корректным HTTP/HTTPS base URL либо содержит credentials, query или fragment.
 
 Перед `run` выполняйте `validate`, затем `plan`.
