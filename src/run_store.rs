@@ -77,6 +77,22 @@ impl RunStore {
         &self._lease
     }
 
+    pub fn registered_artifact_path(
+        &self,
+        relative: &str,
+    ) -> Result<Option<PathBuf>, RunStoreError> {
+        let Some(expected) = self.record.artifacts.get(relative) else {
+            return Ok(None);
+        };
+        let relative = safe_relative(Path::new(relative))?;
+        reject_reparse_chain(&self.dir, &relative)?;
+        let (metadata, sha256) = sync_and_hash(&self.dir, &relative)?;
+        if !metadata.is_file() || metadata.len() != expected.size || sha256 != expected.sha256 {
+            return Err(RunStoreError::InvalidArtifactSource { path: relative });
+        }
+        Ok(Some(self.root.join(relative)))
+    }
+
     pub fn write_profile(&mut self, profile: Option<&str>) -> Result<(), RunStoreError> {
         self.ensure_running("write profile")?;
         self.record.profile = profile.map(ToOwned::to_owned);
@@ -84,8 +100,25 @@ impl RunStore {
     }
 
     pub fn notification_summary(&self) -> String {
+        let icon = if self
+            .record
+            .states
+            .values()
+            .any(|state| matches!(state, StepState::InfraFailed | StepState::Cancelled { .. }))
+        {
+            "❌"
+        } else if self
+            .record
+            .states
+            .values()
+            .any(|state| matches!(state, StepState::TestFailed))
+        {
+            "⚠️"
+        } else {
+            "✅"
+        };
         let mut summary = format!(
-            "v8-ci run {}: ",
+            "{icon} v8-ci run {}: ",
             self.root
                 .file_name()
                 .and_then(|value| value.to_str())
@@ -1984,6 +2017,49 @@ mod tests {
     #[cfg(windows)]
     use std::time::Duration;
     use tempfile::tempdir;
+
+    #[test]
+    fn notification_summary_warns_for_test_failures_without_reporting_infra_failure() {
+        let temp = tempdir().unwrap();
+        let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+        store
+            .record
+            .states
+            .insert("v8.test.yaxunit".into(), StepState::TestFailed);
+        let summary = store.notification_summary();
+        assert!(summary.starts_with("⚠️ "));
+        assert!(!summary.starts_with("❌ "));
+
+        store.record.states.clear();
+        store
+            .record
+            .states
+            .insert("v8.test.yaxunit".into(), StepState::Succeeded);
+        assert!(store.notification_summary().starts_with("✅ "));
+
+        store
+            .record
+            .states
+            .insert("notify.send".into(), StepState::InfraFailed);
+        assert!(store.notification_summary().starts_with("❌ "));
+    }
+
+    #[test]
+    fn registered_artifact_path_rejects_tampered_bytes() {
+        let temp = tempdir().unwrap();
+        let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+        let staged = store.root().join("staging/report.html");
+        fs::create_dir_all(staged.parent().unwrap()).unwrap();
+        fs::write(&staged, b"exact").unwrap();
+        let destination =
+            ArtifactDestination::new(Path::new("results/publications/report.publish/report.html"))
+                .unwrap();
+        store.publish_artifact(&staged, &destination).unwrap();
+        let relative = "results/publications/report.publish/report.html";
+        assert!(store.registered_artifact_path(relative).unwrap().is_some());
+        fs::write(store.root().join(relative), b"tampered").unwrap();
+        assert!(store.registered_artifact_path(relative).is_err());
+    }
 
     #[cfg(unix)]
     #[test]

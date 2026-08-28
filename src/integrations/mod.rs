@@ -109,6 +109,7 @@ pub trait ReleasePublisher: Send + Sync {
 #[derive(Clone, Debug)]
 pub struct NotificationRequest {
     pub summary: String,
+    pub report_html: Option<PathBuf>,
     pub diagnostics_archive: Option<PathBuf>,
 }
 
@@ -429,6 +430,8 @@ pub enum IntegrationError {
     Http,
     #[error("publication serialization failed: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("diagnostics archive failed: {0}")]
+    Zip(#[from] zip::result::ZipError),
     #[error("publication lock failed: {0}")]
     Lock(#[from] crate::infobase::lock::LockError),
     #[error("publication lock worker failed")]

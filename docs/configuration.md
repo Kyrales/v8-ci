@@ -208,6 +208,10 @@ approved_shared_lock_roots: [C:\ci-locks]
 - `live` — выполняется реальная публикация по настроенному HTTP или HTTPS URL.
 
 `report.publish` использует Allure, `release.publish` — GitFlic, `notify.send` — Telegram.
+`notify.send` прикладывает зарегистрированный emailable HTML и bounded diagnostics к одному
+Telegram media group; при наличии только одного файла использует `sendDocument`, а без
+вложений — `sendMessage`. Ошибка транспорта делает шаг уведомления инфраструктурно
+неуспешным; ошибки тестов при штатной публикации обозначаются предупреждением `⚠️`.
 При live-публикации Allure дополнительно экспортирует emailable HTML под тем же project-lock.
 Успешный HTML регистрируется как `results/publications/report.publish/report.html`; отсутствие
 или некорректный ответ фиксируется typed-состоянием `unavailable` и не отменяет уже созданный

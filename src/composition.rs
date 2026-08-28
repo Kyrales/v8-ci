@@ -14,7 +14,7 @@ use crate::infobase::server::{
 use crate::infobase::{InfobaseProvider, PreparedInfobase, StagedInfobase};
 use crate::integrations::allure::AllurePublisher;
 use crate::integrations::gitflic::GitFlicPublisher;
-use crate::integrations::telegram::TelegramNotifier;
+use crate::integrations::telegram::{TelegramNotifier, build_diagnostics_archive};
 use crate::integrations::{NotificationOutcome, ReleasePublication, ReportPublication};
 use crate::integrations::{NotificationRequest, ReleaseRequest, ReportRequest};
 use crate::process::{ProcessError, ProcessSensitivity, ProcessStatus, resolve_executable};
@@ -437,11 +437,33 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             Ok(notifier) => notifier,
             Err(_) => return StepExecutionOutcome::Succeeded,
         };
+        let report_html = match store
+            .registered_artifact_path("results/publications/report.publish/report.html")
+        {
+            Ok(path) => path,
+            Err(error) => return infra(&self.config.redactions, "notification.report", error),
+        };
+        let notification_root = store
+            .root()
+            .join("staging/notifications")
+            .join(uuid::Uuid::new_v4().to_string());
+        if let Err(error) = std::fs::create_dir_all(&notification_root) {
+            return infra(&self.config.redactions, "notification.archive", error);
+        }
+        let diagnostics_archive = notification_root.join("diagnostics.zip");
+        if let Err(error) = build_diagnostics_archive(
+            &diagnostics_archive,
+            &[store.root().join("run.json")],
+            8 * 1024 * 1024,
+        ) {
+            return infra(&self.config.redactions, "notification.archive", error);
+        }
         let execution = PublishStep::Notify(Box::new(notifier))
             .execute(
                 PublishInput::Notify(NotificationRequest {
                     summary: store.notification_summary(),
-                    diagnostics_archive: Some(store.root().join("run.json")),
+                    report_html,
+                    diagnostics_archive: Some(diagnostics_archive),
                 }),
                 config.publish_mode,
                 cancellation,

@@ -7,7 +7,8 @@ use async_trait::async_trait;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::Path;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -71,6 +72,10 @@ impl Notifier for TelegramNotifier {
             return Ok(NotificationOutcome::Disabled);
         }
         let summary = self.redactions.redact(&request.summary);
+        let html = match request.report_html.as_deref() {
+            Some(path) => Some(bounded_diagnostics_archive(path, self.max_archive_bytes)?),
+            None => None,
+        };
         let archive = match request.diagnostics_archive.as_deref() {
             Some(path) => match bounded_diagnostics_archive(path, self.max_archive_bytes) {
                 Ok(bytes) => Some(bytes),
@@ -97,22 +102,56 @@ impl Notifier for TelegramNotifier {
             }
             PublishMode::Live => {}
         }
-        let body = serde_json::to_vec(&TelegramRequest {
-            chat_id: &self.chat_id,
-            text: &summary,
-            diagnostics: archive.as_deref(),
-        })?;
-        let path = format!("bot{}/sendDocument", encode(&self.token));
+        let (path, form) = match (html, archive) {
+            (Some(html), Some(archive)) => {
+                let media = serde_json::json!([
+                    {"type":"document","media":"attach://html","caption": summary},
+                    {"type":"document","media":"attach://zip"}
+                ]);
+                let form = reqwest::multipart::Form::new()
+                    .text("chat_id", self.chat_id.clone())
+                    .text("media", media.to_string())
+                    .part(
+                        "html",
+                        reqwest::multipart::Part::bytes(html).file_name("report.html"),
+                    )
+                    .part(
+                        "zip",
+                        reqwest::multipart::Part::bytes(archive).file_name("diagnostics.zip"),
+                    );
+                ("sendMediaGroup", form)
+            }
+            (Some(html), None) => {
+                let form = reqwest::multipart::Form::new()
+                    .text("chat_id", self.chat_id.clone())
+                    .text("caption", summary)
+                    .part(
+                        "document",
+                        reqwest::multipart::Part::bytes(html).file_name("report.html"),
+                    );
+                ("sendDocument", form)
+            }
+            (None, Some(archive)) => {
+                let form = reqwest::multipart::Form::new()
+                    .text("chat_id", self.chat_id.clone())
+                    .text("caption", summary)
+                    .part(
+                        "document",
+                        reqwest::multipart::Part::bytes(archive).file_name("diagnostics.zip"),
+                    );
+                ("sendDocument", form)
+            }
+            (None, None) => {
+                let form = reqwest::multipart::Form::new()
+                    .text("chat_id", self.chat_id.clone())
+                    .text("text", summary);
+                ("sendMessage", form)
+            }
+        };
+        let path = format!("bot{}/{}", encode(&self.token), path);
         let response = self
             .client
-            .request(
-                Method::POST,
-                &path,
-                Some(body),
-                None,
-                cancellation,
-                deadline,
-            )
+            .request_multipart(Method::POST, &path, form, cancellation, deadline)
             .await;
         let (status, body) = match response {
             Err(IntegrationError::Cancelled) => return Ok(NotificationOutcome::Cancelled),
@@ -157,16 +196,42 @@ pub fn bounded_diagnostics_archive(
     Ok(bytes)
 }
 
+pub fn build_diagnostics_archive(
+    destination: &Path,
+    sources: &[PathBuf],
+    maximum: usize,
+) -> Result<(), IntegrationError> {
+    let file = fs::File::create(destination)?;
+    let mut archive = zip::ZipWriter::new(file);
+    for source in sources {
+        let metadata = fs::symlink_metadata(source)
+            .map_err(|_| IntegrationError::UnsafeResult(source.clone()))?;
+        if !metadata.is_file() || metadata.file_type().is_symlink() {
+            return Err(IntegrationError::UnsafeResult(source.clone()));
+        }
+        let name = source
+            .file_name()
+            .and_then(|value| value.to_str())
+            .ok_or_else(|| IntegrationError::UnsafeResult(source.clone()))?;
+        archive.start_file(name, zip::write::SimpleFileOptions::default())?;
+        let mut source_file = fs::File::open(source)?;
+        let mut bounded = Read::by_ref(&mut source_file).take(maximum.saturating_add(1) as u64);
+        let copied = std::io::copy(&mut bounded, &mut archive)?;
+        if copied > maximum as u64 {
+            return Err(IntegrationError::BodyTooLarge);
+        }
+    }
+    archive.finish()?;
+    if fs::metadata(destination)?.len() > maximum as u64 {
+        return Err(IntegrationError::BodyTooLarge);
+    }
+    Ok(())
+}
+
 fn encode(value: &str) -> String {
     url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
 }
 
-#[derive(Serialize)]
-struct TelegramRequest<'a> {
-    chat_id: &'a str,
-    text: &'a str,
-    diagnostics: Option<&'a [u8]>,
-}
 #[derive(Deserialize)]
 struct TelegramResponse {
     ok: bool,
