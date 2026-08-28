@@ -15,7 +15,7 @@ use v8_ci::domain::StepState;
 use v8_ci::integrations::allure::{AllurePublisher, collect_result_files};
 use v8_ci::integrations::gitflic::{GitFlicPublisher, validate_release_artifact};
 use v8_ci::integrations::telegram::TelegramNotifier;
-use v8_ci::integrations::telegram::bounded_diagnostics_archive;
+use v8_ci::integrations::telegram::{bounded_diagnostics_archive, build_diagnostics_archive};
 use v8_ci::integrations::{
     EmailableReport, EmailableUnavailableReason, NotificationOutcome, NotificationRequest,
     Notifier, ReleasePublication, ReleasePublisher, ReleaseRequest, ReportPublication,
@@ -613,18 +613,39 @@ fn scripted_server(
             let (mut stream, _) = listener.accept().unwrap();
             let mut bytes = Vec::new();
             let mut buffer = [0_u8; 4096];
+            let mut expected = None;
             loop {
                 let read = stream.read(&mut buffer).unwrap();
+                if read == 0 {
+                    break;
+                }
                 bytes.extend_from_slice(&buffer[..read]);
-                if read == 0 || bytes.windows(4).any(|window| window == b"\r\n\r\n") {
+                if expected.is_none()
+                    && let Some(header_end) =
+                        bytes.windows(4).position(|window| window == b"\r\n\r\n")
+                {
+                    let headers = String::from_utf8_lossy(&bytes[..header_end]);
+                    let content_length = headers
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|value| value.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    expected = Some(header_end + 4 + content_length);
+                }
+                if expected.is_some_and(|length| bytes.len() >= length) {
                     break;
                 }
             }
             let request = String::from_utf8_lossy(&bytes);
-            server_trace
-                .lock()
-                .unwrap()
-                .push(request.lines().next().unwrap().to_owned());
+            let trace_entry = if request.starts_with("POST /bottoken/") {
+                request.into_owned()
+            } else {
+                request.lines().next().unwrap().to_owned()
+            };
+            server_trace.lock().unwrap().push(trace_entry);
             if let Some(body) = response {
                 write!(
                     stream,
@@ -666,6 +687,121 @@ fn telegram_diagnostics_archive_is_regular_and_bounded() {
     fs::write(&archive, b"1234").unwrap();
     assert_eq!(bounded_diagnostics_archive(&archive, 4).unwrap(), b"1234");
     assert!(bounded_diagnostics_archive(&archive, 3).is_err());
+
+    let source = root.path().join("run.json");
+    fs::write(&source, b"{\"terminal\":true}").unwrap();
+    let generated = root.path().join("generated.zip");
+    build_diagnostics_archive(&generated, &[source], 1024).unwrap();
+    let bytes = fs::read(generated).unwrap();
+    assert_eq!(&bytes[..4], b"PK\x03\x04");
+}
+
+#[tokio::test]
+async fn telegram_live_sends_html_and_diagnostics_as_media_group() {
+    let workspace = tempdir().unwrap();
+    let html = workspace.path().join("report.html");
+    let archive = workspace.path().join("diagnostics.zip");
+    fs::write(&html, b"<html>ok</html>").unwrap();
+    fs::write(&archive, b"zip").unwrap();
+    let (endpoint, trace, server) = scripted_server(vec![Some(b"{\"ok\":true}".to_vec())]);
+    let notifier = TelegramNotifier::for_local_test(
+        endpoint,
+        "chat".into(),
+        "token".into(),
+        RedactionSet::default(),
+        Duration::from_secs(1),
+        1024,
+    )
+    .unwrap();
+    let outcome = notifier
+        .notify(
+            NotificationRequest {
+                summary: "summary".into(),
+                report_html: Some(html),
+                diagnostics_archive: Some(archive),
+            },
+            PublishMode::Live,
+            CancellationToken::new(),
+            Instant::now() + Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome, NotificationOutcome::Sent);
+    server.join().unwrap();
+    let request = trace.lock().unwrap().pop().unwrap();
+    assert!(request.starts_with("POST /bottoken/sendMediaGroup HTTP/1.1"));
+    for field in ["chat_id", "media", "html", "zip"] {
+        assert!(request.contains(&format!("name=\"{field}\"")));
+    }
+}
+
+#[tokio::test]
+async fn telegram_live_sends_single_html_as_document() {
+    let workspace = tempdir().unwrap();
+    let html = workspace.path().join("report.html");
+    fs::write(&html, b"<html>ok</html>").unwrap();
+    let (endpoint, trace, server) = scripted_server(vec![Some(b"{\"ok\":true}".to_vec())]);
+    let notifier = TelegramNotifier::for_local_test(
+        endpoint,
+        "chat".into(),
+        "token".into(),
+        RedactionSet::default(),
+        Duration::from_secs(1),
+        1024,
+    )
+    .unwrap();
+    let outcome = notifier
+        .notify(
+            NotificationRequest {
+                summary: "summary".into(),
+                report_html: Some(html),
+                diagnostics_archive: None,
+            },
+            PublishMode::Live,
+            CancellationToken::new(),
+            Instant::now() + Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome, NotificationOutcome::Sent);
+    server.join().unwrap();
+    assert!(trace.lock().unwrap()[0].starts_with("POST /bottoken/sendDocument HTTP/1.1"));
+}
+
+#[tokio::test]
+async fn telegram_live_sends_diagnostics_only_as_zip_document() {
+    let workspace = tempdir().unwrap();
+    let archive = workspace.path().join("diagnostics.zip");
+    fs::write(&archive, b"zip").unwrap();
+    let (endpoint, trace, server) = scripted_server(vec![Some(b"{\"ok\":true}".to_vec())]);
+    let notifier = TelegramNotifier::for_local_test(
+        endpoint,
+        "chat".into(),
+        "token".into(),
+        RedactionSet::default(),
+        Duration::from_secs(1),
+        1024,
+    )
+    .unwrap();
+    let outcome = notifier
+        .notify(
+            NotificationRequest {
+                summary: "summary".into(),
+                report_html: None,
+                diagnostics_archive: Some(archive),
+            },
+            PublishMode::Live,
+            CancellationToken::new(),
+            Instant::now() + Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome, NotificationOutcome::Sent);
+    server.join().unwrap();
+    let trace = trace.lock().unwrap();
+    let request = &trace[0];
+    assert!(request.starts_with("POST /bottoken/sendDocument HTTP/1.1"));
+    assert!(request.contains("filename=\"diagnostics.zip\""));
 }
 
 #[tokio::test]
@@ -682,6 +818,7 @@ async fn telegram_dry_run_redacts_and_ok_false_is_a_typed_best_effort_outcome() 
     .unwrap();
     let request = NotificationRequest {
         summary: "failed TOP-SECRET".into(),
+        report_html: None,
         diagnostics_archive: None,
     };
     let outcome = dry
@@ -754,6 +891,7 @@ async fn hanging_http_notification_honors_one_absolute_deadline() {
         .notify(
             NotificationRequest {
                 summary: "summary".into(),
+                report_html: None,
                 diagnostics_archive: None,
             },
             PublishMode::Live,
@@ -801,6 +939,7 @@ async fn cancelled_http_notification_sends_nothing_and_oversize_is_typed() {
     let workspace = tempdir().unwrap();
     let request = NotificationRequest {
         summary: "summary".into(),
+        report_html: None,
         diagnostics_archive: None,
     };
     assert_eq!(
@@ -820,6 +959,7 @@ async fn cancelled_http_notification_sends_nothing_and_oversize_is_typed() {
     fs::write(&archive, b"1234").unwrap();
     let request = NotificationRequest {
         summary: "summary".into(),
+        report_html: None,
         diagnostics_archive: Some(archive),
     };
     assert_eq!(

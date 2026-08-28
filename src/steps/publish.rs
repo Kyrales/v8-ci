@@ -70,15 +70,17 @@ impl PublishStep {
                 )
             }
             (Self::Notify(notifier), PublishInput::Notify(request)) => {
-                let publication = notifier
-                    .notify(request, mode, cancellation, deadline)
-                    .await
-                    .ok()
-                    .map(PublishOutcome::Notify);
-                PublishExecution {
-                    command: CommandOutcome::Succeeded,
-                    publication,
-                    failure: None,
+                match notifier.notify(request, mode, cancellation, deadline).await {
+                    Ok(outcome) => PublishExecution {
+                        command: CommandOutcome::Succeeded,
+                        publication: Some(PublishOutcome::Notify(outcome)),
+                        failure: None,
+                    },
+                    Err(error) => PublishExecution {
+                        command: CommandOutcome::InfraFailed,
+                        publication: None,
+                        failure: Some(FailureReason::new("notification.failed", error.to_string())),
+                    },
                 }
             }
             _ => PublishExecution {
@@ -128,6 +130,21 @@ mod tests {
 
     struct FailingReport;
 
+    struct FailingNotifier;
+
+    #[async_trait]
+    impl Notifier for FailingNotifier {
+        async fn notify(
+            &self,
+            _request: NotificationRequest,
+            _mode: PublishMode,
+            _cancellation: CancellationToken,
+            _deadline: Instant,
+        ) -> Result<NotificationOutcome, IntegrationError> {
+            Err(IntegrationError::Http)
+        }
+    }
+
     #[async_trait]
     impl ReportPublisher for FailingReport {
         async fn publish(
@@ -164,5 +181,23 @@ mod tests {
         let failure = execution.failure.expect("typed publication failure");
         assert_eq!(failure.code, "publication.required");
         assert!(failure.message.contains("unsafe result file"));
+    }
+
+    #[tokio::test]
+    async fn notification_transport_failure_is_visible_in_step_result() {
+        let execution = PublishStep::Notify(Box::new(FailingNotifier))
+            .execute(
+                PublishInput::Notify(NotificationRequest {
+                    summary: "summary".into(),
+                    report_html: None,
+                    diagnostics_archive: None,
+                }),
+                PublishMode::Live,
+                CancellationToken::new(),
+                Instant::now() + Duration::from_secs(1),
+            )
+            .await;
+        assert_eq!(execution.command, CommandOutcome::InfraFailed);
+        assert_eq!(execution.failure.unwrap().code, "notification.failed");
     }
 }
