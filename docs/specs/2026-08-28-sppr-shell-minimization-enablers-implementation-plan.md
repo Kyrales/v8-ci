@@ -53,5 +53,5 @@ its real API contract is validated.
   no token in request diagnostics.
 - [x] SPPR can pass the report artifact and diagnostics archive without invoking
   `notify-allure-result.sh`.
-- [ ] The corrected portable integration contract is versioned as `v0.1.6`; the
-  SPPR pin must not be changed until that release is published with checksums.
+- [ ] The corrected portable integration contract remains versioned as `v0.1.5`;
+  the existing release assets must be rebuilt and verified before SPPR uses them.
