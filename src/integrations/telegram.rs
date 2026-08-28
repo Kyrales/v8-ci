@@ -72,6 +72,7 @@ impl Notifier for TelegramNotifier {
             return Ok(NotificationOutcome::Disabled);
         }
         let summary = self.redactions.redact(&request.summary);
+        let caption = truncate_chars(&summary, 1024);
         let html = match request.report_html.as_deref() {
             Some(path) => Some(bounded_diagnostics_archive(path, self.max_archive_bytes)?),
             None => None,
@@ -105,7 +106,7 @@ impl Notifier for TelegramNotifier {
         let (path, form) = match (html, archive) {
             (Some(html), Some(archive)) => {
                 let media = serde_json::json!([
-                    {"type":"document","media":"attach://html","caption": summary},
+                    {"type":"document","media":"attach://html","caption": caption},
                     {"type":"document","media":"attach://zip"}
                 ]);
                 let form = reqwest::multipart::Form::new()
@@ -124,7 +125,7 @@ impl Notifier for TelegramNotifier {
             (Some(html), None) => {
                 let form = reqwest::multipart::Form::new()
                     .text("chat_id", self.chat_id.clone())
-                    .text("caption", summary)
+                    .text("caption", caption.clone())
                     .part(
                         "document",
                         reqwest::multipart::Part::bytes(html).file_name("report.html"),
@@ -134,7 +135,7 @@ impl Notifier for TelegramNotifier {
             (None, Some(archive)) => {
                 let form = reqwest::multipart::Form::new()
                     .text("chat_id", self.chat_id.clone())
-                    .text("caption", summary)
+                    .text("caption", caption)
                     .part(
                         "document",
                         reqwest::multipart::Part::bytes(archive).file_name("diagnostics.zip"),
@@ -230,6 +231,10 @@ pub fn build_diagnostics_archive(
 
 fn encode(value: &str) -> String {
     url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
+}
+
+fn truncate_chars(value: &str, maximum: usize) -> String {
+    value.chars().take(maximum).collect()
 }
 
 #[derive(Deserialize)]

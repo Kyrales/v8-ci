@@ -478,12 +478,14 @@ impl HostPolicy {
 #[derive(Clone, Debug, Default)]
 pub struct Selection {
     pub profile: Option<String>,
+    pub pipeline: Option<String>,
 }
 
 impl Selection {
     pub fn profile(name: impl Into<String>) -> Self {
         Self {
             profile: Some(name.into()),
+            pipeline: None,
         }
     }
 }

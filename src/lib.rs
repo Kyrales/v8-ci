@@ -66,13 +66,26 @@ pub async fn run_cli_with_cancellation(
     cancellation: tokio_util::sync::CancellationToken,
 ) -> Result<AppExitCode, AppError> {
     let profile = match &cli.command {
-        Command::Validate { profile }
+        Command::Validate { profile, .. }
         | Command::Plan { profile, .. }
         | Command::Run { profile, .. } => profile.clone(),
     };
     let raw = load_config(&cli.config, &ProcessEnv).map_err(config_error)?;
+    let selected_pipeline = match &cli.command {
+        Command::Validate { pipeline, .. } => pipeline.clone(),
+        Command::Plan { pipeline, .. } => Some(pipeline.clone()),
+        Command::Run { pipeline, .. } => pipeline.clone().or_else(|| raw.default_pipeline.clone()),
+    };
     let policy = load_policy(cli.policy.as_deref())?;
-    let config = resolve_config(raw, Selection { profile }, &policy).map_err(config_error)?;
+    let config = resolve_config(
+        raw,
+        Selection {
+            profile,
+            pipeline: selected_pipeline,
+        },
+        &policy,
+    )
+    .map_err(config_error)?;
     validate_static(&config).map_err(config_error)?;
 
     match cli.command {
@@ -87,7 +100,10 @@ pub async fn run_cli_with_cancellation(
             );
             Ok(AppExitCode::Success)
         }
-        Command::Validate { .. } => {
+        Command::Validate { pipeline, .. } => {
+            if pipeline.is_some() {
+                resolve_pipeline(&config, pipeline)?;
+            }
             let process = SystemProcessPort::new();
             let validation_root = ValidationRoot::create()?;
             let project_root = config

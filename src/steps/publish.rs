@@ -71,11 +71,7 @@ impl PublishStep {
             }
             (Self::Notify(notifier), PublishInput::Notify(request)) => {
                 match notifier.notify(request, mode, cancellation, deadline).await {
-                    Ok(outcome) => PublishExecution {
-                        command: CommandOutcome::Succeeded,
-                        publication: Some(PublishOutcome::Notify(outcome)),
-                        failure: None,
-                    },
+                    Ok(outcome) => bridge_notification(outcome),
                     Err(error) => PublishExecution {
                         command: CommandOutcome::InfraFailed,
                         publication: None,
@@ -92,6 +88,38 @@ impl PublishStep {
                 )),
             },
         }
+    }
+}
+
+fn bridge_notification(outcome: NotificationOutcome) -> PublishExecution {
+    let (command, failure) = match &outcome {
+        NotificationOutcome::Disabled
+        | NotificationOutcome::DryRun { .. }
+        | NotificationOutcome::Sent => (CommandOutcome::Succeeded, None),
+        NotificationOutcome::Cancelled => (CommandOutcome::Cancelled, None),
+        NotificationOutcome::Rejected { description } => (
+            CommandOutcome::InfraFailed,
+            Some(FailureReason::new("notification.failed", description)),
+        ),
+        NotificationOutcome::Oversized => (
+            CommandOutcome::InfraFailed,
+            Some(FailureReason::new(
+                "notification.failed",
+                "notification attachment exceeds the configured size limit",
+            )),
+        ),
+        NotificationOutcome::Deadline => (
+            CommandOutcome::InfraFailed,
+            Some(FailureReason::new(
+                "notification.failed",
+                "notification deadline exceeded",
+            )),
+        ),
+    };
+    PublishExecution {
+        command,
+        publication: Some(PublishOutcome::Notify(outcome)),
+        failure,
     }
 }
 
@@ -132,6 +160,8 @@ mod tests {
 
     struct FailingNotifier;
 
+    struct OutcomeNotifier(NotificationOutcome);
+
     #[async_trait]
     impl Notifier for FailingNotifier {
         async fn notify(
@@ -142,6 +172,19 @@ mod tests {
             _deadline: Instant,
         ) -> Result<NotificationOutcome, IntegrationError> {
             Err(IntegrationError::Http)
+        }
+    }
+
+    #[async_trait]
+    impl Notifier for OutcomeNotifier {
+        async fn notify(
+            &self,
+            _request: NotificationRequest,
+            _mode: PublishMode,
+            _cancellation: CancellationToken,
+            _deadline: Instant,
+        ) -> Result<NotificationOutcome, IntegrationError> {
+            Ok(self.0.clone())
         }
     }
 
@@ -199,5 +242,52 @@ mod tests {
             .await;
         assert_eq!(execution.command, CommandOutcome::InfraFailed);
         assert_eq!(execution.failure.unwrap().code, "notification.failed");
+    }
+
+    #[tokio::test]
+    async fn unsuccessful_notification_outcomes_are_not_reported_as_success() {
+        for outcome in [
+            NotificationOutcome::Rejected {
+                description: "bad request".into(),
+            },
+            NotificationOutcome::Oversized,
+            NotificationOutcome::Deadline,
+        ] {
+            let execution = PublishStep::Notify(Box::new(OutcomeNotifier(outcome)))
+                .execute(
+                    PublishInput::Notify(NotificationRequest {
+                        summary: "summary".into(),
+                        report_html: None,
+                        diagnostics_archive: None,
+                    }),
+                    PublishMode::Live,
+                    CancellationToken::new(),
+                    Instant::now() + Duration::from_secs(1),
+                )
+                .await;
+
+            assert_eq!(execution.command, CommandOutcome::InfraFailed);
+            assert_eq!(execution.failure.unwrap().code, "notification.failed");
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_notification_preserves_cancellation_outcome() {
+        let execution =
+            PublishStep::Notify(Box::new(OutcomeNotifier(NotificationOutcome::Cancelled)))
+                .execute(
+                    PublishInput::Notify(NotificationRequest {
+                        summary: "summary".into(),
+                        report_html: None,
+                        diagnostics_archive: None,
+                    }),
+                    PublishMode::Live,
+                    CancellationToken::new(),
+                    Instant::now() + Duration::from_secs(1),
+                )
+                .await;
+
+        assert_eq!(execution.command, CommandOutcome::Cancelled);
+        assert!(execution.failure.is_none());
     }
 }

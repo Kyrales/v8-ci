@@ -39,6 +39,11 @@ its real API contract is validated.
 6. [x] Replace the temporary `run.json` diagnostics attachment produced by
    composition with a real bounded diagnostics ZIP. This is required before
    SPPR deletes its archive-producing shell.
+7. [x] Resolve publication integrations only for the selected pipeline so a
+   pipeline without `notify.send` does not read Telegram secrets or construct a
+   Telegram client.
+8. [x] Map Telegram reject, deadline, oversized input, and client construction
+   failures to infrastructure outcomes; preserve cancellation and API limits.
 
 ## Acceptance
 
@@ -48,5 +53,5 @@ its real API contract is validated.
   no token in request diagnostics.
 - [x] SPPR can pass the report artifact and diagnostics archive without invoking
   `notify-allure-result.sh`.
-- [x] The portable integration contract is versioned as `v0.1.5`; the SPPR pin
-  must not be changed until that release is published with checksums.
+- [ ] The corrected portable integration contract is versioned as `v0.1.6`; the
+  SPPR pin must not be changed until that release is published with checksums.

@@ -435,7 +435,9 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             8 * 1024 * 1024,
         ) {
             Ok(notifier) => notifier,
-            Err(_) => return StepExecutionOutcome::Succeeded,
+            Err(error) => {
+                return infra(&self.config.redactions, "notification.configure", error);
+            }
         };
         let report_html = match store
             .registered_artifact_path("results/publications/report.publish/report.html")

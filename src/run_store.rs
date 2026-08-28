@@ -131,8 +131,8 @@ impl RunStore {
             summary.push_str(step);
             summary.push('=');
             summary.push_str(step_state_name(state));
-            if summary.len() >= 4096 {
-                summary.truncate(4093);
+            if summary.chars().count() >= 4096 {
+                summary = summary.chars().take(4093).collect();
                 summary.push_str("...");
                 break;
             }
@@ -2042,6 +2042,21 @@ mod tests {
             .states
             .insert("notify.send".into(), StepState::InfraFailed);
         assert!(store.notification_summary().starts_with("❌ "));
+    }
+
+    #[test]
+    fn notification_summary_truncates_only_at_unicode_boundaries() {
+        let temp = tempdir().unwrap();
+        let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+        store.record.states.insert(
+            format!("v8.test.{}", "я".repeat(4096)),
+            StepState::Succeeded,
+        );
+
+        let summary = store.notification_summary();
+
+        assert!(summary.chars().count() <= 4096);
+        assert!(summary.ends_with("..."));
     }
 
     #[test]
