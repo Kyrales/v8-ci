@@ -112,6 +112,35 @@ fn resolved(name: &str) -> v8_ci::config::ResolvedConfig {
 }
 
 #[test]
+fn selected_pipeline_does_not_resolve_unused_telegram_secrets() {
+    let env = TestEnv::new(&[("TELEGRAM_TOKEN", "telegram-secret")]);
+    let temp = tempfile::tempdir().expect("config directory");
+    let path = temp.path().join("v8ci.yaml");
+    fs::write(
+        &path,
+        format!(
+        "version: 1\ninfobase:\n  type: file\n  seed: '{}'\ntelegram:\n  api_url: https://api.telegram.org/\n  chat_id: chat\n  token: ${{TELEGRAM_TOKEN}}\n  request_timeout: 1m\npipelines:\n  ci: [v8.prepare]\n  ci-linux: [v8.prepare, notify.send]\n",
+        fixture("base.1CD").display()
+        ),
+    )
+    .expect("write config");
+    let raw = load_config(&path, &env).expect("load config");
+
+    let config = resolve_config(
+        raw,
+        Selection {
+            profile: None,
+            pipeline: Some("ci".to_owned()),
+        },
+        &HostPolicy::deny_all(),
+    )
+    .expect("unused Telegram integration must not be resolved");
+
+    assert!(config.telegram.is_none());
+    assert!(!env.reads().iter().any(|name| name == "TELEGRAM_TOKEN"));
+}
+
+#[test]
 fn resolves_short_and_extended_steps_and_redacts_secrets() {
     let cfg = resolved("server.yaml");
     let steps = &cfg.pipeline("ci").expect("ci pipeline").steps;

@@ -88,6 +88,13 @@ pub fn resolve_config(
     let allure = raw
         .allure
         .as_ref()
+        .filter(|_| {
+            selected_pipeline_uses(
+                &pipelines,
+                request.pipeline.as_deref(),
+                StepKind::ReportPublish,
+            )
+        })
         .map(|value| {
             resolve_allure(
                 value,
@@ -101,11 +108,25 @@ pub fn resolve_config(
     let gitflic = raw
         .gitflic
         .as_ref()
+        .filter(|_| {
+            selected_pipeline_uses(
+                &pipelines,
+                request.pipeline.as_deref(),
+                StepKind::ReleasePublish,
+            )
+        })
         .map(|value| resolve_gitflic(value, raw.env.as_ref(), policy, &mut redactions))
         .transpose()?;
     let telegram = raw
         .telegram
         .as_ref()
+        .filter(|_| {
+            selected_pipeline_uses(
+                &pipelines,
+                request.pipeline.as_deref(),
+                StepKind::NotifySend,
+            )
+        })
         .map(|value| resolve_telegram(value, raw.env.as_ref(), policy, &mut redactions))
         .transpose()?;
 
@@ -126,6 +147,21 @@ pub fn resolve_config(
         telegram,
         redactions,
         policy: policy.clone(),
+    })
+}
+
+fn selected_pipeline_uses(
+    pipelines: &BTreeMap<String, PipelineConfig>,
+    selected: Option<&str>,
+    kind: StepKind,
+) -> bool {
+    selected.is_none_or(|name| {
+        pipelines.get(name).is_some_and(|pipeline| {
+            pipeline
+                .steps
+                .iter()
+                .any(|step| matches!(step, StepSpec::BuiltIn { step, .. } if *step == kind))
+        })
     })
 }
 

@@ -736,6 +736,43 @@ async fn telegram_live_sends_html_and_diagnostics_as_media_group() {
 }
 
 #[tokio::test]
+async fn telegram_media_caption_respects_the_api_limit() {
+    let workspace = tempdir().unwrap();
+    let html = workspace.path().join("report.html");
+    fs::write(&html, b"<html>ok</html>").unwrap();
+    let (endpoint, trace, server) = scripted_server(vec![Some(b"{\"ok\":true}".to_vec())]);
+    let notifier = TelegramNotifier::for_local_test(
+        endpoint,
+        "chat".into(),
+        "token".into(),
+        RedactionSet::default(),
+        Duration::from_secs(1),
+        1024,
+    )
+    .unwrap();
+    let summary = format!("{}must-not-be-sent", "a".repeat(1024));
+
+    let outcome = notifier
+        .notify(
+            NotificationRequest {
+                summary,
+                report_html: Some(html),
+                diagnostics_archive: None,
+            },
+            PublishMode::Live,
+            CancellationToken::new(),
+            Instant::now() + Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(outcome, NotificationOutcome::Sent);
+    server.join().unwrap();
+    let request = trace.lock().unwrap().pop().unwrap();
+    assert!(!request.contains("must-not-be-sent"));
+}
+
+#[tokio::test]
 async fn telegram_live_sends_single_html_as_document() {
     let workspace = tempdir().unwrap();
     let html = workspace.path().join("report.html");

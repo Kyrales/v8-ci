@@ -17,6 +17,8 @@ pub enum Command {
     Validate {
         #[arg(long)]
         profile: Option<String>,
+        #[arg(long)]
+        pipeline: Option<String>,
     },
     Plan {
         pipeline: String,
