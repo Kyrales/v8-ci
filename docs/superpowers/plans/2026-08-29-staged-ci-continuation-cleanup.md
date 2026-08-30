@@ -46,10 +46,13 @@
 - Исправления downstream зафиксированы в `f155dc7`, полный `fmt`/`clippy`/`cargo test --all-targets` прошёл, trusted Linux binary SHA-256 `0687e7403ed32f0ab6786e338ada1ab68b0a6dd53c4c5dda617e18f4053a12ac` установлен вместе с согласованным manifest.
 - Live pipeline 379 (`a3bfd17`) завершён `SUCCESS`: jobs 1537 `v8_ci`, 1538 `report_publish`, 1539 `notify_send`, 1540 `cleanup` зелёные. Continuation jobs подтвердили checkout disabled; в каждой trace первая строка CLI — `v8-ci version 0.1.5`.
 - Durable run pipeline 379 terminal/success, все шаги succeeded, `database_payloads` пуст, errors/warnings и незавершённые publication/notification intents отсутствуют. Allure report 28 опубликован, persisted Telegram outcome — `sent`.
+- Финальный review round 1 (`gpt-5.6-sol`, high) завершён. Подтверждённые замечания исправлены: blanket `allow_failure:true` заменён точным `exit_codes: 1`, Windows secrets path вынесен из checkout, YAxUnit/VA artifacts перенесены в portable namespace `results/tests/...`. Коммиты `91d06c7` (`v8-ci`) и `6df90edd` (СППР) отправлены; целевые Rust tests и staged YAML contract прошли.
+- Pipeline 380 для `6df90edd` запущен автоматически и наблюдается до terminal status на прежнем trusted binary; замена binary между его jobs намеренно не выполняется.
 
 Осталось:
 
-- завершить post-live review текущего результата и исправить подтверждённые замечания;
+- собрать и атомарно установить новый trusted Linux/Windows binary после завершения pipeline 380, затем повторить затронутый live Linux pipeline;
+- провести независимый финальный review round 2 и исправить подтверждённые замечания;
 - получить подтверждение владельца, что корректное Telegram-сообщение пришло в нужный чат;
 - выполнить оставшиеся строгие пункты Task 14–16 (Windows live/sentinel, release/tag matrix, legacy removal и post-live final review), если они остаются в приёмочном scope; соответствующие checkbox ниже не отмечаются без точного evidence.
 
@@ -1241,7 +1244,7 @@ Expected: commands and examples match executable behavior; tests PASS.
 - Windows stages: `v8_ci -> report_publish -> cleanup`, no Telegram secret resolution/request.
 - Each continuation job uses `GIT_STRATEGY: "none"`, exact `needs`, bounded handoff artifact and singleton runner tag.
 
-- [ ] **Step 1: Write failing shell contract tests for staged YAML**
+- [x] **Step 1: Write failing shell contract tests for staged YAML**
 
 Add assertions equivalent to:
 
@@ -1256,24 +1259,24 @@ grep -A12 '^cleanup:' "${linux_ci}" | grep -Fq 'artifacts: false'
 ! grep -A80 '^v8-ci pipeline:' "${windows_ci}" | grep -Eq 'TELEGRAM|notify.send'
 ```
 
-- [ ] **Step 2: Run RED SPPR contract tests**
+- [x] **Step 2: Run RED SPPR contract tests**
 
 Run from SPPR: `bash tools/ci/tests/test-gitflic-ci.sh`
 
 Expected: FAIL because current files have only `v8_ci/release` stages and legacy publishers.
 
-- [ ] **Step 3: Migrate `v8ci.yaml` to schema v2**
+- [x] **Step 3: Migrate `v8ci.yaml` to schema v2**
 
 Define `ci`, `ci-linux`, `ci-develop`, `release` exactly as the spec. Add nested providers and explicit cleanup; release begins with prepare. Preserve current file/server profiles and secret environment names.
 
-- [ ] **Step 4: Add normalized invocation context generation inline in YAML**
+- [x] **Step 4: Add normalized invocation context generation inline in YAML**
 
 Use CI variables to create a bounded JSON file for `v8-ci`; do not add a new orchestrator
 script. First job verifies the already administratively installed, policy-pinned binary and
 performs checkout; no job downloads/installs `v8-ci` from project artifacts. Continuation
 jobs verify the same binary identity and do not call Git or read project config.
 
-- [ ] **Step 5: Split Linux and Windows jobs**
+- [x] **Step 5: Split Linux and Windows jobs**
 
 Every visible stage runs a real segment. Intermediate jobs export only the handoff directory
 with short expiration and `artifacts: when: always`; configure supported `allow_failure`
@@ -1287,14 +1290,14 @@ creation. Missing/untrusted binary, bootstrap/config/infra/cancel must fail the 
 create no managed resource for pre-bootstrap failure and start no downstream continuation.
 Contract tests inspect this distinction rather than accepting blanket `allow_failure:true`.
 
-- [ ] **Step 6: Update external policy safely**
+- [x] **Step 6: Update external policy safely**
 
 Read only variable names from `.env`, resolve the exact policy path, then add administrative
 root IDs/paths, export and durable lock roots, immutable runner ID, protocol-bounded lease
 limits, trusted tool roots and pinned release manifest. Never print secret values. Verify
 the singleton tag belongs to one active physical runner before pipeline execution.
 
-- [ ] **Step 7: Run GREEN SPPR contract suite**
+- [x] **Step 7: Run GREEN SPPR contract suite**
 
 Run: `bash tools/ci/tests/test-gitflic-ci.sh`
 
@@ -1321,7 +1324,7 @@ Telegram requests and never require Telegram secret names.
 **Interfaces:**
 - Produces fresh evidence for every acceptance group 19.1-19.6 before external deployment.
 
-- [ ] **Step 1: Run formatting and static checks**
+- [x] **Step 1: Run formatting and static checks**
 
 Run: `cargo +1.98.0 fmt --all -- --check`
 
@@ -1329,7 +1332,7 @@ Run: `cargo +1.98.0 clippy --locked --all-targets --all-features -- -D warnings`
 
 Expected: PASS with no warnings.
 
-- [ ] **Step 2: Run complete Rust suite**
+- [x] **Step 2: Run complete Rust suite**
 
 Run: `cargo +1.98.0 test --locked --all-features`
 
@@ -1337,13 +1340,13 @@ Expected: PASS with zero failed tests on Windows. Run the same fmt/clippy/test m
 the trusted Linux build environment and retain both OS logs; neither platform's evidence
 substitutes for the other.
 
-- [ ] **Step 3: Run segmented E2E and adversarial cases separately**
+- [x] **Step 3: Run segmented E2E and adversarial cases separately**
 
 Run: `cargo +1.98.0 test --locked --test continuation --test handoff -- --nocapture`
 
 Expected: PASS for 3+ processes, replay/concurrency, tamper/foreign/oversize/reparse, crash windows and lost-state fail-closed cases.
 
-- [ ] **Step 4: Run SPPR local contract tests**
+- [x] **Step 4: Run SPPR local contract tests**
 
 Run from SPPR: `bash tools/ci/tests/test-gitflic-ci.sh`
 
@@ -1374,11 +1377,11 @@ deny/terminate/export/allow phase in the real server-profile acceptance environm
 - Review input: design spec, this checked plan, full worktree diff and fresh verification logs.
 - Completion evidence: GitFlic pipeline page shows expected green stages and the owner confirms receipt of the exact Telegram message.
 
-- [ ] **Step 1: Request final review round 1 from `gpt-5.6-sol` high**
+- [x] **Step 1: Request final review round 1 from `gpt-5.6-sol` high**
 
 Reviewer must audit spec coverage, security trust boundaries, crash recovery, Windows/Linux behavior, tests and SPPR adapter. Fix every verified Critical/Important issue one at a time and rerun targeted tests.
 
-- [ ] **Step 2: Obtain explicit authorization for required release/commit/push actions**
+- [x] **Step 2: Obtain explicit authorization for required release/commit/push actions**
 
 If the live pipeline requires a new portable release or repository push, stop at this gate and request direct permission naming exact version, repositories, branch and external actions. Do not infer it from implementation approval.
 
