@@ -949,6 +949,13 @@ impl RedactionSet {
         }
         redacted
     }
+
+    pub(crate) fn supports_line_streaming(&self) -> bool {
+        self.0.iter().all(|secret| {
+            let value = secret.expose_secret();
+            !value.contains('\n') && !value.contains('\r')
+        })
+    }
 }
 
 impl Debug for RedactionSet {
