@@ -522,7 +522,7 @@ async fn run_initial_segment_from_cli(
     let mut store = RunStore::bootstrap_invocation(
         &executable,
         policy.continuation(),
-        "default",
+        managed_root_id(policy.continuation()),
         &ci_context,
         config::RedactionSet::default(),
     )
@@ -625,6 +625,21 @@ async fn run_initial_segment_from_cli(
     )
     .map_err(|error| AppError::Unavailable(error.to_string()))?;
     Ok(adapt_segment_exit(context_source, through, cumulative))
+}
+
+fn managed_root_id(policy: &config::ContinuationPolicy) -> &str {
+    policy
+        .managed_state_roots
+        .get_key_value("default")
+        .map(|(id, _)| id.as_str())
+        .or_else(|| {
+            policy
+                .managed_state_roots
+                .get_key_value("primary")
+                .map(|(id, _)| id.as_str())
+        })
+        .or_else(|| policy.managed_state_roots.keys().next().map(String::as_str))
+        .unwrap_or("default")
 }
 
 async fn execute_managed_prefix(
