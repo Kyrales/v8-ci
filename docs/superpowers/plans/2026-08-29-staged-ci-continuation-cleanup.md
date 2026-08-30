@@ -31,6 +31,27 @@
   frontier-delta, emergency-cleanup, pinned-handle import, bootstrap gate и точные
   diagnostic/release/rendering test gaps.
 
+## Текущий статус выполнения — 2026-08-30
+
+**Текущий этап:** Task 16, live GitFlic/Telegram acceptance (выполняется).
+
+Завершено и зафиксировано:
+
+- Tasks 1–12: core continuation, bounded handoff, durable state, release/notify и cleanup реализованы; два раунда `gpt-5.6-sol` high review проведены, подтверждённые замечания исправлены.
+- Task 13: документация CLI/config обновлена. Changelog и версия намеренно не изменялись: разрешения владельца на выпуск версии нет.
+- Task 14, Linux: SPPR переведён на отдельные `v8_ci -> report_publish -> [release] -> notify_send -> cleanup`; continuation jobs работают с `GIT_STRATEGY: none`, shell-оркестраторы удалены из исполняемого пути, policy и trusted binary установлены. Нормализованный GitFlic context формируется самим `v8-ci` из predefined variables вместо первоначально запланированного inline JSON.
+- Task 15, применимая локальная матрица: Windows `fmt`, `clippy` и полный `cargo test --all-targets` проходят; segmented/replay/handoff/security E2E входят в этот прогон. EDT-MCP проверка исключена по прямому указанию владельца.
+- Live pipeline 378: `v8_ci` зелёный; живые heartbeat-логи и успешный handoff подтверждены. В live-run найдены два отдельных дефекта downstream и покрыты RED/GREEN regression tests: служебные test artifacts попадали в Allure input, а file cleanup зависел от уже удалённого checkout.
+- Стартовая строка `v8-ci version <version>` реализована и проверена до первого progress message; commit `c40bdbc` отправлен в `feat_main_v1`.
+
+Осталось:
+
+- зафиксировать и отправить исправления Allure continuation/file cleanup, пересобрать и атомарно установить trusted Linux binary;
+- повторить Linux pipeline и получить зелёные `v8_ci`, `report_publish`, `notify_send`, `cleanup`;
+- проверить trace/артефакты финального запуска, отображение версии и успешный Telegram API outcome;
+- получить подтверждение владельца, что корректное Telegram-сообщение пришло в нужный чат;
+- выполнить оставшиеся строгие пункты Task 14–16 (Windows live/sentinel, release/tag matrix, legacy removal и post-live final review), если они остаются в приёмочном scope; соответствующие checkbox ниже не отмечаются без точного evidence.
+
 ---
 
 ### Task 1: Schema v2, canonical invocation context and host policy
