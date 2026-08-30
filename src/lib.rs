@@ -158,6 +158,13 @@ pub async fn run_cli_with_cancellation(
             Ok(AppExitCode::Success)
         }
         Command::Validate { pipeline, .. } => {
+            if !policy.continuation().trusted_tool_roots.is_empty() {
+                let executable = std::env::current_exe().map_err(|error| {
+                    AppError::Unavailable(format!("cannot resolve current binary: {error}"))
+                })?;
+                continuation::verify_trusted_binary(&executable, policy.continuation())
+                    .map_err(|error| AppError::Unavailable(error.to_string()))?;
+            }
             if pipeline.is_some() {
                 resolve_pipeline(&config, pipeline)?;
             }
@@ -710,15 +717,21 @@ async fn continue_pipeline(
     through: &str,
     cancellation: tokio_util::sync::CancellationToken,
 ) -> Result<AppExitCode, AppError> {
+    let progress = ProgressReporter::stderr(config::RedactionSet::default());
     if handoff.is_none() && through != config::StepKind::Cleanup.identity() {
         return Err(AppError::Config(
             "--handoff may be omitted only for v8.cleanup".to_owned(),
         ));
     }
     if handoff.is_none() {
+        progress.emit(
+            ProgressLevel::Info,
+            "Cleanup continuation started: locating managed run",
+        );
         let candidate = RunStore::locate_cleanup_candidate(policy.continuation(), &context)
             .map_err(|error| AppError::Unavailable(error.to_string()))?;
         if let run_store::CleanupCandidate::Provisional { locator, identity } = candidate {
+            progress.emit(ProgressLevel::Info, "Cleanup: provisional run located");
             verify_current_continuation_binary(policy.continuation(), &identity.binary)?;
             let mut store = RunStore::open_provisional(
                 policy.continuation(),
@@ -736,6 +749,10 @@ async fn continue_pipeline(
                     "provisional cleanup left managed database payloads".to_owned(),
                 ));
             }
+            progress.emit(
+                ProgressLevel::Info,
+                "Cleanup: provisional resources released",
+            );
             let exit = store
                 .finish(AppExitCode::Config, false)
                 .map_err(|error| AppError::Unavailable(error.to_string()))?;
@@ -744,6 +761,7 @@ async fn continue_pipeline(
         let run_store::CleanupCandidate::Bound { locator, identity } = candidate else {
             unreachable!("provisional candidate returned above")
         };
+        progress.emit(ProgressLevel::Info, "Cleanup: managed run located");
         verify_current_continuation_binary(policy.continuation(), &identity.binary)?;
         let (mut store, _plan, snapshot) = RunStore::open_managed(
             policy.continuation(),
@@ -761,6 +779,7 @@ async fn continue_pipeline(
             cancellation.clone(),
         )
         .await?;
+        progress.emit(ProgressLevel::Info, "Cleanup: external state reconciled");
         let cleanup = domain::StepId::new(config::StepKind::Cleanup.identity());
         store
             .transition(&cleanup, domain::StepState::Ready)
@@ -806,6 +825,7 @@ async fn continue_pipeline(
         let exit = store
             .finish_with_retention(exit, !enabled)
             .map_err(|error| AppError::Unavailable(error.to_string()))?;
+        progress.emit(ProgressLevel::Info, "Cleanup: resources released");
         return Ok(adapt_segment_exit(context_source, through, exit));
     }
     let handoff = handoff.ok_or_else(|| {
@@ -1152,6 +1172,11 @@ async fn cleanup_managed_run(
     run_id: &str,
     root_id: Option<&str>,
 ) -> Result<AppExitCode, AppError> {
+    let progress = ProgressReporter::stderr(config::RedactionSet::default());
+    progress.emit(
+        ProgressLevel::Info,
+        format!("Cleanup started: run={run_id}"),
+    );
     let (locator, identity, context) =
         RunStore::locate_manual_cleanup(policy.continuation(), run_id, root_id)
             .map_err(|error| AppError::Unavailable(error.to_string()))?;
@@ -1172,9 +1197,14 @@ async fn cleanup_managed_run(
         tokio_util::sync::CancellationToken::new(),
     )
     .await?;
-    store
+    progress.emit(ProgressLevel::Info, "Cleanup: external state reconciled");
+    let result = store
         .cleanup_retained_run()
-        .map_err(|error| AppError::Unavailable(error.to_string()))
+        .map_err(|error| AppError::Unavailable(error.to_string()));
+    if result.is_ok() {
+        progress.emit(ProgressLevel::Info, "Cleanup: resources released");
+    }
+    result
 }
 
 async fn reconcile_cleanup_external_state(
