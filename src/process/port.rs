@@ -30,7 +30,7 @@ impl ProcessSensitivity {
         }
     }
 
-    fn is_sensitive(&self) -> bool {
+    pub(crate) fn is_sensitive(&self) -> bool {
         matches!(self, Self::Sensitive(_))
     }
 }
