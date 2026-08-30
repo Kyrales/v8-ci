@@ -94,7 +94,7 @@ async fn yaxunit_uses_isolated_copy_exact_argv_and_publishes_partial_junit() {
         harness
             .store
             .root()
-            .join("steps/yaxunit/attempt-1/artifacts/junit.xml")
+            .join("results/tests/yaxunit/attempt-1/junit.xml")
             .is_file()
     );
     assert_diagnostics(&harness.store, "yaxunit", 1);
@@ -176,6 +176,13 @@ async fn vanessa_publishes_only_regular_top_level_allure_files() {
     let result = harness.execute(TestStep::Vanessa, 1).await;
     assert_eq!(result.outcome, TestOutcome::TestFailed);
     assert_eq!(result.artifacts.len(), 2);
+    assert!(
+        harness
+            .store
+            .root()
+            .join("results/tests/va/attempt-1/one-result.json")
+            .is_file()
+    );
     assert!(
         !harness
             .store
@@ -267,7 +274,7 @@ async fn invalid_allure_filename_registers_no_partial_artifacts() {
         !harness
             .store
             .root()
-            .join("steps/va/attempt-1/artifacts/a-result.json")
+            .join("results/tests/va/attempt-1/a-result.json")
             .exists()
     );
     assert!(
