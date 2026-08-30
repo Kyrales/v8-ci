@@ -208,6 +208,26 @@ async fn vanessa_publishes_only_regular_top_level_allure_files() {
 }
 
 #[tokio::test]
+async fn vanessa_timeout_with_confirmed_failed_allure_result_is_test_failed() {
+    let mut harness = Harness::new([Err(ProcessError::Timeout)]);
+    let allure = harness
+        .store
+        .root()
+        .join("steps/va/attempt-1/private/build/out/allure/bdd");
+    fs::create_dir_all(&allure).expect("allure");
+    fs::write(
+        allure.join("scenario-result.json"),
+        br#"{"status":"failed"}"#,
+    )
+    .expect("failed result");
+
+    let result = harness.execute(TestStep::Vanessa, 1).await;
+
+    assert_eq!(result.outcome, TestOutcome::TestFailed);
+    assert_eq!(result.artifacts.len(), 1);
+}
+
+#[tokio::test]
 async fn missing_nonregular_and_reparse_artifacts_are_rejected() {
     let mut missing = Harness::new([Ok(scripted(0, fixture("test-ok.json")))]);
     let result = missing.execute(TestStep::Yaxunit, 1).await;
