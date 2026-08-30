@@ -229,9 +229,13 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
             Ok(CommandOutcome::Cancelled) => TestOutcome::Cancelled,
         };
         let mut failure = None;
+        let public_result_root = match request.step {
+            TestStep::Yaxunit => format!("results/tests/yaxunit/attempt-{}", request.attempt),
+            TestStep::Vanessa => format!("results/tests/va/attempt-{}", request.attempt),
+        };
         let artifacts = match request.step {
-            TestStep::Yaxunit => publish_junit(store, &diagnostic_step, &junit),
-            TestStep::Vanessa => publish_allure(store, &attempt_root, &diagnostic_step),
+            TestStep::Yaxunit => publish_junit(store, &public_result_root, &junit),
+            TestStep::Vanessa => publish_allure(store, &attempt_root, &public_result_root),
         };
         let artifacts = match artifacts {
             Ok(artifacts) => artifacts,
@@ -453,13 +457,8 @@ fn publish_copy(
     fs::create_dir_all(&staged_dir).map_err(|_| "failed to create artifact staging")?;
     let staged = staged_dir.join(name);
     fs::copy(source, &staged).map_err(|_| "failed to stage test artifact")?;
-    let destination = ArtifactDestination::new(
-        Path::new("steps")
-            .join(destination_root)
-            .join("artifacts")
-            .join(name),
-    )
-    .map_err(|_| "artifact destination is unsafe")?;
+    let destination = ArtifactDestination::new(Path::new(destination_root).join(name))
+        .map_err(|_| "artifact destination is unsafe")?;
     store
         .publish_artifact(&staged, &destination)
         .map_err(|_| "failed to publish test artifact")

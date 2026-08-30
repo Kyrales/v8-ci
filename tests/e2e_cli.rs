@@ -737,6 +737,16 @@ fn public_pipeline_publishes_va_allure_and_removes_private_output() {
     let run = single_run_root(&temp);
     let record = fs::read_to_string(run.join("run.json")).expect("run record");
     assert!(record.contains("va-result.json"), "VA artifact is absent");
+    assert!(
+        run.join("results/tests/yaxunit/attempt-1/junit.xml")
+            .is_file(),
+        "JUnit artifact is outside the portable handoff namespace"
+    );
+    assert!(
+        run.join("results/tests/va/attempt-1/va-result.json")
+            .is_file(),
+        "VA artifact is outside the portable handoff namespace"
+    );
     let evidence = fs::read_to_string(run.join("results/evidence/allure-dry-run.json"))
         .expect("Allure dry-run evidence");
     assert!(evidence.contains("junit.xml"), "JUnit input is absent");
