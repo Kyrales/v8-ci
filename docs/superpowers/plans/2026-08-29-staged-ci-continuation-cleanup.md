@@ -1481,3 +1481,52 @@ Browser/API evidence can prove Telegram accepted the request, but final user-vis
 - [ ] **Step 9: Final completion audit**
 
 Map every requirement and acceptance criterion in the design spec plus the user objective to fresh authoritative evidence. Keep the goal active if any stage, notification, permission-gated action or acceptance item is missing.
+
+---
+
+### Task 17: Минимизировать shell-скрипты GitFlic после временной release-проверки
+
+**Files:**
+- Modify: `F:/1C/Projects/RT_VT/sppr_gitflic/gitflic-ci_linux.yaml`
+- Modify: `F:/1C/Projects/RT_VT/sppr_gitflic/gitflic-ci_windows.yaml`
+- Modify: `F:/1C/Projects/RT_VT/sppr_gitflic/tools/ci/tests/test-gitflic-ci.sh`
+- Modify: `F:/1C/Projects/RT_VT/sppr_gitflic/tools/ci/tests/test-gitflic-ci.sh` (Linux/общие YAML-контракты)
+- Modify: `F:/1C/Projects/RT_VT/sppr_gitflic/tools/ci/tests/test-remote-pipeline.ps1` (Windows/remote contract)
+
+**Interfaces:**
+- Consumes: штатные GitFlic variables, административный env и установленный trusted `$V8_CI_BIN`.
+- Produces: минимальные job `scripts`, где маршрутизация pipeline и рабочая логика принадлежат `v8-ci`, а YAML оставляет только необходимые границы безопасности, handoff и transport.
+
+- [ ] **Step 1: Вернуть временное правило feature-ветки**
+
+Удалить `feature/21_component_ci` из условий, временно добавленных для release-проверки; сохранить release только для `develop` и Git-тегов. Запустить contract test и проверить diff, что изменение ограничено маршрутизацией.
+
+- [ ] **Step 2: Зафиксировать ожидаемый минимальный shell-контур тестом**
+
+Расширить contract test проверками, что каждый job вызывает только соответствующую команду `v8-ci`, не содержит inline-ветвления по ref/tag, ручного копирования handoff или project-specific orchestration. Разрешить только загрузку административного env, fail-closed проверки trusted binary и transport handoff.
+
+- [ ] **Step 3: Вынести выбор pipeline в GitFlic rules:variables**
+
+Для bootstrap и producer jobs задавать `V8_CI_PIPELINE` через `rules:variables`; убрать дублирующий `if/elif` из shell. Команда bootstrap должна оставаться эквивалентной:
+
+```yaml
+scripts:
+  - >-
+    set -eu; . "$SPPR_CI_ENV_FILE"; test -x "$V8_CI_BIN";
+    "$V8_CI_BIN" --config v8ci.yaml --policy "$V8_CI_POLICY"
+    validate --profile "$V8_CI_PROFILE" --pipeline "$V8_CI_PIPELINE"
+```
+
+- [ ] **Step 4: Упростить continuation jobs до одного вызова**
+
+Сохранить в каждом continuation job только `set -eu` и один вызов `v8-ci continue` с входным handoff и `--through`; не переносить в YAML вычисление run ID, публикацию файлов, checksum или release-имя.
+
+- [ ] **Step 5: Синхронно упростить Linux и Windows adapters**
+
+Применить одинаковое правило минимальности к `gitflic-ci_linux.yaml` и `gitflic-ci_windows.yaml`, учитывая различия shell/PowerShell и обязательные административные пути. Не удалять `GIT_STRATEGY: none` у checkout-free jobs и не ослаблять trusted-bootstrap проверки.
+
+- [ ] **Step 6: Запустить полную проверку и зафиксировать отдельным commit**
+
+Run: `bash tools/ci/tests/test-gitflic-ci.sh` (через Git Bash на Windows), Windows contract tests, `cargo +1.98.0 fmt --all -- --check`, `cargo +1.98.0 clippy --locked --all-targets --all-features -- -D warnings` и `cargo +1.98.0 test --locked --all-features`.
+
+После зелёной проверки выполнить commit/push отдельно от временного release-прогона и повторно проверить один обычный branch pipeline.
