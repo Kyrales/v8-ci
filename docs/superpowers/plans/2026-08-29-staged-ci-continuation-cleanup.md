@@ -33,7 +33,7 @@
 
 ## Текущий статус выполнения — 2026-08-30
 
-**Текущий этап:** Task 16, live GitFlic/Telegram acceptance (выполняется).
+**Текущий этап:** Task 16, финальный post-live review и подтверждение владельцем Telegram (выполняется).
 
 Завершено и зафиксировано:
 
@@ -43,12 +43,13 @@
 - Task 15, применимая локальная матрица: Windows `fmt`, `clippy` и полный `cargo test --all-targets` проходят; segmented/replay/handoff/security E2E входят в этот прогон. EDT-MCP проверка исключена по прямому указанию владельца.
 - Live pipeline 378: `v8_ci` зелёный; живые heartbeat-логи и успешный handoff подтверждены. В live-run найдены два отдельных дефекта downstream и покрыты RED/GREEN regression tests: служебные test artifacts попадали в Allure input, а file cleanup зависел от уже удалённого checkout.
 - Стартовая строка `v8-ci version <version>` реализована и проверена до первого progress message; commit `c40bdbc` отправлен в `feat_main_v1`.
+- Исправления downstream зафиксированы в `f155dc7`, полный `fmt`/`clippy`/`cargo test --all-targets` прошёл, trusted Linux binary SHA-256 `0687e7403ed32f0ab6786e338ada1ab68b0a6dd53c4c5dda617e18f4053a12ac` установлен вместе с согласованным manifest.
+- Live pipeline 379 (`a3bfd17`) завершён `SUCCESS`: jobs 1537 `v8_ci`, 1538 `report_publish`, 1539 `notify_send`, 1540 `cleanup` зелёные. Continuation jobs подтвердили checkout disabled; в каждой trace первая строка CLI — `v8-ci version 0.1.5`.
+- Durable run pipeline 379 terminal/success, все шаги succeeded, `database_payloads` пуст, errors/warnings и незавершённые publication/notification intents отсутствуют. Allure report 28 опубликован, persisted Telegram outcome — `sent`.
 
 Осталось:
 
-- зафиксировать и отправить исправления Allure continuation/file cleanup, пересобрать и атомарно установить trusted Linux binary;
-- повторить Linux pipeline и получить зелёные `v8_ci`, `report_publish`, `notify_send`, `cleanup`;
-- проверить trace/артефакты финального запуска, отображение версии и успешный Telegram API outcome;
+- завершить post-live review текущего результата и исправить подтверждённые замечания;
 - получить подтверждение владельца, что корректное Telegram-сообщение пришло в нужный чат;
 - выполнить оставшиеся строгие пункты Task 14–16 (Windows live/sentinel, release/tag matrix, legacy removal и post-live final review), если они остаются в приёмочном scope; соответствующие checkbox ниже не отмечаются без точного evidence.
 
