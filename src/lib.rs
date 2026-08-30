@@ -694,7 +694,8 @@ async fn execute_managed_prefix(
         composition::PipelineStepExecutor::new(config, &executor_context, run_id)
     }
     .map_err(|error| AppError::Unavailable(error.to_string()))?;
-    Scheduler::new(store, cancellation)
+    let progress = ProgressReporter::stderr(config.redactions.clone());
+    Scheduler::new_with_progress(store, cancellation, progress)
         .run_serial_prefix(plan, prefix, &mut executor)
         .await
         .map_err(|error| AppError::Unavailable(error.to_string()))
