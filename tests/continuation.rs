@@ -425,6 +425,57 @@ fn expired_generation_claim_is_recovered_for_the_exact_handoff() {
 }
 
 #[test]
+fn active_generation_lease_can_be_renewed_during_a_long_segment() {
+    let temp = tempfile::tempdir().unwrap();
+    let record = GenerationStore::initialize(temp.path()).unwrap();
+    let store = GenerationStore::open(temp.path()).unwrap();
+    let lease = store
+        .claim(1, &record.nonce, Duration::from_secs(30))
+        .unwrap();
+    store.mark_executing(&lease, 1).unwrap();
+
+    let renewed = store.renew(&lease, Duration::from_secs(60)).unwrap();
+
+    assert_eq!(renewed.attempt_id, lease.attempt_id);
+    assert!(renewed.deadline_unix_ms > lease.deadline_unix_ms);
+    assert!(matches!(
+        store.reconcile(lease.deadline_unix_ms + 1),
+        Err(v8_ci::continuation::GenerationError::LeaseActive)
+    ));
+}
+
+#[test]
+fn exported_generation_is_advanced_atomically_and_legacy_state_recovers() {
+    let temp = tempfile::tempdir().unwrap();
+    let record = GenerationStore::initialize(temp.path()).unwrap();
+    let store = GenerationStore::open(temp.path()).unwrap();
+    let lease = store
+        .claim(1, &record.nonce, Duration::from_secs(30))
+        .unwrap();
+    store.mark_executing(&lease, 1).unwrap();
+    store.mark_handoff_pending(&lease, "a".repeat(64)).unwrap();
+
+    let next = store.complete_export(&lease).unwrap();
+
+    assert_eq!(next.state, GenerationState::Ready);
+    assert_eq!(next.generation, 2);
+    assert_ne!(next.nonce, record.nonce);
+
+    let second_lease = store
+        .claim(2, &next.nonce, Duration::from_secs(30))
+        .unwrap();
+    store.mark_executing(&second_lease, 2).unwrap();
+    store
+        .mark_handoff_pending(&second_lease, "b".repeat(64))
+        .unwrap();
+    store.mark_exported(&second_lease).unwrap();
+
+    assert_eq!(store.reconcile(u128::MAX).unwrap(), RecoveryAction::None);
+    assert_eq!(store.record().unwrap().generation, 3);
+    assert_eq!(store.record().unwrap().state, GenerationState::Ready);
+}
+
+#[test]
 fn trusted_bootstrap_accepts_only_exact_pinned_binary() {
     let temp = tempfile::tempdir().unwrap();
     let tools = temp.path().join("tools");

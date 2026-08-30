@@ -101,6 +101,71 @@ pub struct CiContext {
 }
 
 impl CiContext {
+    pub fn from_gitflic(
+        mut get: impl FnMut(&str) -> Option<String>,
+    ) -> Result<Self, CiContextError> {
+        let required = |get: &mut dyn FnMut(&str) -> Option<String>, name: &'static str| {
+            get(name)
+                .filter(|value| !value.is_empty())
+                .ok_or(CiContextError::MissingVariable(name))
+        };
+        let origin = required(&mut get, "CI_SERVER_URL")?;
+        let namespace = required(&mut get, "CI_PROJECT_NAMESPACE")?;
+        let project = required(&mut get, "CI_PROJECT_NAME")?;
+        let ref_name = required(&mut get, "CI_COMMIT_REF_NAME")?;
+        let tag = get("CI_COMMIT_TAG").filter(|value| !value.is_empty());
+        if tag.as_deref().is_some_and(|tag| tag != ref_name) {
+            return Err(CiContextError::InvalidRefKind);
+        }
+        let context = Self {
+            provider: CiProvider::Gitflic,
+            project: ProjectIdentity::new(&origin, &namespace, &project)?,
+            pipeline_id: required(&mut get, "CI_PIPELINE_ID")?,
+            pipeline_number: get("CI_PIPELINE_IID").filter(|value| !value.is_empty()),
+            logical_job_name: get("CI_JOB_NAME").filter(|value| !value.is_empty()),
+            commit_sha: required(&mut get, "CI_COMMIT_SHA")?,
+            ref_name,
+            ref_kind: if tag.is_some() {
+                RefKind::Tag
+            } else {
+                RefKind::Branch
+            },
+            source: get("CI_PIPELINE_SOURCE").filter(|value| !value.is_empty()),
+            actor: get("GITFLIC_USER_LOGIN").filter(|value| !value.is_empty()),
+            pipeline_url: None,
+        };
+        context.validate()?;
+        Ok(context)
+    }
+
+    pub fn ref_slug(&self) -> String {
+        let mut slug = String::new();
+        let mut separator = false;
+        for character in self.ref_name.chars() {
+            if character.is_ascii_alphanumeric() {
+                if separator && !slug.is_empty() {
+                    slug.push('-');
+                }
+                separator = false;
+                slug.push(character.to_ascii_lowercase());
+            } else {
+                separator = true;
+            }
+            if slug.len() >= 128 {
+                break;
+            }
+        }
+        if slug.is_empty() {
+            use sha2::{Digest, Sha256};
+            format!(
+                "ref-{}",
+                &format!("{:x}", Sha256::digest(self.ref_name.as_bytes()))[..12]
+            )
+        } else {
+            slug
+        }
+    }
+
     pub fn validate(&self) -> Result<(), CiContextError> {
         self.project.validate()?;
         validate_text(&self.pipeline_id, 256)?;
@@ -145,6 +210,10 @@ fn validate_text(value: &str, max: usize) -> Result<(), CiContextError> {
 
 #[derive(Clone, Debug, Error, Eq, PartialEq)]
 pub enum CiContextError {
+    #[error("required GitFlic variable {0} is missing")]
+    MissingVariable(&'static str),
+    #[error("GitFlic tag does not match the commit ref")]
+    InvalidRefKind,
     #[error("invalid stable project identity")]
     InvalidProjectIdentity,
     #[error("invalid CI context text field")]

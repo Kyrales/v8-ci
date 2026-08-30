@@ -1,4 +1,4 @@
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -10,6 +10,11 @@ pub struct Cli {
     pub policy: Option<PathBuf>,
     #[command(subcommand)]
     pub command: Command,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub enum CiContextSource {
+    Gitflic,
 }
 
 #[derive(Subcommand)]
@@ -31,11 +36,13 @@ pub enum Command {
         profile: Option<String>,
         #[arg(long)]
         keep_failed_infobase: bool,
-        #[arg(long, requires_all = ["context", "handoff_out"])]
+        #[arg(long, requires = "handoff_out")]
         through: Option<String>,
-        #[arg(long, requires_all = ["through", "handoff_out"])]
+        #[arg(long, requires = "through", conflicts_with = "ci_context")]
         context: Option<PathBuf>,
-        #[arg(long, requires_all = ["through", "context"])]
+        #[arg(long, requires = "through")]
+        ci_context: Option<CiContextSource>,
+        #[arg(long, requires = "through")]
         handoff_out: Option<PathBuf>,
     },
     Continue {
@@ -43,8 +50,10 @@ pub enum Command {
         handoff: Option<PathBuf>,
         #[arg(long)]
         handoff_out: Option<PathBuf>,
-        #[arg(long, required = true)]
-        context: PathBuf,
+        #[arg(long, conflicts_with = "ci_context")]
+        context: Option<PathBuf>,
+        #[arg(long)]
+        ci_context: Option<CiContextSource>,
         #[arg(long, required = true)]
         through: String,
     },

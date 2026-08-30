@@ -72,6 +72,30 @@ fn continue_requires_handoff_except_for_cleanup_contract() {
 }
 
 #[test]
+fn segmented_commands_accept_native_gitflic_context() {
+    let run_help = Command::cargo_bin("v8-ci")
+        .unwrap()
+        .args(["run", "--help"])
+        .output()
+        .expect("run help");
+    assert!(run_help.status.success());
+    assert!(
+        String::from_utf8_lossy(&run_help.stdout).contains("--ci-context"),
+        "run help must expose native CI context"
+    );
+    let continue_help = Command::cargo_bin("v8-ci")
+        .unwrap()
+        .args(["continue", "--help"])
+        .output()
+        .expect("continue help");
+    assert!(continue_help.status.success());
+    assert!(
+        String::from_utf8_lossy(&continue_help.stdout).contains("--ci-context"),
+        "continue help must expose native CI context"
+    );
+}
+
+#[test]
 fn run_requires_pipeline_without_default_config() {
     Command::cargo_bin("v8-ci")
         .unwrap()
