@@ -161,7 +161,7 @@ pub async fn run_cli_with_cancellation(
             if pipeline.is_some() {
                 resolve_pipeline(&config, pipeline)?;
             }
-            let process = SystemProcessPort::live();
+            let process = SystemProcessPort::new();
             let validation_root = ValidationRoot::create()?;
             let project_root = config
                 .project
@@ -650,7 +650,7 @@ async fn execute_managed_prefix(
     continuation: bool,
     cancellation: tokio_util::sync::CancellationToken,
 ) -> Result<scheduler::RunSummary, AppError> {
-    let process = SystemProcessPort::live();
+    let process = SystemProcessPort::new();
     let project_root = config
         .project
         .parent()
@@ -1194,7 +1194,7 @@ async fn reconcile_cleanup_external_state(
         config::resolve_config_for_segment(raw, selection, &[], policy).map_err(config_error)?;
     config.project = store.root().join("v8project.yaml");
     store.set_redactions(config.redactions.clone());
-    let process = SystemProcessPort::live();
+    let process = SystemProcessPort::new();
     let run_id = store
         .identity()
         .map(|identity| identity.run_id.clone())
@@ -1255,7 +1255,7 @@ async fn run_pipeline(
         .write_profile(config.selected_profile.as_deref())
         .map_err(|error| AppError::Unavailable(error.to_string()))?;
     let result = async {
-        let process = SystemProcessPort::live();
+        let process = SystemProcessPort::new();
         let project_root = config
             .project
             .parent()
