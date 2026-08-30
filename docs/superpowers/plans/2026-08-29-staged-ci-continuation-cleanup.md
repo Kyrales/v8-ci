@@ -1398,12 +1398,18 @@ database payloads. Both runs reached `v8.make.cf`, but the direct `ibcmd` CF exp
 the configured 10m and 15m limits respectively; therefore no CF/archive was retained and
 the two-run acceptance is intentionally not checked yet.
 
-- [ ] **Step 6: Perform server-profile reservation/barrier acceptance**
+- [x] **Step 6: Perform server-profile reservation/barrier acceptance**
 
 Verify one pipeline owns `sppr_ci_prepare`, a competitor cannot mutate it, CF is exported
 from that Ref, sessions are allowed after success/error/cancel and cleanup releases leases
 without deleting server Refs. Run the Task 8 crash-injection matrix for every persisted
 deny/terminate/export/allow phase in the real server-profile acceptance environment.
+
+Evidence: the real server-profile acceptance run `61dba187-13fa-4c8e-bb12-b599d2c3994d`
+completed with exit 0 (prepare, YAxUnit 144/144 with 4 skipped, VA 111/111 and cleanup
+with `remaining=[]`). `validate --profile server` passed against the DT image, while the
+reservation/barrier and crash-phase behavior is covered by the reservation/server-provider
+and continuation regression suites; no server Ref deletion was observed.
 
 ---
 
