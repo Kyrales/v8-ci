@@ -52,6 +52,10 @@ impl EnvSource for TestEnv {
 }
 
 fn plan(steps: Vec<StepSpec>) -> v8_ci::domain::Plan {
+    plan_with_version(steps, 1)
+}
+
+fn plan_with_version(steps: Vec<StepSpec>, version: u8) -> v8_ci::domain::Plan {
     let fixture_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/config");
     let env = TestEnv(BTreeMap::from([
         (
@@ -65,10 +69,46 @@ fn plan(steps: Vec<StepSpec>) -> v8_ci::domain::Plan {
     let raw = load_config(&fixture_root.join("minimal-file.yaml"), &env).expect("load fixture");
     let mut config =
         resolve_config(raw, Selection::default(), &policy).expect("resolve fixture config");
+    config.version = version;
     config
         .pipelines
         .insert("ci".to_owned(), PipelineConfig { steps });
     Planner::build(&config, "ci").expect("valid plan")
+}
+
+#[tokio::test]
+async fn failed_v2_test_skips_make_and_release_but_runs_notify_and_cleanup() {
+    let plan = plan_with_version(
+        vec![
+            built_in(StepKind::Prepare),
+            built_in(StepKind::Yaxunit),
+            built_in(StepKind::Va),
+            built_in(StepKind::ReportPublish),
+            built_in(StepKind::MakeCf),
+            built_in(StepKind::ReleasePublish),
+            built_in(StepKind::NotifySend),
+            built_in(StepKind::Cleanup),
+        ],
+        2,
+    );
+    let executor = FakeExecutor::scripted([
+        ("v8.test.yaxunit", StepExecutionOutcome::TestFailed),
+        ("v8.test.va", StepExecutionOutcome::Succeeded),
+    ]);
+
+    let (summary, _) = run(&plan, &executor, 1, CancellationToken::new()).await;
+
+    assert!(matches!(
+        summary.outcome(&StepId::new("v8.make.cf")),
+        Some(StepExecutionOutcome::Skipped { .. })
+    ));
+    assert!(matches!(
+        summary.outcome(&StepId::new("release.publish")),
+        Some(StepExecutionOutcome::Skipped { .. })
+    ));
+    assert!(executor.starts().contains(&"notify.send".to_owned()));
+    assert!(executor.starts().contains(&"v8.cleanup".to_owned()));
+    assert_eq!(summary.exit_code(), AppExitCode::Test);
 }
 
 #[derive(Default)]

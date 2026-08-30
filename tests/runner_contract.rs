@@ -748,6 +748,7 @@ async fn local_context<'a>(
                 allowed_env: BTreeSet::new(),
                 mount_roots: vec![project.to_path_buf()],
                 approved_shared_lock_roots: BTreeSet::new(),
+                continuation: Default::default(),
             },
             ExecutorLayout {
                 project_root: project.to_path_buf(),

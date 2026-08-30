@@ -1,7 +1,7 @@
 # Copy to v8ci.yaml and replace placeholders through an administrator-approved host policy.
-version: 1
+version: 2
 default_profile: file
-default_pipeline: ci
+default_pipeline: ci-develop
 
 profiles:
   file:
@@ -45,31 +45,53 @@ profiles:
         root: build/locks
         timeout: 30s
 
-allure:
-  service_url: https://allure.example.invalid/api
-  project_id: example
-  publish_mode: disabled
-  request_timeout: 30s
-  locks:
-    mode: local
-    root: build/locks/allure
+report:
+  publish:
+    allure:
+      service_url: https://allure.example.invalid/api
+      project_id: example
+      publish_mode: disabled
+      request_timeout: 30s
+      locks:
+        mode: local
+        root: build/locks/allure
 
-gitflic:
-  api_url: https://gitflic.example.invalid/api/v1
-  project: group/project
-  token: ${V8_CI_GITFLIC_TOKEN}
-  publish_mode: dry-run
-  connect_timeout: 5s
-  request_timeout: 30s
+release:
+  publish:
+    gitflic:
+      api_url: https://api.gitflic.ru/
+      project: group/project
+      token: ${V8_CI_GITFLIC_TOKEN}
+      publish_mode: dry-run
+      connect_timeout: 5s
+      request_timeout: 30s
+      snapshot_retention: 5
+
+notify:
+  send:
+    title: Example CI
+    locale: ru-RU
+    timezone: Europe/Moscow
+    telegram:
+      api_url: https://api.telegram.org/
+      chat_id: ${V8_CI_TELEGRAM_CHAT_ID}
+      token: ${V8_CI_TELEGRAM_TOKEN}
+      request_timeout: 30s
+      publish_mode: disabled
+
+cleanup:
+  enabled: true
+  timeout: 10m
 
 pipelines:
-  ci:
+  ci-develop:
     - v8.prepare
     - step: v8.test.yaxunit
       timeout: 20m
       retry: 1
     - v8.test.va
     - report.publish
-  release:
     - v8.make.cf
     - release.publish
+    - notify.send
+    - v8.cleanup

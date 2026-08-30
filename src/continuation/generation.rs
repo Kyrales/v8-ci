@@ -1,0 +1,529 @@
+use fs2::FileExt;
+use serde::{Deserialize, Serialize};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use thiserror::Error;
+use uuid::Uuid;
+
+const RECORD_FILE: &str = "generation.json";
+const LOCK_FILE: &str = "generation.lock";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct AttemptId(Uuid);
+
+impl AttemptId {
+    pub fn new() -> Self {
+        Self(Uuid::new_v4())
+    }
+}
+
+impl Default for AttemptId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GenerationState {
+    Ready,
+    Claimed,
+    Executing,
+    HandoffPending,
+    Exported,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GenerationRecord {
+    pub version: u8,
+    pub generation: u64,
+    pub nonce: String,
+    pub state: GenerationState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<AttemptId>,
+    #[serde(default)]
+    pub lease_deadline_unix_ms: u128,
+    #[serde(default)]
+    pub journal_cursor: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_export_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_next_nonce: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GenerationLease {
+    pub generation: u64,
+    pub nonce: String,
+    pub attempt_id: AttemptId,
+    pub deadline_unix_ms: u128,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RecoveryAction {
+    None,
+    ResumeClaim {
+        attempt_id: AttemptId,
+    },
+    ResumeJournal {
+        attempt_id: AttemptId,
+        cursor: u64,
+    },
+    ExportOnly {
+        attempt_id: AttemptId,
+        pending_export_sha256: String,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GenerationClaim {
+    pub lease: GenerationLease,
+    pub action: RecoveryAction,
+}
+
+#[derive(Clone, Debug)]
+pub struct GenerationStore {
+    root: PathBuf,
+}
+
+impl GenerationStore {
+    pub fn initialize(root: &Path) -> Result<GenerationRecord, GenerationError> {
+        let store = Self::open(root)?;
+        store.with_locked(|existing| {
+            if let Some(existing) = existing {
+                return Ok((existing.clone(), false));
+            }
+            Ok((
+                GenerationRecord {
+                    version: 1,
+                    generation: 1,
+                    nonce: Uuid::new_v4().to_string(),
+                    state: GenerationState::Ready,
+                    attempt_id: None,
+                    lease_deadline_unix_ms: 0,
+                    journal_cursor: 0,
+                    pending_export_sha256: None,
+                    pending_next_nonce: None,
+                },
+                true,
+            ))
+        })
+    }
+
+    pub fn open(root: &Path) -> Result<Self, GenerationError> {
+        reject_reparse_chain(root)?;
+        Ok(Self {
+            root: root.canonicalize()?,
+        })
+    }
+
+    pub fn record(&self) -> Result<GenerationRecord, GenerationError> {
+        self.with_locked(|existing| Ok((existing.cloned().ok_or(GenerationError::Missing)?, false)))
+    }
+
+    pub fn claim(
+        &self,
+        generation: u64,
+        nonce: &str,
+        lease: Duration,
+    ) -> Result<GenerationLease, GenerationError> {
+        if lease.is_zero() {
+            return Err(GenerationError::InvalidTransition);
+        }
+        let attempt_id = AttemptId::new();
+        let record = self.with_locked(|existing| {
+            let mut existing = existing.cloned().ok_or(GenerationError::Missing)?;
+            if existing.generation != generation
+                || existing.nonce != nonce
+                || existing.state != GenerationState::Ready
+            {
+                return Err(GenerationError::AlreadyClaimedOrStale);
+            }
+            existing.state = GenerationState::Claimed;
+            existing.attempt_id = Some(attempt_id);
+            existing.lease_deadline_unix_ms = now_ms().saturating_add(lease.as_millis());
+            Ok((existing, true))
+        })?;
+        Ok(GenerationLease {
+            generation,
+            nonce: nonce.to_owned(),
+            attempt_id,
+            deadline_unix_ms: record.lease_deadline_unix_ms,
+        })
+    }
+
+    pub fn claim_or_recover(
+        &self,
+        generation: u64,
+        nonce: &str,
+        lease: Duration,
+        now_unix_ms: u128,
+    ) -> Result<GenerationClaim, GenerationError> {
+        match self.reconcile(now_unix_ms)? {
+            RecoveryAction::None => {
+                self.claim(generation, nonce, lease)
+                    .map(|lease| GenerationClaim {
+                        lease,
+                        action: RecoveryAction::None,
+                    })
+            }
+            action => {
+                let record = self.record()?;
+                if record.generation != generation || record.nonce != nonce {
+                    return Err(GenerationError::AlreadyClaimedOrStale);
+                }
+                let attempt_id = match action {
+                    RecoveryAction::ResumeClaim { attempt_id }
+                    | RecoveryAction::ResumeJournal { attempt_id, .. }
+                    | RecoveryAction::ExportOnly { attempt_id, .. } => attempt_id,
+                    RecoveryAction::None => unreachable!("handled above"),
+                };
+                let recovered = self.recover_expired_attempt(attempt_id, lease, now_unix_ms)?;
+                Ok(GenerationClaim {
+                    lease: recovered,
+                    action,
+                })
+            }
+        }
+    }
+
+    pub fn mark_executing(
+        &self,
+        lease: &GenerationLease,
+        journal_cursor: u64,
+    ) -> Result<GenerationRecord, GenerationError> {
+        self.transition(lease, GenerationState::Claimed, |record| {
+            record.state = GenerationState::Executing;
+            record.journal_cursor = journal_cursor;
+            Ok(())
+        })
+    }
+
+    pub fn recover_expired_attempt(
+        &self,
+        attempt_id: AttemptId,
+        lease: Duration,
+        now_unix_ms: u128,
+    ) -> Result<GenerationLease, GenerationError> {
+        if lease.is_zero() {
+            return Err(GenerationError::InvalidTransition);
+        }
+        let record = self.with_locked(|existing| {
+            let mut existing = existing.cloned().ok_or(GenerationError::Missing)?;
+            if existing.attempt_id != Some(attempt_id)
+                || existing.lease_deadline_unix_ms > now_unix_ms
+                || !matches!(
+                    existing.state,
+                    GenerationState::Claimed
+                        | GenerationState::Executing
+                        | GenerationState::HandoffPending
+                )
+            {
+                return Err(GenerationError::InvalidTransition);
+            }
+            existing.lease_deadline_unix_ms = now_ms().saturating_add(lease.as_millis());
+            Ok((existing, true))
+        })?;
+        Ok(GenerationLease {
+            generation: record.generation,
+            nonce: record.nonce,
+            attempt_id,
+            deadline_unix_ms: record.lease_deadline_unix_ms,
+        })
+    }
+
+    pub fn advance_journal(
+        &self,
+        lease: &GenerationLease,
+        journal_cursor: u64,
+    ) -> Result<GenerationRecord, GenerationError> {
+        self.transition(lease, GenerationState::Executing, |record| {
+            if journal_cursor < record.journal_cursor {
+                return Err(GenerationError::InvalidTransition);
+            }
+            record.journal_cursor = journal_cursor;
+            Ok(())
+        })
+    }
+
+    pub fn mark_handoff_pending(
+        &self,
+        lease: &GenerationLease,
+        pending_export_sha256: String,
+    ) -> Result<GenerationRecord, GenerationError> {
+        if pending_export_sha256.len() != 64
+            || !pending_export_sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(GenerationError::InvalidTransition);
+        }
+        self.transition(lease, GenerationState::Executing, |record| {
+            record.state = GenerationState::HandoffPending;
+            record.pending_export_sha256 = Some(pending_export_sha256);
+            record.pending_next_nonce = Some(Uuid::new_v4().to_string());
+            Ok(())
+        })
+    }
+
+    pub fn mark_exported(
+        &self,
+        lease: &GenerationLease,
+    ) -> Result<GenerationRecord, GenerationError> {
+        self.transition(lease, GenerationState::HandoffPending, |record| {
+            record.state = GenerationState::Exported;
+            record.lease_deadline_unix_ms = 0;
+            Ok(())
+        })
+    }
+
+    pub fn next_ready(
+        &self,
+        exported_generation: u64,
+    ) -> Result<GenerationRecord, GenerationError> {
+        self.with_locked(|existing| {
+            let mut existing = existing.cloned().ok_or(GenerationError::Missing)?;
+            if existing.state != GenerationState::Exported
+                || existing.generation != exported_generation
+            {
+                return Err(GenerationError::InvalidTransition);
+            }
+            existing.generation = existing
+                .generation
+                .checked_add(1)
+                .ok_or(GenerationError::InvalidTransition)?;
+            existing.nonce = existing
+                .pending_next_nonce
+                .take()
+                .ok_or(GenerationError::Ambiguous)?;
+            existing.state = GenerationState::Ready;
+            existing.attempt_id = None;
+            existing.journal_cursor = 0;
+            existing.pending_export_sha256 = None;
+            Ok((existing, true))
+        })
+    }
+
+    pub fn reconcile(&self, now_unix_ms: u128) -> Result<RecoveryAction, GenerationError> {
+        let record = self.record()?;
+        if record.lease_deadline_unix_ms > now_unix_ms
+            && matches!(
+                record.state,
+                GenerationState::Claimed
+                    | GenerationState::Executing
+                    | GenerationState::HandoffPending
+            )
+        {
+            return Err(GenerationError::LeaseActive);
+        }
+        let action = match record.state {
+            GenerationState::Ready | GenerationState::Exported => RecoveryAction::None,
+            GenerationState::Claimed => RecoveryAction::ResumeClaim {
+                attempt_id: record.attempt_id.ok_or(GenerationError::Ambiguous)?,
+            },
+            GenerationState::Executing => RecoveryAction::ResumeJournal {
+                attempt_id: record.attempt_id.ok_or(GenerationError::Ambiguous)?,
+                cursor: record.journal_cursor,
+            },
+            GenerationState::HandoffPending => RecoveryAction::ExportOnly {
+                attempt_id: record.attempt_id.ok_or(GenerationError::Ambiguous)?,
+                pending_export_sha256: record
+                    .pending_export_sha256
+                    .ok_or(GenerationError::Ambiguous)?,
+            },
+        };
+        Ok(action)
+    }
+
+    fn transition(
+        &self,
+        lease: &GenerationLease,
+        required: GenerationState,
+        change: impl FnOnce(&mut GenerationRecord) -> Result<(), GenerationError>,
+    ) -> Result<GenerationRecord, GenerationError> {
+        self.with_locked(|existing| {
+            let mut existing = existing.cloned().ok_or(GenerationError::Missing)?;
+            if existing.generation != lease.generation
+                || existing.nonce != lease.nonce
+                || existing.attempt_id != Some(lease.attempt_id)
+                || existing.state != required
+                || existing.lease_deadline_unix_ms < now_ms()
+            {
+                return Err(GenerationError::InvalidTransition);
+            }
+            change(&mut existing)?;
+            Ok((existing, true))
+        })
+    }
+
+    fn with_locked(
+        &self,
+        transition: impl FnOnce(
+            Option<&GenerationRecord>,
+        ) -> Result<(GenerationRecord, bool), GenerationError>,
+    ) -> Result<GenerationRecord, GenerationError> {
+        let lock = open_nofollow(&self.root.join(LOCK_FILE), true)?;
+        lock.lock_exclusive()?;
+        let result = (|| {
+            let path = self.root.join(RECORD_FILE);
+            let existing = read_optional(&path)?;
+            let (next, changed) = transition(existing.as_ref())?;
+            if changed {
+                atomic_write(&path, &serde_json::to_vec_pretty(&next)?)?;
+            }
+            Ok(next)
+        })();
+        let _ = FileExt::unlock(&lock);
+        result
+    }
+}
+
+fn now_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+}
+
+fn reject_reparse_chain(path: &Path) -> Result<(), GenerationError> {
+    if !path.is_absolute() {
+        return Err(GenerationError::InvalidPath);
+    }
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        current.push(component);
+        if current.parent().is_none() {
+            continue;
+        }
+        let metadata = fs::symlink_metadata(&current)?;
+        if metadata.file_type().is_symlink() || windows_reparse(&metadata) {
+            return Err(GenerationError::InvalidPath);
+        }
+    }
+    Ok(())
+}
+
+fn open_nofollow(path: &Path, create: bool) -> Result<File, GenerationError> {
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .write(true)
+        .create(create)
+        .truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    Ok(options.open(path)?)
+}
+
+fn read_optional(path: &Path) -> Result<Option<GenerationRecord>, GenerationError> {
+    let mut file = match open_nofollow(path, false) {
+        Ok(file) => file,
+        Err(GenerationError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    if file.metadata()?.len() > 64 * 1024 {
+        return Err(GenerationError::Ambiguous);
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(Some(serde_json::from_slice(&bytes)?))
+}
+
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), GenerationError> {
+    let parent = path.parent().ok_or(GenerationError::InvalidPath)?;
+    let temporary = parent.join(format!(".generation-{}.tmp", Uuid::new_v4()));
+    let result = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        replace_file(&temporary, path)?;
+        Ok::<(), io::Error>(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result.map_err(GenerationError::Io)
+}
+
+#[cfg(not(windows))]
+fn replace_file(source: &Path, destination: &Path) -> io::Result<()> {
+    fs::rename(source, destination)
+}
+
+#[cfg(windows)]
+fn replace_file(source: &Path, destination: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+    let wide = |path: &Path| {
+        let mut value = path.as_os_str().encode_wide().collect::<Vec<_>>();
+        value.push(0);
+        value
+    };
+    let source = wide(source);
+    let destination = wide(destination);
+    if unsafe {
+        MoveFileExW(
+            source.as_ptr(),
+            destination.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    } == 0
+    {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn windows_reparse(metadata: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn windows_reparse(_: &fs::Metadata) -> bool {
+    false
+}
+
+#[derive(Debug, Error)]
+pub enum GenerationError {
+    #[error("generation state does not exist")]
+    Missing,
+    #[error("generation is stale, replayed or already claimed")]
+    AlreadyClaimedOrStale,
+    #[error("invalid or backward generation transition")]
+    InvalidTransition,
+    #[error("generation process lease is still active")]
+    LeaseActive,
+    #[error("generation recovery state is ambiguous")]
+    Ambiguous,
+    #[error("invalid generation state path")]
+    InvalidPath,
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+}

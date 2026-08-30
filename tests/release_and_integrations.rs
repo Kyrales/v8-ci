@@ -1,3 +1,4 @@
+use chrono::TimeZone;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{Read, Write};
@@ -9,6 +10,7 @@ use tempfile::tempdir;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use url::Url;
+use v8_ci::ci_context::{CiContext, CiProvider, ProjectIdentity, RefKind};
 use v8_ci::config::PublishMode;
 use v8_ci::config::{RedactionSet, SecretString};
 use v8_ci::domain::StepState;
@@ -16,15 +18,176 @@ use v8_ci::integrations::allure::{AllurePublisher, collect_result_files};
 use v8_ci::integrations::gitflic::{GitFlicPublisher, validate_release_artifact};
 use v8_ci::integrations::telegram::TelegramNotifier;
 use v8_ci::integrations::telegram::{bounded_diagnostics_archive, build_diagnostics_archive};
+use v8_ci::integrations::telegram::{
+    format_duration_ru, format_mib_ru, format_time, render_notification, truncate_caption,
+};
 use v8_ci::integrations::{
     EmailableReport, EmailableUnavailableReason, NotificationOutcome, NotificationRequest,
-    Notifier, ReleasePublication, ReleasePublisher, ReleaseRequest, ReportPublication,
-    ReportPublisher, ReportRequest,
+    NotificationState, NotificationStep, Notifier, ReleasePublication, ReleasePublisher,
+    ReleaseRequest, ReportPublication, ReportPublisher, ReportRequest,
 };
 use v8_ci::metrics::{MetricsDocument, PersistedStepMetric};
-use v8_ci::run_store::ArtifactMetadata;
+use v8_ci::run_store::{ArtifactMetadata, TestStatistics};
 use v8_ci::steps::exec::ExecStep;
-use v8_ci::steps::make_cf::{CfBuilder, CfStrategy, MakeCfStep, ProjectMatrix};
+use v8_ci::steps::make_cf::{
+    CfBuilder, CfStrategy, MakeCfStep, ProjectMatrix, deterministic_release_archive,
+    release_archive_name,
+};
+
+fn archive_context(kind: RefKind, name: &str) -> CiContext {
+    CiContext {
+        provider: CiProvider::Gitflic,
+        project: ProjectIdentity::new("https://gitflic.ru", "company", "sppr").unwrap(),
+        pipeline_id: "42".into(),
+        pipeline_number: None,
+        logical_job_name: None,
+        commit_sha: "0123456789abcdef".into(),
+        ref_name: name.into(),
+        ref_kind: kind,
+        source: None,
+        actor: None,
+        pipeline_url: None,
+    }
+}
+
+fn notification_fixture(state: StepState) -> NotificationState {
+    let mut context = archive_context(RefKind::Branch, "develop");
+    context.pipeline_number = Some("412".into());
+    context.actor = Some("karataev-oa".into());
+    context.source = Some("push".into());
+    NotificationState {
+        title: "СППР CI".into(),
+        locale: "ru-RU".into(),
+        timezone: "Europe/Moscow".into(),
+        context: Some(context),
+        started_unix_ms: chrono::Utc
+            .with_ymd_and_hms(2026, 8, 29, 11, 37, 0)
+            .unwrap()
+            .timestamp_millis() as u128,
+        duration_ms: 24 * 60 * 1000 + 11 * 1000,
+        steps: vec![
+            NotificationStep {
+                id: "v8.prepare".into(),
+                state: StepState::Succeeded,
+                duration_ms: 12 * 60 * 1000 + 41 * 1000,
+                statistics: None,
+            },
+            NotificationStep {
+                id: "v8.test.yaxunit".into(),
+                statistics: match state {
+                    StepState::Succeeded => Some(TestStatistics {
+                        total: 144,
+                        passed: 140,
+                        failed: 0,
+                        skipped: 4,
+                        errors: 0,
+                    }),
+                    StepState::TestFailed => Some(TestStatistics {
+                        total: 144,
+                        passed: 138,
+                        failed: 0,
+                        skipped: 4,
+                        errors: 2,
+                    }),
+                    _ => None,
+                },
+                state,
+                duration_ms: 2 * 60 * 1000 + 18 * 1000,
+            },
+            NotificationStep {
+                id: "report.publish".into(),
+                state: StepState::Succeeded,
+                duration_ms: 0,
+                statistics: None,
+            },
+            NotificationStep {
+                id: "v8.make.cf".into(),
+                state: StepState::Succeeded,
+                duration_ms: 5 * 60 * 1000 + 28 * 1000,
+                statistics: None,
+            },
+        ],
+        archive: Some(v8_ci::steps::make_cf::ReleaseArchive {
+            metadata: ArtifactMetadata {
+                relative_path: "results/sppr-snapshot.cf.zip".into(),
+                size: 83_466_240,
+                sha256: "a".repeat(64),
+            },
+            display_name: "sppr-snapshot.cf.zip".into(),
+        }),
+    }
+}
+
+#[test]
+fn russian_notification_matches_success_template_and_archive_name() {
+    assert_eq!(
+        render_notification(&notification_fixture(StepState::Succeeded)),
+        include_str!("fixtures/telegram/success-ru.txt")
+    );
+}
+
+#[test]
+fn test_failure_is_warning_but_infrastructure_is_error() {
+    assert_eq!(
+        render_notification(&notification_fixture(StepState::TestFailed)),
+        include_str!("fixtures/telegram/test-failure-ru.txt")
+    );
+    assert_eq!(
+        render_notification(&notification_fixture(StepState::InfraFailed)),
+        include_str!("fixtures/telegram/infra-failure-ru.txt")
+    );
+}
+
+#[test]
+fn locale_timezone_duration_and_size_boundaries_are_stable() {
+    assert_eq!(
+        format_duration_ru(Duration::from_secs(3661)),
+        "1 ч 1 мин 1 сек"
+    );
+    assert_eq!(format_mib_ru(83_466_240), "79,6 МБ");
+    assert_eq!(
+        format_time(
+            chrono::Utc
+                .with_ymd_and_hms(2026, 8, 29, 11, 37, 0)
+                .unwrap(),
+            "Europe/Moscow",
+            "ru-RU"
+        ),
+        "29.08.26 в 14:37"
+    );
+}
+
+#[test]
+fn telegram_caption_truncation_preserves_mandatory_result_tail() {
+    let caption = truncate_caption(
+        &format!("{}\nРезультат: инфраструктурная ошибка", "я".repeat(2_000)),
+        1024,
+    );
+    assert_eq!(caption.chars().count(), 1024);
+    assert!(caption.ends_with("Результат: инфраструктурная ошибка"));
+}
+
+#[test]
+fn archive_name_matches_branch_and_tag_contract() {
+    assert_eq!(
+        release_archive_name("sppr", &archive_context(RefKind::Branch, "develop")).unwrap(),
+        "sppr-snapshot.cf.zip"
+    );
+    assert_eq!(
+        release_archive_name("sppr", &archive_context(RefKind::Tag, "v1.1.1.2")).unwrap(),
+        "sppr-v1_1_1_2.cf.zip"
+    );
+}
+
+#[test]
+fn deterministic_zip_is_byte_identical_and_contains_one_cf() {
+    let first = deterministic_release_archive(b"same cf").unwrap();
+    let second = deterministic_release_archive(b"same cf").unwrap();
+    assert_eq!(first, second);
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(first)).unwrap();
+    assert_eq!(archive.len(), 1);
+    assert_eq!(archive.by_index(0).unwrap().name(), "release.cf");
+}
 
 #[test]
 fn exec_accepts_only_a_canonical_regular_executable_inside_project() {
@@ -524,25 +687,36 @@ fn release_artifact_requires_confined_path_name_size_and_hash() {
 }
 
 #[tokio::test]
-async fn gitflic_ambiguous_upload_is_not_retried_and_next_invocation_reconciles() {
+async fn gitflic_branch_release_uses_official_api_and_reconciles_exact_attachment() {
     let workspace = tempdir().expect("run");
-    let artifact_path = workspace.path().join("results/release.cf");
+    let artifact_path = workspace.path().join("results/sppr-snapshot.cf.zip");
     fs::create_dir_all(artifact_path.parent().unwrap()).unwrap();
     fs::write(&artifact_path, b"release").unwrap();
     let artifact = ArtifactMetadata {
-        relative_path: "results/release.cf".into(),
+        relative_path: "results/sppr-snapshot.cf.zip".into(),
         size: 7,
         sha256: "a4d451ec23463726f72c43d64c710968f6b602cd653b4de8adee1b556240a829".into(),
     };
-    let (endpoint, trace, server) = scripted_server(vec![
-        Some(b"{\"id\":\"r1\",\"artifact\":null}".to_vec()),
-        None,
-        Some(
+    let (endpoint, trace, server) = scripted_status_server(vec![
+        ("404 Not Found", b"{}".to_vec()),
+        (
+            "200 OK",
+            b"{\"name\":\"snapshot-0123456789ab\",\"commitId\":\"0123456789abcdef\"}".to_vec(),
+        ),
+        (
+            "200 OK",
+            b"{\"_embedded\":{\"releaseTagModelList\":[]},\"page\":{\"size\":100,\"totalElements\":0,\"totalPages\":0,\"number\":0}}".to_vec(),
+        ),
+        (
+            "200 OK",
+            b"{\"id\":\"r1\",\"tagName\":\"snapshot-0123456789ab\",\"commitId\":\"0123456789abcdef\",\"preRelease\":true,\"attachmentFiles\":null}".to_vec(),
+        ),
+        (
+            "200 OK",
             format!(
-                "{{\"id\":\"r1\",\"artifact\":{{\"name\":\"release.cf\",\"sha256\":\"{}\"}}}}",
+                "{{\"id\":\"r1\",\"tagName\":\"snapshot-0123456789ab\",\"commitId\":\"0123456789abcdef\",\"preRelease\":true,\"attachmentFiles\":[{{\"name\":\"sppr-snapshot.cf.zip\",\"uuid\":\"a1\",\"size\":7,\"hashSha256\":\"{}\"}}]}}",
                 artifact.sha256
-            )
-            .into_bytes(),
+            ).into_bytes(),
         ),
     ]);
     let publisher = GitFlicPublisher::for_local_test(
@@ -553,13 +727,15 @@ async fn gitflic_ambiguous_upload_is_not_retried_and_next_invocation_reconciles(
     )
     .unwrap();
     let request = ReleaseRequest {
-        run_root: workspace.path().to_path_buf(),
-        artifact_path,
-        artifact,
-        tag: "v1".into(),
-        title: "Version 1".into(),
+        archive: v8_ci::steps::make_cf::ReleaseArchive {
+            metadata: artifact,
+            display_name: "sppr-snapshot.cf.zip".into(),
+        },
+        context: archive_context(RefKind::Branch, "develop"),
+        title: "SPPR snapshot".into(),
+        bytes: fs::read(&artifact_path).unwrap(),
     };
-    let first = publisher
+    let publication = publisher
         .publish(
             request.clone(),
             PublishMode::Live,
@@ -569,14 +745,86 @@ async fn gitflic_ambiguous_upload_is_not_retried_and_next_invocation_reconciles(
         .await
         .unwrap();
     assert_eq!(
-        first,
-        ReleasePublication::Ambiguous {
-            operation: "upload-artifact".into()
+        publication,
+        ReleasePublication::Published {
+            release_id: "r1".into(),
+            uploaded: true,
+            retention: Default::default(),
         }
     );
-    let second = publisher
+    server.join().unwrap();
+    let trace = trace.lock().unwrap();
+    assert_eq!(trace.len(), 5);
+    assert!(trace[0].starts_with("GET /project/group/project/tag/snapshot-0123456789ab "));
+    assert!(trace[1].starts_with("POST /project/group/project/tag/create "));
+    assert!(trace[2].starts_with("GET /project/group/project/release?size=100&page=0 "));
+    assert!(trace[3].starts_with("POST /project/group/project/release "));
+    assert!(trace[4].starts_with("POST /project/group/project/release/r1/file "));
+    assert!(trace[4].contains("name=\"files\""));
+    assert!(trace[4].contains("filename=\"sppr-snapshot.cf.zip\""));
+    assert!(trace.iter().all(|request| {
+        request
+            .to_ascii_lowercase()
+            .contains("authorization: token secret-token")
+    }));
+    assert!(
+        trace[1]
+            .to_ascii_lowercase()
+            .contains("content-type: application/json")
+    );
+    assert!(
+        trace[3]
+            .to_ascii_lowercase()
+            .contains("content-type: application/json")
+    );
+}
+
+#[tokio::test]
+async fn gitflic_upload_disconnect_reconciles_tag_release_and_attachment_identity() {
+    let workspace = tempdir().expect("run");
+    let artifact_path = workspace.path().join("results/sppr-v1_1_1_2.cf.zip");
+    fs::create_dir_all(artifact_path.parent().unwrap()).unwrap();
+    fs::write(&artifact_path, b"release").unwrap();
+    let artifact = ArtifactMetadata {
+        relative_path: "results/sppr-v1_1_1_2.cf.zip".into(),
+        size: 7,
+        sha256: "a4d451ec23463726f72c43d64c710968f6b602cd653b4de8adee1b556240a829".into(),
+    };
+    let release_without_file = b"{\"id\":\"r1\",\"tagName\":\"v1.1.1.2\",\"commitId\":\"0123456789abcdef\",\"preRelease\":false,\"attachmentFiles\":[]}".to_vec();
+    let release_with_file = format!(
+        "[{{\"id\":\"r1\",\"tagName\":\"v1.1.1.2\",\"commitId\":\"0123456789abcdef\",\"preRelease\":false,\"attachmentFiles\":[{{\"name\":\"sppr-v1_1_1_2.cf.zip\",\"size\":7,\"hashSha256\":\"{}\"}}]}}]",
+        artifact.sha256
+    ).into_bytes();
+    let (endpoint, trace, server) = scripted_unreliable_status_server(vec![
+        Some((
+            "200 OK",
+            b"{\"name\":\"v1.1.1.2\",\"commitId\":\"0123456789abcdef\"}".to_vec(),
+        )),
+        Some((
+            "200 OK",
+            format!("[{}]", String::from_utf8_lossy(&release_without_file)).into_bytes(),
+        )),
+        None,
+        Some(("200 OK", release_with_file)),
+    ]);
+    let publisher = GitFlicPublisher::for_local_test(
+        endpoint,
+        "group/project".into(),
+        "secret-token".into(),
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    let publication = publisher
         .publish(
-            request,
+            ReleaseRequest {
+                archive: v8_ci::steps::make_cf::ReleaseArchive {
+                    metadata: artifact,
+                    display_name: "sppr-v1_1_1_2.cf.zip".into(),
+                },
+                context: archive_context(RefKind::Tag, "v1.1.1.2"),
+                title: "v1.1.1.2".into(),
+                bytes: fs::read(&artifact_path).unwrap(),
+            },
             PublishMode::Live,
             CancellationToken::new(),
             Instant::now() + Duration::from_secs(3),
@@ -584,21 +832,447 @@ async fn gitflic_ambiguous_upload_is_not_retried_and_next_invocation_reconciles(
         .await
         .unwrap();
     assert_eq!(
-        second,
+        publication,
         ReleasePublication::Published {
             release_id: "r1".into(),
-            uploaded: false
+            uploaded: false,
+            retention: Default::default()
         }
     );
     server.join().unwrap();
     let trace = trace.lock().unwrap();
-    assert_eq!(trace.len(), 3, "ambiguous POST must not be retried");
-    assert!(
-        trace[0].starts_with("GET ")
-            && trace[1].starts_with("POST ")
-            && trace[2].starts_with("GET ")
+    assert_eq!(trace.len(), 4, "the ambiguous upload must not be retried");
+    assert!(trace[2].starts_with("POST /project/group/project/release/r1/file "));
+    assert!(trace[3].starts_with("GET /project/group/project/release?size=100&page=0 "));
+}
+
+#[tokio::test]
+async fn gitflic_upload_deadline_uses_a_separate_reconciliation_budget() {
+    let hash = "a4d451ec23463726f72c43d64c710968f6b602cd653b4de8adee1b556240a829";
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let server = std::thread::spawn(move || {
+        let responses = [
+            b"{\"name\":\"v1.1.1.2\",\"commitId\":\"0123456789abcdef\"}".to_vec(),
+            b"[{\"id\":\"r1\",\"tagName\":\"v1.1.1.2\",\"commitId\":\"0123456789abcdef\",\"preRelease\":false,\"attachmentFiles\":[]}]".to_vec(),
+        ];
+        for body in responses {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_http_request(&mut stream);
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+            stream.write_all(&body).unwrap();
+        }
+        let (mut upload, _) = listener.accept().unwrap();
+        read_http_request(&mut upload);
+        std::thread::sleep(Duration::from_millis(100));
+        drop(upload);
+        let body = format!(
+            "[{{\"id\":\"r1\",\"tagName\":\"v1.1.1.2\",\"commitId\":\"0123456789abcdef\",\"preRelease\":false,\"attachmentFiles\":[{{\"name\":\"sppr-v1_1_1_2.cf.zip\",\"size\":7,\"hashSha256\":\"{hash}\"}}]}}]"
+        );
+        let (mut reconcile, _) = listener.accept().unwrap();
+        read_http_request(&mut reconcile);
+        write!(reconcile, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+        reconcile.write_all(body.as_bytes()).unwrap();
+    });
+    let publisher = GitFlicPublisher::for_local_test(
+        endpoint,
+        "group/project".into(),
+        "token".into(),
+        Duration::from_secs(1),
+    )
+    .unwrap();
+
+    let publication = publisher
+        .publish(
+            ReleaseRequest {
+                archive: v8_ci::steps::make_cf::ReleaseArchive {
+                    metadata: ArtifactMetadata {
+                        relative_path: "results/sppr-v1_1_1_2.cf.zip".into(),
+                        size: 7,
+                        sha256: hash.into(),
+                    },
+                    display_name: "sppr-v1_1_1_2.cf.zip".into(),
+                },
+                context: archive_context(RefKind::Tag, "v1.1.1.2"),
+                title: "v1.1.1.2".into(),
+                bytes: b"release".to_vec(),
+            },
+            PublishMode::Live,
+            CancellationToken::new(),
+            Instant::now() + Duration::from_millis(50),
+        )
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        publication,
+        ReleasePublication::Published {
+            uploaded: false,
+            ..
+        }
+    ));
+    server.join().unwrap();
+}
+
+#[tokio::test]
+async fn gitflic_tag_creation_deadline_reconciles_and_stops_as_ambiguous() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut initial, _) = listener.accept().unwrap();
+        read_http_request(&mut initial);
+        write!(
+            initial,
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        )
+        .unwrap();
+        let (mut create, _) = listener.accept().unwrap();
+        read_http_request(&mut create);
+        std::thread::sleep(Duration::from_millis(100));
+        drop(create);
+        let body = b"{\"name\":\"v1.1.1.2\",\"commitId\":\"0123456789abcdef\"}";
+        let (mut reconcile, _) = listener.accept().unwrap();
+        read_http_request(&mut reconcile);
+        write!(reconcile, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+        reconcile.write_all(body).unwrap();
+    });
+    let publisher = GitFlicPublisher::for_local_test(
+        endpoint,
+        "group/project".into(),
+        "token".into(),
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    let hash = "a4d451ec23463726f72c43d64c710968f6b602cd653b4de8adee1b556240a829";
+
+    let publication = publisher
+        .publish(
+            ReleaseRequest {
+                archive: v8_ci::steps::make_cf::ReleaseArchive {
+                    metadata: ArtifactMetadata {
+                        relative_path: "results/sppr-v1_1_1_2.cf.zip".into(),
+                        size: 7,
+                        sha256: hash.into(),
+                    },
+                    display_name: "sppr-v1_1_1_2.cf.zip".into(),
+                },
+                context: archive_context(RefKind::Tag, "v1.1.1.2"),
+                title: "v1.1.1.2".into(),
+                bytes: b"release".to_vec(),
+            },
+            PublishMode::Live,
+            CancellationToken::new(),
+            Instant::now() + Duration::from_millis(50),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        publication,
+        ReleasePublication::Ambiguous {
+            operation: "create-tag".into()
+        }
     );
-    assert!(trace.iter().all(|line| !line.contains("secret-token")));
+    server.join().unwrap();
+}
+
+#[tokio::test]
+async fn gitflic_release_creation_deadline_reconciles_and_stops_as_ambiguous() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let server = std::thread::spawn(move || {
+        for body in [
+            b"{\"name\":\"v1.1.1.2\",\"commitId\":\"0123456789abcdef\"}".as_slice(),
+            b"[]".as_slice(),
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_http_request(&mut stream);
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+            stream.write_all(body).unwrap();
+        }
+        let (mut create, _) = listener.accept().unwrap();
+        read_http_request(&mut create);
+        std::thread::sleep(Duration::from_millis(100));
+        drop(create);
+        let body = b"[{\"id\":\"r1\",\"tagName\":\"v1.1.1.2\",\"commitId\":\"0123456789abcdef\",\"preRelease\":false,\"attachmentFiles\":[]}]";
+        let (mut reconcile, _) = listener.accept().unwrap();
+        read_http_request(&mut reconcile);
+        write!(reconcile, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+        reconcile.write_all(body).unwrap();
+    });
+    let publisher = GitFlicPublisher::for_local_test(
+        endpoint,
+        "group/project".into(),
+        "token".into(),
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    let publication = publisher
+        .publish(
+            ReleaseRequest {
+                archive: v8_ci::steps::make_cf::ReleaseArchive {
+                    metadata: ArtifactMetadata {
+                        relative_path: "results/sppr-v1_1_1_2.cf.zip".into(),
+                        size: 7,
+                        sha256: "a4d451ec23463726f72c43d64c710968f6b602cd653b4de8adee1b556240a829"
+                            .into(),
+                    },
+                    display_name: "sppr-v1_1_1_2.cf.zip".into(),
+                },
+                context: archive_context(RefKind::Tag, "v1.1.1.2"),
+                title: "v1.1.1.2".into(),
+                bytes: b"release".to_vec(),
+            },
+            PublishMode::Live,
+            CancellationToken::new(),
+            Instant::now() + Duration::from_millis(50),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        publication,
+        ReleasePublication::Ambiguous {
+            operation: "create-release".into()
+        }
+    );
+    server.join().unwrap();
+}
+
+#[tokio::test]
+async fn gitflic_reconciliation_follows_bounded_release_pagination() {
+    let hash = "a4d451ec23463726f72c43d64c710968f6b602cd653b4de8adee1b556240a829";
+    let release = format!(
+        "{{\"id\":\"r-old\",\"tagName\":\"v1.1.1.2\",\"commitId\":\"0123456789abcdef\",\"preRelease\":false,\"attachmentFiles\":[{{\"name\":\"sppr-v1_1_1_2.cf.zip\",\"size\":7,\"hashSha256\":\"{hash}\"}}]}}"
+    );
+    let (endpoint, trace, server) = scripted_status_server(vec![
+        (
+            "200 OK",
+            b"{\"name\":\"v1.1.1.2\",\"commitId\":\"0123456789abcdef\"}".to_vec(),
+        ),
+        (
+            "200 OK",
+            b"{\"_embedded\":{\"releaseTagModelList\":[]},\"page\":{\"totalPages\":2}}".to_vec(),
+        ),
+        (
+            "200 OK",
+            format!("{{\"_embedded\":{{\"releaseTagModelList\":[{release}]}},\"page\":{{\"totalPages\":2}}}}")
+                .into_bytes(),
+        ),
+    ]);
+    let publisher = GitFlicPublisher::for_local_test(
+        endpoint,
+        "group/project".into(),
+        "token".into(),
+        Duration::from_secs(1),
+    )
+    .unwrap();
+
+    let publication = publisher
+        .publish(
+            ReleaseRequest {
+                archive: v8_ci::steps::make_cf::ReleaseArchive {
+                    metadata: ArtifactMetadata {
+                        relative_path: "results/sppr-v1_1_1_2.cf.zip".into(),
+                        size: 7,
+                        sha256: hash.into(),
+                    },
+                    display_name: "sppr-v1_1_1_2.cf.zip".into(),
+                },
+                context: archive_context(RefKind::Tag, "v1.1.1.2"),
+                title: "v1.1.1.2".into(),
+                bytes: b"release".to_vec(),
+            },
+            PublishMode::Live,
+            CancellationToken::new(),
+            Instant::now() + Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        publication,
+        ReleasePublication::Published {
+            release_id,
+            uploaded: false,
+            ..
+        } if release_id == "r-old"
+    ));
+    server.join().unwrap();
+    let trace = trace.lock().unwrap();
+    assert!(trace[1].starts_with("GET /project/group/project/release?size=100&page=0 "));
+    assert!(trace[2].starts_with("GET /project/group/project/release?size=100&page=1 "));
+}
+
+#[tokio::test]
+async fn gitflic_snapshot_retention_deletes_release_objects_but_reports_retained_tags() {
+    let workspace = tempdir().unwrap();
+    let artifact_path = workspace.path().join("sppr-snapshot.cf.zip");
+    fs::write(&artifact_path, b"release").unwrap();
+    let hash = "a4d451ec23463726f72c43d64c710968f6b602cd653b4de8adee1b556240a829";
+    let current = format!(
+        "{{\"id\":\"current\",\"tagName\":\"snapshot-0123456789ab\",\"commitId\":\"0123456789abcdef\",\"preRelease\":true,\"attachmentFiles\":[{{\"name\":\"sppr-snapshot.cf.zip\",\"size\":7,\"hashSha256\":\"{hash}\",\"uuid\":\"current-file\"}}]}}"
+    );
+    let old = |id: &str, created_at: &str| {
+        format!(
+            "{{\"id\":\"{id}\",\"tagName\":\"snapshot-{id}\",\"commitId\":\"{id}\",\"createdAt\":\"{created_at}\",\"preRelease\":true,\"attachmentFiles\":[{{\"name\":\"old.cf.zip\",\"size\":1,\"hashSha256\":\"{}\",\"uuid\":\"{id}-file\"}}]}}",
+            "b".repeat(64)
+        )
+    };
+    let (endpoint, trace, server) = scripted_status_server(vec![
+        (
+            "200 OK",
+            b"{\"name\":\"snapshot-0123456789ab\",\"commitId\":\"0123456789abcdef\"}".to_vec(),
+        ),
+        (
+            "200 OK",
+            format!("{{\"_embedded\":{{\"releaseTagModelList\":[{current}]}}}}").into_bytes(),
+        ),
+        (
+            "200 OK",
+            format!(
+                "{{\"_embedded\":{{\"releaseTagModelList\":[{current},{},{}]}}}}",
+                old("222222222222", "2025-08-29T11:00:00Z"),
+                old("111111111111", "2026-08-29T11:00:00Z")
+            )
+            .into_bytes(),
+        ),
+        ("200 OK", b"{}".to_vec()),
+        ("200 OK", b"{}".to_vec()),
+    ]);
+    let publisher = GitFlicPublisher::for_local_test(
+        endpoint,
+        "group/project".into(),
+        "token".into(),
+        Duration::from_secs(1),
+    )
+    .unwrap()
+    .with_snapshot_retention(2);
+    let publication = publisher
+        .publish(
+            ReleaseRequest {
+                archive: v8_ci::steps::make_cf::ReleaseArchive {
+                    metadata: ArtifactMetadata {
+                        relative_path: "sppr-snapshot.cf.zip".into(),
+                        size: 7,
+                        sha256: hash.into(),
+                    },
+                    display_name: "sppr-snapshot.cf.zip".into(),
+                },
+                context: archive_context(RefKind::Branch, "develop"),
+                title: "snapshot".into(),
+                bytes: fs::read(artifact_path).unwrap(),
+            },
+            PublishMode::Live,
+            CancellationToken::new(),
+            Instant::now() + Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+    let ReleasePublication::Published { retention, .. } = publication else {
+        panic!("published")
+    };
+    assert_eq!(retention.deleted_release_objects, 1);
+    assert_eq!(retention.deleted_attachments, 1);
+    assert_eq!(retention.retained_git_tags, ["snapshot-222222222222"]);
+    server.join().unwrap();
+    let trace = trace.lock().unwrap();
+    assert!(trace[3].starts_with("DELETE /project/group/project/release/222222222222/file "));
+    assert!(trace[4].starts_with("DELETE /project/group/project/release/222222222222 "));
+    assert!(
+        trace
+            .iter()
+            .all(|request| !request.contains("/tag/") || request.starts_with("GET "))
+    );
+}
+
+#[tokio::test]
+async fn gitflic_rejects_an_existing_tag_at_a_foreign_commit() {
+    let hash = "a4d451ec23463726f72c43d64c710968f6b602cd653b4de8adee1b556240a829";
+    let (endpoint, trace, server) = scripted_status_server(vec![(
+        "200 OK",
+        b"{\"name\":\"v1.1.1.2\",\"commitId\":\"ffffffffffffffff\"}".to_vec(),
+    )]);
+    let publisher = GitFlicPublisher::for_local_test(
+        endpoint,
+        "group/project".into(),
+        "token".into(),
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    let result = publisher
+        .publish(
+            ReleaseRequest {
+                archive: v8_ci::steps::make_cf::ReleaseArchive {
+                    metadata: ArtifactMetadata {
+                        relative_path: "sppr-v1_1_1_2.cf.zip".into(),
+                        size: 7,
+                        sha256: hash.into(),
+                    },
+                    display_name: "sppr-v1_1_1_2.cf.zip".into(),
+                },
+                context: archive_context(RefKind::Tag, "v1.1.1.2"),
+                title: "v1.1.1.2".into(),
+                bytes: b"release".to_vec(),
+            },
+            PublishMode::Live,
+            CancellationToken::new(),
+            Instant::now() + Duration::from_secs(3),
+        )
+        .await;
+    assert!(result.is_err());
+    server.join().unwrap();
+    assert_eq!(trace.lock().unwrap().len(), 1);
+}
+
+fn scripted_status_server(
+    responses: Vec<(&'static str, Vec<u8>)>,
+) -> (Url, Arc<Mutex<Vec<String>>>, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let trace = Arc::new(Mutex::new(Vec::new()));
+    let server_trace = Arc::clone(&trace);
+    let server = std::thread::spawn(move || {
+        for (status, body) in responses {
+            let (mut stream, _) = listener.accept().unwrap();
+            let bytes = read_http_request(&mut stream);
+            server_trace
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&bytes).into_owned());
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            stream.write_all(&body).unwrap();
+        }
+    });
+    (endpoint, trace, server)
+}
+
+fn scripted_unreliable_status_server(
+    responses: Vec<Option<(&'static str, Vec<u8>)>>,
+) -> (Url, Arc<Mutex<Vec<String>>>, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let trace = Arc::new(Mutex::new(Vec::new()));
+    let server_trace = Arc::clone(&trace);
+    let server = std::thread::spawn(move || {
+        for response in responses {
+            let (mut stream, _) = listener.accept().unwrap();
+            let bytes = read_http_request(&mut stream);
+            server_trace
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&bytes).into_owned());
+            if let Some((status, body)) = response {
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+                stream.write_all(&body).unwrap();
+            }
+        }
+    });
+    (endpoint, trace, server)
 }
 
 fn scripted_server(
@@ -717,6 +1391,7 @@ async fn telegram_live_sends_html_and_diagnostics_as_media_group() {
         .notify(
             NotificationRequest {
                 summary: "summary".into(),
+                state: None,
                 report_html: Some(html),
                 diagnostics_archive: Some(archive),
             },
@@ -756,6 +1431,7 @@ async fn telegram_media_caption_respects_the_api_limit() {
         .notify(
             NotificationRequest {
                 summary,
+                state: None,
                 report_html: Some(html),
                 diagnostics_archive: None,
             },
@@ -791,6 +1467,7 @@ async fn telegram_live_sends_single_html_as_document() {
         .notify(
             NotificationRequest {
                 summary: "summary".into(),
+                state: None,
                 report_html: Some(html),
                 diagnostics_archive: None,
             },
@@ -824,6 +1501,7 @@ async fn telegram_live_sends_diagnostics_only_as_zip_document() {
         .notify(
             NotificationRequest {
                 summary: "summary".into(),
+                state: None,
                 report_html: None,
                 diagnostics_archive: Some(archive),
             },
@@ -855,6 +1533,7 @@ async fn telegram_dry_run_redacts_and_ok_false_is_a_typed_best_effort_outcome() 
     .unwrap();
     let request = NotificationRequest {
         summary: "failed TOP-SECRET".into(),
+        state: None,
         report_html: None,
         diagnostics_archive: None,
     };
@@ -928,6 +1607,7 @@ async fn hanging_http_notification_honors_one_absolute_deadline() {
         .notify(
             NotificationRequest {
                 summary: "summary".into(),
+                state: None,
                 report_html: None,
                 diagnostics_archive: None,
             },
@@ -976,6 +1656,7 @@ async fn cancelled_http_notification_sends_nothing_and_oversize_is_typed() {
     let workspace = tempdir().unwrap();
     let request = NotificationRequest {
         summary: "summary".into(),
+        state: None,
         report_html: None,
         diagnostics_archive: None,
     };
@@ -996,6 +1677,7 @@ async fn cancelled_http_notification_sends_nothing_and_oversize_is_typed() {
     fs::write(&archive, b"1234").unwrap();
     let request = NotificationRequest {
         summary: "summary".into(),
+        state: None,
         report_html: None,
         diagnostics_archive: Some(archive),
     };

@@ -189,6 +189,19 @@ Docker image seed, server operations, runner diagnostics, exec/CF и все тр
 publication adapters через fake process binaries и локальные HTTP-конструкции; это не
 live-проверка Docker daemon, 1С, кластера или внешних сервисов.
 
+## Staged continuation
+
+Schema v2 может выполнить один статический DAG несколькими процессами. Первый `run --through`
+создаёт authoritative managed state и durable reservation; `continue` принимает одноразовое
+поколение handoff и исполняет только ещё не завершённый prefix. Handoff переносит bounded
+метаданные и разрешённые результаты, но не checkout, базу или секреты. Полный локальный `run`
+использует тот же DAG и шаги без handoff.
+
+Все сегменты обязаны попасть на один физический runner с тем же `runner_instance_id` и
+administrative managed-state root. Native cumulative outcome хранится отдельно от exit code
+промежуточной job. Test failure допускает report/notify/cleanup, но блокирует make/release;
+infra/cancel допускает только diagnostic notify и cleanup.
+
 ## 5. Конфигурация и `HostPolicy`
 
 Разделение `RawConfig`/`ResolvedConfig` не позволяет остальным слоям работать с

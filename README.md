@@ -26,6 +26,18 @@ v8-ci --config v8ci.yaml --policy host-policy.yaml plan ci
 v8-ci --config v8ci.yaml --policy host-policy.yaml run ci
 ```
 
+Schema v2 также поддерживает staged-запуск без привязки ядра к GitFlic/GitLab. Первая job
+создаёт managed run, последующие продолжают его по одноразовому bounded handoff на том же
+физическом runner:
+
+```text
+v8-ci run ci-develop --through v8.test.va --context context.json --handoff-out /srv/gitflic-runner/exports/v8-ci/412-v8-ci
+v8-ci continue --handoff handoff-v8-ci --context context.json --through report.publish --handoff-out /srv/gitflic-runner/exports/v8-ci/412-report
+v8-ci continue --context context.json --through v8.cleanup
+```
+
+Обычный локальный запуск остаётся одним процессом: `v8-ci run ci-develop --profile file`.
+
 Для первого файла конфигурации скопируйте [v8ci.example.yaml](v8ci.example.yaml). Без
 `--policy` или `V8_CI_POLICY` действует запрещающая всё политика: переменные окружения,
 монтирования, общие блокировки и live-публикации не разрешаются автоматически.

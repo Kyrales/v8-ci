@@ -147,6 +147,13 @@ pub enum PreparedInfobase {
 
 #[async_trait]
 pub trait InfobaseProvider: Send + Sync {
+    fn hydrate_prepared(
+        &self,
+        _store: &RunStore,
+    ) -> Result<Option<PreparedInfobase>, InfobaseError> {
+        Ok(None)
+    }
+
     async fn stage(
         &self,
         store: &mut RunStore,
@@ -168,6 +175,20 @@ pub trait InfobaseProvider: Send + Sync {
         identity: &str,
         cancellation: CancellationToken,
     ) -> Result<PreparedInfobase, InfobaseError>;
+
+    async fn export_prepared_cf(
+        &self,
+        _store: &mut RunStore,
+        _prepared: &PreparedInfobase,
+        _destination: &Path,
+        _cancellation: CancellationToken,
+    ) -> Result<(), InfobaseError> {
+        Err(InfobaseError::WrongProvider)
+    }
+
+    async fn reconcile_external_state(&self, _store: &mut RunStore) -> Result<(), InfobaseError> {
+        Ok(())
+    }
 }
 
 #[derive(Debug, Error)]

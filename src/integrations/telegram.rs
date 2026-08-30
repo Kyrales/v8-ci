@@ -1,6 +1,6 @@
 use super::{
-    BoundedHttpClient, IntegrationError, NotificationOutcome, NotificationRequest, Notifier,
-    PublicationEvidence,
+    BoundedHttpClient, IntegrationError, NotificationOutcome, NotificationRequest,
+    NotificationState, Notifier, PublicationEvidence,
 };
 use crate::config::{PublishMode, RedactionSet};
 use async_trait::async_trait;
@@ -71,8 +71,13 @@ impl Notifier for TelegramNotifier {
         if mode == PublishMode::Disabled {
             return Ok(NotificationOutcome::Disabled);
         }
-        let summary = self.redactions.redact(&request.summary);
-        let caption = truncate_chars(&summary, 1024);
+        let rendered = request
+            .state
+            .as_ref()
+            .map(render_notification)
+            .unwrap_or(request.summary);
+        let summary = self.redactions.redact(&rendered);
+        let caption = truncate_caption(&summary, 1024);
         let html = match request.report_html.as_deref() {
             Some(path) => Some(bounded_diagnostics_archive(path, self.max_archive_bytes)?),
             None => None,
@@ -235,6 +240,201 @@ fn encode(value: &str) -> String {
 
 fn truncate_chars(value: &str, maximum: usize) -> String {
     value.chars().take(maximum).collect()
+}
+
+pub fn truncate_caption(value: &str, maximum: usize) -> String {
+    if value.chars().count() <= maximum {
+        return value.to_owned();
+    }
+    let tail_at = value
+        .rfind("\nВложение:")
+        .or_else(|| value.rfind("\nРезультат:"));
+    let Some(tail_at) = tail_at else {
+        return truncate_chars(value, maximum);
+    };
+    let tail = &value[tail_at..];
+    let tail_chars = tail.chars().count();
+    if tail_chars.saturating_add(2) >= maximum {
+        return tail
+            .chars()
+            .rev()
+            .take(maximum)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+    }
+    let prefix = value
+        .chars()
+        .take(maximum - tail_chars - 1)
+        .collect::<String>();
+    format!("{prefix}…{tail}")
+}
+
+pub fn render_notification(state: &NotificationState) -> String {
+    let has_infra = state.steps.iter().any(|step| {
+        matches!(
+            step.state,
+            crate::domain::StepState::InfraFailed | crate::domain::StepState::Cancelled { .. }
+        )
+    });
+    let has_tests = state
+        .steps
+        .iter()
+        .any(|step| matches!(step.state, crate::domain::StepState::TestFailed));
+    let (icon, result) = if has_infra {
+        ("❌", "конвейер завершён с инфраструктурной ошибкой")
+    } else if has_tests {
+        ("⚠️", "тестовая часть конвейера содержит ошибки")
+    } else {
+        ("✅", "тестовая часть конвейера успешна")
+    };
+    let context = state.context.as_ref();
+    let number = context
+        .and_then(|value| value.pipeline_number.as_deref())
+        .or_else(|| context.map(|value| value.pipeline_id.as_str()))
+        .unwrap_or("неизвестно");
+    let started = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
+        i64::try_from(state.started_unix_ms).unwrap_or_default(),
+    );
+    let time = started
+        .map(|value| format_time(value, &state.timezone, &state.locale))
+        .unwrap_or_else(|| "неизвестно".into());
+    let actor = context
+        .and_then(|value| value.actor.as_deref())
+        .unwrap_or("неизвестно");
+    let reference = context
+        .map(|value| value.ref_name.as_str())
+        .unwrap_or("неизвестно");
+    let ref_label = context.map_or("Ветка", |value| match value.ref_kind {
+        crate::ci_context::RefKind::Branch => "Ветка",
+        crate::ci_context::RefKind::Tag => "Тег",
+    });
+    let commit = context
+        .map(|value| value.commit_sha.chars().take(12).collect::<String>())
+        .unwrap_or_else(|| "неизвестно".into());
+    let source = context
+        .and_then(|value| value.source.as_deref())
+        .unwrap_or("неизвестно");
+    let mut text = format!(
+        "{icon} {} #{number}\n{time}\n\nИнициатор: {actor}\n{ref_label}: {reference}\nКоммит: {commit}\nИсточник: {source}\n\nЭтапы:\n",
+        state.title
+    );
+    for step in &state.steps {
+        let label = step_label(&step.id);
+        let status = notification_step_status(step);
+        text.push_str(&format!("  {label} — {status}"));
+        if step.duration_ms > 0 {
+            text.push_str(&format!(
+                ", {}",
+                format_duration_ru(Duration::from_millis(
+                    step.duration_ms.min(u64::MAX as u128) as u64
+                ))
+            ));
+        }
+        text.push('\n');
+    }
+    if let Some(archive) = &state.archive {
+        text.push_str(&format!(
+            "\nCF: {}\nРазмер: {}\n",
+            archive.display_name,
+            format_mib_ru(archive.metadata.size)
+        ));
+    }
+    text.push_str(&format!(
+        "\nОбщее время: {}\nРезультат: {result}\n",
+        format_duration_ru(Duration::from_millis(
+            state.duration_ms.min(u64::MAX as u128) as u64
+        ))
+    ));
+    text
+}
+
+fn notification_step_status(step: &crate::integrations::NotificationStep) -> String {
+    if step.id == "report.publish" && matches!(step.state, crate::domain::StepState::Succeeded) {
+        return "опубликован".into();
+    }
+    if let Some(summary) = step.statistics
+        && matches!(
+            step.state,
+            crate::domain::StepState::Succeeded | crate::domain::StepState::TestFailed
+        )
+    {
+        let label = if matches!(step.state, crate::domain::StepState::Succeeded) {
+            "успешно"
+        } else {
+            "ошибки"
+        };
+        let mut value = format!("{label}: {} из {}", summary.passed, summary.total);
+        let errors = summary.failed.saturating_add(summary.errors);
+        if errors > 0 {
+            value.push_str(&format!(", ошибок {errors}"));
+        }
+        if summary.skipped > 0 {
+            value.push_str(&format!(", пропущено {}", summary.skipped));
+        }
+        return value;
+    }
+    match step.state {
+        crate::domain::StepState::Succeeded => "успешно",
+        crate::domain::StepState::TestFailed => "ошибки",
+        crate::domain::StepState::InfraFailed => "инфраструктурная ошибка",
+        crate::domain::StepState::Cancelled { .. } => "отменён",
+        crate::domain::StepState::Skipped { .. } => "пропущен",
+        _ => "не завершён",
+    }
+    .into()
+}
+
+fn step_label(id: &str) -> &str {
+    match id {
+        "v8.prepare" => "Подготовка базы",
+        "v8.test.yaxunit" => "YAxUnit",
+        "v8.test.va" => "Vanessa Automation",
+        "report.publish" => "Allure report",
+        "v8.make.cf" => "Формирование CF",
+        "release.publish" => "GitFlic release",
+        "notify.send" => "Telegram",
+        "v8.cleanup" => "Очистка",
+        _ => id,
+    }
+}
+
+pub fn format_duration_ru(duration: Duration) -> String {
+    let seconds = duration.as_secs();
+    let hours = seconds / 3600;
+    let minutes = seconds % 3600 / 60;
+    let seconds = seconds % 60;
+    let mut parts = Vec::new();
+    if hours > 0 {
+        parts.push(format!("{hours} ч"));
+    }
+    if minutes > 0 {
+        parts.push(format!("{minutes} мин"));
+    }
+    if seconds > 0 || parts.is_empty() {
+        parts.push(format!("{seconds} сек"));
+    }
+    parts.join(" ")
+}
+
+pub fn format_mib_ru(bytes: u64) -> String {
+    format!("{:.1} МБ", bytes as f64 / 1_048_576_f64).replace('.', ",")
+}
+
+pub fn format_time(time: chrono::DateTime<chrono::Utc>, timezone: &str, locale: &str) -> String {
+    if locale != "ru-RU" {
+        return "неизвестно".into();
+    }
+    let seconds = match timezone {
+        "Europe/Moscow" => 3 * 3600,
+        "UTC" | "Etc/UTC" => 0,
+        _ => return "неизвестно".into(),
+    };
+    let offset = chrono::FixedOffset::east_opt(seconds).expect("valid fixed offset");
+    time.with_timezone(&offset)
+        .format("%d.%m.%y в %H:%M")
+        .to_string()
 }
 
 #[derive(Deserialize)]

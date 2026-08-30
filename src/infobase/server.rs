@@ -6,7 +6,7 @@ use super::{
 use crate::config::{
     Credentials, DatabaseAssignments, HostPolicy, InfobaseSource, LockConfig, LockMode, SeedLocator,
 };
-use crate::run_store::{ArtifactDestination, DatabasePayloadKind, RunStore};
+use crate::run_store::{ArtifactDestination, DatabasePayloadKind, RunStore, ServerBarrierPhase};
 use async_trait::async_trait;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -64,6 +64,12 @@ pub trait ServerOperations: Send + Sync {
         cancellation: CancellationToken,
     ) -> Result<(), ServerOperationError>;
     async fn dump(
+        &self,
+        reference: &str,
+        destination: &Path,
+        cancellation: CancellationToken,
+    ) -> Result<(), ServerOperationError>;
+    async fn export_cf(
         &self,
         reference: &str,
         destination: &Path,
@@ -131,7 +137,7 @@ impl<'operations> ServerProvider<'operations> {
         let lease = self.acquire(store, database, &cancellation)?;
         lease.lock.mark_dirty("prepare restore incomplete")?;
         let reference = self.reference(database);
-        self.restore_locked(&lease, &reference, dump, cancellation)
+        self.restore_locked(store, &lease, &reference, dump, cancellation)
             .await?;
         Ok(StagedInfobase::Server(ServerInfobase::new(
             reference,
@@ -159,7 +165,7 @@ impl<'operations> ServerProvider<'operations> {
         if let Some(parent) = staging.parent() {
             fs::create_dir_all(parent)?;
         }
-        self.dump_locked(lease, server.reference(), &staging, cancellation)
+        self.dump_locked(store, lease, server.reference(), &staging, cancellation)
             .await?;
         let destination = ArtifactDestination::new("prepared/prepared.dt")?;
         store.publish_artifact(&staging, &destination)?;
@@ -195,7 +201,7 @@ impl<'operations> ServerProvider<'operations> {
         let lease = self.acquire(store, database, &cancellation)?;
         lease.lock.mark_dirty("consumer restore incomplete")?;
         let reference = self.reference(database);
-        self.restore_locked(&lease, &reference, dump, cancellation)
+        self.restore_locked(store, &lease, &reference, dump, cancellation)
             .await?;
         lease.lock.clear_dirty()?;
         Ok(PreparedInfobase::Server(ServerInfobase::new(
@@ -204,6 +210,94 @@ impl<'operations> ServerProvider<'operations> {
             None,
             ResourceLease::holding(lease),
         )))
+    }
+
+    pub async fn export_prepared_cf(
+        &self,
+        store: &mut RunStore,
+        prepared: &PreparedInfobase,
+        destination: &Path,
+        cancellation: CancellationToken,
+    ) -> Result<(), ServerProviderError> {
+        let PreparedInfobase::Server(server) = prepared else {
+            return Err(ServerProviderError::WrongProvider);
+        };
+        let _lease = server_lease(server)?;
+        if store
+            .server_barrier()
+            .is_some_and(|pending| pending.destination.ends_with("session-barrier.cf"))
+        {
+            self.reconcile_server_barrier(store).await?;
+        }
+        if let Some(pending) = store.server_barrier().cloned() {
+            if pending.reference != server.reference()
+                || store.root().join(&pending.destination) != destination
+            {
+                return Err(ServerProviderError::AmbiguousBarrier);
+            }
+            self.operations.allow_sessions(&pending.reference).await?;
+            store.clear_server_barrier()?;
+            if pending.phase == ServerBarrierPhase::Exported {
+                let metadata = fs::symlink_metadata(destination)?;
+                if metadata.is_file() && !metadata.file_type().is_symlink() {
+                    return Ok(());
+                }
+                return Err(ServerProviderError::AmbiguousBarrier);
+            }
+            if destination.exists() {
+                return Err(ServerProviderError::AmbiguousBarrier);
+            }
+        }
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        store.begin_server_barrier(server.reference(), destination)?;
+        let result = async {
+            ensure_active(&cancellation)?;
+            self.operations
+                .deny_sessions(server.reference(), cancellation.clone())
+                .await?;
+            store.advance_server_barrier(ServerBarrierPhase::Denied)?;
+            self.quiesce(server.reference(), cancellation.clone())
+                .await?;
+            store.advance_server_barrier(ServerBarrierPhase::Quiesced)?;
+            self.operations
+                .export_cf(server.reference(), destination, cancellation.clone())
+                .await?;
+            ensure_active(&cancellation)?;
+            let metadata = fs::symlink_metadata(destination)?;
+            if !metadata.is_file() || metadata.file_type().is_symlink() {
+                return Err(ServerProviderError::AmbiguousBarrier);
+            }
+            store.advance_server_barrier(ServerBarrierPhase::Exported)?;
+            Ok(())
+        }
+        .await;
+        let cleanup = self.operations.allow_sessions(server.reference()).await;
+        if cleanup.is_ok() {
+            store.clear_server_barrier()?;
+        }
+        match (result, cleanup) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(primary), Ok(())) => Err(primary),
+            (Ok(()), Err(error)) => Err(error.into()),
+            (Err(primary), Err(cleanup)) => Err(ServerProviderError::SessionBarrier {
+                primary: Box::new(primary),
+                cleanup,
+            }),
+        }
+    }
+
+    pub async fn reconcile_server_barrier(
+        &self,
+        store: &mut RunStore,
+    ) -> Result<(), ServerProviderError> {
+        let Some(pending) = store.server_barrier().cloned() else {
+            return Ok(());
+        };
+        self.operations.allow_sessions(&pending.reference).await?;
+        store.clear_server_barrier()?;
+        Ok(())
     }
 
     fn acquire(
@@ -240,53 +334,69 @@ impl<'operations> ServerProvider<'operations> {
 
     async fn restore_locked(
         &self,
+        store: &mut RunStore,
         lease: &ObservedLease,
         reference: &str,
         dump: &SeedLocator,
         cancellation: CancellationToken,
     ) -> Result<(), ServerProviderError> {
+        self.reconcile_server_barrier(store).await?;
         self.probe(reference, cancellation.clone()).await?;
-        let mut denied = false;
+        let marker = store.root().join("staging/cf/session-barrier.cf");
+        store.begin_server_barrier(reference, &marker)?;
         let result = async {
             ensure_active(&cancellation)?;
             self.operations
                 .deny_sessions(reference, cancellation.clone())
                 .await?;
-            denied = true;
+            store.advance_server_barrier(ServerBarrierPhase::Denied)?;
             self.quiesce(reference, cancellation.clone()).await?;
+            store.advance_server_barrier(ServerBarrierPhase::Quiesced)?;
             self.operations
                 .restore(reference, dump, cancellation.clone())
                 .await?;
             ensure_active(&cancellation)
         }
         .await;
-        finish_session_barrier(&*self.operations, reference, denied, result).await?;
+        let cleanup = self.operations.allow_sessions(reference).await;
+        if cleanup.is_ok() {
+            store.clear_server_barrier()?;
+        }
+        combine_session_barrier(result, cleanup)?;
         let _ = lease;
         Ok(())
     }
 
     async fn dump_locked(
         &self,
+        store: &mut RunStore,
         _lease: &ObservedLease,
         reference: &str,
         destination: &Path,
         cancellation: CancellationToken,
     ) -> Result<(), ServerProviderError> {
-        let mut denied = false;
+        self.reconcile_server_barrier(store).await?;
+        let marker = store.root().join("staging/cf/session-barrier.cf");
+        store.begin_server_barrier(reference, &marker)?;
         let result = async {
             ensure_active(&cancellation)?;
             self.operations
                 .deny_sessions(reference, cancellation.clone())
                 .await?;
-            denied = true;
+            store.advance_server_barrier(ServerBarrierPhase::Denied)?;
             self.quiesce(reference, cancellation.clone()).await?;
+            store.advance_server_barrier(ServerBarrierPhase::Quiesced)?;
             self.operations
                 .dump(reference, destination, cancellation.clone())
                 .await?;
             ensure_active(&cancellation)
         }
         .await;
-        finish_session_barrier(&*self.operations, reference, denied, result).await
+        let cleanup = self.operations.allow_sessions(reference).await;
+        if cleanup.is_ok() {
+            store.clear_server_barrier()?;
+        }
+        combine_session_barrier(result, cleanup)
     }
 
     async fn probe(
@@ -332,6 +442,30 @@ impl<'operations> ServerProvider<'operations> {
 
 #[async_trait]
 impl InfobaseProvider for ServerProvider<'_> {
+    fn hydrate_prepared(
+        &self,
+        store: &RunStore,
+    ) -> Result<Option<PreparedInfobase>, InfobaseError> {
+        let Some(crate::continuation::ReservationResource::Server { reference, .. }) =
+            store.reservation_resource()
+        else {
+            return Ok(None);
+        };
+        if reference != &self.config.assignments.prepare {
+            return Err(infobase_error(ServerProviderError::AmbiguousBarrier));
+        }
+        let cancellation = CancellationToken::new();
+        let lease = self
+            .acquire(store, reference, &cancellation)
+            .map_err(infobase_error)?;
+        Ok(Some(PreparedInfobase::Server(ServerInfobase::new(
+            self.reference(reference),
+            reference.clone(),
+            None,
+            ResourceLease::holding(lease),
+        ))))
+    }
+
     async fn stage(
         &self,
         store: &mut RunStore,
@@ -365,6 +499,24 @@ impl InfobaseProvider for ServerProvider<'_> {
             .await
             .map_err(infobase_error)
     }
+
+    async fn export_prepared_cf(
+        &self,
+        store: &mut RunStore,
+        prepared: &PreparedInfobase,
+        destination: &Path,
+        cancellation: CancellationToken,
+    ) -> Result<(), InfobaseError> {
+        ServerProvider::export_prepared_cf(self, store, prepared, destination, cancellation)
+            .await
+            .map_err(infobase_error)
+    }
+
+    async fn reconcile_external_state(&self, store: &mut RunStore) -> Result<(), InfobaseError> {
+        self.reconcile_server_barrier(store)
+            .await
+            .map_err(infobase_error)
+    }
 }
 
 struct ObservedLease {
@@ -388,29 +540,19 @@ fn server_lease(server: &ServerInfobase) -> Result<&ObservedLease, ServerProvide
         .ok_or(ServerProviderError::MissingLease)
 }
 
-async fn finish_session_barrier(
-    operations: &dyn ServerOperations,
-    reference: &str,
-    denied: bool,
+fn combine_session_barrier(
     result: Result<(), ServerProviderError>,
+    cleanup: Result<(), ServerOperationError>,
 ) -> Result<(), ServerProviderError> {
-    if denied {
-        let cleanup = operations.allow_sessions(reference).await;
-        match (result, cleanup) {
-            (Err(primary), Err(cleanup)) => {
-                return Err(ServerProviderError::SessionBarrier {
-                    primary: Box::new(primary),
-                    cleanup,
-                });
-            }
-            (Err(error), Ok(())) => return Err(error),
-            (Ok(()), Err(error)) => return Err(error.into()),
-            (Ok(()), Ok(())) => {}
-        }
-    } else {
-        result?;
+    match (result, cleanup) {
+        (Err(primary), Err(cleanup)) => Err(ServerProviderError::SessionBarrier {
+            primary: Box::new(primary),
+            cleanup,
+        }),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(()), Err(error)) => Err(error.into()),
+        (Ok(()), Ok(())) => Ok(()),
     }
-    Ok(())
 }
 
 fn validate(config: &ServerProviderConfig) -> Result<(), ServerProviderError> {
@@ -502,6 +644,8 @@ pub enum ServerProviderError {
     MissingSnapshot,
     #[error("prepared server infobase lost its database lock lease")]
     MissingLease,
+    #[error("durable server session barrier cannot be reconciled unambiguously")]
+    AmbiguousBarrier,
     #[error("wrong infobase provider")]
     WrongProvider,
     #[error("server operation was cancelled")]

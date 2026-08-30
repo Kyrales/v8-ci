@@ -12,11 +12,28 @@ pub fn resolve_config(
     request: Selection,
     policy: &HostPolicy,
 ) -> Result<ResolvedConfig, ConfigError> {
-    if raw.version != 1 {
-        return Err(ConfigError::UnsupportedVersion {
-            version: raw.version,
-        });
-    }
+    resolve_config_with_provider_scope(raw, request, None, policy)
+}
+
+/// Resolves only provider credentials consumed by the executable segment.
+/// Non-provider configuration is still resolved normally so the returned value
+/// remains a complete execution configuration.
+pub fn resolve_config_for_segment(
+    raw: RawConfig,
+    request: Selection,
+    segment_steps: &[StepKind],
+    policy: &HostPolicy,
+) -> Result<ResolvedConfig, ConfigError> {
+    resolve_config_with_provider_scope(raw, request, Some(segment_steps), policy)
+}
+
+fn resolve_config_with_provider_scope(
+    raw: RawConfig,
+    request: Selection,
+    segment_steps: Option<&[StepKind]>,
+    policy: &HostPolicy,
+) -> Result<ResolvedConfig, ConfigError> {
+    let raw = raw.into_normalized();
     if let Some(name) = raw.default_pipeline.as_ref()
         && !raw.pipelines.contains_key(name)
     {
@@ -89,7 +106,8 @@ pub fn resolve_config(
         .allure
         .as_ref()
         .filter(|_| {
-            selected_pipeline_uses(
+            provider_is_required(
+                segment_steps,
                 &pipelines,
                 request.pipeline.as_deref(),
                 StepKind::ReportPublish,
@@ -109,7 +127,8 @@ pub fn resolve_config(
         .gitflic
         .as_ref()
         .filter(|_| {
-            selected_pipeline_uses(
+            provider_is_required(
+                segment_steps,
                 &pipelines,
                 request.pipeline.as_deref(),
                 StepKind::ReleasePublish,
@@ -121,7 +140,8 @@ pub fn resolve_config(
         .telegram
         .as_ref()
         .filter(|_| {
-            selected_pipeline_uses(
+            provider_is_required(
+                segment_steps,
                 &pipelines,
                 request.pipeline.as_deref(),
                 StepKind::NotifySend,
@@ -130,6 +150,15 @@ pub fn resolve_config(
         .map(|value| resolve_telegram(value, raw.env.as_ref(), policy, &mut redactions))
         .transpose()?;
 
+    let providers = ResolvedProviders {
+        report_publish: allure.clone(),
+        release_publish: ReleasePublishProviders {
+            gitflic: gitflic.clone(),
+        },
+        notify_send: NotifySendProviders {
+            telegram: telegram.clone(),
+        },
+    };
     Ok(ResolvedConfig {
         version: raw.version,
         project: resolve_path(
@@ -145,9 +174,31 @@ pub fn resolve_config(
         allure,
         gitflic,
         telegram,
+        providers,
+        notification: NotificationSettings {
+            title: raw.notification.title,
+            locale: raw.notification.locale,
+            timezone: raw.notification.timezone,
+        },
+        cleanup: CleanupConfig {
+            enabled: raw.cleanup.enabled,
+            timeout: parse_duration(&raw.cleanup.timeout)?,
+        },
         redactions,
         policy: policy.clone(),
     })
+}
+
+fn provider_is_required(
+    segment_steps: Option<&[StepKind]>,
+    pipelines: &BTreeMap<String, PipelineConfig>,
+    selected: Option<&str>,
+    kind: StepKind,
+) -> bool {
+    segment_steps.map_or_else(
+        || selected_pipeline_uses(pipelines, selected, kind),
+        |steps| steps.contains(&kind),
+    )
 }
 
 fn selected_pipeline_uses(
@@ -525,6 +576,12 @@ fn resolve_gitflic(
 ) -> Result<GitFlicConfig, ConfigError> {
     let api_url = parse_url(&interpolate(&raw.api_url, env, policy)?, "gitflic.api_url")?;
     validate_publication("gitflic", &api_url)?;
+    if !(1..=100).contains(&raw.snapshot_retention) {
+        return Err(ConfigError::InvalidIntegrationEndpoint {
+            integration: "gitflic".into(),
+            reason: "snapshot_retention must be between 1 and 100".into(),
+        });
+    }
     Ok(GitFlicConfig {
         api_url,
         project: interpolate(&raw.project, env, policy)?,
@@ -532,6 +589,7 @@ fn resolve_gitflic(
         connect_timeout: parse_duration(&raw.connect_timeout)?,
         request_timeout: parse_duration(&raw.request_timeout)?,
         publish_mode: raw.publish_mode,
+        snapshot_retention: raw.snapshot_retention,
     })
 }
 
@@ -621,6 +679,7 @@ fn parse_step(value: &str) -> Result<StepKind, ConfigError> {
         "v8.make.cf" => Ok(StepKind::MakeCf),
         "release.publish" => Ok(StepKind::ReleasePublish),
         "notify.send" => Ok(StepKind::NotifySend),
+        "v8.cleanup" => Ok(StepKind::Cleanup),
         _ => Err(ConfigError::UnknownStep {
             step: value.to_owned(),
         }),
@@ -748,7 +807,7 @@ fn resolve_seed(
     }
 }
 
-fn parse_duration(value: &str) -> Result<Duration, ConfigError> {
+pub(crate) fn parse_duration(value: &str) -> Result<Duration, ConfigError> {
     let (number, multiplier) = if let Some(number) = value.strip_suffix("ms") {
         (number, 1_u64)
     } else if let Some(number) = value.strip_suffix('s') {
@@ -908,6 +967,9 @@ pub fn validate_static(config: &ResolvedConfig) -> Result<(), ConfigError> {
         validate_publication("telegram", &telegram.api_url)?;
     }
     for pipeline in config.pipelines.values() {
+        if config.version == 2 {
+            validate_v2_pipeline(pipeline)?;
+        }
         let kinds: BTreeSet<StepKind> = pipeline
             .steps
             .iter()
@@ -936,6 +998,7 @@ pub fn validate_static(config: &ResolvedConfig) -> Result<(), ConfigError> {
                 | StepKind::MakeCf
                 | StepKind::ReleasePublish
                 | StepKind::NotifySend => None,
+                StepKind::Cleanup => None,
             };
             if let Some(required) = requirement {
                 return Err(ConfigError::InvalidGraphInput {
@@ -943,6 +1006,59 @@ pub fn validate_static(config: &ResolvedConfig) -> Result<(), ConfigError> {
                     required: required.to_owned(),
                 });
             }
+        }
+    }
+    Ok(())
+}
+
+fn validate_v2_pipeline(pipeline: &PipelineConfig) -> Result<(), ConfigError> {
+    let positions = pipeline
+        .steps
+        .iter()
+        .enumerate()
+        .filter_map(|(position, step)| match step {
+            StepSpec::BuiltIn { step, .. } => Some((position, *step)),
+            StepSpec::Exec(_) => None,
+        })
+        .collect::<Vec<_>>();
+    let prepare = positions
+        .iter()
+        .find_map(|(position, kind)| (*kind == StepKind::Prepare).then_some(*position))
+        .ok_or_else(|| ConfigError::InvalidGraphInput {
+            step: "schema-v2".to_owned(),
+            required: "v8.prepare".to_owned(),
+        })?;
+    let cleanup = positions
+        .iter()
+        .find_map(|(position, kind)| (*kind == StepKind::Cleanup).then_some(*position))
+        .ok_or_else(|| ConfigError::InvalidGraphInput {
+            step: "schema-v2".to_owned(),
+            required: "terminal v8.cleanup".to_owned(),
+        })?;
+    if cleanup != pipeline.steps.len().saturating_sub(1) || cleanup <= prepare {
+        return Err(ConfigError::InvalidGraphInput {
+            step: "v8.cleanup".to_owned(),
+            required: "last step after v8.prepare".to_owned(),
+        });
+    }
+    for (position, kind) in &positions {
+        let invalid = match kind {
+            StepKind::MakeCf => *position <= prepare,
+            StepKind::ReleasePublish => !positions
+                .iter()
+                .any(|(make_position, make)| *make == StepKind::MakeCf && make_position < position),
+            _ => false,
+        };
+        if invalid {
+            return Err(ConfigError::InvalidGraphInput {
+                step: kind.identity().to_owned(),
+                required: if *kind == StepKind::MakeCf {
+                    "earlier v8.prepare"
+                } else {
+                    "earlier v8.make.cf"
+                }
+                .to_owned(),
+            });
         }
     }
     Ok(())

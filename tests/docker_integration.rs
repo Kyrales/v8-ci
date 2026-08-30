@@ -77,6 +77,7 @@ async fn real_docker_lifecycle_without_1c() {
         allowed_env: BTreeSet::from(["V8_CI_ALLOWED".to_owned()]),
         mount_roots: vec![temp.path().to_path_buf()],
         approved_shared_lock_roots: BTreeSet::new(),
+        continuation: Default::default(),
     };
     let layout = ExecutorLayout {
         project_root: project.clone(),

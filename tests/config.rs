@@ -10,12 +10,15 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
+use v8_ci::ci_context::{CiContext, CiProvider, ProjectIdentity, RefKind};
+use v8_ci::config::{CanonicalConfigSnapshot, ResourceProvenance, SecretRef};
 use v8_ci::config::{
-    ConfigError, DbmsKind, DockerExecutorConfig, EnvError, EnvSource, ExecutorConfig, HostPolicy,
-    InfobaseConfig, InfobaseSource, PublishMode, RawCredentials, RawDbmsConfig, RawGitFlicConfig,
-    RawInfobaseConfig, RawTelegramConfig, RuntimeProbe, RuntimeVersion, SecretString, SeedScope,
-    Selection, ServerInfobaseConfig, StepKind, StepSpec, load_config, parse_seed, resolve_config,
-    validate_runtime, validate_static,
+    ConfigError, ContinuationPolicy, DbmsKind, DockerExecutorConfig, EnvError, EnvSource,
+    ExecutorConfig, HostPolicy, InfobaseConfig, InfobaseSource, PublishMode, RawCredentials,
+    RawDbmsConfig, RawGitFlicConfig, RawInfobaseConfig, RawTelegramConfig, RuntimeProbe,
+    RuntimeVersion, SecretString, SeedScope, Selection, ServerInfobaseConfig, StepKind, StepSpec,
+    load_config, parse_seed, resolve_config, resolve_config_for_segment, validate_runtime,
+    validate_static,
 };
 
 #[derive(Clone, Default)]
@@ -102,6 +105,7 @@ fn policy() -> HostPolicy {
         allowed_env: allowed_names(),
         mount_roots: vec![fixture("")],
         approved_shared_lock_roots: BTreeSet::new(),
+        continuation: ContinuationPolicy::disabled(),
     }
 }
 
@@ -109,6 +113,36 @@ fn resolved(name: &str) -> v8_ci::config::ResolvedConfig {
     let env = env_for_fixtures();
     let raw = load_config(&fixture(name), &env).expect("fixture loads");
     resolve_config(raw, Selection::default(), &policy()).expect("fixture resolves")
+}
+
+#[test]
+fn repository_example_is_valid_schema_v2() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("v8ci.example.yaml");
+    let seed = fixture("base.1CD");
+    let env = TestEnv::new(&[
+        ("V8_CI_FILE_SEED", seed.to_str().unwrap()),
+        ("V8_CI_GITFLIC_TOKEN", "gitflic-secret"),
+        ("V8_CI_TELEGRAM_CHAT_ID", "chat"),
+        ("V8_CI_TELEGRAM_TOKEN", "telegram-secret"),
+    ]);
+    let raw = load_config(&path, &env).expect("example loads");
+    let mut host = policy();
+    host.allowed_env.extend([
+        "V8_CI_FILE_SEED".into(),
+        "V8_CI_GITFLIC_TOKEN".into(),
+        "V8_CI_TELEGRAM_CHAT_ID".into(),
+        "V8_CI_TELEGRAM_TOKEN".into(),
+    ]);
+    let config = resolve_config(
+        raw,
+        Selection {
+            profile: Some("file".into()),
+            pipeline: Some("ci-develop".into()),
+        },
+        &host,
+    )
+    .expect("example resolves");
+    validate_static(&config).expect("example is statically valid");
 }
 
 #[test]
@@ -138,6 +172,279 @@ fn selected_pipeline_does_not_resolve_unused_telegram_secrets() {
 
     assert!(config.telegram.is_none());
     assert!(!env.reads().iter().any(|name| name == "TELEGRAM_TOKEN"));
+}
+
+#[test]
+fn schema_v2_resolves_nested_providers_and_rejects_mixed_v1_v2() {
+    let env = env_for_fixtures();
+    let raw = load_config(&fixture("schema-v2.yaml"), &env).expect("schema v2 loads");
+    let config = resolve_config(
+        raw,
+        Selection {
+            profile: None,
+            pipeline: Some("ci-develop".to_owned()),
+        },
+        &policy(),
+    )
+    .expect("schema v2 resolves");
+
+    assert_eq!(config.version, 2);
+    assert!(config.providers.report_publish.is_some());
+    assert!(config.providers.release_publish.gitflic.is_some());
+    assert!(config.providers.notify_send.telegram.is_some());
+
+    let temp = tempfile::tempdir().expect("config directory");
+    let mixed = temp.path().join("mixed.yaml");
+    fs::write(
+        &mixed,
+        "version: 2\ninfobase: { type: file }\npipelines: { ci: [v8.prepare] }\ngitflic:\n  api_url: https://gitflic.example/api\n  project: group/project\n  token: legacy\n  connect_timeout: 1s\n  request_timeout: 1s\nrelease:\n  publish:\n    gitflic:\n      api_url: https://gitflic.example/api\n      project: group/project\n      token: nested\n      connect_timeout: 1s\n      request_timeout: 1s\n",
+    )
+    .expect("write mixed config");
+
+    assert!(load_config(&mixed, &env).is_err());
+}
+
+#[test]
+fn initial_segment_does_not_resolve_later_provider_secrets() {
+    let initial_env = TestEnv::default();
+    let raw = load_config(&fixture("schema-v2.yaml"), &initial_env).expect("schema v2 loads");
+    resolve_config_for_segment(
+        raw,
+        Selection {
+            profile: None,
+            pipeline: Some("ci-develop".to_owned()),
+        },
+        &[StepKind::Prepare],
+        &policy(),
+    )
+    .expect("initial segment must not need later provider secrets");
+    assert!(
+        !initial_env
+            .reads()
+            .iter()
+            .any(|name| { matches!(name.as_str(), "GITFLIC_TOKEN" | "TELEGRAM_TOKEN") })
+    );
+
+    for (step, expected_secret) in [
+        (StepKind::ReleasePublish, "GITFLIC_TOKEN"),
+        (StepKind::NotifySend, "TELEGRAM_TOKEN"),
+    ] {
+        let env = TestEnv::default();
+        let raw = load_config(&fixture("schema-v2.yaml"), &env).expect("schema v2 loads");
+        assert!(
+            resolve_config_for_segment(
+                raw,
+                Selection {
+                    profile: None,
+                    pipeline: Some("ci-develop".to_owned()),
+                },
+                &[step],
+                &policy(),
+            )
+            .is_err(),
+            "provider segment without {expected_secret} must fail"
+        );
+        assert!(env.reads().iter().any(|name| name == expected_secret));
+    }
+}
+
+#[test]
+fn schema_v2_requires_ordered_prepare_make_release_and_terminal_cleanup() {
+    let env = env_for_fixtures();
+    let raw = load_config(&fixture("schema-v2.yaml"), &env).expect("schema v2 loads");
+    let valid = resolve_config(
+        raw,
+        Selection {
+            profile: None,
+            pipeline: Some("ci-develop".to_owned()),
+        },
+        &policy(),
+    )
+    .expect("schema v2 resolves");
+    validate_static(&valid).expect("valid v2 ordering");
+
+    for steps in [
+        "[v8.prepare]",
+        "[v8.prepare, v8.cleanup, notify.send]",
+        "[v8.make.cf, v8.prepare, v8.cleanup]",
+        "[v8.prepare, release.publish, v8.cleanup]",
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("v8ci.yaml");
+        fs::write(
+            &path,
+            format!("version: 2\ninfobase: {{ type: file }}\npipelines: {{ ci: {steps} }}\n"),
+        )
+        .unwrap();
+        let raw = load_config(&path, &TestEnv::default()).unwrap();
+        let config = resolve_config(raw, Selection::default(), &HostPolicy::deny_all()).unwrap();
+        assert!(validate_static(&config).is_err(), "accepted {steps}");
+    }
+}
+
+#[test]
+fn ci_context_normalizes_stable_project_identity_and_validates_required_fields() {
+    let project =
+        ProjectIdentity::new("HTTPS://GitFlic.RU:443/", "RT-VT", "SPPR").expect("project identity");
+    assert_eq!(project.as_str(), "https://gitflic.ru/rt-vt/sppr");
+
+    let context = CiContext {
+        provider: CiProvider::Gitflic,
+        project,
+        pipeline_id: "412".to_owned(),
+        pipeline_number: Some("412".to_owned()),
+        logical_job_name: Some("v8_ci".to_owned()),
+        commit_sha: "aed7619e2995".to_owned(),
+        ref_name: "develop".to_owned(),
+        ref_kind: RefKind::Branch,
+        source: Some("push".to_owned()),
+        actor: Some("karataev-oa".to_owned()),
+        pipeline_url: Some(
+            "https://gitflic.ru/project/rt-vt/sppr/pipeline/412"
+                .parse()
+                .unwrap(),
+        ),
+    };
+    context.validate().expect("valid context");
+
+    let mut invalid = context;
+    invalid.commit_sha = "not-a-sha".to_owned();
+    assert!(invalid.validate().is_err());
+}
+
+#[test]
+fn canonical_snapshot_fingerprint_is_stable_and_contains_refs_not_secrets() {
+    let first = serde_json::json!({
+        "notify": { "token": "${TELEGRAM_TOKEN}" },
+        "pipeline": "ci-develop"
+    });
+    let second = serde_json::json!({
+        "pipeline": "ci-develop",
+        "notify": { "token": "${TELEGRAM_TOKEN}" }
+    });
+    let snapshot = CanonicalConfigSnapshot::new(
+        2,
+        fixture(""),
+        Some("file".to_owned()),
+        "ci-develop".to_owned(),
+        first,
+        [SecretRef::new("TELEGRAM_TOKEN").unwrap()],
+        [(
+            "project".to_owned(),
+            ResourceProvenance::ProjectBound {
+                canonical_path: fixture("v8project.yaml"),
+            },
+        )],
+    )
+    .expect("snapshot");
+    let reordered = CanonicalConfigSnapshot::new(
+        2,
+        fixture(""),
+        Some("file".to_owned()),
+        "ci-develop".to_owned(),
+        second,
+        [SecretRef::new("TELEGRAM_TOKEN").unwrap()],
+        [(
+            "project".to_owned(),
+            ResourceProvenance::ProjectBound {
+                canonical_path: fixture("v8project.yaml"),
+            },
+        )],
+    )
+    .expect("reordered snapshot");
+
+    let serialized = serde_json::to_string(&snapshot).unwrap();
+    assert!(serialized.contains("TELEGRAM_TOKEN"));
+    assert!(!serialized.contains("telegram-secret"));
+    assert_eq!(snapshot.fingerprint(), reordered.fingerprint());
+
+    let mut changed = reordered;
+    changed.selected_pipeline = "ci-linux".to_owned();
+    assert_ne!(snapshot.fingerprint(), changed.fingerprint());
+}
+
+#[test]
+fn raw_v2_snapshot_collects_secret_refs_without_reading_environment() {
+    let env = TestEnv::new(&[
+        ("GITFLIC_TOKEN", "gitflic-secret"),
+        ("TELEGRAM_TOKEN", "telegram-secret"),
+    ]);
+    let raw = load_config(&fixture("schema-v2.yaml"), &env).expect("schema v2 loads");
+    let snapshot = raw
+        .canonical_snapshot(&Selection {
+            profile: None,
+            pipeline: Some("ci-develop".to_owned()),
+        })
+        .expect("canonical snapshot");
+
+    let json = serde_json::to_string(&snapshot).unwrap();
+    assert!(json.contains("GITFLIC_TOKEN"));
+    assert!(json.contains("TELEGRAM_TOKEN"));
+    assert!(!json.contains("gitflic-secret"));
+    assert!(!json.contains("telegram-secret"));
+    assert!(env.reads().is_empty());
+    assert!(matches!(
+        snapshot.resources.get("project"),
+        Some(ResourceProvenance::ProjectBound { .. })
+    ));
+}
+
+#[test]
+fn canonical_snapshot_rejects_literal_provider_secrets() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("v8ci.yaml");
+    let yaml = fs::read_to_string(fixture("schema-v2.yaml"))
+        .unwrap()
+        .replace("${GITFLIC_TOKEN}", "literal-gitflic-secret");
+    fs::write(&path, yaml).unwrap();
+    let raw = load_config(&path, &TestEnv::default()).expect("schema v2 loads");
+
+    let error = raw
+        .canonical_snapshot(&Selection {
+            profile: None,
+            pipeline: Some("ci-develop".to_owned()),
+        })
+        .expect_err("literal provider secret must not reach durable state");
+
+    assert!(error.to_string().contains("environment reference"));
+}
+
+#[test]
+fn snapshot_rejects_checkout_locator_disguised_as_managed_resource() {
+    let snapshot = CanonicalConfigSnapshot::new(
+        2,
+        fixture(""),
+        None,
+        "ci".to_owned(),
+        serde_json::json!({}),
+        [],
+        [(
+            "database".to_owned(),
+            ResourceProvenance::Managed {
+                resource_id: "C:/project/build/database".to_owned(),
+            },
+        )],
+    );
+    assert!(snapshot.is_err());
+}
+
+#[test]
+fn continuation_policy_is_disabled_by_default_and_rejects_unbounded_layout() {
+    assert!(!ContinuationPolicy::disabled().is_enabled());
+
+    let invalid = ContinuationPolicy {
+        managed_state_roots: BTreeMap::new(),
+        ci_export_roots: Vec::new(),
+        durable_lock_root: PathBuf::new(),
+        runner_instance_id: "runner-1".to_owned(),
+        process_lease: std::time::Duration::ZERO,
+        max_handoff_bytes: 0,
+        max_handoff_files: 0,
+        max_handoff_file_bytes: 0,
+        trusted_tool_roots: Vec::new(),
+        trusted_release_manifest: PathBuf::new(),
+    };
+    assert!(invalid.validate().is_err());
 }
 
 #[test]

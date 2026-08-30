@@ -10,8 +10,7 @@ pub fn load_config(path: &Path, env: &dyn EnvSource) -> Result<RawConfig, Config
     let mut raw: RawConfig = serde_yaml::from_str(&text).map_err(|error| ConfigError::Yaml {
         message: error.to_string(),
     })?;
-    raw.source_dir = config_source_dir(path)?;
-    raw.env = env.clone_box();
+    raw.set_runtime(config_source_dir(path)?, env.clone_box());
     Ok(raw)
 }
 

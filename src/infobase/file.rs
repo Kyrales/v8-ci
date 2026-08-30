@@ -64,6 +64,19 @@ impl<'operations> FileInfobaseProvider<'operations> {
 
 #[async_trait]
 impl InfobaseProvider for FileInfobaseProvider<'_> {
+    fn hydrate_prepared(
+        &self,
+        store: &RunStore,
+    ) -> Result<Option<PreparedInfobase>, InfobaseError> {
+        let Some((database, payload)) = store.prepared_file_payload()? else {
+            return Ok(None);
+        };
+        Ok(Some(PreparedInfobase::File(FileInfobase::new(
+            database,
+            ResourceLease::new(vec![payload]),
+        ))))
+    }
+
     async fn stage(
         &self,
         store: &mut RunStore,

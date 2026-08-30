@@ -21,6 +21,9 @@ impl Planner {
         pipeline: &PipelineConfig,
     ) -> Result<Plan, PlannerError> {
         validate_payloads(pipeline)?;
+        if resolved.version == 2 {
+            validate_v2_pipeline(pipeline)?;
+        }
         reject_duplicate_built_ins(pipeline)?;
         let built_ins = pipeline
             .steps
@@ -49,8 +52,15 @@ impl Planner {
                     retry,
                 } => {
                     let id = StepId::new(step.identity());
-                    let dependencies =
-                        dependencies_for(*step, &id, has_prepare, has_make_cf, &tests, &nodes)?;
+                    let dependencies = dependencies_for(
+                        resolved.version,
+                        *step,
+                        &id,
+                        has_prepare,
+                        has_make_cf,
+                        &tests,
+                        &nodes,
+                    )?;
                     (
                         id,
                         StepPayload::BuiltIn {
@@ -98,7 +108,11 @@ fn publication_mode(config: &ResolvedConfig, kind: StepKind) -> Option<PublishMo
                 .as_ref()
                 .map_or(PublishMode::Disabled, |telegram| telegram.publish_mode),
         ),
-        StepKind::Prepare | StepKind::Yaxunit | StepKind::Va | StepKind::MakeCf => None,
+        StepKind::Prepare
+        | StepKind::Yaxunit
+        | StepKind::Va
+        | StepKind::MakeCf
+        | StepKind::Cleanup => None,
     }
 }
 
@@ -111,6 +125,45 @@ fn validate_payloads(config: &PipelineConfig) -> Result<(), PlannerError> {
                 });
             }
             StepSpec::BuiltIn { .. } | StepSpec::Exec(_) => {}
+        }
+    }
+    Ok(())
+}
+
+fn validate_v2_pipeline(config: &PipelineConfig) -> Result<(), PlannerError> {
+    let built_ins = config
+        .steps
+        .iter()
+        .enumerate()
+        .filter_map(|(position, step)| match step {
+            StepSpec::BuiltIn { step, .. } => Some((position, *step)),
+            StepSpec::Exec(_) => None,
+        })
+        .collect::<Vec<_>>();
+    let prepare = built_ins
+        .iter()
+        .find_map(|(position, kind)| (*kind == StepKind::Prepare).then_some(*position))
+        .ok_or(PlannerError::V2MissingPrepare)?;
+    let cleanup = built_ins
+        .iter()
+        .find_map(|(position, kind)| (*kind == StepKind::Cleanup).then_some(*position))
+        .ok_or(PlannerError::V2MissingCleanup)?;
+    if cleanup != config.steps.len().saturating_sub(1) || cleanup <= prepare {
+        return Err(PlannerError::V2CleanupNotTerminal);
+    }
+    for (position, kind) in &built_ins {
+        match kind {
+            StepKind::MakeCf if *position <= prepare => {
+                return Err(PlannerError::V2MakeBeforePrepare);
+            }
+            StepKind::ReleasePublish
+                if !built_ins.iter().any(|(make_position, make)| {
+                    *make == StepKind::MakeCf && make_position < position
+                }) =>
+            {
+                return Err(PlannerError::V2ReleaseBeforeMake);
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -131,6 +184,7 @@ fn reject_duplicate_built_ins(config: &PipelineConfig) -> Result<(), PlannerErro
 }
 
 fn dependencies_for(
+    version: u8,
     kind: StepKind,
     id: &StepId,
     has_prepare: bool,
@@ -138,8 +192,19 @@ fn dependencies_for(
     tests: &[StepId],
     preceding: &[PlanNode],
 ) -> Result<Vec<Dependency>, PlannerError> {
+    let preceding_has = |kind| {
+        preceding
+            .iter()
+            .any(|node| node.payload().built_in_kind() == Some(kind))
+    };
     match kind {
-        StepKind::Yaxunit | StepKind::Va if !has_prepare => {
+        StepKind::Yaxunit | StepKind::Va
+            if !(if version == 2 {
+                preceding_has(StepKind::Prepare)
+            } else {
+                has_prepare
+            }) =>
+        {
             Err(PlannerError::MissingArtifactProducer {
                 consumer: id.clone(),
                 artifact: ArtifactKind::PreparedInfobase,
@@ -153,12 +218,34 @@ fn dependencies_for(
         StepKind::ReportPublish => Ok(vec![Dependency::all_selected_tests_terminal(
             tests.to_vec(),
         )]),
-        StepKind::ReleasePublish if !has_make_cf => Err(PlannerError::ReleaseWithoutArtifact),
+        StepKind::MakeCf if version == 2 => Ok(vec![
+            Dependency::artifact(
+                StepId::new(StepKind::Prepare.identity()),
+                ArtifactKind::PreparedInfobase,
+            ),
+            Dependency::all_selected_tests_succeeded(tests.to_vec()),
+        ]),
+        StepKind::ReleasePublish
+            if !(if version == 2 {
+                preceding_has(StepKind::MakeCf)
+            } else {
+                has_make_cf
+            }) =>
+        {
+            Err(PlannerError::ReleaseWithoutArtifact)
+        }
         StepKind::ReleasePublish => Ok(vec![Dependency::artifact(
             StepId::new(StepKind::MakeCf.identity()),
-            ArtifactKind::CfArtifact,
+            if version == 2 {
+                ArtifactKind::ReleaseArchive
+            } else {
+                ArtifactKind::CfArtifact
+            },
         )]),
         StepKind::NotifySend => Ok(vec![Dependency::pipeline_terminal(
+            preceding.iter().map(|node| node.id().clone()).collect(),
+        )]),
+        StepKind::Cleanup => Ok(vec![Dependency::pipeline_terminal(
             preceding.iter().map(|node| node.id().clone()).collect(),
         )]),
         StepKind::Prepare | StepKind::MakeCf => Ok(Vec::new()),

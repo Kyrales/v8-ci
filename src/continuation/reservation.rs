@@ -1,0 +1,399 @@
+use super::RunIdentity;
+use fs2::FileExt;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use thiserror::Error;
+use uuid::Uuid;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReservationIdentity {
+    pub run: RunIdentity,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum ReservationResource {
+    File {
+        resource_id: String,
+    },
+    Server {
+        cluster_id: String,
+        reference: String,
+    },
+}
+
+impl ReservationResource {
+    fn validate(&self) -> bool {
+        match self {
+            Self::File { resource_id } => safe_id(resource_id),
+            Self::Server {
+                cluster_id,
+                reference,
+            } => {
+                safe_id(cluster_id)
+                    && !reference.is_empty()
+                    && reference.len() <= 512
+                    && !reference.chars().any(char::is_control)
+            }
+        }
+    }
+
+    fn key(&self) -> Result<String, ReservationError> {
+        let bytes = serde_json::to_vec(self)?;
+        Ok(format!("{:x}", Sha256::digest(bytes)))
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "kebab-case")]
+pub enum ReservationLifecycle {
+    Active,
+    MutationPending { operation: String },
+    Released,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DurableReservation {
+    pub version: u8,
+    pub generation: u64,
+    pub identity: ReservationIdentity,
+    pub profile: String,
+    pub resource: ReservationResource,
+    pub lifecycle: ReservationLifecycle,
+}
+
+#[derive(Clone, Debug)]
+pub struct ReservationStore {
+    root: PathBuf,
+}
+
+impl ReservationStore {
+    pub fn open(root: &Path) -> Result<Self, ReservationError> {
+        reject_reparse_chain(root)?;
+        let canonical = root.canonicalize().map_err(ReservationError::Io)?;
+        Ok(Self { root: canonical })
+    }
+
+    pub fn claim(
+        &self,
+        identity: ReservationIdentity,
+        profile: String,
+        resource: ReservationResource,
+    ) -> Result<DurableReservation, ReservationError> {
+        if !safe_id(&profile) || !resource.validate() {
+            return Err(ReservationError::Invalid);
+        }
+        let key_resource = resource.clone();
+        self.with_record(&key_resource, |existing| match existing {
+            Some(existing)
+                if !matches!(existing.lifecycle, ReservationLifecycle::Released)
+                    && existing.identity != identity =>
+            {
+                Err(ReservationError::ForeignOwner)
+            }
+            Some(existing)
+                if !matches!(existing.lifecycle, ReservationLifecycle::Released)
+                    && (existing.profile != profile || existing.resource != resource) =>
+            {
+                Err(ReservationError::IdentityMismatch)
+            }
+            Some(existing) if !matches!(existing.lifecycle, ReservationLifecycle::Released) => {
+                Ok((existing.clone(), false))
+            }
+            existing => {
+                let reservation = DurableReservation {
+                    version: 1,
+                    generation: existing.map_or(1, |value| value.generation.saturating_add(1)),
+                    identity,
+                    profile,
+                    resource,
+                    lifecycle: ReservationLifecycle::Active,
+                };
+                Ok((reservation, true))
+            }
+        })
+    }
+
+    pub fn continue_owner(
+        &self,
+        resource: &ReservationResource,
+        identity: &ReservationIdentity,
+        profile: &str,
+    ) -> Result<DurableReservation, ReservationError> {
+        self.with_record(resource, |existing| {
+            let existing = existing.ok_or(ReservationError::Missing)?;
+            if &existing.identity != identity
+                || existing.profile != profile
+                || &existing.resource != resource
+            {
+                return Err(ReservationError::IdentityMismatch);
+            }
+            if !matches!(existing.lifecycle, ReservationLifecycle::Active) {
+                return Err(ReservationError::NotActive);
+            }
+            Ok((existing.clone(), false))
+        })
+    }
+
+    pub fn begin_mutation(
+        &self,
+        resource: &ReservationResource,
+        identity: &ReservationIdentity,
+        operation: &str,
+    ) -> Result<DurableReservation, ReservationError> {
+        if !safe_id(operation) {
+            return Err(ReservationError::Invalid);
+        }
+        self.with_record(resource, |existing| {
+            let mut existing = existing.cloned().ok_or(ReservationError::Missing)?;
+            if &existing.identity != identity
+                || !matches!(existing.lifecycle, ReservationLifecycle::Active)
+            {
+                return Err(ReservationError::IdentityMismatch);
+            }
+            existing.generation = existing.generation.saturating_add(1);
+            existing.lifecycle = ReservationLifecycle::MutationPending {
+                operation: operation.to_owned(),
+            };
+            Ok((existing, true))
+        })
+    }
+
+    pub fn complete_mutation(
+        &self,
+        resource: &ReservationResource,
+        identity: &ReservationIdentity,
+    ) -> Result<DurableReservation, ReservationError> {
+        self.with_record(resource, |existing| {
+            let mut existing = existing.cloned().ok_or(ReservationError::Missing)?;
+            if &existing.identity != identity
+                || !matches!(
+                    existing.lifecycle,
+                    ReservationLifecycle::MutationPending { .. }
+                )
+            {
+                return Err(ReservationError::IdentityMismatch);
+            }
+            existing.generation = existing.generation.saturating_add(1);
+            existing.lifecycle = ReservationLifecycle::Active;
+            Ok((existing, true))
+        })
+    }
+
+    pub fn release(
+        &self,
+        resource: &ReservationResource,
+        identity: &ReservationIdentity,
+    ) -> Result<DurableReservation, ReservationError> {
+        self.with_record(resource, |existing| {
+            let mut existing = existing.cloned().ok_or(ReservationError::Missing)?;
+            if &existing.identity != identity {
+                return Err(ReservationError::IdentityMismatch);
+            }
+            if matches!(
+                existing.lifecycle,
+                ReservationLifecycle::MutationPending { .. }
+            ) {
+                return Err(ReservationError::AmbiguousMutation);
+            }
+            existing.generation = existing.generation.saturating_add(1);
+            existing.lifecycle = ReservationLifecycle::Released;
+            Ok((existing, true))
+        })
+    }
+
+    fn with_record(
+        &self,
+        resource: &ReservationResource,
+        transition: impl FnOnce(
+            Option<&DurableReservation>,
+        ) -> Result<(DurableReservation, bool), ReservationError>,
+    ) -> Result<DurableReservation, ReservationError> {
+        let key = resource.key()?;
+        let lock_path = self.root.join(format!("{key}.lock"));
+        let lock = open_nofollow(&lock_path, true)?;
+        lock.lock_exclusive().map_err(ReservationError::Io)?;
+        let result = (|| {
+            let record_path = self.root.join(format!("{key}.json"));
+            let existing = read_optional(&record_path)?;
+            let (next, changed) = transition(existing.as_ref())?;
+            if changed {
+                atomic_write(&record_path, &serde_json::to_vec_pretty(&next)?)?;
+            }
+            Ok(next)
+        })();
+        let _ = FileExt::unlock(&lock);
+        result
+    }
+}
+
+fn safe_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 256
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+fn reject_reparse_chain(path: &Path) -> Result<(), ReservationError> {
+    if !path.is_absolute() {
+        return Err(ReservationError::Invalid);
+    }
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        current.push(component);
+        if current.parent().is_none() {
+            continue;
+        }
+        let metadata = fs::symlink_metadata(&current).map_err(ReservationError::Io)?;
+        if metadata.file_type().is_symlink() || windows_reparse(&metadata) {
+            return Err(ReservationError::ReparsePoint);
+        }
+    }
+    Ok(())
+}
+
+fn open_nofollow(path: &Path, create: bool) -> Result<File, ReservationError> {
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .write(true)
+        .create(create)
+        .truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path).map_err(ReservationError::Io)?;
+    if !file.metadata().map_err(ReservationError::Io)?.is_file() {
+        return Err(ReservationError::Invalid);
+    }
+    Ok(file)
+}
+
+fn read_optional(path: &Path) -> Result<Option<DurableReservation>, ReservationError> {
+    let mut file = match open_nofollow(path, false) {
+        Ok(file) => file,
+        Err(ReservationError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    if file.metadata().map_err(ReservationError::Io)?.len() > 64 * 1024 {
+        return Err(ReservationError::Invalid);
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(ReservationError::Io)?;
+    let reservation = serde_json::from_slice(&bytes)?;
+    Ok(Some(reservation))
+}
+
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), ReservationError> {
+    let parent = path.parent().ok_or(ReservationError::Invalid)?;
+    let temporary = parent.join(format!(".reservation-{}.tmp", Uuid::new_v4()));
+    let result = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        replace_file(&temporary, path)?;
+        sync_parent(parent)?;
+        Ok::<(), io::Error>(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result.map_err(ReservationError::Io)
+}
+
+#[cfg(not(windows))]
+fn sync_parent(parent: &Path) -> io::Result<()> {
+    File::open(parent)?.sync_all()
+}
+
+#[cfg(windows)]
+fn sync_parent(_parent: &Path) -> io::Result<()> {
+    // MoveFileExW with MOVEFILE_WRITE_THROUGH above provides the Windows durability barrier.
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn replace_file(source: &Path, destination: &Path) -> io::Result<()> {
+    fs::rename(source, destination)
+}
+
+#[cfg(windows)]
+fn replace_file(source: &Path, destination: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+    let wide = |path: &Path| {
+        let mut value = path.as_os_str().encode_wide().collect::<Vec<_>>();
+        value.push(0);
+        value
+    };
+    let source = wide(source);
+    let destination = wide(destination);
+    if unsafe {
+        MoveFileExW(
+            source.as_ptr(),
+            destination.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    } == 0
+    {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn windows_reparse(metadata: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn windows_reparse(_: &fs::Metadata) -> bool {
+    false
+}
+
+#[derive(Debug, Error)]
+pub enum ReservationError {
+    #[error("invalid durable reservation")]
+    Invalid,
+    #[error("durable reservation is owned by another run")]
+    ForeignOwner,
+    #[error("durable reservation identity, profile or resource mismatch")]
+    IdentityMismatch,
+    #[error("durable reservation does not exist")]
+    Missing,
+    #[error("durable reservation is not active")]
+    NotActive,
+    #[error("durable reservation mutation is ambiguous and fails closed")]
+    AmbiguousMutation,
+    #[error("durable reservation path contains a reparse point")]
+    ReparsePoint,
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+}

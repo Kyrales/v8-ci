@@ -1,9 +1,13 @@
 use assert_cmd::Command;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::process::Command as StdCommand;
 use tempfile::tempdir;
+use v8_ci::continuation::GenerationStore;
+use v8_ci::domain::{StepId, StepState};
 
 fn minimal_config() -> (tempfile::TempDir, std::path::PathBuf) {
     let temp = tempdir().expect("temporary fixture");
@@ -1048,6 +1052,19 @@ fn public_run_dispatches_exec_cf_and_all_publication_adapters_in_dry_run() {
 
     let run = single_run_root(&temp);
     assert!(run.join("results/release.cf").is_file());
+    assert!(
+        fs::read_dir(run.join("results"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().ends_with(".cf.zip"))
+    );
+    let calls = fs::read_to_string(temp.path().join("runner-calls.log")).unwrap();
+    assert!(calls.contains("infobase config save"));
+    assert!(
+        !calls
+            .lines()
+            .any(|line| line.split_whitespace().any(|arg| arg == "make"))
+    );
     for evidence in [
         "allure-dry-run.json",
         "gitflic-dry-run.json",
@@ -1087,8 +1104,8 @@ fn public_run_dispatches_exec_cf_and_all_publication_adapters_in_dry_run() {
     );
     let notification =
         fs::read_to_string(run.join("results/evidence/telegram-dry-run.json")).unwrap();
-    assert!(notification.contains("v8.prepare=succeeded"));
-    assert!(notification.contains("release.publish=succeeded"));
+    assert!(notification.contains("Подготовка базы — успешно"));
+    assert!(notification.contains("GitFlic release — успешно"));
 }
 
 #[test]
@@ -1474,6 +1491,263 @@ fn find_file_option(root: &std::path::Path, name: &str) -> Option<std::path::Pat
         }
     }
     None
+}
+
+#[test]
+fn five_processes_continue_one_managed_run_without_checkout_or_repeating_steps() {
+    let temp = tempdir().unwrap();
+    let built_binary = std::path::PathBuf::from(Command::cargo_bin("v8-ci").unwrap().get_program());
+    let tools = temp.path().join("tools");
+    fs::create_dir_all(&tools).unwrap();
+    let binary = tools.join(if cfg!(windows) { "v8-ci.exe" } else { "v8-ci" });
+    fs::copy(&built_binary, &binary).unwrap();
+    let runner = fake_runner(&temp, "success");
+    for directory in ["state", "exports", "locks"] {
+        fs::create_dir_all(temp.path().join(directory)).unwrap();
+    }
+    let slash = |path: &std::path::Path| path.to_string_lossy().replace('\\', "/");
+    let manifest = temp.path().join("trusted-release.json");
+    fs::write(
+        &manifest,
+        serde_json::to_vec(&serde_json::json!({
+            "product": "v8-ci",
+            "version": env!("CARGO_PKG_VERSION"),
+            "sha256": format!("{:x}", Sha256::digest(fs::read(&binary).unwrap()))
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let policy = temp.path().join("policy.yaml");
+    fs::write(
+        &policy,
+        format!(
+            "continuation:\n  managed_state_roots: {{ default: '{}' }}\n  ci_export_roots: ['{}']\n  durable_lock_root: '{}'\n  runner_instance_id: test-runner\n  process_lease: 30s\n  max_handoff_bytes: 1048576\n  max_handoff_files: 64\n  max_handoff_file_bytes: 524288\n  trusted_tool_roots: ['{}']\n  trusted_release_manifest: '{}'\n",
+            slash(&temp.path().join("state")),
+            slash(&temp.path().join("exports")),
+            slash(&temp.path().join("locks")),
+            slash(binary.parent().unwrap()),
+            slash(&manifest),
+        ),
+    )
+    .unwrap();
+    let config = temp.path().join("v8ci.yaml");
+    fs::write(
+        temp.path().join("v8project.yaml"),
+        "basePath: .\nworkPath: build\ninfobase:\n  connection: File=placeholder\n",
+    )
+    .unwrap();
+    fs::write(
+        &config,
+        "version: 2\ndefault_pipeline: ci\ninfobase:\n  type: file\nreport:\n  publish: {}\nnotify:\n  send: {}\ncleanup:\n  enabled: true\npipelines:\n  ci:\n    - v8.prepare\n    - v8.test.yaxunit\n    - report.publish\n    - v8.make.cf\n    - notify.send\n    - v8.cleanup\n",
+    )
+    .unwrap();
+    let context = temp.path().join("context.json");
+    fs::write(
+        &context,
+        serde_json::to_vec(&serde_json::json!({
+            "provider": "gitflic",
+            "project": "https://gitflic.ru/company/sppr",
+            "pipeline_id": "42",
+            "pipeline_number": "42",
+            "logical_job_name": "test",
+            "commit_sha": "0123456789abcdef",
+            "ref_name": "develop",
+            "ref_kind": "branch",
+            "source": "push",
+            "actor": "tester",
+            "pipeline_url": "https://gitflic.ru/company/sppr/pipeline/42"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let first = temp.path().join("exports/first");
+    let second = temp.path().join("exports/second");
+    let third = temp.path().join("exports/third");
+    let fourth = temp.path().join("exports/fourth");
+    Command::new(&binary)
+        .env("V8_CI_RUNNER", &runner)
+        .env("V8_CI_DESIGNER", &runner)
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "--policy",
+            policy.to_str().unwrap(),
+            "run",
+            "ci",
+            "--through",
+            "v8.test.yaxunit",
+            "--context",
+            context.to_str().unwrap(),
+            "--handoff-out",
+            first.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    let diagnostic = String::from_utf8(fs::read(first.join("run.json")).unwrap()).unwrap();
+    assert!(!diagnostic.contains("1Cv8.1CD"), "{diagnostic}");
+    fs::remove_file(temp.path().join("v8project.yaml")).unwrap();
+    let generation_path = find_file_option(&temp.path().join("state"), "generation.json").unwrap();
+    let run_root = generation_path.parent().unwrap();
+    let generations = GenerationStore::open(run_root).unwrap();
+    let generation = generations.record().unwrap();
+    let lease = generations
+        .claim(
+            generation.generation,
+            &generation.nonce,
+            std::time::Duration::from_secs(30),
+        )
+        .unwrap();
+    generations.mark_executing(&lease, 2).unwrap();
+    let run_path = run_root.join("run.json");
+    let mut run_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&run_path).unwrap()).unwrap();
+    run_json["states"]["report.publish"] = serde_json::json!({ "state": "running" });
+    fs::write(&run_path, serde_json::to_vec_pretty(&run_json).unwrap()).unwrap();
+    let mut generation_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&generation_path).unwrap()).unwrap();
+    generation_json["lease_deadline_unix_ms"] = serde_json::json!(0);
+    fs::write(
+        &generation_path,
+        serde_json::to_vec_pretty(&generation_json).unwrap(),
+    )
+    .unwrap();
+    Command::new(&binary)
+        .env("V8_CI_RUNNER", &runner)
+        .env("V8_CI_DESIGNER", &runner)
+        .args([
+            "--policy",
+            policy.to_str().unwrap(),
+            "continue",
+            "--handoff",
+            first.to_str().unwrap(),
+            "--context",
+            context.to_str().unwrap(),
+            "--through",
+            "report.publish",
+            "--handoff-out",
+            second.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    Command::new(&binary)
+        .env("V8_CI_RUNNER", &runner)
+        .env("V8_CI_DESIGNER", &runner)
+        .env("V8_CI_IBCMD", &runner)
+        .args([
+            "--policy",
+            policy.to_str().unwrap(),
+            "continue",
+            "--handoff",
+            second.to_str().unwrap(),
+            "--context",
+            context.to_str().unwrap(),
+            "--through",
+            "v8.make.cf",
+            "--handoff-out",
+            third.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    let second_manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(second.join("handoff.json")).unwrap()).unwrap();
+    let third_manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(third.join("handoff.json")).unwrap()).unwrap();
+    let run_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(run_root.join("run.json")).unwrap()).unwrap();
+    let states = serde_json::from_value::<BTreeMap<String, StepState>>(run_json["states"].clone())
+        .unwrap()
+        .into_iter()
+        .map(|(id, state)| (StepId::new(id), state))
+        .collect::<BTreeMap<_, _>>();
+    let make = StepId::new("v8.make.cf");
+    let pending_digest = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&(states, &make)).unwrap())
+    );
+    fs::write(
+        &generation_path,
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "version": 1,
+            "generation": second_manifest["generation"],
+            "nonce": second_manifest["nonce"],
+            "state": "handoff-pending",
+            "attempt_id": uuid::Uuid::new_v4(),
+            "lease_deadline_unix_ms": 0,
+            "journal_cursor": 3,
+            "pending_export_sha256": pending_digest,
+            "pending_next_nonce": third_manifest["nonce"]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    Command::new(&binary)
+        .env("V8_CI_RUNNER", &runner)
+        .env("V8_CI_DESIGNER", &runner)
+        .env("V8_CI_IBCMD", &runner)
+        .args([
+            "--policy",
+            policy.to_str().unwrap(),
+            "continue",
+            "--handoff",
+            second.to_str().unwrap(),
+            "--context",
+            context.to_str().unwrap(),
+            "--through",
+            "v8.make.cf",
+            "--handoff-out",
+            third.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    Command::new(&binary)
+        .env("V8_CI_RUNNER", &runner)
+        .env("V8_CI_DESIGNER", &runner)
+        .args([
+            "--policy",
+            policy.to_str().unwrap(),
+            "continue",
+            "--handoff",
+            third.to_str().unwrap(),
+            "--context",
+            context.to_str().unwrap(),
+            "--through",
+            "notify.send",
+            "--handoff-out",
+            fourth.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    Command::new(&binary)
+        .env("V8_CI_RUNNER", &runner)
+        .env("V8_CI_DESIGNER", &runner)
+        .args([
+            "--policy",
+            policy.to_str().unwrap(),
+            "continue",
+            "--context",
+            context.to_str().unwrap(),
+            "--through",
+            "v8.cleanup",
+        ])
+        .assert()
+        .success();
+
+    let run = find_file_option(&temp.path().join("state"), "run.json").unwrap();
+    let record: serde_json::Value = serde_json::from_slice(&fs::read(run).unwrap()).unwrap();
+    for step in [
+        "v8.prepare",
+        "v8.test.yaxunit",
+        "report.publish",
+        "v8.make.cf",
+        "notify.send",
+        "v8.cleanup",
+    ] {
+        assert_eq!(
+            record["attempt_history"][step].as_array().unwrap().len(),
+            1,
+            "{step}"
+        );
+    }
 }
 
 #[cfg(windows)]

@@ -1,6 +1,6 @@
 use crate::domain::{
-    AppExitCode, Dependency, Plan, PlanNode, ReasonCode, StateReason, StepId, StepOrdinal,
-    StepPayload, StepState, aggregate_exit,
+    AppExitCode, Dependency, Plan, PlanNode, PlanPrefix, ReasonCode, StateReason, StepId,
+    StepOrdinal, StepPayload, StepState, aggregate_exit,
 };
 use crate::progress::{ProgressLevel, ProgressReporter, format_duration};
 use crate::run_store::{RunStore, RunStoreError};
@@ -284,6 +284,87 @@ impl<'store> Scheduler<'store> {
         })
     }
 
+    pub async fn run_serial_prefix(
+        &mut self,
+        plan: &Plan,
+        prefix: &PlanPrefix<'_>,
+        executor: &mut dyn StoreStepExecutor,
+    ) -> Result<RunSummary, SchedulerError> {
+        let persisted = self.store.state_snapshot();
+        let prefix_ids = prefix
+            .nodes
+            .iter()
+            .map(|node| node.id().clone())
+            .collect::<BTreeSet<_>>();
+        let mut statuses = BTreeMap::new();
+        let mut outcomes = BTreeMap::new();
+        let mut ready = BTreeSet::new();
+        for node in &prefix.nodes {
+            let state = persisted
+                .get(node.id())
+                .cloned()
+                .unwrap_or(StepState::Pending);
+            match state {
+                StepState::Pending => {
+                    statuses.insert(node.id().clone(), NodeStatus::Pending);
+                }
+                StepState::Ready => {
+                    statuses.insert(node.id().clone(), NodeStatus::Ready);
+                    ready.insert((node.ordinal(), node.id().clone()));
+                }
+                StepState::Running => {
+                    return Err(SchedulerError::AmbiguousPersistedStep {
+                        step: node.id().clone(),
+                    });
+                }
+                terminal => {
+                    statuses.insert(node.id().clone(), NodeStatus::Terminal);
+                    outcomes.insert(node.id().clone(), persisted_outcome(terminal));
+                }
+            }
+        }
+        let mut start_order = Vec::new();
+        let mut cancelled = false;
+        loop {
+            if self.cancellation.is_cancelled() {
+                cancelled = true;
+                self.cancel_pending(&mut statuses, &mut outcomes)?;
+                break;
+            }
+            self.update_readiness(plan, &mut statuses, &mut outcomes, &mut ready)?;
+            if statuses.values().all(NodeStatus::is_terminal) {
+                break;
+            }
+            let Some((_ordinal, id)) = ready.pop_first() else {
+                return Err(SchedulerError::Stalled);
+            };
+            if !prefix_ids.contains(&id) {
+                return Err(SchedulerError::MissingNode { step: id });
+            }
+            let node = plan
+                .node(&id)
+                .ok_or_else(|| SchedulerError::MissingNode { step: id.clone() })?;
+            self.store.transition(&id, StepState::Running)?;
+            statuses.insert(id.clone(), NodeStatus::Running);
+            start_order.push(id.clone());
+            let outcome = execute_with_retry_store(
+                executor,
+                self.store,
+                node,
+                self.cancellation.child_token(),
+                self.progress.clone(),
+            )
+            .await;
+            self.terminalize(&id, outcome, &mut statuses, &mut outcomes)?;
+        }
+        let states = outcomes.values().map(outcome_state).collect::<Vec<_>>();
+        Ok(RunSummary {
+            exit_code: aggregate_exit(cancelled, &states),
+            outcomes,
+            start_order,
+        })
+    }
+
     fn cancel_pending(
         &mut self,
         statuses: &mut BTreeMap<StepId, NodeStatus>,
@@ -497,6 +578,27 @@ fn dependency_status(
                 if !tests
                     .iter()
                     .all(|id| statuses.get(id).is_some_and(NodeStatus::is_terminal))
+                {
+                    return DependencyStatus::Waiting;
+                }
+            }
+            Dependency::AllSelectedTestsSucceeded { tests } => {
+                if tests.iter().any(|id| {
+                    statuses.get(id).is_some_and(NodeStatus::is_terminal)
+                        && outcomes.get(id) != Some(&StepExecutionOutcome::Succeeded)
+                }) {
+                    let failed = tests
+                        .iter()
+                        .find(|id| {
+                            statuses.get(*id).is_some_and(NodeStatus::is_terminal)
+                                && outcomes.get(*id) != Some(&StepExecutionOutcome::Succeeded)
+                        })
+                        .expect("failed terminal test exists");
+                    return DependencyStatus::Blocked(failed.clone());
+                }
+                if !tests
+                    .iter()
+                    .all(|id| outcomes.get(id) == Some(&StepExecutionOutcome::Succeeded))
                 {
                     return DependencyStatus::Waiting;
                 }
@@ -785,6 +887,19 @@ fn outcome_state(outcome: &StepExecutionOutcome) -> StepState {
     }
 }
 
+fn persisted_outcome(state: StepState) -> StepExecutionOutcome {
+    match state {
+        StepState::Succeeded => StepExecutionOutcome::Succeeded,
+        StepState::TestFailed => StepExecutionOutcome::TestFailed,
+        StepState::InfraFailed => StepExecutionOutcome::InfraFailed,
+        StepState::Cancelled { .. } => StepExecutionOutcome::Cancelled,
+        StepState::Skipped { reason } => StepExecutionOutcome::Skipped { cause: reason },
+        StepState::Pending | StepState::Ready | StepState::Running => {
+            StepExecutionOutcome::InfraFailed
+        }
+    }
+}
+
 fn cancellation_reason() -> StateReason {
     StateReason::new(ReasonCode::Cancelled, "pipeline cancellation requested")
 }
@@ -822,6 +937,8 @@ pub enum SchedulerError {
     MissingNode { step: StepId },
     #[error("scheduler made no progress on a valid plan")]
     Stalled,
+    #[error("persisted step {step} was left running without a reconciled journal")]
+    AmbiguousPersistedStep { step: StepId },
     #[error(transparent)]
     Store(#[from] RunStoreError),
 }

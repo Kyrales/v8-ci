@@ -461,6 +461,7 @@ impl Harness {
                     allowed_env: BTreeSet::new(),
                     mount_roots: vec![self.project.clone()],
                     approved_shared_lock_roots: BTreeSet::new(),
+                    continuation: Default::default(),
                 },
                 ExecutorLayout {
                     project_root: self.project.clone(),

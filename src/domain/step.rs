@@ -1,5 +1,5 @@
 use crate::config::{ExecSpec, StepKind};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::fmt::{self, Display, Formatter};
 use std::time::Duration;
 
@@ -17,13 +17,32 @@ impl StepId {
     }
 }
 
+impl<'de> Deserialize<'de> for StepId {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::Error as _;
+        let value = String::deserialize(deserializer)?;
+        if value.is_empty()
+            || value.len() > 256
+            || !value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        {
+            return Err(D::Error::custom("invalid bounded step identity"));
+        }
+        Ok(Self(value))
+    }
+}
+
 impl Display for StepId {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         formatter.write_str(&self.0)
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]
 pub struct StepOrdinal(u32);
 
@@ -37,11 +56,12 @@ impl StepOrdinal {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ArtifactKind {
     PreparedInfobase,
     CfArtifact,
+    ReleaseArchive,
 }
 
 #[derive(Clone)]

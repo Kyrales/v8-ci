@@ -118,6 +118,7 @@ impl Harness {
             allowed_env: BTreeSet::from(["ALLOWED".to_owned()]),
             mount_roots: vec![self.project.clone()],
             approved_shared_lock_roots: BTreeSet::new(),
+            continuation: Default::default(),
         }
     }
 }
