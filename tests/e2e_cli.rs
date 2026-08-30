@@ -822,6 +822,75 @@ fn live_report_registers_exact_emailable_html() {
     assert!(!result.contains("exact e2e report"));
 }
 
+#[test]
+fn windows_ci_runtime_does_not_resolve_or_send_telegram() {
+    let (temp, config) = minimal_config();
+    let runner = fake_runner(&temp, "success");
+    let root = temp.path().to_string_lossy().replace('\\', "/");
+    fs::write(
+        temp.path().join("VAParams.json"),
+        r#"{"ДелатьОтчетВФорматеАллюр":true,"ОтчетAllure":{"КаталогВыгрузкиAllure":"outside","КаталогВыгрузкиAllureБазовый":"outside"}}"#,
+    )
+    .expect("VA params fixture");
+    fs::write(
+        temp.path().join("v8project.yaml"),
+        "basePath: .\nworkPath: build\ninfobase:\n  connection: File=placeholder\ntests:\n  va:\n    params_path: VAParams.json\n",
+    )
+    .expect("v8project fixture");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("Telegram sentinel");
+    listener
+        .set_nonblocking(true)
+        .expect("non-blocking Telegram sentinel");
+    let telegram_url = format!(
+        "http://{}/",
+        listener.local_addr().expect("Telegram sentinel address")
+    );
+    fs::write(
+        &config,
+        format!(
+            "version: 2\ndefault_pipeline: ci\ninfobase:\n  type: file\n  seed: '{root}/seed.1CD'\n  user: Admin\nreport:\n  publish:\n    allure:\n      service_url: https://allure.example.invalid/\n      project_id: local\n      request_timeout: 1s\n      locks:\n        mode: local\n        root: '{root}/locks'\n        timeout: 1s\n      publish_mode: dry-run\nnotify:\n  send:\n    telegram:\n      api_url: {telegram_url}\n      chat_id: ${{TELEGRAM_CHAT_ID}}\n      token: ${{TELEGRAM_BOT_TOKEN}}\n      request_timeout: 1s\n      publish_mode: live\ncleanup:\n  enabled: true\npipelines:\n  ci:\n    - v8.prepare\n    - v8.test.yaxunit\n    - v8.test.va\n    - report.publish\n    - v8.cleanup\n"
+        ),
+    )
+    .expect("Windows CI fixture");
+    let policy = temp.path().join("policy.yaml");
+    fs::write(&policy, "").expect("policy fixture");
+
+    Command::cargo_bin("v8-ci")
+        .expect("v8-ci binary")
+        .env("V8_CI_RUNNER", runner)
+        .env_remove("TELEGRAM_CHAT_ID")
+        .env_remove("TELEGRAM_BOT_TOKEN")
+        .args([
+            "--config",
+            config.to_str().expect("UTF-8 config"),
+            "--policy",
+            policy.to_str().expect("UTF-8 policy"),
+            "run",
+            "ci",
+        ])
+        .assert()
+        .success();
+
+    let record: serde_json::Value = serde_json::from_slice(
+        &fs::read(single_run_root(&temp).join("run.json")).expect("run record"),
+    )
+    .expect("run JSON");
+    for step in [
+        "v8.prepare",
+        "v8.test.yaxunit",
+        "v8.test.va",
+        "report.publish",
+        "v8.cleanup",
+    ] {
+        assert_eq!(record["states"][step]["state"], "succeeded", "{step}");
+    }
+    assert!(record["states"].get("notify.send").is_none());
+    assert!(matches!(
+        listener.accept(),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+    ));
+}
+
 fn fake_allure_server() -> (String, std::thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("Allure listener");
     let service_url = format!(
