@@ -67,6 +67,11 @@
   sentinel. Отдельный real-SPPR Windows run подтвердил ноль Telegram-запросов и cleanup,
   но cold `v8.prepare` достиг 10-минутного timeout; это остаётся открытым live evidence
   Task 16, а не закрывается runtime harness.
+- Первый clean Linux file-run `39ce7b88-0e33-4cfd-85c1-2d96a874a762` подтвердил
+  `v8.prepare`, YAxUnit 140/140, VA 111/111, live Allure report 32, diagnostic Telegram
+  и полный cleanup, но прямой `ibcmd` CF export достиг прежнего 10-минутного timeout.
+  По прямому решению владельца timeout `v8.make.cf` увеличен до 15 минут в SPPR commit
+  `45910caa`; run не засчитан в два требуемых successful file-run и повторяется.
 
 Осталось:
 
