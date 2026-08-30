@@ -1,3 +1,4 @@
+use crate::ci_context::{CiContext, RefKind};
 use crate::config::RedactionSet;
 use crate::executor::{ExecutionId, ExecutorCommand, ExecutorContext, ExecutorError};
 use crate::process::{ProcessError, ProcessSensitivity, ProcessStatus};
@@ -9,11 +10,50 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
+use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+pub fn release_archive_name(project: &str, context: &CiContext) -> Result<String, MakeCfError> {
+    release_archive_name_for_ref(project, context.ref_kind, &context.ref_name)
+}
+
+pub fn release_archive_name_for_ref(
+    project: &str,
+    ref_kind: RefKind,
+    ref_name: &str,
+) -> Result<String, MakeCfError> {
+    let valid = |value: &str| {
+        !value.is_empty()
+            && value.len() <= 255
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    };
+    if !valid(project) {
+        return Err(MakeCfError::InvalidArchiveName);
+    }
+    let suffix = match ref_kind {
+        RefKind::Branch => "snapshot".to_owned(),
+        RefKind::Tag if valid(ref_name) => ref_name.replace('.', "_"),
+        RefKind::Tag => return Err(MakeCfError::InvalidArchiveName),
+    };
+    Ok(format!("{project}-{suffix}.cf.zip"))
+}
+
+pub fn deterministic_release_archive(cf: &[u8]) -> Result<Vec<u8>, MakeCfError> {
+    let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Stored)
+        .last_modified_time(zip::DateTime::default())
+        .unix_permissions(0o644);
+    archive.start_file("release.cf", options)?;
+    archive.write_all(cf).map_err(MakeCfError::Io)?;
+    Ok(archive.finish()?.into_inner())
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum CfBuilder {
@@ -64,6 +104,37 @@ pub enum CfStrategy {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CfArtifact {
     pub metadata: ArtifactMetadata,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ReleaseArchive {
+    pub metadata: ArtifactMetadata,
+    pub display_name: String,
+}
+
+pub fn publish_release_archive(
+    store: &mut RunStore,
+    cf: &CfArtifact,
+    display_name: String,
+) -> Result<ReleaseArchive, MakeCfError> {
+    let cf_path = store
+        .registered_artifact_path(&cf.metadata.relative_path)?
+        .ok_or_else(|| MakeCfError::InvalidArtifact(PathBuf::from(&cf.metadata.relative_path)))?;
+    let bytes = fs::read(cf_path).map_err(MakeCfError::Io)?;
+    let archive = deterministic_release_archive(&bytes)?;
+    let staged_dir = store
+        .root()
+        .join("staging/release-archive")
+        .join(Uuid::new_v4().to_string());
+    fs::create_dir_all(&staged_dir).map_err(MakeCfError::Io)?;
+    let staged = staged_dir.join(&display_name);
+    fs::write(&staged, archive).map_err(MakeCfError::Io)?;
+    let destination = ArtifactDestination::new(PathBuf::from("results").join(&display_name))?;
+    let metadata = store.publish_artifact(&staged, &destination)?;
+    Ok(ReleaseArchive {
+        metadata,
+        display_name,
+    })
 }
 
 pub struct MakeCfStep<'executor, 'context> {
@@ -191,6 +262,56 @@ impl<'executor, 'context> MakeCfStep<'executor, 'context> {
         Ok(CfArtifact { metadata })
     }
 
+    pub async fn execute_prepared_file(
+        &self,
+        store: &mut RunStore,
+        database: &Path,
+        cancellation: CancellationToken,
+    ) -> Result<CfArtifact, MakeCfError> {
+        store.verify_file_infobase(database)?;
+        let staged_dir = store
+            .root()
+            .join("staging/cf")
+            .join(Uuid::new_v4().to_string());
+        fs::create_dir_all(&staged_dir).map_err(MakeCfError::Io)?;
+        let artifact = staged_dir.join("release.cf");
+        let data = store.root().join("ibcmd-data");
+        fs::create_dir_all(&data).map_err(MakeCfError::Io)?;
+        store.register_infobase(DatabasePayloadKind::IbcmdData, &data)?;
+        let mapped_dir = self.executor.map_path(&staged_dir)?;
+        let mapped_artifact = match self.executor {
+            ExecutorContext::Local(_) => PathBuf::from(mapped_dir.as_str()).join("release.cf"),
+            ExecutorContext::Docker(_) => PathBuf::from(format!(
+                "{}/release.cf",
+                mapped_dir.as_str().trim_end_matches('/')
+            )),
+        };
+        let mapped_data = self.executor.map_path(&data)?;
+        let database_dir = database
+            .parent()
+            .ok_or_else(|| MakeCfError::InvalidArtifact(database.to_path_buf()))?;
+        let mapped_database = self.executor.map_path(database_dir)?;
+        let outcome = self
+            .save_with_ibcmd(
+                &mapped_artifact,
+                mapped_data.as_std_path(),
+                mapped_database.as_std_path(),
+                &staged_dir,
+                cancellation,
+            )
+            .await?;
+        if outcome != CommandOutcome::Succeeded {
+            return Err(MakeCfError::Command(outcome));
+        }
+        let metadata = fs::symlink_metadata(&artifact).map_err(MakeCfError::Io)?;
+        if !metadata.is_file() || metadata.file_type().is_symlink() {
+            return Err(MakeCfError::InvalidArtifact(artifact));
+        }
+        let destination = ArtifactDestination::new("results/release.cf")?;
+        let metadata = store.publish_artifact(&artifact, &destination)?;
+        Ok(CfArtifact { metadata })
+    }
+
     async fn save_with_ibcmd(
         &self,
         artifact: &Path,
@@ -236,6 +357,8 @@ fn executor_absolute(path: &Path) -> bool {
 pub enum MakeCfError {
     #[error("unsupported source format/builder matrix")]
     UnsupportedMatrix,
+    #[error("invalid canonical release archive name")]
+    InvalidArchiveName,
     #[error("invalid confined CF artifact path: {0}")]
     InvalidArtifact(PathBuf),
     #[error("CF command failed: {0:?}")]
@@ -248,4 +371,6 @@ pub enum MakeCfError {
     Store(#[from] RunStoreError),
     #[error("CF artifact I/O failed: {0}")]
     Io(std::io::Error),
+    #[error("release archive failed: {0}")]
+    Zip(#[from] zip::result::ZipError),
 }

@@ -2,8 +2,11 @@ mod plan;
 mod state;
 mod step;
 
-pub use plan::{Completion, Dependency, Plan, PlanNode, PlannerError};
-pub use state::{ReasonCode, StateReason, StepState, aggregate_exit};
+pub use plan::{
+    Completion, Dependency, ExecutablePlanSnapshotError, ExecutablePlanSnapshotV1, Plan, PlanNode,
+    PlanPrefix, PlannerError,
+};
+pub use state::{ReasonCode, StateReason, StepState, aggregate_exit, continuation_allows};
 pub use step::{ArtifactKind, StepId, StepOrdinal, StepPayload};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]

@@ -128,6 +128,16 @@ fn bridge_required(
     required: bool,
 ) -> PublishExecution {
     match result {
+        Ok(publication @ PublishOutcome::Release(ReleasePublication::Ambiguous { .. })) => {
+            PublishExecution {
+                command: CommandOutcome::InfraFailed,
+                publication: Some(publication),
+                failure: Some(FailureReason::new(
+                    "publication.ambiguous",
+                    "release publication outcome is ambiguous and requires reconciliation",
+                )),
+            }
+        }
         Ok(publication) => PublishExecution {
             command: CommandOutcome::Succeeded,
             publication: Some(publication),
@@ -226,12 +236,26 @@ mod tests {
         assert!(failure.message.contains("unsafe result file"));
     }
 
+    #[test]
+    fn ambiguous_release_is_an_infrastructure_failure_with_durable_outcome() {
+        let publication = PublishOutcome::Release(ReleasePublication::Ambiguous {
+            operation: "upload-artifact".into(),
+        });
+
+        let execution = bridge_required(Ok(publication.clone()), true);
+
+        assert_eq!(execution.command, CommandOutcome::InfraFailed);
+        assert_eq!(execution.publication, Some(publication));
+        assert_eq!(execution.failure.unwrap().code, "publication.ambiguous");
+    }
+
     #[tokio::test]
     async fn notification_transport_failure_is_visible_in_step_result() {
         let execution = PublishStep::Notify(Box::new(FailingNotifier))
             .execute(
                 PublishInput::Notify(NotificationRequest {
                     summary: "summary".into(),
+                    state: None,
                     report_html: None,
                     diagnostics_archive: None,
                 }),
@@ -257,6 +281,7 @@ mod tests {
                 .execute(
                     PublishInput::Notify(NotificationRequest {
                         summary: "summary".into(),
+                        state: None,
                         report_html: None,
                         diagnostics_archive: None,
                     }),
@@ -278,6 +303,7 @@ mod tests {
                 .execute(
                     PublishInput::Notify(NotificationRequest {
                         summary: "summary".into(),
+                        state: None,
                         report_html: None,
                         diagnostics_archive: None,
                     }),

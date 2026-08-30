@@ -114,3 +114,24 @@ metadata, modules, forms и binary payloads должны совпасть.
 
 К отчёту об ошибке приложите очищенные от секретов `run.json`, `plan.json`, stderr и версии
 `v8-ci`/`v8-runner`.
+
+## Staged CI и ручная очистка
+
+Continuation jobs используют тот же managed run и одноразовые поколения handoff. Prepared-база
+никогда не передаётся CI artifacts: jobs должны выполняться на одном runner. Потеря state,
+другой `runner_instance_id`, повтор поколения или неоднозначный run завершаются fail closed.
+
+`cleanup.enabled: false` переводит run в `terminal-retained`; следующий invocation не очистит
+его автоматически. После диагностики владелец запуска выполняет точную административную команду:
+
+```text
+v8-ci cleanup --run-id 018f0f75-8f2c-7c54-9b0e-7c4e3d0d4581 --root-id gitflic-linux-state
+```
+
+Без `--root-id` допустим только один однозначный найденный run. Активный lease, неизвестный root,
+сырой путь или несколько совпадений отклоняются. Очистка удаляет только зарегистрированные базы;
+report, CF, release archive и диагностика остаются.
+
+Native cumulative коды: `0` — успех, `1` — test failure, `2` — contract/config, `3` — infra,
+`130` — cancel. Только CI-адаптер проекта может осознанно преобразовать промежуточный test-only
+`1` для продолжения; stored native outcome не меняется.

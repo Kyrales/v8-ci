@@ -1,0 +1,504 @@
+use super::{GenerationLease, GenerationStore, RunIdentity};
+use crate::config::{ContinuationPolicy, RedactionSet};
+use crate::domain::{Plan, StepId, StepState};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Component, Path, PathBuf};
+use thiserror::Error;
+use uuid::Uuid;
+
+const MANIFEST_FILE: &str = "handoff.json";
+const FIXED_FILES: [&str; 3] = ["run.json", "plan.json", "ci-context.json"];
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HandoffManifestV1 {
+    pub version: u8,
+    pub run_id: Uuid,
+    pub identity_sha256: String,
+    pub generation: u64,
+    pub nonce: String,
+    pub frontier: StepId,
+    pub outcomes: BTreeMap<StepId, StepState>,
+    pub artifacts: Vec<HandoffArtifact>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HandoffArtifact {
+    pub path: PathBuf,
+    pub size: u64,
+    pub sha256: String,
+}
+
+pub struct HandoffExporter;
+
+impl HandoffExporter {
+    #[allow(clippy::too_many_arguments)]
+    pub fn export(
+        policy: &ContinuationPolicy,
+        source_root: &Path,
+        output: &Path,
+        identity: &RunIdentity,
+        generation: u64,
+        nonce: String,
+        frontier: StepId,
+        outcomes: BTreeMap<StepId, StepState>,
+        transferable: &[PathBuf],
+        redactions: &RedactionSet,
+    ) -> Result<HandoffManifestV1, HandoffError> {
+        policy.validate().map_err(|_| HandoffError::InvalidPolicy)?;
+        validate_output(policy, output)?;
+        reject_reparse_chain(source_root)?;
+        let source_root = source_root.canonicalize()?;
+        let parent = output.parent().ok_or(HandoffError::InvalidPath)?;
+        let temporary = parent.join(format!(".handoff-{}.tmp", Uuid::new_v4()));
+        fs::create_dir(&temporary)?;
+        let result = (|| {
+            let mut paths = FIXED_FILES
+                .into_iter()
+                .map(PathBuf::from)
+                .collect::<Vec<_>>();
+            paths.extend(transferable.iter().cloned());
+            paths.sort();
+            paths.dedup();
+            if paths.len() as u32 + 1 > policy.max_handoff_files {
+                return Err(HandoffError::LimitExceeded);
+            }
+            let mut artifacts = Vec::with_capacity(paths.len());
+            let mut total = 0_u64;
+            for relative in paths {
+                validate_whitelisted_path(&relative)?;
+                let bytes = if relative == Path::new("run.json") {
+                    sanitized_run_diagnostic(read_source_file(
+                        &source_root,
+                        &relative,
+                        policy.max_handoff_file_bytes,
+                    )?)?
+                } else {
+                    read_source_file(&source_root, &relative, policy.max_handoff_file_bytes)?
+                };
+                if redactions.contains_secret_bytes(&bytes) {
+                    return Err(HandoffError::SecretDetected);
+                }
+                total = total
+                    .checked_add(bytes.len() as u64)
+                    .ok_or(HandoffError::LimitExceeded)?;
+                if total > policy.max_handoff_bytes {
+                    return Err(HandoffError::LimitExceeded);
+                }
+                let destination = temporary.join(&relative);
+                if let Some(parent) = destination.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                write_new_file(&destination, &bytes)?;
+                artifacts.push(HandoffArtifact {
+                    path: relative,
+                    size: bytes.len() as u64,
+                    sha256: format!("{:x}", Sha256::digest(&bytes)),
+                });
+            }
+            if Uuid::parse_str(&nonce).is_err() {
+                return Err(HandoffError::InvalidManifest);
+            }
+            let manifest = HandoffManifestV1 {
+                version: 1,
+                run_id: Uuid::parse_str(&identity.run_id)
+                    .map_err(|_| HandoffError::ForeignIdentity)?,
+                identity_sha256: identity_sha256(identity)?,
+                generation,
+                nonce,
+                frontier,
+                outcomes,
+                artifacts,
+            };
+            let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
+            if manifest_bytes.len() as u64 > policy.max_handoff_file_bytes
+                || total.saturating_add(manifest_bytes.len() as u64) > policy.max_handoff_bytes
+            {
+                return Err(HandoffError::LimitExceeded);
+            }
+            write_new_file(&temporary.join(MANIFEST_FILE), &manifest_bytes)?;
+            sync_directory(&temporary)?;
+            fs::rename(&temporary, output)?;
+            sync_directory(parent)?;
+            Ok(manifest)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_dir_all(&temporary);
+        }
+        result
+    }
+}
+
+fn sanitized_run_diagnostic(bytes: Vec<u8>) -> Result<Vec<u8>, HandoffError> {
+    let mut value: serde_json::Value = serde_json::from_slice(&bytes)?;
+    let object = value.as_object_mut().ok_or(HandoffError::InvalidManifest)?;
+    for private in [
+        "database_payloads",
+        "publication",
+        "publication_failure",
+        "runner_identity",
+    ] {
+        object.remove(private);
+    }
+    if let Some(artifacts) = object
+        .get_mut("artifacts")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        artifacts.retain(|path, _| validate_whitelisted_path(Path::new(path)).is_ok());
+    }
+    Ok(serde_json::to_vec_pretty(&value)?)
+}
+
+pub struct HandoffImporter;
+
+impl HandoffImporter {
+    pub fn inspect_manifest(
+        policy: &ContinuationPolicy,
+        root: &Path,
+    ) -> Result<HandoffManifestV1, HandoffError> {
+        policy.validate().map_err(|_| HandoffError::InvalidPolicy)?;
+        validate_import_root(policy, root)?;
+        reject_reparse_chain(root)?;
+        let root = root.canonicalize()?;
+        let bytes = read_pinned_file(&root.join(MANIFEST_FILE), policy.max_handoff_file_bytes)?;
+        let manifest: HandoffManifestV1 = serde_json::from_slice(&bytes)?;
+        if manifest.version != 1
+            || Uuid::parse_str(&manifest.nonce).is_err()
+            || manifest.artifacts.len() as u32 + 1 > policy.max_handoff_files
+        {
+            return Err(HandoffError::InvalidManifest);
+        }
+        Ok(manifest)
+    }
+
+    pub fn import(
+        policy: &ContinuationPolicy,
+        root: &Path,
+        expected: &RunIdentity,
+        plan: &Plan,
+    ) -> Result<ImportedHandoff, HandoffError> {
+        policy.validate().map_err(|_| HandoffError::InvalidPolicy)?;
+        validate_import_root(policy, root)?;
+        reject_reparse_chain(root)?;
+        let root = root.canonicalize()?;
+        let manifest_bytes =
+            read_pinned_file(&root.join(MANIFEST_FILE), policy.max_handoff_file_bytes)?;
+        let manifest: HandoffManifestV1 = serde_json::from_slice(&manifest_bytes)?;
+        if manifest.version != 1
+            || manifest.run_id.to_string() != expected.run_id
+            || manifest.identity_sha256 != identity_sha256(expected)?
+            || Uuid::parse_str(&manifest.nonce).is_err()
+            || plan.node(&manifest.frontier).is_none()
+            || manifest
+                .outcomes
+                .keys()
+                .any(|step| plan.node(step).is_none())
+        {
+            return Err(HandoffError::ForeignIdentity);
+        }
+        if manifest.artifacts.len() as u32 + 1 > policy.max_handoff_files {
+            return Err(HandoffError::LimitExceeded);
+        }
+        let mut declared = BTreeSet::from([PathBuf::from(MANIFEST_FILE)]);
+        let mut files = BTreeMap::new();
+        let mut total = manifest_bytes.len() as u64;
+        for artifact in &manifest.artifacts {
+            validate_whitelisted_path(&artifact.path)?;
+            if artifact.size > policy.max_handoff_file_bytes
+                || artifact.sha256.len() != 64
+                || !declared.insert(artifact.path.clone())
+            {
+                return Err(HandoffError::InvalidManifest);
+            }
+            let path = root.join(&artifact.path);
+            reject_reparse_chain(&path)?;
+            let bytes = read_pinned_file(&path, policy.max_handoff_file_bytes)?;
+            if bytes.len() as u64 != artifact.size
+                || format!("{:x}", Sha256::digest(&bytes)) != artifact.sha256.to_ascii_lowercase()
+            {
+                return Err(HandoffError::IntegrityMismatch);
+            }
+            total = total
+                .checked_add(artifact.size)
+                .ok_or(HandoffError::LimitExceeded)?;
+            if total > policy.max_handoff_bytes {
+                return Err(HandoffError::LimitExceeded);
+            }
+            files.insert(artifact.path.clone(), bytes);
+        }
+        let actual = list_regular_files(&root, policy.max_handoff_files)?;
+        if actual != declared {
+            return Err(HandoffError::UnexpectedPath);
+        }
+        Ok(ImportedHandoff { manifest, files })
+    }
+
+    pub fn import_and_claim(
+        policy: &ContinuationPolicy,
+        root: &Path,
+        expected: &RunIdentity,
+        plan: &Plan,
+        generations: &GenerationStore,
+        process_lease: std::time::Duration,
+    ) -> Result<(ImportedHandoff, GenerationLease), HandoffError> {
+        let imported = Self::import(policy, root, expected, plan)?;
+        let lease = generations
+            .claim(
+                imported.manifest.generation,
+                &imported.manifest.nonce,
+                process_lease,
+            )
+            .map_err(|_| HandoffError::GenerationClaim)?;
+        Ok((imported, lease))
+    }
+}
+
+pub struct ImportedHandoff {
+    manifest: HandoffManifestV1,
+    files: BTreeMap<PathBuf, Vec<u8>>,
+}
+
+impl ImportedHandoff {
+    pub fn manifest(&self) -> &HandoffManifestV1 {
+        &self.manifest
+    }
+
+    pub fn bytes(&self, path: impl AsRef<Path>) -> Option<&[u8]> {
+        self.files.get(path.as_ref()).map(Vec::as_slice)
+    }
+
+    pub fn paths(&self) -> impl Iterator<Item = &Path> {
+        self.files.keys().map(PathBuf::as_path)
+    }
+}
+
+fn identity_sha256(identity: &RunIdentity) -> Result<String, HandoffError> {
+    Ok(format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(identity)?)
+    ))
+}
+
+fn validate_output(policy: &ContinuationPolicy, output: &Path) -> Result<(), HandoffError> {
+    if output.exists() || !output.is_absolute() {
+        return Err(HandoffError::InvalidPath);
+    }
+    let parent = output.parent().ok_or(HandoffError::InvalidPath)?;
+    reject_reparse_chain(parent)?;
+    let parent = parent.canonicalize()?;
+    let approved = policy.ci_export_roots.iter().any(|root| {
+        reject_reparse_chain(root).is_ok()
+            && root
+                .canonicalize()
+                .is_ok_and(|root| parent.starts_with(root))
+    });
+    if !approved {
+        return Err(HandoffError::InvalidPath);
+    }
+    Ok(())
+}
+
+fn validate_import_root(policy: &ContinuationPolicy, root: &Path) -> Result<(), HandoffError> {
+    if !root.is_absolute() {
+        return Err(HandoffError::InvalidPath);
+    }
+    let parent = root.parent().ok_or(HandoffError::InvalidPath)?;
+    reject_reparse_chain(parent)?;
+    let parent = parent.canonicalize()?;
+    if !policy.ci_export_roots.iter().any(|approved| {
+        reject_reparse_chain(approved).is_ok()
+            && approved
+                .canonicalize()
+                .is_ok_and(|approved| parent.starts_with(approved))
+    }) {
+        return Err(HandoffError::InvalidPath);
+    }
+    Ok(())
+}
+
+fn validate_whitelisted_path(path: &Path) -> Result<(), HandoffError> {
+    let path = safe_relative(path)?;
+    let text = path.to_string_lossy().replace('\\', "/");
+    let fixed = FIXED_FILES.contains(&text.as_str());
+    let portable = text.starts_with("results/tests/yaxunit/")
+        || text.starts_with("results/tests/va/")
+        || text.starts_with("results/publications/report.publish/")
+        || (text.starts_with("results/publications/release.publish/") && text.ends_with(".json"));
+    if !fixed && !portable
+        || text.ends_with(".zip")
+        || text.ends_with(".cf")
+        || text.ends_with(".dt")
+        || text.ends_with(".1CD")
+        || text.contains("/.git/")
+    {
+        return Err(HandoffError::ForbiddenPath);
+    }
+    Ok(())
+}
+
+fn safe_relative(path: &Path) -> Result<&Path, HandoffError> {
+    if path.as_os_str().is_empty()
+        || path.is_absolute()
+        || path
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        Err(HandoffError::InvalidPath)
+    } else {
+        Ok(path)
+    }
+}
+
+fn read_source_file(
+    source_root: &Path,
+    relative: &Path,
+    limit: u64,
+) -> Result<Vec<u8>, HandoffError> {
+    safe_relative(relative)?;
+    let path = source_root.join(relative);
+    reject_reparse_chain(&path)?;
+    let canonical = path.canonicalize()?;
+    if !canonical.starts_with(source_root) {
+        return Err(HandoffError::InvalidPath);
+    }
+    read_pinned_file(&path, limit)
+}
+
+fn read_pinned_file(path: &Path, limit: u64) -> Result<Vec<u8>, HandoffError> {
+    let mut file = open_nofollow(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > limit {
+        return Err(HandoffError::LimitExceeded);
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    Read::by_ref(&mut file)
+        .take(limit + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(HandoffError::LimitExceeded);
+    }
+    Ok(bytes)
+}
+
+fn open_nofollow(path: &Path) -> Result<File, HandoffError> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    Ok(options.open(path)?)
+}
+
+fn write_new_file(path: &Path, bytes: &[u8]) -> Result<(), HandoffError> {
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn list_regular_files(root: &Path, limit: u32) -> Result<BTreeSet<PathBuf>, HandoffError> {
+    let mut pending = vec![PathBuf::new()];
+    let mut files = BTreeSet::new();
+    while let Some(relative) = pending.pop() {
+        for entry in fs::read_dir(root.join(&relative))? {
+            let entry = entry?;
+            let child = relative.join(entry.file_name());
+            let metadata = fs::symlink_metadata(entry.path())?;
+            if metadata.file_type().is_symlink() || windows_reparse(&metadata) {
+                return Err(HandoffError::ReparsePoint);
+            }
+            if metadata.is_dir() {
+                pending.push(child);
+            } else if metadata.is_file() {
+                files.insert(child);
+                if files.len() as u32 > limit {
+                    return Err(HandoffError::LimitExceeded);
+                }
+            } else {
+                return Err(HandoffError::UnexpectedPath);
+            }
+        }
+    }
+    Ok(files)
+}
+
+fn reject_reparse_chain(path: &Path) -> Result<(), HandoffError> {
+    if !path.is_absolute() {
+        return Err(HandoffError::InvalidPath);
+    }
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        current.push(component);
+        if current.parent().is_none() {
+            continue;
+        }
+        let metadata = fs::symlink_metadata(&current)?;
+        if metadata.file_type().is_symlink() || windows_reparse(&metadata) {
+            return Err(HandoffError::ReparsePoint);
+        }
+    }
+    Ok(())
+}
+
+fn sync_directory(path: &Path) -> Result<(), HandoffError> {
+    #[cfg(not(windows))]
+    File::open(path)?.sync_all()?;
+    #[cfg(windows)]
+    let _ = path;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn windows_reparse(metadata: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn windows_reparse(_: &fs::Metadata) -> bool {
+    false
+}
+
+#[derive(Debug, Error)]
+pub enum HandoffError {
+    #[error("invalid handoff host policy")]
+    InvalidPolicy,
+    #[error("invalid handoff path")]
+    InvalidPath,
+    #[error("handoff path is not in the exact whitelist")]
+    ForbiddenPath,
+    #[error("handoff contains an unexpected path")]
+    UnexpectedPath,
+    #[error("handoff contains a symlink, junction or reparse point")]
+    ReparsePoint,
+    #[error("handoff exceeds a protocol or policy limit")]
+    LimitExceeded,
+    #[error("handoff identity, run or frontier is foreign")]
+    ForeignIdentity,
+    #[error("handoff manifest is invalid")]
+    InvalidManifest,
+    #[error("handoff file integrity mismatch")]
+    IntegrityMismatch,
+    #[error("handoff contains a configured secret value")]
+    SecretDetected,
+    #[error("handoff generation is stale, replayed or concurrently claimed")]
+    GenerationClaim,
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+}

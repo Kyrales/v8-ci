@@ -9,8 +9,69 @@ use tempfile::tempdir;
 use v8_ci::domain::{AppExitCode, ReasonCode, StateReason, StepId, StepState, aggregate_exit};
 
 use v8_ci::run_store::{
-    ArtifactDestination, DatabasePayloadKind, RunLease, RunStore, RunStoreError,
+    ArtifactDestination, DatabasePayloadKind, ExternalPublicationIntent, RunLease, RunStore,
+    RunStoreError,
 };
+
+#[test]
+fn external_publication_intent_is_durable_and_exactly_idempotent() {
+    let temp = tempdir().expect("temp dir");
+    let mut store = create_store(temp.path()).expect("store");
+    let intent = ExternalPublicationIntent {
+        provider: "gitflic".into(),
+        operation_id: "snapshot-0123456789ab".into(),
+        request_sha256: "a".repeat(64),
+    };
+    store.begin_external_publication(intent.clone()).unwrap();
+    store.begin_external_publication(intent.clone()).unwrap();
+    assert_eq!(store.external_publication(), Some(&intent));
+    assert!(
+        store
+            .begin_external_publication(ExternalPublicationIntent {
+                operation_id: "snapshot-foreign".into(),
+                ..intent
+            })
+            .is_err()
+    );
+    let json = run_json(&store);
+    assert_eq!(json["external_publication"]["provider"], "gitflic");
+    store.clear_external_publication().unwrap();
+    assert!(store.external_publication().is_none());
+}
+
+#[test]
+fn cumulative_outcome_is_monotonic_across_segments() {
+    let temp = tempdir().expect("temp dir");
+    let mut store = create_store(temp.path()).expect("store");
+    assert_eq!(
+        store.record_cumulative_outcome(AppExitCode::Test).unwrap(),
+        AppExitCode::Test
+    );
+    assert_eq!(
+        store
+            .record_cumulative_outcome(AppExitCode::Success)
+            .unwrap(),
+        AppExitCode::Test
+    );
+    assert_eq!(
+        store.record_cumulative_outcome(AppExitCode::Infra).unwrap(),
+        AppExitCode::Infra
+    );
+    assert_eq!(store.cumulative_outcome(), AppExitCode::Infra);
+    assert_eq!(run_json(&store)["cumulative_exit"], "infra");
+}
+
+#[test]
+fn cleanup_refuses_to_bypass_a_pending_server_session_barrier() {
+    let temp = tempdir().expect("temp dir");
+    let mut store = create_store(temp.path()).expect("store");
+    let destination = store.root().join("staging/cf/server.cf");
+    store
+        .begin_server_barrier("Srvr=host;Ref=ci_prepare", &destination)
+        .unwrap();
+
+    assert!(store.cleanup_infobases().is_err());
+}
 use v8_ci::{
     config::{
         EnvError, EnvSource, ExecSpec, HostPolicy, PipelineConfig, RedactionSet, SecretString,
@@ -99,6 +160,24 @@ fn rewrites_existing_run_json_with_monotonic_versions() {
             .filter_map(Result::ok)
             .any(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
     );
+}
+
+#[test]
+fn journal_recovery_requeues_only_the_interrupted_running_step() {
+    let temp = tempdir().expect("temp dir");
+    let mut store = create_store(temp.path()).expect("create store");
+    let plan = Planner::build(&resolved_config(), "ci").expect("plan");
+    store.write_plan(&plan).expect("write plan");
+    let prepare = StepId::new("v8.prepare");
+    store.transition(&prepare, StepState::Ready).unwrap();
+    store.transition(&prepare, StepState::Running).unwrap();
+
+    assert_eq!(
+        store.recover_interrupted_steps().unwrap(),
+        vec![prepare.clone()]
+    );
+    assert_eq!(store.state_snapshot()[&prepare], StepState::Ready);
+    assert!(store.recover_interrupted_steps().unwrap().is_empty());
 }
 
 #[test]
@@ -319,6 +398,29 @@ fn active_lease_blocks_reconciliation_and_retention_survives_abandonment() {
     let report = RunStore::reconcile(temp.path()).expect("abandoned reconcile");
     assert_eq!(report.cleaned, 0);
     assert!(payload.exists());
+}
+
+#[test]
+fn exact_manual_cleanup_reopens_only_a_terminal_retained_run_and_keeps_results() {
+    let temp = tempdir().expect("temp dir");
+    let mut store = create_store(temp.path()).expect("create store");
+    let payload = store.root().join("prepared/prepared.dt");
+    let result = store.root().join("results/release.cf");
+    write_file(&payload, b"database");
+    write_file(&result, b"release");
+    store
+        .register_infobase(DatabasePayloadKind::PreparedDump, &payload)
+        .unwrap();
+    store
+        .finish_with_retention(AppExitCode::Test, true)
+        .unwrap();
+    assert_eq!(store.cleanup_retained_run().unwrap(), AppExitCode::Test);
+    assert!(!payload.exists());
+    assert!(result.exists());
+    assert!(
+        store.cleanup_retained_run().is_err(),
+        "manual cleanup cannot reopen a non-retained run"
+    );
 }
 
 #[test]

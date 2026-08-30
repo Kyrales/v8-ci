@@ -3,6 +3,7 @@ use crate::config::{
     ResolvedConfig, RuntimeProbe, RuntimeVersion, SecretString, SeedLocator, ServerInfobaseConfig,
     StepKind,
 };
+use crate::continuation::ReservationResource;
 use crate::domain::{PlanNode, StepPayload};
 use crate::executor::{ExecutionId, ExecutorCommand, ExecutorContext};
 use crate::infobase::bsp::{SourceFormat, SourceSet};
@@ -15,22 +16,30 @@ use crate::infobase::{InfobaseProvider, PreparedInfobase, StagedInfobase};
 use crate::integrations::allure::AllurePublisher;
 use crate::integrations::gitflic::GitFlicPublisher;
 use crate::integrations::telegram::{TelegramNotifier, build_diagnostics_archive};
-use crate::integrations::{NotificationOutcome, ReleasePublication, ReportPublication};
+use crate::integrations::{
+    NotificationOutcome, NotificationState, NotificationStep, ReleasePublication, ReportPublication,
+};
 use crate::integrations::{NotificationRequest, ReleaseRequest, ReportRequest};
 use crate::process::{ProcessError, ProcessSensitivity, ProcessStatus, resolve_executable};
-use crate::run_store::{ArtifactDestination, ArtifactMetadata, DatabasePayloadKind, RunStore};
+use crate::run_store::{
+    ArtifactDestination, ArtifactMetadata, DatabasePayloadKind, ExternalPublicationIntent, RunStore,
+};
 use crate::runner::{
     AssignedCredentials, AssignedDbms, AssignedInfobase, CommandOutcome, EffectiveConfigBuilder,
     RunnerClient,
 };
 use crate::scheduler::{FailureReason, StepExecutionOutcome, StoreStepExecutor};
 use crate::steps::exec::ExecStep;
-use crate::steps::make_cf::{CfArtifact, CfBuilder, MakeCfStep, ProjectMatrix};
+use crate::steps::make_cf::{
+    CfArtifact, CfBuilder, MakeCfStep, ProjectMatrix, ReleaseArchive, publish_release_archive,
+    release_archive_name_for_ref,
+};
 use crate::steps::prepare::{PrepareError, PrepareOperations, PrepareRequest, PrepareStep};
 use crate::steps::publish::{PublishExecution, PublishInput, PublishStep};
 use crate::steps::test::{TestRequest, TestStep, TestStepExecutor};
 use async_trait::async_trait;
 use camino::Utf8PathBuf;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -49,6 +58,7 @@ pub(crate) struct PipelineStepExecutor<'config, 'executor, 'context> {
     attempts: BTreeMap<String, u32>,
     test_artifacts: Vec<ArtifactMetadata>,
     cf_artifact: Option<CfArtifact>,
+    release_archive: Option<ReleaseArchive>,
     progress_message: Option<String>,
 }
 
@@ -111,8 +121,49 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             attempts: BTreeMap::new(),
             test_artifacts: Vec::new(),
             cf_artifact: None,
+            release_archive: None,
             progress_message: None,
         })
+    }
+
+    pub(crate) fn new_continuation(
+        config: &'config ResolvedConfig,
+        executor: &'executor ExecutorContext<'context>,
+        run_id: String,
+        store: &RunStore,
+    ) -> Result<Self, CompositionError> {
+        let mut value = Self::new(config, executor, run_id)?;
+        value.test_artifacts = store.artifact_metadata_with_prefix("steps/v8-test-");
+        value.cf_artifact = store
+            .artifact_metadata("results/release.cf")
+            .map(|metadata| CfArtifact { metadata });
+        value.release_archive = store
+            .artifact_metadata_with_prefix("results/")
+            .into_iter()
+            .find(|metadata| metadata.relative_path.ends_with(".cf.zip"))
+            .map(|metadata| ReleaseArchive {
+                display_name: Path::new(&metadata.relative_path)
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                metadata,
+            });
+        value.prepared = value
+            .provider
+            .hydrate_prepared(store)
+            .map_err(|error| CompositionError::Server(error.to_string()))?;
+        Ok(value)
+    }
+
+    pub(crate) async fn reconcile_cleanup_external_state(
+        &mut self,
+        store: &mut RunStore,
+    ) -> Result<(), CompositionError> {
+        self.provider
+            .reconcile_external_state(store)
+            .await
+            .map_err(|error| CompositionError::Server(error.to_string()))
     }
 
     async fn prepare(
@@ -121,6 +172,26 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         timeout: Duration,
         cancellation: CancellationToken,
     ) -> StepExecutionOutcome {
+        let mut server_mutation = false;
+        if let InfobaseConfig::Server(server) = &self.config.infobase
+            && store.identity().is_some()
+        {
+            let resource = ReservationResource::Server {
+                cluster_id: format!(
+                    "{:x}",
+                    Sha256::digest(server.server.to_ascii_lowercase().as_bytes())
+                ),
+                reference: server.databases.prepare.clone(),
+            };
+            let profile = self.config.selected_profile.as_deref().unwrap_or("server");
+            if let Err(error) = store.claim_reservation(profile, resource) {
+                return StepExecutionOutcome::infra("prepare.reservation", error.to_string());
+            }
+            if let Err(error) = store.begin_reservation_mutation("server-prepare") {
+                return StepExecutionOutcome::infra("prepare.reservation", error.to_string());
+            }
+            server_mutation = true;
+        }
         let root = store.root().join("steps/v8-prepare");
         if let Err(error) = std::fs::create_dir_all(&root) {
             return infra(&self.config.redactions, "prepare.root", error);
@@ -164,11 +235,33 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             use_hw_licenses: self.config.prepare.migration.use_hw_licenses,
             after: self.config.prepare.after.clone(),
         };
-        match PrepareStep::new(&*self.provider, &operations)
+        let result = PrepareStep::new(&*self.provider, &operations)
             .execute(store, &request, cancellation)
-            .await
+            .await;
+        if server_mutation
+            && result.is_ok()
+            && let Err(error) = store.complete_reservation_mutation()
         {
+            return StepExecutionOutcome::infra("prepare.reservation", error.to_string());
+        }
+        match result {
             Ok(prepared) => {
+                if matches!(prepared, PreparedInfobase::File(_))
+                    && let Some(run_id) = store.identity().map(|identity| identity.run_id.clone())
+                {
+                    let profile = self.config.selected_profile.as_deref().unwrap_or("file");
+                    if let Err(error) = store.claim_reservation(
+                        profile,
+                        ReservationResource::File {
+                            resource_id: format!("{run_id}-prepared"),
+                        },
+                    ) {
+                        return StepExecutionOutcome::infra(
+                            "prepare.reservation",
+                            error.to_string(),
+                        );
+                    }
+                }
                 self.prepared = Some(prepared);
                 StepExecutionOutcome::Succeeded
             }
@@ -185,6 +278,9 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         timeout: Duration,
         cancellation: CancellationToken,
     ) -> StepExecutionOutcome {
+        if let Err(error) = store.verify_reservation() {
+            return StepExecutionOutcome::infra("test.reservation", error.to_string());
+        }
         let Some(prepared) = self.prepared.as_ref() else {
             return StepExecutionOutcome::infra(
                 "test.precondition",
@@ -221,6 +317,20 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         self.progress_message = result
             .summary
             .map(|summary| format!("Test summary: {id}; {summary}"));
+        if let Some(summary) = result.summary
+            && let Err(error) = store.record_test_statistics(
+                id,
+                crate::run_store::TestStatistics {
+                    total: summary.total,
+                    passed: summary.passed,
+                    failed: summary.failed,
+                    skipped: summary.skipped,
+                    errors: summary.errors,
+                },
+            )
+        {
+            return infra(&self.config.redactions, "test.statistics", error);
+        }
         self.test_artifacts.extend(result.artifacts.iter().cloned());
         if let Some(materialized) = result.materialized {
             self.materialized.push(materialized);
@@ -237,6 +347,57 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         timeout: Duration,
         cancellation: CancellationToken,
     ) -> StepExecutionOutcome {
+        if let Err(error) = store.verify_reservation() {
+            return StepExecutionOutcome::infra("make-cf.reservation", error.to_string());
+        }
+        if let Some(prepared @ PreparedInfobase::Server(_)) = self.prepared.as_ref() {
+            let staged = store
+                .root()
+                .join("staging/cf")
+                .join(uuid::Uuid::new_v4().to_string())
+                .join("release.cf");
+            if let Err(error) = self
+                .provider
+                .export_prepared_cf(store, prepared, &staged, cancellation)
+                .await
+            {
+                return infra(&self.config.redactions, "make-cf.server-export", error);
+            }
+            let destination = match ArtifactDestination::new("results/release.cf") {
+                Ok(destination) => destination,
+                Err(error) => return infra(&self.config.redactions, "make-cf.destination", error),
+            };
+            let metadata = match store.publish_artifact(&staged, &destination) {
+                Ok(metadata) => metadata,
+                Err(error) => return infra(&self.config.redactions, "make-cf.publish", error),
+            };
+            return self.complete_release_archive(store, CfArtifact { metadata });
+        }
+        if let Some(PreparedInfobase::File(file)) = self.prepared.as_ref() {
+            let configured = std::env::var_os("V8_CI_IBCMD")
+                .or_else(|| std::env::var_os("V8_CI_RUNNER"))
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("ibcmd"));
+            let ibcmd = match self.config.executor {
+                ExecutorConfig::Local(_) => {
+                    match resolve_host_executable("V8_CI_IBCMD", configured) {
+                        Ok(executable) => executable,
+                        Err(error) => {
+                            return infra(&self.config.redactions, "make-cf.executable", error);
+                        }
+                    }
+                }
+                ExecutorConfig::Docker(_) => configured,
+            };
+            let result = MakeCfStep::new(self.executor, ibcmd, self.config.redactions.clone())
+                .with_timeout(timeout)
+                .execute_prepared_file(store, file.database(), cancellation)
+                .await;
+            return match result {
+                Ok(artifact) => self.complete_release_archive(store, artifact),
+                Err(error) => infra(&self.config.redactions, "make-cf.failed", error),
+            };
+        }
         let step_root = store.root().join("steps/v8-make-cf");
         let infobase = step_root.join("infobase");
         let database = infobase.join("1Cv8.1CD");
@@ -292,11 +453,54 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             .execute(store, matrix, &database, config, cancellation)
             .await
         {
-            Ok(artifact) => {
+            Ok(artifact) => self.complete_release_archive(store, artifact),
+            Err(error) => infra(&self.config.redactions, "make-cf.failed", error),
+        }
+    }
+
+    fn complete_release_archive(
+        &mut self,
+        store: &mut RunStore,
+        artifact: CfArtifact,
+    ) -> StepExecutionOutcome {
+        let context = match store.ci_context() {
+            Ok(context) => context,
+            Err(error) => return infra(&self.config.redactions, "make-cf.context", error),
+        };
+        let project = context
+            .as_ref()
+            .and_then(|context| context.project.as_str().rsplit('/').next())
+            .or_else(|| {
+                self.config
+                    .project
+                    .parent()
+                    .and_then(Path::file_name)
+                    .and_then(|value| value.to_str())
+            })
+            .unwrap_or("project");
+        let (kind, name) = context
+            .as_ref()
+            .map(|context| (context.ref_kind, context.ref_name.clone()))
+            .unwrap_or_else(|| {
+                std::env::var("CI_COMMIT_TAG")
+                    .ok()
+                    .filter(|value| !value.is_empty())
+                    .map_or(
+                        (crate::ci_context::RefKind::Branch, "local".to_owned()),
+                        |tag| (crate::ci_context::RefKind::Tag, tag),
+                    )
+            });
+        let display_name = match release_archive_name_for_ref(project, kind, &name) {
+            Ok(name) => name,
+            Err(error) => return infra(&self.config.redactions, "make-cf.archive", error),
+        };
+        match publish_release_archive(store, &artifact, display_name) {
+            Ok(archive) => {
                 self.cf_artifact = Some(artifact);
+                self.release_archive = Some(archive);
                 StepExecutionOutcome::Succeeded
             }
-            Err(error) => infra(&self.config.redactions, "make-cf.failed", error),
+            Err(error) => infra(&self.config.redactions, "make-cf.archive", error),
         }
     }
 
@@ -366,17 +570,29 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                 &self.config.redactions,
             );
         };
-        let Some(artifact) = self.cf_artifact.as_ref() else {
+        let Some(artifact) = self.release_archive.as_ref() else {
             return StepExecutionOutcome::infra(
                 "release.artifact",
                 "release CF artifact is unavailable",
             );
         };
-        let tag = match std::env::var("V8_CI_RELEASE_TAG")
-            .or_else(|_| std::env::var("CI_COMMIT_TAG"))
-        {
-            Ok(tag) if !tag.trim().is_empty() => tag,
-            _ => return StepExecutionOutcome::infra("release.tag", "release tag is unavailable"),
+        let context = match store.ci_context() {
+            Ok(Some(context)) => context,
+            Ok(None) if config.publish_mode != crate::config::PublishMode::Live => {
+                match local_publication_context(config, store) {
+                    Ok(context) => context,
+                    Err(error) => {
+                        return infra(&self.config.redactions, "release.context", error);
+                    }
+                }
+            }
+            Ok(None) => {
+                return StepExecutionOutcome::infra(
+                    "release.context",
+                    "normalized CI context is unavailable",
+                );
+            }
+            Err(error) => return infra(&self.config.redactions, "release.context", error),
         };
         let publisher = match GitFlicPublisher::new(
             config.api_url.clone(),
@@ -384,16 +600,56 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             config.token.expose_secret().to_owned(),
             config.connect_timeout,
         ) {
-            Ok(publisher) => publisher,
+            Ok(publisher) => publisher.with_snapshot_retention(config.snapshot_retention),
             Err(error) => return infra(&self.config.redactions, "release.configure", error),
         };
-        let request = ReleaseRequest {
-            run_root: store.root().to_path_buf(),
-            artifact_path: store.root().join(&artifact.metadata.relative_path),
-            artifact: artifact.metadata.clone(),
-            tag: tag.clone(),
-            title: tag,
+        let artifact_path = match store.registered_artifact_path(&artifact.metadata.relative_path) {
+            Ok(Some(path)) => path,
+            Ok(None) => {
+                return StepExecutionOutcome::infra(
+                    "release.artifact",
+                    "registered release archive is unavailable",
+                );
+            }
+            Err(error) => return infra(&self.config.redactions, "release.artifact", error),
         };
+        let bytes = match std::fs::read(artifact_path) {
+            Ok(bytes) => bytes,
+            Err(error) => return infra(&self.config.redactions, "release.artifact", error),
+        };
+        let request = ReleaseRequest {
+            archive: artifact.clone(),
+            title: context.ref_name.clone(),
+            context: context.clone(),
+            bytes,
+        };
+        if config.publish_mode == crate::config::PublishMode::Live {
+            let operation_id = match context.ref_kind {
+                crate::ci_context::RefKind::Branch => format!(
+                    "snapshot-{}",
+                    context.commit_sha.get(..12).unwrap_or(&context.commit_sha)
+                ),
+                crate::ci_context::RefKind::Tag => context.ref_name.clone(),
+            };
+            let request_sha256 = format!(
+                "{:x}",
+                Sha256::digest(
+                    serde_json::to_vec(&serde_json::json!({
+                        "operation_id": &operation_id,
+                        "commit_id": &context.commit_sha,
+                        "archive": artifact,
+                    }))
+                    .unwrap_or_default()
+                )
+            );
+            if let Err(error) = store.begin_external_publication(ExternalPublicationIntent {
+                provider: "gitflic".into(),
+                operation_id,
+                request_sha256,
+            }) {
+                return infra(&self.config.redactions, "release.intent", error);
+            }
+        }
         let execution = PublishStep::Release(Box::new(publisher))
             .execute(
                 PublishInput::Release {
@@ -405,6 +661,17 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                 tokio::time::Instant::now() + config.request_timeout,
             )
             .await;
+        if config.publish_mode == crate::config::PublishMode::Live
+            && matches!(
+                execution.publication,
+                Some(crate::steps::publish::PublishOutcome::Release(
+                    ReleasePublication::Published { .. }
+                ))
+            )
+            && let Err(error) = store.clear_external_publication()
+        {
+            return infra(&self.config.redactions, "release.intent", error);
+        }
         finish_publication(
             store,
             "release.publish",
@@ -452,6 +719,47 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         if let Err(error) = std::fs::create_dir_all(&notification_root) {
             return infra(&self.config.redactions, "notification.archive", error);
         }
+        let state = NotificationState {
+            title: self.config.notification.title.clone(),
+            locale: self.config.notification.locale.clone(),
+            timezone: self.config.notification.timezone.clone(),
+            context: match store.ci_context() {
+                Ok(context) => context,
+                Err(error) => return infra(&self.config.redactions, "notify.context", error),
+            },
+            started_unix_ms: store.notification_started_unix_ms(),
+            duration_ms: store.notification_duration_ms(),
+            steps: store
+                .notification_steps()
+                .into_iter()
+                .map(|(id, state, duration_ms, statistics)| NotificationStep {
+                    id,
+                    state,
+                    duration_ms,
+                    statistics,
+                })
+                .collect(),
+            archive: self.release_archive.clone(),
+        };
+        if config.publish_mode == crate::config::PublishMode::Live {
+            let operation_id = store
+                .root()
+                .file_name()
+                .and_then(|value| value.to_str())
+                .unwrap_or("run")
+                .to_owned();
+            let request_sha256 = format!(
+                "{:x}",
+                Sha256::digest(crate::integrations::telegram::render_notification(&state))
+            );
+            if let Err(error) = store.begin_notification_intent(ExternalPublicationIntent {
+                provider: "telegram".into(),
+                operation_id,
+                request_sha256,
+            }) {
+                return infra(&self.config.redactions, "notify.intent", error);
+            }
+        }
         let diagnostics_archive = notification_root.join("diagnostics.zip");
         if let Err(error) = build_diagnostics_archive(
             &diagnostics_archive,
@@ -464,6 +772,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             .execute(
                 PublishInput::Notify(NotificationRequest {
                     summary: store.notification_summary(),
+                    state: Some(state),
                     report_html,
                     diagnostics_archive: Some(diagnostics_archive),
                 }),
@@ -472,7 +781,28 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                 tokio::time::Instant::now() + config.request_timeout,
             )
             .await;
+        if config.publish_mode == crate::config::PublishMode::Live
+            && matches!(
+                execution.publication.as_ref(),
+                Some(crate::steps::publish::PublishOutcome::Notify(outcome))
+                    if notification_intent_completed(outcome)
+            )
+            && let Err(error) = store.clear_notification_intent()
+        {
+            return infra(&self.config.redactions, "notify.intent", error);
+        }
         finish_publication(store, "notify.send", &execution, &self.config.redactions)
+    }
+
+    async fn cleanup(&mut self, store: &mut RunStore) -> StepExecutionOutcome {
+        if let Err(error) = self.provider.reconcile_external_state(store).await {
+            return infra(&self.config.redactions, "cleanup.external-state", error);
+        }
+        if self.config.cleanup.enabled {
+            crate::steps::cleanup::execute(store)
+        } else {
+            crate::steps::cleanup::retain(store)
+        }
     }
 }
 
@@ -487,6 +817,17 @@ impl StoreStepExecutor for PipelineStepExecutor<'_, '_, '_> {
         self.progress_message = None;
         if cancellation.is_cancelled() {
             return StepExecutionOutcome::Cancelled;
+        }
+        if !crate::domain::continuation_allows(
+            node.id().as_str(),
+            store.state_snapshot().into_values(),
+        ) {
+            return StepExecutionOutcome::Skipped {
+                cause: crate::domain::StateReason::new(
+                    crate::domain::ReasonCode::Policy,
+                    "ambiguous infrastructure outcome permits only diagnostic notification and cleanup",
+                ),
+            };
         }
         match node.payload() {
             StepPayload::Exec(spec) => {
@@ -539,6 +880,7 @@ impl StoreStepExecutor for PipelineStepExecutor<'_, '_, '_> {
                 }
                 StepKind::ReleasePublish => self.release(store, cancellation).await,
                 StepKind::NotifySend => self.notify(store, cancellation).await,
+                StepKind::Cleanup => self.cleanup(store).await,
             },
         }
     }
@@ -831,6 +1173,40 @@ fn project_root(config: &ResolvedConfig) -> PathBuf {
         .to_path_buf()
 }
 
+fn local_publication_context(
+    config: &crate::config::GitFlicConfig,
+    store: &RunStore,
+) -> Result<crate::ci_context::CiContext, String> {
+    let (namespace, project) = config
+        .project
+        .split_once('/')
+        .ok_or_else(|| "GitFlic project must be owner/project".to_owned())?;
+    let project = crate::ci_context::ProjectIdentity::new(
+        &config.api_url.origin().ascii_serialization(),
+        namespace,
+        project,
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(crate::ci_context::CiContext {
+        provider: crate::ci_context::CiProvider::Gitflic,
+        project,
+        pipeline_id: store
+            .root()
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or("local")
+            .to_owned(),
+        pipeline_number: None,
+        logical_job_name: None,
+        commit_sha: "0".repeat(40),
+        ref_name: "local".into(),
+        ref_kind: crate::ci_context::RefKind::Branch,
+        source: Some("local".into()),
+        actor: None,
+        pipeline_url: None,
+    })
+}
+
 fn source_format(config: &ResolvedConfig) -> SourceFormat {
     let root = project_root(config);
     if root.join("Configuration.xml").is_file() || root.join("CommonModules").is_dir() {
@@ -892,6 +1268,15 @@ fn map_command<E: std::fmt::Display>(
         Err(error) => infra(redactions, code, error),
         Ok(CommandOutcome::Cancelled) => StepExecutionOutcome::Cancelled,
     }
+}
+
+fn notification_intent_completed(outcome: &NotificationOutcome) -> bool {
+    matches!(
+        outcome,
+        NotificationOutcome::Sent
+            | NotificationOutcome::Rejected { .. }
+            | NotificationOutcome::Oversized
+    )
 }
 
 fn infra(
@@ -1667,6 +2052,42 @@ impl ServerOperations for RuntimeServerOperations<'_, '_> {
             .await
             .map(|_| ())
     }
+
+    async fn export_cf(
+        &self,
+        reference: &str,
+        destination: &Path,
+        cancellation: CancellationToken,
+    ) -> Result<(), ServerOperationError> {
+        let destination =
+            self.executor
+                .map_path(destination)
+                .map_err(|error| ServerOperationError::Failed {
+                    message: error.to_string(),
+                })?;
+        let mut args = vec![
+            "DESIGNER".into(),
+            "/S".into(),
+            self.designer_target(reference)?,
+        ];
+        self.append_infobase_credentials(&mut args);
+        self.append_permission_code(&mut args);
+        args.extend([
+            "/DumpCfg".into(),
+            destination.as_str().into(),
+            "/DisableStartupMessages".into(),
+            "/DisableStartupDialogs".into(),
+        ]);
+        self.append_designer_output(&mut args);
+        self.command(
+            "server-export-cf",
+            self.designer.clone(),
+            args,
+            cancellation,
+        )
+        .await
+        .map(|_| ())
+    }
 }
 
 fn host_name() -> String {
@@ -1802,6 +2223,17 @@ mod tests {
     }
 
     #[test]
+    fn ambiguous_notification_outcomes_keep_the_durable_intent() {
+        assert!(notification_intent_completed(&NotificationOutcome::Sent));
+        for outcome in [
+            NotificationOutcome::Deadline,
+            NotificationOutcome::Cancelled,
+        ] {
+            assert!(!notification_intent_completed(&outcome));
+        }
+    }
+
+    #[test]
     fn publication_persistence_hashes_live_shaped_typed_results() {
         let temp = tempfile::tempdir().unwrap();
         let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
@@ -1823,6 +2255,7 @@ mod tests {
                 crate::steps::publish::PublishOutcome::Release(ReleasePublication::Published {
                     release_id: "release-1".into(),
                     uploaded: true,
+                    retention: Default::default(),
                 }),
             ),
             (

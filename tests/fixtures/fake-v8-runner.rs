@@ -48,6 +48,14 @@ fn main() {
             .expect("initialize infobase");
         return;
     }
+    if args.get(0..3) == Some(&["infobase".into(), "config".into(), "save".into()]) {
+        let output = args.last().expect("ibcmd output");
+        if let Some(parent) = std::path::Path::new(output).parent() {
+            std::fs::create_dir_all(parent).expect("ibcmd output parent");
+        }
+        std::fs::write(output, b"configuration").expect("ibcmd output");
+        return;
+    }
     if args.iter().any(|arg| arg == "build") {
         if SCENARIO == "summary-failure" {
             if let Some(position) = args.iter().position(|arg| arg == "--config") {

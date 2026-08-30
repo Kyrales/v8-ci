@@ -47,9 +47,15 @@ impl EnvSource for EmptyEnv {
     }
 }
 
+#[derive(Clone)]
+pub enum RawConfig {
+    V1(RawConfigV1),
+    V2(RawConfigV2),
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct RawConfig {
+pub struct RawConfigV1 {
     pub version: u8,
     #[serde(default)]
     pub project: Option<String>,
@@ -78,6 +84,167 @@ pub struct RawConfig {
     pub(crate) env: Box<dyn EnvSource>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawConfigV2 {
+    pub version: u8,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub default_profile: Option<String>,
+    #[serde(default)]
+    pub default_pipeline: Option<String>,
+    #[serde(default)]
+    pub executor: Option<RawExecutorConfig>,
+    #[serde(default)]
+    pub infobase: Option<RawInfobaseConfig>,
+    #[serde(default)]
+    pub profiles: BTreeMap<String, RawProfileConfig>,
+    #[serde(default)]
+    pub prepare: RawPrepareConfig,
+    pub pipelines: BTreeMap<String, Vec<RawStepSpec>>,
+    #[serde(default)]
+    pub report: RawReportConfig,
+    #[serde(default)]
+    pub release: RawReleaseConfig,
+    #[serde(default)]
+    pub notify: RawNotifyConfig,
+    #[serde(default)]
+    pub cleanup: RawCleanupConfig,
+    #[serde(skip, default)]
+    pub(crate) source_dir: PathBuf,
+    #[serde(skip, default = "empty_env")]
+    pub(crate) env: Box<dyn EnvSource>,
+}
+
+#[derive(Deserialize)]
+struct RawVersion {
+    version: u8,
+}
+
+impl<'de> Deserialize<'de> for RawConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        use serde::de::Error as _;
+
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let version = serde_json::from_value::<RawVersion>(value.clone())
+            .map_err(D::Error::custom)?
+            .version;
+        match version {
+            1 => serde_json::from_value(value)
+                .map(Self::V1)
+                .map_err(D::Error::custom),
+            2 => serde_json::from_value(value)
+                .map(Self::V2)
+                .map_err(D::Error::custom),
+            _ => Err(D::Error::custom(format!(
+                "unsupported configuration version {version}"
+            ))),
+        }
+    }
+}
+
+impl Serialize for RawConfig {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match self {
+            Self::V1(config) => config.serialize(serializer),
+            Self::V2(config) => config.serialize(serializer),
+        }
+    }
+}
+
+pub(crate) struct NormalizedRawConfig {
+    pub version: u8,
+    pub project: Option<String>,
+    pub default_profile: Option<String>,
+    pub default_pipeline: Option<String>,
+    pub executor: Option<RawExecutorConfig>,
+    pub infobase: Option<RawInfobaseConfig>,
+    pub profiles: BTreeMap<String, RawProfileConfig>,
+    pub prepare: RawPrepareConfig,
+    pub pipelines: BTreeMap<String, Vec<RawStepSpec>>,
+    pub allure: Option<RawAllureConfig>,
+    pub gitflic: Option<RawGitFlicConfig>,
+    pub telegram: Option<RawTelegramConfig>,
+    pub notification: RawNotificationSettings,
+    pub cleanup: RawCleanupConfig,
+    pub source_dir: PathBuf,
+    pub env: Box<dyn EnvSource>,
+}
+
+impl RawConfig {
+    pub fn default_pipeline(&self) -> Option<&str> {
+        match self {
+            Self::V1(config) => config.default_pipeline.as_deref(),
+            Self::V2(config) => config.default_pipeline.as_deref(),
+        }
+    }
+
+    pub(crate) fn set_runtime(&mut self, source_dir: PathBuf, env: Box<dyn EnvSource>) {
+        match self {
+            Self::V1(config) => {
+                config.source_dir = source_dir;
+                config.env = env;
+            }
+            Self::V2(config) => {
+                config.source_dir = source_dir;
+                config.env = env;
+            }
+        }
+    }
+
+    pub(crate) fn into_normalized(self) -> NormalizedRawConfig {
+        match self {
+            Self::V1(config) => NormalizedRawConfig {
+                version: config.version,
+                project: config.project,
+                default_profile: config.default_profile,
+                default_pipeline: config.default_pipeline,
+                executor: config.executor,
+                infobase: config.infobase,
+                profiles: config.profiles,
+                prepare: config.prepare,
+                pipelines: config.pipelines,
+                allure: config.allure,
+                gitflic: config.gitflic,
+                telegram: config.telegram,
+                notification: RawNotificationSettings::default(),
+                cleanup: RawCleanupConfig::default(),
+                source_dir: config.source_dir,
+                env: config.env,
+            },
+            Self::V2(config) => NormalizedRawConfig {
+                version: config.version,
+                project: config.project,
+                default_profile: config.default_profile,
+                default_pipeline: config.default_pipeline,
+                executor: config.executor,
+                infobase: config.infobase,
+                profiles: config.profiles,
+                prepare: config.prepare,
+                pipelines: config.pipelines,
+                allure: config.report.publish.allure,
+                gitflic: config.release.publish.gitflic,
+                telegram: config.notify.send.telegram,
+                notification: RawNotificationSettings {
+                    title: config.notify.send.title,
+                    locale: config.notify.send.locale,
+                    timezone: config.notify.send.timezone,
+                },
+                cleanup: config.cleanup,
+                source_dir: config.source_dir,
+                env: config.env,
+            },
+        }
+    }
+}
+
 fn empty_env() -> Box<dyn EnvSource> {
     Box::new(EmptyEnv)
 }
@@ -86,14 +253,14 @@ impl Debug for RawConfig {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("RawConfig")
-            .field("version", &self.version)
-            .field("project", &self.project)
-            .field("default_profile", &self.default_profile)
-            .field("default_pipeline", &self.default_pipeline)
-            .field("profile_names", &self.profiles.keys().collect::<Vec<_>>())
-            .field("pipeline_names", &self.pipelines.keys().collect::<Vec<_>>())
+            .field(
+                "version",
+                &match self {
+                    Self::V1(config) => config.version,
+                    Self::V2(config) => config.version,
+                },
+            )
             .field("contains_sensitive_values", &"[REDACTED]")
-            .field("source_dir", &self.source_dir)
             .finish_non_exhaustive()
     }
 }
@@ -409,6 +576,12 @@ pub struct RawGitFlicConfig {
     pub request_timeout: String,
     #[serde(default)]
     pub publish_mode: PublishMode,
+    #[serde(default = "default_snapshot_retention")]
+    pub snapshot_retention: usize,
+}
+
+fn default_snapshot_retention() -> usize {
+    5
 }
 
 impl Debug for RawGitFlicConfig {
@@ -421,6 +594,7 @@ impl Debug for RawGitFlicConfig {
             .field("connect_timeout", &self.connect_timeout)
             .field("request_timeout", &self.request_timeout)
             .field("publish_mode", &self.publish_mode)
+            .field("snapshot_retention", &self.snapshot_retention)
             .finish()
     }
 }
@@ -449,6 +623,116 @@ impl Debug for RawTelegramConfig {
     }
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawReportConfig {
+    #[serde(default)]
+    pub publish: RawReportPublishConfig,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawReportPublishConfig {
+    #[serde(default)]
+    pub allure: Option<RawAllureConfig>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawReleaseConfig {
+    #[serde(default)]
+    pub publish: RawReleasePublishConfig,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawReleasePublishConfig {
+    #[serde(default)]
+    pub gitflic: Option<RawGitFlicConfig>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawNotifyConfig {
+    #[serde(default)]
+    pub send: RawNotifySendConfig,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawNotifySendConfig {
+    #[serde(default = "default_notification_title")]
+    pub title: String,
+    #[serde(default = "default_notification_locale")]
+    pub locale: String,
+    #[serde(default = "default_notification_timezone")]
+    pub timezone: String,
+    #[serde(default)]
+    pub telegram: Option<RawTelegramConfig>,
+}
+
+impl Default for RawNotifySendConfig {
+    fn default() -> Self {
+        Self {
+            title: default_notification_title(),
+            locale: default_notification_locale(),
+            timezone: default_notification_timezone(),
+            telegram: None,
+        }
+    }
+}
+
+fn default_notification_title() -> String {
+    "v8-ci".to_owned()
+}
+
+fn default_notification_locale() -> String {
+    "ru-RU".to_owned()
+}
+
+fn default_notification_timezone() -> String {
+    "Europe/Moscow".to_owned()
+}
+
+#[derive(Clone, Debug)]
+pub struct RawNotificationSettings {
+    pub title: String,
+    pub locale: String,
+    pub timezone: String,
+}
+
+impl Default for RawNotificationSettings {
+    fn default() -> Self {
+        Self {
+            title: default_notification_title(),
+            locale: default_notification_locale(),
+            timezone: default_notification_timezone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawCleanupConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_cleanup_timeout")]
+    pub timeout: String,
+}
+
+impl Default for RawCleanupConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            timeout: default_cleanup_timeout(),
+        }
+    }
+}
+
+fn default_cleanup_timeout() -> String {
+    "10m".to_owned()
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PublishMode {
@@ -463,6 +747,7 @@ pub struct HostPolicy {
     pub allowed_env: BTreeSet<String>,
     pub mount_roots: Vec<PathBuf>,
     pub approved_shared_lock_roots: BTreeSet<PathBuf>,
+    pub continuation: ContinuationPolicy,
 }
 
 impl HostPolicy {
@@ -471,8 +756,100 @@ impl HostPolicy {
             allowed_env: BTreeSet::new(),
             mount_roots: Vec::new(),
             approved_shared_lock_roots: BTreeSet::new(),
+            continuation: ContinuationPolicy::disabled(),
         }
     }
+
+    pub fn continuation(&self) -> &ContinuationPolicy {
+        &self.continuation
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContinuationPolicy {
+    pub managed_state_roots: BTreeMap<String, PathBuf>,
+    pub ci_export_roots: Vec<PathBuf>,
+    pub durable_lock_root: PathBuf,
+    pub runner_instance_id: String,
+    pub process_lease: Duration,
+    pub max_handoff_bytes: u64,
+    pub max_handoff_files: u32,
+    pub max_handoff_file_bytes: u64,
+    pub trusted_tool_roots: Vec<PathBuf>,
+    pub trusted_release_manifest: PathBuf,
+}
+
+impl ContinuationPolicy {
+    pub const PROTOCOL_MAX_HANDOFF_BYTES: u64 = 64 * 1024 * 1024;
+    pub const PROTOCOL_MAX_HANDOFF_FILE_BYTES: u64 = 16 * 1024 * 1024;
+    pub const PROTOCOL_MAX_HANDOFF_FILES: u32 = 2_048;
+    pub fn disabled() -> Self {
+        Self {
+            managed_state_roots: BTreeMap::new(),
+            ci_export_roots: Vec::new(),
+            durable_lock_root: PathBuf::new(),
+            runner_instance_id: String::new(),
+            process_lease: Duration::ZERO,
+            max_handoff_bytes: 0,
+            max_handoff_files: 0,
+            max_handoff_file_bytes: 0,
+            trusted_tool_roots: Vec::new(),
+            trusted_release_manifest: PathBuf::new(),
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self != &Self::disabled()
+    }
+
+    pub fn validate(&self) -> Result<(), ContinuationPolicyError> {
+        if !self.is_enabled() {
+            return Ok(());
+        }
+        let valid_id = !self.runner_instance_id.is_empty()
+            && self.runner_instance_id.len() <= 256
+            && !self.runner_instance_id.chars().any(char::is_control);
+        let roots_are_absolute = self
+            .managed_state_roots
+            .iter()
+            .all(|(id, root)| !id.is_empty() && id.len() <= 128 && root.is_absolute())
+            && self.ci_export_roots.iter().all(|root| root.is_absolute())
+            && self
+                .trusted_tool_roots
+                .iter()
+                .all(|root| root.is_absolute())
+            && self.durable_lock_root.is_absolute()
+            && self.trusted_release_manifest.is_absolute();
+        if self.managed_state_roots.is_empty()
+            || self.ci_export_roots.is_empty()
+            || self.trusted_tool_roots.is_empty()
+            || !valid_id
+            || !roots_are_absolute
+            || self.process_lease.is_zero()
+            || self.max_handoff_bytes == 0
+            || self.max_handoff_files == 0
+            || self.max_handoff_file_bytes == 0
+            || self.max_handoff_file_bytes > self.max_handoff_bytes
+            || self.max_handoff_bytes > Self::PROTOCOL_MAX_HANDOFF_BYTES
+            || self.max_handoff_file_bytes > Self::PROTOCOL_MAX_HANDOFF_FILE_BYTES
+            || self.max_handoff_files > Self::PROTOCOL_MAX_HANDOFF_FILES
+        {
+            return Err(ContinuationPolicyError::Invalid);
+        }
+        Ok(())
+    }
+}
+
+impl Default for ContinuationPolicy {
+    fn default() -> Self {
+        Self::disabled()
+    }
+}
+
+#[derive(Clone, Debug, thiserror::Error, Eq, PartialEq)]
+pub enum ContinuationPolicyError {
+    #[error("invalid continuation host policy")]
+    Invalid,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -543,6 +920,13 @@ impl RedactionSet {
             })
     }
 
+    pub(crate) fn contains_secret_bytes(&self, bytes: &[u8]) -> bool {
+        self.0.iter().any(|secret| {
+            let value = secret.expose_secret().as_bytes();
+            !value.is_empty() && bytes.windows(value.len()).any(|window| window == value)
+        })
+    }
+
     pub(crate) fn redact_output(&self, text: &str, truncated: bool) -> String {
         let withheld = if truncated {
             self.0
@@ -589,8 +973,41 @@ pub struct ResolvedConfig {
     pub allure: Option<AllureConfig>,
     pub gitflic: Option<GitFlicConfig>,
     pub telegram: Option<TelegramConfig>,
+    pub providers: ResolvedProviders,
+    pub notification: NotificationSettings,
+    pub cleanup: CleanupConfig,
     pub redactions: RedactionSet,
     pub policy: HostPolicy,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ResolvedProviders {
+    pub report_publish: Option<AllureConfig>,
+    pub release_publish: ReleasePublishProviders,
+    pub notify_send: NotifySendProviders,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ReleasePublishProviders {
+    pub gitflic: Option<GitFlicConfig>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct NotifySendProviders {
+    pub telegram: Option<TelegramConfig>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NotificationSettings {
+    pub title: String,
+    pub locale: String,
+    pub timezone: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CleanupConfig {
+    pub enabled: bool,
+    pub timeout: Duration,
 }
 
 impl ResolvedConfig {
@@ -733,15 +1150,24 @@ pub enum StepSpec {
     Exec(ExecSpec),
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub enum StepKind {
+    #[serde(rename = "v8.prepare")]
     Prepare,
+    #[serde(rename = "v8.test.yaxunit")]
     Yaxunit,
+    #[serde(rename = "v8.test.va")]
     Va,
+    #[serde(rename = "report.publish")]
     ReportPublish,
+    #[serde(rename = "v8.make.cf")]
     MakeCf,
+    #[serde(rename = "release.publish")]
     ReleasePublish,
+    #[serde(rename = "notify.send")]
     NotifySend,
+    #[serde(rename = "v8.cleanup")]
+    Cleanup,
 }
 
 impl StepKind {
@@ -758,7 +1184,23 @@ impl StepKind {
             Self::MakeCf => "v8.make.cf",
             Self::ReleasePublish => "release.publish",
             Self::NotifySend => "notify.send",
+            Self::Cleanup => "v8.cleanup",
         }
+    }
+
+    pub fn from_identity(value: &str) -> Option<Self> {
+        [
+            Self::Prepare,
+            Self::Yaxunit,
+            Self::Va,
+            Self::ReportPublish,
+            Self::MakeCf,
+            Self::ReleasePublish,
+            Self::NotifySend,
+            Self::Cleanup,
+        ]
+        .into_iter()
+        .find(|kind| kind.identity() == value)
     }
 }
 
@@ -788,6 +1230,7 @@ pub struct GitFlicConfig {
     pub connect_timeout: Duration,
     pub request_timeout: Duration,
     pub publish_mode: PublishMode,
+    pub snapshot_retention: usize,
 }
 
 #[derive(Clone, Debug)]

@@ -1,0 +1,52 @@
+version: 2
+infobase:
+  type: file
+
+report:
+  publish:
+    allure:
+      service_url: https://allure.example/api
+      project_id: example
+      publish_mode: disabled
+      request_timeout: 30s
+      locks:
+        mode: local
+        root: build/locks/allure
+        timeout: 30s
+
+release:
+  publish:
+    gitflic:
+      api_url: https://gitflic.example/api
+      project: group/project
+      token: ${GITFLIC_TOKEN}
+      publish_mode: disabled
+      connect_timeout: 5s
+      request_timeout: 30s
+
+notify:
+  send:
+    title: Example CI
+    locale: ru-RU
+    timezone: Europe/Moscow
+    telegram:
+      api_url: https://api.telegram.example
+      chat_id: example-chat
+      token: ${TELEGRAM_TOKEN}
+      request_timeout: 30s
+      publish_mode: disabled
+
+cleanup:
+  enabled: true
+  timeout: 10m
+
+pipelines:
+  ci-develop:
+    - v8.prepare
+    - v8.test.yaxunit
+    - v8.test.va
+    - report.publish
+    - v8.make.cf
+    - release.publish
+    - notify.send
+    - v8.cleanup

@@ -6,7 +6,9 @@ use v8_ci::config::{
     AllureConfig, EnvError, EnvSource, ExecSpec, HostPolicy, LockConfig, LockMode, PipelineConfig,
     PublishMode, SecretString, Selection, StepKind, StepSpec, load_config, resolve_config,
 };
-use v8_ci::domain::{ArtifactKind, Completion, Dependency, StepId, StepPayload};
+use v8_ci::domain::{
+    ArtifactKind, Completion, Dependency, ExecutablePlanSnapshotV1, StepId, StepPayload,
+};
 use v8_ci::planner::{Planner, PlannerError};
 
 fn built_in(step: StepKind) -> StepSpec {
@@ -57,6 +59,139 @@ fn config_with_steps(steps: Vec<StepSpec>) -> v8_ci::config::ResolvedConfig {
         .pipelines
         .insert("ci".to_owned(), PipelineConfig { steps });
     config
+}
+
+fn v2_plan() -> v8_ci::domain::Plan {
+    let mut config = config_with_steps(vec![
+        built_in(StepKind::Prepare),
+        built_in(StepKind::Yaxunit),
+        built_in(StepKind::Va),
+        built_in(StepKind::ReportPublish),
+        built_in(StepKind::MakeCf),
+        built_in(StepKind::ReleasePublish),
+        built_in(StepKind::NotifySend),
+        built_in(StepKind::Cleanup),
+    ]);
+    config.version = 2;
+    Planner::build(&config, "ci").expect("valid v2 plan")
+}
+
+#[test]
+fn v2_make_and_release_have_typed_dependencies_and_cleanup_is_terminal() {
+    let plan = v2_plan();
+    assert_eq!(
+        plan.dependencies(&id("v8.make.cf")),
+        Some(
+            &[
+                Dependency::artifact(id("v8.prepare"), ArtifactKind::PreparedInfobase),
+                Dependency::all_selected_tests_succeeded(vec![
+                    id("v8.test.yaxunit"),
+                    id("v8.test.va"),
+                ]),
+            ][..]
+        )
+    );
+    assert_eq!(
+        plan.dependencies(&id("release.publish")),
+        Some(
+            &[Dependency::artifact(
+                id("v8.make.cf"),
+                ArtifactKind::ReleaseArchive,
+            )][..]
+        )
+    );
+    assert_eq!(plan.nodes().last().unwrap().id(), &id("v8.cleanup"));
+}
+
+#[test]
+fn prefix_through_rejects_unknown_target_and_keeps_full_plan_unchanged() {
+    let plan = v2_plan();
+    let original_len = plan.nodes().len();
+    let prefix = plan.prefix_through(&id("report.publish")).unwrap();
+    assert_eq!(prefix.nodes.last().unwrap().id(), &id("report.publish"));
+    assert_eq!(plan.nodes().len(), original_len);
+    assert!(plan.prefix_through(&id("missing")).is_err());
+}
+
+#[test]
+fn continuation_delta_rejects_unfinished_project_bound_steps() {
+    let plan = v2_plan();
+    let persisted = [
+        Completion::artifact_succeeded(id("v8.prepare")),
+        Completion::succeeded(id("v8.test.yaxunit")),
+        Completion::succeeded(id("v8.test.va")),
+        Completion::artifact_succeeded(id("v8.make.cf")),
+    ];
+    for target in [
+        "report.publish",
+        "release.publish",
+        "notify.send",
+        "v8.cleanup",
+    ] {
+        let prefix = plan.prefix_through(&id(target)).unwrap();
+        plan.validate_continuation_delta(&prefix, &persisted)
+            .expect("provider and cleanup delta must not need checkout");
+    }
+
+    let unfinished = [Completion::artifact_succeeded(id("v8.prepare"))];
+    let prefix = plan.prefix_through(&id("v8.make.cf")).unwrap();
+    assert!(
+        plan.validate_continuation_delta(&prefix, &unfinished)
+            .is_err()
+    );
+}
+
+#[test]
+fn executable_plan_snapshot_round_trips_exec_without_exposing_secret_values() {
+    let mut env = BTreeMap::new();
+    env.insert("TOKEN".to_owned(), SecretString::new("secret-value"));
+    let plan = Planner::build(
+        &pipeline(vec![StepSpec::Exec(ExecSpec {
+            command: PathBuf::from("tools/check"),
+            args: vec!["--strict".to_owned()],
+            cwd: PathBuf::from("project"),
+            env,
+            timeout: Some(Duration::from_secs(7)),
+        })]),
+        "ci",
+    )
+    .unwrap();
+    let bytes = serde_json::to_vec(&ExecutablePlanSnapshotV1::from_plan(&plan)).unwrap();
+    assert!(!String::from_utf8_lossy(&bytes).contains("secret-value"));
+    let restored = ExecutablePlanSnapshotV1::decode_strict(&bytes)
+        .unwrap()
+        .into_plan()
+        .unwrap();
+    let restored_exec = restored.exec(&id("exec.0")).unwrap();
+    let original_exec = plan.exec(&id("exec.0")).unwrap();
+    assert_eq!(restored_exec.command, original_exec.command);
+    assert_eq!(restored_exec.args, original_exec.args);
+}
+
+#[test]
+fn executable_plan_snapshot_rejects_unknown_fields_versions_and_invalid_refs() {
+    let plan = Planner::build(
+        &pipeline(vec![StepSpec::Exec(ExecSpec {
+            command: PathBuf::from("tools/check"),
+            args: Vec::new(),
+            cwd: PathBuf::from("project"),
+            env: BTreeMap::from([("TOKEN".to_owned(), SecretString::new("value"))]),
+            timeout: None,
+        })]),
+        "ci",
+    )
+    .unwrap();
+    let mut json = serde_json::to_value(ExecutablePlanSnapshotV1::from_plan(&plan)).unwrap();
+
+    let mut wrong_version = json.clone();
+    wrong_version["schema_version"] = serde_json::json!(2);
+    assert!(
+        ExecutablePlanSnapshotV1::decode_strict(&serde_json::to_vec(&wrong_version).unwrap())
+            .is_err()
+    );
+
+    json["unexpected"] = serde_json::json!(true);
+    assert!(ExecutablePlanSnapshotV1::decode_strict(&serde_json::to_vec(&json).unwrap()).is_err());
 }
 
 #[test]

@@ -48,6 +48,19 @@ CI и не используются людьми. Dirty marker нельзя об
 чистого дерева, оператора и плана отката. Harness может выполнять реальные команды, но само его
 наличие не даёт разрешения на внешний контур.
 
+## Continuation и публикации
+
+Managed state, export roots, durable locks и trusted tool roots задаёт только host policy.
+Чтение и очистка используют no-follow/capability проверки и на Windows отвергают junction/reparse
+подмены. Handoff ограничен числом файлов, размером и SHA-256, использует относительные пути и не
+содержит базу, checkout или секретные значения.
+
+Продолжение связывает project/pipeline/run/commit, `runner_instance_id`, конфигурацию, план и
+pinned trusted binary. Нельзя принять handoff от другого запуска или исполнить поколение дважды.
+GitFlic release provider работает только через настроенный HTTP API: не запускает `git`, не читает
+`.git`, сверяет tag/commit и attachment name/size/SHA-256. Перед live mutation сохраняется durable
+intent; conflict/transport ambiguity сначала reconciled чтением remote state.
+
 ## Ограничения проверки
 
 - CLI end-to-end и dispatch всех production adapters проверены с fake runner/HTTP/process ports.

@@ -227,3 +227,18 @@ Allure-отчёт. Токены храните в окружении.
 - URL не является корректным HTTP/HTTPS base URL либо содержит credentials, query или fragment.
 
 Перед `run` выполняйте `validate`, затем `plan`.
+
+## Schema v2 и continuation policy
+
+В v2 integrations вложены в `report.publish`, `release.publish` и `notify.send`; pipeline явно
+заканчивается `v8.cleanup`. GitFlic `snapshot_retention` принимает 1–100 и по умолчанию равен 5.
+Полный пример находится в [v8ci.example.yaml](../v8ci.example.yaml).
+
+Нормализованный `context.json` содержит `provider`, стабильный `project`, `pipeline_id`,
+`commit_sha`, `ref_name`, `ref_kind` (`branch`/`tag`) и опциональные actor/source/URL. Эти поля
+передаются явно; provider не читает `.git` и CI-specific environment.
+
+Administrative policy для staged-запуска задаёт именованные `managed_state_roots`,
+`ci_export_roots`, `durable_lock_root`, неизменный `runner_instance_id`, lease/caps и
+`trusted_tool_roots` с pinned release manifest. Проектная конфигурация не может расширить эти
+корни. Секреты задаются только ссылками `${ENV_NAME}`, разрешёнными через `allowed_env`.

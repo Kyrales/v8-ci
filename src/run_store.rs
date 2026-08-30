@@ -1,5 +1,12 @@
+use crate::ci_context::CiContext;
 use crate::config::RedactionSet;
-use crate::domain::{AppExitCode, Plan, StepId, StepState};
+use crate::config::{CanonicalConfigSnapshot, ContinuationPolicy};
+use crate::continuation::{
+    GenerationRecord, GenerationStore, ManagedRunLocator, ProvisionalInvocationIdentity,
+    RecoveryAction, ReservationIdentity, ReservationResource, ReservationStore, RunIdentity,
+    TrustedBinaryIdentity, context_sha256, verify_trusted_binary,
+};
+use crate::domain::{AppExitCode, ExecutablePlanSnapshotV1, Plan, StepId, StepState};
 use crate::executor::RunnerIdentity;
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::ambient_authority;
@@ -16,6 +23,11 @@ use uuid::Uuid;
 const RUN_FILE: &str = "run.json";
 const PLAN_FILE: &str = "plan.json";
 const LEASES_DIR: &str = ".leases";
+const CI_CONTEXT_FILE: &str = "ci-context.json";
+const IDENTITY_FILE: &str = "identity.json";
+const CONFIG_SNAPSHOT_FILE: &str = "config.snapshot.json";
+const EXECUTABLE_PLAN_FILE: &str = "executable-plan.json";
+const INVOCATION_INDEX_DIR: &str = ".index";
 
 pub struct RunStore {
     root: PathBuf,
@@ -24,10 +36,29 @@ pub struct RunStore {
     redactions: RedactionSet,
     pending_attempt_reason: Option<RunMessage>,
     _lease: RunLease,
+    managed: Option<ManagedBinding>,
     #[cfg(test)]
     fail_after_publication: bool,
     #[cfg(test)]
     fail_before_publication: bool,
+}
+
+struct ManagedBinding {
+    locator: ManagedRunLocator,
+    provisional: ProvisionalInvocationIdentity,
+    identity: Option<RunIdentity>,
+    durable_lock_root: PathBuf,
+}
+
+pub enum CleanupCandidate {
+    Bound {
+        locator: ManagedRunLocator,
+        identity: RunIdentity,
+    },
+    Provisional {
+        locator: ManagedRunLocator,
+        identity: ProvisionalInvocationIdentity,
+    },
 }
 
 impl RunStore {
@@ -60,6 +91,7 @@ impl RunStore {
             redactions,
             pending_attempt_reason: None,
             _lease: lease,
+            managed: None,
             #[cfg(test)]
             fail_after_publication: false,
             #[cfg(test)]
@@ -69,8 +101,832 @@ impl RunStore {
         Ok(store)
     }
 
+    pub fn create_invocation(
+        policy: &ContinuationPolicy,
+        managed_root_id: &str,
+        context: &CiContext,
+        binary: TrustedBinaryIdentity,
+        redactions: RedactionSet,
+    ) -> Result<Self, RunStoreError> {
+        policy
+            .validate()
+            .map_err(|_| RunStoreError::InvalidManagedIdentity)?;
+        let run_id = Uuid::new_v4().to_string();
+        let locator = ManagedRunLocator::new(managed_root_id.to_owned(), context, run_id.clone())
+            .map_err(|_| RunStoreError::InvalidManagedIdentity)?;
+        let context_hash =
+            context_sha256(context).map_err(|_| RunStoreError::InvalidManagedIdentity)?;
+        let provisional = ProvisionalInvocationIdentity {
+            project: context.project.clone(),
+            pipeline_id: context.pipeline_id.clone(),
+            commit_sha: context.commit_sha.clone(),
+            runner_instance_id: policy.runner_instance_id.clone(),
+            run_id,
+            ci_context_sha256: context_hash,
+            binary,
+            config_fingerprint: None,
+            plan_sha256: None,
+        };
+        let (root, dir, lease) = managed_run_directory(policy, &locator, true)?;
+        let mut store = Self {
+            root,
+            dir,
+            record: RunRecord {
+                v8_ci_version: env!("CARGO_PKG_VERSION").to_owned(),
+                started_unix_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis(),
+                ..RunRecord::default()
+            },
+            redactions,
+            pending_attempt_reason: None,
+            _lease: lease,
+            managed: Some(ManagedBinding {
+                locator: locator.clone(),
+                provisional: provisional.clone(),
+                identity: None,
+                durable_lock_root: policy.durable_lock_root.clone(),
+            }),
+            #[cfg(test)]
+            fail_after_publication: false,
+            #[cfg(test)]
+            fail_before_publication: false,
+        };
+        atomic_json(&store.dir, &store.root, Path::new(CI_CONTEXT_FILE), context)?;
+        atomic_json(
+            &store.dir,
+            &store.root,
+            Path::new(IDENTITY_FILE),
+            &provisional,
+        )?;
+        write_managed_index_for_binding(&store.root, &locator, &provisional)?;
+        store.persist()?;
+        Ok(store)
+    }
+
+    pub fn bootstrap_invocation(
+        executable: &Path,
+        policy: &ContinuationPolicy,
+        managed_root_id: &str,
+        context: &CiContext,
+        redactions: RedactionSet,
+    ) -> Result<Self, RunStoreError> {
+        let binary = verify_trusted_binary(executable, policy)
+            .map_err(|_| RunStoreError::InvalidManagedIdentity)?;
+        Self::create_invocation(policy, managed_root_id, context, binary, redactions)
+    }
+
+    pub fn locator(&self) -> Option<&ManagedRunLocator> {
+        self.managed.as_ref().map(|managed| &managed.locator)
+    }
+
+    pub fn identity(&self) -> Option<&RunIdentity> {
+        self.managed
+            .as_ref()
+            .and_then(|managed| managed.identity.as_ref())
+    }
+
+    pub fn initialize_generation(&self) -> Result<GenerationRecord, RunStoreError> {
+        if self.managed.is_none() {
+            return Err(RunStoreError::InvalidManagedIdentity);
+        }
+        GenerationStore::initialize(&self.root).map_err(|_| RunStoreError::InvalidGeneration)
+    }
+
+    pub fn reconcile_generation(&self, now_unix_ms: u128) -> Result<RecoveryAction, RunStoreError> {
+        if self.managed.is_none() {
+            return Err(RunStoreError::InvalidManagedIdentity);
+        }
+        GenerationStore::open(&self.root)
+            .and_then(|store| store.reconcile(now_unix_ms))
+            .map_err(|_| RunStoreError::InvalidGeneration)
+    }
+
+    pub fn claim_reservation(
+        &mut self,
+        profile: &str,
+        resource: ReservationResource,
+    ) -> Result<(), RunStoreError> {
+        let Some(managed) = self.managed.as_ref() else {
+            return Ok(());
+        };
+        let identity = managed
+            .identity
+            .clone()
+            .ok_or(RunStoreError::InvalidManagedIdentity)?;
+        let reservations = ReservationStore::open(&managed.durable_lock_root)
+            .map_err(|_| RunStoreError::InvalidReservation)?;
+        reservations
+            .claim(
+                ReservationIdentity { run: identity },
+                profile.to_owned(),
+                resource.clone(),
+            )
+            .map_err(|_| RunStoreError::InvalidReservation)?;
+        self.record.reservation = Some(PersistedReservation {
+            profile: profile.to_owned(),
+            resource,
+            released: false,
+        });
+        self.persist()
+    }
+
+    pub fn verify_reservation(&self) -> Result<(), RunStoreError> {
+        let (Some(managed), Some(reservation)) =
+            (self.managed.as_ref(), self.record.reservation.as_ref())
+        else {
+            return Ok(());
+        };
+        if reservation.released {
+            return Err(RunStoreError::InvalidReservation);
+        }
+        let identity = managed
+            .identity
+            .clone()
+            .ok_or(RunStoreError::InvalidManagedIdentity)?;
+        ReservationStore::open(&managed.durable_lock_root)
+            .and_then(|store| {
+                store.continue_owner(
+                    &reservation.resource,
+                    &ReservationIdentity { run: identity },
+                    &reservation.profile,
+                )
+            })
+            .map_err(|_| RunStoreError::InvalidReservation)?;
+        Ok(())
+    }
+
+    pub fn begin_reservation_mutation(&self, operation: &str) -> Result<(), RunStoreError> {
+        let (Some(managed), Some(reservation)) =
+            (self.managed.as_ref(), self.record.reservation.as_ref())
+        else {
+            return Ok(());
+        };
+        let identity = managed
+            .identity
+            .clone()
+            .ok_or(RunStoreError::InvalidManagedIdentity)?;
+        ReservationStore::open(&managed.durable_lock_root)
+            .and_then(|store| {
+                store.begin_mutation(
+                    &reservation.resource,
+                    &ReservationIdentity { run: identity },
+                    operation,
+                )
+            })
+            .map_err(|_| RunStoreError::InvalidReservation)?;
+        Ok(())
+    }
+
+    pub fn complete_reservation_mutation(&self) -> Result<(), RunStoreError> {
+        let (Some(managed), Some(reservation)) =
+            (self.managed.as_ref(), self.record.reservation.as_ref())
+        else {
+            return Ok(());
+        };
+        let identity = managed
+            .identity
+            .clone()
+            .ok_or(RunStoreError::InvalidManagedIdentity)?;
+        ReservationStore::open(&managed.durable_lock_root)
+            .and_then(|store| {
+                store.complete_mutation(
+                    &reservation.resource,
+                    &ReservationIdentity { run: identity },
+                )
+            })
+            .map_err(|_| RunStoreError::InvalidReservation)?;
+        Ok(())
+    }
+
+    pub fn release_reservation(&mut self) -> Result<(), RunStoreError> {
+        let (Some(managed), Some(reservation)) =
+            (self.managed.as_ref(), self.record.reservation.as_mut())
+        else {
+            return Ok(());
+        };
+        if reservation.released {
+            return Ok(());
+        }
+        let identity = managed
+            .identity
+            .clone()
+            .ok_or(RunStoreError::InvalidManagedIdentity)?;
+        ReservationStore::open(&managed.durable_lock_root)
+            .and_then(|store| {
+                store.release(
+                    &reservation.resource,
+                    &ReservationIdentity { run: identity },
+                )
+            })
+            .map_err(|_| RunStoreError::InvalidReservation)?;
+        reservation.released = true;
+        self.persist()
+    }
+
+    pub fn bind_plan(
+        &mut self,
+        config: &CanonicalConfigSnapshot,
+        executable: &ExecutablePlanSnapshotV1,
+        plan: &Plan,
+    ) -> Result<RunIdentity, RunStoreError> {
+        if self.identity().is_some() || self.record.plan_written {
+            return Err(RunStoreError::PlanAlreadyWritten);
+        }
+        let executable_bytes = serde_json::to_vec(executable)?;
+        let plan_sha256 = format!("{:x}", Sha256::digest(&executable_bytes));
+        atomic_json(
+            &self.dir,
+            &self.root,
+            Path::new(CONFIG_SNAPSHOT_FILE),
+            config,
+        )?;
+        atomic_json(
+            &self.dir,
+            &self.root,
+            Path::new(EXECUTABLE_PLAN_FILE),
+            executable,
+        )?;
+        self.write_plan(plan)?;
+        let managed = self
+            .managed
+            .as_mut()
+            .ok_or(RunStoreError::InvalidManagedIdentity)?;
+        managed.provisional.config_fingerprint = Some(config.fingerprint());
+        managed.provisional.plan_sha256 = Some(plan_sha256);
+        let identity = RunIdentity::try_from(managed.provisional.clone())
+            .map_err(|_| RunStoreError::InvalidManagedIdentity)?;
+        atomic_json(&self.dir, &self.root, Path::new(IDENTITY_FILE), &identity)?;
+        write_managed_index_for_binding(&self.root, &managed.locator, &identity)?;
+        managed.identity = Some(identity.clone());
+        Ok(identity)
+    }
+
+    pub fn open_managed(
+        policy: &ContinuationPolicy,
+        locator: &ManagedRunLocator,
+        expected: &RunIdentity,
+        context: &CiContext,
+        redactions: RedactionSet,
+    ) -> Result<(Self, Plan, CanonicalConfigSnapshot), RunStoreError> {
+        let (root, dir, lease) = managed_run_directory(policy, locator, false)?;
+        let persisted_context: CiContext = read_json(&dir, Path::new(CI_CONTEXT_FILE))?;
+        if &persisted_context != context
+            || context_sha256(&persisted_context)
+                .map_err(|_| RunStoreError::InvalidManagedIdentity)?
+                != expected.ci_context_sha256
+        {
+            return Err(RunStoreError::InvalidManagedIdentity);
+        }
+        let identity: RunIdentity = read_json(&dir, Path::new(IDENTITY_FILE))?;
+        let indexed: RunIdentity = read_managed_index(policy, locator)?;
+        if &identity != expected
+            || indexed != identity
+            || identity.project != context.project
+            || identity.pipeline_id != context.pipeline_id
+            || identity.commit_sha != context.commit_sha
+            || identity.runner_instance_id != policy.runner_instance_id
+            || identity.run_id != locator.run_id
+        {
+            return Err(RunStoreError::InvalidManagedIdentity);
+        }
+        let executable_file = dir
+            .open(EXECUTABLE_PLAN_FILE)
+            .map_err(|source| io_error("open executable plan", EXECUTABLE_PLAN_FILE, source))?;
+        let mut executable_bytes = Vec::new();
+        executable_file
+            .take(ExecutablePlanSnapshotV1::MAX_BYTES_FOR_STORE + 1)
+            .read_to_end(&mut executable_bytes)
+            .map_err(|source| io_error("read executable plan", EXECUTABLE_PLAN_FILE, source))?;
+        let executable = ExecutablePlanSnapshotV1::decode_strict(&executable_bytes)
+            .map_err(|_| RunStoreError::InvalidManagedIdentity)?;
+        let semantic_bytes = serde_json::to_vec(&executable)?;
+        if format!("{:x}", Sha256::digest(semantic_bytes)) != identity.plan_sha256 {
+            return Err(RunStoreError::InvalidManagedIdentity);
+        }
+        let plan = executable
+            .into_plan()
+            .map_err(|_| RunStoreError::InvalidManagedIdentity)?;
+        let public_plan: serde_json::Value = read_json(&dir, Path::new(PLAN_FILE))?;
+        if public_plan != serde_json::to_value(&plan)? {
+            return Err(RunStoreError::InvalidManagedIdentity);
+        }
+        let config: CanonicalConfigSnapshot = read_json(&dir, Path::new(CONFIG_SNAPSHOT_FILE))?;
+        if config.fingerprint() != identity.config_fingerprint {
+            return Err(RunStoreError::InvalidManagedIdentity);
+        }
+        let record: RunRecord = read_json(&dir, Path::new(RUN_FILE))?;
+        let provisional = ProvisionalInvocationIdentity {
+            project: identity.project.clone(),
+            pipeline_id: identity.pipeline_id.clone(),
+            commit_sha: identity.commit_sha.clone(),
+            runner_instance_id: identity.runner_instance_id.clone(),
+            run_id: identity.run_id.clone(),
+            ci_context_sha256: identity.ci_context_sha256.clone(),
+            binary: identity.binary.clone(),
+            config_fingerprint: Some(identity.config_fingerprint.clone()),
+            plan_sha256: Some(identity.plan_sha256.clone()),
+        };
+        Ok((
+            Self {
+                root,
+                dir,
+                record,
+                redactions,
+                pending_attempt_reason: None,
+                _lease: lease,
+                managed: Some(ManagedBinding {
+                    locator: locator.clone(),
+                    provisional,
+                    identity: Some(identity),
+                    durable_lock_root: policy.durable_lock_root.clone(),
+                }),
+                #[cfg(test)]
+                fail_after_publication: false,
+                #[cfg(test)]
+                fail_before_publication: false,
+            },
+            plan,
+            config,
+        ))
+    }
+
+    pub fn open_provisional(
+        policy: &ContinuationPolicy,
+        locator: &ManagedRunLocator,
+        expected: &ProvisionalInvocationIdentity,
+        context: &CiContext,
+        redactions: RedactionSet,
+    ) -> Result<Self, RunStoreError> {
+        if expected.config_fingerprint.is_some() || expected.plan_sha256.is_some() {
+            return Err(RunStoreError::InvalidManagedIdentity);
+        }
+        let (root, dir, lease) = managed_run_directory(policy, locator, false)?;
+        let persisted_context: CiContext = read_json(&dir, Path::new(CI_CONTEXT_FILE))?;
+        let identity: ProvisionalInvocationIdentity = read_json(&dir, Path::new(IDENTITY_FILE))?;
+        let indexed: ProvisionalInvocationIdentity = read_managed_index(policy, locator)?;
+        if &persisted_context != context
+            || &identity != expected
+            || indexed != identity
+            || identity.project != context.project
+            || identity.pipeline_id != context.pipeline_id
+            || identity.commit_sha != context.commit_sha
+            || identity.runner_instance_id != policy.runner_instance_id
+            || identity.run_id != locator.run_id
+        {
+            return Err(RunStoreError::InvalidManagedIdentity);
+        }
+        let record: RunRecord = read_json(&dir, Path::new(RUN_FILE))?;
+        Ok(Self {
+            root,
+            dir,
+            record,
+            redactions,
+            pending_attempt_reason: None,
+            _lease: lease,
+            managed: Some(ManagedBinding {
+                locator: locator.clone(),
+                provisional: identity,
+                identity: None,
+                durable_lock_root: policy.durable_lock_root.clone(),
+            }),
+            #[cfg(test)]
+            fail_after_publication: false,
+            #[cfg(test)]
+            fail_before_publication: false,
+        })
+    }
+
+    pub fn locate_managed(
+        policy: &ContinuationPolicy,
+        context: &CiContext,
+        run_id: &str,
+    ) -> Result<(ManagedRunLocator, RunIdentity), RunStoreError> {
+        let mut found = None;
+        for managed_root_id in policy.managed_state_roots.keys() {
+            let locator =
+                ManagedRunLocator::new(managed_root_id.clone(), context, run_id.to_owned())
+                    .map_err(|_| RunStoreError::InvalidManagedIdentity)?;
+            let Ok(identity) = read_managed_index::<RunIdentity>(policy, &locator) else {
+                continue;
+            };
+            if identity.project != context.project
+                || identity.pipeline_id != context.pipeline_id
+                || identity.commit_sha != context.commit_sha
+                || identity.runner_instance_id != policy.runner_instance_id
+                || identity.run_id != run_id
+                || found.is_some()
+            {
+                return Err(RunStoreError::InvalidManagedIdentity);
+            }
+            found = Some((locator, identity));
+        }
+        found.ok_or(RunStoreError::InvalidManagedIdentity)
+    }
+
+    pub fn locate_cleanup_candidate(
+        policy: &ContinuationPolicy,
+        context: &CiContext,
+    ) -> Result<CleanupCandidate, RunStoreError> {
+        let mut found = None;
+        for managed_root_id in policy.managed_state_roots.keys() {
+            let probe =
+                ManagedRunLocator::new(managed_root_id.clone(), context, "probe".to_owned())
+                    .map_err(|_| RunStoreError::InvalidManagedIdentity)?;
+            let configured = policy
+                .managed_state_roots
+                .get(managed_root_id)
+                .ok_or(RunStoreError::InvalidManagedIdentity)?;
+            reject_absolute_reparse_chain(configured)?;
+            let pipeline = configured
+                .canonicalize()
+                .map_err(|source| io_error("canonicalize managed root", configured, source))?
+                .join(&probe.project_key)
+                .join(&probe.pipeline_id);
+            let index = pipeline.join(INVOCATION_INDEX_DIR);
+            if !index.is_dir() {
+                continue;
+            }
+            reject_absolute_reparse_chain(&index)?;
+            let entries = fs::read_dir(&index)
+                .map_err(|source| io_error("enumerate invocation index", &index, source))?
+                .take(1_025)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|source| io_error("read invocation index", &index, source))?;
+            if entries.len() > 1_024 {
+                return Err(RunStoreError::InvalidManagedIdentity);
+            }
+            for entry in entries {
+                let file_type = entry
+                    .file_type()
+                    .map_err(|source| io_error("inspect invocation index", entry.path(), source))?;
+                if !file_type.is_file() || file_type.is_symlink() {
+                    return Err(RunStoreError::InvalidManagedIdentity);
+                }
+                let Some(run_id) = entry
+                    .path()
+                    .file_stem()
+                    .and_then(|value| value.to_str())
+                    .map(str::to_owned)
+                else {
+                    return Err(RunStoreError::InvalidManagedIdentity);
+                };
+                let locator = ManagedRunLocator::new(managed_root_id.clone(), context, run_id)
+                    .map_err(|_| RunStoreError::InvalidManagedIdentity)?;
+                let candidate =
+                    if let Ok(identity) = read_managed_index::<RunIdentity>(policy, &locator) {
+                        if identity.project != context.project
+                            || identity.pipeline_id != context.pipeline_id
+                            || identity.commit_sha != context.commit_sha
+                            || identity.runner_instance_id != policy.runner_instance_id
+                        {
+                            continue;
+                        }
+                        CleanupCandidate::Bound {
+                            locator: locator.clone(),
+                            identity,
+                        }
+                    } else if let Ok(identity) =
+                        read_managed_index::<ProvisionalInvocationIdentity>(policy, &locator)
+                    {
+                        if identity.project != context.project
+                            || identity.pipeline_id != context.pipeline_id
+                            || identity.commit_sha != context.commit_sha
+                            || identity.runner_instance_id != policy.runner_instance_id
+                            || identity.config_fingerprint.is_some()
+                            || identity.plan_sha256.is_some()
+                        {
+                            continue;
+                        }
+                        CleanupCandidate::Provisional {
+                            locator: locator.clone(),
+                            identity,
+                        }
+                    } else {
+                        continue;
+                    };
+                let run_path = configured
+                    .canonicalize()
+                    .map_err(|source| io_error("canonicalize managed root", configured, source))?
+                    .join(locator.relative_path());
+                reject_absolute_reparse_chain(&run_path)?;
+                let run_dir = Dir::open_ambient_dir(&run_path, ambient_authority())
+                    .map_err(|source| io_error("open cleanup candidate", &run_path, source))?;
+                let record: RunRecord = read_json(&run_dir, Path::new(RUN_FILE))?;
+                if !matches!(
+                    record.lifecycle,
+                    RunLifecycle::Running | RunLifecycle::CleanupPending
+                ) {
+                    continue;
+                }
+                if matches!(candidate, CleanupCandidate::Bound { .. }) {
+                    let snapshot: CanonicalConfigSnapshot =
+                        read_json(&run_dir, Path::new(CONFIG_SNAPSHOT_FILE))?;
+                    let enabled = snapshot
+                        .canonical
+                        .get("cleanup")
+                        .and_then(|value| value.get("enabled"))
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(true);
+                    if !enabled {
+                        continue;
+                    }
+                }
+                if found.is_some() {
+                    return Err(RunStoreError::InvalidManagedIdentity);
+                }
+                found = Some(candidate);
+            }
+        }
+        found.ok_or(RunStoreError::InvalidManagedIdentity)
+    }
+
+    pub fn locate_manual_cleanup(
+        policy: &ContinuationPolicy,
+        run_id: &str,
+        root_id: Option<&str>,
+    ) -> Result<(ManagedRunLocator, RunIdentity, CiContext), RunStoreError> {
+        uuid::Uuid::parse_str(run_id).map_err(|_| RunStoreError::InvalidManagedIdentity)?;
+        let roots = match root_id {
+            Some(id) => vec![(
+                id,
+                policy
+                    .managed_state_roots
+                    .get(id)
+                    .ok_or(RunStoreError::InvalidManagedIdentity)?,
+            )],
+            None => policy
+                .managed_state_roots
+                .iter()
+                .map(|(id, root)| (id.as_str(), root))
+                .collect(),
+        };
+        let mut found = None;
+        for (id, root) in roots {
+            reject_absolute_reparse_chain(root)?;
+            let root = root
+                .canonicalize()
+                .map_err(|source| io_error("canonicalize managed root", root, source))?;
+            let projects = bounded_directories(&root)?;
+            for project in projects {
+                for pipeline in bounded_directories(&project)? {
+                    let index_file = pipeline
+                        .join(INVOCATION_INDEX_DIR)
+                        .join(format!("{run_id}.json"));
+                    if !index_file.is_file() {
+                        continue;
+                    }
+                    reject_absolute_reparse_chain(&index_file)?;
+                    let identity: RunIdentity =
+                        serde_json::from_slice(&fs::read(&index_file).map_err(|source| {
+                            io_error("read manual cleanup index", &index_file, source)
+                        })?)?;
+                    let context_path = pipeline.join(run_id).join(CI_CONTEXT_FILE);
+                    reject_absolute_reparse_chain(&context_path)?;
+                    let context: CiContext =
+                        serde_json::from_slice(&fs::read(&context_path).map_err(|source| {
+                            io_error("read manual cleanup context", &context_path, source)
+                        })?)?;
+                    let locator =
+                        ManagedRunLocator::new(id.to_owned(), &context, run_id.to_owned())
+                            .map_err(|_| RunStoreError::InvalidManagedIdentity)?;
+                    if identity.run_id != run_id
+                        || identity.runner_instance_id != policy.runner_instance_id
+                        || identity.project != context.project
+                        || identity.pipeline_id != context.pipeline_id
+                        || identity.commit_sha != context.commit_sha
+                        || found.is_some()
+                    {
+                        return Err(RunStoreError::InvalidManagedIdentity);
+                    }
+                    found = Some((locator, identity, context));
+                }
+            }
+        }
+        found.ok_or(RunStoreError::InvalidManagedIdentity)
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    pub fn set_redactions(&mut self, redactions: RedactionSet) {
+        self.redactions = redactions;
+    }
+
+    pub fn state_snapshot(&self) -> BTreeMap<StepId, StepState> {
+        self.record
+            .states
+            .iter()
+            .map(|(id, state)| (StepId::new(id.clone()), state.clone()))
+            .collect()
+    }
+
+    pub fn recover_interrupted_steps(&mut self) -> Result<Vec<StepId>, RunStoreError> {
+        self.ensure_running("recover interrupted steps")?;
+        let interrupted = self
+            .record
+            .states
+            .iter()
+            .filter(|(_, state)| matches!(state, StepState::Running))
+            .map(|(id, _)| StepId::new(id))
+            .collect::<Vec<_>>();
+        if interrupted.is_empty() {
+            return Ok(interrupted);
+        }
+        for step in &interrupted {
+            self.record
+                .states
+                .insert(step.as_str().to_owned(), StepState::Ready);
+            self.record.warnings.push(RunMessage {
+                step: Some(step.as_str().to_owned()),
+                code: "continuation.recovered".to_owned(),
+                message: "interrupted step was requeued from the durable journal".to_owned(),
+            });
+        }
+        self.persist()?;
+        Ok(interrupted)
+    }
+
+    pub fn portable_artifact_paths(&self) -> Vec<PathBuf> {
+        self.record
+            .artifacts
+            .keys()
+            .filter(|path| {
+                path.starts_with("results/tests/yaxunit/")
+                    || path.starts_with("results/tests/va/")
+                    || path.starts_with("results/publications/report.publish/")
+                    || (path.starts_with("results/publications/release.publish/")
+                        && path.ends_with(".json"))
+            })
+            .map(PathBuf::from)
+            .collect()
+    }
+
+    pub fn artifact_metadata_with_prefix(&self, prefix: &str) -> Vec<ArtifactMetadata> {
+        self.record
+            .artifacts
+            .iter()
+            .filter(|(path, _)| path.starts_with(prefix))
+            .map(|(_, metadata)| metadata.clone())
+            .collect()
+    }
+
+    pub fn artifact_metadata(&self, relative: &str) -> Option<ArtifactMetadata> {
+        self.record.artifacts.get(relative).cloned()
+    }
+
+    pub fn prepared_file_payload(
+        &self,
+    ) -> Result<Option<(PathBuf, DatabasePayload)>, RunStoreError> {
+        let Some(payload) = self
+            .record
+            .database_payloads
+            .iter()
+            .find(|payload| payload.kind == DatabasePayloadKind::PreparedOneCd)
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let path = self.root.join(&payload.relative);
+        self.verify_file_infobase(&path)?;
+        Ok(Some((path, payload)))
+    }
+
+    pub fn reservation_resource(&self) -> Option<&ReservationResource> {
+        self.record
+            .reservation
+            .as_ref()
+            .map(|value| &value.resource)
+    }
+
+    pub fn ci_context(&self) -> Result<Option<CiContext>, RunStoreError> {
+        if self.managed.is_none() {
+            return Ok(None);
+        }
+        read_json(&self.dir, Path::new(CI_CONTEXT_FILE)).map(Some)
+    }
+
+    pub fn begin_server_barrier(
+        &mut self,
+        reference: &str,
+        destination: &Path,
+    ) -> Result<(), RunStoreError> {
+        self.ensure_running("begin server barrier")?;
+        if self.record.server_barrier.is_some() || reference.is_empty() || reference.len() > 1_024 {
+            return Err(RunStoreError::InvalidServerBarrier);
+        }
+        let relative = safe_relative(destination.strip_prefix(&self.root).map_err(|_| {
+            RunStoreError::PathEscape {
+                path: destination.to_path_buf(),
+            }
+        })?)?;
+        if !relative.starts_with("staging/cf")
+            || relative.extension().and_then(|value| value.to_str()) != Some("cf")
+        {
+            return Err(RunStoreError::InvalidServerBarrier);
+        }
+        self.record.server_barrier = Some(ServerBarrierIntent {
+            reference: reference.to_owned(),
+            destination: relative,
+            phase: ServerBarrierPhase::Intent,
+        });
+        self.persist()
+    }
+
+    pub fn advance_server_barrier(
+        &mut self,
+        phase: ServerBarrierPhase,
+    ) -> Result<(), RunStoreError> {
+        self.ensure_running("advance server barrier")?;
+        let barrier = self
+            .record
+            .server_barrier
+            .as_mut()
+            .ok_or(RunStoreError::InvalidServerBarrier)?;
+        let legal = matches!(
+            (barrier.phase, phase),
+            (ServerBarrierPhase::Intent, ServerBarrierPhase::Denied)
+                | (ServerBarrierPhase::Denied, ServerBarrierPhase::Quiesced)
+                | (ServerBarrierPhase::Quiesced, ServerBarrierPhase::Exported)
+        );
+        if !legal {
+            return Err(RunStoreError::InvalidServerBarrier);
+        }
+        barrier.phase = phase;
+        self.persist()
+    }
+
+    pub fn server_barrier(&self) -> Option<&ServerBarrierIntent> {
+        self.record.server_barrier.as_ref()
+    }
+
+    pub fn clear_server_barrier(&mut self) -> Result<(), RunStoreError> {
+        self.record.server_barrier = None;
+        self.persist()
+    }
+
+    pub fn begin_external_publication(
+        &mut self,
+        intent: ExternalPublicationIntent,
+    ) -> Result<(), RunStoreError> {
+        self.ensure_running("begin external publication")?;
+        if self.record.external_publication.as_ref() == Some(&intent) {
+            return Ok(());
+        }
+        if self.record.external_publication.is_some()
+            || intent.provider.is_empty()
+            || intent.provider.len() > 64
+            || intent.operation_id.is_empty()
+            || intent.operation_id.len() > 512
+            || intent.request_sha256.len() != 64
+            || !intent
+                .request_sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(RunStoreError::InvalidExternalPublication);
+        }
+        self.record.external_publication = Some(intent);
+        self.persist()
+    }
+
+    pub fn external_publication(&self) -> Option<&ExternalPublicationIntent> {
+        self.record.external_publication.as_ref()
+    }
+
+    pub fn clear_external_publication(&mut self) -> Result<(), RunStoreError> {
+        self.record.external_publication = None;
+        self.persist()
+    }
+
+    pub fn begin_notification_intent(
+        &mut self,
+        intent: ExternalPublicationIntent,
+    ) -> Result<(), RunStoreError> {
+        self.ensure_running("begin notification")?;
+        if self.record.notification_intent.as_ref() == Some(&intent) {
+            return Ok(());
+        }
+        if self.record.notification_intent.is_some()
+            || intent.provider != "telegram"
+            || intent.operation_id.is_empty()
+            || intent.request_sha256.len() != 64
+            || !intent
+                .request_sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(RunStoreError::InvalidExternalPublication);
+        }
+        self.record.notification_intent = Some(intent);
+        self.persist()
+    }
+
+    pub fn clear_notification_intent(&mut self) -> Result<(), RunStoreError> {
+        self.record.notification_intent = None;
+        self.persist()
     }
 
     pub fn lease(&self) -> &RunLease {
@@ -138,6 +994,81 @@ impl RunStore {
             }
         }
         self.redactions.redact(&summary)
+    }
+
+    pub fn notification_started_unix_ms(&self) -> u128 {
+        self.record.started_unix_ms
+    }
+
+    pub fn notification_duration_ms(&self) -> u128 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .saturating_sub(self.record.started_unix_ms)
+    }
+
+    pub fn record_test_statistics(
+        &mut self,
+        step: &str,
+        statistics: TestStatistics,
+    ) -> Result<(), RunStoreError> {
+        self.ensure_running("record test statistics")?;
+        if !matches!(step, "v8.test.yaxunit" | "v8.test.va")
+            || statistics
+                .passed
+                .saturating_add(statistics.failed)
+                .saturating_add(statistics.skipped)
+                .saturating_add(statistics.errors)
+                > statistics.total
+        {
+            return Err(RunStoreError::InvalidTestStatistics);
+        }
+        self.record
+            .test_statistics
+            .insert(step.to_owned(), statistics);
+        self.persist()
+    }
+
+    pub fn notification_steps(&self) -> Vec<(String, StepState, u128, Option<TestStatistics>)> {
+        self.record
+            .states
+            .iter()
+            .filter(|(id, state)| {
+                state.is_terminal() && !matches!(id.as_str(), "notify.send" | "v8.cleanup")
+            })
+            .map(|(id, state)| {
+                let duration = self
+                    .record
+                    .attempt_history
+                    .get(id)
+                    .map(|attempts| attempts.iter().map(|attempt| attempt.duration_ms).sum())
+                    .unwrap_or(0);
+                (
+                    id.clone(),
+                    state.clone(),
+                    duration,
+                    self.record.test_statistics.get(id).copied(),
+                )
+            })
+            .collect()
+    }
+
+    pub fn record_cumulative_outcome(
+        &mut self,
+        segment: AppExitCode,
+    ) -> Result<AppExitCode, RunStoreError> {
+        let merged = merge_exit(
+            self.record.cumulative_exit.unwrap_or(AppExitCode::Success),
+            segment,
+        );
+        self.record.cumulative_exit = Some(merged);
+        self.persist()?;
+        Ok(merged)
+    }
+
+    pub fn cumulative_outcome(&self) -> AppExitCode {
+        self.record.cumulative_exit.unwrap_or(AppExitCode::Success)
     }
 
     pub fn record_attempt(
@@ -525,6 +1456,9 @@ impl RunStore {
     }
 
     fn cleanup_infobases_unchecked(&mut self) -> Result<CleanupOutcome, RunStoreError> {
+        if self.record.server_barrier.is_some() {
+            return Err(RunStoreError::InvalidServerBarrier);
+        }
         let mut entries = Vec::new();
         let mut remaining_payloads = Vec::new();
         for payload in self.record.database_payloads.clone() {
@@ -601,8 +1535,25 @@ impl RunStore {
         requested: AppExitCode,
         keep_failed_infobase: bool,
     ) -> Result<AppExitCode, RunStoreError> {
-        self.ensure_running("finish run")?;
-        let retain = keep_failed_infobase && requested != AppExitCode::Success;
+        self.finish_with_retention(
+            requested,
+            keep_failed_infobase && requested != AppExitCode::Success,
+        )
+    }
+
+    pub fn finish_with_retention(
+        &mut self,
+        requested: AppExitCode,
+        retain: bool,
+    ) -> Result<AppExitCode, RunStoreError> {
+        if !matches!(
+            self.record.lifecycle,
+            RunLifecycle::Running | RunLifecycle::CleanupPending
+        ) {
+            return Err(RunStoreError::NotRunning {
+                operation: "finish run",
+            });
+        }
         self.record.lifecycle = RunLifecycle::Terminalizing { requested, retain };
         self.persist()?;
         let cleanup = if retain {
@@ -628,6 +1579,47 @@ impl RunStore {
         };
         self.persist()?;
         Ok(exit)
+    }
+
+    pub fn cleanup_retained_run(&mut self) -> Result<AppExitCode, RunStoreError> {
+        let exit = match self.record.lifecycle {
+            RunLifecycle::Terminal {
+                exit,
+                retained: true,
+            } => exit,
+            _ => {
+                return Err(RunStoreError::NotRunning {
+                    operation: "manual cleanup retained run",
+                });
+            }
+        };
+        let outcome = self.cleanup_infobases_unchecked()?;
+        if !outcome.remaining.is_empty() {
+            return Ok(AppExitCode::Infra);
+        }
+        self.release_reservation()?;
+        self.record.lifecycle = RunLifecycle::Terminal {
+            exit,
+            retained: false,
+        };
+        self.persist()?;
+        Ok(exit)
+    }
+
+    pub fn mark_cleanup_pending(&mut self, code: &str, message: &str) -> Result<(), RunStoreError> {
+        self.ensure_running("mark cleanup pending")?;
+        self.record.errors.push(self.issue(None, code, message));
+        self.record.lifecycle = RunLifecycle::CleanupPending;
+        self.persist()
+    }
+
+    pub fn lifecycle_name(&self) -> &'static str {
+        match self.record.lifecycle {
+            RunLifecycle::Running => "running",
+            RunLifecycle::CleanupPending => "cleanup-pending",
+            RunLifecycle::Terminalizing { .. } => "terminalizing",
+            RunLifecycle::Terminal { .. } => "terminal",
+        }
     }
 
     pub fn reconcile(build_root: &Path) -> Result<ReconcileReport, RunStoreError> {
@@ -683,6 +1675,7 @@ impl RunStore {
                 redactions: RedactionSet::default(),
                 pending_attempt_reason: None,
                 _lease: lease,
+                managed: None,
                 #[cfg(test)]
                 fail_after_publication: false,
                 #[cfg(test)]
@@ -708,7 +1701,8 @@ impl RunStore {
                 continue;
             }
             let needs_cleanup = match store.record.lifecycle {
-                RunLifecycle::Terminalizing { retain: false, .. } => true,
+                RunLifecycle::CleanupPending
+                | RunLifecycle::Terminalizing { retain: false, .. } => true,
                 RunLifecycle::Terminal {
                     retained: false, ..
                 } => !store.record.database_payloads.is_empty(),
@@ -722,7 +1716,7 @@ impl RunStore {
             let requested = match store.record.lifecycle {
                 RunLifecycle::Terminalizing { requested, .. } => requested,
                 RunLifecycle::Terminal { exit, .. } => exit,
-                RunLifecycle::Running => AppExitCode::Infra,
+                RunLifecycle::Running | RunLifecycle::CleanupPending => AppExitCode::Infra,
             };
             let outcome = store.cleanup_infobases_unchecked()?;
             let exit = if outcome.remaining.is_empty() {
@@ -1048,6 +2042,22 @@ pub struct ArtifactMetadata {
     pub sha256: String,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TestStatistics {
+    pub total: u32,
+    pub passed: u32,
+    pub failed: u32,
+    pub skipped: u32,
+    pub errors: u32,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ExternalPublicationIntent {
+    pub provider: String,
+    pub operation_id: String,
+    pub request_sha256: String,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct PublicationIntent {
     staged: PathBuf,
@@ -1207,6 +2217,7 @@ pub struct ReconcileReport {
 enum RunLifecycle {
     #[default]
     Running,
+    CleanupPending,
     Terminalizing {
         requested: AppExitCode,
         retain: bool,
@@ -1230,6 +2241,8 @@ struct RunRecord {
     duration_ms: u128,
     #[serde(default)]
     attempt_history: BTreeMap<String, Vec<AttemptRecord>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    test_statistics: BTreeMap<String, TestStatistics>,
     #[serde(default)]
     errors: Vec<RunMessage>,
     #[serde(default)]
@@ -1243,10 +2256,44 @@ struct RunRecord {
     database_payloads: Vec<DatabasePayload>,
     cleanup: Option<CleanupOutcome>,
     terminal_exit: Option<AppExitCode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cumulative_exit: Option<AppExitCode>,
     lifecycle: RunLifecycle,
     publication: Option<PublicationIntent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    external_publication: Option<ExternalPublicationIntent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    notification_intent: Option<ExternalPublicationIntent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     publication_failure: Option<PublicationFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reservation: Option<PersistedReservation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    server_barrier: Option<ServerBarrierIntent>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ServerBarrierPhase {
+    Intent,
+    Denied,
+    Quiesced,
+    Exported,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ServerBarrierIntent {
+    pub reference: String,
+    pub destination: PathBuf,
+    pub phase: ServerBarrierPhase,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PersistedReservation {
+    profile: String,
+    resource: ReservationResource,
+    #[serde(default)]
+    released: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1348,6 +2395,18 @@ pub enum RunStoreError {
     PublicationRecoveryAmbiguous { destination: ArtifactDestination },
     #[error("run state version overflow")]
     VersionOverflow,
+    #[error("managed run identity, context or integrity check failed")]
+    InvalidManagedIdentity,
+    #[error("durable prepared-resource reservation is missing, foreign or ambiguous")]
+    InvalidReservation,
+    #[error("durable continuation generation is stale, active or ambiguous")]
+    InvalidGeneration,
+    #[error("durable server session barrier is missing, stale or ambiguous")]
+    InvalidServerBarrier,
+    #[error("test statistics are inconsistent or belong to a non-test step")]
+    InvalidTestStatistics,
+    #[error("durable external publication intent is missing, stale or ambiguous")]
+    InvalidExternalPublication,
 }
 
 fn io_error(operation: &'static str, path: impl AsRef<Path>, source: io::Error) -> RunStoreError {
@@ -1356,6 +2415,196 @@ fn io_error(operation: &'static str, path: impl AsRef<Path>, source: io::Error) 
         path: path.as_ref().to_path_buf(),
         source,
     }
+}
+
+fn merge_exit(first: AppExitCode, second: AppExitCode) -> AppExitCode {
+    let rank = |exit| match exit {
+        AppExitCode::Success => 0,
+        AppExitCode::Test => 1,
+        AppExitCode::Config => 2,
+        AppExitCode::Infra => 3,
+        AppExitCode::Cancelled => 4,
+    };
+    if rank(first) >= rank(second) {
+        first
+    } else {
+        second
+    }
+}
+
+fn managed_run_directory(
+    policy: &ContinuationPolicy,
+    locator: &ManagedRunLocator,
+    create: bool,
+) -> Result<(PathBuf, Dir, RunLease), RunStoreError> {
+    policy
+        .validate()
+        .map_err(|_| RunStoreError::InvalidManagedIdentity)?;
+    let configured_root = policy
+        .managed_state_roots
+        .get(&locator.managed_root_id)
+        .ok_or(RunStoreError::InvalidManagedIdentity)?;
+    reject_absolute_reparse_chain(configured_root)?;
+    let root = configured_root
+        .canonicalize()
+        .map_err(|source| io_error("canonicalize managed state root", configured_root, source))?;
+    let relative = safe_relative(&locator.relative_path())?;
+    if relative.components().count() != 3 {
+        return Err(RunStoreError::InvalidManagedIdentity);
+    }
+    let root_dir = Dir::open_ambient_dir(&root, ambient_authority())
+        .map_err(|source| io_error("pin managed state root", &root, source))?;
+    let project = open_or_create_directory(
+        &root_dir,
+        Path::new(&locator.project_key),
+        create,
+        "project state directory",
+    )?;
+    let project_path = root.join(&locator.project_key);
+    let pipeline = open_or_create_directory(
+        &project,
+        Path::new(&locator.pipeline_id),
+        create,
+        "pipeline state directory",
+    )?;
+    let pipeline_path = project_path.join(&locator.pipeline_id);
+    if create {
+        pipeline
+            .create_dir(&locator.run_id)
+            .map_err(|source| io_error("create managed run directory", &locator.run_id, source))?;
+    }
+    let run = pipeline
+        .open_dir_nofollow(&locator.run_id)
+        .map_err(|source| io_error("pin managed run directory", &locator.run_id, source))?;
+    let leases = open_leases(&pipeline, &pipeline_path)?;
+    let lease = RunLease::acquire(&leases, &pipeline_path, &locator.run_id)?.ok_or_else(|| {
+        RunStoreError::LeaseBusy {
+            run_id: locator.run_id.clone(),
+        }
+    })?;
+    Ok((pipeline_path.join(&locator.run_id), run, lease))
+}
+
+fn write_managed_index_for_binding(
+    run_root: &Path,
+    locator: &ManagedRunLocator,
+    identity: &impl Serialize,
+) -> Result<(), RunStoreError> {
+    let pipeline_path = run_root
+        .parent()
+        .ok_or(RunStoreError::InvalidManagedIdentity)?;
+    reject_absolute_reparse_chain(pipeline_path)?;
+    let pipeline = Dir::open_ambient_dir(pipeline_path, ambient_authority())
+        .map_err(|source| io_error("pin managed pipeline index", pipeline_path, source))?;
+    let index = open_or_create_directory(
+        &pipeline,
+        Path::new(INVOCATION_INDEX_DIR),
+        true,
+        "invocation index directory",
+    )?;
+    let index_path = pipeline_path.join(INVOCATION_INDEX_DIR);
+    let file = PathBuf::from(format!("{}.json", locator.run_id));
+    atomic_json(&index, &index_path, &file, identity)
+}
+
+fn read_managed_index<T: DeserializeOwned>(
+    policy: &ContinuationPolicy,
+    locator: &ManagedRunLocator,
+) -> Result<T, RunStoreError> {
+    let configured_root = policy
+        .managed_state_roots
+        .get(&locator.managed_root_id)
+        .ok_or(RunStoreError::InvalidManagedIdentity)?;
+    reject_absolute_reparse_chain(configured_root)?;
+    let pipeline_path = configured_root
+        .canonicalize()
+        .map_err(|source| io_error("canonicalize managed state root", configured_root, source))?
+        .join(&locator.project_key)
+        .join(&locator.pipeline_id);
+    reject_absolute_reparse_chain(&pipeline_path)?;
+    let pipeline = Dir::open_ambient_dir(&pipeline_path, ambient_authority())
+        .map_err(|source| io_error("pin managed pipeline index", &pipeline_path, source))?;
+    let index = pipeline
+        .open_dir_nofollow(INVOCATION_INDEX_DIR)
+        .map_err(|source| io_error("open invocation index", INVOCATION_INDEX_DIR, source))?;
+    read_json(&index, &PathBuf::from(format!("{}.json", locator.run_id)))
+}
+
+fn open_or_create_directory(
+    parent: &Dir,
+    name: &Path,
+    create: bool,
+    operation: &'static str,
+) -> Result<Dir, RunStoreError> {
+    match parent.open_dir_nofollow(name) {
+        Ok(dir) => Ok(dir),
+        Err(source) if create && source.kind() == io::ErrorKind::NotFound => {
+            parent
+                .create_dir(name)
+                .map_err(|source| io_error(operation, name, source))?;
+            parent
+                .open_dir_nofollow(name)
+                .map_err(|source| io_error(operation, name, source))
+        }
+        Err(source) => Err(io_error(operation, name, source)),
+    }
+}
+
+fn reject_absolute_reparse_chain(path: &Path) -> Result<(), RunStoreError> {
+    if !path.is_absolute() {
+        return Err(RunStoreError::PathEscape {
+            path: path.to_path_buf(),
+        });
+    }
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        current.push(component);
+        if current.parent().is_none() {
+            continue;
+        }
+        let metadata = fs::symlink_metadata(&current)
+            .map_err(|source| io_error("inspect managed state path", &current, source))?;
+        if metadata.file_type().is_symlink() || windows_reparse_metadata(&metadata) {
+            return Err(RunStoreError::ReparsePoint { path: current });
+        }
+    }
+    Ok(())
+}
+
+fn bounded_directories(root: &Path) -> Result<Vec<PathBuf>, RunStoreError> {
+    reject_absolute_reparse_chain(root)?;
+    let entries = fs::read_dir(root)
+        .map_err(|source| io_error("enumerate managed directories", root, source))?
+        .take(1_025)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|source| io_error("read managed directories", root, source))?;
+    if entries.len() > 1_024 {
+        return Err(RunStoreError::InvalidManagedIdentity);
+    }
+    entries
+        .into_iter()
+        .filter_map(|entry| match entry.file_type() {
+            Ok(kind) if kind.is_dir() && !kind.is_symlink() => Some(Ok(entry.path())),
+            Ok(_) => None,
+            Err(source) => Some(Err(io_error(
+                "inspect managed directory",
+                entry.path(),
+                source,
+            ))),
+        })
+        .collect()
+}
+
+#[cfg(windows)]
+fn windows_reparse_metadata(metadata: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn windows_reparse_metadata(_: &fs::Metadata) -> bool {
+    false
 }
 
 fn managed_runs(build_root: &Path, create: bool) -> Result<(PathBuf, Dir), RunStoreError> {
@@ -1612,8 +2861,10 @@ fn hash_reader(reader: &mut File) -> io::Result<String> {
 }
 
 fn read_json<T: DeserializeOwned>(dir: &Dir, path: &Path) -> Result<T, RunStoreError> {
+    let mut options = CapOpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
     let file = dir
-        .open(path)
+        .open_with(path, &options)
         .map_err(|source| io_error("open JSON", path, source))?;
     Ok(serde_json::from_reader(file)?)
 }

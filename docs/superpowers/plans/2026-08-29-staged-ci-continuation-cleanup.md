@@ -51,7 +51,7 @@
 - Produces: schema v2 nested `report.publish`, `release.publish`, `notify.send`, `cleanup` while preserving schema v1 DTO resolution.
 - Consumes later: Tasks 2-14 use the canonical snapshot and normalized context; no later task may read GitFlic variables directly.
 
-- [ ] **Step 1: Write failing schema/context tests**
+- [x] **Step 1: Write failing schema/context tests**
 
 ```rust
 #[test]
@@ -88,13 +88,13 @@ fn initial_segment_does_not_resolve_later_provider_secrets() {
 }
 ```
 
-- [ ] **Step 2: Run RED tests**
+- [x] **Step 2: Run RED tests**
 
 Run: `cargo +1.98.0 test --locked --test config -- --nocapture`
 
 Expected: FAIL because schema v2 and `CanonicalConfigSnapshot` do not exist.
 
-- [ ] **Step 3: Add normalized context and canonical snapshot DTOs**
+- [x] **Step 3: Add normalized context and canonical snapshot DTOs**
 
 ```rust
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -133,7 +133,7 @@ pub enum ResourceProvenance {
 
 `ProjectIdentity::new` must normalize CI server origin/namespace/project and validate lengths; `CanonicalConfigSnapshot::fingerprint` must hash canonical JSON with stable map order.
 
-- [ ] **Step 4: Extend host policy without project-YAML escape hatches**
+- [x] **Step 4: Extend host policy without project-YAML escape hatches**
 
 Add required continuation fields to `HostPolicy` and `RawHostPolicy`:
 
@@ -159,7 +159,7 @@ chain, and does so before any mutable managed state is opened. Self-signed adjac
 checksums are rejected. Schema v1 and commands without segmented flags remain valid with
 `ContinuationPolicy::disabled()`.
 
-- [ ] **Step 5: Parse providers without resolving secret values**
+- [x] **Step 5: Parse providers without resolving secret values**
 
 Keep v1 top-level `allure/gitflic/telegram` mapping unchanged. For v2 accept only nested
 provider blocks. Initial parse/canonicalization persists only `SecretRef { env_name }`; it
@@ -168,13 +168,13 @@ After Task 2 computes the current non-terminal frontier delta, hydrate only secr
 runtime capabilities consumed by that delta. A missing later GitFlic/Telegram secret cannot
 fail the prepare/test segment; it must fail the exact provider continuation before execution.
 
-- [ ] **Step 6: Add trusted-bootstrap and resource-provenance tests**
+- [x] **Step 6: Add trusted-bootstrap and resource-provenance tests**
 
 Test exact pinned binary acceptance, wrong digest/version/root/owner/mode/ACL and
 symlink/junction/reparse rejection before RunStore creation. Test every canonical path is
 typed `project-bound` and managed/provider resources contain no checkout locator.
 
-- [ ] **Step 7: Run GREEN and regression tests**
+- [x] **Step 7: Run GREEN and regression tests**
 
 Run: `cargo +1.98.0 test --locked --test config`
 
@@ -203,7 +203,7 @@ Expected: PASS, including all legacy v1 fixtures and new v2 tests.
 - Produces: stable `exec.<ordinal>` identities and serialized checkpoint/effective-state metadata.
 - Consumes: Task 1 provider enablement and schema version.
 
-- [ ] **Step 1: Write failing planner contract tests**
+- [x] **Step 1: Write failing planner contract tests**
 
 ```rust
 #[test]
@@ -235,13 +235,13 @@ fn executable_plan_snapshot_round_trips_exec_without_exposing_secret_values() {
 }
 ```
 
-- [ ] **Step 2: Run RED tests**
+- [x] **Step 2: Run RED tests**
 
 Run: `cargo +1.98.0 test --locked --test planner`
 
 Expected: FAIL because cleanup, release archive and successful-test gate are missing.
 
-- [ ] **Step 3: Implement v2 validation and graph semantics**
+- [x] **Step 3: Implement v2 validation and graph semantics**
 
 Reject v2 pipelines when prepare is not followed eventually by cleanup, make lacks an earlier prepare, release lacks earlier make, cleanup is not last, or retry appears on non-test steps. Preserve v1 legacy `release` semantics exactly.
 
@@ -251,7 +251,7 @@ the existing idempotent RunStore cleanup primitive. Task 9 later adds retained/m
 server-specific cleanup lifecycle; Task 2 must compile and execute a minimal real cleanup,
 not a placeholder arm.
 
-- [ ] **Step 4: Implement stable frontier selection**
+- [x] **Step 4: Implement stable frontier selection**
 
 ```rust
 pub struct PlanPrefix<'a> {
@@ -266,7 +266,7 @@ impl Plan {
 
 The prefix contains YAML ordinal `<= target.ordinal`, validates every dependency is at/before the frontier and leaves the full plan unchanged for JSON output.
 
-- [ ] **Step 5: Add a strict lossless executable-plan snapshot**
+- [x] **Step 5: Add a strict lossless executable-plan snapshot**
 
 `ExecutablePlanSnapshotV1` serializes/deserializes all normalized built-in and exec
 payloads (command, args, cwd, timeout and env `SecretRef`s), dependencies, ordinal,
@@ -275,7 +275,7 @@ Public diagnostic `plan.json` remains redacted, while the authoritative snapshot
 private managed state with its own integrity hash. Bounded deserialization validates
 Step IDs against the decoded plan and rejects unknown fields/versions.
 
-- [ ] **Step 6: Reject project-bound continuation delta before filesystem access**
+- [x] **Step 6: Reject project-bound continuation delta before filesystem access**
 
 Add `Plan::validate_continuation_delta(prefix, persisted_completions)` which ignores already
 terminal nodes in the ordinal prefix and validates only non-terminal nodes that the current
@@ -284,7 +284,7 @@ deletes the checkout after the first job: continuation to report/release/notify/
 passes with persisted prepare/test completions, while a remaining exec/EPF/project input is
 rejected without attempting `metadata/open` on the dormant checkout.
 
-- [ ] **Step 7: Run GREEN and full planner/config regression**
+- [x] **Step 7: Run GREEN and full planner/config regression**
 
 Run: `cargo +1.98.0 test --locked --test planner --test config`
 
@@ -311,7 +311,7 @@ Expected: PASS.
   `<managed-root>/<project-key>/<pipeline-id>/<run-id>/`.
 - Consumes: Task 1 context/snapshot and Task 2 full plan.
 
-- [ ] **Step 1: Write failing managed-layout and identity tests**
+- [x] **Step 1: Write failing managed-layout and identity tests**
 
 ```rust
 #[test]
@@ -353,13 +353,13 @@ fn continuation_context_must_match_immutable_authoritative_context() {
 }
 ```
 
-- [ ] **Step 2: Run RED tests**
+- [x] **Step 2: Run RED tests**
 
 Run: `cargo +1.98.0 test --locked --test continuation --test run_store`
 
 Expected: FAIL because managed continuation modules do not exist.
 
-- [ ] **Step 3: Create a provisional invocation before reading project YAML**
+- [x] **Step 3: Create a provisional invocation before reading project YAML**
 
 After trusted binary, policy and minimal context validation, persist canonical
 `ci-context.json` and atomically index a `ProvisionalInvocationIdentity` containing
@@ -369,7 +369,7 @@ transitions the exact invocation to `cleanup-pending`; bootstrap failure creates
 `RunStore::bind_plan` is one-shot and atomically adds canonical config fingerprint and
 executable-plan hash.
 
-- [ ] **Step 4: Add explicit immutable bound run identity**
+- [x] **Step 4: Add explicit immutable bound run identity**
 
 ```rust
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -391,11 +391,11 @@ Every explicit continuation context and diagnostic handoff context must exactly 
 authoritative context/hash before provider mutation. In particular `ref_name`, `ref_kind`,
 commit, provider and project identity cannot be replaced by downstream CI variables.
 
-- [ ] **Step 5: Persist canonical state atomically**
+- [x] **Step 5: Persist canonical state atomically**
 
 Reuse existing `atomic_json`, directory capability, hashing and Windows reparse guards. Store snapshot and plan once; reject replacement. Keep result/diagnostic artifacts and database payload registry inside the authoritative run root.
 
-- [ ] **Step 6: Run GREEN and RunStore regressions**
+- [x] **Step 6: Run GREEN and RunStore regressions**
 
 Run: `cargo +1.98.0 test --locked --test continuation --test run_store`
 
@@ -424,7 +424,7 @@ Expected: PASS.
 - Persists reservations below administrative `durable_lock_root`; uses a short OS lock only to guard atomic state transitions, never as cross-job ownership itself.
 - Consumes: Task 3 exact run identity and Task 1 policy root; Tasks 7-12 may use prepared resources only through an active matching reservation.
 
-- [ ] **Step 1: Write failing cross-process ownership tests**
+- [x] **Step 1: Write failing cross-process ownership tests**
 
 ```rust
 #[test]
@@ -454,14 +454,14 @@ fn reservation_claim_and_resource_mutation_crashes_reconcile_or_fail_closed() {
 }
 ```
 
-- [ ] **Step 2: Run RED tests**
+- [x] **Step 2: Run RED tests**
 
 Run: `cargo +1.98.0 test --locked --test reservation`
 
 Expected: FAIL because prepared ownership currently depends on an in-memory lease/OS
 file handle that disappears when the producer exits.
 
-- [ ] **Step 3: Implement durable reservation state and atomic transitions**
+- [x] **Step 3: Implement durable reservation state and atomic transitions**
 
 ```rust
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -479,14 +479,14 @@ server Ref and lifecycle. Under a short exclusive OS lock, validate the existing
 write a sibling temp file, fsync and atomically replace. Foreign/stale identities cannot
 claim or use the resource; only exact `v8.cleanup`/manual cleanup releases it.
 
-- [ ] **Step 4: Attach reservations to prepared publication and continuation hydration**
+- [x] **Step 4: Attach reservations to prepared publication and continuation hydration**
 
 File prepare registers its exact managed payload; server prepare reserves
 `databases.prepare` before restore/update. Persist only typed locators, never an externally
 trusted absolute database path from handoff. Rehydrate ownership after every process exit
 and verify it before test/make/cleanup operations.
 
-- [ ] **Step 5: Cover retained and crash states**
+- [x] **Step 5: Cover retained and crash states**
 
 `cleanup.enabled:false` keeps reservation active. A crash between reservation state write
 and resource mutation reconciles by journal phase; ambiguous state fails closed and never
@@ -497,7 +497,7 @@ must release the matching durable reservation after registered payload cleanup. 
 retain/manual/server-barrier lifecycle, but Task 4 GREEN cannot leave a reservation behind
 after an ordinary successful public pipeline.
 
-- [ ] **Step 6: Run GREEN and provider regressions**
+- [x] **Step 6: Run GREEN and provider regressions**
 
 Run: `cargo +1.98.0 test --locked --test reservation --test file_prepare --test server_provider`
 
@@ -524,7 +524,7 @@ Expected: PASS.
   checkout and secret values are forbidden.
 - Consumes: Task 3 authoritative state and policy-approved export roots.
 
-- [ ] **Step 1: Write failing handoff safety tests**
+- [x] **Step 1: Write failing handoff safety tests**
 
 ```rust
 #[test]
@@ -567,13 +567,13 @@ fn parent_or_file_swap_between_inspection_and_consumption_is_rejected() {
 }
 ```
 
-- [ ] **Step 2: Run RED tests**
+- [x] **Step 2: Run RED tests**
 
 Run: `cargo +1.98.0 test --locked --test handoff`
 
 Expected: FAIL because handoff types and import/export do not exist.
 
-- [ ] **Step 3: Implement manifest and bounded validation**
+- [x] **Step 3: Implement manifest and bounded validation**
 
 ```rust
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -602,11 +602,11 @@ was validated; never re-open by ambient path after inspection. Reuse RunStore no
 final opens and Windows parent stabilization. Race tests swap a parent and final file
 between inspect/consume on Linux symlinks and Windows junction/reparse points.
 
-- [ ] **Step 4: Implement atomic export under approved CI export root**
+- [x] **Step 4: Implement atomic export under approved CI export root**
 
 Create a new temporary sibling directory, write/fsync manifest and bounded files, then atomic rename to the exact `--handoff-out` directory. Reject absolute/unapproved output, existing symlink/junction/reparse parents and cross-root rename.
 
-- [ ] **Step 5: Run GREEN including Windows reparse tests**
+- [x] **Step 5: Run GREEN including Windows reparse tests**
 
 Run: `cargo +1.98.0 test --locked --test handoff`
 
@@ -627,7 +627,7 @@ Expected: PASS.
 - Produces: `GenerationState::{Ready, Claimed, Executing, HandoffPending, Exported}`, `AttemptId`, `GenerationLease`, `RunStore::reconcile_generation`.
 - Enforces: one CAS claim, same-attempt recovery only, journal-driven step recovery and export-only recovery after `handoff-pending`.
 
-- [ ] **Step 1: Write failing concurrency/crash tests**
+- [x] **Step 1: Write failing concurrency/crash tests**
 
 ```rust
 #[test]
@@ -652,21 +652,21 @@ fn crash_recovery_never_reexecutes_an_exported_or_terminal_step() {
 }
 ```
 
-- [ ] **Step 2: Run RED tests**
+- [x] **Step 2: Run RED tests**
 
 Run: `cargo +1.98.0 test --locked --test continuation --test handoff`
 
 Expected: FAIL because durable generations do not exist.
 
-- [ ] **Step 3: Implement monotonic durable generation transitions**
+- [x] **Step 3: Implement monotonic durable generation transitions**
 
 Persist `attempt_id`, nonce, state, process lease deadline, journal cursor and pending export metadata atomically. Reject backward transitions, nonce reuse, stale generation, foreign attempt before lease expiry and second execution after `exported`.
 
-- [ ] **Step 4: Implement bounded reconciliation**
+- [x] **Step 4: Implement bounded reconciliation**
 
 After an expired process lease: recover `executing` only from durable step journal; recover `handoff-pending` by repeating atomic export of already registered results; fail closed on ambiguous external mutation.
 
-- [ ] **Step 5: Run GREEN and cross-process tests**
+- [x] **Step 5: Run GREEN and cross-process tests**
 
 Run: `cargo +1.98.0 test --locked --test continuation --test handoff -- --nocapture`
 
@@ -696,7 +696,7 @@ Expected: PASS.
   for unbound provisional invocations. Task 12 owns cumulative native outcome semantics.
 - Preserves: `v8-ci run <pipeline> --profile ...` full single-process behavior without handoff.
 
-- [ ] **Step 1: Write failing CLI and three-process E2E tests**
+- [x] **Step 1: Write failing CLI and three-process E2E tests**
 
 ```rust
 #[test]
@@ -730,13 +730,13 @@ fn malformed_yaml_provisional_invocation_can_be_emergency_cleaned_without_plan()
 }
 ```
 
-- [ ] **Step 2: Run RED tests**
+- [x] **Step 2: Run RED tests**
 
 Run: `cargo +1.98.0 test --locked --test cli --test continuation`
 
 Expected: FAIL because `continue` and segmented flags are missing.
 
-- [ ] **Step 3: Add CLI argument contracts**
+- [x] **Step 3: Add CLI argument contracts**
 
 Use Clap `requires`/`conflicts_with` so segmented `run` requires context, through and
 handoff-out; final cleanup continuation may omit handoff-out. `continue` must not accept
@@ -745,7 +745,7 @@ v8.cleanup`: search the durable index by exact normalized project/pipeline/commi
 require exactly one `cleanup-pending`/abandoned enabled-cleanup run, and fail closed for
 zero/multiple matches.
 
-- [ ] **Step 4: Execute only non-terminal nodes in the prefix**
+- [x] **Step 4: Execute only non-terminal nodes in the prefix**
 
 Load the full plan from authoritative state, verify its hash, select ordinal prefix and pass existing terminal completions into scheduler. Never rebuild plan/config from handoff or current working directory.
 
@@ -754,20 +754,20 @@ For an exact indexed provisional invocation that never bound config/plan, route 
 any bootstrap-created registry/reservation resources, requires no plan and terminalizes the
 original config/plan exit; no other continuation target is legal.
 
-- [ ] **Step 5: Hydrate only segment capabilities and secrets**
+- [x] **Step 5: Hydrate only segment capabilities and secrets**
 
 Resolve `SecretRef` values through the same host policy and probe only binaries/services
 needed by prefix nodes. Enforce Task 2 resource provenance before filesystem access:
 continuation never opens dormant checkout paths; any project-bound EPF/exec/project input
 causes a contract error.
 
-- [ ] **Step 6: Persist segment outcome and export before process exit**
+- [x] **Step 6: Persist segment outcome and export before process exit**
 
 Persist the typed outcome of the executed delta and complete generation export before
 returning process exit. Do not implement cross-generation aggregation here; Task 12 adds
 the cumulative classifier with its own RED gate.
 
-- [ ] **Step 7: Run GREEN and legacy CLI regression**
+- [x] **Step 7: Run GREEN and legacy CLI regression**
 
 Run: `cargo +1.98.0 test --locked --test cli --test e2e_cli --test continuation`
 
@@ -793,7 +793,7 @@ Expected: PASS, including existing full single-process tests.
 - File make consumes exact registered `PreparedInfobase::File`; server make exports exact reserved prepare Ref under a durable session barrier.
 - Registers `results/release.cf` and deterministic ZIP as `release-archive` without runner build or `.dt` fallback.
 
-- [ ] **Step 1: Write failing file/server/archive tests**
+- [x] **Step 1: Write failing file/server/archive tests**
 
 ```rust
 #[test]
@@ -816,17 +816,17 @@ fn deterministic_zip_is_byte_identical_and_contains_one_cf() {
 }
 ```
 
-- [ ] **Step 2: Run RED tests**
+- [x] **Step 2: Run RED tests**
 
 Run: `cargo +1.98.0 test --locked --test release_and_integrations --test file_prepare --test server_provider -- --nocapture`
 
 Expected: FAIL because make currently invokes runner make/build and no release archive exists.
 
-- [ ] **Step 3: Replace file make strategy with direct prepared export**
+- [x] **Step 3: Replace file make strategy with direct prepared export**
 
 Verify registered payload ownership, type, metadata and no-follow chain, then invoke `ibcmd infobase config save` (or Designer adapter selected by configured capabilities) against the prepared database. Do not materialize a new database and do not call `v8-runner build/make`.
 
-- [ ] **Step 4: Add durable server barrier intent**
+- [x] **Step 4: Add durable server barrier intent**
 
 Persist barrier phase before deny/terminate/export/allow. Export directly from reserved `databases.prepare`; always reconcile `allow_sessions` after success/error/cancel and retain dirty intent if it cannot be proven complete.
 
@@ -835,11 +835,11 @@ Add parameterized restart/crash-injection tests after each durable phase (`inten
 sessions, preserve/clear dirty intent correctly, retain reservation ownership and never
 duplicate the CF export.
 
-- [ ] **Step 5: Create and register deterministic ZIP**
+- [x] **Step 5: Create and register deterministic ZIP**
 
 Use existing `zip` dependency only. Fix entry name, order, DOS timestamp, Unix permissions, compression method/level and extra fields; publish archive via RunStore with canonical display name. Replace only `.` with `_` in a version tag for the filename; keep exact Git tag in release identity.
 
-- [ ] **Step 6: Run GREEN across file/server/release tests**
+- [x] **Step 6: Run GREEN across file/server/release tests**
 
 Run: `cargo +1.98.0 test --locked --test release_and_integrations --test file_prepare --test server_provider`
 
@@ -865,7 +865,7 @@ Expected: PASS.
   [--root-id <policy-root-id>]`, `CleanupMode::{Enabled, Retain}`, exact-run cleanup authorization.
 - Cleanup removes only registered database payloads and releases exact server reservation/barrier; report/CF/archive/diagnostics remain.
 
-- [ ] **Step 1: Write failing cleanup lifecycle tests**
+- [x] **Step 1: Write failing cleanup lifecycle tests**
 
 ```rust
 #[test]
@@ -900,17 +900,17 @@ fn next_invocation_never_auto_cleans_terminal_retained_run() {
 }
 ```
 
-- [ ] **Step 2: Run RED tests**
+- [x] **Step 2: Run RED tests**
 
 Run: `cargo +1.98.0 test --locked --test run_store --test e2e_cli --test server_provider`
 
 Expected: FAIL because cleanup is finalization-only and has no CLI step.
 
-- [ ] **Step 3: Move resource cleanup into an idempotent built-in step**
+- [x] **Step 3: Move resource cleanup into an idempotent built-in step**
 
 Reuse RunStore registry deletion primitives. Make repeated cleanup observe already-removed payloads as reconciled success; any unsafe/mismatched target is infra failure. Do not terminalize lifecycle before the cleanup step or explicit emergency/manual finalization.
 
-- [ ] **Step 4: Implement retention and exact manual cleanup**
+- [x] **Step 4: Implement retention and exact manual cleanup**
 
 `cleanup.enabled: false` records disabled/`terminal-retained` state and keeps reservation.
 Manual cleanup accepts only exact UUID and optional administrative root ID, searches only
@@ -918,14 +918,14 @@ policy roots, rejects raw paths and active leases, restores any server barrier, 
 the exact managed run by immutable identity. If multiple policy roots contain that UUID and
 `--root-id` is absent, fail closed.
 
-- [ ] **Step 5: Add next-invocation reconciliation for one exact abandoned run**
+- [x] **Step 5: Add next-invocation reconciliation for one exact abandoned run**
 
 Search by normalized project/pipeline/commit/runner identity, require unambiguous single
 match, expired lease and lifecycle `cleanup-pending`/abandoned with enabled cleanup, then
 resume cleanup. Multiple matches fail closed. Never include `terminal-retained` in automatic
 lookup; only the exact manual command may reopen it.
 
-- [ ] **Step 6: Run GREEN including Windows junction/reparse cases**
+- [x] **Step 6: Run GREEN including Windows junction/reparse cases**
 
 Run: `cargo +1.98.0 test --locked --test run_store --test e2e_cli --test server_provider`
 
@@ -948,7 +948,7 @@ Expected: PASS.
 - GitFlic operations: create/reconcile tag, create/reconcile release, upload/reconcile attachment, delete retained release objects/attachments.
 - No `git`, `.git`, checkout or project-path input exists in provider interfaces.
 
-- [ ] **Step 1: Write failing API and no-checkout tests**
+- [x] **Step 1: Write failing API and no-checkout tests**
 
 ```rust
 #[test]
@@ -981,25 +981,25 @@ fn branch_and_tag_release_identity_and_retention_are_exact() {
 }
 ```
 
-- [ ] **Step 2: Run RED tests**
+- [x] **Step 2: Run RED tests**
 
 Run: `cargo +1.98.0 test --locked --test release_and_integrations`
 
 Expected: FAIL because current provider lacks full API-only release lifecycle and archive input.
 
-- [ ] **Step 3: Narrow request and implement documented endpoints**
+- [x] **Step 3: Narrow request and implement documented endpoints**
 
 Remove `run_root`/project dependencies from `ReleaseRequest`. Build API paths from validated owner/project configuration, use exact tag/commit/ref_kind rules and upload under `ReleaseArchive.display_name`.
 
-- [ ] **Step 4: Persist provider intent before external mutation**
+- [x] **Step 4: Persist provider intent before external mutation**
 
 Record operation identity and request hash before POST/DELETE. On 409/timeout/transport ambiguity, GET and compare tagName, commitId, release identity, attachment name/size/hash before deciding success or retry.
 
-- [ ] **Step 5: Implement bounded retention without Git-tag deletion promise**
+- [x] **Step 5: Implement bounded retention without Git-tag deletion promise**
 
 Delete old snapshot release objects/attachments through documented API. Report retained Git tags as a typed provider result; do not call `git push` or claim tags were deleted.
 
-- [ ] **Step 6: Run GREEN integration tests**
+- [x] **Step 6: Run GREEN integration tests**
 
 Run: `cargo +1.98.0 test --locked --test release_and_integrations`
 
@@ -1025,7 +1025,7 @@ Expected: PASS.
 - `NotificationRequest` consumes `CiContext`, persisted step summaries/durations, cumulative native outcome at notify frontier, optional registered report/diagnostics and optional `ReleaseArchive` metadata.
 - Produces locale/timezone formatted message and existing one-media-group transport behavior.
 
-- [ ] **Step 1: Write failing exact rendering tests**
+- [x] **Step 1: Write failing exact rendering tests**
 
 ```rust
 #[test]
@@ -1048,21 +1048,21 @@ fn locale_timezone_duration_and_size_boundaries_are_stable() {
 }
 ```
 
-- [ ] **Step 2: Run RED tests**
+- [x] **Step 2: Run RED tests**
 
 Run: `cargo +1.98.0 test --locked --test release_and_integrations --test e2e_cli`
 
 Expected: FAIL because current notification summary lacks normalized context/template fields.
 
-- [ ] **Step 3: Build message only from persisted typed state**
+- [x] **Step 3: Build message only from persisted typed state**
 
 Add formatter for `ru-RU`, configured timezone, whole-second durations and MiB with one decimal. Missing optional local context becomes `неизвестно`; required segmented context remains validated earlier.
 
-- [ ] **Step 4: Preserve bounded media semantics**
+- [x] **Step 4: Preserve bounded media semantics**
 
 Two files use one media group, one file uses `sendDocument`, none use `sendMessage`. Truncate only on Unicode boundaries while retaining result and unavailable-attachment lines. Keep Telegram at-least-once intent with duplicate-safe run id in diagnostics.
 
-- [ ] **Step 5: Run GREEN notification/E2E tests**
+- [x] **Step 5: Run GREEN notification/E2E tests**
 
 Run: `cargo +1.98.0 test --locked --test release_and_integrations --test e2e_cli`
 
@@ -1087,7 +1087,7 @@ Expected: PASS.
 - Test failure allows report/notify/cleanup; ambiguous infra forbids report/make/release but permits diagnostic-only notify and cleanup when identity is proven.
 - Final cleanup exposes cumulative outcome; SPPR adapter alone maps test-only `1 -> 0`.
 
-- [ ] **Step 1: Write failing failure-chain tests**
+- [x] **Step 1: Write failing failure-chain tests**
 
 ```rust
 #[test]
@@ -1124,13 +1124,13 @@ fn cancellation_handoff_never_publishes_false_results_but_can_diagnose_and_clean
 }
 ```
 
-- [ ] **Step 2: Run RED tests**
+- [x] **Step 2: Run RED tests**
 
 Run: `cargo +1.98.0 test --locked --test continuation --test scheduler --test e2e_cli`
 
 Expected: FAIL until cross-process cumulative outcomes are implemented.
 
-- [ ] **Step 3: Implement typed continuation eligibility**
+- [x] **Step 3: Implement typed continuation eligibility**
 
 Aggregate every persisted segment outcome into one monotonic native cumulative
 `AppExitCode`, stored separately from intermediate process exit. Make eligibility a pure
@@ -1139,11 +1139,11 @@ infer success from an intermediate CI job process status. Ambiguous infra/cancel
 verified identity permits only diagnostic Telegram and cleanup; it cannot mutate
 Allure/release or report a false test/CF outcome.
 
-- [ ] **Step 4: Preserve full local single-process execution**
+- [x] **Step 4: Preserve full local single-process execution**
 
 No segmented flags means one full plan, same new built-ins/providers, no handoff and normal local context fallback. Legacy v1 finish behavior remains covered.
 
-- [ ] **Step 5: Run GREEN scheduler/continuation/E2E tests**
+- [x] **Step 5: Run GREEN scheduler/continuation/E2E tests**
 
 Run: `cargo +1.98.0 test --locked --test scheduler --test continuation --test e2e_cli`
 
@@ -1166,7 +1166,7 @@ Expected: PASS.
 - Documents exact schema v2, context JSON, host policy roots/identity, segmented/local commands, handoff contents, cleanup/recovery and exit mapping.
 - Changelog contains only verified user-visible behavior and does not authorize release/version changes.
 
-- [ ] **Step 1: Update example and command reference from tested CLI help**
+- [x] **Step 1: Update example and command reference from tested CLI help**
 
 Include:
 
@@ -1178,11 +1178,11 @@ v8-ci run ci-develop --profile file
 v8-ci cleanup --run-id 018f0f75-8f2c-7c54-9b0e-7c4e3d0d4581 --root-id gitflic-linux-state
 ```
 
-- [ ] **Step 2: Document operational invariants and failure recovery**
+- [x] **Step 2: Document operational invariants and failure recovery**
 
 State same-runner requirement, no database in artifacts, one-time generations, lease expiry/reconciliation, cleanup-disabled/manual cleanup and exact exit codes.
 
-- [ ] **Step 3: Update security documentation**
+- [x] **Step 3: Update security documentation**
 
 Document no-follow/reparse validation, bounded export roots, secret refs instead of secret values, trusted binary/runner identity and API-only release.
 
@@ -1190,7 +1190,7 @@ Document no-follow/reparse validation, bounded export roots, secret refs instead
 
 If the user separately authorizes documenting `0.1.6`, add a Russian section grouped by staged CI, prepared release and cleanup. Otherwise leave `CHANGELOG.md` unchanged and keep this checkbox open.
 
-- [ ] **Step 5: Verify docs against actual CLI/config serialization**
+- [x] **Step 5: Verify docs against actual CLI/config serialization**
 
 Run: `cargo +1.98.0 run --locked -- --help`
 

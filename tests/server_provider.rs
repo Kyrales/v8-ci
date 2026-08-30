@@ -21,7 +21,7 @@ use v8_ci::infobase::{InfobaseProvider, PreparedInfobase};
 use v8_ci::process::{
     CapturedOutput, ProcessError, ProcessOutput, ProcessPort, ProcessRequest, ProcessStatus,
 };
-use v8_ci::run_store::RunStore;
+use v8_ci::run_store::{RunStore, ServerBarrierPhase};
 use v8_ci::steps::test::{TestOutcome, TestRequest, TestStep, TestStepExecutor};
 
 #[derive(Default)]
@@ -109,6 +109,18 @@ impl ServerOperations for FakeServer {
         self.action("dump", &_cancellation)?;
         fs::create_dir_all(destination.parent().unwrap()).unwrap();
         fs::write(destination, b"prepared dump").unwrap();
+        Ok(())
+    }
+
+    async fn export_cf(
+        &self,
+        _reference: &str,
+        destination: &Path,
+        _cancellation: CancellationToken,
+    ) -> Result<(), ServerOperationError> {
+        self.action("export-cf", &_cancellation)?;
+        fs::create_dir_all(destination.parent().unwrap()).unwrap();
+        fs::write(destination, b"server cf").unwrap();
         Ok(())
     }
 }
@@ -233,6 +245,90 @@ async fn server_prepare_is_locked_quiesced_dumped_and_consumers_are_isolated() {
     drop(yax);
     drop(prepared);
     assert_eq!(&operations.trace()[21..], ["unlock", "unlock"]);
+}
+
+#[tokio::test]
+async fn server_cf_exports_exact_prepared_ref_and_restores_durable_barrier() {
+    let temp = tempfile::tempdir().unwrap();
+    let lock_root = temp.path().join("locks");
+    fs::create_dir_all(&lock_root).unwrap();
+    let seed = temp.path().join("seed.dt");
+    fs::write(&seed, b"seed").unwrap();
+    let operations = Arc::new(FakeServer::default());
+    let provider = ServerProvider::new(config(&lock_root), operations.clone()).unwrap();
+    let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+    let staged = provider
+        .restore_prepare(
+            &mut store,
+            &InfobaseSource::DumpDt(SeedLocator::Host(seed)),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let prepared = provider
+        .snapshot_prepared(&mut store, staged, CancellationToken::new())
+        .await
+        .unwrap();
+    let destination = store.root().join("staging/cf/server-release.cf");
+
+    provider
+        .export_prepared_cf(
+            &mut store,
+            &prepared,
+            &destination,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(fs::read(&destination).unwrap(), b"server cf");
+    assert_eq!(
+        &operations.trace()[operations.trace().len() - 5..],
+        [
+            "deny-sessions",
+            "terminate",
+            "verify",
+            "export-cf",
+            "allow-sessions"
+        ]
+    );
+    let record: serde_json::Value =
+        serde_json::from_slice(&fs::read(store.root().join("run.json")).unwrap()).unwrap();
+    assert!(record.get("server_barrier").is_none());
+}
+
+#[tokio::test]
+async fn restart_reconciles_every_durable_server_barrier_phase_without_export() {
+    for phases in [
+        vec![],
+        vec![ServerBarrierPhase::Denied],
+        vec![ServerBarrierPhase::Denied, ServerBarrierPhase::Quiesced],
+        vec![
+            ServerBarrierPhase::Denied,
+            ServerBarrierPhase::Quiesced,
+            ServerBarrierPhase::Exported,
+        ],
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let lock_root = temp.path().join("locks");
+        fs::create_dir_all(&lock_root).unwrap();
+        let operations = Arc::new(FakeServer::default());
+        let provider = ServerProvider::new(config(&lock_root), operations.clone()).unwrap();
+        let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+        let destination = store.root().join("staging/cf/release.cf");
+        store
+            .begin_server_barrier("Srvr=host.example:1545;Ref=ci_prepare", &destination)
+            .unwrap();
+        for phase in phases {
+            store.advance_server_barrier(phase).unwrap();
+        }
+
+        provider.reconcile_server_barrier(&mut store).await.unwrap();
+
+        assert!(store.server_barrier().is_none());
+        assert_eq!(operations.trace(), ["allow-sessions"]);
+        assert!(!operations.trace().contains(&"export-cf".to_owned()));
+    }
 }
 
 #[test]
@@ -515,6 +611,7 @@ async fn session_barrier_retains_primary_and_allow_sessions_failures() {
             .to_string()
             .contains("injected allow-sessions failure")
     );
+    assert!(store.server_barrier().is_some());
 }
 
 #[tokio::test]
@@ -608,6 +705,7 @@ async fn common_test_executor_runs_yaxunit_on_a_prepared_server_infobase() {
                 allowed_env: BTreeSet::new(),
                 mount_roots: vec![project.clone()],
                 approved_shared_lock_roots: BTreeSet::new(),
+                continuation: Default::default(),
             },
             ExecutorLayout {
                 project_root: project.clone(),
@@ -714,6 +812,7 @@ fn config(lock_root: &Path) -> ServerProviderConfig {
             allowed_env: BTreeSet::new(),
             mount_roots: Vec::new(),
             approved_shared_lock_roots: BTreeSet::from([lock_root.to_path_buf()]),
+            continuation: Default::default(),
         },
         shared_lock_semantics_attested: true,
         cluster_auth: None,

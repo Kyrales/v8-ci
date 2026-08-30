@@ -79,20 +79,34 @@ pub trait ReportPublisher: Send + Sync {
 
 #[derive(Clone, Debug)]
 pub struct ReleaseRequest {
-    pub run_root: PathBuf,
-    pub artifact_path: PathBuf,
-    pub artifact: crate::run_store::ArtifactMetadata,
-    pub tag: String,
+    pub archive: crate::steps::make_cf::ReleaseArchive,
+    pub context: crate::ci_context::CiContext,
     pub title: String,
+    pub bytes: Vec<u8>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "kebab-case")]
 pub enum ReleasePublication {
     Disabled,
-    DryRun { evidence: PublicationEvidence },
-    Published { release_id: String, uploaded: bool },
-    Ambiguous { operation: String },
+    DryRun {
+        evidence: PublicationEvidence,
+    },
+    Published {
+        release_id: String,
+        uploaded: bool,
+        retention: ReleaseRetention,
+    },
+    Ambiguous {
+        operation: String,
+    },
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ReleaseRetention {
+    pub deleted_release_objects: usize,
+    pub deleted_attachments: usize,
+    pub retained_git_tags: Vec<String>,
 }
 
 #[async_trait]
@@ -109,8 +123,29 @@ pub trait ReleasePublisher: Send + Sync {
 #[derive(Clone, Debug)]
 pub struct NotificationRequest {
     pub summary: String,
+    pub state: Option<NotificationState>,
     pub report_html: Option<PathBuf>,
     pub diagnostics_archive: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug)]
+pub struct NotificationState {
+    pub title: String,
+    pub locale: String,
+    pub timezone: String,
+    pub context: Option<crate::ci_context::CiContext>,
+    pub started_unix_ms: u128,
+    pub duration_ms: u128,
+    pub steps: Vec<NotificationStep>,
+    pub archive: Option<crate::steps::make_cf::ReleaseArchive>,
+}
+
+#[derive(Clone, Debug)]
+pub struct NotificationStep {
+    pub id: String,
+    pub state: crate::domain::StepState,
+    pub duration_ms: u128,
+    pub statistics: Option<crate::run_store::TestStatistics>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -176,7 +211,7 @@ impl BoundedHttpClient {
         method: Method,
         path: &str,
         body: Option<Vec<u8>>,
-        bearer: Option<&str>,
+        gitflic_token: Option<&str>,
         cancellation: CancellationToken,
         deadline: Instant,
     ) -> Result<(StatusCode, Vec<u8>), IntegrationError> {
@@ -196,8 +231,8 @@ impl BoundedHttpClient {
         if let Some(body) = body {
             builder = builder.body(body);
         }
-        if let Some(token) = bearer {
-            builder = builder.bearer_auth(token);
+        if let Some(token) = gitflic_token {
+            builder = builder.header(reqwest::header::AUTHORIZATION, format!("token {token}"));
         }
         self.send(builder, cancellation, deadline).await
     }
@@ -214,6 +249,25 @@ impl BoundedHttpClient {
         self.send(builder, cancellation, deadline).await
     }
 
+    pub(crate) async fn request_multipart_authenticated(
+        &self,
+        method: Method,
+        path: &str,
+        form: reqwest::multipart::Form,
+        gitflic_token: &str,
+        cancellation: CancellationToken,
+        deadline: Instant,
+    ) -> Result<(StatusCode, Vec<u8>), IntegrationError> {
+        let builder = self
+            .request_builder(method, path)?
+            .header(
+                reqwest::header::AUTHORIZATION,
+                format!("token {gitflic_token}"),
+            )
+            .multipart(form);
+        self.send(builder, cancellation, deadline).await
+    }
+
     pub(crate) async fn request_json(
         &self,
         method: Method,
@@ -227,6 +281,29 @@ impl BoundedHttpClient {
         }
         let builder = self
             .request_builder(method, path)?
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body);
+        self.send(builder, cancellation, deadline).await
+    }
+
+    pub(crate) async fn request_json_authenticated(
+        &self,
+        method: Method,
+        path: &str,
+        body: Vec<u8>,
+        gitflic_token: &str,
+        cancellation: CancellationToken,
+        deadline: Instant,
+    ) -> Result<(StatusCode, Vec<u8>), IntegrationError> {
+        if body.len() > self.max_body {
+            return Err(IntegrationError::BodyTooLarge);
+        }
+        let builder = self
+            .request_builder(method, path)?
+            .header(
+                reqwest::header::AUTHORIZATION,
+                format!("token {gitflic_token}"),
+            )
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body);
         self.send(builder, cancellation, deadline).await

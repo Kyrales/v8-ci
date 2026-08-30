@@ -14,6 +14,12 @@ pub enum StepState {
     Skipped { reason: StateReason },
 }
 
+impl StepState {
+    pub const fn is_terminal(&self) -> bool {
+        !matches!(self, Self::Pending | Self::Ready | Self::Running)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct StateReason {
     pub code: ReasonCode,
@@ -60,4 +66,11 @@ pub fn aggregate_exit(cancelled: bool, states: &[StepState]) -> AppExitCode {
     } else {
         AppExitCode::Success
     }
+}
+
+pub fn continuation_allows(step: &str, states: impl IntoIterator<Item = StepState>) -> bool {
+    let ambiguous = states
+        .into_iter()
+        .any(|state| matches!(state, StepState::InfraFailed | StepState::Cancelled { .. }));
+    !ambiguous || matches!(step, "notify.send" | "v8.cleanup")
 }

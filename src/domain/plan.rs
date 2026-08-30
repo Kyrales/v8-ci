@@ -1,10 +1,12 @@
 use super::{ArtifactKind, StepId, StepOrdinal, StepPayload};
-use crate::config::{PublishMode, StepKind};
-use serde::Serialize as DeriveSerialize;
+use crate::config::{ExecSpec, PublishMode, SecretRef, SecretString, StepKind};
 use serde::ser::{Serialize, SerializeStruct, Serializer};
+use serde::{Deserialize, Serialize as DeriveSerialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::time::Duration;
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, DeriveSerialize)]
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, DeriveSerialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Dependency {
     Artifact {
@@ -12,6 +14,9 @@ pub enum Dependency {
         artifact: ArtifactKind,
     },
     AllSelectedTestsTerminal {
+        tests: Vec<StepId>,
+    },
+    AllSelectedTestsSucceeded {
         tests: Vec<StepId>,
     },
     PipelineTerminal {
@@ -28,6 +33,10 @@ impl Dependency {
         Self::AllSelectedTestsTerminal { tests }
     }
 
+    pub fn all_selected_tests_succeeded(tests: Vec<StepId>) -> Self {
+        Self::AllSelectedTestsSucceeded { tests }
+    }
+
     pub fn pipeline_terminal(nodes: Vec<StepId>) -> Self {
         Self::PipelineTerminal { nodes }
     }
@@ -35,7 +44,8 @@ impl Dependency {
     fn referenced_ids(&self) -> &[StepId] {
         match self {
             Self::Artifact { producer, .. } => std::slice::from_ref(producer),
-            Self::AllSelectedTestsTerminal { tests } => tests,
+            Self::AllSelectedTestsTerminal { tests }
+            | Self::AllSelectedTestsSucceeded { tests } => tests,
             Self::PipelineTerminal { nodes } => nodes,
         }
     }
@@ -44,6 +54,7 @@ impl Dependency {
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Completion {
     ArtifactSucceeded(StepId),
+    Succeeded(StepId),
     Terminal(StepId),
 }
 
@@ -54,6 +65,10 @@ impl Completion {
 
     pub fn terminal(id: StepId) -> Self {
         Self::Terminal(id)
+    }
+
+    pub fn succeeded(id: StepId) -> Self {
+        Self::Succeeded(id)
     }
 }
 
@@ -163,6 +178,171 @@ pub struct Plan {
     nodes: Vec<PlanNode>,
 }
 
+pub struct PlanPrefix<'a> {
+    pub target: &'a StepId,
+    pub nodes: Vec<&'a PlanNode>,
+}
+
+#[derive(Clone, Debug, DeriveSerialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutablePlanSnapshotV1 {
+    schema_version: u8,
+    nodes: Vec<ExecutableNodeSnapshot>,
+}
+
+#[derive(Clone, Debug, DeriveSerialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExecutableNodeSnapshot {
+    id: StepId,
+    ordinal: StepOrdinal,
+    payload: ExecutablePayloadSnapshot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    publish_mode: Option<PublishMode>,
+    dependencies: Vec<Dependency>,
+}
+
+#[derive(Clone, Debug, DeriveSerialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+enum ExecutablePayloadSnapshot {
+    BuiltIn {
+        kind: StepKind,
+        timeout_ms: Option<u64>,
+        retry: u8,
+    },
+    Exec {
+        command: PathBuf,
+        args: Vec<String>,
+        cwd: PathBuf,
+        env: BTreeMap<String, String>,
+        timeout_ms: Option<u64>,
+    },
+}
+
+impl ExecutablePlanSnapshotV1 {
+    const MAX_BYTES: usize = 4 * 1024 * 1024;
+    pub(crate) const MAX_BYTES_FOR_STORE: u64 = Self::MAX_BYTES as u64;
+
+    pub fn from_plan(plan: &Plan) -> Self {
+        let nodes = plan
+            .nodes
+            .iter()
+            .map(|node| ExecutableNodeSnapshot {
+                id: node.id.clone(),
+                ordinal: node.ordinal,
+                payload: match &node.payload {
+                    StepPayload::BuiltIn {
+                        kind,
+                        timeout,
+                        retry,
+                    } => ExecutablePayloadSnapshot::BuiltIn {
+                        kind: *kind,
+                        timeout_ms: timeout.map(duration_millis),
+                        retry: *retry,
+                    },
+                    StepPayload::Exec(spec) => ExecutablePayloadSnapshot::Exec {
+                        command: spec.command.clone(),
+                        args: spec.args.clone(),
+                        cwd: spec.cwd.clone(),
+                        env: spec
+                            .env
+                            .keys()
+                            .map(|name| (name.clone(), name.clone()))
+                            .collect(),
+                        timeout_ms: spec.timeout.map(duration_millis),
+                    },
+                },
+                publish_mode: node.publish_mode,
+                dependencies: node.dependencies.clone(),
+            })
+            .collect();
+        Self {
+            schema_version: 1,
+            nodes,
+        }
+    }
+
+    pub fn decode_strict(bytes: &[u8]) -> Result<Self, ExecutablePlanSnapshotError> {
+        if bytes.len() > Self::MAX_BYTES {
+            return Err(ExecutablePlanSnapshotError::TooLarge);
+        }
+        let snapshot: Self =
+            serde_json::from_slice(bytes).map_err(|_| ExecutablePlanSnapshotError::InvalidJson)?;
+        if snapshot.schema_version != 1 {
+            return Err(ExecutablePlanSnapshotError::UnsupportedVersion);
+        }
+        Ok(snapshot)
+    }
+
+    pub fn into_plan(self) -> Result<Plan, ExecutablePlanSnapshotError> {
+        if self.schema_version != 1 {
+            return Err(ExecutablePlanSnapshotError::UnsupportedVersion);
+        }
+        let nodes = self
+            .nodes
+            .into_iter()
+            .map(|node| {
+                let payload = match node.payload {
+                    ExecutablePayloadSnapshot::BuiltIn {
+                        kind,
+                        timeout_ms,
+                        retry,
+                    } => StepPayload::BuiltIn {
+                        kind,
+                        timeout: timeout_ms.map(Duration::from_millis),
+                        retry,
+                    },
+                    ExecutablePayloadSnapshot::Exec {
+                        command,
+                        args,
+                        cwd,
+                        env,
+                        timeout_ms,
+                    } => {
+                        let env = env
+                            .into_iter()
+                            .map(|(name, reference)| {
+                                SecretRef::new(reference.clone())
+                                    .map_err(|_| ExecutablePlanSnapshotError::InvalidSecretRef)?;
+                                Ok((name, SecretString::new(format!("${{{reference}}}"))))
+                            })
+                            .collect::<Result<_, ExecutablePlanSnapshotError>>()?;
+                        StepPayload::Exec(ExecSpec {
+                            command,
+                            args,
+                            cwd,
+                            env,
+                            timeout: timeout_ms.map(Duration::from_millis),
+                        })
+                    }
+                };
+                Ok(
+                    PlanNode::new(node.id, node.ordinal, payload, node.dependencies)
+                        .with_publish_mode(node.publish_mode),
+                )
+            })
+            .collect::<Result<Vec<_>, ExecutablePlanSnapshotError>>()?;
+        Plan::try_new(nodes).map_err(ExecutablePlanSnapshotError::InvalidPlan)
+    }
+}
+
+fn duration_millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum ExecutablePlanSnapshotError {
+    #[error("executable plan snapshot exceeds the bounded size")]
+    TooLarge,
+    #[error("executable plan snapshot JSON is invalid or contains unknown fields")]
+    InvalidJson,
+    #[error("unsupported executable plan snapshot version")]
+    UnsupportedVersion,
+    #[error("invalid executable plan environment secret reference")]
+    InvalidSecretRef,
+    #[error("invalid executable plan: {0}")]
+    InvalidPlan(PlannerError),
+}
+
 impl Plan {
     pub(crate) fn try_new(mut nodes: Vec<PlanNode>) -> Result<Self, PlannerError> {
         nodes.sort_by_key(|node| (node.ordinal, node.id.clone()));
@@ -211,18 +391,97 @@ impl Plan {
         self.node(id).map(PlanNode::dependencies)
     }
 
+    pub fn exec(&self, id: &StepId) -> Option<&crate::config::ExecSpec> {
+        match self.node(id)?.payload() {
+            StepPayload::Exec(spec) => Some(spec),
+            StepPayload::BuiltIn { .. } => None,
+        }
+    }
+
+    pub fn prefix_through(&self, target: &StepId) -> Result<PlanPrefix<'_>, PlannerError> {
+        let target_node = self
+            .node(target)
+            .ok_or_else(|| PlannerError::UnknownTarget {
+                target: target.clone(),
+            })?;
+        let nodes = self
+            .nodes
+            .iter()
+            .filter(|node| node.ordinal <= target_node.ordinal)
+            .collect::<Vec<_>>();
+        let prefix_ids = nodes.iter().map(|node| &node.id).collect::<BTreeSet<_>>();
+        for node in &nodes {
+            for dependency in &node.dependencies {
+                if dependency
+                    .referenced_ids()
+                    .iter()
+                    .any(|id| !prefix_ids.contains(id))
+                {
+                    return Err(PlannerError::ForwardDependency {
+                        id: node.id.clone(),
+                    });
+                }
+            }
+        }
+        Ok(PlanPrefix {
+            target: &target_node.id,
+            nodes,
+        })
+    }
+
+    pub fn validate_continuation_delta(
+        &self,
+        prefix: &PlanPrefix<'_>,
+        persisted_completions: &[Completion],
+    ) -> Result<(), PlannerError> {
+        let terminal = persisted_completions
+            .iter()
+            .map(|completion| match completion {
+                Completion::ArtifactSucceeded(id)
+                | Completion::Succeeded(id)
+                | Completion::Terminal(id) => id,
+            })
+            .collect::<BTreeSet<_>>();
+        for node in &prefix.nodes {
+            if terminal.contains(&node.id) {
+                continue;
+            }
+            let project_bound = match node.payload() {
+                StepPayload::Exec(_) => true,
+                StepPayload::BuiltIn { kind, .. } => {
+                    matches!(kind, StepKind::Prepare | StepKind::Yaxunit | StepKind::Va)
+                }
+            };
+            if project_bound {
+                return Err(PlannerError::ProjectBoundContinuation {
+                    id: node.id.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+
     pub fn ready_after(&self, completions: &[Completion]) -> Vec<StepId> {
         let artifact_success = completions
             .iter()
             .filter_map(|completion| match completion {
                 Completion::ArtifactSucceeded(id) => Some(id),
+                Completion::Succeeded(_) | Completion::Terminal(_) => None,
+            })
+            .collect::<BTreeSet<_>>();
+        let successful = completions
+            .iter()
+            .filter_map(|completion| match completion {
+                Completion::ArtifactSucceeded(id) | Completion::Succeeded(id) => Some(id),
                 Completion::Terminal(_) => None,
             })
             .collect::<BTreeSet<_>>();
         let terminal = completions
             .iter()
             .map(|completion| match completion {
-                Completion::ArtifactSucceeded(id) | Completion::Terminal(id) => id,
+                Completion::ArtifactSucceeded(id)
+                | Completion::Succeeded(id)
+                | Completion::Terminal(id) => id,
             })
             .collect::<BTreeSet<_>>();
         self.nodes
@@ -233,6 +492,9 @@ impl Plan {
                     Dependency::Artifact { producer, .. } => artifact_success.contains(producer),
                     Dependency::AllSelectedTestsTerminal { tests } => {
                         tests.iter().all(|id| terminal.contains(id))
+                    }
+                    Dependency::AllSelectedTestsSucceeded { tests } => {
+                        tests.iter().all(|id| successful.contains(id))
                     }
                     Dependency::PipelineTerminal { nodes } => {
                         nodes.iter().all(|id| terminal.contains(id))
@@ -245,6 +507,9 @@ impl Plan {
 }
 
 fn validate_semantics(nodes: &[PlanNode]) -> Result<(), PlannerError> {
+    let segmented = nodes
+        .iter()
+        .any(|node| node.payload.built_in_kind() == Some(StepKind::Cleanup));
     let selected_tests = nodes
         .iter()
         .filter_map(|node| match &node.payload {
@@ -283,7 +548,11 @@ fn validate_semantics(nodes: &[PlanNode]) -> Result<(), PlannerError> {
                 ..
             } => vec![Dependency::artifact(
                 StepId::new(StepKind::MakeCf.identity()),
-                ArtifactKind::CfArtifact,
+                if segmented {
+                    ArtifactKind::ReleaseArchive
+                } else {
+                    ArtifactKind::CfArtifact
+                },
             )],
             StepPayload::BuiltIn {
                 kind: StepKind::NotifySend,
@@ -295,6 +564,26 @@ fn validate_semantics(nodes: &[PlanNode]) -> Result<(), PlannerError> {
                     .map(|preceding| preceding.id.clone())
                     .collect(),
             )],
+            StepPayload::BuiltIn {
+                kind: StepKind::Cleanup,
+                ..
+            } => vec![Dependency::pipeline_terminal(
+                nodes
+                    .iter()
+                    .take(position)
+                    .map(|preceding| preceding.id.clone())
+                    .collect(),
+            )],
+            StepPayload::BuiltIn {
+                kind: StepKind::MakeCf,
+                ..
+            } if segmented => vec![
+                Dependency::artifact(
+                    StepId::new(StepKind::Prepare.identity()),
+                    ArtifactKind::PreparedInfobase,
+                ),
+                Dependency::all_selected_tests_succeeded(selected_tests.clone()),
+            ],
             StepPayload::BuiltIn {
                 kind: StepKind::Prepare | StepKind::MakeCf,
                 ..
@@ -377,6 +666,22 @@ pub enum PlannerError {
     InvalidNodeIdentity { id: StepId },
     #[error("pipeline node has invalid typed dependencies: {id}")]
     InvalidDependencies { id: StepId },
+    #[error("unknown plan prefix target {target}")]
+    UnknownTarget { target: StepId },
+    #[error("plan prefix contains a forward dependency from {id}")]
+    ForwardDependency { id: StepId },
+    #[error("schema v2 pipeline requires v8.prepare")]
+    V2MissingPrepare,
+    #[error("schema v2 pipeline requires v8.cleanup")]
+    V2MissingCleanup,
+    #[error("schema v2 cleanup must be the terminal step after prepare")]
+    V2CleanupNotTerminal,
+    #[error("schema v2 v8.make.cf must follow v8.prepare")]
+    V2MakeBeforePrepare,
+    #[error("schema v2 release.publish must follow v8.make.cf")]
+    V2ReleaseBeforeMake,
+    #[error("continuation delta still consumes project-bound step {id}")]
+    ProjectBoundContinuation { id: StepId },
 }
 
 #[cfg(test)]
