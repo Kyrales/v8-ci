@@ -61,10 +61,16 @@
   подтверждённых test failures, retry выполнил 111/111 сценариев за 10 мин 39 сек.
   `notify_send` завершён `SUCCESS`, то есть Telegram transport принял отправку;
   пользовательское получение сообщения ещё требует подтверждения владельца.
+- Task 14 Step 8 закрыт на Windows: SPPR staged contracts и secret-scoping tests прошли,
+  runtime E2E выполнил `ci` через `v8.prepare -> v8.test.yaxunit -> v8.test.va ->
+  report.publish -> v8.cleanup` без Telegram variables и с нулём подключений к HTTP
+  sentinel. Отдельный real-SPPR Windows run подтвердил ноль Telegram-запросов и cleanup,
+  но cold `v8.prepare` достиг 10-минутного timeout; это остаётся открытым live evidence
+  Task 16, а не закрывается runtime harness.
 
 Осталось:
 
-- доказать Windows adapter/runtime без Telegram и выполнить два чистых локальных file-run;
+- выполнить два чистых локальных file-run;
 - выполнить server-profile reservation/barrier acceptance;
 - завершить полную live Linux/Windows failure matrix и release/tag evidence, после чего
   удалить legacy release publisher;
@@ -1324,11 +1330,16 @@ Run: `pwsh -NoProfile -File tools/ci/tests/test-remote-pipeline.ps1`
 
 Expected: PASS.
 
-- [ ] **Step 8: Prove Windows adapter does not resolve or send Telegram**
+- [x] **Step 8: Prove Windows adapter does not resolve or send Telegram**
 
 Run the Windows contract/runtime path with Telegram variables absent and an HTTP sentinel.
 It must validate/execute `ci`, show `v8_ci -> report_publish -> cleanup`, perform zero
 Telegram requests and never require Telegram secret names.
+
+Evidence 2026-08-30: `test-gitflic-ci.sh`, `test-remote-pipeline.ps1`, targeted config
+secret-scoping tests and `windows_ci_runtime_does_not_resolve_or_send_telegram` pass on
+Windows. Runtime E2E observes zero HTTP-sentinel connections with both Telegram variables
+absent and all selected `ci` steps succeeded through cleanup.
 
 ---
 
