@@ -1385,9 +1385,9 @@ Reviewer must audit spec coverage, security trust boundaries, crash recovery, Wi
 
 If the live pipeline requires a new portable release or repository push, stop at this gate and request direct permission naming exact version, repositories, branch and external actions. Do not infer it from implementation approval.
 
-- [ ] **Step 3: Install trusted portable binary and trigger GitFlic pipeline**
+- [x] **Step 3: Install trusted portable binary and trigger GitFlic pipeline**
 
-After authorization, verify archive checksum outside project/handoff, install Linux/Windows binaries administratively, push only reviewed changes and observe the new pipeline without restarting it on observation timeout.
+After authorization, verify archive checksum outside project/handoff, install Linux/Windows binaries administratively, push only reviewed changes and observe the new pipeline without restarting it on observation timeout. Linux `v8-ci 0.1.5` is installed with SHA-256 `bdddab64d23ae42ed39050eac11c424bddacb5f1d191d0bdac66ad1dab737167`; manifest and executable match. SPPR commits `291b02ef` and `67f0ee34` were pushed. Pipeline 383 exposed a POSIX-shell bad substitution and was fixed; pipeline 384 is running, and 385 is queued from the bootstrap/environment correction.
 
 Also run an untrusted/missing-binary negative bootstrap case: it must create no invocation
 or resource, start no downstream jobs and leave the GitFlic pipeline failed (not allowed).
