@@ -1193,6 +1193,9 @@ async fn reconcile_cleanup_external_state(
     };
     let mut config =
         config::resolve_config_for_segment(raw, selection, &[], policy).map_err(config_error)?;
+    if matches!(&config.infobase, config::InfobaseConfig::File(_)) {
+        return Ok(());
+    }
     config.project = store.root().join("v8project.yaml");
     store.set_redactions(config.redactions.clone());
     let process = SystemProcessPort::new();

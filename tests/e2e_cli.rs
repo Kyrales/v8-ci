@@ -1496,6 +1496,8 @@ fn find_file_option(root: &std::path::Path, name: &str) -> Option<std::path::Pat
 #[test]
 fn five_processes_continue_one_managed_run_without_checkout_or_repeating_steps() {
     let temp = tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
     let built_binary = std::path::PathBuf::from(Command::cargo_bin("v8-ci").unwrap().get_program());
     let tools = temp.path().join("tools");
     fs::create_dir_all(&tools).unwrap();
@@ -1530,9 +1532,9 @@ fn five_processes_continue_one_managed_run_without_checkout_or_repeating_steps()
         ),
     )
     .unwrap();
-    let config = temp.path().join("v8ci.yaml");
+    let config = workspace.join("v8ci.yaml");
     fs::write(
-        temp.path().join("v8project.yaml"),
+        workspace.join("v8project.yaml"),
         "basePath: .\nworkPath: build\ninfobase:\n  connection: File=placeholder\n",
     )
     .unwrap();
@@ -1585,7 +1587,7 @@ fn five_processes_continue_one_managed_run_without_checkout_or_repeating_steps()
         .success();
     let diagnostic = String::from_utf8(fs::read(first.join("run.json")).unwrap()).unwrap();
     assert!(!diagnostic.contains("1Cv8.1CD"), "{diagnostic}");
-    fs::remove_file(temp.path().join("v8project.yaml")).unwrap();
+    fs::remove_file(workspace.join("v8project.yaml")).unwrap();
     let generation_path = find_file_option(&temp.path().join("state"), "generation.json").unwrap();
     let run_root = generation_path.parent().unwrap();
     let generations = GenerationStore::open(run_root).unwrap();
@@ -1629,6 +1631,7 @@ fn five_processes_continue_one_managed_run_without_checkout_or_repeating_steps()
         ])
         .assert()
         .success();
+    fs::remove_dir_all(&workspace).unwrap();
     Command::new(&binary)
         .env("V8_CI_RUNNER", &runner)
         .env("V8_CI_DESIGNER", &runner)

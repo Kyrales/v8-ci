@@ -133,7 +133,8 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         store: &RunStore,
     ) -> Result<Self, CompositionError> {
         let mut value = Self::new(config, executor, run_id)?;
-        value.test_artifacts = store.artifact_metadata_with_prefix("steps/v8-test-");
+        value.test_artifacts =
+            restored_test_artifacts(store.artifact_metadata_with_prefix("steps/v8-test-"));
         value.cf_artifact = store
             .artifact_metadata("results/release.cf")
             .map(|metadata| CfArtifact { metadata });
@@ -811,6 +812,23 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             crate::steps::cleanup::retain(store)
         }
     }
+}
+
+fn restored_test_artifacts(artifacts: Vec<ArtifactMetadata>) -> Vec<ArtifactMetadata> {
+    artifacts
+        .into_iter()
+        .filter(|artifact| {
+            let components = Path::new(&artifact.relative_path)
+                .components()
+                .map(|component| component.as_os_str())
+                .collect::<Vec<_>>();
+            components.len() == 5
+                && components[0] == "steps"
+                && components[1].to_string_lossy().starts_with("v8-test-")
+                && components[2].to_string_lossy().starts_with("attempt-")
+                && components[3] == "artifacts"
+        })
+        .collect()
 }
 
 #[async_trait]
@@ -2122,6 +2140,32 @@ mod tests {
         NotificationOutcome, PublicationEvidence, ReleasePublication, ReportPublication,
     };
     use sha2::{Digest, Sha256};
+
+    #[test]
+    fn continuation_restores_only_public_test_results() {
+        let artifact = |relative_path: &str| ArtifactMetadata {
+            relative_path: relative_path.to_owned(),
+            size: 1,
+            sha256: "a".repeat(64),
+        };
+        let artifacts = vec![
+            artifact("steps/v8-test-yaxunit/attempt-1/effective-connection.json"),
+            artifact("steps/v8-test-yaxunit/attempt-1/artifacts/junit.xml"),
+            artifact("steps/v8-test-va/attempt-1/effective-connection.json"),
+            artifact("steps/v8-test-va/attempt-1/artifacts/result.json"),
+        ];
+
+        assert_eq!(
+            restored_test_artifacts(artifacts)
+                .into_iter()
+                .map(|artifact| artifact.relative_path)
+                .collect::<Vec<_>>(),
+            [
+                "steps/v8-test-yaxunit/attempt-1/artifacts/junit.xml",
+                "steps/v8-test-va/attempt-1/artifacts/result.json",
+            ]
+        );
+    }
 
     #[test]
     fn failed_server_command_reports_redacted_process_output() {
