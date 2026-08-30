@@ -134,7 +134,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
     ) -> Result<Self, CompositionError> {
         let mut value = Self::new(config, executor, run_id)?;
         value.test_artifacts =
-            restored_test_artifacts(store.artifact_metadata_with_prefix("steps/v8-test-"));
+            restored_test_artifacts(store.artifact_metadata_with_prefix("results/tests/"));
         value.cf_artifact = store
             .artifact_metadata("results/release.cf")
             .map(|metadata| CfArtifact { metadata });
@@ -823,10 +823,10 @@ fn restored_test_artifacts(artifacts: Vec<ArtifactMetadata>) -> Vec<ArtifactMeta
                 .map(|component| component.as_os_str())
                 .collect::<Vec<_>>();
             components.len() == 5
-                && components[0] == "steps"
-                && components[1].to_string_lossy().starts_with("v8-test-")
-                && components[2].to_string_lossy().starts_with("attempt-")
-                && components[3] == "artifacts"
+                && components[0] == "results"
+                && components[1] == "tests"
+                && matches!(components[2].to_string_lossy().as_ref(), "yaxunit" | "va")
+                && components[3].to_string_lossy().starts_with("attempt-")
         })
         .collect()
 }
@@ -2150,9 +2150,9 @@ mod tests {
         };
         let artifacts = vec![
             artifact("steps/v8-test-yaxunit/attempt-1/effective-connection.json"),
-            artifact("steps/v8-test-yaxunit/attempt-1/artifacts/junit.xml"),
+            artifact("results/tests/yaxunit/attempt-1/junit.xml"),
             artifact("steps/v8-test-va/attempt-1/effective-connection.json"),
-            artifact("steps/v8-test-va/attempt-1/artifacts/result.json"),
+            artifact("results/tests/va/attempt-1/result.json"),
         ];
 
         assert_eq!(
@@ -2161,8 +2161,8 @@ mod tests {
                 .map(|artifact| artifact.relative_path)
                 .collect::<Vec<_>>(),
             [
-                "steps/v8-test-yaxunit/attempt-1/artifacts/junit.xml",
-                "steps/v8-test-va/attempt-1/artifacts/result.json",
+                "results/tests/yaxunit/attempt-1/junit.xml",
+                "results/tests/va/attempt-1/result.json",
             ]
         );
     }
