@@ -25,10 +25,7 @@ fn main() {
     if let Some(mode) = env::var_os(HELPER_MODE) {
         if matches!(
             mode.to_string_lossy().as_ref(),
-            "live-driver"
-                | "live-redaction-driver"
-                | "live-sensitive-driver"
-                | "live-heartbeat-driver"
+            "live-driver" | "live-redaction-driver" | "live-sensitive-driver"
         ) {
             live_driver(&mode.to_string_lossy());
             return;
@@ -56,7 +53,6 @@ fn main() {
         sensitive_diagnostics_hide_arguments_and_environment().await;
         normal_process_output_can_be_streamed_live().await;
         live_process_output_is_redacted_and_sensitive_output_is_suppressed().await;
-        live_process_output_reports_a_running_process().await;
         object_safe_port_works_behind_arc().await;
         eprintln!("process integration scenarios: 13 passed");
     });
@@ -72,8 +68,6 @@ fn live_driver(mode: &str) {
         let mut request = helper_request(
             if mode == "live-driver" {
                 "echo"
-            } else if mode == "live-heartbeat-driver" {
-                "slow"
             } else {
                 "redact"
             },
@@ -104,10 +98,6 @@ fn helper(mode: &str) {
             );
             println!("host_present={}", env::var_os(HOST_ONLY).is_some());
             eprintln!("stderr-ok");
-        }
-        "slow" => {
-            std::thread::sleep(Duration::from_millis(700));
-            eprintln!("slow-done");
         }
         "redact" => {
             write_split(io::stdout(), b"prefix token-", b"secret token suffix\n");
@@ -459,16 +449,6 @@ async fn live_process_output_is_redacted_and_sensitive_output_is_suppressed() {
         .expect("sensitive driver must run");
     assert!(sensitive.stdout.is_empty());
     assert!(sensitive.stderr.is_empty());
-}
-
-async fn live_process_output_reports_a_running_process() {
-    let output = Command::new(env::current_exe().expect("test executable path is required"))
-        .env(HELPER_MODE, "live-heartbeat-driver")
-        .output()
-        .expect("heartbeat driver must run");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("process started"), "stderr: {stderr}");
-    assert!(stderr.contains("process finished"), "stderr: {stderr}");
 }
 
 struct RecordingPort;

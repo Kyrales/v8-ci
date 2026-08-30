@@ -56,12 +56,6 @@ impl ProcessPort for SystemProcessPort {
             && !request.sensitivity.is_sensitive()
             && redactions.supports_line_streaming();
         let timeout = request.timeout;
-        let process_label = request
-            .executable
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("process")
-            .to_owned();
 
         let mut command = TokioCommandWrap::with_new(&request.executable, |command| {
             command
@@ -83,9 +77,6 @@ impl ProcessPort for SystemProcessPort {
         let child = command
             .spawn()
             .map_err(|error| ProcessError::Spawn { kind: error.kind() })?;
-        if stream_live {
-            eprintln!("[v8-ci] process started: {process_label}");
-        }
         let mut owner = ProcessOwner::new(child);
         let stdout = owner.child_mut().stdout().take().ok_or(ProcessError::Io {
             stream: ProcessStream::Stdout,
@@ -146,9 +137,6 @@ impl ProcessPort for SystemProcessPort {
         let status = result?;
         let stdout = stdout?;
         let stderr = stderr?;
-        if stream_live {
-            eprintln!("[v8-ci] process finished: {process_label}");
-        }
         Ok(ProcessOutput {
             status,
             stdout: CapturedOutput {
