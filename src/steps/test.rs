@@ -222,6 +222,9 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
             };
             (outcome, runner.test_summary())
         };
+        let confirmed_va_failure = request.step == TestStep::Vanessa
+            && matches!(&runner_outcome, Ok(CommandOutcome::InfraFailed))
+            && allure_has_confirmed_failure(&attempt_root);
         let mut outcome = match runner_outcome {
             Ok(CommandOutcome::Succeeded) => TestOutcome::Succeeded,
             Ok(CommandOutcome::TestFailed) => TestOutcome::TestFailed,
@@ -238,7 +241,12 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
             TestStep::Vanessa => publish_allure(store, &attempt_root, &public_result_root),
         };
         let artifacts = match artifacts {
-            Ok(artifacts) => artifacts,
+            Ok(artifacts) => {
+                if confirmed_va_failure {
+                    outcome = TestOutcome::TestFailed;
+                }
+                artifacts
+            }
             Err(message) => {
                 if outcome != TestOutcome::Cancelled {
                     outcome = TestOutcome::InfraFailed;
@@ -395,6 +403,26 @@ fn publish_allure(
     }
     fs::remove_dir_all(private).map_err(|_| "failed to clean private Vanessa output")?;
     Ok(artifacts)
+}
+
+fn allure_has_confirmed_failure(attempt_root: &Path) -> bool {
+    let source = attempt_root.join("private/build/out/allure/bdd");
+    let Ok(entries) = fs::read_dir(source) else {
+        return false;
+    };
+    entries.filter_map(Result::ok).any(|entry| {
+        let path = entry.path();
+        entry
+            .file_name()
+            .to_string_lossy()
+            .ends_with("-result.json")
+            && regular_nofollow(&path)
+            && fs::read_to_string(path)
+                .ok()
+                .and_then(|contents| serde_json::from_str::<serde_json::Value>(&contents).ok())
+                .and_then(|result| result.get("status")?.as_str().map(str::to_owned))
+                .is_some_and(|status| status == "failed")
+    })
 }
 
 fn regular_nofollow(path: &Path) -> bool {
