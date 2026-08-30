@@ -1490,16 +1490,31 @@ Map every requirement and acceptance criterion in the design spec plus the user 
 - Modify: `F:/1C/Projects/RT_VT/sppr_gitflic/gitflic-ci_linux.yaml`
 - Modify: `F:/1C/Projects/RT_VT/sppr_gitflic/gitflic-ci_windows.yaml`
 - Modify: `F:/1C/Projects/RT_VT/sppr_gitflic/tools/ci/tests/test-gitflic-ci.sh`
-- Modify: `F:/1C/Projects/RT_VT/sppr_gitflic/tools/ci/tests/test-gitflic-ci.sh` (Linux/общие YAML-контракты)
 - Modify: `F:/1C/Projects/RT_VT/sppr_gitflic/tools/ci/tests/test-remote-pipeline.ps1` (Windows/remote contract)
 
 **Interfaces:**
 - Consumes: штатные GitFlic variables, административный env и установленный trusted `$V8_CI_BIN`.
 - Produces: минимальные job `scripts`, где маршрутизация pipeline и рабочая логика принадлежат `v8-ci`, а YAML оставляет только необходимые границы безопасности, handoff и transport.
 
+**Scope guard:** production-код Rust в репозитории `v8-ci` в этой задаче не переписывается
+и не рефакторится. Допустимы только изменения двух SPPR YAML-адаптеров, их контрактных
+тестов и временного правила feature-ветки; изменение поведения CLI `v8-ci` возможно только
+если тест докажет, что текущий публичный интерфейс не позволяет сократить YAML без потери
+безопасности, и тогда это сначала согласуется отдельно.
+
+**Non-goals:** не изменять `src/**`, корневые `tests/**`, `Cargo.*`, `v8ci.yaml`, policy,
+schema, handoff-формат или CLI. Если сокращение невозможно существующими командами
+`validate`/`run`/`continue`, остановиться и запросить отдельное разрешение, а не расширять
+эту задачу до переписывания `v8-ci`.
+
 - [ ] **Step 1: Вернуть временное правило feature-ветки**
 
-Удалить `feature/21_component_ci` из условий, временно добавленных для release-проверки; сохранить release только для `develop` и Git-тегов. Запустить contract test и проверить diff, что изменение ограничено маршрутизацией.
+Удалить `feature/21_component_ci` из всех условий, временно добавленных для release-проверки
+(bootstrap routing, `v8_ci`, `release_develop`, `notify_send`, `notify_send_develop`,
+`cleanup` и `cleanup_develop`); сохранить release только для `develop` и Git-тегов.
+Перед откатом, если временный pipeline ещё выполняется, убедиться, что его cleanup job
+создан и имеет корректную `needs`-цепочку: текущая частичная правка уже выявила риск
+отсутствия cleanup для feature-ветки. Запустить contract test и проверить diff.
 
 - [ ] **Step 2: Зафиксировать ожидаемый минимальный shell-контур тестом**
 
@@ -1507,7 +1522,9 @@ Map every requirement and acceptance criterion in the design spec plus the user 
 
 - [ ] **Step 3: Вынести выбор pipeline в GitFlic rules:variables**
 
-Для bootstrap и producer jobs задавать `V8_CI_PIPELINE` через `rules:variables`; убрать дублирующий `if/elif` из shell. Команда bootstrap должна оставаться эквивалентной:
+Для bootstrap и producer jobs задавать `V8_CI_PIPELINE` через `rules:variables`:
+tag → `release`, `develop` → `ci-develop`, остальные ветки → `ci-linux`; убрать дублирующий
+`if/elif` из shell. Команда bootstrap должна оставаться эквивалентной:
 
 ```yaml
 scripts:
@@ -1519,14 +1536,21 @@ scripts:
 
 - [ ] **Step 4: Упростить continuation jobs до одного вызова**
 
-Сохранить в каждом continuation job только `set -eu` и один вызов `v8-ci continue` с входным handoff и `--through`; не переносить в YAML вычисление run ID, публикацию файлов, checksum или release-имя.
+Сохранить в каждом continuation job ровно один operational invocation `v8-ci continue`
+с входным handoff и `--through`; Windows может дополнительно использовать обязательную
+оболочку и hydration административного env. Для cleanup сохранить особый exact-indexed
+вызов `continue` без handoff/handoff-out и с `artifacts: false`; не переносить в YAML
+вычисление run ID, публикацию файлов, checksum или release-имя.
 
 - [ ] **Step 5: Синхронно упростить Linux и Windows adapters**
 
-Применить одинаковое правило минимальности к `gitflic-ci_linux.yaml` и `gitflic-ci_windows.yaml`, учитывая различия shell/PowerShell и обязательные административные пути. Не удалять `GIT_STRATEGY: none` у checkout-free jobs и не ослаблять trusted-bootstrap проверки.
+Применить одинаковое правило минимальности к `gitflic-ci_linux.yaml` и `gitflic-ci_windows.yaml`, учитывая различия shell/PowerShell и обязательные административные пути. Не удалять `GIT_STRATEGY: none`, `needs`, artifact lineage или trusted-bootstrap проверки; не переносить secrets/env в YAML variables, artifacts, handoff и не включать xtrace. Windows release/notify stages не добавлять.
 
 - [ ] **Step 6: Запустить полную проверку и зафиксировать отдельным commit**
 
-Run: `bash tools/ci/tests/test-gitflic-ci.sh` (через Git Bash на Windows), Windows contract tests, `cargo +1.98.0 fmt --all -- --check`, `cargo +1.98.0 clippy --locked --all-targets --all-features -- -D warnings` и `cargo +1.98.0 test --locked --all-features`.
+Run: `bash tools/ci/tests/test-gitflic-ci.sh` (через Git Bash на Windows) и
+`pwsh -NoProfile -File tools/ci/tests/test-remote-pipeline.ps1`; проверить YAML diff
+по allow-list и один обычный branch pipeline. Cargo-проверки к этой задаче не относятся
+и не запускаются, пока scope не выходит за пределы SPPR YAML/contract tests.
 
 После зелёной проверки выполнить commit/push отдельно от временного release-прогона и повторно проверить один обычный branch pipeline.
