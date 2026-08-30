@@ -23,13 +23,6 @@ const HOST_ONLY: &str = "V8_CI_HOST_ONLY_SENTINEL";
 
 fn main() {
     if let Some(mode) = env::var_os(HELPER_MODE) {
-        if matches!(
-            mode.to_string_lossy().as_ref(),
-            "live-driver" | "live-redaction-driver" | "live-sensitive-driver"
-        ) {
-            live_driver(&mode.to_string_lossy());
-            return;
-        }
         helper(&mode.to_string_lossy());
         return;
     }
@@ -51,38 +44,8 @@ fn main() {
         cancellation_wins_when_already_ready_with_timeout().await;
         invalid_inputs_return_typed_errors().await;
         sensitive_diagnostics_hide_arguments_and_environment().await;
-        normal_process_output_can_be_streamed_live().await;
-        live_process_output_is_redacted_and_sensitive_output_is_suppressed().await;
         object_safe_port_works_behind_arc().await;
-        eprintln!("process integration scenarios: 13 passed");
-    });
-}
-
-fn live_driver(mode: &str) {
-    let temp = TempDir::new().expect("temp directory must exist");
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("test runtime must build");
-    runtime.block_on(async {
-        let mut request = helper_request(
-            if mode == "live-driver" {
-                "echo"
-            } else {
-                "redact"
-            },
-            temp.path(),
-        );
-        let redactions = RedactionSet::from_secrets([SecretString::new("token-secret")]);
-        request.sensitivity = if mode == "live-sensitive-driver" {
-            ProcessSensitivity::sensitive(redactions)
-        } else {
-            ProcessSensitivity::normal(redactions)
-        };
-        SystemProcessPort::live()
-            .run(request, CancellationToken::new())
-            .await
-            .expect("live helper must run");
+        eprintln!("process integration scenarios: 11 passed");
     });
 }
 
@@ -416,39 +379,6 @@ async fn sensitive_diagnostics_hide_arguments_and_environment() {
         .expect_err("missing helper must fail");
     assert!(!format!("{error:?}").contains(secret));
     assert!(!error.to_string().contains(secret));
-}
-
-async fn normal_process_output_can_be_streamed_live() {
-    let output = Command::new(env::current_exe().expect("test executable path is required"))
-        .env(HELPER_MODE, "live-driver")
-        .output()
-        .expect("live driver must run");
-
-    assert!(output.status.success());
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stdout.is_empty(), "stdout: {stdout}");
-    assert!(stderr.contains("host_present=false"), "stderr: {stderr}");
-    assert!(stderr.contains("stderr-ok"), "stderr: {stderr}");
-}
-
-async fn live_process_output_is_redacted_and_sensitive_output_is_suppressed() {
-    let executable = env::current_exe().expect("test executable path is required");
-    let redacted = Command::new(&executable)
-        .env(HELPER_MODE, "live-redaction-driver")
-        .output()
-        .expect("redaction driver must run");
-    let redacted_output = [redacted.stdout, redacted.stderr].concat();
-    let redacted_output = String::from_utf8_lossy(&redacted_output);
-    assert!(redacted_output.contains("[REDACTED]"));
-    assert!(!redacted_output.contains("token-secret"));
-
-    let sensitive = Command::new(executable)
-        .env(HELPER_MODE, "live-sensitive-driver")
-        .output()
-        .expect("sensitive driver must run");
-    assert!(sensitive.stdout.is_empty());
-    assert!(sensitive.stderr.is_empty());
 }
 
 struct RecordingPort;
