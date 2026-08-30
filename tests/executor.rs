@@ -94,6 +94,8 @@ impl Harness {
         let runner = temp.path().join("v8-runner.exe");
         std::fs::write(&docker, []).expect("docker fixture");
         std::fs::write(&runner, []).expect("runner fixture");
+        make_executable(&docker);
+        make_executable(&runner);
         Self {
             _temp: temp,
             project,
@@ -122,6 +124,20 @@ impl Harness {
         }
     }
 }
+
+#[cfg(unix)]
+fn make_executable(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut permissions = std::fs::metadata(path)
+        .expect("fixture metadata")
+        .permissions();
+    permissions.set_mode(0o700);
+    std::fs::set_permissions(path, permissions).expect("executable fixture");
+}
+
+#[cfg(not(unix))]
+fn make_executable(_path: &Path) {}
 
 fn docker_config() -> DockerExecutorConfig {
     DockerExecutorConfig {
