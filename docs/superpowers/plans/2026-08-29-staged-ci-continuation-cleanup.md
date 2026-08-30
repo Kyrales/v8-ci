@@ -47,14 +47,31 @@
 - Live pipeline 379 (`a3bfd17`) завершён `SUCCESS`: jobs 1537 `v8_ci`, 1538 `report_publish`, 1539 `notify_send`, 1540 `cleanup` зелёные. Continuation jobs подтвердили checkout disabled; в каждой trace первая строка CLI — `v8-ci version 0.1.5`.
 - Durable run pipeline 379 terminal/success, все шаги succeeded, `database_payloads` пуст, errors/warnings и незавершённые publication/notification intents отсутствуют. Allure report 28 опубликован, persisted Telegram outcome — `sent`.
 - Финальный review round 1 (`gpt-5.6-sol`, high) завершён. Подтверждённые замечания исправлены: blanket `allow_failure:true` заменён точным `exit_codes: 1`, Windows secrets path вынесен из checkout, YAxUnit/VA artifacts перенесены в portable namespace `results/tests/...`. Коммиты `91d06c7` (`v8-ci`) и `6df90edd` (СППР) отправлены; целевые Rust tests и staged YAML contract прошли.
-- Pipeline 380 для `6df90edd` запущен автоматически и наблюдается до terminal status на прежнем trusted binary; замена binary между его jobs намеренно не выполняется.
+- После live-разбора pipeline 381–388 исправлена классификация VA: подтверждённый
+  Allure test failure при timeout теперь запускает предусмотренный retry, а чистый
+  инфраструктурный timeout остаётся infra failure. Исправление `3c23b27` отправлено.
+- Bootstrap теперь печатает версию `v8-ci`, статическую и runtime-валидацию вместе с
+  версией `v8-runner`; исправление `e2db227` отправлено. Trusted Linux binary
+  `v8-ci 0.1.5` установлен с SHA-256
+  `96c0b4d30cb6f650d32c73fba341c71737849960d6ad14db1cf5925a2820cae7`, manifest
+  совпадает с executable.
+- Live pipeline 389 для SPPR commit `7a269c8669e612775b32b9b54aea190e2966379b`
+  завершён `SUCCESS`: `bootstrap`, `v8_ci`, `report_publish`, `notify_send`, `cleanup`
+  зелёные. Первая VA attempt достигла разрешённого timeout 20 минут после
+  подтверждённых test failures, retry выполнил 111/111 сценариев за 10 мин 39 сек.
+  `notify_send` завершён `SUCCESS`, то есть Telegram transport принял отправку;
+  пользовательское получение сообщения ещё требует подтверждения владельца.
 
 Осталось:
 
-- собрать и атомарно установить новый trusted Linux/Windows binary после завершения pipeline 380, затем повторить затронутый live Linux pipeline;
+- доказать Windows adapter/runtime без Telegram и выполнить два чистых локальных file-run;
+- выполнить server-profile reservation/barrier acceptance;
+- завершить полную live Linux/Windows failure matrix и release/tag evidence, после чего
+  удалить legacy release publisher;
 - провести независимый финальный review round 2 и исправить подтверждённые замечания;
 - получить подтверждение владельца, что корректное Telegram-сообщение пришло в нужный чат;
-- выполнить оставшиеся строгие пункты Task 14–16 (Windows live/sentinel, release/tag matrix, legacy removal и post-live final review), если они остаются в приёмочном scope; соответствующие checkbox ниже не отмечаются без точного evidence.
+- выполнить финальный requirement-by-requirement audit; checkbox ниже не отмечаются без
+  точного evidence.
 
 ---
 
@@ -1387,7 +1404,7 @@ If the live pipeline requires a new portable release or repository push, stop at
 
 - [x] **Step 3: Install trusted portable binary and trigger GitFlic pipeline**
 
-After authorization, verify archive checksum outside project/handoff, install Linux/Windows binaries administratively, push only reviewed changes and observe the new pipeline without restarting it on observation timeout. Linux `v8-ci 0.1.5` is installed with SHA-256 `bdddab64d23ae42ed39050eac11c424bddacb5f1d191d0bdac66ad1dab737167`; manifest and executable match. SPPR commits `291b02ef` and `67f0ee34` were pushed. Pipeline 383 exposed a POSIX-shell bad substitution and was fixed; pipeline 384 is running, and 385 is queued from the bootstrap/environment correction.
+After authorization, verify archive checksum outside project/handoff, install Linux/Windows binaries administratively, push only reviewed changes and observe the new pipeline without restarting it on observation timeout. Linux `v8-ci 0.1.5` is installed with SHA-256 `96c0b4d30cb6f650d32c73fba341c71737849960d6ad14db1cf5925a2820cae7`; manifest and executable match. SPPR commit `7a269c86` and v8-ci commits through `e2db227` were pushed. Pipeline 389 completed `SUCCESS` with green `bootstrap`, `v8_ci`, `report_publish`, `notify_send` and `cleanup`.
 
 Also run an untrusted/missing-binary negative bootstrap case: it must create no invocation
 or resource, start no downstream jobs and leave the GitFlic pipeline failed (not allowed).
