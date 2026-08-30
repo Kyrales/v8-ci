@@ -298,6 +298,30 @@ async fn docker_maps_paths_mounts_and_policy_filtered_environment() {
 }
 
 #[tokio::test]
+async fn docker_maps_continuation_run_root_to_writable_mount_when_project_root_is_same() {
+    let harness = Harness::new();
+    let port = RecordingPort::new([output("sha256:image"), output(version_json())]);
+    let mut layout = harness.layout();
+    layout.project_root = layout.run_root.clone();
+    let context = DockerExecutor::prepare(
+        docker_config(),
+        harness.policy(),
+        layout,
+        &port,
+        CancellationToken::new(),
+    )
+    .await
+    .expect("Docker prepare");
+
+    assert_eq!(
+        context
+            .map_path(&harness.run_root.join("ibcmd-data"))
+            .expect("continuation run mapping"),
+        Utf8PathBuf::from("/v8-ci-run/ibcmd-data")
+    );
+}
+
+#[tokio::test]
 async fn docker_maps_project_and_nested_command_working_directories() {
     let harness = Harness::new();
     let nested = harness.project.join("src");

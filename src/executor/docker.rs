@@ -258,12 +258,12 @@ impl<'a> DockerExecutor<'a> {
     fn path_mappings(&self) -> Result<Vec<(PathBuf, Utf8PathBuf)>, ExecutorError> {
         let mut mappings = vec![
             (
-                canonical(&self.layout.project_root)?,
-                Utf8PathBuf::from(PROJECT_CONTAINER_ROOT),
-            ),
-            (
                 canonical(&self.layout.run_root)?,
                 Utf8PathBuf::from(RUN_CONTAINER_ROOT),
+            ),
+            (
+                canonical(&self.layout.project_root)?,
+                Utf8PathBuf::from(PROJECT_CONTAINER_ROOT),
             ),
         ];
         for mount in &self.mounts {
