@@ -366,6 +366,28 @@ fn validate_runs_real_runner_preflight_without_mutating_the_project() {
 }
 
 #[test]
+fn validate_prints_progress_for_bootstrap_log() {
+    let (temp, config) = minimal_config();
+    let runner = fake_runner(&temp, "success");
+
+    let output = Command::cargo_bin("v8-ci")
+        .expect("v8-ci binary")
+        .env("V8_CI_RUNNER", &runner)
+        .args([
+            "--config",
+            config.to_str().expect("UTF-8 config"),
+            "validate",
+        ])
+        .output()
+        .expect("validate process");
+    assert!(output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("Validation: static configuration passed"));
+    assert!(stderr.contains("Validation: runtime checks started"));
+    assert!(stderr.contains("Validation: runtime checks passed"));
+}
+
+#[test]
 fn validate_does_not_require_a_default_pipeline() {
     let (temp, config) = minimal_config();
     let runner = fake_runner(&temp, "success");

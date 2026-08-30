@@ -158,6 +158,7 @@ pub async fn run_cli_with_cancellation(
             Ok(AppExitCode::Success)
         }
         Command::Validate { pipeline, .. } => {
+            eprintln!("[v8-ci] [INFO] Validation: static configuration passed");
             if !policy.continuation().trusted_tool_roots.is_empty() {
                 let executable = std::env::current_exe().map_err(|error| {
                     AppError::Unavailable(format!("cannot resolve current binary: {error}"))
@@ -190,9 +191,14 @@ pub async fn run_cli_with_cancellation(
             )
             .await
             .map_err(|error| AppError::Unavailable(error.to_string()))?;
+            eprintln!(
+                "[v8-ci] [INFO] Validation: runtime checks started; v8-runner version {}",
+                context.identity().version
+            );
             composition::validate_runtime(&config, &context, cancellation)
                 .await
                 .map_err(config_error)?;
+            eprintln!("[v8-ci] [INFO] Validation: runtime checks passed");
             Ok(AppExitCode::Success)
         }
         Command::Run {
