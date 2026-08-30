@@ -16,7 +16,7 @@ pub mod runner;
 pub mod scheduler;
 pub mod steps;
 
-use cli::{Cli, Command};
+use cli::{CiContextSource, Cli, Command};
 use config::{
     EnvError, EnvSource, HostPolicy, Selection, load_config, resolve_config, validate_static,
 };
@@ -75,14 +75,17 @@ pub async fn run_cli_with_cancellation(
         handoff,
         handoff_out,
         context,
+        ci_context,
         through,
     } = &cli.command
     {
+        let (context, context_source) = resolve_ci_context(context.as_deref(), *ci_context)?;
         return continue_pipeline(
             &policy,
             handoff.as_deref(),
             handoff_out.as_deref(),
             context,
+            context_source,
             through,
             cancellation,
         )
@@ -93,16 +96,19 @@ pub async fn run_cli_with_cancellation(
         profile,
         keep_failed_infobase: _,
         through: Some(through),
-        context: Some(context),
+        context,
+        ci_context,
         handoff_out: Some(handoff_out),
     } = &cli.command
     {
+        let (context, context_source) = resolve_ci_context(context.as_deref(), *ci_context)?;
         return run_initial_segment_from_cli(
             &cli.config,
             &policy,
             pipeline.clone(),
             profile.clone(),
             context,
+            context_source,
             through,
             handoff_out,
             cancellation,
@@ -187,11 +193,17 @@ pub async fn run_cli_with_cancellation(
             keep_failed_infobase,
             through,
             context,
+            ci_context,
             handoff_out,
             ..
         } => {
             let pipeline = resolve_pipeline(&config, pipeline)?;
-            debug_assert!(through.is_none() && context.is_none() && handoff_out.is_none());
+            debug_assert!(
+                through.is_none()
+                    && context.is_none()
+                    && ci_context.is_none()
+                    && handoff_out.is_none()
+            );
             run_pipeline(
                 &cli.config,
                 &config,
@@ -411,6 +423,75 @@ fn read_ci_context(path: &std::path::Path) -> Result<ci_context::CiContext, AppE
     Ok(context)
 }
 
+fn resolve_ci_context(
+    path: Option<&std::path::Path>,
+    source: Option<CiContextSource>,
+) -> Result<(ci_context::CiContext, Option<CiContextSource>), AppError> {
+    match (path, source) {
+        (Some(path), None) => Ok((read_ci_context(path)?, None)),
+        (None, Some(CiContextSource::Gitflic)) => {
+            let context = ci_context::CiContext::from_gitflic(|name| std::env::var(name).ok())
+                .map_err(|error| AppError::Config(error.to_string()))?;
+            Ok((context, source))
+        }
+        (None, None) => Err(AppError::Config(
+            "one of --context or --ci-context is required".to_owned(),
+        )),
+        (Some(_), Some(_)) => Err(AppError::Config(
+            "--context and --ci-context cannot be used together".to_owned(),
+        )),
+    }
+}
+
+fn verify_current_continuation_binary(
+    policy: &config::ContinuationPolicy,
+    expected: &continuation::TrustedBinaryIdentity,
+) -> Result<(), AppError> {
+    let executable = std::env::current_exe().map_err(|error| {
+        AppError::Unavailable(format!("cannot resolve current binary: {error}"))
+    })?;
+    let actual = continuation::verify_trusted_binary(&executable, policy)
+        .map_err(|error| AppError::Unavailable(error.to_string()))?;
+    ensure_same_binary_identity(expected, &actual)
+}
+
+fn ensure_same_binary_identity(
+    expected: &continuation::TrustedBinaryIdentity,
+    actual: &continuation::TrustedBinaryIdentity,
+) -> Result<(), AppError> {
+    if expected == actual {
+        Ok(())
+    } else {
+        Err(AppError::Unavailable(
+            "continuation binary differs from the trusted invocation binary".to_owned(),
+        ))
+    }
+}
+
+#[derive(Clone)]
+struct ManagedCiEnv {
+    context: ci_context::CiContext,
+}
+
+impl ManagedCiEnv {
+    fn new(context: ci_context::CiContext) -> Self {
+        Self { context }
+    }
+}
+
+impl EnvSource for ManagedCiEnv {
+    fn get(&self, name: &str) -> Result<Option<String>, EnvError> {
+        if name == "ALLURE_PROJECT_ID" && self.context.provider == ci_context::CiProvider::Gitflic {
+            return Ok(Some(self.context.ref_slug()));
+        }
+        ProcessEnv.get(name)
+    }
+
+    fn clone_box(&self) -> Box<dyn EnvSource> {
+        Box::new(self.clone())
+    }
+}
+
 fn provider_scope_through(kind: config::StepKind) -> Vec<config::StepKind> {
     use config::StepKind::{NotifySend, ReleasePublish, ReportPublish};
     match kind {
@@ -429,12 +510,12 @@ async fn run_initial_segment_from_cli(
     policy: &HostPolicy,
     requested_pipeline: Option<String>,
     profile: Option<String>,
-    context_path: &std::path::Path,
+    ci_context: ci_context::CiContext,
+    context_source: Option<CiContextSource>,
     through: &str,
     handoff_out: &std::path::Path,
     cancellation: tokio_util::sync::CancellationToken,
 ) -> Result<AppExitCode, AppError> {
-    let ci_context = read_ci_context(context_path)?;
     let executable = std::env::current_exe().map_err(|error| {
         AppError::Unavailable(format!("cannot resolve current binary: {error}"))
     })?;
@@ -446,7 +527,7 @@ async fn run_initial_segment_from_cli(
         config::RedactionSet::default(),
     )
     .map_err(|error| AppError::Unavailable(error.to_string()))?;
-    let raw = match load_config(config_path, &ProcessEnv) {
+    let raw = match load_config(config_path, &ManagedCiEnv::new(ci_context.clone())) {
         Ok(raw) => raw,
         Err(error) => {
             let _ = store.mark_cleanup_pending("config.load", &error.to_string());
@@ -543,7 +624,7 @@ async fn run_initial_segment_from_cli(
         &config.redactions,
     )
     .map_err(|error| AppError::Unavailable(error.to_string()))?;
-    Ok(cumulative)
+    Ok(adapt_segment_exit(context_source, through, cumulative))
 }
 
 async fn execute_managed_prefix(
@@ -608,11 +689,11 @@ async fn continue_pipeline(
     policy: &HostPolicy,
     handoff: Option<&std::path::Path>,
     handoff_out: Option<&std::path::Path>,
-    context_path: &std::path::Path,
+    context: ci_context::CiContext,
+    context_source: Option<CiContextSource>,
     through: &str,
     cancellation: tokio_util::sync::CancellationToken,
 ) -> Result<AppExitCode, AppError> {
-    let context = read_ci_context(context_path)?;
     if handoff.is_none() && through != config::StepKind::Cleanup.identity() {
         return Err(AppError::Config(
             "--handoff may be omitted only for v8.cleanup".to_owned(),
@@ -622,6 +703,7 @@ async fn continue_pipeline(
         let candidate = RunStore::locate_cleanup_candidate(policy.continuation(), &context)
             .map_err(|error| AppError::Unavailable(error.to_string()))?;
         if let run_store::CleanupCandidate::Provisional { locator, identity } = candidate {
+            verify_current_continuation_binary(policy.continuation(), &identity.binary)?;
             let mut store = RunStore::open_provisional(
                 policy.continuation(),
                 &locator,
@@ -638,13 +720,15 @@ async fn continue_pipeline(
                     "provisional cleanup left managed database payloads".to_owned(),
                 ));
             }
-            return store
+            let exit = store
                 .finish(AppExitCode::Config, false)
-                .map_err(|error| AppError::Unavailable(error.to_string()));
+                .map_err(|error| AppError::Unavailable(error.to_string()))?;
+            return Ok(adapt_segment_exit(context_source, through, exit));
         }
         let run_store::CleanupCandidate::Bound { locator, identity } = candidate else {
             unreachable!("provisional candidate returned above")
         };
+        verify_current_continuation_binary(policy.continuation(), &identity.binary)?;
         let (mut store, _plan, snapshot) = RunStore::open_managed(
             policy.continuation(),
             &locator,
@@ -653,8 +737,14 @@ async fn continue_pipeline(
             config::RedactionSet::default(),
         )
         .map_err(|error| AppError::Unavailable(error.to_string()))?;
-        reconcile_cleanup_external_state(&mut store, &snapshot, policy, cancellation.clone())
-            .await?;
+        reconcile_cleanup_external_state(
+            &mut store,
+            &snapshot,
+            policy,
+            &context,
+            cancellation.clone(),
+        )
+        .await?;
         let cleanup = domain::StepId::new(config::StepKind::Cleanup.identity());
         store
             .transition(&cleanup, domain::StepState::Ready)
@@ -697,9 +787,10 @@ async fn continue_pipeline(
         let exit = store
             .record_cumulative_outcome(exit)
             .map_err(|error| AppError::Unavailable(error.to_string()))?;
-        return store
+        let exit = store
             .finish_with_retention(exit, !enabled)
-            .map_err(|error| AppError::Unavailable(error.to_string()));
+            .map_err(|error| AppError::Unavailable(error.to_string()))?;
+        return Ok(adapt_segment_exit(context_source, through, exit));
     }
     let handoff = handoff.ok_or_else(|| {
         AppError::Unavailable(
@@ -714,6 +805,7 @@ async fn continue_pipeline(
         &manifest.run_id.to_string(),
     )
     .map_err(|error| AppError::Unavailable(error.to_string()))?;
+    verify_current_continuation_binary(policy.continuation(), &identity.binary)?;
     let (mut store, plan, snapshot) = RunStore::open_managed(
         policy.continuation(),
         &locator,
@@ -780,7 +872,7 @@ async fn continue_pipeline(
             .clone()
             .ok_or_else(|| AppError::Unavailable("next handoff nonce is missing".to_owned()))?;
         let raw = snapshot
-            .rehydrate(Box::new(ProcessEnv))
+            .rehydrate(Box::new(ManagedCiEnv::new(context.clone())))
             .map_err(|error| AppError::Config(error.to_string()))?;
         let selection = Selection {
             profile: snapshot.selected_profile.clone(),
@@ -826,12 +918,13 @@ async fn continue_pipeline(
             .map_err(|error| AppError::Unavailable(error.to_string()))?;
         }
         generations
-            .mark_exported(&lease)
+            .complete_export(&lease)
             .map_err(|error| AppError::Unavailable(error.to_string()))?;
-        generations
-            .next_ready(lease.generation)
-            .map_err(|error| AppError::Unavailable(error.to_string()))?;
-        return Ok(store.cumulative_outcome());
+        return Ok(adapt_segment_exit(
+            context_source,
+            through,
+            store.cumulative_outcome(),
+        ));
     }
 
     let states = store.state_snapshot();
@@ -848,7 +941,7 @@ async fn continue_pipeline(
     }
 
     let raw = snapshot
-        .rehydrate(Box::new(ProcessEnv))
+        .rehydrate(Box::new(ManagedCiEnv::new(context.clone())))
         .map_err(|error| AppError::Config(error.to_string()))?;
     let provider_scope = prefix
         .nodes
@@ -871,16 +964,51 @@ async fn continue_pipeline(
         .map_err(config_error)?;
     config.project = store.root().join("v8project.yaml");
     store.set_redactions(config.redactions.clone());
-    let summary =
-        execute_managed_prefix(&mut store, &config, &plan, &prefix, true, cancellation).await?;
+    let heartbeat_period = std::cmp::max(
+        policy.continuation().process_lease / 3,
+        std::time::Duration::from_secs(1),
+    );
+    let summary = {
+        let execution_cancellation = cancellation.child_token();
+        let execution = execute_managed_prefix(
+            &mut store,
+            &config,
+            &plan,
+            &prefix,
+            true,
+            execution_cancellation.clone(),
+        );
+        tokio::pin!(execution);
+        let mut heartbeat = tokio::time::interval_at(
+            tokio::time::Instant::now() + heartbeat_period,
+            heartbeat_period,
+        );
+        loop {
+            tokio::select! {
+                result = &mut execution => break result?,
+                _ = heartbeat.tick() => {
+                    if let Err(error) = generations.renew(
+                        &lease,
+                        policy.continuation().process_lease,
+                    ) {
+                        execution_cancellation.cancel();
+                        return Err(AppError::Unavailable(format!(
+                            "cannot renew generation process lease: {error}"
+                        )));
+                    }
+                }
+            }
+        }
+    };
     let cumulative = store
         .record_cumulative_outcome(summary.exit_code())
         .map_err(|error| AppError::Unavailable(error.to_string()))?;
 
     if target.as_str() == config::StepKind::Cleanup.identity() && handoff_out.is_none() {
-        return store
+        let exit = store
             .finish_with_retention(cumulative, !config.cleanup.enabled)
-            .map_err(|error| AppError::Unavailable(error.to_string()));
+            .map_err(|error| AppError::Unavailable(error.to_string()))?;
+        return Ok(adapt_segment_exit(context_source, through, exit));
     }
     let output = handoff_out.ok_or_else(|| {
         AppError::Config("--handoff-out is required before the cleanup frontier".to_owned())
@@ -915,18 +1043,30 @@ async fn continue_pipeline(
         &config.redactions,
     )
     .map_err(|error| AppError::Unavailable(error.to_string()))?;
-    generations
-        .mark_exported(&lease)
-        .map_err(|error| AppError::Unavailable(error.to_string()))?;
     let next = generations
-        .next_ready(lease.generation)
+        .complete_export(&lease)
         .map_err(|error| AppError::Unavailable(error.to_string()))?;
     if next.generation != next_generation || next.nonce != next_nonce {
         return Err(AppError::Unavailable(
             "exported handoff generation differs from durable state".to_owned(),
         ));
     }
-    Ok(cumulative)
+    Ok(adapt_segment_exit(context_source, through, cumulative))
+}
+
+fn adapt_segment_exit(
+    context_source: Option<CiContextSource>,
+    through: &str,
+    exit: AppExitCode,
+) -> AppExitCode {
+    if context_source == Some(CiContextSource::Gitflic)
+        && through == config::StepKind::Cleanup.identity()
+        && exit == AppExitCode::Test
+    {
+        AppExitCode::Success
+    } else {
+        exit
+    }
 }
 
 fn continuation_completions(
@@ -999,6 +1139,7 @@ async fn cleanup_managed_run(
     let (locator, identity, context) =
         RunStore::locate_manual_cleanup(policy.continuation(), run_id, root_id)
             .map_err(|error| AppError::Unavailable(error.to_string()))?;
+    verify_current_continuation_binary(policy.continuation(), &identity.binary)?;
     let (mut store, _plan, snapshot) = RunStore::open_managed(
         policy.continuation(),
         &locator,
@@ -1011,6 +1152,7 @@ async fn cleanup_managed_run(
         &mut store,
         &snapshot,
         policy,
+        &context,
         tokio_util::sync::CancellationToken::new(),
     )
     .await?;
@@ -1023,10 +1165,11 @@ async fn reconcile_cleanup_external_state(
     store: &mut RunStore,
     snapshot: &config::CanonicalConfigSnapshot,
     policy: &HostPolicy,
+    context: &ci_context::CiContext,
     cancellation: tokio_util::sync::CancellationToken,
 ) -> Result<(), AppError> {
     let raw = snapshot
-        .rehydrate(Box::new(ProcessEnv))
+        .rehydrate(Box::new(ManagedCiEnv::new(context.clone())))
         .map_err(|error| AppError::Config(error.to_string()))?;
     let selection = Selection {
         profile: snapshot.selected_profile.clone(),
@@ -1344,5 +1487,63 @@ mod tests {
             loaded.continuation().trusted_release_manifest,
             temp.path().join("release.json")
         );
+    }
+
+    #[test]
+    fn gitflic_cleanup_maps_only_test_exit_to_process_success() {
+        assert_eq!(
+            adapt_segment_exit(
+                Some(cli::CiContextSource::Gitflic),
+                config::StepKind::Cleanup.identity(),
+                AppExitCode::Test,
+            ),
+            AppExitCode::Success
+        );
+        for exit in [
+            AppExitCode::Success,
+            AppExitCode::Config,
+            AppExitCode::Infra,
+            AppExitCode::Cancelled,
+        ] {
+            assert_eq!(
+                adapt_segment_exit(
+                    Some(cli::CiContextSource::Gitflic),
+                    config::StepKind::Cleanup.identity(),
+                    exit,
+                ),
+                exit
+            );
+        }
+        assert_eq!(
+            adapt_segment_exit(
+                Some(cli::CiContextSource::Gitflic),
+                config::StepKind::NotifySend.identity(),
+                AppExitCode::Test,
+            ),
+            AppExitCode::Test
+        );
+        assert_eq!(
+            adapt_segment_exit(
+                None,
+                config::StepKind::Cleanup.identity(),
+                AppExitCode::Test
+            ),
+            AppExitCode::Test
+        );
+    }
+
+    #[test]
+    fn continuation_rejects_a_different_trusted_binary_identity() {
+        let expected = continuation::TrustedBinaryIdentity {
+            product: "v8-ci".to_owned(),
+            version: semver::Version::parse("0.1.5").unwrap(),
+            sha256: "a".repeat(64),
+            canonical_path: std::path::PathBuf::from("/tools/v8-ci"),
+        };
+        let mut actual = expected.clone();
+        actual.sha256 = "b".repeat(64);
+
+        assert!(ensure_same_binary_identity(&expected, &expected).is_ok());
+        assert!(ensure_same_binary_identity(&expected, &actual).is_err());
     }
 }

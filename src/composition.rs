@@ -238,11 +238,18 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         let result = PrepareStep::new(&*self.provider, &operations)
             .execute(store, &request, cancellation)
             .await;
-        if server_mutation
-            && result.is_ok()
-            && let Err(error) = store.complete_reservation_mutation()
-        {
-            return StepExecutionOutcome::infra("prepare.reservation", error.to_string());
+        if server_mutation {
+            if result.is_err()
+                && let Err(error) = self.provider.reconcile_external_state(store).await
+            {
+                return StepExecutionOutcome::infra(
+                    "prepare.reconcile",
+                    format!("prepare failed and server mutation reconciliation failed: {error}"),
+                );
+            }
+            if let Err(error) = store.complete_reservation_mutation() {
+                return StepExecutionOutcome::infra("prepare.reservation", error.to_string());
+            }
         }
         match result {
             Ok(prepared) => {

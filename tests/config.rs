@@ -313,6 +313,60 @@ fn ci_context_normalizes_stable_project_identity_and_validates_required_fields()
 }
 
 #[test]
+fn gitflic_context_is_built_from_predefined_variables_without_shell_json() {
+    let variables = std::collections::BTreeMap::from([
+        ("CI_SERVER_URL", "https://gitflic.ru"),
+        ("CI_PROJECT_NAMESPACE", "RT-VT"),
+        ("CI_PROJECT_NAME", "SPPR"),
+        ("CI_PIPELINE_ID", "pipeline-42"),
+        ("CI_PIPELINE_IID", "314"),
+        ("CI_COMMIT_SHA", "0123456789abcdef"),
+        ("CI_COMMIT_REF_NAME", "Feature/Новая ветка"),
+        ("CI_COMMIT_TAG", ""),
+        ("CI_PIPELINE_SOURCE", "push"),
+        ("GITFLIC_USER_LOGIN", "oleg"),
+    ]);
+    let context = v8_ci::ci_context::CiContext::from_gitflic(|name| {
+        variables.get(name).map(|value| (*value).to_owned())
+    })
+    .expect("GitFlic context");
+
+    assert_eq!(context.project.as_str(), "https://gitflic.ru/rt-vt/sppr");
+    assert_eq!(context.pipeline_id, "pipeline-42");
+    assert_eq!(context.pipeline_number.as_deref(), Some("314"));
+    assert_eq!(context.actor.as_deref(), Some("oleg"));
+    assert_eq!(context.ref_kind, v8_ci::ci_context::RefKind::Branch);
+    assert_eq!(context.ref_slug(), "feature");
+}
+
+#[test]
+fn gitflic_tag_context_uses_exact_tag_kind_and_rejects_missing_identity() {
+    let mut variables = std::collections::BTreeMap::from([
+        ("CI_SERVER_URL", "https://gitflic.ru"),
+        ("CI_PROJECT_NAMESPACE", "rt-vt"),
+        ("CI_PROJECT_NAME", "sppr"),
+        ("CI_PIPELINE_ID", "pipeline-43"),
+        ("CI_COMMIT_SHA", "0123456789abcdef"),
+        ("CI_COMMIT_REF_NAME", "v1.1.1.2"),
+        ("CI_COMMIT_TAG", "v1.1.1.2"),
+    ]);
+    let context = v8_ci::ci_context::CiContext::from_gitflic(|name| {
+        variables.get(name).map(|value| (*value).to_owned())
+    })
+    .expect("tag context");
+    assert_eq!(context.ref_kind, v8_ci::ci_context::RefKind::Tag);
+    assert_eq!(context.ref_slug(), "v1-1-1-2");
+
+    variables.remove("CI_PROJECT_NAMESPACE");
+    assert!(
+        v8_ci::ci_context::CiContext::from_gitflic(|name| {
+            variables.get(name).map(|value| (*value).to_owned())
+        })
+        .is_err()
+    );
+}
+
+#[test]
 fn canonical_snapshot_fingerprint_is_stable_and_contains_refs_not_secrets() {
     let first = serde_json::json!({
         "notify": { "token": "${TELEGRAM_TOKEN}" },

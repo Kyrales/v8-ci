@@ -250,6 +250,40 @@ impl GenerationStore {
         })
     }
 
+    pub fn renew(
+        &self,
+        lease: &GenerationLease,
+        duration: Duration,
+    ) -> Result<GenerationLease, GenerationError> {
+        if duration.is_zero() {
+            return Err(GenerationError::InvalidTransition);
+        }
+        let record = self.with_locked(|existing| {
+            let mut existing = existing.cloned().ok_or(GenerationError::Missing)?;
+            if existing.generation != lease.generation
+                || existing.nonce != lease.nonce
+                || existing.attempt_id != Some(lease.attempt_id)
+                || existing.lease_deadline_unix_ms < now_ms()
+                || !matches!(
+                    existing.state,
+                    GenerationState::Claimed
+                        | GenerationState::Executing
+                        | GenerationState::HandoffPending
+                )
+            {
+                return Err(GenerationError::InvalidTransition);
+            }
+            existing.lease_deadline_unix_ms = now_ms().saturating_add(duration.as_millis());
+            Ok((existing, true))
+        })?;
+        Ok(GenerationLease {
+            generation: record.generation,
+            nonce: record.nonce,
+            attempt_id: lease.attempt_id,
+            deadline_unix_ms: record.lease_deadline_unix_ms,
+        })
+    }
+
     pub fn mark_handoff_pending(
         &self,
         lease: &GenerationLease,
@@ -281,6 +315,15 @@ impl GenerationStore {
         })
     }
 
+    pub fn complete_export(
+        &self,
+        lease: &GenerationLease,
+    ) -> Result<GenerationRecord, GenerationError> {
+        self.transition(lease, GenerationState::HandoffPending, |record| {
+            advance_exported_record(record)
+        })
+    }
+
     pub fn next_ready(
         &self,
         exported_generation: u64,
@@ -292,24 +335,20 @@ impl GenerationStore {
             {
                 return Err(GenerationError::InvalidTransition);
             }
-            existing.generation = existing
-                .generation
-                .checked_add(1)
-                .ok_or(GenerationError::InvalidTransition)?;
-            existing.nonce = existing
-                .pending_next_nonce
-                .take()
-                .ok_or(GenerationError::Ambiguous)?;
-            existing.state = GenerationState::Ready;
-            existing.attempt_id = None;
-            existing.journal_cursor = 0;
-            existing.pending_export_sha256 = None;
+            advance_exported_record(&mut existing)?;
             Ok((existing, true))
         })
     }
 
     pub fn reconcile(&self, now_unix_ms: u128) -> Result<RecoveryAction, GenerationError> {
-        let record = self.record()?;
+        let record = self.with_locked(|existing| {
+            let mut existing = existing.cloned().ok_or(GenerationError::Missing)?;
+            let changed = existing.state == GenerationState::Exported;
+            if changed {
+                advance_exported_record(&mut existing)?;
+            }
+            Ok((existing, changed))
+        })?;
         if record.lease_deadline_unix_ms > now_unix_ms
             && matches!(
                 record.state,
@@ -321,7 +360,7 @@ impl GenerationStore {
             return Err(GenerationError::LeaseActive);
         }
         let action = match record.state {
-            GenerationState::Ready | GenerationState::Exported => RecoveryAction::None,
+            GenerationState::Ready => RecoveryAction::None,
             GenerationState::Claimed => RecoveryAction::ResumeClaim {
                 attempt_id: record.attempt_id.ok_or(GenerationError::Ambiguous)?,
             },
@@ -335,6 +374,7 @@ impl GenerationStore {
                     .pending_export_sha256
                     .ok_or(GenerationError::Ambiguous)?,
             },
+            GenerationState::Exported => unreachable!("legacy export was advanced above"),
         };
         Ok(action)
     }
@@ -380,6 +420,23 @@ impl GenerationStore {
         let _ = FileExt::unlock(&lock);
         result
     }
+}
+
+fn advance_exported_record(record: &mut GenerationRecord) -> Result<(), GenerationError> {
+    record.generation = record
+        .generation
+        .checked_add(1)
+        .ok_or(GenerationError::InvalidTransition)?;
+    record.nonce = record
+        .pending_next_nonce
+        .take()
+        .ok_or(GenerationError::Ambiguous)?;
+    record.state = GenerationState::Ready;
+    record.attempt_id = None;
+    record.lease_deadline_unix_ms = 0;
+    record.journal_cursor = 0;
+    record.pending_export_sha256 = None;
+    Ok(())
 }
 
 fn now_ms() -> u128 {
@@ -456,6 +513,8 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), GenerationError> {
         file.sync_all()?;
         drop(file);
         replace_file(&temporary, path)?;
+        #[cfg(unix)]
+        File::open(parent)?.sync_all()?;
         Ok::<(), io::Error>(())
     })();
     if result.is_err() {
