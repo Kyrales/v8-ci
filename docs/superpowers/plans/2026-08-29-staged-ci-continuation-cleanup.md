@@ -1391,6 +1391,13 @@ Expected: PASS.
 
 Use the SPPR config/policy and current trusted binary without printing `.env`. Verify distinct run IDs, same seed hash, report/CF/archive retained and all registered database payloads removed after cleanup.
 
+Evidence update (2026-08-30): the first clean run `39ce7b88-0e33-4cfd-85c1-2d96a874a762`
+and the fresh run `ca7c421d-5a98-40d0-8042-1e238f45f3ce` both completed
+`v8.prepare`, YAxUnit, VA, report publication and cleanup successfully, with no remaining
+database payloads. Both runs reached `v8.make.cf`, but the direct `ibcmd` CF export exceeded
+the configured 10m and 15m limits respectively; therefore no CF/archive was retained and
+the two-run acceptance is intentionally not checked yet.
+
 - [ ] **Step 6: Perform server-profile reservation/barrier acceptance**
 
 Verify one pipeline owns `sppr_ci_prepare`, a competitor cannot mutate it, CF is exported
