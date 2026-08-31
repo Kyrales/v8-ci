@@ -428,6 +428,11 @@ Cases выполняются последовательно; следующий 
   Для pipeline 397 сверить через GitFlic API: `snapshot-<shortsha>`, exact commit,
   `preRelease:true`, attachment `sppr-snapshot.cf.zip`, размер и SHA-256.
 
+  Повторная read-only проверка API 2026-09-01 не закрыла критерий: доступен только старый
+  объект `snapshot-5f8fe63c7468` для другого commit с attachment
+  `sppr-5f8fe63c7468.cf.zip`. Его нельзя засчитывать вместо exact identity pipeline 397
+  и нельзя изменять или удалять в рамках проверки.
+
 - [ ] **Шаг 2: Получить разрешение на полный lifecycle временного Git tag**
 
   В разрешении указать SPPR repository, exact commit, имя тега, `git push` тега,
