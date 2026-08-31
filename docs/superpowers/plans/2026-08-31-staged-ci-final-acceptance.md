@@ -593,6 +593,18 @@ authoritative evidence, а незавершённые или permission-gated д
   Пустая колонка запрещает закрыть критерий. Не засчитывать unit test вместо требуемого
   real-environment acceptance и не объединять разные cases в одну неоднозначную строку.
 
+  Промежуточный журнал (не является закрытием шага; дополняется только
+  подтверждёнными данными из `.superpowers/sdd/2026-08-31-staged-ci-final-acceptance/evidence.md`):
+
+  | Критерий | Commit/config fingerprint | Run/pipeline/job | Runner | Terminal status | Artifact/API identity | Cleanup | Разрешение | Остаточный риск |
+  | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+  | 19.1 Config и planner | `aef54e5`, locked Rust 1.98 | full test matrix | Windows + trusted Linux | PASS | full suite, clippy, fmt | n/a | ранее данное | live не заменяет unit/regression, но требования покрыты matrix |
+  | 19.2 Continuation и handoff | `aef54e5`; policy production | tests `continuation`, `handoff`; live 423/425 | Windows + Linux 145 | tests PASS; 425 FAILED до jobs | bounded handoff в historical 397/400 | 425 неприменим | ранее данное | missing/malformed handoff и missing workspace ещё не выполнены live |
+  | 19.3 File profile | current SPPR `v8ci.yaml` | local runs `05a67c53`, `ddf367bf` | trusted Linux | success | CF/ZIP и same seed SHA в evidence | `cleanup.remaining=[]` | ранее данное | подтверждено |
+  | 19.4 Server profile | acceptance commit `1203771` | owner/competitor + crash ledger | isolated Linux acceptance | PASS/fail-closed as expected | direct CF, no `.dt` handoff | sessions restored; leases released | отдельное ранее данное | подтверждено; acceptance Ref удалены после проверки |
+  | 19.5 GitFlic live | SPPR restore `07609041`; contracts PASS | 397, 400, 417, 423, 425; 426 in progress | GitFlic Linux 145 | mixed; 425 fail-closed | historical branch snapshot; current API object не соответствует contract | 424 cleanup success; 425 неприменим | ранее данное | Windows green, handoff/workspace, storage faults, tag/retention and publication evidence открыты |
+  | 19.6 Регрессии | `aef54e5`, locked Rust 1.98 | full test matrix + process 11/11 | Windows + trusted Linux | PASS | n/a | process cleanup covered by tests | ранее данное | live cancellation routing GitFlic ограничен и зафиксирован |
+
 - [ ] **Шаг 2: Проверить отсутствие временных изменений**
 
   В SPPR не должно остаться acceptance routing, временных tags/releases, malformed
