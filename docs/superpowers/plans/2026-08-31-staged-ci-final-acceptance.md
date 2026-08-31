@@ -542,7 +542,7 @@ Cases выполняются последовательно; следующий 
 
   Ожидается: exit 0, предупреждений clippy и failed tests нет.
 
-- [ ] **Шаг 2: Выполнить ту же матрицу в trusted Linux build environment**
+- [x] **Шаг 2: Выполнить ту же матрицу в trusted Linux build environment**
 
   Собирать toolchain `1.98.0`; Windows evidence не заменяет Linux. Сохранить безопасные
   summaries и SHA-256 проверенного binary, не публикуя release assets.
