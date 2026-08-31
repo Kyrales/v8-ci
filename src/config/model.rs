@@ -277,6 +277,8 @@ pub enum RawExecutorConfig {
         #[serde(default)]
         env: Vec<String>,
         #[serde(default)]
+        extra_hosts: BTreeMap<String, String>,
+        #[serde(default)]
         mounts: Vec<RawMountRequest>,
     },
 }
@@ -1035,6 +1037,7 @@ pub struct LocalExecutorConfig {
 pub struct DockerExecutorConfig {
     pub image: String,
     pub env: BTreeMap<String, SecretString>,
+    pub extra_hosts: BTreeMap<String, String>,
     pub mounts: Vec<MountRequest>,
 }
 
@@ -1314,6 +1317,8 @@ pub enum ConfigError {
     },
     #[error("image path must be an absolute POSIX path: {path}")]
     InvalidImagePath { path: String },
+    #[error("invalid Docker host mapping {host}={address}")]
+    InvalidHostMapping { host: String, address: String },
     #[error("image-scoped locator requires the Docker executor")]
     ImageLocatorWithLocalExecutor,
     #[error("server infobase requires a seed")]

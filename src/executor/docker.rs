@@ -376,6 +376,10 @@ fn docker_run_args(
         pair.push(value);
         args.push(pair);
     }
+    for (host, address) in &config.extra_hosts {
+        args.push(OsString::from("--add-host"));
+        args.push(OsString::from(format!("{host}:{address}")));
+    }
     args.push(OsString::from(image_id));
     args.push(executable.as_os_str().to_owned());
     args.extend(command_args.iter().cloned());

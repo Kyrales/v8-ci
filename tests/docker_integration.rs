@@ -67,6 +67,7 @@ async fn real_docker_lifecycle_without_1c() {
             "V8_CI_ALLOWED".to_owned(),
             SecretString::new("allowed-value"),
         )]),
+        extra_hosts: BTreeMap::new(),
         mounts: vec![MountRequest {
             source: runner.clone(),
             target: Utf8PathBuf::from("/usr/local/bin/v8-runner"),
