@@ -358,16 +358,18 @@ Cases выполняются последовательно; следующий 
   зафиксировали cancellation routing limitation, а корректный producer-timeout case
   `423` зафиксировал `v8_ci=WARNING` без запуска тестов; временные изменения откатаны.
 
-- [ ] **Шаг 5: Выполнить supported handoff/adapter cases**
+- [x] **Шаг 5: Выполнить supported handoff/adapter cases**
 
   Последовательно выполнить missing handoff, malformed handoff и malformed `needs` по
   таблице. Для malformed `needs` ожидается отсутствие run и неприменимость cleanup, а не
   вымышленное доказательство cleanup exact run.
 
-  Промежуточно подтверждено: malformed `needs` выполнен в pipeline 425 (config failed до
-  создания jobs), missing handoff — в pipeline 427 (producer только до `v8.prepare`,
-  consumer fail-closed, exact managed cleanup). Malformed handoff и финальный rollback
-  всей handoff-матрицы остаются открытыми.
+  Подтверждено: malformed `needs` выполнен в pipeline 425 (config failed до создания
+  jobs), missing handoff — в pipeline 427, malformed handoff — в pipeline 429. Во всех
+  случаях producer ограничивался `v8.prepare`, consumer fail-closed, а exact managed
+  cleanup освободил зарегистрированные ресурсы. Временные изменения YAML возвращены
+  commit `3aeb3f8f`; контракт GitFlic прошёл, восстановительный pipeline 430 отменён до
+  запуска producer-а.
 
 - [ ] **Шаг 6: Выполнить missing workspace только после проверки exact path**
 
