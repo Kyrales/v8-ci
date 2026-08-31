@@ -134,6 +134,10 @@ impl FakeServer {
         self.trace.lock().unwrap().clone()
     }
 
+    fn clear_trace(&self) {
+        self.trace.lock().unwrap().clear();
+    }
+
     fn action(
         &self,
         value: &str,
@@ -295,6 +299,79 @@ async fn server_cf_exports_exact_prepared_ref_and_restores_durable_barrier() {
     let record: serde_json::Value =
         serde_json::from_slice(&fs::read(store.root().join("run.json")).unwrap()).unwrap();
     assert!(record.get("server_barrier").is_none());
+}
+
+#[tokio::test]
+async fn resumed_server_cf_reuses_the_barrier_destination_and_does_not_repeat_export() {
+    for exported in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let lock_root = temp.path().join("locks");
+        fs::create_dir_all(&lock_root).unwrap();
+        let seed = temp.path().join("seed.dt");
+        fs::write(&seed, b"seed").unwrap();
+        let operations = Arc::new(FakeServer::default());
+        let provider = ServerProvider::new(config(&lock_root), operations.clone()).unwrap();
+        let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+        let staged = provider
+            .restore_prepare(
+                &mut store,
+                &InfobaseSource::DumpDt(SeedLocator::Host(seed)),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let prepared = provider
+            .snapshot_prepared(&mut store, staged, CancellationToken::new())
+            .await
+            .unwrap();
+        let destination = store.root().join("staging/cf/resumed/release.cf");
+        store
+            .begin_server_barrier(server_ref(&prepared), &destination)
+            .unwrap();
+        store
+            .advance_server_barrier(ServerBarrierPhase::Denied)
+            .unwrap();
+        if exported {
+            store
+                .advance_server_barrier(ServerBarrierPhase::Quiesced)
+                .unwrap();
+            fs::create_dir_all(destination.parent().unwrap()).unwrap();
+            fs::write(&destination, b"already exported").unwrap();
+            store
+                .advance_server_barrier(ServerBarrierPhase::Exported)
+                .unwrap();
+        }
+        operations.clear_trace();
+
+        provider
+            .export_prepared_cf(
+                &mut store,
+                &prepared,
+                &destination,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        let trace = operations.trace();
+        assert_eq!(trace.first().map(String::as_str), Some("allow-sessions"));
+        assert_eq!(
+            trace
+                .iter()
+                .filter(|event| event.as_str() == "export-cf")
+                .count(),
+            usize::from(!exported)
+        );
+        assert!(store.server_barrier().is_none());
+        assert_eq!(
+            fs::read(&destination).unwrap(),
+            if exported {
+                b"already exported".as_slice()
+            } else {
+                b"server cf".as_slice()
+            }
+        );
+    }
 }
 
 #[cfg(feature = "acceptance-fault-injection")]
