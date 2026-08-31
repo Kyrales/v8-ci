@@ -350,11 +350,13 @@ Cases выполняются последовательно; следующий 
   | artifact upload failure | только согласованный runner/storage fault harness | зависит от точки fault | producer outcome сохранён до upload | cleanup без artifact | admin rollback |
   | artifact download failure | только согласованный runner/storage fault harness | да | consumer не исполняет шаг | cleanup без artifact | admin rollback |
 
-- [ ] **Шаг 4: Выполнить поддерживаемые producer timeout/cancel cases**
+- [x] **Шаг 4: Выполнить поддерживаемые producer timeout/cancel cases**
 
   Для каждого сохранить run ID, native outcome, handoff state, exact cleanup lookup и
   terminal GitFlic status. После cancel не считать cleanup доказанным, если он выполнен
-  только вручную: отдельно записать ограничение поведения GitFlic.
+  только вручную: отдельно записать ограничение поведения GitFlic. Cases `421`/`422`
+  зафиксировали cancellation routing limitation, а корректный producer-timeout case
+  `423` зафиксировал `v8_ci=WARNING` без запуска тестов; временные изменения откатаны.
 
 - [ ] **Шаг 5: Выполнить supported handoff/adapter cases**
 
