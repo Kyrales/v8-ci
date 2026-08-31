@@ -133,6 +133,7 @@ impl EffectiveConfigBuilder {
             &mut mapper,
         )?;
 
+        fs::create_dir_all(&self.step_root).map_err(io)?;
         let mapped_work =
             mapper(&self.step_root).ok_or_else(|| EffectiveConfigError::Unmappable {
                 path: self.step_root.clone(),
