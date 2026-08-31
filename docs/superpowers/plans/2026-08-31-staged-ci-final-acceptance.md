@@ -168,7 +168,7 @@ GitFlic CI/API, Bash, PowerShell, Telegram и Allure.
   Дополнительно запустить обычный `cargo +1.98.0 test --locked --all-features`; hook tests
   проходят, `server_provider` 14/14, `reservation` 2/2 и `continuation` 12/12.
 
-- [ ] **Шаг 4: Провести review, зафиксировать provenance и подготовить acceptance binary**
+- [x] **Шаг 4: Провести review, зафиксировать provenance и подготовить acceptance binary**
 
   До установки выполнить targeted review hook/tests и получить отдельное подтверждение
   владельца на commit. Зафиксировать hook отдельным commit без push. Создать clean detached
