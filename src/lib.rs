@@ -1205,7 +1205,7 @@ async fn cleanup_managed_run(
     .await?;
     progress.emit(ProgressLevel::Info, "Cleanup: external state reconciled");
     let result = store
-        .cleanup_retained_run()
+        .cleanup_abandoned_run()
         .map_err(|error| AppError::Unavailable(error.to_string()));
     if result.is_ok() {
         progress.emit(ProgressLevel::Info, "Cleanup: resources released");

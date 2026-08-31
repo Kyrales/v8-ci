@@ -424,6 +424,32 @@ fn exact_manual_cleanup_reopens_only_a_terminal_retained_run_and_keeps_results()
 }
 
 #[test]
+fn manual_cleanup_finalizes_an_abandoned_running_run() {
+    let temp = tempdir().expect("temp dir");
+    let mut store = create_store(temp.path()).expect("create store");
+    let payload = store.root().join("prepared/prepared.dt");
+    let result = store.root().join("results/release.cf");
+    write_file(&payload, b"database");
+    write_file(&result, b"release");
+    store
+        .register_infobase(DatabasePayloadKind::PreparedDump, &payload)
+        .expect("register dump");
+
+    assert_eq!(
+        store
+            .cleanup_abandoned_run()
+            .expect("cleanup abandoned run"),
+        AppExitCode::Cancelled
+    );
+    assert!(!payload.exists());
+    assert!(result.exists());
+    assert!(
+        store.cleanup_abandoned_run().is_err(),
+        "manual cleanup cannot reopen a completed run"
+    );
+}
+
+#[test]
 fn registration_rejects_arbitrary_database_paths() {
     let temp = tempdir().expect("temp dir");
     let mut store = create_store(temp.path()).expect("create store");
