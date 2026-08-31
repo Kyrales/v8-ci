@@ -1129,7 +1129,7 @@ fn public_run_dispatches_exec_cf_and_all_publication_adapters_in_dry_run() {
     fs::write(
         &config,
         format!(
-            "version: 1\ndefault_pipeline: ci\ninfobase:\n  type: file\n  seed: '{seed}'\nallure:\n  service_url: https://allure.example.invalid/\n  project_id: local\n  request_timeout: 1s\n  locks:\n    mode: local\n    root: '{root}/locks'\n    timeout: 1s\n  publish_mode: dry-run\ngitflic:\n  api_url: https://gitflic.example.invalid/api/\n  project: example/project\n  token: local-token\n  connect_timeout: 1s\n  request_timeout: 1s\n  publish_mode: dry-run\ntelegram:\n  api_url: https://telegram.example.invalid/\n  chat_id: local-chat\n  token: local-token\n  request_timeout: 1s\n  publish_mode: dry-run\npipelines:\n  ci:\n    - v8.prepare\n    - step: exec\n      command: '{executable}'\n      args: [exec-probe]\n    - v8.test.yaxunit\n    - report.publish\n    - v8.make.cf\n    - release.publish\n    - notify.send\n"
+            "version: 1\ndefault_pipeline: ci\ninfobase:\n  type: file\n  seed: '{seed}'\n  user: Admin\nallure:\n  service_url: https://allure.example.invalid/\n  project_id: local\n  request_timeout: 1s\n  locks:\n    mode: local\n    root: '{root}/locks'\n    timeout: 1s\n  publish_mode: dry-run\ngitflic:\n  api_url: https://gitflic.example.invalid/api/\n  project: example/project\n  token: local-token\n  connect_timeout: 1s\n  request_timeout: 1s\n  publish_mode: dry-run\ntelegram:\n  api_url: https://telegram.example.invalid/\n  chat_id: local-chat\n  token: local-token\n  request_timeout: 1s\n  publish_mode: dry-run\npipelines:\n  ci:\n    - v8.prepare\n    - step: exec\n      command: '{executable}'\n      args: [exec-probe]\n    - v8.test.yaxunit\n    - report.publish\n    - v8.make.cf\n    - release.publish\n    - notify.send\n"
         ),
     )
     .unwrap();
@@ -1161,6 +1161,7 @@ fn public_run_dispatches_exec_cf_and_all_publication_adapters_in_dry_run() {
     );
     let calls = fs::read_to_string(temp.path().join("runner-calls.log")).unwrap();
     assert!(calls.contains("infobase config save"));
+    assert!(calls.contains("--user Admin"));
     assert!(
         !calls
             .lines()

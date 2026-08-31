@@ -5,7 +5,9 @@ use crate::process::{ProcessError, ProcessSensitivity, ProcessStatus};
 use crate::run_store::{
     ArtifactDestination, ArtifactMetadata, DatabasePayloadKind, RunStore, RunStoreError,
 };
-use crate::runner::{CommandOutcome, EffectiveConfigGuard, RunnerClient, RunnerClientError};
+use crate::runner::{
+    AssignedCredentials, CommandOutcome, EffectiveConfigGuard, RunnerClient, RunnerClientError,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -142,6 +144,7 @@ pub struct MakeCfStep<'executor, 'context> {
     ibcmd: PathBuf,
     redactions: RedactionSet,
     timeout: Duration,
+    credentials: Option<AssignedCredentials>,
 }
 
 impl<'executor, 'context> MakeCfStep<'executor, 'context> {
@@ -155,6 +158,7 @@ impl<'executor, 'context> MakeCfStep<'executor, 'context> {
             ibcmd,
             redactions,
             timeout: Duration::from_secs(300),
+            credentials: None,
         }
     }
 
@@ -163,10 +167,16 @@ impl<'executor, 'context> MakeCfStep<'executor, 'context> {
         self
     }
 
+    pub fn with_credentials(mut self, credentials: AssignedCredentials) -> Self {
+        self.credentials = Some(credentials);
+        self
+    }
+
     pub fn ibcmd_save_argv(
         artifact: &Path,
         data: &Path,
         database: &Path,
+        credentials: Option<&AssignedCredentials>,
     ) -> Result<Vec<OsString>, MakeCfError> {
         if !executor_absolute(artifact)
             || !executor_absolute(data)
@@ -175,14 +185,29 @@ impl<'executor, 'context> MakeCfStep<'executor, 'context> {
         {
             return Err(MakeCfError::InvalidArtifact(artifact.to_path_buf()));
         }
-        Ok(vec![
+        let mut args = vec![
             OsString::from("infobase"),
             OsString::from("config"),
             OsString::from("save"),
             OsString::from(format!("--data={}", data.display())),
             OsString::from(format!("--db-path={}", database.display())),
-            artifact.as_os_str().to_owned(),
-        ])
+        ];
+        if let Some(credentials) = credentials {
+            if !credentials.user.is_empty() {
+                args.push(OsString::from("--user"));
+                args.push(OsString::from(&credentials.user));
+            }
+            if let Some(password) = credentials
+                .password
+                .as_deref()
+                .filter(|value| !value.is_empty())
+            {
+                args.push(OsString::from("--password"));
+                args.push(OsString::from(password));
+            }
+        }
+        args.push(artifact.as_os_str().to_owned());
+        Ok(args)
     }
 
     pub async fn execute(
@@ -325,7 +350,12 @@ impl<'executor, 'context> MakeCfStep<'executor, 'context> {
             .run(
                 ExecutorCommand {
                     executable: self.ibcmd.clone(),
-                    args: Self::ibcmd_save_argv(artifact, data, database)?,
+                    args: Self::ibcmd_save_argv(
+                        artifact,
+                        data,
+                        database,
+                        self.credentials.as_ref(),
+                    )?,
                     cwd: cwd.to_path_buf(),
                     env: BTreeMap::new(),
                     timeout: self.timeout,

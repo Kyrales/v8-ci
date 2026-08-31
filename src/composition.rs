@@ -398,6 +398,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                 ExecutorConfig::Docker(_) => configured,
             };
             let result = MakeCfStep::new(self.executor, ibcmd, self.config.redactions.clone())
+                .with_credentials(credentials(self.config))
                 .with_timeout(timeout)
                 .execute_prepared_file(store, file.database(), cancellation)
                 .await;
