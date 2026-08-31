@@ -51,6 +51,30 @@ async fn pause_acknowledges_only_after_run_scoped_release() {
 }
 
 #[tokio::test]
+async fn pause_waits_for_release_after_writing_ack() {
+    let root = tempdir().unwrap();
+    let run = "55555555-5555-5555-5555-555555555555";
+    fs::create_dir(root.path().join(run)).unwrap();
+    let (paused, release) = acceptance_control_paths(root.path(), run, "denied").unwrap();
+    let token = CancellationToken::new();
+    let root_path = root.path().to_path_buf();
+    let task =
+        tokio::spawn(
+            async move { acceptance_pause_for_test(&root_path, run, "denied", &token).await },
+        );
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !paused.is_file() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!task.is_finished());
+    fs::write(&release, b"release\n").unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn cancellation_is_observed_while_waiting() {
     let root = tempdir().unwrap();
     fs::create_dir(root.path().join("33333333-3333-3333-3333-333333333333")).unwrap();
