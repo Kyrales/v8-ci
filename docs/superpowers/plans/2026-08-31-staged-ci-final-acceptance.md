@@ -280,18 +280,18 @@ GitFlic CI/API, Bash, PowerShell, Telegram и Allure.
 **Результат:** доказательство, что missing/untrusted binary останавливает pipeline до
 создания invocation и любых ресурсов.
 
-- [ ] **Шаг 1: Получить полное разрешение на одну временную Git-цепочку**
+- [x] **Шаг 1: Получить полное разрешение на одну временную Git-цепочку**
 
   Назвать SPPR repository/branch, exact YAML diff, временный commit, push, ожидаемый
   failed pipeline, revert commit и revert-push. Разрешение только на запуск pipeline не
   считать разрешением на Git-мутации. Не запускать несколько вариантов параллельно.
 
-- [ ] **Шаг 2: Подменить только путь или checksum ожидания**
+- [x] **Шаг 2: Подменить только путь или checksum ожидания**
 
   В acceptance-job направить bootstrap на отсутствующий executable либо на копию,
   checksum которой не совпадает с manifest. Не менять реальный административный binary.
 
-- [ ] **Шаг 3: Проверить fail-closed результат**
+- [x] **Шаг 3: Проверить fail-closed результат**
 
   Ожидается: bootstrap/job `FAILED`, downstream jobs не стартуют, в managed state нет
   нового invocation/reservation/resource, ошибка не считается allowed failure.
