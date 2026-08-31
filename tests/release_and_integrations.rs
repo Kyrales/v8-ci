@@ -28,6 +28,7 @@ use v8_ci::integrations::{
 };
 use v8_ci::metrics::{MetricsDocument, PersistedStepMetric};
 use v8_ci::run_store::{ArtifactMetadata, TestStatistics};
+use v8_ci::runner::AssignedCredentials;
 use v8_ci::steps::exec::ExecStep;
 use v8_ci::steps::make_cf::{
     CfBuilder, CfStrategy, MakeCfStep, ProjectMatrix, deterministic_release_archive,
@@ -234,14 +235,22 @@ fn ibcmd_save_argv_is_exact_and_uses_absolute_cf_path() {
     let artifact = artifact.canonicalize().expect("canonical");
     let data = root.path().join("ibcmd-data");
     let database = root.path().join("infobase");
+    let credentials = AssignedCredentials {
+        user: "Admin".to_owned(),
+        password: Some("secret".to_owned()),
+    };
     assert_eq!(
-        MakeCfStep::ibcmd_save_argv(&artifact, &data, &database).expect("argv"),
+        MakeCfStep::ibcmd_save_argv(&artifact, &data, &database, Some(&credentials)).expect("argv"),
         [
             OsString::from("infobase"),
             OsString::from("config"),
             OsString::from("save"),
             OsString::from(format!("--data={}", data.display())),
             OsString::from(format!("--db-path={}", database.display())),
+            OsString::from("--user"),
+            OsString::from("Admin"),
+            OsString::from("--password"),
+            OsString::from("secret"),
             artifact.as_os_str().to_owned(),
         ]
     );
@@ -253,7 +262,8 @@ fn ibcmd_save_accepts_an_absolute_posix_container_path_on_every_host() {
     let data = std::path::Path::new("/v8-ci-run/staging/cf/ibcmd-data");
     let database = std::path::Path::new("/v8-ci-run/steps/v8-make-cf/infobase");
     assert_eq!(
-        MakeCfStep::ibcmd_save_argv(artifact, data, database).expect("container artifact path"),
+        MakeCfStep::ibcmd_save_argv(artifact, data, database, None)
+            .expect("container artifact path"),
         [
             OsString::from("infobase"),
             OsString::from("config"),
