@@ -1039,9 +1039,9 @@ impl PrepareOperations for RuntimePrepareOperations<'_, '_> {
         )
         .with_credentials(self.credentials.clone())
         .build(self.executor)
-        .map_err(|_| PrepareError::OperationFailed {
+        .map_err(|error| PrepareError::Configuration {
             operation: "effective config",
-            outcome: CommandOutcome::InfraFailed,
+            message: error.to_string(),
         })?;
         RunnerClient::new(self.executor, store, self.redactions.clone())
             .with_timeout(self.runner_timeout)
@@ -1074,9 +1074,9 @@ impl PrepareOperations for RuntimePrepareOperations<'_, '_> {
         )
         .with_credentials(self.credentials.clone())
         .build(self.executor)
-        .map_err(|_| PrepareError::OperationFailed {
+        .map_err(|error| PrepareError::Configuration {
             operation: "migration effective config",
-            outcome: CommandOutcome::InfraFailed,
+            message: error.to_string(),
         })?;
         let mapped =
             self.executor

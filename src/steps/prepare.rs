@@ -191,6 +191,11 @@ pub enum PrepareError {
         operation: &'static str,
         outcome: CommandOutcome,
     },
+    #[error("{operation} failed: {message}")]
+    Configuration {
+        operation: &'static str,
+        message: String,
+    },
     #[error("invalid migration wait timeout")]
     InvalidMigrationTimeout,
     #[error("migration executable is not configured")]
@@ -199,4 +204,22 @@ pub enum PrepareError {
     MigrationMarker { path: PathBuf, message: String },
     #[error("operation was cancelled")]
     Cancelled,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PrepareError;
+
+    #[test]
+    fn configuration_error_preserves_the_underlying_cause() {
+        let error = PrepareError::Configuration {
+            operation: "effective config",
+            message: "effective config path cannot be mapped: /missing".to_owned(),
+        };
+
+        assert_eq!(
+            error.to_string(),
+            "effective config failed: effective config path cannot be mapped: /missing"
+        );
+    }
 }
