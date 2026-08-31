@@ -179,14 +179,13 @@ async fn acceptance_pause_for_run_with_timeout(
     }
 }
 
-#[cfg(feature = "acceptance-fault-injection")]
 #[cfg(windows)]
 fn is_reparse(metadata: &fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     metadata.file_attributes() & 0x400 != 0
 }
 
-#[cfg(all(feature = "acceptance-fault-injection", not(windows)))]
+#[cfg(not(windows))]
 fn is_reparse(metadata: &fs::Metadata) -> bool {
     let _ = metadata;
     false
@@ -655,10 +654,17 @@ fn validated_barrier_destination(
     if let Some(parent) = relative.parent() {
         for component in parent.components() {
             current.push(component);
-            if let Ok(metadata) = fs::symlink_metadata(&current)
-                && (!metadata.is_dir() || metadata.file_type().is_symlink())
-            {
-                return Err(ServerProviderError::AmbiguousBarrier);
+            match fs::symlink_metadata(&current) {
+                Ok(metadata)
+                    if !metadata.is_dir()
+                        || metadata.file_type().is_symlink()
+                        || is_reparse(&metadata) =>
+                {
+                    return Err(ServerProviderError::AmbiguousBarrier);
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(ServerProviderError::AmbiguousBarrier),
             }
         }
     }
@@ -741,6 +747,50 @@ impl InfobaseProvider for ServerProvider<'_> {
         self.reconcile_server_barrier(store)
             .await
             .map_err(infobase_error)
+    }
+}
+
+#[cfg(test)]
+mod barrier_path_tests {
+    use super::validated_barrier_destination;
+    use std::fs;
+
+    #[test]
+    fn persisted_barrier_paths_are_confined_and_no_follow() {
+        let root = tempfile::tempdir().unwrap();
+        let staging = root.path().join("staging/cf");
+        fs::create_dir_all(&staging).unwrap();
+        assert!(
+            validated_barrier_destination(root.path(), std::path::Path::new("../outside.cf"))
+                .is_err()
+        );
+        assert!(
+            validated_barrier_destination(root.path(), std::path::Path::new("/outside.cf"))
+                .is_err()
+        );
+        let file_parent = staging.join("file");
+        fs::write(&file_parent, b"not a directory").unwrap();
+        assert!(
+            validated_barrier_destination(
+                root.path(),
+                std::path::Path::new("staging/cf/file/release.cf")
+            )
+            .is_err()
+        );
+        let target = root.path().join("outside");
+        fs::create_dir(&target).unwrap();
+        let link = staging.join("link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(&target, &link).unwrap();
+        assert!(
+            validated_barrier_destination(
+                root.path(),
+                std::path::Path::new("staging/cf/link/release.cf")
+            )
+            .is_err()
+        );
     }
 }
 
