@@ -422,7 +422,7 @@ impl<'operations> ServerProvider<'operations> {
             }
             if pending.phase == ServerBarrierPhase::Exported {
                 let metadata = fs::symlink_metadata(destination)?;
-                if metadata.is_file() && !metadata.file_type().is_symlink() {
+                if is_regular_no_follow(&metadata) {
                     self.operations.allow_sessions(&pending.reference).await?;
                     store.clear_server_barrier()?;
                     return Ok(());
@@ -671,6 +671,10 @@ fn validated_barrier_destination(
     Ok(destination)
 }
 
+fn is_regular_no_follow(metadata: &fs::Metadata) -> bool {
+    metadata.is_file() && !metadata.file_type().is_symlink() && !is_reparse(metadata)
+}
+
 #[async_trait]
 impl InfobaseProvider for ServerProvider<'_> {
     fn hydrate_prepared(
@@ -752,7 +756,7 @@ impl InfobaseProvider for ServerProvider<'_> {
 
 #[cfg(test)]
 mod barrier_path_tests {
-    use super::validated_barrier_destination;
+    use super::{is_regular_no_follow, validated_barrier_destination};
     use std::fs;
 
     #[test]
@@ -791,6 +795,20 @@ mod barrier_path_tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn exported_reparse_file_is_not_accepted_as_regular() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("target.cf");
+        fs::write(&target, b"cf").unwrap();
+        let link = root.path().join("release.cf");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&target, &link).unwrap();
+        let metadata = fs::symlink_metadata(&link).unwrap();
+        assert!(!is_regular_no_follow(&metadata));
     }
 }
 
