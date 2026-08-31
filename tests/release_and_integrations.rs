@@ -708,7 +708,14 @@ async fn gitflic_branch_release_uses_official_api_and_reconciles_exact_attachmen
         sha256: "a4d451ec23463726f72c43d64c710968f6b602cd653b4de8adee1b556240a829".into(),
     };
     let (endpoint, trace, server) = scripted_status_server(vec![
-        ("404 Not Found", b"{}".to_vec()),
+        (
+            "400 Bad Request",
+            br#"{"status":400,"detail":"java.lang.IllegalArgumentException.detail"}"#.to_vec(),
+        ),
+        (
+            "200 OK",
+            b"{\"_embedded\":{\"tagList\":[]},\"page\":{\"size\":100,\"totalElements\":0,\"totalPages\":0,\"number\":0}}".to_vec(),
+        ),
         (
             "200 OK",
             b"{\"name\":\"snapshot-0123456789ab\",\"commitId\":\"0123456789abcdef\"}".to_vec(),
@@ -764,26 +771,27 @@ async fn gitflic_branch_release_uses_official_api_and_reconciles_exact_attachmen
     );
     server.join().unwrap();
     let trace = trace.lock().unwrap();
-    assert_eq!(trace.len(), 5);
+    assert_eq!(trace.len(), 6);
     assert!(trace[0].starts_with("GET /project/group/project/tag/snapshot-0123456789ab "));
-    assert!(trace[1].starts_with("POST /project/group/project/tag/create "));
-    assert!(trace[2].starts_with("GET /project/group/project/release?size=100&page=0 "));
-    assert!(trace[3].starts_with("POST /project/group/project/release "));
-    assert!(trace[4].starts_with("POST /project/group/project/release/r1/file "));
-    assert!(trace[4].contains("name=\"files\""));
-    assert!(trace[4].contains("filename=\"sppr-snapshot.cf.zip\""));
+    assert!(trace[1].starts_with("GET /project/group/project/tag?size=100&page=0 "));
+    assert!(trace[2].starts_with("POST /project/group/project/tag/create "));
+    assert!(trace[3].starts_with("GET /project/group/project/release?size=100&page=0 "));
+    assert!(trace[4].starts_with("POST /project/group/project/release "));
+    assert!(trace[5].starts_with("POST /project/group/project/release/r1/file "));
+    assert!(trace[5].contains("name=\"files\""));
+    assert!(trace[5].contains("filename=\"sppr-snapshot.cf.zip\""));
     assert!(trace.iter().all(|request| {
         request
             .to_ascii_lowercase()
             .contains("authorization: token secret-token")
     }));
     assert!(
-        trace[1]
+        trace[2]
             .to_ascii_lowercase()
             .contains("content-type: application/json")
     );
     assert!(
-        trace[3]
+        trace[4]
             .to_ascii_lowercase()
             .contains("content-type: application/json")
     );

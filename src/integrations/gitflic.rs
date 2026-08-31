@@ -96,14 +96,58 @@ impl GitFlicPublisher {
                 &format!("{}tag/{}", self.project_path(), encode(tag)),
                 None,
                 Some(&self.token),
-                cancellation,
+                cancellation.clone(),
                 deadline,
             )
             .await?;
         match status {
             StatusCode::NOT_FOUND => Ok(None),
+            StatusCode::BAD_REQUEST => self.find_tag_in_list(tag, cancellation, deadline).await,
             status if status.is_success() => Ok(Some(serde_json::from_slice(&body)?)),
             status => Err(IntegrationError::Remote(status)),
+        }
+    }
+
+    async fn find_tag_in_list(
+        &self,
+        tag: &str,
+        cancellation: CancellationToken,
+        deadline: Instant,
+    ) -> Result<Option<RemoteTag>, IntegrationError> {
+        const MAX_PAGES: usize = 100;
+        let mut page_number = 0;
+        loop {
+            let (status, body) = self
+                .client
+                .request(
+                    Method::GET,
+                    &format!("{}tag?size=100&page={page_number}", self.project_path()),
+                    None,
+                    Some(&self.token),
+                    cancellation.clone(),
+                    deadline,
+                )
+                .await?;
+            if !status.is_success() {
+                return Err(IntegrationError::Remote(status));
+            }
+            let page = parse_tag_page(&body)?;
+            if page.total_pages > MAX_PAGES {
+                return Err(IntegrationError::InvalidResponse(
+                    "GitFlic tag pagination exceeds the safety limit",
+                ));
+            }
+            if let Some(found) = page
+                .tags
+                .into_iter()
+                .find(|candidate| candidate.name == tag)
+            {
+                return Ok(Some(found));
+            }
+            page_number += 1;
+            if page_number >= page.total_pages {
+                return Ok(None);
+            }
         }
     }
 
@@ -542,6 +586,34 @@ struct CreateRelease<'a> {
 struct RemoteTag {
     name: String,
     commit_id: String,
+}
+
+struct RemoteTagPage {
+    tags: Vec<RemoteTag>,
+    total_pages: usize,
+}
+
+fn parse_tag_page(body: &[u8]) -> Result<RemoteTagPage, IntegrationError> {
+    let value: serde_json::Value = serde_json::from_slice(body)?;
+    let total_pages = value
+        .get("page")
+        .and_then(|page| page.get("totalPages"))
+        .and_then(serde_json::Value::as_u64)
+        .map(|pages| pages as usize)
+        .unwrap_or(1)
+        .max(1);
+    let tags = value
+        .get("_embedded")
+        .and_then(|embedded| embedded.get("tagList"))
+        .and_then(serde_json::Value::as_array)
+        .ok_or(IntegrationError::InvalidResponse(
+            "invalid GitFlic tag list",
+        ))?
+        .iter()
+        .cloned()
+        .map(|value| serde_json::from_value(value).map_err(IntegrationError::from))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(RemoteTagPage { tags, total_pages })
 }
 
 #[derive(Clone, Deserialize)]
