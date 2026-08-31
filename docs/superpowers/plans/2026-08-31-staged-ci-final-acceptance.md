@@ -184,7 +184,7 @@ GitFlic CI/API, Bash, PowerShell, Telegram и Allure.
   launcher с закрытым env/ACL. Production manifest/path не изменять. Dirty worktree,
   несовпадение любого hash или отсутствие review блокирует live-run.
 
-- [ ] **Шаг 5: Создать точный внешний acceptance config**
+- [x] **Шаг 5: Создать точный внешний acceptance config**
 
   В ignored external config определить один profile `server-acceptance` на тех же
   executor/image и DBMS settings, но с тремя acceptance Ref. Единственный pipeline:
@@ -202,13 +202,13 @@ GitFlic CI/API, Bash, PowerShell, Telegram и Allure.
   Секции `report`, `release` и `notify` не добавлять. Выполнить `validate` и `plan`,
   сохранить config fingerprint и убедиться, что plan не содержит внешних публикаций.
 
-- [ ] **Шаг 6: Проверить acceptance Ref и session state до мутаций**
+- [x] **Шаг 6: Проверить acceptance Ref и session state до мутаций**
 
   Через штатные `v8-runner`/RAC операции убедиться, что все три Ref существуют,
   `sessions-deny=off`, нет активного acceptance owner и durable reservation предыдущего
   run. Если Ref отсутствуют, остановиться: их provisioning требует отдельного разрешения.
 
-- [ ] **Шаг 7: Запустить owner до checkpoint после `v8.prepare`**
+- [x] **Шаг 7: Запустить owner до checkpoint после `v8.prepare`**
 
   Запустить acceptance binary с внешними config/policy, profile `server-acceptance`,
   pipeline `server-acceptance`, уникальным CI pipeline ID, `--through v8.prepare` и
@@ -216,20 +216,20 @@ GitFlic CI/API, Bash, PowerShell, Telegram и Allure.
   что reservation принадлежит exact owner, а `sppr_ci_accept_prepare` зарегистрирован
   как prepared resource.
 
-- [ ] **Шаг 8: Запустить реального конкурента**
+- [x] **Шаг 8: Запустить реального конкурента**
 
   С другим pipeline/run ID попытаться получить тот же `sppr_ci_accept_prepare`. Ожидается
   fail-closed до restore/mutation. После отказа сравнить owner identity, mutation journal
   и server Ref: владельцем остаётся первый run, конкурент не изменил базу.
 
-- [ ] **Шаг 9: Продолжить owner через `v8.make.cf`**
+- [x] **Шаг 9: Продолжить owner через `v8.make.cf`**
 
   Продолжить exact run и проверить barrier sequence
   `intent → denied → quiesced → exported → cleared`. CF должен быть зарегистрирован в
   `results/release.cf`; trace/effective connection должен указывать
   `sppr_ci_accept_prepare` и не содержать промежуточного `.dt` build.
 
-- [ ] **Шаг 10: Зафиксировать аварийную процедуру до первого kill**
+- [x] **Шаг 10: Зафиксировать аварийную процедуру до первого kill**
 
   Для каждого case заранее записать exact run ID, PID acceptance binary, phase, Ref,
   control root и deadline. Kill разрешён только для подтверждённого PID специального
@@ -248,7 +248,7 @@ GitFlic CI/API, Bash, PowerShell, Telegram и Allure.
   только из внешнего env и не печатать. После emergency rollback выполнить
   `cleanup --run-id <exact-run-id>` и проверить все три acceptance Ref.
 
-- [ ] **Шаг 11: Выполнить crash matrix в реальной среде**
+- [x] **Шаг 11: Выполнить crash matrix в реальной среде**
 
   Для фаз `intent`, `denied`, `quiesced`, `exported` выполнить отдельный run:
   дождаться acknowledgment-файла test-only hook, сверить persisted phase и exact PID,
