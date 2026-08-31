@@ -375,7 +375,7 @@ Cases выполняются последовательно; следующий 
   у владельца решение: предоставить harness либо явно исключить эти live cases из
   приёмки. Не создавать глобальный storage outage на production runner.
 
-- [ ] **Шаг 8: Восстановить production YAML и прогнать contracts**
+- [x] **Шаг 8: Восстановить production YAML и прогнать contracts**
 
   Запустить:
 
