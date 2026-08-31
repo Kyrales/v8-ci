@@ -259,7 +259,7 @@ GitFlic CI/API, Bash, PowerShell, Telegram и Allure.
   успешного `allow_sessions`. Следующий case запрещён, пока предыдущий не завершил cleanup
   и read-only RAC preflight.
 
-- [ ] **Шаг 12: Выполнить cleanup и итоговую проверку**
+- [x] **Шаг 12: Выполнить cleanup и итоговую проверку**
 
   Проверить освобождение reservation/locks, пустые `database_payloads` и
   `cleanup.remaining`, отсутствие owned containers и сохранение всех трёх server Ref.
