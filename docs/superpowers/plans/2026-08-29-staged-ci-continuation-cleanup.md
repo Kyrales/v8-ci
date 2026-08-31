@@ -67,6 +67,9 @@
 - Task 17 Steps 1–5 выполнены и зафиксированы в SPPR commits `36bd985f`, `77c5a599`,
   `21314a9d`; contract tests и scoped review прошли. Ожидается terminal-success
   актуального обычного branch pipeline после Task 17 (pipeline 400).
+- Task 17 Step 6 завершён: commits `36bd985f`, `77c5a599`, `21314a9d` отправлены в
+  SPPR, а pipeline 400 завершён `SUCCESS` с зелёными bootstrap, v8_ci,
+  report_publish, notify_send и cleanup.
 - Task 14 Step 8 закрыт на Windows: SPPR staged contracts и secret-scoping tests прошли,
   runtime E2E выполнил `ci` через `v8.prepare -> v8.test.yaxunit -> v8.test.va ->
   report.publish -> v8.cleanup` без Telegram variables и с нулём подключений к HTTP
@@ -1552,7 +1555,7 @@ scripts:
 
 Применить одинаковое правило минимальности к `gitflic-ci_linux.yaml` и `gitflic-ci_windows.yaml`, учитывая различия shell/PowerShell и обязательные административные пути. Не удалять `GIT_STRATEGY: none`, `needs`, artifact lineage или trusted-bootstrap проверки; не переносить secrets/env в YAML variables, artifacts, handoff и не включать xtrace. Windows release/notify stages не добавлять.
 
-- [ ] **Step 6: Запустить полную проверку и зафиксировать отдельным commit**
+- [x] **Step 6: Запустить полную проверку и зафиксировать отдельным commit**
 
 Run: `bash tools/ci/tests/test-gitflic-ci.sh` (через Git Bash на Windows) и
 `pwsh -NoProfile -File tools/ci/tests/test-remote-pipeline.ps1`; проверить YAML diff
