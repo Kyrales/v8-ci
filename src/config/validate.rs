@@ -336,6 +336,7 @@ fn resolve_infobase(
         RawInfobaseConfig::Server {
             seed,
             server,
+            cluster_host,
             ras_port,
             user,
             password,
@@ -352,6 +353,10 @@ fn resolve_infobase(
             Ok(InfobaseConfig::Server(ServerInfobaseConfig {
                 seed,
                 server: interpolate(server, env, policy)?,
+                cluster_host: cluster_host
+                    .as_ref()
+                    .map(|value| interpolate(value, env, policy))
+                    .transpose()?,
                 ras_port: *ras_port,
                 user: interpolate(user, env, policy)?,
                 password: password

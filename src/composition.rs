@@ -88,8 +88,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                     executor,
                     project_root(config),
                     config.redactions.clone(),
-                    server.server.clone(),
-                    server.ras_port,
+                    RuntimeServerConnection::from(server),
                     server.cluster_auth.clone(),
                     Some(credentials(config)),
                 ));
@@ -1500,8 +1499,7 @@ impl RuntimeProbe for CompositionProbe<'_, '_> {
             self.executor,
             self.cwd.clone(),
             crate::config::RedactionSet::default(),
-            config.server.clone(),
-            config.ras_port,
+            RuntimeServerConnection::from(config),
             config.cluster_auth.clone(),
             None,
         );
@@ -1533,11 +1531,31 @@ struct RuntimeServerOperations<'executor, 'context> {
     rac: PathBuf,
     designer: PathBuf,
     server: String,
+    cluster_host: String,
     ras_endpoint: String,
     cluster_auth: Option<Credentials>,
     infobase_credentials: Option<AssignedCredentials>,
     permission_code: SecretString,
     catalog: Mutex<Option<RacCatalog>>,
+}
+
+struct RuntimeServerConnection {
+    server: String,
+    cluster_host: String,
+    ras_port: u16,
+}
+
+impl From<&ServerInfobaseConfig> for RuntimeServerConnection {
+    fn from(config: &ServerInfobaseConfig) -> Self {
+        Self {
+            server: config.server.clone(),
+            cluster_host: config
+                .cluster_host
+                .clone()
+                .unwrap_or_else(|| config.server.clone()),
+            ras_port: config.ras_port,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1551,8 +1569,7 @@ impl<'executor, 'context> RuntimeServerOperations<'executor, 'context> {
         executor: &'executor ExecutorContext<'context>,
         cwd: PathBuf,
         mut redactions: crate::config::RedactionSet,
-        server: String,
-        ras_port: u16,
+        connection: RuntimeServerConnection,
         cluster_auth: Option<Credentials>,
         infobase_credentials: Option<AssignedCredentials>,
     ) -> Self {
@@ -1567,6 +1584,11 @@ impl<'executor, 'context> RuntimeServerOperations<'executor, 'context> {
         }
         let permission_code = SecretString::new(uuid::Uuid::new_v4().simple().to_string());
         redactions.insert(permission_code.clone());
+        let RuntimeServerConnection {
+            server,
+            cluster_host,
+            ras_port,
+        } = connection;
         Self {
             executor,
             cwd,
@@ -1575,6 +1597,7 @@ impl<'executor, 'context> RuntimeServerOperations<'executor, 'context> {
             designer: configured_executable("V8_CI_DESIGNER", "1cv8"),
             ras_endpoint: ras_endpoint(&server, ras_port),
             server,
+            cluster_host,
             cluster_auth,
             infobase_credentials,
             permission_code,
@@ -1667,7 +1690,8 @@ impl<'executor, 'context> RuntimeServerOperations<'executor, 'context> {
                 cancellation.clone(),
             )
             .await?;
-        let (expected_host, expected_port) = server_host_port(&self.server)?;
+        let (_, expected_port) = server_host_port(&self.server)?;
+        let (expected_host, _) = server_host_port(&self.cluster_host)?;
         let matching = parse_rac_records(&clusters.stdout.text)?
             .into_iter()
             .filter(|record| {
