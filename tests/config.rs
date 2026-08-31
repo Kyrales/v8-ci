@@ -748,6 +748,34 @@ fn docker_executor_env_rejects_denied_name_before_reading_environment() {
     assert!(env.reads().is_empty(), "environment must not be read");
 }
 
+#[test]
+fn docker_extra_hosts_accept_only_dns_names_mapped_to_ip_addresses() {
+    let temp = tempfile::tempdir().expect("config directory");
+    let path = temp.path().join("v8ci.yaml");
+    fs::write(
+        &path,
+        "version: 1\nexecutor:\n  type: docker\n  image: example/image@sha256:1234\n  extra_hosts: { kantor2: 192.0.2.42 }\ninfobase: { type: file }\npipelines: { ci: [v8.prepare] }\n",
+    )
+    .unwrap();
+    let raw = load_config(&path, &TestEnv::default()).unwrap();
+    let resolved = resolve_config(raw, Selection::default(), &HostPolicy::deny_all()).unwrap();
+    let ExecutorConfig::Docker(executor) = resolved.executor else {
+        panic!("Docker executor");
+    };
+    assert_eq!(executor.extra_hosts["kantor2"], "192.0.2.42");
+
+    fs::write(
+        &path,
+        "version: 1\nexecutor:\n  type: docker\n  image: example/image@sha256:1234\n  extra_hosts: { '../escape': host-gateway }\ninfobase: { type: file }\npipelines: { ci: [v8.prepare] }\n",
+    )
+    .unwrap();
+    let raw = load_config(&path, &TestEnv::default()).unwrap();
+    assert!(matches!(
+        resolve_config(raw, Selection::default(), &HostPolicy::deny_all()),
+        Err(ConfigError::InvalidHostMapping { .. })
+    ));
+}
+
 #[derive(Clone)]
 struct AccessErrorEnv;
 

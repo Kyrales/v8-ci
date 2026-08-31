@@ -235,6 +235,7 @@ fn resolve_executor(
         Some(RawExecutorConfig::Docker {
             image,
             env: names,
+            extra_hosts,
             mounts,
         }) => {
             let allowed_roots = canonicalize_policy_paths(&policy.mount_roots, "mount root")?;
@@ -265,10 +266,40 @@ fn resolve_executor(
             Ok(ExecutorConfig::Docker(DockerExecutorConfig {
                 image: interpolate(image, env, policy)?,
                 env: resolve_allowed_env(names, env, policy, redactions)?,
+                extra_hosts: resolve_extra_hosts(extra_hosts, env, policy)?,
                 mounts,
             }))
         }
     }
+}
+
+fn resolve_extra_hosts(
+    hosts: &BTreeMap<String, String>,
+    env: &dyn EnvSource,
+    policy: &HostPolicy,
+) -> Result<BTreeMap<String, String>, ConfigError> {
+    hosts
+        .iter()
+        .map(|(host, address)| {
+            let host = interpolate(host, env, policy)?;
+            let address = interpolate(address, env, policy)?;
+            let valid_host = !host.is_empty()
+                && host.len() <= 253
+                && host.split('.').all(|label| {
+                    !label.is_empty()
+                        && label.len() <= 63
+                        && !label.starts_with('-')
+                        && !label.ends_with('-')
+                        && label
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                });
+            if !valid_host || address.parse::<std::net::IpAddr>().is_err() {
+                return Err(ConfigError::InvalidHostMapping { host, address });
+            }
+            Ok((host, address))
+        })
+        .collect()
 }
 
 fn resolve_allowed_env(

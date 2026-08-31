@@ -149,6 +149,7 @@ fn docker_config() -> DockerExecutorConfig {
             ),
             ("DENIED".to_owned(), SecretString::new("must-not-pass")),
         ]),
+        extra_hosts: BTreeMap::from([("kantor2".to_owned(), "192.0.2.42".to_owned())]),
         mounts: Vec::new(),
     }
 }
@@ -264,6 +265,11 @@ async fn docker_maps_paths_mounts_and_policy_filtered_environment() {
             .any(|pair| pair == ["--env", "ALLOWED=visible-to-container"])
     );
     assert!(!run_args.iter().any(|value| value.contains("DENIED")));
+    assert!(
+        run_args
+            .windows(2)
+            .any(|pair| pair == ["--add-host", "kantor2:192.0.2.42"])
+    );
     assert!(
         run_args
             .windows(2)
