@@ -61,6 +61,12 @@
   подтверждённых test failures, retry выполнил 111/111 сценариев за 10 мин 39 сек.
   `notify_send` завершён `SUCCESS`, то есть Telegram transport принял отправку;
   пользовательское получение сообщения ещё требует подтверждения владельца.
+- Live pipeline 397 для временной feature-release проверки завершён `SUCCESS`: bootstrap,
+  v8_ci, report_publish, release_develop, notify_send_develop и cleanup_develop зелёные;
+  GitFlic Release содержит `snapshot-033faafb072a` с `sppr-snapshot.cf.zip`.
+- Task 17 Steps 1–5 выполнены и зафиксированы в SPPR commits `36bd985f`, `77c5a599`,
+  `21314a9d`; contract tests и scoped review прошли. Ожидается terminal-success
+  актуального обычного branch pipeline после Task 17 (pipeline 400).
 - Task 14 Step 8 закрыт на Windows: SPPR staged contracts и secret-scoping tests прошли,
   runtime E2E выполнил `ci` через `v8.prepare -> v8.test.yaxunit -> v8.test.va ->
   report.publish -> v8.cleanup` без Telegram variables и с нулём подключений к HTTP
@@ -1507,7 +1513,7 @@ schema, handoff-формат или CLI. Если сокращение нево�
 `validate`/`run`/`continue`, остановиться и запросить отдельное разрешение, а не расширять
 эту задачу до переписывания `v8-ci`.
 
-- [ ] **Step 1: Вернуть временное правило feature-ветки**
+- [x] **Step 1: Вернуть временное правило feature-ветки**
 
 Удалить `feature/21_component_ci` из всех условий, временно добавленных для release-проверки
 (bootstrap routing, `v8_ci`, `release_develop`, `notify_send`, `notify_send_develop`,
@@ -1516,11 +1522,11 @@ schema, handoff-формат или CLI. Если сокращение нево�
 создан и имеет корректную `needs`-цепочку: текущая частичная правка уже выявила риск
 отсутствия cleanup для feature-ветки. Запустить contract test и проверить diff.
 
-- [ ] **Step 2: Зафиксировать ожидаемый минимальный shell-контур тестом**
+- [x] **Step 2: Зафиксировать ожидаемый минимальный shell-контур тестом**
 
 Расширить contract test проверками, что каждый job вызывает только соответствующую команду `v8-ci`, не содержит inline-ветвления по ref/tag, ручного копирования handoff или project-specific orchestration. Разрешить только загрузку административного env, fail-closed проверки trusted binary и transport handoff.
 
-- [ ] **Step 3: Вынести выбор pipeline в GitFlic rules:variables**
+- [x] **Step 3: Вынести выбор pipeline в GitFlic rules:variables**
 
 Для bootstrap и producer jobs задавать `V8_CI_PIPELINE` через `rules:variables`:
 tag → `release`, `develop` → `ci-develop`, остальные ветки → `ci-linux`; убрать дублирующий
@@ -1534,7 +1540,7 @@ scripts:
     validate --profile "$V8_CI_PROFILE" --pipeline "$V8_CI_PIPELINE"
 ```
 
-- [ ] **Step 4: Упростить continuation jobs до одного вызова**
+- [x] **Step 4: Упростить continuation jobs до одного вызова**
 
 Сохранить в каждом continuation job ровно один operational invocation `v8-ci continue`
 с входным handoff и `--through`; Windows может дополнительно использовать обязательную
@@ -1542,7 +1548,7 @@ scripts:
 вызов `continue` без handoff/handoff-out и с `artifacts: false`; не переносить в YAML
 вычисление run ID, публикацию файлов, checksum или release-имя.
 
-- [ ] **Step 5: Синхронно упростить Linux и Windows adapters**
+- [x] **Step 5: Синхронно упростить Linux и Windows adapters**
 
 Применить одинаковое правило минимальности к `gitflic-ci_linux.yaml` и `gitflic-ci_windows.yaml`, учитывая различия shell/PowerShell и обязательные административные пути. Не удалять `GIT_STRATEGY: none`, `needs`, artifact lineage или trusted-bootstrap проверки; не переносить secrets/env в YAML variables, artifacts, handoff и не включать xtrace. Windows release/notify stages не добавлять.
 
