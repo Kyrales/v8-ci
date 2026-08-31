@@ -75,13 +75,13 @@ GitFlic CI/API, Bash, PowerShell, Telegram и Allure.
 **Результат:** точный baseline двух репозиториев, trusted binaries и внешней среды,
 от которого воспроизводятся все следующие evidence.
 
-- [ ] **Шаг 1: Проверить состояние обоих репозиториев**
+- [x] **Шаг 1: Проверить состояние обоих репозиториев**
 
   Выполнить `git status --short --branch`, `git rev-parse HEAD` и
   `git rev-parse @{upstream}` отдельно в `v8-ci` и SPPR. Не смешивать локальный
   changelog commit с SPPR acceptance commits.
 
-- [ ] **Шаг 2: Проверить trusted binaries без установки новой версии**
+- [x] **Шаг 2: Проверить trusted binaries без установки новой версии**
 
   Получить `v8-ci --version`, SHA-256 executable и SHA-256 из внешнего manifest на
   Linux/Windows runner. Ожидается точное совпадение executable и manifest; несовпадение
@@ -93,7 +93,7 @@ GitFlic CI/API, Bash, PowerShell, Telegram и Allure.
   binary. Сохранить только безопасный summary: версия `v8-ci`, версия `v8-runner`,
   результат validation и имена profile/pipeline без значений секретов.
 
-- [ ] **Шаг 4: Создать журнал evidence**
+- [x] **Шаг 4: Создать журнал evidence**
 
   Для каждого последующего live-case записывать: commit SHA, pipeline/job ID, runner,
   начало/окончание, exit/status, run ID, SHA/размер допустимых artifacts и итог cleanup.
@@ -132,7 +132,7 @@ GitFlic CI/API, Bash, PowerShell, Telegram и Allure.
   `sppr_ci_prepare`, `sppr_ci_yaxunit`, `sppr_ci_va` не использовать. Без разрешения
   выполнять только read-only preflight и Rust regression tests.
 
-- [ ] **Шаг 2: Добавить детерминированный test-only fault hook через TDD**
+- [x] **Шаг 2: Добавить детерминированный test-only fault hook через TDD**
 
   Сначала добавить RED tests, требующие для feature `acceptance-fault-injection`:
 
@@ -156,7 +156,7 @@ GitFlic CI/API, Bash, PowerShell, Telegram и Allure.
   закрытыми правами и не переиспользует stale acknowledgment/release. Production binary,
   config и policy не изменять.
 
-- [ ] **Шаг 3: Проверить RED/GREEN и обычные regression tests**
+- [x] **Шаг 3: Проверить RED/GREEN и обычные regression tests**
 
   Запустить:
 
@@ -320,7 +320,7 @@ branch, exact YAML diff, commit, push, pipeline trigger, revert commit и revert
 Cases выполняются последовательно; следующий не запускается до terminal status и rollback
 предыдущего.
 
-- [ ] **Шаг 1: Зафиксировать уже имеющийся Linux positive evidence**
+- [x] **Шаг 1: Зафиксировать уже имеющийся Linux positive evidence**
 
   Повторно проверить через GitFlic API terminal status и jobs pipelines 397 и 400,
   commit identity, один physical runner, bounded handoff и отсутствие checkout в
@@ -465,7 +465,8 @@ Cases выполняются последовательно; следующий 
 - Удалить связанные тесты:
   `tools/ci/tests/test-run-v8-ci-release.sh`,
   `tools/ci/tests/test-publish-snapshot-release.sh` и, если удалён helper,
-  `tools/ci/tests/test-cf-archive.sh`
+  `tools/ci/tests/test-cf-archive.sh`, а также legacy live-wrapper harness
+  `tools/ci/tests/test-v8-ci-release-linux145.ps1`
 - Изменить: `tools/ci/README.md`, `tools/ci/tests/README.md`, `doc/ci-process.md`
 
 **Результат:** production и документация используют только native
@@ -480,7 +481,7 @@ Cases выполняются последовательно; следующий 
   scripts/tests и три изменяемых документа. Создать отдельную ветку cleanup; production
   branch не изменять до успешных tests и review.
 
-- [ ] **Шаг 2: Найти все действующие references**
+- [x] **Шаг 2: Найти все действующие references**
 
   Выполнить `rg` по именам трёх scripts. Классифицировать ссылки как production,
   текущая документация, историческая спецификация или test-only. Исторические планы не
@@ -531,7 +532,7 @@ Cases выполняются последовательно; следующий 
 **Результат:** свежая полная verification matrix и независимый verdict конечного состояния
 после live evidence и удаления legacy publisher.
 
-- [ ] **Шаг 1: Выполнить полную Windows verification matrix**
+- [x] **Шаг 1: Выполнить полную Windows verification matrix**
 
   ```powershell
   cargo +1.98.0 fmt --all -- --check

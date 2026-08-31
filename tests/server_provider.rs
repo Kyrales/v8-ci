@@ -297,6 +297,66 @@ async fn server_cf_exports_exact_prepared_ref_and_restores_durable_barrier() {
     assert!(record.get("server_barrier").is_none());
 }
 
+#[cfg(feature = "acceptance-fault-injection")]
+#[tokio::test]
+async fn acceptance_hook_runs_only_during_export_and_cleanup_allows_sessions() {
+    let temp = tempfile::tempdir().unwrap();
+    let lock_root = temp.path().join("locks");
+    fs::create_dir_all(&lock_root).unwrap();
+    let seed = temp.path().join("seed.dt");
+    fs::write(&seed, b"seed").unwrap();
+    let operations = Arc::new(FakeServer::default());
+    let provider = ServerProvider::new(config(&lock_root), operations.clone()).unwrap();
+    let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+    let staged = provider
+        .restore_prepare(
+            &mut store,
+            &InfobaseSource::DumpDt(SeedLocator::Host(seed)),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let prepared = provider
+        .snapshot_prepared(&mut store, staged, CancellationToken::new())
+        .await
+        .unwrap();
+    let control = temp.path().join("acceptance-control");
+    let run_id = store
+        .root()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let run_root = control.join(&run_id);
+    fs::create_dir_all(&run_root).unwrap();
+    fs::write(run_root.join("intent.release"), b"release\n").unwrap();
+    // SAFETY: this test is the only process using these private acceptance variables.
+    unsafe {
+        std::env::set_var("V8_CI_ACCEPTANCE_CONTROL_ROOT", &control);
+        std::env::set_var("V8_CI_ACCEPTANCE_PAUSE_AFTER_SERVER_BARRIER", "intent");
+        std::env::set_var("V8_CI_ACCEPTANCE_RUN_ID", &run_id);
+    }
+    let destination = store.root().join("staging/cf/acceptance.cf");
+    let result = provider
+        .export_prepared_cf(
+            &mut store,
+            &prepared,
+            &destination,
+            CancellationToken::new(),
+        )
+        .await;
+    // SAFETY: restore the process environment after the isolated test.
+    unsafe {
+        std::env::remove_var("V8_CI_ACCEPTANCE_CONTROL_ROOT");
+        std::env::remove_var("V8_CI_ACCEPTANCE_PAUSE_AFTER_SERVER_BARRIER");
+        std::env::remove_var("V8_CI_ACCEPTANCE_RUN_ID");
+    }
+    result.unwrap();
+    assert!(run_root.join("intent.paused").is_file());
+    assert!(operations.trace().contains(&"allow-sessions".to_owned()));
+}
+
 #[tokio::test]
 async fn restart_reconciles_every_durable_server_barrier_phase_without_export() {
     for phases in [
