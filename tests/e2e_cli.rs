@@ -1339,7 +1339,7 @@ fn public_run_composes_server_provider_with_rac_and_designer_ports() {
     fs::write(
         &config,
         format!(
-            "version: 1\ndefault_pipeline: ci\ninfobase:\n  type: server\n  seed: '{root}/seed.dt'\n  server: cluster.example\n  user: Admin\n  password: '${{IB_PASSWORD}}'\n  dbms:\n    kind: postgresql\n    server: db.example\n    user: postgres\n    password: '${{PG_PASSWORD}}'\n  cluster_auth:\n    user: cluster-admin\n    password: '${{CLUSTER_PASSWORD}}'\n  databases:\n    prepare: ci_prepare\n    yaxunit: ci_yaxunit\n    va: ci_va\n  locks:\n    mode: local\n    root: '{root}/locks'\n    timeout: 1s\npipelines:\n  ci:\n    - v8.prepare\n    - v8.test.yaxunit\n"
+            "version: 1\ndefault_pipeline: ci\ninfobase:\n  type: server\n  seed: '{root}/seed.dt'\n  server: 192.0.2.10\n  cluster_host: cluster.example\n  user: Admin\n  password: '${{IB_PASSWORD}}'\n  dbms:\n    kind: postgresql\n    server: db.example\n    user: postgres\n    password: '${{PG_PASSWORD}}'\n  cluster_auth:\n    user: cluster-admin\n    password: '${{CLUSTER_PASSWORD}}'\n  databases:\n    prepare: ci_prepare\n    yaxunit: ci_yaxunit\n    va: ci_va\n  locks:\n    mode: local\n    root: '{root}/locks'\n    timeout: 1s\npipelines:\n  ci:\n    - v8.prepare\n    - v8.test.yaxunit\n"
         ),
     )
     .unwrap();
@@ -1370,7 +1370,7 @@ fn public_run_composes_server_provider_with_rac_and_designer_ports() {
 
     let trace = fs::read_to_string(temp.path().join("server-calls.log")).unwrap();
     for operation in [
-        "cluster list cluster.example:1545",
+        "cluster list 192.0.2.10:1545",
         "infobase summary list --cluster=11111111-1111-1111-1111-111111111111",
         "infobase update --cluster=11111111-1111-1111-1111-111111111111",
         "--sessions-deny=on",
@@ -1402,7 +1402,7 @@ fn public_run_composes_server_provider_with_rac_and_designer_ports() {
     assert!(trace.lines().any(|call| {
         call.contains("/RestoreIB") && call.contains("/N Admin /P infobase-secret")
     }));
-    assert!(trace.contains("DESIGNER /S cluster.example\\ci_prepare"));
+    assert!(trace.contains("DESIGNER /S 192.0.2.10\\ci_prepare"));
     assert!(
         trace
             .lines()
