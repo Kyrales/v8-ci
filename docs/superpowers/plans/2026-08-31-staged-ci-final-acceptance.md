@@ -87,7 +87,7 @@ GitFlic CI/API, Bash, PowerShell, Telegram и Allure.
   Linux/Windows runner. Ожидается точное совпадение executable и manifest; несовпадение
   останавливает план до исправления административной установки.
 
-- [ ] **Шаг 3: Проверить доступность внешних зависимостей**
+- [x] **Шаг 3: Проверить доступность внешних зависимостей**
 
   Выполнить `validate --profile file` и `validate --profile server` текущим trusted
   binary. Сохранить только безопасный summary: версия `v8-ci`, версия `v8-runner`,
@@ -123,7 +123,7 @@ GitFlic CI/API, Bash, PowerShell, Telegram и Allure.
 может изменить prepared Ref, CF экспортируется из него, session barrier восстанавливается,
 а reservation освобождается без удаления server Ref.
 
-- [ ] **Шаг 1: Получить разрешение на изолированные Ref, специальную сборку, commit и аварийные случаи**
+- [x] **Шаг 1: Получить разрешение на изолированные Ref, специальную сборку, commit и аварийные случаи**
 
   В разрешении зафиксировать сервер, временное окно, создание/использование трёх
   acceptance Ref, реализацию и отдельный commit feature-gated hook, сборку binary из exact
