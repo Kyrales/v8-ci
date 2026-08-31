@@ -75,25 +75,25 @@
   закрепил Windows на логическом pipeline `ci` без release/notify-маршрутов.
   Контрактные проверки `test-gitflic-ci.sh` и `test-remote-pipeline.ps1` прошли;
   scoped review round 2 дал verdict `PASS / ready to merge`.
+- Владелец проекта подтвердил получение Telegram-сообщений в целевом чате; Task 16
+  Step 8 закрыт пользовательским подтверждением 2026-08-31.
 - Task 14 Step 8 закрыт на Windows: SPPR staged contracts и secret-scoping tests прошли,
   runtime E2E выполнил `ci` через `v8.prepare -> v8.test.yaxunit -> v8.test.va ->
   report.publish -> v8.cleanup` без Telegram variables и с нулём подключений к HTTP
   sentinel. Отдельный real-SPPR Windows run подтвердил ноль Telegram-запросов и cleanup,
   но cold `v8.prepare` достиг 10-минутного timeout; это остаётся открытым live evidence
   Task 16, а не закрывается runtime harness.
-- Первый clean Linux file-run `39ce7b88-0e33-4cfd-85c1-2d96a874a762` подтвердил
-  `v8.prepare`, YAxUnit 140/140, VA 111/111, live Allure report 32, diagnostic Telegram
-  и полный cleanup, но прямой `ibcmd` CF export достиг прежнего 10-минутного timeout.
-  По прямому решению владельца timeout `v8.make.cf` увеличен до 15 минут в SPPR commit
-  `45910caa`; run не засчитан в два требуемых successful file-run и повторяется.
+- Task 15 Step 5 закрыт двумя чистыми single-process file-run
+  `05a67c53-3e95-4118-bedd-bba80fd42fec` и
+  `ddf367bf-277a-4d17-b414-5ea106ba8252`: одинаковый исходный seed, успешные
+  prepare/tests/report/CF/ZIP/cleanup и отсутствие оставшихся database payloads.
 
 Осталось:
 
-- выполнить два чистых локальных file-run;
-- выполнить server-profile reservation/barrier acceptance;
+- выполнить полную server-profile reservation/barrier acceptance с конкурентом,
+  экспортом CF и real-environment crash-injection;
 - завершить полную live Linux/Windows failure matrix и release/tag evidence, после чего
   удалить legacy release publisher;
-- получить подтверждение владельца, что корректное Telegram-сообщение пришло в нужный чат;
 - выполнить финальный requirement-by-requirement audit; checkbox ниже не отмечаются без
   точного evidence.
 
@@ -1400,29 +1400,40 @@ Run from SPPR: `pwsh -NoProfile -File tools/ci/tests/test-remote-pipeline.ps1`
 
 Expected: PASS.
 
-- [ ] **Step 5: Perform two clean local single-process file runs**
+- [x] **Step 5: Perform two clean local single-process file runs**
 
 Use the SPPR config/policy and current trusted binary without printing `.env`. Verify distinct run IDs, same seed hash, report/CF/archive retained and all registered database payloads removed after cleanup.
 
-Evidence update (2026-08-30): the first clean run `39ce7b88-0e33-4cfd-85c1-2d96a874a762`
-and the fresh run `ca7c421d-5a98-40d0-8042-1e238f45f3ce` both completed
-`v8.prepare`, YAxUnit, VA, report publication and cleanup successfully, with no remaining
-database payloads. Both runs reached `v8.make.cf`, but the direct `ibcmd` CF export exceeded
-the configured 10m and 15m limits respectively; therefore no CF/archive was retained and
-the two-run acceptance is intentionally not checked yet.
+Evidence update (2026-08-31): two clean single-process file runs
+`05a67c53-3e95-4118-bedd-bba80fd42fec` and
+`ddf367bf-277a-4d17-b414-5ea106ba8252` completed with terminal `success` in distinct
+workspaces. Both used image
+`registry.gitflic.ru/project/rt-vt/onec-images/sppr-ci:8.5.1.1423_2026.1.2`
+(`sha256:d1f2d5004af4576b58955394fee5d3cb69f8166dff29a463e1d0220c121dbfc6`)
+and the same immutable seed SHA-256
+`0cca199efb4ec9955b8bb1bcef387985f7db102aaf55f6ba0c405da9098a2065`.
+In each run `v8.prepare`, YAxUnit (140 passed, 4 skipped), VA (111/111),
+`report.publish`, `v8.make.cf` and `v8.cleanup` succeeded. The runs retained registered
+CF files of 86,728,143 and 86,720,869 bytes and their corresponding `.cf.zip` archives;
+after cleanup both have `database_payloads=[]` and `cleanup.remaining=[]`.
 
-- [x] **Step 6: Perform server-profile reservation/barrier acceptance**
+- [ ] **Step 6: Perform server-profile reservation/barrier acceptance**
 
 Verify one pipeline owns `sppr_ci_prepare`, a competitor cannot mutate it, CF is exported
 from that Ref, sessions are allowed after success/error/cancel and cleanup releases leases
 without deleting server Refs. Run the Task 8 crash-injection matrix for every persisted
 deny/terminate/export/allow phase in the real server-profile acceptance environment.
 
-Evidence: the real server-profile acceptance run `61dba187-13fa-4c8e-bb12-b599d2c3994d`
-completed with exit 0 (prepare, YAxUnit 144/144 with 4 skipped, VA 111/111 and cleanup
-with `remaining=[]`). `validate --profile server` passed against the DT image, while the
-reservation/barrier and crash-phase behavior is covered by the reservation/server-provider
-and continuation regression suites; no server Ref deletion was observed.
+Partial evidence: the earlier real server-profile run
+`61dba187-13fa-4c8e-bb12-b599d2c3994d` completed with exit 0 (prepare, YAxUnit 144/144
+with 4 skipped, VA 111/111 and final cleanup with `remaining=[]`), and
+`validate --profile server` passed against the DT image. That run used the earlier pipeline:
+its persisted states contain neither `v8.make.cf` nor explicit `v8.cleanup`, so it does not
+prove CF export from `sppr_ci_prepare`. It also did not run a real competing owner or inject
+crashes at the persisted deny/terminate/export/allow phases. Fresh 2026-08-31 regression
+evidence passes (`server_provider` 14/14, `reservation` 2/2, `continuation` 12/12), but the
+fake/test backend does not substitute for the required real-environment acceptance; the
+checkbox remains open until those live cases are executed.
 
 ---
 
@@ -1487,9 +1498,12 @@ the retained Git-tag list as the known API limitation. Verify Telegram used the 
 Russian template, icon, counts/durations and archive name/size without SHA-256 or release
 URL; infra/cancel cases use diagnostic-only text and create no Allure/release mutation.
 
-- [ ] **Step 8: Obtain owner confirmation of Telegram receipt**
+- [x] **Step 8: Obtain owner confirmation of Telegram receipt**
 
 Browser/API evidence can prove Telegram accepted the request, but final user-visible acceptance requires the project owner to confirm the correct message arrived in the intended chat.
+
+Evidence (2026-08-31): the project owner explicitly confirmed receipt of the Telegram
+messages in the intended chat.
 
 - [ ] **Step 9: Final completion audit**
 
