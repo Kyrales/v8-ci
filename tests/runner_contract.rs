@@ -236,6 +236,38 @@ fn effective_config_rewrites_assignment_and_guard_deletes_private_file() {
 }
 
 #[test]
+fn effective_config_creates_step_root_before_executor_mapping() {
+    let temp = tempdir().expect("temp dir");
+    let project = temp.path().join("project");
+    let step_root = temp.path().join("run/steps/prepare/build");
+    fs::create_dir_all(&project).expect("project");
+    fs::write(
+        project.join("v8project.yaml"),
+        "infobase:\n  connection: File=old\n",
+    )
+    .expect("primary config");
+
+    let guard = EffectiveConfigBuilder::for_step(
+        project.join("v8project.yaml"),
+        &step_root,
+        AssignedInfobase::Server {
+            connection: "Srvr=cluster;Ref=assigned".to_owned(),
+            database_name: "assigned_db".to_owned(),
+            dbms: assigned_dbms(),
+        },
+    )
+    .build_with_mapper(|path| {
+        path.exists()
+            .then(|| Utf8PathBuf::from_path_buf(path.to_path_buf()).ok())
+            .flatten()
+    })
+    .expect("builder must materialize the step root before Docker-style canonical mapping");
+
+    assert!(step_root.is_dir());
+    assert!(guard.path().is_file());
+}
+
+#[test]
 fn server_va_uses_a_private_params_copy_with_hardware_license_search_disabled() {
     let temp = tempdir().expect("temp dir");
     let project = temp.path().join("project");
