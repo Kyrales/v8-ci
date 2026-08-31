@@ -1606,6 +1606,18 @@ impl RunStore {
         Ok(exit)
     }
 
+    /// Finalizes a run left in-progress after its owner released the run lease,
+    /// then removes only its registered transient payloads.
+    pub fn cleanup_abandoned_run(&mut self) -> Result<AppExitCode, RunStoreError> {
+        if matches!(
+            self.record.lifecycle,
+            RunLifecycle::Running | RunLifecycle::CleanupPending
+        ) {
+            self.finish_with_retention(AppExitCode::Cancelled, true)?;
+        }
+        self.cleanup_retained_run()
+    }
+
     pub fn mark_cleanup_pending(&mut self, code: &str, message: &str) -> Result<(), RunStoreError> {
         self.ensure_running("mark cleanup pending")?;
         self.record.errors.push(self.issue(None, code, message));
