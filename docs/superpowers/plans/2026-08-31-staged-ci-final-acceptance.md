@@ -364,6 +364,11 @@ Cases выполняются последовательно; следующий 
   таблице. Для malformed `needs` ожидается отсутствие run и неприменимость cleanup, а не
   вымышленное доказательство cleanup exact run.
 
+  Промежуточно подтверждено: malformed `needs` выполнен в pipeline 425 (config failed до
+  создания jobs), missing handoff — в pipeline 427 (producer только до `v8.prepare`,
+  consumer fail-closed, exact managed cleanup). Malformed handoff и финальный rollback
+  всей handoff-матрицы остаются открытыми.
+
 - [ ] **Шаг 6: Выполнить missing workspace только после проверки exact path**
 
   До удаления вывести resolved absolute job workspace и доказать, что он находится ниже
