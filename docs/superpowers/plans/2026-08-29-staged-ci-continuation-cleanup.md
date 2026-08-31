@@ -33,7 +33,7 @@
 
 ## Текущий статус выполнения — 2026-08-30
 
-**Текущий этап:** Task 16, финальный post-live review и подтверждение владельцем Telegram (выполняется).
+**Текущий этап:** Task 16, финальный requirement-аудит; Task 17 завершён.
 
 Завершено и зафиксировано:
 
@@ -70,6 +70,11 @@
 - Task 17 Step 6 завершён: commits `36bd985f`, `77c5a599`, `21314a9d` отправлены в
   SPPR, а pipeline 400 завершён `SUCCESS` с зелёными bootstrap, v8_ci,
   report_publish, notify_send и cleanup.
+- По итогам финального review round 2 исправлены два замечания в Task 17: commit
+  `51e97569` удалил `allow_failure` из финальных cleanup jobs (fail-closed) и
+  закрепил Windows на логическом pipeline `ci` без release/notify-маршрутов.
+  Контрактные проверки `test-gitflic-ci.sh` и `test-remote-pipeline.ps1` прошли;
+  scoped review round 2 дал verdict `PASS / ready to merge`.
 - Task 14 Step 8 закрыт на Windows: SPPR staged contracts и secret-scoping tests прошли,
   runtime E2E выполнил `ci` через `v8.prepare -> v8.test.yaxunit -> v8.test.va ->
   report.publish -> v8.cleanup` без Telegram variables и с нулём подключений к HTTP
@@ -88,7 +93,6 @@
 - выполнить server-profile reservation/barrier acceptance;
 - завершить полную live Linux/Windows failure matrix и release/tag evidence, после чего
   удалить legacy release publisher;
-- провести независимый финальный review round 2 и исправить подтверждённые замечания;
 - получить подтверждение владельца, что корректное Telegram-сообщение пришло в нужный чат;
 - выполнить финальный requirement-by-requirement audit; checkbox ниже не отмечаются без
   точного evidence.
