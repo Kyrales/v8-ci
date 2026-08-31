@@ -296,7 +296,7 @@ GitFlic CI/API, Bash, PowerShell, Telegram и Allure.
   Ожидается: bootstrap/job `FAILED`, downstream jobs не стартуют, в managed state нет
   нового invocation/reservation/resource, ошибка не считается allowed failure.
 
-- [ ] **Шаг 4: Вернуть YAML в исходное состояние**
+- [x] **Шаг 4: Вернуть YAML в исходное состояние**
 
   Создать согласованный revert commit, выполнить revert-push, дождаться terminal pipeline
   и сверить YAML с baseline SHA-256. Только затем переходить к следующей матрице.
