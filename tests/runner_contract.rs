@@ -268,6 +268,29 @@ fn effective_config_creates_step_root_before_executor_mapping() {
 }
 
 #[test]
+fn effective_config_io_error_identifies_the_missing_path() {
+    let temp = tempdir().expect("temp dir");
+    let missing = temp.path().join("missing/v8project.yaml");
+    let error = EffectiveConfigBuilder::for_step(
+        &missing,
+        temp.path().join("run/steps/prepare"),
+        AssignedInfobase::Server {
+            connection: "Srvr=cluster;Ref=assigned".to_owned(),
+            database_name: "assigned_db".to_owned(),
+            dbms: assigned_dbms(),
+        },
+    )
+    .build_with_mapper(|path| Utf8PathBuf::from_path_buf(path.to_path_buf()).ok())
+    .err()
+    .expect("missing primary config must fail");
+
+    assert!(
+        error.to_string().contains(&missing.display().to_string()),
+        "I/O diagnostic must identify the failing path: {error}"
+    );
+}
+
+#[test]
 fn server_va_uses_a_private_params_copy_with_hardware_license_search_disabled() {
     let temp = tempdir().expect("temp dir");
     let project = temp.path().join("project");

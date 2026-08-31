@@ -91,12 +91,15 @@ impl EffectiveConfigBuilder {
             .primary
             .parent()
             .ok_or(EffectiveConfigError::MissingParent)?;
-        let mut config: Value = serde_yaml::from_slice(&fs::read(&self.primary).map_err(io)?)
-            .map_err(EffectiveConfigError::Yaml)?;
+        let mut config: Value = serde_yaml::from_slice(
+            &fs::read(&self.primary).map_err(|error| io(&self.primary, error))?,
+        )
+        .map_err(EffectiveConfigError::Yaml)?;
         let overlay = primary_dir.join("v8project.local.yaml");
         if overlay.is_file() {
-            let local = serde_yaml::from_slice(&fs::read(&overlay).map_err(io)?)
-                .map_err(EffectiveConfigError::Yaml)?;
+            let local =
+                serde_yaml::from_slice(&fs::read(&overlay).map_err(|error| io(&overlay, error))?)
+                    .map_err(EffectiveConfigError::Yaml)?;
             merge(&mut config, local);
         }
 
@@ -133,7 +136,7 @@ impl EffectiveConfigBuilder {
             &mut mapper,
         )?;
 
-        fs::create_dir_all(&self.step_root).map_err(io)?;
+        fs::create_dir_all(&self.step_root).map_err(|error| io(&self.step_root, error))?;
         let mapped_work =
             mapper(&self.step_root).ok_or_else(|| EffectiveConfigError::Unmappable {
                 path: self.step_root.clone(),
@@ -232,7 +235,7 @@ impl EffectiveConfigBuilder {
             }
         }
 
-        fs::create_dir_all(&private).map_err(io)?;
+        fs::create_dir_all(&private).map_err(|error| io(&private, error))?;
         let path = private.join("effective.yaml");
         let effective = serde_yaml::to_string(&config).map_err(EffectiveConfigError::Yaml)?;
         let mut files = Vec::new();
@@ -324,7 +327,8 @@ fn prepare_va_params(
     } else {
         primary_dir.join(source)
     };
-    let mut params: serde_json::Value = serde_json::from_slice(&fs::read(source).map_err(io)?)?;
+    let mut params: serde_json::Value =
+        serde_json::from_slice(&fs::read(&source).map_err(|error| io(&source, error))?)?;
     let root = params
         .as_object_mut()
         .ok_or(EffectiveConfigError::InvalidVanessaParams)?;
@@ -364,9 +368,9 @@ fn prepare_va_params(
     Ok((path, serde_json::to_string_pretty(&params)?))
 }
 
-fn io(error: std::io::Error) -> EffectiveConfigError {
+fn io(path: &Path, error: std::io::Error) -> EffectiveConfigError {
     EffectiveConfigError::Io {
-        message: error.to_string(),
+        message: format!("{}: {error}", path.display()),
     }
 }
 
@@ -496,9 +500,10 @@ fn write_private(path: &Path, contents: &str) -> Result<(), EffectiveConfigError
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(path).map_err(io)?;
-    file.write_all(contents.as_bytes()).map_err(io)?;
-    file.sync_all().map_err(io)?;
+    let mut file = options.open(path).map_err(|error| io(path, error))?;
+    file.write_all(contents.as_bytes())
+        .map_err(|error| io(path, error))?;
+    file.sync_all().map_err(|error| io(path, error))?;
     drop(file);
     #[cfg(windows)]
     secure_windows_acl(path)?;
@@ -522,14 +527,14 @@ fn secure_windows_acl(path: &Path) -> Result<(), EffectiveConfigError> {
 
     let mut token: HANDLE = std::ptr::null_mut();
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-        return Err(io(std::io::Error::last_os_error()));
+        return Err(io(path, std::io::Error::last_os_error()));
     }
     let result = (|| {
         let mut needed = 0;
         unsafe { GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed) };
         if std::io::Error::last_os_error().raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32)
         {
-            return Err(io(std::io::Error::last_os_error()));
+            return Err(io(path, std::io::Error::last_os_error()));
         }
         let mut token_data = vec![0_u8; needed as usize];
         if unsafe {
@@ -542,7 +547,7 @@ fn secure_windows_acl(path: &Path) -> Result<(), EffectiveConfigError> {
             )
         } == 0
         {
-            return Err(io(std::io::Error::last_os_error()));
+            return Err(io(path, std::io::Error::last_os_error()));
         }
         let sid = unsafe { (*(token_data.as_ptr().cast::<TOKEN_USER>())).User.Sid };
         let acl_size = std::mem::size_of::<ACL>() + std::mem::size_of::<ACCESS_ALLOWED_ACE>()
@@ -553,7 +558,7 @@ fn secure_windows_acl(path: &Path) -> Result<(), EffectiveConfigError> {
         if unsafe { InitializeAcl(acl, acl_size as u32, ACL_REVISION) } == 0
             || unsafe { AddAccessAllowedAceEx(acl, ACL_REVISION, 0, FILE_ALL_ACCESS, sid) } == 0
         {
-            return Err(io(std::io::Error::last_os_error()));
+            return Err(io(path, std::io::Error::last_os_error()));
         }
         let mut wide = path.as_os_str().encode_wide().collect::<Vec<_>>();
         wide.push(0);
@@ -569,7 +574,7 @@ fn secure_windows_acl(path: &Path) -> Result<(), EffectiveConfigError> {
             )
         };
         if status != ERROR_SUCCESS {
-            return Err(io(std::io::Error::from_raw_os_error(status as i32)));
+            return Err(io(path, std::io::Error::from_raw_os_error(status as i32)));
         }
         Ok(())
     })();
