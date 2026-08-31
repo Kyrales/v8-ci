@@ -40,6 +40,7 @@ tempfile = "3"
 [features]
 docker-integration = []
 live-1c = []
+acceptance-fault-injection = []
 
 [[test]]
 name = "process"

@@ -9,11 +9,197 @@ use crate::config::{
 use crate::run_store::{ArtifactDestination, DatabasePayloadKind, RunStore, ServerBarrierPhase};
 use async_trait::async_trait;
 use std::fs;
+#[cfg(feature = "acceptance-fault-injection")]
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+#[cfg(feature = "acceptance-fault-injection")]
+pub fn acceptance_control_paths(
+    control_root: &Path,
+    run_id: &str,
+    phase: &str,
+) -> Result<(PathBuf, PathBuf), ServerProviderError> {
+    if !control_root.is_absolute()
+        || Uuid::parse_str(run_id).is_err()
+        || phase.is_empty()
+        || phase.contains(['/', '\\'])
+        || !matches!(phase, "intent" | "denied" | "quiesced" | "exported")
+    {
+        return Err(ServerProviderError::AcceptanceControl(
+            "invalid control path".into(),
+        ));
+    }
+    let metadata = fs::symlink_metadata(control_root)?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() || is_reparse(&metadata) {
+        return Err(ServerProviderError::AcceptanceControl(
+            "control root must be a regular directory".into(),
+        ));
+    }
+    let run_root = control_root.join(run_id);
+    match fs::symlink_metadata(&run_root) {
+        Ok(metadata)
+            if metadata.is_dir()
+                && !metadata.file_type().is_symlink()
+                && !is_reparse(&metadata) => {}
+        Ok(_) => {
+            return Err(ServerProviderError::AcceptanceControl(
+                "control run root must be a regular directory".into(),
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ServerProviderError::AcceptanceControl(
+                "control run root is missing".into(),
+            ));
+        }
+        Err(error) => return Err(error.into()),
+    }
+    Ok((
+        run_root.join(format!("{phase}.paused")),
+        run_root.join(format!("{phase}.release")),
+    ))
+}
+
+#[cfg(feature = "acceptance-fault-injection")]
+async fn acceptance_pause_after_barrier(
+    store: &RunStore,
+    phase: ServerBarrierPhase,
+    cancellation: &CancellationToken,
+) -> Result<(), ServerProviderError> {
+    let wanted = match std::env::var("V8_CI_ACCEPTANCE_PAUSE_AFTER_SERVER_BARRIER") {
+        Ok(value) if !value.is_empty() => value,
+        _ => return Ok(()),
+    };
+    let phase_name = match phase {
+        ServerBarrierPhase::Intent => "intent",
+        ServerBarrierPhase::Denied => "denied",
+        ServerBarrierPhase::Quiesced => "quiesced",
+        ServerBarrierPhase::Exported => "exported",
+    };
+    if wanted != phase_name {
+        return Ok(());
+    }
+    let control_root = std::env::var_os("V8_CI_ACCEPTANCE_CONTROL_ROOT")
+        .ok_or_else(|| ServerProviderError::AcceptanceControl("control root is missing".into()))?;
+    let run_id = store
+        .identity()
+        .map(|identity| identity.run_id.as_str())
+        .or_else(|| store.locator().map(|locator| locator.run_id.as_str()))
+        .or_else(|| store.root().file_name().and_then(|value| value.to_str()))
+        .ok_or_else(|| {
+            ServerProviderError::AcceptanceControl("managed run id is missing".into())
+        })?;
+    if std::env::var("V8_CI_ACCEPTANCE_RUN_ID").is_ok_and(|target| target != run_id) {
+        return Ok(());
+    }
+    acceptance_pause_for_run(Path::new(&control_root), run_id, phase_name, cancellation).await
+}
+
+#[cfg(feature = "acceptance-fault-injection")]
+#[doc(hidden)]
+pub async fn acceptance_pause_for_test(
+    control_root: &Path,
+    run_id: &str,
+    phase: &str,
+    cancellation: &CancellationToken,
+) -> Result<(), ServerProviderError> {
+    acceptance_pause_for_run(control_root, run_id, phase, cancellation).await
+}
+
+#[cfg(feature = "acceptance-fault-injection")]
+async fn acceptance_pause_for_run(
+    control_root: &Path,
+    run_id: &str,
+    phase: &str,
+    cancellation: &CancellationToken,
+) -> Result<(), ServerProviderError> {
+    acceptance_pause_for_run_with_timeout(
+        control_root,
+        run_id,
+        phase,
+        cancellation,
+        std::time::Duration::from_secs(600),
+    )
+    .await
+}
+
+#[cfg(feature = "acceptance-fault-injection")]
+async fn acceptance_pause_for_run_with_timeout(
+    control_root: &Path,
+    run_id: &str,
+    phase: &str,
+    cancellation: &CancellationToken,
+    timeout: std::time::Duration,
+) -> Result<(), ServerProviderError> {
+    let (paused, release) = acceptance_control_paths(control_root, run_id, phase)?;
+    let parent = paused.parent().ok_or_else(|| {
+        ServerProviderError::AcceptanceControl("control run root is missing".into())
+    })?;
+    if !parent.is_dir() {
+        return Err(ServerProviderError::AcceptanceControl(
+            "control run root is missing".into(),
+        ));
+    }
+    let mut ack = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&paused)?;
+    ack.write_all(b"paused\n")?;
+    ack.sync_all()?;
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if cancellation.is_cancelled() {
+            return Err(ServerProviderError::Cancelled);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(ServerProviderError::AcceptanceControl(
+                "acceptance pause timed out".into(),
+            ));
+        }
+        match fs::symlink_metadata(&release) {
+            Ok(metadata)
+                if metadata.is_file()
+                    && !metadata.file_type().is_symlink()
+                    && !is_reparse(&metadata) =>
+            {
+                return Ok(());
+            }
+            Ok(_) => {
+                return Err(ServerProviderError::AcceptanceControl(
+                    "release marker must be a regular file".into(),
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+}
+
+#[cfg(feature = "acceptance-fault-injection")]
+#[cfg(windows)]
+fn is_reparse(metadata: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    metadata.file_attributes() & 0x400 != 0
+}
+
+#[cfg(all(feature = "acceptance-fault-injection", not(windows)))]
+fn is_reparse(metadata: &fs::Metadata) -> bool {
+    let _ = metadata;
+    false
+}
+
+#[cfg(not(feature = "acceptance-fault-injection"))]
+async fn acceptance_pause_after_barrier(
+    _store: &RunStore,
+    _phase: ServerBarrierPhase,
+    _cancellation: &CancellationToken,
+) -> Result<(), ServerProviderError> {
+    Ok(())
+}
 
 pub struct ServerProviderConfig {
     pub cluster_endpoint: String,
@@ -254,13 +440,19 @@ impl<'operations> ServerProvider<'operations> {
         store.begin_server_barrier(server.reference(), destination)?;
         let result = async {
             ensure_active(&cancellation)?;
+            acceptance_pause_after_barrier(store, ServerBarrierPhase::Intent, &cancellation)
+                .await?;
             self.operations
                 .deny_sessions(server.reference(), cancellation.clone())
                 .await?;
             store.advance_server_barrier(ServerBarrierPhase::Denied)?;
+            acceptance_pause_after_barrier(store, ServerBarrierPhase::Denied, &cancellation)
+                .await?;
             self.quiesce(server.reference(), cancellation.clone())
                 .await?;
             store.advance_server_barrier(ServerBarrierPhase::Quiesced)?;
+            acceptance_pause_after_barrier(store, ServerBarrierPhase::Quiesced, &cancellation)
+                .await?;
             self.operations
                 .export_cf(server.reference(), destination, cancellation.clone())
                 .await?;
@@ -270,6 +462,8 @@ impl<'operations> ServerProvider<'operations> {
                 return Err(ServerProviderError::AmbiguousBarrier);
             }
             store.advance_server_barrier(ServerBarrierPhase::Exported)?;
+            acceptance_pause_after_barrier(store, ServerBarrierPhase::Exported, &cancellation)
+                .await?;
             Ok(())
         }
         .await;
@@ -650,6 +844,9 @@ pub enum ServerProviderError {
     WrongProvider,
     #[error("server operation was cancelled")]
     Cancelled,
+    #[cfg(feature = "acceptance-fault-injection")]
+    #[error("acceptance fault control failed: {0}")]
+    AcceptanceControl(String),
     #[error("primary server operation failed: {primary}; allow-sessions cleanup failed: {cleanup}")]
     SessionBarrier {
         primary: Box<ServerProviderError>,
