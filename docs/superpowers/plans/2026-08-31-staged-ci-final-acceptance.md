@@ -547,23 +547,23 @@ Cases выполняются последовательно; следующий 
   Собирать toolchain `1.98.0`; Windows evidence не заменяет Linux. Сохранить безопасные
   summaries и SHA-256 проверенного binary, не публикуя release assets.
 
-- [ ] **Шаг 3: Подготовить review packages**
+- [x] **Шаг 3: Подготовить review packages**
 
   Отдельно сформировать полный `v8-ci` diff и scoped SPPR diff. Исключить raw secrets,
   временные acceptance workspaces и артефакты 1С.
 
-- [ ] **Шаг 4: Запросить `gpt-5.6-sol` high review**
+- [x] **Шаг 4: Запросить `gpt-5.6-sol` high review**
 
   Reviewer проверяет базовый plan/spec, server crash recovery, Windows/Linux behavior,
   GitFlic/Telegram/Allure evidence, удаление legacy publisher и отсутствие расширения
   handoff. Исправлять только подтверждённые Critical/Important findings.
 
-- [ ] **Шаг 5: Выполнить один fix-round и scoped re-review при необходимости**
+- [x] **Шаг 5: Выполнить один fix-round и scoped re-review при необходимости**
 
   На каждый finding — root cause, RED/GREEN test, минимальный fix, targeted tests и один
   scoped re-review. Если менялись runtime/YAML/policy, повторить затронутый live pipeline.
 
-- [ ] **Шаг 6: Получить финальный verdict**
+- [x] **Шаг 6: Получить финальный verdict**
 
   Критерий: нет открытых Critical/Important; verdict `PASS / ready-to-merge`. Minor
   findings явно принять, исправить или записать как остаточный риск с владельцем.
