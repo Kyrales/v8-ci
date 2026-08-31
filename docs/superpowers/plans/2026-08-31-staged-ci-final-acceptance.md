@@ -385,12 +385,17 @@ Cases выполняются последовательно; следующий 
   container отсутствует. Временный YAML возвращён commit `552af950`; production-contract
   прошёл, pipeline 432 отменён до запуска bootstrap/producer.
 
-- [ ] **Шаг 7: Обработать storage faults без имитации**
+- [ ] **Шаг 7: Обработать storage faults без имитации — BLOCKED**
 
   Если у GitFlic runner/storage нет отдельного административного fault harness для
   upload/download, отметить оба cases `blocked`, записать требуемый механизм и запросить
   у владельца решение: предоставить harness либо явно исключить эти live cases из
   приёмки. Не создавать глобальный storage outage на production runner.
+
+  Проверено: отдельного административного harness в repository, runner configuration и
+  CI tools нет. `artifact upload failure` и `artifact download failure` остаются
+  `BLOCKED / NOT RUN`; для продолжения владелец должен предоставить изолированный harness
+  либо явно исключить эти два live cases из финальной приёмки.
 
 - [x] **Шаг 8: Восстановить production YAML и прогнать contracts**
 
