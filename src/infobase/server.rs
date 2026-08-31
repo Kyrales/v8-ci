@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use std::fs;
 #[cfg(feature = "acceptance-fault-injection")]
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
@@ -416,20 +416,22 @@ impl<'operations> ServerProvider<'operations> {
             self.reconcile_server_barrier(store).await?;
         }
         if let Some(pending) = store.server_barrier().cloned() {
-            if pending.reference != server.reference()
-                || store.root().join(&pending.destination) != destination
-            {
+            let persisted_destination =
+                validated_barrier_destination(store.root(), &pending.destination)?;
+            if pending.reference != server.reference() || persisted_destination != destination {
                 return Err(ServerProviderError::AmbiguousBarrier);
             }
-            self.operations.allow_sessions(&pending.reference).await?;
-            store.clear_server_barrier()?;
             if pending.phase == ServerBarrierPhase::Exported {
                 let metadata = fs::symlink_metadata(destination)?;
                 if metadata.is_file() && !metadata.file_type().is_symlink() {
+                    self.operations.allow_sessions(&pending.reference).await?;
+                    store.clear_server_barrier()?;
                     return Ok(());
                 }
                 return Err(ServerProviderError::AmbiguousBarrier);
             }
+            self.operations.allow_sessions(&pending.reference).await?;
+            store.clear_server_barrier()?;
             if destination.exists() {
                 return Err(ServerProviderError::AmbiguousBarrier);
             }
@@ -632,6 +634,35 @@ impl<'operations> ServerProvider<'operations> {
     fn reference(&self, database: &str) -> String {
         format!("Srvr={};Ref={database}", self.config.cluster_endpoint)
     }
+}
+
+fn validated_barrier_destination(
+    root: &Path,
+    relative: &Path,
+) -> Result<PathBuf, ServerProviderError> {
+    if relative.as_os_str().is_empty()
+        || relative.is_absolute()
+        || relative
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir))
+        || !relative.starts_with("staging/cf")
+        || relative.extension().and_then(|value| value.to_str()) != Some("cf")
+    {
+        return Err(ServerProviderError::AmbiguousBarrier);
+    }
+    let destination = root.join(relative);
+    let mut current = root.to_path_buf();
+    if let Some(parent) = relative.parent() {
+        for component in parent.components() {
+            current.push(component);
+            if let Ok(metadata) = fs::symlink_metadata(&current)
+                && (!metadata.is_dir() || metadata.file_type().is_symlink())
+            {
+                return Err(ServerProviderError::AmbiguousBarrier);
+            }
+        }
+    }
+    Ok(destination)
 }
 
 #[async_trait]
