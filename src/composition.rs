@@ -358,11 +358,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             return StepExecutionOutcome::infra("make-cf.reservation", error.to_string());
         }
         if let Some(prepared @ PreparedInfobase::Server(_)) = self.prepared.as_ref() {
-            let staged = store
-                .root()
-                .join("staging/cf")
-                .join(uuid::Uuid::new_v4().to_string())
-                .join("release.cf");
+            let staged = server_cf_staging_path(store);
             if let Err(error) = self
                 .provider
                 .export_prepared_cf(store, prepared, &staged, cancellation)
@@ -812,6 +808,19 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             crate::steps::cleanup::retain(store)
         }
     }
+}
+
+fn server_cf_staging_path(store: &RunStore) -> PathBuf {
+    store
+        .server_barrier()
+        .map(|barrier| store.root().join(&barrier.destination))
+        .unwrap_or_else(|| {
+            store
+                .root()
+                .join("staging/cf")
+                .join(uuid::Uuid::new_v4().to_string())
+                .join("release.cf")
+        })
 }
 
 fn restored_test_artifacts(artifacts: Vec<ArtifactMetadata>) -> Vec<ArtifactMetadata> {
@@ -2165,6 +2174,18 @@ mod tests {
         NotificationOutcome, PublicationEvidence, ReleasePublication, ReportPublication,
     };
     use sha2::{Digest, Sha256};
+
+    #[test]
+    fn resumed_server_cf_uses_the_durable_barrier_destination() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+        let persisted = store.root().join("staging/cf/exact/release.cf");
+        store
+            .begin_server_barrier("Srvr=host;Ref=prepare", &persisted)
+            .unwrap();
+
+        assert_eq!(server_cf_staging_path(&store), persisted);
+    }
 
     #[test]
     fn continuation_restores_only_public_test_results() {
