@@ -371,11 +371,19 @@ Cases выполняются последовательно; следующий 
   commit `3aeb3f8f`; контракт GitFlic прошёл, восстановительный pipeline 430 отменён до
   запуска producer-а.
 
-- [ ] **Шаг 6: Выполнить missing workspace только после проверки exact path**
+- [x] **Шаг 6: Выполнить missing workspace только после проверки exact path**
 
   До удаления вывести resolved absolute job workspace и доказать, что он находится ниже
   конкретного runner build root. Удалять только этот exact workspace, не использовать
   glob, `$HOME`, workspace root или общий build root.
+
+  Подтверждено pipeline 431: `report_publish` проверил и удалил только
+  `/srv/gitflic-runner/build/job-94c103ec-5d6e-4d34-9f9f-3759ba231910` после `cd /`;
+  runner-retained job directory не затронут. Consumer завершился fail-closed без checkout
+  и без повторной подготовки. Exact managed run `858d8f18-db66-4371-95d2-a1ccd0edfb89`
+  завершён cleanup по CI context: `database_payloads=[]`, `cleanup.remaining=[]`, owned
+  container отсутствует. Временный YAML возвращён commit `552af950`; production-contract
+  прошёл, pipeline 432 отменён до запуска bootstrap/producer.
 
 - [ ] **Шаг 7: Обработать storage faults без имитации**
 
