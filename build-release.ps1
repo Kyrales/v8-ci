@@ -67,7 +67,7 @@ foreach ($binary in Get-ChildItem -LiteralPath $releaseRoot -Recurse -File -Filt
 $staging = Join-Path ([IO.Path]::GetTempPath()) ("v8-ci-release-" + [guid]::NewGuid().ToString('N'))
 try {
     New-Item -ItemType Directory -Path $staging | Out-Null
-    Copy-Item (Join-Path $repo 'README.md'), (Join-Path $repo 'CHANGELOG.md'), $windowsDir, $linuxDir -Destination $staging -Recurse
+    Copy-Item (Join-Path $repo 'README.md'), (Join-Path $repo 'CHANGELOG.md'), (Join-Path $repo 'assets'), $windowsDir, $linuxDir -Destination $staging -Recurse
     $archiveVersion = $Version -replace '[^0-9A-Za-z]+', '_'
     $archive = Join-Path $releaseRoot ("v8_ci_v{0}.zip" -f $archiveVersion)
     if (Test-Path -LiteralPath $archive) { Remove-Item -LiteralPath $archive -Force }
