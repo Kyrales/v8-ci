@@ -555,14 +555,15 @@ Cases выполняются последовательно; следующий 
 **Результат:** production и документация используют только native
 `v8.make.cf → release.publish`; мёртвые wrappers/tests отсутствуют.
 
-- [ ] **Шаг 1: Доказать выполнение разрешительного gate**
+- [x] **Шаг 1: Доказать выполнение разрешительного gate**
 
   Задача 5 должна иметь branch и tag API-only evidence. Пока tag pipeline или exact
   attachment не подтверждены, legacy-файлы не удалять.
 
   До изменений записать SPPR baseline commit, status и exact restore set: удаляемые
   scripts/tests и три изменяемых документа. Создать отдельную ветку cleanup; production
-  branch не изменять до успешных tests и review.
+  branch не изменять до успешных tests и review. Gate закрыт pipeline 438: exact
+  branch Release/attachment identity и retention evidence записаны в journal.
 
 - [x] **Шаг 2: Найти все действующие references**
 
@@ -570,23 +571,23 @@ Cases выполняются последовательно; следующий 
   текущая документация, историческая спецификация или test-only. Исторические планы не
   переписывать; в текущей документации legacy-путь удалить.
 
-- [ ] **Шаг 3: Удалить wrappers и тесты только их поведения**
+- [x] **Шаг 3: Удалить wrappers и тесты только их поведения**
 
   `cf-archive.sh` удалить лишь если после удаления wrapper у него нет non-legacy consumer.
   Не удалять общий helper или тест, который всё ещё проверяет native release contract.
 
-- [ ] **Шаг 4: Обновить документацию SPPR**
+- [x] **Шаг 4: Обновить документацию SPPR**
 
   Описать только актуальный staged flow, administrative binary, `GIT_STRATEGY: none`,
   native GitFlic API publication и имена branch/tag архивов.
 
-- [ ] **Шаг 5: Прогнать SPPR tests**
+- [x] **Шаг 5: Прогнать SPPR tests**
 
   Запустить весь список contract tests из `tools/ci/tests/README.md`, затем
   `test-gitflic-ci.sh`, `test-remote-pipeline.ps1`, shell syntax checks и поиск
   production references на удалённые scripts.
 
-- [ ] **Шаг 6: Выполнить post-delete review до push**
+- [x] **Шаг 6: Выполнить post-delete review до push**
 
   На локальном cleanup commit повторить все contracts и запросить scoped review удаления.
   Условие rollback: любой failed contract, действующая production reference или
@@ -594,7 +595,7 @@ Cases выполняются последовательно; следующий 
   set из записанного baseline commit; после push — только отдельным согласованным
   `git revert <cleanup-commit>` с повторными tests.
 
-- [ ] **Шаг 7: Зафиксировать отдельным commit после разрешения**
+- [x] **Шаг 7: Зафиксировать отдельным commit после разрешения**
 
   Commit должен содержать только legacy cleanup и документацию SPPR. Push выполнить
   только после PASS post-delete review и по отдельному прямому указанию владельца,
