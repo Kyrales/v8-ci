@@ -67,8 +67,6 @@ GitFlic CI/API, Bash, PowerShell, Telegram и Allure.
 По состоянию на 2026-09-01 все подтверждённые изменения и проверки отмечены `[x]`,
 кроме следующих пунктов:
 
-- **Задача 1, шаг 2** — административная установка и сверка trusted Windows binary
-  `v8-ci 0.1.6`; фактический runner всё ещё использует `0.1.5`;
 - **Задача 4, шаг 2** — реальный Windows positive pipeline;
 - **Задача 4, шаг 7** — storage upload/download faults: `BLOCKED / NOT RUN`, так как
   на runner-е нет изолированного административного fault harness;
@@ -105,7 +103,7 @@ live-приёмку на актуальном административно у�
   `git rev-parse @{upstream}` отдельно в `v8-ci` и SPPR. Не смешивать локальный
   changelog commit с SPPR acceptance commits.
 
-- [ ] **Шаг 2: Проверить trusted binaries без установки новой версии**
+- [x] **Шаг 2: Проверить trusted binaries без установки новой версии**
 
   Получить `v8-ci --version`, SHA-256 executable и SHA-256 из внешнего manifest на
   Linux/Windows runner. Ожидается точное совпадение executable и manifest; несовпадение
@@ -116,17 +114,17 @@ live-приёмку на актуальном административно у�
   `v8-ci 0.1.5`, SHA-256
   `1ad9b7fb3b11c48bd2a950e4bf6bc9e798bad32f2f346e7f0ea4734fbf6671b4`. Это совпадает
   со старым manifest `0.1.5`, но не с требуемым спецификацией portable `v0.1.6`; текущий
-  `Cargo.toml` также содержит `version = "0.1.6"`. Поэтому прежняя отметка checkbox
-  была ошибочной, Windows positive case №447 не засчитывается для текущей версии, а
-  шаг вновь открыт до отдельной авторизованной административной установки и сверки
-  manifest/checksum.
+  `Cargo.toml` также содержит `version = "0.1.6"`. Поэтому Windows positive case №447
+  не засчитывается для текущей версии. По прямому разрешению владельца Windows binary
+  был пересобран из чистого checkout `bf688064`, `cargo test --locked --all-features`
+  прошёл, после чего заменён только
+  `F:/1C/Projects/RT_VT/gitflic-runner/tools/v8-ci.exe`. Установленный файл и внешний
+  manifest теперь совпадают: `v8-ci 0.1.6`, SHA-256
+  `6c1724731c154e23c2d4cd415e64f68bf48ff7bb309af4239466251263d4f2c7`.
 
-  Подготовлен только источник для такой установки, без изменения runner-а: локальный
-  portable archive `target/github-artifacts/32954060182/v8-ci-x86_64-pc-windows-msvc/
-  v8-ci-x86_64-pc-windows-msvc.zip` содержит единственный `v8-ci.exe`; его companion
-  checksum — `e5541bfb887f070de3d477c1686c5983288b031b47ffdfcdff44003420ddfffd`.
-  До прямого разрешения владельца archive не распаковывается в runner tool root и
-  внешний manifest не изменяется.
+  Ранее найденный archive `target/github-artifacts/32954060182/...zip` не использован:
+  его executable не поддерживал `--version` и не соответствовал контракту `0.1.6`.
+  Этот факт зафиксирован как отклонённый источник, а не как release evidence.
 
 - [x] **Шаг 3: Проверить доступность внешних зависимостей**
 
