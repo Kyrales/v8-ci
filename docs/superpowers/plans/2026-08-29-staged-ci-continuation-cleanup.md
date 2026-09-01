@@ -38,7 +38,9 @@
 Завершено и зафиксировано:
 
 - Tasks 1–12: core continuation, bounded handoff, durable state, release/notify и cleanup реализованы; два раунда `gpt-5.6-sol` high review проведены, подтверждённые замечания исправлены.
-- Task 13: документация CLI/config обновлена. Changelog и версия намеренно не изменялись: разрешения владельца на выпуск версии нет.
+- Task 13: документация CLI/config обновлена. После того как владелец самостоятельно
+  увеличил версию, Changelog для `0.1.6` подготовлен по проектному skill и зафиксирован
+  локальным commit `fd7a6ed`; tag/GitHub Release и публикация версии не выполнялись.
 - Task 14, Linux: SPPR переведён на отдельные `v8_ci -> report_publish -> [release] -> notify_send -> cleanup`; continuation jobs работают с `GIT_STRATEGY: none`, shell-оркестраторы удалены из исполняемого пути, policy и trusted binary установлены. Нормализованный GitFlic context формируется самим `v8-ci` из predefined variables вместо первоначально запланированного inline JSON.
 - Task 15, применимая локальная матрица: Windows `fmt`, `clippy` и полный `cargo test --all-targets` проходят; segmented/replay/handoff/security E2E входят в этот прогон. EDT-MCP проверка исключена по прямому указанию владельца.
 - Live pipeline 378: `v8_ci` зелёный; живые heartbeat-логи и успешный handoff подтверждены. В live-run найдены два отдельных дефекта downstream и покрыты RED/GREEN regression tests: служебные test artifacts попадали в Allure input, а file cleanup зависел от уже удалённого checkout.
@@ -87,11 +89,13 @@
   `05a67c53-3e95-4118-bedd-bba80fd42fec` и
   `ddf367bf-277a-4d17-b414-5ea106ba8252`: одинаковый исходный seed, успешные
   prepare/tests/report/CF/ZIP/cleanup и отсутствие оставшихся database payloads.
+- Task 15 Step 6 закрыт isolated server acceptance: owner/competitor reservation,
+  прямой export CF и crash recovery для `intent`, `denied`, `quiesced`, `exported`
+  подтверждены; sessions восстановлены, leases/resources освобождены, acceptance Ref и
+  специальный binary удалены, production Ref/binary не затронуты.
 
 Осталось:
 
-- выполнить полную server-profile reservation/barrier acceptance с конкурентом,
-  экспортом CF и real-environment crash-injection;
 - завершить полную live Linux/Windows failure matrix и release/tag evidence, после чего
   удалить legacy release publisher;
 - выполнить финальный requirement-by-requirement audit; checkbox ниже не отмечаются без
@@ -1252,9 +1256,13 @@ State same-runner requirement, no database in artifacts, one-time generations, l
 
 Document no-follow/reparse validation, bounded export roots, secret refs instead of secret values, trusted binary/runner identity and API-only release.
 
-- [ ] **Step 4: Update changelog only when version authorization exists**
+- [x] **Step 4: Update changelog only when version authorization exists**
 
 If the user separately authorizes documenting `0.1.6`, add a Russian section grouped by staged CI, prepared release and cleanup. Otherwise leave `CHANGELOG.md` unchanged and keep this checkbox open.
+
+Evidence: владелец увеличил версию, после чего Changelog подготовлен по
+`.agents/skills/maintaining-changelog/SKILL.md` и зафиксирован локальным commit `fd7a6ed`.
+Это не являлось и не является разрешением на tag/GitHub Release или публикацию artifacts.
 
 - [x] **Step 5: Verify docs against actual CLI/config serialization**
 
@@ -1417,7 +1425,7 @@ In each run `v8.prepare`, YAxUnit (140 passed, 4 skipped), VA (111/111),
 CF files of 86,728,143 and 86,720,869 bytes and their corresponding `.cf.zip` archives;
 after cleanup both have `database_payloads=[]` and `cleanup.remaining=[]`.
 
-- [ ] **Step 6: Perform server-profile reservation/barrier acceptance**
+- [x] **Step 6: Perform server-profile reservation/barrier acceptance**
 
 Verify one pipeline owns `sppr_ci_prepare`, a competitor cannot mutate it, CF is exported
 from that Ref, sessions are allowed after success/error/cancel and cleanup releases leases
@@ -1431,9 +1439,16 @@ with 4 skipped, VA 111/111 and final cleanup with `remaining=[]`), and
 its persisted states contain neither `v8.make.cf` nor explicit `v8.cleanup`, so it does not
 prove CF export from `sppr_ci_prepare`. It also did not run a real competing owner or inject
 crashes at the persisted deny/terminate/export/allow phases. Fresh 2026-08-31 regression
-evidence passes (`server_provider` 14/14, `reservation` 2/2, `continuation` 12/12), but the
-fake/test backend does not substitute for the required real-environment acceptance; the
-checkbox remains open until those live cases are executed.
+evidence passes (`server_provider` 14/14, `reservation` 2/2, `continuation` 12/12). Эти
+ограничения исторического run ниже закрыты отдельной real-environment acceptance.
+
+Completion evidence (2026-08-31): isolated real-environment acceptance выполнил owner
+`af5ef5c0-89e8-43c0-b72d-63172b90f75e`, реального конкурента и отдельные crash cases
+`intent`, `denied`, `quiesced`, `exported`. CF экспортирован прямо из acceptance Ref без
+промежуточного `.dt`; persisted barrier destination исправлен commit `1203771` и покрыт
+regression test. После каждого recovery `sessions-deny=off`, reservation/locks освобождены,
+`cleanup.remaining=[]`. Три acceptance Ref, специальный binary и control root удалены;
+production Ref/binary/manifest сохранены.
 
 ---
 

@@ -433,6 +433,14 @@ Cases выполняются последовательно; следующий 
   `sppr-5f8fe63c7468.cf.zip`. Его нельзя засчитывать вместо exact identity pipeline 397
   и нельзя изменять или удалять в рамках проверки.
 
+  Дополнительная read-only проверка восстановила durable run pipeline 397 на runner-е:
+  exact commit `033faafb072a48d20b4dbc0dcd5d009bec8cdde3`, published Release ID
+  `dd6d4cda-ba5f-4701-9bf4-3c1fdbf3abf0`, archive `sppr-snapshot.cf.zip` размером
+  86 730 019 байт и SHA-256
+  `1a9381b7fef81cdf615d81523f7135aa52a45e13abfc438c1ac3c965bee2f2e9`.
+  Однако удалённый GitFlic Release уже не позволяет API-проверкой подтвердить его
+  `preRelease=true`; шаг остаётся открытым до свежего branch publication lifecycle.
+
 - [x] **Шаг 2: Получить разрешение на полный lifecycle временного Git tag**
 
   В разрешении указать SPPR repository, exact commit, имя тега, `git push` тега,
@@ -484,6 +492,14 @@ Cases выполняются последовательно; следующий 
   Success должен содержать согласованный русский текст, иконку, counts/durations и имя/
   размер архива без SHA-256 и release URL. Infra/cancel должны создавать только
   diagnostic message и не выполнять Allure/release mutation.
+
+  Success подтверждён live pipeline 405 (`report_publish`/`notify_send=SUCCESS`) и
+  подтверждением владельца о получении сообщений. Свежие targeted tests 2026-09-01
+  подтверждают русский шаблон, diagnostic-only transport и правило, что после
+  infra/cancel разрешены только `notify.send` и cleanup, а Allure/Release запрещены.
+  Checkbox остаётся открытым: live cancel/infra pipelines 421–423 из-за ограничения
+  GitFlic routing не довели continuation до `notify.send`, поэтому фактическая доставка
+  diagnostic message для обоих исходов ещё не доказана.
 
 - [x] **Шаг 6: Удалить только временные acceptance tag/release**
 
