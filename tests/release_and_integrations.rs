@@ -722,7 +722,7 @@ async fn gitflic_branch_release_uses_official_api_and_reconciles_exact_attachmen
         ),
         (
             "200 OK",
-            b"{\"_embedded\":{\"releaseTagModelList\":[]},\"page\":{\"size\":100,\"totalElements\":0,\"totalPages\":0,\"number\":0}}".to_vec(),
+            b"{\"page\":{\"size\":10,\"totalElements\":0,\"totalPages\":0,\"number\":0}}".to_vec(),
         ),
         (
             "200 OK",
