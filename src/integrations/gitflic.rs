@@ -688,6 +688,10 @@ struct RemoteReleasePage {
 
 fn parse_release_page(body: &[u8]) -> Result<RemoteReleasePage, IntegrationError> {
     let value: serde_json::Value = serde_json::from_slice(body)?;
+    let total_elements = value
+        .get("page")
+        .and_then(|page| page.get("totalElements"))
+        .and_then(serde_json::Value::as_u64);
     let total_pages = value
         .get("page")
         .and_then(|page| page.get("totalPages"))
@@ -713,6 +717,7 @@ fn parse_release_page(body: &[u8]) -> Result<RemoteReleasePage, IntegrationError
                     .and_then(serde_json::Value::as_array)
                     .cloned()
             })
+            .or_else(|| (total_elements == Some(0)).then(Vec::new))
             .ok_or(IntegrationError::InvalidResponse(
                 "invalid GitFlic release list",
             ))?
