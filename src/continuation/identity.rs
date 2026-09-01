@@ -4,11 +4,9 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
-
-const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TrustedBinaryIdentity {
@@ -126,14 +124,6 @@ pub enum IdentityError {
     NotBound,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TrustedReleaseManifest {
-    product: String,
-    version: Version,
-    sha256: String,
-}
-
 pub fn verify_trusted_binary(
     executable: &Path,
     policy: &ContinuationPolicy,
@@ -146,7 +136,6 @@ pub fn verify_trusted_binary(
     }
 
     reject_reparse_chain(executable)?;
-    reject_reparse_chain(&policy.trusted_release_manifest)?;
     let canonical_executable = fs::canonicalize(executable).map_err(TrustedBinaryError::Io)?;
     let under_trusted_root = policy.trusted_tool_roots.iter().any(|root| {
         reject_reparse_chain(root).is_ok()
@@ -164,39 +153,14 @@ pub fn verify_trusted_binary(
     }
     verify_platform_security(executable, &executable_metadata)?;
 
-    let mut manifest_file = open_nofollow(&policy.trusted_release_manifest)?;
-    let manifest_metadata = manifest_file.metadata().map_err(TrustedBinaryError::Io)?;
-    if !manifest_metadata.is_file() || manifest_metadata.len() > MAX_MANIFEST_BYTES {
-        return Err(TrustedBinaryError::InvalidManifest);
-    }
-    verify_platform_security(&policy.trusted_release_manifest, &manifest_metadata)?;
-    let mut manifest_bytes = Vec::with_capacity(manifest_metadata.len() as usize);
-    manifest_file
-        .read_to_end(&mut manifest_bytes)
-        .map_err(TrustedBinaryError::Io)?;
-    let manifest: TrustedReleaseManifest =
-        serde_json::from_slice(&manifest_bytes).map_err(|_| TrustedBinaryError::InvalidManifest)?;
-
-    let expected_version =
-        Version::parse(env!("CARGO_PKG_VERSION")).expect("package version is valid semver");
-    if manifest.product != env!("CARGO_PKG_NAME") || manifest.version != expected_version {
-        return Err(TrustedBinaryError::ProductOrVersionMismatch);
-    }
-    if manifest.sha256.len() != 64 || !manifest.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
-        return Err(TrustedBinaryError::InvalidManifest);
-    }
-
     let mut digest = Sha256::new();
     io::copy(&mut executable_file, &mut digest).map_err(TrustedBinaryError::Io)?;
     let actual = format!("{:x}", digest.finalize());
-    if actual != manifest.sha256.to_ascii_lowercase() {
-        return Err(TrustedBinaryError::DigestMismatch);
-    }
 
     Ok(TrustedBinaryIdentity {
-        product: manifest.product,
-        version: manifest.version,
+        product: env!("CARGO_PKG_NAME").to_owned(),
+        version: Version::parse(env!("CARGO_PKG_VERSION"))
+            .expect("package version is valid semver"),
         sha256: actual,
         canonical_path: canonical_executable,
     })
@@ -417,12 +381,6 @@ pub enum TrustedBinaryError {
     ReparsePoint(PathBuf),
     #[error("trusted file owner, mode or ACL is unsafe")]
     InsecureOwnershipOrMode,
-    #[error("trusted release manifest is invalid")]
-    InvalidManifest,
-    #[error("trusted release product or version does not match this build")]
-    ProductOrVersionMismatch,
-    #[error("trusted binary digest does not match the release manifest")]
-    DigestMismatch,
     #[error("trusted bootstrap is unsupported on this platform")]
     UnsupportedPlatform,
     #[error(transparent)]

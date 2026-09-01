@@ -1610,27 +1610,15 @@ fn five_processes_continue_one_managed_run_without_checkout_or_repeating_steps()
         fs::create_dir_all(temp.path().join(directory)).unwrap();
     }
     let slash = |path: &std::path::Path| path.to_string_lossy().replace('\\', "/");
-    let manifest = temp.path().join("trusted-release.json");
-    fs::write(
-        &manifest,
-        serde_json::to_vec(&serde_json::json!({
-            "product": "v8-ci",
-            "version": env!("CARGO_PKG_VERSION"),
-            "sha256": format!("{:x}", Sha256::digest(fs::read(&binary).unwrap()))
-        }))
-        .unwrap(),
-    )
-    .unwrap();
     let policy = temp.path().join("policy.yaml");
     fs::write(
         &policy,
         format!(
-            "continuation:\n  managed_state_roots: {{ default: '{}' }}\n  ci_export_roots: ['{}']\n  durable_lock_root: '{}'\n  runner_instance_id: test-runner\n  process_lease: 30s\n  max_handoff_bytes: 1048576\n  max_handoff_files: 64\n  max_handoff_file_bytes: 524288\n  trusted_tool_roots: ['{}']\n  trusted_release_manifest: '{}'\n",
+            "continuation:\n  managed_state_roots: {{ default: '{}' }}\n  ci_export_roots: ['{}']\n  durable_lock_root: '{}'\n  runner_instance_id: test-runner\n  process_lease: 30s\n  max_handoff_bytes: 1048576\n  max_handoff_files: 64\n  max_handoff_file_bytes: 524288\n  trusted_tool_roots: ['{}']\n",
             slash(&temp.path().join("state")),
             slash(&temp.path().join("exports")),
             slash(&temp.path().join("locks")),
             slash(binary.parent().unwrap()),
-            slash(&manifest),
         ),
     )
     .unwrap();

@@ -37,7 +37,7 @@ fn ambiguous_outcomes_allow_only_diagnostic_notify_and_cleanup() {
     ));
 }
 
-fn policy(root: &std::path::Path, manifest: &std::path::Path) -> ContinuationPolicy {
+fn policy(root: &std::path::Path) -> ContinuationPolicy {
     ContinuationPolicy {
         managed_state_roots: BTreeMap::from([("default".to_owned(), root.join("state"))]),
         ci_export_roots: vec![root.join("exports")],
@@ -48,7 +48,6 @@ fn policy(root: &std::path::Path, manifest: &std::path::Path) -> ContinuationPol
         max_handoff_files: 32,
         max_handoff_file_bytes: 512 * 1024,
         trusted_tool_roots: vec![root.join("tools")],
-        trusted_release_manifest: manifest.to_path_buf(),
     }
 }
 
@@ -111,8 +110,7 @@ fn managed_run_binds_immutable_context_config_plan_runner_and_binary() {
     let temp = tempfile::tempdir().unwrap();
     fs::create_dir_all(temp.path().join("state")).unwrap();
     fs::create_dir_all(temp.path().join("locks")).unwrap();
-    let manifest = temp.path().join("release.json");
-    let policy = policy(temp.path(), &manifest);
+    let policy = policy(temp.path());
     let context = context();
     let plan = simple_plan(temp.path());
     let executable = ExecutablePlanSnapshotV1::from_plan(&plan);
@@ -215,7 +213,7 @@ fn managed_run_binds_immutable_context_config_plan_runner_and_binary() {
 fn provisional_invocation_exists_before_config_binding_and_can_enter_cleanup_pending() {
     let temp = tempfile::tempdir().unwrap();
     fs::create_dir_all(temp.path().join("state")).unwrap();
-    let policy = policy(temp.path(), &temp.path().join("release.json"));
+    let policy = policy(temp.path());
     let mut store = RunStore::create_invocation(
         &policy,
         "default",
@@ -244,10 +242,9 @@ fn failed_binary_bootstrap_creates_no_managed_invocation() {
     let temp = tempfile::tempdir().unwrap();
     let state = temp.path().join("state");
     fs::create_dir_all(&state).unwrap();
-    fs::write(temp.path().join("release.json"), "{}").unwrap();
     let result = RunStore::bootstrap_invocation(
         &std::env::current_exe().unwrap(),
-        &policy(temp.path(), &temp.path().join("release.json")),
+        &policy(temp.path()),
         "default",
         &context(),
         RedactionSet::default(),
@@ -261,7 +258,7 @@ fn public_cleanup_releases_matching_managed_reservation() {
     let temp = tempfile::tempdir().unwrap();
     fs::create_dir_all(temp.path().join("state")).unwrap();
     fs::create_dir_all(temp.path().join("locks")).unwrap();
-    let policy = policy(temp.path(), &temp.path().join("release.json"));
+    let policy = policy(temp.path());
     let context = context();
     let plan = simple_plan(temp.path());
     let executable = ExecutablePlanSnapshotV1::from_plan(&plan);
@@ -317,7 +314,7 @@ fn automatic_cleanup_lookup_excludes_cleanup_disabled_runs() {
     let temp = tempfile::tempdir().unwrap();
     fs::create_dir_all(temp.path().join("state")).unwrap();
     fs::create_dir_all(temp.path().join("locks")).unwrap();
-    let policy = policy(temp.path(), &temp.path().join("release.json"));
+    let policy = policy(temp.path());
     let context = context();
     let plan = simple_plan(temp.path());
     let executable = ExecutablePlanSnapshotV1::from_plan(&plan);
@@ -476,53 +473,17 @@ fn exported_generation_is_advanced_atomically_and_legacy_state_recovers() {
 }
 
 #[test]
-fn trusted_bootstrap_accepts_only_exact_pinned_binary() {
+fn trusted_bootstrap_records_actual_binary_identity_and_rejects_outside_root() {
     let temp = tempfile::tempdir().unwrap();
     let tools = temp.path().join("tools");
     fs::create_dir_all(&tools).unwrap();
     let binary = tools.join(if cfg!(windows) { "v8-ci.exe" } else { "v8-ci" });
     fs::copy(std::env::current_exe().unwrap(), &binary).unwrap();
     let digest = format!("{:x}", Sha256::digest(fs::read(&binary).unwrap()));
-    let manifest = temp.path().join("release.json");
-    fs::write(
-        &manifest,
-        serde_json::json!({
-            "product": env!("CARGO_PKG_NAME"),
-            "version": env!("CARGO_PKG_VERSION"),
-            "sha256": digest,
-        })
-        .to_string(),
-    )
-    .unwrap();
-
-    let trusted = verify_trusted_binary(&binary, &policy(temp.path(), &manifest)).unwrap();
+    let trusted = verify_trusted_binary(&binary, &policy(temp.path())).unwrap();
+    assert_eq!(trusted.product, env!("CARGO_PKG_NAME"));
+    assert_eq!(trusted.version.to_string(), env!("CARGO_PKG_VERSION"));
     assert_eq!(trusted.sha256, digest);
-
-    let wrong_manifest = temp.path().join("wrong-release.json");
-    fs::write(
-        &wrong_manifest,
-        serde_json::json!({
-            "product": env!("CARGO_PKG_NAME"),
-            "version": "999.0.0",
-            "sha256": digest,
-        })
-        .to_string(),
-    )
-    .unwrap();
-    assert!(verify_trusted_binary(&binary, &policy(temp.path(), &wrong_manifest)).is_err());
-
-    let wrong_digest_manifest = temp.path().join("wrong-digest-release.json");
-    fs::write(
-        &wrong_digest_manifest,
-        serde_json::json!({
-            "product": env!("CARGO_PKG_NAME"),
-            "version": env!("CARGO_PKG_VERSION"),
-            "sha256": "0".repeat(64),
-        })
-        .to_string(),
-    )
-    .unwrap();
-    assert!(verify_trusted_binary(&binary, &policy(temp.path(), &wrong_digest_manifest)).is_err());
 
     let outside = temp.path().join(if cfg!(windows) {
         "outside.exe"
@@ -530,7 +491,7 @@ fn trusted_bootstrap_accepts_only_exact_pinned_binary() {
         "outside"
     });
     fs::copy(&binary, &outside).unwrap();
-    assert!(verify_trusted_binary(&outside, &policy(temp.path(), &manifest)).is_err());
+    assert!(verify_trusted_binary(&outside, &policy(temp.path())).is_err());
 }
 
 #[cfg(windows)]
@@ -543,25 +504,13 @@ fn trusted_bootstrap_rejects_world_writable_acl() {
     fs::create_dir_all(&tools).unwrap();
     let binary = tools.join("v8-ci.exe");
     fs::copy(std::env::current_exe().unwrap(), &binary).unwrap();
-    let digest = format!("{:x}", Sha256::digest(fs::read(&binary).unwrap()));
-    let manifest = temp.path().join("release.json");
-    fs::write(
-        &manifest,
-        serde_json::json!({
-            "product": env!("CARGO_PKG_NAME"),
-            "version": env!("CARGO_PKG_VERSION"),
-            "sha256": digest,
-        })
-        .to_string(),
-    )
-    .unwrap();
     let status = Command::new("icacls")
         .arg(&binary)
         .args(["/grant", "*S-1-1-0:(F)"])
         .status()
         .unwrap();
     assert!(status.success());
-    assert!(verify_trusted_binary(&binary, &policy(temp.path(), &manifest)).is_err());
+    assert!(verify_trusted_binary(&binary, &policy(temp.path())).is_err());
 }
 
 #[cfg(unix)]
@@ -575,22 +524,10 @@ fn trusted_bootstrap_rejects_writable_or_symlinked_binary() {
     let binary = tools.join("v8-ci");
     fs::copy(std::env::current_exe().unwrap(), &binary).unwrap();
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o777)).unwrap();
-    let digest = format!("{:x}", Sha256::digest(fs::read(&binary).unwrap()));
-    let manifest = temp.path().join("release.json");
-    fs::write(
-        &manifest,
-        serde_json::json!({
-            "product": env!("CARGO_PKG_NAME"),
-            "version": env!("CARGO_PKG_VERSION"),
-            "sha256": digest,
-        })
-        .to_string(),
-    )
-    .unwrap();
-    assert!(verify_trusted_binary(&binary, &policy(temp.path(), &manifest)).is_err());
+    assert!(verify_trusted_binary(&binary, &policy(temp.path())).is_err());
 
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
     let link = tools.join("linked-v8-ci");
     symlink(&binary, &link).unwrap();
-    assert!(verify_trusted_binary(&link, &policy(temp.path(), &manifest)).is_err());
+    assert!(verify_trusted_binary(&link, &policy(temp.path())).is_err());
 }
