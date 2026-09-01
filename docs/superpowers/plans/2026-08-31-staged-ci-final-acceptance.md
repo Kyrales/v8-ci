@@ -53,8 +53,10 @@ GitFlic CI/API, Bash, PowerShell, Telegram и Allure.
 - Task 15 Step 5 закрыт двумя чистыми file-run
   `05a67c53-3e95-4118-bedd-bba80fd42fec` и
   `ddf367bf-277a-4d17-b414-5ea106ba8252`.
-- Branch snapshot подтверждён pipeline 397: release содержит
-  `sppr-snapshot.cf.zip`; pipeline 400 подтвердил обычную зелёную Linux-цепочку.
+- Для pipeline 397 сохранено историческое runner-evidence о создании
+  `sppr-snapshot.cf.zip`, но текущий GitFlic API не подтверждает его exact Release
+  identity и `preRelease`; поэтому branch snapshot остаётся открытым. Pipeline 400
+  подтвердил обычную зелёную Linux-цепочку.
 - Task 17 выполнен, commit `51e97569` прошёл scoped review `PASS / ready-to-merge`.
 - Владелец 2026-08-31 подтвердил получение Telegram-сообщений в целевом чате.
 - Changelog `0.1.6` подготовлен локальным commit `fd7a6ed`; push не выполнялся.
@@ -635,9 +637,11 @@ Cases выполняются последовательно; следующий 
   На каждый finding — root cause, RED/GREEN test, минимальный fix, targeted tests и один
   scoped re-review. Если менялись runtime/YAML/policy, повторить затронутый live pipeline.
 
-- [x] **Шаг 6: Получить финальный verdict**
+- [ ] **Шаг 6: Получить финальный verdict**
 
-  Критерий: нет открытых Critical/Important; verdict `PASS / ready-to-merge`. Minor
+  Критерий: нет открытых Critical/Important; verdict `PASS / ready-to-merge`. Сейчас
+  verdict не выдан: Windows positive, storage faults, branch snapshot, retention,
+  live infra/cancel delivery и legacy cleanup остаются открытыми или blocked. Minor
   findings явно принять, исправить или записать как остаточный риск с владельцем.
 
 ---
