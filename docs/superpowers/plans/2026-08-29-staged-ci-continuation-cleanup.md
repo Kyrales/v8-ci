@@ -1490,12 +1490,18 @@ upload/download failure, malformed `needs` and missing workspace. For every case
 cleanup finds the exact run or fails closed, and final GitFlic status matches cumulative
 native outcome plus the documented SPPR test-only `1 -> 0` mapping.
 
-- [ ] **Step 5: Remove legacy release publisher only after live API-only evidence**
+- [x] **Step 5: Remove legacy release publisher only after live API-only evidence**
 
 After checkout-free release continuation proves exact tag/commit/attachment and no Git
 command, delete `tools/ci/run-v8-ci-release.sh`,
 `tools/ci/publish-snapshot-release.sh` and tests used only by them. Rerun all SPPR contract
 tests and the complete v8-ci verification matrix.
+
+Evidence (2026-09-01): branch pipeline 438 proved native `release.publish` with exact
+branch Release/attachment identity and retention; tag pipeline 433 proved checkout-free
+publication. Legacy wrappers, archive helper, related tests and live wrapper were removed
+in SPPR commits `0564a13b` and `3ec2ee0e`; post-delete SPPR contracts passed. The full
+v8-ci matrix also passed on Windows.
 
 - [x] **Step 6: Request independent final review round 2 from `gpt-5.6-sol` high**
 
