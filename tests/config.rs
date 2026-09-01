@@ -496,7 +496,6 @@ fn continuation_policy_is_disabled_by_default_and_rejects_unbounded_layout() {
         max_handoff_files: 0,
         max_handoff_file_bytes: 0,
         trusted_tool_roots: Vec::new(),
-        trusted_release_manifest: PathBuf::new(),
     };
     assert!(invalid.validate().is_err());
 }

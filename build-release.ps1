@@ -64,7 +64,7 @@ foreach ($binary in Get-ChildItem -LiteralPath $releaseRoot -Recurse -File -Filt
     "$hash  $($binary.Name)" | Set-Content -LiteralPath "$($binary.FullName).sha256" -Encoding ascii
 }
 
-$staging = Join-Path ([IO.Path]::GetTempPath()) ("v8-ci-release-" + [guid]::NewGuid().ToString('N'))
+$staging = Join-Path ([IO.Path]::GetTempPath()) ("v8-ci-package-" + [guid]::NewGuid().ToString('N'))
 try {
     New-Item -ItemType Directory -Path $staging | Out-Null
     Copy-Item (Join-Path $repo 'README.md'), (Join-Path $repo 'CHANGELOG.md'), (Join-Path $repo 'assets'), $windowsDir, $linuxDir -Destination $staging -Recurse

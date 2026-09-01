@@ -38,7 +38,6 @@ fn policy(root: &Path) -> ContinuationPolicy {
         max_handoff_files: 32,
         max_handoff_file_bytes: 512 * 1024,
         trusted_tool_roots: vec![root.join("tools")],
-        trusted_release_manifest: root.join("release.json"),
     }
 }
 

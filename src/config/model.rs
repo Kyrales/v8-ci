@@ -782,7 +782,6 @@ pub struct ContinuationPolicy {
     pub max_handoff_files: u32,
     pub max_handoff_file_bytes: u64,
     pub trusted_tool_roots: Vec<PathBuf>,
-    pub trusted_release_manifest: PathBuf,
 }
 
 impl ContinuationPolicy {
@@ -800,7 +799,6 @@ impl ContinuationPolicy {
             max_handoff_files: 0,
             max_handoff_file_bytes: 0,
             trusted_tool_roots: Vec::new(),
-            trusted_release_manifest: PathBuf::new(),
         }
     }
 
@@ -824,8 +822,7 @@ impl ContinuationPolicy {
                 .trusted_tool_roots
                 .iter()
                 .all(|root| root.is_absolute())
-            && self.durable_lock_root.is_absolute()
-            && self.trusted_release_manifest.is_absolute();
+            && self.durable_lock_root.is_absolute();
         if self.managed_state_roots.is_empty()
             || self.ci_export_roots.is_empty()
             || self.trusted_tool_roots.is_empty()

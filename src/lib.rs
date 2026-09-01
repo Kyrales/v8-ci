@@ -325,10 +325,6 @@ fn load_policy(path: Option<&std::path::Path>) -> Result<HostPolicy, AppError> {
                             .into_iter()
                             .map(|root| resolve_policy_path(base, root))
                             .collect(),
-                        trusted_release_manifest: resolve_policy_path(
-                            base,
-                            raw.trusted_release_manifest,
-                        ),
                     };
                     policy
                         .validate()
@@ -391,7 +387,6 @@ struct RawContinuationPolicy {
     max_handoff_files: u32,
     max_handoff_file_bytes: u64,
     trusted_tool_roots: Vec<std::path::PathBuf>,
-    trusted_release_manifest: std::path::PathBuf,
 }
 
 fn resolve_policy_path(base: &std::path::Path, path: std::path::PathBuf) -> std::path::PathBuf {
@@ -1528,7 +1523,7 @@ mod tests {
         let path = temp.path().join("host-policy.yaml");
         std::fs::write(
             &path,
-            "continuation:\n  managed_state_roots: { primary: state }\n  ci_export_roots: [exports]\n  durable_lock_root: locks\n  runner_instance_id: runner-1\n  process_lease: 30s\n  max_handoff_bytes: 1048576\n  max_handoff_files: 32\n  max_handoff_file_bytes: 524288\n  trusted_tool_roots: [tools]\n  trusted_release_manifest: release.json\n",
+            "continuation:\n  managed_state_roots: { primary: state }\n  ci_export_roots: [exports]\n  durable_lock_root: locks\n  runner_instance_id: runner-1\n  process_lease: 30s\n  max_handoff_bytes: 1048576\n  max_handoff_files: 32\n  max_handoff_file_bytes: 524288\n  trusted_tool_roots: [tools]\n",
         )
         .expect("write policy");
 
@@ -1537,10 +1532,6 @@ mod tests {
         assert_eq!(
             loaded.continuation().managed_state_roots["primary"],
             temp.path().join("state")
-        );
-        assert_eq!(
-            loaded.continuation().trusted_release_manifest,
-            temp.path().join("release.json")
         );
     }
 
