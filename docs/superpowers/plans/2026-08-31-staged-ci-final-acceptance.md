@@ -64,9 +64,11 @@ GitFlic CI/API, Bash, PowerShell, Telegram и Allure.
 
 ## Текущий итог выполнения
 
-По состоянию на 2026-09-01 все подтверждённые изменения и проверки отмечены `[x]`.
-Открыты только следующие пункты:
+По состоянию на 2026-09-01 все подтверждённые изменения и проверки отмечены `[x]`,
+кроме следующих пунктов:
 
+- **Задача 1, шаг 2** — административная установка и сверка trusted Windows binary
+  `v8-ci 0.1.6`; фактический runner всё ещё использует `0.1.5`;
 - **Задача 4, шаг 2** — реальный Windows positive pipeline;
 - **Задача 4, шаг 7** — storage upload/download faults: `BLOCKED / NOT RUN`, так как
   на runner-е нет изолированного административного fault harness;
@@ -76,9 +78,10 @@ GitFlic CI/API, Bash, PowerShell, Telegram и Allure.
   которые выполняются только после устранения или явного принятия перечисленных
   ограничений.
 
-Успешный branch/tag lifecycle (pipelines 438 и 433), legacy cleanup, полная Windows
-verification matrix и повторное ревью Sol High уже зафиксированы ниже в соответствующих
-разделах и не должны запускаться повторно без отдельной причины.
+Успешный branch/tag lifecycle (pipelines 438 и 433), legacy cleanup и повторное ревью
+Sol High уже зафиксированы ниже в соответствующих разделах и не должны запускаться
+повторно без отдельной причины. Windows verification matrix сама по себе не заменяет
+live-приёмку на актуальном административно установленном binary.
 
 ---
 
@@ -102,11 +105,21 @@ verification matrix и повторное ревью Sol High уже зафик�
   `git rev-parse @{upstream}` отдельно в `v8-ci` и SPPR. Не смешивать локальный
   changelog commit с SPPR acceptance commits.
 
-- [x] **Шаг 2: Проверить trusted binaries без установки новой версии**
+- [ ] **Шаг 2: Проверить trusted binaries без установки новой версии**
 
   Получить `v8-ci --version`, SHA-256 executable и SHA-256 из внешнего manifest на
   Linux/Windows runner. Ожидается точное совпадение executable и manifest; несовпадение
   останавливает план до исправления административной установки.
+
+  Повторная read-only сверка 01.09.2026 выявила несоответствие целевой версии:
+  Windows runner по пути `F:/1C/Projects/RT_VT/gitflic-runner/tools/v8-ci.exe` сообщает
+  `v8-ci 0.1.5`, SHA-256
+  `1ad9b7fb3b11c48bd2a950e4bf6bc9e798bad32f2f346e7f0ea4734fbf6671b4`. Это совпадает
+  со старым manifest `0.1.5`, но не с требуемым спецификацией portable `v0.1.6`; текущий
+  `Cargo.toml` также содержит `version = "0.1.6"`. Поэтому прежняя отметка checkbox
+  была ошибочной, Windows positive case №447 не засчитывается для текущей версии, а
+  шаг вновь открыт до отдельной авторизованной административной установки и сверки
+  manifest/checksum.
 
 - [x] **Шаг 3: Проверить доступность внешних зависимостей**
 
