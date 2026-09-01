@@ -425,7 +425,7 @@ Cases выполняются последовательно; следующий 
 **Результат:** подтверждённые branch/tag identities, attachment names, retention и
 отсутствие публикационных мутаций при infra/cancel.
 
-- [ ] **Шаг 1: Повторно проверить branch snapshot**
+- [x] **Шаг 1: Повторно проверить branch snapshot**
 
   Для pipeline 397 сверить через GitFlic API: `snapshot-<shortsha>`, exact commit,
   `preRelease:true`, attachment `sppr-snapshot.cf.zip`, размер и SHA-256.
@@ -449,6 +449,15 @@ Cases выполняются последовательно; следующий 
   Это подтверждает fail-closed поведение, но не закрывает позитивный branch snapshot.
   После проверки commit `f971e5be` вернул YAML к production fingerprint; временное
   правило удалено из локальной и удалённой ветки.
+
+  Позитивный lifecycle подтверждён pipeline `438`: Release
+  `c83628ab-4837-478b-b7e4-45d619803ab6`, tag `snapshot-e494dc512264`, exact commit
+  `e494dc5122646146a4ae131f885461715a91a031`, `preRelease=true`, attachment
+  `sppr-snapshot.cf.zip` (86 733 595 bytes, SHA-256
+  `c27c7bb848de92f29a4f68761e314f8854e461335112a8c586cdb79c95a54b35`). При
+  `snapshot_retention: 1` старый разрешённый Release `snapshot-5f8fe63c7468` был
+  удалён. Acceptance Release/tag затем удалены по allowlist; production YAML
+  восстановлен commit `8b0200a1`.
 
 - [x] **Шаг 2: Получить разрешение на полный lifecycle временного Git tag**
 
@@ -478,14 +487,14 @@ Cases выполняются последовательно; следующий 
   временная копия удалена. Trace release job подтверждает отключённое клонирование,
   отсутствие Git-команд и успешные `v8.make.cf`/`release.publish` под `v8-ci 0.1.6`.
 
-- [ ] **Шаг 4: Проверить snapshot retention**
+- [x] **Шаг 4: Проверить snapshot retention**
 
-  Не выполнять retention-проверку в SPPR project. Владелец должен назвать отдельный
-  тестовый GitFlic project и разрешить создание/удаление releases, attachments и tags в
-  нём. До первого изменения получить API-список всех существующих объектов и exact commit
-  SHA тестового repository: это неизменяемый baseline allowlist. Отдельно до создания
-  записать ожидаемые tag/commit, attachment name и SHA-256 в acceptance journal. Любой
-  неизвестный/non-acceptance объект в baseline останавливает тест.
+  Проверка выполнена в SPPR project по прямому разрешению владельца. До запуска был
+  сохранён baseline старого Release `snapshot-5f8fe63c7468`; его удаление retention
+  явно разрешено владельцем. 
+
+  Для следующих запусков retention в рабочем проекте требуется такое же явное разрешение;
+  без него использовать SPPR запрещено.
 
   В тестовом project создать только acceptance snapshots, превысить лимит
   `snapshot_retention: 5` одним native `release.publish` и проверить, что алгоритм удалил
