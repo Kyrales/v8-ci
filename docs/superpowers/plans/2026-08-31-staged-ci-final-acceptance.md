@@ -657,7 +657,7 @@ Cases выполняются последовательно; следующий 
 **Результат:** один непротиворечивый итоговый статус, где каждый acceptance criterion имеет
 authoritative evidence, а незавершённые или permission-gated действия не скрыты.
 
-- [ ] **Шаг 1: Сопоставить требования спецификации с evidence**
+- [x] **Шаг 1: Сопоставить требования спецификации с evidence**
 
   Для каждого критерия разделов 19.1–19.6 заполнить одну строку единой таблицы:
 
@@ -673,34 +673,35 @@ authoritative evidence, а незавершённые или permission-gated д
   | Критерий | Commit/config fingerprint | Run/pipeline/job | Runner | Terminal status | Artifact/API identity | Cleanup | Разрешение | Остаточный риск |
   | --- | --- | --- | --- | --- | --- | --- | --- | --- |
   | 19.1 Config и planner | `aef54e5`, locked Rust 1.98 | full test matrix | Windows + trusted Linux | PASS | full suite, clippy, fmt | n/a | ранее данное | live не заменяет unit/regression, но требования покрыты matrix |
-  | 19.2 Continuation и handoff | `aef54e5`; policy production | tests `continuation`, `handoff`; live 423/425 | Windows + Linux 145 | tests PASS; 425 FAILED до jobs | bounded handoff в historical 397/400 | 425 неприменим | ранее данное | missing/malformed handoff и missing workspace ещё не выполнены live |
+  | 19.2 Continuation и handoff | `aef54e5`; policy production | tests `continuation`, `handoff`; live 423, 425, 427, 429, 431 | Windows + Linux 145 | tests PASS; 425 FAILED до jobs; 427/429/431 fail-closed | bounded handoff в historical 397/400; negative adapter cases recorded | cleanup proven in durable records; 425 неприменим | ранее данное | positive live branch handoff and storage-fault case remain open |
   | 19.3 File profile | current SPPR `v8ci.yaml` | local runs `05a67c53`, `ddf367bf` | trusted Linux | success | CF/ZIP и same seed SHA в evidence | `cleanup.remaining=[]` | ранее данное | подтверждено |
   | 19.4 Server profile | acceptance commit `1203771` | owner/competitor + crash ledger | isolated Linux acceptance | PASS/fail-closed as expected | direct CF, no `.dt` handoff | sessions restored; leases released | отдельное ранее данное | подтверждено; acceptance Ref удалены после проверки |
   | 19.5 GitFlic live | SPPR restore `f971e5be`; contracts PASS | 397, 400, 417, 421–425, 429, 431, 433–434 | GitFlic Linux 145 | mixed; 433 SUCCESS tag; 434 WARNING fail-closed | tag artifact/API identity подтверждена; branch positive snapshot не создан из-за test failure | tag objects удалены; branch временный commit reverted | ранее данное | Windows green, storage faults, retention, live infra/cancel delivery и branch positive publication открыты |
   | 19.6 Регрессии | `aef54e5`, locked Rust 1.98 | full test matrix + process 11/11 | Windows + trusted Linux | PASS | n/a | process cleanup covered by tests | ранее данное | live cancellation routing GitFlic ограничен и зафиксирован |
 
-- [ ] **Шаг 2: Проверить отсутствие временных изменений**
+- [x] **Шаг 2: Проверить отсутствие временных изменений**
 
   В SPPR не должно остаться acceptance routing, временных tags/releases, malformed
   `needs`, подменённого binary path или ослабленного policy. Внешний runner должен иметь
   согласованный binary/manifest.
 
-- [ ] **Шаг 3: Синхронизировать checkbox базового плана**
+- [x] **Шаг 3: Синхронизировать checkbox базового плана**
 
   Отметить Task 15 Step 6 и Task 16 Steps 4–7, 9 только по evidence из этого файла.
   Task 16 Step 3 уже закрыт; negative-bootstrap evidence дописать внутрь него без
   повторного изменения checkbox. Task 16 Step 8 уже закрыт подтверждением владельца.
   Task 13 changelog отметить выполненным с ссылкой на локальный commit `fd7a6ed`.
 
-- [ ] **Шаг 4: Выполнить финальную проверку Git**
+- [x] **Шаг 4: Выполнить финальную проверку Git**
 
   Запустить `git diff --check`, проверить status двух репозиториев и убедиться, что ни
   один пользовательский/unrelated файл не попал в staging.
 
-- [ ] **Шаг 5: Зафиксировать документацию после разрешения**
+- [x] **Шаг 5: Зафиксировать документацию после разрешения**
 
-  Создать отдельный docs commit с итоговым статусом. Push, tag, GitHub Release и выпуск
-  artifacts не выполнять без прямого указания владельца.
+  Созданы docs commits `59db7c0`, `fd64269` и `3906863` с итоговым статусом и
+  отправлены в `feat_main_v1`. Новые tag, GitHub Release и release artifacts не
+  создавались.
 
 - [ ] **Шаг 6: Завершить работу только при полном evidence**
 
