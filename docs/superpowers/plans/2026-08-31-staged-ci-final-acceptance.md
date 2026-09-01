@@ -121,6 +121,13 @@ live-приёмку на актуальном административно у�
   шаг вновь открыт до отдельной авторизованной административной установки и сверки
   manifest/checksum.
 
+  Подготовлен только источник для такой установки, без изменения runner-а: локальный
+  portable archive `target/github-artifacts/32954060182/v8-ci-x86_64-pc-windows-msvc/
+  v8-ci-x86_64-pc-windows-msvc.zip` содержит единственный `v8-ci.exe`; его companion
+  checksum — `e5541bfb887f070de3d477c1686c5983288b031b47ffdfcdff44003420ddfffd`.
+  До прямого разрешения владельца archive не распаковывается в runner tool root и
+  внешний manifest не изменяется.
+
 - [x] **Шаг 3: Проверить доступность внешних зависимостей**
 
   Выполнить `validate --profile file` и `validate --profile server` текущим trusted
