@@ -441,6 +441,13 @@ Cases выполняются последовательно; следующий 
   Однако удалённый GitFlic Release уже не позволяет API-проверкой подтвердить его
   `preRelease=true`; шаг остаётся открытым до свежего branch publication lifecycle.
 
+  Свежая попытка branch lifecycle выполнена на временном commit `54abfa8a` (pipeline
+  `434`). Тесты завершились ошибкой, поэтому `v8.make.cf` и `release.publish` были
+  корректно пропущены по dependency, а Release `snapshot-54abfa8ae1f7` не создан.
+  Это подтверждает fail-closed поведение, но не закрывает позитивный branch snapshot.
+  После проверки commit `f971e5be` вернул YAML к production fingerprint; временное
+  правило удалено из локальной и удалённой ветки.
+
 - [x] **Шаг 2: Получить разрешение на полный lifecycle временного Git tag**
 
   В разрешении указать SPPR repository, exact commit, имя тега, `git push` тега,
@@ -665,7 +672,7 @@ authoritative evidence, а незавершённые или permission-gated д
   | 19.2 Continuation и handoff | `aef54e5`; policy production | tests `continuation`, `handoff`; live 423/425 | Windows + Linux 145 | tests PASS; 425 FAILED до jobs | bounded handoff в historical 397/400 | 425 неприменим | ранее данное | missing/malformed handoff и missing workspace ещё не выполнены live |
   | 19.3 File profile | current SPPR `v8ci.yaml` | local runs `05a67c53`, `ddf367bf` | trusted Linux | success | CF/ZIP и same seed SHA в evidence | `cleanup.remaining=[]` | ранее данное | подтверждено |
   | 19.4 Server profile | acceptance commit `1203771` | owner/competitor + crash ledger | isolated Linux acceptance | PASS/fail-closed as expected | direct CF, no `.dt` handoff | sessions restored; leases released | отдельное ранее данное | подтверждено; acceptance Ref удалены после проверки |
-  | 19.5 GitFlic live | SPPR restore `07609041`; contracts PASS | 397, 400, 417, 423, 425; 426 in progress | GitFlic Linux 145 | mixed; 425 fail-closed | historical branch snapshot; current API object не соответствует contract | 424 cleanup success; 425 неприменим | ранее данное | Windows green, handoff/workspace, storage faults, tag/retention and publication evidence открыты |
+  | 19.5 GitFlic live | SPPR restore `f971e5be`; contracts PASS | 397, 400, 417, 421–425, 429, 431, 433–434 | GitFlic Linux 145 | mixed; 433 SUCCESS tag; 434 WARNING fail-closed | tag artifact/API identity подтверждена; branch positive snapshot не создан из-за test failure | tag objects удалены; branch временный commit reverted | ранее данное | Windows green, storage faults, retention, live infra/cancel delivery и branch positive publication открыты |
   | 19.6 Регрессии | `aef54e5`, locked Rust 1.98 | full test matrix + process 11/11 | Windows + trusted Linux | PASS | n/a | process cleanup covered by tests | ранее данное | live cancellation routing GitFlic ограничен и зафиксирован |
 
 - [ ] **Шаг 2: Проверить отсутствие временных изменений**
