@@ -1497,11 +1497,15 @@ command, delete `tools/ci/run-v8-ci-release.sh`,
 `tools/ci/publish-snapshot-release.sh` and tests used only by them. Rerun all SPPR contract
 tests and the complete v8-ci verification matrix.
 
-- [ ] **Step 6: Request independent final review round 2 from `gpt-5.6-sol` high**
+- [x] **Step 6: Request independent final review round 2 from `gpt-5.6-sol` high**
 
 Give the post-live, post-legacy-removal current state, not the first review transcript. Fix
 every verified Critical/Important issue one at a time, rerun targeted and full checks, and
 repeat affected live pipelines if code/YAML/policy changed.
+
+Evidence (2026-09-01): independent Sol High scoped re-review of the current post-live
+state passed the status corrections in continuation-plan commit `fd64269`. The overall
+acceptance verdict remains `NOT PASS` because the live and external gates below are open.
 
 - [ ] **Step 7: Verify external publication evidence**
 
