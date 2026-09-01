@@ -379,6 +379,13 @@ Cases выполняются последовательно; следующий 
   зафиксировали cancellation routing limitation, а корректный producer-timeout case
   `423` зафиксировал `v8_ci=WARNING` без запуска тестов; временные изменения откатаны.
 
+  Дополнительное production evidence без временной модификации: pipeline `440` на
+  restore commit `8b0200a1` завершился `WARNING` за 2523 s после штатного retry VA.
+  Прикладной тест упал на отсутствующей строке даты в таблице 1С, однако GitFlic
+  последовательно выполнил `report_publish=WARNING`, `notify_send=WARNING` и
+  `cleanup=SUCCESS`. Это подтверждает continuation/cleanup после реального
+  `test-failed`, но не заменяет controlled timeout/cancel acceptance cases.
+
 - [x] **Шаг 5: Выполнить supported handoff/adapter cases**
 
   Последовательно выполнить missing handoff, malformed handoff и malformed `needs` по
