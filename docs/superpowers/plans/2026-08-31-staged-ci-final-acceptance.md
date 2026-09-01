@@ -433,18 +433,33 @@ Cases выполняются последовательно; следующий 
   `sppr-5f8fe63c7468.cf.zip`. Его нельзя засчитывать вместо exact identity pipeline 397
   и нельзя изменять или удалять в рамках проверки.
 
-- [ ] **Шаг 2: Получить разрешение на полный lifecycle временного Git tag**
+- [x] **Шаг 2: Получить разрешение на полный lifecycle временного Git tag**
 
   В разрешении указать SPPR repository, exact commit, имя тега, `git push` тега,
   ожидаемое attachment name, удаление exact Release/attachments и
   `git push origin :refs/tags/<exact-tag>`. Не использовать tag/version проекта `v8-ci`.
   Если удаление remote tag не разрешено, tag acceptance остаётся permission-blocked.
 
-- [ ] **Шаг 3: Выполнить tag pipeline**
+  Владелец разрешил продолжить полный временный lifecycle. Зафиксированы exact commit
+  `552af95053e6982eab924449f7c8398de992659f`, tag
+  `acceptance-ci-2026.09.01.1`, ожидаемый attachment
+  `sppr-acceptance-ci-2026_09_01_1.cf.zip` и baseline Release allowlist.
+
+- [x] **Шаг 3: Выполнить tag pipeline**
 
   Проверить exact tag/commit, `preRelease:false`, имя вида
   `sppr-<tag-с-точками-заменёнными-на-подчёркивания>.cf.zip`, размер/SHA-256 и отсутствие
   команд Git в checkout-free release job.
+
+  Pipeline 433 (`95279e73-9671-4a99-b03d-089716a2f558`) запущен штатным GitFlic API на
+  exact tag и завершён `SUCCESS`: bootstrap 1793, v8_ci 1794, release_tag 1795 и
+  cleanup_tag 1796 — `SUCCESS`. Release `2cba50ca-d72c-4a82-be94-8e240154b9b0` имел
+  `preRelease=false`, exact commit и attachment
+  `sppr-acceptance-ci-2026_09_01_1.cf.zip` размером 86 718 313 байт, SHA-256
+  `82e0904c75d3a0d2dc51576965a713dccc87cbc33b1b45de22f9bfd0a30d676b`.
+  Независимое скачивание подтвердило размер/hash и единственный `release.cf` внутри;
+  временная копия удалена. Trace release job подтверждает отключённое клонирование,
+  отсутствие Git-команд и успешные `v8.make.cf`/`release.publish` под `v8-ci 0.1.6`.
 
 - [ ] **Шаг 4: Проверить snapshot retention**
 
@@ -470,7 +485,7 @@ Cases выполняются последовательно; следующий 
   размер архива без SHA-256 и release URL. Infra/cancel должны создавать только
   diagnostic message и не выполнять Allure/release mutation.
 
-- [ ] **Шаг 6: Удалить только временные acceptance tag/release**
+- [x] **Шаг 6: Удалить только временные acceptance tag/release**
 
   Перед удалением сверить exact IDs и commit. Удалить exact Release/attachments через API,
   затем exact remote Git tags командой
@@ -478,6 +493,13 @@ Cases выполняются последовательно; следующий 
   `git ls-remote --tags`, что временные объекты отсутствуют. Если GitFlic не позволяет
   удалить объект или разрешение не получено, задача остаётся blocked и финальная приёмка
   не считается завершённой.
+
+  После сверки exact identity удалены только attachment
+  `19feb0f8-c3ce-4d15-9d90-c98a952499bb`, Release
+  `2cba50ca-d72c-4a82-be94-8e240154b9b0` и local/remote tag
+  `acceptance-ci-2026.09.01.1`. Повторная API/Git-проверка подтверждает их отсутствие;
+  baseline Release `bb7f0272-b4d1-41a7-a549-78fcca9e78c6` сохранён, SPPR branch остаётся
+  на `552af95053e6982eab924449f7c8398de992659f`, worktree чистый.
 
 ---
 
