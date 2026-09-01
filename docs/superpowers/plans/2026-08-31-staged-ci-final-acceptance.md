@@ -54,12 +54,31 @@ GitFlic CI/API, Bash, PowerShell, Telegram и Allure.
   `05a67c53-3e95-4118-bedd-bba80fd42fec` и
   `ddf367bf-277a-4d17-b414-5ea106ba8252`.
 - Для pipeline 397 сохранено историческое runner-evidence о создании
-  `sppr-snapshot.cf.zip`, но текущий GitFlic API не подтверждает его exact Release
-  identity и `preRelease`; поэтому branch snapshot остаётся открытым. Pipeline 400
-  подтвердил обычную зелёную Linux-цепочку.
+  `sppr-snapshot.cf.zip`, но его exact Release identity недоступна в текущем API.
+  Требование branch snapshot закрыто свежим позитивным lifecycle pipeline 438:
+  exact commit, `preRelease:true`, имя/размер/SHA-256 архива и retention записаны в
+  evidence journal. Pipeline 400 также подтвердил обычную зелёную Linux-цепочку.
 - Task 17 выполнен, commit `51e97569` прошёл scoped review `PASS / ready-to-merge`.
 - Владелец 2026-08-31 подтвердил получение Telegram-сообщений в целевом чате.
 - Changelog `0.1.6` подготовлен локальным commit `fd7a6ed`; push не выполнялся.
+
+## Текущий итог выполнения
+
+По состоянию на 2026-09-01 все подтверждённые изменения и проверки отмечены `[x]`.
+Открыты только следующие пункты:
+
+- **Задача 4, шаг 2** — реальный Windows positive pipeline;
+- **Задача 4, шаг 7** — storage upload/download faults: `BLOCKED / NOT RUN`, так как
+  на runner-е нет изолированного административного fault harness;
+- **Задача 5, шаг 5** — live Telegram-доставка для `infra/cancel` (success уже
+  подтверждён);
+- **Задача 7, шаг 6** и **Задача 8, шаг 6** — финальный verdict и закрывающий аудит,
+  которые выполняются только после устранения или явного принятия перечисленных
+  ограничений.
+
+Успешный branch/tag lifecycle (pipelines 438 и 433), legacy cleanup, полная Windows
+verification matrix и повторное ревью Sol High уже зафиксированы ниже в соответствующих
+разделах и не должны запускаться повторно без отдельной причины.
 
 ---
 
