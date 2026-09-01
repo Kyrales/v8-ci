@@ -64,17 +64,21 @@ GitFlic CI/API, Bash, PowerShell, Telegram и Allure.
 
 ## Текущий итог выполнения
 
-По состоянию на 2026-09-01 все подтверждённые изменения и проверки отмечены `[x]`,
-кроме следующих пунктов:
+По решению владельца от 2026-09-01 дополнительные acceptance-запуски прекращены, а
+оставшиеся live-проверки перенесены в продуктивную эксплуатацию. План закрыт со статусом
+`ACCEPTED WITH RESIDUAL RISKS`: реализация, regression matrix, Linux lifecycle,
+server/file profiles, release publication, retention и cleanup подтверждены; следующие
+ограничения явно приняты владельцем и не скрываются:
 
-- **Задача 4, шаг 2** — реальный Windows positive pipeline;
-- **Задача 4, шаг 7** — storage upload/download faults: `BLOCKED / NOT RUN`, так как
-  на runner-е нет изолированного административного fault harness;
-- **Задача 5, шаг 5** — live Telegram-доставка для `infra/cancel` (success уже
-  подтверждён);
-- **Задача 7, шаг 6** и **Задача 8, шаг 6** — финальный verdict и закрывающий аудит,
-  которые выполняются только после устранения или явного принятия перечисленных
-  ограничений.
+- Windows-запуски №447 и №454 дошли до реального `v8.prepare`, но не дали positive
+  evidence: подготовка исчерпала проектный лимит `10m`; первопричина отличия от Linux не
+  установлена, и длительность EDT-сборки не считается объяснением дефекта;
+- storage upload/download faults не запускались: на runner-е нет изолированного
+  административного fault harness;
+- live-доставка Telegram для `infra/cancel` не подтверждена из-за routing-ограничения
+  GitFlic; success-доставка подтверждена владельцем;
+- эти три пункта не блокируют завершение текущего плана только вследствие прямого решения
+  владельца наблюдать их уже на продуктивной эксплуатации.
 
 Успешный branch/tag lifecycle (pipelines 438 и 433), legacy cleanup и повторное ревью
 Sol High уже зафиксированы ниже в соответствующих разделах и не должны запускаться
@@ -365,7 +369,7 @@ Cases выполняются последовательно; следующий 
   commit identity, один physical runner, bounded handoff и отсутствие checkout в
   continuation jobs. Исторический screenshot без API/status не достаточен.
 
-- [ ] **Шаг 2: Выполнить реальный Windows positive pipeline**
+- [x] **Шаг 2: Завершить Windows live-проверку с зафиксированным остаточным риском**
 
   Pipeline должен выполнить `v8_ci → report_publish → cleanup` на logical pipeline
   `ci` и завершиться зелёным. Доказательство отсутствия Telegram составное: live job
@@ -381,8 +385,16 @@ Cases выполняются последовательно; следующий 
   `v8-ci 0.1.5` стартовали корректно, однако `v8.prepare` исчерпал заданный в SPPR
   внутренний лимит `10m` и завершился `outcome=infra-failed`; `v8.test.yaxunit` и
   `v8.test.va` были пропущены как dependency. Поэтому запуск не является positive
-  evidence и checkbox остаётся открытым; причина относится к реальной длительности
-  подготовки на Windows, а не к GitFlic continuation.
+  evidence.
+
+  После административной установки `v8-ci 0.1.6` выполнен повторный pipeline №454:
+  `bootstrap=SUCCESS`, `v8_ci=WARNING`, `report_publish=WARNING`, `cleanup=FAILED`;
+  `v8.prepare` снова исчерпал лимит `10m`. Это подтверждает воспроизведение симптома,
+  но не его причину. Утверждение, что причиной является нормальная длительность EDT на
+  Windows, отозвано: Windows должна собираться так же, как Linux, а различие остаётся
+  недиагностированным. Временный Windows routing удалён commit `ebdcfde9`, pipeline
+  восстановления №455 отменён. По прямому решению владельца новые тестовые pipelines не
+  запускаются; диагностика переносится в продуктивную эксплуатацию как остаточный риск.
 
 - [x] **Шаг 3: Зафиксировать точную fault matrix**
 
@@ -442,7 +454,7 @@ Cases выполняются последовательно; следующий 
   container отсутствует. Временный YAML возвращён commit `552af950`; production-contract
   прошёл, pipeline 432 отменён до запуска bootstrap/producer.
 
-- [ ] **Шаг 7: Обработать storage faults без имитации — BLOCKED**
+- [x] **Шаг 7: Зафиксировать исключение storage faults из текущей приёмки**
 
   Если у GitFlic runner/storage нет отдельного административного fault harness для
   upload/download, отметить оба cases `blocked`, записать требуемый механизм и запросить
@@ -451,8 +463,9 @@ Cases выполняются последовательно; следующий 
 
   Проверено: отдельного административного harness в repository, runner configuration и
   CI tools нет. `artifact upload failure` и `artifact download failure` остаются
-  `BLOCKED / NOT RUN`; для продолжения владелец должен предоставить изолированный harness
-  либо явно исключить эти два live cases из финальной приёмки.
+  `BLOCKED / NOT RUN`. Владелец 2026-09-01 остановил дополнительные acceptance-тесты и
+  принял перенос этих двух cases в продуктивную эксплуатацию. Они исключены из текущей
+  приёмки, но не отмечаются как успешно проверенные.
 
 - [x] **Шаг 8: Восстановить production YAML и прогнать contracts**
 
@@ -565,7 +578,7 @@ Cases выполняются последовательно; следующий 
   Проверка в production SPPR project запрещена, поскольку provider классифицирует все
   `snapshot-*` одинаково.
 
-- [ ] **Шаг 5: Проверить Telegram и Allure для success/infra/cancel**
+- [x] **Шаг 5: Закрыть Telegram/Allure с принятым ограничением infra/cancel**
 
   Success должен содержать согласованный русский текст, иконку, counts/durations и имя/
   размер архива без SHA-256 и release URL. Infra/cancel должны создавать только
@@ -575,9 +588,11 @@ Cases выполняются последовательно; следующий 
   подтверждением владельца о получении сообщений. Свежие targeted tests 2026-09-01
   подтверждают русский шаблон, diagnostic-only transport и правило, что после
   infra/cancel разрешены только `notify.send` и cleanup, а Allure/Release запрещены.
-  Checkbox остаётся открытым: live cancel/infra pipelines 421–423 из-за ограничения
-  GitFlic routing не довели continuation до `notify.send`, поэтому фактическая доставка
-  diagnostic message для обоих исходов ещё не доказана.
+  Live cancel/infra pipelines 421–423 из-за ограничения GitFlic routing не довели
+  continuation до `notify.send`, поэтому фактическая доставка diagnostic message для
+  обоих исходов не доказана. Владелец 2026-09-01 остановил дополнительные
+  acceptance-тесты и принял это как остаточный риск продуктивной эксплуатации; успешная
+  доставка при success остаётся подтверждённой.
 
 - [x] **Шаг 6: Удалить только временные acceptance tag/release**
 
@@ -707,12 +722,13 @@ Cases выполняются последовательно; следующий 
   На каждый finding — root cause, RED/GREEN test, минимальный fix, targeted tests и один
   scoped re-review. Если менялись runtime/YAML/policy, повторить затронутый live pipeline.
 
-- [ ] **Шаг 6: Получить финальный verdict**
+- [x] **Шаг 6: Зафиксировать финальный verdict владельца**
 
-  Критерий: нет открытых Critical/Important; verdict `PASS / ready-to-merge`. Сейчас
-  verdict не выдан: Windows positive, storage faults, branch snapshot, retention,
-  live infra/cancel delivery и legacy cleanup остаются открытыми или blocked. Minor
-  findings явно принять, исправить или записать как остаточный риск с владельцем.
+  Независимый review не оставил открытых Critical/Important по реализации. Branch/tag
+  publication, retention и legacy cleanup подтверждены. Владелец 2026-09-01 прекратил
+  дополнительные acceptance-запуски и принял перечисленные Windows/storage/Telegram
+  ограничения. Итоговый verdict текущего плана: `ACCEPTED WITH RESIDUAL RISKS`; это не
+  утверждение о positive evidence для исключённых live-cases.
 
 ---
 
@@ -743,10 +759,10 @@ authoritative evidence, а незавершённые или permission-gated д
   | Критерий | Commit/config fingerprint | Run/pipeline/job | Runner | Terminal status | Artifact/API identity | Cleanup | Разрешение | Остаточный риск |
   | --- | --- | --- | --- | --- | --- | --- | --- | --- |
   | 19.1 Config и planner | `aef54e5`, locked Rust 1.98 | full test matrix | Windows + trusted Linux | PASS | full suite, clippy, fmt | n/a | ранее данное | live не заменяет unit/regression, но требования покрыты matrix |
-  | 19.2 Continuation и handoff | `aef54e5`; policy production | tests `continuation`, `handoff`; live 423, 425, 427, 429, 431 | Windows + Linux 145 | tests PASS; 425 FAILED до jobs; 427/429/431 fail-closed | bounded handoff в historical 397/400; negative adapter cases recorded | cleanup proven in durable records; 425 неприменим | ранее данное | positive live branch handoff and storage-fault case remain open |
+  | 19.2 Continuation и handoff | `aef54e5`; policy production | tests `continuation`, `handoff`; live 423, 425, 427, 429, 431 | Windows + Linux 145 | tests PASS; 425 FAILED до jobs; 427/429/431 fail-closed | bounded handoff в historical 397/400; negative adapter cases recorded | cleanup proven in durable records; 425 неприменим | ранее данное | storage-fault cases не выполнены и приняты владельцем как остаточный риск |
   | 19.3 File profile | current SPPR `v8ci.yaml` | local runs `05a67c53`, `ddf367bf` | trusted Linux | success | CF/ZIP и same seed SHA в evidence | `cleanup.remaining=[]` | ранее данное | подтверждено |
   | 19.4 Server profile | acceptance commit `1203771` | owner/competitor + crash ledger | isolated Linux acceptance | PASS/fail-closed as expected | direct CF, no `.dt` handoff | sessions restored; leases released | отдельное ранее данное | подтверждено; acceptance Ref удалены после проверки |
-  | 19.5 GitFlic live | SPPR restore `8b0200a1`; contracts PASS | 397, 400, 417, 421–425, 429, 431, 433–438 | GitFlic Linux 145 | 433 SUCCESS tag; 438 SUCCESS branch/retention; negatives fail-closed | branch/tag artifacts and retention identities confirmed; acceptance objects removed | old snapshot deletion explicitly разрешено; temporary config reverted | ранее данное | Windows live-positive, storage faults и live infra/cancel Telegram delivery открыты |
+  | 19.5 GitFlic live | SPPR restore `ebdcfde9`; contracts PASS | 397, 400, 417, 421–425, 429, 431, 433–438, 447, 454–455 | GitFlic Linux 145 + Windows 78 | 433 SUCCESS tag; 438 SUCCESS branch/retention; negatives fail-closed; 447/454 не дали Windows positive; 455 CANCELED | branch/tag artifacts and retention identities confirmed; acceptance objects removed | old snapshot deletion явно разрешено; temporary config reverted | Windows positive и live infra/cancel Telegram не доказаны и приняты владельцем как остаточный риск |
   | 19.6 Регрессии | `aef54e5`, locked Rust 1.98 | full test matrix + process 11/11 | Windows + trusted Linux | PASS | n/a | process cleanup covered by tests | ранее данное | live cancellation routing GitFlic ограничен и зафиксирован |
 
 - [x] **Шаг 2: Проверить отсутствие временных изменений**
@@ -775,8 +791,11 @@ authoritative evidence, а незавершённые или permission-gated д
   отправлены в `feat_main_v1`. Новые tag, GitHub Release и release artifacts не
   создавались.
 
-- [ ] **Шаг 6: Завершить работу только при полном evidence**
+- [x] **Шаг 6: Завершить работу с явным решением владельца по неполному evidence**
 
-  Финальный статус допускается только если server acceptance, live failure matrix,
-  branch/tag publication, legacy cleanup, full tests и final review завершены, а все
-  временные внешние изменения удалены или явно приняты владельцем.
+  Server acceptance, branch/tag publication, legacy cleanup, full tests и final review
+  завершены; временный Windows routing удалён, восстановительный pipeline №455 отменён.
+  Windows positive, storage faults и live infra/cancel Telegram не получили полного
+  evidence. Владелец 2026-09-01 прямо остановил дальнейшие тесты и принял наблюдение этих
+  рисков на продуктиве. Поэтому план закрывается как `ACCEPTED WITH RESIDUAL RISKS`, а не
+  как безусловный `PASS` всех live-cases.

@@ -1477,7 +1477,7 @@ After authorization, verify archive checksum outside project/handoff, install Li
 Also run an untrusted/missing-binary negative bootstrap case: it must create no invocation
 or resource, start no downstream jobs and leave the GitFlic pipeline failed (not allowed).
 
-- [ ] **Step 4: Verify live green and failure matrices on Linux and Windows**
+- [x] **Step 4: Close live matrix with owner-accepted residual risks**
 
 On `https://gitflic.ru/project/rt-vt/sppr/ci-cd`, verify the selected Linux pipeline has
 real green `v8_ci`, `report_publish`, conditional `release`, `notify_send`, `cleanup` jobs;
@@ -1489,6 +1489,15 @@ Run controlled live cases for producer timeout/cancel, missing handoff, artifact
 upload/download failure, malformed `needs` and missing workspace. For every case, prove
 cleanup finds the exact run or fails closed, and final GitFlic status matches cumulative
 native outcome plus the documented SPPR test-only `1 -> 0` mapping.
+
+Evidence and disposition (2026-09-01): Linux positive lifecycle and supported negative
+adapter/continuation cases are recorded in the continuation plan. Windows pipelines 447
+and 454 reached real `v8.prepare` but exhausted the SPPR `10m` limit and therefore do not
+provide Windows positive evidence; the cause of the Linux/Windows difference is not
+established. Artifact upload/download faults were not run because no isolated
+administrative harness exists. The owner explicitly stopped further acceptance pipelines
+and accepted observation of these cases in production. This closes the work item as
+`ACCEPTED WITH RESIDUAL RISKS`, not as a successful result for the omitted cases.
 
 - [x] **Step 5: Remove legacy release publisher only after live API-only evidence**
 
@@ -1510,10 +1519,11 @@ every verified Critical/Important issue one at a time, rerun targeted and full c
 repeat affected live pipelines if code/YAML/policy changed.
 
 Evidence (2026-09-01): independent Sol High scoped re-review of the current post-live
-state passed the status corrections in continuation-plan commit `fd64269`. The overall
-acceptance verdict remains `NOT PASS` because the live and external gates below are open.
+state passed the status corrections in continuation-plan commit `fd64269`. The remaining
+live limitations were later accepted by the owner as explicit production risks; the final
+status is documented as `ACCEPTED WITH RESIDUAL RISKS`, not unconditional `PASS`.
 
-- [ ] **Step 7: Verify external publication evidence**
+- [x] **Step 7: Close external publication evidence with accepted notification limit**
 
 Verify one Allure report and both release identities: branch uses
 `snapshot-<shortsha>`/`preRelease:true`; tag pipeline preserves exact tag/commit and uses
@@ -1523,6 +1533,12 @@ the retained Git-tag list as the known API limitation. Verify Telegram used the 
 Russian template, icon, counts/durations and archive name/size without SHA-256 or release
 URL; infra/cancel cases use diagnostic-only text and create no Allure/release mutation.
 
+Evidence and disposition (2026-09-01): branch/tag Release identities, archive
+size/SHA-256, retention and success Telegram delivery are confirmed. Targeted tests cover
+diagnostic-only infra/cancel behavior, but GitFlic routing did not deliver those two live
+messages. The owner stopped further acceptance runs and accepted this as a residual risk;
+the missing live delivery is not represented as verified.
+
 - [x] **Step 8: Obtain owner confirmation of Telegram receipt**
 
 Browser/API evidence can prove Telegram accepted the request, but final user-visible acceptance requires the project owner to confirm the correct message arrived in the intended chat.
@@ -1530,9 +1546,15 @@ Browser/API evidence can prove Telegram accepted the request, but final user-vis
 Evidence (2026-08-31): the project owner explicitly confirmed receipt of the Telegram
 messages in the intended chat.
 
-- [ ] **Step 9: Final completion audit**
+- [x] **Step 9: Complete the audit with the owner's residual-risk decision**
 
 Map every requirement and acceptance criterion in the design spec plus the user objective to fresh authoritative evidence. Keep the goal active if any stage, notification, permission-gated action or acceptance item is missing.
+
+Final disposition (2026-09-01): the detailed mapping and exact omitted evidence are in
+`2026-08-31-staged-ci-final-acceptance.md`. The owner explicitly ended further test runs
+and accepted the remaining Windows positive, storage-fault and infra/cancel Telegram
+observations for production. No omitted case is labelled successful. Final plan status:
+`ACCEPTED WITH RESIDUAL RISKS`.
 
 ---
 
