@@ -355,6 +355,17 @@ Cases выполняются последовательно; следующий 
   чтения Telegram env; runtime E2E направляет Telegram endpoint на request counter и
   подтверждает `0` запросов. Один только live job graph недостаточен.
 
+  01.09.2026 выполнен отдельный реальный запуск №447 на `windows-docker-78`: временный
+  commit `082aad01` подменял только активный Linux-config на точный Windows-граф, после
+  terminal status штатный файл восстановлен отдельным commit `1f3a92c9` (содержимое
+  сверено с родительским commit побайтно). `bootstrap=SUCCESS`, `v8_ci=WARNING`,
+  `report_publish=WARNING`, `cleanup=FAILED`. По trace job `1858` Windows-адаптер и
+  `v8-ci 0.1.5` стартовали корректно, однако `v8.prepare` исчерпал заданный в SPPR
+  внутренний лимит `10m` и завершился `outcome=infra-failed`; `v8.test.yaxunit` и
+  `v8.test.va` были пропущены как dependency. Поэтому запуск не является positive
+  evidence и checkbox остаётся открытым; причина относится к реальной длительности
+  подготовки на Windows, а не к GitFlic continuation.
+
 - [x] **Шаг 3: Зафиксировать точную fault matrix**
 
   До запуска заполнить таблицу; case без согласованного детерминированного механизма
