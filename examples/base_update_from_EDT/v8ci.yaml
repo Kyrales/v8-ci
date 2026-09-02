@@ -1,0 +1,28 @@
+version: 1
+project: v8project.yaml
+default_profile: local
+default_pipeline: update-sppr-dev5
+
+profiles:
+  local:
+    executor:
+      type: local
+      env:
+        - PATH
+    infobase:
+      type: file
+
+pipelines:
+  update-sppr-dev5:
+    - step: exec
+      command: tools/v8-runner.exe
+      args:
+        - --config
+        - v8project.yaml
+        - --clean-before-execution
+        - --no-color
+        - build
+        - --source-set
+        - sppr
+      cwd: .
+      timeout: 1h

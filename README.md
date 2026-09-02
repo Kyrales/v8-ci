@@ -1,11 +1,11 @@
 # v8-ci
 
-![v8-ci](assets/v8_logo.jpg)
+<!-- markdownlint-disable-next-line MD033 -->
+<img src="assets/v8_logo.jpg" alt="v8-ci" width="180">
 
-`v8-ci` — оркестратор CI для проектов 1С под Windows или Linux на Rust. Необходим, чтобы CI для проектов 1С не превращался в набор хрупких shell-скриптов,
-поведение которых зависит от конкретного агента и установленного на нём окружения.
+`v8-ci` — оркестратор CI для проектов 1С на Rust. Работает под Windows/Linux и заменяет набор хрупких shell-скриптов, поведение которых зависит от конкретного агента.
 
-Проект решает следующие задачи:
+Что умеет `v8-ci`:
 
 - работает с исходниками конфигурации в формате Конфигуратора (XML) и EDT;
 - описывает конвейер декларативно в типизированном YAML;
@@ -28,9 +28,9 @@ v8-ci --config v8ci.yaml --policy host-policy.yaml plan ci
 v8-ci --config v8ci.yaml --policy host-policy.yaml run ci
 ```
 
-Schema v2 также поддерживает staged-запуск без привязки ядра к GitFlic/GitLab. Первая job
-создаёт managed run, последующие продолжают его по одноразовому bounded handoff на том же
-физическом runner:
+Schema v2 также поддерживает staged-запуск без привязки ядра к GitFlic/GitLab.
+Первая job создаёт managed run. Следующие job продолжают его на том же
+физическом runner по одноразовому bounded handoff:
 
 ```text
 v8-ci run ci-develop --through v8.test.va --context context.json --handoff-out /srv/gitflic-runner/exports/v8-ci/412-v8-ci
@@ -40,9 +40,10 @@ v8-ci continue --context context.json --through v8.cleanup
 
 Обычный локальный запуск остаётся одним процессом: `v8-ci run ci-develop --profile file`.
 
-Для первого файла конфигурации скопируйте [v8ci.example.yaml](v8ci.example.yaml). Без
-`--policy` или `V8_CI_POLICY` действует запрещающая всё политика: переменные окружения,
-монтирования, общие блокировки и live-публикации не разрешаются автоматически.
+Для первого файла конфигурации скопируйте
+[v8ci.example.yaml](v8ci.example.yaml). Если не задать `--policy` или
+`V8_CI_POLICY`, действует политика default deny: переменные окружения,
+монтирования, общие блокировки и live-публикации по умолчанию запрещены.
 
 ## Документация
 
