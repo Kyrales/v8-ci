@@ -1,16 +1,23 @@
 use super::{
-    BoundedHttpClient, IntegrationError, PublicationEvidence, ReleasePublication, ReleasePublisher,
-    ReleaseRequest, ReleaseRetention, reject_reparse_chain,
+    BoundedHttpClient, IntegrationError, PublicationEvidence, ReleaseFile, ReleasePublication,
+    ReleasePublisher, ReleaseRequest, ReleaseRetention, reject_reparse_chain,
 };
 use crate::ci_context::RefKind;
-use crate::config::PublishMode;
+use crate::config::{PublishMode, RedactionSet, SecretString};
+use crate::process::{
+    ProcessPort, ProcessRequest, ProcessSensitivity, ProcessStatus, SystemProcessPort,
+    resolve_executable,
+};
 use crate::run_store::ArtifactMetadata;
 use async_trait::async_trait;
-use reqwest::{Method, StatusCode, multipart};
+use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -18,10 +25,15 @@ use url::Url;
 
 pub struct GitFlicPublisher {
     client: BoundedHttpClient,
+    registry_client: BoundedHttpClient,
+    registry_public_origin: Url,
     owner: String,
     project: String,
     token: String,
+    registry_token: String,
     snapshot_retention: Option<usize>,
+    process: Arc<dyn ProcessPort>,
+    allow_file_transport: bool,
 }
 
 impl GitFlicPublisher {
@@ -31,10 +43,15 @@ impl GitFlicPublisher {
         token: String,
         connect_timeout: Duration,
     ) -> Result<Self, IntegrationError> {
+        let registry = registry_origin(&endpoint)?;
         Self::build(
             BoundedHttpClient::new(endpoint, connect_timeout)?,
+            BoundedHttpClient::new(registry.clone(), connect_timeout)?,
+            registry,
             project,
+            token.clone(),
             token,
+            false,
         )
     }
 
@@ -45,17 +62,27 @@ impl GitFlicPublisher {
         token: String,
         connect_timeout: Duration,
     ) -> Result<Self, IntegrationError> {
+        let registry = registry_origin(&endpoint)?;
         Self::build(
             BoundedHttpClient::for_local_test(endpoint, connect_timeout)?,
+            BoundedHttpClient::for_local_test(registry, connect_timeout)?,
+            Url::parse("https://registry.gitflic.test/")
+                .map_err(|_| IntegrationError::UntrustedOrigin)?,
             project,
+            token.clone(),
             token,
+            true,
         )
     }
 
     fn build(
         client: BoundedHttpClient,
+        registry_client: BoundedHttpClient,
+        registry_public_origin: Url,
         project: String,
         token: String,
+        registry_token: String,
+        allow_file_transport: bool,
     ) -> Result<Self, IntegrationError> {
         let mut parts = project.split('/');
         let owner = parts.next().unwrap_or_default();
@@ -67,10 +94,15 @@ impl GitFlicPublisher {
         }
         Ok(Self {
             client,
+            registry_client,
+            registry_public_origin,
             owner: owner.to_owned(),
             project: project.to_owned(),
             token,
+            registry_token,
             snapshot_retention: None,
+            process: Arc::new(SystemProcessPort::new()),
+            allow_file_transport,
         })
     }
 
@@ -79,8 +111,83 @@ impl GitFlicPublisher {
         self
     }
 
+    pub fn with_registry_token(mut self, token: String) -> Self {
+        self.registry_token = token;
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn with_process_for_test(mut self, process: Arc<dyn ProcessPort>) -> Self {
+        self.process = process;
+        self
+    }
+
     fn project_path(&self) -> String {
         format!("project/{}/{}/", self.owner, self.project)
+    }
+
+    fn package_path(&self, version: &str, file_name: &str) -> String {
+        format!(
+            "project/{}/{}/package/-/generic/{}/{}/{}",
+            self.owner,
+            self.project,
+            self.project,
+            encode(version),
+            encode(file_name)
+        )
+    }
+
+    fn release_description(
+        &self,
+        request: &ReleaseRequest,
+        identity: &ReleaseIdentity,
+    ) -> Result<String, IntegrationError> {
+        let version = identity.package_version()?;
+        let mut links = Vec::with_capacity(request.files.len());
+        for file in &request.files {
+            let name = file_name(file)?;
+            let url = self
+                .registry_public_origin
+                .join(&self.package_path(&version, name))
+                .map_err(|_| IntegrationError::OriginDrift)?;
+            links.push(format!("- [{name}]({url})"));
+        }
+        Ok(format!(
+            "{}\n\nCF artifacts:\n{}",
+            request.title,
+            links.join("\n")
+        ))
+    }
+
+    async fn upload_packages(
+        &self,
+        request: &ReleaseRequest,
+        identity: &ReleaseIdentity,
+        cancellation: CancellationToken,
+        deadline: Instant,
+    ) -> Result<bool, IntegrationError> {
+        let version = identity.package_version()?;
+        let mut uploaded = false;
+        for file in &request.files {
+            let name = file_name(file)?;
+            let (status, _) = self
+                .registry_client
+                .request_raw_authenticated(
+                    Method::PUT,
+                    &self.package_path(&version, name),
+                    file.bytes.clone(),
+                    &self.registry_token,
+                    cancellation.clone(),
+                    deadline,
+                )
+                .await?;
+            match status {
+                status if status.is_success() => uploaded = true,
+                StatusCode::CONFLICT => {}
+                status => return Err(IntegrationError::Remote(status)),
+            }
+        }
+        Ok(uploaded)
     }
 
     async fn get_tag(
@@ -191,10 +298,10 @@ impl GitFlicPublisher {
     async fn reconcile_release(
         &self,
         identity: &ReleaseIdentity,
-        archive: &crate::steps::make_cf::ReleaseArchive,
+        description: &str,
         cancellation: CancellationToken,
         deadline: Instant,
-    ) -> Result<Option<(RemoteRelease, bool)>, IntegrationError> {
+    ) -> Result<Option<RemoteRelease>, IntegrationError> {
         let release = self
             .list_releases(cancellation, deadline)
             .await?
@@ -204,32 +311,134 @@ impl GitFlicPublisher {
             return Ok(None);
         };
         validate_release_identity(&release, identity)?;
-        let attached = exact_attachment(&release, archive);
-        Ok(Some((release, attached)))
+        validate_release_manifest(&release, description)?;
+        Ok(Some(release))
+    }
+
+    async fn list_tags(
+        &self,
+        cancellation: CancellationToken,
+        deadline: Instant,
+    ) -> Result<Vec<RemoteTag>, IntegrationError> {
+        const MAX_PAGES: usize = 100;
+        let mut tags = Vec::new();
+        let mut page_number = 0;
+        loop {
+            let (status, body) = self
+                .client
+                .request(
+                    Method::GET,
+                    &format!("{}tag?size=100&page={page_number}", self.project_path()),
+                    None,
+                    Some(&self.token),
+                    cancellation.clone(),
+                    deadline,
+                )
+                .await?;
+            if !status.is_success() {
+                return Err(IntegrationError::Remote(status));
+            }
+            let page = parse_tag_page(&body)?;
+            if page.total_pages > MAX_PAGES {
+                return Err(IntegrationError::InvalidResponse(
+                    "GitFlic tag pagination exceeds the safety limit",
+                ));
+            }
+            tags.extend(page.tags);
+            page_number += 1;
+            if page_number >= page.total_pages {
+                return Ok(tags);
+            }
+        }
+    }
+
+    async fn git_credentials(
+        &self,
+        cancellation: CancellationToken,
+        deadline: Instant,
+    ) -> Result<GitCredentials, IntegrationError> {
+        let (status, body) = self
+            .client
+            .request(
+                Method::GET,
+                "user/me",
+                None,
+                Some(&self.token),
+                cancellation.clone(),
+                deadline,
+            )
+            .await?;
+        if !status.is_success() {
+            return Err(IntegrationError::Remote(status));
+        }
+        let user: CurrentUser = serde_json::from_slice(&body)?;
+        if !safe_segment(&user.username) {
+            return Err(IntegrationError::InvalidResponse(
+                "invalid GitFlic user identity",
+            ));
+        }
+        let (status, body) = self
+            .client
+            .request(
+                Method::GET,
+                &self.project_path(),
+                None,
+                Some(&self.token),
+                cancellation,
+                deadline,
+            )
+            .await?;
+        if !status.is_success() {
+            return Err(IntegrationError::Remote(status));
+        }
+        let project: RemoteProject = serde_json::from_slice(&body)?;
+        let transport = validate_git_transport(
+            &project.http_transport_url,
+            &self.owner,
+            &self.project,
+            self.allow_file_transport,
+        )?;
+        Ok(GitCredentials {
+            username: user.username,
+            token: self.token.clone(),
+            transport,
+        })
     }
 
     async fn apply_retention(
         &self,
-        current_tag: &str,
+        identity: &ReleaseIdentity,
         cancellation: CancellationToken,
         deadline: Instant,
     ) -> Result<ReleaseRetention, IntegrationError> {
-        let Some(retain) = self.snapshot_retention else {
+        let Some(retain) = self.snapshot_retention.filter(|_| identity.pre_release) else {
             return Ok(ReleaseRetention::default());
         };
         let mut snapshots = self
             .list_releases(cancellation.clone(), deadline)
             .await?
             .into_iter()
-            .filter(|release| release.tag_name.starts_with("snapshot-"))
+            .filter(|release| release.pre_release && automatic_snapshot_tag(&release.tag_name))
             .collect::<Vec<_>>();
         snapshots.sort_by(|left, right| right.created_at.cmp(&left.created_at));
-        snapshots.retain(|release| release.tag_name != current_tag);
+        snapshots.retain(|release| release.tag_name != identity.tag);
         let delete_from = retain.saturating_sub(1).min(snapshots.len());
+        let keep = std::iter::once(identity.tag.clone())
+            .chain(
+                snapshots
+                    .iter()
+                    .take(delete_from)
+                    .map(|release| release.tag_name.clone()),
+            )
+            .collect::<BTreeSet<_>>();
         let mut outcome = ReleaseRetention::default();
-        for release in snapshots.into_iter().skip(delete_from).take(100) {
+        for release in snapshots.into_iter().skip(delete_from) {
             let uuids = release
                 .attachment_files
+                .as_ref()
+                .ok_or(IntegrationError::InvalidResponse(
+                    "GitFlic attachment set is missing",
+                ))?
                 .iter()
                 .map(|file| {
                     file.uuid.clone().ok_or(IntegrationError::InvalidResponse(
@@ -273,8 +482,26 @@ impl GitFlicPublisher {
                 return Err(IntegrationError::Remote(status));
             }
             outcome.deleted_release_objects += 1;
-            outcome.retained_git_tags.push(release.tag_name);
         }
+        let stale_tags = self
+            .list_tags(cancellation.clone(), deadline)
+            .await?
+            .into_iter()
+            .map(|tag| tag.name)
+            .filter(|tag| automatic_snapshot_tag(tag) && !keep.contains(tag))
+            .collect::<Vec<_>>();
+        if stale_tags.is_empty() {
+            return Ok(outcome);
+        }
+        let credentials = self.git_credentials(cancellation.clone(), deadline).await?;
+        outcome.deleted_git_tags = delete_snapshot_tags(
+            self.process.as_ref(),
+            &credentials,
+            &stale_tags,
+            cancellation,
+            deadline,
+        )
+        .await?;
         Ok(outcome)
     }
 }
@@ -299,8 +526,18 @@ impl ReleasePublisher for GitFlicPublisher {
                     tag: &identity.tag,
                     commit_id: &identity.commit,
                     pre_release: identity.pre_release,
-                    artifact: &request.archive.display_name,
-                    sha256: &request.archive.metadata.sha256,
+                    files: request
+                        .files
+                        .iter()
+                        .map(|file| DryRunFile {
+                            name: Path::new(&file.metadata.relative_path)
+                                .file_name()
+                                .and_then(|name| name.to_str())
+                                .unwrap_or_default(),
+                            size: file.metadata.size,
+                            sha256: &file.metadata.sha256,
+                        })
+                        .collect(),
                 })?;
                 return Ok(ReleasePublication::DryRun {
                     evidence: PublicationEvidence {
@@ -369,25 +606,19 @@ impl ReleasePublisher for GitFlicPublisher {
             }
         }
 
-        let release = match self
-            .reconcile_release(&identity, &request.archive, cancellation.clone(), deadline)
+        let description = self.release_description(&request, &identity)?;
+        let (release, uploaded) = match self
+            .reconcile_release(&identity, &description, cancellation.clone(), deadline)
             .await?
         {
-            Some((release, true)) => {
-                let retention = self
-                    .apply_retention(&identity.tag, cancellation.clone(), deadline)
-                    .await?;
-                return Ok(ReleasePublication::Published {
-                    release_id: release.id,
-                    uploaded: false,
-                    retention,
-                });
-            }
-            Some((release, false)) => release,
+            Some(release) => (release, false),
             None => {
+                let uploaded = self
+                    .upload_packages(&request, &identity, cancellation.clone(), deadline)
+                    .await?;
                 let body = serde_json::to_vec(&CreateRelease {
                     title: &request.title,
-                    description: &request.title,
+                    description: &description,
                     tag_name: &identity.tag,
                     pre_release: identity.pre_release,
                     attach_project_archive: false,
@@ -404,21 +635,16 @@ impl ReleasePublisher for GitFlicPublisher {
                         deadline,
                     )
                     .await;
-                match create {
+                let release = match create {
                     Ok((status, body)) if status.is_success() => {
                         let release: RemoteRelease = serde_json::from_slice(&body)?;
                         validate_release_identity(&release, &identity)?;
+                        validate_release_manifest(&release, &description)?;
                         release
                     }
                     Ok((StatusCode::CONFLICT, _)) | Err(IntegrationError::Http) => self
-                        .reconcile_release(
-                            &identity,
-                            &request.archive,
-                            cancellation.clone(),
-                            deadline,
-                        )
+                        .reconcile_release(&identity, &description, cancellation.clone(), deadline)
                         .await?
-                        .map(|(release, _)| release)
                         .ok_or(IntegrationError::InvalidResponse(
                             "GitFlic release was not reconciled",
                         ))?,
@@ -426,12 +652,11 @@ impl ReleasePublisher for GitFlicPublisher {
                         let release = self
                             .reconcile_release(
                                 &identity,
-                                &request.archive,
+                                &description,
                                 cancellation.clone(),
                                 Instant::now() + Duration::from_secs(2),
                             )
                             .await?
-                            .map(|(release, _)| release)
                             .ok_or(IntegrationError::InvalidResponse(
                                 "GitFlic release was not reconciled",
                             ))?;
@@ -442,96 +667,18 @@ impl ReleasePublisher for GitFlicPublisher {
                     }
                     Ok((status, _)) => return Err(IntegrationError::Remote(status)),
                     Err(error) => return Err(error),
-                }
+                };
+                (release, uploaded)
             }
         };
-
-        let form = multipart::Form::new().part(
-            "files",
-            multipart::Part::bytes(request.bytes.clone())
-                .file_name(request.archive.display_name.clone()),
-        );
-        let upload = self
-            .client
-            .request_multipart_authenticated(
-                Method::POST,
-                &format!(
-                    "{}release/{}/file",
-                    self.project_path(),
-                    encode(&release.id)
-                ),
-                form,
-                &self.token,
-                cancellation.clone(),
-                deadline,
-            )
-            .await;
-        match upload {
-            Ok((status, body)) if status.is_success() => {
-                let release: RemoteRelease = serde_json::from_slice(&body)?;
-                validate_release_identity(&release, &identity)?;
-                if !exact_attachment(&release, &request.archive) {
-                    return Err(IntegrationError::InvalidResponse(
-                        "GitFlic attachment identity mismatch",
-                    ));
-                }
-                let retention = self
-                    .apply_retention(&identity.tag, cancellation, deadline)
-                    .await?;
-                Ok(ReleasePublication::Published {
-                    release_id: release.id,
-                    uploaded: true,
-                    retention,
-                })
-            }
-            Ok((StatusCode::CONFLICT, _)) | Err(IntegrationError::Http) => match self
-                .reconcile_release(&identity, &request.archive, cancellation.clone(), deadline)
-                .await?
-            {
-                Some((release, true)) => {
-                    let retention = self
-                        .apply_retention(&identity.tag, cancellation, deadline)
-                        .await?;
-                    Ok(ReleasePublication::Published {
-                        release_id: release.id,
-                        uploaded: false,
-                        retention,
-                    })
-                }
-                _ => Ok(ReleasePublication::Ambiguous {
-                    operation: "upload-artifact".into(),
-                }),
-            },
-            Err(IntegrationError::Deadline) => match self
-                .reconcile_release(
-                    &identity,
-                    &request.archive,
-                    cancellation.clone(),
-                    Instant::now() + Duration::from_secs(2),
-                )
-                .await?
-            {
-                Some((release, true)) => {
-                    let retention = self
-                        .apply_retention(
-                            &identity.tag,
-                            cancellation,
-                            Instant::now() + Duration::from_secs(2),
-                        )
-                        .await?;
-                    Ok(ReleasePublication::Published {
-                        release_id: release.id,
-                        uploaded: false,
-                        retention,
-                    })
-                }
-                _ => Ok(ReleasePublication::Ambiguous {
-                    operation: "upload-artifact".into(),
-                }),
-            },
-            Ok((status, _)) => Err(IntegrationError::Remote(status)),
-            Err(error) => Err(error),
-        }
+        let retention = self
+            .apply_retention(&identity, cancellation, deadline)
+            .await?;
+        Ok(ReleasePublication::Published {
+            release_id: release.id,
+            uploaded,
+            retention,
+        })
     }
 }
 
@@ -548,7 +695,15 @@ impl ReleaseIdentity {
             return Err(IntegrationError::InvalidResponse("invalid commit identity"));
         }
         let (tag, pre_release) = match request.context.ref_kind {
-            RefKind::Branch => (format!("snapshot-{}", &commit[..12]), true),
+            RefKind::Branch => (
+                format!("snapshot-{}", commit[..12].to_ascii_lowercase()),
+                true,
+            ),
+            RefKind::Tag if automatic_snapshot_tag(&request.context.ref_name) => {
+                return Err(IntegrationError::InvalidResponse(
+                    "automatic snapshot tag cannot be published explicitly",
+                ));
+            }
             RefKind::Tag if safe_tag(&request.context.ref_name) => {
                 (request.context.ref_name.clone(), false)
             }
@@ -556,10 +711,225 @@ impl ReleaseIdentity {
         };
         Ok(Self {
             tag,
-            commit: commit.clone(),
+            commit: commit.to_ascii_lowercase(),
             pre_release,
         })
     }
+
+    fn package_version(&self) -> Result<String, IntegrationError> {
+        if self.pre_release {
+            let upper = u32::from_str_radix(&self.commit[..6], 16)
+                .map_err(|_| IntegrationError::InvalidResponse("invalid commit identity"))?;
+            let lower = u32::from_str_radix(&self.commit[6..12], 16)
+                .map_err(|_| IntegrationError::InvalidResponse("invalid commit identity"))?;
+            Ok(format!("0.{upper}.{lower}"))
+        } else {
+            Ok(self
+                .tag
+                .strip_prefix(['v', 'V'])
+                .unwrap_or(&self.tag)
+                .replace('_', "."))
+        }
+    }
+}
+
+struct GitCredentials {
+    username: String,
+    token: String,
+    transport: Url,
+}
+
+#[derive(Deserialize)]
+struct CurrentUser {
+    username: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteProject {
+    http_transport_url: String,
+}
+
+fn validate_git_transport(
+    value: &str,
+    owner: &str,
+    project: &str,
+    allow_file: bool,
+) -> Result<Url, IntegrationError> {
+    let url = Url::parse(value)
+        .map_err(|_| IntegrationError::InvalidResponse("invalid GitFlic Git transport URL"))?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(IntegrationError::InvalidResponse(
+            "invalid GitFlic Git transport URL",
+        ));
+    }
+    if url.scheme() == "file" && allow_file {
+        return Ok(url);
+    }
+    if url.scheme() != "https" {
+        return Err(IntegrationError::InvalidResponse(
+            "invalid GitFlic Git transport URL",
+        ));
+    }
+    let segments = url
+        .path_segments()
+        .ok_or(IntegrationError::InvalidResponse(
+            "invalid GitFlic Git transport URL",
+        ))?
+        .filter(|segment| !segment.is_empty())
+        .collect::<Vec<_>>();
+    let identity = match segments.as_slice() {
+        [owner, project] => Some((*owner, *project)),
+        ["project", owner, project] => Some((*owner, *project)),
+        _ => None,
+    };
+    let Some((actual_owner, actual_project)) = identity else {
+        return Err(IntegrationError::InvalidResponse(
+            "GitFlic Git transport identity mismatch",
+        ));
+    };
+    let actual_project = actual_project
+        .strip_suffix(".git")
+        .unwrap_or(actual_project);
+    if actual_owner != owner || actual_project != project {
+        return Err(IntegrationError::InvalidResponse(
+            "GitFlic Git transport identity mismatch",
+        ));
+    }
+    Ok(url)
+}
+
+struct AskPassDirectory {
+    root: PathBuf,
+}
+
+impl AskPassDirectory {
+    fn create() -> Result<Self, IntegrationError> {
+        let root = std::env::temp_dir().join(format!("v8-ci-git-askpass-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root)?;
+        fs::create_dir_all(root.join("objects"))?;
+        fs::create_dir_all(root.join("refs/heads"))?;
+        fs::create_dir_all(root.join("refs/tags"))?;
+        fs::write(root.join("HEAD"), b"ref: refs/heads/main\n")?;
+        fs::write(
+            root.join("config"),
+            b"[core]\nrepositoryformatversion = 0\nbare = true\n",
+        )?;
+        Ok(Self { root })
+    }
+
+    fn write_helper(&self) -> Result<PathBuf, IntegrationError> {
+        #[cfg(windows)]
+        let (name, contents) = (
+            "askpass.cmd",
+            "@echo off\r\n\"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"%~dp0askpass.ps1\" \"%~1\"\r\n",
+        );
+        #[cfg(unix)]
+        let (name, contents) = (
+            "askpass",
+            "#!/bin/sh\ncase \"$1\" in\n  *Username*) printf '%s\\n' \"$V8_CI_GIT_USERNAME\" ;;\n  *Password*) printf '%s\\n' \"$V8_CI_GIT_TOKEN\" ;;\n  *) exit 1 ;;\nesac\n",
+        );
+        let path = self.root.join(name);
+        fs::write(&path, contents)?;
+        #[cfg(windows)]
+        fs::write(
+            self.root.join("askpass.ps1"),
+            "param([string]$Prompt)\r\n$name=if($Prompt -like '*Username*'){'V8_CI_GIT_USERNAME'}elseif($Prompt -like '*Password*'){'V8_CI_GIT_TOKEN'}else{exit 1}\r\n[Console]::Out.WriteLine([Environment]::GetEnvironmentVariable($name))\r\n",
+        )?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(path)
+    }
+}
+
+impl Drop for AskPassDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+async fn delete_snapshot_tags(
+    process: &dyn ProcessPort,
+    credentials: &GitCredentials,
+    tags: &[String],
+    cancellation: CancellationToken,
+    deadline: Instant,
+) -> Result<Vec<String>, IntegrationError> {
+    if tags.iter().any(|tag| !automatic_snapshot_tag(tag)) {
+        return Err(IntegrationError::InvalidResponse(
+            "invalid automatic snapshot tag deletion candidate",
+        ));
+    }
+    let git = resolve_executable(Path::new("git"))
+        .map_err(|_| IntegrationError::InvalidResponse("GitFlic snapshot tag deletion failed"))?;
+    let askpass = AskPassDirectory::create()?;
+    let helper = askpass.write_helper()?;
+    let redactions = RedactionSet::from_secrets([
+        SecretString::new(credentials.username.clone()),
+        SecretString::new(credentials.token.clone()),
+    ]);
+    let mut deleted = Vec::with_capacity(tags.len());
+    for tag in tags {
+        if cancellation.is_cancelled() {
+            return Err(IntegrationError::Cancelled);
+        }
+        let timeout = deadline.saturating_duration_since(Instant::now());
+        if timeout.is_zero() {
+            return Err(IntegrationError::Deadline);
+        }
+        let env = BTreeMap::from([
+            (OsString::from("GIT_TERMINAL_PROMPT"), OsString::from("0")),
+            (
+                OsString::from("GIT_ASKPASS_REQUIRE"),
+                OsString::from("force"),
+            ),
+            (OsString::from("GIT_ASKPASS"), helper.as_os_str().to_owned()),
+            (
+                OsString::from("V8_CI_GIT_USERNAME"),
+                OsString::from(&credentials.username),
+            ),
+            (
+                OsString::from("V8_CI_GIT_TOKEN"),
+                OsString::from(&credentials.token),
+            ),
+        ]);
+        let output = process
+            .run(
+                ProcessRequest {
+                    executable: git.clone(),
+                    args: vec![
+                        OsString::from("push"),
+                        OsString::from(credentials.transport.as_str()),
+                        OsString::from(format!(":refs/tags/{tag}")),
+                    ],
+                    cwd: askpass.root.clone(),
+                    env,
+                    timeout,
+                    sensitivity: ProcessSensitivity::sensitive(redactions.clone()),
+                },
+                cancellation.clone(),
+            )
+            .await
+            .map_err(|error| match error {
+                crate::process::ProcessError::Cancelled => IntegrationError::Cancelled,
+                crate::process::ProcessError::Timeout => IntegrationError::Deadline,
+                _ => IntegrationError::InvalidResponse("GitFlic snapshot tag deletion failed"),
+            })?;
+        if output.status != ProcessStatus::Exited(0) {
+            return Err(IntegrationError::InvalidResponse(
+                "GitFlic snapshot tag deletion failed",
+            ));
+        }
+        deleted.push(tag.clone());
+    }
+    Ok(deleted)
 }
 
 #[derive(Serialize)]
@@ -623,8 +993,10 @@ struct RemoteRelease {
     tag_name: String,
     commit_id: String,
     pre_release: bool,
-    #[serde(default, deserialize_with = "null_to_default")]
-    attachment_files: Vec<RemoteAttachment>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default, deserialize_with = "null_to_some_default")]
+    attachment_files: Option<Vec<RemoteAttachment>>,
     #[serde(default)]
     created_at: Option<String>,
 }
@@ -632,9 +1004,6 @@ struct RemoteRelease {
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RemoteAttachment {
-    name: String,
-    size: u64,
-    hash_sha256: String,
     #[serde(default)]
     uuid: Option<String>,
 }
@@ -668,17 +1037,24 @@ fn validate_release_identity(
     }
 }
 
-fn exact_attachment(
+fn validate_release_manifest(
     release: &RemoteRelease,
-    archive: &crate::steps::make_cf::ReleaseArchive,
-) -> bool {
-    release.attachment_files.iter().any(|file| {
-        file.name == archive.display_name
-            && file.size == archive.metadata.size
-            && file
-                .hash_sha256
-                .eq_ignore_ascii_case(&archive.metadata.sha256)
-    })
+    description: &str,
+) -> Result<(), IntegrationError> {
+    if release.description.as_deref() == Some(description)
+        && release
+            .attachment_files
+            .as_deref()
+            .is_some_and(<[RemoteAttachment]>::is_empty)
+    {
+        Ok(())
+    } else {
+        Err(release_manifest_conflict())
+    }
+}
+
+fn release_manifest_conflict() -> IntegrationError {
+    IntegrationError::InvalidResponse("GitFlic release conflicts with generic CF package contract")
 }
 
 struct RemoteReleasePage {
@@ -732,23 +1108,61 @@ fn parse_release_page(body: &[u8]) -> Result<RemoteReleasePage, IntegrationError
     })
 }
 
-fn null_to_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+fn null_to_some_default<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de> + Default,
 {
-    Option::<T>::deserialize(deserializer).map(Option::unwrap_or_default)
+    Option::<T>::deserialize(deserializer).map(|value| Some(value.unwrap_or_default()))
 }
 
 fn validate_release_bytes(request: &ReleaseRequest) -> Result<(), IntegrationError> {
-    let relative = Path::new(&request.archive.metadata.relative_path);
-    if relative.file_name().and_then(|value| value.to_str()) != Some(&request.archive.display_name)
-        || !request.archive.display_name.ends_with(".cf.zip")
-        || request.bytes.len() as u64 != request.archive.metadata.size
-        || format!("{:x}", Sha256::digest(&request.bytes))
-            != request.archive.metadata.sha256.to_ascii_lowercase()
-    {
-        return Err(IntegrationError::InvalidArtifact(relative.to_path_buf()));
+    use crate::steps::make_cf::{CfNamingContext, cf_checksum_contents, release_cf_name};
+    if request.files.len() != 2 {
+        return Err(IntegrationError::InvalidResponse(
+            "release files must contain the CF and checksum pair",
+        ));
+    }
+    let supplied_name = Path::new(&request.files[0].metadata.relative_path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or(IntegrationError::InvalidResponse(
+            "invalid release file name",
+        ))?;
+    let project = request.context.project.as_str().rsplit('/').next().ok_or(
+        IntegrationError::InvalidResponse("invalid GitFlic project identity"),
+    )?;
+    let cf_name = release_cf_name(&CfNamingContext {
+        project: project.to_owned(),
+        ref_kind: request.context.ref_kind,
+        ref_name: request.context.ref_name.clone(),
+    })
+    .map_err(|_| IntegrationError::InvalidResponse("invalid release file name"))?;
+    if supplied_name != cf_name {
+        return Err(IntegrationError::InvalidResponse(
+            "invalid release file name",
+        ));
+    }
+    let expected = [
+        format!("results/{cf_name}"),
+        format!("results/{cf_name}.sha256"),
+    ];
+    for (file, relative) in request.files.iter().zip(expected.iter()) {
+        if file.metadata.relative_path != *relative
+            || file.bytes.len() as u64 != file.metadata.size
+            || format!("{:x}", Sha256::digest(&file.bytes)) != file.metadata.sha256
+        {
+            return Err(IntegrationError::InvalidArtifact(
+                file.metadata.relative_path.clone().into(),
+            ));
+        }
+    }
+    let expected_checksum = cf_checksum_contents(&request.files[0].metadata.sha256, &cf_name)
+        .map_err(|_| IntegrationError::InvalidResponse("invalid release checksum"))?;
+    if request.files[1].bytes != expected_checksum {
+        return Err(IntegrationError::InvalidResponse(
+            "invalid release checksum",
+        ));
     }
     Ok(())
 }
@@ -776,11 +1190,10 @@ pub fn validate_release_artifact(
         || path != expected
         || !file.is_file()
         || file.file_type().is_symlink()
-        || !(path.extension().and_then(|value| value.to_str()) == Some("cf")
-            || path
-                .file_name()
-                .and_then(|value| value.to_str())
-                .is_some_and(|name| name.ends_with(".cf.zip")))
+        || !path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .is_some_and(|name| name.ends_with(".cf") || name.ends_with(".cf.sha256"))
         || metadata.size != file.len()
         || metadata.sha256.len() != 64
     {
@@ -800,6 +1213,37 @@ fn safe_segment(value: &str) -> bool {
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
+
+fn file_name(file: &ReleaseFile) -> Result<&str, IntegrationError> {
+    Path::new(&file.metadata.relative_path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            IntegrationError::InvalidArtifact(file.metadata.relative_path.clone().into())
+        })
+}
+
+fn registry_origin(endpoint: &Url) -> Result<Url, IntegrationError> {
+    let mut registry = endpoint.clone();
+    registry.set_path("/");
+    registry.set_query(None);
+    if registry.host_str() == Some("api.gitflic.ru") {
+        registry
+            .set_host(Some("registry.gitflic.ru"))
+            .map_err(|_| IntegrationError::UntrustedOrigin)?;
+    }
+    Ok(registry)
+}
+
+pub fn automatic_snapshot_tag(name: &str) -> bool {
+    name.strip_prefix("snapshot-").is_some_and(|suffix| {
+        suffix.len() == 12
+            && suffix
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+    })
+}
+
 fn safe_tag(value: &str) -> bool {
     safe_segment(value)
 }
@@ -815,6 +1259,12 @@ struct DryRunEvidence<'a> {
     tag: &'a str,
     commit_id: &'a str,
     pre_release: bool,
-    artifact: &'a str,
+    files: Vec<DryRunFile<'a>>,
+}
+
+#[derive(Serialize)]
+struct DryRunFile<'a> {
+    name: &'a str,
+    size: u64,
     sha256: &'a str,
 }

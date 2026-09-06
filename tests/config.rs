@@ -122,6 +122,7 @@ fn repository_example_is_valid_schema_v2() {
     let env = TestEnv::new(&[
         ("V8_CI_FILE_SEED", seed.to_str().unwrap()),
         ("V8_CI_GITFLIC_TOKEN", "gitflic-secret"),
+        ("V8_CI_GITFLIC_REGISTRY_TOKEN", "registry-secret"),
         ("V8_CI_TELEGRAM_CHAT_ID", "chat"),
         ("V8_CI_TELEGRAM_TOKEN", "telegram-secret"),
     ]);
@@ -130,6 +131,7 @@ fn repository_example_is_valid_schema_v2() {
     host.allowed_env.extend([
         "V8_CI_FILE_SEED".into(),
         "V8_CI_GITFLIC_TOKEN".into(),
+        "V8_CI_GITFLIC_REGISTRY_TOKEN".into(),
         "V8_CI_TELEGRAM_CHAT_ID".into(),
         "V8_CI_TELEGRAM_TOKEN".into(),
     ]);
@@ -461,6 +463,24 @@ fn canonical_snapshot_rejects_literal_provider_secrets() {
         .expect_err("literal provider secret must not reach durable state");
 
     assert!(error.to_string().contains("environment reference"));
+
+    let yaml = fs::read_to_string(fixture("schema-v2.yaml"))
+        .unwrap()
+        .replace(
+            "      token: ${GITFLIC_TOKEN}",
+            "      token: ${GITFLIC_TOKEN}\n      registry_token: literal-registry-secret",
+        );
+    fs::write(&path, yaml).unwrap();
+    let raw = load_config(&path, &TestEnv::default()).expect("schema v2 loads");
+    assert!(
+        raw.canonical_snapshot(&Selection {
+            profile: None,
+            pipeline: Some("ci-develop".to_owned()),
+        })
+        .expect_err("literal registry secret must not reach durable state")
+        .to_string()
+        .contains("environment reference")
+    );
 }
 
 #[test]
@@ -560,7 +580,7 @@ fn nested_raw_secret_dtos_and_malformed_secret_errors_are_redacted() {
     )
     .expect("dbms");
     let gitflic: RawGitFlicConfig = serde_yaml::from_str(
-        "api_url: https://gitflic.example\nproject: group/project\ntoken: git-token\nconnect_timeout: 5s\nrequest_timeout: 30s\n",
+        "api_url: https://gitflic.example\nproject: group/project\ntoken: git-token\nregistry_token: registry-token\nconnect_timeout: 5s\nrequest_timeout: 30s\n",
     )
     .expect("gitflic");
     let telegram: RawTelegramConfig = serde_yaml::from_str(
@@ -580,6 +600,7 @@ fn nested_raw_secret_dtos_and_malformed_secret_errors_are_redacted() {
         assert!(!debug.contains(secret), "nested DTO leaked {secret}");
         assert!(debug.contains("[REDACTED]"));
     }
+    assert!(!format!("{gitflic:?}").contains("registry-token"));
 
     let raw: v8_ci::config::RawConfig = serde_yaml::from_str(
         "version: 1\ninfobase:\n  type: file\n  password: literal-${BROKEN}-password\npipelines:\n  ci: [v8.prepare]\n",

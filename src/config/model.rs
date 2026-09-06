@@ -578,6 +578,8 @@ pub struct RawGitFlicConfig {
     pub api_url: String,
     pub project: String,
     pub token: String,
+    #[serde(default)]
+    pub registry_token: Option<String>,
     pub connect_timeout: String,
     pub request_timeout: String,
     #[serde(default)]
@@ -597,6 +599,7 @@ impl Debug for RawGitFlicConfig {
             .field("api_url", &self.api_url)
             .field("project", &self.project)
             .field("token", &"[REDACTED]")
+            .field("registry_token", &"[REDACTED]")
             .field("connect_timeout", &self.connect_timeout)
             .field("request_timeout", &self.request_timeout)
             .field("publish_mode", &self.publish_mode)
@@ -1232,6 +1235,7 @@ pub struct GitFlicConfig {
     pub api_url: Url,
     pub project: String,
     pub token: SecretString,
+    pub registry_token: SecretString,
     pub connect_timeout: Duration,
     pub request_timeout: Duration,
     pub publish_mode: PublishMode,

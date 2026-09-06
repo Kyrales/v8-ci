@@ -1030,28 +1030,31 @@ impl RunStore {
         self.persist()
     }
 
-    pub fn notification_steps(&self) -> Vec<(String, StepState, u128, Option<TestStatistics>)> {
-        self.record
-            .states
-            .iter()
-            .filter(|(id, state)| {
-                state.is_terminal() && !matches!(id.as_str(), "notify.send" | "v8.cleanup")
+    pub fn notification_steps(&self) -> Result<Vec<NotificationStepRecord>, RunStoreError> {
+        let mut plan: NotificationPlan = read_json(&self.dir, Path::new(PLAN_FILE))?;
+        plan.nodes.sort_by_key(|node| node.ordinal);
+        Ok(plan
+            .nodes
+            .into_iter()
+            .filter_map(|node| {
+                let id = node.id.as_str();
+                let state = self.record.states.get(id)?;
+                (state.is_terminal() && !matches!(id, "notify.send" | "v8.cleanup")).then(|| {
+                    let duration = self
+                        .record
+                        .attempt_history
+                        .get(id)
+                        .map(|attempts| attempts.iter().map(|attempt| attempt.duration_ms).sum())
+                        .unwrap_or(0);
+                    (
+                        id.to_owned(),
+                        state.clone(),
+                        duration,
+                        self.record.test_statistics.get(id).copied(),
+                    )
+                })
             })
-            .map(|(id, state)| {
-                let duration = self
-                    .record
-                    .attempt_history
-                    .get(id)
-                    .map(|attempts| attempts.iter().map(|attempt| attempt.duration_ms).sum())
-                    .unwrap_or(0);
-                (
-                    id.clone(),
-                    state.clone(),
-                    duration,
-                    self.record.test_statistics.get(id).copied(),
-                )
-            })
-            .collect()
+            .collect())
     }
 
     pub fn record_cumulative_outcome(
@@ -2063,6 +2066,8 @@ pub struct TestStatistics {
     pub errors: u32,
 }
 
+pub type NotificationStepRecord = (String, StepState, u128, Option<TestStatistics>);
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ExternalPublicationIntent {
     pub provider: String,
@@ -2323,6 +2328,17 @@ struct RunMessage {
     step: Option<String>,
     code: String,
     message: String,
+}
+
+#[derive(Deserialize)]
+struct NotificationPlan {
+    nodes: Vec<NotificationPlanNode>,
+}
+
+#[derive(Deserialize)]
+struct NotificationPlanNode {
+    id: StepId,
+    ordinal: crate::domain::StepOrdinal,
 }
 
 fn default_attempt_reason(outcome: &str) -> Option<(&'static str, &'static str)> {

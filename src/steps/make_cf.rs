@@ -1,4 +1,4 @@
-use crate::ci_context::{CiContext, RefKind};
+use crate::ci_context::RefKind;
 use crate::config::RedactionSet;
 use crate::executor::{ExecutionId, ExecutorCommand, ExecutorContext, ExecutorError};
 use crate::process::{ProcessError, ProcessSensitivity, ProcessStatus};
@@ -12,49 +12,112 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-pub fn release_archive_name(project: &str, context: &CiContext) -> Result<String, MakeCfError> {
-    release_archive_name_for_ref(project, context.ref_kind, &context.ref_name)
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CfNamingContext {
+    pub project: String,
+    pub ref_kind: RefKind,
+    pub ref_name: String,
 }
 
-pub fn release_archive_name_for_ref(
-    project: &str,
-    ref_kind: RefKind,
-    ref_name: &str,
-) -> Result<String, MakeCfError> {
-    let valid = |value: &str| {
-        !value.is_empty()
-            && value.len() <= 255
-            && value
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-    };
-    if !valid(project) {
+pub fn resolve_cf_naming_context(
+    store: &RunStore,
+    project_path: &Path,
+    gitflic_project: Option<&str>,
+) -> Result<CfNamingContext, MakeCfError> {
+    let ci_context = store.ci_context()?;
+    let project = ci_context
+        .as_ref()
+        .and_then(|context| context.project.as_str().rsplit('/').next())
+        .or_else(|| {
+            gitflic_project
+                .and_then(|project| project.rsplit('/').next())
+                .filter(|project| !project.is_empty())
+        })
+        .or_else(|| {
+            project_path
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(|value| value.to_str())
+        })
+        .unwrap_or("project")
+        .to_ascii_lowercase();
+    let (ref_kind, ref_name) = ci_context
+        .map(|context| (context.ref_kind, context.ref_name))
+        .unwrap_or_else(|| {
+            std::env::var("CI_COMMIT_TAG")
+                .ok()
+                .filter(|value| !value.is_empty())
+                .map_or((RefKind::Branch, "local".to_owned()), |tag| {
+                    (RefKind::Tag, tag)
+                })
+        });
+    Ok(CfNamingContext {
+        project,
+        ref_kind,
+        ref_name,
+    })
+}
+
+pub fn release_cf_name(context: &CfNamingContext) -> Result<String, MakeCfError> {
+    if !safe_name_part(&context.project) {
         return Err(MakeCfError::InvalidArchiveName);
     }
-    let suffix = match ref_kind {
-        RefKind::Branch => "snapshot".to_owned(),
-        RefKind::Tag if valid(ref_name) => ref_name.replace('.', "_"),
-        RefKind::Tag => return Err(MakeCfError::InvalidArchiveName),
+    let name = match context.ref_kind {
+        RefKind::Branch => format!("{}_snap.cf", context.project),
+        RefKind::Tag => {
+            let version = context
+                .ref_name
+                .strip_prefix(['v', 'V'])
+                .unwrap_or(&context.ref_name);
+            let components = version.split(['.', '_']).collect::<Vec<_>>();
+            if components.len() != 4
+                || components
+                    .iter()
+                    .any(|part| part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()))
+            {
+                return Err(MakeCfError::InvalidArchiveName);
+            }
+            format!("{}.cf", components.join("_"))
+        }
     };
-    Ok(format!("{project}-{suffix}.cf.zip"))
+    validate_cf_name(&name)?;
+    Ok(name)
 }
 
-pub fn deterministic_release_archive(cf: &[u8]) -> Result<Vec<u8>, MakeCfError> {
-    let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    let options = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Stored)
-        .last_modified_time(zip::DateTime::default())
-        .unix_permissions(0o644);
-    archive.start_file("release.cf", options)?;
-    archive.write_all(cf).map_err(MakeCfError::Io)?;
-    Ok(archive.finish()?.into_inner())
+pub fn cf_checksum_contents(sha256: &str, cf_name: &str) -> Result<Vec<u8>, MakeCfError> {
+    validate_cf_name(cf_name)?;
+    if sha256.len() != 64
+        || !sha256
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+    {
+        return Err(MakeCfError::InvalidChecksum);
+    }
+    Ok(format!("{sha256}  {cf_name}\n").into_bytes())
+}
+
+fn safe_name_part(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+fn validate_cf_name(value: &str) -> Result<(), MakeCfError> {
+    if value.len() > 248
+        || !value.ends_with(".cf")
+        || !safe_name_part(value)
+        || format!("{value}.sha256").len() > 255
+    {
+        return Err(MakeCfError::InvalidArchiveName);
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -106,37 +169,88 @@ pub enum CfStrategy {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CfArtifact {
     pub metadata: ArtifactMetadata,
+    pub checksum: ArtifactMetadata,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct ReleaseArchive {
-    pub metadata: ArtifactMetadata,
-    pub display_name: String,
-}
-
-pub fn publish_release_archive(
+pub fn publish_cf_artifacts(
     store: &mut RunStore,
-    cf: &CfArtifact,
-    display_name: String,
-) -> Result<ReleaseArchive, MakeCfError> {
-    let cf_path = store
-        .registered_artifact_path(&cf.metadata.relative_path)?
-        .ok_or_else(|| MakeCfError::InvalidArtifact(PathBuf::from(&cf.metadata.relative_path)))?;
-    let bytes = fs::read(cf_path).map_err(MakeCfError::Io)?;
-    let archive = deterministic_release_archive(&bytes)?;
-    let staged_dir = store
+    staged_cf: &Path,
+    cf_name: &str,
+) -> Result<CfArtifact, MakeCfError> {
+    validate_cf_name(cf_name)?;
+    let file_metadata = fs::symlink_metadata(staged_cf).map_err(MakeCfError::Io)?;
+    if !file_metadata.is_file() || file_metadata.file_type().is_symlink() {
+        return Err(MakeCfError::InvalidArtifact(staged_cf.to_path_buf()));
+    }
+    let metadata = store.publish_artifact(
+        staged_cf,
+        &ArtifactDestination::new(PathBuf::from("results").join(cf_name))?,
+    )?;
+    let checksum_contents = cf_checksum_contents(&metadata.sha256, cf_name)?;
+    let checksum_dir = store
         .root()
-        .join("staging/release-archive")
+        .join("staging/cf-checksum")
         .join(Uuid::new_v4().to_string());
-    fs::create_dir_all(&staged_dir).map_err(MakeCfError::Io)?;
-    let staged = staged_dir.join(&display_name);
-    fs::write(&staged, archive).map_err(MakeCfError::Io)?;
-    let destination = ArtifactDestination::new(PathBuf::from("results").join(&display_name))?;
-    let metadata = store.publish_artifact(&staged, &destination)?;
-    Ok(ReleaseArchive {
-        metadata,
-        display_name,
-    })
+    fs::create_dir_all(&checksum_dir).map_err(MakeCfError::Io)?;
+    let checksum_name = format!("{cf_name}.sha256");
+    let staged_checksum = checksum_dir.join(&checksum_name);
+    fs::write(&staged_checksum, checksum_contents).map_err(MakeCfError::Io)?;
+    let checksum = store.publish_artifact(
+        &staged_checksum,
+        &ArtifactDestination::new(PathBuf::from("results").join(checksum_name))?,
+    )?;
+    Ok(CfArtifact { metadata, checksum })
+}
+
+pub fn validated_cf_artifact(
+    store: &RunStore,
+    cf_name: &str,
+) -> Result<Option<CfArtifact>, MakeCfError> {
+    validate_cf_name(cf_name)?;
+    let cf_relative = format!("results/{cf_name}");
+    let checksum_relative = format!("{cf_relative}.sha256");
+    let metadata = store.artifact_metadata(&cf_relative);
+    let checksum = store.artifact_metadata(&checksum_relative);
+    let (metadata, checksum) = match (metadata, checksum) {
+        (None, None) => return Ok(None),
+        (Some(metadata), Some(checksum)) => (metadata, checksum),
+        _ => return Err(MakeCfError::InvalidChecksum),
+    };
+    store
+        .registered_artifact_path(&metadata.relative_path)?
+        .ok_or(MakeCfError::InvalidChecksum)?;
+    let checksum_path = store
+        .registered_artifact_path(&checksum.relative_path)?
+        .ok_or(MakeCfError::InvalidChecksum)?;
+    let expected = cf_checksum_contents(&metadata.sha256, cf_name)?;
+    if checksum.size > expected.len() as u64 {
+        return Err(MakeCfError::InvalidChecksum);
+    }
+    let actual = fs::read(checksum_path).map_err(MakeCfError::Io)?;
+    if actual != expected {
+        return Err(MakeCfError::InvalidChecksum);
+    }
+    Ok(Some(CfArtifact { metadata, checksum }))
+}
+
+pub fn restore_cf_artifact(
+    store: &mut RunStore,
+    cf_name: &str,
+) -> Result<Option<CfArtifact>, MakeCfError> {
+    if let Some(artifact) = validated_cf_artifact(store, cf_name)? {
+        return Ok(Some(artifact));
+    }
+    let Some(legacy_cf) = store.registered_artifact_path("results/release.cf")? else {
+        return Ok(None);
+    };
+    let staging_dir = store
+        .root()
+        .join("staging/legacy-cf-adapter")
+        .join(Uuid::new_v4().to_string());
+    fs::create_dir_all(&staging_dir).map_err(MakeCfError::Io)?;
+    let staged_cf = staging_dir.join(cf_name);
+    fs::copy(legacy_cf, &staged_cf).map_err(MakeCfError::Io)?;
+    publish_cf_artifacts(store, &staged_cf, cf_name).map(Some)
 }
 
 pub struct MakeCfStep<'executor, 'context> {
@@ -217,6 +331,7 @@ impl<'executor, 'context> MakeCfStep<'executor, 'context> {
         database: &Path,
         config: EffectiveConfigGuard,
         cancellation: CancellationToken,
+        cf_name: &str,
     ) -> Result<CfArtifact, MakeCfError> {
         let strategy = matrix.strategy()?;
         let staged_dir = store
@@ -282,9 +397,7 @@ impl<'executor, 'context> MakeCfStep<'executor, 'context> {
         if !metadata.is_file() || metadata.file_type().is_symlink() {
             return Err(MakeCfError::InvalidArtifact(artifact));
         }
-        let destination = ArtifactDestination::new("results/release.cf")?;
-        let metadata = store.publish_artifact(&artifact, &destination)?;
-        Ok(CfArtifact { metadata })
+        publish_cf_artifacts(store, &artifact, cf_name)
     }
 
     pub async fn execute_prepared_file(
@@ -292,6 +405,7 @@ impl<'executor, 'context> MakeCfStep<'executor, 'context> {
         store: &mut RunStore,
         database: &Path,
         cancellation: CancellationToken,
+        cf_name: &str,
     ) -> Result<CfArtifact, MakeCfError> {
         store.verify_file_infobase(database)?;
         let staged_dir = store
@@ -332,9 +446,7 @@ impl<'executor, 'context> MakeCfStep<'executor, 'context> {
         if !metadata.is_file() || metadata.file_type().is_symlink() {
             return Err(MakeCfError::InvalidArtifact(artifact));
         }
-        let destination = ArtifactDestination::new("results/release.cf")?;
-        let metadata = store.publish_artifact(&artifact, &destination)?;
-        Ok(CfArtifact { metadata })
+        publish_cf_artifacts(store, &artifact, cf_name)
     }
 
     async fn save_with_ibcmd(
@@ -387,8 +499,10 @@ fn executor_absolute(path: &Path) -> bool {
 pub enum MakeCfError {
     #[error("unsupported source format/builder matrix")]
     UnsupportedMatrix,
-    #[error("invalid canonical release archive name")]
+    #[error("invalid canonical CF file name")]
     InvalidArchiveName,
+    #[error("invalid CF checksum")]
+    InvalidChecksum,
     #[error("invalid confined CF artifact path: {0}")]
     InvalidArtifact(PathBuf),
     #[error("CF command failed: {0:?}")]
@@ -401,6 +515,4 @@ pub enum MakeCfError {
     Store(#[from] RunStoreError),
     #[error("CF artifact I/O failed: {0}")]
     Io(std::io::Error),
-    #[error("release archive failed: {0}")]
-    Zip(#[from] zip::result::ZipError),
 }

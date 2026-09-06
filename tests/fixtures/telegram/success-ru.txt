@@ -12,8 +12,9 @@
   Allure report — опубликован
   Формирование CF — успешно, 5 мин 28 сек
 
-CF: sppr-snapshot.cf.zip
+CF: sppr_snap.cf
 Размер: 79,6 МБ
+SHA-256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 
 Общее время: 24 мин 11 сек
 Результат: тестовая часть конвейера успешна

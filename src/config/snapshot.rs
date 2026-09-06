@@ -127,6 +127,9 @@ fn validate_secret_references(config: &RawConfigV2) -> Result<(), SnapshotError>
     }
     if let Some(provider) = &config.release.publish.gitflic {
         exact_reference(&provider.token)?;
+        if let Some(token) = &provider.registry_token {
+            exact_reference(token)?;
+        }
     }
     if let Some(provider) = &config.notify.send.telegram {
         exact_reference(&provider.token)?;

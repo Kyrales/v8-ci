@@ -78,11 +78,16 @@ pub trait ReportPublisher: Send + Sync {
 }
 
 #[derive(Clone, Debug)]
+pub struct ReleaseFile {
+    pub metadata: crate::run_store::ArtifactMetadata,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
 pub struct ReleaseRequest {
-    pub archive: crate::steps::make_cf::ReleaseArchive,
+    pub files: Vec<ReleaseFile>,
     pub context: crate::ci_context::CiContext,
     pub title: String,
-    pub bytes: Vec<u8>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -107,6 +112,8 @@ pub struct ReleaseRetention {
     pub deleted_release_objects: usize,
     pub deleted_attachments: usize,
     pub retained_git_tags: Vec<String>,
+    #[serde(default)]
+    pub deleted_git_tags: Vec<String>,
 }
 
 #[async_trait]
@@ -137,7 +144,7 @@ pub struct NotificationState {
     pub started_unix_ms: u128,
     pub duration_ms: u128,
     pub steps: Vec<NotificationStep>,
-    pub archive: Option<crate::steps::make_cf::ReleaseArchive>,
+    pub cf: Option<crate::steps::make_cf::CfArtifact>,
 }
 
 #[derive(Clone, Debug)]
@@ -249,25 +256,6 @@ impl BoundedHttpClient {
         self.send(builder, cancellation, deadline).await
     }
 
-    pub(crate) async fn request_multipart_authenticated(
-        &self,
-        method: Method,
-        path: &str,
-        form: reqwest::multipart::Form,
-        gitflic_token: &str,
-        cancellation: CancellationToken,
-        deadline: Instant,
-    ) -> Result<(StatusCode, Vec<u8>), IntegrationError> {
-        let builder = self
-            .request_builder(method, path)?
-            .header(
-                reqwest::header::AUTHORIZATION,
-                format!("token {gitflic_token}"),
-            )
-            .multipart(form);
-        self.send(builder, cancellation, deadline).await
-    }
-
     pub(crate) async fn request_json(
         &self,
         method: Method,
@@ -307,6 +295,41 @@ impl BoundedHttpClient {
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body);
         self.send(builder, cancellation, deadline).await
+    }
+
+    pub(crate) async fn request_raw_authenticated(
+        &self,
+        method: Method,
+        path: &str,
+        body: Vec<u8>,
+        gitflic_token: &str,
+        cancellation: CancellationToken,
+        deadline: Instant,
+    ) -> Result<(StatusCode, Vec<u8>), IntegrationError> {
+        let builder = self
+            .request_builder(method, path)?
+            .header(
+                reqwest::header::AUTHORIZATION,
+                format!("token {gitflic_token}"),
+            )
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .body(body);
+        self.send(builder, cancellation, deadline).await
+    }
+
+    pub(crate) fn public_url(&self, path: &str) -> Result<Url, IntegrationError> {
+        let url = self
+            .origin
+            .join(path)
+            .map_err(|_| IntegrationError::OriginDrift)?;
+        if origin_tuple(&url) != origin_tuple(&self.origin)
+            || url.fragment().is_some()
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return Err(IntegrationError::OriginDrift);
+        }
+        Ok(url)
     }
 
     pub(crate) async fn request_bounded_with_content_type(
@@ -363,17 +386,7 @@ impl BoundedHttpClient {
         method: Method,
         path: &str,
     ) -> Result<reqwest::RequestBuilder, IntegrationError> {
-        let url = self
-            .origin
-            .join(path)
-            .map_err(|_| IntegrationError::OriginDrift)?;
-        if origin_tuple(&url) != origin_tuple(&self.origin)
-            || url.fragment().is_some()
-            || !url.username().is_empty()
-            || url.password().is_some()
-        {
-            return Err(IntegrationError::OriginDrift);
-        }
+        let url = self.public_url(path)?;
         Ok(self.client.request(method, url))
     }
 
