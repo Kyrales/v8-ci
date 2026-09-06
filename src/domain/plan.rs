@@ -546,14 +546,21 @@ fn validate_semantics(nodes: &[PlanNode]) -> Result<(), PlannerError> {
             StepPayload::BuiltIn {
                 kind: StepKind::ReleasePublish,
                 ..
-            } => vec![Dependency::artifact(
-                StepId::new(StepKind::MakeCf.identity()),
-                if segmented {
-                    ArtifactKind::ReleaseArchive
+            } => {
+                let current = vec![Dependency::artifact(
+                    StepId::new(StepKind::MakeCf.identity()),
+                    ArtifactKind::CfArtifact,
+                )];
+                let legacy = vec![Dependency::artifact(
+                    StepId::new(StepKind::MakeCf.identity()),
+                    ArtifactKind::ReleaseArchive,
+                )];
+                if node.dependencies == current || node.dependencies == legacy {
+                    node.dependencies.clone()
                 } else {
-                    ArtifactKind::CfArtifact
-                },
-            )],
+                    current
+                }
+            }
             StepPayload::BuiltIn {
                 kind: StepKind::NotifySend,
                 ..

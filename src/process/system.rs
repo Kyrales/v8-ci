@@ -56,8 +56,8 @@ impl ProcessPort for SystemProcessPort {
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
-            add_platform_environment(command);
             command.envs(&request.env);
+            add_platform_environment(command);
         });
         command.wrap(KillOnDrop);
         #[cfg(windows)]
@@ -164,14 +164,36 @@ fn validate_cwd(cwd: &Path) -> Result<std::path::PathBuf, ProcessError> {
 }
 
 fn add_platform_environment(command: &mut tokio::process::Command) {
-    // Unix starts empty. Windows keeps only SystemRoot, which the Win32 loader and
-    // side-by-side assembly resolution may require. No shell variables are inherited.
+    // Unix starts empty. Windows derives loader/shell paths from kernel32 instead of
+    // inheriting environment values, which may contain secrets or attacker input.
     #[cfg(windows)]
-    if let Some(system_root) = std::env::var_os("SystemRoot") {
-        command.env("SystemRoot", system_root);
+    {
+        command.env_remove("SystemRoot").env_remove("ComSpec");
+        if let Some(windows) = trusted_windows_directory() {
+            command.env("SystemRoot", &windows);
+            let comspec = windows.join("System32").join("cmd.exe");
+            if comspec.is_file() {
+                command.env("ComSpec", comspec);
+            }
+        }
     }
     #[cfg(unix)]
     let _ = command;
+}
+
+#[cfg(windows)]
+fn trusted_windows_directory() -> Option<std::path::PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetWindowsDirectoryW;
+
+    let mut buffer = vec![0_u16; 32_768];
+    let length = unsafe { GetWindowsDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    if length == 0 || length >= buffer.len() {
+        return None;
+    }
+    let path = std::path::PathBuf::from(OsString::from_wide(&buffer[..length]));
+    (path.is_absolute() && path.is_dir()).then_some(path)
 }
 
 struct ProcessOwner {

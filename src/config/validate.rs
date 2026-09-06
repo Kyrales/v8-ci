@@ -618,10 +618,16 @@ fn resolve_gitflic(
             reason: "snapshot_retention must be between 1 and 100".into(),
         });
     }
+    let token = resolve_secret(&raw.token, "gitflic.token", env, policy, redactions)?;
+    let registry_token = match &raw.registry_token {
+        Some(value) => resolve_secret(value, "gitflic.registry_token", env, policy, redactions)?,
+        None => token.clone(),
+    };
     Ok(GitFlicConfig {
         api_url,
         project: interpolate(&raw.project, env, policy)?,
-        token: resolve_secret(&raw.token, "gitflic.token", env, policy, redactions)?,
+        token,
+        registry_token,
         connect_timeout: parse_duration(&raw.connect_timeout)?,
         request_timeout: parse_duration(&raw.request_timeout)?,
         publish_mode: raw.publish_mode,

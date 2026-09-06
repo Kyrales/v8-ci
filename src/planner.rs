@@ -236,11 +236,7 @@ fn dependencies_for(
         }
         StepKind::ReleasePublish => Ok(vec![Dependency::artifact(
             StepId::new(StepKind::MakeCf.identity()),
-            if version == 2 {
-                ArtifactKind::ReleaseArchive
-            } else {
-                ArtifactKind::CfArtifact
-            },
+            ArtifactKind::CfArtifact,
         )]),
         StepKind::NotifySend => Ok(vec![Dependency::pipeline_terminal(
             preceding.iter().map(|node| node.id().clone()).collect(),

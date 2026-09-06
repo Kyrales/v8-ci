@@ -11,6 +11,8 @@
 ## Секреты
 
 - Передавайте пароли и токены через `${ENV_NAME}`, не коммитьте значения.
+- Для GitFlic разделяйте API access token (`token`) и transport token реестра
+  (`registry_token`); не расширяйте права одного секрета вместо второго.
 - Разрешайте только нужные имена в `allowed_env`.
 - Известные секреты редактируются в планах, состоянии, диагностике и выводе процессов. Это не
   заменяет ACL на run root.
@@ -57,8 +59,9 @@ Managed state, export roots, durable locks и trusted tool roots задаёт т
 
 Продолжение связывает project/pipeline/run/commit, `runner_instance_id`, конфигурацию, план и
 pinned trusted binary. Нельзя принять handoff от другого запуска или исполнить поколение дважды.
-GitFlic release provider работает только через настроенный HTTP API: не запускает `git`, не читает
-`.git`, сверяет tag/commit и attachment name/size/SHA-256. Перед live mutation сохраняется durable
+GitFlic release provider не читает рабочий `.git`: HTTP API используется для Release/Registry,
+а системный `git push` — только для удаления строго проверенных automatic tags. Provider сверяет
+tag/commit, пустой attachment set и точный description с Generic Registry links. Перед live mutation сохраняется durable
 intent; conflict/transport ambiguity сначала reconciled чтением remote state.
 
 ## Ограничения проверки
