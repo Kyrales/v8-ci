@@ -116,9 +116,24 @@ impl EffectiveConfigBuilder {
             })
             .transpose()?;
 
+        if config
+            .as_mapping()
+            .is_some_and(|mapping| mapping.contains_key("basePath"))
+        {
+            map_paths(&mut config, &["basePath"], primary_dir, &mut mapper)?;
+        } else {
+            let mapped = mapper(primary_dir).ok_or_else(|| EffectiveConfigError::Unmappable {
+                path: primary_dir.to_path_buf(),
+            })?;
+            set(
+                &mut config,
+                &["basePath"],
+                Value::String(mapped.into_string()),
+            )?;
+        }
+
         for path in [
-            &["basePath"][..],
-            &["source-set", "*", "path"],
+            &["source-set", "*", "path"][..],
             &["tools", "platform", "path"],
             &["tools", "va", "epf_path"],
             &["tools", "client_mcp", "extension", "source", "path"],

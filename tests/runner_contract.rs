@@ -348,15 +348,22 @@ fn server_va_uses_a_private_params_copy_with_hardware_license_search_disabled() 
 }
 
 #[test]
-fn file_va_uses_a_private_params_copy_with_confined_allure_output() {
-    let temp = tempdir().expect("temp dir");
-    let project = temp.path().join("project");
+fn file_va_materializes_default_base_path_and_confines_allure_output() {
+    let temp = tempfile::Builder::new()
+        .prefix("v8-ci-relative-primary-")
+        .tempdir_in(".")
+        .expect("relative temp dir");
+    let relative_temp = temp
+        .path()
+        .strip_prefix(std::env::current_dir().expect("current dir"))
+        .expect("temp dir below current dir");
+    let project = relative_temp.join("project");
     let step_root = temp.path().join("run/steps/va/attempt-1");
     fs::create_dir_all(&project).expect("project");
     fs::create_dir_all(&step_root).expect("step root");
     fs::write(
         project.join("v8project.yaml"),
-        "basePath: .\nworkPath: old\ninfobase:\n  connection: File=old\ntests:\n  va:\n    params_path: VAParams.json\n",
+        "workPath: old\ninfobase:\n  connection: File=old\ntests:\n  va:\n    params_path: VAParams.json\n",
     )
     .expect("config");
     let original = serde_json::json!({
@@ -372,19 +379,27 @@ fn file_va_uses_a_private_params_copy_with_confined_allure_output() {
     )
     .expect("params");
 
+    let mapped_project = project.clone();
     let guard = EffectiveConfigBuilder::for_step(
         project.join("v8project.yaml"),
         &step_root,
         AssignedInfobase::File {
-            database: project.join("database/1Cv8.1CD"),
+            database: temp.path().join("project/database/1Cv8.1CD"),
         },
     )
     .with_va_params()
-    .build_with_mapper(|path| Utf8PathBuf::from_path_buf(path.to_path_buf()).ok())
+    .build_with_mapper(|path| {
+        if path == mapped_project {
+            Some(Utf8PathBuf::from("/workspace"))
+        } else {
+            Utf8PathBuf::from_path_buf(path.to_path_buf()).ok()
+        }
+    })
     .expect("file VA config");
 
     let yaml: serde_yaml::Value =
         serde_yaml::from_slice(&fs::read(guard.path()).expect("effective yaml")).expect("yaml");
+    assert_eq!(yaml["basePath"], "/workspace");
     let params_path = PathBuf::from(
         yaml["tests"]["va"]["params_path"]
             .as_str()
