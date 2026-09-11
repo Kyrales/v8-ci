@@ -209,9 +209,9 @@ fn effective_config_rewrites_assignment_and_guard_deletes_private_file() {
             yaml["tests"]["va"]["profiles"]["smoke"]["filter_tags"][0],
             "local"
         );
+        assert!(yaml.get("basePath").is_none());
         for keys in [
-            &["basePath"][..],
-            &["source-set", "0", "path"],
+            &["source-set", "0", "path"][..],
             &["tools", "platform", "path"],
             &["tools", "edt_cli", "path"],
             &["tools", "client_mcp", "extension", "source", "path"],
@@ -348,7 +348,7 @@ fn server_va_uses_a_private_params_copy_with_hardware_license_search_disabled() 
 }
 
 #[test]
-fn file_va_materializes_default_base_path_and_confines_allure_output() {
+fn file_va_sets_workspace_root_without_emitting_private_base_path() {
     let temp = tempfile::Builder::new()
         .prefix("v8-ci-relative-primary-")
         .tempdir_in(".")
@@ -399,7 +399,7 @@ fn file_va_materializes_default_base_path_and_confines_allure_output() {
 
     let yaml: serde_yaml::Value =
         serde_yaml::from_slice(&fs::read(guard.path()).expect("effective yaml")).expect("yaml");
-    assert_eq!(yaml["basePath"], "/workspace");
+    assert!(yaml.get("basePath").is_none());
     let params_path = PathBuf::from(
         yaml["tests"]["va"]["params_path"]
             .as_str()
@@ -408,6 +408,7 @@ fn file_va_materializes_default_base_path_and_confines_allure_output() {
     assert!(params_path.starts_with(step_root.join("private")));
     let params: serde_json::Value =
         serde_json::from_slice(&fs::read(params_path).expect("private params")).expect("json");
+    assert_eq!(params["WorkspaceRoot"], "/workspace");
     assert_eq!(params["ДелатьОтчетВФорматеАллюр"], true);
     assert_eq!(
         params["ОтчетAllure"]["КаталогВыгрузкиAllure"],
