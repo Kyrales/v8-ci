@@ -111,12 +111,18 @@ impl EffectiveConfigBuilder {
                     mapper(primary_dir).ok_or_else(|| EffectiveConfigError::Unmappable {
                         path: primary_dir.to_path_buf(),
                     })?;
+                let allure_directory = private.join("build/out/allure/bdd");
+                let mapped_allure_directory =
+                    mapper(&allure_directory).ok_or(EffectiveConfigError::Unmappable {
+                        path: allure_directory,
+                    })?;
                 prepare_va_params(
                     &mut config,
                     primary_dir,
                     &private,
                     self.disable_server_va_licenses,
                     &workspace_root,
+                    &mapped_allure_directory,
                 )
             })
             .transpose()?;
@@ -320,6 +326,7 @@ fn prepare_va_params(
     private: &Path,
     disable_server_va_licenses: bool,
     workspace_root: &camino::Utf8Path,
+    allure_directory: &camino::Utf8Path,
 ) -> Result<(PathBuf, String), EffectiveConfigError> {
     let raw = config
         .as_mapping()
@@ -363,7 +370,7 @@ fn prepare_va_params(
     {
         report.insert(
             key.to_owned(),
-            serde_json::Value::String("./build/out/allure/bdd".to_owned()),
+            serde_json::Value::String(allure_directory.to_string()),
         );
     }
     if disable_server_va_licenses {
