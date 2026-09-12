@@ -380,6 +380,7 @@ fn file_va_sets_workspace_root_without_emitting_private_base_path() {
     .expect("params");
 
     let mapped_project = project.clone();
+    let mapped_run = temp.path().join("run");
     let guard = EffectiveConfigBuilder::for_step(
         project.join("v8project.yaml"),
         &step_root,
@@ -389,8 +390,16 @@ fn file_va_sets_workspace_root_without_emitting_private_base_path() {
     )
     .with_va_params()
     .build_with_mapper(|path| {
-        if path == mapped_project {
-            Some(Utf8PathBuf::from("/workspace"))
+        if let Ok(relative) = path.strip_prefix(&mapped_project) {
+            Some(if relative.as_os_str().is_empty() {
+                Utf8PathBuf::from("/workspace")
+            } else {
+                Utf8PathBuf::from("/workspace").join(relative.to_string_lossy().replace('\\', "/"))
+            })
+        } else if let Ok(relative) = path.strip_prefix(&mapped_run) {
+            Some(
+                Utf8PathBuf::from("/v8-ci-run").join(relative.to_string_lossy().replace('\\', "/")),
+            )
         } else {
             Utf8PathBuf::from_path_buf(path.to_path_buf()).ok()
         }
@@ -400,23 +409,31 @@ fn file_va_sets_workspace_root_without_emitting_private_base_path() {
     let yaml: serde_yaml::Value =
         serde_yaml::from_slice(&fs::read(guard.path()).expect("effective yaml")).expect("yaml");
     assert!(yaml.get("basePath").is_none());
-    let params_path = PathBuf::from(
+    assert_eq!(
         yaml["tests"]["va"]["params_path"]
             .as_str()
-            .expect("private params path"),
+            .expect("private params path")
+            .replace('\\', "/"),
+        "/v8-ci-run/steps/va/attempt-1/private/va-params.json"
     );
-    assert!(params_path.starts_with(step_root.join("private")));
+    let params_path = step_root.join("private/va-params.json");
     let params: serde_json::Value =
         serde_json::from_slice(&fs::read(params_path).expect("private params")).expect("json");
     assert_eq!(params["WorkspaceRoot"], "/workspace");
     assert_eq!(params["ДелатьОтчетВФорматеАллюр"], true);
     assert_eq!(
-        params["ОтчетAllure"]["КаталогВыгрузкиAllure"],
-        "./build/out/allure/bdd"
+        params["ОтчетAllure"]["КаталогВыгрузкиAllure"]
+            .as_str()
+            .expect("Allure directory")
+            .replace('\\', "/"),
+        "/v8-ci-run/steps/va/attempt-1/private/build/out/allure/bdd"
     );
     assert_eq!(
-        params["ОтчетAllure"]["КаталогВыгрузкиAllureБазовый"],
-        "./build/out/allure/bdd"
+        params["ОтчетAllure"]["КаталогВыгрузкиAllureБазовый"]
+            .as_str()
+            .expect("base Allure directory")
+            .replace('\\', "/"),
+        "/v8-ci-run/steps/va/attempt-1/private/build/out/allure/bdd"
     );
     let unchanged: serde_json::Value =
         serde_json::from_slice(&fs::read(project.join("VAParams.json")).expect("original params"))
