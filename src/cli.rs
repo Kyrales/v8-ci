@@ -63,10 +63,27 @@ pub enum Command {
         #[arg(long)]
         root_id: Option<String>,
     },
+    Clean {
+        #[arg(long, default_value = "24h", value_parser = parse_positive_duration)]
+        older_than: std::time::Duration,
+        #[arg(long)]
+        root_id: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 fn parse_uuid(value: &str) -> Result<String, String> {
     uuid::Uuid::parse_str(value)
         .map(|value| value.to_string())
         .map_err(|_| "run-id must be a UUID".to_owned())
+}
+
+fn parse_positive_duration(value: &str) -> Result<std::time::Duration, String> {
+    let duration = crate::config::parse_duration(value).map_err(|error| error.to_string())?;
+    if duration.is_zero() {
+        Err("duration must be greater than zero".to_owned())
+    } else {
+        Ok(duration)
+    }
 }
