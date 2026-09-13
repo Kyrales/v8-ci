@@ -61,6 +61,38 @@ pub enum CleanupCandidate {
     },
 }
 
+#[derive(Clone, Debug)]
+pub struct CleanOptions {
+    pub completed_before_unix_ms: u128,
+    pub root_id: Option<String>,
+    pub dry_run: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CleanActionOutcome {
+    Removed,
+    WouldRemove,
+}
+
+#[derive(Clone, Debug)]
+pub struct CleanAction {
+    pub root_id: String,
+    pub run_id: String,
+    pub candidate_logical_bytes: u64,
+    pub outcome: CleanActionOutcome,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CleanReport {
+    pub examined: usize,
+    pub removed: usize,
+    pub skipped: usize,
+    pub failed: usize,
+    pub candidate_logical_bytes: u64,
+    pub removed_logical_bytes: u64,
+    pub actions: Vec<CleanAction>,
+}
+
 impl RunStore {
     pub fn create(build_root: &Path, redactions: RedactionSet) -> Result<Self, RunStoreError> {
         let (runs_path, runs) = managed_runs(build_root, true)?;
@@ -1645,6 +1677,176 @@ impl RunStore {
         Self::reconcile_open(&runs_path, &runs)
     }
 
+    pub fn clean_managed(
+        policy: &ContinuationPolicy,
+        options: &CleanOptions,
+    ) -> Result<CleanReport, RunStoreError> {
+        if !policy.is_enabled() {
+            return Err(RunStoreError::InvalidManagedIdentity);
+        }
+        policy
+            .validate()
+            .map_err(|_| RunStoreError::InvalidManagedIdentity)?;
+        let roots = match options.root_id.as_deref() {
+            Some(id) => vec![(
+                id.to_owned(),
+                policy
+                    .managed_state_roots
+                    .get(id)
+                    .ok_or(RunStoreError::InvalidManagedIdentity)?,
+            )],
+            None => policy
+                .managed_state_roots
+                .iter()
+                .map(|(id, root)| (id.clone(), root))
+                .collect(),
+        };
+        let mut report = CleanReport::default();
+        for (root_id, configured) in roots {
+            reject_absolute_reparse_chain(configured)?;
+            let root = configured.canonicalize().map_err(|source| {
+                io_error("canonicalize managed state root", configured, source)
+            })?;
+            for project in read_directories_streaming(&root)? {
+                let pipelines = match read_directories_streaming(&project) {
+                    Ok(value) => value,
+                    Err(_) => {
+                        report.failed += 1;
+                        continue;
+                    }
+                };
+                for pipeline in pipelines {
+                    let runs = match read_directories_streaming(&pipeline) {
+                        Ok(value) => value,
+                        Err(_) => {
+                            report.failed += 1;
+                            continue;
+                        }
+                    };
+                    for run in runs {
+                        report.examined += 1;
+                        let Some(run_id) =
+                            run.file_name().and_then(|v| v.to_str()).map(str::to_owned)
+                        else {
+                            report.skipped += 1;
+                            continue;
+                        };
+                        if Uuid::parse_str(&run_id).is_err() {
+                            report.skipped += 1;
+                            continue;
+                        }
+                        let pipeline_dir =
+                            match Dir::open_ambient_dir(&pipeline, ambient_authority()) {
+                                Ok(dir) => dir,
+                                Err(_) => {
+                                    report.failed += 1;
+                                    continue;
+                                }
+                            };
+                        let leases = match open_leases(&pipeline_dir, &pipeline) {
+                            Ok(dir) => dir,
+                            Err(_) => {
+                                report.failed += 1;
+                                continue;
+                            }
+                        };
+                        let Some(lease) = (match RunLease::acquire(&leases, &pipeline, &run_id) {
+                            Ok(value) => value,
+                            Err(_) => {
+                                report.failed += 1;
+                                continue;
+                            }
+                        }) else {
+                            report.skipped += 1;
+                            continue;
+                        };
+                        let decision = clean_candidate(
+                            &policy.runner_instance_id,
+                            &project,
+                            &pipeline,
+                            &run,
+                            &run_id,
+                            &pipeline_dir,
+                            options.completed_before_unix_ms,
+                        );
+                        let (bytes, eligible) = match decision {
+                            Ok(value) => value,
+                            Err(_) => {
+                                report.failed += 1;
+                                drop(lease);
+                                continue;
+                            }
+                        };
+                        if !eligible {
+                            report.skipped += 1;
+                            drop(lease);
+                            continue;
+                        }
+                        report.candidate_logical_bytes =
+                            report.candidate_logical_bytes.saturating_add(bytes);
+                        if options.dry_run {
+                            report.actions.push(CleanAction {
+                                root_id: root_id.clone(),
+                                run_id,
+                                candidate_logical_bytes: bytes,
+                                outcome: CleanActionOutcome::WouldRemove,
+                            });
+                            drop(lease);
+                            continue;
+                        }
+                        let index_dir = match pipeline_dir.open_dir_nofollow(INVOCATION_INDEX_DIR) {
+                            Ok(dir) => Some(dir),
+                            Err(source) if source.kind() == io::ErrorKind::NotFound => None,
+                            Err(_) => {
+                                report.failed += 1;
+                                drop(lease);
+                                continue;
+                            }
+                        };
+                        if let Some(index_dir) = index_dir
+                            && let Err(source) = index_dir.remove_file(format!("{run_id}.json"))
+                            && source.kind() != io::ErrorKind::NotFound
+                        {
+                            report.failed += 1;
+                            drop(lease);
+                            continue;
+                        }
+                        if remove_payload_confined(
+                            &pipeline_dir,
+                            &pipeline,
+                            Path::new(&run_id),
+                            true,
+                        )
+                        .is_err()
+                        {
+                            report.failed += 1;
+                            drop(lease);
+                            continue;
+                        }
+                        drop(lease);
+                        let _ = leases.remove_file(format!("{run_id}.lock"));
+                        report.removed += 1;
+                        report.removed_logical_bytes =
+                            report.removed_logical_bytes.saturating_add(bytes);
+                        report.actions.push(CleanAction {
+                            root_id: root_id.clone(),
+                            run_id,
+                            candidate_logical_bytes: bytes,
+                            outcome: CleanActionOutcome::Removed,
+                        });
+                    }
+                    if !has_uuid_run_directory(&pipeline) {
+                        remove_empty_dir(&pipeline.join(INVOCATION_INDEX_DIR));
+                        remove_empty_dir(&pipeline.join(LEASES_DIR));
+                        remove_empty_dir(&pipeline);
+                    }
+                }
+                remove_empty_dir(&project);
+            }
+        }
+        Ok(report)
+    }
+
     fn reconcile_open(runs_path: &Path, runs: &Dir) -> Result<ReconcileReport, RunStoreError> {
         let leases = open_leases(runs, runs_path)?;
         let mut report = ReconcileReport::default();
@@ -2623,6 +2825,149 @@ fn bounded_directories(root: &Path) -> Result<Vec<PathBuf>, RunStoreError> {
         .collect()
 }
 
+fn read_directories_streaming(root: &Path) -> Result<Vec<PathBuf>, RunStoreError> {
+    reject_absolute_reparse_chain(root)?;
+    fs::read_dir(root)
+        .map_err(|source| io_error("enumerate managed directories", root, source))?
+        .map(|entry| {
+            let entry =
+                entry.map_err(|source| io_error("read managed directory entry", root, source))?;
+            let kind = entry
+                .file_type()
+                .map_err(|source| io_error("inspect managed directory", entry.path(), source))?;
+            if kind.is_dir()
+                && !kind.is_symlink()
+                && !windows_reparse_metadata(&entry.metadata().map_err(|source| {
+                    io_error("inspect managed directory", entry.path(), source)
+                })?)
+            {
+                Ok(Some(entry.path()))
+            } else {
+                Ok(None)
+            }
+        })
+        .filter_map(Result::transpose)
+        .collect()
+}
+
+fn clean_candidate(
+    expected_runner_id: &str,
+    project: &Path,
+    pipeline: &Path,
+    run: &Path,
+    run_id: &str,
+    pipeline_dir: &Dir,
+    completed_before_unix_ms: u128,
+) -> Result<(u64, bool), RunStoreError> {
+    reject_absolute_reparse_chain(run)?;
+    let record: RunRecord = serde_json::from_slice(
+        &fs::read(run.join(RUN_FILE))
+            .map_err(|source| io_error("read clean run record", run, source))?,
+    )?;
+    let eligible_lifecycle = matches!(
+        record.lifecycle,
+        RunLifecycle::Terminal {
+            retained: false,
+            ..
+        }
+    );
+    let eligible_cleanup = record
+        .cleanup
+        .as_ref()
+        .is_some_and(|cleanup| cleanup.remaining.is_empty() && record.database_payloads.is_empty());
+    let Some(completed) = record.started_unix_ms.checked_add(record.duration_ms) else {
+        return Ok((0, false));
+    };
+    let eligible_age = record.started_unix_ms > 0 && completed < completed_before_unix_ms;
+    if !eligible_lifecycle || !eligible_cleanup || !eligible_age {
+        return Ok((0, false));
+    }
+    let identity_bytes = fs::read(run.join(IDENTITY_FILE))
+        .map_err(|source| io_error("read clean identity", run, source))?;
+    let identity: RunIdentity = serde_json::from_slice(&identity_bytes)?;
+    if identity.run_id != run_id
+        || identity.runner_instance_id != expected_runner_id
+        || pipeline.file_name().and_then(|v| v.to_str()) != Some(identity.pipeline_id.as_str())
+    {
+        return Ok((0, false));
+    }
+    let project_key = project
+        .file_name()
+        .and_then(|v| v.to_str())
+        .unwrap_or_default();
+    let expected_project = format!("{:x}", Sha256::digest(identity.project.as_str().as_bytes()));
+    if project_key != expected_project {
+        return Ok((0, false));
+    }
+    let index_dir = match pipeline_dir.open_dir_nofollow(INVOCATION_INDEX_DIR) {
+        Ok(dir) => Some(dir),
+        Err(source) if source.kind() == io::ErrorKind::NotFound => None,
+        Err(source) => return Err(io_error("open clean index", INVOCATION_INDEX_DIR, source)),
+    };
+    if let Some(index_dir) = index_dir {
+        let index_name = PathBuf::from(format!("{run_id}.json"));
+        let mut options = CapOpenOptions::new();
+        options.read(true).follow(FollowSymlinks::No);
+        let index_file = match index_dir.open_with(&index_name, &options) {
+            Ok(file) => Some(file),
+            Err(source) if source.kind() == io::ErrorKind::NotFound => None,
+            Err(source) => return Err(io_error("read clean index", &index_name, source)),
+        };
+        if let Some(index_file) = index_file {
+            let identity_value: serde_json::Value = serde_json::from_slice(&identity_bytes)?;
+            let index_value: serde_json::Value = serde_json::from_reader(index_file)?;
+            if index_value != identity_value {
+                return Ok((0, false));
+            }
+        }
+    }
+    Ok((logical_size_nofollow(run)?, true))
+}
+
+fn logical_size_nofollow(path: &Path) -> Result<u64, RunStoreError> {
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|source| io_error("inspect clean path", path, source))?;
+    if metadata.file_type().is_symlink() || windows_reparse_metadata(&metadata) {
+        return Err(RunStoreError::ReparsePoint {
+            path: path.to_path_buf(),
+        });
+    }
+    if metadata.is_file() {
+        return Ok(metadata.len());
+    }
+    let mut total: u64 = 0;
+    for entry in
+        fs::read_dir(path).map_err(|source| io_error("enumerate clean path", path, source))?
+    {
+        total = total.saturating_add(logical_size_nofollow(
+            &entry
+                .map_err(|source| io_error("read clean path", path, source))?
+                .path(),
+        )?);
+    }
+    Ok(total)
+}
+
+fn remove_empty_dir(path: &Path) {
+    if fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_none()) {
+        let _ = fs::remove_dir(path);
+    }
+}
+
+fn has_uuid_run_directory(pipeline: &Path) -> bool {
+    fs::read_dir(pipeline).is_ok_and(|entries| {
+        entries.filter_map(Result::ok).any(|entry| {
+            entry
+                .file_type()
+                .is_ok_and(|kind| kind.is_dir() && !kind.is_symlink())
+                && entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| Uuid::parse_str(name).is_ok())
+        })
+    })
+}
+
 #[cfg(windows)]
 fn windows_reparse_metadata(metadata: &fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
@@ -2681,8 +3026,11 @@ fn open_leases(runs: &Dir, _runs_path: &Path) -> Result<Dir, RunStoreError> {
             #[cfg(windows)]
             let _guard = windows_stabilize_parents(runs, _runs_path, Path::new(LEASES_DIR))
                 .map_err(|source| io_error("stabilize lease directory", LEASES_DIR, source))?;
-            runs.create_dir(LEASES_DIR)
-                .map_err(|source| io_error("create lease directory", LEASES_DIR, source))?;
+            if let Err(source) = runs.create_dir(LEASES_DIR)
+                && source.kind() != io::ErrorKind::AlreadyExists
+            {
+                return Err(io_error("create lease directory", LEASES_DIR, source));
+            }
         }
         Err(source) => return Err(io_error("inspect lease directory", LEASES_DIR, source)),
     }

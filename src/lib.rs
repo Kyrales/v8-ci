@@ -71,6 +71,14 @@ pub async fn run_cli_with_cancellation(
     if let Command::Cleanup { run_id, root_id } = &cli.command {
         return cleanup_managed_run(&policy, run_id, root_id.as_deref()).await;
     }
+    if let Command::Clean {
+        older_than,
+        root_id,
+        dry_run,
+    } = &cli.command
+    {
+        return clean_managed_state(&policy, *older_than, root_id.clone(), *dry_run);
+    }
     if let Command::Continue {
         handoff,
         handoff_out,
@@ -119,7 +127,7 @@ pub async fn run_cli_with_cancellation(
         Command::Validate { profile, .. }
         | Command::Plan { profile, .. }
         | Command::Run { profile, .. } => profile.clone(),
-        Command::Continue { .. } | Command::Cleanup { .. } => {
+        Command::Continue { .. } | Command::Cleanup { .. } | Command::Clean { .. } => {
             unreachable!("managed command returned before config loading")
         }
     };
@@ -130,7 +138,7 @@ pub async fn run_cli_with_cancellation(
         Command::Run { pipeline, .. } => pipeline
             .clone()
             .or_else(|| raw.default_pipeline().map(str::to_owned)),
-        Command::Continue { .. } | Command::Cleanup { .. } => {
+        Command::Continue { .. } | Command::Cleanup { .. } | Command::Clean { .. } => {
             unreachable!("managed command returned before config loading")
         }
     };
@@ -226,7 +234,7 @@ pub async fn run_cli_with_cancellation(
             )
             .await
         }
-        Command::Continue { .. } | Command::Cleanup { .. } => {
+        Command::Continue { .. } | Command::Cleanup { .. } | Command::Clean { .. } => {
             unreachable!("managed command returned before config loading")
         }
     }
@@ -1206,6 +1214,62 @@ async fn cleanup_managed_run(
         progress.emit(ProgressLevel::Info, "Cleanup: resources released");
     }
     result
+}
+
+fn clean_managed_state(
+    policy: &HostPolicy,
+    older_than: std::time::Duration,
+    root_id: Option<String>,
+    dry_run: bool,
+) -> Result<AppExitCode, AppError> {
+    if !policy.continuation().is_enabled() {
+        return Err(AppError::Config(
+            "clean requires an enabled --policy continuation configuration".to_owned(),
+        ));
+    }
+    if let Some(id) = root_id.as_deref()
+        && !policy.continuation().managed_state_roots.contains_key(id)
+    {
+        return Err(AppError::Config(format!(
+            "clean root-id is not present in continuation policy: {id}"
+        )));
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| AppError::Unavailable(error.to_string()))?
+        .as_millis();
+    let cutoff = now
+        .checked_sub(older_than.as_millis())
+        .ok_or_else(|| AppError::Config("clean retention exceeds current Unix time".to_owned()))?;
+    let report = RunStore::clean_managed(
+        policy.continuation(),
+        &run_store::CleanOptions {
+            completed_before_unix_ms: cutoff,
+            root_id,
+            dry_run,
+        },
+    )
+    .map_err(|error| AppError::Unavailable(error.to_string()))?;
+    for action in &report.actions {
+        eprintln!(
+            "[v8-ci] [INFO] Clean {:?}: root={} run={} logical_bytes={}",
+            action.outcome, action.root_id, action.run_id, action.candidate_logical_bytes
+        );
+    }
+    eprintln!(
+        "[v8-ci] [INFO] Clean finished: examined={} removed={} skipped={} failed={} candidate_logical_bytes={} removed_logical_bytes={} dry_run={dry_run}",
+        report.examined,
+        report.removed,
+        report.skipped,
+        report.failed,
+        report.candidate_logical_bytes,
+        report.removed_logical_bytes
+    );
+    if report.failed > 0 {
+        Ok(AppExitCode::Infra)
+    } else {
+        Ok(AppExitCode::Success)
+    }
 }
 
 async fn reconcile_cleanup_external_state(
