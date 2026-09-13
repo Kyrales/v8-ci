@@ -110,10 +110,11 @@ server используются назначенные Ref, lock/dirty-marker li
 выделенных Ref; destructive acceptance пройден на актуальном DT-образе с headless entrypoint.
 
 Во всех профилях Vanessa исходный VAParams не изменяется: `v8-ci` создаёт private-копию внутри
-каталога попытки, включает Allure и заменяет оба каталога выгрузки на
-`./build/out/allure/bdd` относительно этой копии. После регистрации результатов private-каталог
-удаляется. В server-профиле TestManager дополнительно запускается с `/UseHwLicenses-`, а тот же
-параметр добавляется дочерним TestClient в private-копии.
+каталога попытки, включает Allure и задаёт оба каталога выгрузки абсолютным executor-mapped
+путём внутри writable private-каталога. Это сохраняет запись результатов при read-only mount
+проекта и совпадает с путём, из которого `v8-ci` публикует отчёт. После регистрации результатов
+private-каталог удаляется. В server-профиле TestManager дополнительно запускается с
+`/UseHwLicenses-`, а тот же параметр добавляется дочерним TestClient в private-копии.
 
 ## Подготовка
 
@@ -208,6 +209,26 @@ approved_shared_lock_roots: [C:\ci-locks]
 - `live` — выполняется реальная публикация по настроенному HTTP или HTTPS URL.
 
 `report.publish` использует Allure, `release.publish` — GitFlic, `notify.send` — Telegram.
+После `v8.make.cf` два отдельных файла загружаются без ZIP в Generic Package Registry, а
+GitFlic Release получает ссылки на них: для запуска из ветки — `<project>_snap.cf` и
+`<project>_snap.cf.sha256`. Теги `1.1.5.1`, `1_1_5_1`,
+`v1.1.5.1` и `v1_1_5_1` дают одинаковую пару `1_1_5_1.cf` и
+`1_1_5_1.cf.sha256`. Checksum содержит строку в формате `sha256sum` с фактическим именем CF.
+Version tag становится package version `1.1.5.1`; для branch snapshot используется
+детерминированная SemVer version `0.<decimal(first 6 commit hex)>.<decimal(next 6 commit hex)>`.
+Разбиение сохраняет все 48 бит snapshot identity и не переполняет числовой компонент GitFlic.
+Release не содержит
+attachments: его description содержит две download-ссылки. Существующий Release с другим
+description либо любыми attachments считается конфликтом и автоматически не изменяется.
+
+`snapshot_retention` действует только для автоматических branch Release с тегами вида
+`snapshot-<12 lowercase hex>`. Сохраняются текущий и ещё `N-1` новых snapshot; у более старых
+удаляются legacy attachments, Release и соответствующий Git tag, а orphan snapshot-тег дочищается
+следующим запуском. Version-tag Release retention не запускает. Для live-режима `token` — API
+access token с REST write-правами и `REPOSITORY_WRITE`, а `registry_token` — отдельный transport
+token с `WRITE_REGISTRY` и `READ_REGISTRY`. Если `registry_token` не задан, для обратной
+совместимости используется `token`. API token передаётся Git только через окружение/`GIT_ASKPASS`.
+
 `notify.send` прикладывает зарегистрированный emailable HTML и bounded diagnostics к одному
 Telegram media group; при наличии только одного файла использует `sendDocument`, а без
 вложений — `sendMessage`. Ошибка транспорта делает шаг уведомления инфраструктурно

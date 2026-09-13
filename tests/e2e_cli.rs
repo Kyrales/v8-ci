@@ -1152,13 +1152,13 @@ fn public_run_dispatches_exec_cf_and_all_publication_adapters_in_dry_run() {
         .success();
 
     let run = single_run_root(&temp);
-    assert!(run.join("results/release.cf").is_file());
-    assert!(
-        fs::read_dir(run.join("results"))
-            .unwrap()
-            .filter_map(Result::ok)
-            .any(|entry| entry.file_name().to_string_lossy().ends_with(".cf.zip"))
-    );
+    let results = fs::read_dir(run.join("results"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    assert!(results.iter().any(|name| name.ends_with(".cf")));
+    assert!(results.iter().any(|name| name.ends_with(".cf.sha256")));
     let calls = fs::read_to_string(temp.path().join("runner-calls.log")).unwrap();
     assert!(calls.contains("infobase config save"));
     assert!(calls.contains("--user Admin"));
@@ -1239,7 +1239,13 @@ fn standalone_release_builds_cf_with_a_run_confined_file_assignment() {
         .success();
 
     let run = single_run_root(&temp);
-    assert!(run.join("results/release.cf").is_file());
+    let results = fs::read_dir(run.join("results"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    assert!(results.iter().any(|name| name.ends_with(".cf")));
+    assert!(results.iter().any(|name| name.ends_with(".cf.sha256")));
     assert!(run.join("results/evidence/gitflic-dry-run.json").is_file());
     let effective: serde_json::Value = serde_json::from_slice(
         &fs::read(find_file(&run, "effective-connection.json")).expect("effective connection"),
@@ -1282,6 +1288,50 @@ fn standalone_release_builds_cf_with_a_run_confined_file_assignment() {
     assert!(
         initialize < make,
         "initialization must precede make: {trace}"
+    );
+}
+
+#[test]
+fn standalone_release_rejects_invalid_tag_before_cf_process_or_artifact_mutation() {
+    let (temp, config) = minimal_config();
+    fs::write(temp.path().join("Configuration.xml"), "<Configuration/>").unwrap();
+    let runner = fake_runner(&temp, "success");
+    fs::write(
+        &config,
+        "version: 1\ndefault_pipeline: release\ninfobase:\n  type: file\ngitflic:\n  api_url: https://gitflic.example.invalid/api/\n  project: example/project\n  token: local-token\n  connect_timeout: 1s\n  request_timeout: 1s\n  publish_mode: dry-run\npipelines:\n  release:\n    - v8.make.cf\n    - release.publish\n",
+    )
+    .unwrap();
+    let policy = temp.path().join("policy.yaml");
+    fs::write(&policy, "").unwrap();
+
+    Command::cargo_bin("v8-ci")
+        .unwrap()
+        .env("V8_CI_RUNNER", &runner)
+        .env("V8_CI_DESIGNER", &runner)
+        .env("CI_COMMIT_TAG", "release-candidate")
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "--policy",
+            policy.to_str().unwrap(),
+            "run",
+        ])
+        .assert()
+        .code(3);
+
+    let run = single_run_root(&temp);
+    let trace = fs::read_to_string(temp.path().join("runner-calls.log")).unwrap_or_default();
+    assert!(!trace.contains("CREATEINFOBASE"));
+    assert!(!trace.contains(" make "));
+    assert!(!run.join("staging/cf").exists());
+    assert!(
+        fs::read_dir(run.join("results"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .all(
+                |entry| !entry.file_name().to_string_lossy().ends_with(".cf")
+                    && !entry.file_name().to_string_lossy().ends_with(".cf.sha256")
+            )
     );
 }
 

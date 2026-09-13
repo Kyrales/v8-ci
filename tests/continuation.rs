@@ -12,10 +12,62 @@ use v8_ci::continuation::{
     AttemptId, GenerationState, GenerationStore, RecoveryAction, ReservationIdentity,
     ReservationResource, ReservationStore, TrustedBinaryIdentity, verify_trusted_binary,
 };
-use v8_ci::domain::{ExecutablePlanSnapshotV1, StateReason, StepState, continuation_allows};
+use v8_ci::domain::{
+    Completion, ExecutablePlanSnapshotV1, StateReason, StepId, StepState, continuation_allows,
+};
 use v8_ci::planner::Planner;
 use v8_ci::run_store::RunStore;
 use v8_ci::scheduler::StepExecutionOutcome;
+
+#[test]
+fn legacy_release_plan_continues_with_current_cf_artifact_contract() {
+    let bytes = include_bytes!("fixtures/legacy-release-archive-executable-plan.json");
+    let bytes = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    let executable = ExecutablePlanSnapshotV1::decode_strict(bytes).unwrap();
+    let plan = executable.clone().into_plan().unwrap();
+
+    assert_eq!(
+        plan.ready_after(&[Completion::artifact_succeeded(StepId::new("v8.make.cf"))]),
+        vec![StepId::new("release.publish")]
+    );
+
+    let temp = tempfile::tempdir().unwrap();
+    fs::create_dir_all(temp.path().join("state")).unwrap();
+    fs::create_dir_all(temp.path().join("locks")).unwrap();
+    let policy = policy(temp.path());
+    let context = context();
+    let snapshot = CanonicalConfigSnapshot::new(
+        2,
+        temp.path().to_path_buf(),
+        None,
+        "ci".to_owned(),
+        serde_json::json!({"pipeline": "ci"}),
+        [],
+        [],
+    )
+    .unwrap();
+    let mut store = RunStore::create_invocation(
+        &policy,
+        "default",
+        &context,
+        executable_identity(),
+        RedactionSet::default(),
+    )
+    .unwrap();
+    let identity = store.bind_plan(&snapshot, &executable, &plan).unwrap();
+    let locator = store.locator().unwrap().clone();
+    drop(store);
+
+    let (_store, restored, _) = RunStore::open_managed(
+        &policy,
+        &locator,
+        &identity,
+        &context,
+        RedactionSet::default(),
+    )
+    .unwrap();
+    assert_eq!(restored.nodes().len(), 2);
+}
 
 #[test]
 fn ambiguous_outcomes_allow_only_diagnostic_notify_and_cleanup() {

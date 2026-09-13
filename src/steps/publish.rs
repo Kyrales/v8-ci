@@ -20,10 +20,10 @@ pub enum PublishInput {
         required: bool,
     },
     Release {
-        request: ReleaseRequest,
+        request: Box<ReleaseRequest>,
         required: bool,
     },
-    Notify(NotificationRequest),
+    Notify(Box<NotificationRequest>),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
@@ -63,14 +63,17 @@ impl PublishStep {
             (Self::Release(publisher), PublishInput::Release { request, required }) => {
                 bridge_required(
                     publisher
-                        .publish(request, mode, cancellation, deadline)
+                        .publish(*request, mode, cancellation, deadline)
                         .await
                         .map(PublishOutcome::Release),
                     required,
                 )
             }
             (Self::Notify(notifier), PublishInput::Notify(request)) => {
-                match notifier.notify(request, mode, cancellation, deadline).await {
+                match notifier
+                    .notify(*request, mode, cancellation, deadline)
+                    .await
+                {
                     Ok(outcome) => bridge_notification(outcome),
                     Err(error) => PublishExecution {
                         command: CommandOutcome::InfraFailed,
@@ -253,12 +256,12 @@ mod tests {
     async fn notification_transport_failure_is_visible_in_step_result() {
         let execution = PublishStep::Notify(Box::new(FailingNotifier))
             .execute(
-                PublishInput::Notify(NotificationRequest {
+                PublishInput::Notify(Box::new(NotificationRequest {
                     summary: "summary".into(),
                     state: None,
                     report_html: None,
                     diagnostics_archive: None,
-                }),
+                })),
                 PublishMode::Live,
                 CancellationToken::new(),
                 Instant::now() + Duration::from_secs(1),
@@ -279,12 +282,12 @@ mod tests {
         ] {
             let execution = PublishStep::Notify(Box::new(OutcomeNotifier(outcome)))
                 .execute(
-                    PublishInput::Notify(NotificationRequest {
+                    PublishInput::Notify(Box::new(NotificationRequest {
                         summary: "summary".into(),
                         state: None,
                         report_html: None,
                         diagnostics_archive: None,
-                    }),
+                    })),
                     PublishMode::Live,
                     CancellationToken::new(),
                     Instant::now() + Duration::from_secs(1),
@@ -301,12 +304,12 @@ mod tests {
         let execution =
             PublishStep::Notify(Box::new(OutcomeNotifier(NotificationOutcome::Cancelled)))
                 .execute(
-                    PublishInput::Notify(NotificationRequest {
+                    PublishInput::Notify(Box::new(NotificationRequest {
                         summary: "summary".into(),
                         state: None,
                         report_html: None,
                         diagnostics_archive: None,
-                    }),
+                    })),
                     PublishMode::Live,
                     CancellationToken::new(),
                     Instant::now() + Duration::from_secs(1),

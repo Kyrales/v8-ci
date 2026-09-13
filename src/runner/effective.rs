@@ -107,18 +107,32 @@ impl EffectiveConfigBuilder {
         let va_params = self
             .prepare_va_params
             .then(|| {
+                let workspace_root =
+                    mapper(primary_dir).ok_or_else(|| EffectiveConfigError::Unmappable {
+                        path: primary_dir.to_path_buf(),
+                    })?;
+                let allure_directory = private.join("build/out/allure/bdd");
+                let mapped_allure_directory =
+                    mapper(&allure_directory).ok_or(EffectiveConfigError::Unmappable {
+                        path: allure_directory,
+                    })?;
                 prepare_va_params(
                     &mut config,
                     primary_dir,
                     &private,
                     self.disable_server_va_licenses,
+                    &workspace_root,
+                    &mapped_allure_directory,
                 )
             })
             .transpose()?;
 
+        if let Some(mapping) = config.as_mapping_mut() {
+            mapping.remove("basePath");
+        }
+
         for path in [
-            &["basePath"][..],
-            &["source-set", "*", "path"],
+            &["source-set", "*", "path"][..],
             &["tools", "platform", "path"],
             &["tools", "va", "epf_path"],
             &["tools", "client_mcp", "extension", "source", "path"],
@@ -311,6 +325,8 @@ fn prepare_va_params(
     primary_dir: &Path,
     private: &Path,
     disable_server_va_licenses: bool,
+    workspace_root: &camino::Utf8Path,
+    allure_directory: &camino::Utf8Path,
 ) -> Result<(PathBuf, String), EffectiveConfigError> {
     let raw = config
         .as_mapping()
@@ -332,6 +348,15 @@ fn prepare_va_params(
     let root = params
         .as_object_mut()
         .ok_or(EffectiveConfigError::InvalidVanessaParams)?;
+    if root
+        .get("WorkspaceRoot")
+        .is_none_or(serde_json::Value::is_null)
+    {
+        root.insert(
+            "WorkspaceRoot".to_owned(),
+            serde_json::Value::String(workspace_root.to_string()),
+        );
+    }
     root.insert(
         "ДелатьОтчетВФорматеАллюр".to_owned(),
         serde_json::Value::Bool(true),
@@ -345,7 +370,7 @@ fn prepare_va_params(
     {
         report.insert(
             key.to_owned(),
-            serde_json::Value::String("./build/out/allure/bdd".to_owned()),
+            serde_json::Value::String(allure_directory.to_string()),
         );
     }
     if disable_server_va_licenses {

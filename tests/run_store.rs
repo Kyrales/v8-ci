@@ -1,3 +1,4 @@
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
@@ -6,12 +7,31 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use tempfile::tempdir;
-use v8_ci::domain::{AppExitCode, ReasonCode, StateReason, StepId, StepState, aggregate_exit};
+use v8_ci::domain::{
+    AppExitCode, ExecutablePlanSnapshotV1, ReasonCode, StateReason, StepId, StepState,
+    aggregate_exit,
+};
 
 use v8_ci::run_store::{
     ArtifactDestination, DatabasePayloadKind, ExternalPublicationIntent, RunLease, RunStore,
     RunStoreError,
 };
+
+#[test]
+fn legacy_release_archive_plan_snapshot_opens_with_stable_hash() {
+    let bytes = include_bytes!("fixtures/legacy-release-archive-executable-plan.json");
+    let bytes = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    assert_eq!(
+        format!("{:x}", Sha256::digest(bytes)),
+        "180cbf2003c5deb32c1a563b99813552b40abfc181feed1cc055e1541b4b1ce1"
+    );
+    let snapshot = ExecutablePlanSnapshotV1::decode_strict(bytes).expect("legacy schema-v1");
+    assert_eq!(serde_json::to_vec(&snapshot).unwrap(), bytes);
+    let plan = snapshot
+        .into_plan()
+        .expect("legacy dependency remains valid");
+    assert_eq!(plan.nodes().len(), 2);
+}
 
 #[test]
 fn external_publication_intent_is_durable_and_exactly_idempotent() {
@@ -75,7 +95,7 @@ fn cleanup_refuses_to_bypass_a_pending_server_session_barrier() {
 use v8_ci::{
     config::{
         EnvError, EnvSource, ExecSpec, HostPolicy, PipelineConfig, RedactionSet, SecretString,
-        Selection, StepSpec, load_config, resolve_config,
+        Selection, StepKind, StepSpec, load_config, resolve_config,
     },
     planner::Planner,
 };
@@ -159,6 +179,64 @@ fn rewrites_existing_run_json_with_monotonic_versions() {
             .expect("run directory")
             .filter_map(Result::ok)
             .any(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+    );
+}
+
+#[test]
+fn notification_steps_follow_pipeline_ordinals_instead_of_step_ids() {
+    let temp = tempdir().expect("temp dir");
+    let mut config = resolved_config();
+    config.version = 2;
+    let ordered = [
+        StepKind::Prepare,
+        StepKind::Yaxunit,
+        StepKind::Va,
+        StepKind::ReportPublish,
+        StepKind::MakeCf,
+        StepKind::ReleasePublish,
+        StepKind::NotifySend,
+        StepKind::Cleanup,
+    ];
+    config.pipelines.insert(
+        "ci".to_owned(),
+        PipelineConfig {
+            steps: ordered
+                .into_iter()
+                .map(|step| StepSpec::BuiltIn {
+                    step,
+                    timeout: None,
+                    retry: 0,
+                })
+                .collect(),
+        },
+    );
+    let plan = Planner::build(&config, "ci").expect("plan");
+    let mut store = create_store(temp.path()).expect("store");
+    store.write_plan(&plan).expect("write plan");
+    for step in ordered[..6].iter().copied() {
+        let id = StepId::new(step.identity());
+        for state in [StepState::Ready, StepState::Running, StepState::Succeeded] {
+            store.transition(&id, state).expect("transition");
+        }
+    }
+
+    let ids = store
+        .notification_steps()
+        .expect("notification steps")
+        .into_iter()
+        .map(|(id, ..)| id)
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        ids,
+        [
+            "v8.prepare",
+            "v8.test.yaxunit",
+            "v8.test.va",
+            "report.publish",
+            "v8.make.cf",
+            "release.publish",
+        ]
     );
 }
 

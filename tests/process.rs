@@ -44,8 +44,9 @@ fn main() {
         cancellation_wins_when_already_ready_with_timeout().await;
         invalid_inputs_return_typed_errors().await;
         sensitive_diagnostics_hide_arguments_and_environment().await;
+        trusted_windows_environment_overrides_request_values().await;
         object_safe_port_works_behind_arc().await;
-        eprintln!("process integration scenarios: 11 passed");
+        eprintln!("process integration scenarios: 12 passed");
     });
 }
 
@@ -79,6 +80,16 @@ fn helper(mode: &str) {
             stdout
                 .write_all(b"token-secret")
                 .expect("truncated secret must write");
+        }
+        "platform-env" => {
+            println!(
+                "system_root={}",
+                env::var("SystemRoot").unwrap_or_else(|_| "<missing>".into())
+            );
+            println!(
+                "comspec={}",
+                env::var("ComSpec").unwrap_or_else(|_| "<missing>".into())
+            );
         }
         "tree-parent" => {
             let pid_file = env::var_os(TREE_PID_FILE).expect("tree pid file is required");
@@ -379,6 +390,46 @@ async fn sensitive_diagnostics_hide_arguments_and_environment() {
         .expect_err("missing helper must fail");
     assert!(!format!("{error:?}").contains(secret));
     assert!(!error.to_string().contains(secret));
+}
+
+async fn trusted_windows_environment_overrides_request_values() {
+    #[cfg(windows)]
+    {
+        let temp = TempDir::new().expect("temp directory must exist");
+        let marker = "must-not-be-in-platform-environment";
+        let mut request = helper_request("platform-env", temp.path());
+        request
+            .env
+            .insert(OsString::from("SystemRoot"), OsString::from(marker));
+        request
+            .env
+            .insert(OsString::from("ComSpec"), OsString::from(marker));
+
+        let output = SystemProcessPort::new()
+            .run(request, CancellationToken::new())
+            .await
+            .expect("platform environment probe must run");
+
+        assert_eq!(output.status, ProcessStatus::Exited(0));
+        assert!(!output.stdout.text.contains(marker));
+        let mut values = output
+            .stdout
+            .text
+            .lines()
+            .filter_map(|line| line.split_once('='));
+        let system_root = PathBuf::from(values.next().unwrap().1);
+        let comspec = PathBuf::from(values.next().unwrap().1);
+        assert!(system_root.is_absolute() && system_root.is_dir());
+        assert!(comspec.is_absolute() && comspec.is_file());
+        assert_eq!(
+            comspec
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .to_ascii_lowercase(),
+            "cmd.exe"
+        );
+    }
 }
 
 struct RecordingPort;

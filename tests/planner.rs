@@ -77,7 +77,7 @@ fn v2_plan() -> v8_ci::domain::Plan {
 }
 
 #[test]
-fn v2_make_and_release_have_typed_dependencies_and_cleanup_is_terminal() {
+fn release_publish_depends_on_cf_artifact() {
     let plan = v2_plan();
     assert_eq!(
         plan.dependencies(&id("v8.make.cf")),
@@ -96,11 +96,53 @@ fn v2_make_and_release_have_typed_dependencies_and_cleanup_is_terminal() {
         Some(
             &[Dependency::artifact(
                 id("v8.make.cf"),
-                ArtifactKind::ReleaseArchive,
+                ArtifactKind::CfArtifact,
             )][..]
         )
     );
     assert_eq!(plan.nodes().last().unwrap().id(), &id("v8.cleanup"));
+}
+
+#[test]
+fn release_publish_accepts_legacy_or_current_artifact_dependency() {
+    fn release_dependencies(value: &mut serde_json::Value) -> &mut Vec<serde_json::Value> {
+        value["nodes"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|node| node["id"] == "release.publish")
+            .unwrap()["dependencies"]
+            .as_array_mut()
+            .unwrap()
+    }
+    fn accepted(value: &serde_json::Value) -> bool {
+        ExecutablePlanSnapshotV1::decode_strict(&serde_json::to_vec(value).unwrap())
+            .and_then(ExecutablePlanSnapshotV1::into_plan)
+            .is_ok()
+    }
+
+    let current = serde_json::to_value(ExecutablePlanSnapshotV1::from_plan(&v2_plan())).unwrap();
+    assert!(accepted(&current));
+
+    let mut legacy = current.clone();
+    release_dependencies(&mut legacy)[0]["artifact"]["artifact"] =
+        serde_json::json!("release-archive");
+    assert!(accepted(&legacy));
+
+    let mut missing = current.clone();
+    release_dependencies(&mut missing).clear();
+    assert!(!accepted(&missing));
+
+    let mut both = current.clone();
+    let mut legacy_dependency = release_dependencies(&mut both)[0].clone();
+    legacy_dependency["artifact"]["artifact"] = serde_json::json!("release-archive");
+    release_dependencies(&mut both).push(legacy_dependency);
+    assert!(!accepted(&both));
+
+    let mut wrong = current;
+    release_dependencies(&mut wrong)[0]["artifact"]["artifact"] =
+        serde_json::json!("prepared-infobase");
+    assert!(!accepted(&wrong));
 }
 
 #[test]
