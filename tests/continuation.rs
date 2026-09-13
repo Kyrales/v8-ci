@@ -1,3 +1,4 @@
+use assert_cmd::Command;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
@@ -16,7 +17,7 @@ use v8_ci::domain::{
     Completion, ExecutablePlanSnapshotV1, StateReason, StepId, StepState, continuation_allows,
 };
 use v8_ci::planner::Planner;
-use v8_ci::run_store::RunStore;
+use v8_ci::run_store::{CleanActionOutcome, CleanOptions, RunStore};
 use v8_ci::scheduler::StepExecutionOutcome;
 
 #[test]
@@ -145,6 +146,35 @@ fn executable_identity() -> TrustedBinaryIdentity {
     }
 }
 
+fn terminal_store(policy: &ContinuationPolicy, retained: bool) -> RunStore {
+    let root = policy.managed_state_roots["default"].parent().unwrap();
+    let plan = simple_plan(root);
+    let executable = ExecutablePlanSnapshotV1::from_plan(&plan);
+    let snapshot = CanonicalConfigSnapshot::new(
+        2,
+        root.to_path_buf(),
+        None,
+        "ci".to_owned(),
+        serde_json::json!({"pipeline": "ci"}),
+        [],
+        [],
+    )
+    .unwrap();
+    let mut store = RunStore::create_invocation(
+        policy,
+        "default",
+        &context(),
+        executable_identity(),
+        RedactionSet::default(),
+    )
+    .unwrap();
+    store.bind_plan(&snapshot, &executable, &plan).unwrap();
+    store
+        .finish_with_retention(v8_ci::domain::AppExitCode::Success, retained)
+        .unwrap();
+    store
+}
+
 fn simple_plan(root: &std::path::Path) -> v8_ci::domain::Plan {
     let config_path = root.join("v8ci.yaml");
     fs::write(
@@ -259,6 +289,422 @@ fn managed_run_binds_immutable_context_config_plan_runner_and_binary() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn clean_removes_old_terminal_run_and_index() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::create_dir_all(temp.path().join("state")).unwrap();
+    fs::create_dir_all(temp.path().join("locks")).unwrap();
+    let policy = policy(temp.path());
+    let plan = simple_plan(temp.path());
+    let executable = ExecutablePlanSnapshotV1::from_plan(&plan);
+    let snapshot = CanonicalConfigSnapshot::new(
+        2,
+        temp.path().to_path_buf(),
+        None,
+        "ci".to_owned(),
+        serde_json::json!({"pipeline": "ci"}),
+        [],
+        [],
+    )
+    .unwrap();
+    let mut store = RunStore::create_invocation(
+        &policy,
+        "default",
+        &context(),
+        executable_identity(),
+        RedactionSet::default(),
+    )
+    .unwrap();
+    store.bind_plan(&snapshot, &executable, &plan).unwrap();
+    let run_root = store.root().to_path_buf();
+    fs::create_dir_all(run_root.join("results")).unwrap();
+    fs::write(run_root.join("results/report.bin"), b"report").unwrap();
+    store
+        .finish(v8_ci::domain::AppExitCode::Success, false)
+        .unwrap();
+    let locator = store.locator().unwrap().clone();
+    let pipeline = run_root.parent().unwrap().to_path_buf();
+    let project = pipeline.parent().unwrap().to_path_buf();
+    let index = run_root
+        .parent()
+        .unwrap()
+        .join(".index")
+        .join(format!("{}.json", locator.run_id));
+    drop(store);
+
+    let report = RunStore::clean_managed(
+        &policy,
+        &CleanOptions {
+            completed_before_unix_ms: u128::MAX,
+            root_id: Some("default".to_owned()),
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(report.removed, 1);
+    assert!(report.removed_logical_bytes >= 6);
+    assert_eq!(report.actions[0].outcome, CleanActionOutcome::Removed);
+    assert!(!run_root.exists());
+    assert!(!index.exists());
+    assert!(!pipeline.exists());
+    assert!(!project.exists());
+}
+
+#[test]
+fn clean_uses_a_strict_completion_time_boundary() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::create_dir_all(temp.path().join("state")).unwrap();
+    let policy = policy(temp.path());
+    let store = terminal_store(&policy, false);
+    let run_root = store.root().to_path_buf();
+    drop(store);
+    let run_file = run_root.join("run.json");
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&fs::read(&run_file).unwrap()).unwrap();
+    record["started_unix_ms"] = serde_json::json!(100);
+    record["duration_ms"] = serde_json::json!(100);
+    fs::write(&run_file, serde_json::to_vec(&record).unwrap()).unwrap();
+
+    let at_boundary = RunStore::clean_managed(
+        &policy,
+        &CleanOptions {
+            completed_before_unix_ms: 200,
+            root_id: Some("default".to_owned()),
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(at_boundary.removed, 0);
+    assert!(run_root.exists());
+
+    let after_boundary = RunStore::clean_managed(
+        &policy,
+        &CleanOptions {
+            completed_before_unix_ms: 201,
+            root_id: Some("default".to_owned()),
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(after_boundary.removed, 1);
+    assert!(!run_root.exists());
+}
+
+#[test]
+fn clean_keeps_cleanup_pending_run() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::create_dir_all(temp.path().join("state")).unwrap();
+    let policy = policy(temp.path());
+    let mut store = RunStore::create_invocation(
+        &policy,
+        "default",
+        &context(),
+        executable_identity(),
+        RedactionSet::default(),
+    )
+    .unwrap();
+    store
+        .mark_cleanup_pending("v8ci.yaml", "interrupted")
+        .unwrap();
+    let run_root = store.root().to_path_buf();
+    drop(store);
+
+    let report = RunStore::clean_managed(
+        &policy,
+        &CleanOptions {
+            completed_before_unix_ms: u128::MAX,
+            root_id: Some("default".to_owned()),
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(report.removed, 0);
+    assert!(run_root.exists());
+}
+
+#[test]
+fn clean_rejects_unknown_root_id() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::create_dir_all(temp.path().join("state")).unwrap();
+    let policy = policy(temp.path());
+    assert!(
+        RunStore::clean_managed(
+            &policy,
+            &CleanOptions {
+                completed_before_unix_ms: u128::MAX,
+                root_id: Some("unknown".to_owned()),
+                dry_run: false,
+            }
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn clean_handles_more_than_1024_pipeline_directories() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::create_dir_all(temp.path().join("state")).unwrap();
+    let policy = policy(temp.path());
+    let store = terminal_store(&policy, false);
+    let run_root = store.root().to_path_buf();
+    let project = run_root.parent().unwrap().parent().unwrap().to_path_buf();
+    drop(store);
+    for index in 0..1_025 {
+        fs::create_dir(project.join(format!("unused-{index:04}"))).unwrap();
+    }
+
+    let report = RunStore::clean_managed(
+        &policy,
+        &CleanOptions {
+            completed_before_unix_ms: u128::MAX,
+            root_id: Some("default".to_owned()),
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(report.failed, 0);
+    assert_eq!(report.removed, 1);
+    assert!(!run_root.exists());
+}
+
+#[test]
+fn clean_dry_run_reports_without_deleting() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::create_dir_all(temp.path().join("state")).unwrap();
+    let policy = policy(temp.path());
+    let store = terminal_store(&policy, false);
+    let run_root = store.root().to_path_buf();
+    drop(store);
+    let report = RunStore::clean_managed(
+        &policy,
+        &CleanOptions {
+            completed_before_unix_ms: u128::MAX,
+            root_id: Some("default".to_owned()),
+            dry_run: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(report.removed, 0);
+    assert_eq!(report.actions[0].outcome, CleanActionOutcome::WouldRemove);
+    assert!(run_root.exists());
+}
+
+#[test]
+fn clean_skips_run_with_active_lease() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::create_dir_all(temp.path().join("state")).unwrap();
+    let policy = policy(temp.path());
+    let store = terminal_store(&policy, false);
+    let run_root = store.root().to_path_buf();
+    let report = RunStore::clean_managed(
+        &policy,
+        &CleanOptions {
+            completed_before_unix_ms: u128::MAX,
+            root_id: Some("default".to_owned()),
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(report.removed, 0);
+    assert!(run_root.exists());
+}
+
+#[test]
+fn clean_keeps_retained_run() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::create_dir_all(temp.path().join("state")).unwrap();
+    let policy = policy(temp.path());
+    let store = terminal_store(&policy, true);
+    let run_root = store.root().to_path_buf();
+    drop(store);
+    let report = RunStore::clean_managed(
+        &policy,
+        &CleanOptions {
+            completed_before_unix_ms: u128::MAX,
+            root_id: Some("default".to_owned()),
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(report.removed, 0);
+    assert!(run_root.exists());
+}
+
+#[test]
+fn clean_recovers_missing_leases_without_removing_metadata_for_a_kept_run() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::create_dir_all(temp.path().join("state")).unwrap();
+    let policy = policy(temp.path());
+    let store = terminal_store(&policy, true);
+    let run_root = store.root().to_path_buf();
+    let pipeline = run_root.parent().unwrap().to_path_buf();
+    drop(store);
+    fs::remove_dir_all(pipeline.join(".leases")).unwrap();
+
+    let report = RunStore::clean_managed(
+        &policy,
+        &CleanOptions {
+            completed_before_unix_ms: u128::MAX,
+            root_id: Some("default".to_owned()),
+            dry_run: false,
+        },
+    )
+    .unwrap();
+
+    assert_eq!(report.failed, 0);
+    assert_eq!(report.removed, 0);
+    assert!(run_root.exists());
+    assert!(pipeline.join(".leases").is_dir());
+}
+
+#[test]
+fn clean_finishes_an_eligible_run_after_its_index_was_removed() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::create_dir_all(temp.path().join("state")).unwrap();
+    let policy = policy(temp.path());
+    let store = terminal_store(&policy, false);
+    let run_root = store.root().to_path_buf();
+    fs::write(run_root.join("orphan-payload.bin"), b"payload").unwrap();
+    let locator = store.locator().unwrap().clone();
+    let index = run_root
+        .parent()
+        .unwrap()
+        .join(".index")
+        .join(format!("{}.json", locator.run_id));
+    drop(store);
+    fs::remove_file(index).unwrap();
+
+    let report = RunStore::clean_managed(
+        &policy,
+        &CleanOptions {
+            completed_before_unix_ms: u128::MAX,
+            root_id: Some("default".to_owned()),
+            dry_run: false,
+        },
+    )
+    .unwrap();
+
+    assert_eq!(report.failed, 0);
+    assert_eq!(report.removed, 1);
+    assert!(report.removed_logical_bytes >= 7);
+    assert!(!run_root.exists());
+}
+
+#[test]
+fn clean_cli_uses_policy_and_preserves_candidates_in_dry_run() {
+    let temp = tempfile::tempdir().unwrap();
+    for name in ["state", "exports", "locks", "tools"] {
+        fs::create_dir_all(temp.path().join(name)).unwrap();
+    }
+    let policy = policy(temp.path());
+    let store = terminal_store(&policy, false);
+    let run_root = store.root().to_path_buf();
+    drop(store);
+    std::thread::sleep(Duration::from_millis(10));
+    let path = |name: &str| temp.path().join(name).to_string_lossy().replace('\\', "/");
+    let policy_file = temp.path().join("policy.yaml");
+    fs::write(
+        &policy_file,
+        format!(
+            "continuation:\n  managed_state_roots: {{ default: '{}' }}\n  ci_export_roots: ['{}']\n  durable_lock_root: '{}'\n  runner_instance_id: test-runner\n  process_lease: 30s\n  max_handoff_bytes: 1048576\n  max_handoff_files: 32\n  max_handoff_file_bytes: 524288\n  trusted_tool_roots: ['{}']\n",
+            path("state"), path("exports"), path("locks"), path("tools")
+        ),
+    )
+    .unwrap();
+
+    let output = Command::cargo_bin("v8-ci")
+        .unwrap()
+        .args([
+            "--policy",
+            policy_file.to_str().unwrap(),
+            "clean",
+            "--older-than",
+            "1ms",
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("WouldRemove"));
+    assert!(run_root.exists());
+
+    Command::cargo_bin("v8-ci")
+        .unwrap()
+        .args([
+            "--policy",
+            policy_file.to_str().unwrap(),
+            "clean",
+            "--root-id",
+            "unknown",
+        ])
+        .assert()
+        .failure()
+        .code(2);
+}
+
+#[test]
+fn clean_keeps_run_with_unknown_identity_fields() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::create_dir_all(temp.path().join("state")).unwrap();
+    let policy = policy(temp.path());
+    let store = terminal_store(&policy, false);
+    let run_root = store.root().to_path_buf();
+    let identity_path = run_root.join("identity.json");
+    let mut identity: serde_json::Value =
+        serde_json::from_slice(&fs::read(&identity_path).unwrap()).unwrap();
+    identity["unexpected"] = serde_json::json!(true);
+    fs::write(&identity_path, serde_json::to_vec(&identity).unwrap()).unwrap();
+    drop(store);
+    let report = RunStore::clean_managed(
+        &policy,
+        &CleanOptions {
+            completed_before_unix_ms: u128::MAX,
+            root_id: Some("default".to_owned()),
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(report.removed, 0);
+    assert_eq!(report.failed, 1);
+    assert!(run_root.exists());
+}
+
+#[test]
+fn clean_keeps_run_when_index_does_not_match_identity() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::create_dir_all(temp.path().join("state")).unwrap();
+    let policy = policy(temp.path());
+    let store = terminal_store(&policy, false);
+    let run_root = store.root().to_path_buf();
+    let locator = store.locator().unwrap().clone();
+    let index = run_root
+        .parent()
+        .unwrap()
+        .join(".index")
+        .join(format!("{}.json", locator.run_id));
+    let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
+    value["commit_sha"] = serde_json::json!("foreign");
+    fs::write(&index, serde_json::to_vec(&value).unwrap()).unwrap();
+    drop(store);
+
+    let report = RunStore::clean_managed(
+        &policy,
+        &CleanOptions {
+            completed_before_unix_ms: u128::MAX,
+            root_id: Some("default".to_owned()),
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(report.removed, 0);
+    assert!(run_root.exists());
 }
 
 #[test]

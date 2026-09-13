@@ -32,6 +32,7 @@ pub struct ProvisionalInvocationIdentity {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RunIdentity {
     pub project: ProjectIdentity,
     pub pipeline_id: String,
