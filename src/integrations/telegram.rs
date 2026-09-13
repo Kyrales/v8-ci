@@ -334,11 +334,15 @@ pub fn render_notification(state: &NotificationState) -> String {
         }
         text.push('\n');
     }
-    if let Some(archive) = &state.archive {
+    if let Some(cf) = &state.cf {
+        let name = Path::new(&cf.metadata.relative_path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("unknown.cf");
         text.push_str(&format!(
-            "\nCF: {}\nРазмер: {}\n",
-            archive.display_name,
-            format_mib_ru(archive.metadata.size)
+            "\nCF: {name}\nРазмер: {}\nSHA-256: {}\n",
+            format_mib_ru(cf.metadata.size),
+            cf.metadata.sha256,
         ));
     }
     text.push_str(&format!(

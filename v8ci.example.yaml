@@ -61,7 +61,10 @@ release:
     gitflic:
       api_url: https://api.gitflic.ru/
       project: group/project
+      # REST API token for releases/tags and retention.
       token: ${V8_CI_GITFLIC_TOKEN}
+      # Transport token with WRITE_REGISTRY/READ_REGISTRY for raw CF files.
+      registry_token: ${V8_CI_GITFLIC_REGISTRY_TOKEN}
       publish_mode: dry-run
       connect_timeout: 5s
       request_timeout: 30s
