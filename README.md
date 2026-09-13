@@ -26,7 +26,12 @@
 v8-ci --config v8ci.yaml --policy host-policy.yaml validate
 v8-ci --config v8ci.yaml --policy host-policy.yaml plan ci
 v8-ci --config v8ci.yaml --policy host-policy.yaml run ci
+v8-ci --policy host-policy.yaml clean --dry-run
 ```
+
+Команда `clean` удаляет из разрешённых state-каталогов завершённые запуски старше суток.
+Перед удалением можно посмотреть список через `--dry-run`; срок задаётся `--older-than`,
+а область — `--root-id`.
 
 Schema v2 также поддерживает staged-запуск без привязки ядра к GitFlic/GitLab.
 Первая job создаёт managed run. Следующие job продолжают его на том же

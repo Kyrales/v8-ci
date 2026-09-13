@@ -2,13 +2,39 @@ use assert_cmd::Command;
 
 #[test]
 fn exposes_public_commands() {
-    for name in ["validate", "plan", "run", "continue", "cleanup"] {
+    for name in ["validate", "plan", "run", "continue", "cleanup", "clean"] {
         Command::cargo_bin("v8-ci")
             .unwrap()
             .arg(name)
             .arg("--help")
             .assert()
             .success();
+    }
+}
+
+#[test]
+fn clean_exposes_safe_defaults_and_admin_options() {
+    let output = Command::cargo_bin("v8-ci")
+        .unwrap()
+        .args(["clean", "--help"])
+        .output()
+        .expect("clean help");
+    assert!(output.status.success());
+    let help = String::from_utf8_lossy(&output.stdout);
+    for expected in ["--older-than", "24h", "--root-id", "--dry-run"] {
+        assert!(help.contains(expected), "missing {expected} in {help}");
+    }
+}
+
+#[test]
+fn clean_rejects_zero_or_unsupported_duration() {
+    for value in ["0h", "1d", "forever"] {
+        Command::cargo_bin("v8-ci")
+            .unwrap()
+            .args(["clean", "--older-than", value])
+            .assert()
+            .failure()
+            .code(2);
     }
 }
 
