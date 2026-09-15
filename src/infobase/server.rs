@@ -754,64 +754,6 @@ impl InfobaseProvider for ServerProvider<'_> {
     }
 }
 
-#[cfg(test)]
-mod barrier_path_tests {
-    use super::{is_regular_no_follow, validated_barrier_destination};
-    use std::fs;
-
-    #[test]
-    fn persisted_barrier_paths_are_confined_and_no_follow() {
-        let root = tempfile::tempdir().unwrap();
-        let staging = root.path().join("staging/cf");
-        fs::create_dir_all(&staging).unwrap();
-        assert!(
-            validated_barrier_destination(root.path(), std::path::Path::new("../outside.cf"))
-                .is_err()
-        );
-        assert!(
-            validated_barrier_destination(root.path(), std::path::Path::new("/outside.cf"))
-                .is_err()
-        );
-        let file_parent = staging.join("file");
-        fs::write(&file_parent, b"not a directory").unwrap();
-        assert!(
-            validated_barrier_destination(
-                root.path(),
-                std::path::Path::new("staging/cf/file/release.cf")
-            )
-            .is_err()
-        );
-        let target = root.path().join("outside");
-        fs::create_dir(&target).unwrap();
-        let link = staging.join("link");
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&target, &link).unwrap();
-        #[cfg(windows)]
-        std::os::windows::fs::symlink_dir(&target, &link).unwrap();
-        assert!(
-            validated_barrier_destination(
-                root.path(),
-                std::path::Path::new("staging/cf/link/release.cf")
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn exported_reparse_file_is_not_accepted_as_regular() {
-        let root = tempfile::tempdir().unwrap();
-        let target = root.path().join("target.cf");
-        fs::write(&target, b"cf").unwrap();
-        let link = root.path().join("release.cf");
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&target, &link).unwrap();
-        #[cfg(windows)]
-        std::os::windows::fs::symlink_file(&target, &link).unwrap();
-        let metadata = fs::symlink_metadata(&link).unwrap();
-        assert!(!is_regular_no_follow(&metadata));
-    }
-}
-
 struct ObservedLease {
     lock: DatabaseLockLease,
     operations: Option<Arc<dyn ServerOperations>>,

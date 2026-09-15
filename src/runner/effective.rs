@@ -7,6 +7,36 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
+const OPTIONAL_VA_OUTPUT_DIRECTORIES: &[(&[&str], &str)] = &[
+    (&["ИмяКаталогаЛогОшибок"], "errors"),
+    (&["КаталогВыгрузкиСкриншотов"], "screenshots"),
+    (&["КаталогДляЗаписиВидеоВыполненияТестов"], "video"),
+    (
+        &[
+            "КлиентТестирования",
+            "КаталогФайловВыводаСлужебныхСообщений",
+        ],
+        "testclient",
+    ),
+    (
+        &["ОтчетCucumber", "КаталогВыгрузкиCucumberJson"],
+        "cucumber",
+    ),
+    (&["ОтчетСППР", "КаталогВыгрузкиСППР"], "sppr"),
+    (
+        &["ИнструкцияHTML", "КаталогВыгрузкиИнструкцийHTML"],
+        "instructions/html",
+    ),
+    (
+        &["ИнструкцияMarkdown", "КаталогВыгрузкиИнструкцийMarkdown"],
+        "instructions/markdown",
+    ),
+    (
+        &["ЗаписьВидео", "КаталогВыгрузкиИнструкцийВидео"],
+        "instructions/video",
+    ),
+];
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AssignedDbms {
     pub kind: String,
@@ -116,6 +146,15 @@ impl EffectiveConfigBuilder {
                     mapper(&allure_directory).ok_or(EffectiveConfigError::Unmappable {
                         path: allure_directory,
                     })?;
+                let mapped_output_directories = OPTIONAL_VA_OUTPUT_DIRECTORIES
+                    .iter()
+                    .map(|(path, relative)| {
+                        let directory = private.join("build/out").join(relative);
+                        mapper(&directory)
+                            .ok_or(EffectiveConfigError::Unmappable { path: directory })
+                            .map(|mapped| (*path, mapped))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
                 prepare_va_params(
                     &mut config,
                     primary_dir,
@@ -123,6 +162,7 @@ impl EffectiveConfigBuilder {
                     self.disable_server_va_licenses,
                     &workspace_root,
                     &mapped_allure_directory,
+                    &mapped_output_directories,
                 )
             })
             .transpose()?;
@@ -327,6 +367,7 @@ fn prepare_va_params(
     disable_server_va_licenses: bool,
     workspace_root: &camino::Utf8Path,
     allure_directory: &camino::Utf8Path,
+    output_directories: &[(&[&str], Utf8PathBuf)],
 ) -> Result<(PathBuf, String), EffectiveConfigError> {
     let raw = config
         .as_mapping()
@@ -373,6 +414,9 @@ fn prepare_va_params(
             serde_json::Value::String(allure_directory.to_string()),
         );
     }
+    for (path, directory) in output_directories {
+        rewrite_non_empty_output_directory(root, path, directory.as_str());
+    }
     if disable_server_va_licenses {
         let client = root
             .entry("КлиентТестирования")
@@ -391,6 +435,29 @@ fn prepare_va_params(
         Value::String(path.to_string_lossy().into_owned()),
     )?;
     Ok((path, serde_json::to_string_pretty(&params)?))
+}
+
+fn rewrite_non_empty_output_directory(
+    root: &mut serde_json::Map<String, serde_json::Value>,
+    path: &[&str],
+    directory: &str,
+) {
+    let mut object = root;
+    for key in &path[..path.len() - 1] {
+        let Some(next) = object
+            .get_mut(*key)
+            .and_then(serde_json::Value::as_object_mut)
+        else {
+            return;
+        };
+        object = next;
+    }
+    let Some(value) = object.get_mut(path[path.len() - 1]) else {
+        return;
+    };
+    if value.as_str().is_some_and(|value| !value.is_empty()) {
+        *value = serde_json::Value::String(directory.to_owned());
+    }
 }
 
 fn io(path: &Path, error: std::io::Error) -> EffectiveConfigError {

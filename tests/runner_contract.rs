@@ -442,6 +442,131 @@ fn file_va_sets_workspace_root_without_emitting_private_base_path() {
 }
 
 #[test]
+fn file_va_maps_optional_output_directories_to_private_attempt() {
+    let params = materialize_file_va_params(serde_json::json!({
+        "ИмяКаталогаЛогОшибок": "outside/errors",
+        "КаталогВыгрузкиСкриншотов": "outside/screenshots",
+        "КаталогДляЗаписиВидеоВыполненияТестов": "outside/video",
+        "КлиентТестирования": {
+            "КаталогФайловВыводаСлужебныхСообщений": "outside/testclient"
+        },
+        "ОтчетCucumber": {
+            "КаталогВыгрузкиCucumberJson": "outside/cucumber"
+        },
+        "ОтчетСППР": {
+            "КаталогВыгрузкиСППР": "outside/sppr"
+        },
+        "ИнструкцияHTML": {
+            "КаталогВыгрузкиИнструкцийHTML": "outside/html"
+        },
+        "ИнструкцияMarkdown": {
+            "КаталогВыгрузкиИнструкцийMarkdown": "outside/markdown"
+        },
+        "ЗаписьВидео": {
+            "КаталогВыгрузкиИнструкцийВидео": "outside/video-instructions"
+        }
+    }));
+
+    let mapped = |path: &[&str]| {
+        let mut value = &params;
+        for key in path {
+            value = &value[*key];
+        }
+        value
+            .as_str()
+            .expect("mapped output directory")
+            .replace('\\', "/")
+    };
+    assert_eq!(
+        mapped(&["ИмяКаталогаЛогОшибок"]),
+        "/v8-ci-run/steps/va/attempt-1/private/build/out/errors"
+    );
+    assert_eq!(
+        mapped(&["КаталогВыгрузкиСкриншотов"]),
+        "/v8-ci-run/steps/va/attempt-1/private/build/out/screenshots"
+    );
+    assert_eq!(
+        mapped(&["КаталогДляЗаписиВидеоВыполненияТестов"]),
+        "/v8-ci-run/steps/va/attempt-1/private/build/out/video"
+    );
+    assert_eq!(
+        mapped(&[
+            "КлиентТестирования",
+            "КаталогФайловВыводаСлужебныхСообщений",
+        ]),
+        "/v8-ci-run/steps/va/attempt-1/private/build/out/testclient"
+    );
+    assert_eq!(
+        mapped(&["ОтчетCucumber", "КаталогВыгрузкиCucumberJson"]),
+        "/v8-ci-run/steps/va/attempt-1/private/build/out/cucumber"
+    );
+    assert_eq!(
+        mapped(&["ОтчетСППР", "КаталогВыгрузкиСППР"]),
+        "/v8-ci-run/steps/va/attempt-1/private/build/out/sppr"
+    );
+    assert_eq!(
+        mapped(&["ИнструкцияHTML", "КаталогВыгрузкиИнструкцийHTML"]),
+        "/v8-ci-run/steps/va/attempt-1/private/build/out/instructions/html"
+    );
+    assert_eq!(
+        mapped(&["ИнструкцияMarkdown", "КаталогВыгрузкиИнструкцийMarkdown",]),
+        "/v8-ci-run/steps/va/attempt-1/private/build/out/instructions/markdown"
+    );
+    assert_eq!(
+        mapped(&["ЗаписьВидео", "КаталогВыгрузкиИнструкцийВидео"]),
+        "/v8-ci-run/steps/va/attempt-1/private/build/out/instructions/video"
+    );
+}
+
+#[test]
+fn file_va_preserves_empty_optional_output_directories() {
+    let params = materialize_file_va_params(serde_json::json!({
+        "ИмяКаталогаЛогОшибок": "",
+        "КаталогВыгрузкиСкриншотов": "",
+        "КаталогДляЗаписиВидеоВыполненияТестов": "",
+        "КлиентТестирования": {
+            "КаталогФайловВыводаСлужебныхСообщений": ""
+        },
+        "ОтчетCucumber": {
+            "КаталогВыгрузкиCucumberJson": ""
+        },
+        "ОтчетСППР": {
+            "КаталогВыгрузкиСППР": ""
+        },
+        "ИнструкцияHTML": {
+            "КаталогВыгрузкиИнструкцийHTML": ""
+        },
+        "ИнструкцияMarkdown": {
+            "КаталогВыгрузкиИнструкцийMarkdown": ""
+        },
+        "ЗаписьВидео": {
+            "КаталогВыгрузкиИнструкцийВидео": ""
+        }
+    }));
+
+    for path in [
+        &["ИмяКаталогаЛогОшибок"][..],
+        &["КаталогВыгрузкиСкриншотов"],
+        &["КаталогДляЗаписиВидеоВыполненияТестов"],
+        &[
+            "КлиентТестирования",
+            "КаталогФайловВыводаСлужебныхСообщений",
+        ],
+        &["ОтчетCucumber", "КаталогВыгрузкиCucumberJson"],
+        &["ОтчетСППР", "КаталогВыгрузкиСППР"],
+        &["ИнструкцияHTML", "КаталогВыгрузкиИнструкцийHTML"],
+        &["ИнструкцияMarkdown", "КаталогВыгрузкиИнструкцийMarkdown"],
+        &["ЗаписьВидео", "КаталогВыгрузкиИнструкцийВидео"],
+    ] {
+        let mut value = &params;
+        for key in path {
+            value = &value[*key];
+        }
+        assert_eq!(value, "", "{} must remain empty", path.join("."));
+    }
+}
+
+#[test]
 fn docker_effective_config_drops_an_unmappable_host_edt_override() {
     let temp = tempdir().expect("temp dir");
     let step_root = temp.path().join("run/steps/prepare");
@@ -875,6 +1000,65 @@ fn yaml_at<'a>(mut value: &'a serde_yaml::Value, keys: &[&str]) -> &'a serde_yam
         };
     }
     value
+}
+
+fn materialize_file_va_params(original: serde_json::Value) -> serde_json::Value {
+    let temp = tempdir().expect("temp dir");
+    let project = temp.path().join("project");
+    let run_root = temp.path().join("run");
+    let step_root = run_root.join("steps/va/attempt-1");
+    fs::create_dir_all(&project).expect("project");
+    fs::create_dir_all(&step_root).expect("step root");
+    fs::write(
+        project.join("v8project.yaml"),
+        "workPath: old\ninfobase:\n  connection: File=old\ntests:\n  va:\n    params_path: VAParams.json\n",
+    )
+    .expect("config");
+    fs::write(
+        project.join("VAParams.json"),
+        serde_json::to_vec(&original).expect("params"),
+    )
+    .expect("params");
+
+    let mapped_project = project.clone();
+    let mapped_run = run_root.clone();
+    let guard = EffectiveConfigBuilder::for_step(
+        project.join("v8project.yaml"),
+        &step_root,
+        AssignedInfobase::File {
+            database: project.join("database/1Cv8.1CD"),
+        },
+    )
+    .with_va_params()
+    .build_with_mapper(|path| {
+        if let Ok(relative) = path.strip_prefix(&mapped_project) {
+            Some(if relative.as_os_str().is_empty() {
+                Utf8PathBuf::from("/workspace")
+            } else {
+                Utf8PathBuf::from("/workspace").join(relative.to_string_lossy().replace('\\', "/"))
+            })
+        } else if let Ok(relative) = path.strip_prefix(&mapped_run) {
+            Some(
+                Utf8PathBuf::from("/v8-ci-run").join(relative.to_string_lossy().replace('\\', "/")),
+            )
+        } else {
+            Utf8PathBuf::from_path_buf(path.to_path_buf()).ok()
+        }
+    })
+    .expect("file VA config");
+
+    let params_path = guard
+        .path()
+        .parent()
+        .expect("private directory")
+        .join("va-params.json");
+    let params = serde_json::from_slice(&fs::read(params_path).expect("private params"))
+        .expect("private params json");
+    let unchanged: serde_json::Value =
+        serde_json::from_slice(&fs::read(project.join("VAParams.json")).expect("original params"))
+            .expect("original params json");
+    assert_eq!(unchanged, original);
+    params
 }
 
 fn assigned_dbms() -> AssignedDbms {
