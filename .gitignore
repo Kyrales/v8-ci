@@ -3,3 +3,5 @@ target/
 .superpowers/live-acceptance-debug/
 
 .playwright-cli/
+deploy-v8-ci-145.ps1
+deploy-v8-ci-145.cmd
