@@ -393,11 +393,62 @@ fn clean_uses_a_strict_completion_time_boundary() {
 }
 
 #[test]
-fn clean_keeps_cleanup_pending_run() {
+fn clean_removes_stale_unlocked_runs_created_by_an_older_binary() {
     let temp = tempfile::tempdir().unwrap();
     fs::create_dir_all(temp.path().join("state")).unwrap();
+    fs::create_dir_all(temp.path().join("locks")).unwrap();
     let policy = policy(temp.path());
-    let mut store = RunStore::create_invocation(
+    let plan = simple_plan(temp.path());
+    let executable = ExecutablePlanSnapshotV1::from_plan(&plan);
+    let snapshot = CanonicalConfigSnapshot::new(
+        2,
+        temp.path().to_path_buf(),
+        None,
+        "ci".to_owned(),
+        serde_json::json!({"pipeline": "ci"}),
+        [],
+        [],
+    )
+    .unwrap();
+    let older_binary = TrustedBinaryIdentity {
+        version: "0.1.5".parse().unwrap(),
+        sha256: "b".repeat(64),
+        ..executable_identity()
+    };
+    let mut running = RunStore::create_invocation(
+        &policy,
+        "default",
+        &context(),
+        older_binary.clone(),
+        RedactionSet::default(),
+    )
+    .unwrap();
+    running.bind_plan(&snapshot, &executable, &plan).unwrap();
+    let running_root = running.root().to_path_buf();
+    drop(running);
+
+    let mut pending = RunStore::create_invocation(
+        &policy,
+        "default",
+        &context(),
+        older_binary,
+        RedactionSet::default(),
+    )
+    .unwrap();
+    let pending_owner = pending.bind_plan(&snapshot, &executable, &plan).unwrap();
+    let pending_resource = ReservationResource::File {
+        resource_id: format!("{}-prepared", pending_owner.run_id),
+    };
+    pending
+        .claim_reservation("file", pending_resource.clone())
+        .unwrap();
+    pending
+        .mark_cleanup_pending("v8ci.yaml", "interrupted")
+        .unwrap();
+    let pending_root = pending.root().to_path_buf();
+    drop(pending);
+
+    let mut active = RunStore::create_invocation(
         &policy,
         "default",
         &context(),
@@ -405,11 +456,8 @@ fn clean_keeps_cleanup_pending_run() {
         RedactionSet::default(),
     )
     .unwrap();
-    store
-        .mark_cleanup_pending("v8ci.yaml", "interrupted")
-        .unwrap();
-    let run_root = store.root().to_path_buf();
-    drop(store);
+    active.bind_plan(&snapshot, &executable, &plan).unwrap();
+    let active_root = active.root().to_path_buf();
 
     let report = RunStore::clean_managed(
         &policy,
@@ -420,8 +468,60 @@ fn clean_keeps_cleanup_pending_run() {
         },
     )
     .unwrap();
-    assert_eq!(report.removed, 0);
-    assert!(run_root.exists());
+    assert_eq!(report.removed, 2);
+    assert!(!running_root.exists());
+    assert!(!pending_root.exists());
+    assert!(active_root.exists());
+    let mut foreign = pending_owner;
+    foreign.run_id = "foreign-run".to_owned();
+    assert!(
+        ReservationStore::open(&policy.durable_lock_root)
+            .unwrap()
+            .claim(
+                ReservationIdentity { run: foreign },
+                "file".to_owned(),
+                pending_resource,
+            )
+            .is_ok()
+    );
+}
+
+#[test]
+fn clean_removes_stale_unlocked_provisional_run() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::create_dir_all(temp.path().join("state")).unwrap();
+    let policy = policy(temp.path());
+    let mut provisional = RunStore::create_invocation(
+        &policy,
+        "default",
+        &context(),
+        TrustedBinaryIdentity {
+            version: "0.1.5".parse().unwrap(),
+            sha256: "b".repeat(64),
+            ..executable_identity()
+        },
+        RedactionSet::default(),
+    )
+    .unwrap();
+    provisional
+        .mark_cleanup_pending("config.load", "interrupted")
+        .unwrap();
+    let run_root = provisional.root().to_path_buf();
+    drop(provisional);
+
+    let report = RunStore::clean_managed(
+        &policy,
+        &CleanOptions {
+            completed_before_unix_ms: u128::MAX,
+            root_id: Some("default".to_owned()),
+            dry_run: false,
+        },
+    )
+    .unwrap();
+
+    assert_eq!(report.removed, 1);
+    assert_eq!(report.failed, 0);
+    assert!(!run_root.exists());
 }
 
 #[test]
@@ -647,6 +747,60 @@ fn clean_cli_uses_policy_and_preserves_candidates_in_dry_run() {
         .assert()
         .failure()
         .code(2);
+}
+
+#[test]
+fn clean_cli_includes_local_runs_without_continuation_policy() {
+    let temp = tempfile::tempdir().unwrap();
+    let build = temp.path().join("build");
+    let mut store = RunStore::create(&build, RedactionSet::default()).unwrap();
+    let run_root = store.root().to_path_buf();
+    store
+        .finish(v8_ci::domain::AppExitCode::Success, false)
+        .unwrap();
+    drop(store);
+    std::thread::sleep(Duration::from_millis(10));
+
+    let output = Command::cargo_bin("v8-ci")
+        .unwrap()
+        .args([
+            "--config",
+            temp.path().join("v8ci.yaml").to_str().unwrap(),
+            "clean",
+            "--older-than",
+            "1ms",
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("root=local"));
+    assert!(run_root.exists());
+}
+
+#[test]
+fn clean_managed_treats_a_missing_state_root_as_empty() {
+    let temp = tempfile::tempdir().unwrap();
+    let policy = policy(temp.path());
+
+    let report = RunStore::clean_managed(
+        &policy,
+        &CleanOptions {
+            completed_before_unix_ms: u128::MAX,
+            root_id: None,
+            dry_run: false,
+        },
+    )
+    .expect("missing managed root is empty");
+
+    assert_eq!(report.examined, 0);
+    assert_eq!(report.removed, 0);
+    assert_eq!(report.failed, 0);
 }
 
 #[test]

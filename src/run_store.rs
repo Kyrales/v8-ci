@@ -1703,6 +1703,13 @@ impl RunStore {
         };
         let mut report = CleanReport::default();
         for (root_id, configured) in roots {
+            match fs::symlink_metadata(configured) {
+                Err(source) if source.kind() == io::ErrorKind::NotFound => continue,
+                Err(source) => {
+                    return Err(io_error("inspect managed state root", configured, source));
+                }
+                Ok(_) => {}
+            }
             reject_absolute_reparse_chain(configured)?;
             let root = configured.canonicalize().map_err(|source| {
                 io_error("canonicalize managed state root", configured, source)
@@ -1794,6 +1801,11 @@ impl RunStore {
                             drop(lease);
                             continue;
                         }
+                        if release_abandoned_reservation(policy, &run).is_err() {
+                            report.failed += 1;
+                            drop(lease);
+                            continue;
+                        }
                         let index_dir = match pipeline_dir.open_dir_nofollow(INVOCATION_INDEX_DIR) {
                             Ok(dir) => Some(dir),
                             Err(source) if source.kind() == io::ErrorKind::NotFound => None,
@@ -1843,6 +1855,80 @@ impl RunStore {
                 }
                 remove_empty_dir(&project);
             }
+        }
+        Ok(report)
+    }
+
+    pub fn clean_local(
+        build_root: &Path,
+        options: &CleanOptions,
+    ) -> Result<CleanReport, RunStoreError> {
+        if !build_root.exists() || !build_root.join("v8-ci").exists() {
+            return Ok(CleanReport::default());
+        }
+        let (runs_path, runs) = managed_runs(build_root, false)?;
+        let leases = open_leases(&runs, &runs_path)?;
+        let mut report = CleanReport::default();
+        for run in read_directories_streaming(&runs_path)? {
+            report.examined += 1;
+            let Some(run_id) = run.file_name().and_then(|value| value.to_str()) else {
+                report.skipped += 1;
+                continue;
+            };
+            if Uuid::parse_str(run_id).is_err() {
+                report.skipped += 1;
+                continue;
+            }
+            let Some(lease) = (match RunLease::acquire(&leases, &runs_path, run_id) {
+                Ok(value) => value,
+                Err(_) => {
+                    report.failed += 1;
+                    continue;
+                }
+            }) else {
+                report.skipped += 1;
+                continue;
+            };
+            let (bytes, eligible) =
+                match local_clean_candidate(&run, options.completed_before_unix_ms) {
+                    Ok(value) => value,
+                    Err(_) => {
+                        report.failed += 1;
+                        drop(lease);
+                        continue;
+                    }
+                };
+            if !eligible {
+                report.skipped += 1;
+                drop(lease);
+                continue;
+            }
+            report.candidate_logical_bytes = report.candidate_logical_bytes.saturating_add(bytes);
+            if options.dry_run {
+                report.actions.push(CleanAction {
+                    root_id: "local".to_owned(),
+                    run_id: run_id.to_owned(),
+                    candidate_logical_bytes: bytes,
+                    outcome: CleanActionOutcome::WouldRemove,
+                });
+                drop(lease);
+                continue;
+            }
+            if remove_payload_confined(&runs, &runs_path, Path::new(run_id), true).is_err() {
+                report.failed += 1;
+                drop(lease);
+                continue;
+            }
+            drop(lease);
+            let _ = leases.remove_file(format!("{run_id}.lock"));
+            report.removed += 1;
+            report.removed_logical_bytes = report.removed_logical_bytes.saturating_add(bytes);
+            report.actions.push(CleanAction {
+                root_id: "local".to_owned(),
+                run_id: run_id.to_owned(),
+                candidate_logical_bytes: bytes,
+                outcome: CleanActionOutcome::Removed,
+            });
         }
         Ok(report)
     }
@@ -2860,34 +2946,36 @@ fn clean_candidate(
     completed_before_unix_ms: u128,
 ) -> Result<(u64, bool), RunStoreError> {
     reject_absolute_reparse_chain(run)?;
-    let record: RunRecord = serde_json::from_slice(
-        &fs::read(run.join(RUN_FILE))
-            .map_err(|source| io_error("read clean run record", run, source))?,
-    )?;
-    let eligible_lifecycle = matches!(
-        record.lifecycle,
-        RunLifecycle::Terminal {
-            retained: false,
-            ..
-        }
-    );
-    let eligible_cleanup = record
-        .cleanup
-        .as_ref()
-        .is_some_and(|cleanup| cleanup.remaining.is_empty() && record.database_payloads.is_empty());
-    let Some(completed) = record.started_unix_ms.checked_add(record.duration_ms) else {
-        return Ok((0, false));
-    };
-    let eligible_age = record.started_unix_ms > 0 && completed < completed_before_unix_ms;
-    if !eligible_lifecycle || !eligible_cleanup || !eligible_age {
+    if !managed_clean_record_is_eligible(run, completed_before_unix_ms)? {
         return Ok((0, false));
     }
     let identity_bytes = fs::read(run.join(IDENTITY_FILE))
         .map_err(|source| io_error("read clean identity", run, source))?;
-    let identity: RunIdentity = serde_json::from_slice(&identity_bytes)?;
-    if identity.run_id != run_id
-        || identity.runner_instance_id != expected_runner_id
-        || pipeline.file_name().and_then(|v| v.to_str()) != Some(identity.pipeline_id.as_str())
+    let identity_value: serde_json::Value = serde_json::from_slice(&identity_bytes)?;
+    let (identity_run_id, runner_instance_id, pipeline_id, project_identity) =
+        if let Ok(identity) = serde_json::from_value::<RunIdentity>(identity_value.clone()) {
+            (
+                identity.run_id,
+                identity.runner_instance_id,
+                identity.pipeline_id,
+                identity.project,
+            )
+        } else {
+            let identity: ProvisionalInvocationIdentity =
+                serde_json::from_value(identity_value.clone())?;
+            if identity.config_fingerprint.is_some() || identity.plan_sha256.is_some() {
+                return Err(RunStoreError::InvalidManagedIdentity);
+            }
+            (
+                identity.run_id,
+                identity.runner_instance_id,
+                identity.pipeline_id,
+                identity.project,
+            )
+        };
+    if identity_run_id != run_id
+        || runner_instance_id != expected_runner_id
+        || pipeline.file_name().and_then(|v| v.to_str()) != Some(pipeline_id.as_str())
     {
         return Ok((0, false));
     }
@@ -2895,7 +2983,7 @@ fn clean_candidate(
         .file_name()
         .and_then(|v| v.to_str())
         .unwrap_or_default();
-    let expected_project = format!("{:x}", Sha256::digest(identity.project.as_str().as_bytes()));
+    let expected_project = format!("{:x}", Sha256::digest(project_identity.as_str().as_bytes()));
     if project_key != expected_project {
         return Ok((0, false));
     }
@@ -2914,7 +3002,6 @@ fn clean_candidate(
             Err(source) => return Err(io_error("read clean index", &index_name, source)),
         };
         if let Some(index_file) = index_file {
-            let identity_value: serde_json::Value = serde_json::from_slice(&identity_bytes)?;
             let index_value: serde_json::Value = serde_json::from_reader(index_file)?;
             if index_value != identity_value {
                 return Ok((0, false));
@@ -2922,6 +3009,101 @@ fn clean_candidate(
         }
     }
     Ok((logical_size_nofollow(run)?, true))
+}
+
+fn local_clean_candidate(
+    run: &Path,
+    completed_before_unix_ms: u128,
+) -> Result<(u64, bool), RunStoreError> {
+    reject_absolute_reparse_chain(run)?;
+    if !clean_record_is_eligible(run, completed_before_unix_ms)? {
+        return Ok((0, false));
+    }
+    Ok((logical_size_nofollow(run)?, true))
+}
+
+fn clean_record_is_eligible(
+    run: &Path,
+    completed_before_unix_ms: u128,
+) -> Result<bool, RunStoreError> {
+    let record: RunRecord = serde_json::from_slice(
+        &fs::read(run.join(RUN_FILE))
+            .map_err(|source| io_error("read clean run record", run, source))?,
+    )?;
+    let eligible_lifecycle = matches!(
+        record.lifecycle,
+        RunLifecycle::Terminal {
+            retained: false,
+            ..
+        }
+    );
+    let eligible_cleanup = record
+        .cleanup
+        .as_ref()
+        .is_some_and(|cleanup| cleanup.remaining.is_empty() && record.database_payloads.is_empty());
+    let Some(completed) = record.started_unix_ms.checked_add(record.duration_ms) else {
+        return Ok(false);
+    };
+    let eligible_age = record.started_unix_ms > 0 && completed < completed_before_unix_ms;
+    Ok(eligible_lifecycle && eligible_cleanup && eligible_age)
+}
+
+fn managed_clean_record_is_eligible(
+    run: &Path,
+    completed_before_unix_ms: u128,
+) -> Result<bool, RunStoreError> {
+    let record: RunRecord = serde_json::from_slice(
+        &fs::read(run.join(RUN_FILE))
+            .map_err(|source| io_error("read clean run record", run, source))?,
+    )?;
+    if matches!(
+        record.lifecycle,
+        RunLifecycle::Running | RunLifecycle::CleanupPending
+    ) {
+        return Ok(record.started_unix_ms > 0
+            && record.started_unix_ms < completed_before_unix_ms
+            && record.server_barrier.is_none());
+    }
+    clean_record_is_eligible(run, completed_before_unix_ms)
+}
+
+fn release_abandoned_reservation(
+    policy: &ContinuationPolicy,
+    run: &Path,
+) -> Result<(), RunStoreError> {
+    let mut record: RunRecord = serde_json::from_slice(
+        &fs::read(run.join(RUN_FILE))
+            .map_err(|source| io_error("read clean run record", run, source))?,
+    )?;
+    if !matches!(
+        record.lifecycle,
+        RunLifecycle::Running | RunLifecycle::CleanupPending
+    ) {
+        return Ok(());
+    }
+    let Some(reservation) = record
+        .reservation
+        .as_mut()
+        .filter(|reservation| !reservation.released)
+    else {
+        return Ok(());
+    };
+    let identity: RunIdentity = serde_json::from_slice(
+        &fs::read(run.join(IDENTITY_FILE))
+            .map_err(|source| io_error("read clean identity", run, source))?,
+    )?;
+    ReservationStore::open(&policy.durable_lock_root)
+        .and_then(|store| {
+            store.release(
+                &reservation.resource,
+                &ReservationIdentity { run: identity },
+            )
+        })
+        .map_err(|_| RunStoreError::InvalidReservation)?;
+    reservation.released = true;
+    let dir = Dir::open_ambient_dir(run, ambient_authority())
+        .map_err(|source| io_error("open clean run", run, source))?;
+    atomic_json(&dir, run, Path::new(RUN_FILE), &record)
 }
 
 fn logical_size_nofollow(path: &Path) -> Result<u64, RunStoreError> {

@@ -17,6 +17,7 @@ pub struct TrustedBinaryIdentity {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProvisionalInvocationIdentity {
     pub project: ProjectIdentity,
     pub pipeline_id: String,

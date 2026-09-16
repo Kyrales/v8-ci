@@ -13,8 +13,8 @@ use v8_ci::domain::{
 };
 
 use v8_ci::run_store::{
-    ArtifactDestination, DatabasePayloadKind, ExternalPublicationIntent, RunLease, RunStore,
-    RunStoreError,
+    ArtifactDestination, CleanActionOutcome, CleanOptions, DatabasePayloadKind,
+    ExternalPublicationIntent, RunLease, RunStore, RunStoreError,
 };
 
 #[test]
@@ -402,6 +402,79 @@ fn cleanup_deletes_only_registered_database_payloads() {
     assert!(!ibcmd.exists());
     assert_eq!(fs::read(seed).expect("seed preserved"), b"seed");
     assert_eq!(fs::read(log).expect("log preserved"), b"log");
+}
+
+#[test]
+fn clean_local_removes_only_eligible_run_directories() {
+    let temp = tempdir().expect("temp dir");
+    let mut store = create_store(temp.path()).expect("create store");
+    let run_root = store.root().to_path_buf();
+    write_file(&run_root.join("results/summary.json"), b"{}");
+    store
+        .finish(AppExitCode::Success, false)
+        .expect("finish local run");
+    drop(store);
+    let unrelated = temp.path().join("v8-ci/not-a-run");
+    fs::create_dir(&unrelated).expect("create unrelated directory");
+
+    let report = RunStore::clean_local(
+        temp.path(),
+        &CleanOptions {
+            completed_before_unix_ms: u128::MAX,
+            root_id: None,
+            dry_run: false,
+        },
+    )
+    .expect("clean local runs");
+
+    assert_eq!(report.removed, 1);
+    assert_eq!(report.actions[0].outcome, CleanActionOutcome::Removed);
+    assert!(!run_root.exists());
+    assert!(unrelated.exists());
+}
+
+#[test]
+fn clean_local_dry_run_and_safety_gates_preserve_runs() {
+    let temp = tempdir().expect("temp dir");
+    let mut active = create_store(temp.path()).expect("active store");
+    active
+        .finish(AppExitCode::Success, false)
+        .expect("finish active run");
+    let active_root = active.root().to_path_buf();
+
+    let mut retained = create_store(temp.path()).expect("retained store");
+    retained
+        .finish_with_retention(AppExitCode::Test, true)
+        .expect("finish retained run");
+    let retained_root = retained.root().to_path_buf();
+    drop(retained);
+
+    let mut recent = create_store(temp.path()).expect("recent store");
+    recent
+        .finish(AppExitCode::Success, false)
+        .expect("finish recent run");
+    let recent_root = recent.root().to_path_buf();
+    let recent_record: serde_json::Value =
+        serde_json::from_slice(&fs::read(recent_root.join("run.json")).unwrap()).unwrap();
+    let completion = recent_record["started_unix_ms"].as_u64().unwrap() as u128
+        + recent_record["duration_ms"].as_u64().unwrap() as u128;
+    drop(recent);
+
+    let report = RunStore::clean_local(
+        temp.path(),
+        &CleanOptions {
+            completed_before_unix_ms: completion,
+            root_id: None,
+            dry_run: true,
+        },
+    )
+    .expect("dry-run local clean");
+
+    assert_eq!(report.removed, 0);
+    assert!(report.actions.is_empty());
+    assert!(active_root.exists());
+    assert!(retained_root.exists());
+    assert!(recent_root.exists());
 }
 
 #[test]
