@@ -650,6 +650,60 @@ fn clean_cli_uses_policy_and_preserves_candidates_in_dry_run() {
 }
 
 #[test]
+fn clean_cli_includes_local_runs_without_continuation_policy() {
+    let temp = tempfile::tempdir().unwrap();
+    let build = temp.path().join("build");
+    let mut store = RunStore::create(&build, RedactionSet::default()).unwrap();
+    let run_root = store.root().to_path_buf();
+    store
+        .finish(v8_ci::domain::AppExitCode::Success, false)
+        .unwrap();
+    drop(store);
+    std::thread::sleep(Duration::from_millis(10));
+
+    let output = Command::cargo_bin("v8-ci")
+        .unwrap()
+        .args([
+            "--config",
+            temp.path().join("v8ci.yaml").to_str().unwrap(),
+            "clean",
+            "--older-than",
+            "1ms",
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("root=local"));
+    assert!(run_root.exists());
+}
+
+#[test]
+fn clean_managed_treats_a_missing_state_root_as_empty() {
+    let temp = tempfile::tempdir().unwrap();
+    let policy = policy(temp.path());
+
+    let report = RunStore::clean_managed(
+        &policy,
+        &CleanOptions {
+            completed_before_unix_ms: u128::MAX,
+            root_id: None,
+            dry_run: false,
+        },
+    )
+    .expect("missing managed root is empty");
+
+    assert_eq!(report.examined, 0);
+    assert_eq!(report.removed, 0);
+    assert_eq!(report.failed, 0);
+}
+
+#[test]
 fn clean_keeps_run_with_unknown_identity_fields() {
     let temp = tempfile::tempdir().unwrap();
     fs::create_dir_all(temp.path().join("state")).unwrap();

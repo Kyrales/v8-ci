@@ -25,7 +25,7 @@ use executor::{ExecutorContext, ExecutorLayout};
 use planner::Planner;
 use process::{ProcessError, SystemProcessPort};
 use progress::{ProgressLevel, ProgressReporter, format_duration};
-use run_store::RunStore;
+use run_store::{CleanReport, RunStore};
 use scheduler::Scheduler;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
@@ -77,7 +77,7 @@ pub async fn run_cli_with_cancellation(
         dry_run,
     } = &cli.command
     {
-        return clean_managed_state(&policy, *older_than, root_id.clone(), *dry_run);
+        return clean_state(&cli.config, &policy, *older_than, root_id.clone(), *dry_run);
     }
     if let Command::Continue {
         handoff,
@@ -1216,15 +1216,16 @@ async fn cleanup_managed_run(
     result
 }
 
-fn clean_managed_state(
+fn clean_state(
+    config_path: &std::path::Path,
     policy: &HostPolicy,
     older_than: std::time::Duration,
     root_id: Option<String>,
     dry_run: bool,
 ) -> Result<AppExitCode, AppError> {
-    if !policy.continuation().is_enabled() {
+    if root_id.is_some() && !policy.continuation().is_enabled() {
         return Err(AppError::Config(
-            "clean requires an enabled --policy continuation configuration".to_owned(),
+            "clean --root-id requires an enabled --policy continuation configuration".to_owned(),
         ));
     }
     if let Some(id) = root_id.as_deref()
@@ -1241,15 +1242,26 @@ fn clean_managed_state(
     let cutoff = now
         .checked_sub(older_than.as_millis())
         .ok_or_else(|| AppError::Config("clean retention exceeds current Unix time".to_owned()))?;
-    let report = RunStore::clean_managed(
-        policy.continuation(),
-        &run_store::CleanOptions {
-            completed_before_unix_ms: cutoff,
-            root_id,
-            dry_run,
-        },
-    )
-    .map_err(|error| AppError::Unavailable(error.to_string()))?;
+    let options = run_store::CleanOptions {
+        completed_before_unix_ms: cutoff,
+        root_id,
+        dry_run,
+    };
+    let mut report = if options.root_id.is_none() {
+        let build_root = config_path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join("build");
+        RunStore::clean_local(&build_root, &options)
+            .map_err(|error| AppError::Unavailable(error.to_string()))?
+    } else {
+        CleanReport::default()
+    };
+    if policy.continuation().is_enabled() {
+        let managed = RunStore::clean_managed(policy.continuation(), &options)
+            .map_err(|error| AppError::Unavailable(error.to_string()))?;
+        merge_clean_reports(&mut report, managed);
+    }
     for action in &report.actions {
         eprintln!(
             "[v8-ci] [INFO] Clean {:?}: root={} run={} logical_bytes={}",
@@ -1270,6 +1282,20 @@ fn clean_managed_state(
     } else {
         Ok(AppExitCode::Success)
     }
+}
+
+fn merge_clean_reports(target: &mut CleanReport, source: CleanReport) {
+    target.examined += source.examined;
+    target.removed += source.removed;
+    target.skipped += source.skipped;
+    target.failed += source.failed;
+    target.candidate_logical_bytes = target
+        .candidate_logical_bytes
+        .saturating_add(source.candidate_logical_bytes);
+    target.removed_logical_bytes = target
+        .removed_logical_bytes
+        .saturating_add(source.removed_logical_bytes);
+    target.actions.extend(source.actions);
 }
 
 async fn reconcile_cleanup_external_state(
