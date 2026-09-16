@@ -1703,6 +1703,13 @@ impl RunStore {
         };
         let mut report = CleanReport::default();
         for (root_id, configured) in roots {
+            match fs::symlink_metadata(configured) {
+                Err(source) if source.kind() == io::ErrorKind::NotFound => continue,
+                Err(source) => {
+                    return Err(io_error("inspect managed state root", configured, source));
+                }
+                Ok(_) => {}
+            }
             reject_absolute_reparse_chain(configured)?;
             let root = configured.canonicalize().map_err(|source| {
                 io_error("canonicalize managed state root", configured, source)
@@ -1843,6 +1850,80 @@ impl RunStore {
                 }
                 remove_empty_dir(&project);
             }
+        }
+        Ok(report)
+    }
+
+    pub fn clean_local(
+        build_root: &Path,
+        options: &CleanOptions,
+    ) -> Result<CleanReport, RunStoreError> {
+        if !build_root.exists() || !build_root.join("v8-ci").exists() {
+            return Ok(CleanReport::default());
+        }
+        let (runs_path, runs) = managed_runs(build_root, false)?;
+        let leases = open_leases(&runs, &runs_path)?;
+        let mut report = CleanReport::default();
+        for run in read_directories_streaming(&runs_path)? {
+            report.examined += 1;
+            let Some(run_id) = run.file_name().and_then(|value| value.to_str()) else {
+                report.skipped += 1;
+                continue;
+            };
+            if Uuid::parse_str(run_id).is_err() {
+                report.skipped += 1;
+                continue;
+            }
+            let Some(lease) = (match RunLease::acquire(&leases, &runs_path, run_id) {
+                Ok(value) => value,
+                Err(_) => {
+                    report.failed += 1;
+                    continue;
+                }
+            }) else {
+                report.skipped += 1;
+                continue;
+            };
+            let (bytes, eligible) =
+                match local_clean_candidate(&run, options.completed_before_unix_ms) {
+                    Ok(value) => value,
+                    Err(_) => {
+                        report.failed += 1;
+                        drop(lease);
+                        continue;
+                    }
+                };
+            if !eligible {
+                report.skipped += 1;
+                drop(lease);
+                continue;
+            }
+            report.candidate_logical_bytes = report.candidate_logical_bytes.saturating_add(bytes);
+            if options.dry_run {
+                report.actions.push(CleanAction {
+                    root_id: "local".to_owned(),
+                    run_id: run_id.to_owned(),
+                    candidate_logical_bytes: bytes,
+                    outcome: CleanActionOutcome::WouldRemove,
+                });
+                drop(lease);
+                continue;
+            }
+            if remove_payload_confined(&runs, &runs_path, Path::new(run_id), true).is_err() {
+                report.failed += 1;
+                drop(lease);
+                continue;
+            }
+            drop(lease);
+            let _ = leases.remove_file(format!("{run_id}.lock"));
+            report.removed += 1;
+            report.removed_logical_bytes = report.removed_logical_bytes.saturating_add(bytes);
+            report.actions.push(CleanAction {
+                root_id: "local".to_owned(),
+                run_id: run_id.to_owned(),
+                candidate_logical_bytes: bytes,
+                outcome: CleanActionOutcome::Removed,
+            });
         }
         Ok(report)
     }
@@ -2860,26 +2941,7 @@ fn clean_candidate(
     completed_before_unix_ms: u128,
 ) -> Result<(u64, bool), RunStoreError> {
     reject_absolute_reparse_chain(run)?;
-    let record: RunRecord = serde_json::from_slice(
-        &fs::read(run.join(RUN_FILE))
-            .map_err(|source| io_error("read clean run record", run, source))?,
-    )?;
-    let eligible_lifecycle = matches!(
-        record.lifecycle,
-        RunLifecycle::Terminal {
-            retained: false,
-            ..
-        }
-    );
-    let eligible_cleanup = record
-        .cleanup
-        .as_ref()
-        .is_some_and(|cleanup| cleanup.remaining.is_empty() && record.database_payloads.is_empty());
-    let Some(completed) = record.started_unix_ms.checked_add(record.duration_ms) else {
-        return Ok((0, false));
-    };
-    let eligible_age = record.started_unix_ms > 0 && completed < completed_before_unix_ms;
-    if !eligible_lifecycle || !eligible_cleanup || !eligible_age {
+    if !clean_record_is_eligible(run, completed_before_unix_ms)? {
         return Ok((0, false));
     }
     let identity_bytes = fs::read(run.join(IDENTITY_FILE))
@@ -2922,6 +2984,43 @@ fn clean_candidate(
         }
     }
     Ok((logical_size_nofollow(run)?, true))
+}
+
+fn local_clean_candidate(
+    run: &Path,
+    completed_before_unix_ms: u128,
+) -> Result<(u64, bool), RunStoreError> {
+    reject_absolute_reparse_chain(run)?;
+    if !clean_record_is_eligible(run, completed_before_unix_ms)? {
+        return Ok((0, false));
+    }
+    Ok((logical_size_nofollow(run)?, true))
+}
+
+fn clean_record_is_eligible(
+    run: &Path,
+    completed_before_unix_ms: u128,
+) -> Result<bool, RunStoreError> {
+    let record: RunRecord = serde_json::from_slice(
+        &fs::read(run.join(RUN_FILE))
+            .map_err(|source| io_error("read clean run record", run, source))?,
+    )?;
+    let eligible_lifecycle = matches!(
+        record.lifecycle,
+        RunLifecycle::Terminal {
+            retained: false,
+            ..
+        }
+    );
+    let eligible_cleanup = record
+        .cleanup
+        .as_ref()
+        .is_some_and(|cleanup| cleanup.remaining.is_empty() && record.database_payloads.is_empty());
+    let Some(completed) = record.started_unix_ms.checked_add(record.duration_ms) else {
+        return Ok(false);
+    };
+    let eligible_age = record.started_unix_ms > 0 && completed < completed_before_unix_ms;
+    Ok(eligible_lifecycle && eligible_cleanup && eligible_age)
 }
 
 fn logical_size_nofollow(path: &Path) -> Result<u64, RunStoreError> {
