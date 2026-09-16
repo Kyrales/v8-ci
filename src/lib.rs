@@ -30,6 +30,8 @@ use scheduler::Scheduler;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 
+const ABANDONED_RUN_RETENTION: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
 #[derive(Debug)]
 pub enum AppError {
     Config(String),
@@ -765,6 +767,8 @@ async fn continue_pipeline(
             let exit = store
                 .finish(AppExitCode::Config, false)
                 .map_err(|error| AppError::Unavailable(error.to_string()))?;
+            drop(store);
+            clean_stale_managed_runs(policy);
             return Ok(adapt_segment_exit(context_source, through, exit));
         }
         let run_store::CleanupCandidate::Bound { locator, identity } = candidate else {
@@ -835,6 +839,8 @@ async fn continue_pipeline(
             .finish_with_retention(exit, !enabled)
             .map_err(|error| AppError::Unavailable(error.to_string()))?;
         progress.emit(ProgressLevel::Info, "Cleanup: resources released");
+        drop(store);
+        clean_stale_managed_runs(policy);
         return Ok(adapt_segment_exit(context_source, through, exit));
     }
     let handoff = handoff.ok_or_else(|| {
@@ -1053,6 +1059,8 @@ async fn continue_pipeline(
         let exit = store
             .finish_with_retention(cumulative, !config.cleanup.enabled)
             .map_err(|error| AppError::Unavailable(error.to_string()))?;
+        drop(store);
+        clean_stale_managed_runs(policy);
         return Ok(adapt_segment_exit(context_source, through, exit));
     }
     let output = handoff_out.ok_or_else(|| {
@@ -1189,7 +1197,6 @@ async fn cleanup_managed_run(
     let (locator, identity, context) =
         RunStore::locate_manual_cleanup(policy.continuation(), run_id, root_id)
             .map_err(|error| AppError::Unavailable(error.to_string()))?;
-    verify_current_continuation_binary(policy.continuation(), &identity.binary)?;
     let (mut store, _plan, snapshot) = RunStore::open_managed(
         policy.continuation(),
         &locator,
@@ -1214,6 +1221,29 @@ async fn cleanup_managed_run(
         progress.emit(ProgressLevel::Info, "Cleanup: resources released");
     }
     result
+}
+
+fn clean_stale_managed_runs(policy: &HostPolicy) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let cutoff = now.saturating_sub(ABANDONED_RUN_RETENTION).as_millis();
+    let options = run_store::CleanOptions {
+        completed_before_unix_ms: cutoff,
+        root_id: None,
+        dry_run: false,
+    };
+    match RunStore::clean_managed(policy.continuation(), &options) {
+        Ok(report) => eprintln!(
+            "[v8-ci] [INFO] Cleanup sweep finished: examined={} removed={} skipped={} failed={} removed_logical_bytes={}",
+            report.examined,
+            report.removed,
+            report.skipped,
+            report.failed,
+            report.removed_logical_bytes
+        ),
+        Err(error) => eprintln!("[v8-ci] [ERROR] Cleanup sweep failed: {error}"),
+    }
 }
 
 fn clean_state(
