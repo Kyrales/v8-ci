@@ -377,11 +377,12 @@ impl GitFlicPublisher {
                 "invalid GitFlic user identity",
             ));
         }
+        let project_path = self.project_path();
         let (status, body) = self
             .client
             .request(
                 Method::GET,
-                &self.project_path(),
+                project_path.trim_end_matches('/'),
                 None,
                 Some(&self.token),
                 cancellation,
