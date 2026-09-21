@@ -1551,7 +1551,7 @@ async fn gitflic_snapshot_retention_deletes_releases_and_stale_tags() {
     assert!(trace[4].starts_with("DELETE /project/group/project/release/222222222222 "));
     assert!(trace[5].starts_with("GET /project/group/project/tag?size=100&page=0 "));
     assert!(trace[6].starts_with("GET /user/me "));
-    assert!(trace[7].starts_with("GET /project/group/project/ "));
+    assert!(trace[7].starts_with("GET /project/group/project "));
     let requests = process.requests.lock().unwrap();
     assert_eq!(requests.len(), 2);
     let deleted = requests
