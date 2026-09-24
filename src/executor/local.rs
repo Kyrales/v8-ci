@@ -80,6 +80,12 @@ impl<'a> LocalExecutor<'a> {
         command: ExecutorCommand,
         cancellation: CancellationToken,
     ) -> Result<ProcessOutput, ExecutorError> {
+        let log = super::actual_process_log(
+            command.log.clone(),
+            command.id.step().to_owned(),
+            &command.executable,
+            &command.args,
+        );
         let sensitivity = with_env_redactions(
             command.sensitivity,
             &self.config.env,
@@ -91,19 +97,15 @@ impl<'a> LocalExecutor<'a> {
             command.env,
             &self.policy,
         );
-        Ok(self
-            .port
-            .run(
-                process_request(
-                    command.executable,
-                    command.args,
-                    command.cwd,
-                    env,
-                    command.timeout,
-                    sensitivity,
-                ),
-                cancellation,
-            )
-            .await?)
+        let mut request = process_request(
+            command.executable,
+            command.args,
+            command.cwd,
+            env,
+            command.timeout,
+            sensitivity,
+        );
+        request.log = log;
+        Ok(self.port.run(request, cancellation).await?)
     }
 }

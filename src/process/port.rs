@@ -1,4 +1,5 @@
 use crate::config::RedactionSet;
+use crate::stage_log::StageLogHandle;
 use async_trait::async_trait;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -55,6 +56,15 @@ pub struct ProcessRequest {
     pub env: BTreeMap<OsString, OsString>,
     pub timeout: Duration,
     pub sensitivity: ProcessSensitivity,
+    pub log: Option<ProcessLogContext>,
+}
+
+#[derive(Clone)]
+pub struct ProcessLogContext {
+    pub process_id: String,
+    pub command: String,
+    pub stage: StageLogHandle,
+    pub redactions: RedactionSet,
 }
 
 impl Debug for ProcessRequest {
@@ -76,6 +86,7 @@ impl Debug for ProcessRequest {
         debug
             .field("timeout", &self.timeout)
             .field("sensitivity", &self.sensitivity)
+            .field("stage_log", &self.log.is_some())
             .finish()
     }
 }

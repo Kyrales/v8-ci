@@ -926,6 +926,35 @@ impl RedactionSet {
             })
     }
 
+    pub(crate) fn longest_secret_bytes(&self) -> usize {
+        self.0
+            .iter()
+            .map(|secret| secret.expose_secret().len())
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn safe_stream_split(&self, bytes: &[u8], proposed: usize) -> usize {
+        self.0.iter().fold(proposed, |split, secret| {
+            let secret = secret.expose_secret().as_bytes();
+            bytes
+                .windows(secret.len())
+                .enumerate()
+                .filter(|(start, window)| {
+                    *window == secret && *start < split && start + secret.len() > split
+                })
+                .map(|(start, _)| start)
+                .min()
+                .unwrap_or(split)
+        })
+    }
+
+    pub(crate) fn merged(&self, other: &Self) -> Self {
+        let mut merged = self.clone();
+        merged.0.extend(other.0.iter().cloned());
+        merged
+    }
+
     pub(crate) fn contains_secret_bytes(&self, bytes: &[u8]) -> bool {
         self.0.iter().any(|secret| {
             let value = secret.expose_secret().as_bytes();

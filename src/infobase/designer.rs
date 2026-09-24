@@ -1,6 +1,6 @@
 use crate::config::{RedactionSet, SeedLocator};
 use crate::executor::{ExecutionId, ExecutorCommand, ExecutorContext, ExecutorError};
-use crate::process::{ProcessSensitivity, ProcessStatus};
+use crate::process::{ProcessLogContext, ProcessSensitivity, ProcessStatus};
 use camino::Utf8PathBuf;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -49,7 +49,12 @@ impl DesignerRestoreCommand {
         true
     }
 
-    fn into_executor_command(self, cwd: PathBuf, redactions: RedactionSet) -> ExecutorCommand {
+    fn into_executor_command(
+        self,
+        cwd: PathBuf,
+        redactions: RedactionSet,
+        log: Option<ProcessLogContext>,
+    ) -> ExecutorCommand {
         ExecutorCommand {
             executable: self.executable,
             args: self.args,
@@ -58,6 +63,7 @@ impl DesignerRestoreCommand {
             timeout: self.timeout,
             sensitivity: ProcessSensitivity::sensitive(redactions),
             id: ExecutionId::new("prepare-designer-restore", 0),
+            log,
         }
     }
 }
@@ -68,6 +74,7 @@ pub struct DesignerAdapter<'executor, 'context> {
     cwd: PathBuf,
     timeout: Duration,
     redactions: RedactionSet,
+    log: Option<ProcessLogContext>,
 }
 
 impl<'executor, 'context> DesignerAdapter<'executor, 'context> {
@@ -84,7 +91,13 @@ impl<'executor, 'context> DesignerAdapter<'executor, 'context> {
             cwd,
             timeout,
             redactions,
+            log: None,
         }
+    }
+
+    pub fn with_log(mut self, log: Option<ProcessLogContext>) -> Self {
+        self.log = log;
+        self
     }
 
     pub async fn restore(
@@ -97,7 +110,7 @@ impl<'executor, 'context> DesignerAdapter<'executor, 'context> {
         let database_directory = self.executor.map_path(database_directory)?;
         let command =
             DesignerRestoreCommand::new(&self.executable, dump, database_directory, self.timeout)
-                .into_executor_command(self.cwd.clone(), self.redactions.clone());
+                .into_executor_command(self.cwd.clone(), self.redactions.clone(), self.log.clone());
         let output = self.executor.run(command, cancellation).await?;
         if output.status == ProcessStatus::Exited(0) {
             Ok(())
@@ -132,6 +145,7 @@ impl<'executor, 'context> DesignerAdapter<'executor, 'context> {
                     timeout: self.timeout,
                     sensitivity: ProcessSensitivity::sensitive(self.redactions.clone()),
                     id: ExecutionId::new("initialize-empty-infobase", 0),
+                    log: self.log.clone(),
                 },
                 cancellation,
             )

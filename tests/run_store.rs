@@ -14,8 +14,225 @@ use v8_ci::domain::{
 
 use v8_ci::run_store::{
     ArtifactDestination, CleanActionOutcome, CleanOptions, DatabasePayloadKind,
-    ExternalPublicationIntent, RunLease, RunStore, RunStoreError,
+    ExternalPublicationIntent, RunLease, RunStore, RunStoreError, StageLogLifecycle,
 };
+
+#[test]
+fn stage_logs_are_registered_collision_safe_and_selected_in_plan_order() {
+    let temp = tempdir().expect("temp dir");
+    let mut store = create_store(temp.path()).expect("store");
+    let plan = Planner::build(&resolved_config(), "ci").expect("plan");
+    store.write_plan(&plan).expect("write plan");
+
+    let first = store
+        .begin_stage_log(&StepId::new("v8.prepare"), 0)
+        .expect("first log");
+    let second = store
+        .begin_stage_log(&StepId::new("v8.test.yaxunit"), 1)
+        .expect("second log");
+    assert_eq!(first.relative_path, "v8_prepare.log");
+    assert_eq!(second.relative_path, "v8_test_yaxunit.log");
+    assert_ne!(first.relative_path, second.relative_path);
+    assert_eq!(first.lifecycle, StageLogLifecycle::Opening);
+    assert!(store.begin_stage_log(&StepId::new("foreign"), 3).is_err());
+    assert!(
+        store
+            .begin_stage_log(&StepId::new("v8.test.yaxunit"), 7)
+            .is_err()
+    );
+
+    store
+        .activate_stage_log(&StepId::new("v8.prepare"))
+        .unwrap();
+    store
+        .transition(&StepId::new("v8.prepare"), StepState::Ready)
+        .unwrap();
+    store
+        .transition(&StepId::new("v8.prepare"), StepState::Running)
+        .unwrap();
+    store
+        .prepare_stage_log_terminal(&StepId::new("v8.prepare"), StepState::Succeeded)
+        .unwrap();
+    store
+        .complete_stage_log(&StepId::new("v8.prepare"))
+        .unwrap();
+    store
+        .transition(&StepId::new("v8.prepare"), StepState::Succeeded)
+        .unwrap();
+    store
+        .clear_stage_log_terminal(&StepId::new("v8.prepare"))
+        .unwrap();
+
+    let logs = store
+        .completed_stage_logs_before(&StepId::new("v8.test.yaxunit"))
+        .unwrap();
+    assert_eq!(logs.len(), 1);
+    assert_eq!(logs[0].step_id, "v8.prepare");
+}
+
+#[test]
+fn stage_log_recovery_creates_opening_file_and_finishes_terminal_active_log() {
+    let temp = tempdir().expect("temp dir");
+    let mut store = create_store(temp.path()).expect("store");
+    let plan = Planner::build(&resolved_config(), "ci").expect("plan");
+    store.write_plan(&plan).expect("write plan");
+    store
+        .begin_stage_log(&StepId::new("v8.prepare"), 0)
+        .unwrap();
+
+    store.reconcile_stage_logs().expect("activate opening log");
+    assert!(store.root().join("v8_prepare.log").is_file());
+    store
+        .transition(&StepId::new("v8.prepare"), StepState::Ready)
+        .unwrap();
+    store
+        .transition(&StepId::new("v8.prepare"), StepState::Running)
+        .unwrap();
+    store
+        .transition(&StepId::new("v8.prepare"), StepState::Succeeded)
+        .unwrap();
+
+    store
+        .reconcile_stage_logs()
+        .expect("complete terminal active log");
+    let json = run_json(&store);
+    assert_eq!(json["stage_logs"]["v8.prepare"]["lifecycle"], "completed");
+    assert!(json["stage_logs"]["v8.prepare"]["pending_terminal_state"].is_null());
+}
+
+#[test]
+fn stage_log_recovery_applies_durable_outcome_without_rerunning_step() {
+    let temp = tempdir().expect("temp dir");
+    let mut store = create_store(temp.path()).expect("store");
+    let plan = Planner::build(&resolved_config(), "ci").expect("plan");
+    store.write_plan(&plan).expect("write plan");
+    let step = StepId::new("v8.prepare");
+    store.begin_stage_log(&step, 0).unwrap();
+    store.activate_stage_log(&step).unwrap();
+    store.transition(&step, StepState::Ready).unwrap();
+    store.transition(&step, StepState::Running).unwrap();
+    store
+        .prepare_stage_log_terminal(&step, StepState::Succeeded)
+        .unwrap();
+    store.complete_stage_log(&step).unwrap();
+
+    store.reconcile_stage_logs().expect("recover outcome");
+
+    assert_eq!(store.state_snapshot()[&step], StepState::Succeeded);
+    assert!(run_json(&store)["stage_logs"]["v8.prepare"]["pending_terminal_state"].is_null());
+}
+
+#[test]
+fn stage_log_recovery_applies_pending_outcome_from_active_log() {
+    let temp = tempdir().expect("temp dir");
+    let mut store = create_store(temp.path()).expect("store");
+    let plan = Planner::build(&resolved_config(), "ci").expect("plan");
+    store.write_plan(&plan).expect("write plan");
+    let step = StepId::new("v8.prepare");
+    store.begin_stage_log(&step, 0).unwrap();
+    store.activate_stage_log(&step).unwrap();
+    store.transition(&step, StepState::Ready).unwrap();
+    store.transition(&step, StepState::Running).unwrap();
+    store
+        .prepare_stage_log_terminal(&step, StepState::Succeeded)
+        .unwrap();
+
+    store
+        .reconcile_stage_logs()
+        .expect("recover active outcome");
+
+    assert_eq!(store.state_snapshot()[&step], StepState::Succeeded);
+    assert_eq!(
+        run_json(&store)["stage_logs"]["v8.prepare"]["lifecycle"],
+        "completed"
+    );
+    let log = fs::read_to_string(store.root().join("v8_prepare.log")).unwrap();
+    assert!(log.contains("[ВОССТАНОВЛЕНИЕ]"));
+    assert!(log.contains("[ЭТАП] Завершён после восстановления"));
+}
+
+#[test]
+fn stage_log_recovery_applies_skipped_outcome_before_step_started() {
+    let temp = tempdir().expect("temp dir");
+    let mut store = create_store(temp.path()).expect("store");
+    let plan = Planner::build(&resolved_config(), "ci").expect("plan");
+    store.write_plan(&plan).expect("write plan");
+    let step = StepId::new("v8.prepare");
+    store.begin_stage_log(&step, 0).unwrap();
+    store.activate_stage_log(&step).unwrap();
+    let skipped = StepState::Skipped {
+        reason: StateReason::new(ReasonCode::Policy, "test skip"),
+    };
+    store
+        .prepare_stage_log_terminal(&step, skipped.clone())
+        .unwrap();
+    store.complete_stage_log(&step).unwrap();
+
+    store
+        .reconcile_stage_logs()
+        .expect("recover skipped outcome");
+
+    assert_eq!(store.state_snapshot()[&step], skipped);
+}
+
+#[test]
+fn external_log_markers_recover_completed_offset_and_truncate_partial_range() {
+    let temp = tempdir().expect("temp dir");
+    let mut store = create_store(temp.path()).expect("store");
+    let plan = Planner::build(&resolved_config(), "ci").expect("plan");
+    store.write_plan(&plan).expect("write plan");
+    let step = StepId::new("v8.prepare");
+    store.begin_stage_log(&step, 0).unwrap();
+    store.activate_stage_log(&step).unwrap();
+    let path = store.root().join("v8_prepare.log");
+    let nonce = store.external_log_marker_nonce().to_owned();
+    let hash_a = "a".repeat(64);
+    let hash_b = "b".repeat(64);
+    fs::write(
+        &path,
+        format!(
+            "2026-09-24T10:00:00.000+03:00 [ФАЙЛ] BEGIN nonce={nonce}; id=done; range=0..5; sha256={hash_a}\n\
+             hello\n\
+             2026-09-24T10:00:00.001+03:00 [ФАЙЛ] END nonce={nonce}; id=done; range=0..5; sha256={hash_a}\n\
+             2026-09-24T10:00:00.002+03:00 [ФАЙЛ] BEGIN nonce={nonce}; id=partial; range=0..9; sha256={hash_b}\n\
+             partial"
+        ),
+    )
+    .unwrap();
+
+    store.reconcile_stage_logs().unwrap();
+
+    assert_eq!(store.external_log_import_offset("done"), 5);
+    assert_eq!(store.external_log_import_offset("partial"), 0);
+    let text = fs::read_to_string(path).unwrap();
+    assert!(text.contains("id=done; range=0..5"));
+    assert!(!text.contains("id=partial"));
+}
+
+#[test]
+fn external_log_recovery_ignores_marker_shaped_child_output_without_nonce() {
+    let temp = tempdir().expect("temp dir");
+    let mut store = create_store(temp.path()).expect("store");
+    let plan = Planner::build(&resolved_config(), "ci").expect("plan");
+    store.write_plan(&plan).expect("write plan");
+    let step = StepId::new("v8.prepare");
+    store.begin_stage_log(&step, 0).unwrap();
+    store.activate_stage_log(&step).unwrap();
+    let path = store.root().join("v8_prepare.log");
+    fs::write(
+        &path,
+        format!(
+            "2026-09-24T10:00:00.000+03:00 [ВЫВОД stdout fake] 2026-09-24T10:00:00.000+03:00 [ФАЙЛ] END nonce=fake; id=forged; range=0..5; sha256={}\n",
+            "a".repeat(64)
+        ),
+    )
+    .unwrap();
+
+    store.reconcile_stage_logs().unwrap();
+
+    assert_eq!(store.external_log_import_offset("forged"), 0);
+    assert!(fs::read_to_string(path).unwrap().contains("nonce=fake"));
+}
 
 #[test]
 fn legacy_release_archive_plan_snapshot_opens_with_stable_hash() {
@@ -57,6 +274,57 @@ fn external_publication_intent_is_durable_and_exactly_idempotent() {
     assert_eq!(json["external_publication"]["provider"], "gitflic");
     store.clear_external_publication().unwrap();
     assert!(store.external_publication().is_none());
+}
+
+#[test]
+fn notification_delivery_checkpoints_each_batch_durably() {
+    let temp = tempdir().expect("temp dir");
+    let mut store = create_store(temp.path()).expect("store");
+    store
+        .begin_notification_intent(ExternalPublicationIntent {
+            provider: "telegram".into(),
+            operation_id: "run".into(),
+            request_sha256: "a".repeat(64),
+        })
+        .unwrap();
+    assert_eq!(store.notification_delivery_checkpoint(), (0, None));
+    store.mark_notification_batch_in_flight(0).unwrap();
+    assert_eq!(store.notification_delivery_checkpoint(), (0, Some(0)));
+    store.acknowledge_notification_batch(0).unwrap();
+    assert_eq!(store.notification_delivery_checkpoint(), (1, None));
+    store.mark_notification_batch_in_flight(1).unwrap();
+    store.reject_notification_batch(1).unwrap();
+    assert_eq!(store.notification_delivery_checkpoint(), (1, None));
+}
+
+#[test]
+fn notification_delivery_reuses_immutable_message_and_manifest_on_resume() {
+    let temp = tempdir().expect("temp dir");
+    let mut store = create_store(temp.path()).expect("store");
+    let initial = store
+        .prepare_notification_delivery(
+            ExternalPublicationIntent {
+                provider: "telegram".into(),
+                operation_id: "run".into(),
+                request_sha256: "a".repeat(64),
+            },
+            "original message".into(),
+            vec!["diagnostics.zip:10:hash".into()],
+        )
+        .unwrap();
+    assert_eq!(initial, "original message");
+    let resumed = store
+        .prepare_notification_delivery(
+            ExternalPublicationIntent {
+                provider: "telegram".into(),
+                operation_id: "run".into(),
+                request_sha256: "b".repeat(64),
+            },
+            "changed duration".into(),
+            vec!["diagnostics.zip:10:hash".into()],
+        )
+        .unwrap();
+    assert_eq!(resumed, "original message");
 }
 
 #[test]

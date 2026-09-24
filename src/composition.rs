@@ -4,7 +4,7 @@ use crate::config::{
     StepKind,
 };
 use crate::continuation::ReservationResource;
-use crate::domain::{PlanNode, StepPayload};
+use crate::domain::{PlanNode, StepId, StepPayload};
 use crate::executor::{ExecutionId, ExecutorCommand, ExecutorContext};
 use crate::infobase::bsp::{SourceFormat, SourceSet};
 use crate::infobase::designer::DesignerAdapter;
@@ -15,12 +15,14 @@ use crate::infobase::server::{
 use crate::infobase::{InfobaseProvider, PreparedInfobase, StagedInfobase};
 use crate::integrations::allure::AllurePublisher;
 use crate::integrations::gitflic::GitFlicPublisher;
-use crate::integrations::telegram::{TelegramNotifier, build_diagnostics_archive};
+use crate::integrations::telegram::TelegramNotifier;
 use crate::integrations::{
     NotificationOutcome, NotificationState, NotificationStep, ReleasePublication, ReportPublication,
 };
 use crate::integrations::{NotificationRequest, ReleaseFile, ReleaseRequest, ReportRequest};
-use crate::process::{ProcessError, ProcessSensitivity, ProcessStatus, resolve_executable};
+use crate::process::{
+    ProcessError, ProcessLogContext, ProcessSensitivity, ProcessStatus, resolve_executable,
+};
 use crate::run_store::{
     ArtifactDestination, ArtifactMetadata, DatabasePayloadKind, ExternalPublicationIntent, RunStore,
 };
@@ -28,7 +30,9 @@ use crate::runner::{
     AssignedCredentials, AssignedDbms, AssignedInfobase, CommandOutcome, EffectiveConfigBuilder,
     RunnerClient,
 };
-use crate::scheduler::{FailureReason, StepExecutionOutcome, StoreStepExecutor};
+use crate::scheduler::{
+    FailureReason, StageExecutionContext, StepExecutionOutcome, StoreStepExecutor,
+};
 use crate::steps::exec::ExecStep;
 use crate::steps::make_cf::{
     CfArtifact, CfBuilder, MakeCfStep, ProjectMatrix, publish_cf_artifacts, release_cf_name,
@@ -59,9 +63,18 @@ pub(crate) struct PipelineStepExecutor<'config, 'executor, 'context> {
     test_artifacts: Vec<ArtifactMetadata>,
     cf_artifact: Option<CfArtifact>,
     progress_message: Option<String>,
+    operation_log: Arc<Mutex<Option<ProcessLogContext>>>,
 }
 
 impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'context> {
+    fn active_stage_log(&self) -> Option<crate::stage_log::StageLogHandle> {
+        self.operation_log
+            .lock()
+            .expect("stage log lock")
+            .as_ref()
+            .map(|log| log.stage.clone())
+    }
+
     pub(crate) fn new(
         config: &'config ResolvedConfig,
         executor: &'executor ExecutorContext<'context>,
@@ -71,12 +84,14 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             ExecutorConfig::Local(_) => FileExecutionScope::Local,
             ExecutorConfig::Docker(_) => FileExecutionScope::Docker,
         };
+        let operation_log = Arc::new(Mutex::new(None));
         let seed_operations: Arc<dyn SeedOperations + 'executor> =
             Arc::new(RuntimeSeedOperations {
                 executor,
                 designer: configured_executable("V8_CI_DESIGNER", "1cv8"),
                 project_root: project_root(config),
                 redactions: config.redactions.clone(),
+                log: operation_log.clone(),
             });
         let provider: Box<dyn InfobaseProvider + 'executor> = match &config.infobase {
             InfobaseConfig::File(_) => {
@@ -90,6 +105,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                     RuntimeServerConnection::from(server),
                     server.cluster_auth.clone(),
                     Some(credentials(config)),
+                    operation_log.clone(),
                 ));
                 Box::new(
                     ServerProvider::new_borrowed(
@@ -120,6 +136,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             test_artifacts: Vec::new(),
             cf_artifact: None,
             progress_message: None,
+            operation_log,
         })
     }
 
@@ -166,6 +183,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         &mut self,
         store: &mut RunStore,
         timeout: Duration,
+        log: ProcessLogContext,
         cancellation: CancellationToken,
     ) -> StepExecutionOutcome {
         let mut server_mutation = false;
@@ -216,6 +234,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             credentials: credentials(self.config),
             dbms: assigned_dbms(self.config),
             runner_timeout: timeout,
+            log,
         };
         let request = PrepareRequest {
             source: source.clone(),
@@ -279,6 +298,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         id: &str,
         step: TestStep,
         timeout: Duration,
+        log: ProcessLogContext,
         cancellation: CancellationToken,
     ) -> StepExecutionOutcome {
         if let Err(error) = store.verify_reservation() {
@@ -303,6 +323,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             self.config.redactions.clone(),
         )
         .with_timeout(timeout)
+        .with_log(log)
         .execute(
             store,
             TestRequest {
@@ -348,6 +369,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         &mut self,
         store: &mut RunStore,
         timeout: Duration,
+        log: ProcessLogContext,
         cancellation: CancellationToken,
     ) -> StepExecutionOutcome {
         let naming = match resolve_cf_naming_context(
@@ -402,6 +424,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             let result = MakeCfStep::new(self.executor, ibcmd, self.config.redactions.clone())
                 .with_credentials(credentials(self.config))
                 .with_timeout(timeout)
+                .with_log(log.clone())
                 .execute_prepared_file(store, file.database(), cancellation, &cf_name)
                 .await;
             return match result {
@@ -461,6 +484,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         };
         match MakeCfStep::new(self.executor, ibcmd, self.config.redactions.clone())
             .with_timeout(timeout)
+            .with_log(log)
             .execute(store, matrix, &database, config, cancellation, &cf_name)
             .await
         {
@@ -505,6 +529,10 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                 .map(|artifact| store.root().join(&artifact.relative_path))
                 .collect(),
         };
+        let operation_started = std::time::Instant::now();
+        if let Some(log) = self.active_stage_log() {
+            let _ = log.message("ОПЕРАЦИЯ", "Публикация Allure начата").await;
+        }
         let execution = PublishStep::Report(Box::new(publisher))
             .execute(
                 PublishInput::Report {
@@ -516,6 +544,17 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                 tokio::time::Instant::now() + config.request_timeout,
             )
             .await;
+        if let Some(log) = self.active_stage_log() {
+            let _ = log
+                .message(
+                    "ОПЕРАЦИЯ",
+                    format!(
+                        "Публикация Allure завершена; длительность={:.3} сек",
+                        operation_started.elapsed().as_secs_f64()
+                    ),
+                )
+                .await;
+        }
         if let Some(crate::steps::publish::PublishOutcome::Report(ReportPublication::Published {
             project_id,
             report_url,
@@ -572,7 +611,14 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         ) {
             Ok(publisher) => publisher
                 .with_registry_token(config.registry_token.expose_secret().to_owned())
-                .with_snapshot_retention(config.snapshot_retention),
+                .with_snapshot_retention(config.snapshot_retention)
+                .with_log(
+                    self.operation_log
+                        .lock()
+                        .expect("stage log lock")
+                        .clone()
+                        .expect("active stage log"),
+                ),
             Err(error) => return infra(&self.config.redactions, "release.configure", error),
         };
         let mut files = Vec::with_capacity(2);
@@ -628,6 +674,10 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                 return infra(&self.config.redactions, "release.intent", error);
             }
         }
+        let operation_started = std::time::Instant::now();
+        if let Some(log) = self.active_stage_log() {
+            let _ = log.message("ОПЕРАЦИЯ", "Публикация GitFlic начата").await;
+        }
         let execution = PublishStep::Release(Box::new(publisher))
             .execute(
                 PublishInput::Release {
@@ -639,6 +689,17 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                 tokio::time::Instant::now() + config.request_timeout,
             )
             .await;
+        if let Some(log) = self.active_stage_log() {
+            let _ = log
+                .message(
+                    "ОПЕРАЦИЯ",
+                    format!(
+                        "Публикация GitFlic завершена; длительность={:.3} сек",
+                        operation_started.elapsed().as_secs_f64()
+                    ),
+                )
+                .await;
+        }
         if config.publish_mode == crate::config::PublishMode::Live
             && matches!(
                 execution.publication,
@@ -677,7 +738,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             config.token.expose_secret().to_owned(),
             self.config.redactions.clone(),
             config.request_timeout,
-            8 * 1024 * 1024,
+            45 * 1024 * 1024,
         ) {
             Ok(notifier) => notifier,
             Err(error) => {
@@ -722,7 +783,59 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                 .collect(),
             cf: self.cf_artifact.clone(),
         };
-        if config.publish_mode == crate::config::PublishMode::Live {
+        let logs = match store.completed_stage_logs_before(&StepId::new("notify.send")) {
+            Ok(logs) => logs,
+            Err(error) => return infra(&self.config.redactions, "notification.logs", error),
+        };
+        let source_root = notification_root.join("logs");
+        if let Err(error) = std::fs::create_dir(&source_root) {
+            return infra(&self.config.redactions, "notification.snapshot", error);
+        }
+        let mut sources = Vec::with_capacity(logs.len());
+        for metadata in logs {
+            let step = StepId::new(metadata.step_id);
+            let mut input = match store.open_stage_log_read(&step) {
+                Ok(file) => file,
+                Err(error) => {
+                    return infra(&self.config.redactions, "notification.snapshot", error);
+                }
+            };
+            let destination = source_root.join(metadata.relative_path);
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            let mut output = match options.open(&destination) {
+                Ok(file) => file,
+                Err(error) => {
+                    return infra(&self.config.redactions, "notification.snapshot", error);
+                }
+            };
+            if let Err(error) =
+                std::io::copy(&mut input, &mut output).and_then(|_| output.sync_all())
+            {
+                return infra(&self.config.redactions, "notification.snapshot", error);
+            }
+            sources.push(destination);
+        }
+        let diagnostics_archives = match crate::diagnostics::build_diagnostics_archives(
+            &notification_root,
+            &sources,
+            45 * 1024 * 1024,
+        ) {
+            Ok(archives) => archives,
+            Err(error) => return infra(&self.config.redactions, "notification.archive", error),
+        };
+        let mut manifest_paths = report_html.iter().cloned().collect::<Vec<_>>();
+        manifest_paths.extend(diagnostics_archives.iter().cloned());
+        let manifest = manifest_paths
+            .iter()
+            .map(|path| notification_manifest_entry(path))
+            .collect::<Result<Vec<_>, _>>();
+        let manifest = match manifest {
+            Ok(manifest) => manifest,
+            Err(error) => return infra(&self.config.redactions, "notification.manifest", error),
+        };
+        let rendered_notification = crate::integrations::telegram::render_notification(&state);
+        let stable_summary = if config.publish_mode == crate::config::PublishMode::Live {
             let operation_id = store
                 .root()
                 .file_name()
@@ -731,37 +844,130 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                 .to_owned();
             let request_sha256 = format!(
                 "{:x}",
-                Sha256::digest(crate::integrations::telegram::render_notification(&state))
+                Sha256::digest(
+                    serde_json::to_vec(&serde_json::json!({
+                        "message": &rendered_notification,
+                        "attachments": &manifest,
+                    }))
+                    .unwrap_or_default()
+                )
             );
-            if let Err(error) = store.begin_notification_intent(ExternalPublicationIntent {
-                provider: "telegram".into(),
-                operation_id,
-                request_sha256,
-            }) {
-                return infra(&self.config.redactions, "notify.intent", error);
+            let stable = match store.prepare_notification_delivery(
+                ExternalPublicationIntent {
+                    provider: "telegram".into(),
+                    operation_id,
+                    request_sha256,
+                },
+                rendered_notification,
+                manifest,
+            ) {
+                Ok(stable) => stable,
+                Err(error) => return infra(&self.config.redactions, "notify.intent", error),
+            };
+            if let (_, Some(index)) = store.notification_delivery_checkpoint() {
+                return StepExecutionOutcome::infra(
+                    "notification.ambiguous",
+                    format!(
+                        "Telegram batch {index} may already have been delivered; automatic resend stopped"
+                    ),
+                );
+            }
+            stable
+        } else {
+            rendered_notification
+        };
+        let operation_started = std::time::Instant::now();
+        if let Some(log) = self.active_stage_log() {
+            let _ = log.message("ОПЕРАЦИЯ", "Отправка Telegram начата").await;
+        }
+        let deadline = tokio::time::Instant::now() + config.request_timeout;
+        let summary = stable_summary;
+        let mut batches = Vec::new();
+        let mut remaining = diagnostics_archives.into_iter();
+        let first_capacity = if report_html.is_some() { 9 } else { 10 };
+        batches.push((
+            report_html,
+            remaining.by_ref().take(first_capacity).collect::<Vec<_>>(),
+        ));
+        loop {
+            let archives = remaining.by_ref().take(10).collect::<Vec<_>>();
+            if archives.is_empty() {
+                break;
+            }
+            batches.push((None, archives));
+        }
+        let acknowledged = store.notification_delivery_checkpoint().0 as usize;
+        let mut execution = None;
+        for (index, (batch_report, batch_archives)) in
+            batches.into_iter().enumerate().skip(acknowledged)
+        {
+            if config.publish_mode == crate::config::PublishMode::Live
+                && let Err(error) = store.mark_notification_batch_in_flight(index as u32)
+            {
+                return infra(&self.config.redactions, "notify.checkpoint", error);
+            }
+            let current = PublishStep::Notify(Box::new(notifier.clone()))
+                .execute(
+                    PublishInput::Notify(Box::new(NotificationRequest {
+                        summary: summary.clone(),
+                        state: None,
+                        report_html: batch_report,
+                        diagnostics_archive: None,
+                        diagnostics_archives: batch_archives,
+                    })),
+                    config.publish_mode,
+                    cancellation.clone(),
+                    deadline,
+                )
+                .await;
+            let sent = matches!(
+                current.publication.as_ref(),
+                Some(crate::steps::publish::PublishOutcome::Notify(
+                    NotificationOutcome::Sent
+                ))
+            );
+            let definite_rejection = matches!(
+                current.publication.as_ref(),
+                Some(crate::steps::publish::PublishOutcome::Notify(
+                    NotificationOutcome::Rejected { .. } | NotificationOutcome::Oversized
+                ))
+            );
+            if config.publish_mode == crate::config::PublishMode::Live {
+                let checkpoint = if sent {
+                    store.acknowledge_notification_batch(index as u32)
+                } else if definite_rejection {
+                    store.reject_notification_batch(index as u32)
+                } else {
+                    Ok(())
+                };
+                if let Err(error) = checkpoint {
+                    return infra(&self.config.redactions, "notify.checkpoint", error);
+                }
+            }
+            let stop = current.command != CommandOutcome::Succeeded;
+            execution = Some(current);
+            if stop {
+                break;
             }
         }
-        let diagnostics_archive = notification_root.join("diagnostics.zip");
-        if let Err(error) = build_diagnostics_archive(
-            &diagnostics_archive,
-            &[store.root().join("run.json")],
-            8 * 1024 * 1024,
-        ) {
-            return infra(&self.config.redactions, "notification.archive", error);
+        let execution = execution.unwrap_or(PublishExecution {
+            command: CommandOutcome::Succeeded,
+            publication: Some(crate::steps::publish::PublishOutcome::Notify(
+                NotificationOutcome::Sent,
+            )),
+            failure: None,
+        });
+        if let Some(log) = self.active_stage_log() {
+            let _ = log
+                .message(
+                    "ОПЕРАЦИЯ",
+                    format!(
+                        "Отправка Telegram завершена; длительность={:.3} сек",
+                        operation_started.elapsed().as_secs_f64()
+                    ),
+                )
+                .await;
         }
-        let execution = PublishStep::Notify(Box::new(notifier))
-            .execute(
-                PublishInput::Notify(Box::new(NotificationRequest {
-                    summary: store.notification_summary(),
-                    state: Some(state),
-                    report_html,
-                    diagnostics_archive: Some(diagnostics_archive),
-                })),
-                config.publish_mode,
-                cancellation,
-                tokio::time::Instant::now() + config.request_timeout,
-            )
-            .await;
         if config.publish_mode == crate::config::PublishMode::Live
             && matches!(
                 execution.publication.as_ref(),
@@ -776,14 +982,30 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
     }
 
     async fn cleanup(&mut self, store: &mut RunStore) -> StepExecutionOutcome {
+        let operation_started = std::time::Instant::now();
+        if let Some(log) = self.active_stage_log() {
+            let _ = log.message("ОПЕРАЦИЯ", "Очистка начата").await;
+        }
         if let Err(error) = self.provider.reconcile_external_state(store).await {
             return infra(&self.config.redactions, "cleanup.external-state", error);
         }
-        if self.config.cleanup.enabled {
+        let outcome = if self.config.cleanup.enabled {
             crate::steps::cleanup::execute(store)
         } else {
             crate::steps::cleanup::retain(store)
+        };
+        if let Some(log) = self.active_stage_log() {
+            let _ = log
+                .message(
+                    "ОПЕРАЦИЯ",
+                    format!(
+                        "Очистка завершена; длительность={:.3} сек",
+                        operation_started.elapsed().as_secs_f64()
+                    ),
+                )
+                .await;
         }
+        outcome
     }
 }
 
@@ -798,6 +1020,32 @@ fn server_cf_staging_path(store: &RunStore) -> PathBuf {
                 .join(uuid::Uuid::new_v4().to_string())
                 .join("release.cf")
         })
+}
+
+fn notification_manifest_entry(path: &Path) -> Result<String, std::io::Error> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut size = 0_u64;
+    // Keep this heap-backed: this helper is part of an already large async
+    // pipeline future on Windows, where another 64 KiB stack field can make
+    // test threads overflow before the child process is even started.
+    let mut buffer = vec![0_u8; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        size += count as u64;
+        hasher.update(&buffer[..count]);
+    }
+    Ok(format!(
+        "{}:{size}:{:x}",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default(),
+        hasher.finalize()
+    ))
 }
 
 fn restored_test_artifacts(artifacts: Vec<ArtifactMetadata>) -> Vec<ArtifactMetadata> {
@@ -823,6 +1071,7 @@ impl StoreStepExecutor for PipelineStepExecutor<'_, '_, '_> {
         &mut self,
         store: &mut RunStore,
         node: &PlanNode,
+        context: StageExecutionContext,
         cancellation: CancellationToken,
     ) -> StepExecutionOutcome {
         self.progress_message = None;
@@ -840,13 +1089,21 @@ impl StoreStepExecutor for PipelineStepExecutor<'_, '_, '_> {
                 ),
             };
         }
-        match node.payload() {
+        let process_log = ProcessLogContext {
+            process_id: node.id().as_str().to_owned(),
+            command: node.id().as_str().to_owned(),
+            stage: context.log.clone(),
+            redactions: self.config.redactions.clone(),
+        };
+        *self.operation_log.lock().expect("stage log lock") = Some(process_log.clone());
+        let outcome = match node.payload() {
             StepPayload::Exec(spec) => {
                 let result = ExecStep::new(
                     self.executor,
                     project_root(self.config),
                     self.config.redactions.clone(),
                 )
+                .with_log(process_log.clone())
                 .execute(spec, cancellation)
                 .await;
                 map_command(result, &self.config.redactions, "exec.failed")
@@ -856,6 +1113,7 @@ impl StoreStepExecutor for PipelineStepExecutor<'_, '_, '_> {
                     self.prepare(
                         store,
                         timeout.unwrap_or(Duration::from_secs(300)),
+                        process_log.clone(),
                         cancellation,
                     )
                     .await
@@ -866,6 +1124,7 @@ impl StoreStepExecutor for PipelineStepExecutor<'_, '_, '_> {
                         node.id().as_str(),
                         TestStep::Yaxunit,
                         timeout.unwrap_or(Duration::from_secs(300)),
+                        process_log.clone(),
                         cancellation,
                     )
                     .await
@@ -876,6 +1135,7 @@ impl StoreStepExecutor for PipelineStepExecutor<'_, '_, '_> {
                         node.id().as_str(),
                         TestStep::Vanessa,
                         timeout.unwrap_or(Duration::from_secs(300)),
+                        process_log.clone(),
                         cancellation,
                     )
                     .await
@@ -885,6 +1145,7 @@ impl StoreStepExecutor for PipelineStepExecutor<'_, '_, '_> {
                     self.make_cf(
                         store,
                         timeout.unwrap_or(Duration::from_secs(300)),
+                        process_log.clone(),
                         cancellation,
                     )
                     .await
@@ -893,7 +1154,9 @@ impl StoreStepExecutor for PipelineStepExecutor<'_, '_, '_> {
                 StepKind::NotifySend => self.notify(store, cancellation).await,
                 StepKind::Cleanup => self.cleanup(store).await,
             },
-        }
+        };
+        *self.operation_log.lock().expect("stage log lock") = None;
+        outcome
     }
 
     fn take_progress_message(&mut self) -> Option<String> {
@@ -906,6 +1169,7 @@ struct RuntimeSeedOperations<'executor, 'context> {
     designer: PathBuf,
     project_root: PathBuf,
     redactions: crate::config::RedactionSet,
+    log: Arc<Mutex<Option<ProcessLogContext>>>,
 }
 
 impl RuntimeSeedOperations<'_, '_> {
@@ -928,6 +1192,7 @@ impl SeedOperations for RuntimeSeedOperations<'_, '_> {
         if cancellation.is_cancelled() {
             return Err("cancelled".into());
         }
+        let log = self.log.lock().expect("stage log lock").clone();
         DesignerAdapter::new(
             self.executor,
             self.designer()?,
@@ -935,6 +1200,7 @@ impl SeedOperations for RuntimeSeedOperations<'_, '_> {
             Duration::from_secs(600),
             self.redactions.clone(),
         )
+        .with_log(log)
         .initialize_empty(target, cancellation)
         .await
         .map_err(|error| error.to_string())
@@ -946,6 +1212,7 @@ impl SeedOperations for RuntimeSeedOperations<'_, '_> {
         target: &Path,
         cancellation: CancellationToken,
     ) -> Result<(), String> {
+        let log = self.log.lock().expect("stage log lock").clone();
         DesignerAdapter::new(
             self.executor,
             self.designer()?,
@@ -953,6 +1220,7 @@ impl SeedOperations for RuntimeSeedOperations<'_, '_> {
             Duration::from_secs(600),
             self.redactions.clone(),
         )
+        .with_log(log)
         .restore(source, target.parent().unwrap_or(target), cancellation)
         .await
         .map_err(|error| error.to_string())
@@ -968,6 +1236,7 @@ impl SeedOperations for RuntimeSeedOperations<'_, '_> {
             .executor
             .map_path(target)
             .map_err(|error| error.to_string())?;
+        let log = self.log.lock().expect("stage log lock").clone();
         let output = self
             .executor
             .run(
@@ -979,6 +1248,7 @@ impl SeedOperations for RuntimeSeedOperations<'_, '_> {
                     timeout: Duration::from_secs(300),
                     sensitivity: ProcessSensitivity::normal(self.redactions.clone()),
                     id: ExecutionId::new("prepare-image-seed", 0),
+                    log,
                 },
                 cancellation,
             )
@@ -1002,6 +1272,7 @@ struct RuntimePrepareOperations<'executor, 'context> {
     credentials: AssignedCredentials,
     dbms: Option<AssignedDbms>,
     runner_timeout: Duration,
+    log: ProcessLogContext,
 }
 
 #[async_trait]
@@ -1031,6 +1302,7 @@ impl PrepareOperations for RuntimePrepareOperations<'_, '_> {
         })?;
         RunnerClient::new(self.executor, store, self.redactions.clone())
             .with_timeout(self.runner_timeout)
+            .with_log(self.log.clone())
             .build("v8-prepare/build", config, cancellation)
             .await
             .map_err(|_| PrepareError::OperationFailed {
@@ -1092,6 +1364,7 @@ impl PrepareOperations for RuntimePrepareOperations<'_, '_> {
                     timeout: Duration::from_secs(600),
                     sensitivity: ProcessSensitivity::sensitive(self.redactions.clone()),
                     id: ExecutionId::new("v8-prepare-migration", 0),
+                    log: Some(self.log.clone()),
                 },
                 cancellation,
             )
@@ -1109,6 +1382,7 @@ impl PrepareOperations for RuntimePrepareOperations<'_, '_> {
             self.project_root.clone(),
             self.redactions.clone(),
         )
+        .with_log(self.log.clone())
         .execute(spec, cancellation)
         .await
         .map_err(|_| PrepareError::OperationFailed {
@@ -1491,6 +1765,7 @@ impl RuntimeProbe for CompositionProbe<'_, '_> {
             RuntimeServerConnection::from(config),
             config.cluster_auth.clone(),
             None,
+            Arc::new(Mutex::new(None)),
         );
         operations
             .probe_ref(reference, cancellation)
@@ -1526,6 +1801,7 @@ struct RuntimeServerOperations<'executor, 'context> {
     infobase_credentials: Option<AssignedCredentials>,
     permission_code: SecretString,
     catalog: Mutex<Option<RacCatalog>>,
+    log: Arc<Mutex<Option<ProcessLogContext>>>,
 }
 
 struct RuntimeServerConnection {
@@ -1561,6 +1837,7 @@ impl<'executor, 'context> RuntimeServerOperations<'executor, 'context> {
         connection: RuntimeServerConnection,
         cluster_auth: Option<Credentials>,
         infobase_credentials: Option<AssignedCredentials>,
+        log: Arc<Mutex<Option<ProcessLogContext>>>,
     ) -> Self {
         if let Some(credentials) = &cluster_auth {
             redactions.insert(credentials.password.clone());
@@ -1591,6 +1868,7 @@ impl<'executor, 'context> RuntimeServerOperations<'executor, 'context> {
             infobase_credentials,
             permission_code,
             catalog: Mutex::new(None),
+            log,
         }
     }
 
@@ -1816,6 +2094,7 @@ impl<'executor, 'context> RuntimeServerOperations<'executor, 'context> {
         } else {
             executable
         };
+        let log = self.log.lock().expect("stage log lock").clone();
         let output = self
             .executor
             .run(
@@ -1827,6 +2106,7 @@ impl<'executor, 'context> RuntimeServerOperations<'executor, 'context> {
                     timeout: Duration::from_secs(300),
                     sensitivity: ProcessSensitivity::sensitive(self.redactions.clone()),
                     id: ExecutionId::new(operation, 0),
+                    log,
                 },
                 cancellation,
             )

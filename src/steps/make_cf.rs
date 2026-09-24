@@ -1,7 +1,7 @@
 use crate::ci_context::RefKind;
 use crate::config::RedactionSet;
 use crate::executor::{ExecutionId, ExecutorCommand, ExecutorContext, ExecutorError};
-use crate::process::{ProcessError, ProcessSensitivity, ProcessStatus};
+use crate::process::{ProcessError, ProcessLogContext, ProcessSensitivity, ProcessStatus};
 use crate::run_store::{
     ArtifactDestination, ArtifactMetadata, DatabasePayloadKind, RunStore, RunStoreError,
 };
@@ -259,6 +259,7 @@ pub struct MakeCfStep<'executor, 'context> {
     redactions: RedactionSet,
     timeout: Duration,
     credentials: Option<AssignedCredentials>,
+    log: Option<ProcessLogContext>,
 }
 
 impl<'executor, 'context> MakeCfStep<'executor, 'context> {
@@ -273,6 +274,7 @@ impl<'executor, 'context> MakeCfStep<'executor, 'context> {
             redactions,
             timeout: Duration::from_secs(300),
             credentials: None,
+            log: None,
         }
     }
 
@@ -283,6 +285,11 @@ impl<'executor, 'context> MakeCfStep<'executor, 'context> {
 
     pub fn with_credentials(mut self, credentials: AssignedCredentials) -> Self {
         self.credentials = Some(credentials);
+        self
+    }
+
+    pub fn with_log(mut self, log: ProcessLogContext) -> Self {
+        self.log = Some(log);
         self
     }
 
@@ -359,6 +366,7 @@ impl<'executor, 'context> MakeCfStep<'executor, 'context> {
         let outcome = match strategy {
             CfStrategy::RunnerMake => {
                 RunnerClient::new(self.executor, store, self.redactions.clone())
+                    .with_optional_log(self.log.clone())
                     .with_timeout(self.timeout)
                     .make(
                         "make-cf",
@@ -373,6 +381,7 @@ impl<'executor, 'context> MakeCfStep<'executor, 'context> {
             }
             CfStrategy::RunnerBuildThenIbcmd => {
                 let built = RunnerClient::new(self.executor, store, self.redactions.clone())
+                    .with_optional_log(self.log.clone())
                     .with_timeout(self.timeout)
                     .build("make-cf-build", config, cancellation.clone())
                     .await?;
@@ -473,6 +482,7 @@ impl<'executor, 'context> MakeCfStep<'executor, 'context> {
                     timeout: self.timeout,
                     sensitivity: ProcessSensitivity::sensitive(self.redactions.clone()),
                     id: ExecutionId::new("make-cf-ibcmd", 0),
+                    log: self.log.clone(),
                 },
                 cancellation,
             )
