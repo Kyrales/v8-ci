@@ -250,6 +250,283 @@ fn initial_segment_does_not_resolve_later_provider_secrets() {
     }
 }
 
+fn env_prepare_config() -> (tempfile::TempDir, PathBuf) {
+    let temp = tempfile::tempdir().expect("prepare config directory");
+    let path = temp.path().join("v8ci.yaml");
+    fs::write(
+        &path,
+        "version: 2\ninfobase:\n  type: file\n  seed: ${PREPARE_SEED}\nprepare:\n  migration:\n    close_epf: ${CLOSE_EPF}\n  after:\n    - command: after-tool\n      env: [AFTER_TOKEN]\nreport:\n  publish: {}\ncleanup:\n  enabled: true\npipelines:\n  ci: [v8.prepare, v8.test.yaxunit, report.publish, v8.cleanup]\n",
+    )
+    .expect("write prepare config");
+    (temp, path)
+}
+
+#[test]
+fn post_prepare_segment_skips_prepare_inputs_and_their_environment() {
+    let (_temp, path) = env_prepare_config();
+    let env = TestEnv::default();
+    let raw = load_config(&path, &env).expect("load prepare config");
+
+    let config = resolve_config_for_segment(
+        raw,
+        Selection {
+            profile: None,
+            pipeline: Some("ci".into()),
+        },
+        &[StepKind::ReportPublish],
+        &HostPolicy::deny_all(),
+    )
+    .expect("post-prepare resolution must skip prepare inputs");
+
+    assert!(matches!(
+        config.infobase,
+        InfobaseConfig::File(ref file) if matches!(file.seed, InfobaseSource::Empty)
+    ));
+    assert!(config.prepare.migration.close_epf.is_none());
+    assert!(config.prepare.after.is_empty());
+    assert!(env.reads().is_empty());
+}
+
+#[test]
+fn prepare_segment_resolves_and_validates_prepare_inputs() {
+    let (_temp, path) = env_prepare_config();
+    let seed = path.parent().unwrap().join("seed.1CD");
+    let close_epf = path.parent().unwrap().join("close.epf");
+    fs::write(&seed, b"seed").unwrap();
+    fs::write(&close_epf, b"epf").unwrap();
+    let env = TestEnv::new(&[
+        ("PREPARE_SEED", seed.to_str().unwrap()),
+        ("CLOSE_EPF", close_epf.to_str().unwrap()),
+        ("AFTER_TOKEN", "secret"),
+    ]);
+    let mut host = HostPolicy::deny_all();
+    host.allowed_env.extend(
+        ["PREPARE_SEED", "CLOSE_EPF", "AFTER_TOKEN"]
+            .into_iter()
+            .map(str::to_owned),
+    );
+
+    let resolved = resolve_config_for_segment(
+        load_config(&path, &env).unwrap(),
+        Selection {
+            profile: None,
+            pipeline: Some("ci".into()),
+        },
+        &[StepKind::Prepare],
+        &host,
+    )
+    .expect("prepare inputs resolve");
+    assert!(matches!(
+        resolved.infobase,
+        InfobaseConfig::File(ref file) if matches!(file.seed, InfobaseSource::File1Cd(_))
+    ));
+    assert!(resolved.prepare.migration.close_epf.is_some());
+    assert_eq!(resolved.prepare.after.len(), 1);
+    assert!(resolved.prepare.after[0].env.contains_key("AFTER_TOKEN"));
+
+    fs::remove_file(&seed).unwrap();
+    assert!(matches!(
+        resolve_config_for_segment(
+            load_config(&path, &env).unwrap(),
+            Selection {
+                profile: None,
+                pipeline: Some("ci".into()),
+            },
+            &[StepKind::Prepare],
+            &host,
+        ),
+        Err(ConfigError::InvalidHostSeed { .. })
+    ));
+
+    fs::write(&seed, b"seed").unwrap();
+    fs::remove_file(&close_epf).unwrap();
+    assert!(matches!(
+        resolve_config_for_segment(
+            load_config(&path, &env).unwrap(),
+            Selection {
+                profile: None,
+                pipeline: Some("ci".into()),
+            },
+            &[StepKind::Prepare],
+            &host,
+        ),
+        Err(ConfigError::InvalidHostSeed { .. })
+    ));
+}
+
+#[test]
+fn post_prepare_segment_clears_file_and_server_host_seeds_after_checkout_is_removed() {
+    for (kind, infobase) in [
+        ("file", "  type: file\n  seed: seed.1CD\n".to_owned()),
+        (
+            "server",
+            "  type: server\n  seed: seed.dt\n  server: onec.example\n  user: Admin\n  password: one-secret\n  dbms:\n    kind: postgresql\n    server: postgres.example\n    user: postgres\n    password: db-secret\n  cluster_auth:\n    user: cluster-admin\n    password: cluster-secret\n  databases:\n    prepare: ci_prepare\n    yaxunit: ci_yaxunit\n    va: ci_va\n  locks:\n    mode: local\n    root: locks\n    timeout: 30s\n"
+                .to_owned(),
+        ),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let checkout = temp.path().join(kind);
+        fs::create_dir(&checkout).unwrap();
+        fs::write(checkout.join(if kind == "file" { "seed.1CD" } else { "seed.dt" }), b"seed")
+            .unwrap();
+        fs::write(checkout.join("close.epf"), b"epf").unwrap();
+        let path = checkout.join("v8ci.yaml");
+        fs::write(
+            &path,
+            format!(
+                "version: 2\ninfobase:\n{infobase}prepare:\n  migration:\n    close_epf: close.epf\nreport:\n  publish: {{}}\ncleanup:\n  enabled: true\npipelines:\n  ci: [v8.prepare, v8.test.yaxunit, report.publish, v8.cleanup]\n"
+            ),
+        )
+        .unwrap();
+        let raw = load_config(&path, &TestEnv::default()).unwrap();
+        fs::remove_dir_all(&checkout).unwrap();
+
+        let config = resolve_config_for_segment(
+            raw,
+            Selection {
+                profile: None,
+                pipeline: Some("ci".into()),
+            },
+            &[StepKind::ReportPublish],
+            &HostPolicy::deny_all(),
+        )
+        .expect("post-prepare host resources are not required");
+        assert!(config.prepare.migration.close_epf.is_none());
+        match config.infobase {
+            InfobaseConfig::File(file) => {
+                assert_eq!(kind, "file");
+                assert!(matches!(file.seed, InfobaseSource::Empty));
+            }
+            InfobaseConfig::Server(server) => {
+                assert_eq!(kind, "server");
+                assert!(matches!(server.seed, InfobaseSource::Empty));
+                assert_eq!(server.server, "onec.example");
+                assert_eq!(server.user, "Admin");
+                assert!(server.password.is_some());
+                assert_eq!(server.dbms.server, "postgres.example");
+                assert!(server.cluster_auth.is_some());
+                assert_eq!(server.databases.prepare, "ci_prepare");
+            }
+        }
+    }
+}
+
+#[test]
+fn post_prepare_segment_clears_image_inputs_before_local_executor_validation() {
+    let yaml = "version: 2\nexecutor: { type: local }\ninfobase:\n  type: file\n  seed: image:/opt/seeds/base.1CD\nprepare:\n  migration:\n    close_epf: image:/opt/tools/close.epf\nreport:\n  publish: {}\ncleanup:\n  enabled: true\npipelines:\n  ci: [v8.prepare, v8.test.yaxunit, report.publish, v8.cleanup]\n";
+    let selection = Selection {
+        profile: None,
+        pipeline: Some("ci".into()),
+    };
+    let raw = serde_yaml::from_str(yaml).unwrap();
+    let config = resolve_config_for_segment(
+        raw,
+        selection.clone(),
+        &[StepKind::ReportPublish],
+        &HostPolicy::deny_all(),
+    )
+    .expect("post-prepare image inputs are cleared");
+    assert!(matches!(
+        config.infobase,
+        InfobaseConfig::File(ref file) if matches!(file.seed, InfobaseSource::Empty)
+    ));
+    assert!(config.prepare.migration.close_epf.is_none());
+
+    let raw = serde_yaml::from_str(yaml).unwrap();
+    assert!(matches!(
+        resolve_config(raw, selection.clone(), &HostPolicy::deny_all()),
+        Err(ConfigError::ImageLocatorWithLocalExecutor)
+    ));
+    let raw = serde_yaml::from_str(yaml).unwrap();
+    assert!(matches!(
+        resolve_config_for_segment(
+            raw,
+            selection,
+            &[StepKind::Prepare],
+            &HostPolicy::deny_all(),
+        ),
+        Err(ConfigError::ImageLocatorWithLocalExecutor)
+    ));
+}
+
+#[test]
+fn empty_segment_scope_skips_deleted_prepare_resources() {
+    let temp = tempfile::tempdir().unwrap();
+    let checkout = temp.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    fs::write(checkout.join("seed.1CD"), b"seed").unwrap();
+    fs::write(checkout.join("close.epf"), b"epf").unwrap();
+    let path = checkout.join("v8ci.yaml");
+    fs::write(
+        &path,
+        "version: 2\ninfobase: { type: file, seed: seed.1CD }\nprepare:\n  migration: { close_epf: close.epf }\n  after:\n    - command: after-tool\ncleanup: { enabled: true }\npipelines:\n  ci: [v8.prepare, v8.cleanup]\n",
+    )
+    .unwrap();
+    let raw = load_config(&path, &TestEnv::default()).unwrap();
+    fs::remove_dir_all(&checkout).unwrap();
+
+    let config = resolve_config_for_segment(
+        raw,
+        Selection {
+            profile: None,
+            pipeline: Some("ci".into()),
+        },
+        &[],
+        &HostPolicy::deny_all(),
+    )
+    .expect("recovery and cleanup do not require prepare resources");
+    assert!(matches!(
+        config.infobase,
+        InfobaseConfig::File(ref file) if matches!(file.seed, InfobaseSource::Empty)
+    ));
+    assert!(config.prepare.migration.close_epf.is_none());
+    assert!(config.prepare.after.is_empty());
+}
+
+#[test]
+fn initial_resolution_scope_intersects_providers_with_selected_pipeline() {
+    let yaml = "version: 2\ninfobase: { type: file }\nreport:\n  publish:\n    allure:\n      service_url: https://allure.example/api\n      project_id: project\n      request_timeout: 30s\n      locks: { mode: local, root: locks, timeout: 30s }\nrelease:\n  publish:\n    gitflic:\n      api_url: https://gitflic.example/api\n      project: group/project\n      token: ${GITFLIC_TOKEN}\n      connect_timeout: 5s\n      request_timeout: 30s\nnotify:\n  send:\n    telegram:\n      api_url: https://api.telegram.example\n      chat_id: chat\n      token: ${TELEGRAM_TOKEN}\n      request_timeout: 30s\ncleanup: { enabled: true }\npipelines:\n  release: [v8.prepare, v8.make.cf, release.publish, v8.cleanup]\n";
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("v8ci.yaml");
+    fs::write(&path, yaml).unwrap();
+    let mut host = HostPolicy::deny_all();
+    host.allowed_env.extend(
+        ["GITFLIC_TOKEN", "TELEGRAM_TOKEN"]
+            .into_iter()
+            .map(str::to_owned),
+    );
+    let selection = Selection {
+        profile: None,
+        pipeline: Some("release".into()),
+    };
+    let env = TestEnv::default();
+    let raw = load_config(&path, &env).unwrap();
+    let config = resolve_config_for_segment(
+        raw,
+        selection.clone(),
+        &[StepKind::Prepare, StepKind::ReportPublish],
+        &host,
+    )
+    .expect("providers outside the selected pipeline are ignored");
+    assert!(config.providers.report_publish.is_none());
+    assert!(config.providers.release_publish.gitflic.is_none());
+    assert!(config.providers.notify_send.telegram.is_none());
+    assert!(env.reads().is_empty());
+
+    let env = TestEnv::default();
+    let raw = load_config(&path, &env).unwrap();
+    assert!(matches!(
+        resolve_config_for_segment(
+            raw,
+            selection,
+            &[StepKind::Prepare, StepKind::ReleasePublish],
+            &host,
+        ),
+        Err(ConfigError::MissingEnv { ref name }) if name == "GITFLIC_TOKEN"
+    ));
+    assert_eq!(env.reads(), vec!["GITFLIC_TOKEN"]);
+}
+
 #[test]
 fn schema_v2_requires_ordered_prepare_make_release_and_terminal_cleanup() {
     let env = env_for_fixtures();
