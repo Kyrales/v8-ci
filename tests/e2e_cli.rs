@@ -1649,13 +1649,28 @@ fn find_file_option(root: &std::path::Path, name: &str) -> Option<std::path::Pat
 fn five_processes_continue_one_managed_run_without_checkout_or_repeating_steps() {
     let temp = tempdir().unwrap();
     let workspace = temp.path().join("workspace");
-    fs::create_dir(&workspace).unwrap();
+    fs::create_dir_all(workspace.join("tools")).unwrap();
     let built_binary = std::path::PathBuf::from(Command::cargo_bin("v8-ci").unwrap().get_program());
     let tools = temp.path().join("tools");
     fs::create_dir_all(&tools).unwrap();
     let binary = tools.join(if cfg!(windows) { "v8-ci.exe" } else { "v8-ci" });
     fs::copy(&built_binary, &binary).unwrap();
     let runner = fake_runner(&temp, "success");
+    fs::write(workspace.join("seed.1CD"), b"staged-seed").unwrap();
+    fs::write(workspace.join("tools/close.epf"), b"close-epf").unwrap();
+    let after_tool = workspace.join("tools").join(if cfg!(windows) {
+        "after-tool.exe"
+    } else {
+        "after-tool"
+    });
+    fs::copy(&runner, &after_tool).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = fs::metadata(&after_tool).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&after_tool, permissions).unwrap();
+    }
     for directory in ["state", "exports", "locks"] {
         fs::create_dir_all(temp.path().join(directory)).unwrap();
     }
@@ -1680,7 +1695,10 @@ fn five_processes_continue_one_managed_run_without_checkout_or_repeating_steps()
     .unwrap();
     fs::write(
         &config,
-        "version: 2\ndefault_pipeline: ci\ninfobase:\n  type: file\nreport:\n  publish: {}\nnotify:\n  send: {}\ncleanup:\n  enabled: true\npipelines:\n  ci:\n    - v8.prepare\n    - v8.test.yaxunit\n    - report.publish\n    - v8.make.cf\n    - notify.send\n    - v8.cleanup\n",
+        format!(
+            "version: 2\ndefault_pipeline: ci\ninfobase:\n  type: file\n  seed: seed.1CD\nprepare:\n  migration:\n    close_epf: tools/close.epf\n  after:\n    - command: tools/{}\n      args: [exec-probe]\nreport:\n  publish: {{}}\nnotify:\n  send: {{}}\ncleanup:\n  enabled: true\npipelines:\n  ci:\n    - v8.prepare\n    - v8.test.yaxunit\n    - report.publish\n    - v8.make.cf\n    - notify.send\n    - v8.cleanup\n",
+            after_tool.file_name().unwrap().to_string_lossy()
+        ),
     )
     .unwrap();
     let context = temp.path().join("context.json");
@@ -1727,7 +1745,16 @@ fn five_processes_continue_one_managed_run_without_checkout_or_repeating_steps()
         .success();
     let diagnostic = String::from_utf8(fs::read(first.join("run.json")).unwrap()).unwrap();
     assert!(!diagnostic.contains("1Cv8.1CD"), "{diagnostic}");
-    fs::remove_file(workspace.join("v8project.yaml")).unwrap();
+    let calls = fs::read_to_string(temp.path().join("runner-calls.log")).unwrap();
+    assert!(calls.contains("launch thin"), "{calls}");
+    assert!(
+        calls.contains("--execute") && calls.contains("close.epf"),
+        "{calls}"
+    );
+    assert!(calls.contains("exec-probe"), "{calls}");
+    let staged = find_file_option(&temp.path().join("state"), "1Cv8.1CD").unwrap();
+    assert_eq!(fs::read(staged).unwrap(), b"staged-seed");
+    fs::remove_dir_all(&workspace).unwrap();
     let generation_path = find_file_option(&temp.path().join("state"), "generation.json").unwrap();
     let run_root = generation_path.parent().unwrap();
     let generations = GenerationStore::open(run_root).unwrap();
@@ -1771,7 +1798,6 @@ fn five_processes_continue_one_managed_run_without_checkout_or_repeating_steps()
         ])
         .assert()
         .success();
-    fs::remove_dir_all(&workspace).unwrap();
     Command::new(&binary)
         .env("V8_CI_RUNNER", &runner)
         .env("V8_CI_DESIGNER", &runner)

@@ -510,15 +510,15 @@ impl EnvSource for ManagedCiEnv {
     }
 }
 
-fn provider_scope_through(kind: config::StepKind) -> Vec<config::StepKind> {
-    use config::StepKind::{NotifySend, ReleasePublish, ReportPublish};
+fn resolution_scope_through(kind: config::StepKind) -> Vec<config::StepKind> {
+    use config::StepKind::{NotifySend, Prepare, ReleasePublish, ReportPublish};
     match kind {
-        config::StepKind::ReportPublish | config::StepKind::MakeCf => vec![ReportPublish],
-        config::StepKind::ReleasePublish => vec![ReportPublish, ReleasePublish],
-        config::StepKind::NotifySend | config::StepKind::Cleanup => {
-            vec![ReportPublish, ReleasePublish, NotifySend]
+        Prepare | config::StepKind::Yaxunit | config::StepKind::Va => vec![Prepare],
+        ReportPublish | config::StepKind::MakeCf => vec![Prepare, ReportPublish],
+        ReleasePublish => vec![Prepare, ReportPublish, ReleasePublish],
+        NotifySend | config::StepKind::Cleanup => {
+            vec![Prepare, ReportPublish, ReleasePublish, NotifySend]
         }
-        config::StepKind::Prepare | config::StepKind::Yaxunit | config::StepKind::Va => Vec::new(),
     }
 }
 
@@ -582,7 +582,7 @@ async fn run_initial_segment_from_cli(
     let config = match config::resolve_config_for_segment(
         raw,
         selection,
-        &provider_scope_through(through_kind),
+        &resolution_scope_through(through_kind),
         policy,
     ) {
         Ok(config) => config,
@@ -994,7 +994,7 @@ async fn continue_pipeline(
     let raw = snapshot
         .rehydrate(Box::new(ManagedCiEnv::new(context.clone())))
         .map_err(|error| AppError::Config(error.to_string()))?;
-    let provider_scope = prefix
+    let segment_scope = prefix
         .nodes
         .iter()
         .filter(|node| {
@@ -1011,7 +1011,7 @@ async fn continue_pipeline(
         profile: snapshot.selected_profile.clone(),
         pipeline: Some(snapshot.selected_pipeline.clone()),
     };
-    let mut config = config::resolve_config_for_segment(raw, selection, &provider_scope, policy)
+    let mut config = config::resolve_config_for_segment(raw, selection, &segment_scope, policy)
         .map_err(config_error)?;
     config.project = store.root().join("v8project.yaml");
     store.set_redactions(config.redactions.clone());
