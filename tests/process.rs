@@ -228,6 +228,7 @@ async fn large_output_is_complete_in_the_stage_log() {
         .unwrap();
     let mut request = helper_request("large", temp.path());
     request.log = Some(ProcessLogContext {
+        stage_id: "test.stage".to_owned(),
         process_id: "large-helper".to_owned(),
         command: "process-helper large".to_owned(),
         stage: writer.handle(),
@@ -256,6 +257,7 @@ async fn timeout_drains_output_into_the_stage_log() {
     let mut request = helper_request("hang-output", temp.path());
     request.timeout = Duration::from_millis(150);
     request.log = Some(ProcessLogContext {
+        stage_id: "test.stage".to_owned(),
         process_id: "timeout-helper".to_owned(),
         command: "process-helper hang-output".to_owned(),
         stage: writer.handle(),
@@ -279,6 +281,7 @@ async fn cancellation_drains_output_into_the_stage_log() {
         .unwrap();
     let mut request = helper_request("hang-output", temp.path());
     request.log = Some(ProcessLogContext {
+        stage_id: "test.stage".to_owned(),
         process_id: "cancel-helper".to_owned(),
         command: "process-helper hang-output".to_owned(),
         stage: writer.handle(),
@@ -300,7 +303,7 @@ async fn cancellation_drains_output_into_the_stage_log() {
     writer.finish("cancelled").await.unwrap();
     let log = fs::read_to_string(path).unwrap();
     assert!(log.contains("before-timeout-marker"));
-    assert!(log.contains("отменён"));
+    assert!(log.contains("результат=отменено"));
 }
 
 async fn command_context_secret_is_redacted_in_both_streams() {
@@ -311,6 +314,7 @@ async fn command_context_secret_is_redacted_in_both_streams() {
         .unwrap();
     let mut request = helper_request("redact", temp.path());
     request.log = Some(ProcessLogContext {
+        stage_id: "test.stage".to_owned(),
         process_id: "secret-helper".to_owned(),
         command: "process-helper redact token-secret".to_owned(),
         stage: writer.handle(),

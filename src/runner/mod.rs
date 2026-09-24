@@ -9,6 +9,7 @@ pub use effective::{
 };
 
 use crate::config::RedactionSet;
+use crate::domain::StepId;
 use crate::executor::{ExecutionId, ExecutorCommand, ExecutorContext, ExecutorError};
 use crate::process::{ProcessError, ProcessSensitivity};
 use crate::run_store::{ArtifactDestination, RunStore, RunStoreError};
@@ -390,15 +391,17 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
         operation: &str,
         directory: &Path,
     ) -> Result<(), RunnerClientError> {
-        let Some(log) = self.log.as_ref().map(|context| context.stage.clone()) else {
+        let Some(log_context) = self.log.clone() else {
             return Ok(());
         };
+        let log = log_context.stage;
+        let stage = StepId::new(log_context.stage_id);
         let operation_root = directory.parent().unwrap_or(directory);
         let operation_dir = match self.store.open_managed_dir(operation_root) {
             Ok(dir) => dir,
             Err(error) => {
                 log.message(
-                    "ФАЙЛ",
+                    "ЛОГ-ФАЙЛ",
                     format!("{operation}: каталог логов недоступен: {error}"),
                 )
                 .await
@@ -462,7 +465,7 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
                     continue;
                 }
                 log.message(
-                    "ФАЙЛ",
+                    "ЛОГ-ФАЙЛ",
                     format!("{operation}: отклонён небезопасный {name}: {error}"),
                 )
                 .await
@@ -474,7 +477,7 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => {
                     log.message(
-                        "ФАЙЛ",
+                        "ЛОГ-ФАЙЛ",
                         format!("{operation}: ошибка открытия {name}: {error}"),
                     )
                     .await
@@ -505,9 +508,12 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
                 }
                 remaining -= count as u64;
                 if buffer[..count].contains(&0) {
-                    log.message("ФАЙЛ", format!("{operation}: пропущен нетекстовый {name}"))
-                        .await
-                        .map_err(|error| RunnerClientError::ExternalLog(error.to_string()))?;
+                    log.message(
+                        "ЛОГ-ФАЙЛ",
+                        format!("{operation}: пропущен нетекстовый {name}"),
+                    )
+                    .await
+                    .map_err(|error| RunnerClientError::ExternalLog(error.to_string()))?;
                     binary = true;
                     break;
                 }
@@ -527,69 +533,97 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
             }
             file.seek(SeekFrom::Start(offset))
                 .map_err(RunnerClientError::Io)?;
-            let marker_nonce = self.store.external_log_marker_nonce().to_owned();
-            log.message(
-                "ФАЙЛ",
-                format!(
-                    "BEGIN nonce={marker_nonce}; id={identity}; range={offset}..{length}; sha256={hash}"
-                ),
-            )
-            .await
-            .map_err(|error| RunnerClientError::ExternalLog(error.to_string()))?;
-            let mut remaining = length - offset;
-            while remaining > 0 {
-                let limit = usize::try_from(remaining.min(buffer.len() as u64)).unwrap();
-                let count = file
-                    .read(&mut buffer[..limit])
-                    .map_err(RunnerClientError::Io)?;
-                if count == 0 {
-                    return Err(RunnerClientError::ExternalLog(format!(
-                        "{name} изменился во время импорта снимка"
-                    )));
-                }
-                remaining -= count as u64;
-                log.output(
-                    format!("file:{name}"),
-                    crate::stage_log::StreamKind::Stdout,
-                    &buffer[..count],
-                )
-                .await
-                .map_err(|error| RunnerClientError::ExternalLog(error.to_string()))?;
-            }
-            let mut verification = open_external_log_nofollow(&operation_dir, relative)
-                .map_err(RunnerClientError::Io)?;
-            let mut verification_hasher = sha2::Sha256::new();
-            let mut remaining = length;
-            while remaining > 0 {
-                let limit = usize::try_from(remaining.min(buffer.len() as u64)).unwrap();
-                let count = verification
-                    .read(&mut buffer[..limit])
-                    .map_err(RunnerClientError::Io)?;
-                if count == 0 {
-                    return Err(RunnerClientError::ExternalLog(format!(
-                        "{name} изменился до проверки импортированного снимка"
-                    )));
-                }
-                remaining -= count as u64;
-                verification_hasher.update(&buffer[..count]);
-            }
-            if format!("{:x}", verification_hasher.finalize()) != hash {
-                return Err(RunnerClientError::ExternalLog(format!(
-                    "{name} изменился во время импорта; диапазон не подтверждён"
-                )));
-            }
-            log.message(
-                "ФАЙЛ",
-                format!(
-                    "END nonce={marker_nonce}; id={identity}; range={offset}..{length}; sha256={hash}"
-                ),
-            )
-            .await
-            .map_err(|error| RunnerClientError::ExternalLog(error.to_string()))?;
             log.flush()
                 .await
                 .map_err(|error| RunnerClientError::ExternalLog(error.to_string()))?;
-            self.store.advance_external_log_import(identity, length)?;
+            self.store
+                .prepare_external_log_import(&stage, identity.clone(), length)?;
+            let imported = async {
+                let time_zone = if name.starts_with("logs/mcp/") || name.starts_with("edt/") {
+                    "; время записей=UTC"
+                } else {
+                    ""
+                };
+                log.message(
+                    "ЛОГ-ФАЙЛ",
+                    format!(
+                        "Начало: {name}; операция={operation}; размер={}{time_zone}",
+                        format_log_size(length)
+                    ),
+                )
+                .await
+                .map_err(|error| RunnerClientError::ExternalLog(error.to_string()))?;
+                let is_small_platform_log =
+                    name.starts_with("logs/platform/") && length <= 1024 * 1024;
+                if is_small_platform_log {
+                    let expected = length - offset;
+                    let mut bytes = Vec::with_capacity(expected as usize);
+                    (&mut file)
+                        .take(expected)
+                        .read_to_end(&mut bytes)
+                        .map_err(RunnerClientError::Io)?;
+                    if bytes.len() as u64 != expected {
+                        return Err(RunnerClientError::ExternalLog(format!(
+                            "{name} изменился во время импорта снимка"
+                        )));
+                    }
+                    log.log_file_content(&without_empty_stream_sections(&bytes))
+                        .await
+                        .map_err(|error| RunnerClientError::ExternalLog(error.to_string()))?;
+                } else {
+                    let mut remaining = length - offset;
+                    while remaining > 0 {
+                        let limit = usize::try_from(remaining.min(buffer.len() as u64)).unwrap();
+                        let count = file
+                            .read(&mut buffer[..limit])
+                            .map_err(RunnerClientError::Io)?;
+                        if count == 0 {
+                            return Err(RunnerClientError::ExternalLog(format!(
+                                "{name} изменился во время импорта снимка"
+                            )));
+                        }
+                        remaining -= count as u64;
+                        log.log_file_content(&buffer[..count])
+                            .await
+                            .map_err(|error| RunnerClientError::ExternalLog(error.to_string()))?;
+                    }
+                }
+                let mut verification = open_external_log_nofollow(&operation_dir, relative)
+                    .map_err(RunnerClientError::Io)?;
+                let mut verification_hasher = sha2::Sha256::new();
+                let mut remaining = length;
+                while remaining > 0 {
+                    let limit = usize::try_from(remaining.min(buffer.len() as u64)).unwrap();
+                    let count = verification
+                        .read(&mut buffer[..limit])
+                        .map_err(RunnerClientError::Io)?;
+                    if count == 0 {
+                        return Err(RunnerClientError::ExternalLog(format!(
+                            "{name} изменился до проверки импортированного снимка"
+                        )));
+                    }
+                    remaining -= count as u64;
+                    verification_hasher.update(&buffer[..count]);
+                }
+                if format!("{:x}", verification_hasher.finalize()) != hash {
+                    return Err(RunnerClientError::ExternalLog(format!(
+                        "{name} изменился во время импорта; диапазон не подтверждён"
+                    )));
+                }
+                log.message("ЛОГ-ФАЙЛ", format!("Конец: {name}"))
+                    .await
+                    .map_err(|error| RunnerClientError::ExternalLog(error.to_string()))?;
+                log.flush()
+                    .await
+                    .map_err(|error| RunnerClientError::ExternalLog(error.to_string()))
+            }
+            .await;
+            if let Err(error) = imported {
+                let _ = log.flush().await;
+                self.store.abort_external_log_import(&identity)?;
+                return Err(error);
+            }
+            self.store.commit_external_log_import(&identity)?;
         }
         Ok(())
     }
@@ -659,6 +693,44 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
         self.store.publish_artifact(&staged, &destination)?;
         Ok(())
     }
+}
+
+fn format_log_size(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * KIB;
+    if bytes < KIB {
+        return format!("{bytes} байт");
+    }
+    let (value, unit) = if bytes < MIB {
+        (bytes as f64 / KIB as f64, "КиБ")
+    } else {
+        (bytes as f64 / MIB as f64, "МиБ")
+    };
+    format!("{value:.1} {unit}").replace('.', ",")
+}
+
+fn without_empty_stream_sections(bytes: &[u8]) -> Vec<u8> {
+    let lines = bytes
+        .split_inclusive(|byte| *byte == b'\n')
+        .collect::<Vec<_>>();
+    let mut result = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < lines.len() {
+        let line = lines[index];
+        let label = line.strip_suffix(b"\n").unwrap_or(line);
+        let label = label.strip_suffix(b"\r").unwrap_or(label);
+        let is_stream = matches!(label, b"stdout:" | b"stderr:");
+        let next_is_blank = lines
+            .get(index + 1)
+            .is_none_or(|next| next.iter().all(|byte| byte.is_ascii_whitespace()));
+        if is_stream && next_is_blank {
+            index += 2;
+            continue;
+        }
+        result.extend_from_slice(line);
+        index += 1;
+    }
+    result
 }
 
 impl RunnerCommand {
@@ -773,4 +845,17 @@ pub enum RunnerClientError {
     Yaml(#[from] serde_yaml::Error),
     #[error("runner result serialization failed: {0}")]
     Json(#[from] serde_json::Error),
+}
+
+#[cfg(test)]
+mod readability_tests {
+    #[test]
+    fn platform_log_hides_only_empty_stdout_and_stderr_sections() {
+        let input = b"action: edt_export\nstdout:\n\nstderr:\n\nexit-code: 0\nstdout:\nreal output\nstderr:\nreal error\n";
+
+        assert_eq!(
+            super::without_empty_stream_sections(input),
+            b"action: edt_export\nexit-code: 0\nstdout:\nreal output\nstderr:\nreal error\n"
+        );
+    }
 }

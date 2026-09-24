@@ -1529,6 +1529,7 @@ impl RunStore {
 
     pub fn reconcile_stage_logs(&mut self) -> Result<(), RunStoreError> {
         self.ensure_running("reconcile stage logs")?;
+        self.reconcile_pending_external_log_imports()?;
         self.reconcile_external_import_markers()?;
         let steps = self.record.stage_logs.keys().cloned().collect::<Vec<_>>();
         for id in steps {
@@ -1742,6 +1743,52 @@ impl RunStore {
         Ok(())
     }
 
+    fn reconcile_pending_external_log_imports(&mut self) -> Result<(), RunStoreError> {
+        let pending = self
+            .record
+            .pending_external_log_imports
+            .clone()
+            .into_iter()
+            .collect::<Vec<_>>();
+        if pending.is_empty() {
+            return Ok(());
+        }
+        for (identity, import) in pending {
+            let step = StepId::new(import.step_id);
+            let file = self.open_stage_log_recovery(&step)?;
+            let length = file
+                .metadata()
+                .map_err(|source| {
+                    io_error(
+                        "inspect partial stage import",
+                        Path::new(step.as_str()),
+                        source,
+                    )
+                })?
+                .len();
+            if length < import.log_offset {
+                return Err(RunStoreError::InvalidExternalPublication);
+            }
+            file.set_len(import.log_offset).map_err(|source| {
+                io_error(
+                    "truncate partial stage import",
+                    Path::new(step.as_str()),
+                    source,
+                )
+            })?;
+            file.sync_all().map_err(|source| {
+                io_error(
+                    "sync partial stage import",
+                    Path::new(step.as_str()),
+                    source,
+                )
+            })?;
+            self.record.external_log_import_offsets.remove(&identity);
+            self.record.pending_external_log_imports.remove(&identity);
+        }
+        self.persist()
+    }
+
     fn append_stage_log_recovery(
         &self,
         step: &StepId,
@@ -1790,6 +1837,32 @@ impl RunStore {
         }
         if file_has_multiple_links(&file)
             .map_err(|source| io_error("inspect stage log links", &relative, source))?
+        {
+            return Err(RunStoreError::InvalidStageLogFile { path: relative });
+        }
+        Ok(file)
+    }
+
+    fn open_stage_log_recovery(&self, step: &StepId) -> Result<File, RunStoreError> {
+        let entry = self
+            .record
+            .stage_logs
+            .get(step.as_str())
+            .ok_or_else(|| RunStoreError::UnknownStep { step: step.clone() })?;
+        let relative = safe_relative(Path::new(&entry.relative_path))?;
+        let mut options = CapOpenOptions::new();
+        options.read(true).write(true).follow(FollowSymlinks::No);
+        let file = self
+            .dir
+            .open_with(&relative, &options)
+            .map_err(|source| io_error("open stage log recovery", &relative, source))?
+            .into_std();
+        if !file
+            .metadata()
+            .map_err(|source| io_error("inspect stage log recovery", &relative, source))?
+            .is_file()
+            || file_has_multiple_links(&file)
+                .map_err(|source| io_error("inspect stage log recovery links", &relative, source))?
         {
             return Err(RunStoreError::InvalidStageLogFile { path: relative });
         }
@@ -1847,27 +1920,96 @@ impl RunStore {
         &self.record.external_log_marker_nonce
     }
 
-    pub fn advance_external_log_import(
+    pub fn prepare_external_log_import(
         &mut self,
+        step: &StepId,
         identity: String,
-        offset: u64,
+        source_end: u64,
     ) -> Result<(), RunStoreError> {
-        self.ensure_running("advance external log import")?;
-        if identity.is_empty() || identity.len() > 1024 {
+        self.ensure_running("prepare external log import")?;
+        if identity.is_empty()
+            || identity.len() > 1024
+            || self
+                .record
+                .pending_external_log_imports
+                .contains_key(&identity)
+            || source_end < self.external_log_import_offset(&identity)
+        {
             return Err(RunStoreError::InvalidExternalPublication);
         }
-        let current = self
+        let log_offset = self
+            .open_stage_log_append(step)?
+            .metadata()
+            .map_err(|source| {
+                io_error(
+                    "inspect stage log import offset",
+                    Path::new(step.as_str()),
+                    source,
+                )
+            })?
+            .len();
+        self.record.pending_external_log_imports.insert(
+            identity,
+            PendingExternalLogImport {
+                step_id: step.as_str().to_owned(),
+                log_offset,
+                source_end,
+            },
+        );
+        self.persist()
+    }
+
+    pub fn commit_external_log_import(&mut self, identity: &str) -> Result<(), RunStoreError> {
+        self.ensure_running("commit external log import")?;
+        let pending = self
             .record
-            .external_log_import_offsets
-            .get(&identity)
-            .copied()
-            .unwrap_or(0);
-        if offset < current {
-            return Err(RunStoreError::InvalidExternalPublication);
-        }
+            .pending_external_log_imports
+            .remove(identity)
+            .ok_or(RunStoreError::InvalidExternalPublication)?;
         self.record
             .external_log_import_offsets
-            .insert(identity, offset);
+            .insert(identity.to_owned(), pending.source_end);
+        self.persist()
+    }
+
+    pub fn abort_external_log_import(&mut self, identity: &str) -> Result<(), RunStoreError> {
+        self.ensure_running("abort external log import")?;
+        let pending = self
+            .record
+            .pending_external_log_imports
+            .get(identity)
+            .cloned()
+            .ok_or(RunStoreError::InvalidExternalPublication)?;
+        let step = StepId::new(pending.step_id);
+        let file = self.open_stage_log_recovery(&step)?;
+        let length = file
+            .metadata()
+            .map_err(|source| {
+                io_error(
+                    "inspect aborted stage import",
+                    Path::new(step.as_str()),
+                    source,
+                )
+            })?
+            .len();
+        if length < pending.log_offset {
+            return Err(RunStoreError::InvalidExternalPublication);
+        }
+        file.set_len(pending.log_offset).map_err(|source| {
+            io_error(
+                "truncate aborted stage import",
+                Path::new(step.as_str()),
+                source,
+            )
+        })?;
+        file.sync_all().map_err(|source| {
+            io_error(
+                "sync aborted stage import",
+                Path::new(step.as_str()),
+                source,
+            )
+        })?;
+        self.record.pending_external_log_imports.remove(identity);
         self.persist()
     }
 
@@ -3222,6 +3364,8 @@ struct RunRecord {
     stage_logs: BTreeMap<String, StageLogMetadata>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     external_log_import_offsets: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pending_external_log_imports: BTreeMap<String, PendingExternalLogImport>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     external_log_marker_nonce: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3253,6 +3397,13 @@ struct RunRecord {
     reservation: Option<PersistedReservation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     server_barrier: Option<ServerBarrierIntent>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct PendingExternalLogImport {
+    step_id: String,
+    log_offset: u64,
+    source_end: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

@@ -256,6 +256,7 @@ async fn docker_maps_paths_mounts_and_policy_filtered_environment() {
                 sensitivity: ProcessSensitivity::normal(RedactionSet::default()),
                 id: ExecutionId::new("step yax", 2),
                 log: Some(ProcessLogContext {
+                    stage_id: "test.stage".to_owned(),
                     process_id: "docker-command".to_owned(),
                     command: "docker run tool".to_owned(),
                     stage: writer.handle(),
@@ -447,6 +448,7 @@ async fn local_runs_direct_argv_and_maps_host_paths() {
                 sensitivity: ProcessSensitivity::normal(RedactionSet::default()),
                 id: ExecutionId::new("local", 1),
                 log: Some(ProcessLogContext {
+                    stage_id: "test.stage".to_owned(),
                     process_id: "local-command".to_owned(),
                     command: "v8-runner arg with spaces".to_owned(),
                     stage: writer.handle(),

@@ -4,7 +4,9 @@ use crate::domain::{
 };
 use crate::progress::{ProgressLevel, ProgressReporter, format_duration};
 use crate::run_store::{RunStore, RunStoreError};
-use crate::stage_log::{StageLogError, StageLogHandle, StageLogWriter};
+use crate::stage_log::{
+    StageLogError, StageLogHandle, StageLogWriter, format_human_duration, localized_outcome,
+};
 use async_trait::async_trait;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::{Future, poll_fn};
@@ -413,10 +415,37 @@ impl<'store> Scheduler<'store> {
         let metadata = self.store.activate_stage_log(id)?;
         let path = self.store.root().join(metadata.relative_path);
         let file = self.store.open_stage_log_append(id)?;
+        let is_empty = file
+            .metadata()
+            .map_err(|source| StageLogError::Io {
+                operation: "inspect",
+                path: path.clone(),
+                source,
+            })?
+            .len()
+            == 0;
         let writer = StageLogWriter::from_std_file(path, file, self.store.redactions())?;
+        if is_empty {
+            let run_id = self
+                .store
+                .root()
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("unknown");
+            writer
+                .handle()
+                .message(
+                    "ЗАПУСК",
+                    format!(
+                        "id={run_id}; этап={}; часовой пояс=Europe/Moscow",
+                        id.as_str()
+                    ),
+                )
+                .await?;
+        }
         writer
             .handle()
-            .message("ЭТАП", format!("Начат {}", id.as_str()))
+            .message("ЭТАП", format!("Начало: {}", id.as_str()))
             .await?;
         Ok(writer)
     }
@@ -734,7 +763,10 @@ fn execute_with_retry<'a>(
                 log: log.clone(),
             };
             let _ = log
-                .message("ПОПЫТКА", format!("Начата {attempt}/{}", retries + 1))
+                .message(
+                    "ПОПЫТКА",
+                    format!("Начало: {attempt} из максимум {}", retries + 1),
+                )
                 .await;
             let outcome = if let Some(progress) = &progress {
                 let execution = executor.execute(node, context, cancellation.clone());
@@ -754,10 +786,10 @@ fn execute_with_retry<'a>(
                 .message(
                     "ПОПЫТКА",
                     format!(
-                        "Завершена {attempt}/{}; результат={}; длительность={}",
+                        "Конец: {attempt} из максимум {}; результат={}; длительность={}",
                         retries + 1,
-                        outcome_name(&outcome),
-                        format_duration(started.elapsed())
+                        localized_outcome(outcome_name(&outcome)),
+                        format_human_duration(started.elapsed())
                     ),
                 )
                 .await;
@@ -857,7 +889,10 @@ async fn execute_with_retry_store(
             log: log.clone(),
         };
         if log
-            .message("ПОПЫТКА", format!("Начата {attempt}/{}", retries + 1))
+            .message(
+                "ПОПЫТКА",
+                format!("Начало: {attempt} из максимум {}", retries + 1),
+            )
             .await
             .is_err()
         {
@@ -884,10 +919,10 @@ async fn execute_with_retry_store(
             .message(
                 "ПОПЫТКА",
                 format!(
-                    "Завершена {attempt}/{}; результат={}; длительность={}",
+                    "Конец: {attempt} из максимум {}; результат={}; длительность={}",
                     retries + 1,
-                    outcome_name(&outcome),
-                    format_duration(started.elapsed())
+                    localized_outcome(outcome_name(&outcome)),
+                    format_human_duration(started.elapsed())
                 ),
             )
             .await

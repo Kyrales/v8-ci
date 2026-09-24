@@ -757,6 +757,16 @@ fn public_pipeline_publishes_va_allure_and_removes_private_output() {
     ));
 
     let run = single_run_root(&temp);
+    let yaxunit_log = fs::read_to_string(run.join("v8_test_yaxunit.log")).expect("YAxUnit log");
+    assert!(
+        yaxunit_log.contains(
+            "[ТЕСТЫ] YAxUnit: всего=148; успешно=144; не пройдено=0; ошибок=0; пропущено=4"
+        )
+    );
+    let va_log = fs::read_to_string(run.join("v8_test_va.log")).expect("VA log");
+    assert!(va_log.contains(
+        "[ТЕСТЫ] Vanessa Automation: всего=111; успешно=111; не пройдено=0; ошибок=0; пропущено=0"
+    ));
     let record = fs::read_to_string(run.join("run.json")).expect("run record");
     assert!(record.contains("va-result.json"), "VA artifact is absent");
     assert!(

@@ -278,16 +278,21 @@ async fn scheduler_creates_one_complete_root_log_for_every_planned_step() {
         let name = format!("{}.log", node.id().as_str().replace('.', "_"));
         let text = fs::read_to_string(store.root().join(name)).unwrap();
         assert!(
-            text.contains("[ЭТАП] Завершён:"),
+            text.contains("[ЭТАП] Конец: результат="),
             "missing terminal event for {}",
             node.id()
         );
+        assert_eq!(text.matches("[ЗАПУСК] id=").count(), 1);
+        assert!(text.contains(&format!("этап={}", node.id())));
+        assert!(text.contains("часовой пояс=Europe/Moscow"));
     }
     let retry = fs::read_to_string(store.root().join("v8_test_yaxunit.log")).unwrap();
     assert!(retry.contains("attempt=1"));
     assert!(retry.contains("attempt=2"));
+    assert!(retry.contains("[ПОПЫТКА] Начало: 1 из максимум 2"));
+    assert!(retry.contains("результат=тесты не пройдены"));
     let skipped = fs::read_to_string(store.root().join("v8_make_cf.log")).unwrap();
-    assert!(skipped.contains("skipped"));
+    assert!(skipped.contains("результат=пропущено"));
     assert!(!executor.starts().contains(&"v8.make.cf".to_owned()));
 }
 

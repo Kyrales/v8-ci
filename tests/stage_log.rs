@@ -30,14 +30,54 @@ async fn writer_appends_readable_moscow_process_lifecycle() {
         )
         .await
         .unwrap();
+    handle
+        .output("empty", StreamKind::Stderr, b"")
+        .await
+        .unwrap();
     writer.finish("succeeded").await.unwrap();
 
     let text = fs::read_to_string(path).unwrap();
     assert!(text.starts_with("existing\n"));
-    assert!(text.contains("+03:00 [ПРОЦЕСС] Запущен runner"));
-    assert!(text.contains("--- stdout: runner ---\nline one\n"));
-    assert!(text.contains("Длительность: 0,025 сек"));
+    assert!(text.contains("+03:00 [ПРОЦЕСС] Начало: runner; таймаут=20 мин"));
+    assert!(text.contains("+03:00 [КОМАНДА] v8-runner test va"));
+    assert!(text.contains("--- STDOUT: runner ---\nline one\n"));
+    assert!(text.contains("результат=успешно; код выхода=0; длительность=25 мс"));
+    assert!(text.contains("[ЭТАП] Конец: результат=успешно"));
+    assert!(!text.contains("empty"));
     assert!(!text.contains("[ВЫВОД] line one"));
+}
+
+#[tokio::test]
+async fn imported_log_content_has_no_false_stdout_header() {
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("step.log");
+    let writer = StageLogWriter::open(path.clone(), RedactionSet::default())
+        .await
+        .unwrap();
+    let handle = writer.handle();
+    handle
+        .message(
+            "ЛОГ-ФАЙЛ",
+            "Начало: logs/mcp/actions.log; операция=v8-prepare/build; размер=3,7 КиБ; время записей=UTC",
+        )
+        .await
+        .unwrap();
+    handle
+        .log_file_content(b"17:28:28 INFO completed\n")
+        .await
+        .unwrap();
+    handle
+        .message("ЛОГ-ФАЙЛ", "Конец: logs/mcp/actions.log")
+        .await
+        .unwrap();
+    writer.finish("succeeded").await.unwrap();
+
+    let text = fs::read_to_string(path).unwrap();
+    assert!(text.contains("[ЛОГ-ФАЙЛ] Начало: logs/mcp/actions.log"));
+    assert!(text.contains("\n17:28:28 INFO completed\n"));
+    assert!(text.contains("[ЛОГ-ФАЙЛ] Конец: logs/mcp/actions.log"));
+    assert!(!text.contains("stdout: file:"));
+    assert!(!text.contains("STDOUT: file:"));
 }
 
 #[tokio::test]
@@ -263,11 +303,14 @@ async fn writer_starts_structural_records_on_a_new_line() {
         .output("file:no-newline.log", StreamKind::Stdout, b"hello")
         .await
         .unwrap();
-    handle.message("ФАЙЛ", "END marker").await.unwrap();
+    handle
+        .message("ЛОГ-ФАЙЛ", "Конец: no-newline.log")
+        .await
+        .unwrap();
     writer.finish("succeeded").await.unwrap();
     let text = fs::read_to_string(path).unwrap();
     assert!(text.contains("hello\n20"));
-    assert!(text.contains("[ФАЙЛ] END marker"));
+    assert!(text.contains("[ЛОГ-ФАЙЛ] Конец: no-newline.log"));
 }
 
 #[tokio::test]

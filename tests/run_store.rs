@@ -235,6 +235,63 @@ fn external_log_recovery_ignores_marker_shaped_child_output_without_nonce() {
 }
 
 #[test]
+fn pending_external_log_import_is_recovered_from_run_state_without_visible_ids() {
+    let temp = tempdir().expect("temp dir");
+    let mut store = create_store(temp.path()).expect("store");
+    let plan = Planner::build(&resolved_config(), "ci").expect("plan");
+    store.write_plan(&plan).expect("write plan");
+    let step = StepId::new("v8.prepare");
+    store.begin_stage_log(&step, 0).unwrap();
+    store.activate_stage_log(&step).unwrap();
+    let path = store.root().join("v8_prepare.log");
+    fs::write(&path, "existing\n").unwrap();
+
+    store
+        .prepare_external_log_import(&step, "source-v1".to_owned(), 3758)
+        .unwrap();
+    fs::write(&path, "existing\n[ЛОГ-ФАЙЛ] Начало: actions.log\npartial")
+        .expect("partial append simulation");
+
+    store.reconcile_stage_logs().unwrap();
+
+    assert_eq!(fs::read_to_string(&path).unwrap(), "existing\n");
+    assert_eq!(store.external_log_import_offset("source-v1"), 0);
+    let record = run_json(&store);
+    assert!(record["pending_external_log_imports"].is_null());
+    assert!(!fs::read_to_string(path).unwrap().contains("source-v1"));
+}
+
+#[test]
+fn committed_external_log_import_keeps_readable_content_and_offset() {
+    let temp = tempdir().expect("temp dir");
+    let mut store = create_store(temp.path()).expect("store");
+    let plan = Planner::build(&resolved_config(), "ci").expect("plan");
+    store.write_plan(&plan).expect("write plan");
+    let step = StepId::new("v8.prepare");
+    store.begin_stage_log(&step, 0).unwrap();
+    store.activate_stage_log(&step).unwrap();
+    let path = store.root().join("v8_prepare.log");
+    fs::write(&path, "existing\n").unwrap();
+
+    store
+        .prepare_external_log_import(&step, "source-v1".to_owned(), 3758)
+        .unwrap();
+    fs::write(
+        &path,
+        "existing\n[ЛОГ-ФАЙЛ] Начало: actions.log\ncontent\n[ЛОГ-ФАЙЛ] Конец: actions.log\n",
+    )
+    .unwrap();
+    store.commit_external_log_import("source-v1").unwrap();
+    store.reconcile_stage_logs().unwrap();
+
+    assert_eq!(store.external_log_import_offset("source-v1"), 3758);
+    let text = fs::read_to_string(path).unwrap();
+    assert!(text.contains("[ЛОГ-ФАЙЛ] Начало: actions.log"));
+    assert!(!text.contains("nonce="));
+    assert!(!text.contains("sha256="));
+}
+
+#[test]
 fn legacy_release_archive_plan_snapshot_opens_with_stable_hash() {
     let bytes = include_bytes!("fixtures/legacy-release-archive-executable-plan.json");
     let bytes = bytes.strip_suffix(b"\n").unwrap_or(bytes);
