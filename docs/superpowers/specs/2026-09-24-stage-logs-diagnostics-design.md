@@ -200,15 +200,17 @@ Each owning operation defines its allowed sources. Import runs in a finally-
 style path after success, nonzero exit, timeout, or cancellation and also
 during run recovery when an operation left allowed files behind. RunStore
 tracks an import identity made from the step, attempt, operation, and safe
-source path together with its imported byte offset. Each imported range is
-written as `BEGIN` marker, redacted content, and `END` marker containing the
-identity, source byte range, and source hash; the writer flushes the complete
-range before RunStore advances its offset. During recovery, a complete `END`
-marker advances a stale offset, while an unmatched `BEGIN` causes the stage
-log to be truncated to that marker before the same range is retried. Thus a
-crash between append and `run.json` replacement neither duplicates nor loses
-a completed range. Recovery rejects marker/range/hash contradictions instead
-of guessing. Fault-injection covers every boundary of this protocol.
+source path together with its imported byte offset. Before append it persists
+a pending checkpoint in `run.json` containing the current stage-log position
+and the fixed source snapshot end. The writer emits only readable
+`[ЛОГ-ФАЙЛ] Начало` and `[ЛОГ-ФАЙЛ] Конец` markers around redacted content,
+flushes the complete range, and then commits the imported offset while clearing
+the checkpoint. During recovery an unfinished append is truncated to the saved
+stage-log position before the same range is retried. Thus a crash between append
+and `run.json` replacement neither duplicates nor loses a completed range, while
+technical identities, byte ranges, and hashes stay out of the operator log.
+Fault-injection covers every boundary of this protocol. Legacy technical markers
+remain readable only to recover runs started by an older binary.
 
 Missing optional external logs produce a warning in the stage log but do not
 change an otherwise successful step outcome. Non-regular, linked, binary,
@@ -223,21 +225,18 @@ offset. Durations use a monotonic clock so wall-clock adjustments cannot
 corrupt them.
 
 ```text
-24.09.2026 12:10:15.120 +03:00 [ЭТАП] Запущен v8.test.va
-24.09.2026 12:10:15.128 +03:00 [ПОПЫТКА 1] Запущена
+2026-09-24T12:10:15.120+03:00 [ЭТАП] Начало: v8.test.va
+2026-09-24T12:10:15.128+03:00 [ПОПЫТКА] Начало: 1 из максимум 2
 
-24.09.2026 12:10:15.141 +03:00 [ПРОЦЕСС] Запущен v8-runner
-Команда: v8-runner --config ... test va
-Timeout: 20 мин
+2026-09-24T12:10:15.141+03:00 [ПРОЦЕСС] Начало: v8-runner; таймаут=20 мин
+2026-09-24T12:10:15.141+03:00 [КОМАНДА] v8-runner --config ... test va
 
---- stdout: v8-runner ---
+--- STDOUT: v8-runner ---
 ...
---- stderr: v8-runner ---
+--- STDERR: v8-runner ---
 ...
 
-24.09.2026 12:14:31.797 +03:00 [ПРОЦЕСС] Завершён v8-runner
-Статус: exit code 1
-Длительность: 4 мин 16,656 сек
+2026-09-24T12:14:31.797+03:00 [ПРОЦЕСС] Конец: v8-runner; результат=код выхода 1; длительность=4 мин 16,656 с
 ```
 
 Raw stdout and stderr lines are not prefixed individually with timestamps.

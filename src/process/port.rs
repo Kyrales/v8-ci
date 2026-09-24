@@ -61,6 +61,7 @@ pub struct ProcessRequest {
 
 #[derive(Clone)]
 pub struct ProcessLogContext {
+    pub stage_id: String,
     pub process_id: String,
     pub command: String,
     pub stage: StageLogHandle,

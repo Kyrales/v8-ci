@@ -18,8 +18,8 @@ pub enum StreamKind {
 impl StreamKind {
     const fn label(self) -> &'static str {
         match self {
-            Self::Stdout => "stdout",
-            Self::Stderr => "stderr",
+            Self::Stdout => "STDOUT",
+            Self::Stderr => "STDERR",
         }
     }
 }
@@ -44,8 +44,7 @@ pub enum StageLogEvent {
         timeout: Duration,
     },
     Output {
-        process: String,
-        stream: StreamKind,
+        header: Option<String>,
         bytes: Vec<u8>,
         redacted: bool,
     },
@@ -101,9 +100,11 @@ impl StageLogHandle {
         stream: StreamKind,
         bytes: &[u8],
     ) -> Result<(), StageLogError> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
         self.send(StageLogEvent::Output {
-            process: process.into(),
-            stream,
+            header: Some(format!("{}: {}", stream.label(), process.into())),
             bytes: bytes.to_vec(),
             redacted: false,
         })
@@ -116,11 +117,25 @@ impl StageLogHandle {
         stream: StreamKind,
         bytes: &[u8],
     ) -> Result<(), StageLogError> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
         self.send(StageLogEvent::Output {
-            process: process.into(),
-            stream,
+            header: Some(format!("{}: {}", stream.label(), process.into())),
             bytes: bytes.to_vec(),
             redacted: true,
+        })
+        .await
+    }
+
+    pub async fn log_file_content(&self, bytes: &[u8]) -> Result<(), StageLogError> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        self.send(StageLogEvent::Output {
+            header: None,
+            bytes: bytes.to_vec(),
+            redacted: false,
         })
         .await
     }
@@ -198,8 +213,8 @@ impl StageLogWriter {
             .message(
                 "ЭТАП",
                 format!(
-                    "Общая длительность: {}",
-                    format_duration(self.started.elapsed())
+                    "Длительность: {}",
+                    format_human_duration(self.started.elapsed())
                 ),
             )
             .await?;
@@ -273,7 +288,7 @@ async fn run_writer(
     let mut interval = tokio::time::interval(Duration::from_secs(1));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut output = StreamingRedactor::new(redactions.clone());
-    let mut active_output: Option<(String, StreamKind)> = None;
+    let mut active_output: Option<Option<String>> = None;
     let mut line_open = false;
     loop {
         tokio::select! {
@@ -285,14 +300,15 @@ async fn run_writer(
                     return Ok(());
                 };
                 match event {
-                    StageLogEvent::Output { process, stream, bytes, redacted } => {
-                        let key = (process, stream);
-                        if active_output.as_ref() != Some(&key) {
+                    StageLogEvent::Output { header, bytes, redacted } => {
+                        if active_output.as_ref() != Some(&header) {
                             flush_output(&path, &mut writer, &mut output, &mut line_open).await?;
                             ensure_line_boundary(&path, &mut writer, &mut line_open).await?;
-                            let header = format!("--- {}: {} ---\n", stream.label(), key.0);
-                            write_content(&path, &mut writer, header.as_bytes(), &mut line_open).await?;
-                            active_output = Some(key);
+                            if let Some(label) = &header {
+                                let line = format!("--- {label} ---\n");
+                                write_content(&path, &mut writer, line.as_bytes(), &mut line_open).await?;
+                            }
+                            active_output = Some(header);
                         }
                         if redacted {
                             flush_output(&path, &mut writer, &mut output, &mut line_open).await?;
@@ -305,7 +321,7 @@ async fn run_writer(
                     StageLogEvent::Finish { outcome, acknowledged } => {
                         let result = async {
                             flush_output(&path, &mut writer, &mut output, &mut line_open).await?;
-                            write_structural(&path, &mut writer, &redactions, "ЭТАП", &format!("Завершён: {outcome}"), &mut line_open).await?;
+                            write_structural(&path, &mut writer, &redactions, "ЭТАП", &format!("Конец: результат={}", localized_outcome(&outcome)), &mut line_open).await?;
                             flush(&path, &mut writer).await
                         }.await;
                         let message = result.as_ref().err().map(ToString::to_string);
@@ -330,17 +346,19 @@ async fn run_writer(
                                 write_structural(&path, &mut writer, &redactions, category, &message, &mut line_open).await?;
                             }
                             StageLogEvent::ProcessStarted { process, command, timeout } => {
-                                let message = format!("Запущен {process}; команда: {command}; таймаут: {}", format_duration(timeout));
+                                let message = format!("Начало: {process}; таймаут={}", format_human_duration(timeout));
                                 write_structural(&path, &mut writer, &redactions, "ПРОЦЕСС", &message, &mut line_open).await?;
+                                write_structural(&path, &mut writer, &redactions, "КОМАНДА", &command, &mut line_open).await?;
                             }
                             StageLogEvent::ProcessFinished { process, status, duration } => {
                                 let status = match status {
-                                    ProcessStatus::Exited(code) => format!("код выхода {code}"),
-                                    ProcessStatus::TimedOut => "таймаут".to_owned(),
-                                    ProcessStatus::Cancelled => "отменён".to_owned(),
-                                    ProcessStatus::Terminated => "принудительно остановлен".to_owned(),
+                                    ProcessStatus::Exited(0) => "результат=успешно; код выхода=0".to_owned(),
+                                    ProcessStatus::Exited(code) => format!("результат=ошибка; код выхода={code}"),
+                                    ProcessStatus::TimedOut => "результат=таймаут".to_owned(),
+                                    ProcessStatus::Cancelled => "результат=отменено".to_owned(),
+                                    ProcessStatus::Terminated => "результат=принудительно остановлено".to_owned(),
                                 };
-                                let message = format!("Завершён {process}; {status}; Длительность: {}", format_duration(duration));
+                                let message = format!("Конец: {process}; {status}; длительность={}", format_human_duration(duration));
                                 write_structural(&path, &mut writer, &redactions, "ПРОЦЕСС", &message, &mut line_open).await?;
                             }
                             StageLogEvent::Output { .. }
@@ -430,8 +448,40 @@ async fn flush(path: &Path, writer: &mut BufWriter<File>) -> Result<(), StageLog
     })
 }
 
-fn format_duration(duration: Duration) -> String {
-    format!("{:.3} сек", duration.as_secs_f64()).replace('.', ",")
+pub(crate) fn format_human_duration(duration: Duration) -> String {
+    let millis = duration.as_millis();
+    if millis < 1000 {
+        return format!("{millis} мс");
+    }
+    let hours = millis / 3_600_000;
+    let minutes = millis / 60_000 % 60;
+    let seconds = millis / 1000 % 60;
+    let fraction = millis % 1000;
+    let seconds = if fraction == 0 {
+        format!("{seconds} с")
+    } else {
+        format!("{seconds},{fraction:03} с")
+    };
+    match (hours, minutes, seconds.as_str()) {
+        (0, 0, seconds) => seconds.to_owned(),
+        (0, minutes, "0 с") => format!("{minutes} мин"),
+        (0, minutes, seconds) => format!("{minutes} мин {seconds}"),
+        (hours, 0, "0 с") => format!("{hours} ч"),
+        (hours, minutes, "0 с") => format!("{hours} ч {minutes} мин"),
+        (hours, 0, seconds) => format!("{hours} ч {seconds}"),
+        (hours, minutes, seconds) => format!("{hours} ч {minutes} мин {seconds}"),
+    }
+}
+
+pub(crate) fn localized_outcome(outcome: &str) -> &str {
+    match outcome {
+        "succeeded" => "успешно",
+        "test-failed" => "тесты не пройдены",
+        "infra-failed" => "ошибка инфраструктуры",
+        "cancelled" => "отменено",
+        "skipped" => "пропущено",
+        other => other,
+    }
 }
 
 pub(crate) struct StreamingRedactor {

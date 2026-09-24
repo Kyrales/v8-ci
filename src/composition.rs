@@ -323,7 +323,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             self.config.redactions.clone(),
         )
         .with_timeout(timeout)
-        .with_log(log)
+        .with_log(log.clone())
         .execute(
             store,
             TestRequest {
@@ -341,6 +341,30 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         self.progress_message = result
             .summary
             .map(|summary| format!("Test summary: {id}; {summary}"));
+        if let Some(summary) = result.summary {
+            let name = match step {
+                TestStep::Yaxunit => "YAxUnit",
+                TestStep::Vanessa => "Vanessa Automation",
+            };
+            if log
+                .stage
+                .message(
+                    "ТЕСТЫ",
+                    format!(
+                        "{name}: всего={}; успешно={}; не пройдено={}; ошибок={}; пропущено={}",
+                        summary.total,
+                        summary.passed,
+                        summary.failed,
+                        summary.errors,
+                        summary.skipped
+                    ),
+                )
+                .await
+                .is_err()
+            {
+                return StepExecutionOutcome::InfraFailed;
+            }
+        }
         if let Some(summary) = result.summary
             && let Err(error) = store.record_test_statistics(
                 id,
@@ -1090,6 +1114,7 @@ impl StoreStepExecutor for PipelineStepExecutor<'_, '_, '_> {
             };
         }
         let process_log = ProcessLogContext {
+            stage_id: node.id().as_str().to_owned(),
             process_id: node.id().as_str().to_owned(),
             command: node.id().as_str().to_owned(),
             stage: context.log.clone(),
