@@ -174,6 +174,7 @@ fn command(
         timeout: Duration::from_secs(10),
         sensitivity: ProcessSensitivity::normal(RedactionSet::default()),
         id: ExecutionId::new(step, 1),
+        log: None,
     }
 }
 

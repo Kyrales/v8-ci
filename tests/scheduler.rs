@@ -14,7 +14,9 @@ use v8_ci::config::{
 use v8_ci::domain::{AppExitCode, PlanNode, ReasonCode, StateReason, StepId};
 use v8_ci::planner::{Planner, PlannerError};
 use v8_ci::run_store::RunStore;
-use v8_ci::scheduler::{RetryQuiescence, Scheduler, StepExecutionOutcome, StepExecutor};
+use v8_ci::scheduler::{
+    RetryQuiescence, Scheduler, StageExecutionContext, StepExecutionOutcome, StepExecutor,
+};
 
 fn built_in(step: StepKind) -> StepSpec {
     built_in_with_retry(step, 0)
@@ -184,8 +186,17 @@ impl StepExecutor for FakeExecutor {
     async fn execute(
         &self,
         node: &PlanNode,
+        context: StageExecutionContext,
         cancellation: CancellationToken,
     ) -> StepExecutionOutcome {
+        context
+            .log
+            .message(
+                "ТЕСТ",
+                format!("executor {}; attempt={}", node.id(), context.attempt),
+            )
+            .await
+            .expect("stage log");
         self.starts
             .lock()
             .expect("starts lock")
@@ -237,6 +248,47 @@ impl StepExecutor for FakeExecutor {
             .cloned()
             .unwrap_or(RetryQuiescence::Clean)
     }
+}
+
+#[tokio::test]
+async fn scheduler_creates_one_complete_root_log_for_every_planned_step() {
+    let plan = plan_with_version(
+        vec![
+            built_in(StepKind::Prepare),
+            built_in_with_retry(StepKind::Yaxunit, 1),
+            built_in(StepKind::MakeCf),
+            built_in(StepKind::ReleasePublish),
+            built_in(StepKind::NotifySend),
+            built_in(StepKind::Cleanup),
+        ],
+        2,
+    );
+    let executor = FakeExecutor::scripted([
+        ("v8.test.yaxunit", StepExecutionOutcome::TestFailed),
+        ("v8.test.yaxunit", StepExecutionOutcome::TestFailed),
+    ]);
+    let temp = tempdir().unwrap();
+    let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+    Scheduler::new(&mut store, CancellationToken::new())
+        .run(&plan, &executor, 2)
+        .await
+        .unwrap();
+
+    for node in plan.nodes() {
+        let name = format!("{}.log", node.id().as_str().replace('.', "_"));
+        let text = fs::read_to_string(store.root().join(name)).unwrap();
+        assert!(
+            text.contains("[ЭТАП] Завершён:"),
+            "missing terminal event for {}",
+            node.id()
+        );
+    }
+    let retry = fs::read_to_string(store.root().join("v8_test_yaxunit.log")).unwrap();
+    assert!(retry.contains("attempt=1"));
+    assert!(retry.contains("attempt=2"));
+    let skipped = fs::read_to_string(store.root().join("v8_make_cf.log")).unwrap();
+    assert!(skipped.contains("skipped"));
+    assert!(!executor.starts().contains(&"v8.make.cf".to_owned()));
 }
 
 async fn run(

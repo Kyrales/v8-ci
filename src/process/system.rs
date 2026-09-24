@@ -2,6 +2,7 @@ use super::{
     CapturedOutput, ProcessError, ProcessOutput, ProcessPort, ProcessRequest, ProcessStatus,
     ProcessStream,
 };
+use crate::stage_log::{ProcessStatus as LogProcessStatus, StreamKind, StreamingRedactor};
 use async_trait::async_trait;
 use process_wrap::tokio::{KillOnDrop, TokioChildWrapper, TokioCommandWrap};
 use std::io::{self, ErrorKind};
@@ -45,8 +46,18 @@ impl ProcessPort for SystemProcessPort {
         validate_executable(&request.executable)?;
         let cwd = validate_cwd(&request.cwd)?;
         let started = Instant::now();
-        let redactions = request.sensitivity.redactions().clone();
+        let redactions = request
+            .log
+            .as_ref()
+            .map(|log| log.redactions.merged(request.sensitivity.redactions()))
+            .unwrap_or_else(|| request.sensitivity.redactions().clone());
         let timeout = request.timeout;
+        if let Some(log) = &request.log {
+            log.stage
+                .process_started(&log.process_id, redactions.redact(&log.command), timeout)
+                .await
+                .map_err(stage_log_error)?;
+        }
 
         let mut command = TokioCommandWrap::with_new(&request.executable, |command| {
             command
@@ -65,9 +76,29 @@ impl ProcessPort for SystemProcessPort {
         #[cfg(unix)]
         command.wrap(ProcessGroup::leader());
 
-        let child = command
-            .spawn()
-            .map_err(|error| ProcessError::Spawn { kind: error.kind() })?;
+        let child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                if let Some(log) = &request.log {
+                    let _ = log
+                        .stage
+                        .message(
+                            "ПРОЦЕСС",
+                            format!("Не удалось запустить {}: {}", log.process_id, error.kind()),
+                        )
+                        .await;
+                    let _ = log
+                        .stage
+                        .process_finished(
+                            &log.process_id,
+                            LogProcessStatus::Terminated,
+                            started.elapsed(),
+                        )
+                        .await;
+                }
+                return Err(ProcessError::Spawn { kind: error.kind() });
+            }
+        };
         let mut owner = ProcessOwner::new(child);
         let stdout = owner.child_mut().stdout().take().ok_or(ProcessError::Io {
             stream: ProcessStream::Stdout,
@@ -77,19 +108,34 @@ impl ProcessPort for SystemProcessPort {
             stream: ProcessStream::Stderr,
             kind: ErrorKind::BrokenPipe,
         })?;
-        let stdout_reader = tokio::spawn(read_bounded(stdout));
-        let stderr_reader = tokio::spawn(read_bounded(stderr));
+        let log_failure = CancellationToken::new();
+        let stdout_reader = tokio::spawn(read_stream(
+            stdout,
+            request.log.clone(),
+            StreamKind::Stdout,
+            redactions.clone(),
+            log_failure.clone(),
+        ));
+        let stderr_reader = tokio::spawn(read_stream(
+            stderr,
+            request.log.clone(),
+            StreamKind::Stderr,
+            redactions.clone(),
+            log_failure.clone(),
+        ));
 
         enum Completion {
             Exited(io::Result<ExitStatus>),
             Cancelled,
             Timeout,
+            LogFailed,
         }
 
         let completion = tokio::select! {
             biased;
             _ = cancellation.cancelled() => Completion::Cancelled,
             _ = tokio::time::sleep(timeout) => Completion::Timeout,
+            _ = log_failure.cancelled() => Completion::LogFailed,
             status = Box::into_pin(owner.child_mut().wait()) => Completion::Exited(status),
         };
 
@@ -103,25 +149,77 @@ impl ProcessPort for SystemProcessPort {
                 Ok(status_from(status))
             }
             Completion::Cancelled => {
+                if let Some(log) = &request.log {
+                    log.stage
+                        .message(
+                            "ПРОЦЕСС",
+                            format!("Запрошена отмена {}; начинается остановка", log.process_id),
+                        )
+                        .await
+                        .map_err(stage_log_error)?;
+                }
                 shutdown(&mut owner).await?;
                 Err(ProcessError::Cancelled)
             }
             Completion::Timeout => {
                 if cancellation.is_cancelled() {
+                    if let Some(log) = &request.log {
+                        log.stage
+                            .message(
+                                "ПРОЦЕСС",
+                                format!(
+                                    "Запрошена отмена {}; начинается остановка",
+                                    log.process_id
+                                ),
+                            )
+                            .await
+                            .map_err(stage_log_error)?;
+                    }
                     shutdown(&mut owner).await?;
                     Err(ProcessError::Cancelled)
                 } else {
+                    if let Some(log) = &request.log {
+                        log.stage
+                            .message(
+                                "ПРОЦЕСС",
+                                format!("Истёк таймаут {}; начинается остановка", log.process_id),
+                            )
+                            .await
+                            .map_err(stage_log_error)?;
+                    }
                     shutdown(&mut owner).await?;
                     Err(ProcessError::Timeout)
                 }
+            }
+            Completion::LogFailed => {
+                shutdown(&mut owner).await?;
+                Err(ProcessError::Io {
+                    stream: ProcessStream::Lifecycle,
+                    kind: ErrorKind::BrokenPipe,
+                })
             }
         };
 
         let stdout = collect_reader(stdout_reader, ProcessStream::Stdout).await;
         let stderr = collect_reader(stderr_reader, ProcessStream::Stderr).await;
-        let status = result?;
         let stdout = stdout?;
         let stderr = stderr?;
+        if let Some(log) = &request.log {
+            let status = match &result {
+                Ok(ProcessStatus::Exited(code)) => LogProcessStatus::Exited(*code),
+                Ok(ProcessStatus::Signaled(_) | ProcessStatus::Unknown) => {
+                    LogProcessStatus::Terminated
+                }
+                Err(ProcessError::Timeout) => LogProcessStatus::TimedOut,
+                Err(ProcessError::Cancelled) => LogProcessStatus::Cancelled,
+                Err(_) => LogProcessStatus::Terminated,
+            };
+            log.stage
+                .process_finished(&log.process_id, status, started.elapsed())
+                .await
+                .map_err(stage_log_error)?;
+        }
+        let status = result?;
         Ok(ProcessOutput {
             status,
             stdout: CapturedOutput {
@@ -254,21 +352,61 @@ struct BoundedBytes {
     truncated: bool,
 }
 
-async fn read_bounded(mut reader: impl AsyncRead + Unpin) -> io::Result<BoundedBytes> {
+async fn read_stream(
+    mut reader: impl AsyncRead + Unpin,
+    log: Option<super::port::ProcessLogContext>,
+    stream: StreamKind,
+    redactions: crate::config::RedactionSet,
+    log_failure: CancellationToken,
+) -> io::Result<BoundedBytes> {
     let mut bytes = Vec::with_capacity(SystemProcessPort::OUTPUT_LIMIT);
     let mut truncated = false;
     let mut chunk = [0_u8; 8192];
+    let mut stream_redactor = StreamingRedactor::new(redactions);
     loop {
         let count = reader.read(&mut chunk).await?;
         if count == 0 {
             break;
+        }
+        if let Some(log) = &log {
+            let safe = stream_redactor.push(&chunk[..count]);
+            if !safe.is_empty()
+                && log
+                    .stage
+                    .output_redacted(&log.process_id, stream, safe.as_bytes())
+                    .await
+                    .is_err()
+            {
+                log_failure.cancel();
+                return Err(io::Error::new(ErrorKind::BrokenPipe, "stage log closed"));
+            }
         }
         let remaining = SystemProcessPort::OUTPUT_LIMIT.saturating_sub(bytes.len());
         let kept = count.min(remaining);
         bytes.extend_from_slice(&chunk[..kept]);
         truncated |= kept < count;
     }
+    if let Some(log) = &log {
+        let safe = stream_redactor.finish();
+        if !safe.is_empty()
+            && log
+                .stage
+                .output_redacted(&log.process_id, stream, safe.as_bytes())
+                .await
+                .is_err()
+        {
+            log_failure.cancel();
+            return Err(io::Error::new(ErrorKind::BrokenPipe, "stage log closed"));
+        }
+    }
     Ok(BoundedBytes { bytes, truncated })
+}
+
+fn stage_log_error(_: crate::stage_log::StageLogError) -> ProcessError {
+    ProcessError::Io {
+        stream: ProcessStream::Lifecycle,
+        kind: ErrorKind::BrokenPipe,
+    }
 }
 
 async fn collect_reader(
