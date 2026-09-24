@@ -118,5 +118,8 @@ fn main() {
         println!("{{\"ok\":true,\"command\":\"make\",\"duration_ms\":1,\"data\":{{\"ok\":true,\"mode\":\"configuration_cf\",\"source_set\":\"main\",\"output_path\":\"release.cf\",\"duration_ms\":1,\"execution\":{{\"status\":\"succeeded\",\"errors\":[],\"diagnostics\":[],\"payload\":null}}}},\"warnings\":[],\"steps\":[]}}");
         return;
     }
+    if args.windows(2).any(|pair| pair == ["launch", "thin"]) {
+        return;
+    }
     std::process::exit(3);
 }

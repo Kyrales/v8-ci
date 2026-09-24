@@ -12,28 +12,29 @@ pub fn resolve_config(
     request: Selection,
     policy: &HostPolicy,
 ) -> Result<ResolvedConfig, ConfigError> {
-    resolve_config_with_provider_scope(raw, request, None, policy)
+    resolve_config_with_segment_scope(raw, request, None, policy)
 }
 
-/// Resolves only provider credentials consumed by the executable segment.
-/// Non-provider configuration is still resolved normally so the returned value
-/// remains a complete execution configuration.
+/// Resolves provider credentials and prepare-only inputs consumed by the segment.
+/// Other configuration is still resolved normally so the returned value remains
+/// a complete execution configuration.
 pub fn resolve_config_for_segment(
     raw: RawConfig,
     request: Selection,
     segment_steps: &[StepKind],
     policy: &HostPolicy,
 ) -> Result<ResolvedConfig, ConfigError> {
-    resolve_config_with_provider_scope(raw, request, Some(segment_steps), policy)
+    resolve_config_with_segment_scope(raw, request, Some(segment_steps), policy)
 }
 
-fn resolve_config_with_provider_scope(
+fn resolve_config_with_segment_scope(
     raw: RawConfig,
     request: Selection,
     segment_steps: Option<&[StepKind]>,
     policy: &HostPolicy,
 ) -> Result<ResolvedConfig, ConfigError> {
     let raw = raw.into_normalized();
+    let prepare_in_scope = segment_steps.is_none_or(|steps| steps.contains(&StepKind::Prepare));
     if let Some(name) = raw.default_pipeline.as_ref()
         && !raw.pipelines.contains_key(name)
     {
@@ -68,6 +69,7 @@ fn resolve_config_with_provider_scope(
     let infobase = resolve_infobase(
         raw_infobase,
         &executor,
+        prepare_in_scope,
         &raw.source_dir,
         raw.env.as_ref(),
         policy,
@@ -75,6 +77,7 @@ fn resolve_config_with_provider_scope(
     )?;
     let prepare = resolve_prepare(
         &raw.prepare,
+        prepare_in_scope,
         &raw.source_dir,
         raw.env.as_ref(),
         policy,
@@ -197,7 +200,7 @@ fn provider_is_required(
 ) -> bool {
     segment_steps.map_or_else(
         || selected_pipeline_uses(pipelines, selected, kind),
-        |steps| steps.contains(&kind),
+        |steps| steps.contains(&kind) && selected_pipeline_uses(pipelines, selected, kind),
     )
 }
 
@@ -334,6 +337,7 @@ fn resolve_allowed_env(
 fn resolve_infobase(
     raw: &RawInfobaseConfig,
     executor: &ExecutorConfig,
+    prepare_in_scope: bool,
     source_dir: &Path,
     env: &dyn EnvSource,
     policy: &HostPolicy,
@@ -345,9 +349,13 @@ fn resolve_infobase(
             user,
             password,
         } => {
-            let seed = match seed {
-                None => InfobaseSource::Empty,
-                Some(value) => resolve_seed(value, source_dir, env, policy)?,
+            let seed = if prepare_in_scope {
+                match seed {
+                    None => InfobaseSource::Empty,
+                    Some(value) => resolve_seed(value, source_dir, env, policy)?,
+                }
+            } else {
+                InfobaseSource::Empty
             };
             reject_local_image_seed(executor, &seed)?;
             Ok(InfobaseConfig::File(FileInfobaseConfig {
@@ -376,8 +384,12 @@ fn resolve_infobase(
             databases,
             locks,
         } => {
-            let seed = resolve_seed(seed, source_dir, env, policy)?;
-            if !matches!(seed, InfobaseSource::DumpDt(_)) {
+            let seed = if prepare_in_scope {
+                resolve_seed(seed, source_dir, env, policy)?
+            } else {
+                InfobaseSource::Empty
+            };
+            if prepare_in_scope && !matches!(seed, InfobaseSource::DumpDt(_)) {
                 return Err(ConfigError::ServerSeedMustBeDump);
             }
             reject_local_image_seed(executor, &seed)?;
@@ -448,6 +460,7 @@ fn reject_local_image_seed(
 
 fn resolve_prepare(
     raw: &RawPrepareConfig,
+    prepare_in_scope: bool,
     source_dir: &Path,
     env: &dyn EnvSource,
     policy: &HostPolicy,
@@ -455,20 +468,26 @@ fn resolve_prepare(
 ) -> Result<PrepareConfig, ConfigError> {
     Ok(PrepareConfig {
         migration: MigrationConfig {
-            close_epf: raw
-                .migration
-                .close_epf
-                .as_ref()
-                .map(|value| resolve_locator(value, source_dir, env, policy))
-                .transpose()?,
+            close_epf: if prepare_in_scope {
+                raw.migration
+                    .close_epf
+                    .as_ref()
+                    .map(|value| resolve_locator(value, source_dir, env, policy))
+                    .transpose()?
+            } else {
+                None
+            },
             timeout: parse_duration(&raw.migration.timeout)?,
             use_hw_licenses: raw.migration.use_hw_licenses,
         },
-        after: raw
-            .after
-            .iter()
-            .map(|value| resolve_exec(value, source_dir, env, policy, redactions))
-            .collect::<Result<_, _>>()?,
+        after: if prepare_in_scope {
+            raw.after
+                .iter()
+                .map(|value| resolve_exec(value, source_dir, env, policy, redactions))
+                .collect::<Result<_, _>>()?
+        } else {
+            Vec::new()
+        },
     })
 }
 
