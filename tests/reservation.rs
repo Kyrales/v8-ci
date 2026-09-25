@@ -9,7 +9,12 @@ use v8_ci::continuation::{
 fn identity(run_id: &str) -> ReservationIdentity {
     ReservationIdentity {
         run: RunIdentity {
-            project: ProjectIdentity::new("https://gitflic.ru", "rt-vt", "sppr").unwrap(),
+            project: ProjectIdentity::new(
+                "https://gitflic.ru",
+                "Kyrales",
+                "otus_JenkinsExample_EDT",
+            )
+            .unwrap(),
             pipeline_id: "412".to_owned(),
             commit_sha: "a".repeat(40),
             runner_instance_id: "runner-1".to_owned(),
@@ -64,7 +69,7 @@ fn reservation_binds_full_identity_profile_and_fails_closed_during_mutation() {
     let store = ReservationStore::open(&root).unwrap();
     let resource = ReservationResource::Server {
         cluster_id: "cluster-a".to_owned(),
-        reference: "prepared_sppr".to_owned(),
+        reference: "prepared_otus_JenkinsExample_EDT".to_owned(),
     };
     let owner = identity("run-1");
     store

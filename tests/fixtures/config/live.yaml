@@ -2,7 +2,7 @@ version: 1
 infobase: { type: file }
 allure:
   service_url: https://allure.example/api
-  project_id: sppr
+  project_id: otus_JenkinsExample_EDT
   request_timeout: 30s
   publish_mode: live
   locks: { mode: local, root: locks/allure }

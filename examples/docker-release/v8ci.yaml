@@ -1,0 +1,25 @@
+version: 2
+project: ../../../otus_JenkinsExample_EDT/v8project.yaml
+default_pipeline: release
+
+executor:
+  type: docker
+  image: ${CI_IMAGE}
+  env: [ONEC_HASP_SERVER]
+
+infobase:
+  type: file
+  seed: image:/opt/onec-ci/base-ib/1Cv8.1CD
+  user: Администратор
+
+cleanup:
+  enabled: true
+  timeout: 5m
+
+pipelines:
+  release:
+    - step: v8.prepare
+      timeout: 20m
+    - step: v8.make.cf
+      timeout: 20m
+    - v8.cleanup

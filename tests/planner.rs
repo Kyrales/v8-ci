@@ -412,7 +412,7 @@ fn plan_uses_configured_report_publication_mode() {
     ]);
     config.allure = Some(AllureConfig {
         service_url: url::Url::parse("https://allure.example/api/").expect("Allure URL"),
-        project_id: "sppr".to_owned(),
+        project_id: "otus_JenkinsExample_EDT".to_owned(),
         request_timeout: Duration::from_secs(30),
         locks: LockConfig {
             mode: LockMode::Local,

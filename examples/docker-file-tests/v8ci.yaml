@@ -1,0 +1,29 @@
+version: 2
+project: ../../../otus_JenkinsExample_EDT/v8project.yaml
+default_pipeline: tests
+
+executor:
+  type: docker
+  image: ${CI_IMAGE}
+  env: [ONEC_HASP_SERVER]
+
+infobase:
+  type: file
+  seed: image:/opt/onec-ci/base-ib/1Cv8.1CD
+  user: Администратор
+
+cleanup:
+  enabled: true
+  timeout: 5m
+
+pipelines:
+  tests:
+    - step: v8.prepare
+      timeout: 20m
+    - step: v8.test.yaxunit
+      timeout: 20m
+      retry: 1
+    - step: v8.test.va
+      timeout: 20m
+      retry: 1
+    - v8.cleanup

@@ -21,9 +21,9 @@ profiles:
         user: cluster-admin
         password: ${CLUSTER_PASSWORD_1C}
       databases:
-        prepare: sppr_ci_prepare
-        yaxunit: sppr_ci_yaxunit
-        va: sppr_ci_va
+        prepare: otus_JenkinsExample_EDT_ci_prepare
+        yaxunit: otus_JenkinsExample_EDT_ci_yaxunit
+        va: otus_JenkinsExample_EDT_ci_va
       locks:
         mode: local
         root: locks

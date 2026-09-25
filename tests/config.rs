@@ -563,9 +563,16 @@ fn schema_v2_requires_ordered_prepare_make_release_and_terminal_cleanup() {
 
 #[test]
 fn ci_context_normalizes_stable_project_identity_and_validates_required_fields() {
-    let project =
-        ProjectIdentity::new("HTTPS://GitFlic.RU:443/", "RT-VT", "SPPR").expect("project identity");
-    assert_eq!(project.as_str(), "https://gitflic.ru/rt-vt/sppr");
+    let project = ProjectIdentity::new(
+        "HTTPS://GitFlic.RU:443/",
+        "Kyrales",
+        "otus_JenkinsExample_EDT",
+    )
+    .expect("project identity");
+    assert_eq!(
+        project.as_str(),
+        "https://gitflic.ru/kyrales/otus_jenkinsexample_edt"
+    );
 
     let context = CiContext {
         provider: CiProvider::Gitflic,
@@ -579,7 +586,7 @@ fn ci_context_normalizes_stable_project_identity_and_validates_required_fields()
         source: Some("push".to_owned()),
         actor: Some("karataev-oa".to_owned()),
         pipeline_url: Some(
-            "https://gitflic.ru/project/rt-vt/sppr/pipeline/412"
+            "https://gitflic.ru/project/Kyrales/otus_JenkinsExample_EDT/pipeline/412"
                 .parse()
                 .unwrap(),
         ),
@@ -595,8 +602,8 @@ fn ci_context_normalizes_stable_project_identity_and_validates_required_fields()
 fn gitflic_context_is_built_from_predefined_variables_without_shell_json() {
     let variables = std::collections::BTreeMap::from([
         ("CI_SERVER_URL", "https://gitflic.ru"),
-        ("CI_PROJECT_NAMESPACE", "RT-VT"),
-        ("CI_PROJECT_NAME", "SPPR"),
+        ("CI_PROJECT_NAMESPACE", "Kyrales"),
+        ("CI_PROJECT_NAME", "otus_JenkinsExample_EDT"),
         ("CI_PIPELINE_ID", "pipeline-42"),
         ("CI_PIPELINE_IID", "314"),
         ("CI_COMMIT_SHA", "0123456789abcdef"),
@@ -610,7 +617,10 @@ fn gitflic_context_is_built_from_predefined_variables_without_shell_json() {
     })
     .expect("GitFlic context");
 
-    assert_eq!(context.project.as_str(), "https://gitflic.ru/rt-vt/sppr");
+    assert_eq!(
+        context.project.as_str(),
+        "https://gitflic.ru/kyrales/otus_jenkinsexample_edt"
+    );
     assert_eq!(context.pipeline_id, "pipeline-42");
     assert_eq!(context.pipeline_number.as_deref(), Some("314"));
     assert_eq!(context.actor.as_deref(), Some("oleg"));
@@ -622,8 +632,8 @@ fn gitflic_context_is_built_from_predefined_variables_without_shell_json() {
 fn gitflic_tag_context_uses_exact_tag_kind_and_rejects_missing_identity() {
     let mut variables = std::collections::BTreeMap::from([
         ("CI_SERVER_URL", "https://gitflic.ru"),
-        ("CI_PROJECT_NAMESPACE", "rt-vt"),
-        ("CI_PROJECT_NAME", "sppr"),
+        ("CI_PROJECT_NAMESPACE", "Kyrales"),
+        ("CI_PROJECT_NAME", "otus_JenkinsExample_EDT"),
         ("CI_PIPELINE_ID", "pipeline-43"),
         ("CI_COMMIT_SHA", "0123456789abcdef"),
         ("CI_COMMIT_REF_NAME", "v1.1.1.2"),
@@ -926,7 +936,7 @@ fn file_server_image_and_integration_fixtures_resolve() {
         InfobaseConfig::Server(ref config)
             if config.dbms.kind == DbmsKind::Postgresql
                 && config.ras_port == 1545
-                && config.databases.prepare == "sppr_ci_prepare"
+                && config.databases.prepare == "otus_JenkinsExample_EDT_ci_prepare"
     ));
 
     let image = resolved("image.yaml");
@@ -1485,9 +1495,9 @@ async fn runtime_probe_contract_covers_version_server_refs_and_image_paths() {
         server_probe.calls(),
         vec![
             ProbeCall::Version,
-            ProbeCall::ServerRef("sppr_ci_prepare".to_owned()),
-            ProbeCall::ServerRef("sppr_ci_yaxunit".to_owned()),
-            ProbeCall::ServerRef("sppr_ci_va".to_owned()),
+            ProbeCall::ServerRef("otus_JenkinsExample_EDT_ci_prepare".to_owned()),
+            ProbeCall::ServerRef("otus_JenkinsExample_EDT_ci_yaxunit".to_owned()),
+            ProbeCall::ServerRef("otus_JenkinsExample_EDT_ci_va".to_owned()),
         ]
     );
 

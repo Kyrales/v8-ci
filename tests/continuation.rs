@@ -120,7 +120,8 @@ impl EnvSource for NoEnv {
 fn context() -> CiContext {
     CiContext {
         provider: CiProvider::Gitflic,
-        project: ProjectIdentity::new("https://gitflic.ru", "rt-vt", "sppr").unwrap(),
+        project: ProjectIdentity::new("https://gitflic.ru", "Kyrales", "otus_JenkinsExample_EDT")
+            .unwrap(),
         pipeline_id: "412".to_owned(),
         pipeline_number: Some("412".to_owned()),
         logical_job_name: Some("v8_ci".to_owned()),
@@ -130,7 +131,7 @@ fn context() -> CiContext {
         source: Some("push".to_owned()),
         actor: Some("tester".to_owned()),
         pipeline_url: Some(
-            "https://gitflic.ru/project/rt-vt/sppr/pipeline/412"
+            "https://gitflic.ru/project/Kyrales/otus_JenkinsExample_EDT/pipeline/412"
                 .parse()
                 .unwrap(),
         ),

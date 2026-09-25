@@ -1,0 +1,3 @@
+allowed_env:
+  - CI_IMAGE
+  - ONEC_HASP_SERVER

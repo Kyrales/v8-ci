@@ -1,4 +1,4 @@
-⚠️ СППР CI #412
+⚠️ otus_JenkinsExample_EDT CI #412
 29.08.26 в 14:37
 
 Инициатор: karataev-oa
@@ -12,7 +12,7 @@
   Allure report — опубликован
   Формирование CF — успешно, 5 мин 28 сек
 
-CF: sppr_snap.cf
+CF: otus_jenkinsexample_edt_snap.cf
 Размер: 79,6 МБ
 SHA-256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 

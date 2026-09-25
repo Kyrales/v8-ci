@@ -561,5 +561,5 @@ ID. Run ID harness получает из JSON stdout публичной кома
 проверенного image с OpenJDK 17, Xvfb и сетевой HASP-лицензией. 2026-08-26 реальный server
 acceptance прошёл с кластером, PostgreSQL и local locks. Непроверенными внешними воротами остаются
 shared lock FS, `Live`-публикации в Allure/GitFlic/Telegram и отдельно авторизуемое переключение
-SPPR entrypoints. Обычные E2E с фейками доказывают composition и dispatch, но не заменяют эти
-внешние проверки.
+entrypoints проекта `otus_JenkinsExample_EDT`. Обычные E2E с фейками доказывают composition и
+dispatch, но не заменяют эти внешние проверки.

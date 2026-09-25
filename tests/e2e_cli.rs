@@ -1716,7 +1716,7 @@ fn five_processes_continue_one_managed_run_without_checkout_or_repeating_steps()
         &context,
         serde_json::to_vec(&serde_json::json!({
             "provider": "gitflic",
-            "project": "https://gitflic.ru/company/sppr",
+            "project": "https://gitflic.ru/company/otus_jenkinsexample_edt",
             "pipeline_id": "42",
             "pipeline_number": "42",
             "logical_job_name": "test",
@@ -1725,7 +1725,7 @@ fn five_processes_continue_one_managed_run_without_checkout_or_repeating_steps()
             "ref_kind": "branch",
             "source": "push",
             "actor": "tester",
-            "pipeline_url": "https://gitflic.ru/company/sppr/pipeline/42"
+            "pipeline_url": "https://gitflic.ru/company/otus_JenkinsExample_EDT/pipeline/42"
         }))
         .unwrap(),
     )
