@@ -21,9 +21,9 @@ profiles:
         user: cluster-admin
         password: ${CLUSTER_PASSWORD_1C}
       databases:
-        prepare: sppr_ci_prepare
-        yaxunit: sppr_ci_yaxunit
-        va: sppr_ci_va
+        prepare: example-project_ci_prepare
+        yaxunit: example-project_ci_yaxunit
+        va: example-project_ci_va
       locks:
         mode: local
         root: locks

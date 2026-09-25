@@ -55,14 +55,14 @@ Designer-копию один раз. Затем проверяются разн�
 cargo test --locked --features live-1c --test live_file_acceptance -- --nocapture --test-threads=1
 ```
 
-2026-08-24 Docker preflight, двойной EDT acceptance и Designer acceptance прошли. SPPR config и
-file migration evidence закрыты в Step 10; server acceptance закрыт 2026-08-26 в Step 11.
-Остался Step 12: переключение SPPR entrypoints требует отдельной авторизации и не выполняется
-автоматически.
+2026-08-24 Docker preflight, двойной EDT acceptance и Designer acceptance прошли. Конфигурация
+проекта `example-project` и file migration evidence закрыты в Step 10; server acceptance
+закрыт 2026-08-26 в Step 11. Остался Step 12: переключение entrypoints проекта требует отдельной
+авторизации и не выполняется автоматически.
 Перед Step 12 закрыта доработка VA Allure: private VAParams и output используются во всех
 профилях, результаты регистрируются в RunStore и передаются `report.publish`, private output
-очищается. Публичный E2E и contract tests защищают этот lifecycle; перед изменением SPPR
-entrypoints выполняется отдельный `sol high` review/fix.
+очищается. Публичный E2E и contract tests защищают этот lifecycle; перед изменением entrypoints
+проекта `example-project` выполняется отдельный `sol high` review/fix.
 
 Для EDT image обязательны исполняемый `1cedtcli` **и** доступный ему JRE/JDK. Проверяйте оба
 до acceptance: `1cedtcli --help` не должен сообщать `No Java virtual machine was found`.

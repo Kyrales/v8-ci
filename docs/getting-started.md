@@ -59,10 +59,11 @@ $env:V8_CI_RUNNER = 'C:\tools\v8-runner.exe'
 у `plan` оно обязательно.
 
 При публикации Release шаг `v8.make.cf` создаёт рядом CF и его checksum. Для ветки проекта
-`sppr` это `sppr_snap.cf` и `sppr_snap.cf.sha256`; любой из version tags `1.1.5.1`,
-`1_1_5_1`, `v1.1.5.1`, `v1_1_5_1` создаёт `1_1_5_1.cf` и
-`1_1_5_1.cf.sha256`. Оба файла загружаются без CF ZIP в Generic Package Registry, а GitFlic
-Release содержит две download-ссылки и не содержит attachments.
+`example-project` это `example-project_snap.cf` и
+`example-project_snap.cf.sha256`. Любой из version tags `1.1.5.1`, `1_1_5_1`,
+`v1.1.5.1`, `v1_1_5_1` создаёт `1_1_5_1.cf` и `1_1_5_1.cf.sha256`. Оба файла загружаются без
+CF ZIP в Generic Package Registry, а GitFlic Release содержит две download-ссылки и не содержит
+attachments.
 Для live-публикации задайте API access token в `token` (REST write-права и
 `REPOSITORY_WRITE`) и transport token в `registry_token` (`WRITE_REGISTRY`, `READ_REGISTRY`).
 

@@ -453,8 +453,8 @@ fn file_va_maps_optional_output_directories_to_private_attempt() {
         "ОтчетCucumber": {
             "КаталогВыгрузкиCucumberJson": "outside/cucumber"
         },
-        "ОтчетСППР": {
-            "КаталогВыгрузкиСППР": "outside/sppr"
+        "ОтчетOtusJenkinsExampleEDT": {
+            "КаталогВыгрузкиOtusJenkinsExampleEDT": "outside/example-project"
         },
         "ИнструкцияHTML": {
             "КаталогВыгрузкиИнструкцийHTML": "outside/html"
@@ -501,8 +501,11 @@ fn file_va_maps_optional_output_directories_to_private_attempt() {
         "/v8-ci-run/steps/va/attempt-1/private/build/out/cucumber"
     );
     assert_eq!(
-        mapped(&["ОтчетСППР", "КаталогВыгрузкиСППР"]),
-        "/v8-ci-run/steps/va/attempt-1/private/build/out/sppr"
+        mapped(&[
+            "ОтчетOtusJenkinsExampleEDT",
+            "КаталогВыгрузкиOtusJenkinsExampleEDT",
+        ]),
+        "/v8-ci-run/steps/va/attempt-1/private/build/out/example-project"
     );
     assert_eq!(
         mapped(&["ИнструкцияHTML", "КаталогВыгрузкиИнструкцийHTML"]),
@@ -530,8 +533,8 @@ fn file_va_preserves_empty_optional_output_directories() {
         "ОтчетCucumber": {
             "КаталогВыгрузкиCucumberJson": ""
         },
-        "ОтчетСППР": {
-            "КаталогВыгрузкиСППР": ""
+        "ОтчетOtusJenkinsExampleEDT": {
+            "КаталогВыгрузкиOtusJenkinsExampleEDT": ""
         },
         "ИнструкцияHTML": {
             "КаталогВыгрузкиИнструкцийHTML": ""
@@ -553,7 +556,10 @@ fn file_va_preserves_empty_optional_output_directories() {
             "КаталогФайловВыводаСлужебныхСообщений",
         ],
         &["ОтчетCucumber", "КаталогВыгрузкиCucumberJson"],
-        &["ОтчетСППР", "КаталогВыгрузкиСППР"],
+        &[
+            "ОтчетOtusJenkinsExampleEDT",
+            "КаталогВыгрузкиOtusJenkinsExampleEDT",
+        ],
         &["ИнструкцияHTML", "КаталогВыгрузкиИнструкцийHTML"],
         &["ИнструкцияMarkdown", "КаталогВыгрузкиИнструкцийMarkdown"],
         &["ЗаписьВидео", "КаталогВыгрузкиИнструкцийВидео"],

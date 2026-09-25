@@ -43,7 +43,8 @@ fn policy(root: &Path) -> ContinuationPolicy {
 
 fn identity() -> RunIdentity {
     RunIdentity {
-        project: ProjectIdentity::new("https://gitflic.ru", "rt-vt", "sppr").unwrap(),
+        project: ProjectIdentity::new("https://gitflic.ru", "Kyrales", "example-project")
+            .unwrap(),
         pipeline_id: "412".to_owned(),
         commit_sha: "a".repeat(40),
         runner_instance_id: "runner-1".to_owned(),

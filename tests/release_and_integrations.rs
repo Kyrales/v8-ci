@@ -47,7 +47,8 @@ use v8_ci::steps::make_cf::{
 fn archive_context(kind: RefKind, name: &str) -> CiContext {
     CiContext {
         provider: CiProvider::Gitflic,
-        project: ProjectIdentity::new("https://gitflic.ru", "company", "sppr").unwrap(),
+        project: ProjectIdentity::new("https://gitflic.ru", "company", "example-project")
+            .unwrap(),
         pipeline_id: "42".into(),
         pipeline_number: None,
         logical_job_name: None,
@@ -63,7 +64,7 @@ fn archive_context(kind: RefKind, name: &str) -> CiContext {
 fn direct_release_request(kind: RefKind, ref_name: &str, title: &str) -> ReleaseRequest {
     let context = archive_context(kind, ref_name);
     let cf_name = release_cf_name(&CfNamingContext {
-        project: "sppr".into(),
+        project: "example-project".into(),
         ref_kind: kind,
         ref_name: ref_name.into(),
     })
@@ -203,7 +204,7 @@ fn notification_fixture(state: StepState) -> NotificationState {
     context.actor = Some("karataev-oa".into());
     context.source = Some("push".into());
     NotificationState {
-        title: "СППР CI".into(),
+        title: "example-project CI".into(),
         locale: "ru-RU".into(),
         timezone: "Europe/Moscow".into(),
         context: Some(context),
@@ -256,12 +257,12 @@ fn notification_fixture(state: StepState) -> NotificationState {
         ],
         cf: Some(v8_ci::steps::make_cf::CfArtifact {
             metadata: ArtifactMetadata {
-                relative_path: "results/sppr_snap.cf".into(),
+                relative_path: "results/example-project_snap.cf".into(),
                 size: 83_466_240,
                 sha256: "a".repeat(64),
             },
             checksum: ArtifactMetadata {
-                relative_path: "results/sppr_snap.cf.sha256".into(),
+                relative_path: "results/example-project_snap.cf.sha256".into(),
                 size: 86,
                 sha256: "b".repeat(64),
             },
@@ -321,14 +322,14 @@ fn telegram_caption_truncation_preserves_mandatory_result_tail() {
 #[test]
 fn cf_names_and_checksums_follow_ci_context() {
     let naming = |ref_kind, ref_name: &str| CfNamingContext {
-        project: "sppr".into(),
+        project: "example-project".into(),
         ref_kind,
         ref_name: ref_name.into(),
     };
     let hash = "a4d451ec23463726f72c43d64c710968f6b602cd653b4de8adee1b556240a829";
     assert_eq!(
         release_cf_name(&naming(RefKind::Branch, "develop")).unwrap(),
-        "sppr_snap.cf"
+        "example-project_snap.cf"
     );
     for tag in ["1.1.5.1", "1_1_5_1", "v1.1.5.1", "v1_1_5_1"] {
         assert_eq!(
@@ -338,10 +339,10 @@ fn cf_names_and_checksums_follow_ci_context() {
     }
     assert!(release_cf_name(&naming(RefKind::Tag, "release-candidate")).is_err());
     assert_eq!(
-        cf_checksum_contents(hash, "sppr_snap.cf").unwrap(),
-        format!("{hash}  sppr_snap.cf\n").into_bytes()
+        cf_checksum_contents(hash, "example-project_snap.cf").unwrap(),
+        format!("{hash}  example-project_snap.cf\n").into_bytes()
     );
-    assert!(cf_checksum_contents("not-a-sha256", "sppr_snap.cf").is_err());
+    assert!(cf_checksum_contents("not-a-sha256", "example-project_snap.cf").is_err());
 }
 
 #[test]
@@ -361,15 +362,18 @@ fn local_make_cf_uses_resolved_naming_context() {
     unsafe { std::env::remove_var("CI_COMMIT_TAG") };
     let temp = tempdir().unwrap();
     let store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
-    let project = temp.path().join("sppr/config.yaml");
+    let project = temp.path().join("example-project/config.yaml");
     assert_eq!(
         release_cf_name(&resolve_cf_naming_context(&store, &project, None).unwrap()).unwrap(),
-        "sppr_snap.cf"
+        "example-project_snap.cf"
     );
     assert_eq!(
-        release_cf_name(&resolve_cf_naming_context(&store, &project, Some("Owner/SPPR")).unwrap())
-            .unwrap(),
-        "sppr_snap.cf"
+        release_cf_name(
+            &resolve_cf_naming_context(&store, &project, Some("Owner/example-project"))
+                .unwrap()
+        )
+        .unwrap(),
+        "example-project_snap.cf"
     );
 
     unsafe { std::env::set_var("CI_COMMIT_TAG", "v1_1_5_1") };
@@ -385,7 +389,7 @@ fn invalid_version_tag_fails_before_cf_build_or_filesystem_mutation() {
     let store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
     let before = fs::read_dir(store.root()).unwrap().count();
     let result = release_cf_name(&CfNamingContext {
-        project: "sppr".into(),
+        project: "example-project".into(),
         ref_kind: RefKind::Tag,
         ref_name: "release-candidate".into(),
     });
@@ -398,7 +402,7 @@ fn invalid_version_tag_fails_before_cf_build_or_filesystem_mutation() {
 #[test]
 fn notification_uses_contextual_cf_name() {
     let branch = render_notification(&notification_fixture(StepState::Succeeded));
-    assert!(branch.contains("CF: sppr_snap.cf"));
+    assert!(branch.contains("CF: example-project_snap.cf"));
     assert!(!branch.contains(".sha256\nРазмер"));
 
     let mut tag = notification_fixture(StepState::Succeeded);
@@ -417,23 +421,35 @@ fn publish_cf_registers_adjacent_checksum() {
     fs::create_dir_all(staged.parent().unwrap()).unwrap();
     fs::write(&staged, b"release").unwrap();
 
-    let artifact = publish_cf_artifacts(&mut store, &staged, "sppr_snap.cf").unwrap();
+    let artifact =
+        publish_cf_artifacts(&mut store, &staged, "example-project_snap.cf").unwrap();
 
-    assert_eq!(artifact.metadata.relative_path, "results/sppr_snap.cf");
+    assert_eq!(
+        artifact.metadata.relative_path,
+        "results/example-project_snap.cf"
+    );
     assert_eq!(
         artifact.checksum.relative_path,
-        "results/sppr_snap.cf.sha256"
+        "results/example-project_snap.cf.sha256"
     );
     assert_eq!(
-        fs::read_to_string(store.root().join("results/sppr_snap.cf.sha256")).unwrap(),
-        format!("{}  sppr_snap.cf\n", artifact.metadata.sha256)
+        fs::read_to_string(
+            store
+                .root()
+                .join("results/example-project_snap.cf.sha256")
+        )
+        .unwrap(),
+        format!(
+            "{}  example-project_snap.cf\n",
+            artifact.metadata.sha256
+        )
     );
     assert_eq!(
-        store.artifact_metadata("results/sppr_snap.cf"),
+        store.artifact_metadata("results/example-project_snap.cf"),
         Some(artifact.metadata.clone())
     );
     assert_eq!(
-        store.artifact_metadata("results/sppr_snap.cf.sha256"),
+        store.artifact_metadata("results/example-project_snap.cf.sha256"),
         Some(artifact.checksum.clone())
     );
 }
@@ -452,22 +468,33 @@ fn legacy_release_cf_is_adapted_to_the_current_contextual_pair() {
         )
         .unwrap();
 
-    let artifact = restore_cf_artifact(&mut store, "sppr_snap.cf")
+    let artifact = restore_cf_artifact(&mut store, "example-project_snap.cf")
         .unwrap()
         .unwrap();
 
-    assert_eq!(artifact.metadata.relative_path, "results/sppr_snap.cf");
     assert_eq!(
-        artifact.checksum.relative_path,
-        "results/sppr_snap.cf.sha256"
+        artifact.metadata.relative_path,
+        "results/example-project_snap.cf"
     );
     assert_eq!(
-        fs::read(store.root().join("results/sppr_snap.cf")).unwrap(),
+        artifact.checksum.relative_path,
+        "results/example-project_snap.cf.sha256"
+    );
+    assert_eq!(
+        fs::read(store.root().join("results/example-project_snap.cf")).unwrap(),
         b"legacy release"
     );
     assert_eq!(
-        fs::read_to_string(store.root().join("results/sppr_snap.cf.sha256")).unwrap(),
-        format!("{}  sppr_snap.cf\n", artifact.metadata.sha256)
+        fs::read_to_string(
+            store
+                .root()
+                .join("results/example-project_snap.cf.sha256")
+        )
+        .unwrap(),
+        format!(
+            "{}  example-project_snap.cf\n",
+            artifact.metadata.sha256
+        )
     );
 }
 
@@ -479,7 +506,7 @@ fn stale_checksum_cannot_be_hydrated_or_published() {
         let staged = store.root().join("staging/release.cf");
         fs::create_dir_all(staged.parent().unwrap()).unwrap();
         fs::write(&staged, b"release").unwrap();
-        publish_cf_artifacts(&mut store, &staged, "sppr_snap.cf").unwrap();
+        publish_cf_artifacts(&mut store, &staged, "example-project_snap.cf").unwrap();
         (temp, store)
     }
 
@@ -489,10 +516,10 @@ fn stale_checksum_cannot_be_hydrated_or_published() {
     store
         .publish_artifact(
             &replacement,
-            &ArtifactDestination::new("results/sppr_snap.cf").unwrap(),
+            &ArtifactDestination::new("results/example-project_snap.cf").unwrap(),
         )
         .unwrap();
-    assert!(validated_cf_artifact(&store, "sppr_snap.cf").is_err());
+    assert!(validated_cf_artifact(&store, "example-project_snap.cf").is_err());
 
     let temp = tempdir().unwrap();
     let mut missing = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
@@ -502,21 +529,25 @@ fn stale_checksum_cannot_be_hydrated_or_published() {
     missing
         .publish_artifact(
             &staged,
-            &ArtifactDestination::new("results/sppr_snap.cf").unwrap(),
+            &ArtifactDestination::new("results/example-project_snap.cf").unwrap(),
         )
         .unwrap();
-    assert!(validated_cf_artifact(&missing, "sppr_snap.cf").is_err());
+    assert!(validated_cf_artifact(&missing, "example-project_snap.cf").is_err());
 
     let (_temp, mut foreign) = store_with_pair();
     let staged = foreign.root().join("staging/foreign.sha256");
-    fs::write(&staged, format!("{}  sppr_snap.cf\n", "b".repeat(64))).unwrap();
+    fs::write(
+        &staged,
+        format!("{}  example-project_snap.cf\n", "b".repeat(64)),
+    )
+    .unwrap();
     foreign
         .publish_artifact(
             &staged,
-            &ArtifactDestination::new("results/sppr_snap.cf.sha256").unwrap(),
+            &ArtifactDestination::new("results/example-project_snap.cf.sha256").unwrap(),
         )
         .unwrap();
-    assert!(validated_cf_artifact(&foreign, "sppr_snap.cf").is_err());
+    assert!(validated_cf_artifact(&foreign, "example-project_snap.cf").is_err());
 }
 
 #[test]
@@ -1027,7 +1058,11 @@ fn release_artifact_requires_confined_path_name_size_and_hash() {
 
 #[tokio::test]
 async fn gitflic_uploads_cf_and_checksum_to_generic_registry_and_links_release() {
-    let request = direct_release_request(RefKind::Branch, "develop", "SPPR snapshot");
+    let request = direct_release_request(
+        RefKind::Branch,
+        "develop",
+        "example-project snapshot",
+    );
     let (endpoint, trace, server) = scripted_status_server(vec![
         (
             "400 Bad Request",
@@ -1082,17 +1117,20 @@ async fn gitflic_uploads_cf_and_checksum_to_generic_registry_and_links_release()
     assert!(trace[1].starts_with("GET /project/group/project/tag?size=100&page=0 "));
     assert!(trace[2].starts_with("POST /project/group/project/tag/create "));
     assert!(trace[4].starts_with(
-        "PUT /project/group/project/package/-/generic/project/0.74565.6785451/sppr_snap.cf "
+        "PUT /project/group/project/package/-/generic/project/0.74565.6785451/example-project_snap.cf "
     ));
     assert!(trace[5].starts_with(
-        "PUT /project/group/project/package/-/generic/project/0.74565.6785451/sppr_snap.cf.sha256 "
+        "PUT /project/group/project/package/-/generic/project/0.74565.6785451/example-project_snap.cf.sha256 "
     ));
     assert!(trace[4].ends_with("\r\n\r\nrelease"));
     assert!(trace[5].ends_with(String::from_utf8_lossy(&request.files[1].bytes).as_ref()));
     assert!(trace[3].starts_with("GET /project/group/project/release?size=100&page=0 "));
     assert!(trace[6].starts_with("POST /project/group/project/release "));
-    assert!(trace[6].contains("[sppr_snap.cf](https://registry.gitflic.test/"));
-    assert!(trace[6].contains("[sppr_snap.cf.sha256](https://registry.gitflic.test/"));
+    assert!(trace[6].contains("[example-project_snap.cf](https://registry.gitflic.test/"));
+    assert!(
+        trace[6]
+            .contains("[example-project_snap.cf.sha256](https://registry.gitflic.test/")
+    );
     assert!(
         trace
             .iter()
@@ -1170,7 +1208,7 @@ async fn gitflic_reconciles_lowercase_api_commit_for_uppercase_ci_sha() {
         "tagName": "snapshot-abcdef123456",
         "commitId": "abcdef1234567890",
         "preRelease": true,
-        "description": generic_description("snapshot", version, "sppr_snap.cf"),
+        "description": generic_description("snapshot", version, "example-project_snap.cf"),
         "attachmentFiles": []
     });
     let (endpoint, _, server) = scripted_status_server(vec![
@@ -1210,7 +1248,11 @@ async fn gitflic_reconciles_lowercase_api_commit_for_uppercase_ci_sha() {
 
 #[tokio::test]
 async fn gitflic_rejects_a_self_confirming_foreign_branch_pair() {
-    let mut request = direct_release_request(RefKind::Branch, "develop", "SPPR snapshot");
+    let mut request = direct_release_request(
+        RefKind::Branch,
+        "develop",
+        "example-project snapshot",
+    );
     let cf_hash = request.files[0].metadata.sha256.clone();
     let checksum = cf_checksum_contents(&cf_hash, "other_snap.cf").unwrap();
     request.files[0].metadata.relative_path = "results/other_snap.cf".into();
@@ -1470,7 +1512,7 @@ async fn gitflic_snapshot_retention_deletes_releases_and_stale_tags() {
         "tagName": "snapshot-abcdef123456",
         "commitId": "abcdef1234567890",
         "preRelease": true,
-        "description": generic_description("snapshot", version, "sppr_snap.cf"),
+        "description": generic_description("snapshot", version, "example-project_snap.cf"),
         "attachmentFiles": []
     });
     let old = |id: &str, created_at: &str| {
@@ -1689,7 +1731,7 @@ async fn failed_snapshot_tag_push_is_not_reported_as_deleted() {
         "tagName": "snapshot-0123456789ab",
         "commitId": "0123456789abcdef",
         "preRelease": true,
-        "description": generic_description("snapshot", "0.74565.6785451", "sppr_snap.cf"),
+        "description": generic_description("snapshot", "0.74565.6785451", "example-project_snap.cf"),
         "attachmentFiles": []
     });
     let tags = serde_json::json!({
@@ -1778,7 +1820,7 @@ async fn gitflic_snapshot_retention_deletes_only_the_exact_tag_in_a_bare_repo() 
         "tagName": "snapshot-0123456789ab",
         "commitId": "0123456789abcdef",
         "preRelease": true,
-        "description": generic_description("snapshot", "0.74565.6785451", "sppr_snap.cf"),
+        "description": generic_description("snapshot", "0.74565.6785451", "example-project_snap.cf"),
         "attachmentFiles": []
     });
     let tags = serde_json::json!({

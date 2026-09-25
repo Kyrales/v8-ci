@@ -15,14 +15,14 @@ prepare:
       args: [--quiet]
 allure:
   service_url: https://allure.example/api
-  project_id: sppr
+  project_id: example-project
   request_timeout: 30s
   locks:
     mode: local
     root: locks/allure
 gitflic:
   api_url: https://gitflic.example/api/v1
-  project: rt-vt/sppr
+  project: Kyrales/example-project
   token: ${GITFLIC_TOKEN}
   connect_timeout: 5s
   request_timeout: 30s

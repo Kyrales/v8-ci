@@ -22,7 +22,13 @@ const OPTIONAL_VA_OUTPUT_DIRECTORIES: &[(&[&str], &str)] = &[
         &["ОтчетCucumber", "КаталогВыгрузкиCucumberJson"],
         "cucumber",
     ),
-    (&["ОтчетСППР", "КаталогВыгрузкиСППР"], "sppr"),
+    (
+        &[
+            "ОтчетOtusJenkinsExampleEDT",
+            "КаталогВыгрузкиOtusJenkinsExampleEDT",
+        ],
+        "example-project",
+    ),
     (
         &["ИнструкцияHTML", "КаталогВыгрузкиИнструкцийHTML"],
         "instructions/html",
