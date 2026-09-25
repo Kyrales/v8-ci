@@ -13,6 +13,7 @@ pub struct ExecStep<'executor, 'context> {
     executor: &'executor ExecutorContext<'context>,
     project_root: PathBuf,
     redactions: RedactionSet,
+    log: Option<crate::process::ProcessLogContext>,
 }
 
 impl<'executor, 'context> ExecStep<'executor, 'context> {
@@ -25,7 +26,13 @@ impl<'executor, 'context> ExecStep<'executor, 'context> {
             executor,
             project_root,
             redactions,
+            log: None,
         }
+    }
+
+    pub fn with_log(mut self, log: crate::process::ProcessLogContext) -> Self {
+        self.log = Some(log);
+        self
     }
 
     pub fn confined_executable(
@@ -62,6 +69,11 @@ impl<'executor, 'context> ExecStep<'executor, 'context> {
                     timeout: spec.timeout.unwrap_or(std::time::Duration::from_secs(300)),
                     sensitivity: ProcessSensitivity::normal(self.redactions.clone()),
                     id: ExecutionId::new("exec", 0),
+                    log: self.log.clone().map(|mut log| {
+                        log.process_id = "exec".to_owned();
+                        log.command = format!("{} {}", spec.command.display(), spec.args.join(" "));
+                        log
+                    }),
                 },
                 cancellation,
             )

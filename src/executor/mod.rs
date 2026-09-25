@@ -77,6 +77,7 @@ pub struct ExecutorCommand {
     pub timeout: Duration,
     pub sensitivity: ProcessSensitivity,
     pub id: ExecutionId,
+    pub log: Option<crate::process::ProcessLogContext>,
 }
 
 pub enum ExecutorContext<'a> {
@@ -300,7 +301,25 @@ pub(crate) fn process_request(
         env,
         timeout,
         sensitivity,
+        log: None,
     }
+}
+
+pub(crate) fn actual_process_log(
+    mut log: Option<crate::process::ProcessLogContext>,
+    process_id: impl Into<String>,
+    executable: &Path,
+    args: &[OsString],
+) -> Option<crate::process::ProcessLogContext> {
+    if let Some(context) = &mut log {
+        context.process_id = process_id.into();
+        context.command = std::iter::once(executable.as_os_str())
+            .chain(args.iter().map(OsString::as_os_str))
+            .map(|part| part.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
+    log
 }
 
 pub(crate) fn filtered_env(

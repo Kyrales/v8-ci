@@ -12,9 +12,10 @@ use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 use v8_ci::config::{RedactionSet, SecretString};
 use v8_ci::process::{
-    ProcessError, ProcessOutput, ProcessPort, ProcessRequest, ProcessSensitivity, ProcessStatus,
-    SystemProcessPort,
+    ProcessError, ProcessLogContext, ProcessOutput, ProcessPort, ProcessRequest,
+    ProcessSensitivity, ProcessStatus, SystemProcessPort,
 };
+use v8_ci::stage_log::StageLogWriter;
 
 const HELPER_MODE: &str = "V8_CI_PROCESS_HELPER";
 const HELPER_ARGS: &str = "V8_CI_PROCESS_HELPER_ARGS";
@@ -38,6 +39,10 @@ fn main() {
         split_and_overlapping_secrets_are_redacted_on_both_streams().await;
         truncated_secret_prefix_is_never_returned().await;
         large_output_is_bounded_without_pipe_deadlock().await;
+        large_output_is_complete_in_the_stage_log().await;
+        timeout_drains_output_into_the_stage_log().await;
+        cancellation_drains_output_into_the_stage_log().await;
+        command_context_secret_is_redacted_in_both_streams().await;
         timeout_terminates_owned_process_tree().await;
         cancellation_terminates_owned_process_tree().await;
         dropping_run_future_terminates_owned_process_tree().await;
@@ -46,7 +51,7 @@ fn main() {
         sensitive_diagnostics_hide_arguments_and_environment().await;
         trusted_windows_environment_overrides_request_values().await;
         object_safe_port_works_behind_arc().await;
-        eprintln!("process integration scenarios: 12 passed");
+        eprintln!("process integration scenarios: 16 passed");
     });
 }
 
@@ -68,10 +73,19 @@ fn helper(mode: &str) {
             write_split(io::stderr(), b"prefix token-", b"secret token suffix\n");
         }
         "large" => {
+            println!("stdout-first-marker");
+            eprintln!("stderr-first-marker");
             let stdout = std::thread::spawn(|| write_repeated(io::stdout(), b'o'));
             let stderr = std::thread::spawn(|| write_repeated(io::stderr(), b'e'));
             stdout.join().expect("stdout writer must finish");
             stderr.join().expect("stderr writer must finish");
+            println!("stdout-last-marker");
+            eprintln!("stderr-last-marker");
+        }
+        "hang-output" => {
+            println!("before-timeout-marker");
+            io::stdout().flush().unwrap();
+            std::thread::sleep(Duration::from_secs(60));
         }
         "truncated-secret" => {
             let fill = vec![b'x'; SystemProcessPort::OUTPUT_LIMIT - "token-".len()];
@@ -136,6 +150,7 @@ fn helper_request(mode: &str, cwd: &Path) -> ProcessRequest {
         env,
         timeout: Duration::from_secs(5),
         sensitivity: ProcessSensitivity::normal(RedactionSet::default()),
+        log: None,
     }
 }
 
@@ -203,6 +218,116 @@ async fn large_output_is_bounded_without_pipe_deadlock() {
     assert!(output.stderr.truncated);
     assert_eq!(output.stdout.text.len(), SystemProcessPort::OUTPUT_LIMIT);
     assert_eq!(output.stderr.text.len(), SystemProcessPort::OUTPUT_LIMIT);
+}
+
+async fn large_output_is_complete_in_the_stage_log() {
+    let temp = TempDir::new().expect("temp directory must exist");
+    let path = temp.path().join("large.log");
+    let writer = StageLogWriter::open(path.clone(), RedactionSet::default())
+        .await
+        .unwrap();
+    let mut request = helper_request("large", temp.path());
+    request.log = Some(ProcessLogContext {
+        stage_id: "test.stage".to_owned(),
+        process_id: "large-helper".to_owned(),
+        command: "process-helper large".to_owned(),
+        stage: writer.handle(),
+        redactions: RedactionSet::default(),
+    });
+    let output = SystemProcessPort::new()
+        .run(request, CancellationToken::new())
+        .await
+        .expect("large helper must terminate");
+    writer.finish("succeeded").await.unwrap();
+    let log = fs::read_to_string(path).unwrap();
+    assert!(output.stdout.truncated && output.stderr.truncated);
+    assert!(log.contains("stdout-first-marker"));
+    assert!(log.contains("stdout-last-marker"));
+    assert!(log.contains("stderr-first-marker"));
+    assert!(log.contains("stderr-last-marker"));
+    assert!(log.len() > 2 * SystemProcessPort::OUTPUT_LIMIT);
+}
+
+async fn timeout_drains_output_into_the_stage_log() {
+    let temp = TempDir::new().expect("temp directory must exist");
+    let path = temp.path().join("timeout.log");
+    let writer = StageLogWriter::open(path.clone(), RedactionSet::default())
+        .await
+        .unwrap();
+    let mut request = helper_request("hang-output", temp.path());
+    request.timeout = Duration::from_millis(150);
+    request.log = Some(ProcessLogContext {
+        stage_id: "test.stage".to_owned(),
+        process_id: "timeout-helper".to_owned(),
+        command: "process-helper hang-output".to_owned(),
+        stage: writer.handle(),
+        redactions: RedactionSet::default(),
+    });
+    let result = SystemProcessPort::new()
+        .run(request, CancellationToken::new())
+        .await;
+    assert!(matches!(result, Err(ProcessError::Timeout)));
+    writer.finish("failed").await.unwrap();
+    let log = fs::read_to_string(path).unwrap();
+    assert!(log.contains("before-timeout-marker"));
+    assert!(log.contains("таймаут"));
+}
+
+async fn cancellation_drains_output_into_the_stage_log() {
+    let temp = TempDir::new().expect("temp directory must exist");
+    let path = temp.path().join("cancel.log");
+    let writer = StageLogWriter::open(path.clone(), RedactionSet::default())
+        .await
+        .unwrap();
+    let mut request = helper_request("hang-output", temp.path());
+    request.log = Some(ProcessLogContext {
+        stage_id: "test.stage".to_owned(),
+        process_id: "cancel-helper".to_owned(),
+        command: "process-helper hang-output".to_owned(),
+        stage: writer.handle(),
+        redactions: RedactionSet::default(),
+    });
+    let cancellation = CancellationToken::new();
+    let child_cancellation = cancellation.clone();
+    let running = tokio::spawn(async move {
+        SystemProcessPort::new()
+            .run(request, child_cancellation)
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    cancellation.cancel();
+    assert!(matches!(
+        running.await.unwrap(),
+        Err(ProcessError::Cancelled)
+    ));
+    writer.finish("cancelled").await.unwrap();
+    let log = fs::read_to_string(path).unwrap();
+    assert!(log.contains("before-timeout-marker"));
+    assert!(log.contains("результат=отменено"));
+}
+
+async fn command_context_secret_is_redacted_in_both_streams() {
+    let temp = TempDir::new().expect("temp directory must exist");
+    let path = temp.path().join("secret.log");
+    let writer = StageLogWriter::open(path.clone(), RedactionSet::default())
+        .await
+        .unwrap();
+    let mut request = helper_request("redact", temp.path());
+    request.log = Some(ProcessLogContext {
+        stage_id: "test.stage".to_owned(),
+        process_id: "secret-helper".to_owned(),
+        command: "process-helper redact token-secret".to_owned(),
+        stage: writer.handle(),
+        redactions: RedactionSet::from_secrets([SecretString::new("token-secret")]),
+    });
+    SystemProcessPort::new()
+        .run(request, CancellationToken::new())
+        .await
+        .unwrap();
+    writer.finish("succeeded").await.unwrap();
+    let log = fs::read_to_string(path).unwrap();
+    assert!(!log.contains("token-secret"));
+    assert!(log.matches("[REDACTED]").count() >= 3);
 }
 
 async fn truncated_secret_prefix_is_never_returned() {

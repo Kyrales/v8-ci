@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 use chrono::TimeZone;
+use reqwest::StatusCode;
 use sha2::{Digest, Sha256};
 use std::ffi::OsString;
 use std::fs;
@@ -26,9 +27,10 @@ use v8_ci::integrations::telegram::{
     format_duration_ru, format_mib_ru, format_time, render_notification, truncate_caption,
 };
 use v8_ci::integrations::{
-    EmailableReport, EmailableUnavailableReason, NotificationOutcome, NotificationRequest,
-    NotificationState, NotificationStep, Notifier, ReleaseFile, ReleasePublication,
-    ReleasePublisher, ReleaseRequest, ReportPublication, ReportPublisher, ReportRequest,
+    EmailableReport, EmailableUnavailableReason, IntegrationError, NotificationOutcome,
+    NotificationRequest, NotificationState, NotificationStep, Notifier, ReleaseFile,
+    ReleasePublication, ReleasePublisher, ReleaseRequest, ReportPublication, ReportPublisher,
+    ReportRequest,
 };
 use v8_ci::metrics::{MetricsDocument, PersistedStepMetric};
 use v8_ci::process::{ProcessError, ProcessOutput, ProcessPort, ProcessRequest};
@@ -180,6 +182,7 @@ async fn invoke_askpass(
                 env: request.env.clone(),
                 timeout: Duration::from_secs(2),
                 sensitivity: ProcessSensitivity::normal(RedactionSet::default()),
+                log: None,
             },
             CancellationToken::new(),
         )
@@ -2052,6 +2055,7 @@ async fn telegram_live_sends_html_and_diagnostics_as_media_group() {
                 state: None,
                 report_html: Some(html),
                 diagnostics_archive: Some(archive),
+                diagnostics_archives: Vec::new(),
             },
             PublishMode::Live,
             CancellationToken::new(),
@@ -2066,6 +2070,61 @@ async fn telegram_live_sends_html_and_diagnostics_as_media_group() {
     for field in ["chat_id", "media", "html", "zip"] {
         assert!(request.contains(&format!("name=\"{field}\"")));
     }
+}
+
+#[tokio::test]
+async fn telegram_splits_more_than_ten_documents_into_batches() {
+    let workspace = tempdir().unwrap();
+    let mut archives = Vec::new();
+    for index in 0..11 {
+        let path = workspace
+            .path()
+            .join(format!("diagnostics.part-{index:02}.zip"));
+        fs::write(&path, format!("zip-{index}")).unwrap();
+        archives.push(path);
+    }
+    let (endpoint, trace, server) = scripted_server(vec![
+        Some(b"{\"ok\":true}".to_vec()),
+        Some(b"{\"ok\":true}".to_vec()),
+    ]);
+    let notifier = TelegramNotifier::for_local_test(
+        endpoint,
+        "chat".into(),
+        "token".into(),
+        RedactionSet::default(),
+        Duration::from_secs(1),
+        1024,
+    )
+    .unwrap();
+    let outcome = notifier
+        .notify(
+            NotificationRequest {
+                summary: "summary".into(),
+                state: None,
+                report_html: None,
+                diagnostics_archive: None,
+                diagnostics_archives: archives,
+            },
+            PublishMode::Live,
+            CancellationToken::new(),
+            Instant::now() + Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome, NotificationOutcome::Sent);
+    server.join().unwrap();
+    let requests = trace.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.starts_with("POST /bottoken/sendDocument"))
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.starts_with("POST /bottoken/sendMediaGroup"))
+    );
 }
 
 #[tokio::test]
@@ -2092,6 +2151,7 @@ async fn telegram_media_caption_respects_the_api_limit() {
                 state: None,
                 report_html: Some(html),
                 diagnostics_archive: None,
+                diagnostics_archives: Vec::new(),
             },
             PublishMode::Live,
             CancellationToken::new(),
@@ -2128,6 +2188,7 @@ async fn telegram_live_sends_single_html_as_document() {
                 state: None,
                 report_html: Some(html),
                 diagnostics_archive: None,
+                diagnostics_archives: Vec::new(),
             },
             PublishMode::Live,
             CancellationToken::new(),
@@ -2162,6 +2223,7 @@ async fn telegram_live_sends_diagnostics_only_as_zip_document() {
                 state: None,
                 report_html: None,
                 diagnostics_archive: Some(archive),
+                diagnostics_archives: Vec::new(),
             },
             PublishMode::Live,
             CancellationToken::new(),
@@ -2194,6 +2256,7 @@ async fn telegram_dry_run_redacts_and_ok_false_is_a_typed_best_effort_outcome() 
         state: None,
         report_html: None,
         diagnostics_archive: None,
+        diagnostics_archives: Vec::new(),
     };
     let outcome = dry
         .notify(
@@ -2245,6 +2308,50 @@ async fn telegram_dry_run_redacts_and_ok_false_is_a_typed_best_effort_outcome() 
 }
 
 #[tokio::test]
+async fn telegram_server_error_remains_an_ambiguous_delivery_error() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = read_http_request(&mut stream);
+        write!(
+            stream,
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        )
+        .unwrap();
+    });
+    let notifier = TelegramNotifier::for_local_test(
+        endpoint,
+        "chat".into(),
+        "token".into(),
+        RedactionSet::default(),
+        Duration::from_secs(1),
+        1024,
+    )
+    .unwrap();
+    let error = notifier
+        .notify(
+            NotificationRequest {
+                summary: "summary".into(),
+                state: None,
+                report_html: None,
+                diagnostics_archive: None,
+                diagnostics_archives: Vec::new(),
+            },
+            PublishMode::Live,
+            CancellationToken::new(),
+            Instant::now() + Duration::from_secs(2),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        IntegrationError::Remote(StatusCode::INTERNAL_SERVER_ERROR)
+    ));
+    server.join().unwrap();
+}
+
+#[tokio::test]
 async fn hanging_http_notification_honors_one_absolute_deadline() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
@@ -2268,6 +2375,7 @@ async fn hanging_http_notification_honors_one_absolute_deadline() {
                 state: None,
                 report_html: None,
                 diagnostics_archive: None,
+                diagnostics_archives: Vec::new(),
             },
             PublishMode::Live,
             CancellationToken::new(),
@@ -2317,6 +2425,7 @@ async fn cancelled_http_notification_sends_nothing_and_oversize_is_typed() {
         state: None,
         report_html: None,
         diagnostics_archive: None,
+        diagnostics_archives: Vec::new(),
     };
     assert_eq!(
         notifier
@@ -2338,6 +2447,7 @@ async fn cancelled_http_notification_sends_nothing_and_oversize_is_typed() {
         state: None,
         report_html: None,
         diagnostics_archive: Some(archive),
+        diagnostics_archives: Vec::new(),
     };
     assert_eq!(
         notifier

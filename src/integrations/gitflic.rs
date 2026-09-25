@@ -5,8 +5,8 @@ use super::{
 use crate::ci_context::RefKind;
 use crate::config::{PublishMode, RedactionSet, SecretString};
 use crate::process::{
-    ProcessPort, ProcessRequest, ProcessSensitivity, ProcessStatus, SystemProcessPort,
-    resolve_executable,
+    ProcessLogContext, ProcessPort, ProcessRequest, ProcessSensitivity, ProcessStatus,
+    SystemProcessPort, resolve_executable,
 };
 use crate::run_store::ArtifactMetadata;
 use async_trait::async_trait;
@@ -34,6 +34,7 @@ pub struct GitFlicPublisher {
     snapshot_retention: Option<usize>,
     process: Arc<dyn ProcessPort>,
     allow_file_transport: bool,
+    log: Option<ProcessLogContext>,
 }
 
 impl GitFlicPublisher {
@@ -103,6 +104,7 @@ impl GitFlicPublisher {
             snapshot_retention: None,
             process: Arc::new(SystemProcessPort::new()),
             allow_file_transport,
+            log: None,
         })
     }
 
@@ -113,6 +115,11 @@ impl GitFlicPublisher {
 
     pub fn with_registry_token(mut self, token: String) -> Self {
         self.registry_token = token;
+        self
+    }
+
+    pub fn with_log(mut self, log: ProcessLogContext) -> Self {
+        self.log = Some(log);
         self
     }
 
@@ -501,6 +508,7 @@ impl GitFlicPublisher {
             &stale_tags,
             cancellation,
             deadline,
+            self.log.clone(),
         )
         .await?;
         Ok(outcome)
@@ -862,6 +870,7 @@ async fn delete_snapshot_tags(
     tags: &[String],
     cancellation: CancellationToken,
     deadline: Instant,
+    log: Option<ProcessLogContext>,
 ) -> Result<Vec<String>, IntegrationError> {
     if tags.iter().any(|tag| !automatic_snapshot_tag(tag)) {
         return Err(IntegrationError::InvalidResponse(
@@ -914,6 +923,7 @@ async fn delete_snapshot_tags(
                     env,
                     timeout,
                     sensitivity: ProcessSensitivity::sensitive(redactions.clone()),
+                    log: log.clone(),
                 },
                 cancellation.clone(),
             )

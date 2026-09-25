@@ -9,13 +9,18 @@ pub use effective::{
 };
 
 use crate::config::RedactionSet;
+use crate::domain::StepId;
 use crate::executor::{ExecutionId, ExecutorCommand, ExecutorContext, ExecutorError};
 use crate::process::{ProcessError, ProcessSensitivity};
 use crate::run_store::{ArtifactDestination, RunStore, RunStoreError};
+use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+use cap_std::fs::{Dir, OpenOptions as CapOpenOptions};
 use serde::Serialize;
+use sha2::Digest;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use thiserror::Error;
@@ -62,6 +67,7 @@ pub struct RunnerClient<'executor, 'context, 'store> {
     redactions: RedactionSet,
     timeout: Duration,
     test_summary: Option<TestSummary>,
+    log: Option<crate::process::ProcessLogContext>,
 }
 
 impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
@@ -76,6 +82,7 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
             redactions,
             timeout: Duration::from_secs(300),
             test_summary: None,
+            log: None,
         }
     }
 
@@ -85,6 +92,16 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    pub fn with_log(mut self, log: crate::process::ProcessLogContext) -> Self {
+        self.log = Some(log);
+        self
+    }
+
+    pub fn with_optional_log(mut self, log: Option<crate::process::ProcessLogContext>) -> Self {
+        self.log = log;
         self
     }
 
@@ -249,15 +266,22 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
                 ExecutorCommand {
                     executable,
                     args,
-                    cwd,
+                    cwd: cwd.clone(),
                     env: BTreeMap::new(),
                     timeout: self.timeout,
                     sensitivity: ProcessSensitivity::normal(self.redactions.clone()),
                     id: execution_id,
+                    log: self.log.clone().map(|mut log| {
+                        log.process_id = format!("v8-runner:{step}");
+                        log.command = diagnostic_argv.join(" ");
+                        log
+                    }),
                 },
                 cancellation,
             )
             .await;
+
+        self.import_external_logs(&diagnostic_step, &cwd).await?;
 
         match result {
             Ok(output) => {
@@ -362,6 +386,248 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
         }
     }
 
+    async fn import_external_logs(
+        &mut self,
+        operation: &str,
+        directory: &Path,
+    ) -> Result<(), RunnerClientError> {
+        let Some(log_context) = self.log.clone() else {
+            return Ok(());
+        };
+        let log = log_context.stage;
+        let stage = StepId::new(log_context.stage_id);
+        let operation_root = directory.parent().unwrap_or(directory);
+        let operation_dir = match self.store.open_managed_dir(operation_root) {
+            Ok(dir) => dir,
+            Err(error) => {
+                log.message(
+                    "ЛОГ-ФАЙЛ",
+                    format!("{operation}: каталог логов недоступен: {error}"),
+                )
+                .await
+                .map_err(|error| RunnerClientError::ExternalLog(error.to_string()))?;
+                return Ok(());
+            }
+        };
+        let mut sources = ["runner.log", "enterprise.out.log", "enterprise.err.log"]
+            .into_iter()
+            .map(|name| (name.to_owned(), directory.join(name)))
+            .collect::<Vec<_>>();
+        sources.extend([
+            (
+                "logs/mcp/actions.log".to_owned(),
+                operation_root.join("logs/mcp/actions.log"),
+            ),
+            (
+                "edt/.metadata/.log".to_owned(),
+                operation_root.join("edt-build-workspace/.metadata/.log"),
+            ),
+            (
+                "edt/.metadata/.bak_0.log".to_owned(),
+                operation_root.join("edt-build-workspace/.metadata/.bak_0.log"),
+            ),
+            (
+                "edt/.metadata/1cedtcli.log".to_owned(),
+                operation_root.join("edt-build-workspace/.metadata/1cedtcli.log"),
+            ),
+            (
+                "edt/.metadata/1cedtcli-shutdown-hook.log".to_owned(),
+                operation_root.join("edt-build-workspace/.metadata/1cedtcli-shutdown-hook.log"),
+            ),
+        ]);
+        if validate_external_log_chain(operation_root, Path::new("logs/platform")).is_ok()
+            && let Ok(platform_dir) = operation_dir.open_dir("logs/platform")
+            && let Ok(entries) = platform_dir.entries()
+        {
+            let mut entries = entries.filter_map(Result::ok).collect::<Vec<_>>();
+            entries.sort_by_key(|entry| entry.file_name());
+            for entry in entries {
+                let name = entry.file_name();
+                if Path::new(&name)
+                    .extension()
+                    .and_then(|value| value.to_str())
+                    == Some("log")
+                {
+                    sources.push((
+                        format!("logs/platform/{}", name.to_string_lossy()),
+                        operation_root.join("logs/platform").join(name),
+                    ));
+                }
+            }
+        }
+        for (name, path) in sources {
+            let relative = match path.strip_prefix(operation_root) {
+                Ok(relative) => relative,
+                Err(_) => continue,
+            };
+            if let Err(error) = validate_external_log_chain(operation_root, relative) {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    continue;
+                }
+                log.message(
+                    "ЛОГ-ФАЙЛ",
+                    format!("{operation}: отклонён небезопасный {name}: {error}"),
+                )
+                .await
+                .map_err(|error| RunnerClientError::ExternalLog(error.to_string()))?;
+                continue;
+            }
+            let mut file = match open_external_log_nofollow(&operation_dir, relative) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    log.message(
+                        "ЛОГ-ФАЙЛ",
+                        format!("{operation}: ошибка открытия {name}: {error}"),
+                    )
+                    .await
+                    .map_err(|error| RunnerClientError::ExternalLog(error.to_string()))?;
+                    continue;
+                }
+            };
+            let length = file.metadata().map_err(RunnerClientError::Io)?.len();
+            if length == 0 {
+                continue;
+            }
+            let mut hasher = sha2::Sha256::new();
+            // This buffer lives across `.await` points below and therefore becomes
+            // part of the async future. Heap allocation keeps the composed pipeline
+            // future small enough for the default Windows main-thread stack.
+            let mut buffer = vec![0_u8; 64 * 1024];
+            let mut binary = false;
+            let mut remaining = length;
+            while remaining > 0 {
+                let limit = usize::try_from(remaining.min(buffer.len() as u64)).unwrap();
+                let count = file
+                    .read(&mut buffer[..limit])
+                    .map_err(RunnerClientError::Io)?;
+                if count == 0 {
+                    return Err(RunnerClientError::ExternalLog(format!(
+                        "{name} изменился во время чтения снимка"
+                    )));
+                }
+                remaining -= count as u64;
+                if buffer[..count].contains(&0) {
+                    log.message(
+                        "ЛОГ-ФАЙЛ",
+                        format!("{operation}: пропущен нетекстовый {name}"),
+                    )
+                    .await
+                    .map_err(|error| RunnerClientError::ExternalLog(error.to_string()))?;
+                    binary = true;
+                    break;
+                }
+                hasher.update(&buffer[..count]);
+            }
+            if binary {
+                continue;
+            }
+            let hash = format!("{:x}", hasher.finalize());
+            let identity = format!(
+                "{operation}:{:x}:{name}:{hash}",
+                sha2::Sha256::digest(path.to_string_lossy().as_bytes())
+            );
+            let offset = self.store.external_log_import_offset(&identity).min(length);
+            if offset == length {
+                continue;
+            }
+            file.seek(SeekFrom::Start(offset))
+                .map_err(RunnerClientError::Io)?;
+            log.flush()
+                .await
+                .map_err(|error| RunnerClientError::ExternalLog(error.to_string()))?;
+            self.store
+                .prepare_external_log_import(&stage, identity.clone(), length)?;
+            let imported = async {
+                let time_zone = if name.starts_with("logs/mcp/") || name.starts_with("edt/") {
+                    "; время записей=UTC"
+                } else {
+                    ""
+                };
+                log.message(
+                    "ЛОГ-ФАЙЛ",
+                    format!(
+                        "Начало: {name}; операция={operation}; размер={}{time_zone}",
+                        format_log_size(length)
+                    ),
+                )
+                .await
+                .map_err(|error| RunnerClientError::ExternalLog(error.to_string()))?;
+                let is_small_platform_log =
+                    name.starts_with("logs/platform/") && length <= 1024 * 1024;
+                if is_small_platform_log {
+                    let expected = length - offset;
+                    let mut bytes = Vec::with_capacity(expected as usize);
+                    (&mut file)
+                        .take(expected)
+                        .read_to_end(&mut bytes)
+                        .map_err(RunnerClientError::Io)?;
+                    if bytes.len() as u64 != expected {
+                        return Err(RunnerClientError::ExternalLog(format!(
+                            "{name} изменился во время импорта снимка"
+                        )));
+                    }
+                    log.log_file_content(&without_empty_stream_sections(&bytes))
+                        .await
+                        .map_err(|error| RunnerClientError::ExternalLog(error.to_string()))?;
+                } else {
+                    let mut remaining = length - offset;
+                    while remaining > 0 {
+                        let limit = usize::try_from(remaining.min(buffer.len() as u64)).unwrap();
+                        let count = file
+                            .read(&mut buffer[..limit])
+                            .map_err(RunnerClientError::Io)?;
+                        if count == 0 {
+                            return Err(RunnerClientError::ExternalLog(format!(
+                                "{name} изменился во время импорта снимка"
+                            )));
+                        }
+                        remaining -= count as u64;
+                        log.log_file_content(&buffer[..count])
+                            .await
+                            .map_err(|error| RunnerClientError::ExternalLog(error.to_string()))?;
+                    }
+                }
+                let mut verification = open_external_log_nofollow(&operation_dir, relative)
+                    .map_err(RunnerClientError::Io)?;
+                let mut verification_hasher = sha2::Sha256::new();
+                let mut remaining = length;
+                while remaining > 0 {
+                    let limit = usize::try_from(remaining.min(buffer.len() as u64)).unwrap();
+                    let count = verification
+                        .read(&mut buffer[..limit])
+                        .map_err(RunnerClientError::Io)?;
+                    if count == 0 {
+                        return Err(RunnerClientError::ExternalLog(format!(
+                            "{name} изменился до проверки импортированного снимка"
+                        )));
+                    }
+                    remaining -= count as u64;
+                    verification_hasher.update(&buffer[..count]);
+                }
+                if format!("{:x}", verification_hasher.finalize()) != hash {
+                    return Err(RunnerClientError::ExternalLog(format!(
+                        "{name} изменился во время импорта; диапазон не подтверждён"
+                    )));
+                }
+                log.message("ЛОГ-ФАЙЛ", format!("Конец: {name}"))
+                    .await
+                    .map_err(|error| RunnerClientError::ExternalLog(error.to_string()))?;
+                log.flush()
+                    .await
+                    .map_err(|error| RunnerClientError::ExternalLog(error.to_string()))
+            }
+            .await;
+            if let Err(error) = imported {
+                let _ = log.flush().await;
+                self.store.abort_external_log_import(&identity)?;
+                return Err(error);
+            }
+            self.store.commit_external_log_import(&identity)?;
+        }
+        Ok(())
+    }
+
     fn publish_effective_connection(
         &mut self,
         step: &str,
@@ -429,6 +695,44 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
     }
 }
 
+fn format_log_size(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * KIB;
+    if bytes < KIB {
+        return format!("{bytes} байт");
+    }
+    let (value, unit) = if bytes < MIB {
+        (bytes as f64 / KIB as f64, "КиБ")
+    } else {
+        (bytes as f64 / MIB as f64, "МиБ")
+    };
+    format!("{value:.1} {unit}").replace('.', ",")
+}
+
+fn without_empty_stream_sections(bytes: &[u8]) -> Vec<u8> {
+    let lines = bytes
+        .split_inclusive(|byte| *byte == b'\n')
+        .collect::<Vec<_>>();
+    let mut result = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < lines.len() {
+        let line = lines[index];
+        let label = line.strip_suffix(b"\n").unwrap_or(line);
+        let label = label.strip_suffix(b"\r").unwrap_or(label);
+        let is_stream = matches!(label, b"stdout:" | b"stderr:");
+        let next_is_blank = lines
+            .get(index + 1)
+            .is_none_or(|next| next.iter().all(|byte| byte.is_ascii_whitespace()));
+        if is_stream && next_is_blank {
+            index += 2;
+            continue;
+        }
+        result.extend_from_slice(line);
+        index += 1;
+    }
+    result
+}
+
 impl RunnerCommand {
     fn argv(self) -> &'static [&'static str] {
         match self {
@@ -459,6 +763,70 @@ struct RunnerIdentityDiagnostic {
     version: String,
 }
 
+fn validate_external_log_chain(root: &Path, relative: &Path) -> std::io::Result<()> {
+    if relative.is_absolute()
+        || relative
+            .components()
+            .any(|component| !matches!(component, std::path::Component::Normal(_)))
+    {
+        return Err(std::io::Error::other("unsafe relative log path"));
+    }
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        current.push(component.as_os_str());
+        let metadata = fs::symlink_metadata(&current)?;
+        if metadata.file_type().is_symlink() || external_windows_reparse(&metadata) {
+            return Err(std::io::Error::other("linked log path is rejected"));
+        }
+    }
+    Ok(())
+}
+
+fn open_external_log_nofollow(dir: &Dir, path: &Path) -> std::io::Result<fs::File> {
+    let mut options = CapOpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    let file = dir.open_with(path, &options)?.into_std();
+    if !file.metadata()?.is_file() || external_file_has_multiple_links(&file)? {
+        return Err(std::io::Error::other("external log is not a regular file"));
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn external_file_has_multiple_links(file: &fs::File) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(file.metadata()?.nlink() > 1)
+}
+
+#[cfg(windows)]
+fn external_file_has_multiple_links(file: &fs::File) -> std::io::Result<bool> {
+    use std::mem::zeroed;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let mut information: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
+    let success =
+        unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut information) };
+    if success == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(information.nNumberOfLinks > 1)
+}
+
+#[cfg(not(windows))]
+fn external_windows_reparse(_metadata: &fs::Metadata) -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn external_windows_reparse(metadata: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
 #[derive(Debug, Error)]
 pub enum RunnerClientError {
     #[error(transparent)]
@@ -471,8 +839,23 @@ pub enum RunnerClientError {
     InvalidEffectiveConfig,
     #[error("runner diagnostic I/O failed: {0}")]
     Io(std::io::Error),
+    #[error("external log import failed: {0}")]
+    ExternalLog(String),
     #[error("effective config YAML failed: {0}")]
     Yaml(#[from] serde_yaml::Error),
     #[error("runner result serialization failed: {0}")]
     Json(#[from] serde_json::Error),
+}
+
+#[cfg(test)]
+mod readability_tests {
+    #[test]
+    fn platform_log_hides_only_empty_stdout_and_stderr_sections() {
+        let input = b"action: edt_export\nstdout:\n\nstderr:\n\nexit-code: 0\nstdout:\nreal output\nstderr:\nreal error\n";
+
+        assert_eq!(
+            super::without_empty_stream_sections(input),
+            b"action: edt_export\nexit-code: 0\nstdout:\nreal output\nstderr:\nreal error\n"
+        );
+    }
 }

@@ -4,8 +4,8 @@ mod system;
 use std::path::{Path, PathBuf};
 
 pub use port::{
-    CapturedOutput, ProcessError, ProcessOutput, ProcessPort, ProcessRequest, ProcessSensitivity,
-    ProcessStatus, ProcessStream,
+    CapturedOutput, ProcessError, ProcessLogContext, ProcessOutput, ProcessPort, ProcessRequest,
+    ProcessSensitivity, ProcessStatus, ProcessStream,
 };
 pub use system::SystemProcessPort;
 
