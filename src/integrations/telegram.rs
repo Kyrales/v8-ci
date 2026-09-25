@@ -11,9 +11,11 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::time::Instant;
+use tokio_util::io::ReaderStream;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+#[derive(Clone)]
 pub struct TelegramNotifier {
     client: BoundedHttpClient,
     chat_id: String,
@@ -57,6 +59,53 @@ impl TelegramNotifier {
             max_archive_bytes,
         })
     }
+
+    async fn send_form(
+        &self,
+        method: &str,
+        form: reqwest::multipart::Form,
+        cancellation: CancellationToken,
+        deadline: Instant,
+    ) -> Result<NotificationOutcome, IntegrationError> {
+        let path = format!("bot{}/{}", encode(&self.token), method);
+        let response = self
+            .client
+            .request_multipart(Method::POST, &path, form, cancellation, deadline)
+            .await;
+        let (status, body) = match response {
+            Err(IntegrationError::Cancelled) => return Ok(NotificationOutcome::Cancelled),
+            Err(IntegrationError::Deadline) => return Ok(NotificationOutcome::Deadline),
+            other => other?,
+        };
+        if !status.is_success() {
+            // A 5xx response can be emitted after Telegram accepted the upload;
+            // keep it ambiguous so durable delivery recovery does not resend it
+            // as a definitely rejected batch.
+            if status.is_server_error() {
+                return Err(IntegrationError::Remote(status));
+            }
+            let description = serde_json::from_slice::<TelegramResponse>(&body)
+                .ok()
+                .and_then(|response| response.description)
+                .unwrap_or_else(|| format!("Telegram rejected request with HTTP {status}"));
+            return Ok(NotificationOutcome::Rejected {
+                description: self.redactions.redact(&description),
+            });
+        }
+        let response: TelegramResponse = serde_json::from_slice(&body)?;
+        if response.ok {
+            Ok(NotificationOutcome::Sent)
+        } else {
+            Ok(NotificationOutcome::Rejected {
+                description: self.redactions.redact(
+                    response
+                        .description
+                        .as_deref()
+                        .unwrap_or("telegram rejected request"),
+                ),
+            })
+        }
+    }
 }
 
 #[async_trait]
@@ -78,18 +127,32 @@ impl Notifier for TelegramNotifier {
             .unwrap_or(request.summary);
         let summary = self.redactions.redact(&rendered);
         let caption = truncate_caption(&summary, 1024);
-        let html = match request.report_html.as_deref() {
-            Some(path) => Some(bounded_diagnostics_archive(path, self.max_archive_bytes)?),
+        let html = match request.report_html {
+            Some(path) => {
+                validate_bounded_file(&path, self.max_archive_bytes)?;
+                Some(path)
+            }
             None => None,
         };
-        let archive = match request.diagnostics_archive.as_deref() {
-            Some(path) => match bounded_diagnostics_archive(path, self.max_archive_bytes) {
-                Ok(bytes) => Some(bytes),
+        let archive_paths = request
+            .diagnostics_archive
+            .iter()
+            .chain(request.diagnostics_archives.iter())
+            .collect::<Vec<_>>();
+        let mut archives = Vec::with_capacity(archive_paths.len());
+        for path in archive_paths {
+            match validate_bounded_file(path, self.max_archive_bytes) {
+                Ok(()) => archives.push((
+                    path.file_name()
+                        .and_then(|value| value.to_str())
+                        .unwrap_or("diagnostics.zip")
+                        .to_owned(),
+                    path.clone(),
+                )),
                 Err(IntegrationError::BodyTooLarge) => return Ok(NotificationOutcome::Oversized),
                 Err(error) => return Err(error),
-            },
-            None => None,
-        };
+            }
+        }
         match mode {
             PublishMode::Disabled => unreachable!("handled before local evidence inspection"),
             PublishMode::DryRun => {
@@ -97,7 +160,11 @@ impl Notifier for TelegramNotifier {
                     action: "telegram-notify",
                     chat_id: &self.chat_id,
                     summary: &summary,
-                    archive_bytes: archive.as_ref().map_or(0, Vec::len),
+                    archive_bytes: archives
+                        .iter()
+                        .filter_map(|(_, path)| fs::metadata(path).ok())
+                        .map(|metadata| metadata.len() as usize)
+                        .sum(),
                 })?;
                 return Ok(NotificationOutcome::DryRun {
                     evidence: PublicationEvidence {
@@ -108,78 +175,82 @@ impl Notifier for TelegramNotifier {
             }
             PublishMode::Live => {}
         }
-        let (path, form) = match (html, archive) {
-            (Some(html), Some(archive)) => {
-                let media = serde_json::json!([
-                    {"type":"document","media":"attach://html","caption": caption},
-                    {"type":"document","media":"attach://zip"}
-                ]);
-                let form = reqwest::multipart::Form::new()
+        let mut attachments = Vec::new();
+        if let Some(html) = html {
+            attachments.push(("report.html".to_owned(), html));
+        }
+        attachments.extend(archives);
+        if attachments.is_empty() {
+            let form = reqwest::multipart::Form::new()
+                .text("chat_id", self.chat_id.clone())
+                .text("text", summary);
+            return self
+                .send_form("sendMessage", form, cancellation, deadline)
+                .await;
+        }
+
+        let mut first_batch = true;
+        while !attachments.is_empty() {
+            let take = attachments.len().min(10);
+            let batch = attachments.drain(..take).collect::<Vec<_>>();
+            let (method, form) = if batch.len() == 1 {
+                let (name, path) = batch.into_iter().next().unwrap();
+                let mut form = reqwest::multipart::Form::new()
                     .text("chat_id", self.chat_id.clone())
-                    .text("media", media.to_string())
-                    .part(
-                        "html",
-                        reqwest::multipart::Part::bytes(html).file_name("report.html"),
-                    )
-                    .part(
-                        "zip",
-                        reqwest::multipart::Part::bytes(archive).file_name("diagnostics.zip"),
-                    );
-                ("sendMediaGroup", form)
-            }
-            (Some(html), None) => {
-                let form = reqwest::multipart::Form::new()
-                    .text("chat_id", self.chat_id.clone())
-                    .text("caption", caption.clone())
                     .part(
                         "document",
-                        reqwest::multipart::Part::bytes(html).file_name("report.html"),
+                        streaming_file_part(&path, self.max_archive_bytes)
+                            .await?
+                            .file_name(name),
                     );
+                if first_batch {
+                    form = form.text("caption", caption.clone());
+                }
                 ("sendDocument", form)
-            }
-            (None, Some(archive)) => {
-                let form = reqwest::multipart::Form::new()
-                    .text("chat_id", self.chat_id.clone())
-                    .text("caption", caption)
-                    .part(
-                        "document",
-                        reqwest::multipart::Part::bytes(archive).file_name("diagnostics.zip"),
+            } else {
+                let mut media = Vec::new();
+                let mut form =
+                    reqwest::multipart::Form::new().text("chat_id", self.chat_id.clone());
+                let mut archive_index = 0;
+                for (index, (name, path)) in batch.into_iter().enumerate() {
+                    let part = if name == "report.html" {
+                        "html".to_owned()
+                    } else {
+                        let part = if archive_index == 0 {
+                            "zip".to_owned()
+                        } else {
+                            format!("zip{archive_index}")
+                        };
+                        archive_index += 1;
+                        part
+                    };
+                    let mut item =
+                        serde_json::json!({"type":"document","media":format!("attach://{part}")});
+                    if first_batch && index == 0 {
+                        item["caption"] = serde_json::Value::String(caption.clone());
+                    }
+                    media.push(item);
+                    form = form.part(
+                        part,
+                        streaming_file_part(&path, self.max_archive_bytes)
+                            .await?
+                            .file_name(name),
                     );
-                ("sendDocument", form)
+                }
+                (
+                    "sendMediaGroup",
+                    form.text("media", serde_json::Value::Array(media).to_string()),
+                )
+            };
+            let outcome = self
+                .send_form(method, form, cancellation.clone(), deadline)
+                .await?;
+            if outcome != NotificationOutcome::Sent {
+                return Ok(outcome);
             }
-            (None, None) => {
-                let form = reqwest::multipart::Form::new()
-                    .text("chat_id", self.chat_id.clone())
-                    .text("text", summary);
-                ("sendMessage", form)
-            }
-        };
-        let path = format!("bot{}/{}", encode(&self.token), path);
-        let response = self
-            .client
-            .request_multipart(Method::POST, &path, form, cancellation, deadline)
-            .await;
-        let (status, body) = match response {
-            Err(IntegrationError::Cancelled) => return Ok(NotificationOutcome::Cancelled),
-            Err(IntegrationError::Deadline) => return Ok(NotificationOutcome::Deadline),
-            other => other?,
-        };
-        if !status.is_success() {
-            return Err(IntegrationError::Remote(status));
+            first_batch = false;
         }
-        let response: TelegramResponse = serde_json::from_slice(&body)?;
-        if response.ok {
-            Ok(NotificationOutcome::Sent)
-        } else {
-            Ok(NotificationOutcome::Rejected {
-                description: self.redactions.redact(
-                    response
-                        .description
-                        .as_deref()
-                        .unwrap_or("telegram rejected request"),
-                ),
-            })
-        }
+        Ok(NotificationOutcome::Sent)
     }
 }
 
@@ -200,6 +271,76 @@ pub fn bounded_diagnostics_archive(
         return Err(IntegrationError::BodyTooLarge);
     }
     Ok(bytes)
+}
+
+fn validate_bounded_file(path: &Path, maximum: usize) -> Result<(), IntegrationError> {
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|_| IntegrationError::UnsafeResult(path.to_path_buf()))?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return Err(IntegrationError::UnsafeResult(path.to_path_buf()));
+    }
+    if metadata.len() > maximum as u64 {
+        return Err(IntegrationError::BodyTooLarge);
+    }
+    Ok(())
+}
+
+async fn streaming_file_part(
+    path: &Path,
+    maximum: usize,
+) -> Result<reqwest::multipart::Part, IntegrationError> {
+    validate_bounded_file(path, maximum)?;
+    let file = open_nofollow_read(path)?;
+    let length = file.metadata()?.len();
+    let file = tokio::fs::File::from_std(file);
+    let body = reqwest::Body::wrap_stream(ReaderStream::new(file));
+    Ok(reqwest::multipart::Part::stream_with_length(body, length))
+}
+
+fn open_nofollow_read(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() || file_has_multiple_links(&file)? {
+        return Err(std::io::Error::other(
+            "notification attachment is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn file_has_multiple_links(file: &fs::File) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(file.metadata()?.nlink() > 1)
+}
+
+#[cfg(windows)]
+fn file_has_multiple_links(file: &fs::File) -> std::io::Result<bool> {
+    use std::mem::zeroed;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let mut information: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
+    let success =
+        unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut information) };
+    if success == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(information.nNumberOfLinks > 1)
 }
 
 pub fn build_diagnostics_archive(

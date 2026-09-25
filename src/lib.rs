@@ -3,6 +3,7 @@ pub mod cli;
 mod composition;
 pub mod config;
 pub mod continuation;
+pub mod diagnostics;
 pub mod domain;
 pub mod executor;
 pub mod infobase;
@@ -14,6 +15,7 @@ pub mod progress;
 pub mod run_store;
 pub mod runner;
 pub mod scheduler;
+pub mod stage_log;
 pub mod steps;
 
 use cli::{CiContextSource, Cli, Command};
@@ -889,6 +891,9 @@ async fn continue_pipeline(
     let prefix = plan
         .prefix_through(&target)
         .map_err(|error| AppError::Config(error.to_string()))?;
+    store
+        .reconcile_stage_logs()
+        .map_err(|error| AppError::Unavailable(error.to_string()))?;
     if matches!(
         claim.action,
         continuation::RecoveryAction::ResumeJournal { .. }

@@ -91,7 +91,7 @@ impl<'a> DockerExecutor<'a> {
         let output = match port.run(probe, cancellation).await {
             Ok(output) => output,
             Err(error @ (ProcessError::Cancelled | ProcessError::Timeout)) => {
-                context.cleanup(&probe_name, "runner-probe").await?;
+                context.cleanup(&probe_name, "runner-probe", None).await?;
                 return Err(ExecutorError::Process(error));
             }
             Err(error) => return Err(ExecutorError::Process(error)),
@@ -143,6 +143,7 @@ impl<'a> DockerExecutor<'a> {
         command: ExecutorCommand,
         cancellation: CancellationToken,
     ) -> Result<ProcessOutput, ExecutorError> {
+        let owning_log = command.log.clone();
         let image_id = self
             .identity
             .image_id
@@ -169,7 +170,13 @@ impl<'a> DockerExecutor<'a> {
             &self.policy,
         );
         insert_command_env(&mut args, command.env, &self.policy, image_id);
-        let request = process_request(
+        let log = super::actual_process_log(
+            owning_log,
+            format!("docker:{}", command.id.step()),
+            &self.layout.docker_executable,
+            &args,
+        );
+        let mut request = process_request(
             self.layout.docker_executable.clone(),
             args,
             self.layout.project_root.clone(),
@@ -177,10 +184,11 @@ impl<'a> DockerExecutor<'a> {
             command.timeout,
             sensitivity,
         );
+        request.log = log.clone();
         match self.port.run(request, cancellation).await {
             Ok(output) => Ok(output),
             Err(error @ (ProcessError::Cancelled | ProcessError::Timeout)) => {
-                self.cleanup(&name, command.id.step()).await?;
+                self.cleanup(&name, command.id.step(), log).await?;
                 Err(ExecutorError::Process(error))
             }
             Err(error) => Err(ExecutorError::Process(error)),
@@ -202,6 +210,7 @@ impl<'a> DockerExecutor<'a> {
                     timeout: DOCKER_TIMEOUT,
                     sensitivity: ProcessSensitivity::normal(RedactionSet::default()),
                     id: ExecutionId::new("image-path-probe", 0),
+                    log: None,
                 },
                 cancellation,
             )
@@ -209,14 +218,19 @@ impl<'a> DockerExecutor<'a> {
         Ok(output.status == ProcessStatus::Exited(0))
     }
 
-    async fn cleanup(&self, name: &str, step: &str) -> Result<(), ExecutorError> {
+    async fn cleanup(
+        &self,
+        name: &str,
+        step: &str,
+        log: Option<crate::process::ProcessLogContext>,
+    ) -> Result<(), ExecutorError> {
         let inspect = self
             .docker_control(&[
                 "inspect",
                 "--format",
                 "{{ index .Config.Labels \"v8-ci.run\" }}|{{ index .Config.Labels \"v8-ci.step\" }}",
                 name,
-            ])
+            ], log.clone())
             .await?;
         let expected = format!("{}|{}", self.layout.run_id, step);
         if inspect.status != ProcessStatus::Exited(0) {
@@ -227,9 +241,11 @@ impl<'a> DockerExecutor<'a> {
                 name: name.to_owned(),
             });
         }
-        let _ = self.docker_control(&["stop", "--time", "2", name]).await?;
-        let _ = self.docker_control(&["kill", name]).await?;
-        let final_inspect = self.docker_control(&["inspect", name]).await?;
+        let _ = self
+            .docker_control(&["stop", "--time", "2", name], log.clone())
+            .await?;
+        let _ = self.docker_control(&["kill", name], log.clone()).await?;
+        let final_inspect = self.docker_control(&["inspect", name], log).await?;
         if final_inspect.status == ProcessStatus::Exited(0) {
             return Err(ExecutorError::ContainerStillPresent {
                 name: name.to_owned(),
@@ -238,21 +254,28 @@ impl<'a> DockerExecutor<'a> {
         Ok(())
     }
 
-    async fn docker_control(&self, args: &[&str]) -> Result<ProcessOutput, ExecutorError> {
-        Ok(self
-            .port
-            .run(
-                process_request(
-                    self.layout.docker_executable.clone(),
-                    args.iter().map(OsString::from).collect(),
-                    self.layout.project_root.clone(),
-                    BTreeMap::new(),
-                    CLEANUP_TIMEOUT,
-                    ProcessSensitivity::normal(RedactionSet::default()),
-                ),
-                CancellationToken::new(),
-            )
-            .await?)
+    async fn docker_control(
+        &self,
+        args: &[&str],
+        log: Option<crate::process::ProcessLogContext>,
+    ) -> Result<ProcessOutput, ExecutorError> {
+        let arguments = args.iter().map(OsString::from).collect::<Vec<_>>();
+        let log = super::actual_process_log(
+            log,
+            "docker-control",
+            &self.layout.docker_executable,
+            &arguments,
+        );
+        let mut request = process_request(
+            self.layout.docker_executable.clone(),
+            arguments,
+            self.layout.project_root.clone(),
+            BTreeMap::new(),
+            CLEANUP_TIMEOUT,
+            ProcessSensitivity::normal(RedactionSet::default()),
+        );
+        request.log = log;
+        Ok(self.port.run(request, CancellationToken::new()).await?)
     }
 
     fn path_mappings(&self) -> Result<Vec<(PathBuf, Utf8PathBuf)>, ExecutorError> {

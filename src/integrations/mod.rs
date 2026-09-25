@@ -133,6 +133,7 @@ pub struct NotificationRequest {
     pub state: Option<NotificationState>,
     pub report_html: Option<PathBuf>,
     pub diagnostics_archive: Option<PathBuf>,
+    pub diagnostics_archives: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug)]

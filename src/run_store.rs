@@ -43,6 +43,24 @@ pub struct RunStore {
     fail_before_publication: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StageLogLifecycle {
+    Opening,
+    Active,
+    Completed,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct StageLogMetadata {
+    pub step_id: String,
+    pub plan_position: u32,
+    pub relative_path: String,
+    pub lifecycle: StageLogLifecycle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_terminal_state: Option<StepState>,
+}
+
 struct ManagedBinding {
     locator: ManagedRunLocator,
     provisional: ProvisionalInvocationIdentity,
@@ -114,6 +132,7 @@ impl RunStore {
             dir,
             record: RunRecord {
                 v8_ci_version: env!("CARGO_PKG_VERSION").to_owned(),
+                external_log_marker_nonce: Uuid::new_v4().to_string(),
                 started_unix_ms: std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
@@ -165,6 +184,7 @@ impl RunStore {
             dir,
             record: RunRecord {
                 v8_ci_version: env!("CARGO_PKG_VERSION").to_owned(),
+                external_log_marker_nonce: Uuid::new_v4().to_string(),
                 started_unix_ms: std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
@@ -747,6 +767,10 @@ impl RunStore {
         self.redactions = redactions;
     }
 
+    pub(crate) fn redactions(&self) -> RedactionSet {
+        self.redactions.clone()
+    }
+
     pub fn state_snapshot(&self) -> BTreeMap<StepId, StepState> {
         self.record
             .states
@@ -953,11 +977,93 @@ impl RunStore {
             return Err(RunStoreError::InvalidExternalPublication);
         }
         self.record.notification_intent = Some(intent);
+        self.record.notification_acknowledged_batches = 0;
+        self.record.notification_in_flight_batch = None;
+        self.persist()
+    }
+
+    pub fn prepare_notification_delivery(
+        &mut self,
+        intent: ExternalPublicationIntent,
+        message: String,
+        manifest: Vec<String>,
+    ) -> Result<String, RunStoreError> {
+        self.ensure_running("prepare notification delivery")?;
+        if let Some(existing) = &self.record.notification_intent {
+            if existing.provider == intent.provider
+                && existing.operation_id == intent.operation_id
+                && self.record.notification_attachment_manifest == manifest
+                && let Some(message) = &self.record.notification_message
+            {
+                return Ok(message.clone());
+            }
+            return Err(RunStoreError::InvalidExternalPublication);
+        }
+        if intent.provider != "telegram"
+            || intent.operation_id.is_empty()
+            || intent.request_sha256.len() != 64
+            || !intent
+                .request_sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(RunStoreError::InvalidExternalPublication);
+        }
+        self.record.notification_intent = Some(intent);
+        self.record.notification_acknowledged_batches = 0;
+        self.record.notification_in_flight_batch = None;
+        self.record.notification_message = Some(message.clone());
+        self.record.notification_attachment_manifest = manifest;
+        self.persist()?;
+        Ok(message)
+    }
+
+    pub const fn notification_delivery_checkpoint(&self) -> (u32, Option<u32>) {
+        (
+            self.record.notification_acknowledged_batches,
+            self.record.notification_in_flight_batch,
+        )
+    }
+
+    pub fn mark_notification_batch_in_flight(&mut self, index: u32) -> Result<(), RunStoreError> {
+        self.ensure_running("mark notification batch in flight")?;
+        if self.record.notification_intent.is_none()
+            || self.record.notification_in_flight_batch.is_some()
+            || index != self.record.notification_acknowledged_batches
+        {
+            return Err(RunStoreError::InvalidExternalPublication);
+        }
+        self.record.notification_in_flight_batch = Some(index);
+        self.persist()
+    }
+
+    pub fn acknowledge_notification_batch(&mut self, index: u32) -> Result<(), RunStoreError> {
+        self.ensure_running("acknowledge notification batch")?;
+        if self.record.notification_in_flight_batch != Some(index)
+            || index != self.record.notification_acknowledged_batches
+        {
+            return Err(RunStoreError::InvalidExternalPublication);
+        }
+        self.record.notification_in_flight_batch = None;
+        self.record.notification_acknowledged_batches += 1;
+        self.persist()
+    }
+
+    pub fn reject_notification_batch(&mut self, index: u32) -> Result<(), RunStoreError> {
+        self.ensure_running("reject notification batch")?;
+        if self.record.notification_in_flight_batch != Some(index) {
+            return Err(RunStoreError::InvalidExternalPublication);
+        }
+        self.record.notification_in_flight_batch = None;
         self.persist()
     }
 
     pub fn clear_notification_intent(&mut self) -> Result<(), RunStoreError> {
         self.record.notification_intent = None;
+        self.record.notification_message = None;
+        self.record.notification_attachment_manifest.clear();
+        self.record.notification_acknowledged_batches = 0;
+        self.record.notification_in_flight_batch = None;
         self.persist()
     }
 
@@ -1209,6 +1315,702 @@ impl RunStore {
             .collect();
         self.persist()?;
         atomic_json(&self.dir, &self.root, Path::new(PLAN_FILE), plan)
+    }
+
+    pub fn begin_stage_log(
+        &mut self,
+        step: &StepId,
+        plan_position: u32,
+    ) -> Result<StageLogMetadata, RunStoreError> {
+        self.ensure_running("register stage log")?;
+        let plan: NotificationPlan = read_json(&self.dir, Path::new(PLAN_FILE))?;
+        if !plan
+            .nodes
+            .iter()
+            .any(|node| node.id == *step && node.ordinal.get() == plan_position)
+        {
+            return Err(RunStoreError::StageLogPlanMismatch { step: step.clone() });
+        }
+        if let Some(existing) = self.record.stage_logs.get(step.as_str()) {
+            return (existing.plan_position == plan_position)
+                .then(|| existing.clone())
+                .ok_or_else(|| RunStoreError::StageLogPlanMismatch { step: step.clone() });
+        }
+
+        let base = stage_log_filename(step.as_str());
+        let mut relative_path = base.clone();
+        if self
+            .record
+            .stage_logs
+            .values()
+            .any(|entry| entry.relative_path == relative_path)
+        {
+            let digest = format!("{:x}", Sha256::digest(step.as_str().as_bytes()));
+            let stem = base.strip_suffix(".log").unwrap_or(&base);
+            relative_path = format!("{stem}__{}.log", &digest[..12]);
+        }
+        safe_relative(Path::new(&relative_path))?;
+        if self
+            .record
+            .stage_logs
+            .values()
+            .any(|entry| entry.relative_path == relative_path)
+        {
+            return Err(RunStoreError::StageLogNameCollision { step: step.clone() });
+        }
+        if fs::symlink_metadata(self.root.join(&relative_path)).is_ok() {
+            return Err(RunStoreError::InvalidStageLogFile {
+                path: PathBuf::from(&relative_path),
+            });
+        }
+        let metadata = StageLogMetadata {
+            step_id: step.as_str().to_owned(),
+            plan_position,
+            relative_path,
+            lifecycle: StageLogLifecycle::Opening,
+            pending_terminal_state: None,
+        };
+        self.record
+            .stage_logs
+            .insert(step.as_str().to_owned(), metadata.clone());
+        self.persist()?;
+        create_stage_log_exclusive(&self.dir, Path::new(&metadata.relative_path))?;
+        Ok(metadata)
+    }
+
+    pub fn activate_stage_log(&mut self, step: &StepId) -> Result<StageLogMetadata, RunStoreError> {
+        self.ensure_running("activate stage log")?;
+        let entry = self
+            .record
+            .stage_logs
+            .get(step.as_str())
+            .cloned()
+            .ok_or_else(|| RunStoreError::UnknownStageLog { step: step.clone() })?;
+        let relative = safe_relative(Path::new(&entry.relative_path))?;
+        ensure_safe_stage_log_file(&self.dir, &self.root, &relative, true)?;
+        let entry = self
+            .record
+            .stage_logs
+            .get_mut(step.as_str())
+            .expect("stage log was checked");
+        if entry.lifecycle == StageLogLifecycle::Opening {
+            entry.lifecycle = StageLogLifecycle::Active;
+            self.persist()?;
+        }
+        Ok(self.record.stage_logs[step.as_str()].clone())
+    }
+
+    pub fn prepare_stage_log_terminal(
+        &mut self,
+        step: &StepId,
+        mut state: StepState,
+    ) -> Result<(), RunStoreError> {
+        self.ensure_running("prepare stage log terminal state")?;
+        if !state.is_terminal() {
+            return Err(RunStoreError::InvalidStageLogLifecycle { step: step.clone() });
+        }
+        let current = self
+            .record
+            .states
+            .get(step.as_str())
+            .ok_or_else(|| RunStoreError::UnknownStep { step: step.clone() })?;
+        if !legal_transition(current, &state) {
+            return Err(RunStoreError::IllegalTransition {
+                step: step.clone(),
+                from: current.clone(),
+                to: state,
+            });
+        }
+        redact_reason(&mut state, &self.redactions);
+        let entry = self
+            .record
+            .stage_logs
+            .get_mut(step.as_str())
+            .ok_or_else(|| RunStoreError::UnknownStageLog { step: step.clone() })?;
+        if entry.lifecycle != StageLogLifecycle::Active {
+            return Err(RunStoreError::InvalidStageLogLifecycle { step: step.clone() });
+        }
+        entry.pending_terminal_state = Some(state);
+        self.persist()
+    }
+
+    pub fn complete_stage_log(&mut self, step: &StepId) -> Result<(), RunStoreError> {
+        self.ensure_running("complete stage log")?;
+        let entry = self
+            .record
+            .stage_logs
+            .get(step.as_str())
+            .cloned()
+            .ok_or_else(|| RunStoreError::UnknownStageLog { step: step.clone() })?;
+        if entry.lifecycle != StageLogLifecycle::Active || entry.pending_terminal_state.is_none() {
+            return Err(RunStoreError::InvalidStageLogLifecycle { step: step.clone() });
+        }
+        ensure_safe_stage_log_file(
+            &self.dir,
+            &self.root,
+            Path::new(&entry.relative_path),
+            false,
+        )?;
+        self.record
+            .stage_logs
+            .get_mut(step.as_str())
+            .expect("stage log was checked")
+            .lifecycle = StageLogLifecycle::Completed;
+        self.persist()
+    }
+
+    pub fn clear_stage_log_terminal(&mut self, step: &StepId) -> Result<(), RunStoreError> {
+        self.ensure_running("clear stage log terminal state")?;
+        let entry = self
+            .record
+            .stage_logs
+            .get_mut(step.as_str())
+            .ok_or_else(|| RunStoreError::UnknownStageLog { step: step.clone() })?;
+        let pending = entry
+            .pending_terminal_state
+            .as_ref()
+            .ok_or_else(|| RunStoreError::InvalidStageLogLifecycle { step: step.clone() })?;
+        if entry.lifecycle != StageLogLifecycle::Completed
+            || self.record.states.get(step.as_str()) != Some(pending)
+        {
+            return Err(RunStoreError::InvalidStageLogLifecycle { step: step.clone() });
+        }
+        entry.pending_terminal_state = None;
+        self.persist()
+    }
+
+    pub fn completed_stage_logs_before(
+        &self,
+        target: &StepId,
+    ) -> Result<Vec<StageLogMetadata>, RunStoreError> {
+        let target_position = self
+            .record
+            .stage_logs
+            .get(target.as_str())
+            .map(|entry| entry.plan_position)
+            .or_else(|| {
+                read_json::<NotificationPlan>(&self.dir, Path::new(PLAN_FILE))
+                    .ok()?
+                    .nodes
+                    .into_iter()
+                    .find(|node| node.id == *target)
+                    .map(|node| node.ordinal.get())
+            })
+            .ok_or_else(|| RunStoreError::UnknownStep {
+                step: target.clone(),
+            })?;
+        let mut logs = self
+            .record
+            .stage_logs
+            .values()
+            .filter(|entry| {
+                entry.plan_position < target_position
+                    && entry.lifecycle == StageLogLifecycle::Completed
+                    && entry.pending_terminal_state.is_none()
+                    && self
+                        .record
+                        .states
+                        .get(&entry.step_id)
+                        .is_some_and(StepState::is_terminal)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        logs.sort_by_key(|entry| entry.plan_position);
+        for entry in &logs {
+            ensure_safe_stage_log_file(
+                &self.dir,
+                &self.root,
+                Path::new(&entry.relative_path),
+                false,
+            )?;
+        }
+        Ok(logs)
+    }
+
+    pub fn reconcile_stage_logs(&mut self) -> Result<(), RunStoreError> {
+        self.ensure_running("reconcile stage logs")?;
+        self.reconcile_pending_external_log_imports()?;
+        self.reconcile_external_import_markers()?;
+        let steps = self.record.stage_logs.keys().cloned().collect::<Vec<_>>();
+        for id in steps {
+            let step = StepId::new(id.clone());
+            let entry = self.record.stage_logs[&id].clone();
+            match entry.lifecycle {
+                StageLogLifecycle::Opening => {
+                    self.activate_stage_log(&step)?;
+                }
+                StageLogLifecycle::Active => {
+                    ensure_safe_stage_log_file(
+                        &self.dir,
+                        &self.root,
+                        Path::new(&entry.relative_path),
+                        false,
+                    )?;
+                    if let Some(recovered) = entry
+                        .pending_terminal_state
+                        .clone()
+                        .filter(StepState::is_terminal)
+                    {
+                        self.append_stage_log_recovery(&step, &recovered)?;
+                        self.complete_stage_log(&step)?;
+                        let current = self
+                            .record
+                            .states
+                            .get(&id)
+                            .cloned()
+                            .ok_or_else(|| RunStoreError::UnknownStep { step: step.clone() })?;
+                        if current.is_terminal() && current != recovered {
+                            return Err(RunStoreError::InvalidStageLogLifecycle { step });
+                        }
+                        self.record_message(&step, &recovered);
+                        self.record.states.insert(id.clone(), recovered);
+                        self.record
+                            .stage_logs
+                            .get_mut(&id)
+                            .unwrap()
+                            .pending_terminal_state = None;
+                        self.persist()?;
+                    } else if self
+                        .record
+                        .states
+                        .get(&id)
+                        .is_some_and(StepState::is_terminal)
+                    {
+                        let state = self.record.states[&id].clone();
+                        self.record
+                            .stage_logs
+                            .get_mut(&id)
+                            .unwrap()
+                            .pending_terminal_state = Some(state);
+                        self.persist()?;
+                        self.append_stage_log_recovery(&step, &self.record.states[&id].clone())?;
+                        self.complete_stage_log(&step)?;
+                        self.clear_stage_log_terminal(&step)?;
+                    }
+                }
+                StageLogLifecycle::Completed => {
+                    ensure_safe_stage_log_file(
+                        &self.dir,
+                        &self.root,
+                        Path::new(&entry.relative_path),
+                        false,
+                    )?;
+                    let current = self
+                        .record
+                        .states
+                        .get(&id)
+                        .cloned()
+                        .ok_or_else(|| RunStoreError::UnknownStep { step: step.clone() })?;
+                    if let Some(recovered) = entry
+                        .pending_terminal_state
+                        .clone()
+                        .filter(StepState::is_terminal)
+                    {
+                        if current.is_terminal() && current != recovered {
+                            return Err(RunStoreError::InvalidStageLogLifecycle { step });
+                        }
+                        self.record_message(&step, &recovered);
+                        self.record.states.insert(id.clone(), recovered);
+                        self.record
+                            .stage_logs
+                            .get_mut(&id)
+                            .unwrap()
+                            .pending_terminal_state = None;
+                        self.persist()?;
+                    } else if current == StepState::Running {
+                        let recovered = StepState::InfraFailed;
+                        self.record_message(&step, &recovered);
+                        self.record.states.insert(id.clone(), recovered);
+                        self.persist()?;
+                    } else if current.is_terminal() {
+                        if entry
+                            .pending_terminal_state
+                            .as_ref()
+                            .is_some_and(|pending| pending != &current)
+                        {
+                            return Err(RunStoreError::InvalidStageLogLifecycle { step });
+                        }
+                        if entry.pending_terminal_state.is_some() {
+                            self.record
+                                .stage_logs
+                                .get_mut(&id)
+                                .unwrap()
+                                .pending_terminal_state = None;
+                            self.persist()?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn reconcile_external_import_markers(&mut self) -> Result<(), RunStoreError> {
+        let entries = self.record.stage_logs.values().cloned().collect::<Vec<_>>();
+        let mut changed = false;
+        let marker_nonce = self.record.external_log_marker_nonce.clone();
+        if marker_nonce.is_empty() {
+            return Ok(());
+        }
+        for entry in entries {
+            let relative = Path::new(&entry.relative_path);
+            if ensure_safe_stage_log_file(&self.dir, &self.root, relative, false).is_err() {
+                continue;
+            }
+            let mut options = CapOpenOptions::new();
+            options.read(true).write(true).follow(FollowSymlinks::No);
+            let mut file = self
+                .dir
+                .open_with(relative, &options)
+                .map_err(|source| io_error("open stage import markers", relative, source))?
+                .into_std();
+            let mut buffer = [0_u8; 64 * 1024];
+            let mut line = Vec::with_capacity(2048);
+            let mut line_start = 0_u64;
+            let mut position = 0_u64;
+            let mut overflow = false;
+            let mut pending = BTreeMap::<String, (u64, ExternalImportMarker)>::new();
+            let mut completed = Vec::new();
+            loop {
+                let count = file
+                    .read(&mut buffer)
+                    .map_err(|source| io_error("read stage import markers", relative, source))?;
+                if count == 0 {
+                    break;
+                }
+                for byte in &buffer[..count] {
+                    if *byte == b'\n' {
+                        if !overflow
+                            && let Ok(text) = std::str::from_utf8(&line)
+                            && let Some(marker) = parse_external_import_marker(text, &marker_nonce)
+                        {
+                            if marker.kind == ExternalImportMarkerKind::Begin {
+                                if pending
+                                    .insert(marker.identity.clone(), (line_start, marker))
+                                    .is_some()
+                                {
+                                    return Err(RunStoreError::InvalidExternalPublication);
+                                }
+                            } else {
+                                let Some((_, begin)) = pending.remove(&marker.identity) else {
+                                    return Err(RunStoreError::InvalidExternalPublication);
+                                };
+                                if begin.start != marker.start
+                                    || begin.end != marker.end
+                                    || begin.sha256 != marker.sha256
+                                {
+                                    return Err(RunStoreError::InvalidExternalPublication);
+                                }
+                                completed.push((marker.identity, marker.end));
+                            }
+                        }
+                        line.clear();
+                        overflow = false;
+                        line_start = position + 1;
+                    } else if line.len() < 4096 {
+                        line.push(*byte);
+                    } else {
+                        overflow = true;
+                    }
+                    position += 1;
+                }
+            }
+            if let Some(truncate) = pending.values().map(|(offset, _)| *offset).min() {
+                for identity in pending.keys() {
+                    changed |= self
+                        .record
+                        .external_log_import_offsets
+                        .remove(identity)
+                        .is_some();
+                }
+                file.set_len(truncate).map_err(|source| {
+                    io_error("truncate partial stage import", relative, source)
+                })?;
+                file.sync_all()
+                    .map_err(|source| io_error("sync partial stage import", relative, source))?;
+            }
+            for (identity, end) in completed {
+                let previous = self
+                    .record
+                    .external_log_import_offsets
+                    .insert(identity, end);
+                changed |= previous != Some(end);
+            }
+        }
+        if changed {
+            self.persist()?;
+        }
+        Ok(())
+    }
+
+    fn reconcile_pending_external_log_imports(&mut self) -> Result<(), RunStoreError> {
+        let pending = self
+            .record
+            .pending_external_log_imports
+            .clone()
+            .into_iter()
+            .collect::<Vec<_>>();
+        if pending.is_empty() {
+            return Ok(());
+        }
+        for (identity, import) in pending {
+            let step = StepId::new(import.step_id);
+            let file = self.open_stage_log_recovery(&step)?;
+            let length = file
+                .metadata()
+                .map_err(|source| {
+                    io_error(
+                        "inspect partial stage import",
+                        Path::new(step.as_str()),
+                        source,
+                    )
+                })?
+                .len();
+            if length < import.log_offset {
+                return Err(RunStoreError::InvalidExternalPublication);
+            }
+            file.set_len(import.log_offset).map_err(|source| {
+                io_error(
+                    "truncate partial stage import",
+                    Path::new(step.as_str()),
+                    source,
+                )
+            })?;
+            file.sync_all().map_err(|source| {
+                io_error(
+                    "sync partial stage import",
+                    Path::new(step.as_str()),
+                    source,
+                )
+            })?;
+            self.record.external_log_import_offsets.remove(&identity);
+            self.record.pending_external_log_imports.remove(&identity);
+        }
+        self.persist()
+    }
+
+    fn append_stage_log_recovery(
+        &self,
+        step: &StepId,
+        state: &StepState,
+    ) -> Result<(), RunStoreError> {
+        let mut file = self.open_stage_log_append(step)?;
+        let offset = chrono::FixedOffset::east_opt(3 * 60 * 60).expect("Moscow offset");
+        let timestamp = chrono::Utc::now()
+            .with_timezone(&offset)
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, false);
+        let state = self.redactions.redact(&format!("{state:?}"));
+        writeln!(
+            file,
+            "{timestamp} [ВОССТАНОВЛЕНИЕ] Завершение этапа восстановлено из durable state; итог={state}"
+        )
+        .map_err(|source| io_error("append stage recovery", Path::new(step.as_str()), source))?;
+        writeln!(
+            file,
+            "{timestamp} [ЭТАП] Завершён после восстановления: {state}"
+        )
+        .map_err(|source| io_error("append stage recovery", Path::new(step.as_str()), source))?;
+        file.sync_all()
+            .map_err(|source| io_error("sync stage recovery", Path::new(step.as_str()), source))
+    }
+
+    pub(crate) fn open_stage_log_append(&self, step: &StepId) -> Result<File, RunStoreError> {
+        let entry = self
+            .record
+            .stage_logs
+            .get(step.as_str())
+            .ok_or_else(|| RunStoreError::UnknownStep { step: step.clone() })?;
+        let relative = safe_relative(Path::new(&entry.relative_path))?;
+        let mut options = CapOpenOptions::new();
+        options.write(true).append(true).follow(FollowSymlinks::No);
+        let file = self
+            .dir
+            .open_with(&relative, &options)
+            .map_err(|source| io_error("open stage log", &relative, source))?
+            .into_std();
+        if !file
+            .metadata()
+            .map_err(|source| io_error("inspect stage log", &relative, source))?
+            .is_file()
+        {
+            return Err(RunStoreError::InvalidStageLogFile { path: relative });
+        }
+        if file_has_multiple_links(&file)
+            .map_err(|source| io_error("inspect stage log links", &relative, source))?
+        {
+            return Err(RunStoreError::InvalidStageLogFile { path: relative });
+        }
+        Ok(file)
+    }
+
+    fn open_stage_log_recovery(&self, step: &StepId) -> Result<File, RunStoreError> {
+        let entry = self
+            .record
+            .stage_logs
+            .get(step.as_str())
+            .ok_or_else(|| RunStoreError::UnknownStep { step: step.clone() })?;
+        let relative = safe_relative(Path::new(&entry.relative_path))?;
+        let mut options = CapOpenOptions::new();
+        options.read(true).write(true).follow(FollowSymlinks::No);
+        let file = self
+            .dir
+            .open_with(&relative, &options)
+            .map_err(|source| io_error("open stage log recovery", &relative, source))?
+            .into_std();
+        if !file
+            .metadata()
+            .map_err(|source| io_error("inspect stage log recovery", &relative, source))?
+            .is_file()
+            || file_has_multiple_links(&file)
+                .map_err(|source| io_error("inspect stage log recovery links", &relative, source))?
+        {
+            return Err(RunStoreError::InvalidStageLogFile { path: relative });
+        }
+        Ok(file)
+    }
+
+    pub(crate) fn open_stage_log_read(&self, step: &StepId) -> Result<File, RunStoreError> {
+        let entry = self
+            .record
+            .stage_logs
+            .get(step.as_str())
+            .ok_or_else(|| RunStoreError::UnknownStep { step: step.clone() })?;
+        let relative = safe_relative(Path::new(&entry.relative_path))?;
+        let mut options = CapOpenOptions::new();
+        options.read(true).follow(FollowSymlinks::No);
+        let file = self
+            .dir
+            .open_with(&relative, &options)
+            .map_err(|source| io_error("open stage log", &relative, source))?
+            .into_std();
+        if !file
+            .metadata()
+            .map_err(|source| io_error("inspect stage log", &relative, source))?
+            .is_file()
+            || file_has_multiple_links(&file)
+                .map_err(|source| io_error("inspect stage log links", &relative, source))?
+        {
+            return Err(RunStoreError::InvalidStageLogFile { path: relative });
+        }
+        Ok(file)
+    }
+
+    pub(crate) fn open_managed_dir(&self, path: &Path) -> Result<Dir, RunStoreError> {
+        let relative =
+            path.strip_prefix(&self.root)
+                .map_err(|_| RunStoreError::InvalidArtifactSource {
+                    path: path.to_path_buf(),
+                })?;
+        let relative = safe_relative(relative)?;
+        reject_reparse_chain(&self.dir, &relative)?;
+        self.dir
+            .open_dir(&relative)
+            .map_err(|source| io_error("open managed directory", &relative, source))
+    }
+
+    pub fn external_log_import_offset(&self, identity: &str) -> u64 {
+        self.record
+            .external_log_import_offsets
+            .get(identity)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn external_log_marker_nonce(&self) -> &str {
+        &self.record.external_log_marker_nonce
+    }
+
+    pub fn prepare_external_log_import(
+        &mut self,
+        step: &StepId,
+        identity: String,
+        source_end: u64,
+    ) -> Result<(), RunStoreError> {
+        self.ensure_running("prepare external log import")?;
+        if identity.is_empty()
+            || identity.len() > 1024
+            || self
+                .record
+                .pending_external_log_imports
+                .contains_key(&identity)
+            || source_end < self.external_log_import_offset(&identity)
+        {
+            return Err(RunStoreError::InvalidExternalPublication);
+        }
+        let log_offset = self
+            .open_stage_log_append(step)?
+            .metadata()
+            .map_err(|source| {
+                io_error(
+                    "inspect stage log import offset",
+                    Path::new(step.as_str()),
+                    source,
+                )
+            })?
+            .len();
+        self.record.pending_external_log_imports.insert(
+            identity,
+            PendingExternalLogImport {
+                step_id: step.as_str().to_owned(),
+                log_offset,
+                source_end,
+            },
+        );
+        self.persist()
+    }
+
+    pub fn commit_external_log_import(&mut self, identity: &str) -> Result<(), RunStoreError> {
+        self.ensure_running("commit external log import")?;
+        let pending = self
+            .record
+            .pending_external_log_imports
+            .remove(identity)
+            .ok_or(RunStoreError::InvalidExternalPublication)?;
+        self.record
+            .external_log_import_offsets
+            .insert(identity.to_owned(), pending.source_end);
+        self.persist()
+    }
+
+    pub fn abort_external_log_import(&mut self, identity: &str) -> Result<(), RunStoreError> {
+        self.ensure_running("abort external log import")?;
+        let pending = self
+            .record
+            .pending_external_log_imports
+            .get(identity)
+            .cloned()
+            .ok_or(RunStoreError::InvalidExternalPublication)?;
+        let step = StepId::new(pending.step_id);
+        let file = self.open_stage_log_recovery(&step)?;
+        let length = file
+            .metadata()
+            .map_err(|source| {
+                io_error(
+                    "inspect aborted stage import",
+                    Path::new(step.as_str()),
+                    source,
+                )
+            })?
+            .len();
+        if length < pending.log_offset {
+            return Err(RunStoreError::InvalidExternalPublication);
+        }
+        file.set_len(pending.log_offset).map_err(|source| {
+            io_error(
+                "truncate aborted stage import",
+                Path::new(step.as_str()),
+                source,
+            )
+        })?;
+        file.sync_all().map_err(|source| {
+            io_error(
+                "sync aborted stage import",
+                Path::new(step.as_str()),
+                source,
+            )
+        })?;
+        self.record.pending_external_log_imports.remove(identity);
+        self.persist()
     }
 
     pub fn write_runner_identity(
@@ -2356,6 +3158,10 @@ pub struct TestStatistics {
 
 pub type NotificationStepRecord = (String, StepState, u128, Option<TestStatistics>);
 
+const fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ExternalPublicationIntent {
     pub provider: String,
@@ -2554,6 +3360,14 @@ struct RunRecord {
     warnings: Vec<RunMessage>,
     #[serde(default)]
     plan_written: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    stage_logs: BTreeMap<String, StageLogMetadata>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    external_log_import_offsets: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pending_external_log_imports: BTreeMap<String, PendingExternalLogImport>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    external_log_marker_nonce: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     runner_identity: Option<PersistedRunnerIdentity>,
     states: BTreeMap<String, StepState>,
@@ -2570,11 +3384,26 @@ struct RunRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     notification_intent: Option<ExternalPublicationIntent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    notification_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    notification_attachment_manifest: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    notification_acknowledged_batches: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    notification_in_flight_batch: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     publication_failure: Option<PublicationFailure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reservation: Option<PersistedReservation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     server_barrier: Option<ServerBarrierIntent>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct PendingExternalLogImport {
+    step_id: String,
+    log_offset: u64,
+    source_end: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -2689,6 +3518,16 @@ pub enum RunStoreError {
     LeaseBusy { run_id: String },
     #[error("unknown plan step {step}")]
     UnknownStep { step: StepId },
+    #[error("unknown stage log for step {step}")]
+    UnknownStageLog { step: StepId },
+    #[error("stage log does not match the persisted plan for step {step}")]
+    StageLogPlanMismatch { step: StepId },
+    #[error("stage log filename collision for step {step}")]
+    StageLogNameCollision { step: StepId },
+    #[error("invalid stage log lifecycle for step {step}")]
+    InvalidStageLogLifecycle { step: StepId },
+    #[error("stage log is not a safe regular file: {path}")]
+    InvalidStageLogFile { path: PathBuf },
     #[error("the run plan has already been initialized")]
     PlanAlreadyWritten,
     #[error("cannot {operation} unless the run is running")]
@@ -3233,6 +4072,143 @@ fn safe_relative(path: &Path) -> Result<PathBuf, RunStoreError> {
     } else {
         Ok(path.to_path_buf())
     }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum ExternalImportMarkerKind {
+    Begin,
+    End,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ExternalImportMarker {
+    kind: ExternalImportMarkerKind,
+    identity: String,
+    start: u64,
+    end: u64,
+    sha256: String,
+}
+
+fn parse_external_import_marker(line: &str, expected_nonce: &str) -> Option<ExternalImportMarker> {
+    let (timestamp, payload) = line.split_once(" [ФАЙЛ] ")?;
+    chrono::DateTime::parse_from_rfc3339(timestamp).ok()?;
+    let (kind, rest) = if let Some(rest) = payload.strip_prefix("BEGIN ") {
+        (ExternalImportMarkerKind::Begin, rest)
+    } else {
+        (ExternalImportMarkerKind::End, payload.strip_prefix("END ")?)
+    };
+    let rest = rest.strip_prefix("nonce=")?;
+    let (nonce, rest) = rest.split_once("; id=")?;
+    if nonce != expected_nonce {
+        return None;
+    }
+    let (identity, rest) = rest.split_once("; range=")?;
+    let (range, sha256) = rest.split_once("; sha256=")?;
+    let (start, end) = range.split_once("..")?;
+    if identity.is_empty()
+        || sha256.len() != 64
+        || !sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    Some(ExternalImportMarker {
+        kind,
+        identity: identity.to_owned(),
+        start: start.parse().ok()?,
+        end: end.parse().ok()?,
+        sha256: sha256.to_owned(),
+    })
+}
+
+fn stage_log_filename(step: &str) -> String {
+    let stem = step
+        .bytes()
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-') {
+                char::from(byte.to_ascii_lowercase())
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    format!("{stem}.log")
+}
+
+fn ensure_safe_stage_log_file(
+    dir: &Dir,
+    root: &Path,
+    relative: &Path,
+    create: bool,
+) -> Result<(), RunStoreError> {
+    let relative = safe_relative(relative)?;
+    if relative.components().count() != 1
+        || relative.extension().and_then(|value| value.to_str()) != Some("log")
+    {
+        return Err(RunStoreError::InvalidStageLogFile { path: relative });
+    }
+    let absolute = root.join(&relative);
+    match fs::symlink_metadata(&absolute) {
+        Ok(metadata)
+            if metadata.is_file()
+                && !metadata.file_type().is_symlink()
+                && !windows_reparse_metadata(&metadata) => {}
+        Ok(_) => return Err(RunStoreError::InvalidStageLogFile { path: relative }),
+        Err(source) if source.kind() == io::ErrorKind::NotFound && create => {
+            let mut options = CapOpenOptions::new();
+            options
+                .write(true)
+                .append(true)
+                .create_new(true)
+                .follow(FollowSymlinks::No);
+            let file = dir
+                .open_with(&relative, &options)
+                .map_err(|source| io_error("create stage log", &relative, source))?;
+            file.sync_all()
+                .map_err(|source| io_error("sync stage log", &relative, source))?;
+        }
+        Err(source) if source.kind() == io::ErrorKind::NotFound => {
+            return Err(RunStoreError::InvalidStageLogFile { path: relative });
+        }
+        Err(source) => return Err(io_error("inspect stage log", &relative, source)),
+    }
+    Ok(())
+}
+
+fn create_stage_log_exclusive(dir: &Dir, relative: &Path) -> Result<(), RunStoreError> {
+    let mut options = CapOpenOptions::new();
+    options
+        .write(true)
+        .append(true)
+        .create_new(true)
+        .follow(FollowSymlinks::No);
+    let file = dir
+        .open_with(relative, &options)
+        .map_err(|source| io_error("create stage log", relative, source))?;
+    file.sync_all()
+        .map_err(|source| io_error("sync stage log", relative, source))
+}
+
+#[cfg(unix)]
+fn file_has_multiple_links(file: &File) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(file.metadata()?.nlink() > 1)
+}
+
+#[cfg(windows)]
+fn file_has_multiple_links(file: &File) -> io::Result<bool> {
+    use std::mem::zeroed;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let mut information: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
+    let success =
+        unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut information) };
+    if success == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(information.nNumberOfLinks > 1)
 }
 
 #[cfg(not(windows))]

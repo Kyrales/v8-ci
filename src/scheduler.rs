@@ -4,6 +4,9 @@ use crate::domain::{
 };
 use crate::progress::{ProgressLevel, ProgressReporter, format_duration};
 use crate::run_store::{RunStore, RunStoreError};
+use crate::stage_log::{
+    StageLogError, StageLogHandle, StageLogWriter, format_human_duration, localized_outcome,
+};
 use async_trait::async_trait;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::{Future, poll_fn};
@@ -50,11 +53,18 @@ pub enum RetryQuiescence {
     OwnedResourcesRemain { cause: StateReason },
 }
 
+#[derive(Clone)]
+pub struct StageExecutionContext {
+    pub attempt: u32,
+    pub log: StageLogHandle,
+}
+
 #[async_trait]
 pub trait StepExecutor: Send + Sync {
     async fn execute(
         &self,
         node: &PlanNode,
+        context: StageExecutionContext,
         cancellation: CancellationToken,
     ) -> StepExecutionOutcome;
 
@@ -73,6 +83,7 @@ pub trait StoreStepExecutor: Send {
         &mut self,
         store: &mut RunStore,
         node: &PlanNode,
+        context: StageExecutionContext,
         cancellation: CancellationToken,
     ) -> StepExecutionOutcome;
 
@@ -126,6 +137,7 @@ impl<'store> Scheduler<'store> {
             return Err(SchedulerError::ZeroParallelism);
         }
         self.store.write_plan(plan)?;
+        self.prepare_stage_logs(plan)?;
         let mut statuses = plan
             .nodes()
             .iter()
@@ -145,7 +157,8 @@ impl<'store> Scheduler<'store> {
                 break;
             }
 
-            self.update_readiness(plan, &mut statuses, &mut outcomes, &mut ready)?;
+            self.update_readiness(plan, &mut statuses, &mut outcomes, &mut ready)
+                .await?;
             while active.len() < max_parallel {
                 let Some((ordinal, id)) = ready.pop_first() else {
                     break;
@@ -153,6 +166,8 @@ impl<'store> Scheduler<'store> {
                 let node = plan
                     .node(&id)
                     .ok_or_else(|| SchedulerError::MissingNode { step: id.clone() })?;
+                let writer = self.open_stage_writer(&id).await?;
+                let log = writer.handle();
                 self.store.transition(&id, StepState::Running)?;
                 if let Some(progress) = &self.progress {
                     progress.emit(
@@ -167,7 +182,8 @@ impl<'store> Scheduler<'store> {
                     id,
                     _ordinal: ordinal,
                     token: token.clone(),
-                    future: execute_with_retry(executor, node, token, self.progress.clone()),
+                    future: execute_with_retry(executor, node, log, token, self.progress.clone()),
+                    writer,
                 });
             }
 
@@ -188,7 +204,7 @@ impl<'store> Scheduler<'store> {
                 (position, result) = next_completed(&mut active) => {
                     let completed = active.swap_remove(position);
                     self.record_attempts(&completed.id, &result.attempts)?;
-                    self.terminalize(&completed.id, result.outcome, &mut statuses, &mut outcomes)?;
+                    self.terminalize_with_writer(&completed.id, result.outcome, completed.writer, &mut statuses, &mut outcomes).await?;
                 }
             }
         }
@@ -216,6 +232,7 @@ impl<'store> Scheduler<'store> {
         executor: &mut dyn StoreStepExecutor,
     ) -> Result<RunSummary, SchedulerError> {
         self.store.write_plan(plan)?;
+        self.prepare_stage_logs(plan)?;
         let mut statuses = plan
             .nodes()
             .iter()
@@ -229,10 +246,11 @@ impl<'store> Scheduler<'store> {
         loop {
             if self.cancellation.is_cancelled() {
                 cancelled = true;
-                self.cancel_pending(&mut statuses, &mut outcomes)?;
+                self.cancel_pending(&mut statuses, &mut outcomes).await?;
                 break;
             }
-            self.update_readiness(plan, &mut statuses, &mut outcomes, &mut ready)?;
+            self.update_readiness(plan, &mut statuses, &mut outcomes, &mut ready)
+                .await?;
             if statuses.values().all(NodeStatus::is_terminal) {
                 break;
             }
@@ -242,6 +260,8 @@ impl<'store> Scheduler<'store> {
             let node = plan
                 .node(&id)
                 .ok_or_else(|| SchedulerError::MissingNode { step: id.clone() })?;
+            let writer = self.open_stage_writer(&id).await?;
+            let log = writer.handle();
             self.store.transition(&id, StepState::Running)?;
             if let Some(progress) = &self.progress {
                 progress.emit(
@@ -255,16 +275,26 @@ impl<'store> Scheduler<'store> {
                 executor,
                 self.store,
                 node,
+                log,
                 self.cancellation.child_token(),
                 self.progress.clone(),
             )
             .await;
             if self.cancellation.is_cancelled() {
                 cancelled = true;
-                self.cancel_pending(&mut statuses, &mut outcomes)?;
+                self.terminalize_with_writer(
+                    &id,
+                    StepExecutionOutcome::Cancelled,
+                    writer,
+                    &mut statuses,
+                    &mut outcomes,
+                )
+                .await?;
+                self.cancel_pending(&mut statuses, &mut outcomes).await?;
                 break;
             }
-            self.terminalize(&id, outcome, &mut statuses, &mut outcomes)?;
+            self.terminalize_with_writer(&id, outcome, writer, &mut statuses, &mut outcomes)
+                .await?;
         }
 
         let states = plan
@@ -290,6 +320,8 @@ impl<'store> Scheduler<'store> {
         prefix: &PlanPrefix<'_>,
         executor: &mut dyn StoreStepExecutor,
     ) -> Result<RunSummary, SchedulerError> {
+        self.store.reconcile_stage_logs()?;
+        self.prepare_stage_logs(plan)?;
         let persisted = self.store.state_snapshot();
         let prefix_ids = prefix
             .nodes
@@ -328,10 +360,11 @@ impl<'store> Scheduler<'store> {
         loop {
             if self.cancellation.is_cancelled() {
                 cancelled = true;
-                self.cancel_pending(&mut statuses, &mut outcomes)?;
+                self.cancel_pending(&mut statuses, &mut outcomes).await?;
                 break;
             }
-            self.update_readiness(plan, &mut statuses, &mut outcomes, &mut ready)?;
+            self.update_readiness(plan, &mut statuses, &mut outcomes, &mut ready)
+                .await?;
             if statuses.values().all(NodeStatus::is_terminal) {
                 break;
             }
@@ -344,6 +377,8 @@ impl<'store> Scheduler<'store> {
             let node = plan
                 .node(&id)
                 .ok_or_else(|| SchedulerError::MissingNode { step: id.clone() })?;
+            let writer = self.open_stage_writer(&id).await?;
+            let log = writer.handle();
             self.store.transition(&id, StepState::Running)?;
             statuses.insert(id.clone(), NodeStatus::Running);
             start_order.push(id.clone());
@@ -351,11 +386,13 @@ impl<'store> Scheduler<'store> {
                 executor,
                 self.store,
                 node,
+                log,
                 self.cancellation.child_token(),
                 self.progress.clone(),
             )
             .await;
-            self.terminalize(&id, outcome, &mut statuses, &mut outcomes)?;
+            self.terminalize_with_writer(&id, outcome, writer, &mut statuses, &mut outcomes)
+                .await?;
         }
         let states = outcomes.values().map(outcome_state).collect::<Vec<_>>();
         Ok(RunSummary {
@@ -365,7 +402,116 @@ impl<'store> Scheduler<'store> {
         })
     }
 
-    fn cancel_pending(
+    fn prepare_stage_logs(&mut self, plan: &Plan) -> Result<(), SchedulerError> {
+        for node in plan.nodes() {
+            self.store
+                .begin_stage_log(node.id(), node.ordinal().get())?;
+            self.store.activate_stage_log(node.id())?;
+        }
+        Ok(())
+    }
+
+    async fn open_stage_writer(&mut self, id: &StepId) -> Result<StageLogWriter, SchedulerError> {
+        let metadata = self.store.activate_stage_log(id)?;
+        let path = self.store.root().join(metadata.relative_path);
+        let file = self.store.open_stage_log_append(id)?;
+        let is_empty = file
+            .metadata()
+            .map_err(|source| StageLogError::Io {
+                operation: "inspect",
+                path: path.clone(),
+                source,
+            })?
+            .len()
+            == 0;
+        let writer = StageLogWriter::from_std_file(path, file, self.store.redactions())?;
+        if is_empty {
+            let run_id = self
+                .store
+                .root()
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("unknown");
+            writer
+                .handle()
+                .message(
+                    "ЗАПУСК",
+                    format!(
+                        "id={run_id}; этап={}; часовой пояс=Europe/Moscow",
+                        id.as_str()
+                    ),
+                )
+                .await?;
+        }
+        writer
+            .handle()
+            .message("ЭТАП", format!("Начало: {}", id.as_str()))
+            .await?;
+        Ok(writer)
+    }
+
+    async fn terminalize_with_writer(
+        &mut self,
+        id: &StepId,
+        outcome: StepExecutionOutcome,
+        writer: StageLogWriter,
+        statuses: &mut BTreeMap<StepId, NodeStatus>,
+        outcomes: &mut BTreeMap<StepId, StepExecutionOutcome>,
+    ) -> Result<(), SchedulerError> {
+        let name = outcome_name(&outcome);
+        if let StepExecutionOutcome::InfraFailedWithReason { reason } = &outcome {
+            self.store
+                .record_error(Some(id.as_str()), &reason.code, &reason.message)?;
+            writer
+                .handle()
+                .message("ОШИБКА", format!("{}: {}", reason.code, reason.message))
+                .await?;
+        } else if let StepExecutionOutcome::Skipped { cause } = &outcome {
+            writer
+                .handle()
+                .message("ЭТАП", format!("Пропущен: {}", cause.message))
+                .await?;
+        } else if outcome == StepExecutionOutcome::Cancelled {
+            writer
+                .handle()
+                .message("ЭТАП", "Отменён до завершения")
+                .await?;
+        }
+        let terminal_state = outcome_state(&outcome);
+        self.store
+            .prepare_stage_log_terminal(id, terminal_state.clone())?;
+        writer.finish(name).await?;
+        self.store.complete_stage_log(id)?;
+        self.store.transition(id, terminal_state)?;
+        self.store.clear_stage_log_terminal(id)?;
+        statuses.insert(id.clone(), NodeStatus::Terminal);
+        outcomes.insert(id.clone(), outcome);
+        if let Some(progress) = &self.progress {
+            progress.emit(
+                if name == "succeeded" {
+                    ProgressLevel::Info
+                } else {
+                    ProgressLevel::Error
+                },
+                format!("Step completed: {}; outcome={name}", id.as_str()),
+            );
+        }
+        Ok(())
+    }
+
+    async fn terminalize_without_execution(
+        &mut self,
+        id: &StepId,
+        outcome: StepExecutionOutcome,
+        statuses: &mut BTreeMap<StepId, NodeStatus>,
+        outcomes: &mut BTreeMap<StepId, StepExecutionOutcome>,
+    ) -> Result<(), SchedulerError> {
+        let writer = self.open_stage_writer(id).await?;
+        self.terminalize_with_writer(id, outcome, writer, statuses, outcomes)
+            .await
+    }
+
+    async fn cancel_pending(
         &mut self,
         statuses: &mut BTreeMap<StepId, NodeStatus>,
         outcomes: &mut BTreeMap<StepId, StepExecutionOutcome>,
@@ -374,21 +520,14 @@ impl<'store> Scheduler<'store> {
             .iter()
             .filter_map(|(id, status)| (!status.is_terminal()).then_some(id.clone()))
             .collect::<Vec<_>>();
-        let transitions = cancelled_ids
-            .iter()
-            .map(|id| {
-                (
-                    id.clone(),
-                    StepState::Cancelled {
-                        reason: cancellation_reason(),
-                    },
-                )
-            })
-            .collect::<Vec<_>>();
-        self.store.transition_many(&transitions)?;
         for id in cancelled_ids {
-            statuses.insert(id.clone(), NodeStatus::Terminal);
-            outcomes.insert(id.clone(), StepExecutionOutcome::Cancelled);
+            self.terminalize_without_execution(
+                &id,
+                StepExecutionOutcome::Cancelled,
+                statuses,
+                outcomes,
+            )
+            .await?;
             if let Some(progress) = &self.progress {
                 progress.emit(
                     ProgressLevel::Error,
@@ -399,7 +538,7 @@ impl<'store> Scheduler<'store> {
         Ok(())
     }
 
-    fn update_readiness(
+    async fn update_readiness(
         &mut self,
         plan: &Plan,
         statuses: &mut BTreeMap<StepId, NodeStatus>,
@@ -428,10 +567,8 @@ impl<'store> Scheduler<'store> {
                         let outcome = StepExecutionOutcome::Skipped {
                             cause: cause.clone(),
                         };
-                        self.store
-                            .transition(node.id(), StepState::Skipped { reason: cause })?;
-                        statuses.insert(node.id().clone(), NodeStatus::Terminal);
-                        outcomes.insert(node.id().clone(), outcome);
+                        self.terminalize_without_execution(node.id(), outcome, statuses, outcomes)
+                            .await?;
                         if let Some(progress) = &self.progress {
                             progress.emit(
                                 ProgressLevel::Info,
@@ -448,34 +585,6 @@ impl<'store> Scheduler<'store> {
         }
     }
 
-    fn terminalize(
-        &mut self,
-        id: &StepId,
-        outcome: StepExecutionOutcome,
-        statuses: &mut BTreeMap<StepId, NodeStatus>,
-        outcomes: &mut BTreeMap<StepId, StepExecutionOutcome>,
-    ) -> Result<(), SchedulerError> {
-        let outcome_name = outcome_name(&outcome);
-        if let StepExecutionOutcome::InfraFailedWithReason { reason } = &outcome {
-            self.store
-                .record_error(Some(id.as_str()), &reason.code, &reason.message)?;
-        }
-        self.store.transition(id, outcome_state(&outcome))?;
-        statuses.insert(id.clone(), NodeStatus::Terminal);
-        outcomes.insert(id.clone(), outcome);
-        if let Some(progress) = &self.progress {
-            progress.emit(
-                if outcome_name == "succeeded" {
-                    ProgressLevel::Info
-                } else {
-                    ProgressLevel::Error
-                },
-                format!("Step completed: {}; outcome={outcome_name}", id.as_str()),
-            );
-        }
-        Ok(())
-    }
-
     async fn cancel_all(
         &mut self,
         active: &mut Vec<ActiveExecution<'_>>,
@@ -488,34 +597,16 @@ impl<'store> Scheduler<'store> {
         while let Some(execution) = active.pop() {
             let result = execution.future.await;
             self.record_attempts(&execution.id, &result.attempts)?;
+            self.terminalize_with_writer(
+                &execution.id,
+                StepExecutionOutcome::Cancelled,
+                execution.writer,
+                statuses,
+                outcomes,
+            )
+            .await?;
         }
-        let cancelled_ids = statuses
-            .iter()
-            .filter_map(|(id, status)| (!status.is_terminal()).then_some(id.clone()))
-            .collect::<Vec<_>>();
-        let transitions = cancelled_ids
-            .iter()
-            .map(|id| {
-                (
-                    id.clone(),
-                    StepState::Cancelled {
-                        reason: cancellation_reason(),
-                    },
-                )
-            })
-            .collect::<Vec<_>>();
-        self.store.transition_many(&transitions)?;
-        for id in cancelled_ids {
-            statuses.insert(id.clone(), NodeStatus::Terminal);
-            outcomes.insert(id.clone(), StepExecutionOutcome::Cancelled);
-            if let Some(progress) = &self.progress {
-                progress.emit(
-                    ProgressLevel::Error,
-                    format!("Step cancelled: {}", id.as_str()),
-                );
-            }
-        }
-        Ok(())
+        self.cancel_pending(statuses, outcomes).await
     }
 
     fn record_attempts(
@@ -635,11 +726,13 @@ struct ActiveExecution<'a> {
     _ordinal: StepOrdinal,
     token: CancellationToken,
     future: ExecutionFuture<'a>,
+    writer: StageLogWriter,
 }
 
 fn execute_with_retry<'a>(
     executor: &'a dyn StepExecutor,
     node: &'a PlanNode,
+    log: StageLogHandle,
     cancellation: CancellationToken,
     progress: Option<ProgressReporter>,
 ) -> ExecutionFuture<'a> {
@@ -665,8 +758,18 @@ fn execute_with_retry<'a>(
                 );
             }
             let started = std::time::Instant::now();
+            let context = StageExecutionContext {
+                attempt,
+                log: log.clone(),
+            };
+            let _ = log
+                .message(
+                    "ПОПЫТКА",
+                    format!("Начало: {attempt} из максимум {}", retries + 1),
+                )
+                .await;
             let outcome = if let Some(progress) = &progress {
-                let execution = executor.execute(node, cancellation.clone());
+                let execution = executor.execute(node, context, cancellation.clone());
                 tokio::pin!(execution);
                 let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(60));
                 heartbeat.tick().await;
@@ -677,8 +780,19 @@ fn execute_with_retry<'a>(
                     }
                 }
             } else {
-                executor.execute(node, cancellation.clone()).await
+                executor.execute(node, context, cancellation.clone()).await
             };
+            let _ = log
+                .message(
+                    "ПОПЫТКА",
+                    format!(
+                        "Конец: {attempt} из максимум {}; результат={}; длительность={}",
+                        retries + 1,
+                        localized_outcome(outcome_name(&outcome)),
+                        format_human_duration(started.elapsed())
+                    ),
+                )
+                .await;
             if let Some(progress) = &progress {
                 progress.emit(
                     ProgressLevel::Info,
@@ -746,6 +860,7 @@ async fn execute_with_retry_store(
     executor: &mut dyn StoreStepExecutor,
     store: &mut RunStore,
     node: &PlanNode,
+    log: StageLogHandle,
     cancellation: CancellationToken,
     progress: Option<ProgressReporter>,
 ) -> StepExecutionOutcome {
@@ -769,9 +884,23 @@ async fn execute_with_retry_store(
             );
         }
         let started = std::time::Instant::now();
+        let context = StageExecutionContext {
+            attempt,
+            log: log.clone(),
+        };
+        if log
+            .message(
+                "ПОПЫТКА",
+                format!("Начало: {attempt} из максимум {}", retries + 1),
+            )
+            .await
+            .is_err()
+        {
+            return StepExecutionOutcome::InfraFailed;
+        }
         let outcome = if let Some(progress) = &progress {
             let started = std::time::Instant::now();
-            let execution = executor.execute(store, node, cancellation.clone());
+            let execution = executor.execute(store, node, context, cancellation.clone());
             tokio::pin!(execution);
             let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(60));
             heartbeat.tick().await;
@@ -782,8 +911,25 @@ async fn execute_with_retry_store(
                 }
             }
         } else {
-            executor.execute(store, node, cancellation.clone()).await
+            executor
+                .execute(store, node, context, cancellation.clone())
+                .await
         };
+        if log
+            .message(
+                "ПОПЫТКА",
+                format!(
+                    "Конец: {attempt} из максимум {}; результат={}; длительность={}",
+                    retries + 1,
+                    localized_outcome(outcome_name(&outcome)),
+                    format_human_duration(started.elapsed())
+                ),
+            )
+            .await
+            .is_err()
+        {
+            return StepExecutionOutcome::InfraFailed;
+        }
         if let (Some(progress), Some(message)) = (&progress, executor.take_progress_message()) {
             progress.emit(ProgressLevel::Info, message);
         }
@@ -941,4 +1087,6 @@ pub enum SchedulerError {
     AmbiguousPersistedStep { step: StepId },
     #[error(transparent)]
     Store(#[from] RunStoreError),
+    #[error(transparent)]
+    StageLog(#[from] StageLogError),
 }

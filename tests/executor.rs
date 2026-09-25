@@ -17,9 +17,10 @@ use v8_ci::executor::{
     LocalExecutor, RunnerIdentity,
 };
 use v8_ci::process::{
-    CapturedOutput, ProcessError, ProcessOutput, ProcessPort, ProcessRequest, ProcessSensitivity,
-    ProcessStatus,
+    CapturedOutput, ProcessError, ProcessLogContext, ProcessOutput, ProcessPort, ProcessRequest,
+    ProcessSensitivity, ProcessStatus,
 };
+use v8_ci::stage_log::StageLogWriter;
 
 struct RecordingPort {
     results: Mutex<VecDeque<Result<ProcessOutput, ProcessError>>>,
@@ -241,6 +242,9 @@ async fn docker_maps_paths_mounts_and_policy_filtered_environment() {
         .expect("image locator");
     assert_eq!(image, Utf8PathBuf::from("/opt/base.dt"));
 
+    let writer = StageLogWriter::open(harness.run_root.join("docker.log"), RedactionSet::default())
+        .await
+        .unwrap();
     context
         .run(
             ExecutorCommand {
@@ -251,6 +255,13 @@ async fn docker_maps_paths_mounts_and_policy_filtered_environment() {
                 timeout: Duration::from_secs(30),
                 sensitivity: ProcessSensitivity::normal(RedactionSet::default()),
                 id: ExecutionId::new("step yax", 2),
+                log: Some(ProcessLogContext {
+                    stage_id: "test.stage".to_owned(),
+                    process_id: "docker-command".to_owned(),
+                    command: "docker run tool".to_owned(),
+                    stage: writer.handle(),
+                    redactions: RedactionSet::default(),
+                }),
             },
             CancellationToken::new(),
         )
@@ -258,6 +269,8 @@ async fn docker_maps_paths_mounts_and_policy_filtered_environment() {
         .expect("Docker command");
 
     let request = &port.requests()[2];
+    assert_eq!(request.log.as_ref().unwrap().process_id, "docker:step-yax");
+    assert!(request.log.as_ref().unwrap().command.contains("docker"));
     let run_args = args(request);
     assert!(
         run_args
@@ -301,6 +314,7 @@ async fn docker_maps_paths_mounts_and_policy_filtered_environment() {
         1
     );
     assert!(format!("{:?}", request.sensitivity).contains("secret_count: 1"));
+    writer.finish("succeeded").await.unwrap();
 }
 
 #[tokio::test]
@@ -358,6 +372,7 @@ async fn docker_maps_project_and_nested_command_working_directories() {
                     timeout: Duration::from_secs(1),
                     sensitivity: ProcessSensitivity::normal(RedactionSet::default()),
                     id: ExecutionId::new(step, 1),
+                    log: None,
                 },
                 CancellationToken::new(),
             )
@@ -418,6 +433,10 @@ async fn local_runs_direct_argv_and_maps_host_paths() {
         .expect("utf-8 test path")
     );
 
+    let stage_path = harness.run_root.join("local.log");
+    let writer = StageLogWriter::open(stage_path, RedactionSet::default())
+        .await
+        .unwrap();
     context
         .run(
             ExecutorCommand {
@@ -428,12 +447,28 @@ async fn local_runs_direct_argv_and_maps_host_paths() {
                 timeout: Duration::from_secs(5),
                 sensitivity: ProcessSensitivity::normal(RedactionSet::default()),
                 id: ExecutionId::new("local", 1),
+                log: Some(ProcessLogContext {
+                    stage_id: "test.stage".to_owned(),
+                    process_id: "local-command".to_owned(),
+                    command: "v8-runner arg with spaces".to_owned(),
+                    stage: writer.handle(),
+                    redactions: RedactionSet::default(),
+                }),
             },
             CancellationToken::new(),
         )
         .await
         .expect("local command");
     let request = &port.requests()[1];
+    assert_eq!(request.log.as_ref().unwrap().process_id, "local");
+    assert!(
+        request
+            .log
+            .as_ref()
+            .unwrap()
+            .command
+            .contains("arg with spaces")
+    );
     assert_eq!(request.executable, harness.runner);
     assert_eq!(request.args, [OsString::from("arg with spaces")]);
     assert_eq!(request.env.len(), 1);
@@ -442,6 +477,7 @@ async fn local_runs_direct_argv_and_maps_host_paths() {
         Some(&OsString::from("allowed-value"))
     );
     assert!(format!("{:?}", request.sensitivity).contains("secret_count: 1"));
+    writer.finish("succeeded").await.unwrap();
 }
 
 #[tokio::test]
@@ -476,6 +512,7 @@ async fn cancellation_verifies_ownership_then_stops_kills_and_confirms_absence()
                 timeout: Duration::from_secs(1),
                 sensitivity: ProcessSensitivity::normal(RedactionSet::default()),
                 id: ExecutionId::new("cancel step", 1),
+                log: None,
             },
             CancellationToken::new(),
         )
@@ -522,6 +559,7 @@ async fn cleanup_never_targets_container_with_wrong_owner_labels() {
                 timeout: Duration::from_secs(1),
                 sensitivity: ProcessSensitivity::normal(RedactionSet::default()),
                 id: ExecutionId::new("cancel step", 1),
+                log: None,
             },
             CancellationToken::new(),
         )

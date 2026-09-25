@@ -82,6 +82,7 @@ pub struct TestStepExecutor<'provider, 'executor, 'context> {
     executor: &'executor ExecutorContext<'context>,
     redactions: RedactionSet,
     timeout: Duration,
+    log: Option<crate::process::ProcessLogContext>,
 }
 
 impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'context> {
@@ -95,11 +96,17 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
             executor,
             redactions,
             timeout: Duration::from_secs(300),
+            log: None,
         }
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    pub fn with_log(mut self, log: crate::process::ProcessLogContext) -> Self {
+        self.log = Some(log);
         self
     }
 
@@ -203,6 +210,9 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
         let (runner_outcome, summary) = {
             let mut runner = RunnerClient::new(self.executor, store, self.redactions.clone())
                 .with_timeout(self.timeout);
+            if let Some(log) = self.log.clone() {
+                runner = runner.with_log(log);
+            }
             let outcome = match request.step {
                 TestStep::Yaxunit => {
                     runner
