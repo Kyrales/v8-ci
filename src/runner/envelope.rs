@@ -292,6 +292,7 @@ pub(crate) enum TestErrorKind {
     JunitNotProduced,
     JunitEmpty,
     JunitMalformed,
+    JunitExportFailed,
 }
 
 #[derive(Debug, Deserialize)]

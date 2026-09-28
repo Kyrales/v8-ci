@@ -7,8 +7,11 @@ use crate::runner::{
     RunnerClient, TestSummary,
 };
 use crate::scheduler::{FailureReason, StepExecutionOutcome};
+use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+use cap_std::{ambient_authority, fs::OpenOptions as CapOpenOptions};
 use std::ffi::OsString;
 use std::fs;
+use std::io::Read;
 #[cfg(windows)]
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -346,9 +349,7 @@ fn publish_junit(
     if !source.exists() {
         return Err("required junit artifact is missing");
     }
-    if !regular_nofollow(source) {
-        return Err("junit artifact is not a safe regular file");
-    }
+    let bytes = read_nofollow(source).map_err(|_| "junit artifact is not a safe regular file")?;
     let stage = store
         .root()
         .join("staging/test-junit-publish")
@@ -356,7 +357,7 @@ fn publish_junit(
         .join("junit.xml");
     fs::create_dir_all(stage.parent().expect("JUnit publication stage parent"))
         .map_err(|_| "failed to stage junit artifact")?;
-    fs::copy(source, &stage).map_err(|_| "failed to stage junit artifact")?;
+    fs::write(&stage, bytes).map_err(|_| "failed to stage junit artifact")?;
     let result =
         publish_copy(store, &stage, destination_root, "junit.xml").map(|artifact| vec![artifact]);
     if let Some(uuid_dir) = stage.parent() {
@@ -366,6 +367,26 @@ fn publish_junit(
         }
     }
     result
+}
+
+fn read_nofollow(path: &Path) -> std::io::Result<Vec<u8>> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("missing parent"))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("missing name"))?;
+    let dir = cap_std::fs::Dir::open_ambient_dir(parent, ambient_authority())?;
+    let mut options = CapOpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    let mut file = dir.open_with(name, &options)?.into_std();
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::other("not regular"));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 fn publish_allure(
