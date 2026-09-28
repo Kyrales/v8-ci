@@ -166,6 +166,12 @@ pub(crate) struct PushData {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct RefusalData {
+    pub message: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct PushStep {
     pub source_set: String,
     pub mode: PushMode,

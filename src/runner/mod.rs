@@ -308,6 +308,10 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
                     match classified {
                         Ok(outcome) => {
                             if matches!(command, RunnerCommand::TestYaxunit | RunnerCommand::TestVa)
+                                && matches!(
+                                    outcome,
+                                    CommandOutcome::Succeeded | CommandOutcome::TestFailed
+                                )
                             {
                                 self.test_summary =
                                     compat::test_summary(command, output.stdout.text.as_bytes())?;

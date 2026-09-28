@@ -192,6 +192,26 @@ fn push_0112_receipts_and_shared_refusals_are_classified() {
 }
 
 #[test]
+fn junit_export_failure_overrides_test_failure_classification() {
+    let mut value: serde_json::Value = serde_json::from_slice(&load("test-failed.json")).unwrap();
+    value["data"]["execution"]["errors"] = serde_json::json!([
+        {"code":"test_failures","message":"tests failed"},
+        {"code":"junit_export_failed","message":"cannot write report"}
+    ]);
+    let bytes = serde_json::to_vec(&value).unwrap();
+    assert_eq!(
+        classify(
+            RunnerCommand::TestYaxunit,
+            ProcessStatus::Exited(1),
+            &bytes,
+            &identity("0.11.2")
+        )
+        .unwrap(),
+        CommandOutcome::InfraFailed
+    );
+}
+
+#[test]
 fn malformed_unknown_and_process_disagreement_are_rejected() {
     assert!(matches!(
         classify(

@@ -1,6 +1,7 @@
 use super::TestSummary;
 use super::envelope::{
-    Envelope, ExecutionStatus, LaunchData, MakeData, PushData, TestData, TestErrorKind, VersionData,
+    Envelope, ExecutionStatus, LaunchData, MakeData, PushData, RefusalData, TestData,
+    TestErrorKind, VersionData,
 };
 use crate::executor::{RunnerIdentity, SUPPORTED_RUNNER_VERSION};
 use crate::process::ProcessStatus;
@@ -117,14 +118,8 @@ fn classify_launch(
     status: ProcessStatus,
     bytes: &[u8],
 ) -> Result<CommandOutcome, UnsupportedContract> {
-    if status != ProcessStatus::Exited(0)
-        && serde_json::from_slice::<serde_json::Value>(bytes)
-            .ok()
-            .is_some_and(|raw| {
-                raw["data"]["message"].is_string() && raw["data"].get("external_epf_wait").is_none()
-            })
-    {
-        return Ok(CommandOutcome::InfraFailed);
+    if let Some(outcome) = classify_refusal(RunnerCommand::Launch, status, bytes)? {
+        return Ok(outcome);
     }
     let envelope: Envelope<LaunchData> = parse(bytes, RunnerCommand::Launch)?;
     let wait = envelope.data.external_epf_wait.as_ref().ok_or_else(|| {
@@ -136,9 +131,6 @@ fn classify_launch(
         return Err(UnsupportedContract::LaunchWait {
             message: "wait timed out or returned nonzero/unknown exit code".to_owned(),
         });
-    }
-    if let Some(outcome) = classify_refusal(RunnerCommand::Launch, status, bytes)? {
-        return Ok(outcome);
     }
     validate_common(&envelope, RunnerCommand::Launch, status)?;
     if !envelope.data.ok {
@@ -315,7 +307,12 @@ fn classify_test(
         ExecutionStatus::Failed
             if !data.ok
                 && !envelope.ok
-                && matches!(data.error_kind, Some(TestErrorKind::TestFailures)) =>
+                && matches!(data.error_kind, Some(TestErrorKind::TestFailures))
+                && !data
+                    .execution
+                    .errors
+                    .iter()
+                    .any(|error| error.code == "junit_export_failed") =>
         {
             CommandOutcome::TestFailed
         }
@@ -363,9 +360,16 @@ fn classify_refusal(
             .and_then(|data| data.get("message"))
             .and_then(serde_json::Value::as_str)
             .is_some()
+        && raw["data"].as_object().is_some_and(|data| data.len() == 1)
         && raw.get("error").is_some_and(|error| !error.is_null());
     if !is_refusal {
         return Ok(None);
+    }
+    let envelope: Envelope<RefusalData> =
+        serde_json::from_value(raw).map_err(|error| envelope_error(command, error.to_string()))?;
+    validate_common(&envelope, command, status)?;
+    if envelope.data.message.is_empty() || envelope.error.is_none() {
+        return Err(envelope_error(command, "invalid refusal envelope"));
     }
     Ok(Some(CommandOutcome::InfraFailed))
 }

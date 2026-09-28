@@ -7,7 +7,7 @@ use crate::runner::{
     RunnerClient, TestSummary,
 };
 use crate::scheduler::{FailureReason, StepExecutionOutcome};
-use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::{ambient_authority, fs::OpenOptions as CapOpenOptions};
 use std::ffi::OsString;
 use std::fs;
@@ -376,7 +376,33 @@ fn read_nofollow(path: &Path) -> std::io::Result<Vec<u8>> {
     let name = path
         .file_name()
         .ok_or_else(|| std::io::Error::other("missing name"))?;
-    let dir = cap_std::fs::Dir::open_ambient_dir(parent, ambient_authority())?;
+    let mut current = parent;
+    loop {
+        let metadata = fs::symlink_metadata(current)?;
+        if metadata.file_type().is_symlink() || windows_reparse(&metadata) {
+            return Err(std::io::Error::other("reparse parent"));
+        }
+        let Some(next) = current.parent() else { break };
+        if next == current {
+            break;
+        }
+        current = next;
+    }
+    let scratch = parent
+        .parent()
+        .ok_or_else(|| std::io::Error::other("missing scratch root"))?;
+    let scratch_metadata = fs::symlink_metadata(scratch)?;
+    if !scratch_metadata.is_dir()
+        || scratch_metadata.file_type().is_symlink()
+        || windows_reparse(&scratch_metadata)
+    {
+        return Err(std::io::Error::other("unsafe scratch root"));
+    }
+    let scratch_dir = cap_std::fs::Dir::open_ambient_dir(scratch, ambient_authority())?;
+    let parent_name = parent
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("missing staged directory"))?;
+    let dir = scratch_dir.open_dir_nofollow(parent_name)?;
     let mut options = CapOpenOptions::new();
     options.read(true).follow(FollowSymlinks::No);
     let mut file = dir.open_with(name, &options)?.into_std();
