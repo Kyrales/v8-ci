@@ -88,7 +88,9 @@ pub(crate) struct LaunchData {
     pub mode: LaunchMode,
     pub pid: Option<u32>,
     pub binary: String,
-    pub platform_resolution: PlatformResolution,
+    pub via: LaunchVia,
+    pub provider_dispatched: bool,
+    pub platform_resolution: Option<PlatformResolution>,
     pub message: Option<String>,
     #[serde(default)]
     pub mcp_readiness: Option<McpReadiness>,
@@ -104,6 +106,14 @@ pub(crate) enum LaunchMode {
     Thick,
     Ordinary,
     Mcp,
+    Web,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum LaunchVia {
+    Connection,
+    Web,
 }
 
 #[derive(Debug, Deserialize)]
@@ -145,31 +155,20 @@ pub(crate) struct ExternalEpfWait {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(untagged)]
-pub(crate) enum BuildData {
-    Success(BuildSuccessData),
-    Failure(BuildFailureData),
-}
-
-#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct BuildSuccessData {
+pub(crate) struct PushData {
     pub ok: bool,
-    pub steps: Vec<BuildStep>,
+    pub provider: Option<ProviderReceipt>,
+    pub provider_dispatched: bool,
+    pub steps: Vec<PushStep>,
     pub duration_ms: u64,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct BuildFailureData {
-    pub message: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct BuildStep {
+pub(crate) struct PushStep {
     pub source_set: String,
-    pub mode: BuildMode,
+    pub mode: PushMode,
     pub ok: bool,
     pub message: Option<String>,
     pub duration_ms: u64,
@@ -177,7 +176,7 @@ pub(crate) struct BuildStep {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum BuildMode {
+pub(crate) enum PushMode {
     EdtExport,
     Full,
     Partial { file_count: usize },
@@ -186,8 +185,43 @@ pub(crate) enum BuildMode {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct ProviderReceipt {
+    pub origin: ProviderOrigin,
+    pub selected: Option<Provider>,
+    #[serde(default)]
+    pub skipped: Vec<SkippedProvider>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum ProviderOrigin {
+    Default,
+    Override { file: String },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum Provider {
+    Designer,
+    Agent,
+    Ibcmd,
+    IbcmdRs,
+    Webinst,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SkippedProvider {
+    pub provider: Provider,
+    pub reason: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct MakeData {
     pub ok: bool,
+    pub provider: Option<ProviderReceipt>,
+    pub provider_dispatched: bool,
     pub mode: ArtifactBuildMode,
     #[serde(default)]
     pub source_set: Option<String>,
@@ -274,7 +308,7 @@ pub(crate) struct ExecutionOutcome {
     #[serde(default)]
     pub artifacts: Option<serde_json::Value>,
     #[serde(default)]
-    pub interruption: Option<serde_json::Value>,
+    pub interruptions: Vec<serde_json::Value>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]

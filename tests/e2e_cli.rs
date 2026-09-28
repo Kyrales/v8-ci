@@ -219,7 +219,7 @@ fn main() {{
         }}
         return;
     }}
-    if command.iter().any(|value| value == "build") {{ println!("{{{{\"ok\":true,\"command\":\"build\",\"duration_ms\":1,\"data\":{{{{\"ok\":true,\"steps\":[{{{{\"source_set\":\"main\",\"mode\":\"full\",\"ok\":true,\"message\":null,\"duration_ms\":1}}}}],\"duration_ms\":1}}}},\"warnings\":[],\"steps\":[]}}}}"); return; }}
+    if command.iter().any(|value| value == "push") {{ println!("{{{{\"ok\":true,\"command\":\"push\",\"duration_ms\":1,\"data\":{{{{\"ok\":true,\"provider_dispatched\":true,\"provider\":null,\"steps\":[{{{{\"source_set\":\"main\",\"mode\":\"full\",\"ok\":true,\"message\":null,\"duration_ms\":1}}}}],\"duration_ms\":1}}}},\"warnings\":[],\"steps\":[]}}}}"); return; }}
     if command.iter().any(|value| value == "test") {{
         if let Some(position) = command.iter().position(|value| value == "--junit-output") {{ let target = map(&command[position + 1]); std::fs::write(target, b"<testsuites/>").unwrap(); }}
         println!("{{{{\"ok\":true,\"command\":\"test\",\"duration_ms\":1,\"data\":{{{{\"ok\":true,\"target\":\"all\",\"mode\":\"compact\",\"error_kind\":null,\"diagnostics\":[],\"retained_paths\":null,\"report\":null,\"execution\":{{{{\"status\":\"succeeded\",\"errors\":[],\"diagnostics\":[],\"payload\":null}}}}}}}},\"warnings\":[],\"steps\":[]}}}}"); return;
@@ -993,7 +993,7 @@ fn runner_infrastructure_failure_exits_three() {
         error["code"] == "prepare.failed"
             && error["message"]
                 .as_str()
-                .is_some_and(|message| message.contains("runner build"))
+                .is_some_and(|message| message.contains("runner push"))
     }));
 }
 
@@ -1521,8 +1521,8 @@ fn public_run_composes_docker_executor_and_image_seed_provider() {
         "image inspect",
         "/usr/bin/test -e /seed/base.1cd",
         "cp /seed/base.1cd",
-        "build",
-        "test --no-build yaxunit",
+        "push",
+        "test --no-push yaxunit",
     ] {
         assert!(trace.contains(operation), "missing {operation} in {trace}");
     }

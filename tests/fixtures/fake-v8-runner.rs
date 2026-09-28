@@ -58,7 +58,7 @@ fn main() {
         std::fs::write(output, b"configuration").expect("ibcmd output");
         return;
     }
-    if args.iter().any(|arg| arg == "build") {
+    if args.iter().any(|arg| arg == "push") {
         if SCENARIO == "summary-failure" {
             if let Some(position) = args.iter().position(|arg| arg == "--config") {
                 let effective = std::path::Path::new(&args[position + 1]);
@@ -74,7 +74,7 @@ fn main() {
                     .expect("summary failure sentinel");
             }
         }
-        println!("{{\"ok\":true,\"command\":\"build\",\"duration_ms\":1,\"data\":{{\"ok\":true,\"steps\":[{{\"source_set\":\"main\",\"mode\":\"full\",\"ok\":true,\"message\":null,\"duration_ms\":1}}],\"duration_ms\":1}},\"warnings\":[],\"steps\":[]}}");
+        println!("{{\"ok\":true,\"command\":\"push\",\"duration_ms\":1,\"data\":{{\"ok\":true,\"provider_dispatched\":true,\"provider\":null,\"steps\":[{{\"source_set\":\"main\",\"mode\":\"full\",\"ok\":true,\"message\":null,\"duration_ms\":1}}],\"duration_ms\":1}},\"warnings\":[],\"steps\":[]}}");
         return;
     }
     if args.iter().any(|arg| arg == "test") {
