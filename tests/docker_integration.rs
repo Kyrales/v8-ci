@@ -55,7 +55,7 @@ async fn real_docker_lifecycle_without_1c() {
     let runner = temp.path().join("v8-runner");
     std::fs::write(
         &runner,
-        b"#!/bin/sh\nprintf '%s\\n' '{\"ok\":true,\"command\":\"version\",\"duration_ms\":1,\"data\":{\"name\":\"v8-runner\",\"version\":\"0.5.5\"},\"warnings\":[],\"steps\":[],\"error\":null}'\n",
+        b"#!/bin/sh\nprintf '%s\\n' '{\"ok\":true,\"command\":\"version\",\"duration_ms\":1,\"data\":{\"name\":\"v8-runner\",\"version\":\"0.11.2\"},\"warnings\":[],\"steps\":[],\"error\":null}'\n",
     )
     .expect("runner probe script");
     make_executable(&runner);

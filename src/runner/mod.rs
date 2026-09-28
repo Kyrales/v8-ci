@@ -1,6 +1,8 @@
 mod compat;
 mod effective;
-mod envelope;
+pub(crate) mod envelope;
+
+pub(crate) use compat::validate_common;
 
 pub use compat::{CommandOutcome, RunnerCommand, UnsupportedContract, classify};
 pub use effective::{

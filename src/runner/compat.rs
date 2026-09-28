@@ -322,7 +322,7 @@ fn parse<T: DeserializeOwned>(
     })
 }
 
-fn validate_common<T>(
+pub(crate) fn validate_common<T>(
     envelope: &Envelope<T>,
     command: RunnerCommand,
     status: ProcessStatus,

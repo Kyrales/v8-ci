@@ -1437,7 +1437,7 @@ impl RuntimeProbe for FakeProbe {
             .push(ProbeCall::Version);
         Ok(RuntimeVersion {
             name: "v8-runner".to_owned(),
-            version: Version::new(0, 5, 5),
+            version: Version::new(0, 11, 2),
         })
     }
 
@@ -1530,7 +1530,7 @@ impl RuntimeProbe for UnsupportedVersionProbe {
     ) -> Result<RuntimeVersion, ConfigError> {
         Ok(RuntimeVersion {
             name: "v8-runner".to_owned(),
-            version: Version::new(0, 5, 6),
+            version: Version::new(0, 5, 5),
         })
     }
 
@@ -1564,7 +1564,7 @@ async fn runtime_validation_rejects_any_runner_version_except_the_shared_contrac
     .expect_err("unsupported runner version");
     assert_eq!(
         error.to_string(),
-        "unsupported v8-runner version 0.5.6; expected 0.5.5"
+        "unsupported v8-runner version 0.5.5; expected 0.11.2"
     );
 }
 
@@ -1592,7 +1592,7 @@ impl RuntimeProbe for CancellingVersionProbe {
         cancellation.cancel();
         Ok(RuntimeVersion {
             name: "v8-runner".to_owned(),
-            version: Version::new(0, 5, 5),
+            version: Version::new(0, 11, 2),
         })
     }
 

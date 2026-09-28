@@ -25,7 +25,7 @@ fn main() {
         if SCENARIO == "hang" {
             std::thread::sleep(std::time::Duration::from_secs(30));
         }
-        let version = if SCENARIO == "unsupported-version" { "0.5.6" } else { "0.5.5" };
+        let version = if SCENARIO == "unsupported-version" { "0.5.5" } else { "0.11.2" };
         println!("{{\"ok\":true,\"command\":\"version\",\"duration_ms\":1,\"data\":{{\"name\":\"v8-runner\",\"version\":{version:?}}},\"warnings\":[],\"steps\":[],\"error\":null}}");
         return;
     }
