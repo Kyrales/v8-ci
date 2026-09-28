@@ -29,7 +29,11 @@ use tokio_util::sync::CancellationToken;
 
 pub const PROJECT_CONTAINER_ROOT: &str = "/workspace";
 pub const RUN_CONTAINER_ROOT: &str = "/v8-ci-run";
-pub const SUPPORTED_RUNNER_VERSION: &str = "0.11.2";
+pub const MINIMUM_RUNNER_VERSION: &str = "0.11.2";
+
+pub(crate) fn supports_runner_version(version: &Version) -> bool {
+    version >= &Version::new(0, 11, 2)
+}
 
 #[derive(Clone, Debug)]
 pub struct ExecutorLayout {
@@ -271,10 +275,10 @@ pub(crate) fn parse_version(
             message: error.to_string(),
         }
     })?;
-    if version.to_string() != SUPPORTED_RUNNER_VERSION {
+    if !supports_runner_version(&version) {
         return Err(ExecutorError::InvalidVersionEnvelope {
             message: format!(
-                "unsupported v8-runner version {version}; expected {SUPPORTED_RUNNER_VERSION}"
+                "unsupported v8-runner version {version}; expected at least {MINIMUM_RUNNER_VERSION}"
             ),
         });
     }

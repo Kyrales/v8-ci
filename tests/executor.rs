@@ -76,6 +76,27 @@ fn version_json() -> &'static str {
     r#"{"ok":true,"command":"version","duration_ms":1,"data":{"name":"v8-runner","version":"0.11.2"},"warnings":[],"steps":[],"error":null}"#
 }
 
+#[tokio::test]
+async fn runner_probe_accepts_newer_versions() {
+    let harness = Harness::new();
+    for version in ["0.11.3", "0.12.0", "1.0.0"] {
+        let response = version_json().replace("0.11.2", version);
+        let port = RecordingPort::new([output(&response)]);
+        let context = LocalExecutor::prepare(
+            LocalExecutorConfig {
+                env: BTreeMap::new(),
+            },
+            harness.policy(),
+            harness.layout(),
+            &port,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("newer runner version");
+        assert_eq!(context.identity().version.to_string(), version);
+    }
+}
+
 struct Harness {
     _temp: TempDir,
     project: PathBuf,
