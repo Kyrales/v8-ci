@@ -196,7 +196,7 @@ fn main() {{
     }};
     let image = args.iter().position(|value| value == "sha256:fake").unwrap();
     let command = &args[image + 1..];
-    if command.iter().any(|value| value == "version") {{ println!("{{{{\"ok\":true,\"command\":\"version\",\"duration_ms\":1,\"data\":{{{{\"name\":\"v8-runner\",\"version\":\"0.5.5\"}}}},\"warnings\":[],\"steps\":[],\"error\":null}}}}"); return; }}
+    if command.iter().any(|value| value == "version") {{ println!("{{{{\"ok\":true,\"command\":\"version\",\"duration_ms\":1,\"data\":{{{{\"name\":\"v8-runner\",\"version\":\"0.11.2\"}}}},\"warnings\":[],\"steps\":[],\"error\":null}}}}"); return; }}
     if command.first().map(String::as_str) == Some("/usr/bin/test") {{
         if !{seed_exists} {{ std::process::exit(1); }}
         return;
@@ -469,7 +469,7 @@ fn unsupported_runner_preflight_does_not_touch_seed_or_start_pipeline_commands()
         record["errors"][0]["message"]
             .as_str()
             .unwrap()
-            .contains("unsupported v8-runner version 0.5.6")
+            .contains("unsupported v8-runner version 0.5.5")
     );
 }
 
@@ -622,7 +622,7 @@ fn successful_run_prints_its_run_id_as_json() {
         &fs::read(single_run_root(&temp).join("run.json")).expect("run record"),
     )
     .expect("run record JSON");
-    assert_eq!(record["runner_identity"]["version"], "0.5.5");
+    assert_eq!(record["runner_identity"]["version"], "0.11.2");
     assert!(
         std::path::Path::new(
             record["runner_identity"]["executable"]

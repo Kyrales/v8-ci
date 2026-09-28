@@ -23,8 +23,8 @@ use v8_ci::runner::{
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/runner");
 
 #[test]
-fn exact_055_version_and_launch_envelopes_are_strictly_classified() {
-    let verified_identity = identity("0.5.5");
+fn exact_0112_version_and_launch_envelopes_are_strictly_classified() {
+    let verified_identity = identity("0.11.2");
     for (command, fixture) in [
         (RunnerCommand::Version, "version-ok.json"),
         (RunnerCommand::Launch, "launch-ok.json"),
@@ -45,7 +45,7 @@ fn exact_055_version_and_launch_envelopes_are_strictly_classified() {
             RunnerCommand::Version,
             ProcessStatus::Exited(0),
             &load("version-ok.json"),
-            &identity("0.5.6")
+            &identity("0.5.5")
         ),
         Err(UnsupportedContract::Version { .. })
     ));
@@ -63,7 +63,7 @@ fn launch_requires_successful_external_epf_wait() {
                 RunnerCommand::Launch,
                 ProcessStatus::Exited(1),
                 &load(fixture),
-                &identity("0.5.5")
+                &identity("0.11.2")
             ),
             Err(UnsupportedContract::LaunchWait { .. })
         ));
@@ -127,7 +127,7 @@ fn command_matrix_distinguishes_test_infra_and_cancelled_outcomes() {
                 command,
                 ProcessStatus::Exited(status),
                 &load(fixture),
-                &identity("0.5.5")
+                &identity("0.11.2")
             )
             .expect(fixture),
             expected,
@@ -143,7 +143,7 @@ fn malformed_unknown_and_process_disagreement_are_rejected() {
             RunnerCommand::Build,
             ProcessStatus::Exited(0),
             b"{",
-            &identity("0.5.5")
+            &identity("0.11.2")
         ),
         Err(UnsupportedContract::MalformedJson { .. })
     ));
@@ -152,7 +152,7 @@ fn malformed_unknown_and_process_disagreement_are_rejected() {
             RunnerCommand::TestVa,
             ProcessStatus::Exited(1),
             &load("unknown-enum.json"),
-            &identity("0.5.5")
+            &identity("0.11.2")
         ),
         Err(UnsupportedContract::Envelope { .. })
     ));
@@ -161,7 +161,7 @@ fn malformed_unknown_and_process_disagreement_are_rejected() {
             RunnerCommand::Build,
             ProcessStatus::Exited(1),
             &load("build-ok.json"),
-            &identity("0.5.5")
+            &identity("0.11.2")
         ),
         Err(UnsupportedContract::ProcessDisagreement { .. })
     ));
@@ -735,7 +735,7 @@ async fn client_uses_direct_argv_and_publishes_redacted_hashed_diagnostics() {
         &fs::read(store.root().join("steps/build/result.json")).expect("result diagnostic"),
     )
     .expect("result diagnostic JSON");
-    assert_eq!(result["runner_identity"]["version"], "0.5.5");
+    assert_eq!(result["runner_identity"]["version"], "0.11.2");
     assert_eq!(result["command"], "build");
     assert_eq!(result["argv"][4], "build");
     assert!(result["runner_identity"]["executable"].is_string());
