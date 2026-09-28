@@ -313,7 +313,9 @@ fn classify_test(
         }
         ExecutionStatus::Cancelled if !data.ok && !envelope.ok => CommandOutcome::Cancelled,
         ExecutionStatus::Failed
-            if !data.ok && !envelope.ok && data.error_kind == Some(TestErrorKind::TestFailures) =>
+            if !data.ok
+                && !envelope.ok
+                && matches!(data.error_kind, Some(TestErrorKind::TestFailures)) =>
         {
             CommandOutcome::TestFailed
         }
