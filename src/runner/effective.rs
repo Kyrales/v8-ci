@@ -127,17 +127,21 @@ impl EffectiveConfigBuilder {
             .primary
             .parent()
             .ok_or(EffectiveConfigError::MissingParent)?;
-        let mut config: Value = serde_yaml::from_slice(
+        let mut project_layer: Value = serde_yaml::from_slice(
             &fs::read(&self.primary).map_err(|error| io(&self.primary, error))?,
         )
         .map_err(EffectiveConfigError::Yaml)?;
+        normalize_layer(&mut project_layer)?;
         let overlay = primary_dir.join("v8project.local.yaml");
-        if overlay.is_file() {
-            let local =
-                serde_yaml::from_slice(&fs::read(&overlay).map_err(|error| io(&overlay, error))?)
-                    .map_err(EffectiveConfigError::Yaml)?;
-            merge(&mut config, local);
-        }
+        let mut local_layer: Value = if overlay.is_file() {
+            serde_yaml::from_slice(&fs::read(&overlay).map_err(|error| io(&overlay, error))?)
+                .map_err(EffectiveConfigError::Yaml)?
+        } else {
+            Value::Mapping(Mapping::new())
+        };
+        normalize_layer(&mut local_layer)?;
+        let mut config = project_layer;
+        merge(&mut config, local_layer.clone());
 
         let private = self.step_root.join("private");
         let va_params = self
@@ -214,36 +218,48 @@ impl EffectiveConfigBuilder {
             } => {
                 set(
                     &mut config,
-                    &["infobase", "connection"],
+                    &["infobases", "origin", "dbms"],
+                    Value::Mapping(Mapping::new()),
+                )?;
+                set(
+                    &mut config,
+                    &["infobases", "origin", "connection"],
                     Value::String(connection),
                 )?;
                 set(
                     &mut config,
-                    &["infobase", "dbms", "kind"],
+                    &["infobases", "origin", "dbms", "kind"],
                     Value::String(dbms.kind),
                 )?;
                 set(
                     &mut config,
-                    &["infobase", "dbms", "server"],
+                    &["infobases", "origin", "dbms", "server"],
                     Value::String(dbms.server),
                 )?;
                 set(
                     &mut config,
-                    &["infobase", "dbms", "name"],
+                    &["infobases", "origin", "dbms", "name"],
                     Value::String(database_name),
                 )?;
                 set(
                     &mut config,
-                    &["infobase", "dbms", "user"],
+                    &["infobases", "origin", "dbms", "user"],
                     Value::String(dbms.user),
                 )?;
                 set(
                     &mut config,
-                    &["infobase", "dbms", "password"],
+                    &["infobases", "origin", "dbms", "password"],
                     Value::String(dbms.password.expose_secret().to_owned()),
                 )?;
             }
             AssignedInfobase::File { database } => {
+                if let Some(origin) = config
+                    .get_mut("infobases")
+                    .and_then(|bases| bases.get_mut("origin"))
+                    .and_then(Value::as_mapping_mut)
+                {
+                    origin.remove("dbms");
+                }
                 let absolute = if database.is_absolute() {
                     database
                 } else {
@@ -260,7 +276,7 @@ impl EffectiveConfigBuilder {
                 })?;
                 set(
                     &mut config,
-                    &["infobase", "connection"],
+                    &["infobases", "origin", "connection"],
                     Value::String(format!("File={mapped}")),
                 )?;
             }
@@ -268,7 +284,9 @@ impl EffectiveConfigBuilder {
         if self.clear_credentials {
             if let Some(infobase) = config
                 .as_mapping_mut()
-                .and_then(|mapping| mapping.get_mut("infobase"))
+                .and_then(|mapping| mapping.get_mut("infobases"))
+                .and_then(Value::as_mapping_mut)
+                .and_then(|mapping| mapping.get_mut("origin"))
                 .and_then(Value::as_mapping_mut)
             {
                 infobase.remove("user");
@@ -277,27 +295,53 @@ impl EffectiveConfigBuilder {
         } else if let Some(credentials) = self.credentials {
             set(
                 &mut config,
-                &["infobase", "user"],
+                &["infobases", "origin", "user"],
                 Value::String(credentials.user),
             )?;
             if let Some(password) = credentials.password {
                 set(
                     &mut config,
-                    &["infobase", "password"],
+                    &["infobases", "origin", "password"],
                     Value::String(password),
                 )?;
             } else if let Some(infobase) = config
                 .as_mapping_mut()
-                .and_then(|mapping| mapping.get_mut("infobase"))
+                .and_then(|mapping| mapping.get_mut("infobases"))
+                .and_then(Value::as_mapping_mut)
+                .and_then(|mapping| mapping.get_mut("origin"))
                 .and_then(Value::as_mapping_mut)
             {
                 infobase.remove("password");
             }
         }
 
+        let origin = config
+            .get("infobases")
+            .and_then(|bases| bases.get("origin"))
+            .cloned()
+            .ok_or_else(|| EffectiveConfigError::InvalidShape {
+                path: "infobases.origin".to_owned(),
+            })?;
+        let mut local_shape = local_layer;
+        local_shape.as_mapping_mut().unwrap().retain(|key, _| {
+            key.as_str().is_some_and(|key| {
+                matches!(
+                    key,
+                    "infobases" | "mcp" | "providers" | "tests" | "tools" | "workPath"
+                )
+            })
+        });
+        let mut local_output = take_local_fields(&mut config, &local_shape);
+        config.as_mapping_mut().unwrap().remove("infobases");
+        local_output.as_mapping_mut().unwrap().remove("infobases");
+        set(&mut local_output, &["infobases", "origin"], origin)?;
+
         fs::create_dir_all(&private).map_err(|error| io(&private, error))?;
         let path = private.join("effective.yaml");
         let effective = serde_yaml::to_string(&config).map_err(EffectiveConfigError::Yaml)?;
+        let local_path = private.join("v8project.local.yaml");
+        let local_effective =
+            serde_yaml::to_string(&local_output).map_err(EffectiveConfigError::Yaml)?;
         let mut files = Vec::new();
         if let Some((params_path, params)) = va_params {
             write_private(&params_path, &params)?;
@@ -311,6 +355,14 @@ impl EffectiveConfigBuilder {
             return Err(error);
         }
         files.push(path.clone());
+        if let Err(error) = write_private(&local_path, &local_effective) {
+            for file in &files {
+                let _ = fs::remove_file(file);
+            }
+            let _ = fs::remove_dir(&private);
+            return Err(error);
+        }
+        files.push(local_path);
         Ok(EffectiveConfigGuard { path, files })
     }
 
@@ -469,6 +521,110 @@ fn rewrite_non_empty_output_directory(
 fn io(path: &Path, error: std::io::Error) -> EffectiveConfigError {
     EffectiveConfigError::Io {
         message: format!("{}: {error}", path.display()),
+    }
+}
+
+fn normalize_layer(layer: &mut Value) -> Result<(), EffectiveConfigError> {
+    let mapping = layer
+        .as_mapping_mut()
+        .ok_or_else(|| EffectiveConfigError::InvalidShape {
+            path: "root".to_owned(),
+        })?;
+    if mapping.contains_key("infobase") && mapping.contains_key("infobases") {
+        return Err(EffectiveConfigError::InvalidShape {
+            path: "infobase / infobases".to_owned(),
+        });
+    }
+    if let Some(infobase) = mapping.remove("infobase") {
+        let mut bases = Mapping::new();
+        bases.insert(Value::String("origin".to_owned()), infobase);
+        mapping.insert(Value::String("infobases".to_owned()), Value::Mapping(bases));
+    }
+    rename_key(mapping, "build", "push", "build / push")?;
+    mapping.remove("execution_timeout");
+    let builder = mapping.remove("builder");
+    if let Some(builder) = builder {
+        if mapping
+            .get("providers")
+            .and_then(Value::as_mapping)
+            .is_some_and(|providers| {
+                providers.contains_key("push") || providers.contains_key("build")
+            })
+        {
+            return Err(EffectiveConfigError::InvalidShape {
+                path: "builder / providers.push".to_owned(),
+            });
+        }
+        let provider = builder
+            .as_str()
+            .ok_or_else(|| EffectiveConfigError::InvalidShape {
+                path: "builder".to_owned(),
+            })?
+            .to_ascii_lowercase();
+        if !matches!(provider.as_str(), "designer" | "ibcmd") {
+            return Err(EffectiveConfigError::InvalidShape {
+                path: "builder".to_owned(),
+            });
+        }
+        set(layer, &["providers", "push"], Value::String(provider))?;
+    }
+    if let Some(providers) = layer.get_mut("providers") {
+        let providers =
+            providers
+                .as_mapping_mut()
+                .ok_or_else(|| EffectiveConfigError::InvalidShape {
+                    path: "providers".to_owned(),
+                })?;
+        rename_key(
+            providers,
+            "build",
+            "push",
+            "providers.build / providers.push",
+        )?;
+        for (old, new) in [
+            ("init", "infobase.create"),
+            ("load", "upload"),
+            ("dump", "pull"),
+        ] {
+            rename_key(providers, old, new, "providers")?;
+        }
+    }
+    Ok(())
+}
+
+fn rename_key(
+    mapping: &mut Mapping,
+    old: &str,
+    new: &str,
+    path: &str,
+) -> Result<(), EffectiveConfigError> {
+    if mapping.contains_key(old) && mapping.contains_key(new) {
+        return Err(EffectiveConfigError::InvalidShape {
+            path: path.to_owned(),
+        });
+    }
+    if let Some(value) = mapping.remove(old) {
+        mapping.insert(Value::String(new.to_owned()), value);
+    }
+    Ok(())
+}
+
+fn take_local_fields(effective: &mut Value, local_shape: &Value) -> Value {
+    match (effective, local_shape) {
+        (Value::Mapping(effective), Value::Mapping(local_shape)) => {
+            let mut result = Mapping::new();
+            for (key, shape) in local_shape {
+                if let Some(value) = effective.get_mut(key) {
+                    if value.is_mapping() && shape.is_mapping() {
+                        result.insert(key.clone(), take_local_fields(value, shape));
+                    } else if let Some(value) = effective.remove(key) {
+                        result.insert(key.clone(), value);
+                    }
+                }
+            }
+            Value::Mapping(result)
+        }
+        (effective, _) => std::mem::replace(effective, Value::Null),
     }
 }
 

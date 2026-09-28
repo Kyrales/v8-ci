@@ -12,7 +12,9 @@ fn main() {
         .expect("open trace");
     writeln!(trace, "{}", args.join(" ")).expect("write trace");
     if let Some(position) = args.iter().position(|arg| arg == "--config") {
-        let effective = std::fs::read_to_string(&args[position + 1]).unwrap_or_default();
+        let effective = std::fs::read_to_string(
+            std::path::Path::new(&args[position + 1]).with_file_name("v8project.local.yaml")
+        ).unwrap_or_default();
         writeln!(
             trace,
             "effective-user-admin={};effective-password={}",

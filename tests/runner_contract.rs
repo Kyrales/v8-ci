@@ -196,20 +196,27 @@ fn effective_config_rewrites_assignment_and_guard_deletes_private_file() {
         .expect("effective config");
         let yaml: serde_yaml::Value =
             serde_yaml::from_slice(&fs::read(guard.path()).expect("effective yaml")).expect("yaml");
-        assert_eq!(yaml["infobase"]["connection"], "Srvr=cluster;Ref=assigned");
-        assert_eq!(yaml["infobase"]["dbms"]["kind"], "PostgreSQL");
-        assert_eq!(yaml["infobase"]["dbms"]["server"], "postgresql");
-        assert_eq!(yaml["infobase"]["dbms"]["name"], "assigned_db");
-        assert_eq!(yaml["infobase"]["dbms"]["user"], "pg1cv8");
-        assert_eq!(yaml["infobase"]["dbms"]["password"], "db-secret");
+        let local: serde_yaml::Value = serde_yaml::from_slice(
+            &fs::read(guard.path().with_file_name("v8project.local.yaml")).expect("local yaml"),
+        )
+        .expect("yaml");
+        let origin = &local["infobases"]["origin"];
+        assert_eq!(origin["connection"], "Srvr=cluster;Ref=assigned");
+        assert_eq!(origin["dbms"]["kind"], "PostgreSQL");
+        assert_eq!(origin["dbms"]["server"], "postgresql");
+        assert_eq!(origin["dbms"]["name"], "assigned_db");
+        assert_eq!(origin["dbms"]["user"], "pg1cv8");
+        assert_eq!(origin["dbms"]["password"], "db-secret");
         assert_eq!(yaml["workPath"], "/mapped/prepare");
-        assert_eq!(yaml["infobase"]["password"], "local-secret");
-        assert_eq!(yaml["tools"]["va"]["epf_path"], "/mapped/va.epf");
+        assert_eq!(origin["password"], "local-secret");
+        assert_eq!(local["tools"]["va"]["epf_path"], "/mapped/va.epf");
         assert_eq!(
-            yaml["tests"]["va"]["profiles"]["smoke"]["filter_tags"][0],
+            local["tests"]["va"]["profiles"]["smoke"]["filter_tags"][0],
             "local"
         );
         assert!(yaml.get("basePath").is_none());
+        assert!(yaml.get("infobases").is_none());
+        assert_eq!(yaml["providers"]["push"], "ibcmd");
         for keys in [
             &["source-set", "0", "path"][..],
             &["tools", "platform", "path"],
@@ -265,6 +272,126 @@ fn effective_config_creates_step_root_before_executor_mapping() {
 
     assert!(step_root.is_dir());
     assert!(guard.path().is_file());
+}
+
+#[test]
+fn effective_config_0112_writes_private_primary_and_local_pair() {
+    let temp = tempdir().unwrap();
+    let project = temp.path().join("project");
+    fs::create_dir_all(&project).unwrap();
+    let primary = project.join("v8project.yaml");
+    let local = project.join("v8project.local.yaml");
+    let primary_bytes = b"format: DESIGNER\nbuilder: IBCMD\nbuild:\n  partialLoadThreshold: 20\ninfobase:\n  connection: File=old\n  user: old\n";
+    let local_bytes = b"infobases:\n  origin:\n    password: local-secret\n  unrelated:\n    connection: File=other\npush:\n  partialLoadThreshold: 30\n";
+    fs::write(&primary, primary_bytes).unwrap();
+    fs::write(&local, local_bytes).unwrap();
+    let step_root = temp.path().join("run/steps/prepare");
+    let guard = EffectiveConfigBuilder::for_step(
+        &primary,
+        &step_root,
+        AssignedInfobase::Server {
+            connection: "Srvr=cluster;Ref=assigned".to_owned(),
+            database_name: "assigned".to_owned(),
+            dbms: assigned_dbms(),
+        },
+    )
+    .build_with_mapper(|path| Utf8PathBuf::from_path_buf(path.to_path_buf()).ok())
+    .unwrap();
+    let main: serde_yaml::Value = serde_yaml::from_slice(&fs::read(guard.path()).unwrap()).unwrap();
+    let private_local_path = guard.path().parent().unwrap().join("v8project.local.yaml");
+    let overlay: serde_yaml::Value =
+        serde_yaml::from_slice(&fs::read(&private_local_path).unwrap()).unwrap();
+    assert!(main.get("infobase").is_none());
+    assert!(main.get("infobases").is_none());
+    assert!(main.get("builder").is_none());
+    assert!(main.get("build").is_none());
+    assert_eq!(main["providers"]["push"], "ibcmd");
+    assert_eq!(
+        overlay["infobases"]["origin"]["connection"],
+        "Srvr=cluster;Ref=assigned"
+    );
+    assert_eq!(overlay["infobases"]["origin"]["password"], "local-secret");
+    assert!(
+        overlay["infobases"]
+            .as_mapping()
+            .unwrap()
+            .get("unrelated")
+            .is_none()
+    );
+    assert_eq!(main["push"]["partialLoadThreshold"], 30);
+    assert!(overlay.get("push").is_none());
+    assert_eq!(fs::read(&primary).unwrap(), primary_bytes);
+    assert_eq!(fs::read(&local).unwrap(), local_bytes);
+    drop(guard);
+    assert!(!private_local_path.exists());
+}
+
+#[test]
+fn effective_config_0112_rejects_ambiguous_legacy_keys_in_one_layer() {
+    let temp = tempdir().unwrap();
+    let primary = temp.path().join("v8project.yaml");
+    for body in [
+        "infobase: {}\ninfobases:\n  origin: {}\n",
+        "build: {}\npush: {}\n",
+        "builder: IBCMD\nproviders:\n  push: designer\n",
+    ] {
+        fs::write(&primary, body).unwrap();
+        let result = EffectiveConfigBuilder::for_step(
+            &primary,
+            temp.path().join("step"),
+            AssignedInfobase::File {
+                database: temp.path().join("database/1Cv8.1CD"),
+            },
+        )
+        .build_with_mapper(|path| Utf8PathBuf::from_path_buf(path.to_path_buf()).ok());
+        assert!(result.is_err(), "accepted ambiguous input: {body}");
+    }
+}
+
+#[test]
+fn effective_config_0112_real_runner_parses_file_and_server_pairs() {
+    let Some(runner) = std::env::var_os("V8_RUNNER_REAL") else {
+        return;
+    };
+    let version = std::process::Command::new(&runner)
+        .args(["--json-message", "version"])
+        .output()
+        .expect("real runner version");
+    let version: serde_json::Value = serde_json::from_slice(&version.stdout).unwrap();
+    assert_eq!(version["data"]["version"], "0.11.2");
+    for assigned in [
+        AssignedInfobase::File {
+            database: PathBuf::from("database/1Cv8.1CD"),
+        },
+        AssignedInfobase::Server {
+            connection: "Srvr=127.0.0.1;Ref=missing".to_owned(),
+            database_name: "missing".to_owned(),
+            dbms: assigned_dbms(),
+        },
+    ] {
+        let temp = tempdir().unwrap();
+        let primary = temp.path().join("v8project.yaml");
+        fs::write(&primary, "format: DESIGNER\nbuilder: DESIGNER\n").unwrap();
+        let guard = EffectiveConfigBuilder::for_step(&primary, temp.path().join("step"), assigned)
+            .build_with_mapper(|path| Utf8PathBuf::from_path_buf(path.to_path_buf()).ok())
+            .unwrap();
+        let output = std::process::Command::new(&runner)
+            .args([
+                "--config",
+                guard.path().to_str().unwrap(),
+                "--json-message",
+                "push",
+            ])
+            .output()
+            .expect("real runner push validation");
+        let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(response["command"], "push");
+        let message = response["data"]["message"].as_str().unwrap_or_default();
+        assert_eq!(
+            message,
+            "config validation failed: source-set must contain at least one supported entry"
+        );
+    }
 }
 
 #[test]
@@ -629,9 +756,15 @@ fn file_assignment_is_resolved_from_primary_and_executor_mapped() {
         )))
     })
     .expect("file effective config");
-    let yaml: serde_yaml::Value =
-        serde_yaml::from_slice(&fs::read(guard.path()).expect("effective yaml")).expect("yaml");
-    assert_eq!(yaml["infobase"]["connection"], "File=/container/assigned");
+    let yaml: serde_yaml::Value = serde_yaml::from_slice(
+        &fs::read(guard.path().with_file_name("v8project.local.yaml")).expect("local yaml"),
+    )
+    .expect("yaml");
+    assert_eq!(
+        yaml["infobases"]["origin"]["connection"],
+        "File=/container/assigned"
+    );
+    assert!(yaml["infobases"]["origin"]["dbms"].is_null());
 }
 
 #[test]
@@ -654,11 +787,13 @@ fn empty_file_assignment_can_remove_inherited_credentials() {
         )))
     })
     .expect("effective config without inherited credentials");
-    let yaml: serde_yaml::Value =
-        serde_yaml::from_slice(&fs::read(guard.path()).expect("effective yaml")).expect("yaml");
+    let yaml: serde_yaml::Value = serde_yaml::from_slice(
+        &fs::read(guard.path().with_file_name("v8project.local.yaml")).expect("local yaml"),
+    )
+    .expect("yaml");
 
-    assert!(yaml["infobase"]["user"].is_null());
-    assert!(yaml["infobase"]["password"].is_null());
+    assert!(yaml["infobases"]["origin"]["user"].is_null());
+    assert!(yaml["infobases"]["origin"]["password"].is_null());
 }
 
 #[tokio::test]
@@ -721,6 +856,11 @@ async fn client_uses_direct_argv_and_publishes_redacted_hashed_diagnostics() {
         let contents = fs::read_to_string(&path).expect("diagnostic");
         assert!(!contents.contains("runner-secret"), "secret in {name}");
     }
+    let connection: serde_json::Value = serde_json::from_slice(
+        &fs::read(store.root().join("steps/build/effective-connection.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(connection["connection"], "Srvr=cluster;Ref=assigned");
     let record: serde_json::Value =
         serde_json::from_slice(&fs::read(store.root().join("run.json")).expect("run record"))
             .expect("run json");
