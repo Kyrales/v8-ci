@@ -52,6 +52,22 @@ fn exact_0112_version_and_launch_envelopes_are_strictly_classified() {
 }
 
 #[test]
+fn newer_runner_versions_keep_the_same_command_contract() {
+    for version in ["0.11.3", "0.12.0", "1.0.0"] {
+        assert_eq!(
+            classify(
+                RunnerCommand::Push,
+                ProcessStatus::Exited(0),
+                &load("push-ok.json"),
+                &identity(version),
+            )
+            .expect("newer runner with compatible push response"),
+            CommandOutcome::Succeeded
+        );
+    }
+}
+
+#[test]
 fn launch_requires_successful_external_epf_wait() {
     for fixture in [
         "launch-missing-wait.json",
