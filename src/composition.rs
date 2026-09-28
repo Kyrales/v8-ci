@@ -1328,10 +1328,10 @@ impl PrepareOperations for RuntimePrepareOperations<'_, '_> {
         RunnerClient::new(self.executor, store, self.redactions.clone())
             .with_timeout(self.runner_timeout)
             .with_log(self.log.clone())
-            .build("v8-prepare/build", config, cancellation)
+            .push("v8-prepare/push", config, cancellation)
             .await
             .map_err(|_| PrepareError::OperationFailed {
-                operation: "runner build",
+                operation: "runner push",
                 outcome: CommandOutcome::InfraFailed,
             })
     }

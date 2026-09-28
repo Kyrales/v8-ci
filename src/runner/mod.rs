@@ -124,13 +124,13 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
         .await
     }
 
-    pub async fn build(
+    pub async fn push(
         &mut self,
         step: &str,
         config: EffectiveConfigGuard,
         cancellation: CancellationToken,
     ) -> Result<CommandOutcome, RunnerClientError> {
-        self.invoke(step, config, RunnerCommand::Build, &[], None, cancellation)
+        self.invoke(step, config, RunnerCommand::Push, &[], None, cancellation)
             .await
     }
 
@@ -178,7 +178,7 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
         disable_hardware_licenses: bool,
         cancellation: CancellationToken,
     ) -> Result<CommandOutcome, RunnerClientError> {
-        let mut args = vec![OsString::from("test"), OsString::from("--no-build")];
+        let mut args = vec![OsString::from("test"), OsString::from("--no-push")];
         if disable_hardware_licenses {
             args.extend([
                 OsString::from("--raw-key"),
@@ -741,10 +741,10 @@ impl RunnerCommand {
     fn argv(self) -> &'static [&'static str] {
         match self {
             Self::Version => &["version"],
-            Self::Build => &["build"],
+            Self::Push => &["push"],
             Self::Launch => &["launch"],
-            Self::TestYaxunit => &["test", "--no-build", "yaxunit", "--junit-output"],
-            Self::TestVa => &["test", "--no-build", "va"],
+            Self::TestYaxunit => &["test", "--no-push", "yaxunit", "--junit-output"],
+            Self::TestVa => &["test", "--no-push", "va"],
             Self::Make => &["make"],
         }
     }

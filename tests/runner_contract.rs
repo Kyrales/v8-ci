@@ -74,20 +74,20 @@ fn launch_requires_successful_external_epf_wait() {
 fn command_matrix_distinguishes_test_infra_and_cancelled_outcomes() {
     for (command, fixture, status, expected) in [
         (
-            RunnerCommand::Build,
-            "build-ok.json",
+            RunnerCommand::Push,
+            "push-ok.json",
             0,
             CommandOutcome::Succeeded,
         ),
         (
-            RunnerCommand::Build,
-            "build-platform-failed.json",
+            RunnerCommand::Push,
+            "push-platform-failed.json",
             1,
             CommandOutcome::InfraFailed,
         ),
         (
-            RunnerCommand::Build,
-            "build-validation-failed.json",
+            RunnerCommand::Push,
+            "push-validation-failed.json",
             1,
             CommandOutcome::InfraFailed,
         ),
@@ -137,10 +137,65 @@ fn command_matrix_distinguishes_test_infra_and_cancelled_outcomes() {
 }
 
 #[test]
+fn push_0112_receipts_and_shared_refusals_are_classified() {
+    let identity = identity("0.11.2");
+    for (data, status, expected) in [
+        (
+            serde_json::json!({"ok":true,"provider_dispatched":true,"provider":{"origin":{"kind":"default"},"selected":"designer","skipped":[]},"steps":[{"source_set":"main","mode":"full","ok":true,"duration_ms":10}],"duration_ms":10}),
+            0,
+            CommandOutcome::Succeeded,
+        ),
+        (
+            serde_json::json!({"ok":true,"provider_dispatched":false,"provider":null,"steps":[{"source_set":"main","mode":"skipped","ok":true,"duration_ms":0}],"duration_ms":0}),
+            0,
+            CommandOutcome::Succeeded,
+        ),
+        (
+            serde_json::json!({"ok":false,"provider_dispatched":true,"provider":{"origin":{"kind":"default"},"selected":"designer","skipped":[]},"steps":[{"source_set":"main","mode":"full","ok":false,"duration_ms":10}],"duration_ms":10}),
+            1,
+            CommandOutcome::InfraFailed,
+        ),
+    ] {
+        let error = (status != 0).then(|| serde_json::json!({"code":"runtime_failure","kind":"runtime","message":"push failed"}));
+        let bytes = serde_json::to_vec(&serde_json::json!({"ok":status==0,"command":"push","duration_ms":10,"data":data,"warnings":[],"steps":[],"error":error})).unwrap();
+        assert_eq!(
+            classify(
+                RunnerCommand::Push,
+                ProcessStatus::Exited(status),
+                &bytes,
+                &identity
+            )
+            .unwrap(),
+            expected
+        );
+    }
+    for command in [
+        RunnerCommand::Push,
+        RunnerCommand::TestYaxunit,
+        RunnerCommand::Make,
+        RunnerCommand::Launch,
+    ] {
+        let name = match command {
+            RunnerCommand::Push => "push",
+            RunnerCommand::TestYaxunit => "test",
+            RunnerCommand::Make => "make",
+            RunnerCommand::Launch => "launch",
+            _ => unreachable!(),
+        };
+        let bytes = serde_json::to_vec(&serde_json::json!({"ok":false,"command":name,"duration_ms":0,"data":{"message":"invalid configuration"},"warnings":[],"steps":[],"error":{"code":"invalid_argument","kind":"validation","message":"invalid configuration"}})).unwrap();
+        assert_eq!(
+            classify(command, ProcessStatus::Exited(2), &bytes, &identity).unwrap(),
+            CommandOutcome::InfraFailed
+        );
+        assert!(classify(command, ProcessStatus::Exited(0), &bytes, &identity).is_err());
+    }
+}
+
+#[test]
 fn malformed_unknown_and_process_disagreement_are_rejected() {
     assert!(matches!(
         classify(
-            RunnerCommand::Build,
+            RunnerCommand::Push,
             ProcessStatus::Exited(0),
             b"{",
             &identity("0.11.2")
@@ -158,9 +213,9 @@ fn malformed_unknown_and_process_disagreement_are_rejected() {
     ));
     assert!(matches!(
         classify(
-            RunnerCommand::Build,
+            RunnerCommand::Push,
             ProcessStatus::Exited(1),
-            &load("build-ok.json"),
+            &load("push-ok.json"),
             &identity("0.11.2")
         ),
         Err(UnsupportedContract::ProcessDisagreement { .. })
@@ -304,7 +359,7 @@ fn effective_config_0112_writes_private_primary_and_local_pair() {
     assert!(main.get("infobase").is_none());
     assert!(main.get("infobases").is_none());
     assert!(main.get("builder").is_none());
-    assert!(main.get("build").is_none());
+    assert_eq!(main["push"]["partialLoadThreshold"], 30);
     assert_eq!(main["providers"]["push"], "ibcmd");
     assert_eq!(
         overlay["infobases"]["origin"]["connection"],
@@ -813,22 +868,22 @@ async fn client_uses_direct_argv_and_publishes_redacted_hashed_diagnostics() {
         )),
         Ok(process_output(
             0,
-            String::from_utf8(load("build-ok.json"))
+            String::from_utf8(load("push-ok.json"))
                 .expect("utf8")
                 .replace("\"warnings\":[]", "\"warnings\":[\"runner-secret\"]"),
             "runner-secret stderr",
         )),
     ]);
     let context = local_context(&port, &project, store.root(), &runner).await;
-    let config = effective(&project, store.root().join("steps/build"));
+    let config = effective(&project, store.root().join("steps/push"));
     let config_path = config.path().to_path_buf();
     let redactions = RedactionSet::from_secrets([SecretString::new("runner-secret")]);
     let runner_timeout = std::time::Duration::from_secs(3600);
     let outcome = RunnerClient::new(&context, &mut store, redactions)
         .with_timeout(runner_timeout)
-        .build("build", config, CancellationToken::new())
+        .push("push", config, CancellationToken::new())
         .await
-        .expect("runner build");
+        .expect("runner push");
     assert_eq!(outcome, CommandOutcome::Succeeded);
     assert!(
         !config_path.exists(),
@@ -844,7 +899,7 @@ async fn client_uses_direct_argv_and_publishes_redacted_hashed_diagnostics() {
         .collect::<Vec<_>>();
     assert_eq!(argv[0], "--config");
     assert_eq!(PathBuf::from(&argv[1]), config_path);
-    assert_eq!(&argv[2..], ["--json-message", "--no-color", "build"]);
+    assert_eq!(&argv[2..], ["--json-message", "--no-color", "push"]);
     for name in [
         "effective-connection.json",
         "v8-runner.json",
@@ -852,12 +907,12 @@ async fn client_uses_direct_argv_and_publishes_redacted_hashed_diagnostics() {
         "stderr.log",
         "result.json",
     ] {
-        let path = store.root().join("steps/build").join(name);
+        let path = store.root().join("steps/push").join(name);
         let contents = fs::read_to_string(&path).expect("diagnostic");
         assert!(!contents.contains("runner-secret"), "secret in {name}");
     }
     let connection: serde_json::Value = serde_json::from_slice(
-        &fs::read(store.root().join("steps/build/effective-connection.json")).unwrap(),
+        &fs::read(store.root().join("steps/push/effective-connection.json")).unwrap(),
     )
     .unwrap();
     assert_eq!(connection["connection"], "Srvr=cluster;Ref=assigned");
@@ -872,12 +927,12 @@ async fn client_uses_direct_argv_and_publishes_redacted_hashed_diagnostics() {
             .all(|item| item["sha256"].as_str().is_some_and(|hash| hash.len() == 64))
     );
     let result: serde_json::Value = serde_json::from_slice(
-        &fs::read(store.root().join("steps/build/result.json")).expect("result diagnostic"),
+        &fs::read(store.root().join("steps/push/result.json")).expect("result diagnostic"),
     )
     .expect("result diagnostic JSON");
     assert_eq!(result["runner_identity"]["version"], "0.11.2");
-    assert_eq!(result["command"], "build");
-    assert_eq!(result["argv"][4], "build");
+    assert_eq!(result["command"], "push");
+    assert_eq!(result["argv"][4], "push");
     assert!(result["runner_identity"]["executable"].is_string());
     assert!(result["runner_identity"]["image_id"].is_null());
     assert!(
@@ -924,7 +979,7 @@ async fn server_va_disables_hardware_license_search_for_test_manager() {
         .collect::<Vec<_>>();
     assert_eq!(
         &args[4..],
-        ["test", "--no-build", "--raw-key", "/UseHwLicenses-", "va"]
+        ["test", "--no-push", "--raw-key", "/UseHwLicenses-", "va"]
     );
 }
 
@@ -956,7 +1011,7 @@ async fn malformed_and_cancelled_calls_retain_diagnostics_and_cleanup_config() {
         let config = effective(&project, store.root().join("steps/check"));
         let config_path = config.path().to_path_buf();
         let actual = RunnerClient::new(&context, &mut store, RedactionSet::default())
-            .build("check", config, CancellationToken::new())
+            .push("check", config, CancellationToken::new())
             .await;
         match expected {
             ExpectedCall::Unsupported => assert!(matches!(

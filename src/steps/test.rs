@@ -27,13 +27,13 @@ impl TestStep {
         match self {
             Self::Yaxunit => vec![
                 "test".into(),
-                "--no-build".into(),
+                "--no-push".into(),
                 "yaxunit".into(),
                 "--junit-output".into(),
                 junit.as_os_str().to_owned(),
                 "all".into(),
             ],
-            Self::Vanessa => vec!["test".into(), "--no-build".into(), "va".into()],
+            Self::Vanessa => vec!["test".into(), "--no-push".into(), "va".into()],
         }
     }
 }
