@@ -1,15 +1,8 @@
 basePath: project
 workPath: old-work
 format: EDT
-builder: IBCMD
-infobase:
-  connection: File=old/1Cv8.1CD
-  user: Admin
-  password: primary-secret
-  dbms:
-    kind: PostgreSQL
-    server: db
-    name: old_name
+providers:
+  push: ibcmd
 source-set:
   - name: main
     type: CONFIGURATION

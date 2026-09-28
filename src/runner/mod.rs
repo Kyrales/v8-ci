@@ -635,10 +635,12 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
         step: &str,
         config: &Path,
     ) -> Result<(), RunnerClientError> {
+        let local = config.with_file_name("v8project.local.yaml");
         let value: serde_yaml::Value =
-            serde_yaml::from_slice(&fs::read(config).map_err(RunnerClientError::Io)?)?;
+            serde_yaml::from_slice(&fs::read(local).map_err(RunnerClientError::Io)?)?;
         let infobase = value
-            .get("infobase")
+            .get("infobases")
+            .and_then(|bases| bases.get("origin"))
             .and_then(serde_yaml::Value::as_mapping);
         let connection = infobase
             .and_then(|mapping| mapping.get("connection"))

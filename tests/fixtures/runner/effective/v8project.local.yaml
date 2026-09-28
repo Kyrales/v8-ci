@@ -1,5 +1,12 @@
-infobase:
-  password: local-secret
+infobases:
+  origin:
+    connection: File=old/1Cv8.1CD
+    user: Admin
+    password: local-secret
+    dbms:
+      kind: PostgreSQL
+      server: db
+      name: old_name
 tools:
   va:
     epf_path: local/va.epf
