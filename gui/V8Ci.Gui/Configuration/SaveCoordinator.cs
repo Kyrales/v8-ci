@@ -1,0 +1,217 @@
+using System.IO;
+
+namespace V8Ci.Gui.Configuration;
+
+public sealed record SaveResult(bool Success, IReadOnlyList<string> WrittenPaths, IReadOnlyList<string> Diagnostics);
+
+public sealed class SaveCoordinator
+{
+    private static readonly SemaphoreSlim SaveGate = new(1, 1);
+    private readonly string backupRoot;
+    private readonly Func<string, string, CancellationToken, Task> replace;
+
+    public SaveCoordinator(string? backupRoot = null, Func<string, string, CancellationToken, Task>? replace = null)
+    {
+        this.backupRoot = backupRoot ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "v8-ci-gui", "backups");
+        this.replace = replace ?? ReplaceAsync;
+    }
+
+    public async Task<SaveResult> SaveAsync(DocumentSet documents, IReadOnlySet<string> lockedPaths, CancellationToken ct)
+    {
+        await SaveGate.WaitAsync(ct);
+        var written = new List<string>();
+        try
+        {
+            if (!await documents.RefreshRunnerReferencesAsync(ct).ConfigureAwait(false))
+                return Failure(documents, written, "Проверьте исходный текст и несохранённые связанные документы.");
+            var dirty = documents.Documents.Where(d => d.IsDirty).OrderBy(d => d.Role)
+                .ThenBy(d => d.Path, StringComparer.OrdinalIgnoreCase).ToArray();
+            if (documents.HasUnresolvedWrites && dirty.Length == 0)
+                return Failure(documents, written, "Пакет записан не полностью. Восстановите файлы или согласуйте изменения.");
+            var snapshots = dirty.ToDictionary(d => d.Path, d => d.EncodeDraft(), StringComparer.OrdinalIgnoreCase);
+            foreach (var document in dirty)
+            {
+                if (!document.CanSave) return Failure(documents, written, "Исправьте документ или подтвердите различия: " + document.Path);
+                foreach (var locked in lockedPaths)
+                    if (string.Equals(DocumentPaths.Canonical(locked), document.Path, StringComparison.OrdinalIgnoreCase))
+                        return Failure(documents, written, "Файл используется выполняющейся операцией: " + document.Path);
+            }
+            foreach (var document in documents.Documents)
+                if (!await MatchesOriginalAsync(document, ct).ConfigureAwait(false))
+                { document.MarkConflict(); return Failure(documents, written, "Файл изменён вне приложения: " + document.Path); }
+            if (documents.HasUnresolvedWrites && documents.Recovery is null)
+                return Failure(documents, written, "Сначала восстановите состояние незавершённого сохранения.");
+            if (documents.Recovery is { } pending)
+                foreach (var entry in pending.Files)
+                {
+                    var current = RecoveryJournal.Hash(await DocumentSet.ReadBytesAsync(entry.Path, ct).ConfigureAwait(false));
+                    if (current != RecoveryJournal.Hash(entry.Before) && current != RecoveryJournal.Hash(entry.Desired))
+                        return Failure(documents, written, "Файл изменён вне приложения: " + entry.Path);
+                }
+            if (dirty.Length == 0) return new(true, [], []);
+            var recoveryEntries = documents.Recovery?.Files.ToDictionary(f => f.Path, StringComparer.OrdinalIgnoreCase)
+                ?? new Dictionary<string, RecoveryEntry>(StringComparer.OrdinalIgnoreCase);
+            foreach (var document in dirty)
+                recoveryEntries[document.Path] = new(document.Path, document.Role,
+                    recoveryEntries.TryGetValue(document.Path, out var previous) ? previous.Before : document.OriginalBytes,
+                    snapshots[document.Path]);
+            await RecoveryJournal.WriteAsync(documents, new(1, documents.Project.Id, documents.ConfigurationPath,
+                recoveryEntries.Values.ToArray()), backupRoot, ct).ConfigureAwait(false);
+            foreach (var document in dirty)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (!await MatchesOriginalAsync(document, ct).ConfigureAwait(false))
+                { document.MarkConflict(); return Failure(documents, written, "Файл изменён вне приложения: " + document.Path); }
+                var bytes = snapshots[document.Path];
+                var parent = Path.GetDirectoryName(document.Path)!;
+                Directory.CreateDirectory(parent);
+                var temporary = Path.Combine(parent, ".v8-ci-gui-" + Guid.NewGuid() + ".tmp");
+                try
+                {
+                    await using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.Asynchronous))
+                    { await stream.WriteAsync(bytes, ct).ConfigureAwait(false); stream.Flush(true); }
+                    await replace(temporary, document.Path, ct).ConfigureAwait(false);
+                    written.Add(document.Path);
+                    var actual = await DocumentSet.ReadBytesAsync(document.Path, ct).ConfigureAwait(false);
+                    if (actual is null || ConfigurationDocument.Hash(actual) != ConfigurationDocument.Hash(bytes))
+                    {
+                        document.MarkConflict();
+                        return Failure(documents, written, "Файл изменён во время сохранения: " + document.Path);
+                    }
+                    document.MarkSaved(bytes);
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    documents.HasUnresolvedWrites = true;
+                    documents.Notify();
+                    return Failure(documents, written, "Не удалось сохранить файл: " + document.Path);
+                }
+                finally { if (File.Exists(temporary)) File.Delete(temporary); }
+            }
+            foreach (var entry in recoveryEntries.Values)
+                if (RecoveryJournal.Hash(await DocumentSet.ReadBytesAsync(entry.Path, ct).ConfigureAwait(false)) != RecoveryJournal.Hash(entry.Desired))
+                    return Failure(documents, written, "Файл изменён во время сохранения: " + entry.Path);
+            RecoveryJournal.Archive(documents);
+            return new(true, written.AsReadOnly(), []);
+        }
+        catch (OperationCanceledException)
+        {
+            if (written.Count > 0) { documents.HasUnresolvedWrites = true; documents.Notify(); }
+            throw;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Security.Cryptography.CryptographicException)
+        { return Failure(documents, written, "Не удалось проверить или сохранить пакет документов."); }
+        finally { SaveGate.Release(); }
+    }
+
+    public async Task<SaveResult> RestoreAsync(DocumentSet documents, IReadOnlySet<string> lockedPaths, CancellationToken ct)
+    {
+        await SaveGate.WaitAsync(ct);
+        var written = new List<string>();
+        try
+        {
+            if (documents.Recovery is not { } packet)
+                return Failure(documents, written, "Нет доступного пакета восстановления.");
+            foreach (var entry in packet.Files)
+            {
+                if (!string.Equals(DocumentPaths.Canonical(entry.Path), entry.Path, StringComparison.OrdinalIgnoreCase) ||
+                    lockedPaths.Any(p => string.Equals(DocumentPaths.Canonical(p), entry.Path, StringComparison.OrdinalIgnoreCase)))
+                    return Failure(documents, written, "Файл недоступен для восстановления: " + entry.Path);
+                var current = RecoveryJournal.Hash(await DocumentSet.ReadBytesAsync(entry.Path, ct).ConfigureAwait(false));
+                if (current != RecoveryJournal.Hash(entry.Before) && current != RecoveryJournal.Hash(entry.Desired))
+                    return Failure(documents, written, "Файл изменён вне приложения: " + entry.Path);
+            }
+            foreach (var entry in packet.Files)
+            {
+                ct.ThrowIfCancellationRequested();
+                var current = RecoveryJournal.Hash(await DocumentSet.ReadBytesAsync(entry.Path, ct).ConfigureAwait(false));
+                if (current != RecoveryJournal.Hash(entry.Before))
+                {
+                    if (current != RecoveryJournal.Hash(entry.Desired))
+                        return Failure(documents, written, "Файл изменён вне приложения: " + entry.Path);
+                    if (entry.Before is null) File.Delete(entry.Path);
+                    else
+                    {
+                        var temporary = entry.Path + "." + Guid.NewGuid() + ".tmp";
+                        try
+                        {
+                            await using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.Asynchronous))
+                            { await stream.WriteAsync(entry.Before, ct).ConfigureAwait(false); stream.Flush(true); }
+                            await replace(temporary, entry.Path, ct).ConfigureAwait(false);
+                        }
+                        finally { if (File.Exists(temporary)) File.Delete(temporary); }
+                    }
+                    written.Add(entry.Path);
+                }
+                if (RecoveryJournal.Hash(await DocumentSet.ReadBytesAsync(entry.Path, ct).ConfigureAwait(false)) != RecoveryJournal.Hash(entry.Before))
+                    return Failure(documents, written, "Файл изменён во время восстановления: " + entry.Path);
+                documents.Get(entry.Path).MarkRestored(entry.Before);
+            }
+            foreach (var entry in packet.Files)
+                if (RecoveryJournal.Hash(await DocumentSet.ReadBytesAsync(entry.Path, ct).ConfigureAwait(false)) != RecoveryJournal.Hash(entry.Before))
+                    return Failure(documents, written, "Файл изменён во время восстановления: " + entry.Path);
+            RecoveryJournal.Archive(documents);
+            return new(true, written.AsReadOnly(), []);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        { return Failure(documents, written, "Не удалось восстановить пакет документов."); }
+        finally { SaveGate.Release(); }
+    }
+
+    public async Task<RecoveryReview> ReviewRecoveryAsync(DocumentSet documents, CancellationToken ct)
+    {
+        if (!documents.HasUnresolvedWrites || documents.RecoveryPath is null) throw new InvalidOperationException();
+        var files = new List<ExternalComparison>();
+        foreach (var document in documents.Documents)
+            files.Add(await documents.ReadExternalComparisonAsync(document.Path, ct).ConfigureAwait(false));
+        return new(documents, RecoveryJournal.Hash(await File.ReadAllBytesAsync(documents.RecoveryPath, ct).ConfigureAwait(false)), files.ToArray());
+    }
+
+    public async Task<SaveResult> AcceptCurrentAsync(DocumentSet documents, RecoveryReview review,
+        IReadOnlySet<string> lockedPaths, CancellationToken ct)
+    {
+        await SaveGate.WaitAsync(ct);
+        try
+        {
+            if (review.Owner != documents || !documents.HasUnresolvedWrites || documents.RecoveryPath is null ||
+                review.Files.Count != documents.Documents.Count ||
+                review.Files.Any(f => !documents.Documents.Any(d => d.Path == f.Path)))
+                return new(false, [], ["Состав документов изменился. Повторите просмотр."]);
+            foreach (var file in review.Files)
+            {
+                if (documents.Get(file.Path).DraftHash != file.DraftHash ||
+                    !string.Equals(DocumentPaths.Canonical(file.Path), file.Path, StringComparison.OrdinalIgnoreCase) ||
+                    lockedPaths.Any(p => string.Equals(DocumentPaths.Canonical(p), file.Path, StringComparison.OrdinalIgnoreCase)) ||
+                    RecoveryJournal.Hash(await DocumentSet.ReadBytesAsync(file.Path, ct).ConfigureAwait(false)) != RecoveryJournal.Hash(file.Bytes))
+                    return new(false, [], ["Файл или черновик изменился либо используется операцией: " + file.Path]);
+            }
+            if (RecoveryJournal.Hash(await File.ReadAllBytesAsync(documents.RecoveryPath, ct).ConfigureAwait(false)) != review.JournalHash)
+                return new(false, [], ["Состояние восстановления изменилось. Повторите просмотр."]);
+            foreach (var file in review.Files) documents.Get(file.Path).MarkRestored(file.Bytes);
+            RecoveryJournal.Archive(documents);
+            return new(true, [], []);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        { return new(false, [], ["Не удалось принять текущее состояние файлов."]); }
+        finally { SaveGate.Release(); }
+    }
+
+    private static async Task<bool> MatchesOriginalAsync(ConfigurationDocument document, CancellationToken ct)
+    {
+        if (!string.Equals(DocumentPaths.Canonical(document.Path), document.Path, StringComparison.OrdinalIgnoreCase)) return false;
+        var bytes = await DocumentSet.ReadBytesAsync(document.Path, ct).ConfigureAwait(false);
+        return document.OriginalHash == (bytes is null ? null : ConfigurationDocument.Hash(bytes));
+    }
+    private static Task ReplaceAsync(string temporary, string target, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (File.Exists(target)) File.Replace(temporary, target, null);
+        else File.Move(temporary, target);
+        return Task.CompletedTask;
+    }
+    private static SaveResult Failure(DocumentSet documents, List<string> written, string message)
+    {
+        if (written.Count > 0) { documents.HasUnresolvedWrites = true; documents.Notify(); }
+        return new(false, written.AsReadOnly(), [message]);
+    }
+}

@@ -2,9 +2,13 @@ using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.IO;
+using V8Ci.Gui.Configuration;
 using V8Ci.Gui.Projects;
 
 namespace V8Ci.Gui.Shell;
+
+public enum DirtySwitchChoice { Save, Discard, Cancel }
 
 public sealed class ShellViewModel : INotifyPropertyChanged
 {
@@ -28,17 +32,56 @@ public sealed class ShellViewModel : INotifyPropertyChanged
     private string? error;
     public string? Error { get => error; set { error = value; Changed(); } }
 
-    public ShellViewModel()
+    private readonly SaveCoordinator saver;
+    private bool isBusy;
+    public bool IsBusy { get => isBusy; private set { isBusy = value; Changed(); Changed(nameof(CanSave)); Changed(nameof(CanReviewSave)); Changed(nameof(CanRestore)); } }
+    public DocumentSet? Documents { get; private set; }
+    private ConfigurationDocument? selectedDocument;
+    public ConfigurationDocument? SelectedDocument { get => selectedDocument; set { selectedDocument = value; Changed(); } }
+    public bool CanReviewSave => !IsBusy && Documents?.Documents.Any(d => d.IsDirty) == true && Documents.Documents.All(d => !d.IsDirty || (!d.IsReadOnly && d.IsSyntaxValid));
+    public bool CanRestore => !IsBusy && Documents?.CanRestore == true;
+    public SaveCoordinator SaveCoordinator => saver;
+    public string DocumentStatus => Documents is null ? "" : Documents.HasUnresolvedWrites ? "Сохранение не завершено" : Documents.IsDirty ? "Есть несохранённые изменения" : "Изменения сохранены";
+    public bool CanSave => !IsBusy && Documents?.CanSave == true;
+    public Func<DocumentSet, CancellationToken, Task<DirtySwitchChoice>> ResolveDirty { get; set; } = (_, _) => Task.FromResult(DirtySwitchChoice.Cancel);
+    public Func<IReadOnlySet<string>> LockedPaths { get; set; } = () => new HashSet<string>();
+    public ShellViewModel(SaveCoordinator? saver = null)
     {
+        this.saver = saver ?? new SaveCoordinator();
         ActiveBuilds.CollectionChanged += (_, _) => { Changed(nameof(VisibleBuilds)); Changed(nameof(ActiveBuildCount)); Changed(nameof(AllBuildsLabel)); };
     }
 
-    public Task<bool> SelectProjectAsync(ProjectIdentity project, CancellationToken ct)
+    public async Task<bool> SelectProjectAsync(ProjectIdentity project, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        if (selectedProject?.Id == project.Id) return Task.FromResult(true);
+        if (selectedProject?.Id == project.Id) return true;
+        if (IsBusy) return false;
+        IsBusy = true;
+        try
+        {
+        if (Documents?.IsDirty == true)
+        {
+            var choice = await ResolveDirty(Documents, ct);
+            if (choice == DirtySwitchChoice.Cancel) return false;
+            if (choice == DirtySwitchChoice.Save)
+            {
+                var result = await saver.SaveAsync(Documents, LockedPaths(), ct);
+                if (!result.Success) { Error = string.Join("\n", result.Diagnostics); return false; }
+                if (Documents.IsDirty) { Error = "Черновик изменился во время сохранения."; return false; }
+            }
+            else if (Documents.HasUnresolvedWrites)
+            {
+                var result = await saver.RestoreAsync(Documents, LockedPaths(), ct);
+                if (!result.Success) { Error = string.Join("\n", result.Diagnostics); return false; }
+            }
+        }
+        var loaded = await DocumentSet.LoadAsync(project, ct);
         if (selectedProject is { } previous)
             navigation[previous.Id] = new(SelectedSection, SelectedOperationId);
+        if (Documents is not null) Documents.Changed -= DocumentsChanged;
+        Documents = loaded;
+        SelectedDocument = loaded.Get(loaded.ConfigurationPath);
+        Documents.Changed += DocumentsChanged;
         selectedProject = project;
         var restored = navigation.GetValueOrDefault(project.Id);
         SelectedSection = restored?.Section ?? 0;
@@ -47,7 +90,66 @@ public sealed class ShellViewModel : INotifyPropertyChanged
         Error = null;
         Changed(nameof(SelectedProject)); Changed(nameof(RepositoryPath)); Changed(nameof(HasProject)); Changed(nameof(IsEmpty));
         Changed(nameof(SelectedOperationId));
-        return Task.FromResult(true);
+        DocumentsChanged(this, EventArgs.Empty);
+        return true;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Text.DecoderFallbackException)
+        { Error = "Не удалось прочитать настройки проекта."; return false; }
+        finally { IsBusy = false; }
+    }
+
+    private void DocumentsChanged(object? sender, EventArgs e)
+    {
+        if (Documents is not null && SelectedDocument is not null && !Documents.Documents.Contains(SelectedDocument))
+            SelectedDocument = Documents.Get(Documents.ConfigurationPath);
+        Changed(nameof(Documents)); Changed(nameof(CanSave)); Changed(nameof(CanReviewSave)); Changed(nameof(CanRestore)); Changed(nameof(DocumentStatus));
+    }
+
+    public async Task<bool> RestoreDocumentsAsync(CancellationToken ct)
+    {
+        if (IsBusy || Documents is null) return false;
+        IsBusy = true;
+        try
+        {
+            var result = await saver.RestoreAsync(Documents, LockedPaths(), ct);
+            Error = result.Success ? null : string.Join("\n", result.Diagnostics);
+            return result.Success;
+        }
+        finally { IsBusy = false; }
+    }
+
+    public async Task<bool> ReloadDocumentsAsync(CancellationToken ct)
+    {
+        if (IsBusy || Documents is null) return false;
+        if (Documents.HasUnresolvedWrites) { Error = "Сначала завершите сохранение или восстановите исходные файлы."; return false; }
+        IsBusy = true;
+        try
+        {
+            var loaded = await DocumentSet.LoadAsync(Documents.Project, Documents.ConfigurationPath, ct);
+            Documents.Changed -= DocumentsChanged;
+            Documents = loaded;
+            Documents.Changed += DocumentsChanged;
+            SelectedDocument = loaded.Get(loaded.ConfigurationPath);
+            DocumentsChanged(this, EventArgs.Empty);
+            Error = null;
+            return true;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Text.DecoderFallbackException)
+        { Error = "Не удалось перечитать настройки проекта."; return false; }
+        finally { IsBusy = false; }
+    }
+
+    public async Task<bool> SaveDocumentsAsync(CancellationToken ct)
+    {
+        if (IsBusy || Documents is null) return false;
+        IsBusy = true;
+        try
+        {
+            var result = await saver.SaveAsync(Documents, LockedPaths(), ct);
+            Error = result.Success ? null : string.Join("\n", result.Diagnostics);
+            return result.Success;
+        }
+        finally { IsBusy = false; }
     }
 
     public Guid? SelectedOperationId { get; private set; }

@@ -16,6 +16,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <RuntimeHostConfigurationOption Include="Switch.System.Windows.Media.ShouldRenderEvenWhenNoDisplayDevicesAreAvailable" Value="true" />
     <ProjectReference Include="../V8Ci.Gui/V8Ci.Gui.csproj" />
     <Using Include="Xunit" />
   </ItemGroup>
