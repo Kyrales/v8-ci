@@ -58,7 +58,7 @@ public partial class MainWindow : Window
         panel.Children.Add(new TextBlock { Text = "Сохранить изменения проекта?", FontSize = 18, Margin = new Thickness(0, 0, 0, 18) });
         var buttons = new StackPanel { Orientation = Orientation.Horizontal };
         panel.Children.Add(buttons);
-        var dialog = new Window { Owner = this, Title = "Несохранённые настройки", Width = 500, SizeToContent = SizeToContent.Height,
+        var dialog = new Window { Owner = OwnedWindows.OfType<Window>().FirstOrDefault(window => window.IsActive) ?? this, Title = "Несохранённые настройки", Width = 500, SizeToContent = SizeToContent.Height,
             Content = panel, WindowStartupLocation = WindowStartupLocation.CenterOwner, Background = Background, Foreground = Foreground };
         foreach (var (text, action) in new[] { ("Сохранить", DirtySwitchChoice.Save), ("Отбросить", DirtySwitchChoice.Discard), ("Отмена", DirtySwitchChoice.Cancel) })
         {
@@ -136,6 +136,12 @@ public partial class MainWindow : Window
             return await Model.SaveDocumentsAsync(CancellationToken.None);
         }) { Owner = this };
         editor.ShowDialog();
+    }
+
+    private void CopyProjectSettings(object sender, RoutedEventArgs e)
+    {
+        if (!Model.CanImport) return;
+        new ImportSettingsView(new(Model)) { Owner = this }.ShowDialog();
     }
 
     private async void RestoreDocuments(object sender, RoutedEventArgs e)

@@ -43,7 +43,8 @@ public sealed class DocumentSet
     public string ConfigurationRoot { get; }
     public string ConfigurationPath { get; }
     public IReadOnlyCollection<ConfigurationDocument> Documents => new ReadOnlyCollection<ConfigurationDocument>(documents.Values.ToArray());
-    public IReadOnlyCollection<ConfigurationDocument> SourceDocuments => Documents.Where(document => !document.IsEnvironment && document.Role is not (DocumentRole.HostPolicy or DocumentRole.PolicyPreferences)).ToArray();
+    public IReadOnlyCollection<ConfigurationDocument> SourceDocuments => Documents.Where(document => !document.IsEnvironment && document.Role is not (DocumentRole.HostPolicy or DocumentRole.PolicyPreferences or DocumentRole.ImportPreferences or DocumentRole.Dockerfile or DocumentRole.DockerBuildFile or DocumentRole.DockerPreferences)).ToArray();
+    public Projects.ImportGuard? ImportGuard { get; internal set; }
     public Security.PolicyWorkspace? HostPolicy { get; internal set; }
     public bool HasUnresolvedWrites { get; internal set; }
     internal RecoveryPackage? Recovery { get; set; }
@@ -52,8 +53,8 @@ public sealed class DocumentSet
     public bool CanRestore => Recovery is not null;
     public IReadOnlyList<string> ReferenceDiagnostics { get; private set; } = [];
     public bool IsDirty => HasUnresolvedWrites || documents.Values.Any(d => d.IsDirty);
-    public bool CanExecute => !IsDirty && ReferenceDiagnostics.Count == 0 &&
-        documents.Values.All(d => d.CanSave && !d.HasExternalChange && (d.OriginalBytes is not null || d.Role is DocumentRole.Dockerfile or DocumentRole.ProtectedEnvironment or DocumentRole.HostPolicy or DocumentRole.PolicyPreferences)) &&
+    public bool CanExecute => !IsDirty && ImportGuard?.IsBlocked != true && ReferenceDiagnostics.Count == 0 &&
+        documents.Values.All(d => d.CanSave && !d.HasExternalChange && (d.OriginalBytes is not null || d.Role is DocumentRole.Dockerfile or DocumentRole.ProtectedEnvironment or DocumentRole.HostPolicy or DocumentRole.PolicyPreferences or DocumentRole.ImportPreferences)) &&
         Get(ConfigurationPath).SchemaVersion == 2;
     public bool CanSave => documents.Values.Any(d => d.IsDirty) && documents.Values.All(d => !d.IsDirty || d.CanSave);
     public event EventHandler? Changed;
@@ -74,6 +75,7 @@ public sealed class DocumentSet
         await set.AddDocumentAsync(set.ConfigurationPath, DocumentRole.Orchestrator, ct).ConfigureAwait(false);
         await set.RefreshRunnerReferencesAsync(ct).ConfigureAwait(false);
         await RecoveryJournal.LoadAsync(set, recoveryRoot ?? RecoveryJournal.DefaultRoot, ct).ConfigureAwait(false);
+        await Projects.ImportGuard.LoadExistingAsync(set, ct).ConfigureAwait(false);
         return set;
     }
 
@@ -120,6 +122,14 @@ public sealed class DocumentSet
         var document = Get(path);
         if (document.Role != DocumentRole.TestSettings) throw new InvalidOperationException("Выбор формата доступен только для параметров тестов.");
         formatPreferences.Save(document.Path, format);
+        SetTestSettingsFormatDraft(document.Path, format);
+    }
+
+    internal void SetTestSettingsFormatDraft(string path, string? format)
+    {
+        if (format is not (null or "vanessa" or "vanessa-runner")) throw new ArgumentException("Неподдерживаемый формат параметров тестов.");
+        var document = Get(path);
+        if (document.Role != DocumentRole.TestSettings) throw new InvalidOperationException("Выбор формата доступен только для параметров тестов.");
         loadedFormatPreferences.Add(document.Path); formatDiagnostics.Remove(document.Path);
         if (format is null) testSettingsFormats.Remove(document.Path);
         else testSettingsFormats[document.Path] = format;

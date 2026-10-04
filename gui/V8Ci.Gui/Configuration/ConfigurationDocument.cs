@@ -8,7 +8,7 @@ using YamlDotNet.RepresentationModel;
 
 namespace V8Ci.Gui.Configuration;
 
-public enum DocumentRole { Orchestrator, Runner, RunnerLocal, TestSettings, HostPolicy, Dockerfile, Environment, ProtectedEnvironment, PolicyPreferences }
+public enum DocumentRole { Orchestrator, Runner, RunnerLocal, TestSettings, HostPolicy, Dockerfile, Environment, ProtectedEnvironment, PolicyPreferences, ImportPreferences, DockerBuildFile, DockerPreferences }
 public sealed record DocumentDiagnostic(string Message, int? Line = null, int? Column = null)
 {
     public string DisplayMessage => Line is { } line ? $"{Message} Строка {line}, позиция {Column ?? 1}." : Message;
@@ -25,7 +25,8 @@ public sealed class ConfigurationDocument : INotifyPropertyChanged
     public string Path { get; }
     public DocumentRole Role { get; }
     public bool IsEnvironment => Role is DocumentRole.Environment or DocumentRole.ProtectedEnvironment;
-    internal string ReviewText(string text) => IsEnvironment ? "Настройки окружения: значения скрыты." :
+    internal bool HideReviewValues { get; set; }
+    internal string ReviewText(string text) => HideReviewValues ? "Неизвестные значения скрыты. Проверьте список документов и изменения путей." : IsEnvironment ? "Настройки окружения: значения скрыты." :
         SecretReviewText.Mask(text, System.IO.Path.GetExtension(Path).Equals(".json", StringComparison.OrdinalIgnoreCase));
     public string OriginalText { get; private set; }
     public string? OriginalHash => OriginalBytes is null ? null : Hash(OriginalBytes);
@@ -84,7 +85,7 @@ public sealed class ConfigurationDocument : INotifyPropertyChanged
         YamlRoot = null; SchemaVersion = null; Diagnostics = [];
         try
         {
-            if (Role == DocumentRole.Dockerfile) return;
+            if (Role is DocumentRole.Dockerfile or DocumentRole.DockerBuildFile) return;
             if (Role == DocumentRole.Environment)
             {
                 Diagnostics = Security.EnvDocument.Parse(Draft).Diagnostics.Select(d => new DocumentDiagnostic(d.Message, d.Line)).ToArray();
@@ -92,6 +93,7 @@ public sealed class ConfigurationDocument : INotifyPropertyChanged
             }
             if (Role == DocumentRole.ProtectedEnvironment && Draft.Length == 0) return;
             if (Role == DocumentRole.PolicyPreferences && Draft.Length == 0) return;
+            if (Role == DocumentRole.ImportPreferences && Draft.Length == 0) return;
             if (Role == DocumentRole.ProtectedEnvironment || System.IO.Path.GetExtension(Path).Equals(".json", StringComparison.OrdinalIgnoreCase))
             {
                 using var json = JsonDocument.Parse(Draft);
