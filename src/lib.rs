@@ -6,6 +6,7 @@ pub mod continuation;
 pub mod diagnostics;
 pub mod domain;
 pub mod executor;
+pub mod gui_preflight;
 pub mod gui_protocol;
 pub mod infobase;
 pub mod integrations;
@@ -113,6 +114,41 @@ async fn run_cli_inner(
     }
     let docker_options = cli.docker_options();
     let policy = load_policy(cli.policy.as_deref())?;
+    if let Command::Validate {
+        staged: true,
+        through: Some(through),
+        profile,
+        pipeline,
+        context,
+        ci_context,
+        handoff_in,
+        handoff_out,
+        ..
+    } = &cli.command
+    {
+        let (context, _) = resolve_ci_context(context.as_deref(), *ci_context)?;
+        gui_preflight::validate_staged(
+            gui_preflight::StagedPreflightRequest {
+                config_path: cli.config.clone(),
+                policy_path: cli.policy.clone(),
+                profile: profile.clone(),
+                pipeline: pipeline.clone(),
+                context: None,
+                ci_context: Some(context),
+                through: through.clone(),
+                handoff_in: handoff_in.clone(),
+                handoff_out: handoff_out.clone(),
+                docker_context: docker_options.context,
+                expected_image_id: docker_options.expected_image_id,
+                expected_endpoint: docker_options.expected_endpoint,
+            },
+            &SystemProcessPort::new(),
+            cancellation,
+        )
+        .await?;
+        eprintln!("[v8-ci] [INFO] Validation: staged preflight passed");
+        return Ok(AppExitCode::Success);
+    }
     if let Command::Cleanup {
         run_id, root_id, ..
     } = &cli.command
@@ -1313,6 +1349,17 @@ fn validate_imported_handoff(
     imported: &continuation::ImportedHandoff,
     snapshot: &config::CanonicalConfigSnapshot,
 ) -> Result<(), AppError> {
+    validate_handoff_state(imported, snapshot, &store.state_snapshot(), |path| {
+        store.artifact_metadata(path)
+    })
+}
+
+fn validate_handoff_state(
+    imported: &continuation::ImportedHandoff,
+    snapshot: &config::CanonicalConfigSnapshot,
+    states: &std::collections::BTreeMap<domain::StepId, domain::StepState>,
+    artifact_lookup: impl Fn(&str) -> Option<run_store::ArtifactMetadata>,
+) -> Result<(), AppError> {
     if imported.manifest().docker_image_id.as_deref()
         != snapshot
             .docker_identity
@@ -1323,7 +1370,6 @@ fn validate_imported_handoff(
             "handoff Docker image differs from authoritative snapshot".into(),
         ));
     }
-    let states = store.state_snapshot();
     if imported
         .manifest()
         .outcomes
@@ -1343,7 +1389,7 @@ fn validate_imported_handoff(
         if matches!(relative, "run.json" | "plan.json" | "ci-context.json") {
             continue;
         }
-        let expected = store.artifact_metadata(relative).ok_or_else(|| {
+        let expected = artifact_lookup(relative).ok_or_else(|| {
             AppError::Unavailable("handoff artifact is not registered in managed state".to_owned())
         })?;
         if expected.size != artifact.size || expected.sha256 != artifact.sha256 {
@@ -1359,8 +1405,15 @@ fn continuation_export_digest(
     store: &RunStore,
     frontier: &domain::StepId,
 ) -> Result<String, AppError> {
+    continuation_state_digest(&store.state_snapshot(), frontier)
+}
+
+fn continuation_state_digest(
+    states: &std::collections::BTreeMap<domain::StepId, domain::StepState>,
+    frontier: &domain::StepId,
+) -> Result<String, AppError> {
     use sha2::{Digest, Sha256};
-    let bytes = serde_json::to_vec(&(store.state_snapshot(), frontier))
+    let bytes = serde_json::to_vec(&(states, frontier))
         .map_err(|error| AppError::Unavailable(error.to_string()))?;
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }

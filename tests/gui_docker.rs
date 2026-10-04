@@ -1,3 +1,5 @@
+#[path = "fixtures/gui/tree_snapshot.rs"]
+mod tree_snapshot;
 use async_trait::async_trait;
 use std::collections::VecDeque;
 use std::path::Path;
@@ -106,7 +108,102 @@ fn real_staged_continue_keeps_image_after_retag_and_cleanup_rejects_endpoint_cha
     )
     .unwrap();
     assert_eq!(manifest["docker_image_id"], "sha256:original");
+    let observed_tree = || {
+        let mut tree = tree_snapshot::snapshot(root.path());
+        // Fake Docker instrumentation writes its own invocation log; project,
+        // state, exports and all other files must remain byte-identical.
+        tree.remove(Path::new("docker-calls.log"));
+        tree
+    };
+    let before = observed_tree();
+    let prior_calls = std::fs::read_to_string(root.path().join("docker-calls.log")).unwrap();
+    let preflight = invoke(&[
+        "validate",
+        "--staged",
+        "--handoff-in",
+        &first,
+        "--context",
+        "context.json",
+        "--through",
+        "report.publish",
+        "--handoff-out",
+        &second,
+        "--docker-context",
+        "test-context",
+        "--expected-docker-endpoint",
+        "npipe:////./pipe/test",
+    ]);
+    assert!(
+        preflight.status.success(),
+        "{}",
+        String::from_utf8_lossy(&preflight.stderr)
+    );
+    assert_eq!(observed_tree(), before);
+    let calls = std::fs::read_to_string(root.path().join("docker-calls.log")).unwrap();
+    assert!(
+        !calls[prior_calls.len()..]
+            .lines()
+            .any(|line| line.contains(" run ") || line.contains(" create "))
+    );
     let generation_before = std::fs::read(run_root.join("generation.json")).unwrap();
+    let mut active: serde_json::Value = serde_json::from_slice(&generation_before).unwrap();
+    active["state"] = serde_json::json!("executing");
+    active["attempt_id"] = serde_json::json!(uuid::Uuid::new_v4());
+    active["lease_deadline_unix_ms"] = serde_json::json!(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+            + 60_000
+    );
+    std::fs::write(
+        run_root.join("generation.json"),
+        serde_json::to_vec(&active).unwrap(),
+    )
+    .unwrap();
+    let active_tree = observed_tree();
+    let blocked = invoke(&[
+        "validate",
+        "--staged",
+        "--handoff-in",
+        &first,
+        "--context",
+        "context.json",
+        "--through",
+        "report.publish",
+        "--handoff-out",
+        &second,
+        "--docker-context",
+        "test-context",
+    ]);
+    assert_eq!(
+        blocked.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&blocked.stderr)
+    );
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("lease"));
+    assert_eq!(observed_tree(), active_tree);
+    std::fs::write(run_root.join("generation.json"), &generation_before).unwrap();
+    let before_cleanup_preflight = observed_tree();
+    let cleanup_preflight = invoke(&[
+        "validate",
+        "--staged",
+        "--through",
+        "v8.cleanup",
+        "--context",
+        "context.json",
+        "--docker-context",
+        "test-context",
+        "--expected-docker-endpoint",
+        "npipe:////./pipe/test",
+    ]);
+    assert!(
+        cleanup_preflight.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cleanup_preflight.stderr)
+    );
+    assert_eq!(observed_tree(), before_cleanup_preflight);
     let wrong_image = invoke(&[
         "continue",
         "--handoff",
@@ -149,6 +246,118 @@ fn real_staged_continue_keeps_image_after_retag_and_cleanup_rejects_endpoint_cha
         "{}",
         String::from_utf8_lossy(&continued.stderr)
     );
+    let third = root
+        .path()
+        .join("exports/third")
+        .to_string_lossy()
+        .into_owned();
+    let stale_tree = observed_tree();
+    let stale = invoke(&[
+        "validate",
+        "--staged",
+        "--handoff-in",
+        &first,
+        "--context",
+        "context.json",
+        "--through",
+        "report.publish",
+        "--handoff-out",
+        &third,
+        "--docker-context",
+        "test-context",
+    ]);
+    assert_eq!(
+        stale.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&stale.stderr)
+    );
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("stale"));
+    assert_eq!(observed_tree(), stale_tree);
+    // Simulate a crash after writing the next handoff but before committing
+    // its generation. Export recovery must not require a working executor.
+    let ready_generation = std::fs::read(run_root.join("generation.json")).unwrap();
+    let next_manifest: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(root.path().join("exports/second/handoff.json")).unwrap(),
+    )
+    .unwrap();
+    let durable: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(run_root.join("run.json")).unwrap()).unwrap();
+    let states: std::collections::BTreeMap<v8_ci::domain::StepId, v8_ci::domain::StepState> =
+        serde_json::from_value(durable["states"].clone()).unwrap();
+    use sha2::{Digest, Sha256};
+    let digest = format!(
+        "{:x}",
+        Sha256::digest(
+            serde_json::to_vec(&(states, v8_ci::domain::StepId::new("report.publish")),).unwrap()
+        )
+    );
+    let mut pending: serde_json::Value = serde_json::from_slice(&ready_generation).unwrap();
+    pending["generation"] = manifest["generation"].clone();
+    pending["nonce"] = manifest["nonce"].clone();
+    pending["state"] = serde_json::json!("handoff-pending");
+    pending["attempt_id"] = serde_json::json!(uuid::Uuid::new_v4().to_string());
+    pending["lease_deadline_unix_ms"] = serde_json::json!(0);
+    pending["pending_export_sha256"] = serde_json::json!(digest);
+    pending["pending_next_nonce"] = next_manifest["nonce"].clone();
+    std::fs::write(
+        run_root.join("generation.json"),
+        serde_json::to_vec(&pending).unwrap(),
+    )
+    .unwrap();
+    let disabled_docker = root.path().join("docker.disabled");
+    std::fs::rename(&docker, &disabled_docker).unwrap();
+    for output in [&second, &third] {
+        let before = observed_tree();
+        let recovered = invoke(&[
+            "validate",
+            "--staged",
+            "--handoff-in",
+            &first,
+            "--context",
+            "context.json",
+            "--through",
+            "report.publish",
+            "--handoff-out",
+            output,
+            "--docker-context",
+            "test-context",
+            "--expected-docker-image-id",
+            "sha256:original",
+        ]);
+        assert!(
+            recovered.status.success(),
+            "{}",
+            String::from_utf8_lossy(&recovered.stderr)
+        );
+        assert_eq!(observed_tree(), before);
+    }
+    pending["pending_next_nonce"] = serde_json::json!(uuid::Uuid::new_v4().to_string());
+    std::fs::write(
+        run_root.join("generation.json"),
+        serde_json::to_vec(&pending).unwrap(),
+    )
+    .unwrap();
+    let before = observed_tree();
+    let mismatched = invoke(&[
+        "validate",
+        "--staged",
+        "--handoff-in",
+        &first,
+        "--context",
+        "context.json",
+        "--through",
+        "report.publish",
+        "--handoff-out",
+        &second,
+    ]);
+    assert_eq!(mismatched.status.code(), Some(3));
+    assert!(
+        String::from_utf8_lossy(&mismatched.stderr).contains("existing recovered handoff differs")
+    );
+    assert_eq!(observed_tree(), before);
+    std::fs::rename(&disabled_docker, &docker).unwrap();
+    std::fs::write(run_root.join("generation.json"), ready_generation).unwrap();
     let trace = std::fs::read_to_string(root.path().join("docker-calls.log")).unwrap();
     assert!(
         trace

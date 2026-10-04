@@ -295,7 +295,10 @@ fn identity_sha256(identity: &RunIdentity) -> Result<String, HandoffError> {
     ))
 }
 
-fn validate_output(policy: &ContinuationPolicy, output: &Path) -> Result<(), HandoffError> {
+pub(crate) fn validate_output(
+    policy: &ContinuationPolicy,
+    output: &Path,
+) -> Result<(), HandoffError> {
     if output.exists() || !output.is_absolute() {
         return Err(HandoffError::InvalidPath);
     }

@@ -10,6 +10,64 @@ use uuid::Uuid;
 const RECORD_FILE: &str = "generation.json";
 const LOCK_FILE: &str = "generation.lock";
 
+#[cfg(test)]
+mod preflight_tests {
+    use super::*;
+    #[test]
+    fn readonly_recovery_handles_legacy_export_and_pending_without_a_lock_file() {
+        let root = tempfile::tempdir().unwrap();
+        let mut record = GenerationStore::initialize(root.path()).unwrap();
+        let store = GenerationStore::open(root.path()).unwrap();
+        fs::remove_file(root.path().join(LOCK_FILE)).unwrap();
+        for state in [
+            GenerationState::Claimed,
+            GenerationState::Executing,
+            GenerationState::HandoffPending,
+            GenerationState::Exported,
+        ] {
+            record.state = state;
+            record.attempt_id = Some(AttemptId::new());
+            record.pending_export_sha256 = Some("abc".into());
+            record.pending_next_nonce = Some(Uuid::new_v4().to_string());
+            record.lease_deadline_unix_ms = 0;
+            let bytes = serde_json::to_vec(&record).unwrap();
+            fs::write(root.path().join(RECORD_FILE), &bytes).unwrap();
+            let (inspected, recovery) = store.inspect_recovery(100).unwrap();
+            match state {
+                GenerationState::Claimed => {
+                    assert!(matches!(recovery, RecoveryAction::ResumeClaim { .. }))
+                }
+                GenerationState::Executing => {
+                    assert!(matches!(recovery, RecoveryAction::ResumeJournal { .. }))
+                }
+                GenerationState::HandoffPending => {
+                    assert!(matches!(recovery, RecoveryAction::ExportOnly { .. }))
+                }
+                GenerationState::Exported => {
+                    assert_eq!(inspected.generation, record.generation + 1);
+                    assert_eq!(inspected.nonce, record.pending_next_nonce.clone().unwrap());
+                    assert_eq!(recovery, RecoveryAction::None);
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(fs::read(root.path().join(RECORD_FILE)).unwrap(), bytes);
+            assert!(!root.path().join(LOCK_FILE).exists());
+        }
+        record.state = GenerationState::Executing;
+        record.lease_deadline_unix_ms = 1000;
+        fs::write(
+            root.path().join(RECORD_FILE),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            store.inspect_recovery(100),
+            Err(GenerationError::LeaseActive)
+        ));
+        assert!(!root.path().join(LOCK_FILE).exists());
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct AttemptId(Uuid);
@@ -123,6 +181,17 @@ impl GenerationStore {
 
     pub fn record(&self) -> Result<GenerationRecord, GenerationError> {
         self.with_locked(|existing| Ok((existing.cloned().ok_or(GenerationError::Missing)?, false)))
+    }
+
+    pub(crate) fn inspect_record(&self) -> Result<GenerationRecord, GenerationError> {
+        let path = self.root.join(RECORD_FILE);
+        reject_reparse_chain(&path)?;
+        let record = read_optional(&path)?.ok_or(GenerationError::Missing)?;
+        if record.version != 1 || record.generation == 0 || Uuid::parse_str(&record.nonce).is_err()
+        {
+            return Err(GenerationError::Ambiguous);
+        }
+        Ok(record)
     }
 
     pub fn claim(
@@ -349,34 +418,19 @@ impl GenerationStore {
             }
             Ok((existing, changed))
         })?;
-        if record.lease_deadline_unix_ms > now_unix_ms
-            && matches!(
-                record.state,
-                GenerationState::Claimed
-                    | GenerationState::Executing
-                    | GenerationState::HandoffPending
-            )
-        {
-            return Err(GenerationError::LeaseActive);
+        recovery_action(&record, now_unix_ms)
+    }
+
+    pub(crate) fn inspect_recovery(
+        &self,
+        now_unix_ms: u128,
+    ) -> Result<(GenerationRecord, RecoveryAction), GenerationError> {
+        let mut record = self.inspect_record()?;
+        if record.state == GenerationState::Exported {
+            advance_exported_record(&mut record)?;
         }
-        let action = match record.state {
-            GenerationState::Ready => RecoveryAction::None,
-            GenerationState::Claimed => RecoveryAction::ResumeClaim {
-                attempt_id: record.attempt_id.ok_or(GenerationError::Ambiguous)?,
-            },
-            GenerationState::Executing => RecoveryAction::ResumeJournal {
-                attempt_id: record.attempt_id.ok_or(GenerationError::Ambiguous)?,
-                cursor: record.journal_cursor,
-            },
-            GenerationState::HandoffPending => RecoveryAction::ExportOnly {
-                attempt_id: record.attempt_id.ok_or(GenerationError::Ambiguous)?,
-                pending_export_sha256: record
-                    .pending_export_sha256
-                    .ok_or(GenerationError::Ambiguous)?,
-            },
-            GenerationState::Exported => unreachable!("legacy export was advanced above"),
-        };
-        Ok(action)
+        let action = recovery_action(&record, now_unix_ms)?;
+        Ok((record, action))
     }
 
     fn transition(
@@ -420,6 +474,39 @@ impl GenerationStore {
         let _ = FileExt::unlock(&lock);
         result
     }
+}
+
+fn recovery_action(
+    record: &GenerationRecord,
+    now_unix_ms: u128,
+) -> Result<RecoveryAction, GenerationError> {
+    if record.lease_deadline_unix_ms > now_unix_ms
+        && matches!(
+            record.state,
+            GenerationState::Claimed | GenerationState::Executing | GenerationState::HandoffPending
+        )
+    {
+        return Err(GenerationError::LeaseActive);
+    }
+    let action = match record.state {
+        GenerationState::Ready => RecoveryAction::None,
+        GenerationState::Claimed => RecoveryAction::ResumeClaim {
+            attempt_id: record.attempt_id.ok_or(GenerationError::Ambiguous)?,
+        },
+        GenerationState::Executing => RecoveryAction::ResumeJournal {
+            attempt_id: record.attempt_id.ok_or(GenerationError::Ambiguous)?,
+            cursor: record.journal_cursor,
+        },
+        GenerationState::HandoffPending => RecoveryAction::ExportOnly {
+            attempt_id: record.attempt_id.ok_or(GenerationError::Ambiguous)?,
+            pending_export_sha256: record
+                .pending_export_sha256
+                .clone()
+                .ok_or(GenerationError::Ambiguous)?,
+        },
+        GenerationState::Exported => unreachable!("legacy export was advanced above"),
+    };
+    Ok(action)
 }
 
 fn advance_exported_record(record: &mut GenerationRecord) -> Result<(), GenerationError> {
@@ -468,7 +555,7 @@ fn open_nofollow(path: &Path, create: bool) -> Result<File, GenerationError> {
     let mut options = OpenOptions::new();
     options
         .read(true)
-        .write(true)
+        .write(create)
         .create(create)
         .truncate(false);
     #[cfg(unix)]

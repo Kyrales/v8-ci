@@ -67,6 +67,18 @@ pub enum Command {
         profile: Option<String>,
         #[arg(long)]
         pipeline: Option<String>,
+        #[arg(long, requires = "through")]
+        staged: bool,
+        #[arg(long, requires = "staged")]
+        through: Option<String>,
+        #[arg(long, requires = "staged", conflicts_with = "ci_context")]
+        context: Option<PathBuf>,
+        #[arg(long, requires = "staged")]
+        ci_context: Option<CiContextSource>,
+        #[arg(long, requires = "staged")]
+        handoff_in: Option<PathBuf>,
+        #[arg(long, requires = "staged")]
+        handoff_out: Option<PathBuf>,
     },
     Plan {
         pipeline: String,

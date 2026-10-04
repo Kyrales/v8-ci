@@ -43,6 +43,49 @@ const OPTIONAL_VA_OUTPUT_DIRECTORIES: &[(&[&str], &str)] = &[
     ),
 ];
 
+/// Check project-owned inputs using the same normalized layers and path walker
+/// as effective config generation, without writing an effective config.
+pub(crate) fn validate_project_inputs(
+    primary: &Path,
+    project_root: &Path,
+) -> Result<(), EffectiveConfigError> {
+    let primary_dir = primary
+        .parent()
+        .ok_or(EffectiveConfigError::MissingParent)?;
+    let mut config: Value =
+        serde_yaml::from_slice(&fs::read(primary).map_err(|error| io(primary, error))?)
+            .map_err(EffectiveConfigError::Yaml)?;
+    normalize_layer(&mut config)?;
+    let overlay = primary_dir.join("v8project.local.yaml");
+    if overlay.is_file() {
+        let mut local: Value =
+            serde_yaml::from_slice(&fs::read(&overlay).map_err(|error| io(&overlay, error))?)
+                .map_err(EffectiveConfigError::Yaml)?;
+        normalize_layer(&mut local)?;
+        merge(&mut config, local);
+    }
+    let root = project_root
+        .canonicalize()
+        .map_err(|error| io(project_root, error))?;
+    let mut mapper = |path: &Path| {
+        let path = path.canonicalize().ok()?;
+        if !path.starts_with(&root) {
+            return None;
+        }
+        Utf8PathBuf::from_path_buf(path).ok()
+    };
+    for keys in [
+        &["source-set", "*", "path"][..],
+        &["tools", "client_mcp", "extension", "source", "path"],
+        &["tests", "va", "params_path"],
+        &["tests", "va", "profiles", "*", "feature_path"],
+        &["tests", "va", "profiles", "*", "features_to_run", "*"],
+    ] {
+        map_paths(&mut config, keys, primary_dir, &mut mapper)?;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AssignedDbms {
     pub kind: String,
