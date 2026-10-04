@@ -765,16 +765,17 @@ fn write_private(path: &Path, contents: &str) -> Result<(), EffectiveConfigError
 }
 
 #[cfg(windows)]
-fn secure_windows_acl(path: &Path) -> Result<(), EffectiveConfigError> {
+pub(crate) fn secure_windows_acl(path: &Path) -> Result<(), EffectiveConfigError> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE,
     };
     use windows_sys::Win32::Security::Authorization::{SE_FILE_OBJECT, SetNamedSecurityInfoW};
     use windows_sys::Win32::Security::{
-        ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, AddAccessAllowedAceEx, DACL_SECURITY_INFORMATION,
-        GetLengthSid, GetTokenInformation, InitializeAcl, PROTECTED_DACL_SECURITY_INFORMATION,
-        TOKEN_QUERY, TOKEN_USER, TokenUser,
+        ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, AddAccessAllowedAceEx, CONTAINER_INHERIT_ACE,
+        DACL_SECURITY_INFORMATION, GetLengthSid, GetTokenInformation, InitializeAcl,
+        OBJECT_INHERIT_ACE, PROTECTED_DACL_SECURITY_INFORMATION, TOKEN_QUERY, TOKEN_USER,
+        TokenUser,
     };
     use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -810,7 +811,19 @@ fn secure_windows_acl(path: &Path) -> Result<(), EffectiveConfigError> {
         let mut acl_data = vec![0_u8; acl_size];
         let acl = acl_data.as_mut_ptr().cast::<ACL>();
         if unsafe { InitializeAcl(acl, acl_size as u32, ACL_REVISION) } == 0
-            || unsafe { AddAccessAllowedAceEx(acl, ACL_REVISION, 0, FILE_ALL_ACCESS, sid) } == 0
+            || unsafe {
+                AddAccessAllowedAceEx(
+                    acl,
+                    ACL_REVISION,
+                    if path.is_dir() {
+                        CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE
+                    } else {
+                        0
+                    },
+                    FILE_ALL_ACCESS,
+                    sid,
+                )
+            } == 0
         {
             return Err(io(path, std::io::Error::last_os_error()));
         }

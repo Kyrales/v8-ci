@@ -21,6 +21,7 @@ sha2 = "0.10"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "rt", "signal", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["io"] }
 thiserror = "2"
+tempfile = "3"
 url = { version = "2", features = ["serde"] }
 uuid = { version = "1", features = ["serde", "v4"] }
 zip = { version = "5", default-features = false }
@@ -35,7 +36,6 @@ process-wrap = { version = "8", default-features = false, features = ["kill-on-d
 
 [dev-dependencies]
 assert_cmd = "2"
-tempfile = "3"
 
 [build-dependencies]
 winres = "0.1"

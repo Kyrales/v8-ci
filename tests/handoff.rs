@@ -96,6 +96,33 @@ fn setup() -> (tempfile::TempDir, ContinuationPolicy, PathBuf, RunIdentity) {
 }
 
 #[test]
+fn handoff_preserves_original_docker_image_id() {
+    let (temp, policy, source, identity) = setup();
+    fs::write(source.join("run.json"), r#"{"docker_identity":{"context":"receiver","endpoint":"tcp://receiver:2376","image_id":"sha256:original"}}"#).unwrap();
+    let output = temp.path().join("exports/docker-handoff");
+    let manifest = HandoffExporter::export(
+        &policy,
+        &source,
+        &output,
+        &identity,
+        1,
+        uuid::Uuid::new_v4().to_string(),
+        StepId::new("report.publish"),
+        BTreeMap::new(),
+        &[],
+        &RedactionSet::default(),
+    )
+    .unwrap();
+    assert_eq!(manifest.docker_image_id.as_deref(), Some("sha256:original"));
+    let imported =
+        HandoffImporter::import(&policy, &output, &identity, &plan(temp.path())).unwrap();
+    assert_eq!(
+        imported.manifest().docker_image_id.as_deref(),
+        Some("sha256:original")
+    );
+}
+
+#[test]
 fn handoff_round_trips_exact_whitelist_without_database_archive_or_secret() {
     let (temp, policy, source, identity) = setup();
     let plan = plan(temp.path());

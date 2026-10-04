@@ -2026,6 +2026,18 @@ impl RunStore {
         self.persist()
     }
 
+    pub fn write_docker_identity(
+        &mut self,
+        identity: &crate::executor::DockerIdentity,
+    ) -> Result<(), RunStoreError> {
+        self.record.docker_identity = Some(identity.clone());
+        self.persist()
+    }
+
+    pub fn docker_identity(&self) -> Option<&crate::executor::DockerIdentity> {
+        self.record.docker_identity.as_ref()
+    }
+
     pub fn transition(&mut self, step: &StepId, mut state: StepState) -> Result<(), RunStoreError> {
         self.ensure_running("transition step")?;
         let current = self
@@ -3341,6 +3353,8 @@ enum RunLifecycle {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct RunRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    docker_identity: Option<crate::executor::DockerIdentity>,
     version: u64,
     #[serde(default)]
     v8_ci_version: String,
