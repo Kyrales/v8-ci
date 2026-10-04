@@ -103,6 +103,7 @@ pub enum CleanActionOutcome {
 
 #[derive(Clone, Debug)]
 pub struct CleanAction {
+    pub path: PathBuf,
     pub root_id: String,
     pub run_id: String,
     pub candidate_logical_bytes: u64,
@@ -111,6 +112,7 @@ pub struct CleanAction {
 
 #[derive(Clone, Debug, Default)]
 pub struct CleanReport {
+    pub diagnostics: Vec<crate::clean_report::CleanDiagnostic>,
     pub examined: usize,
     pub removed: usize,
     pub skipped: usize,
@@ -118,6 +120,16 @@ pub struct CleanReport {
     pub candidate_logical_bytes: u64,
     pub removed_logical_bytes: u64,
     pub actions: Vec<CleanAction>,
+}
+
+impl CleanReport {
+    fn record_failure(&mut self, path: &Path, operation: &str) {
+        self.failed += 1;
+        self.diagnostics.push(crate::clean_report::CleanDiagnostic {
+            path: path.to_owned(),
+            operation: operation.into(),
+        });
+    }
 }
 
 impl RunStore {
@@ -2489,6 +2501,14 @@ impl RunStore {
         policy: &ContinuationPolicy,
         options: &CleanOptions,
     ) -> Result<CleanReport, RunStoreError> {
+        Self::clean_managed_with_scan(policy, options, &read_directories_streaming)
+    }
+
+    fn clean_managed_with_scan(
+        policy: &ContinuationPolicy,
+        options: &CleanOptions,
+        scan: &dyn Fn(&Path) -> Result<Vec<PathBuf>, RunStoreError>,
+    ) -> Result<CleanReport, RunStoreError> {
         if !policy.is_enabled() {
             return Err(RunStoreError::InvalidManagedIdentity);
         }
@@ -2513,28 +2533,43 @@ impl RunStore {
         for (root_id, configured) in roots {
             match fs::symlink_metadata(configured) {
                 Err(source) if source.kind() == io::ErrorKind::NotFound => continue,
-                Err(source) => {
-                    return Err(io_error("inspect managed state root", configured, source));
+                Err(_) => {
+                    report.record_failure(configured, "inspect managed state root");
+                    continue;
                 }
                 Ok(_) => {}
             }
-            reject_absolute_reparse_chain(configured)?;
-            let root = configured.canonicalize().map_err(|source| {
-                io_error("canonicalize managed state root", configured, source)
-            })?;
-            for project in read_directories_streaming(&root)? {
-                let pipelines = match read_directories_streaming(&project) {
+            if reject_absolute_reparse_chain(configured).is_err() {
+                report.record_failure(configured, "validate managed state root");
+                continue;
+            }
+            let root = match configured.canonicalize() {
+                Ok(root) => root,
+                Err(_) => {
+                    report.record_failure(configured, "canonicalize managed state root");
+                    continue;
+                }
+            };
+            let projects = match scan(&root) {
+                Ok(projects) => projects,
+                Err(_) => {
+                    report.record_failure(&root, "scan managed state root");
+                    continue;
+                }
+            };
+            for project in projects {
+                let pipelines = match scan(&project) {
                     Ok(value) => value,
                     Err(_) => {
-                        report.failed += 1;
+                        report.record_failure(&project, "scan project");
                         continue;
                     }
                 };
                 for pipeline in pipelines {
-                    let runs = match read_directories_streaming(&pipeline) {
+                    let runs = match scan(&pipeline) {
                         Ok(value) => value,
                         Err(_) => {
-                            report.failed += 1;
+                            report.record_failure(&pipeline, "scan pipeline");
                             continue;
                         }
                     };
@@ -2554,21 +2589,19 @@ impl RunStore {
                             match Dir::open_ambient_dir(&pipeline, ambient_authority()) {
                                 Ok(dir) => dir,
                                 Err(_) => {
-                                    report.failed += 1;
+                                    report.record_failure(&run, "inspect or clean run");
                                     continue;
                                 }
                             };
-                        let leases = match open_leases(&pipeline_dir, &pipeline) {
-                            Ok(dir) => dir,
-                            Err(_) => {
-                                report.failed += 1;
-                                continue;
-                            }
-                        };
-                        let Some(lease) = (match RunLease::acquire(&leases, &pipeline, &run_id) {
+                        let Some(lease) = (match acquire_clean_lease(
+                            &pipeline_dir,
+                            &pipeline,
+                            &run_id,
+                            options.dry_run,
+                        ) {
                             Ok(value) => value,
                             Err(_) => {
-                                report.failed += 1;
+                                report.record_failure(&run, "acquire run lease");
                                 continue;
                             }
                         }) else {
@@ -2587,7 +2620,7 @@ impl RunStore {
                         let (bytes, eligible) = match decision {
                             Ok(value) => value,
                             Err(_) => {
-                                report.failed += 1;
+                                report.record_failure(&run, "inspect or clean run");
                                 drop(lease);
                                 continue;
                             }
@@ -2601,6 +2634,7 @@ impl RunStore {
                             report.candidate_logical_bytes.saturating_add(bytes);
                         if options.dry_run {
                             report.actions.push(CleanAction {
+                                path: run.clone(),
                                 root_id: root_id.clone(),
                                 run_id,
                                 candidate_logical_bytes: bytes,
@@ -2610,7 +2644,7 @@ impl RunStore {
                             continue;
                         }
                         if release_abandoned_reservation(policy, &run).is_err() {
-                            report.failed += 1;
+                            report.record_failure(&run, "inspect or clean run");
                             drop(lease);
                             continue;
                         }
@@ -2618,7 +2652,7 @@ impl RunStore {
                             Ok(dir) => Some(dir),
                             Err(source) if source.kind() == io::ErrorKind::NotFound => None,
                             Err(_) => {
-                                report.failed += 1;
+                                report.record_failure(&run, "inspect or clean run");
                                 drop(lease);
                                 continue;
                             }
@@ -2627,7 +2661,7 @@ impl RunStore {
                             && let Err(source) = index_dir.remove_file(format!("{run_id}.json"))
                             && source.kind() != io::ErrorKind::NotFound
                         {
-                            report.failed += 1;
+                            report.record_failure(&run, "inspect or clean run");
                             drop(lease);
                             continue;
                         }
@@ -2639,29 +2673,34 @@ impl RunStore {
                         )
                         .is_err()
                         {
-                            report.failed += 1;
+                            report.record_failure(&run, "inspect or clean run");
                             drop(lease);
                             continue;
                         }
                         drop(lease);
-                        let _ = leases.remove_file(format!("{run_id}.lock"));
+                        if let Ok(leases) = pipeline_dir.open_dir_nofollow(LEASES_DIR) {
+                            let _ = leases.remove_file(format!("{run_id}.lock"));
+                        }
                         report.removed += 1;
                         report.removed_logical_bytes =
                             report.removed_logical_bytes.saturating_add(bytes);
                         report.actions.push(CleanAction {
+                            path: run.clone(),
                             root_id: root_id.clone(),
                             run_id,
                             candidate_logical_bytes: bytes,
                             outcome: CleanActionOutcome::Removed,
                         });
                     }
-                    if !has_uuid_run_directory(&pipeline) {
+                    if !options.dry_run && !has_uuid_run_directory(&pipeline) {
                         remove_empty_dir(&pipeline.join(INVOCATION_INDEX_DIR));
                         remove_empty_dir(&pipeline.join(LEASES_DIR));
                         remove_empty_dir(&pipeline);
                     }
                 }
-                remove_empty_dir(&project);
+                if !options.dry_run {
+                    remove_empty_dir(&project);
+                }
             }
         }
         Ok(report)
@@ -2675,7 +2714,6 @@ impl RunStore {
             return Ok(CleanReport::default());
         }
         let (runs_path, runs) = managed_runs(build_root, false)?;
-        let leases = open_leases(&runs, &runs_path)?;
         let mut report = CleanReport::default();
         for run in read_directories_streaming(&runs_path)? {
             report.examined += 1;
@@ -2687,10 +2725,11 @@ impl RunStore {
                 report.skipped += 1;
                 continue;
             }
-            let Some(lease) = (match RunLease::acquire(&leases, &runs_path, run_id) {
+            let Some(lease) = (match acquire_clean_lease(&runs, &runs_path, run_id, options.dry_run)
+            {
                 Ok(value) => value,
                 Err(_) => {
-                    report.failed += 1;
+                    report.record_failure(&run, "inspect or clean run");
                     continue;
                 }
             }) else {
@@ -2701,7 +2740,7 @@ impl RunStore {
                 match local_clean_candidate(&run, options.completed_before_unix_ms) {
                     Ok(value) => value,
                     Err(_) => {
-                        report.failed += 1;
+                        report.record_failure(&run, "inspect or clean run");
                         drop(lease);
                         continue;
                     }
@@ -2714,6 +2753,7 @@ impl RunStore {
             report.candidate_logical_bytes = report.candidate_logical_bytes.saturating_add(bytes);
             if options.dry_run {
                 report.actions.push(CleanAction {
+                    path: run.clone(),
                     root_id: "local".to_owned(),
                     run_id: run_id.to_owned(),
                     candidate_logical_bytes: bytes,
@@ -2723,15 +2763,18 @@ impl RunStore {
                 continue;
             }
             if remove_payload_confined(&runs, &runs_path, Path::new(run_id), true).is_err() {
-                report.failed += 1;
+                report.record_failure(&run, "inspect or clean run");
                 drop(lease);
                 continue;
             }
             drop(lease);
-            let _ = leases.remove_file(format!("{run_id}.lock"));
+            if let Ok(leases) = runs.open_dir_nofollow(LEASES_DIR) {
+                let _ = leases.remove_file(format!("{run_id}.lock"));
+            }
             report.removed += 1;
             report.removed_logical_bytes = report.removed_logical_bytes.saturating_add(bytes);
             report.actions.push(CleanAction {
+                path: run.clone(),
                 root_id: "local".to_owned(),
                 run_id: run_id.to_owned(),
                 candidate_logical_bytes: bytes,
@@ -3954,6 +3997,24 @@ fn bounded_directories(root: &Path) -> Result<Vec<PathBuf>, RunStoreError> {
         .collect()
 }
 
+enum CleanLease {
+    Preview,
+    Owned { _lease: RunLease },
+}
+
+fn acquire_clean_lease(
+    runs: &Dir,
+    path: &Path,
+    id: &str,
+    dry_run: bool,
+) -> Result<Option<CleanLease>, RunStoreError> {
+    if dry_run {
+        return Ok(RunLease::is_available(path, id)?.then_some(CleanLease::Preview));
+    }
+    let leases = open_leases(runs, path)?;
+    Ok(RunLease::acquire(&leases, path, id)?.map(|lease| CleanLease::Owned { _lease: lease }))
+}
+
 fn read_directories_streaming(root: &Path) -> Result<Vec<PathBuf>, RunStoreError> {
     reject_absolute_reparse_chain(root)?;
     fs::read_dir(root)
@@ -5002,6 +5063,83 @@ fn windows_mark_delete(file: &File) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn clean_preview_preserves_empty_managed_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("state");
+        let pipeline = root.join("project/pipeline");
+        let index = pipeline.join(INVOCATION_INDEX_DIR);
+        std::fs::create_dir_all(&index).unwrap();
+        let policy = ContinuationPolicy {
+            managed_state_roots: BTreeMap::from([("default".into(), root.clone())]),
+            ci_export_roots: vec![temp.path().join("exports")],
+            trusted_tool_roots: vec![temp.path().join("tools")],
+            runner_instance_id: "test-runner".into(),
+            durable_lock_root: temp.path().join("locks"),
+            process_lease: std::time::Duration::from_secs(30),
+            max_handoff_bytes: 1048576,
+            max_handoff_files: 64,
+            max_handoff_file_bytes: 524288,
+        };
+        let report = RunStore::clean_managed(
+            &policy,
+            &CleanOptions {
+                completed_before_unix_ms: u128::MAX,
+                root_id: None,
+                dry_run: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(report.failed, 0);
+        assert!(index.exists());
+        assert!(!pipeline.join(LEASES_DIR).exists());
+        assert!(!temp.path().join("locks").exists());
+    }
+    #[test]
+    fn scan_error_disables_delete_preview() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("state");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let policy = ContinuationPolicy {
+            managed_state_roots: BTreeMap::from([("default".into(), root.clone())]),
+            runner_instance_id: "test-runner".into(),
+            ci_export_roots: vec![temp.path().join("exports")],
+            trusted_tool_roots: vec![temp.path().join("tools")],
+            durable_lock_root: temp.path().join("locks"),
+            process_lease: std::time::Duration::from_secs(30),
+            max_handoff_bytes: 1048576,
+            max_handoff_files: 64,
+            max_handoff_file_bytes: 524288,
+        };
+        let options = CleanOptions {
+            completed_before_unix_ms: u128::MAX,
+            root_id: None,
+            dry_run: true,
+        };
+        let scan = |path: &Path| {
+            if path == project.canonicalize().unwrap() {
+                Err(io_error(
+                    "enumerate test directory",
+                    path,
+                    io::Error::new(io::ErrorKind::PermissionDenied, "injected scan failure"),
+                ))
+            } else {
+                read_directories_streaming(path)
+            }
+        };
+        let report = RunStore::clean_managed_with_scan(&policy, &options, &scan).unwrap();
+        let wire = crate::clean_report::CleanJsonReport::from_report(&report, true, 1.0, vec![]);
+        assert!(!wire.complete);
+        assert!(wire.counters.failed > 0);
+        assert!(
+            wire.diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.path == project.canonicalize().unwrap())
+        );
+        assert!(project.exists());
+        assert!(!root.join(".leases").exists());
+    }
     #[test]
     fn preflight_lease_probe_does_not_create_a_lease_or_claim_an_active_run() {
         let temp = tempfile::tempdir().unwrap();
