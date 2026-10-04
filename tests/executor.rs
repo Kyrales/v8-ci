@@ -73,7 +73,28 @@ fn failed() -> Result<ProcessOutput, ProcessError> {
 }
 
 fn version_json() -> &'static str {
-    r#"{"ok":true,"command":"version","duration_ms":1,"data":{"name":"v8-runner","version":"0.5.5"},"warnings":[],"steps":[],"error":null}"#
+    r#"{"ok":true,"command":"version","duration_ms":1,"data":{"name":"v8-runner","version":"0.11.2"},"warnings":[],"steps":[],"error":null}"#
+}
+
+#[tokio::test]
+async fn runner_probe_accepts_newer_versions() {
+    let harness = Harness::new();
+    for version in ["0.11.3", "0.12.0", "1.0.0"] {
+        let response = version_json().replace("0.11.2", version);
+        let port = RecordingPort::new([output(&response)]);
+        let context = LocalExecutor::prepare(
+            LocalExecutorConfig {
+                env: BTreeMap::new(),
+            },
+            harness.policy(),
+            harness.layout(),
+            &port,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("newer runner version");
+        assert_eq!(context.identity().version.to_string(), version);
+    }
 }
 
 struct Harness {
@@ -155,6 +176,91 @@ fn docker_config() -> DockerExecutorConfig {
     }
 }
 
+#[tokio::test]
+async fn runner_probe_requires_complete_0112_version_envelope() {
+    let harness = Harness::new();
+    let base: serde_json::Value = serde_json::from_str(version_json()).unwrap();
+    for missing in ["command", "duration_ms", "warnings", "steps"] {
+        let mut value = base.clone();
+        value.as_object_mut().unwrap().remove(missing);
+        let port = RecordingPort::new([output(&value.to_string())]);
+        assert!(
+            matches!(
+                LocalExecutor::prepare(
+                    LocalExecutorConfig {
+                        env: BTreeMap::new()
+                    },
+                    harness.policy(),
+                    harness.layout(),
+                    &port,
+                    CancellationToken::new(),
+                )
+                .await,
+                Err(ExecutorError::InvalidVersionEnvelope { .. })
+            ),
+            "missing {missing}"
+        );
+        assert_eq!(port.requests().len(), 1);
+    }
+    for value in [
+        serde_json::json!({"ok":true,"command":"version","duration_ms":1,"data":{"name":"v8-runner","version":"0.5.5"},"warnings":[],"steps":[]}),
+        serde_json::json!({"ok":false,"command":"version","duration_ms":1,"data":{"name":"v8-runner","version":"0.11.2"},"warnings":[],"steps":[]}),
+        serde_json::json!({"ok":true,"command":"version","duration_ms":1,"data":{"name":"wrong","version":"0.11.2"},"warnings":[],"steps":[]}),
+    ] {
+        let port = RecordingPort::new([output(&value.to_string())]);
+        assert!(matches!(
+            LocalExecutor::prepare(
+                LocalExecutorConfig {
+                    env: BTreeMap::new()
+                },
+                harness.policy(),
+                harness.layout(),
+                &port,
+                CancellationToken::new(),
+            )
+            .await,
+            Err(ExecutorError::InvalidVersionEnvelope { .. })
+        ));
+        assert_eq!(port.requests().len(), 1);
+    }
+    let port = RecordingPort::new([output("{\"ok\":")]);
+    assert!(matches!(
+        LocalExecutor::prepare(
+            LocalExecutorConfig {
+                env: BTreeMap::new()
+            },
+            harness.policy(),
+            harness.layout(),
+            &port,
+            CancellationToken::new(),
+        )
+        .await,
+        Err(ExecutorError::InvalidVersionEnvelope { .. })
+    ));
+    let port = RecordingPort::new([Ok(ProcessOutput {
+        status: ProcessStatus::Exited(2),
+        stdout: CapturedOutput {
+            text: version_json().to_owned(),
+            truncated: false,
+        },
+        stderr: CapturedOutput::default(),
+        duration: Duration::from_millis(1),
+    })]);
+    assert!(matches!(
+        LocalExecutor::prepare(
+            LocalExecutorConfig {
+                env: BTreeMap::new()
+            },
+            harness.policy(),
+            harness.layout(),
+            &port,
+            CancellationToken::new(),
+        )
+        .await,
+        Err(ExecutorError::RunnerProbeFailed { .. })
+    ));
+}
+
 fn args(request: &ProcessRequest) -> Vec<String> {
     request
         .args
@@ -179,7 +285,7 @@ async fn docker_probes_runner_inside_pinned_image() {
     .expect("Docker prepare");
 
     assert_eq!(context.identity().image_id.as_deref(), Some("sha256:image"));
-    assert_eq!(context.identity().version, Version::new(0, 5, 5));
+    assert_eq!(context.identity().version, Version::new(0, 11, 2));
     let requests = port.requests();
     assert_eq!(
         args(&requests[0]),
@@ -416,7 +522,7 @@ async fn local_runs_direct_argv_and_maps_host_paths() {
         &RunnerIdentity {
             executable: Some(harness.runner.clone()),
             image_id: None,
-            version: Version::new(0, 5, 5),
+            version: Version::new(0, 11, 2),
         }
     );
     assert_eq!(
@@ -752,7 +858,7 @@ async fn executor_runtime_probe_returns_prepared_identity_and_checks_image_path(
         .await
         .expect("cached version");
     assert_eq!(version.name, "v8-runner");
-    assert_eq!(version.version, Version::new(0, 5, 5));
+    assert_eq!(version.version, Version::new(0, 11, 2));
     assert!(
         runtime
             .image_path_exists(

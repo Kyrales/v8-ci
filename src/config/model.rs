@@ -1382,7 +1382,7 @@ pub enum ConfigError {
     Cancelled,
     #[error("runtime probe failed: {message}")]
     RuntimeProbe { message: String },
-    #[error("unsupported v8-runner version {actual}; expected {expected}")]
+    #[error("unsupported v8-runner version {actual}; expected at least {expected}")]
     UnsupportedRunnerVersion {
         expected: &'static str,
         actual: Version,

@@ -179,7 +179,7 @@ Production composition направляет `v8.prepare` в `PrepareStep` и `Ru
 Pipeline `v8.make.cf → release.publish` можно запускать без `v8.prepare`: сборщик использует
 отдельную пустую file-базу внутри каталога запуска и удаляет её при terminal cleanup. Такая база
 не наследует `user`/`password` основной или server-ИБ: до загрузки конфигурации этих пользователей
-в ней ещё нет. Настроенный timeout `v8.make.cf` ограничивает и `v8-runner build`, и `ibcmd save`.
+в ней ещё нет. Настроенный timeout `v8.make.cf` ограничивает и `v8-runner push`, и `ibcmd save`.
 Для EDT/IBCMD сборки save получает только run-confined `--data` и `--db-path`; наружные базы и
 profile seed при выпуске CF не изменяются.
 

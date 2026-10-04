@@ -1,0 +1,1 @@
+{"ok":false,"command":"push","duration_ms":0,"data":{"message":"config validation failed"},"warnings":[],"steps":[],"error":{"code":"invalid_argument","kind":"validation","message":"config validation failed"}}

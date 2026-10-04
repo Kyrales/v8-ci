@@ -1162,9 +1162,9 @@ pub async fn validate_runtime(
             ),
         });
     }
-    if runner_version_envelope.version.to_string() != crate::executor::SUPPORTED_RUNNER_VERSION {
+    if !crate::executor::supports_runner_version(&runner_version_envelope.version) {
         return Err(ConfigError::UnsupportedRunnerVersion {
-            expected: crate::executor::SUPPORTED_RUNNER_VERSION,
+            expected: crate::executor::MINIMUM_RUNNER_VERSION,
             actual: runner_version_envelope.version,
         });
     }

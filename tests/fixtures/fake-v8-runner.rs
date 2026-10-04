@@ -12,7 +12,9 @@ fn main() {
         .expect("open trace");
     writeln!(trace, "{}", args.join(" ")).expect("write trace");
     if let Some(position) = args.iter().position(|arg| arg == "--config") {
-        let effective = std::fs::read_to_string(&args[position + 1]).unwrap_or_default();
+        let effective = std::fs::read_to_string(
+            std::path::Path::new(&args[position + 1]).with_file_name("v8project.local.yaml")
+        ).unwrap_or_default();
         writeln!(
             trace,
             "effective-user-admin={};effective-password={}",
@@ -25,7 +27,7 @@ fn main() {
         if SCENARIO == "hang" {
             std::thread::sleep(std::time::Duration::from_secs(30));
         }
-        let version = if SCENARIO == "unsupported-version" { "0.5.6" } else { "0.5.5" };
+        let version = if SCENARIO == "unsupported-version" { "0.5.5" } else { "0.11.2" };
         println!("{{\"ok\":true,\"command\":\"version\",\"duration_ms\":1,\"data\":{{\"name\":\"v8-runner\",\"version\":{version:?}}},\"warnings\":[],\"steps\":[],\"error\":null}}");
         return;
     }
@@ -56,7 +58,7 @@ fn main() {
         std::fs::write(output, b"configuration").expect("ibcmd output");
         return;
     }
-    if args.iter().any(|arg| arg == "build") {
+    if args.iter().any(|arg| arg == "push") {
         if SCENARIO == "summary-failure" {
             if let Some(position) = args.iter().position(|arg| arg == "--config") {
                 let effective = std::path::Path::new(&args[position + 1]);
@@ -72,7 +74,7 @@ fn main() {
                     .expect("summary failure sentinel");
             }
         }
-        println!("{{\"ok\":true,\"command\":\"build\",\"duration_ms\":1,\"data\":{{\"ok\":true,\"steps\":[{{\"source_set\":\"main\",\"mode\":\"full\",\"ok\":true,\"message\":null,\"duration_ms\":1}}],\"duration_ms\":1}},\"warnings\":[],\"steps\":[]}}");
+        println!("{{\"ok\":true,\"command\":\"push\",\"duration_ms\":1,\"data\":{{\"ok\":true,\"provider_dispatched\":true,\"provider\":null,\"steps\":[{{\"source_set\":\"main\",\"mode\":\"full\",\"ok\":true,\"message\":null,\"duration_ms\":1}}],\"duration_ms\":1}},\"warnings\":[],\"steps\":[]}}");
         return;
     }
     if args.iter().any(|arg| arg == "test") {
