@@ -1416,6 +1416,7 @@ enum ProbeCall {
 #[derive(Default)]
 struct FakeProbe {
     calls: Mutex<Vec<ProbeCall>>,
+    version: Option<Version>,
 }
 
 impl FakeProbe {
@@ -1437,7 +1438,10 @@ impl RuntimeProbe for FakeProbe {
             .push(ProbeCall::Version);
         Ok(RuntimeVersion {
             name: "v8-runner".to_owned(),
-            version: Version::new(0, 5, 5),
+            version: self
+                .version
+                .clone()
+                .unwrap_or_else(|| Version::new(0, 11, 2)),
         })
     }
 
@@ -1530,7 +1534,7 @@ impl RuntimeProbe for UnsupportedVersionProbe {
     ) -> Result<RuntimeVersion, ConfigError> {
         Ok(RuntimeVersion {
             name: "v8-runner".to_owned(),
-            version: Version::new(0, 5, 6),
+            version: Version::new(0, 5, 5),
         })
     }
 
@@ -1554,7 +1558,7 @@ impl RuntimeProbe for UnsupportedVersionProbe {
 }
 
 #[tokio::test]
-async fn runtime_validation_rejects_any_runner_version_except_the_shared_contract_version() {
+async fn runtime_validation_rejects_runner_below_minimum_version() {
     let error = validate_runtime(
         &resolved("minimal-file.yaml"),
         &UnsupportedVersionProbe,
@@ -1564,8 +1568,29 @@ async fn runtime_validation_rejects_any_runner_version_except_the_shared_contrac
     .expect_err("unsupported runner version");
     assert_eq!(
         error.to_string(),
-        "unsupported v8-runner version 0.5.6; expected 0.5.5"
+        "unsupported v8-runner version 0.5.5; expected at least 0.11.2"
     );
+}
+
+#[tokio::test]
+async fn runtime_validation_accepts_newer_runner_versions() {
+    for version in [
+        Version::new(0, 11, 3),
+        Version::new(0, 12, 0),
+        Version::new(1, 0, 0),
+    ] {
+        let probe = FakeProbe {
+            version: Some(version),
+            ..Default::default()
+        };
+        validate_runtime(
+            &resolved("minimal-file.yaml"),
+            &probe,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("newer runner version");
+    }
 }
 
 #[tokio::test]
@@ -1592,7 +1617,7 @@ impl RuntimeProbe for CancellingVersionProbe {
         cancellation.cancel();
         Ok(RuntimeVersion {
             name: "v8-runner".to_owned(),
-            version: Version::new(0, 5, 5),
+            version: Version::new(0, 11, 2),
         })
     }
 

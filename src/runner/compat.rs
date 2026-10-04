@@ -1,9 +1,9 @@
 use super::TestSummary;
 use super::envelope::{
-    BuildData, Envelope, ExecutionStatus, LaunchData, MakeData, TestData, TestErrorKind,
-    VersionData,
+    Envelope, ExecutionStatus, LaunchData, MakeData, PushData, RefusalData, TestData,
+    TestErrorKind, VersionData,
 };
-use crate::executor::{RunnerIdentity, SUPPORTED_RUNNER_VERSION};
+use crate::executor::{MINIMUM_RUNNER_VERSION, RunnerIdentity, supports_runner_version};
 use crate::process::ProcessStatus;
 use semver::Version;
 use serde::de::DeserializeOwned;
@@ -11,7 +11,7 @@ use serde::de::DeserializeOwned;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RunnerCommand {
     Version,
-    Build,
+    Push,
     Launch,
     TestYaxunit,
     TestVa,
@@ -35,7 +35,7 @@ impl RunnerCommand {
     pub(crate) const fn envelope_name(self) -> &'static str {
         match self {
             Self::Version => "version",
-            Self::Build => "build",
+            Self::Push => "push",
             Self::Launch => "launch",
             Self::TestYaxunit | Self::TestVa => "test",
             Self::Make => "make",
@@ -54,7 +54,7 @@ pub enum CommandOutcome {
 
 #[derive(Debug, thiserror::Error)]
 pub enum UnsupportedContract {
-    #[error("unsupported v8-runner version {actual}; expected {expected}")]
+    #[error("unsupported v8-runner version {actual}; expected at least {expected}")]
     Version {
         expected: &'static str,
         actual: Version,
@@ -81,16 +81,16 @@ pub fn classify(
     bytes: &[u8],
     identity: &RunnerIdentity,
 ) -> Result<CommandOutcome, UnsupportedContract> {
-    if identity.version.to_string() != SUPPORTED_RUNNER_VERSION {
+    if !supports_runner_version(&identity.version) {
         return Err(UnsupportedContract::Version {
-            expected: SUPPORTED_RUNNER_VERSION,
+            expected: MINIMUM_RUNNER_VERSION,
             actual: identity.version.clone(),
         });
     }
     match command {
         RunnerCommand::Version => classify_version(process_status, bytes, identity),
         RunnerCommand::Launch => classify_launch(process_status, bytes),
-        RunnerCommand::Build => classify_build(process_status, bytes),
+        RunnerCommand::Push => classify_push(process_status, bytes),
         RunnerCommand::Make => classify_make(process_status, bytes),
         RunnerCommand::TestYaxunit | RunnerCommand::TestVa => {
             classify_test(command, process_status, bytes)
@@ -118,6 +118,9 @@ fn classify_launch(
     status: ProcessStatus,
     bytes: &[u8],
 ) -> Result<CommandOutcome, UnsupportedContract> {
+    if let Some(outcome) = classify_refusal(RunnerCommand::Launch, status, bytes)? {
+        return Ok(outcome);
+    }
     let envelope: Envelope<LaunchData> = parse(bytes, RunnerCommand::Launch)?;
     let wait = envelope.data.external_epf_wait.as_ref().ok_or_else(|| {
         UnsupportedContract::LaunchWait {
@@ -140,28 +143,31 @@ fn classify_launch(
         &envelope.data.mode,
         envelope.data.pid,
         &envelope.data.binary,
-        &envelope.data.platform_resolution.path,
-        &envelope.data.platform_resolution.version,
-        &envelope.data.platform_resolution.source,
-        &envelope.data.platform_resolution.installation_root,
+        envelope.data.provider_dispatched,
+        &envelope.data.platform_resolution,
+        &envelope.data.via,
         &envelope.data.message,
         wait.pid,
         &wait.execute_path,
         &wait.output_path,
         &wait.stderr_path,
     );
-    if envelope.data.binary.is_empty()
-        || envelope.data.platform_resolution.path.is_empty()
-        || envelope
-            .data
-            .platform_resolution
-            .installation_root
-            .is_empty()
-    {
+    if let Some(resolution) = &envelope.data.platform_resolution {
+        let _resolution_evidence = (
+            &resolution.path,
+            &resolution.version,
+            &resolution.source,
+            &resolution.installation_root,
+        );
+    }
+    if envelope.data.binary.is_empty() {
         return Err(envelope_error(
             RunnerCommand::Launch,
             "launch resolution is incomplete",
         ));
+    }
+    if !envelope.data.provider_dispatched {
+        return Ok(CommandOutcome::Succeeded);
     }
     if let Some(readiness) = &envelope.data.mcp_readiness {
         let _mcp_evidence = (
@@ -175,43 +181,41 @@ fn classify_launch(
     Ok(CommandOutcome::Succeeded)
 }
 
-fn classify_build(
+fn classify_push(
     status: ProcessStatus,
     bytes: &[u8],
 ) -> Result<CommandOutcome, UnsupportedContract> {
-    let command = RunnerCommand::Build;
-    let envelope: Envelope<BuildData> = parse(bytes, command)?;
-    validate_common(&envelope, command, status)?;
-    match &envelope.data {
-        BuildData::Success(data) => {
-            if data.ok != envelope.ok
-                || data
-                    .steps
-                    .iter()
-                    .any(|step| step.source_set.is_empty() || (data.ok && !step.ok))
-            {
-                return Err(envelope_error(command, "build status fields disagree"));
-            }
-            for step in &data.steps {
-                if let super::envelope::BuildMode::Partial { file_count } = step.mode
-                    && file_count == 0
-                {
-                    return Err(envelope_error(command, "partial build has no files"));
-                }
-                let _build_evidence = (&step.mode, &step.message, step.duration_ms);
-            }
-            let _duration = data.duration_ms;
-            Ok(if data.ok {
-                CommandOutcome::Succeeded
-            } else {
-                CommandOutcome::InfraFailed
-            })
-        }
-        BuildData::Failure(data) if !envelope.ok && !data.message.is_empty() => {
-            Ok(CommandOutcome::InfraFailed)
-        }
-        BuildData::Failure(_) => Err(envelope_error(command, "build failure fields disagree")),
+    let command = RunnerCommand::Push;
+    if let Some(outcome) = classify_refusal(command, status, bytes)? {
+        return Ok(outcome);
     }
+    let envelope: Envelope<PushData> = parse(bytes, command)?;
+    validate_common(&envelope, command, status)?;
+    let data = &envelope.data;
+    if data.ok != envelope.ok || data.steps.iter().any(|step| step.source_set.is_empty()) {
+        return Err(envelope_error(command, "push status fields disagree"));
+    }
+    for step in &data.steps {
+        if let super::envelope::PushMode::Partial { file_count } = step.mode
+            && file_count == 0
+        {
+            return Err(envelope_error(command, "partial push has no files"));
+        }
+        if data.ok && !step.ok {
+            return Err(envelope_error(
+                command,
+                "push step failed in successful receipt",
+            ));
+        }
+        let _evidence = (&step.mode, &step.message, step.duration_ms);
+    }
+    let _evidence = (data.provider_dispatched, data.duration_ms);
+    validate_provider(data.provider.as_ref(), command)?;
+    Ok(if data.ok {
+        CommandOutcome::Succeeded
+    } else {
+        CommandOutcome::InfraFailed
+    })
 }
 
 fn classify_make(
@@ -219,16 +223,22 @@ fn classify_make(
     bytes: &[u8],
 ) -> Result<CommandOutcome, UnsupportedContract> {
     let command = RunnerCommand::Make;
+    if let Some(outcome) = classify_refusal(command, status, bytes)? {
+        return Ok(outcome);
+    }
     let envelope: Envelope<MakeData> = parse(bytes, command)?;
     validate_common(&envelope, command, status)?;
     let data = &envelope.data;
     if data.ok != envelope.ok
+        || (data.ok && !data.provider_dispatched)
         || (data.ok
             && (data.output_path.is_empty() || data.execution.status != ExecutionStatus::Succeeded))
     {
         return Err(envelope_error(command, "make status fields disagree"));
     }
     let _make_evidence = (
+        &data.provider,
+        data.provider_dispatched,
         &data.mode,
         &data.source_set,
         &data.extension,
@@ -241,7 +251,7 @@ fn classify_make(
         &data.execution.payload,
         &data.execution.metrics,
         &data.execution.artifacts,
-        &data.execution.interruption,
+        &data.execution.interruptions,
     );
     Ok(match data.execution.status {
         ExecutionStatus::Succeeded if data.ok => CommandOutcome::Succeeded,
@@ -260,6 +270,9 @@ fn classify_test(
     status: ProcessStatus,
     bytes: &[u8],
 ) -> Result<CommandOutcome, UnsupportedContract> {
+    if let Some(outcome) = classify_refusal(command, status, bytes)? {
+        return Ok(outcome);
+    }
     let envelope: Envelope<TestData> = parse(bytes, command)?;
     validate_common(&envelope, command, status)?;
     let data = &envelope.data;
@@ -278,7 +291,7 @@ fn classify_test(
         &data.execution.payload,
         &data.execution.metrics,
         &data.execution.artifacts,
-        &data.execution.interruption,
+        &data.execution.interruptions,
     );
     for error in &data.execution.errors {
         if error.code.is_empty() || error.message.is_empty() {
@@ -292,7 +305,14 @@ fn classify_test(
         }
         ExecutionStatus::Cancelled if !data.ok && !envelope.ok => CommandOutcome::Cancelled,
         ExecutionStatus::Failed
-            if !data.ok && !envelope.ok && data.error_kind == Some(TestErrorKind::TestFailures) =>
+            if !data.ok
+                && !envelope.ok
+                && matches!(data.error_kind, Some(TestErrorKind::TestFailures))
+                && !data
+                    .execution
+                    .errors
+                    .iter()
+                    .any(|error| error.code == "junit_export_failed") =>
         {
             CommandOutcome::TestFailed
         }
@@ -322,7 +342,61 @@ fn parse<T: DeserializeOwned>(
     })
 }
 
-fn validate_common<T>(
+fn classify_refusal(
+    command: RunnerCommand,
+    status: ProcessStatus,
+    bytes: &[u8],
+) -> Result<Option<CommandOutcome>, UnsupportedContract> {
+    if status == ProcessStatus::Exited(0) {
+        return Ok(None);
+    }
+    let Ok(raw) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return Ok(None);
+    };
+    let is_refusal = raw.get("ok") == Some(&serde_json::Value::Bool(false))
+        && raw.get("command").and_then(serde_json::Value::as_str) == Some(command.envelope_name())
+        && raw
+            .get("data")
+            .and_then(|data| data.get("message"))
+            .and_then(serde_json::Value::as_str)
+            .is_some()
+        && raw["data"].as_object().is_some_and(|data| data.len() == 1)
+        && raw.get("error").is_some_and(|error| !error.is_null());
+    if !is_refusal {
+        return Ok(None);
+    }
+    let envelope: Envelope<RefusalData> =
+        serde_json::from_value(raw).map_err(|error| envelope_error(command, error.to_string()))?;
+    validate_common(&envelope, command, status)?;
+    if envelope.data.message.is_empty() || envelope.error.is_none() {
+        return Err(envelope_error(command, "invalid refusal envelope"));
+    }
+    Ok(Some(CommandOutcome::InfraFailed))
+}
+
+fn validate_provider(
+    provider: Option<&super::envelope::ProviderReceipt>,
+    command: RunnerCommand,
+) -> Result<(), UnsupportedContract> {
+    if let Some(provider) = provider {
+        let _origin = &provider.origin;
+        if let super::envelope::ProviderOrigin::Override { file } = &provider.origin {
+            let _ = file;
+        }
+        if provider.selected.is_none() && provider.skipped.is_empty() {
+            return Err(envelope_error(command, "provider receipt is empty"));
+        }
+        for skipped in &provider.skipped {
+            let _provider = &skipped.provider;
+            if skipped.reason.is_empty() {
+                return Err(envelope_error(command, "provider skip reason is empty"));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_common<T>(
     envelope: &Envelope<T>,
     command: RunnerCommand,
     status: ProcessStatus,

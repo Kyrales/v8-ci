@@ -12,10 +12,14 @@ use crate::process::{
     ProcessError, ProcessOutput, ProcessPort, ProcessRequest, ProcessSensitivity, ProcessStatus,
     resolve_executable,
 };
+use crate::runner::{
+    RunnerCommand,
+    envelope::{Envelope, VersionData},
+    validate_common,
+};
 use async_trait::async_trait;
 use camino::{Utf8Path, Utf8PathBuf};
 use semver::Version;
-use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -25,7 +29,11 @@ use tokio_util::sync::CancellationToken;
 
 pub const PROJECT_CONTAINER_ROOT: &str = "/workspace";
 pub const RUN_CONTAINER_ROOT: &str = "/v8-ci-run";
-pub const SUPPORTED_RUNNER_VERSION: &str = "0.5.5";
+pub const MINIMUM_RUNNER_VERSION: &str = "0.11.2";
+
+pub(crate) fn supports_runner_version(version: &Version) -> bool {
+    version >= &Version::new(0, 11, 2)
+}
 
 #[derive(Clone, Debug)]
 pub struct ExecutorLayout {
@@ -238,18 +246,6 @@ pub enum ExecutorError {
     ContainerStillPresent { name: String },
 }
 
-#[derive(Deserialize)]
-struct VersionMessage {
-    ok: bool,
-    data: VersionData,
-}
-
-#[derive(Deserialize)]
-struct VersionData {
-    name: String,
-    version: String,
-}
-
 pub(crate) fn parse_version(
     output: &ProcessOutput,
 ) -> Result<RunnerVersionEnvelope, ExecutorError> {
@@ -258,12 +254,18 @@ pub(crate) fn parse_version(
             status: output.status,
         });
     }
-    let message: VersionMessage = serde_json::from_str(&output.stdout.text).map_err(|error| {
+    let message: Envelope<VersionData> =
+        serde_json::from_str(&output.stdout.text).map_err(|error| {
+            ExecutorError::InvalidVersionEnvelope {
+                message: error.to_string(),
+            }
+        })?;
+    validate_common(&message, RunnerCommand::Version, output.status).map_err(|error| {
         ExecutorError::InvalidVersionEnvelope {
             message: error.to_string(),
         }
     })?;
-    if !message.ok || message.data.name != "v8-runner" {
+    if !message.ok || message.error.is_some() || message.data.name != "v8-runner" {
         return Err(ExecutorError::InvalidVersionEnvelope {
             message: "unexpected unsuccessful runner identity".to_owned(),
         });
@@ -273,10 +275,10 @@ pub(crate) fn parse_version(
             message: error.to_string(),
         }
     })?;
-    if version.to_string() != SUPPORTED_RUNNER_VERSION {
+    if !supports_runner_version(&version) {
         return Err(ExecutorError::InvalidVersionEnvelope {
             message: format!(
-                "unsupported v8-runner version {version}; expected {SUPPORTED_RUNNER_VERSION}"
+                "unsupported v8-runner version {version}; expected at least {MINIMUM_RUNNER_VERSION}"
             ),
         });
     }

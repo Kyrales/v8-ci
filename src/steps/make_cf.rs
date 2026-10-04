@@ -383,7 +383,7 @@ impl<'executor, 'context> MakeCfStep<'executor, 'context> {
                 let built = RunnerClient::new(self.executor, store, self.redactions.clone())
                     .with_optional_log(self.log.clone())
                     .with_timeout(self.timeout)
-                    .build("make-cf-build", config, cancellation.clone())
+                    .push("make-cf-push", config, cancellation.clone())
                     .await?;
                 if built != CommandOutcome::Succeeded {
                     built

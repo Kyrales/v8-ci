@@ -26,7 +26,7 @@ fn test_step_builds_exact_public_runner_suffixes() {
         TestStep::Yaxunit.command_suffix(Path::new("attempt-1/junit.xml")),
         [
             OsString::from("test"),
-            OsString::from("--no-build"),
+            OsString::from("--no-push"),
             OsString::from("yaxunit"),
             OsString::from("--junit-output"),
             OsString::from("attempt-1/junit.xml"),
@@ -37,7 +37,7 @@ fn test_step_builds_exact_public_runner_suffixes() {
         TestStep::Vanessa.command_suffix(Path::new("unused.xml")),
         [
             OsString::from("test"),
-            OsString::from("--no-build"),
+            OsString::from("--no-push"),
             OsString::from("va"),
         ]
     );
@@ -106,7 +106,7 @@ async fn yaxunit_uses_isolated_copy_exact_argv_and_publishes_partial_junit() {
         ["--config", args[1].as_str(), "--json-message", "--no-color"]
     );
     assert_eq!(args[4], "test");
-    assert_eq!(args[5], "--no-build");
+    assert_eq!(args[5], "--no-push");
     assert_eq!(args[6], "yaxunit");
     assert_eq!(args[7], "--junit-output");
     assert!(args[8].replace('\\', "/").contains("scratch/test-junit"));
@@ -192,7 +192,7 @@ async fn vanessa_publishes_only_regular_top_level_allure_files() {
     );
     assert_eq!(
         &strings(&harness.port.requests()[1].args)[4..],
-        ["test", "--no-build", "va"]
+        ["test", "--no-push", "va"]
     );
 
     let mut nested = Harness::new([Ok(scripted(0, fixture("test-ok.json")))]);

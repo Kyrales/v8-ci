@@ -23,8 +23,8 @@ use v8_ci::runner::{
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/runner");
 
 #[test]
-fn exact_055_version_and_launch_envelopes_are_strictly_classified() {
-    let verified_identity = identity("0.5.5");
+fn exact_0112_version_and_launch_envelopes_are_strictly_classified() {
+    let verified_identity = identity("0.11.2");
     for (command, fixture) in [
         (RunnerCommand::Version, "version-ok.json"),
         (RunnerCommand::Launch, "launch-ok.json"),
@@ -45,10 +45,26 @@ fn exact_055_version_and_launch_envelopes_are_strictly_classified() {
             RunnerCommand::Version,
             ProcessStatus::Exited(0),
             &load("version-ok.json"),
-            &identity("0.5.6")
+            &identity("0.5.5")
         ),
         Err(UnsupportedContract::Version { .. })
     ));
+}
+
+#[test]
+fn newer_runner_versions_keep_the_same_command_contract() {
+    for version in ["0.11.3", "0.12.0", "1.0.0"] {
+        assert_eq!(
+            classify(
+                RunnerCommand::Push,
+                ProcessStatus::Exited(0),
+                &load("push-ok.json"),
+                &identity(version),
+            )
+            .expect("newer runner with compatible push response"),
+            CommandOutcome::Succeeded
+        );
+    }
 }
 
 #[test]
@@ -63,7 +79,7 @@ fn launch_requires_successful_external_epf_wait() {
                 RunnerCommand::Launch,
                 ProcessStatus::Exited(1),
                 &load(fixture),
-                &identity("0.5.5")
+                &identity("0.11.2")
             ),
             Err(UnsupportedContract::LaunchWait { .. })
         ));
@@ -74,20 +90,20 @@ fn launch_requires_successful_external_epf_wait() {
 fn command_matrix_distinguishes_test_infra_and_cancelled_outcomes() {
     for (command, fixture, status, expected) in [
         (
-            RunnerCommand::Build,
-            "build-ok.json",
+            RunnerCommand::Push,
+            "push-ok.json",
             0,
             CommandOutcome::Succeeded,
         ),
         (
-            RunnerCommand::Build,
-            "build-platform-failed.json",
+            RunnerCommand::Push,
+            "push-platform-failed.json",
             1,
             CommandOutcome::InfraFailed,
         ),
         (
-            RunnerCommand::Build,
-            "build-validation-failed.json",
+            RunnerCommand::Push,
+            "push-validation-failed.json",
             1,
             CommandOutcome::InfraFailed,
         ),
@@ -127,7 +143,7 @@ fn command_matrix_distinguishes_test_infra_and_cancelled_outcomes() {
                 command,
                 ProcessStatus::Exited(status),
                 &load(fixture),
-                &identity("0.5.5")
+                &identity("0.11.2")
             )
             .expect(fixture),
             expected,
@@ -137,13 +153,88 @@ fn command_matrix_distinguishes_test_infra_and_cancelled_outcomes() {
 }
 
 #[test]
+fn push_0112_receipts_and_shared_refusals_are_classified() {
+    let identity = identity("0.11.2");
+    for (data, status, expected) in [
+        (
+            serde_json::json!({"ok":true,"provider_dispatched":true,"provider":{"origin":{"kind":"default"},"selected":"designer","skipped":[]},"steps":[{"source_set":"main","mode":"full","ok":true,"duration_ms":10}],"duration_ms":10}),
+            0,
+            CommandOutcome::Succeeded,
+        ),
+        (
+            serde_json::json!({"ok":true,"provider_dispatched":false,"provider":null,"steps":[{"source_set":"main","mode":"skipped","ok":true,"duration_ms":0}],"duration_ms":0}),
+            0,
+            CommandOutcome::Succeeded,
+        ),
+        (
+            serde_json::json!({"ok":false,"provider_dispatched":true,"provider":{"origin":{"kind":"default"},"selected":"designer","skipped":[]},"steps":[{"source_set":"main","mode":"full","ok":false,"duration_ms":10}],"duration_ms":10}),
+            1,
+            CommandOutcome::InfraFailed,
+        ),
+    ] {
+        let error = (status != 0).then(|| serde_json::json!({"code":"runtime_failure","kind":"runtime","message":"push failed"}));
+        let bytes = serde_json::to_vec(&serde_json::json!({"ok":status==0,"command":"push","duration_ms":10,"data":data,"warnings":[],"steps":[],"error":error})).unwrap();
+        assert_eq!(
+            classify(
+                RunnerCommand::Push,
+                ProcessStatus::Exited(status),
+                &bytes,
+                &identity
+            )
+            .unwrap(),
+            expected
+        );
+    }
+    for command in [
+        RunnerCommand::Push,
+        RunnerCommand::TestYaxunit,
+        RunnerCommand::Make,
+        RunnerCommand::Launch,
+    ] {
+        let name = match command {
+            RunnerCommand::Push => "push",
+            RunnerCommand::TestYaxunit => "test",
+            RunnerCommand::Make => "make",
+            RunnerCommand::Launch => "launch",
+            _ => unreachable!(),
+        };
+        let bytes = serde_json::to_vec(&serde_json::json!({"ok":false,"command":name,"duration_ms":0,"data":{"message":"invalid configuration"},"warnings":[],"steps":[],"error":{"code":"invalid_argument","kind":"validation","message":"invalid configuration"}})).unwrap();
+        assert_eq!(
+            classify(command, ProcessStatus::Exited(2), &bytes, &identity).unwrap(),
+            CommandOutcome::InfraFailed
+        );
+        assert!(classify(command, ProcessStatus::Exited(0), &bytes, &identity).is_err());
+    }
+}
+
+#[test]
+fn junit_export_failure_overrides_test_failure_classification() {
+    let mut value: serde_json::Value = serde_json::from_slice(&load("test-failed.json")).unwrap();
+    value["data"]["execution"]["errors"] = serde_json::json!([
+        {"code":"test_failures","message":"tests failed"},
+        {"code":"junit_export_failed","message":"cannot write report"}
+    ]);
+    let bytes = serde_json::to_vec(&value).unwrap();
+    assert_eq!(
+        classify(
+            RunnerCommand::TestYaxunit,
+            ProcessStatus::Exited(1),
+            &bytes,
+            &identity("0.11.2")
+        )
+        .unwrap(),
+        CommandOutcome::InfraFailed
+    );
+}
+
+#[test]
 fn malformed_unknown_and_process_disagreement_are_rejected() {
     assert!(matches!(
         classify(
-            RunnerCommand::Build,
+            RunnerCommand::Push,
             ProcessStatus::Exited(0),
             b"{",
-            &identity("0.5.5")
+            &identity("0.11.2")
         ),
         Err(UnsupportedContract::MalformedJson { .. })
     ));
@@ -152,16 +243,16 @@ fn malformed_unknown_and_process_disagreement_are_rejected() {
             RunnerCommand::TestVa,
             ProcessStatus::Exited(1),
             &load("unknown-enum.json"),
-            &identity("0.5.5")
+            &identity("0.11.2")
         ),
         Err(UnsupportedContract::Envelope { .. })
     ));
     assert!(matches!(
         classify(
-            RunnerCommand::Build,
+            RunnerCommand::Push,
             ProcessStatus::Exited(1),
-            &load("build-ok.json"),
-            &identity("0.5.5")
+            &load("push-ok.json"),
+            &identity("0.11.2")
         ),
         Err(UnsupportedContract::ProcessDisagreement { .. })
     ));
@@ -196,20 +287,27 @@ fn effective_config_rewrites_assignment_and_guard_deletes_private_file() {
         .expect("effective config");
         let yaml: serde_yaml::Value =
             serde_yaml::from_slice(&fs::read(guard.path()).expect("effective yaml")).expect("yaml");
-        assert_eq!(yaml["infobase"]["connection"], "Srvr=cluster;Ref=assigned");
-        assert_eq!(yaml["infobase"]["dbms"]["kind"], "PostgreSQL");
-        assert_eq!(yaml["infobase"]["dbms"]["server"], "postgresql");
-        assert_eq!(yaml["infobase"]["dbms"]["name"], "assigned_db");
-        assert_eq!(yaml["infobase"]["dbms"]["user"], "pg1cv8");
-        assert_eq!(yaml["infobase"]["dbms"]["password"], "db-secret");
+        let local: serde_yaml::Value = serde_yaml::from_slice(
+            &fs::read(guard.path().with_file_name("v8project.local.yaml")).expect("local yaml"),
+        )
+        .expect("yaml");
+        let origin = &local["infobases"]["origin"];
+        assert_eq!(origin["connection"], "Srvr=cluster;Ref=assigned");
+        assert_eq!(origin["dbms"]["kind"], "PostgreSQL");
+        assert_eq!(origin["dbms"]["server"], "postgresql");
+        assert_eq!(origin["dbms"]["name"], "assigned_db");
+        assert_eq!(origin["dbms"]["user"], "pg1cv8");
+        assert_eq!(origin["dbms"]["password"], "db-secret");
         assert_eq!(yaml["workPath"], "/mapped/prepare");
-        assert_eq!(yaml["infobase"]["password"], "local-secret");
-        assert_eq!(yaml["tools"]["va"]["epf_path"], "/mapped/va.epf");
+        assert_eq!(origin["password"], "local-secret");
+        assert_eq!(local["tools"]["va"]["epf_path"], "/mapped/va.epf");
         assert_eq!(
-            yaml["tests"]["va"]["profiles"]["smoke"]["filter_tags"][0],
+            local["tests"]["va"]["profiles"]["smoke"]["filter_tags"][0],
             "local"
         );
         assert!(yaml.get("basePath").is_none());
+        assert!(yaml.get("infobases").is_none());
+        assert_eq!(yaml["providers"]["push"], "ibcmd");
         for keys in [
             &["source-set", "0", "path"][..],
             &["tools", "platform", "path"],
@@ -265,6 +363,126 @@ fn effective_config_creates_step_root_before_executor_mapping() {
 
     assert!(step_root.is_dir());
     assert!(guard.path().is_file());
+}
+
+#[test]
+fn effective_config_0112_writes_private_primary_and_local_pair() {
+    let temp = tempdir().unwrap();
+    let project = temp.path().join("project");
+    fs::create_dir_all(&project).unwrap();
+    let primary = project.join("v8project.yaml");
+    let local = project.join("v8project.local.yaml");
+    let primary_bytes = b"format: DESIGNER\nbuilder: IBCMD\nbuild:\n  partialLoadThreshold: 20\ninfobase:\n  connection: File=old\n  user: old\n";
+    let local_bytes = b"infobases:\n  origin:\n    password: local-secret\n  unrelated:\n    connection: File=other\npush:\n  partialLoadThreshold: 30\n";
+    fs::write(&primary, primary_bytes).unwrap();
+    fs::write(&local, local_bytes).unwrap();
+    let step_root = temp.path().join("run/steps/prepare");
+    let guard = EffectiveConfigBuilder::for_step(
+        &primary,
+        &step_root,
+        AssignedInfobase::Server {
+            connection: "Srvr=cluster;Ref=assigned".to_owned(),
+            database_name: "assigned".to_owned(),
+            dbms: assigned_dbms(),
+        },
+    )
+    .build_with_mapper(|path| Utf8PathBuf::from_path_buf(path.to_path_buf()).ok())
+    .unwrap();
+    let main: serde_yaml::Value = serde_yaml::from_slice(&fs::read(guard.path()).unwrap()).unwrap();
+    let private_local_path = guard.path().parent().unwrap().join("v8project.local.yaml");
+    let overlay: serde_yaml::Value =
+        serde_yaml::from_slice(&fs::read(&private_local_path).unwrap()).unwrap();
+    assert!(main.get("infobase").is_none());
+    assert!(main.get("infobases").is_none());
+    assert!(main.get("builder").is_none());
+    assert_eq!(main["push"]["partialLoadThreshold"], 30);
+    assert_eq!(main["providers"]["push"], "ibcmd");
+    assert_eq!(
+        overlay["infobases"]["origin"]["connection"],
+        "Srvr=cluster;Ref=assigned"
+    );
+    assert_eq!(overlay["infobases"]["origin"]["password"], "local-secret");
+    assert!(
+        overlay["infobases"]
+            .as_mapping()
+            .unwrap()
+            .get("unrelated")
+            .is_none()
+    );
+    assert_eq!(main["push"]["partialLoadThreshold"], 30);
+    assert!(overlay.get("push").is_none());
+    assert_eq!(fs::read(&primary).unwrap(), primary_bytes);
+    assert_eq!(fs::read(&local).unwrap(), local_bytes);
+    drop(guard);
+    assert!(!private_local_path.exists());
+}
+
+#[test]
+fn effective_config_0112_rejects_ambiguous_legacy_keys_in_one_layer() {
+    let temp = tempdir().unwrap();
+    let primary = temp.path().join("v8project.yaml");
+    for body in [
+        "infobase: {}\ninfobases:\n  origin: {}\n",
+        "build: {}\npush: {}\n",
+        "builder: IBCMD\nproviders:\n  push: designer\n",
+    ] {
+        fs::write(&primary, body).unwrap();
+        let result = EffectiveConfigBuilder::for_step(
+            &primary,
+            temp.path().join("step"),
+            AssignedInfobase::File {
+                database: temp.path().join("database/1Cv8.1CD"),
+            },
+        )
+        .build_with_mapper(|path| Utf8PathBuf::from_path_buf(path.to_path_buf()).ok());
+        assert!(result.is_err(), "accepted ambiguous input: {body}");
+    }
+}
+
+#[test]
+fn effective_config_0112_real_runner_parses_file_and_server_pairs() {
+    let Some(runner) = std::env::var_os("V8_RUNNER_REAL") else {
+        return;
+    };
+    let version = std::process::Command::new(&runner)
+        .args(["--json-message", "version"])
+        .output()
+        .expect("real runner version");
+    let version: serde_json::Value = serde_json::from_slice(&version.stdout).unwrap();
+    assert_eq!(version["data"]["version"], "0.11.2");
+    for assigned in [
+        AssignedInfobase::File {
+            database: PathBuf::from("database/1Cv8.1CD"),
+        },
+        AssignedInfobase::Server {
+            connection: "Srvr=127.0.0.1;Ref=missing".to_owned(),
+            database_name: "missing".to_owned(),
+            dbms: assigned_dbms(),
+        },
+    ] {
+        let temp = tempdir().unwrap();
+        let primary = temp.path().join("v8project.yaml");
+        fs::write(&primary, "format: DESIGNER\nbuilder: DESIGNER\n").unwrap();
+        let guard = EffectiveConfigBuilder::for_step(&primary, temp.path().join("step"), assigned)
+            .build_with_mapper(|path| Utf8PathBuf::from_path_buf(path.to_path_buf()).ok())
+            .unwrap();
+        let output = std::process::Command::new(&runner)
+            .args([
+                "--config",
+                guard.path().to_str().unwrap(),
+                "--json-message",
+                "push",
+            ])
+            .output()
+            .expect("real runner push validation");
+        let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(response["command"], "push");
+        let message = response["data"]["message"].as_str().unwrap_or_default();
+        assert_eq!(
+            message,
+            "config validation failed: source-set must contain at least one supported entry"
+        );
+    }
 }
 
 #[test]
@@ -629,9 +847,15 @@ fn file_assignment_is_resolved_from_primary_and_executor_mapped() {
         )))
     })
     .expect("file effective config");
-    let yaml: serde_yaml::Value =
-        serde_yaml::from_slice(&fs::read(guard.path()).expect("effective yaml")).expect("yaml");
-    assert_eq!(yaml["infobase"]["connection"], "File=/container/assigned");
+    let yaml: serde_yaml::Value = serde_yaml::from_slice(
+        &fs::read(guard.path().with_file_name("v8project.local.yaml")).expect("local yaml"),
+    )
+    .expect("yaml");
+    assert_eq!(
+        yaml["infobases"]["origin"]["connection"],
+        "File=/container/assigned"
+    );
+    assert!(yaml["infobases"]["origin"]["dbms"].is_null());
 }
 
 #[test]
@@ -654,11 +878,13 @@ fn empty_file_assignment_can_remove_inherited_credentials() {
         )))
     })
     .expect("effective config without inherited credentials");
-    let yaml: serde_yaml::Value =
-        serde_yaml::from_slice(&fs::read(guard.path()).expect("effective yaml")).expect("yaml");
+    let yaml: serde_yaml::Value = serde_yaml::from_slice(
+        &fs::read(guard.path().with_file_name("v8project.local.yaml")).expect("local yaml"),
+    )
+    .expect("yaml");
 
-    assert!(yaml["infobase"]["user"].is_null());
-    assert!(yaml["infobase"]["password"].is_null());
+    assert!(yaml["infobases"]["origin"]["user"].is_null());
+    assert!(yaml["infobases"]["origin"]["password"].is_null());
 }
 
 #[tokio::test]
@@ -678,22 +904,22 @@ async fn client_uses_direct_argv_and_publishes_redacted_hashed_diagnostics() {
         )),
         Ok(process_output(
             0,
-            String::from_utf8(load("build-ok.json"))
+            String::from_utf8(load("push-ok.json"))
                 .expect("utf8")
                 .replace("\"warnings\":[]", "\"warnings\":[\"runner-secret\"]"),
             "runner-secret stderr",
         )),
     ]);
     let context = local_context(&port, &project, store.root(), &runner).await;
-    let config = effective(&project, store.root().join("steps/build"));
+    let config = effective(&project, store.root().join("steps/push"));
     let config_path = config.path().to_path_buf();
     let redactions = RedactionSet::from_secrets([SecretString::new("runner-secret")]);
     let runner_timeout = std::time::Duration::from_secs(3600);
     let outcome = RunnerClient::new(&context, &mut store, redactions)
         .with_timeout(runner_timeout)
-        .build("build", config, CancellationToken::new())
+        .push("push", config, CancellationToken::new())
         .await
-        .expect("runner build");
+        .expect("runner push");
     assert_eq!(outcome, CommandOutcome::Succeeded);
     assert!(
         !config_path.exists(),
@@ -709,7 +935,7 @@ async fn client_uses_direct_argv_and_publishes_redacted_hashed_diagnostics() {
         .collect::<Vec<_>>();
     assert_eq!(argv[0], "--config");
     assert_eq!(PathBuf::from(&argv[1]), config_path);
-    assert_eq!(&argv[2..], ["--json-message", "--no-color", "build"]);
+    assert_eq!(&argv[2..], ["--json-message", "--no-color", "push"]);
     for name in [
         "effective-connection.json",
         "v8-runner.json",
@@ -717,10 +943,15 @@ async fn client_uses_direct_argv_and_publishes_redacted_hashed_diagnostics() {
         "stderr.log",
         "result.json",
     ] {
-        let path = store.root().join("steps/build").join(name);
+        let path = store.root().join("steps/push").join(name);
         let contents = fs::read_to_string(&path).expect("diagnostic");
         assert!(!contents.contains("runner-secret"), "secret in {name}");
     }
+    let connection: serde_json::Value = serde_json::from_slice(
+        &fs::read(store.root().join("steps/push/effective-connection.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(connection["connection"], "Srvr=cluster;Ref=assigned");
     let record: serde_json::Value =
         serde_json::from_slice(&fs::read(store.root().join("run.json")).expect("run record"))
             .expect("run json");
@@ -732,12 +963,12 @@ async fn client_uses_direct_argv_and_publishes_redacted_hashed_diagnostics() {
             .all(|item| item["sha256"].as_str().is_some_and(|hash| hash.len() == 64))
     );
     let result: serde_json::Value = serde_json::from_slice(
-        &fs::read(store.root().join("steps/build/result.json")).expect("result diagnostic"),
+        &fs::read(store.root().join("steps/push/result.json")).expect("result diagnostic"),
     )
     .expect("result diagnostic JSON");
-    assert_eq!(result["runner_identity"]["version"], "0.5.5");
-    assert_eq!(result["command"], "build");
-    assert_eq!(result["argv"][4], "build");
+    assert_eq!(result["runner_identity"]["version"], "0.11.2");
+    assert_eq!(result["command"], "push");
+    assert_eq!(result["argv"][4], "push");
     assert!(result["runner_identity"]["executable"].is_string());
     assert!(result["runner_identity"]["image_id"].is_null());
     assert!(
@@ -784,7 +1015,7 @@ async fn server_va_disables_hardware_license_search_for_test_manager() {
         .collect::<Vec<_>>();
     assert_eq!(
         &args[4..],
-        ["test", "--no-build", "--raw-key", "/UseHwLicenses-", "va"]
+        ["test", "--no-push", "--raw-key", "/UseHwLicenses-", "va"]
     );
 }
 
@@ -816,7 +1047,7 @@ async fn malformed_and_cancelled_calls_retain_diagnostics_and_cleanup_config() {
         let config = effective(&project, store.root().join("steps/check"));
         let config_path = config.path().to_path_buf();
         let actual = RunnerClient::new(&context, &mut store, RedactionSet::default())
-            .build("check", config, CancellationToken::new())
+            .push("check", config, CancellationToken::new())
             .await;
         match expected {
             ExpectedCall::Unsupported => assert!(matches!(

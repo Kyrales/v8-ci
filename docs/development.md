@@ -82,7 +82,7 @@ cargo test --locked --features live-1c --test live_file_acceptance -- --nocaptur
 
 ## Совместимость runner
 
-Текущий протокол — `0.5.5`; образцы лежат в `tests/fixtures/runner/`.
+Минимальная версия раннера — `0.11.2`; новые версии допускаются, если сохраняют используемый протокол. Образцы лежат в `tests/fixtures/runner/`.
 
 1. Добавьте обезличенные fixtures успеха, test failure и infrastructure failure.
 2. Получите RED в `runner_compat`; не ослабляйте неизвестные поля глобально.
