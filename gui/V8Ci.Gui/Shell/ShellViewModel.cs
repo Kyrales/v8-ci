@@ -35,12 +35,17 @@ public sealed class ShellViewModel : INotifyPropertyChanged
 
     private readonly SaveCoordinator saver;
     private bool isBusy;
-    public bool IsBusy { get => isBusy; private set { isBusy = value; Changed(); Changed(nameof(CanSave)); Changed(nameof(CanReviewSave)); Changed(nameof(CanRestore)); } }
+    public bool IsBusy { get => isBusy; private set { isBusy = value; Changed(); Changed(nameof(CanSave)); Changed(nameof(CanReviewSave)); Changed(nameof(CanRestore)); Changed(nameof(CanImport)); } }
+    public bool CanImport => !IsBusy && HasProject;
     public DocumentSet? Documents { get; private set; }
     public EnvironmentWorkspace? EnvironmentSettings { get; private set; }
     public PolicyWorkspace? PolicySettings => Documents?.HostPolicy;
     private readonly string? environmentRoot;
     private readonly string? policyRoot;
+    private string? ImportRoot => environmentRoot is null ? null : Path.Combine(environmentRoot, "imports");
+    private ImportDraft? preparedImport;
+    private DocumentSet? importBase;
+    private IReadOnlyDictionary<string, string>? importBaseHashes;
     public Func<PolicyDraft, Task<PolicyReviewChoice>> ReviewPolicy { get; set; } = _ => Task.FromResult(PolicyReviewChoice.SaveUntrusted);
     public Func<IReadOnlyList<string>, Task<bool>> ConfirmPlaintext { get; set; } = _ => Task.FromResult(false);
     private ConfigurationDocument? selectedDocument;
@@ -50,6 +55,7 @@ public sealed class ShellViewModel : INotifyPropertyChanged
     public SaveCoordinator SaveCoordinator => saver;
     public string DocumentStatus => Documents is null ? "" : Documents.HasUnresolvedWrites ? "Сохранение не завершено" : Documents.IsDirty ? "Есть несохранённые изменения" : "Изменения сохранены";
     public IReadOnlyList<string> FieldDiagnostics { get; private set; } = [];
+    public IReadOnlyList<string> ImportDiagnostics => Documents?.ImportGuard?.PendingLabels ?? [];
     public bool CanSave => !IsBusy && Documents?.CanSave == true;
     public Func<DocumentSet, CancellationToken, Task<DirtySwitchChoice>> ResolveDirty { get; set; } = (_, _) => Task.FromResult(DirtySwitchChoice.Cancel);
     public Func<IReadOnlySet<string>> LockedPaths { get; set; } = () => new HashSet<string>();
@@ -87,6 +93,7 @@ public sealed class ShellViewModel : INotifyPropertyChanged
             }
         }
         var loaded = await DocumentSet.LoadAsync(project, ct);
+        if (ImportRoot is not null) await ImportGuard.LoadExistingAsync(loaded, ct, ImportRoot, environmentRoot);
         var environment = await EnvironmentWorkspace.LoadAsync(loaded, environmentRoot, ct);
         var policy = await PolicyWorkspace.LoadAsync(loaded, environment, policyRoot, ct);
         policy.Review = draft => ReviewPolicy(draft);
@@ -120,6 +127,7 @@ public sealed class ShellViewModel : INotifyPropertyChanged
             SelectedDocument = Documents.Get(Documents.ConfigurationPath);
         FieldDiagnostics = Documents is null ? [] : FieldValidation.Validate(Documents);
         Changed(nameof(FieldDiagnostics));
+        Changed(nameof(ImportDiagnostics));
         Changed(nameof(Documents)); Changed(nameof(CanSave)); Changed(nameof(CanReviewSave)); Changed(nameof(CanRestore)); Changed(nameof(DocumentStatus));
     }
 
@@ -144,6 +152,7 @@ public sealed class ShellViewModel : INotifyPropertyChanged
         try
         {
             var loaded = await DocumentSet.LoadAsync(Documents.Project, Documents.ConfigurationPath, ct);
+            if (ImportRoot is not null) await ImportGuard.LoadExistingAsync(loaded, ct, ImportRoot, environmentRoot);
             var environment = await EnvironmentWorkspace.LoadAsync(loaded, environmentRoot, ct);
             var policy = await PolicyWorkspace.LoadAsync(loaded, environment, policyRoot, ct);
             policy.Review = draft => ReviewPolicy(draft);
@@ -184,6 +193,87 @@ public sealed class ShellViewModel : INotifyPropertyChanged
         if (!await ConfirmPlaintext(paths)) { Error = "Сохранение env-файла отменено."; return false; }
         EnvironmentSettings.AcceptPlaintextPaths(paths);
         return true;
+    }
+
+    public async Task<ImportDraft?> PrepareImportAsync(string source, ImportOptions options, CancellationToken ct)
+    {
+        if (IsBusy || Documents is null || SelectedProject is null) return null;
+        IsBusy = true; preparedImport = null;
+        try
+        {
+            if (Documents.IsDirty)
+            {
+                var choice = await ResolveDirty(Documents, ct);
+                if (choice == DirtySwitchChoice.Cancel) return null;
+                if (choice == DirtySwitchChoice.Save)
+                {
+                    if (!await ApprovePlaintextAsync()) return null;
+                    var saved = await saver.SaveAsync(Documents, LockedPaths(), ct);
+                    if (!saved.Success || Documents.IsDirty) { Error = string.Join("\n", saved.Diagnostics); return null; }
+                }
+                else
+                {
+                    if (Documents.HasUnresolvedWrites)
+                    {
+                        var restored = await saver.RestoreAsync(Documents, LockedPaths(), ct);
+                        if (!restored.Success) { Error = string.Join("\n", restored.Diagnostics); return null; }
+                    }
+                    var clean = await DocumentSet.LoadAsync(SelectedProject, Documents.ConfigurationPath, ct);
+                    await ReplaceImportDocumentsAsync(clean, ct);
+                }
+            }
+            var draft = await new ProjectImport(ImportRoot, environmentRoot).PrepareAsync(source, SelectedProject, Documents, ct, options);
+            importBase = Documents;
+            importBaseHashes = Documents.Documents.ToDictionary(file => file.Path, file => file.DraftHash, StringComparer.OrdinalIgnoreCase);
+            preparedImport = draft; Error = null; return draft;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or System.Text.Json.JsonException or System.Security.Cryptography.CryptographicException)
+        { Error = "Не удалось подготовить копию настроек. Проверьте источник и сопоставления каталогов."; return null; }
+        finally { IsBusy = false; }
+    }
+
+    public async Task<bool> ApplyImportAsync(ImportDraft draft, CancellationToken ct)
+    {
+        if (IsBusy || !ReferenceEquals(draft, preparedImport) || !ReferenceEquals(Documents, importBase) ||
+            Documents is null || Documents.IsDirty || draft.Documents.Project != SelectedProject || importBaseHashes is null ||
+            Documents.Documents.Count != importBaseHashes.Count || Documents.Documents.Any(file => !importBaseHashes.TryGetValue(file.Path, out var hash) || file.DraftHash != hash))
+        { Error = "Проект или настройки изменились. Подготовьте копию повторно."; return false; }
+        IsBusy = true;
+        try
+        {
+            foreach (var snapshot in draft.SourceHashes)
+            {
+                var actual = await DocumentSet.ReadBytesAsync(snapshot.Key, ct);
+                if ((actual is null ? null : ConfigurationDocument.Hash(actual)) != snapshot.Value)
+                { Error = "Источник изменился. Подготовьте копию повторно."; return false; }
+            }
+            foreach (var document in Documents.Documents)
+            {
+                var actual = await DocumentSet.ReadBytesAsync(document.Path, ct);
+                if ((actual is null ? null : ConfigurationDocument.Hash(actual)) != document.OriginalHash)
+                { Error = "Файлы текущего проекта изменились. Перечитайте настройки перед копированием."; return false; }
+            }
+            await ReplaceImportDocumentsAsync(draft.Documents, ct);
+            preparedImport = null; importBase = null; importBaseHashes = null;
+            SelectedSection = 1; Error = null; return true;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException or System.Text.Json.JsonException or System.Security.Cryptography.CryptographicException)
+        { Error = "Не удалось применить копию настроек."; return false; }
+        finally { IsBusy = false; }
+    }
+
+    private async Task ReplaceImportDocumentsAsync(DocumentSet loaded, CancellationToken ct)
+    {
+        if (loaded.ImportGuard is null && ImportRoot is not null) await ImportGuard.LoadExistingAsync(loaded, ct, ImportRoot, environmentRoot);
+        var environment = await EnvironmentWorkspace.LoadAsync(loaded, environmentRoot, ct);
+        var policy = await PolicyWorkspace.LoadAsync(loaded, environment, policyRoot, ct);
+        policy.Review = draft => ReviewPolicy(draft);
+        if (Documents is not null) Documents.Changed -= DocumentsChanged;
+        Documents = loaded; EnvironmentSettings = environment;
+        SelectedDocument = loaded.Get(loaded.ConfigurationPath);
+        loaded.Changed += DocumentsChanged;
+        Changed(nameof(EnvironmentSettings)); Changed(nameof(PolicySettings));
+        DocumentsChanged(this, EventArgs.Empty);
     }
 
     public Guid? SelectedOperationId { get; private set; }
