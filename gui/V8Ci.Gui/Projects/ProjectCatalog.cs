@@ -71,6 +71,13 @@ public sealed class ProjectCatalog
     {
         var full = Path.GetFullPath(repositoryPath);
         if (!Directory.Exists(full)) throw new DirectoryNotFoundException("Каталог проекта не найден.");
+        var canonical = FinalPath(full);
+        var id = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonical.ToUpperInvariant()))).ToLowerInvariant();
+        return new ProjectIdentity(id, canonical);
+    }
+
+    internal static string FinalPath(string full)
+    {
         using var handle = CreateFileW(full, 0x80, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
         if (handle.IsInvalid) throw new IOException("Не удалось открыть каталог проекта.", new Win32Exception(Marshal.GetLastWin32Error()));
         var buffer = new StringBuilder(512);
@@ -86,8 +93,7 @@ public sealed class ProjectCatalog
         if (canonical.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)) canonical = @"\\" + canonical[8..];
         else if (canonical.StartsWith(@"\\?\", StringComparison.Ordinal)) canonical = canonical[4..];
         canonical = Path.TrimEndingDirectorySeparator(canonical);
-        var id = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonical.ToUpperInvariant()))).ToLowerInvariant();
-        return new ProjectIdentity(id, canonical);
+        return canonical;
     }
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]

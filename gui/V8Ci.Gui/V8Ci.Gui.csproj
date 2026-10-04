@@ -15,5 +15,9 @@
     <ApplicationIcon>Assets/v8-ci_gui.ico</ApplicationIcon>
   </PropertyGroup>
 
-  <ItemGroup><Resource Include="Assets/v8_logo.jpg"/><Resource Include="Assets/v8-ci_gui.ico"/></ItemGroup>
+  <ItemGroup><Resource Include="Assets/v8_logo.jpg" /><Resource Include="Assets/v8-ci_gui.ico" /></ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="YamlDotNet" Version="18.1.0" />
+  </ItemGroup>
 </Project>
