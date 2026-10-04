@@ -22,7 +22,7 @@ public sealed class SaveCoordinator
         var written = new List<string>();
         try
         {
-            if (!await documents.RefreshRunnerReferencesAsync(ct).ConfigureAwait(false))
+            if (!await documents.RefreshRunnerReferencesAsync(ct, retainDetachedDrafts: true).ConfigureAwait(false))
                 return Failure(documents, written, "Проверьте исходный текст и несохранённые связанные документы.");
             var dirty = documents.Documents.Where(d => d.IsDirty).OrderBy(d => d.Role)
                 .ThenBy(d => d.Path, StringComparer.OrdinalIgnoreCase).ToArray();
@@ -92,6 +92,9 @@ public sealed class SaveCoordinator
                 if (RecoveryJournal.Hash(await DocumentSet.ReadBytesAsync(entry.Path, ct).ConfigureAwait(false)) != RecoveryJournal.Hash(entry.Desired))
                     return Failure(documents, written, "Файл изменён во время сохранения: " + entry.Path);
             RecoveryJournal.Archive(documents);
+            // The packet is already verified and committed. Cancellation during this
+            // read-only refresh must not turn it into an unresolved write without a journal.
+            await documents.RefreshRunnerReferencesAsync(CancellationToken.None).ConfigureAwait(false);
             return new(true, written.AsReadOnly(), []);
         }
         catch (OperationCanceledException)

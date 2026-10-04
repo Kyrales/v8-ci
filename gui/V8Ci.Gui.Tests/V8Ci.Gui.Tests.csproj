@@ -16,6 +16,9 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Content Include="../V8Ci.Gui/Assets/Schemas/*.json" Link="Schemas/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="../../src/config/model.rs" Link="Contracts/orchestrator-model.rs" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="../../tests/fixtures/config/*.yaml" Link="Fixtures/Config/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <RuntimeHostConfigurationOption Include="Switch.System.Windows.Media.ShouldRenderEvenWhenNoDisplayDevicesAreAvailable" Value="true" />
     <ProjectReference Include="../V8Ci.Gui/V8Ci.Gui.csproj" />
     <Using Include="Xunit" />
