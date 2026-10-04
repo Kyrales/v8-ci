@@ -1,0 +1,18 @@
+<Window x:Class="V8Ci.Gui.Views.EnvironmentEditor" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+ Title="Переменные и пароли" Width="900" Height="650" MinWidth="760" MinHeight="480" WindowStartupLocation="CenterOwner"
+ Background="{DynamicResource BackgroundBrush}" Foreground="{DynamicResource TextBrush}" FontFamily="Segoe UI" FontSize="14">
+ <Window.Resources><ResourceDictionary><ResourceDictionary.MergedDictionaries><ResourceDictionary Source="/v8-ci_gui;component/Theme/Colors.xaml"/><ResourceDictionary Source="/v8-ci_gui;component/Theme/Controls.xaml"/></ResourceDictionary.MergedDictionaries></ResourceDictionary></Window.Resources>
+ <Grid x:Name="EditorBody" Margin="24" Background="{DynamicResource BackgroundBrush}"><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+  <StackPanel><TextBlock Text="Переменные и пароли" FontSize="24" FontWeight="SemiBold" Margin="0,0,0,12"/><TextBlock x:Name="RepositoryLabel" TextTrimming="CharacterEllipsis" Foreground="{DynamicResource MutedBrush}" Margin="0,0,0,16"/></StackPanel>
+  <StackPanel Grid.Row="1" Margin="0,0,0,16">
+   <ComboBox x:Name="ProfileChoice" SelectedValuePath="Tag" SelectionChanged="ProfileChanged" AutomationProperties.Name="Профиль учётных данных" Margin="0,0,0,8"/>
+   <ComboBox x:Name="SourceChoice" SelectedValuePath="Tag" SelectionChanged="SourceChanged" AutomationProperties.Name="Источник окружения">
+    <ComboBoxItem Tag="Protected" Content="Защищённое хранилище Windows"/><ComboBoxItem Tag="PlainFile" Content="Локальный env-файл"/>
+   </ComboBox>
+   <DockPanel x:Name="FilePanel" Margin="0,8,0,0"><StackPanel DockPanel.Dock="Right" Orientation="Horizontal"><Button Content="Выбрать…" Click="ChooseFile" Margin="8,0,0,0"/><Button Content="Создать…" Click="CreateFile" Margin="8,0,0,0"/></StackPanel><TextBox x:Name="FilePath" IsReadOnly="True" AutomationProperties.Name="Полный путь источника окружения"/></DockPanel>
+   <TextBlock x:Name="ErrorLabel" Foreground="{DynamicResource ErrorBrush}" TextWrapping="Wrap" Margin="0,8,0,0" AutomationProperties.LiveSetting="Assertive"/>
+  </StackPanel>
+  <ScrollViewer x:Name="ValuesScroller" Grid.Row="2" VerticalScrollBarVisibility="Auto"><StackPanel><Expander Foreground="{DynamicResource TextBrush}" Header="Связи с YAML" IsExpanded="False" Margin="0,0,0,16"><StackPanel x:Name="CredentialsPanel" Margin="0,8,0,0"/></Expander><StackPanel x:Name="RowsPanel"/></StackPanel></ScrollViewer>
+  <DockPanel Grid.Row="3" Margin="0,16,0,0"><StackPanel DockPanel.Dock="Right" Orientation="Horizontal"><Button Content="Готово" Click="Finish" Margin="0,0,8,0"/><Button x:Name="SaveEnvironmentButton" Content="Сохранить" Click="Save" Style="{StaticResource PrimaryButton}"/></StackPanel><StackPanel Orientation="Horizontal"><TextBox x:Name="NewName" MinWidth="150" ToolTip="Имя переменной: буквы, цифры и знак подчёркивания" AutomationProperties.Name="Имя новой переменной"/><Button Content="Добавить" Click="Add" Margin="8,0,0,0"/></StackPanel></DockPanel>
+ </Grid>
+</Window>

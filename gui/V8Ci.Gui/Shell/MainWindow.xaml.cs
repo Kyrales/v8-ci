@@ -7,6 +7,7 @@ using System.Windows.Input;
 using Microsoft.Win32;
 using V8Ci.Gui.Projects;
 using V8Ci.Gui.Configuration;
+using V8Ci.Gui.Views;
 
 namespace V8Ci.Gui.Shell;
 
@@ -26,6 +27,9 @@ public partial class MainWindow : Window
         InitializeComponent();
         DataContext = model;
         Model.ResolveDirty = (documents, _) => Task.FromResult(ChooseDirtyAction(documents));
+        Model.ConfirmPlaintext = paths => Task.FromResult(MessageBox.Show(OwnedWindows.OfType<Window>().FirstOrDefault(window => window.IsActive) ?? this,
+            "Значения, включая пароли, будут сохранены открытым текстом:\n\n" + string.Join("\n", paths),
+            "Сохранение env-файла", MessageBoxButton.OKCancel, MessageBoxImage.Warning) == MessageBoxResult.OK);
         Closing += ConfirmClose;
     }
 
@@ -72,8 +76,8 @@ public partial class MainWindow : Window
             var grid = new Grid { Margin = new Thickness(16) };
             grid.RowDefinitions.Add(new RowDefinition()); grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             grid.ColumnDefinitions.Add(new ColumnDefinition()); grid.ColumnDefinitions.Add(new ColumnDefinition());
-            var before = new TextBox { Text = proposal.Document.OriginalText, IsReadOnly = true, AcceptsReturn = true, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto };
-            var after = new TextBox { Text = proposal.Text, IsReadOnly = true, AcceptsReturn = true, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto };
+            var before = new TextBox { Text = proposal.Document.ReviewText(proposal.Document.OriginalText), IsReadOnly = true, AcceptsReturn = true, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto };
+            var after = new TextBox { Text = proposal.Document.ReviewText(proposal.Text), IsReadOnly = true, AcceptsReturn = true, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto };
             grid.Children.Add(before); Grid.SetColumn(after, 1); grid.Children.Add(after);
             var confirm = new Button { Content = "Применить замену", Margin = new Thickness(0, 12, 0, 0), Padding = new Thickness(12, 8, 12, 8) };
             Grid.SetRow(confirm, 1); Grid.SetColumnSpan(confirm, 2); grid.Children.Add(confirm);
@@ -91,6 +95,17 @@ public partial class MainWindow : Window
     {
         if (Model.Documents is not { } documents || !ReviewChanges(documents)) return;
         await Model.SaveDocumentsAsync(CancellationToken.None);
+    }
+
+    private void OpenEnvironment(object sender, RoutedEventArgs e)
+    {
+        if (Model.IsBusy || Model.EnvironmentSettings is null || Model.Documents is null) return;
+        var editor = new EnvironmentEditor(new(Model.EnvironmentSettings, Model.Documents), async () =>
+        {
+            if (!ReviewChanges(Model.Documents)) return false;
+            return await Model.SaveDocumentsAsync(CancellationToken.None);
+        }) { Owner = this };
+        editor.ShowDialog();
     }
 
     private async void RestoreDocuments(object sender, RoutedEventArgs e)

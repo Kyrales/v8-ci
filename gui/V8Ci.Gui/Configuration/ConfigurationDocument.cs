@@ -8,7 +8,7 @@ using YamlDotNet.RepresentationModel;
 
 namespace V8Ci.Gui.Configuration;
 
-public enum DocumentRole { Orchestrator, Runner, RunnerLocal, TestSettings, HostPolicy, Dockerfile }
+public enum DocumentRole { Orchestrator, Runner, RunnerLocal, TestSettings, HostPolicy, Dockerfile, Environment, ProtectedEnvironment }
 public sealed record DocumentDiagnostic(string Message, int? Line = null, int? Column = null)
 {
     public string DisplayMessage => Line is { } line ? $"{Message} Строка {line}, позиция {Column ?? 1}." : Message;
@@ -24,6 +24,9 @@ public sealed class ConfigurationDocument : INotifyPropertyChanged
     internal byte[]? OriginalBytes { get; private set; }
     public string Path { get; }
     public DocumentRole Role { get; }
+    public bool IsEnvironment => Role is DocumentRole.Environment or DocumentRole.ProtectedEnvironment;
+    internal string ReviewText(string text) => IsEnvironment ? "Настройки окружения: значения скрыты." :
+        SecretReviewText.Mask(text, System.IO.Path.GetExtension(Path).Equals(".json", StringComparison.OrdinalIgnoreCase));
     public string OriginalText { get; private set; }
     public string? OriginalHash => OriginalBytes is null ? null : Hash(OriginalBytes);
     public string DraftHash => Hash(Encoding.UTF8.GetBytes(Draft));
@@ -62,6 +65,13 @@ public sealed class ConfigurationDocument : INotifyPropertyChanged
 
     private string Decode(byte[] bytes)
     {
+        if (Role == DocumentRole.ProtectedEnvironment)
+        {
+            if (bytes.Length == 0) return "";
+            var plaintext = ProtectedData.Unprotect(bytes, ProtectedEntropy(), DataProtectionScope.CurrentUser);
+            try { return new UTF8Encoding(false, true).GetString(plaintext); }
+            finally { CryptographicOperations.ZeroMemory(plaintext); }
+        }
         encoding = new UTF8Encoding(false, true); preamble = [];
         if (bytes.AsSpan().StartsWith(new byte[] { 0xff, 0xfe })) { encoding = new UnicodeEncoding(false, true, true); preamble = [0xff, 0xfe]; }
         else if (bytes.AsSpan().StartsWith(new byte[] { 0xfe, 0xff })) { encoding = new UnicodeEncoding(true, true, true); preamble = [0xfe, 0xff]; }
@@ -75,7 +85,13 @@ public sealed class ConfigurationDocument : INotifyPropertyChanged
         try
         {
             if (Role == DocumentRole.Dockerfile) return;
-            if (System.IO.Path.GetExtension(Path).Equals(".json", StringComparison.OrdinalIgnoreCase))
+            if (Role == DocumentRole.Environment)
+            {
+                Diagnostics = Security.EnvDocument.Parse(Draft).Diagnostics.Select(d => new DocumentDiagnostic(d.Message, d.Line)).ToArray();
+                return;
+            }
+            if (Role == DocumentRole.ProtectedEnvironment && Draft.Length == 0) return;
+            if (Role == DocumentRole.ProtectedEnvironment || System.IO.Path.GetExtension(Path).Equals(".json", StringComparison.OrdinalIgnoreCase))
             {
                 using var json = JsonDocument.Parse(Draft);
                 if (HasDuplicateKeys(json.RootElement)) Diagnostics = [new("Повторяющиеся ключи JSON.")];
@@ -117,11 +133,18 @@ public sealed class ConfigurationDocument : INotifyPropertyChanged
         if (DraftHash != expectedHash) throw new InvalidOperationException("Черновик изменился после просмотра различий.");
         approvedHash = expectedHash; Notify();
     }
-    internal byte[] EncodeDraft() => [.. preamble, .. encoding.GetBytes(Draft)];
+    private byte[] ProtectedEntropy() => SHA256.HashData(Encoding.UTF8.GetBytes(Path.ToUpperInvariant()));
+    internal byte[] EncodeDraft()
+    {
+        if (Role != DocumentRole.ProtectedEnvironment) return [.. preamble, .. encoding.GetBytes(Draft)];
+        var plaintext = Encoding.UTF8.GetBytes(Draft);
+        try { return ProtectedData.Protect(plaintext, ProtectedEntropy(), DataProtectionScope.CurrentUser); }
+        finally { CryptographicOperations.ZeroMemory(plaintext); }
+    }
     internal void MarkSaved(byte[] bytes)
     {
         OriginalBytes = bytes;
-        OriginalText = encoding.GetString(bytes, preamble.Length, bytes.Length - preamble.Length);
+        OriginalText = Role == DocumentRole.ProtectedEnvironment ? Decode(bytes) : encoding.GetString(bytes, preamble.Length, bytes.Length - preamble.Length);
         HasExternalChange = false;
         if (Draft == OriginalText) { rewriteNeedsApproval = false; approvedHash = null; }
         Notify();
