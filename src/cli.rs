@@ -125,6 +125,8 @@ pub enum Command {
         root_id: Option<String>,
     },
     Clean {
+        #[arg(long, conflicts_with_all = ["gui_events", "gui_control"])]
+        json: bool,
         #[arg(long, default_value = "24h", value_parser = parse_positive_duration)]
         older_than: std::time::Duration,
         #[arg(long)]

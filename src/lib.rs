@@ -1,4 +1,5 @@
 pub mod ci_context;
+pub mod clean_report;
 pub mod cli;
 mod composition;
 pub mod config;
@@ -73,6 +74,14 @@ pub async fn run_cli_with_cancellation(
     cli: Cli,
     cancellation: tokio_util::sync::CancellationToken,
 ) -> Result<AppExitCode, AppError> {
+    // Clap propagates global values after subcommand conflict checks.
+    if matches!(cli.command, Command::Clean { json: true, .. })
+        && (cli.gui_events || cli.gui_control)
+    {
+        return Err(AppError::Config(
+            "clean --json conflicts with --gui-events and --gui-control".into(),
+        ));
+    }
     let events = cli.gui_events;
     gui_protocol::invocation(events, async move {
         if cli.gui_control
@@ -163,12 +172,20 @@ async fn run_cli_inner(
         .await;
     }
     if let Command::Clean {
+        json,
         older_than,
         root_id,
         dry_run,
     } = &cli.command
     {
-        return clean_state(&cli.config, &policy, *older_than, root_id.clone(), *dry_run);
+        return clean_state(
+            &cli.config,
+            &policy,
+            *older_than,
+            root_id.clone(),
+            *dry_run,
+            *json,
+        );
     }
     if let Command::Continue {
         handoff,
@@ -1494,6 +1511,7 @@ fn clean_state(
     older_than: std::time::Duration,
     root_id: Option<String>,
     dry_run: bool,
+    json: bool,
 ) -> Result<AppExitCode, AppError> {
     if root_id.is_some() && !policy.continuation().is_enabled() {
         return Err(AppError::Config(
@@ -1519,20 +1537,52 @@ fn clean_state(
         root_id,
         dry_run,
     };
+    let mut roots = Vec::new();
     let mut report = if options.root_id.is_none() {
-        let build_root = config_path
-            .parent()
-            .unwrap_or_else(|| std::path::Path::new("."))
-            .join("build");
+        let build_root = std::path::absolute(
+            config_path
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new("."))
+                .join("build"),
+        )
+        .map_err(|error| AppError::Unavailable(error.to_string()))?;
+        roots.push(clean_report::CleanRoot {
+            root_id: "local".into(),
+            path: build_root.join("v8-ci"),
+            kind: "local".into(),
+        });
         RunStore::clean_local(&build_root, &options)
             .map_err(|error| AppError::Unavailable(error.to_string()))?
     } else {
         CleanReport::default()
     };
     if policy.continuation().is_enabled() {
+        for (id, path) in &policy.continuation().managed_state_roots {
+            if options
+                .root_id
+                .as_ref()
+                .is_none_or(|selected| selected == id)
+            {
+                roots.push(clean_report::CleanRoot {
+                    root_id: id.clone(),
+                    path: path.clone(),
+                    kind: "managed".into(),
+                });
+            }
+        }
         let managed = RunStore::clean_managed(policy.continuation(), &options)
             .map_err(|error| AppError::Unavailable(error.to_string()))?;
         merge_clean_reports(&mut report, managed);
+    }
+    if json {
+        let wire = clean_report::CleanJsonReport::from_report(
+            &report,
+            dry_run,
+            older_than.as_secs_f64(),
+            roots,
+        );
+        clean_report::write_clean_report(&wire, std::io::stdout().lock())
+            .map_err(|error| AppError::Unavailable(error.to_string()))?;
     }
     for action in &report.actions {
         eprintln!(
@@ -1568,6 +1618,7 @@ fn merge_clean_reports(target: &mut CleanReport, source: CleanReport) {
         .removed_logical_bytes
         .saturating_add(source.removed_logical_bytes);
     target.actions.extend(source.actions);
+    target.diagnostics.extend(source.diagnostics);
 }
 
 async fn reconcile_cleanup_external_state(

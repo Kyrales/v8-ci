@@ -94,3 +94,32 @@ version probes or Docker context/image inspection. Indexed Docker cleanup
 checks its saved endpoint without requiring the image. Pending export recovery
 does not require a runner or Docker executable because it executes no stages.
 In GUI mode validation emits only `invocation-finished`, without a run ID.
+
+## Clean preview and outcome
+
+`clean --json --older-than 24h [--root-id ID] [--dry-run]` writes a single
+protocol 1 JSON object to stdout; progress stays on stderr. It conflicts with
+`--gui-events` and `--gui-control`, including flags before the subcommand.
+Resource cleanup remains the separate `cleanup` command.
+
+The report contains `command: "clean"`, `dry_run`, `older_than_seconds`,
+`complete`, `roots`, `actions`, `counters` and `diagnostics`.
+Roots have `root_id`, absolute `path`, and `kind` (`local` or `managed`).
+Actions have `run_id`, `root_id`, absolute `path`, `outcome` (`would-remove`
+or `removed`) and nullable `size_bytes`. Counters contain `examined`, `deleted`,
+`skipped`, `failed`, nullable `candidate_size_bytes` and `deleted_size_bytes`.
+Sizes are logical file bytes, not physical disk allocation. Aggregate sizes
+are null if errors prevent a complete scan; unknown values are not zero.
+
+`complete` is false and exit code is 3 on partial scan/candidate errors.
+Diagnostics identify the absolute path and failed operation without file
+contents or credentials. Active/recent/retained/foreign entries are skipped
+and do not alone make a scan incomplete. Failures before a report can be
+produced return nonzero with stderr. Invalid policy or root selection is not
+reported as an empty successful scan.
+
+Preview does not create leases or remove empty directories. It checks existing
+lease availability and current candidate eligibility; its actions are a point
+in time preview. Actual deletion performs a fresh scan, acquires each run lease
+and rechecks its eligibility and confinement. It never consumes a cached preview
+as deletion authorization. Example fixture: `tests/fixtures/gui/clean-preview.json`.
