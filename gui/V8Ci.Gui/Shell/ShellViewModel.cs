@@ -6,6 +6,7 @@ using System.IO;
 using V8Ci.Gui.Configuration;
 using V8Ci.Gui.Projects;
 using V8Ci.Gui.Security;
+using V8Ci.Gui.Views;
 
 namespace V8Ci.Gui.Shell;
 
@@ -39,6 +40,20 @@ public sealed class ShellViewModel : INotifyPropertyChanged
     public bool CanImport => !IsBusy && HasProject;
     public DocumentSet? Documents { get; private set; }
     public EnvironmentWorkspace? EnvironmentSettings { get; private set; }
+    private readonly Dictionary<string, RunViewModel> runModels = new(StringComparer.Ordinal);
+    public RunViewModel? Run { get; private set; }
+    private void BindRun()
+    {
+        if (Documents is null || EnvironmentSettings is null) return;
+        if (!runModels.TryGetValue(Documents.Project.Id, out var model))
+        {
+            model = new RunViewModel(Documents, EnvironmentSettings);
+            runModels[Documents.Project.Id] = model;
+        }
+        else model.SetWorkspace(Documents, EnvironmentSettings);
+        Run = model; Changed(nameof(Run));
+    }
+    private IReadOnlySet<string> CurrentLockedPaths() => LockedPaths().Concat(runModels.Values.SelectMany(model => model.ActiveLockedPaths)).ToHashSet(StringComparer.OrdinalIgnoreCase);
     public PolicyWorkspace? PolicySettings => Documents?.HostPolicy;
     private readonly string? environmentRoot;
     private readonly string? policyRoot;
@@ -82,13 +97,13 @@ public sealed class ShellViewModel : INotifyPropertyChanged
             if (choice == DirtySwitchChoice.Save)
             {
                 if (!await ApprovePlaintextAsync()) return false;
-                var result = await saver.SaveAsync(Documents, LockedPaths(), ct);
+                var result = await saver.SaveAsync(Documents, CurrentLockedPaths(), ct);
                 if (!result.Success) { Error = string.Join("\n", result.Diagnostics); return false; }
                 if (Documents.IsDirty) { Error = "Черновик изменился во время сохранения."; return false; }
             }
             else if (Documents.HasUnresolvedWrites)
             {
-                var result = await saver.RestoreAsync(Documents, LockedPaths(), ct);
+                var result = await saver.RestoreAsync(Documents, CurrentLockedPaths(), ct);
                 if (!result.Success) { Error = string.Join("\n", result.Diagnostics); return false; }
             }
         }
@@ -106,6 +121,7 @@ public sealed class ShellViewModel : INotifyPropertyChanged
         SelectedDocument = loaded.Get(loaded.ConfigurationPath);
         Documents.Changed += DocumentsChanged;
         selectedProject = project;
+        BindRun();
         var restored = navigation.GetValueOrDefault(project.Id);
         SelectedSection = restored?.Section ?? 0;
         SelectedOperationId = restored?.OperationId;
@@ -137,7 +153,7 @@ public sealed class ShellViewModel : INotifyPropertyChanged
         IsBusy = true;
         try
         {
-            var result = await saver.RestoreAsync(Documents, LockedPaths(), ct);
+            var result = await saver.RestoreAsync(Documents, CurrentLockedPaths(), ct);
             Error = result.Success ? null : string.Join("\n", result.Diagnostics);
             return result.Success;
         }
@@ -159,6 +175,7 @@ public sealed class ShellViewModel : INotifyPropertyChanged
             Documents.Changed -= DocumentsChanged;
             Documents = loaded;
             EnvironmentSettings = environment; Changed(nameof(EnvironmentSettings));
+            BindRun();
             Changed(nameof(PolicySettings));
             Documents.Changed += DocumentsChanged;
             SelectedDocument = loaded.Get(loaded.ConfigurationPath);
@@ -178,7 +195,7 @@ public sealed class ShellViewModel : INotifyPropertyChanged
         try
         {
             if (!await ApprovePlaintextAsync()) return false;
-            var result = await saver.SaveAsync(Documents, LockedPaths(), ct);
+            var result = await saver.SaveAsync(Documents, CurrentLockedPaths(), ct);
             Error = result.Success ? null : string.Join("\n", result.Diagnostics);
             return result.Success;
         }
@@ -208,14 +225,14 @@ public sealed class ShellViewModel : INotifyPropertyChanged
                 if (choice == DirtySwitchChoice.Save)
                 {
                     if (!await ApprovePlaintextAsync()) return null;
-                    var saved = await saver.SaveAsync(Documents, LockedPaths(), ct);
+                    var saved = await saver.SaveAsync(Documents, CurrentLockedPaths(), ct);
                     if (!saved.Success || Documents.IsDirty) { Error = string.Join("\n", saved.Diagnostics); return null; }
                 }
                 else
                 {
                     if (Documents.HasUnresolvedWrites)
                     {
-                        var restored = await saver.RestoreAsync(Documents, LockedPaths(), ct);
+                        var restored = await saver.RestoreAsync(Documents, CurrentLockedPaths(), ct);
                         if (!restored.Success) { Error = string.Join("\n", restored.Diagnostics); return null; }
                     }
                     var clean = await DocumentSet.LoadAsync(SelectedProject, Documents.ConfigurationPath, ct);
@@ -270,6 +287,7 @@ public sealed class ShellViewModel : INotifyPropertyChanged
         policy.Review = draft => ReviewPolicy(draft);
         if (Documents is not null) Documents.Changed -= DocumentsChanged;
         Documents = loaded; EnvironmentSettings = environment;
+        BindRun();
         SelectedDocument = loaded.Get(loaded.ConfigurationPath);
         loaded.Changed += DocumentsChanged;
         Changed(nameof(EnvironmentSettings)); Changed(nameof(PolicySettings));

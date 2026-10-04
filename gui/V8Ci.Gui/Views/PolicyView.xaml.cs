@@ -86,9 +86,15 @@ public partial class PolicyView : UserControl
     { Workspace?.RequestReview(); ReviewRequested?.Invoke(this, EventArgs.Empty); }
 
     private async void EditOptions(object sender, RoutedEventArgs e)
+        => await EditOptionsAsync();
+
+    public async Task EditOptionsAsync(bool enableStaged = false, IReadOnlyList<string>? proposedTools = null, Window? owner = null)
     {
         if (Workspace is not { IsExternal: false } workspace) return;
+        owner ??= Window.GetWindow(this);
+        if (owner is null) throw new InvalidOperationException("Не найдено окно редактора политики.");
         var settings = workspace.Settings;
+        if (enableStaged) settings = settings with { Staged = true, Continuation = StagedPolicyDefaults.Create(workspace.Project, settings.Continuation, tools: proposedTools) };
         var panel = new StackPanel { Margin = new Thickness(18) };
         TextBox Field(string label, string value, string? tooltip = null, bool multiline = false)
         {
@@ -116,25 +122,30 @@ public partial class PolicyView : UserControl
         while (panel.Children.Count > start) { var element = panel.Children[start]; panel.Children.RemoveAt(start); continuationPanel.Children.Add(element); }
         void Toggle() => continuationPanel.Visibility = staged.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
         staged.Checked += (_, _) => Toggle(); staged.Unchecked += (_, _) => Toggle(); Toggle();
-        var diagnostic = new TextBlock { TextWrapping = TextWrapping.Wrap, Foreground = (System.Windows.Media.Brush)FindResource("ErrorBrush"), Margin = new Thickness(0, 12, 0, 0) }; panel.Children.Add(diagnostic);
+        var diagnostic = new TextBlock { TextWrapping = TextWrapping.Wrap, Foreground = (System.Windows.Media.Brush)owner.FindResource("ErrorBrush"), Margin = new Thickness(0, 12, 0, 0) }; panel.Children.Add(diagnostic);
         var apply = new Button { Content = "Применить к черновику", HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 16, 0, 0) }; panel.Children.Add(apply);
-        var dialog = new Window { Owner = Window.GetWindow(this), Title = "Дополнительные разрешения", Width = 700, Height = 650, MinWidth = 600, MinHeight = 400,
-            Content = new ScrollViewer { Content = panel, VerticalScrollBarVisibility = ScrollBarVisibility.Auto }, Background = (System.Windows.Media.Brush)FindResource("BackgroundBrush"),
-            Foreground = (System.Windows.Media.Brush)FindResource("TextBrush"), WindowStartupLocation = WindowStartupLocation.CenterOwner };
+        var dialog = new Window { Owner = owner, Title = enableStaged ? "Доступы staged CI" : "Дополнительные разрешения", Width = 700, Height = 650, MinWidth = 600, MinHeight = 400,
+            Content = new ScrollViewer { Content = panel, VerticalScrollBarVisibility = ScrollBarVisibility.Auto }, Background = (System.Windows.Media.Brush)owner.FindResource("BackgroundBrush"),
+            Foreground = (System.Windows.Media.Brush)owner.FindResource("TextBrush"), WindowStartupLocation = WindowStartupLocation.CenterOwner };
         static string[] Lines(string text) => text.Split('\n').Select(line => line.Trim()).Where(line => line.Length > 0).ToArray();
         apply.Click += (_, _) =>
         {
             try
             {
                 var stateRoots = Lines(states.Text).Select(line => line.Split('=', 2)).ToDictionary(parts => parts[0], parts => parts.Length == 2 ? parts[1] : throw new ArgumentException("Ожидается ID=путь."), StringComparer.Ordinal);
-                workspace.SetSettings(settings with { Manual = new() { AllowedEnv = Lines(names.Text), MountRoots = Lines(mounts.Text), SharedLockRoots = Lines(locks.Text) },
+                var proposed = settings with { Manual = new() { AllowedEnv = Lines(names.Text), MountRoots = Lines(mounts.Text), SharedLockRoots = Lines(locks.Text) },
                     Staged = staged.IsChecked == true, Continuation = new() { ManagedStateRoots = stateRoots, CiExportRoots = Lines(export.Text), DurableLockRoot = durable.Text,
                         RunnerInstanceId = instance.Text, ProcessLease = lease.Text, ToolPaths = Lines(tools.Text), MaxHandoffBytes = ulong.Parse(maxBytes.Text, System.Globalization.CultureInfo.InvariantCulture),
-                        MaxHandoffFiles = uint.Parse(maxFiles.Text, System.Globalization.CultureInfo.InvariantCulture), MaxHandoffFileBytes = ulong.Parse(maxFileBytes.Text, System.Globalization.CultureInfo.InvariantCulture) } });
+                        MaxHandoffFiles = uint.Parse(maxFiles.Text, System.Globalization.CultureInfo.InvariantCulture), MaxHandoffFileBytes = ulong.Parse(maxFileBytes.Text, System.Globalization.CultureInfo.InvariantCulture) } };
+                if (proposed.Manual.AllowedEnv.Any(name => !EnvDocument.ValidName(name))) throw new ArgumentException("Проверьте имена дополнительных переменных.");
+                foreach (var path in proposed.Manual.MountRoots.Concat(proposed.Manual.SharedLockRoots))
+                    if (!Path.IsPathFullyQualified(path) || !Directory.Exists(path)) throw new ArgumentException("Выберите существующий абсолютный каталог разрешения.");
+                if (enableStaged && proposed.Staged) StagedPolicyDefaults.PrepareDirectories(proposed.Continuation);
+                workspace.SetSettings(proposed);
                 dialog.DialogResult = true;
             }
-            catch (Exception error) when (error is ArgumentException or FormatException or OverflowException or InvalidOperationException) { diagnostic.Text = error.Message; }
+            catch (Exception error) when (error is ArgumentException or FormatException or OverflowException or InvalidOperationException or IOException or UnauthorizedAccessException) { diagnostic.Text = error is IOException or UnauthorizedAccessException ? "Не удалось создать каталоги staged CI." : error.Message; }
         };
-        if (dialog.ShowDialog() == true) await RefreshAsync();
+        if (dialog.ShowDialog() == true) await workspace.RefreshAsync(CancellationToken.None);
     }
 }

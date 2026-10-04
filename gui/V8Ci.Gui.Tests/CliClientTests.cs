@@ -1,0 +1,277 @@
+using System.IO;
+using V8Ci.Gui.Configuration;
+using V8Ci.Gui.Execution;
+using V8Ci.Gui.Projects;
+using V8Ci.Gui.Security;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+
+namespace V8Ci.Gui.Tests;
+
+public sealed class CliClientTests
+{
+    [Fact]
+    public async Task ContinuationUsesHandoffImageAndHashesFixedInputs()
+    {
+        await WithProject((project, documents) =>
+        {
+            var handoff = Path.Combine(project.RepositoryPath, "handoff"); Directory.CreateDirectory(handoff);
+            var originalId = "sha256:" + new string('a', 64);
+            File.WriteAllText(Path.Combine(handoff, "handoff.json"), JsonSerializer.Serialize(new { version = 1, docker_image_id = originalId }));
+            foreach (var name in new[] { "run.json", "plan.json", "ci-context.json" }) File.WriteAllText(Path.Combine(handoff, name), "{}");
+            var snapshot = new CommandBuilder(TestExecutable).Create(project, documents,
+                new ContinueRequest(new StagedOptions("v8.cleanup", "context.json", null, handoff)), new Dictionary<string, string>(), dockerContext: "receiving-context");
+            Assert.Equal(originalId, snapshot.DockerImageReference);
+            Assert.Contains("receiving-context", snapshot.Arguments);
+            Assert.Contains(Path.Combine(handoff, "handoff.json"), snapshot.FileHashes.Keys);
+            Assert.Contains(Path.Combine(handoff, "run.json"), snapshot.FileHashes.Keys);
+            Assert.Contains(Path.Combine(handoff, "plan.json"), snapshot.FileHashes.Keys);
+            Assert.Contains(Path.Combine(handoff, "ci-context.json"), snapshot.FileHashes.Keys);
+            return Task.CompletedTask;
+        });
+    }
+
+    [Theory]
+    [InlineData("bad-id")]
+    [InlineData("sha256:short")]
+    public async Task ContinuationRejectsInvalidImageBeforeStartingProcess(string image)
+    {
+        await WithProject((project, documents) =>
+        {
+            var handoff = Path.Combine(project.RepositoryPath, "handoff"); Directory.CreateDirectory(handoff);
+            File.WriteAllText(Path.Combine(handoff, "handoff.json"), JsonSerializer.Serialize(new { version = 1, docker_image_id = image }));
+            Assert.Throws<InvalidOperationException>(() => new CommandBuilder(TestExecutable).Create(project, documents,
+                new ContinueRequest(new StagedOptions("v8.cleanup", "context.json", null, handoff)), new Dictionary<string, string>()));
+            return Task.CompletedTask;
+        });
+    }
+    private static string TestExecutable => Path.Combine(AppContext.BaseDirectory, "TestProcess", "V8Ci.Gui.TestProcess.exe");
+
+    [Fact]
+    public async Task RealCompanionCompatibilityIsReadonly()
+    {
+        var executable = Environment.GetEnvironmentVariable("V8CI_GUI_COMPANION_ACCEPTANCE");
+        if (executable is null) return;
+        await WithProject(async (project, _) =>
+        {
+            var environment = Environment.GetEnvironmentVariables().Cast<System.Collections.DictionaryEntry>()
+                .ToDictionary(entry => (string)entry.Key, entry => (string)entry.Value!, StringComparer.OrdinalIgnoreCase);
+            var snapshot = new OperationSnapshot(Guid.NewGuid(), project, OperationKind.Run, executable, ["run", "ci"], project.RepositoryPath, environment, []);
+            var result = await new CliCompatibility().CheckAsync(snapshot, CancellationToken.None);
+            Assert.True(result.CanRun, string.Join("\n", result.Diagnostics));
+            Assert.False(Directory.Exists(Path.Combine(project.RepositoryPath, ".v8-ci", "runs")));
+            if (Environment.GetEnvironmentVariable("V8CI_GUI_COMPANION_REPORT") is { } report)
+                await File.WriteAllTextAsync(report, JsonSerializer.Serialize(new { executable, result.Version, result.ExecutableHash, result.CanRun, result.Diagnostics, commands = "version and help only" }));
+        });
+    }
+
+    [Theory]
+    [InlineData("0.1.13", null, false)]
+    [InlineData("0.1.14", "staged", false)]
+    [InlineData("0.1.14", null, true)]
+    public async Task OldCliCannotRun(string version, string? missingFlag, bool expected)
+    {
+        await WithProject(async (project, _) =>
+        {
+            var calls = Path.Combine(project.RepositoryPath, "calls.jsonl");
+            var environment = new Dictionary<string, string> { ["V8CI_TEST_VERSION"] = version, ["V8CI_TEST_CALLS"] = calls };
+            if (missingFlag is not null) environment["V8CI_TEST_MISSING_FLAG"] = missingFlag;
+            var snapshot = new OperationSnapshot(Guid.NewGuid(), project, OperationKind.Run, TestExecutable, ["run", "ci"], project.RepositoryPath, environment, []);
+            var result = await new CliCompatibility().CheckAsync(snapshot, CancellationToken.None);
+            Assert.Equal(expected, result.CanRun);
+            Assert.NotEmpty(result.ExecutableHash!);
+            foreach (var line in await File.ReadAllLinesAsync(calls))
+            {
+                var arguments = JsonSerializer.Deserialize<string[]>(line)!;
+                Assert.True(arguments.Contains("--version") || arguments.Contains("--help"));
+            }
+        });
+    }
+
+    [Fact]
+    public async Task ArgumentListPreservesSpacesAndUnicode()
+    {
+        await WithProject(async (project, _) =>
+        {
+            var args = new[] { "путь с пробелами", "quote\"inside", "trailing\\", "", "$literal; & *" };
+            var snapshot = new OperationSnapshot(Guid.NewGuid(), project, OperationKind.Validate, TestExecutable,
+                args, project.RepositoryPath, new Dictionary<string, string>(), []);
+            var invocation = await new CliClient().StartAsync(snapshot, CancellationToken.None);
+            var output = await CollectAsync(invocation);
+            Assert.Equal(0, await invocation.Completion.WaitAsync(TimeSpan.FromSeconds(10)));
+            using var payload = JsonDocument.Parse(Assert.Single(output, line => line.Text.Contains("test-payload", StringComparison.Ordinal)).Text);
+            Assert.Equal(args, payload.RootElement.GetProperty("payload").GetProperty("args").EnumerateArray().Select(item => item.GetString()));
+            Assert.Equal(project.RepositoryPath, payload.RootElement.GetProperty("payload").GetProperty("cwd").GetString());
+        });
+    }
+
+    [Fact]
+    public async Task EnvironmentIsPerProcess()
+    {
+        await WithProject(async (project, _) =>
+        {
+            var before = Environment.GetEnvironmentVariable("V8CI_TEST_ENV");
+            var values = new[] { "first-process-canary", "second-process-canary" };
+            var invocations = await Task.WhenAll(values.Select(value => new CliClient().StartAsync(new OperationSnapshot(Guid.NewGuid(), project,
+                OperationKind.Validate, TestExecutable, ["--echo-secret"], project.RepositoryPath,
+                new Dictionary<string, string> { ["V8CI_TEST_ENV"] = value }, []), CancellationToken.None)));
+            for (var index = 0; index < invocations.Length; index++)
+            {
+                var output = await CollectAsync(invocations[index]);
+                Assert.Equal(0, await invocations[index].Completion.WaitAsync(TimeSpan.FromSeconds(10)));
+                using var payload = JsonDocument.Parse(Assert.Single(output, line => line.Text.Contains("test-payload", StringComparison.Ordinal)).Text);
+                Assert.Equal(Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(values[index]))), payload.RootElement.GetProperty("payload").GetProperty("environmentHash").GetString());
+                Assert.DoesNotContain(values[index], string.Join("\n", output.Select(line => line.Text)));
+            }
+            Assert.Equal(before, Environment.GetEnvironmentVariable("V8CI_TEST_ENV"));
+        });
+    }
+
+    [Fact]
+    public async Task BothOutputStreamsDrainWithoutAConsumer()
+    {
+        await WithProject(async (project, _) =>
+        {
+            var invocation = await new CliClient().StartAsync(new OperationSnapshot(Guid.NewGuid(), project, OperationKind.Validate,
+                TestExecutable, ["--flood"], project.RepositoryPath, new Dictionary<string, string>(), []), CancellationToken.None);
+            Assert.Equal(0, await invocation.Completion.WaitAsync(TimeSpan.FromSeconds(15)));
+            var output = await CollectAsync(invocation);
+            Assert.Equal(3002, invocation.StandardOutputLinesRead);
+            Assert.Equal(3000, invocation.StandardErrorLinesRead);
+            Assert.Equal(6002, output.Count + invocation.DroppedOutputLines);
+            Assert.True(invocation.DroppedOutputLines > 0);
+        });
+    }
+
+    [Theory]
+    [InlineData("1")]
+    [InlineData("quote\"and\\slash")]
+    [InlineData("first-secret-line\nsecond-secret-line")]
+    public async Task RedactionKeepsJsonProtocolValid(string secret)
+    {
+        await WithProject(async (project, _) =>
+        {
+            var invocation = await new CliClient().StartAsync(new OperationSnapshot(Guid.NewGuid(), project, OperationKind.Validate,
+                TestExecutable, ["--echo-secret"], project.RepositoryPath, new Dictionary<string, string> { ["V8CI_TEST_ENV"] = secret }, []), CancellationToken.None);
+            var output = await CollectAsync(invocation);
+            Assert.Equal(0, await invocation.Completion.WaitAsync(TimeSpan.FromSeconds(10)));
+            foreach (var line in output.Where(line => line.Stream == CliOutputStream.StandardOutput))
+            {
+                using var parsed = JsonDocument.Parse(line.Text);
+                Assert.Equal(1, parsed.RootElement.GetProperty("protocol").GetInt32());
+                if (parsed.RootElement.GetProperty("event").GetString() == "secret-payload")
+                    Assert.DoesNotContain(secret, parsed.RootElement.GetProperty("payload").GetProperty("value").GetString()!);
+            }
+            foreach (var part in secret.Split('\n')) Assert.DoesNotContain(output.Where(line => line.Stream == CliOutputStream.StandardError), line => line.Text.Contains(part, StringComparison.Ordinal));
+        });
+    }
+
+    [Fact]
+    public async Task CancellationUsesProcessScopedStdinAndDrainsCleanup()
+    {
+        await WithProject(async (project, _) =>
+        {
+            var invocation = await new CliClient().StartAsync(new OperationSnapshot(Guid.NewGuid(), project, OperationKind.Run,
+                TestExecutable, ["--wait-control"], project.RepositoryPath, new Dictionary<string, string>(), []), CancellationToken.None);
+            var first = await invocation.Output.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Contains("ready", first.Text);
+            await invocation.SendCancelAsync(); await invocation.SendCancelAsync();
+            Assert.Equal(130, await invocation.Completion.WaitAsync(TimeSpan.FromSeconds(10)));
+            var output = await CollectAsync(invocation);
+            Assert.Contains(output, line => line.Text.Contains("cleanup complete", StringComparison.Ordinal));
+            Assert.Contains(output, line => line.Text.Contains("invocation-finished", StringComparison.Ordinal));
+        });
+    }
+
+    private static async Task<List<CliOutput>> CollectAsync(CliInvocation invocation)
+    {
+        var output = new List<CliOutput>();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await foreach (var line in invocation.Output.ReadAllAsync(timeout.Token)) output.Add(line);
+        return output;
+    }
+
+    [Fact]
+    public async Task SelectedProfileAndPipelineDoNotMutateDocuments()
+    {
+        await WithProject((project, documents) =>
+        {
+            var before = documents.Documents.ToDictionary(file => file.Path, file => file.DraftHash);
+            var env = new Dictionary<string, string> { ["SECRET"] = "process-secret" };
+            var snapshot = new CommandBuilder("v8-ci.exe").Create(project, documents,
+                new RunRequest(new RunSelection("non-default-profile", "selected-pipeline", true)), env);
+            Assert.Contains("non-default-profile", snapshot.Arguments);
+            Assert.Contains("selected-pipeline", snapshot.Arguments);
+            Assert.Contains("--keep-failed-infobase", snapshot.Arguments);
+            Assert.Equal(documents.ConfigurationPath, snapshot.Arguments[snapshot.Arguments.ToList().IndexOf("--config") + 1]);
+            Assert.Equal(documents.HostPolicy!.EffectivePath, snapshot.Arguments[snapshot.Arguments.ToList().IndexOf("--policy") + 1]);
+            Assert.All(documents.Documents, file => Assert.Equal(before[file.Path], file.DraftHash));
+            env["SECRET"] = "changed";
+            Assert.Equal("process-secret", snapshot.Environment["SECRET"]);
+            Assert.DoesNotContain("process-secret", string.Join(" ", snapshot.Arguments));
+            return Task.CompletedTask;
+        });
+    }
+
+    [Fact]
+    public async Task StagedUsesReadonlyPreflight()
+    {
+        await WithProject((project, documents) =>
+        {
+            var snapshot = new CommandBuilder("v8-ci.exe").Create(project, documents,
+                new ValidateRequest(new RunSelection("docker", "ci", false), new StagedOptions("tests", "CI context.json", null, null, "out.json")),
+                new Dictionary<string, string>());
+            Assert.Equal(OperationKind.Validate, snapshot.Kind);
+            Assert.Contains("validate", snapshot.Arguments);
+            Assert.Contains("--staged", snapshot.Arguments);
+            Assert.Contains(Path.Combine(project.RepositoryPath, "CI context.json"), snapshot.Arguments);
+            Assert.DoesNotContain("run", snapshot.Arguments);
+            return Task.CompletedTask;
+        });
+    }
+
+    [Fact]
+    public async Task CleanupUsesRequestedRunAndRoot()
+    {
+        await WithProject((project, documents) =>
+        {
+            var runId = Guid.NewGuid();
+            var snapshot = new CommandBuilder("v8-ci.exe").Create(project, documents,
+                new CleanupRequest(runId, "saved-root", new DockerExpectation("remote", "tcp://docker.example:2376", null)), new Dictionary<string, string>());
+            Assert.Contains(runId.ToString(), snapshot.Arguments);
+            Assert.Contains("saved-root", snapshot.Arguments);
+            Assert.Contains("tcp://docker.example:2376", snapshot.Arguments);
+            Assert.DoesNotContain("--expected-docker-image-id", snapshot.Arguments);
+            return Task.CompletedTask;
+        });
+    }
+
+    [Fact]
+    public async Task ContextAndProviderCannotBeCombined()
+    {
+        await WithProject((project, documents) =>
+        {
+            Assert.Throws<ArgumentException>(() => new CommandBuilder("v8-ci.exe").Create(project, documents,
+                new RunRequest(new RunSelection("docker", "ci", false), new StagedOptions("tests", "context.json", "gitflic", null, "handoff.json")),
+                new Dictionary<string, string>()));
+            return Task.CompletedTask;
+        });
+    }
+
+    private static async Task WithProject(Func<ProjectIdentity, DocumentSet, Task> action)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "v8-ci-client-" + Guid.NewGuid());
+        var repository = Path.Combine(root, "Проект с пробелом"); Directory.CreateDirectory(repository);
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(repository, "v8ci.yaml"), "version: 2\ninfobase: {type: file}\npipelines: {ci: []}\n");
+            var project = ProjectCatalog.Resolve(repository);
+            var documents = await DocumentSet.LoadAsync(project, CancellationToken.None);
+            var environment = await EnvironmentWorkspace.LoadAsync(documents, Path.Combine(root, "environment"), CancellationToken.None);
+            await PolicyWorkspace.LoadAsync(documents, environment, Path.Combine(root, "policies"), CancellationToken.None);
+            await action(project, documents);
+        }
+        finally { Directory.Delete(root, true); }
+    }
+}

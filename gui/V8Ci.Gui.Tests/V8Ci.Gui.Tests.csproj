@@ -21,7 +21,15 @@
     <Content Include="../../tests/fixtures/config/*.yaml" Link="Fixtures/Config/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <RuntimeHostConfigurationOption Include="Switch.System.Windows.Media.ShouldRenderEvenWhenNoDisplayDevicesAreAvailable" Value="true" />
     <ProjectReference Include="../V8Ci.Gui/V8Ci.Gui.csproj" />
+    <ProjectReference Include="../V8Ci.Gui.TestProcess/V8Ci.Gui.TestProcess.csproj" ReferenceOutputAssembly="false" />
     <Using Include="Xunit" />
   </ItemGroup>
+
+  <Target Name="CopyTestProcess" AfterTargets="Build">
+    <ItemGroup>
+      <TestProcessFiles Include="../V8Ci.Gui.TestProcess/bin/$(Configuration)/net10.0-windows/*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(TestProcessFiles)" DestinationFolder="$(OutDir)TestProcess" />
+  </Target>
 
 </Project>
