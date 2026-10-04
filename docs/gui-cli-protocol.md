@@ -33,3 +33,40 @@ Clients must continuously drain both output streams while waiting for cleanup.
 The flags and DTOs are introduced before runtime wiring. Shipping compatibility
 requires the complete CLI contract test gate; flag presence alone during
 development does not prove functioning cancellation.
+
+## Docker execution identity
+
+`validate`, `run` and `continue` accept `--docker-context NAME`,
+`--expected-docker-endpoint HOST` and `--expected-docker-image-id ID`.
+`cleanup` accepts context and endpoint; its image ID comes from the saved run.
+These options require a Docker executor. An endpoint or image mismatch exits 3
+before runner probes or container creation. The endpoint is the exact
+`Endpoints.docker.Host` string reported by Docker context inspect.
+
+Explicit Docker execution resolves context, endpoint and immutable image ID.
+Container operations pass the selected context explicitly. A private temporary
+client configuration captures that context and its Docker TLS material before
+the probe, so later edits to the user's context cannot redirect run, ownership
+inspection, stop or kill. The snapshot excludes registry credentials and other
+contexts, is protected for the current user, and is removed when the executor
+is dropped. Original context endpoint checks still refuse a retargeted context
+before starting another command or cancellation cleanup. The user's global
+current context is never changed.
+
+New staged Docker snapshots and handoffs retain the original image ID.
+Continuation uses that ID directly, even if the configured tag was retagged;
+a receiving host can select its own context/endpoint with the same image ID.
+A conflicting expected ID is rejected before claiming a handoff generation.
+Cleanup uses the saved receiving context/endpoint and image ID. Legacy records
+without Docker identity require an explicit context and endpoint mapping;
+continuation requires an original immutable image ID.
+
+Container environment values travel in the child process environment, with
+only `--env NAME` in argv. Docker control variables (`DOCKER_*`) are rejected.
+The Docker client config path is explicit and comes from the trusted parent
+configuration, so container HOME/USERPROFILE do not redirect its context store.
+Inspect and cleanup requests do not receive container secrets.
+
+Manual cleanup of an unfinished run returns its established terminal status
+130 (cancelled). Resource release is recorded in `run.json`; this status is
+separate from a cancellation of the cleanup process itself.

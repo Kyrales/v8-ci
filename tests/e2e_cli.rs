@@ -183,6 +183,8 @@ fn fake_docker_with_seed_probe(temp: &tempfile::TempDir, seed_exists: bool) -> s
 fn main() {{
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     writeln!(std::fs::OpenOptions::new().create(true).append(true).open({trace:?}).unwrap(), "{{}}", args.join(" ")).unwrap();
+    let mut args = args;
+    if args.first().is_some_and(|arg| arg == "--config") {{ args.drain(..2); }}
     if args.starts_with(&["image".into(), "inspect".into()]) {{ println!("sha256:fake"); return; }}
     let volumes = args.windows(2).filter(|pair| pair[0] == "--volume").map(|pair| pair[1].clone()).collect::<Vec<_>>();
     let map = |value: &str| -> std::path::PathBuf {{
@@ -497,7 +499,7 @@ fn docker_validate_uses_a_private_writable_root_and_read_only_project_mount() {
     );
     assert!(!temp.path().join("build").exists());
     let trace = fs::read_to_string(temp.path().join("docker-calls.log")).unwrap();
-    let run = trace.lines().find(|line| line.starts_with("run ")).unwrap();
+    let run = trace.lines().find(|line| line.contains(" run ")).unwrap();
     let volumes = run
         .split_whitespace()
         .skip_while(|arg| *arg != "--volume")

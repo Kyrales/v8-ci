@@ -1,7 +1,10 @@
 mod docker;
 mod local;
 
-pub use docker::DockerExecutor;
+pub use docker::{
+    DockerExecutionOptions, DockerExecutor, DockerIdentity, resolve_docker_identity,
+    verify_docker_endpoint,
+};
 pub use local::LocalExecutor;
 
 use crate::config::{
@@ -97,12 +100,29 @@ impl<'a> ExecutorContext<'a> {
     pub async fn prepare(
         config: ExecutorConfig,
         policy: HostPolicy,
-        mut layout: ExecutorLayout,
+        layout: ExecutorLayout,
         port: &'a dyn ProcessPort,
         cancellation: CancellationToken,
     ) -> Result<Self, ExecutorError> {
+        Self::prepare_with_options(config, policy, layout, port, cancellation, None).await
+    }
+
+    pub async fn prepare_with_options(
+        config: ExecutorConfig,
+        policy: HostPolicy,
+        mut layout: ExecutorLayout,
+        port: &'a dyn ProcessPort,
+        cancellation: CancellationToken,
+        options: Option<DockerExecutionOptions>,
+    ) -> Result<Self, ExecutorError> {
         match config {
             ExecutorConfig::Local(config) => {
+                if options
+                    .as_ref()
+                    .is_some_and(DockerExecutionOptions::is_requested)
+                {
+                    return Err(ExecutorError::DockerOptionsOnLocal);
+                }
                 layout.runner_executable = resolve_executable(&layout.runner_executable)?;
                 LocalExecutor::prepare(config, policy, layout, port, cancellation)
                     .await
@@ -110,9 +130,21 @@ impl<'a> ExecutorContext<'a> {
             }
             ExecutorConfig::Docker(config) => {
                 layout.docker_executable = resolve_executable(&layout.docker_executable)?;
-                DockerExecutor::prepare(config, policy, layout, port, cancellation)
+                match options {
+                    Some(options) => DockerExecutor::prepare_with_options(
+                        config,
+                        policy,
+                        layout,
+                        port,
+                        cancellation,
+                        options,
+                    )
                     .await
-                    .map(Self::Docker)
+                    .map(Self::Docker),
+                    None => DockerExecutor::prepare(config, policy, layout, port, cancellation)
+                        .await
+                        .map(Self::Docker),
+                }
             }
         }
     }
@@ -121,6 +153,13 @@ impl<'a> ExecutorContext<'a> {
         match self {
             Self::Local(context) => context.identity(),
             Self::Docker(context) => context.identity(),
+        }
+    }
+
+    pub fn docker_identity(&self) -> Option<&DockerIdentity> {
+        match self {
+            Self::Local(_) => None,
+            Self::Docker(context) => context.docker_identity(),
         }
     }
 
@@ -217,6 +256,18 @@ fn config_probe_error(error: ExecutorError) -> ConfigError {
 
 #[derive(Debug, Error)]
 pub enum ExecutorError {
+    #[error("staged Docker continuation requires its original immutable image identity")]
+    MissingDockerIdentity,
+    #[error("Docker execution options require a Docker executor")]
+    DockerOptionsOnLocal,
+    #[error("container environment cannot override Docker client control variables (DOCKER_*)")]
+    DockerControlEnvironment,
+    #[error("Docker context or identity query is unavailable")]
+    DockerContextUnavailable,
+    #[error("Docker image differs from the verified image ID")]
+    DockerImageMismatch,
+    #[error("Docker context endpoint differs from the verified endpoint")]
+    DockerEndpointMismatch,
     #[error(transparent)]
     Process(#[from] ProcessError),
     #[error("executor path is outside configured mounts: {path}")]

@@ -111,9 +111,20 @@ async fn run_cli_inner(
             "invocation cancellation requested".into(),
         ));
     }
+    let docker_options = cli.docker_options();
     let policy = load_policy(cli.policy.as_deref())?;
-    if let Command::Cleanup { run_id, root_id } = &cli.command {
-        return cleanup_managed_run(&policy, run_id, root_id.as_deref(), cancellation).await;
+    if let Command::Cleanup {
+        run_id, root_id, ..
+    } = &cli.command
+    {
+        return cleanup_managed_run(
+            &policy,
+            run_id,
+            root_id.as_deref(),
+            &docker_options,
+            cancellation,
+        )
+        .await;
     }
     if let Command::Clean {
         older_than,
@@ -129,6 +140,7 @@ async fn run_cli_inner(
         context,
         ci_context,
         through,
+        ..
     } = &cli.command
     {
         let (context, context_source) = resolve_ci_context(context.as_deref(), *ci_context)?;
@@ -139,6 +151,7 @@ async fn run_cli_inner(
             context,
             context_source,
             through,
+            &docker_options,
             cancellation,
         )
         .await;
@@ -151,6 +164,7 @@ async fn run_cli_inner(
         context,
         ci_context,
         handoff_out: Some(handoff_out),
+        ..
     } = &cli.command
     {
         let (context, context_source) = resolve_ci_context(context.as_deref(), *ci_context)?;
@@ -163,6 +177,7 @@ async fn run_cli_inner(
             context_source,
             through,
             handoff_out,
+            &docker_options,
             cancellation,
         )
         .await;
@@ -230,7 +245,7 @@ async fn run_cli_inner(
                 .parent()
                 .unwrap_or_else(|| std::path::Path::new("."))
                 .to_path_buf();
-            let context = ExecutorContext::prepare(
+            let context = ExecutorContext::prepare_with_options(
                 config.executor.clone(),
                 config.policy.clone(),
                 ExecutorLayout {
@@ -242,6 +257,9 @@ async fn run_cli_inner(
                 },
                 &process,
                 cancellation.clone(),
+                docker_options
+                    .is_requested()
+                    .then(|| docker_options.clone()),
             )
             .await
             .map_err(executor_bootstrap_error)?;
@@ -276,6 +294,7 @@ async fn run_cli_inner(
                 &config,
                 &pipeline,
                 keep_failed_infobase,
+                &docker_options,
                 cancellation,
             )
             .await
@@ -576,6 +595,7 @@ async fn run_initial_segment_from_cli(
     context_source: Option<CiContextSource>,
     through: &str,
     handoff_out: &std::path::Path,
+    docker_options: &executor::DockerExecutionOptions,
     cancellation: tokio_util::sync::CancellationToken,
 ) -> Result<AppExitCode, AppError> {
     if cancellation.is_cancelled() {
@@ -615,7 +635,7 @@ async fn run_initial_segment_from_cli(
         profile,
         pipeline: Some(pipeline.clone()),
     };
-    let snapshot = match raw.canonical_snapshot(&selection) {
+    let mut snapshot = match raw.canonical_snapshot(&selection) {
         Ok(snapshot) => snapshot,
         Err(error) => {
             let _ = store.mark_cleanup_pending("config.snapshot", &error.to_string());
@@ -647,6 +667,30 @@ async fn run_initial_segment_from_cli(
         let _ = store.mark_cleanup_pending("config.validate", &error.to_string());
         return Err(config_error(error));
     }
+    if let config::ExecutorConfig::Docker(docker) = &config.executor {
+        let process = SystemProcessPort::new();
+        let executable =
+            process::resolve_executable(&executable_from_env("V8_CI_DOCKER", "docker"))
+                .map_err(|error| AppError::Unavailable(error.to_string()))?;
+        snapshot.docker_identity = Some(
+            executor::resolve_docker_identity(
+                &process,
+                &executable,
+                &snapshot.project_root,
+                docker_options.context.as_deref(),
+                &docker.image,
+                docker_options.expected_image_id.as_deref(),
+                docker_options.expected_endpoint.as_deref(),
+                cancellation.clone(),
+            )
+            .await
+            .map_err(executor_bootstrap_error)?,
+        );
+    } else if docker_options.is_requested() {
+        return Err(AppError::Config(
+            "Docker execution options require a Docker executor".into(),
+        ));
+    }
     let plan = match Planner::build(&config, &pipeline) {
         Ok(plan) => plan,
         Err(error) => {
@@ -665,8 +709,25 @@ async fn run_initial_segment_from_cli(
     let generation = store
         .initialize_generation()
         .map_err(|error| AppError::Unavailable(error.to_string()))?;
-    let summary =
-        execute_managed_prefix(&mut store, &config, &plan, &prefix, false, cancellation).await?;
+    let pinned_options =
+        snapshot
+            .docker_identity
+            .as_ref()
+            .map(|identity| executor::DockerExecutionOptions {
+                context: Some(identity.context.clone()),
+                expected_endpoint: Some(identity.endpoint.clone()),
+                expected_image_id: Some(identity.image_id.clone()),
+            });
+    let summary = execute_managed_prefix(
+        &mut store,
+        &config,
+        &plan,
+        &prefix,
+        false,
+        pinned_options,
+        cancellation,
+    )
+    .await?;
     let cumulative = store
         .record_cumulative_outcome(summary.exit_code())
         .map_err(|error| AppError::Unavailable(error.to_string()))?;
@@ -711,12 +772,27 @@ fn managed_root_id(policy: &config::ContinuationPolicy) -> &str {
         .unwrap_or("default")
 }
 
+#[allow(clippy::too_many_arguments)]
+fn resumed_executor_config(
+    configured: &config::ExecutorConfig,
+    options: Option<&executor::DockerExecutionOptions>,
+) -> config::ExecutorConfig {
+    let mut configured = configured.clone();
+    if let config::ExecutorConfig::Docker(docker) = &mut configured
+        && let Some(image_id) = options.and_then(|options| options.expected_image_id.as_ref())
+    {
+        docker.image.clone_from(image_id);
+    }
+    configured
+}
+
 async fn execute_managed_prefix(
     store: &mut RunStore,
     config: &config::ResolvedConfig,
     plan: &domain::Plan,
     prefix: &domain::PlanPrefix<'_>,
     continuation: bool,
+    docker_options: Option<executor::DockerExecutionOptions>,
     cancellation: tokio_util::sync::CancellationToken,
 ) -> Result<scheduler::RunSummary, AppError> {
     let process = SystemProcessPort::new();
@@ -729,8 +805,13 @@ async fn execute_managed_prefix(
         .identity()
         .map(|identity| identity.run_id.clone())
         .ok_or_else(|| AppError::Unavailable("managed identity is not bound".to_owned()))?;
-    let executor_context = ExecutorContext::prepare(
-        config.executor.clone(),
+    let executor_config = if continuation {
+        resumed_executor_config(&config.executor, docker_options.as_ref())
+    } else {
+        config.executor.clone()
+    };
+    let executor_context = ExecutorContext::prepare_with_options(
+        executor_config,
         config.policy.clone(),
         ExecutorLayout {
             project_root,
@@ -741,12 +822,18 @@ async fn execute_managed_prefix(
         },
         &process,
         cancellation.clone(),
+        docker_options,
     )
     .await
     .map_err(executor_bootstrap_error)?;
     store
         .write_runner_identity(executor_context.identity())
         .map_err(|error| AppError::Unavailable(error.to_string()))?;
+    if let Some(identity) = executor_context.docker_identity() {
+        store
+            .write_docker_identity(identity)
+            .map_err(|error| AppError::Unavailable(error.to_string()))?;
+    }
     if !continuation {
         composition::validate_runtime(config, &executor_context, cancellation.clone())
             .await
@@ -770,6 +857,7 @@ async fn execute_managed_prefix(
         .map_err(|error| AppError::Unavailable(error.to_string()))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn continue_pipeline(
     policy: &HostPolicy,
     handoff: Option<&std::path::Path>,
@@ -777,6 +865,7 @@ async fn continue_pipeline(
     context: ci_context::CiContext,
     context_source: Option<CiContextSource>,
     through: &str,
+    docker_options: &executor::DockerExecutionOptions,
     cancellation: tokio_util::sync::CancellationToken,
 ) -> Result<AppExitCode, AppError> {
     let progress = ProgressReporter::stderr(config::RedactionSet::default());
@@ -844,6 +933,7 @@ async fn continue_pipeline(
             &snapshot,
             policy,
             &context,
+            docker_options,
             cancellation.clone(),
         )
         .await?;
@@ -927,7 +1017,15 @@ async fn continue_pipeline(
     let imported =
         continuation::HandoffImporter::import(policy.continuation(), handoff, &identity, &plan)
             .map_err(|error| AppError::Unavailable(error.to_string()))?;
-    validate_imported_handoff(&store, &imported)?;
+    validate_imported_handoff(&store, &imported, &snapshot)?;
+    // Reject a conflicting immutable image expectation before claiming the
+    // generation, including export-only recovery. A rejected request must not
+    // consume the handoff lease or delay a corrected invocation.
+    if snapshot.docker_identity.is_some() || docker_options.expected_image_id.is_some() {
+        docker_options
+            .pin_continuation(snapshot.docker_identity.as_ref())
+            .map_err(executor_bootstrap_error)?;
+    }
     let now_unix_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -1004,7 +1102,7 @@ async fn continue_pipeline(
                 &plan,
             )
             .map_err(|error| AppError::Unavailable(error.to_string()))?;
-            validate_imported_handoff(&store, &exported)?;
+            validate_imported_handoff(&store, &exported, &snapshot)?;
             if exported.manifest().generation != next_generation
                 || exported.manifest().nonce != next_nonce
                 || exported.manifest().frontier != target
@@ -1073,6 +1171,17 @@ async fn continue_pipeline(
     };
     let mut config = config::resolve_config_for_segment(raw, selection, &segment_scope, policy)
         .map_err(config_error)?;
+    let pinned_options = if matches!(&config.executor, config::ExecutorConfig::Docker(_)) {
+        Some(
+            docker_options
+                .pin_continuation(snapshot.docker_identity.as_ref())
+                .map_err(executor_bootstrap_error)?,
+        )
+    } else {
+        docker_options
+            .is_requested()
+            .then(|| docker_options.clone())
+    };
     config.project = store.root().join("v8project.yaml");
     store.set_redactions(config.redactions.clone());
     let heartbeat_period = std::cmp::max(
@@ -1087,6 +1196,7 @@ async fn continue_pipeline(
             &plan,
             &prefix,
             true,
+            pinned_options,
             execution_cancellation.clone(),
         );
         tokio::pin!(execution);
@@ -1201,7 +1311,18 @@ fn continuation_completions(
 fn validate_imported_handoff(
     store: &RunStore,
     imported: &continuation::ImportedHandoff,
+    snapshot: &config::CanonicalConfigSnapshot,
 ) -> Result<(), AppError> {
+    if imported.manifest().docker_image_id.as_deref()
+        != snapshot
+            .docker_identity
+            .as_ref()
+            .map(|identity| identity.image_id.as_str())
+    {
+        return Err(AppError::Unavailable(
+            "handoff Docker image differs from authoritative snapshot".into(),
+        ));
+    }
     let states = store.state_snapshot();
     if imported
         .manifest()
@@ -1248,6 +1369,7 @@ async fn cleanup_managed_run(
     policy: &HostPolicy,
     run_id: &str,
     root_id: Option<&str>,
+    docker_options: &executor::DockerExecutionOptions,
     cancellation: tokio_util::sync::CancellationToken,
 ) -> Result<AppExitCode, AppError> {
     let progress = ProgressReporter::stderr(config::RedactionSet::default());
@@ -1273,6 +1395,7 @@ async fn cleanup_managed_run(
         &snapshot,
         policy,
         &context,
+        docker_options,
         cancellation.clone(),
     )
     .await?;
@@ -1399,6 +1522,7 @@ async fn reconcile_cleanup_external_state(
     snapshot: &config::CanonicalConfigSnapshot,
     policy: &HostPolicy,
     context: &ci_context::CiContext,
+    docker_options: &executor::DockerExecutionOptions,
     cancellation: tokio_util::sync::CancellationToken,
 ) -> Result<(), AppError> {
     let raw = snapshot
@@ -1410,6 +1534,39 @@ async fn reconcile_cleanup_external_state(
     };
     let mut config =
         config::resolve_config_for_segment(raw, selection, &[], policy).map_err(config_error)?;
+    let pinned_options = if matches!(&config.executor, config::ExecutorConfig::Docker(_)) {
+        let pinned = docker_options
+            .pin_cleanup(
+                store
+                    .docker_identity()
+                    .or(snapshot.docker_identity.as_ref()),
+            )
+            .map_err(executor_bootstrap_error)?;
+        let identity = executor::DockerIdentity {
+            context: pinned.context.clone().unwrap_or_default(),
+            endpoint: pinned.expected_endpoint.clone().unwrap_or_default(),
+            image_id: pinned.expected_image_id.clone().unwrap_or_default(),
+        };
+        let executable =
+            process::resolve_executable(&executable_from_env("V8_CI_DOCKER", "docker"))
+                .map_err(|error| AppError::Unavailable(error.to_string()))?;
+        executor::verify_docker_endpoint(
+            &identity,
+            &SystemProcessPort::new(),
+            &executable,
+            store.root(),
+            cancellation.clone(),
+        )
+        .await
+        .map_err(executor_bootstrap_error)?;
+        Some(pinned)
+    } else if docker_options.is_requested() {
+        return Err(AppError::Config(
+            "Docker execution options require a Docker executor".into(),
+        ));
+    } else {
+        None
+    };
     if matches!(&config.infobase, config::InfobaseConfig::File(_)) {
         return Ok(());
     }
@@ -1420,8 +1577,8 @@ async fn reconcile_cleanup_external_state(
         .identity()
         .map(|identity| identity.run_id.clone())
         .ok_or_else(|| AppError::Unavailable("managed identity is not bound".to_owned()))?;
-    let executor = ExecutorContext::prepare(
-        config.executor.clone(),
+    let executor = ExecutorContext::prepare_with_options(
+        resumed_executor_config(&config.executor, pinned_options.as_ref()),
         config.policy.clone(),
         ExecutorLayout {
             project_root: snapshot.project_root.clone(),
@@ -1432,6 +1589,7 @@ async fn reconcile_cleanup_external_state(
         },
         &process,
         cancellation,
+        pinned_options,
     )
     .await
     .map_err(executor_bootstrap_error)?;
@@ -1448,6 +1606,7 @@ async fn run_pipeline(
     config: &config::ResolvedConfig,
     pipeline: &str,
     keep_failed_infobase: bool,
+    docker_options: &executor::DockerExecutionOptions,
     cancellation: tokio_util::sync::CancellationToken,
 ) -> Result<AppExitCode, AppError> {
     if cancellation.is_cancelled() {
@@ -1489,7 +1648,7 @@ async fn run_pipeline(
             .parent()
             .unwrap_or_else(|| std::path::Path::new("."))
             .to_path_buf();
-        let context = match ExecutorContext::prepare(
+        let context = match ExecutorContext::prepare_with_options(
             config.executor.clone(),
             config.policy.clone(),
             ExecutorLayout {
@@ -1501,6 +1660,9 @@ async fn run_pipeline(
             },
             &process,
             cancellation.clone(),
+            docker_options
+                .is_requested()
+                .then(|| docker_options.clone()),
         )
         .await
         {
@@ -1534,6 +1696,11 @@ async fn run_pipeline(
         store
             .write_runner_identity(context.identity())
             .map_err(|error| AppError::Unavailable(error.to_string()))?;
+        if let Some(identity) = context.docker_identity() {
+            store
+                .write_docker_identity(identity)
+                .map_err(|error| AppError::Unavailable(error.to_string()))?;
+        }
         if let Err(error) =
             composition::validate_runtime(config, &context, cancellation.clone()).await
         {
@@ -1674,6 +1841,28 @@ fn write_summary(store: &RunStore, summary: &scheduler::RunSummary) -> std::io::
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn resumed_docker_uses_saved_id_instead_of_retagged_reference() {
+        let configured = config::ExecutorConfig::Docker(config::DockerExecutorConfig {
+            image: "registry.example/app:latest".into(),
+            env: Default::default(),
+            extra_hosts: Default::default(),
+            mounts: vec![],
+        });
+        let options = executor::DockerExecutionOptions {
+            expected_image_id: Some("sha256:original".into()),
+            ..Default::default()
+        };
+        let resumed = resumed_executor_config(&configured, Some(&options));
+        let config::ExecutorConfig::Docker(docker) = resumed else {
+            panic!("Docker config")
+        };
+        assert_eq!(docker.image, "sha256:original");
+        let config::ExecutorConfig::Docker(original) = configured else {
+            panic!("Docker config")
+        };
+        assert_eq!(original.image, "registry.example/app:latest");
+    }
     #[test]
     fn executor_bootstrap_cancellation_keeps_cancelled_exit() {
         let error = super::executor_bootstrap_error(super::executor::ExecutorError::Process(

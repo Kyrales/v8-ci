@@ -13,9 +13,213 @@ use v8_ci::config::{
     RedactionSet, SecretString, SeedLocator,
 };
 use v8_ci::executor::{
-    DockerExecutor, ExecutionId, ExecutorCommand, ExecutorContext, ExecutorError, ExecutorLayout,
-    LocalExecutor, RunnerIdentity,
+    DockerExecutionOptions, DockerExecutor, ExecutionId, ExecutorCommand, ExecutorContext,
+    ExecutorError, ExecutorLayout, LocalExecutor, RunnerIdentity,
 };
+
+#[tokio::test]
+async fn all_docker_calls_use_selected_context_including_cancel_cleanup() {
+    let harness = Harness::new();
+    let port = RecordingPort::new([
+        output("npipe:////./pipe/test"),
+        output("sha256:image"),
+        output(
+            r#"{"Name":"test-context","Endpoints":{"docker":{"Host":"npipe:////./pipe/test","SkipTLSVerify":false}},"TLSMaterial":{}}"#,
+        ),
+        output(version_json()),
+        output("npipe:////./pipe/test"),
+        Err(ProcessError::Cancelled),
+        output("npipe:////./pipe/test"),
+        output("run-42|secure"),
+        output(""),
+        output(""),
+        failed(),
+    ]);
+    let options = DockerExecutionOptions {
+        context: Some("test-context".into()),
+        expected_image_id: Some("sha256:image".into()),
+        expected_endpoint: Some("npipe:////./pipe/test".into()),
+    };
+    let context = DockerExecutor::prepare_with_options(
+        docker_config(),
+        harness.policy(),
+        harness.layout(),
+        &port,
+        CancellationToken::new(),
+        options,
+    )
+    .await
+    .unwrap();
+    assert_eq!(context.docker_identity().unwrap().context, "test-context");
+    let result = context
+        .run(
+            ExecutorCommand {
+                executable: PathBuf::from("/usr/bin/tool"),
+                args: vec![],
+                cwd: harness.project.clone(),
+                env: BTreeMap::new(),
+                timeout: Duration::from_secs(30),
+                sensitivity: ProcessSensitivity::normal(RedactionSet::default()),
+                id: ExecutionId::new("secure", 1),
+                log: None,
+            },
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(matches!(
+        result,
+        Err(ExecutorError::Process(ProcessError::Cancelled))
+    ));
+    let requests = port.requests();
+    let frozen = requests
+        .iter()
+        .find(|request| request.args.iter().any(|arg| arg == "run"))
+        .and_then(|request| request.args.windows(2).find(|pair| pair[0] == "--config"))
+        .map(|pair| PathBuf::from(&pair[1]))
+        .unwrap();
+    for request in &requests {
+        assert_eq!(&args(request)[..2], &["--context", "test-context"]);
+        if request
+            .args
+            .iter()
+            .any(|arg| matches!(arg.to_str(), Some("run" | "stop" | "kill")))
+            || request.args.iter().any(|arg| arg == "inspect")
+                && !request
+                    .args
+                    .iter()
+                    .any(|arg| arg == "context" || arg == "image")
+        {
+            let config = request
+                .args
+                .windows(2)
+                .find(|pair| pair[0] == "--config")
+                .unwrap();
+            assert_eq!(Path::new(&config[1]), frozen);
+        }
+    }
+    assert!(frozen.join("contexts/meta").is_dir());
+    drop(context);
+    assert!(
+        !frozen.exists(),
+        "Connection snapshot must not remain after executor lifetime"
+    );
+}
+
+#[tokio::test]
+async fn docker_control_environment_is_rejected_before_probe() {
+    let harness = Harness::new();
+    let port = RecordingPort::new([]);
+    let mut policy = harness.policy();
+    policy.allowed_env.insert("DOCKER_HOST".into());
+    let mut config = docker_config();
+    config.env.insert(
+        "DOCKER_HOST".into(),
+        SecretString::new("tcp://unexpected-daemon:2375"),
+    );
+    let result = DockerExecutor::prepare_with_options(
+        config,
+        policy,
+        harness.layout(),
+        &port,
+        CancellationToken::new(),
+        DockerExecutionOptions::default(),
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Err(ExecutorError::DockerControlEnvironment)
+    ));
+    assert!(port.requests().is_empty());
+}
+
+#[tokio::test]
+async fn endpoint_change_during_image_inspect_prevents_probe() {
+    let harness = Harness::new();
+    let port = RecordingPort::new([
+        output("npipe:////./pipe/test"),
+        output("sha256:image"),
+        output(
+            r#"{"Name":"test-context","Endpoints":{"docker":{"Host":"tcp://other-daemon:2375"}},"TLSMaterial":{}}"#,
+        ),
+    ]);
+    let result = DockerExecutor::prepare_with_options(
+        docker_config(),
+        harness.policy(),
+        harness.layout(),
+        &port,
+        CancellationToken::new(),
+        DockerExecutionOptions {
+            context: Some("test-context".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(matches!(result, Err(ExecutorError::DockerEndpointMismatch)));
+    assert!(
+        !port
+            .requests()
+            .iter()
+            .any(|request| request.args.iter().any(|arg| arg == "run"))
+    );
+}
+
+#[tokio::test]
+async fn cleanup_rejects_changed_endpoint_without_removing_container() {
+    let harness = Harness::new();
+    let port = RecordingPort::new([
+        output("npipe:////./pipe/test"),
+        output("sha256:image"),
+        output(
+            r#"{"Name":"test-context","Endpoints":{"docker":{"Host":"npipe:////./pipe/test","SkipTLSVerify":false}},"TLSMaterial":{}}"#,
+        ),
+        Err(ProcessError::Cancelled),
+        output("tcp://other-daemon:2375"),
+    ]);
+    let result = DockerExecutor::prepare_with_options(
+        docker_config(),
+        harness.policy(),
+        harness.layout(),
+        &port,
+        CancellationToken::new(),
+        DockerExecutionOptions {
+            context: Some("test-context".into()),
+            expected_image_id: Some("sha256:image".into()),
+            expected_endpoint: Some("npipe:////./pipe/test".into()),
+        },
+    )
+    .await;
+    assert!(matches!(result, Err(ExecutorError::DockerEndpointMismatch)));
+    let requests = port.requests();
+    assert_eq!(requests.len(), 5);
+    assert!(!requests.iter().any(|request| {
+        request
+            .args
+            .iter()
+            .any(|arg| arg == "stop" || arg == "kill" || arg == "rm")
+    }));
+}
+
+#[tokio::test]
+async fn local_executor_rejects_docker_expectations_before_any_process() {
+    let harness = Harness::new();
+    let port = RecordingPort::new([]);
+    let result = ExecutorContext::prepare_with_options(
+        ExecutorConfig::Local(LocalExecutorConfig {
+            env: BTreeMap::new(),
+        }),
+        harness.policy(),
+        harness.layout(),
+        &port,
+        CancellationToken::new(),
+        Some(DockerExecutionOptions {
+            context: Some("test-context".into()),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert!(matches!(result, Err(ExecutorError::DockerOptionsOnLocal)));
+    assert!(port.requests().is_empty());
+}
 use v8_ci::process::{
     CapturedOutput, ProcessError, ProcessLogContext, ProcessOutput, ProcessPort, ProcessRequest,
     ProcessSensitivity, ProcessStatus,
@@ -177,6 +381,104 @@ fn docker_config() -> DockerExecutorConfig {
 }
 
 #[tokio::test]
+async fn docker_secrets_are_env_only_for_executor_command_and_probe() {
+    let harness = Harness::new();
+    let port = RecordingPort::new([
+        output("sha256:image"),
+        output(version_json()),
+        output("ok"),
+        Err(ProcessError::Cancelled),
+        output("run-42|secure2"),
+        output(""),
+        output(""),
+        failed(),
+    ]);
+    let mut policy = harness.policy();
+    policy.allowed_env.insert("EMPTY".to_owned());
+    let mut config = docker_config();
+    config.env.insert(
+        "ALLOWED".to_owned(),
+        SecretString::new("executor-canary-secret"),
+    );
+    let context = DockerExecutor::prepare(
+        config,
+        policy,
+        harness.layout(),
+        &port,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    for step in ["secure1", "secure2"] {
+        let result = context
+            .run(
+                ExecutorCommand {
+                    executable: PathBuf::from("/usr/bin/tool"),
+                    args: vec![],
+                    cwd: harness.project.clone(),
+                    env: BTreeMap::from([
+                        (
+                            OsString::from("ALLOWED"),
+                            OsString::from("command-canary-secret"),
+                        ),
+                        (OsString::from("EMPTY"), OsString::from("")),
+                        (
+                            OsString::from("DENIED"),
+                            OsString::from("denied-canary-secret"),
+                        ),
+                    ]),
+                    timeout: Duration::from_secs(30),
+                    sensitivity: ProcessSensitivity::normal(RedactionSet::default()),
+                    id: ExecutionId::new(step, 1),
+                    log: None,
+                },
+                CancellationToken::new(),
+            )
+            .await;
+        if step == "secure1" {
+            result.unwrap();
+        } else {
+            assert!(matches!(
+                result,
+                Err(ExecutorError::Process(ProcessError::Cancelled))
+            ));
+        }
+    }
+    let requests = port.requests();
+    assert!(requests[0].env.is_empty());
+    assert_eq!(
+        requests[1].env.get(&OsString::from("ALLOWED")),
+        Some(&OsString::from("executor-canary-secret"))
+    );
+    for request in &requests[1..4] {
+        let argv = args(request);
+        assert!(argv.windows(2).any(|pair| pair == ["--env", "ALLOWED"]));
+        for secret in [
+            "executor-canary-secret",
+            "command-canary-secret",
+            "denied-canary-secret",
+        ] {
+            assert!(!argv.join(" ").contains(secret));
+            assert!(!format!("{request:?}").contains(secret));
+        }
+        assert!(!request.env.contains_key(&OsString::from("DENIED")));
+    }
+    for request in &requests[2..4] {
+        assert_eq!(
+            request.env.get(&OsString::from("ALLOWED")),
+            Some(&OsString::from("command-canary-secret"))
+        );
+        assert_eq!(
+            request.env.get(&OsString::from("EMPTY")),
+            Some(&OsString::from(""))
+        );
+    }
+    for request in &requests[4..] {
+        assert!(request.env.is_empty());
+    }
+}
+
+#[tokio::test]
 async fn runner_probe_requires_complete_0112_version_envelope() {
     let harness = Harness::new();
     let base: serde_json::Value = serde_json::from_str(version_json()).unwrap();
@@ -262,11 +564,16 @@ async fn runner_probe_requires_complete_0112_version_envelope() {
 }
 
 fn args(request: &ProcessRequest) -> Vec<String> {
-    request
+    let mut arguments = request
         .args
         .iter()
         .map(|value| value.to_string_lossy().into_owned())
-        .collect()
+        .collect::<Vec<_>>();
+    if let Some(index) = arguments.iter().position(|arg| arg == "--config") {
+        assert!(Path::new(&arguments[index + 1]).is_absolute());
+        arguments.drain(index..index + 2);
+    }
+    arguments
 }
 
 #[tokio::test]
@@ -378,10 +685,15 @@ async fn docker_maps_paths_mounts_and_policy_filtered_environment() {
     assert_eq!(request.log.as_ref().unwrap().process_id, "docker:step-yax");
     assert!(request.log.as_ref().unwrap().command.contains("docker"));
     let run_args = args(request);
+    assert!(run_args.windows(2).any(|pair| pair == ["--env", "ALLOWED"]));
+    assert_eq!(
+        request.env.get(&OsString::from("ALLOWED")),
+        Some(&OsString::from("visible-to-container"))
+    );
     assert!(
-        run_args
-            .windows(2)
-            .any(|pair| pair == ["--env", "ALLOWED=visible-to-container"])
+        !run_args
+            .iter()
+            .any(|arg| arg.contains("visible-to-container"))
     );
     assert!(!run_args.iter().any(|value| value.contains("DENIED")));
     assert!(

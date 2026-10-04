@@ -1,4 +1,4 @@
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -18,6 +18,41 @@ pub struct Cli {
     pub command: Command,
 }
 
+#[derive(Args, Clone, Default)]
+pub struct DockerContextArgs {
+    #[arg(long)]
+    pub docker_context: Option<String>,
+    #[arg(long)]
+    pub expected_docker_endpoint: Option<String>,
+}
+
+#[derive(Args, Clone, Default)]
+pub struct DockerArgs {
+    #[command(flatten)]
+    pub context: DockerContextArgs,
+    #[arg(long)]
+    pub expected_docker_image_id: Option<String>,
+}
+
+impl Cli {
+    pub fn docker_options(&self) -> crate::executor::DockerExecutionOptions {
+        let (context, image_id) = match &self.command {
+            Command::Validate { docker, .. }
+            | Command::Run { docker, .. }
+            | Command::Continue { docker, .. } => {
+                (&docker.context, docker.expected_docker_image_id.clone())
+            }
+            Command::Cleanup { docker, .. } => (docker, None),
+            _ => return Default::default(),
+        };
+        crate::executor::DockerExecutionOptions {
+            context: context.docker_context.clone(),
+            expected_endpoint: context.expected_docker_endpoint.clone(),
+            expected_image_id: image_id,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 pub enum CiContextSource {
     Gitflic,
@@ -26,6 +61,8 @@ pub enum CiContextSource {
 #[derive(Subcommand)]
 pub enum Command {
     Validate {
+        #[command(flatten)]
+        docker: DockerArgs,
         #[arg(long)]
         profile: Option<String>,
         #[arg(long)]
@@ -37,6 +74,8 @@ pub enum Command {
         profile: Option<String>,
     },
     Run {
+        #[command(flatten)]
+        docker: DockerArgs,
         pipeline: Option<String>,
         #[arg(long)]
         profile: Option<String>,
@@ -52,6 +91,8 @@ pub enum Command {
         handoff_out: Option<PathBuf>,
     },
     Continue {
+        #[command(flatten)]
+        docker: DockerArgs,
         #[arg(long)]
         handoff: Option<PathBuf>,
         #[arg(long)]
@@ -64,6 +105,8 @@ pub enum Command {
         through: String,
     },
     Cleanup {
+        #[command(flatten)]
+        docker: DockerContextArgs,
         #[arg(long, value_parser = parse_uuid)]
         run_id: String,
         #[arg(long)]
