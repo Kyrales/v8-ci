@@ -1,0 +1,91 @@
+namespace V8Ci.Gui.Configuration;
+
+internal static class OrchestratorFields
+{
+    public static IEnumerable<FieldDescriptor> Create()
+    {
+        var fields = new Dictionary<string, FieldDescriptor>(StringComparer.Ordinal);
+        void Add(string path, string type, string section, string rule, params string[] options) =>
+            fields[path] = new("orchestrator", path, section, type, rule, FieldCatalog.IsSecret(path)) { Options = Array.AsReadOnly(options) };
+        void Texts(string prefix, string section, params string[] names)
+        { foreach (var name in names) Add(prefix + name, "Text", section, "string"); }
+        void Locks(string prefix, string section)
+        {
+            Add(prefix, "Object", section, "object");
+            Add(prefix + ".mode", "Choice", section, "enum", "shared", "local");
+            Add(prefix + ".root", "Path", section, "path"); Add(prefix + ".timeout", "Duration", section, "duration");
+        }
+        void Executor(string prefix)
+        {
+            Add(prefix, "Object", "Проект", "executor");
+            Add(prefix + ".type", "Choice", "Проект", "enum", "local", "docker");
+            Texts(prefix + ".", "Docker", "image");
+            Add(prefix + ".env", "Collection", "Проект", "env-names");
+            Add(prefix + ".env.*", "Text", "Проект", "env-name");
+            Add(prefix + ".extra_hosts", "NamedCollection", "Docker", "string-map");
+            Add(prefix + ".extra_hosts.*", "Text", "Docker", "string");
+            Add(prefix + ".mounts", "Collection", "Docker", "array"); Add(prefix + ".mounts.*", "Object", "Docker", "object");
+            Add(prefix + ".mounts.*.source", "Path", "Docker", "path");
+            Add(prefix + ".mounts.*.target", "Text", "Docker", "absolute-container-path");
+            Add(prefix + ".mounts.*.read_only", "Boolean", "Docker", "boolean");
+        }
+        void Infobase(string prefix)
+        {
+            const string section = "Базы и профили";
+            Add(prefix, "Object", section, "infobase");
+            Add(prefix + ".type", "Choice", section, "enum", "file", "server");
+            Texts(prefix + ".", section, "user", "password", "server", "cluster_host");
+            Add(prefix + ".seed", "Path", section, "seed"); Add(prefix + ".ras_port", "Number", section, "port");
+            Add(prefix + ".dbms", "Object", section, "object");
+            Add(prefix + ".dbms.kind", "Choice", section, "enum", "postgresql", "mssql");
+            Texts(prefix + ".dbms.", section, "server", "user", "password");
+            Add(prefix + ".cluster_auth", "Object", section, "object"); Texts(prefix + ".cluster_auth.", section, "user", "password");
+            Add(prefix + ".databases", "Object", section, "object"); Texts(prefix + ".databases.", section, "prepare", "yaxunit", "va");
+            Locks(prefix + ".locks", section);
+        }
+        Add("version", "Number", "Проект", "schema-v2");
+        Add("project", "Path", "Проект", "path"); Texts("", "Запуск", "default_profile", "default_pipeline");
+        Executor("executor"); Infobase("infobase");
+        Add("profiles", "NamedCollection", "Базы и профили", "profiles"); Add("profiles.*", "Object", "Базы и профили", "object");
+        Executor("profiles.*.executor"); Infobase("profiles.*.infobase");
+        Add("prepare", "Object", "Проект", "object"); Add("prepare.migration", "Object", "Проект", "object");
+        Add("prepare.migration.close_epf", "Path", "Проект", "path"); Add("prepare.migration.timeout", "Duration", "Проект", "duration");
+        Add("prepare.migration.use_hw_licenses", "Boolean", "Проект", "boolean");
+        Add("prepare.after", "Collection", "Проект", "array"); Add("prepare.after.*", "Object", "Проект", "exec");
+        Add("pipelines", "NamedCollection", "Конвейер", "pipelines"); Add("pipelines.*", "Collection", "Конвейер", "steps");
+        Add("pipelines.*.*", "Step", "Конвейер", "step", PipelineEditor.Kinds.ToArray());
+        foreach (var prefix in new[] { "prepare.after.*", "pipelines.*.*" })
+        {
+            var section = prefix.StartsWith("prepare", StringComparison.Ordinal) ? "Проект" : "Конвейер";
+            Texts(prefix + ".", section, "command"); Add(prefix + ".cwd", "Path", section, "path");
+            Add(prefix + ".args", "Collection", section, "strings"); Add(prefix + ".env", "Collection", section, "env-names");
+            Add(prefix + ".args.*", "Text", section, "string"); Add(prefix + ".env.*", "Text", section, "env-name");
+            Add(prefix + ".timeout", "Duration", section, "duration");
+        }
+        Add("pipelines.*.*.step", "Choice", "Конвейер", "step-name", PipelineEditor.Kinds.ToArray()); Add("pipelines.*.*.retry", "Number", "Конвейер", "test-retry");
+        foreach (var prefix in new[] { "report", "report.publish", "release", "release.publish", "notify", "notify.send" }) Add(prefix, "Object", "Интеграции", "object");
+        foreach (var prefix in new[] { "report.publish.allure", "release.publish.gitflic", "notify.send.telegram" })
+        {
+            Add(prefix, "Object", "Интеграции", "object");
+            Add(prefix + ".publish_mode", "Choice", "Интеграции", "enum", "disabled", "dry-run", "live");
+            Add(prefix + ".request_timeout", "Duration", "Интеграции", "duration");
+        }
+        Texts("report.publish.allure.", "Интеграции", "service_url", "project_id"); Locks("report.publish.allure.locks", "Интеграции");
+        Texts("release.publish.gitflic.", "Интеграции", "api_url", "project", "token", "registry_token");
+        Add("release.publish.gitflic.connect_timeout", "Duration", "Интеграции", "duration");
+        Add("release.publish.gitflic.snapshot_retention", "Number", "Интеграции", "nonnegative-integer");
+        Texts("notify.send.", "Интеграции", "title", "locale", "timezone");
+        Texts("notify.send.telegram.", "Интеграции", "api_url", "chat_id", "token");
+        Add("cleanup", "Object", "Проект", "object"); Add("cleanup.enabled", "Boolean", "Проект", "boolean"); Add("cleanup.timeout", "Duration", "Проект", "duration");
+        var nullable = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "project", "default_profile", "default_pipeline", "executor", "infobase", "profiles.*.executor", "profiles.*.infobase",
+            "prepare.migration.close_epf", "prepare.after.*.cwd", "prepare.after.*.timeout",
+            "report.publish.allure", "release.publish.gitflic", "release.publish.gitflic.registry_token", "notify.send.telegram",
+            "pipelines.*.*.timeout", "pipelines.*.*.retry", "pipelines.*.*.command", "pipelines.*.*.args", "pipelines.*.*.cwd", "pipelines.*.*.env"
+        };
+        foreach (var prefix in new[] { "infobase", "profiles.*.infobase" })
+            foreach (var name in new[] { "seed", "user", "password", "cluster_host", "cluster_auth" }) nullable.Add(prefix + "." + name);
+        return fields.Values.Select(field => field with { AllowsNull = nullable.Contains(field.JsonPath) });
+    }
+}

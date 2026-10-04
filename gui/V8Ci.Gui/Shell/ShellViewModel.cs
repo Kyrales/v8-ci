@@ -42,6 +42,7 @@ public sealed class ShellViewModel : INotifyPropertyChanged
     public bool CanRestore => !IsBusy && Documents?.CanRestore == true;
     public SaveCoordinator SaveCoordinator => saver;
     public string DocumentStatus => Documents is null ? "" : Documents.HasUnresolvedWrites ? "Сохранение не завершено" : Documents.IsDirty ? "Есть несохранённые изменения" : "Изменения сохранены";
+    public IReadOnlyList<string> FieldDiagnostics { get; private set; } = [];
     public bool CanSave => !IsBusy && Documents?.CanSave == true;
     public Func<DocumentSet, CancellationToken, Task<DirtySwitchChoice>> ResolveDirty { get; set; } = (_, _) => Task.FromResult(DirtySwitchChoice.Cancel);
     public Func<IReadOnlySet<string>> LockedPaths { get; set; } = () => new HashSet<string>();
@@ -102,6 +103,8 @@ public sealed class ShellViewModel : INotifyPropertyChanged
     {
         if (Documents is not null && SelectedDocument is not null && !Documents.Documents.Contains(SelectedDocument))
             SelectedDocument = Documents.Get(Documents.ConfigurationPath);
+        FieldDiagnostics = Documents is null ? [] : FieldValidation.Validate(Documents);
+        Changed(nameof(FieldDiagnostics));
         Changed(nameof(Documents)); Changed(nameof(CanSave)); Changed(nameof(CanReviewSave)); Changed(nameof(CanRestore)); Changed(nameof(DocumentStatus));
     }
 

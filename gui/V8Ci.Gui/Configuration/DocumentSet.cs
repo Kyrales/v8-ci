@@ -7,6 +7,9 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using V8Ci.Gui.Projects;
 using YamlDotNet.RepresentationModel;
+using YamlDotNet.Core;
+using YamlDotNet.Core.Events;
+using System.Text.RegularExpressions;
 
 namespace V8Ci.Gui.Configuration;
 
@@ -31,6 +34,11 @@ public sealed class DocumentSet
     private const int MaximumDocumentBytes = 10 * 1024 * 1024;
     private static readonly JsonSerializerOptions JsonOptions = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
     private readonly Dictionary<string, ConfigurationDocument> documents = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string> testSettingsFormats = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string> formatDiagnostics = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> loadedFormatPreferences = new(StringComparer.OrdinalIgnoreCase);
+    private readonly FormatPreferences formatPreferences;
+    private readonly HashSet<string> referencedTestSettings = new(StringComparer.OrdinalIgnoreCase);
     public ProjectIdentity Project { get; }
     public string ConfigurationRoot { get; }
     public string ConfigurationPath { get; }
@@ -48,18 +56,19 @@ public sealed class DocumentSet
     public bool CanSave => documents.Values.Any(d => d.IsDirty) && documents.Values.All(d => !d.IsDirty || d.CanSave);
     public event EventHandler? Changed;
 
-    private DocumentSet(ProjectIdentity project, string configurationPath)
+    private DocumentSet(ProjectIdentity project, string configurationPath, string? preferencesRoot)
     {
         Project = project; ConfigurationPath = configurationPath;
         ConfigurationRoot = Path.GetDirectoryName(configurationPath)!;
+        formatPreferences = new FormatPreferences(project.Id, preferencesRoot);
     }
 
     public static Task<DocumentSet> LoadAsync(ProjectIdentity project, CancellationToken ct) =>
         LoadAsync(project, Path.Combine(project.RepositoryPath, "v8ci.yaml"), ct);
 
-    public static async Task<DocumentSet> LoadAsync(ProjectIdentity project, string configurationPath, CancellationToken ct, string? recoveryRoot = null)
+    public static async Task<DocumentSet> LoadAsync(ProjectIdentity project, string configurationPath, CancellationToken ct, string? recoveryRoot = null, string? preferencesRoot = null)
     {
-        var set = new DocumentSet(project, DocumentPaths.Canonical(configurationPath));
+        var set = new DocumentSet(project, DocumentPaths.Canonical(configurationPath), preferencesRoot);
         await set.AddDocumentAsync(set.ConfigurationPath, DocumentRole.Orchestrator, ct).ConfigureAwait(false);
         await set.RefreshRunnerReferencesAsync(ct).ConfigureAwait(false);
         await RecoveryJournal.LoadAsync(set, recoveryRoot ?? RecoveryJournal.DefaultRoot, ct).ConfigureAwait(false);
@@ -78,14 +87,55 @@ public sealed class DocumentSet
         return document;
     }
 
-    public async Task<bool> RefreshRunnerReferencesAsync(CancellationToken ct)
+    public string? GetFormat(ConfigurationDocument document)
     {
-        try { return await RefreshRunnerReferencesCoreAsync(ct).ConfigureAwait(false); }
-        catch (Exception error) when (error is ArgumentException or NotSupportedException or PathTooLongException)
-        { ReferenceDiagnostics = ["Некорректный путь файла проекта runner."]; Notify(); return false; }
+        if (document.Role != DocumentRole.TestSettings)
+            return document.Role switch { DocumentRole.Orchestrator => "orchestrator", DocumentRole.Runner => "runner", DocumentRole.RunnerLocal => "runner-local", _ => null };
+        if (loadedFormatPreferences.Add(document.Path))
+        {
+            var preference = formatPreferences.Read(document.Path);
+            if (preference.Format is { } stored) testSettingsFormats[document.Path] = stored;
+            if (preference.Diagnostic is { } diagnostic) formatDiagnostics[document.Path] = diagnostic;
+        }
+        if (formatDiagnostics.ContainsKey(document.Path)) return null;
+        if (testSettingsFormats.TryGetValue(document.Path, out var selected)) return selected;
+        if (!document.IsSyntaxValid) return null;
+        try
+        {
+            using var json = JsonDocument.Parse(document.Draft);
+            if (json.RootElement.ValueKind != JsonValueKind.Object) return null;
+            if (json.RootElement.TryGetProperty("$schema", out var schema) && schema.ValueKind == JsonValueKind.String)
+                return schema.GetString() is "https://raw.githubusercontent.com/silverbulleters/vanessa-runner/develop/behavior-schema.json" or
+                    "https://raw.githubusercontent.com/silverbulleters/vanessa-runner/master/behavior-schema.json" ? "vanessa-runner" : null;
+            return json.RootElement.TryGetProperty("Version", out var version) && version.ValueKind == JsonValueKind.String && version.GetString() == "1.2.041.1" ? "vanessa" : null;
+        }
+        catch (JsonException) { return null; }
     }
 
-    private async Task<bool> RefreshRunnerReferencesCoreAsync(CancellationToken ct)
+    public void SetTestSettingsFormat(string path, string? format)
+    {
+        if (format is not (null or "vanessa" or "vanessa-runner")) throw new ArgumentException("Неподдерживаемый формат параметров тестов.");
+        var document = Get(path);
+        if (document.Role != DocumentRole.TestSettings) throw new InvalidOperationException("Выбор формата доступен только для параметров тестов.");
+        formatPreferences.Save(document.Path, format);
+        loadedFormatPreferences.Add(document.Path); formatDiagnostics.Remove(document.Path);
+        if (format is null) testSettingsFormats.Remove(document.Path);
+        else testSettingsFormats[document.Path] = format;
+        Notify();
+    }
+
+    public string? GetFormatDiagnostic(string path) => formatDiagnostics.GetValueOrDefault(Get(path).Path);
+
+    public async Task<bool> RefreshRunnerReferencesAsync(CancellationToken ct, bool retainDetachedDrafts = false)
+    {
+        try { return await RefreshRunnerReferencesCoreAsync(ct, retainDetachedDrafts).ConfigureAwait(false); }
+        catch (Exception error) when (error is ArgumentException or NotSupportedException or PathTooLongException)
+        { ReferenceDiagnostics = ["Некорректный путь файла проекта runner."]; Notify(); return false; }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        { ReferenceDiagnostics = ["Не удалось прочитать связанный файл настроек."]; Notify(); return false; }
+    }
+
+    private async Task<bool> RefreshRunnerReferencesCoreAsync(CancellationToken ct, bool retainDetachedDrafts)
     {
         var main = Get(ConfigurationPath);
         if (!main.IsSyntaxValid) return false;
@@ -100,14 +150,47 @@ public sealed class DocumentSet
             ReferenceDiagnostics = [];
         }
         else ReferenceDiagnostics = ["Путь проекта runner требует выбранного источника переменных окружения."];
-        var obsolete = documents.Values.Where(d => (d.Role is DocumentRole.Runner or DocumentRole.RunnerLocal) && !required.ContainsKey(d.Path)).ToArray();
-        if (obsolete.Any(d => d.IsDirty || Recovery?.Files.Any(f => string.Equals(f.Path, d.Path, StringComparison.OrdinalIgnoreCase)) == true))
+        var diagnostics = ReferenceDiagnostics.ToList();
+        if (required.Any(entry => documents.TryGetValue(entry.Key, out var existing) && existing.Role != entry.Value))
         {
-            ReferenceDiagnostics = ["Путь runner изменён. Сначала сохраните или отбросьте черновики прежнего файла."];
+            ReferenceDiagnostics = [.. diagnostics, "Ссылка runner совпадает с другим файлом настроек."];
             Notify(); return false;
         }
-        foreach (var document in obsolete) documents.Remove(document.Path);
+        foreach (var entry in required.ToArray())
+        {
+            var runnerDocument = documents.GetValueOrDefault(entry.Key) ?? new ConfigurationDocument(entry.Key, entry.Value, await ReadBytesAsync(entry.Key, ct).ConfigureAwait(false));
+            if (!runnerDocument.IsSyntaxValid) continue;
+            var parameters = FindYaml(runnerDocument.YamlRoot, ["tests", "va", "params_path"]) as YamlScalarNode;
+            if (string.IsNullOrEmpty(parameters?.Value)) continue;
+            if (parameters.Value.Contains("${", StringComparison.Ordinal))
+            { diagnostics.Add("Путь параметров тестов требует выбранного источника переменных окружения."); continue; }
+            var path = Resolve(Path.GetFullPath(parameters.Value, Path.GetDirectoryName(entry.Key)!));
+            if (required.ContainsKey(path) || string.Equals(path, ConfigurationPath, StringComparison.OrdinalIgnoreCase) ||
+                documents.TryGetValue(path, out var known) && known.Role != DocumentRole.TestSettings)
+            {
+                if (!required.TryGetValue(path, out var role) || role != DocumentRole.TestSettings)
+                    diagnostics.Add("Файл параметров тестов совпадает с другим файлом настроек.");
+                continue;
+            }
+            required.Add(path, DocumentRole.TestSettings);
+        }
+        ReferenceDiagnostics = diagnostics;
+        var obsolete = documents.Values.Where(d => (d.Role is DocumentRole.Runner or DocumentRole.RunnerLocal || referencedTestSettings.Contains(d.Path)) && !required.ContainsKey(d.Path)).ToArray();
+        var retained = obsolete.Where(d => d.IsDirty || Recovery?.Files.Any(f => string.Equals(f.Path, d.Path, StringComparison.OrdinalIgnoreCase)) == true).ToArray();
+        if (retained.Length > 0 && !retainDetachedDrafts)
+        {
+            ReferenceDiagnostics = [.. diagnostics, "Ссылка на файл изменена. Сначала сохраните или отбросьте черновики прежнего файла."];
+            Notify(); return false;
+        }
+        foreach (var document in obsolete.Except(retained))
+        {
+            documents.Remove(document.Path); testSettingsFormats.Remove(document.Path);
+            loadedFormatPreferences.Remove(document.Path); formatDiagnostics.Remove(document.Path);
+        }
         foreach (var entry in required) await AddDocumentAsync(entry.Key, entry.Value, ct).ConfigureAwait(false);
+        referencedTestSettings.Clear();
+        foreach (var entry in required.Where(e => e.Value == DocumentRole.TestSettings)) referencedTestSettings.Add(entry.Key);
+        foreach (var document in retained.Where(d => d.Role == DocumentRole.TestSettings)) referencedTestSettings.Add(document.Path);
         Notify(); return true;
     }
 
@@ -147,7 +230,8 @@ public sealed class DocumentSet
     public void ApproveRewrite(string documentPath, string expectedDraftHash) => Get(documentPath).ApproveRewrite(expectedDraftHash);
 
     public string? ReadYamlScalar(string documentPath, IReadOnlyList<string> keys) =>
-        FindYaml(Get(documentPath).YamlRoot, keys) is YamlScalarNode scalar ? scalar.Value : null;
+        FindYaml(Get(documentPath).YamlRoot, keys) is YamlScalarNode scalar &&
+        FieldValidation.ToJson(scalar) is JsonValue value && value.TryGetValue<string>(out var text) ? text : null;
 
     public void SetYamlValue(string documentPath, IReadOnlyList<string> keys, object? value)
     {
@@ -159,7 +243,11 @@ public sealed class DocumentSet
         {
             var start = checked((int)node.Start.Index);
             var end = checked((int)node.End.Index);
-            var patch = new TextPatch(start, end - start, JsonSerializer.Serialize(value, JsonOptions));
+            if (node is not YamlScalarNode) end = CollectionEnd(document.Draft, node);
+            var replacement = JsonSerializer.Serialize(value, JsonOptions);
+            if (node is not YamlScalarNode)
+                replacement += Regex.Match(document.Draft[start..end], @"\s*$", RegexOptions.CultureInvariant).Value;
+            var patch = new TextPatch(start, end - start, replacement);
             if (node is YamlScalarNode) ApplyPatch(documentPath, patch);
             else document.ProposeRewrite(patch.Apply(document.Draft));
             return;
@@ -181,6 +269,30 @@ public sealed class DocumentSet
         using var output = new StringWriter(CultureInfo.InvariantCulture);
         new YamlStream(new YamlDocument(root)).Save(output, false);
         document.ProposeRewrite(output.ToString());
+    }
+
+    private static int CollectionEnd(string text, YamlNode node)
+    {
+        var parser = new Parser(new StringReader(text));
+        var depth = 0; var found = false;
+        while (parser.MoveNext())
+        {
+            var current = parser.Current!;
+            if (!found)
+            {
+                found = current.Start.Index == node.Start.Index &&
+                    ((node is YamlMappingNode && current is MappingStart) || (node is YamlSequenceNode && current is SequenceStart));
+                if (!found) continue;
+            }
+            if (current is MappingStart or SequenceStart) depth++;
+            else if (current is MappingEnd or SequenceEnd && --depth == 0)
+            {
+                var end = checked((int)current.End.Index);
+                if (end < text.Length && ((current is MappingEnd && text[end] == '}') || (current is SequenceEnd && text[end] == ']'))) end++;
+                return end;
+            }
+        }
+        throw new InvalidOperationException("Не удалось определить границы коллекции.");
     }
 
     public void SetJsonValue(string documentPath, IReadOnlyList<string> keys, JsonNode? value)

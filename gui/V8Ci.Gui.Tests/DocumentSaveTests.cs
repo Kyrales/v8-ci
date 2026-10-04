@@ -294,17 +294,18 @@ public sealed class DocumentSaveTests
         Assert.True(documents.CanExecute);
     }
     [Fact]
-    public async Task ChangedRunnerReferenceTracksNewFileAndRejectsDirtyObsoleteRunner()
+    public async Task ChangedRunnerReferenceSavesOldDraftBeforeRetiringItsDocument()
     {
         using var fixture = new Fixture();
         var documents = await fixture.Load();
         documents.SetYamlValue(fixture.Runner, ["name"], "pending");
         documents.SetYamlValue(fixture.Config, ["project"], "new.yaml");
-        Assert.False((await fixture.Saver().SaveAsync(documents, EmptyLocks, CancellationToken.None)).Success);
+        Assert.False(await documents.RefreshRunnerReferencesAsync(CancellationToken.None));
         Assert.Equal(fixture.Original, await File.ReadAllTextAsync(fixture.Config));
         Assert.Contains("original", await File.ReadAllTextAsync(fixture.Runner));
-        documents.SetDraft(fixture.Runner, documents.Get(fixture.Runner).OriginalText);
         Assert.True((await fixture.Saver().SaveAsync(documents, EmptyLocks, CancellationToken.None)).Success);
+        Assert.Contains("pending", await File.ReadAllTextAsync(fixture.Runner));
+        Assert.Contains("new.yaml", await File.ReadAllTextAsync(fixture.Config));
         Assert.DoesNotContain(documents.Documents, d => d.Path == fixture.Runner);
         Assert.Contains(documents.Documents, d => d.Path == Path.Combine(fixture.Root, "new.yaml"));
         Assert.False(documents.CanExecute);

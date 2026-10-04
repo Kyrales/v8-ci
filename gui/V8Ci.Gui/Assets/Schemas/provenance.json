@@ -1,0 +1,28 @@
+[
+  {
+    "file": "v8project.schema.json",
+    "revision": "f8370b6ef2eba3f3af29871e0ab45a1058652616",
+    "source": "https://github.com/IngvarConsulting/v8-runner-rust",
+    "sha256": "04A43D517F5595A19478CA4993E3D9A589955F342B09E6825CD52EA63CC00BBC"
+  },
+  {
+    "file": "v8project.local.schema.json",
+    "revision": "f8370b6ef2eba3f3af29871e0ab45a1058652616",
+    "source": "https://github.com/IngvarConsulting/v8-runner-rust",
+    "sha256": "95E4207712B30F9821B896D34763E36DA44F2CFE12DCCC8D676D849B53404323"
+  },
+  {
+    "file": "vanessa-runner.behavior.schema.json",
+    "revision": "8d1ffeeae21af568181e09c3e5d03415abfba430",
+    "source": "https://github.com/silverbulleters/vanessa-runner",
+    "sha256": "7CDB6AD676482EDA961A6E170FE95BEE49482A30527A952F26868292E8B1F13C"
+  },
+  {
+    "file": "vanessa.schema.json",
+    "version": "1.2.041.1",
+    "source": "example-project/tools/VAParams.json",
+    "sample_sha256": "590AB09F551C643783E9A6AE80DE8BC4914350D410D69445940CAE2B60886BEC",
+    "sha256": "29A7C38B18A2B2A57F8D8B18E8803FF61FFCC9291132AF4A6576F3A3BF0309DD",
+    "scope": "Observed field types, not a complete upstream VA schema"
+  }
+]
