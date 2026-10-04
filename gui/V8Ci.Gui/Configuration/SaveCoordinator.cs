@@ -24,6 +24,8 @@ public sealed class SaveCoordinator
         {
             if (!await documents.RefreshRunnerReferencesAsync(ct, retainDetachedDrafts: true).ConfigureAwait(false))
                 return Failure(documents, written, "Проверьте исходный текст и несохранённые связанные документы.");
+            if (documents.HostPolicy is { } policy && !await policy.PrepareSaveAsync(ct).ConfigureAwait(false))
+                return Failure(documents, written, policy.Diagnostic ?? "Проверьте настройки политики.");
             var dirty = documents.Documents.Where(d => d.IsDirty).OrderBy(d => d.Role)
                 .ThenBy(d => d.Path, StringComparer.OrdinalIgnoreCase).ToArray();
             if (documents.HasUnresolvedWrites && dirty.Length == 0)
@@ -48,7 +50,7 @@ public sealed class SaveCoordinator
                     if (current != RecoveryJournal.Hash(entry.Before) && current != RecoveryJournal.Hash(entry.Desired))
                         return Failure(documents, written, "Файл изменён вне приложения: " + entry.Path);
                 }
-            if (dirty.Length == 0) return new(true, [], []);
+            if (dirty.Length == 0) return documents.HostPolicy?.AfterSave() == false ? new(false, [], [documents.HostPolicy.Diagnostic!]) : new(true, [], []);
             var recoveryEntries = documents.Recovery?.Files.ToDictionary(f => f.Path, StringComparer.OrdinalIgnoreCase)
                 ?? new Dictionary<string, RecoveryEntry>(StringComparer.OrdinalIgnoreCase);
             foreach (var document in dirty)
@@ -60,6 +62,8 @@ public sealed class SaveCoordinator
             foreach (var document in dirty)
             {
                 ct.ThrowIfCancellationRequested();
+                if (documents.HostPolicy?.ExternalMatchesPreview == false)
+                    return Failure(documents, written, "Внешняя политика изменилась во время сохранения.");
                 if (!await MatchesOriginalAsync(document, ct).ConfigureAwait(false))
                 { document.MarkConflict(); return Failure(documents, written, "Файл изменён вне приложения: " + document.Path); }
                 var bytes = snapshots[document.Path];
@@ -91,10 +95,13 @@ public sealed class SaveCoordinator
             foreach (var entry in recoveryEntries.Values)
                 if (RecoveryJournal.Hash(await DocumentSet.ReadBytesAsync(entry.Path, ct).ConfigureAwait(false)) != RecoveryJournal.Hash(entry.Desired))
                     return Failure(documents, written, "Файл изменён во время сохранения: " + entry.Path);
+            if (documents.HostPolicy?.ExternalMatchesPreview == false)
+                return Failure(documents, written, "Внешняя политика изменилась во время сохранения.");
             RecoveryJournal.Archive(documents);
             // The packet is already verified and committed. Cancellation during this
             // read-only refresh must not turn it into an unresolved write without a journal.
             await documents.RefreshRunnerReferencesAsync(CancellationToken.None).ConfigureAwait(false);
+            if (documents.HostPolicy?.AfterSave() == false) return new(false, written.AsReadOnly(), [documents.HostPolicy.Diagnostic!]);
             return new(true, written.AsReadOnly(), []);
         }
         catch (OperationCanceledException)
