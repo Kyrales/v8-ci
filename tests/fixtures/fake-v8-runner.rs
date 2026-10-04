@@ -117,7 +117,7 @@ fn main() {
             std::fs::create_dir_all(parent).expect("make parent");
         }
         std::fs::write(output, b"configuration").expect("make artifact");
-        println!("{{\"ok\":true,\"command\":\"make\",\"duration_ms\":1,\"data\":{{\"ok\":true,\"mode\":\"configuration_cf\",\"source_set\":\"main\",\"output_path\":\"release.cf\",\"duration_ms\":1,\"execution\":{{\"status\":\"succeeded\",\"errors\":[],\"diagnostics\":[],\"payload\":null}}}},\"warnings\":[],\"steps\":[]}}");
+        println!("{{\"ok\":true,\"command\":\"make\",\"duration_ms\":1,\"data\":{{\"ok\":true,\"provider_dispatched\":true,\"provider\":null,\"mode\":\"configuration_cf\",\"source_set\":\"main\",\"output_path\":\"release.cf\",\"duration_ms\":1,\"execution\":{{\"status\":\"succeeded\",\"errors\":[],\"diagnostics\":[],\"payload\":null}}}},\"warnings\":[],\"steps\":[]}}");
         return;
     }
     if args.windows(2).any(|pair| pair == ["launch", "thin"]) {
