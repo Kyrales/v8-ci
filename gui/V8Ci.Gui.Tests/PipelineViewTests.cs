@@ -52,7 +52,7 @@ public sealed class PipelineViewTests
             {
                 var config = Path.Combine(root, "v8ci.yaml"); File.WriteAllText(config, "version: 2\ndefault_pipeline: ci\n");
                 var documents = DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None).GetAwaiter().GetResult();
-                var view = new ConfigurationFormView { Documents = documents, Section = "Запуск" };
+                var view = new ConfigurationFormView { Documents = documents, Section = "Проект" };
                 var input = Descendants(view).OfType<TextBox>().Single(t => Equals(t.Tag, "/default_pipeline"));
                 input.Text = "changed-before-close";
                 Assert.True(documents.IsDirty);

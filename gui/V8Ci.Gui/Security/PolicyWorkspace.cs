@@ -16,6 +16,7 @@ public sealed record PolicySettings
 
 public sealed class PolicyWorkspace
 {
+    public Projects.ProjectIdentity Project => documents.Project;
     private readonly DocumentSet documents;
     private readonly ConfigurationDocument preferences;
     private readonly ConfigurationDocument generated;

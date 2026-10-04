@@ -44,7 +44,7 @@ internal static class OrchestratorFields
             Locks(prefix + ".locks", section);
         }
         Add("version", "Number", "Проект", "schema-v2");
-        Add("project", "Path", "Проект", "path"); Texts("", "Запуск", "default_profile", "default_pipeline");
+        Add("project", "Path", "Проект", "path"); Texts("", "Проект", "default_profile", "default_pipeline");
         Executor("executor"); Infobase("infobase");
         Add("profiles", "NamedCollection", "Базы и профили", "profiles"); Add("profiles.*", "Object", "Базы и профили", "object");
         Executor("profiles.*.executor"); Infobase("profiles.*.infobase");

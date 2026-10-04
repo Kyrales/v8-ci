@@ -1,0 +1,267 @@
+using System.IO;
+using System.Text.Json;
+using V8Ci.Gui.Configuration;
+using V8Ci.Gui.Execution;
+using V8Ci.Gui.Projects;
+using V8Ci.Gui.Security;
+
+namespace V8Ci.Gui.Tests;
+
+public sealed class ReadinessTests
+{
+    [Fact]
+    public async Task CancelledValidationWaitsForCliCleanup()
+    {
+        await WithReadyProject(async (project, documents, root) =>
+        {
+            var marker = Path.Combine(root, "validation");
+            var snapshot = new CommandBuilder(TestExecutable).Create(project, documents,
+                new RunRequest(new RunSelection("local", "ci", false)),
+                new Dictionary<string, string> { ["V8CI_TEST_VALIDATE_WAIT"] = marker }, sensitiveValues: []);
+            using var cancellation = new CancellationTokenSource();
+            var check = new ReadinessService().CheckAsync(snapshot, cancellation.Token);
+            async Task WaitFor(string suffix)
+            {
+                var limit = DateTime.UtcNow.AddSeconds(10);
+                while (!File.Exists(marker + suffix) && DateTime.UtcNow < limit) await Task.Delay(10);
+                Assert.True(File.Exists(marker + suffix));
+            }
+            try
+            {
+                await WaitFor(".ready"); cancellation.Cancel(); await WaitFor(".cancel");
+                await Task.Delay(50);
+                Assert.False(check.IsCompleted);
+            }
+            finally
+            {
+                cancellation.Cancel(); await File.WriteAllTextAsync(marker + ".release", "release");
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => check.WaitAsync(TimeSpan.FromSeconds(10)));
+                await WaitFor(".closed");
+            }
+        });
+    }
+    [Fact]
+    public async Task UnsafeStagedToolExplainsAccessRightsWithoutChangingThem()
+    {
+        await WithReadyProject(async (project, documents, _) =>
+        {
+            var snapshot = new CommandBuilder(TestExecutable).Create(project, documents,
+                new RunRequest(new RunSelection("local", "ci", false)), new Dictionary<string, string> {
+                    ["V8CI_TEST_VALIDATE_EXIT"] = "3",
+                    ["V8CI_TEST_VALIDATE_DIAGNOSTIC"] = "trusted file owner, mode or ACL is unsafe" }, sensitiveValues: []);
+            var result = await new ReadinessService().CheckAsync(snapshot, CancellationToken.None);
+            Assert.False(result.CanRun);
+            Assert.Contains(result.Diagnostics, text => text.Contains("права", StringComparison.Ordinal) && text.Contains("EXE", StringComparison.Ordinal));
+        });
+    }
+    [Fact]
+    public async Task UnsupportedRunnerExplainsRequiredVersionWithoutInstallingAnything()
+    {
+        await WithReadyProject(async (project, documents, root) =>
+        {
+            var calls = Path.Combine(root, "calls.jsonl");
+            var snapshot = new CommandBuilder(TestExecutable).Create(project, documents, new RunRequest(new RunSelection("local", "ci", false)),
+                new Dictionary<string, string> { ["V8CI_TEST_CALLS"] = calls, ["V8CI_TEST_VALIDATE_EXIT"] = "3",
+                    ["V8CI_TEST_VALIDATE_DIAGNOSTIC"] = "unsupported v8-runner version 0.5.5; expected at least 0.11.2" }, sensitiveValues: []);
+            var result = await new ReadinessService().CheckAsync(snapshot, CancellationToken.None);
+            Assert.False(result.CanRun);
+            Assert.Contains(result.Diagnostics, text => text.Contains("Установите", StringComparison.Ordinal) && text.Contains("0.11.2", StringComparison.Ordinal));
+            Assert.Contains(result.Diagnostics, text => text.Contains("0.5.5", StringComparison.Ordinal));
+            Assert.DoesNotContain(await File.ReadAllLinesAsync(calls), text => text.Contains("install", StringComparison.Ordinal));
+        });
+    }
+    private static string TestExecutable => Path.Combine(AppContext.BaseDirectory, "TestProcess", "V8Ci.Gui.TestProcess.exe");
+
+    [Fact]
+    public async Task RealCliReadinessValidatesWithoutCreatingRun()
+    {
+        var executable = Environment.GetEnvironmentVariable("V8CI_GUI_COMPANION_ACCEPTANCE");
+        var runnerSource = Environment.GetEnvironmentVariable("V8CI_GUI_RUNNER_FIXTURE");
+        if (executable is null || runnerSource is null) return;
+        await WithReadyProject(async (project, documents, root) =>
+        {
+            var runner = Path.Combine(root, "test-runner.exe"); File.Copy(runnerSource, runner);
+            await File.WriteAllTextAsync(Path.ChangeExtension(runner, ".release"), "release");
+            var environment = Environment.GetEnvironmentVariables().Cast<System.Collections.DictionaryEntry>()
+                .ToDictionary(entry => (string)entry.Key, entry => (string)entry.Value!, StringComparer.OrdinalIgnoreCase);
+            environment["V8_CI_RUNNER"] = runner;
+            var before = documents.Documents.Where(file => File.Exists(file.Path)).ToDictionary(file => file.Path, file => File.ReadAllBytes(file.Path));
+            var snapshot = new CommandBuilder(executable).Create(project, documents,
+                new RunRequest(new RunSelection("local", "ci", false)), environment, sensitiveValues: []);
+            var result = await new ReadinessService().CheckAsync(snapshot, CancellationToken.None);
+            Assert.True(result.CanRun, string.Join("\n", result.Diagnostics));
+            Assert.True(await result.IsCurrentAsync(snapshot, CancellationToken.None));
+            var planSnapshot = new CommandBuilder(executable).Create(project, documents, new PlanRequest("ci", "local"), environment, sensitiveValues: []);
+            var plan = await new CliClient().StartAsync(planSnapshot, CancellationToken.None);
+            var planLines = new List<CliOutput>();
+            await foreach (var line in plan.Output.ReadAllAsync()) planLines.Add(line);
+            Assert.Equal(0, await plan.Completion.WaitAsync(TimeSpan.FromSeconds(10)));
+            Assert.NotEmpty(planLines);
+            var planText = string.Join("\n", planLines.Where(line => line.Stream == CliOutputStream.StandardError).Select(line => line.Text));
+            var jsonStart = planText.IndexOf('{');
+            Assert.True(jsonStart >= 0);
+            var stages = CliPlan.Parse(planText[jsonStart..]);
+            Assert.Equal(new[] { "v8.prepare", "v8.cleanup" }, stages.Select(stage => stage.Id));
+            Assert.Contains("v8.prepare", stages[1].Dependencies);
+            Assert.False(Directory.Exists(Path.Combine(project.RepositoryPath, ".v8-ci", "runs")));
+            Assert.False(Directory.Exists(Path.Combine(project.RepositoryPath, "build")));
+            foreach (var file in before) Assert.Equal(file.Value, await File.ReadAllBytesAsync(file.Key));
+            // Exercise the same defaults and common save used by the staged Run panel.
+            var stagedCli = Path.Combine(root, "v8-ci.exe"); File.Copy(executable, stagedCli);
+            var policy = documents.HostPolicy!;
+            var continuation = StagedPolicyDefaults.Create(project, policy.Settings.Continuation,
+                Path.Combine(root, "continuation"), [stagedCli, runner]);
+            StagedPolicyDefaults.PrepareDirectories(continuation);
+            policy.SetSettings(policy.Settings with { Staged = true, Continuation = continuation });
+            await File.WriteAllTextAsync(Path.Combine(project.RepositoryPath, "seed.1CD"), "test-only seed");
+            documents.SetYamlValue(documents.ConfigurationPath, ["infobase", "seed"], "seed.1CD");
+            foreach (var file in documents.Documents.Where(file => file.NeedsDiffApproval)) documents.ApproveRewrite(file.Path, file.DraftHash);
+            Assert.True((await new SaveCoordinator(Path.Combine(root, "backups")).SaveAsync(documents, new HashSet<string>(), CancellationToken.None)).Success);
+            var context = Path.Combine(project.RepositoryPath, "context.json");
+            await File.WriteAllTextAsync(context, JsonSerializer.Serialize(new {
+                provider = "gitflic", project = "https://gitflic.ru/company/gui-fixture", pipeline_id = "42",
+                pipeline_number = "42", logical_job_name = "test", commit_sha = "0123456789abcdef",
+                ref_name = "develop", ref_kind = "branch", source = "push", actor = "tester",
+                pipeline_url = "https://gitflic.ru/company/gui-fixture/pipeline/42" }));
+            var handoff = Path.Combine(continuation.CiExportRoots[0], "handoff");
+            var stagedBefore = Directory.GetFiles(root, "*", SearchOption.AllDirectories)
+                .ToDictionary(path => path, File.ReadAllBytes);
+            var stagedSnapshot = new CommandBuilder(stagedCli).Create(project, documents,
+                new RunRequest(new RunSelection("local", "ci", false), new StagedOptions("v8.prepare", context, HandoffOut: handoff)),
+                environment, sensitiveValues: []);
+            var stagedResult = await new ReadinessService().CheckAsync(stagedSnapshot, CancellationToken.None);
+            Assert.True(stagedResult.CanRun, string.Join("\n", stagedResult.Diagnostics));
+            Assert.True(await stagedResult.IsCurrentAsync(stagedResult.PreparedSnapshot, CancellationToken.None));
+            Assert.False(Directory.Exists(handoff));
+            Assert.Empty(Directory.GetFileSystemEntries(continuation.ManagedStateRoots["default"]));
+            Assert.Empty(Directory.GetFileSystemEntries(continuation.DurableLockRoot));
+            Assert.Equal(stagedBefore.Keys.Order(), Directory.GetFiles(root, "*", SearchOption.AllDirectories).Order());
+            foreach (var file in stagedBefore) Assert.Equal(file.Value, await File.ReadAllBytesAsync(file.Key));
+            if (Environment.GetEnvironmentVariable("V8CI_GUI_COMPANION_REPORT") is { } report)
+                await File.WriteAllTextAsync(report, JsonSerializer.Serialize(new { executable, result.ExecutableHash, result.CanRun, result.Diagnostics, unchangedFiles = before.Count, createdRun = false, runner = "test-only 0.11.2", commands = new[] { "validate", "plan", "validate --staged" }, planOutputLines = planLines.Count,
+                    stagedCanRun = stagedResult.CanRun, stagedUnchangedFiles = stagedBefore.Count, stagedCreatedRunOrHandoff = false }));
+        });
+    }
+
+    [Fact]
+    public async Task ChangedFilesInvalidateSuccessfulReadiness()
+    {
+        await WithReadyProject(async (project, documents, root) =>
+        {
+            var calls = Path.Combine(root, "calls.jsonl");
+            var snapshot = new CommandBuilder(TestExecutable).Create(project, documents,
+                new RunRequest(new RunSelection("local", "ci", false)), new Dictionary<string, string> { ["V8CI_TEST_CALLS"] = calls });
+            var readiness = await new ReadinessService().CheckAsync(snapshot, CancellationToken.None);
+            Assert.True(readiness.CanRun, string.Join("\n", readiness.Diagnostics));
+            Assert.True(await readiness.IsCurrentAsync(snapshot, CancellationToken.None));
+            foreach (var line in await File.ReadAllLinesAsync(calls))
+            {
+                var args = JsonSerializer.Deserialize<string[]>(line)!;
+                Assert.True(args.Contains("--version") || args.Contains("--help") || args.Contains("validate"));
+                if (!args.Contains("--help")) Assert.DoesNotContain("run", args);
+            }
+            await File.AppendAllTextAsync(documents.ConfigurationPath, "# changed outside GUI\n");
+            Assert.False(await readiness.IsCurrentAsync(snapshot, CancellationToken.None));
+            var rejected = await new ReadinessService().CheckAsync(snapshot, CancellationToken.None);
+            Assert.False(rejected.CanRun);
+        });
+    }
+
+    [Fact]
+    public async Task DockerReadinessPassesPinnedIdentityAndRejectsChangedDaemon()
+    {
+        await WithReadyProject(async (project, documents, root) =>
+        {
+            documents.SetYamlValue(documents.ConfigurationPath, ["profiles", "local", "executor", "type"], "docker");
+            documents.SetYamlValue(documents.ConfigurationPath, ["profiles", "local", "executor", "image"], "registry.example/ci:latest");
+            foreach (var file in documents.Documents.Where(file => file.NeedsDiffApproval)) documents.ApproveRewrite(file.Path, file.DraftHash);
+            Assert.True((await new SaveCoordinator(Path.Combine(root, "backups")).SaveAsync(documents, new HashSet<string>(), CancellationToken.None)).Success);
+            var state = Path.Combine(root, "docker-state.json"); var calls = Path.Combine(root, "cli-calls.jsonl");
+            var imageId = "sha256:" + new string('a', 64);
+            await File.WriteAllTextAsync(state, JsonSerializer.Serialize(new { context = "desktop-linux", endpoint = "npipe:////./pipe/dockerDesktopLinuxEngine", imageId }));
+            var docker = new DockerRuntime(TestExecutable, new Dictionary<string, string> { ["V8CI_TEST_DOCKER_STATE"] = state });
+            var snapshot = new CommandBuilder(TestExecutable).Create(project, documents, new RunRequest(new RunSelection("local", "ci", false)),
+                new Dictionary<string, string> { ["V8CI_TEST_CALLS"] = calls }, sensitiveValues: []);
+            var result = await new ReadinessService(docker).CheckAsync(snapshot, CancellationToken.None);
+            Assert.True(result.CanRun, string.Join("\n", result.Diagnostics));
+            Assert.Equal(imageId, result.DockerImageId);
+            Assert.Equal("desktop-linux", result.DockerContext);
+            var validation = Assert.Single((await File.ReadAllLinesAsync(calls)).Select(line => JsonSerializer.Deserialize<string[]>(line)!), args => args.Contains("validate") && !args.Contains("--help"));
+            Assert.Contains("--expected-docker-endpoint", validation); Assert.Contains("--expected-docker-image-id", validation);
+            Assert.Contains(imageId, validation);
+            Assert.Contains(imageId, result.PreparedSnapshot.Arguments);
+            Assert.True(await result.IsCurrentAsync(result.PreparedSnapshot, CancellationToken.None));
+            await File.WriteAllTextAsync(state, JsonSerializer.Serialize(new { context = "desktop-linux", endpoint = "tcp://changed.example:2376", imageId }));
+            Assert.False(await result.IsCurrentAsync(result.PreparedSnapshot, CancellationToken.None));
+        });
+    }
+
+    [Fact]
+    public async Task ChangesDuringValidationCannotBecomeReady()
+    {
+        await WithReadyProject(async (project, documents, _) =>
+        {
+            var snapshot = new CommandBuilder(TestExecutable).Create(project, documents,
+                new RunRequest(new RunSelection("local", "ci", false)),
+                new Dictionary<string, string> { ["V8CI_TEST_MUTATE_PATH"] = documents.ConfigurationPath });
+            var result = await new ReadinessService().CheckAsync(snapshot, CancellationToken.None);
+            Assert.False(result.CanRun);
+        });
+    }
+
+    [Fact]
+    public async Task StagedPreflightDoesNotStartRun()
+    {
+        await WithReadyProject(async (project, documents, root) =>
+        {
+            var calls = Path.Combine(root, "calls.jsonl");
+            var context = Path.Combine(project.RepositoryPath, "context.json"); await File.WriteAllTextAsync(context, "{}");
+            var snapshot = new CommandBuilder(TestExecutable).Create(project, documents,
+                new RunRequest(new RunSelection("local", "ci", false), new StagedOptions("v8.cleanup", context, null, null, "handoff")),
+                new Dictionary<string, string> { ["V8CI_TEST_CALLS"] = calls });
+            var result = await new ReadinessService().CheckAsync(snapshot, CancellationToken.None);
+            Assert.True(result.CanRun, string.Join("\n", result.Diagnostics));
+            var validation = Assert.Single((await File.ReadAllLinesAsync(calls)).Select(line => JsonSerializer.Deserialize<string[]>(line)!), args => args.Contains("validate") && !args.Contains("--help"));
+            Assert.Contains("--staged", validation);
+            Assert.Contains("--pipeline", validation);
+            await File.WriteAllTextAsync(context, "{\"changed\":true}");
+            Assert.False(await result.IsCurrentAsync(snapshot, CancellationToken.None));
+        });
+    }
+
+    [Theory]
+    [InlineData("2")]
+    [InlineData("3")]
+    public async Task FailedValidationCannotEnableRun(string exit)
+    {
+        await WithReadyProject(async (project, documents, _) =>
+        {
+            var snapshot = new CommandBuilder(TestExecutable).Create(project, documents,
+                new RunRequest(new RunSelection("local", "ci", false)), new Dictionary<string, string> { ["V8CI_TEST_VALIDATE_EXIT"] = exit });
+            var result = await new ReadinessService().CheckAsync(snapshot, CancellationToken.None);
+            Assert.False(result.CanRun);
+            Assert.NotEmpty(result.Diagnostics);
+        });
+    }
+
+    private static async Task WithReadyProject(Func<ProjectIdentity, DocumentSet, string, Task> action)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "v8-ci-readiness-" + Guid.NewGuid());
+        var repository = Path.Combine(root, "project"); Directory.CreateDirectory(repository);
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(repository, "v8ci.yaml"), "version: 2\ninfobase: {type: file}\nprofiles:\n  local:\n    executor: {type: local}\npipelines: {ci: [v8.prepare, v8.cleanup]}\n");
+            await File.WriteAllTextAsync(Path.Combine(repository, "v8project.yaml"), "basePath: .\nworkPath: build\ninfobase:\n  connection: File=placeholder\n");
+            var project = ProjectCatalog.Resolve(repository);
+            var documents = await DocumentSet.LoadAsync(project, CancellationToken.None);
+            var environment = await EnvironmentWorkspace.LoadAsync(documents, Path.Combine(root, "environment"), CancellationToken.None);
+            var policy = await PolicyWorkspace.LoadAsync(documents, environment, Path.Combine(root, "policies"), CancellationToken.None);
+            policy.Review = _ => Task.FromResult(PolicyReviewChoice.Accept);
+            var saved = await new SaveCoordinator(Path.Combine(root, "backups")).SaveAsync(documents, new HashSet<string>(), CancellationToken.None);
+            Assert.True(saved.Success, string.Join("\n", saved.Diagnostics));
+            Assert.True(policy.IsTrusted); Assert.True(documents.CanExecute);
+            await action(project, documents, root);
+        }
+        finally { Directory.Delete(root, true); }
+    }
+}
