@@ -29,6 +29,15 @@ const CONFIG_SNAPSHOT_FILE: &str = "config.snapshot.json";
 const EXECUTABLE_PLAN_FILE: &str = "executable-plan.json";
 const INVOCATION_INDEX_DIR: &str = ".index";
 
+pub(crate) struct ManagedInspection {
+    pub root: PathBuf,
+    pub plan: Plan,
+    pub snapshot: CanonicalConfigSnapshot,
+    pub states: BTreeMap<StepId, StepState>,
+    pub artifacts: BTreeMap<String, ArtifactMetadata>,
+    pub docker_identity: Option<crate::executor::DockerIdentity>,
+}
+
 pub struct RunStore {
     root: PathBuf,
     dir: Dir,
@@ -415,6 +424,30 @@ impl RunStore {
         Ok(identity)
     }
 
+    pub(crate) fn inspect_managed(
+        policy: &ContinuationPolicy,
+        locator: &ManagedRunLocator,
+        expected: &RunIdentity,
+        context: &CiContext,
+    ) -> Result<ManagedInspection, RunStoreError> {
+        let (root, dir, _) = managed_state_directory(policy, locator, false)?;
+        ensure_preflight_lease_available(&root, &locator.run_id)?;
+        let (_, plan, snapshot, record) =
+            read_managed_contents(&dir, policy, locator, expected, context)?;
+        Ok(ManagedInspection {
+            root,
+            plan,
+            snapshot,
+            states: record
+                .states
+                .into_iter()
+                .map(|(id, state)| (StepId::new(id), state))
+                .collect(),
+            artifacts: record.artifacts,
+            docker_identity: record.docker_identity,
+        })
+    }
+
     pub fn open_managed(
         policy: &ContinuationPolicy,
         locator: &ManagedRunLocator,
@@ -423,52 +456,8 @@ impl RunStore {
         redactions: RedactionSet,
     ) -> Result<(Self, Plan, CanonicalConfigSnapshot), RunStoreError> {
         let (root, dir, lease) = managed_run_directory(policy, locator, false)?;
-        let persisted_context: CiContext = read_json(&dir, Path::new(CI_CONTEXT_FILE))?;
-        if &persisted_context != context
-            || context_sha256(&persisted_context)
-                .map_err(|_| RunStoreError::InvalidManagedIdentity)?
-                != expected.ci_context_sha256
-        {
-            return Err(RunStoreError::InvalidManagedIdentity);
-        }
-        let identity: RunIdentity = read_json(&dir, Path::new(IDENTITY_FILE))?;
-        let indexed: RunIdentity = read_managed_index(policy, locator)?;
-        if &identity != expected
-            || indexed != identity
-            || identity.project != context.project
-            || identity.pipeline_id != context.pipeline_id
-            || identity.commit_sha != context.commit_sha
-            || identity.runner_instance_id != policy.runner_instance_id
-            || identity.run_id != locator.run_id
-        {
-            return Err(RunStoreError::InvalidManagedIdentity);
-        }
-        let executable_file = dir
-            .open(EXECUTABLE_PLAN_FILE)
-            .map_err(|source| io_error("open executable plan", EXECUTABLE_PLAN_FILE, source))?;
-        let mut executable_bytes = Vec::new();
-        executable_file
-            .take(ExecutablePlanSnapshotV1::MAX_BYTES_FOR_STORE + 1)
-            .read_to_end(&mut executable_bytes)
-            .map_err(|source| io_error("read executable plan", EXECUTABLE_PLAN_FILE, source))?;
-        let executable = ExecutablePlanSnapshotV1::decode_strict(&executable_bytes)
-            .map_err(|_| RunStoreError::InvalidManagedIdentity)?;
-        let semantic_bytes = serde_json::to_vec(&executable)?;
-        if format!("{:x}", Sha256::digest(semantic_bytes)) != identity.plan_sha256 {
-            return Err(RunStoreError::InvalidManagedIdentity);
-        }
-        let plan = executable
-            .into_plan()
-            .map_err(|_| RunStoreError::InvalidManagedIdentity)?;
-        let public_plan: serde_json::Value = read_json(&dir, Path::new(PLAN_FILE))?;
-        if public_plan != serde_json::to_value(&plan)? {
-            return Err(RunStoreError::InvalidManagedIdentity);
-        }
-        let config: CanonicalConfigSnapshot = read_json(&dir, Path::new(CONFIG_SNAPSHOT_FILE))?;
-        if config.fingerprint() != identity.config_fingerprint {
-            return Err(RunStoreError::InvalidManagedIdentity);
-        }
-        let record: RunRecord = read_json(&dir, Path::new(RUN_FILE))?;
+        let (identity, plan, config, record) =
+            read_managed_contents(&dir, policy, locator, expected, context)?;
         let provisional = ProvisionalInvocationIdentity {
             project: identity.project.clone(),
             pipeline_id: identity.pipeline_id.clone(),
@@ -504,6 +493,24 @@ impl RunStore {
         ))
     }
 
+    pub(crate) fn inspect_provisional_cleanup(
+        policy: &ContinuationPolicy,
+        locator: &ManagedRunLocator,
+        expected: &ProvisionalInvocationIdentity,
+        context: &CiContext,
+    ) -> Result<(), RunStoreError> {
+        let (root, dir, _) = managed_state_directory(policy, locator, false)?;
+        ensure_preflight_lease_available(&root, &locator.run_id)?;
+        let (_, record) = read_provisional_contents(&dir, policy, locator, expected, context)?;
+        if !matches!(
+            record.lifecycle,
+            RunLifecycle::Running | RunLifecycle::CleanupPending
+        ) {
+            return Err(RunStoreError::InvalidManagedIdentity);
+        }
+        Ok(())
+    }
+
     pub fn open_provisional(
         policy: &ContinuationPolicy,
         locator: &ManagedRunLocator,
@@ -515,21 +522,8 @@ impl RunStore {
             return Err(RunStoreError::InvalidManagedIdentity);
         }
         let (root, dir, lease) = managed_run_directory(policy, locator, false)?;
-        let persisted_context: CiContext = read_json(&dir, Path::new(CI_CONTEXT_FILE))?;
-        let identity: ProvisionalInvocationIdentity = read_json(&dir, Path::new(IDENTITY_FILE))?;
-        let indexed: ProvisionalInvocationIdentity = read_managed_index(policy, locator)?;
-        if &persisted_context != context
-            || &identity != expected
-            || indexed != identity
-            || identity.project != context.project
-            || identity.pipeline_id != context.pipeline_id
-            || identity.commit_sha != context.commit_sha
-            || identity.runner_instance_id != policy.runner_instance_id
-            || identity.run_id != locator.run_id
-        {
-            return Err(RunStoreError::InvalidManagedIdentity);
-        }
-        let record: RunRecord = read_json(&dir, Path::new(RUN_FILE))?;
+        let (identity, record) =
+            read_provisional_contents(&dir, policy, locator, expected, context)?;
         Ok(Self {
             root,
             dir,
@@ -3010,6 +3004,98 @@ pub struct RunLease {
 
 impl RunLease {
     #[cfg(not(windows))]
+    pub(crate) fn is_available(runs_path: &Path, run_id: &str) -> Result<bool, RunStoreError> {
+        let runs = Dir::open_ambient_dir(runs_path, ambient_authority())
+            .map_err(|error| io_error("pin preflight lease root", runs_path, error))?;
+        let leases = match runs.open_dir_nofollow(LEASES_DIR) {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+            Err(error) => return Err(io_error("open preflight leases", runs_path, error)),
+        };
+        let path = format!("{run_id}.lock");
+        let mut options = CapOpenOptions::new();
+        options.read(true).follow(FollowSymlinks::No);
+        let file = match leases.open_with(&path, &options) {
+            Ok(file) => file.into_std(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+            Err(error) => return Err(io_error("read preflight lease", path, error)),
+        };
+        match fs2::FileExt::try_lock_exclusive(&file) {
+            Ok(()) => {
+                fs2::FileExt::unlock(&file)
+                    .map_err(|error| io_error("release preflight lease check", path, error))?;
+                Ok(true)
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(false),
+            Err(error) => Err(io_error("check preflight lease", path, error)),
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn is_available(runs_path: &Path, run_id: &str) -> Result<bool, RunStoreError> {
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::io::{FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::Foundation::{
+            ERROR_FILE_NOT_FOUND, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        };
+        use windows_sys::Win32::System::Threading::{
+            MUTEX_MODIFY_STATE, OpenMutexW, ReleaseMutex, SYNCHRONIZATION_SYNCHRONIZE,
+            WaitForSingleObject,
+        };
+        let identity = windows_run_lease_identity(runs_path, run_id);
+        if windows_held_leases()
+            .lock()
+            .map_err(|_| {
+                io_error(
+                    "check run lease registry",
+                    run_id,
+                    io::Error::other("lease registry poisoned"),
+                )
+            })?
+            .contains(&identity)
+        {
+            return Ok(false);
+        }
+        let name = std::ffi::OsString::from(format!("Local\\v8-ci-{identity}"))
+            .encode_wide()
+            .chain([0])
+            .collect::<Vec<_>>();
+        let handle = unsafe {
+            OpenMutexW(
+                SYNCHRONIZATION_SYNCHRONIZE | MUTEX_MODIFY_STATE,
+                0,
+                name.as_ptr(),
+            )
+        };
+        if handle.is_null() {
+            let error = io::Error::last_os_error();
+            return if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) {
+                Ok(true)
+            } else {
+                Err(io_error("open existing run lease", run_id, error))
+            };
+        }
+        let _handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+        match unsafe { WaitForSingleObject(handle, 0) } {
+            WAIT_OBJECT_0 | WAIT_ABANDONED => {
+                if unsafe { ReleaseMutex(handle) } == 0 {
+                    return Err(io_error(
+                        "release preflight lease check",
+                        run_id,
+                        io::Error::last_os_error(),
+                    ));
+                }
+                Ok(true)
+            }
+            WAIT_TIMEOUT => Ok(false),
+            _ => Err(io_error(
+                "check existing run lease",
+                run_id,
+                io::Error::last_os_error(),
+            )),
+        }
+    }
+    #[cfg(not(windows))]
     fn acquire(
         leases: &Dir,
         _runs_path: &Path,
@@ -3041,15 +3127,7 @@ impl RunLease {
         use windows_sys::Win32::Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT};
         use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
 
-        let mut hasher = Sha256::new();
-        hasher.update(runs_path.to_string_lossy().to_lowercase().as_bytes());
-        hasher.update([0]);
-        hasher.update(run_id.as_bytes());
-        let identity: String = hasher
-            .finalize()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        let identity = windows_run_lease_identity(runs_path, run_id);
         {
             let mut held = windows_held_leases().lock().map_err(|_| {
                 io_error(
@@ -3092,6 +3170,15 @@ impl RunLease {
             }
         }
     }
+}
+
+#[cfg(windows)]
+fn windows_run_lease_identity(runs_path: &Path, run_id: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(runs_path.to_string_lossy().to_lowercase().as_bytes());
+    hasher.update([0]);
+    hasher.update(run_id.as_bytes());
+    format!("{:x}", hasher.finalize())
 }
 
 #[cfg(windows)]
@@ -3601,11 +3688,104 @@ fn merge_exit(first: AppExitCode, second: AppExitCode) -> AppExitCode {
     }
 }
 
-fn managed_run_directory(
+fn ensure_preflight_lease_available(root: &Path, run_id: &str) -> Result<(), RunStoreError> {
+    let pipeline = root.parent().ok_or(RunStoreError::InvalidManagedIdentity)?;
+    if !RunLease::is_available(pipeline, run_id)? {
+        return Err(RunStoreError::LeaseBusy {
+            run_id: run_id.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn read_provisional_contents(
+    dir: &Dir,
+    policy: &ContinuationPolicy,
+    locator: &ManagedRunLocator,
+    expected: &ProvisionalInvocationIdentity,
+    context: &CiContext,
+) -> Result<(ProvisionalInvocationIdentity, RunRecord), RunStoreError> {
+    if expected.config_fingerprint.is_some() || expected.plan_sha256.is_some() {
+        return Err(RunStoreError::InvalidManagedIdentity);
+    }
+    let persisted_context: CiContext = read_json(dir, Path::new(CI_CONTEXT_FILE))?;
+    let identity: ProvisionalInvocationIdentity = read_json(dir, Path::new(IDENTITY_FILE))?;
+    let indexed: ProvisionalInvocationIdentity = read_managed_index(policy, locator)?;
+    if &persisted_context != context
+        || &identity != expected
+        || indexed != identity
+        || identity.project != context.project
+        || identity.pipeline_id != context.pipeline_id
+        || identity.commit_sha != context.commit_sha
+        || identity.runner_instance_id != policy.runner_instance_id
+        || identity.run_id != locator.run_id
+    {
+        return Err(RunStoreError::InvalidManagedIdentity);
+    }
+    let record: RunRecord = read_json(dir, Path::new(RUN_FILE))?;
+    Ok((identity, record))
+}
+
+fn read_managed_contents(
+    dir: &Dir,
+    policy: &ContinuationPolicy,
+    locator: &ManagedRunLocator,
+    expected: &RunIdentity,
+    context: &CiContext,
+) -> Result<(RunIdentity, Plan, CanonicalConfigSnapshot, RunRecord), RunStoreError> {
+    let persisted_context: CiContext = read_json(dir, Path::new(CI_CONTEXT_FILE))?;
+    if &persisted_context != context
+        || context_sha256(&persisted_context).map_err(|_| RunStoreError::InvalidManagedIdentity)?
+            != expected.ci_context_sha256
+    {
+        return Err(RunStoreError::InvalidManagedIdentity);
+    }
+    let identity: RunIdentity = read_json(dir, Path::new(IDENTITY_FILE))?;
+    let indexed: RunIdentity = read_managed_index(policy, locator)?;
+    if &identity != expected
+        || indexed != identity
+        || identity.project != context.project
+        || identity.pipeline_id != context.pipeline_id
+        || identity.commit_sha != context.commit_sha
+        || identity.runner_instance_id != policy.runner_instance_id
+        || identity.run_id != locator.run_id
+    {
+        return Err(RunStoreError::InvalidManagedIdentity);
+    }
+    let executable_file = dir
+        .open(EXECUTABLE_PLAN_FILE)
+        .map_err(|source| io_error("open executable plan", EXECUTABLE_PLAN_FILE, source))?;
+    let mut executable_bytes = Vec::new();
+    executable_file
+        .take(ExecutablePlanSnapshotV1::MAX_BYTES_FOR_STORE + 1)
+        .read_to_end(&mut executable_bytes)
+        .map_err(|source| io_error("read executable plan", EXECUTABLE_PLAN_FILE, source))?;
+    let executable = ExecutablePlanSnapshotV1::decode_strict(&executable_bytes)
+        .map_err(|_| RunStoreError::InvalidManagedIdentity)?;
+    let semantic_bytes = serde_json::to_vec(&executable)?;
+    if format!("{:x}", Sha256::digest(semantic_bytes)) != identity.plan_sha256 {
+        return Err(RunStoreError::InvalidManagedIdentity);
+    }
+    let plan = executable
+        .into_plan()
+        .map_err(|_| RunStoreError::InvalidManagedIdentity)?;
+    let public_plan: serde_json::Value = read_json(dir, Path::new(PLAN_FILE))?;
+    if public_plan != serde_json::to_value(&plan)? {
+        return Err(RunStoreError::InvalidManagedIdentity);
+    }
+    let config: CanonicalConfigSnapshot = read_json(dir, Path::new(CONFIG_SNAPSHOT_FILE))?;
+    if config.fingerprint() != identity.config_fingerprint {
+        return Err(RunStoreError::InvalidManagedIdentity);
+    }
+    let record: RunRecord = read_json(dir, Path::new(RUN_FILE))?;
+    Ok((identity, plan, config, record))
+}
+
+fn managed_state_directory(
     policy: &ContinuationPolicy,
     locator: &ManagedRunLocator,
     create: bool,
-) -> Result<(PathBuf, Dir, RunLease), RunStoreError> {
+) -> Result<(PathBuf, Dir, Dir), RunStoreError> {
     policy
         .validate()
         .map_err(|_| RunStoreError::InvalidManagedIdentity)?;
@@ -3645,13 +3825,23 @@ fn managed_run_directory(
     let run = pipeline
         .open_dir_nofollow(&locator.run_id)
         .map_err(|source| io_error("pin managed run directory", &locator.run_id, source))?;
-    let leases = open_leases(&pipeline, &pipeline_path)?;
-    let lease = RunLease::acquire(&leases, &pipeline_path, &locator.run_id)?.ok_or_else(|| {
+    Ok((pipeline_path.join(&locator.run_id), run, pipeline))
+}
+
+fn managed_run_directory(
+    policy: &ContinuationPolicy,
+    locator: &ManagedRunLocator,
+    create: bool,
+) -> Result<(PathBuf, Dir, RunLease), RunStoreError> {
+    let (root, run, pipeline) = managed_state_directory(policy, locator, create)?;
+    let pipeline_path = root.parent().ok_or(RunStoreError::InvalidManagedIdentity)?;
+    let leases = open_leases(&pipeline, pipeline_path)?;
+    let lease = RunLease::acquire(&leases, pipeline_path, &locator.run_id)?.ok_or_else(|| {
         RunStoreError::LeaseBusy {
             run_id: locator.run_id.clone(),
         }
     })?;
-    Ok((pipeline_path.join(&locator.run_id), run, lease))
+    Ok((root, run, lease))
 }
 
 fn write_managed_index_for_binding(
@@ -4812,6 +5002,52 @@ fn windows_mark_delete(file: &File) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn preflight_lease_probe_does_not_create_a_lease_or_claim_an_active_run() {
+        let temp = tempfile::tempdir().unwrap();
+        let store =
+            super::RunStore::create(temp.path(), crate::config::RedactionSet::default()).unwrap();
+        let runs = store.root().parent().unwrap().to_owned();
+        let id = store
+            .root()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(!super::RunLease::is_available(&runs, &id).unwrap());
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "run_store::tests::preflight_lease_child_helper",
+                "--nocapture",
+            ])
+            .env("V8_CI_PREFLIGHT_LEASE_ROOT", &runs)
+            .env("V8_CI_PREFLIGHT_LEASE_ID", &id)
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "{}",
+            String::from_utf8_lossy(&child.stdout)
+        );
+        let before = std::fs::read_dir(runs.join(".leases")).unwrap().count();
+        assert!(super::RunLease::is_available(&runs, "nonexistent-preflight-run").unwrap());
+        assert_eq!(
+            std::fs::read_dir(runs.join(".leases")).unwrap().count(),
+            before
+        );
+        drop(store);
+        assert!(super::RunLease::is_available(&runs, &id).unwrap());
+    }
+    #[test]
+    fn preflight_lease_child_helper() {
+        let Ok(root) = std::env::var("V8_CI_PREFLIGHT_LEASE_ROOT") else {
+            return;
+        };
+        let id = std::env::var("V8_CI_PREFLIGHT_LEASE_ID").unwrap();
+        assert!(!super::RunLease::is_available(std::path::Path::new(&root), &id).unwrap());
+    }
     use super::*;
     #[cfg(windows)]
     use std::time::Duration;

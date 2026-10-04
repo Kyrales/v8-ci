@@ -70,3 +70,27 @@ Inspect and cleanup requests do not receive container secrets.
 Manual cleanup of an unfinished run returns its established terminal status
 130 (cancelled). Resource release is recorded in `run.json`; this status is
 separate from a cancellation of the cleanup process itself.
+
+## Readonly staged validation
+
+`validate --staged --through STEP` accepts `--profile`, `--pipeline`,
+`--context FILE` or `--ci-context JSON`, `--handoff-in DIRECTORY`,
+`--handoff-out DIRECTORY` and the Docker expectations above. Exactly one CI
+context source is required. The continuation policy and its configured roots
+must already exist; validation does not create them.
+
+Without handoff input, an output directory selects initial segment validation.
+Without input or output, `--through v8.cleanup` selects the exact indexed
+cleanup candidate for that CI context. Other segments require an output.
+With input, validation checks the authoritative indexed plan, snapshot,
+outcomes, artifacts, generation and available run lease. Active or stale runs
+are refused. Pending export recovery accepts an already written handoff only
+when its generation, nonce and frontier match the durable pending export.
+
+Validation does not allocate a run UUID/store, write configuration/effective
+runner files, claim a generation, reserve resources, export handoffs or create
+containers/databases. Initial/continuation executor checks use only local
+version probes or Docker context/image inspection. Indexed Docker cleanup
+checks its saved endpoint without requiring the image. Pending export recovery
+does not require a runner or Docker executable because it executes no stages.
+In GUI mode validation emits only `invocation-finished`, without a run ID.
