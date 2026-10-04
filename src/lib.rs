@@ -6,6 +6,7 @@ pub mod continuation;
 pub mod diagnostics;
 pub mod domain;
 pub mod executor;
+pub mod gui_protocol;
 pub mod infobase;
 pub mod integrations;
 pub mod metrics;
@@ -71,9 +72,48 @@ pub async fn run_cli_with_cancellation(
     cli: Cli,
     cancellation: tokio_util::sync::CancellationToken,
 ) -> Result<AppExitCode, AppError> {
+    let events = cli.gui_events;
+    gui_protocol::invocation(events, async move {
+        if cli.gui_control
+            && matches!(
+                cli.command,
+                Command::Validate { .. }
+                    | Command::Run { .. }
+                    | Command::Continue { .. }
+                    | Command::Cleanup { .. }
+            )
+        {
+            gui_protocol::spawn_stdin_control(cancellation.clone())
+                .map_err(|_| AppError::Unavailable("cannot start GUI control channel".into()))?;
+        }
+        // Keep the large composition future on the heap: the event scope
+        // must not multiply its stack footprint on Windows' small main stack.
+        Box::pin(run_cli_inner(cli, cancellation)).await
+    })
+    .await
+}
+
+fn executor_bootstrap_error(error: executor::ExecutorError) -> AppError {
+    match error {
+        executor::ExecutorError::Process(ProcessError::Cancelled) => {
+            AppError::Cancelled("executor preparation cancellation requested".into())
+        }
+        other => AppError::Unavailable(other.to_string()),
+    }
+}
+
+async fn run_cli_inner(
+    cli: Cli,
+    cancellation: tokio_util::sync::CancellationToken,
+) -> Result<AppExitCode, AppError> {
+    if cancellation.is_cancelled() {
+        return Err(AppError::Cancelled(
+            "invocation cancellation requested".into(),
+        ));
+    }
     let policy = load_policy(cli.policy.as_deref())?;
     if let Command::Cleanup { run_id, root_id } = &cli.command {
-        return cleanup_managed_run(&policy, run_id, root_id.as_deref()).await;
+        return cleanup_managed_run(&policy, run_id, root_id.as_deref(), cancellation).await;
     }
     if let Command::Clean {
         older_than,
@@ -162,11 +202,13 @@ pub async fn run_cli_with_cancellation(
             let pipeline = resolve_pipeline(&config, Some(pipeline))?;
             let plan = Planner::build(&config, &pipeline)
                 .map_err(|error| AppError::Config(error.to_string()))?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&plan)
-                    .map_err(|error| AppError::Unavailable(error.to_string()))?
-            );
+            let json = serde_json::to_string_pretty(&plan)
+                .map_err(|error| AppError::Unavailable(error.to_string()))?;
+            if gui_protocol::events_enabled() {
+                eprintln!("{json}");
+            } else {
+                println!("{json}");
+            }
             Ok(AppExitCode::Success)
         }
         Command::Validate { pipeline, .. } => {
@@ -202,7 +244,7 @@ pub async fn run_cli_with_cancellation(
                 cancellation.clone(),
             )
             .await
-            .map_err(|error| AppError::Unavailable(error.to_string()))?;
+            .map_err(executor_bootstrap_error)?;
             eprintln!(
                 "[v8-ci] [INFO] Validation: runtime checks started; v8-runner version {}",
                 context.identity().version
@@ -536,6 +578,11 @@ async fn run_initial_segment_from_cli(
     handoff_out: &std::path::Path,
     cancellation: tokio_util::sync::CancellationToken,
 ) -> Result<AppExitCode, AppError> {
+    if cancellation.is_cancelled() {
+        return Err(AppError::Cancelled(
+            "invocation cancellation requested".into(),
+        ));
+    }
     let executable = std::env::current_exe().map_err(|error| {
         AppError::Unavailable(format!("cannot resolve current binary: {error}"))
     })?;
@@ -547,6 +594,8 @@ async fn run_initial_segment_from_cli(
         config::RedactionSet::default(),
     )
     .map_err(|error| AppError::Unavailable(error.to_string()))?;
+    gui_protocol::notify_run_started(store.root())
+        .map_err(|error| AppError::Unavailable(error.to_string()))?;
     let raw = match load_config(config_path, &ManagedCiEnv::new(ci_context.clone())) {
         Ok(raw) => raw,
         Err(error) => {
@@ -694,7 +743,7 @@ async fn execute_managed_prefix(
         cancellation.clone(),
     )
     .await
-    .map_err(|error| AppError::Unavailable(error.to_string()))?;
+    .map_err(executor_bootstrap_error)?;
     store
         .write_runner_identity(executor_context.identity())
         .map_err(|error| AppError::Unavailable(error.to_string()))?;
@@ -754,6 +803,8 @@ async fn continue_pipeline(
                 config::RedactionSet::default(),
             )
             .map_err(|error| AppError::Unavailable(error.to_string()))?;
+            gui_protocol::notify_run_started(store.root())
+                .map_err(|error| AppError::Unavailable(error.to_string()))?;
             let cleanup = store
                 .cleanup_infobases()
                 .map_err(|error| AppError::Unavailable(error.to_string()))?;
@@ -786,6 +837,8 @@ async fn continue_pipeline(
             config::RedactionSet::default(),
         )
         .map_err(|error| AppError::Unavailable(error.to_string()))?;
+        gui_protocol::notify_run_started(store.root())
+            .map_err(|error| AppError::Unavailable(error.to_string()))?;
         reconcile_cleanup_external_state(
             &mut store,
             &snapshot,
@@ -867,6 +920,8 @@ async fn continue_pipeline(
         config::RedactionSet::default(),
     )
     .map_err(|error| AppError::Unavailable(error.to_string()))?;
+    gui_protocol::notify_run_started(store.root())
+        .map_err(|error| AppError::Unavailable(error.to_string()))?;
     let generations = continuation::GenerationStore::open(store.root())
         .map_err(|error| AppError::Unavailable(error.to_string()))?;
     let imported =
@@ -1193,6 +1248,7 @@ async fn cleanup_managed_run(
     policy: &HostPolicy,
     run_id: &str,
     root_id: Option<&str>,
+    cancellation: tokio_util::sync::CancellationToken,
 ) -> Result<AppExitCode, AppError> {
     let progress = ProgressReporter::stderr(config::RedactionSet::default());
     progress.emit(
@@ -1210,14 +1266,19 @@ async fn cleanup_managed_run(
         config::RedactionSet::default(),
     )
     .map_err(|error| AppError::Unavailable(error.to_string()))?;
+    gui_protocol::notify_run_started(store.root())
+        .map_err(|error| AppError::Unavailable(error.to_string()))?;
     reconcile_cleanup_external_state(
         &mut store,
         &snapshot,
         policy,
         &context,
-        tokio_util::sync::CancellationToken::new(),
+        cancellation.clone(),
     )
     .await?;
+    if cancellation.is_cancelled() {
+        return Err(AppError::Cancelled("cleanup cancellation requested".into()));
+    }
     progress.emit(ProgressLevel::Info, "Cleanup: external state reconciled");
     let result = store
         .cleanup_abandoned_run()
@@ -1373,7 +1434,7 @@ async fn reconcile_cleanup_external_state(
         cancellation,
     )
     .await
-    .map_err(|error| AppError::Unavailable(error.to_string()))?;
+    .map_err(executor_bootstrap_error)?;
     let mut pipeline = composition::PipelineStepExecutor::new(&config, &executor, run_id)
         .map_err(|error| AppError::Unavailable(error.to_string()))?;
     pipeline
@@ -1389,11 +1450,18 @@ async fn run_pipeline(
     keep_failed_infobase: bool,
     cancellation: tokio_util::sync::CancellationToken,
 ) -> Result<AppExitCode, AppError> {
+    if cancellation.is_cancelled() {
+        return Err(AppError::Cancelled(
+            "invocation cancellation requested".into(),
+        ));
+    }
     let build_root = config_path
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."))
         .join("build");
     let mut store = RunStore::create(&build_root, config.redactions.clone())
+        .map_err(|error| AppError::Unavailable(error.to_string()))?;
+    gui_protocol::notify_run_started(store.root())
         .map_err(|error| AppError::Unavailable(error.to_string()))?;
     let run_id = store
         .root()
@@ -1552,7 +1620,9 @@ async fn run_pipeline(
             format_duration(started.elapsed())
         ),
     );
-    if let Ok(exit) = &completed {
+    if let Ok(exit) = &completed
+        && !gui_protocol::events_enabled()
+    {
         println!("{}", serde_json::json!({ "run_id": run_id, "exit": exit }));
     }
     completed
@@ -1604,6 +1674,16 @@ fn write_summary(store: &RunStore, summary: &scheduler::RunSummary) -> std::io::
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn executor_bootstrap_cancellation_keeps_cancelled_exit() {
+        let error = super::executor_bootstrap_error(super::executor::ExecutorError::Process(
+            super::ProcessError::Cancelled,
+        ));
+        assert_eq!(error.exit_code(), super::AppExitCode::Cancelled);
+        let error =
+            super::executor_bootstrap_error(super::executor::ExecutorError::InvalidImageIdentity);
+        assert_eq!(error.exit_code(), super::AppExitCode::Infra);
+    }
     use super::*;
 
     #[test]

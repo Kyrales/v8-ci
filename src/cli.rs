@@ -8,6 +8,12 @@ pub struct Cli {
     pub config: PathBuf,
     #[arg(long, env = "V8_CI_POLICY")]
     pub policy: Option<PathBuf>,
+    /// Emit protocol 1 JSON Lines on stdout; diagnostics remain on stderr.
+    #[arg(long, global = true)]
+    pub gui_events: bool,
+    /// Read process-scoped protocol 1 cancellation commands from stdin.
+    #[arg(long, global = true)]
+    pub gui_control: bool,
     #[command(subcommand)]
     pub command: Command,
 }

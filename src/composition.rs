@@ -585,7 +585,11 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             ..
         })) = execution.publication.as_ref()
         {
-            println!("Report publication: published; project={project_id}; url={report_url}");
+            if crate::gui_protocol::events_enabled() {
+                eprintln!("Report publication: published; project={project_id}; url={report_url}");
+            } else {
+                println!("Report publication: published; project={project_id}; url={report_url}");
+            }
         }
         finish_publication(store, "report.publish", &execution, &self.config.redactions)
     }
