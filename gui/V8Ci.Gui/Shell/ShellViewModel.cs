@@ -38,7 +38,10 @@ public sealed class ShellViewModel : INotifyPropertyChanged
     public bool IsBusy { get => isBusy; private set { isBusy = value; Changed(); Changed(nameof(CanSave)); Changed(nameof(CanReviewSave)); Changed(nameof(CanRestore)); } }
     public DocumentSet? Documents { get; private set; }
     public EnvironmentWorkspace? EnvironmentSettings { get; private set; }
+    public PolicyWorkspace? PolicySettings => Documents?.HostPolicy;
     private readonly string? environmentRoot;
+    private readonly string? policyRoot;
+    public Func<PolicyDraft, Task<PolicyReviewChoice>> ReviewPolicy { get; set; } = _ => Task.FromResult(PolicyReviewChoice.SaveUntrusted);
     public Func<IReadOnlyList<string>, Task<bool>> ConfirmPlaintext { get; set; } = _ => Task.FromResult(false);
     private ConfigurationDocument? selectedDocument;
     public ConfigurationDocument? SelectedDocument { get => selectedDocument; set { selectedDocument = value; Changed(); } }
@@ -50,9 +53,10 @@ public sealed class ShellViewModel : INotifyPropertyChanged
     public bool CanSave => !IsBusy && Documents?.CanSave == true;
     public Func<DocumentSet, CancellationToken, Task<DirtySwitchChoice>> ResolveDirty { get; set; } = (_, _) => Task.FromResult(DirtySwitchChoice.Cancel);
     public Func<IReadOnlySet<string>> LockedPaths { get; set; } = () => new HashSet<string>();
-    public ShellViewModel(SaveCoordinator? saver = null, string? environmentRoot = null)
+    public ShellViewModel(SaveCoordinator? saver = null, string? environmentRoot = null, string? policyRoot = null)
     {
         this.environmentRoot = environmentRoot;
+        this.policyRoot = policyRoot ?? (environmentRoot is null ? null : Path.Combine(environmentRoot, "policies"));
         this.saver = saver ?? new SaveCoordinator();
         ActiveBuilds.CollectionChanged += (_, _) => { Changed(nameof(VisibleBuilds)); Changed(nameof(ActiveBuildCount)); Changed(nameof(AllBuildsLabel)); };
     }
@@ -84,11 +88,14 @@ public sealed class ShellViewModel : INotifyPropertyChanged
         }
         var loaded = await DocumentSet.LoadAsync(project, ct);
         var environment = await EnvironmentWorkspace.LoadAsync(loaded, environmentRoot, ct);
+        var policy = await PolicyWorkspace.LoadAsync(loaded, environment, policyRoot, ct);
+        policy.Review = draft => ReviewPolicy(draft);
         if (selectedProject is { } previous)
             navigation[previous.Id] = new(SelectedSection, SelectedOperationId);
         if (Documents is not null) Documents.Changed -= DocumentsChanged;
         Documents = loaded;
         EnvironmentSettings = environment; Changed(nameof(EnvironmentSettings));
+        Changed(nameof(PolicySettings));
         SelectedDocument = loaded.Get(loaded.ConfigurationPath);
         Documents.Changed += DocumentsChanged;
         selectedProject = project;
@@ -102,7 +109,7 @@ public sealed class ShellViewModel : INotifyPropertyChanged
         DocumentsChanged(this, EventArgs.Empty);
         return true;
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Text.DecoderFallbackException or System.Security.Cryptography.CryptographicException)
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Text.DecoderFallbackException or System.Security.Cryptography.CryptographicException or System.Text.Json.JsonException or InvalidOperationException)
         { Error = "Не удалось прочитать настройки проекта."; return false; }
         finally { IsBusy = false; }
     }
@@ -138,16 +145,19 @@ public sealed class ShellViewModel : INotifyPropertyChanged
         {
             var loaded = await DocumentSet.LoadAsync(Documents.Project, Documents.ConfigurationPath, ct);
             var environment = await EnvironmentWorkspace.LoadAsync(loaded, environmentRoot, ct);
+            var policy = await PolicyWorkspace.LoadAsync(loaded, environment, policyRoot, ct);
+            policy.Review = draft => ReviewPolicy(draft);
             Documents.Changed -= DocumentsChanged;
             Documents = loaded;
             EnvironmentSettings = environment; Changed(nameof(EnvironmentSettings));
+            Changed(nameof(PolicySettings));
             Documents.Changed += DocumentsChanged;
             SelectedDocument = loaded.Get(loaded.ConfigurationPath);
             DocumentsChanged(this, EventArgs.Empty);
             Error = null;
             return true;
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Text.DecoderFallbackException or System.Security.Cryptography.CryptographicException)
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Text.DecoderFallbackException or System.Security.Cryptography.CryptographicException or System.Text.Json.JsonException or InvalidOperationException)
         { Error = "Не удалось перечитать настройки проекта."; return false; }
         finally { IsBusy = false; }
     }

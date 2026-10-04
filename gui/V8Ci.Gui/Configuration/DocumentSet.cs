@@ -43,7 +43,8 @@ public sealed class DocumentSet
     public string ConfigurationRoot { get; }
     public string ConfigurationPath { get; }
     public IReadOnlyCollection<ConfigurationDocument> Documents => new ReadOnlyCollection<ConfigurationDocument>(documents.Values.ToArray());
-    public IReadOnlyCollection<ConfigurationDocument> SourceDocuments => Documents.Where(document => !document.IsEnvironment).ToArray();
+    public IReadOnlyCollection<ConfigurationDocument> SourceDocuments => Documents.Where(document => !document.IsEnvironment && document.Role is not (DocumentRole.HostPolicy or DocumentRole.PolicyPreferences)).ToArray();
+    public Security.PolicyWorkspace? HostPolicy { get; internal set; }
     public bool HasUnresolvedWrites { get; internal set; }
     internal RecoveryPackage? Recovery { get; set; }
     internal string? RecoveryPath { get; set; }
@@ -52,7 +53,7 @@ public sealed class DocumentSet
     public IReadOnlyList<string> ReferenceDiagnostics { get; private set; } = [];
     public bool IsDirty => HasUnresolvedWrites || documents.Values.Any(d => d.IsDirty);
     public bool CanExecute => !IsDirty && ReferenceDiagnostics.Count == 0 &&
-        documents.Values.All(d => d.CanSave && !d.HasExternalChange && (d.OriginalBytes is not null || d.Role is DocumentRole.Dockerfile or DocumentRole.ProtectedEnvironment)) &&
+        documents.Values.All(d => d.CanSave && !d.HasExternalChange && (d.OriginalBytes is not null || d.Role is DocumentRole.Dockerfile or DocumentRole.ProtectedEnvironment or DocumentRole.HostPolicy or DocumentRole.PolicyPreferences)) &&
         Get(ConfigurationPath).SchemaVersion == 2;
     public bool CanSave => documents.Values.Any(d => d.IsDirty) && documents.Values.All(d => !d.IsDirty || d.CanSave);
     public event EventHandler? Changed;

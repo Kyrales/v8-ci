@@ -8,7 +8,7 @@ using YamlDotNet.RepresentationModel;
 
 namespace V8Ci.Gui.Configuration;
 
-public enum DocumentRole { Orchestrator, Runner, RunnerLocal, TestSettings, HostPolicy, Dockerfile, Environment, ProtectedEnvironment }
+public enum DocumentRole { Orchestrator, Runner, RunnerLocal, TestSettings, HostPolicy, Dockerfile, Environment, ProtectedEnvironment, PolicyPreferences }
 public sealed record DocumentDiagnostic(string Message, int? Line = null, int? Column = null)
 {
     public string DisplayMessage => Line is { } line ? $"{Message} Строка {line}, позиция {Column ?? 1}." : Message;
@@ -91,6 +91,7 @@ public sealed class ConfigurationDocument : INotifyPropertyChanged
                 return;
             }
             if (Role == DocumentRole.ProtectedEnvironment && Draft.Length == 0) return;
+            if (Role == DocumentRole.PolicyPreferences && Draft.Length == 0) return;
             if (Role == DocumentRole.ProtectedEnvironment || System.IO.Path.GetExtension(Path).Equals(".json", StringComparison.OrdinalIgnoreCase))
             {
                 using var json = JsonDocument.Parse(Draft);
@@ -134,10 +135,11 @@ public sealed class ConfigurationDocument : INotifyPropertyChanged
         approvedHash = expectedHash; Notify();
     }
     private byte[] ProtectedEntropy() => SHA256.HashData(Encoding.UTF8.GetBytes(Path.ToUpperInvariant()));
-    internal byte[] EncodeDraft()
+    internal byte[] EncodeDraft() => EncodeText(Draft);
+    internal byte[] EncodeText(string text)
     {
-        if (Role != DocumentRole.ProtectedEnvironment) return [.. preamble, .. encoding.GetBytes(Draft)];
-        var plaintext = Encoding.UTF8.GetBytes(Draft);
+        if (Role != DocumentRole.ProtectedEnvironment) return [.. preamble, .. encoding.GetBytes(text)];
+        var plaintext = Encoding.UTF8.GetBytes(text);
         try { return ProtectedData.Protect(plaintext, ProtectedEntropy(), DataProtectionScope.CurrentUser); }
         finally { CryptographicOperations.ZeroMemory(plaintext); }
     }

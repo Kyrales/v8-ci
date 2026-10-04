@@ -8,6 +8,7 @@ using Microsoft.Win32;
 using V8Ci.Gui.Projects;
 using V8Ci.Gui.Configuration;
 using V8Ci.Gui.Views;
+using V8Ci.Gui.Security;
 
 namespace V8Ci.Gui.Shell;
 
@@ -30,6 +31,7 @@ public partial class MainWindow : Window
         Model.ConfirmPlaintext = paths => Task.FromResult(MessageBox.Show(OwnedWindows.OfType<Window>().FirstOrDefault(window => window.IsActive) ?? this,
             "Значения, включая пароли, будут сохранены открытым текстом:\n\n" + string.Join("\n", paths),
             "Сохранение env-файла", MessageBoxButton.OKCancel, MessageBoxImage.Warning) == MessageBoxResult.OK);
+        Model.ReviewPolicy = draft => Dispatcher.InvokeAsync(() => ChoosePolicyAccess(draft)).Task;
         Closing += ConfirmClose;
     }
 
@@ -95,6 +97,34 @@ public partial class MainWindow : Window
     {
         if (Model.Documents is not { } documents || !ReviewChanges(documents)) return;
         await Model.SaveDocumentsAsync(CancellationToken.None);
+    }
+
+    private PolicyReviewChoice ChoosePolicyAccess(PolicyDraft draft)
+    {
+        var choice = PolicyReviewChoice.Cancel;
+        var panel = new StackPanel { Margin = new Thickness(20) };
+        panel.Children.Add(new TextBlock { Text = "Доступы для проекта", FontSize = 20, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 12) });
+        panel.Children.Add(new TextBlock { Text = Model.RepositoryPath, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 10) });
+        panel.Children.Add(new TextBlock { Text = draft.Path, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 16) });
+        panel.Children.Add(new ItemsControl { ItemsSource = draft.TrustChanges.Count == 0 ? draft.Permissions : draft.TrustChanges });
+        var buttons = new WrapPanel { Margin = new Thickness(0, 18, 0, 0) }; panel.Children.Add(buttons);
+        var dialog = new Window { Owner = OwnedWindows.OfType<Window>().FirstOrDefault(window => window.IsActive) ?? this,
+            Title = "Разрешения CLI", Width = 760, Height = 520, MinWidth = 600, MinHeight = 350,
+            Content = new ScrollViewer { Content = panel, VerticalScrollBarVisibility = ScrollBarVisibility.Auto },
+            Background = Background, Foreground = Foreground, WindowStartupLocation = WindowStartupLocation.CenterOwner };
+        foreach (var (label, value) in new[] { ("Сохранить и разрешить", PolicyReviewChoice.Accept), ("Сохранить без доверия", PolicyReviewChoice.SaveUntrusted), ("Отмена", PolicyReviewChoice.Cancel) })
+        {
+            var button = new Button { Content = label, Margin = new Thickness(0, 0, 10, 8), IsCancel = value == PolicyReviewChoice.Cancel };
+            button.Click += (_, _) => { choice = value; dialog.Close(); }; buttons.Children.Add(button);
+        }
+        dialog.ShowDialog(); return choice;
+    }
+
+    private async void ReviewPolicyAccess(object sender, EventArgs e)
+    {
+        if (Model.Documents is not { } documents || !ReviewChanges(documents)) return;
+        await Model.SaveDocumentsAsync(CancellationToken.None);
+        if (sender is PolicyView view) await view.RefreshAsync();
     }
 
     private void OpenEnvironment(object sender, RoutedEventArgs e)
