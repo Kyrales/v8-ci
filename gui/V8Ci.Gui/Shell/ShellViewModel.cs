@@ -5,6 +5,7 @@ using System.Runtime.CompilerServices;
 using System.IO;
 using V8Ci.Gui.Configuration;
 using V8Ci.Gui.Projects;
+using V8Ci.Gui.Security;
 
 namespace V8Ci.Gui.Shell;
 
@@ -36,6 +37,9 @@ public sealed class ShellViewModel : INotifyPropertyChanged
     private bool isBusy;
     public bool IsBusy { get => isBusy; private set { isBusy = value; Changed(); Changed(nameof(CanSave)); Changed(nameof(CanReviewSave)); Changed(nameof(CanRestore)); } }
     public DocumentSet? Documents { get; private set; }
+    public EnvironmentWorkspace? EnvironmentSettings { get; private set; }
+    private readonly string? environmentRoot;
+    public Func<IReadOnlyList<string>, Task<bool>> ConfirmPlaintext { get; set; } = _ => Task.FromResult(false);
     private ConfigurationDocument? selectedDocument;
     public ConfigurationDocument? SelectedDocument { get => selectedDocument; set { selectedDocument = value; Changed(); } }
     public bool CanReviewSave => !IsBusy && Documents?.Documents.Any(d => d.IsDirty) == true && Documents.Documents.All(d => !d.IsDirty || (!d.IsReadOnly && d.IsSyntaxValid));
@@ -46,8 +50,9 @@ public sealed class ShellViewModel : INotifyPropertyChanged
     public bool CanSave => !IsBusy && Documents?.CanSave == true;
     public Func<DocumentSet, CancellationToken, Task<DirtySwitchChoice>> ResolveDirty { get; set; } = (_, _) => Task.FromResult(DirtySwitchChoice.Cancel);
     public Func<IReadOnlySet<string>> LockedPaths { get; set; } = () => new HashSet<string>();
-    public ShellViewModel(SaveCoordinator? saver = null)
+    public ShellViewModel(SaveCoordinator? saver = null, string? environmentRoot = null)
     {
+        this.environmentRoot = environmentRoot;
         this.saver = saver ?? new SaveCoordinator();
         ActiveBuilds.CollectionChanged += (_, _) => { Changed(nameof(VisibleBuilds)); Changed(nameof(ActiveBuildCount)); Changed(nameof(AllBuildsLabel)); };
     }
@@ -66,6 +71,7 @@ public sealed class ShellViewModel : INotifyPropertyChanged
             if (choice == DirtySwitchChoice.Cancel) return false;
             if (choice == DirtySwitchChoice.Save)
             {
+                if (!await ApprovePlaintextAsync()) return false;
                 var result = await saver.SaveAsync(Documents, LockedPaths(), ct);
                 if (!result.Success) { Error = string.Join("\n", result.Diagnostics); return false; }
                 if (Documents.IsDirty) { Error = "Черновик изменился во время сохранения."; return false; }
@@ -77,10 +83,12 @@ public sealed class ShellViewModel : INotifyPropertyChanged
             }
         }
         var loaded = await DocumentSet.LoadAsync(project, ct);
+        var environment = await EnvironmentWorkspace.LoadAsync(loaded, environmentRoot, ct);
         if (selectedProject is { } previous)
             navigation[previous.Id] = new(SelectedSection, SelectedOperationId);
         if (Documents is not null) Documents.Changed -= DocumentsChanged;
         Documents = loaded;
+        EnvironmentSettings = environment; Changed(nameof(EnvironmentSettings));
         SelectedDocument = loaded.Get(loaded.ConfigurationPath);
         Documents.Changed += DocumentsChanged;
         selectedProject = project;
@@ -94,7 +102,7 @@ public sealed class ShellViewModel : INotifyPropertyChanged
         DocumentsChanged(this, EventArgs.Empty);
         return true;
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Text.DecoderFallbackException)
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Text.DecoderFallbackException or System.Security.Cryptography.CryptographicException)
         { Error = "Не удалось прочитать настройки проекта."; return false; }
         finally { IsBusy = false; }
     }
@@ -129,15 +137,17 @@ public sealed class ShellViewModel : INotifyPropertyChanged
         try
         {
             var loaded = await DocumentSet.LoadAsync(Documents.Project, Documents.ConfigurationPath, ct);
+            var environment = await EnvironmentWorkspace.LoadAsync(loaded, environmentRoot, ct);
             Documents.Changed -= DocumentsChanged;
             Documents = loaded;
+            EnvironmentSettings = environment; Changed(nameof(EnvironmentSettings));
             Documents.Changed += DocumentsChanged;
             SelectedDocument = loaded.Get(loaded.ConfigurationPath);
             DocumentsChanged(this, EventArgs.Empty);
             Error = null;
             return true;
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Text.DecoderFallbackException)
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Text.DecoderFallbackException or System.Security.Cryptography.CryptographicException)
         { Error = "Не удалось перечитать настройки проекта."; return false; }
         finally { IsBusy = false; }
     }
@@ -148,11 +158,22 @@ public sealed class ShellViewModel : INotifyPropertyChanged
         IsBusy = true;
         try
         {
+            if (!await ApprovePlaintextAsync()) return false;
             var result = await saver.SaveAsync(Documents, LockedPaths(), ct);
             Error = result.Success ? null : string.Join("\n", result.Diagnostics);
             return result.Success;
         }
         finally { IsBusy = false; }
+    }
+
+    private async Task<bool> ApprovePlaintextAsync()
+    {
+        if (EnvironmentSettings is null) return true;
+        var paths = EnvironmentSettings.PlaintextChangesRequiringConsent;
+        if (paths.Count == 0) return true;
+        if (!await ConfirmPlaintext(paths)) { Error = "Сохранение env-файла отменено."; return false; }
+        EnvironmentSettings.AcceptPlaintextPaths(paths);
+        return true;
     }
 
     public Guid? SelectedOperationId { get; private set; }

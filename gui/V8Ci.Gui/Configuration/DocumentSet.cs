@@ -24,8 +24,8 @@ public sealed class ExternalComparison
     internal ExternalComparison(DocumentSet owner, ConfigurationDocument document, byte[]? bytes)
     {
         Owner = owner; Path = document.Path; Bytes = bytes;
-        DiskText = new ConfigurationDocument(document.Path, document.Role, bytes).OriginalText;
-        DraftText = document.Draft; DraftHash = document.DraftHash;
+        DiskText = document.ReviewText(new ConfigurationDocument(document.Path, document.Role, bytes).OriginalText);
+        DraftText = document.ReviewText(document.Draft); DraftHash = document.DraftHash;
     }
 }
 
@@ -43,6 +43,7 @@ public sealed class DocumentSet
     public string ConfigurationRoot { get; }
     public string ConfigurationPath { get; }
     public IReadOnlyCollection<ConfigurationDocument> Documents => new ReadOnlyCollection<ConfigurationDocument>(documents.Values.ToArray());
+    public IReadOnlyCollection<ConfigurationDocument> SourceDocuments => Documents.Where(document => !document.IsEnvironment).ToArray();
     public bool HasUnresolvedWrites { get; internal set; }
     internal RecoveryPackage? Recovery { get; set; }
     internal string? RecoveryPath { get; set; }
@@ -51,7 +52,7 @@ public sealed class DocumentSet
     public IReadOnlyList<string> ReferenceDiagnostics { get; private set; } = [];
     public bool IsDirty => HasUnresolvedWrites || documents.Values.Any(d => d.IsDirty);
     public bool CanExecute => !IsDirty && ReferenceDiagnostics.Count == 0 &&
-        documents.Values.All(d => d.CanSave && !d.HasExternalChange && (d.OriginalBytes is not null || d.Role == DocumentRole.Dockerfile)) &&
+        documents.Values.All(d => d.CanSave && !d.HasExternalChange && (d.OriginalBytes is not null || d.Role is DocumentRole.Dockerfile or DocumentRole.ProtectedEnvironment)) &&
         Get(ConfigurationPath).SchemaVersion == 2;
     public bool CanSave => documents.Values.Any(d => d.IsDirty) && documents.Values.All(d => !d.IsDirty || d.CanSave);
     public event EventHandler? Changed;
