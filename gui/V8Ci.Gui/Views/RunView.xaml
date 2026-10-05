@@ -4,6 +4,7 @@
   <Style TargetType="ListBoxItem"><Setter Property="Foreground" Value="{DynamicResource TextBrush}"/><Setter Property="AutomationProperties.Name" Value="{Binding Text}"/></Style>
  </UserControl.Resources>
  <StackPanel>
+  <Button Content="Отвязать неизвестную операцию…" Click="DetachRecovered" HorizontalAlignment="Left" Margin="0,0,0,10"><Button.Style><Style TargetType="Button"><Setter Property="Visibility" Value="Collapsed"/><Style.Triggers><DataTrigger Binding="{Binding CanDetachRecovered}" Value="True"><Setter Property="Visibility" Value="Visible"/></DataTrigger></Style.Triggers></Style></Button.Style></Button>
   <Expander IsExpanded="{Binding RunParametersExpanded}"><Expander.Header><TextBlock Text="Параметры запуска" Foreground="{DynamicResource MutedBrush}"/></Expander.Header>
   <Border Background="{DynamicResource RaisedBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="8" Padding="18" Margin="0,10,0,0">
 

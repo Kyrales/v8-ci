@@ -16,6 +16,136 @@ namespace V8Ci.Gui.Tests;
 public sealed class RunViewModelTests
 {
     [Fact]
+    public async Task LostOwnerRestoresObservationAndOriginalSecretMaskWithoutStdin()
+    {
+        await WithRun(async (fixture, documents, root) =>
+        {
+            var operationDirectory = Path.Combine(root, "operations");
+            using var originalRegistry = new OperationRegistry(operationDirectory);
+            var runRoot = Path.Combine(documents.Project.RepositoryPath, "build", "v8-ci", Guid.NewGuid().ToString());
+            var snapshot = new OperationSnapshot(Guid.NewGuid(), documents.Project, OperationKind.Run, fixture.ExecutablePath,
+                ["run", "ci", "--wait-control"], documents.Project.RepositoryPath,
+                new Dictionary<string, string> { ["V8CI_TEST_RUN_ROOT"] = runRoot, ["V8CI_TEST_ENV"] = "private-canary" },
+                documents.Documents.Select(file => file.Path).ToArray(), ["private-canary"]);
+            originalRegistry.Reserve(snapshot);
+            var child = await new CliClient().StartAsync(snapshot, CancellationToken.None);
+            originalRegistry.AttachProcess(snapshot.Id, child.Identity);
+            ShellViewModel? restored = null;
+            try
+            {
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                while (true)
+                {
+                    var output = await child.Output.ReadAsync(timeout.Token);
+                    if (!output.Text.Contains("run-started", StringComparison.Ordinal)) continue;
+                    originalRegistry.AttachRun(snapshot.Id, Guid.Parse(Path.GetFileName(runRoot)), runRoot); break;
+                }
+                originalRegistry.Dispose();
+                using var registry = new OperationRegistry(operationDirectory);
+                restored = new ShellViewModel(new SaveCoordinator(Path.Combine(root, "backups")), Path.Combine(root, "environment"), Path.Combine(root, "policies"), registry);
+                await restored.RefreshOperationsAsync(CancellationToken.None);
+                Assert.True(await restored.SelectProjectAsync(documents.Project, CancellationToken.None));
+                Assert.Equal(runRoot, restored.Run!.CurrentRun!.Root);
+                Assert.True(restored.Run.IsActive);
+                Assert.False(restored.Run.CanCancel);
+                Assert.False(restored.Run.CanCheck);
+                Assert.False(restored.Run.CanDetachRecovered);
+                restored.EnvironmentSettings!.Set("V8CI_TEST_ENV", EnvValueKind.Value, "new-value");
+                await File.AppendAllTextAsync(Path.Combine(runRoot, "v8_prepare.log"), "old password private-canary\nnext ordinary output line\n");
+                await restored.Run.RunLog.ReadNextPageAsync(CancellationToken.None);
+                Assert.DoesNotContain("private-canary", restored.Run.RunLog.CopyVisibleText());
+                Assert.Contains("[скрыто]", restored.Run.RunLog.CopyVisibleText());
+                await child.SendCancelAsync(); await child.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+                await restored.RefreshOperationsAsync(CancellationToken.None);
+                Assert.False(restored.Run.IsActive);
+                Assert.Empty(registry.Active);
+                Assert.Equal("running", restored.Run.CurrentRun.State);
+                Assert.Contains("Процесс завершён", restored.Run.Status);
+            }
+            finally { await child.SendCancelAsync(); await child.Completion.WaitAsync(TimeSpan.FromSeconds(10)); restored?.DisposeOperations(); }
+        });
+    }
+
+    [Fact]
+    public async Task ShellRunsTwoProjectsSelectsAndCancelsOnlyOne()
+    {
+        await WithRun(async (fixture, documents, root) =>
+        {
+            var shell = new ShellViewModel(new SaveCoordinator(Path.Combine(root, "backups")), Path.Combine(root, "environment"), Path.Combine(root, "policies"));
+            shell.ReviewPolicy = _ => Task.FromResult(PolicyReviewChoice.Accept);
+            CliInvocation? first = null, second = null;
+            try
+            {
+                Assert.True(await shell.SelectProjectAsync(documents.Project, CancellationToken.None));
+                first = await StartShellRun(shell, fixture.ExecutablePath);
+                var firstModel = shell.Run!;
+                var secondDirectory = Path.Combine(root, "second"); Directory.CreateDirectory(secondDirectory);
+                foreach (var name in new[] { "v8ci.yaml", "v8project.yaml" }) File.Copy(Path.Combine(documents.Project.RepositoryPath, name), Path.Combine(secondDirectory, name));
+                Assert.True(await shell.SelectProjectAsync(ProjectCatalog.Resolve(secondDirectory), CancellationToken.None));
+                second = await StartShellRun(shell, fixture.ExecutablePath);
+                var secondModel = shell.Run!;
+                Assert.Equal(2, shell.ActiveBuildCount);
+                Assert.False(shell.CanSave);
+                await shell.SelectBuildAsync(shell.ActiveBuilds.Single(card => card.Project.Id == documents.Project.Id), CancellationToken.None);
+                Assert.Same(firstModel, shell.Run);
+                Assert.True(secondModel.IsActive);
+                Assert.False(shell.Run!.CanCheck);
+                await shell.Run.CancelAsync(); await shell.Run.Observation!.WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.Equal(130, await first.Completion);
+                Assert.False(second.Completion.IsCompleted);
+                Assert.Single(shell.ActiveBuilds);
+                await shell.CancelOwnedAndWaitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.Empty(shell.ActiveBuilds);
+            }
+            finally
+            {
+                if (first is not null) { await first.SendCancelAsync(); await first.Completion.WaitAsync(TimeSpan.FromSeconds(10)); }
+                if (second is not null) { await second.SendCancelAsync(); await second.Completion.WaitAsync(TimeSpan.FromSeconds(10)); }
+                shell.DisposeOperations();
+            }
+        });
+    }
+
+    [Fact]
+    public async Task UnknownRecoveredOperationBlocksShellSaveUntilExplicitDetach()
+    {
+        await WithRun(async (fixture, documents, root) =>
+        {
+            using var registry = new OperationRegistry(Path.Combine(root, "operations"));
+            var snapshot = new OperationSnapshot(Guid.NewGuid(), documents.Project, OperationKind.Run, fixture.ExecutablePath,
+                ["run", "ci"], documents.Project.RepositoryPath, new Dictionary<string, string>(), documents.Documents.Select(file => file.Path).ToArray(), []);
+            registry.Reserve(snapshot);
+            var shell = new ShellViewModel(new SaveCoordinator(Path.Combine(root, "backups")), Path.Combine(root, "environment"), Path.Combine(root, "policies"), registry);
+            try
+            {
+                await shell.RefreshOperationsAsync(CancellationToken.None);
+                Assert.True(await shell.SelectProjectAsync(documents.Project, CancellationToken.None));
+                Assert.True(shell.Run!.CanDetachRecovered);
+                shell.EnvironmentSettings!.Set("NAME", EnvValueKind.Value, "changed");
+                Assert.False(shell.Run.CanCheck);
+                Assert.False(shell.Run.CanCancel);
+                Assert.False(shell.CanSave);
+                Assert.False(await shell.SaveDocumentsAsync(CancellationToken.None));
+                shell.DetachUnknown(snapshot.Id);
+                Assert.False(shell.Run.CanDetachRecovered);
+                Assert.Empty(registry.GetLockedPaths());
+                Assert.True(shell.CanSave);
+            }
+            finally { shell.DisposeOperations(); }
+        });
+    }
+
+    private static async Task<CliInvocation> StartShellRun(ShellViewModel shell, string executable)
+    {
+        shell.Run!.ExecutablePath = executable;
+        shell.EnvironmentSettings!.Set("V8CI_TEST_RUN_WAIT_CONTROL", EnvValueKind.Value, "1");
+        shell.EnvironmentSettings.Set("V8CI_TEST_RUN_ROOT", EnvValueKind.Value, Path.Combine(shell.RepositoryPath, "build", "v8-ci", Guid.NewGuid().ToString()));
+        Assert.True(await shell.SaveDocumentsAsync(CancellationToken.None), shell.Error);
+        Assert.True(await shell.Run.CheckAsync(CancellationToken.None), shell.Run.Error);
+        return Assert.IsType<CliInvocation>(await shell.Run.StartAsync(CancellationToken.None));
+    }
+
+    [Fact]
     public async Task StageCardsAndJournalBindToObservedRun()
     {
         await WithRun(async (model, documents, root) =>
@@ -353,6 +483,98 @@ public sealed class RunViewModelTests
                 }
                 finally { window.Close(); }
             });
+        });
+    }
+
+    [Fact]
+    public async Task ValidationAndPlanReserveFilesAndPersistProcessBeforeCompletion()
+    {
+        await WithRun(async (original, documents, root) =>
+        {
+            using var registry = new OperationRegistry(Path.Combine(root, "operations"));
+            using var model = new RunViewModel(documents, original.EnvironmentSettings, original.ExecutablePath, operations: registry);
+            var launched = new HashSet<OperationKind>();
+            registry.Changed += () =>
+            {
+                foreach (var record in registry.Active)
+                {
+                    Assert.Contains(documents.ConfigurationPath, registry.GetLockedPaths());
+                    Assert.Throws<IOException>(() => { using var writer = new FileStream(documents.ConfigurationPath, FileMode.Open, FileAccess.Write, FileShare.ReadWrite); });
+                    if (record.ProcessId is not null) launched.Add(record.Kind);
+                }
+            };
+            Assert.True(await model.CheckAsync(CancellationToken.None), model.Error);
+            Assert.True(await model.ShowPlanAsync(CancellationToken.None), model.Error);
+            Assert.Equal(new[] { OperationKind.Validate, OperationKind.Plan }, registry.Records.Select(record => record.Kind));
+            Assert.Contains(OperationKind.Validate, launched);
+            Assert.Contains(OperationKind.Plan, launched);
+            Assert.All(registry.Records, record => Assert.Equal(OperationState.Succeeded, record.State));
+            Assert.Empty(registry.Active);
+            Assert.Empty(model.ActiveLockedPaths);
+            var child = await model.StartAsync(CancellationToken.None);
+            Assert.NotNull(child);
+            await model.Observation!.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal(3, registry.Records.Select(record => record.Id).Distinct().Count());
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RegistryStartupFailureKeepsWindowAvailableAndMutationsBlocked(bool locked)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "v8-ci-registry-startup-" + Guid.NewGuid());
+        var directory = Path.Combine(root, "operations"); Directory.CreateDirectory(directory);
+        FileStream? held = null;
+        try
+        {
+            if (locked) held = new FileStream(Path.Combine(directory, ".registry.lock"), FileMode.Create, FileAccess.ReadWrite, FileShare.None);
+            else File.WriteAllText(Path.Combine(directory, Guid.NewGuid() + ".json"), "{");
+            using var registry = new OperationRegistry(directory);
+            Assert.NotNull(registry.Diagnostic);
+            var shell = new ShellViewModel(new SaveCoordinator(Path.Combine(root, "backups")), Path.Combine(root, "environment"), Path.Combine(root, "policies"), operations: registry);
+            Sta.Run(() =>
+            {
+                var window = new MainWindow(shell, new ProjectCatalog(Path.Combine(root, "projects.json")));
+                try { window.Show(); Assert.True(window.IsVisible); Assert.NotNull(shell.Error); Assert.False(shell.CanSave); }
+                finally { window.Close(); }
+            });
+            held?.Dispose(); held = null;
+            foreach (var file in Directory.GetFiles(directory, "*.json")) File.Delete(file);
+            registry.Refresh(); Assert.Null(registry.Diagnostic);
+        }
+        finally { held?.Dispose(); Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public async Task CancelledValidationKeepsReservationUntilCliCleanupEnds()
+    {
+        await WithRun(async (original, documents, root) =>
+        {
+            using var registry = new OperationRegistry(Path.Combine(root, "operations"));
+            var marker = Path.Combine(root, "validate-control");
+            using var model = new RunViewModel(documents, original.EnvironmentSettings, original.ExecutablePath,
+                inheritedEnvironment: () => new Dictionary<string, string> { ["V8CI_TEST_VALIDATE_WAIT"] = marker }, operations: registry);
+            var check = model.CheckAsync(CancellationToken.None);
+            async Task WaitFor(string suffix)
+            {
+                var deadline = DateTime.UtcNow.AddSeconds(10);
+                while (!File.Exists(marker + suffix) && DateTime.UtcNow < deadline) await Task.Delay(10);
+                Assert.True(File.Exists(marker + suffix));
+            }
+            try
+            {
+                await WaitFor(".ready");
+                Assert.NotNull(Assert.Single(registry.Active).ProcessId);
+                await model.CancelAsync(); await WaitFor(".cancel");
+                Assert.False(check.IsCompleted);
+                Assert.False(registry.CanUseProject(documents.Project));
+                Assert.Contains(documents.ConfigurationPath, registry.GetLockedPaths());
+            }
+            finally { await File.WriteAllTextAsync(marker + ".release", "release"); await check.WaitAsync(TimeSpan.FromSeconds(10)); }
+            Assert.Empty(registry.Active);
+            Assert.Equal(130, Assert.Single(registry.Records).ExitCode);
+            Assert.True(File.Exists(marker + ".closed"));
         });
     }
 

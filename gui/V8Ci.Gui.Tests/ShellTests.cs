@@ -14,6 +14,54 @@ namespace V8Ci.Gui.Tests;
 public sealed class ShellTests
 {
     [Fact]
+    public void RegistryCardsRemainVisibleAcrossTabsAndSelectTheirProject()
+    {
+        Sta.Run(() =>
+        {
+            var root = Path.Combine(Path.GetTempPath(), "v8-ci-gui-cards-" + Guid.NewGuid()); Directory.CreateDirectory(root);
+            using var registry = new OperationRegistry(Path.Combine(root, "operations"));
+            MainWindow? window = null;
+            try
+            {
+                var shell = new ShellViewModel(environmentRoot: Path.Combine(root, "environment"), operations: registry);
+                foreach (var name in new[] { "first", "second" })
+                {
+                    var path = Path.Combine(root, name); Directory.CreateDirectory(path);
+                    var project = ProjectCatalog.Resolve(path);
+                    registry.Reserve(new(Guid.NewGuid(), project, OperationKind.Run, Path.Combine(root, "v8-ci.exe"), ["run", "ci"], path, new Dictionary<string, string>(), [], []));
+                }
+                Assert.Equal(2, shell.ActiveBuilds.Count);
+                var selected = shell.ActiveBuilds[1];
+                shell.SelectBuildAsync(selected, CancellationToken.None).GetAwaiter().GetResult();
+                Assert.Equal(selected.Project, shell.SelectedProject);
+                Assert.Equal(selected.OperationId, shell.SelectedOperationId);
+                window = new MainWindow(shell, new ProjectCatalog(Path.Combine(root, "projects.json")));
+                var content = (FrameworkElement)window.Content;
+                foreach (var size in new[] { new Size(1280, 900), new Size(1024, 720) })
+                {
+                    window.Width = size.Width; window.Height = size.Height;
+                    shell.SelectedSection = 5;
+                    content.Measure(size); content.Arrange(new Rect(new Point(), size)); Pump(); content.UpdateLayout();
+                    Assert.True(selected.IsSelected);
+                    Assert.Equal(2, shell.VisibleBuilds.Count());
+                    if (Environment.GetEnvironmentVariable("V8_CI_GUI_RENDER_DIR") is { } output)
+                    {
+                        Directory.CreateDirectory(output);
+                        var bitmap = new RenderTargetBitmap((int)size.Width, (int)size.Height, 96, 96, PixelFormats.Pbgra32); bitmap.Render(content);
+                        var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(bitmap));
+                        using var stream = File.Create(Path.Combine(output, $"g9-active-{size.Width}.png")); encoder.Save(stream);
+                    }
+                }
+            }
+            finally
+            {
+                foreach (var record in registry.Active) registry.Release(record.Id);
+                window?.Close(); registry.Dispose(); Directory.Delete(root, true);
+            }
+        });
+    }
+
+    [Fact]
     public async Task ReturningToProjectRestoresItsTabAndOperation()
     {
         var first = new ProjectIdentity("first", "C:\\first");

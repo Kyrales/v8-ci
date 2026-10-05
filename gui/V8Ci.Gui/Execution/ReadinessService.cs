@@ -35,7 +35,7 @@ public sealed class ReadinessResult
 
 public sealed class ReadinessService(DockerRuntime? dockerRuntime = null)
 {
-    public async Task<ReadinessResult> CheckAsync(OperationSnapshot snapshot, CancellationToken ct)
+    public async Task<ReadinessResult> CheckAsync(OperationSnapshot snapshot, CancellationToken ct, Func<CliInvocation, Task>? invocationStarted = null)
     {
         string? executableHash = null;
         ReadinessResult Failed(params string[] diagnostics) => new(snapshot, false, diagnostics, executableHash);
@@ -65,6 +65,7 @@ public sealed class ReadinessService(DockerRuntime? dockerRuntime = null)
             var diagnostics = new Queue<string>(); var finished = false; int? reportedExit = null; var badProtocol = false;
             try
             {
+                if (invocationStarted is not null) await invocationStarted(invocation).ConfigureAwait(false);
                 await foreach (var line in invocation.Output.ReadAllAsync(ct).ConfigureAwait(false))
                 {
                     if (line.Stream == CliOutputStream.StandardError)
@@ -106,6 +107,15 @@ public sealed class ReadinessService(DockerRuntime? dockerRuntime = null)
                 await invocation.SendCancelAsync().ConfigureAwait(false);
                 // Keep the operation owned until cleanup ends; transport continues draining both streams.
                 await invocation.Completion.ConfigureAwait(false);
+                throw;
+            }
+            catch
+            {
+                if (!invocation.Completion.IsCompleted)
+                {
+                    await invocation.SendCancelAsync().ConfigureAwait(false);
+                    await invocation.Completion.ConfigureAwait(false);
+                }
                 throw;
             }
             if (!await FilesMatchAsync(snapshot, ct).ConfigureAwait(false) || await HashAsync(snapshot.Executable, ct).ConfigureAwait(false) != executableHash)

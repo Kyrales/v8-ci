@@ -5,7 +5,7 @@ using V8Ci.Gui.Projects;
 namespace V8Ci.Gui.Execution;
 
 public enum OperationKind { Validate, Plan, Run, Continue, Cleanup, Clean, DockerPull, DockerBuild }
-public enum OperationState { Prepared, Starting, Running, Cancelling, Succeeded, Failed, Unknown }
+public enum OperationState { Prepared, Starting, Running, Cancelling, Succeeded, Failed, Unknown, Interrupted, Detached }
 
 public sealed record OperationSnapshot
 {
@@ -21,11 +21,13 @@ public sealed record OperationSnapshot
     public IReadOnlyDictionary<string, string?> FileHashes { get; }
     public bool ConfigurationReady { get; }
     public string? DockerImageReference { get; }
+    public IReadOnlyList<string> ResourceKeys { get; }
 
     public OperationSnapshot(Guid id, ProjectIdentity project, OperationKind kind, string executable,
         IReadOnlyList<string> arguments, string workingDirectory,
         IReadOnlyDictionary<string, string> environment, IReadOnlyList<string> lockedPaths, IReadOnlyList<string>? sensitiveValues = null,
-        IReadOnlyDictionary<string, string?>? fileHashes = null, bool configurationReady = false, string? dockerImageReference = null)
+        IReadOnlyDictionary<string, string?>? fileHashes = null, bool configurationReady = false, string? dockerImageReference = null,
+        IReadOnlyList<string>? resourceKeys = null)
     {
         Id = id; Project = project; Kind = kind; Executable = executable;
         Arguments = Array.AsReadOnly(arguments.ToArray());
@@ -36,11 +38,19 @@ public sealed record OperationSnapshot
         FileHashes = new ReadOnlyDictionary<string, string?>(new Dictionary<string, string?>(fileHashes ?? new Dictionary<string, string?>(), StringComparer.OrdinalIgnoreCase));
         ConfigurationReady = configurationReady;
         DockerImageReference = dockerImageReference;
+        ResourceKeys = Array.AsReadOnly((resourceKeys ?? []).ToArray());
     }
+    public OperationSnapshot WithOperation(Guid id, OperationKind? kind = null) => new(id, Project, kind ?? Kind, Executable, Arguments,
+        WorkingDirectory, Environment, LockedPaths, SensitiveValues, FileHashes, ConfigurationReady, DockerImageReference, ResourceKeys);
 }
 
 public sealed record OperationRecord(Guid Id, ProjectIdentity Project, OperationKind Kind,
     string Executable, IReadOnlyList<string> Arguments, string WorkingDirectory,
     IReadOnlyList<string> LockedPaths, int? ProcessId, DateTimeOffset? ProcessCreationTime,
     string? ExecutableIdentity, Guid? RunId, string? RunRoot, string? DockerContext,
-    string? DockerEndpoint, OperationState State, DateTimeOffset CreatedAt);
+    string? DockerEndpoint, OperationState State, DateTimeOffset CreatedAt)
+{
+    public IReadOnlyList<string> ResourceKeys { get; init; } = [];
+    public string Pipeline { get; init; } = "";
+    public int? ExitCode { get; init; }
+}
