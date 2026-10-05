@@ -30,9 +30,31 @@ Invalid/unsupported messages produce a safe stderr diagnostic without quoting
 their content. Plan and clean are synchronous commands without GUI cancellation.
 Clients must continuously drain both output streams while waiting for cleanup.
 
-The flags and DTOs are introduced before runtime wiring. Shipping compatibility
-requires the complete CLI contract test gate; flag presence alone during
-development does not prove functioning cancellation.
+The contract manifest is `tests/fixtures/gui/contract-manifest.json`, protocol 1,
+minimum CLI 0.1.14 and runner 0.11.2. Clients check the companion executable's
+version and required root/command help flags before permitting mutations.
+Stage events are notifications; the CLI-owned journal is authoritative.
+Required compatibility gates cover real child-process cancellation and stdout
+purity, including bootstrap failure and staged invocation completion.
+
+Example companion invocation (pass each item through ProcessStartInfo.ArgumentList):
+
+```text
+v8-ci.exe --config C:/projects/example/v8ci.yaml --policy C:/users/example/policies/host-policy.yaml --gui-events --gui-control run ci --profile docker --docker-context desktop-linux --expected-docker-image-id sha256:IMAGE_ID --expected-docker-endpoint npipe:////./pipe/dockerDesktopLinuxEngine
+```
+
+Configuration `${NAME}` references remain references. Supply permitted secret
+values only in this child process's environment; do not place them in argv,
+events or persisted GUI invocation metadata. Drain stdout and stderr concurrently.
+The selected project's absolute repository path is the working directory.
+Capability checking is read-only and precedes creating any invocation.
+
+On Windows, journal replacement uses the opened source handle and pinned parent
+directories with normal replace semantics. POSIX rename semantics are avoided:
+changing JSON content repeatedly reproduced persistent access denial with that flag.
+Sharing/lock violations are retried with a bound; permanent access denial is returned
+immediately. A failed rename does not remove the previous journal or publish a partial
+JSON document. Directory redirection and reparse-point checks remain enforced.
 
 ## Docker execution identity
 

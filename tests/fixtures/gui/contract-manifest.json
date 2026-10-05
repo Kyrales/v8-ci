@@ -1,0 +1,20 @@
+{
+  "protocol": 1,
+  "minimum_cli_version": "0.1.14",
+  "minimum_runner_version": "0.11.2",
+  "commands": {
+    "root": ["--version", "--config", "--policy", "--gui-events", "--gui-control"],
+    "validate": ["--staged", "--through", "--profile", "--pipeline", "--context", "--ci-context", "--handoff-in", "--handoff-out", "--docker-context", "--expected-docker-image-id", "--expected-docker-endpoint"],
+    "run": ["--profile", "--through", "--context", "--ci-context", "--handoff-out", "--docker-context", "--expected-docker-image-id", "--expected-docker-endpoint"],
+    "continue": ["--through", "--context", "--ci-context", "--handoff", "--handoff-out", "--docker-context", "--expected-docker-image-id", "--expected-docker-endpoint"],
+    "cleanup": ["--run-id", "--root-id", "--docker-context", "--expected-docker-endpoint"],
+    "clean": ["--json", "--dry-run", "--older-than", "--root-id"]
+  },
+  "event_fixtures": {
+    "run-started": "run-started.json",
+    "invocation-finished": "invocation-finished.json"
+  },
+  "clean_fixture": "clean-preview.json",
+  "cancel": {"protocol": 1, "command": "cancel"},
+  "exit_codes": {"success": 0, "test_failure": 1, "configuration": 2, "infrastructure": 3, "cancelled": 130}
+}

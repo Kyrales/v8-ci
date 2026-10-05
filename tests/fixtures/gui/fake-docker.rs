@@ -14,12 +14,44 @@ fn main() {
     } else if args.starts_with(&["image".into(), "inspect".into()]) {
         if args.last().is_some_and(|arg| arg == "sha256:original") { println!("sha256:original"); }
         else { println!("{}", std::fs::read_to_string(root.join("image-id.txt")).unwrap_or_else(|_| "sha256:original".into())); }
+    } else if args.first().is_some_and(|arg| arg == "inspect") {
+        let path = root.join(args.last().unwrap()).with_extension("ownership");
+        if args.iter().any(|arg| arg == "--format") {
+            match std::fs::read_to_string(path) {
+                Ok(labels) => println!("{}", labels),
+                Err(_) => std::process::exit(1),
+            }
+        } else if !path.exists() { std::process::exit(1); }
+    } else if args.first().is_some_and(|arg| arg == "stop" || arg == "kill") {
+        let _ = std::fs::remove_file(root.join(args.last().unwrap()).with_extension("ownership"));
     } else if args.first().is_some_and(|arg| arg == "run") && args.iter().any(|arg| arg == "version") {
+        if root.join("hang-version").exists() {
+            let label = |key: &str| args.windows(2).find(|pair| pair[0] == "--label" && pair[1].starts_with(key)).unwrap()[1].strip_prefix(key).unwrap().to_owned();
+            let name = &args.windows(2).find(|pair| pair[0] == "--name").unwrap()[1];
+            std::fs::write(root.join(name).with_extension("ownership"), format!("{}|{}", label("v8-ci.run="), label("v8-ci.step="))).unwrap();
+            std::fs::write(root.join("version-ready"), "ready").unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
         println!("{{\"ok\":true,\"command\":\"version\",\"duration_ms\":1,\"data\":{{\"name\":\"v8-runner\",\"version\":\"0.11.2\"}},\"warnings\":[],\"steps\":[],\"error\":null}}");
     } else if args.first().is_some_and(|arg| arg == "run") {
         let image = args.iter().position(|arg| arg == "sha256:original").unwrap();
         let command = &args[image + 1..];
-        if command.first().is_some_and(|arg| arg == "cp") {
+        if command.first().is_some_and(|arg| arg == "rac") {
+            if command.get(1..3) == Some(&["cluster".into(), "list".into()]) {
+                println!("cluster : 11111111-1111-1111-1111-111111111111\nhost : cluster.example\nport : 1541");
+            }
+            if command.get(1..4) == Some(&["infobase".into(), "summary".into(), "list".into()]) {
+                println!("infobase : aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa\nname : ci_prepare\n\ninfobase : bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb\nname : ci_yaxunit\n\ninfobase : cccccccc-cccc-cccc-cccc-cccccccccccc\nname : ci_va");
+            }
+        } else if command.first().is_some_and(|arg| arg == "1cv8") {
+            if let Some(position) = command.iter().position(|arg| arg == "/DumpIB") {
+                let volume = args.windows(2).find(|pair| pair[0] == "--volume" && pair[1].contains(":/v8-ci-run:")).unwrap();
+                let marker = volume[1].find(":/v8-ci-run:").unwrap();
+                let target = std::path::PathBuf::from(&volume[1][..marker]).join(command[position + 1].strip_prefix("/v8-ci-run/").unwrap());
+                std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+                std::fs::write(target, b"server-snapshot").unwrap();
+            }
+        } else if command.first().is_some_and(|arg| arg == "cp") {
             let volume = args.windows(2).find(|pair| pair[0] == "--volume" && pair[1].contains(":/v8-ci-run:")).unwrap();
             let marker = volume[1].find(":/v8-ci-run:").unwrap();
             let relative = command[2].strip_prefix("/v8-ci-run/").unwrap();

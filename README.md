@@ -58,6 +58,8 @@ v8-ci continue --context context.json --through v8.cleanup
 - [Безопасность](docs/security.md) — границы доверия, секреты, пути и внешние сервисы.
 - [Разработка](docs/development.md) — устройство репозитория, тесты и выпуск.
 - [Архитектурный обзор](docs/architecture.md) — компоненты и поток выполнения.
+- [Машинный интерфейс GUI](docs/gui-cli-protocol.md) — события, адресная отмена,
+  staged preflight, Docker identity и JSON-очистка. Минимальная версия CLI — 0.1.14.
 
 ## Референсы
 
