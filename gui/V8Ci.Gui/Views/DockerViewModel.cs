@@ -1,4 +1,4 @@
-﻿using System.Collections.ObjectModel;
+using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.IO;
 using System.Runtime.CompilerServices;
@@ -175,7 +175,7 @@ public sealed partial class DockerViewModel : INotifyPropertyChanged, IDisposabl
         {
             var owner = await OwnerAsync(); var current = await new DockerClient(owner.Executable, owner, probeEnvironment).InspectAsync(context, reference, checking.Token);
             if (current != selected) throw new IOException("Образ или Docker context изменился.");
-            new ImageApplication(environment, profile?.Name).PrepareApply(documents, variable, current);
+            new ImageApplication(environment, profile?.Name, settings).PrepareApply(documents, variable, current);
             Status = "Образ выбран · сохраните настройки"; return true;
         }
         catch (OperationCanceledException) { Status = "Применение отменено"; return false; }
@@ -203,7 +203,7 @@ public sealed partial class DockerViewModel : INotifyPropertyChanged, IDisposabl
                     source.Documents.Any(file => !sourceDrafts.TryGetValue(file.Path, out var hash) || hash != file.DraftHash) ||
                     !await ReadinessService.FilesMatchAsync(owner, checking.Token))
                 { Status = "Образ готов, настройки не применены"; return true; }
-                new ImageApplication(environment, targetProfile).PrepareApply(documents, targetVariable, result.Image);
+                new ImageApplication(environment, targetProfile, settings).PrepareApply(documents, targetVariable, result.Image);
                 EnvironmentApplied = await SaveAfterSuccess(checking.Token);
                 Status = EnvironmentApplied ? "Образ готов, настройки сохранены" : "Образ готов, настройки не применены";
             }

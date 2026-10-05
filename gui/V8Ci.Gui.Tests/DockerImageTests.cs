@@ -1,4 +1,4 @@
-﻿using System.IO;
+using System.IO;
 using System.Text.Json;
 using V8Ci.Gui.Docker;
 using V8Ci.Gui.Execution;
@@ -57,7 +57,8 @@ public sealed class DockerImageTests
             Assert.DoesNotContain("private-password-canary", model.CurrentReference);
             Assert.False(model.CanPull);
             var image = new DockerImage(Reference, "sha256:" + new string('a', 64), 123, "desktop-linux", "endpoint", "fingerprint");
-            Assert.Throws<InvalidOperationException>(() => new ImageApplication(environment, null).PrepareApply(documents, "CI_IMAGE", image));
+            var appliedSettings = await ImageSettings.LoadAsync(documents, CancellationToken.None);
+            Assert.Throws<InvalidOperationException>(() => new ImageApplication(environment, null, appliedSettings).PrepareApply(documents, "CI_IMAGE", image));
             Assert.Equal("private-password-canary", environment.ReadValue("IB_PASSWORD"));
         }
         finally { Directory.Delete(root, true); }
@@ -124,6 +125,8 @@ public sealed class DockerImageTests
             if (save) Assert.Equal(Reference, EnvDocument.Parse(await File.ReadAllTextAsync(envFile))["CI_IMAGE"]);
             else Assert.Equal("CI_IMAGE=old-image:old\n", await File.ReadAllTextAsync(envFile));
             Assert.Equal(Reference, environment.ReadValue("CI_IMAGE")); Assert.Equal(!save, documents.IsDirty);
+            using var applied = JsonDocument.Parse(settings.Document.Draft);
+            Assert.Equal(id, Assert.Single(applied.RootElement.GetProperty("appliedImages").EnumerateArray()).GetProperty("imageId").GetString());
             Assert.Equal(OperationState.Succeeded, registry.Records.Last().State); Assert.Empty(registry.Active);
             using var restarted = new OperationRegistry(Path.Combine(root, "operations"));
             Assert.Equal(id, Assert.Single(restarted.Records).DockerImageId);
@@ -207,7 +210,7 @@ public sealed class DockerImageTests
             var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None);
             var environment = await EnvironmentWorkspace.LoadAsync(documents, Path.Combine(root, "protected"), CancellationToken.None);
             if (plain) await environment.UsePlainFileAsync(envPath, CancellationToken.None);
-            var application = new ImageApplication(environment, "ci");
+            var application = new ImageApplication(environment, "ci", await ImageSettings.LoadAsync(documents, CancellationToken.None));
             application.PrepareApply(documents, "CI_IMAGE", new DockerImage(Reference, "sha256:" + new string('a', 64), 1, "desktop-linux", "npipe:////./pipe/dockerDesktopLinuxEngine", "context-fingerprint"));
             Assert.Equal(Reference, environment.ReadValue("CUSTOM_IMAGE")); Assert.Null(environment.ReadValue("CI_IMAGE"));
             Assert.Equal("${CUSTOM_IMAGE}", documents.ReadYamlScalar(config, ["profiles", "ci", "executor", "image"]));

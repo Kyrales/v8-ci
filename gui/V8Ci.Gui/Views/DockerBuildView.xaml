@@ -4,7 +4,7 @@
  </ResourceDictionary></UserControl.Resources>
  <StackPanel>
   <TextBlock Text="Способ сборки" Foreground="{DynamicResource MutedBrush}" Margin="0,12,0,6"/><ComboBox ItemsSource="{Binding BuildMethods}" SelectedValue="{Binding BuildMethod}" SelectedValuePath="Id" DisplayMemberPath="Label" IsEnabled="{Binding InputsEditable}" AutomationProperties.Name="Способ сборки Docker образа"/>
-  <Grid Margin="0,16,0,14"><Grid.ColumnDefinitions><ColumnDefinition Width="3*"/><ColumnDefinition Width="16"/><ColumnDefinition Width="2*"/></Grid.ColumnDefinitions>
+  <Grid views:AdaptivePanels.Enabled="True" Margin="0,16,0,14"><Grid.ColumnDefinitions><ColumnDefinition Width="3*"/><ColumnDefinition Width="16"/><ColumnDefinition Width="2*"/></Grid.ColumnDefinitions>
    <Border Background="{DynamicResource RaisedBrush}" CornerRadius="8" Padding="16"><StackPanel IsEnabled="{Binding InputsEditable}">
     <StackPanel><StackPanel.Style><Style TargetType="StackPanel"><Setter Property="Visibility" Value="Collapsed"/><Style.Triggers><DataTrigger Binding="{Binding IsGeneratedMode}" Value="True"><Setter Property="Visibility" Value="Visible"/></DataTrigger></Style.Triggers></Style></StackPanel.Style>
     <TextBlock Text="Параметры образа" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,14"/>

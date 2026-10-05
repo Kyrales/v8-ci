@@ -42,12 +42,20 @@ public sealed partial class RunViewModel
             .Concat(documents.HostPolicy?.Settings.Continuation.ManagedStateRoots.Values.AsEnumerable() ?? []).ToArray());
     public IReadOnlyList<ManagedHistoryBinding> ManagedHistoryRoots => documents.HostPolicy?.Settings.Continuation.ManagedStateRoots
         .Select(pair => new ManagedHistoryBinding(pair.Key, pair.Value, "")).ToArray() ?? [];
-    public async Task ObserveHistoryAsync(HistoryEntry entry, IReadOnlyList<string> secrets, CancellationToken ct)
+    public async Task ObserveHistoryAsync(HistoryEntry entry, IReadOnlyList<string> secrets, CancellationToken ct, IReadOnlyList<string>? knownConfigurations = null)
     {
+        operations?.Refresh();
+        var recordedRoot = entry.OperationId is { } operationId && operations?.Records.Any(record =>
+            record.Id == operationId && record.Project.Id == entry.Project.Id && record.RunId == entry.RunId &&
+            string.Equals(record.RunRoot, entry.RunRoot, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(record.ConfigurationPath, entry.ConfigurationPath, StringComparison.OrdinalIgnoreCase)) == true;
+        var knownLocalRoot = entry.ConfigurationPath is { } configuration && knownConfigurations?.Any(path =>
+            string.Equals(path, configuration, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(Path.GetDirectoryName(entry.RunRoot), Path.Combine(Path.GetDirectoryName(path)!, "build", "v8-ci"), StringComparison.OrdinalIgnoreCase)) == true;
         if (activeOperationId is not null || entry.Project.Id != documents.Project.Id ||
             entry.ManagedBinding is { } binding && !ManagedHistoryIdentity.Matches(binding, entry.RunRoot) ||
             !Path.GetFileName(entry.RunRoot).Equals(entry.RunId.ToString(), StringComparison.OrdinalIgnoreCase) ||
-            !ResultLinks.UnchangedPhysicalPath(entry.RunRoot) || !HistoryMapping.RunRoots.Any(parent =>
+            !ResultLinks.UnchangedPhysicalPath(entry.RunRoot) || !recordedRoot && !knownLocalRoot && !HistoryMapping.RunRoots.Any(parent =>
                 entry.RunRoot.StartsWith(Path.TrimEndingDirectorySeparator(Path.GetFullPath(parent)) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)))
             throw new IOException("Каталог результатов не подтверждён.");
         StopTracking(); runReader = new(); HistoryResult = entry; IsHistoryMode = true;

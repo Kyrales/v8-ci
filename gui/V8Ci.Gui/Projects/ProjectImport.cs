@@ -370,6 +370,7 @@ public sealed partial class ProjectImport(string? stateRoot = null, string? envi
             reviews.Add(new(path, destination, original.OriginalHash!, "Неподдерживаемые настройки Docker"));
             unresolved.Add(path + ": проверьте формат настроек Docker"); excluded.Add(path); return [];
         }
+        var removedAppliedIdentity = root.Remove("appliedImages");
         var leaves = Leaves(root, []).ToArray();
         var unknown = leaves.Any(leaf => !DockerSettingsFields.Known(string.Join(".", leaf.Keys), leaf.Value));
         reviews.Add(new(path, destination, original.OriginalHash!, unknown ? reviewed ? "Проверен вручную" : "Неизвестные поля: значения скрыты" : "Готов к переносу"));
@@ -378,7 +379,7 @@ public sealed partial class ProjectImport(string? stateRoot = null, string? envi
         if (Within(source, destination) || destination == path) throw new InvalidOperationException("Настройки Docker ведут обратно в источник.");
         var target = await documents.AddDocumentAsync(destination, DocumentRole.DockerPreferences, ct);
         if (target.Role != DocumentRole.DockerPreferences) throw new InvalidOperationException("Настройки Docker совпадают с другой ролью.");
-        documents.SetDraft(destination, original.Draft);
+        documents.SetDraft(destination, removedAppliedIdentity ? root.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true }) : original.Draft);
         var recipes = new List<string>();
         foreach (var leaf in leaves)
         {

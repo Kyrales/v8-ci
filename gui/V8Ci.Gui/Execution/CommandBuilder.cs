@@ -119,7 +119,21 @@ public sealed class CommandBuilder(string executable)
             }
             // CLI staged preflight verifies manifest/index/generation/artifacts; this preview grants no trust.
         }
-        if (dockerContext is not null && image is not null && !args.Contains("--docker-context")) Option("--docker-context", dockerContext);
+        if (request is RunRequest or ValidateRequest && image is not null &&
+            V8Ci.Gui.Docker.ImageSettings.AppliedImage(documents, profile, image) is { } applied)
+        {
+            if (dockerContext is not null && dockerContext != applied.Context)
+                throw new InvalidOperationException("Образ применён для другого Docker context. Выберите и примените образ для нужного context.");
+            void Pin(string flag, string value)
+            {
+                var index = args.IndexOf(flag);
+                if (index >= 0 && args[index + 1] != value) throw new InvalidOperationException("Выбранная идентичность Docker отличается от применённого образа.");
+                if (index < 0) Option(flag, value);
+            }
+            Pin("--docker-context", applied.Context); Pin("--expected-docker-endpoint", applied.Endpoint); Pin("--expected-docker-image-id", applied.ImageId!);
+        }
+        if (kind is OperationKind.Validate or OperationKind.Run or OperationKind.Continue or OperationKind.Cleanup &&
+            dockerContext is not null && image is not null && !args.Contains("--docker-context")) Option("--docker-context", dockerContext);
         var contextIndex = args.IndexOf("--context");
         if (contextIndex >= 0)
         {

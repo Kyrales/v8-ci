@@ -53,6 +53,15 @@ public sealed class HistoryIndex(OperationRegistry? operations = null, IReadOnly
         foreach (var root in owners.Where(owner => owner.Project.Id == project.Id).SelectMany(owner => owner.RunRoots.Concat(owner.ManagedBindings.Select(binding => binding.RootPath))).Distinct(StringComparer.OrdinalIgnoreCase))
             try { Scan(Path.TrimEndingDirectorySeparator(Path.GetFullPath(root)), 3); }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException) { errors.Add(error.Message); }
+        foreach (var record in records.Where(record => record.Project.Id == project.Id && record.RunId is not null && record.RunRoot is not null))
+            try
+            {
+                var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(record.RunRoot!));
+                if (!Path.GetFileName(root).Equals(record.RunId!.Value.ToString(), StringComparison.OrdinalIgnoreCase))
+                    throw new IOException("Идентификатор каталога истории не совпадает с записью GUI.");
+                Scan(root, 0);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException) { errors.Add(error.Message); }
         var entries = new List<HistoryEntry>(); var reader = new RunReader();
         foreach (var root in discovered)
         {

@@ -45,7 +45,13 @@ public partial class MainWindow : Window
         Model.ReviewPolicy = draft => Dispatcher.InvokeAsync(() => ChoosePolicyAccess(draft)).Task;
         Closing += ConfirmClose;
         operationTimer.Tick += async (_, _) => await Model.RefreshOperationsAsync(CancellationToken.None);
-        Loaded += async (_, _) => { await Model.RefreshOperationsAsync(CancellationToken.None); operationTimer.Start(); };
+        Loaded += async (_, _) =>
+        {
+            var compatibility = await new V8Ci.Gui.Execution.StartupCliCheck().CheckAsync(AppContext.BaseDirectory, CancellationToken.None);
+            if (!compatibility.CanRun) Model.Error = string.Join("\n", compatibility.Diagnostics);
+            await Model.RefreshOperationsAsync(CancellationToken.None);
+            operationTimer.Start();
+        };
         Closed += (_, _) => { operationTimer.Stop(); Model.DisposeOperations(); };
     }
 
@@ -63,6 +69,15 @@ public partial class MainWindow : Window
     {
         if (RecentProjects.SelectedItem is not ProjectIdentity project || Model.SelectedProject?.Id == project.Id) return;
         if (!await Model.SelectProjectAsync(project, CancellationToken.None)) RecentProjects.SelectedItem = Model.SelectedProject;
+    }
+
+    private async void ChooseConfiguration(object sender, RoutedEventArgs e)
+    {
+        if (Model.Documents is not { } documents) return;
+        var picker = new OpenFileDialog { Title = "Конфигурация v8-ci", Filter = "YAML (*.yaml;*.yml)|*.yaml;*.yml",
+            InitialDirectory = documents.ConfigurationRoot, FileName = Path.GetFileName(documents.ConfigurationPath), CheckFileExists = true };
+        if (picker.ShowDialog(this) == true)
+            await Model.SelectConfigurationAsync(picker.FileName, CancellationToken.None);
     }
 
     private DirtySwitchChoice ChooseDirtyAction(DocumentSet documents)

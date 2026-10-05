@@ -36,6 +36,8 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
     public string? Error { get => error; set { error = value; Changed(); } }
 
     private readonly SaveCoordinator saver;
+    private readonly ProjectConfigurationPaths configurationPaths;
+    public string ConfigurationPath => Documents?.ConfigurationPath ?? "";
     private bool isBusy;
     public bool IsBusy { get => isBusy; private set { isBusy = value; Changed(); Changed(nameof(CanSave)); Changed(nameof(CanReviewSave)); Changed(nameof(CanRestore)); Changed(nameof(CanImport)); } }
     public bool CanImport => !IsBusy && HasProject;
@@ -80,6 +82,7 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
     public ShellViewModel(SaveCoordinator? saver = null, string? environmentRoot = null, string? policyRoot = null, OperationRegistry? operations = null)
     {
         this.environmentRoot = environmentRoot;
+        configurationPaths = new(environmentRoot);
         this.policyRoot = policyRoot ?? (environmentRoot is null ? null : Path.Combine(environmentRoot, "policies"));
         this.saver = saver ?? new SaveCoordinator();
         Operations = operations ?? new OperationRegistry(environmentRoot is null ? null : Path.Combine(environmentRoot, "operations"));
@@ -88,10 +91,21 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
         ActiveBuilds.CollectionChanged += (_, _) => { Changed(nameof(VisibleBuilds)); Changed(nameof(ActiveBuildCount)); Changed(nameof(AllBuildsLabel)); };
     }
 
-    public async Task<bool> SelectProjectAsync(ProjectIdentity project, CancellationToken ct)
+    public Task<bool> SelectProjectAsync(ProjectIdentity project, CancellationToken ct) => SelectProjectAsync(project, null, ct);
+
+    public Task<bool> SelectConfigurationAsync(string configurationPath, CancellationToken ct)
+    {
+        if (SelectedProject is null) return Task.FromResult(false);
+        if (Operations.Active.Any(record => record.Project.Id == SelectedProject.Id))
+        { Error = "Дождитесь завершения операции перед сменой конфигурации."; return Task.FromResult(false); }
+        return SelectProjectAsync(SelectedProject, configurationPath, ct);
+    }
+
+    private async Task<bool> SelectProjectAsync(ProjectIdentity project, string? configurationPath, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        if (selectedProject?.Id == project.Id) return true;
+        if (selectedProject?.Id == project.Id && (configurationPath is null ||
+            string.Equals(Path.GetFullPath(configurationPath), Documents?.ConfigurationPath, StringComparison.OrdinalIgnoreCase))) return true;
         if (IsBusy) return false;
         IsBusy = true;
         try
@@ -113,11 +127,12 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
                 if (!result.Success) { Error = string.Join("\n", result.Diagnostics); return false; }
             }
         }
-        var loaded = await DocumentSet.LoadAsync(project, ct);
+        var loaded = await DocumentSet.LoadAsync(project, configurationPath ?? configurationPaths.Get(project), ct);
         if (ImportRoot is not null) await ImportGuard.LoadExistingAsync(loaded, ct, ImportRoot, environmentRoot);
         var environment = await EnvironmentWorkspace.LoadAsync(loaded, environmentRoot, ct);
         var policy = await PolicyWorkspace.LoadAsync(loaded, environment, policyRoot, ct);
         policy.Review = draft => ReviewPolicy(draft);
+        if (configurationPath is not null) configurationPaths.Set(project, loaded.ConfigurationPath);
         if (selectedProject is { } previous)
             navigation[previous.Id] = new(SelectedSection, SelectedOperationId);
         if (Documents is not null) Documents.Changed -= DocumentsChanged;
@@ -136,7 +151,7 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
         UpdateBuildSelection();
         Error = null;
         Changed(nameof(SelectedProject)); Changed(nameof(RepositoryPath)); Changed(nameof(HasProject)); Changed(nameof(IsEmpty));
-        Changed(nameof(SelectedOperationId));
+        Changed(nameof(SelectedOperationId)); Changed(nameof(IsDockerOperationSelected));
         DocumentsChanged(this, EventArgs.Empty);
         return true;
         }
@@ -152,7 +167,7 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
         FieldDiagnostics = Documents is null ? [] : FieldValidation.Validate(Documents);
         Changed(nameof(FieldDiagnostics));
         Changed(nameof(ImportDiagnostics));
-        Changed(nameof(Documents)); Changed(nameof(CanSave)); Changed(nameof(CanReviewSave)); Changed(nameof(CanRestore)); Changed(nameof(DocumentStatus));
+        Changed(nameof(Documents)); Changed(nameof(ConfigurationPath)); Changed(nameof(CanSave)); Changed(nameof(CanReviewSave)); Changed(nameof(CanRestore)); Changed(nameof(DocumentStatus));
     }
 
     public async Task<bool> RestoreDocumentsAsync(CancellationToken ct)
@@ -308,6 +323,8 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
     }
 
     public Guid? SelectedOperationId { get; private set; }
+    public bool IsDockerOperationSelected => Operations.Records.Any(record => record.Id == SelectedOperationId &&
+        record.Project.Id == SelectedProject?.Id && record.Kind is OperationKind.DockerBuild or OperationKind.DockerPull);
     public async Task SelectBuildAsync(BuildCardViewModel build, CancellationToken ct)
     {
         if (!await SelectProjectAsync(build.Project, ct)) return;
@@ -317,7 +334,7 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
             await Run!.ObserveRecoveredAsync(record, ct);
         UpdateBuildSelection();
         SelectedSection = 0;
-        Changed(nameof(SelectedOperationId));
+        Changed(nameof(SelectedOperationId)); Changed(nameof(IsDockerOperationSelected));
     }
 
     private void UpdateBuildSelection()
@@ -341,6 +358,7 @@ public sealed class BuildCardViewModel(ProjectIdentity project, Guid operationId
     public event PropertyChangedEventHandler? PropertyChanged;
     public ProjectIdentity Project { get; } = project;
     public Guid OperationId { get; } = operationId;
+    public string ShortId => OperationId.ToString("N")[..8];
     public string Heading => $"{Project.Name} · {pipeline}";
     public string Detail => $"{state} · {stage} · {duration}";
     public string FullDescription => $"{Project.RepositoryPath}\n{Heading}\n{Detail}\n{OperationId}";

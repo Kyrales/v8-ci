@@ -39,7 +39,7 @@ public sealed partial class ShellViewModel
             else card.Update(state, stage, duration);
             if ((model?.ActiveOperationId == record.Id || dockerModels.GetValueOrDefault(record.Project.Id)?.ActiveOperationId == record.Id) && SelectedProject?.Id == record.Project.Id && SelectedOperationId is null) SelectedOperationId = record.Id;
         }
-        UpdateBuildSelection(); Changed(nameof(SelectedOperationId));
+        UpdateBuildSelection(); Changed(nameof(SelectedOperationId)); Changed(nameof(IsDockerOperationSelected));
     }
     public async Task RefreshOperationsAsync(CancellationToken ct)
     {

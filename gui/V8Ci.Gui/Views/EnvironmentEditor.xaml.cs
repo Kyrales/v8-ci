@@ -65,7 +65,12 @@ public partial class EnvironmentEditor : Window
     {
         var grid = new Grid { Margin = new Thickness(0, 0, 0, 12) };
         foreach (var width in new[] { new GridLength(160), new GridLength(145), new GridLength(1, GridUnitType.Star), GridLength.Auto, GridLength.Auto }) grid.ColumnDefinitions.Add(new() { Width = width });
-        var label = new TextBlock { Text = row.Purpose == "Переменная окружения" ? row.Name : row.Purpose + "\n" + row.Name, ToolTip = row.Name, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 12, 0) }; grid.Children.Add(label);
+        var label = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 12, 0), ToolTip = row.Name };
+        if (row.Purpose != "Переменная окружения")
+            label.Children.Add(new TextBlock { Text = row.Purpose, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 4) });
+        var variableName = new TextBlock { Text = row.Name, TextTrimming = TextTrimming.CharacterEllipsis, FontSize = 12, FontFamily = new FontFamily("Consolas") };
+        variableName.SetResourceReference(ForegroundProperty, "MutedBrush");
+        label.Children.Add(variableName); grid.Children.Add(label);
         var kind = new ComboBox { SelectedValuePath = "Tag", Margin = new Thickness(0, 0, 12, 0), Tag = "kind:" + row.Name };
         foreach (var (state, text) in new[] { (EnvValueKind.Unset, "Не задано"), (EnvValueKind.Empty, "Пустое"), (EnvValueKind.Value, "Значение"), (EnvValueKind.SecretReference, "Защищённое") })
             if (state != EnvValueKind.SecretReference || Model.Workspace.Source == EnvironmentSource.Protected) kind.Items.Add(new ComboBoxItem { Tag = state, Content = text });

@@ -8,6 +8,38 @@ namespace V8Ci.Gui.Tests;
 public sealed class HistoryAndResultsTests
 {
     [Fact]
+    public async Task RecordedRunRemainsVisibleAndOpenableAfterConfigurationDirectoryChanges()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "v8-ci-history-config-" + Guid.NewGuid()); Directory.CreateDirectory(root);
+        var registryPath = Path.Combine(root, "operations");
+        try
+        {
+            var project = ProjectCatalog.Resolve(root); var config = Path.Combine(root, "v8ci.yaml");
+            var external = Path.Combine(root, "external", "v8ci.yaml"); Directory.CreateDirectory(Path.GetDirectoryName(external)!);
+            await File.WriteAllTextAsync(external, "version: 2\npipelines: {ci: []}\n");
+            var id = Guid.NewGuid(); var run = Path.Combine(root, "build", "v8-ci", id.ToString()); Directory.CreateDirectory(run);
+            await File.WriteAllTextAsync(Path.Combine(run, "run.json"), "{\"version\":1,\"lifecycle\":{\"phase\":\"terminal\"},\"terminal_exit\":\"success\",\"states\":{},\"artifacts\":{}}");
+            await File.WriteAllTextAsync(Path.Combine(run, "plan.json"), "{\"nodes\":[]}");
+            using (var registry = new OperationRegistry(registryPath))
+            {
+                var operation = Guid.NewGuid();
+                registry.Reserve(new(operation, project, OperationKind.Run, Path.Combine(root, "cli.exe"), ["--config", config, "run", "ci"], root, new Dictionary<string, string>(), []));
+                registry.AttachRun(operation, id, run); registry.Release(operation, 0);
+            }
+            using var restarted = new OperationRegistry(registryPath);
+            var index = new HistoryIndex(restarted, [new(project, external, [Path.Combine(root, "external", "build", "v8-ci")])]);
+            var entry = Assert.Single(await index.LoadAsync(project, CancellationToken.None));
+            Assert.Equal(config, entry.ConfigurationPath);
+            var documents = await V8Ci.Gui.Configuration.DocumentSet.LoadAsync(project, external, CancellationToken.None);
+            var environment = await V8Ci.Gui.Security.EnvironmentWorkspace.LoadAsync(documents, Path.Combine(root, "environment"), CancellationToken.None);
+            using var display = new V8Ci.Gui.Views.RunViewModel(documents, environment, operations: restarted);
+            await display.ObserveHistoryAsync(entry, [], CancellationToken.None);
+            Assert.True(display.IsHistoryMode); Assert.Equal(id.ToString(), display.CurrentRun!.RunId);
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
     public async Task ManagedBindingChecksBothIdentityFilesAndPreservesLocalConfiguration()
     {
         var root = Path.Combine(Path.GetTempPath(), "v8-ci-managed-binding-" + Guid.NewGuid()); Directory.CreateDirectory(root);

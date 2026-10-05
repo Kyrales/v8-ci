@@ -602,7 +602,9 @@ public sealed class ProjectImportTests
             var json = System.Text.Json.JsonSerializer.Serialize(new
             {
                 version = 1, mode = "dockerfile", registry = "registry.example", repository = "source-project", tag = "release",
-                dockerfilePath = dockerfile, contextPath = ".v8-ci/docker/context", buildEnvPath = ".v8-ci/docker/build.env"
+                dockerfilePath = dockerfile, contextPath = ".v8-ci/docker/context", buildEnvPath = ".v8-ci/docker/build.env",
+                appliedImages = new[] { new { configuration = Path.Combine(source, "v8ci.yaml"), profile = "ci",
+                    reference = "registry.example/source-project:release", context = "source-context", endpoint = "tcp://source-host:2376", imageId = "sha256:" + new string('a', 64) } }
             });
             await File.WriteAllTextAsync(settings, json);
             var importer = new ProjectImport(stateRoot);
@@ -613,6 +615,7 @@ public sealed class ProjectImportTests
             Assert.Empty(draft.UnresolvedPaths);
             var destination = Path.Combine(target.RepositoryPath, ".v8-ci", "gui", "docker.json");
             Assert.Contains(destination, draft.CopiedFiles);
+            Assert.Null(System.Text.Json.Nodes.JsonNode.Parse(draft.Documents.Get(destination).Draft)!["appliedImages"]);
             var form = new ConfigurationForm(draft.Documents, destination, "docker-settings");
             Assert.Equal(Path.Combine(target.RepositoryPath, ".v8-ci", "docker", "Dockerfile"), Path.GetFullPath(form.ReadValue(["dockerfilePath"])!.GetValue<string>(), target.RepositoryPath));
             Assert.Equal(Path.Combine(target.RepositoryPath, ".v8-ci", "docker", "context"), Path.GetFullPath(form.ReadValue(["contextPath"])!.GetValue<string>(), target.RepositoryPath));

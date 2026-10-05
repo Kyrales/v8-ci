@@ -47,7 +47,15 @@ public sealed class ConfigurationFormView : UserControl
         if (Section == "Конвейер")
         {
             var parallel = new CheckBox { Content = "Параллельное выполнение тестов", IsEnabled = PipelineEditor.CanEnableParallel, ToolTip = "Текущий CLI выполняет этапы последовательно.", Margin = new Thickness(0, 0, 0, 12) };
+            ToolTipService.SetShowOnDisabled(parallel, true);
+            System.Windows.Automation.AutomationProperties.SetHelpText(parallel, "Текущий CLI выполняет этапы последовательно.");
             parallel.SetResourceReference(ForegroundProperty, "TextBrush"); panel.Children.Add(parallel);
+            if (!PipelineEditor.CanEnableParallel)
+            {
+                var availability = new TextBlock { Text = "CLI выполняет этапы последовательно", Margin = new Thickness(0, 0, 0, 12) };
+                availability.SetResourceReference(ForegroundProperty, "MutedBrush");
+                panel.Children.Add(availability);
+            }
         }
         foreach (var document in Documents.Documents)
         {

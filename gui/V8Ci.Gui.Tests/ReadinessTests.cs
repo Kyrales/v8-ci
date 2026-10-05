@@ -197,6 +197,37 @@ public sealed class ReadinessTests
         });
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FirstReadinessAfterApplyingImageRejectsRetagOrChangedEndpoint(bool changedEndpoint)
+    {
+        await WithReadyProject(async (project, documents, root) =>
+        {
+            const string reference = "registry.example/ci:latest";
+            const string endpoint = "npipe:////./pipe/dockerDesktopLinuxEngine";
+            var id = "sha256:" + new string('a', 64);
+            documents.SetYamlValue(documents.ConfigurationPath, ["profiles", "local", "executor", "type"], "docker");
+            documents.SetYamlValue(documents.ConfigurationPath, ["profiles", "local", "executor", "image"], reference);
+            var settings = await V8Ci.Gui.Docker.ImageSettings.LoadAsync(documents, CancellationToken.None);
+            settings.RecordAppliedImage("local", new(reference, id, 1, "desktop-linux", endpoint, "fingerprint"));
+            foreach (var file in documents.Documents.Where(file => file.NeedsDiffApproval)) documents.ApproveRewrite(file.Path, file.DraftHash);
+            Assert.True((await new SaveCoordinator(Path.Combine(root, "backups")).SaveAsync(documents, new HashSet<string>(), CancellationToken.None)).Success);
+            var reloaded = await DocumentSet.LoadAsync(project, CancellationToken.None);
+            await V8Ci.Gui.Docker.ImageSettings.LoadAsync(reloaded, CancellationToken.None);
+            var env = await EnvironmentWorkspace.LoadAsync(reloaded, Path.Combine(root, "environment"), CancellationToken.None);
+            await PolicyWorkspace.LoadAsync(reloaded, env, Path.Combine(root, "policies"), CancellationToken.None);
+            var state = Path.Combine(root, "changed-docker.json");
+            await File.WriteAllTextAsync(state, JsonSerializer.Serialize(new { context = "desktop-linux",
+                endpoint = changedEndpoint ? "tcp://changed.example:2376" : endpoint, imageId = changedEndpoint ? id : "sha256:" + new string('b', 64) }));
+            var snapshot = new CommandBuilder(TestExecutable).Create(project, reloaded, new RunRequest(new("local", "ci", false)), new Dictionary<string, string>());
+            var result = await new ReadinessService(new DockerRuntime(TestExecutable,
+                new Dictionary<string, string> { ["V8CI_TEST_DOCKER_STATE"] = state })).CheckAsync(snapshot, CancellationToken.None);
+            Assert.False(result.CanRun);
+            Assert.Contains(result.Diagnostics, message => message.Contains("отличается от выбранного", StringComparison.Ordinal));
+        });
+    }
+
     [Fact]
     public async Task ChangesDuringValidationCannotBecomeReady()
     {
