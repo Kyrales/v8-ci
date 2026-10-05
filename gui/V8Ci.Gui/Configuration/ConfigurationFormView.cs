@@ -273,6 +273,7 @@ public sealed class ConfigurationFormView : UserControl
             _ => null
         };
         var choice = new ComboBox { Tag = "shape:" + FieldValidation.Pointer(keys), SelectedValuePath = "Tag", ToolTip = "Форма значения. Смена заменяет текущее значение; перед сохранением будет показана разница." };
+        System.Windows.Automation.AutomationProperties.SetName(choice, "Форма значения: " + Label(keys[^1]));
         foreach (var shape in field.ShapeEditors)
             choice.Items.Add(new ComboBoxItem { Tag = shape, Content = shape switch { "Object" => "Подробные настройки", "NamedCollection" => "Именованные настройки", "Collection" => "Список", "Choice" => "Готовый вариант", "Boolean" => "Да / нет", "Number" => "Число", _ => "Строка" } });
         choice.SelectedValue = kind;
@@ -300,6 +301,7 @@ public sealed class ConfigurationFormView : UserControl
         var panel = new StackPanel();
         var mode = ExtensionMode(value as JsonObject);
         var selector = new ComboBox { SelectedValuePath = "Tag", Tag = "extension-mode:" + FieldValidation.Pointer(keys), ToolTip = "Источник расширения MCP" };
+        System.Windows.Automation.AutomationProperties.SetName(selector, "Источник расширения MCP");
         selector.Items.Add(new ComboBoxItem { Tag = "source", Content = "Исходники расширения" });
         selector.Items.Add(new ComboBoxItem { Tag = "artifact", Content = "Готовое расширение .cfe" });
         selector.SelectedValue = mode;
@@ -326,6 +328,7 @@ public sealed class ConfigurationFormView : UserControl
         var scalar = (mapping?["step"] ?? value) as JsonValue;
         var kind = scalar is not null && scalar.TryGetValue<string>(out var name) ? name : "";
         var choice = new ComboBox { ItemsSource = PipelineEditor.Kinds, SelectedItem = kind, ToolTip = "Этап pipeline" };
+        System.Windows.Automation.AutomationProperties.SetName(choice, "Этап pipeline: " + FieldValidation.Pointer(keys));
         choice.SelectionChanged += (_, _) => { if (choice.SelectedItem is string selected) Apply(() => PipelineEditor.SetKind(form, keys, selected), true); };
         panel.Children.Add(choice);
         if (mapping is null) panel.Children.Add(Button("Подробные настройки", () => PipelineEditor.Expand(form, keys)));

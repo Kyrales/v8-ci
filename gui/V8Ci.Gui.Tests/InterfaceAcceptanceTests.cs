@@ -18,6 +18,71 @@ public sealed class InterfaceAcceptanceTests
 {
     [Fact]
     [Trait("Category", "Workstation")]
+    public void KeyboardTraversalAndFieldNamesAcrossNineSections()
+    {
+        var projectPath = Environment.GetEnvironmentVariable("V8CI_GUI_UI_PROJECT") ?? throw new InvalidOperationException("Set a disposable project.");
+        var output = Environment.GetEnvironmentVariable("V8CI_GUI_KEYBOARD_REPORT") ?? throw new InvalidOperationException("Set keyboard report path.");
+        Assert.False(File.Exists(output));
+        Sta.Run(() =>
+        {
+            var root = Path.Combine(Path.GetDirectoryName(output)!, "keyboard-state-" + Guid.NewGuid());
+            using var registry = new OperationRegistry(Path.Combine(root, "operations"));
+            var model = new ShellViewModel(environmentRoot: Path.Combine(root, "environment"), operations: registry);
+            Wait(model.SelectProjectAsync(ProjectCatalog.Resolve(projectPath), CancellationToken.None));
+            var window = new MainWindow(model, new ProjectCatalog(Path.Combine(root, "projects.json")))
+                { Left = -20000, Top = -20000, ShowInTaskbar = false, Width = 1024, Height = 720 };
+            var report = new List<object>(); var unnamed = new List<string>();
+            try
+            {
+                window.Show(); Pump();
+                var navigation = (TabControl)window.FindName("NavigationTabs");
+                for (var section = 0; section < 9; section++)
+                {
+                    navigation.SelectedIndex = section; Pump();
+                    foreach (var expander in Descendants(window).OfType<Expander>().Where(item => item.IsVisible).ToArray()) expander.IsExpanded = true;
+                    Pump(); window.UpdateLayout();
+                    var start = (TextBox)window.FindName("ProjectPathBox"); Assert.True(start.Focus());
+                    var visited = new HashSet<IInputElement>(); var labels = new List<object>();
+                    for (var count = 0; count < 1000; count++)
+                    {
+                        if (Keyboard.FocusedElement is not UIElement element || !visited.Add(element)) break;
+                        Assert.True(element.IsVisible && element.IsEnabled, "Keyboard focus reached a hidden or disabled control.");
+                        if (element is TextBox or ComboBox or PasswordBox or CheckBox or Button)
+                        {
+                            var peer = UIElementAutomationPeer.CreatePeerForElement(element);
+                            var label = peer?.GetName() ?? "";
+                            labels.Add(new { control = element.GetType().Name, name = label });
+                            if (string.IsNullOrWhiteSpace(label)) unnamed.Add(model.SectionTitle + ": " + element.GetType().Name + " " + (element as FrameworkElement)?.Name);
+                        }
+                        if (!element.MoveFocus(new TraversalRequest(FocusNavigationDirection.Next))) break;
+                        Pump();
+                    }
+                    Assert.True(visited.Count > 5, "Keyboard traversal did not reach the page controls.");
+                    Assert.True(visited.Count < 1000, "Keyboard traversal did not complete within its limit.");
+                    report.Add(new { section = model.SectionTitle, visited = visited.Count, controls = labels });
+                }
+                File.WriteAllText(output, JsonSerializer.Serialize(new { screens = report, unnamed }, new JsonSerializerOptions { WriteIndented = true }));
+                Assert.Empty(unnamed);
+            }
+            finally
+            {
+                foreach (var draft in model.Documents!.Documents) draft.Draft = draft.OriginalText;
+                window.Close();
+            }
+        });
+    }
+
+    private static IEnumerable<DependencyObject> Descendants(DependencyObject root)
+    {
+        for (var index = 0; index < VisualTreeHelper.GetChildrenCount(root); index++)
+        {
+            var child = VisualTreeHelper.GetChild(root, index); yield return child;
+            foreach (var nested in Descendants(child)) yield return nested;
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Workstation")]
     public void LoadedNineScreensKeepProjectAndKeyboardAccessAtTwoSizes()
     {
         var projectPath = Environment.GetEnvironmentVariable("V8CI_GUI_UI_PROJECT") ?? throw new InvalidOperationException("Set V8CI_GUI_UI_PROJECT to a disposable project.");
