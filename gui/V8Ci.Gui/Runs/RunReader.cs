@@ -10,6 +10,8 @@ public sealed record TestCounters(long Total, long Passed, long Failed, long Ski
 public sealed record ObservedStageLog(string StepId, string RelativePath, string Lifecycle);
 public sealed record ObservedArtifact(string Name, string RelativePath, long Size, string Sha256);
 public sealed record ObservedStage(string Id, string State, IReadOnlyList<StageAttempt> Attempts, TestCounters? Counters);
+public sealed record ObservedIssue(string? Step, string Code, string Message, bool Warning);
+public sealed record ObservedCleanup(int Removed, int Remaining, bool Retained);
 public sealed record RunObservation(string RunId, string Root, string State, bool IsStale,
     IReadOnlyList<ObservedStage> Stages, IReadOnlyList<PlannedStage> Plan)
 {
@@ -19,6 +21,8 @@ public sealed record RunObservation(string RunId, string Root, string State, boo
     public IReadOnlyList<ObservedArtifact> Artifacts { get; init; } = [];
     public string? TerminalExit { get; init; }
     public ulong Generation { get; init; }
+    public IReadOnlyList<ObservedIssue> Issues { get; init; } = [];
+    public ObservedCleanup? Cleanup { get; init; }
     public RunObservation WithInvocationExit(int exit) => this with { InvocationExit = exit };
 }
 
@@ -104,8 +108,28 @@ public sealed class RunReader
                     }
                 var terminal = run.TryGetProperty("terminal_exit", out var exit) && exit.ValueKind != JsonValueKind.Null ? exit.GetString() : null;
                 if (terminal is not (null or "success" or "test" or "config" or "infra" or "cancelled")) throw new JsonException();
+                var issues = new List<ObservedIssue>();
+                foreach (var key in new[] { "errors", "warnings" })
+                    if (run.TryGetProperty(key, out var messages))
+                    {
+                        if (messages.ValueKind != JsonValueKind.Array || messages.GetArrayLength() > 4096) throw new JsonException();
+                        foreach (var message in messages.EnumerateArray())
+                        {
+                            var step = message.TryGetProperty("step", out var owner) ? owner.GetString() : null;
+                            var code = message.GetProperty("code").GetString(); var text = message.GetProperty("message").GetString();
+                            if (step?.Length > 256 || code is null || code.Length > 256 || text is null || text.Length > 65536) throw new JsonException();
+                            issues.Add(new(step, code, text, key == "warnings"));
+                        }
+                    }
+                ObservedCleanup? cleanup = null;
+                if (run.TryGetProperty("cleanup", out var cleaned) && cleaned.ValueKind != JsonValueKind.Null)
+                {
+                    var removed = cleaned.GetProperty("removed"); var remaining = cleaned.GetProperty("remaining");
+                    if (removed.ValueKind != JsonValueKind.Array || remaining.ValueKind != JsonValueKind.Array || removed.GetArrayLength() > 4096 || remaining.GetArrayLength() > 4096) throw new JsonException();
+                    cleanup = new(removed.GetArrayLength(), remaining.GetArrayLength(), cleaned.GetProperty("retained").GetBoolean());
+                }
                 var observation = new RunObservation(Path.GetFileName(root), root, phase, false, stages.AsReadOnly(), plan)
-                    { StageLogs = logs.AsReadOnly(), Artifacts = artifacts.AsReadOnly(), TerminalExit = terminal, Generation = generation };
+                    { StageLogs = logs.AsReadOnly(), Artifacts = artifacts.AsReadOnly(), TerminalExit = terminal, Generation = generation, Issues = issues.AsReadOnly(), Cleanup = cleanup };
                 if (lastGood.Count >= 64 && !lastGood.ContainsKey(root)) lastGood.Remove(lastGood.Keys.First());
                 lastGood[root] = observation;
                 return observation;

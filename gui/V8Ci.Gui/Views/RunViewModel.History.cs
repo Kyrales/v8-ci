@@ -1,0 +1,83 @@
+using System.IO;
+using V8Ci.Gui.Configuration;
+using V8Ci.Gui.Runs;
+using V8Ci.Gui.Execution;
+
+namespace V8Ci.Gui.Views;
+
+public sealed record ResultArtifact(string Name, string RelativePath, long Size, string Sha256, bool Available, string Status);
+
+public sealed partial class RunViewModel
+{
+    public bool IsHistoryMode { get; private set; }
+    public Uri? AllureReport { get; private set; }
+    public bool HasAllureReport => AllureReport is not null;
+    private string? allurePublicationStatus;
+    public string AllureStatus => HasAllureReport ? "Allure: открыть отчёт ↗" : allurePublicationStatus ?? "Allure: нет данных";
+    public string ResultTestCounts => CurrentRun is { } run ? ResultSummary.TestCounts(run) : "Нет данных";
+    public string ResultCleanup => CurrentRun is { } run ? ResultSummary.CleanupStatus(run) : "Очистка: нет данных";
+    public string ResultRunId => CurrentRun?.RunId ?? "";
+    public IReadOnlyList<ObservedIssue> ResultIssues => CurrentRun?.Issues.Select(issue => issue with
+        { Step = issue.Step is { } step ? MaskResult(step) : null, Code = MaskResult(issue.Code), Message = MaskResult(issue.Message) }).ToArray() ?? [];
+    public IReadOnlyList<ResultArtifact> ResultArtifacts => CurrentRun?.Artifacts.Select(artifact =>
+    {
+        var available = new ResultLinks().ResolveArtifact(CurrentRun.Root, artifact.RelativePath) is not null;
+        return new ResultArtifact(MaskResult(artifact.Name), artifact.RelativePath, artifact.Size, artifact.Sha256, available, available ? "Открыть папку" : "Файл не найден или путь изменился");
+    }).ToArray() ?? [];
+    private string MaskResult(string value)
+    { foreach (var secret in operationSecrets) value = value.Replace(secret, "[скрыто]", StringComparison.Ordinal); return value; }
+    private void ResultChanged()
+    { foreach (var name in new[] { nameof(ResultTestCounts), nameof(ResultCleanup), nameof(ResultRunId), nameof(ResultIssues), nameof(ResultArtifacts) }) Changed(name); }
+    public string? GetArtifactFolder(ResultArtifact artifact)
+    {
+        if (CurrentRun is not { } run || !run.Artifacts.Any(item => item.RelativePath == artifact.RelativePath)) return null;
+        var path = new ResultLinks().ResolveArtifact(run.Root, artifact.RelativePath);
+        return path is null ? null : Directory.Exists(path) ? path : Path.GetDirectoryName(path);
+    }
+    public HistoryEntry? HistoryResult { get; private set; }
+    public async Task<IReadOnlyList<string>> GetHistorySecretsAsync() => SensitiveValuesCollector.Collect(documents, EnvironmentSettings,
+        await EnvironmentSettings.CreateSnapshotAsync(inheritedEnvironment()));
+    public HistoryProjectMapping HistoryMapping => new(documents.Project, documents.ConfigurationPath,
+        new[] { Path.Combine(documents.ConfigurationRoot, "build", "v8-ci") }
+            .Concat(documents.HostPolicy?.Settings.Continuation.ManagedStateRoots.Values.AsEnumerable() ?? []).ToArray());
+    public IReadOnlyList<ManagedHistoryBinding> ManagedHistoryRoots => documents.HostPolicy?.Settings.Continuation.ManagedStateRoots
+        .Select(pair => new ManagedHistoryBinding(pair.Key, pair.Value, "")).ToArray() ?? [];
+    public async Task ObserveHistoryAsync(HistoryEntry entry, IReadOnlyList<string> secrets, CancellationToken ct)
+    {
+        if (activeOperationId is not null || entry.Project.Id != documents.Project.Id ||
+            entry.ManagedBinding is { } binding && !ManagedHistoryIdentity.Matches(binding, entry.RunRoot) ||
+            !Path.GetFileName(entry.RunRoot).Equals(entry.RunId.ToString(), StringComparison.OrdinalIgnoreCase) ||
+            !ResultLinks.UnchangedPhysicalPath(entry.RunRoot) || !HistoryMapping.RunRoots.Any(parent =>
+                entry.RunRoot.StartsWith(Path.TrimEndingDirectorySeparator(Path.GetFullPath(parent)) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)))
+            throw new IOException("Каталог результатов не подтверждён.");
+        StopTracking(); runReader = new(); HistoryResult = entry; IsHistoryMode = true;
+        AllureReport = entry.AllureUrl is { } url ? new ResultLinks().ResolveAllure(url, secrets) : null;
+        allurePublicationStatus = entry.AllureStatus;
+        Changed(nameof(AllureReport)); Changed(nameof(HasAllureReport)); Changed(nameof(AllureStatus));
+        trackedRoot = entry.RunRoot; trackedRunId = entry.RunId.ToString();
+        operationSecrets = secrets.SelectMany(value => new[] { value }.Concat(value.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)))
+            .Where(value => value.Length != 0).Distinct(StringComparer.Ordinal).OrderByDescending(value => value.Length).ToArray();
+        RunLog = new(secrets); Changed(nameof(RunLog)); RunParametersExpanded = false;
+        Changed(nameof(IsHistoryMode)); Changed(nameof(HistoryResult)); AvailabilityChanged();
+        await RefreshRunAsync(ct);
+    }
+
+    public bool PrepareRepeat(HistoryEntry entry)
+    {
+        if (!InputsEditable || WorkspaceBlocked) { Error = "Дождитесь завершения операции проекта."; return false; }
+        if (documents.IsDirty) { Error = "Сохраните или отмените изменения перед повтором."; return false; }
+        try
+        {
+            if (entry.Project.Id != documents.Project.Id || entry.ConfigurationPath is { } configuration &&
+                !DocumentPaths.Canonical(configuration).Equals(documents.ConfigurationPath, StringComparison.OrdinalIgnoreCase))
+            { Error = "Выберите настройки проекта этой сборки."; return false; }
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
+        { Error = "Не удалось проверить настройки проекта этой сборки."; return false; }
+        IsContinuation = false; IsStaged = false;
+        SelectedProfile = entry.Profile is null ? null : Profiles.FirstOrDefault(choice => choice.Name == entry.Profile);
+        SelectedPipeline = entry.Pipeline is { } name && Pipelines.Contains(name) ? name : null;
+        Invalidate(); Error = null;
+        return true;
+    }
+}

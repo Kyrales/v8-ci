@@ -13,6 +13,30 @@ namespace V8Ci.Gui.Views;
 public partial class RunView : UserControl
 {
     public event EventHandler? DetachRequested;
+    public event EventHandler? HistoryBackRequested;
+    public event EventHandler? HistoryRepeatRequested;
+    private void BackToHistory(object sender, RoutedEventArgs args) => HistoryBackRequested?.Invoke(this, EventArgs.Empty);
+    private void RepeatHistory(object sender, RoutedEventArgs args) => HistoryRepeatRequested?.Invoke(this, EventArgs.Empty);
+    private void OpenAllure(object sender, RoutedEventArgs args)
+    {
+        if (Model?.AllureReport is not { } report || new ResultLinks().ResolveAllure(report.AbsoluteUri) is null) return;
+        try { Process.Start(new ProcessStartInfo(report.AbsoluteUri) { UseShellExecute = true }); }
+        catch (Win32Exception) { ShowLogError("Не удалось открыть браузер."); }
+    }
+    private void OpenArtifactFolder(object sender, RoutedEventArgs args)
+    {
+        if (sender is not FrameworkElement { DataContext: ResultArtifact artifact } || Model is not { } model) return;
+        var folder = model.GetArtifactFolder(artifact);
+        if (folder is null) { ShowLogError("Артефакт не найден или его путь изменился."); return; }
+        try
+        {
+            var start = new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe")) { UseShellExecute = false };
+            start.ArgumentList.Add(folder); Process.Start(start);
+        }
+        catch (Exception error) when (error is Win32Exception or IOException or UnauthorizedAccessException) { ShowLogError("Не удалось открыть папку артефакта."); }
+    }
+    private void IssueSelected(object sender, SelectionChangedEventArgs args)
+    { if (args.AddedItems.OfType<ObservedIssue>().FirstOrDefault()?.Step is { } step && Model is { } model) model.RunLog.SelectedStageId = step; }
     private void DetachRecovered(object sender, RoutedEventArgs args) => DetachRequested?.Invoke(this, EventArgs.Empty);
     private readonly DispatcherTimer freshness = new() { Interval = TimeSpan.FromSeconds(1) };
     private CancellationTokenSource? refreshLifetime;

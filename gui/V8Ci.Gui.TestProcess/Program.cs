@@ -129,6 +129,8 @@ if (args.Contains("--wait-control") || args.Contains("run") && Environment.GetEn
     if (Environment.GetEnvironmentVariable("V8CI_TEST_IGNORE_EOF") == "1") await Task.Delay(Timeout.Infinite);
     Event("stdin-eof"); return 0;
 }
+if (args.Contains("run") && Environment.GetEnvironmentVariable("V8CI_TEST_REPORT_URL") is { } reportUrl)
+    Console.Error.WriteLine("Report publication: published; project=fixture; url=" + reportUrl);
 if (args.Contains("--flood"))
 {
     var stdout = Task.Run(() => { for (var i = 0; i < 3000; i++) Event("noise", new { index = i, text = new string('x', 128) }); });

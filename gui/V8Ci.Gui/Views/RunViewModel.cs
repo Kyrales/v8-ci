@@ -51,7 +51,7 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
     public string RepositoryPath => documents.Project.RepositoryPath;
     public bool IsBusy => busy;
     public bool IsActive => active || recoveredAlive;
-    public bool InputsEditable => !busy && !IsActive;
+    public bool InputsEditable => !IsHistoryMode && !busy && !IsActive;
     public bool CanCheck => InputsEditable && !WorkspaceBlocked && SelectionValid && documents.CanExecute && documents.HostPolicy?.IsTrusted == true && File.Exists(executable);
     private bool WorkspaceBlocked => operations?.Diagnostic is not null || operations?.Active.Any(record => record.Id != activeOperationId &&
         (record.Project.Id == documents.Project.Id || record.LockedPaths.Intersect(documents.Documents.Select(document => document.Path), StringComparer.OrdinalIgnoreCase).Any())) == true;
@@ -361,6 +361,19 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
     private void Append(CliOutput line)
     {
         if (disposed) return;
+        const string publication = "Report publication: published; project=";
+        if (line.Stream == CliOutputStream.StandardError && line.IsTerminated && line.Text.StartsWith(publication, StringComparison.Ordinal) &&
+            line.Text.IndexOf("; url=", publication.Length, StringComparison.Ordinal) is var marker && marker >= publication.Length)
+        {
+            var url = line.Text[(marker + 6)..];
+            if (new V8Ci.Gui.Runs.ResultLinks().ResolveAllure(url) is { } report)
+            {
+                AllureReport = report; Changed(nameof(AllureReport)); Changed(nameof(HasAllureReport)); Changed(nameof(AllureStatus));
+                if (activeOperationId is { } id)
+                    try { operations!.RecordAllure(id, url); }
+                    catch (IOException) { Error = "Не удалось сохранить ссылку Allure в истории."; }
+            }
+        }
         if (Log.Count == 2000) Log.RemoveAt(0);
         Log.Add(new(DateTimeOffset.Now, line.Stream == CliOutputStream.StandardError ? "stderr" : "stdout", line.Text));
     }

@@ -35,8 +35,9 @@ public sealed partial class RunViewModel
         StopTracking(); runReader = new(); trackedRoot = null; trackedRunId = null;
         recoveredOperationId = null; recoveredAlive = false; recoveredState = null; Changed(nameof(CanDetachRecovered));
         CurrentRun = null; InvocationExitCode = null; Stages.Clear();
+        AllureReport = null; allurePublicationStatus = null; Changed(nameof(AllureReport)); Changed(nameof(HasAllureReport)); Changed(nameof(AllureStatus));
         RunParametersExpanded = true;
-        operationSecrets = snapshot.SensitiveValues.SelectMany(value => value.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+        operationSecrets = snapshot.SensitiveValues.SelectMany(value => new[] { value }.Concat(value.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)))
             .Distinct(StringComparer.Ordinal).OrderByDescending(value => value.Length).ToArray();
         RunLog = new(snapshot.SensitiveValues); Changed(nameof(RunLog));
         var configuration = ReadinessService.Argument(snapshot.Arguments, "--config")!;
@@ -59,7 +60,7 @@ public sealed partial class RunViewModel
             var path = root.GetProperty("run_root").GetString();
             if (!Guid.TryParseExact(id, "D", out _) || path is null || !Path.IsPathFullyQualified(path)) throw new JsonException();
             var canonical = ProjectCatalog.FinalPath(path);
-            if (!canonical.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(path)), StringComparison.OrdinalIgnoreCase) ||
+            if (!canonical.Equals(ProjectCatalog.NormalizeAbsolutePath(path), StringComparison.OrdinalIgnoreCase) ||
                 !Path.GetFileName(canonical).Equals(id, StringComparison.OrdinalIgnoreCase) ||
                 !allowedRunRoots.Any(allowed => canonical.StartsWith(Path.TrimEndingDirectorySeparator(allowed) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)))
                 throw new JsonException();
@@ -67,8 +68,16 @@ public sealed partial class RunViewModel
             if (trackedRoot is null) RunParametersExpanded = false;
             trackedRoot = canonical; trackedRunId = id;
             if (activeOperationId is { } operationId)
-                try { operations!.AttachRun(operationId, Guid.Parse(id!), canonical); }
-                catch (IOException) { Error = "Не удалось сохранить каталог запуска в реестре операций."; }
+                try
+                {
+                    operations!.AttachRun(operationId, Guid.Parse(id!), canonical);
+                    var secrets = operations.ReadRunSensitiveValues(documents.Project, Guid.Parse(id!), canonical);
+                    operationSecrets = secrets.SelectMany(value => new[] { value }.Concat(value.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)))
+                        .Where(value => value.Length != 0).Distinct(StringComparer.Ordinal).OrderByDescending(value => value.Length).ToArray();
+                    RunLog = new(secrets); Changed(nameof(RunLog));
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
+                { trackedRoot = null; trackedRunId = null; Error = "Не удалось подтвердить маскирование журнала сборки. Проверьте реестр операций."; return; }
             await RefreshRunAsync(CancellationToken.None);
             if (polling is null)
             {
@@ -101,6 +110,16 @@ public sealed partial class RunViewModel
             var observation = await runReader.ReadAsync(trackedRoot, ct);
             if (disposed) return;
             CurrentRun = observation with { RunId = trackedRunId!, InvocationExit = InvocationExitCode };
+            if (!observation.IsStale)
+            {
+                var publication = await new ReportPublicationReader().ReadAsync(CurrentRun, operationSecrets, ct);
+                if (disposed) return;
+                if (publication.HasEvidence)
+                {
+                    AllureReport = publication.Url; allurePublicationStatus = publication.Status;
+                    Changed(nameof(AllureReport)); Changed(nameof(HasAllureReport)); Changed(nameof(AllureStatus));
+                }
+            }
             RunLog.UpdateObservation(CurrentRun);
             string Mask(string text) { foreach (var secret in operationSecrets) text = text.Replace(secret, "[скрыто]", StringComparison.Ordinal); return text; }
             var index = 0;
@@ -136,5 +155,5 @@ public sealed partial class RunViewModel
     }
     private void StopTracking() { polling?.Cancel(); polling?.Dispose(); polling = null; pollingTask = null; }
     private void TrackingChanged()
-    { Changed(nameof(CurrentRun)); Changed(nameof(HasCurrentRun)); Changed(nameof(RunStatus)); Changed(nameof(RunUpdated)); Changed(nameof(InvocationExitCode)); Changed(nameof(InvocationStatus)); }
+    { Changed(nameof(CurrentRun)); Changed(nameof(HasCurrentRun)); Changed(nameof(RunStatus)); Changed(nameof(RunUpdated)); Changed(nameof(InvocationExitCode)); Changed(nameof(InvocationStatus)); ResultChanged(); }
 }
