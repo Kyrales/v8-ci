@@ -158,7 +158,12 @@ public sealed partial class DockerViewModel : INotifyPropertyChanged, IDisposabl
             var owner = await OwnerAsync(); var client = new DockerClient(owner.Executable, owner, probeEnvironment);
             var contexts = await client.ListContextsAsync(checking.Token); Contexts.Clear(); foreach (var item in contexts) Contexts.Add(item);
             Changed(nameof(Context));
-            if (context.Length == 0) { Status = "Выберите Docker context"; return; }
+            if (context.Length == 0)
+            {
+                context = await client.CurrentContextAsync(checking.Token);
+                if (!Contexts.Contains(context)) Contexts.Add(context);
+                Changed(nameof(Context));
+            }
             var images = await client.ListImagesAsync(context, checking.Token); Images.Clear(); foreach (var item in images) Images.Add(item);
             selectedImage = Images.FirstOrDefault(image => image.Reference == reference); Changed(nameof(SelectedImage));
             Status = selectedImage is null ? "Выберите образ или введите имя из registry" : "Образ найден"; Changed(nameof(FilteredImages));

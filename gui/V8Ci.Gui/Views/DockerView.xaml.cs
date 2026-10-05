@@ -4,7 +4,23 @@ namespace V8Ci.Gui.Views;
 public partial class DockerView : UserControl
 {
     public event EventHandler? EnvironmentRequested;
-    public DockerView() => InitializeComponent();
+    public DockerView()
+    {
+        InitializeComponent();
+        IsVisibleChanged += (_, _) => RefreshWhenVisible();
+        DataContextChanged += (_, _) => RefreshWhenVisible();
+    }
+    private void RefreshWhenVisible()
+    {
+        if (Application.Current is not null && IsVisible && DataContext is DockerViewModel { Status: "Не проверено", InputsEditable: true } model)
+        {
+            _ = Dispatcher.InvokeAsync(async () =>
+            {
+                if (IsVisible && ReferenceEquals(DataContext, model) && model.InputsEditable && model.Status == "Не проверено")
+                    await model.RefreshAsync(CancellationToken.None);
+            });
+        }
+    }
     private void ReadyMode(object sender, RoutedEventArgs args) { if (DataContext is DockerViewModel model) model.Mode = "ready"; }
     private void GeneratedMode(object sender, RoutedEventArgs args) { if (DataContext is DockerViewModel model) model.Mode = model.BuildMethod; }
     private async void Refresh(object sender, RoutedEventArgs args) { if (DataContext is DockerViewModel model) await model.RefreshAsync(CancellationToken.None); }

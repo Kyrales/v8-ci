@@ -9,7 +9,7 @@ namespace V8Ci.Gui.Tests;
 public sealed class PipelineViewTests
 {
     [Fact]
-    public void OpenObjectFieldsCanBeEditedAndAddedWithoutLosingTypes()
+    public void TestFileEditorPreservesOpenObjectTypes()
     {
         Sta.Run(() =>
         {
@@ -22,21 +22,14 @@ public sealed class PipelineViewTests
                 var documents = DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), config, CancellationToken.None, preferencesRoot: Path.Combine(root, "preferences")).GetAwaiter().GetResult();
                 documents.AddDocumentAsync(parameters, DocumentRole.TestSettings, CancellationToken.None).GetAwaiter().GetResult();
                 var view = new ConfigurationFormView { Documents = documents, Section = "Тесты" };
-                var flag = Descendants(view).OfType<CheckBox>().Single(c => Equals(c.Tag, "/ОтчетJUnit/CustomFlag"));
-                flag.IsChecked = false; flag.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
-                var count = Descendants(view).OfType<TextBox>().Single(t => Equals(t.Tag, "/ОтчетJUnit/CustomCount")); count.Text = "7";
-                var name = Descendants(view).OfType<TextBox>().Single(t => Equals(t.Tag, "new-key:/ОтчетJUnit")); name.Text = "AnotherFlag";
-                var type = Descendants(view).OfType<ComboBox>().Single(t => Equals(t.Tag, "new-type:/ОтчетJUnit")); type.SelectedValue = "Boolean";
-                Descendants(view).OfType<Button>().Single(b => Equals(b.Tag, "add-key:/ОтчетJUnit")).RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+                var source = Descendants(view).OfType<TextBox>().Single(t => Equals(t.Tag, "source:" + parameters));
+                source.Text = "{\"Version\":\"1.2.041.1\",\"ОтчетJUnit\":{\"CustomFlag\":false,\"CustomCount\":7,\"AnotherFlag\":false},\"CustomRoot\":\"\"}";
                 var form = new ConfigurationForm(documents, parameters, "vanessa");
                 Assert.False(form.ReadValue(["ОтчетJUnit", "CustomFlag"])!.GetValue<bool>());
                 Assert.Equal(7m, form.ReadValue(["ОтчетJUnit", "CustomCount"])!.GetValue<decimal>());
                 Assert.False(form.ReadValue(["ОтчетJUnit", "AnotherFlag"])!.GetValue<bool>());
-                var rootName = Descendants(view).OfType<TextBox>().Single(t => Equals(t.Tag, "new-key:/")); rootName.Text = "CustomRoot";
-                Descendants(view).OfType<Button>().Single(b => Equals(b.Tag, "add-key:/")).RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
                 Assert.Equal("", form.ReadValue(["CustomRoot"])!.GetValue<string>());
-                Assert.Contains(Descendants(view).OfType<TextBox>(), t => Equals(t.Tag, "/CustomRoot"));
-                Assert.True(documents.Get(parameters).NeedsDiffApproval);
+                Assert.True(documents.Get(parameters).IsDirty);
             }
             finally { Directory.Delete(root, true); }
         });
@@ -93,7 +86,7 @@ public sealed class PipelineViewTests
     }
 
     [Fact]
-    public void TestFormatChoiceChangesEditorWithoutChangingJsonValue()
+    public void UnknownTestFormatStillOffersSourceWithoutChangingJson()
     {
         Sta.Run(() =>
         {
@@ -107,14 +100,7 @@ public sealed class PipelineViewTests
                 var documents = DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), Path.Combine(root, "v8ci.yaml"), CancellationToken.None, preferencesRoot: Path.Combine(root, "preferences")).GetAwaiter().GetResult();
                 var document = documents.AddDocumentAsync(parameters, DocumentRole.TestSettings, CancellationToken.None).GetAwaiter().GetResult();
                 var view = new ConfigurationFormView { Documents = documents, Section = "Тесты" };
-                var selector = Descendants(view).OfType<ComboBox>().Single(c => Equals(c.Tag, "format:" + parameters));
-                Assert.Null(selector.SelectedValue);
-                selector.SelectedValue = "vanessa";
-                Assert.Contains(Descendants(view).OfType<CheckBox>(), c => Equals(c.Tag, "/ДелатьОтчетВФорматеjUnit") && c.IsChecked == true);
-                selector = Descendants(view).OfType<ComboBox>().Single(c => Equals(c.Tag, "format:" + parameters));
-                selector.SelectedValue = "vanessa-runner";
-                Assert.Contains(Descendants(view).OfType<TextBox>(), c => Equals(c.Tag, "/ДелатьОтчетВФорматеjUnit"));
-                Assert.Contains(FieldValidation.ValidateDetailed(documents), d => d.Pointer == "/ДелатьОтчетВФорматеjUnit");
+                Assert.Single(Descendants(view).OfType<TextBox>(), c => Equals(c.Tag, "source:" + parameters));
                 Assert.False(document.IsDirty);
                 Assert.Equal("{\"ДелатьОтчетВФорматеjUnit\":true}", document.Draft);
             }

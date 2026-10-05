@@ -15,6 +15,8 @@ public partial class RunView : UserControl
     public event EventHandler? DetachRequested;
     public event EventHandler? HistoryBackRequested;
     public event EventHandler? HistoryRepeatRequested;
+    public event EventHandler? PolicyReviewRequested;
+    private void ReviewPolicy(object sender, RoutedEventArgs args) => PolicyReviewRequested?.Invoke(this, EventArgs.Empty);
     private void BackToHistory(object sender, RoutedEventArgs args) => HistoryBackRequested?.Invoke(this, EventArgs.Empty);
     private void RepeatHistory(object sender, RoutedEventArgs args) => HistoryRepeatRequested?.Invoke(this, EventArgs.Empty);
     private void OpenAllure(object sender, RoutedEventArgs args)

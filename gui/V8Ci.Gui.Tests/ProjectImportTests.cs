@@ -268,6 +268,7 @@ public sealed class ProjectImportTests
             }
             else
             {
+                sourceEnv.UseProtected();
                 sourceEnv.Set("CI_IMAGE", EnvValueKind.Value, "registry.example/selected:tag");
                 sourceEnv.Set("PASSWORD", EnvValueKind.SecretReference, "selected-secret-canary");
             }
