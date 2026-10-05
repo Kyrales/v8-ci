@@ -66,6 +66,33 @@ public sealed class NativePublishTests
             Assert.NotNull(repositoryControl);
             Assert.True(repositoryControl.TryGetCurrentPattern(ValuePattern.Pattern, out var repositoryPattern));
             Assert.True(((ValuePattern)repositoryPattern).Current.IsReadOnly);
+            if (Environment.GetEnvironmentVariable("V8CI_GUI_NATIVE_PROJECT") is { } project)
+            {
+                var picker = nativeRoot.FindFirst(TreeScope.Descendants, new PropertyCondition(AutomationElement.NameProperty, "Недавние проекты"));
+                Assert.NotNull(picker);
+                ((ExpandCollapsePattern)picker.GetCurrentPattern(ExpandCollapsePattern.Pattern)).Expand();
+                await Task.Delay(300);
+                var label = picker.FindFirst(TreeScope.Descendants, new PropertyCondition(AutomationElement.NameProperty, project));
+                Assert.NotNull(label);
+                var item = TreeWalker.ControlViewWalker.GetParent(label);
+                Assert.NotNull(item);
+                ((SelectionItemPattern)item.GetCurrentPattern(SelectionItemPattern.Pattern)).Select();
+                ((ExpandCollapsePattern)picker.GetCurrentPattern(ExpandCollapsePattern.Pattern)).Collapse();
+                ((SelectionItemPattern)tabs[0].GetCurrentPattern(SelectionItemPattern.Pattern)).Select();
+                var selectionDeadline = Stopwatch.StartNew();
+                while (!process.HasExited && selectionDeadline.Elapsed < TimeSpan.FromSeconds(20))
+                {
+                    if (((ValuePattern)repositoryControl.GetCurrentPattern(ValuePattern.Pattern)).Current.Value.Equals(project, StringComparison.OrdinalIgnoreCase)) break;
+                    await Task.Delay(100);
+                }
+                Assert.False(process.HasExited, "GUI crashed while selecting the project.");
+                Assert.Equal(project, ((ValuePattern)repositoryControl.GetCurrentPattern(ValuePattern.Pattern)).Current.Value, ignoreCase: true);
+                await Task.Delay(2000);
+                Assert.False(process.HasExited, "GUI crashed after asynchronous project loading.");
+                await File.WriteAllTextAsync(Path.Combine(reportRoot, "selected-project.json"), JsonSerializer.Serialize(new
+                { project, executable, selectedRepository = ((ValuePattern)repositoryControl.GetCurrentPattern(ValuePattern.Pattern)).Current.Value,
+                    aliveAfterLoading = !process.HasExited }));
+            }
             process.Refresh();
             var modules = process.Modules.Cast<ProcessModule>().Select(module => module.FileName).ToArray();
             var graphics = Assert.Single(modules, path => Path.GetFileName(path).Equals("wpfgfx_cor3.dll", StringComparison.OrdinalIgnoreCase));

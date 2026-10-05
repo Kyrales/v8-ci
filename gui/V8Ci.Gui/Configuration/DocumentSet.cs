@@ -38,6 +38,7 @@ public sealed class DocumentSet
     private readonly Dictionary<string, string> formatDiagnostics = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> loadedFormatPreferences = new(StringComparer.OrdinalIgnoreCase);
     private readonly FormatPreferences formatPreferences;
+    private readonly SynchronizationContext? notificationContext = SynchronizationContext.Current;
     private readonly HashSet<string> referencedTestSettings = new(StringComparer.OrdinalIgnoreCase);
     public ProjectIdentity Project { get; }
     public string ConfigurationRoot { get; }
@@ -391,5 +392,12 @@ public sealed class DocumentSet
         catch (FileNotFoundException) { return null; }
         catch (DirectoryNotFoundException) { return null; }
     }
-    internal void Notify() => Changed?.Invoke(this, EventArgs.Empty);
+    internal void Notify()
+    {
+        var handler = Changed;
+        if (handler is null) return;
+        if (notificationContext is null || ReferenceEquals(SynchronizationContext.Current, notificationContext))
+            handler(this, EventArgs.Empty);
+        else notificationContext.Post(_ => handler(this, EventArgs.Empty), null);
+    }
 }
