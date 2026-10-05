@@ -45,6 +45,7 @@ public sealed class EnvironmentWorkspaceTests
             var project = ProjectCatalog.Resolve(root);
             var documents = await DocumentSet.LoadAsync(project, CancellationToken.None);
             var workspace = await EnvironmentWorkspace.LoadAsync(documents, storage, CancellationToken.None);
+            workspace.UseProtected();
             Assert.Equal(EnvironmentSource.Protected, workspace.Source);
             workspace.Set("PASSWORD", EnvValueKind.SecretReference, "protected-canary");
             Assert.True(documents.IsDirty);

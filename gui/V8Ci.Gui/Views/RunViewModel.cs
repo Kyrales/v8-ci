@@ -63,6 +63,7 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
         !documents.CanExecute ? "Проверьте настройки проекта" : documents.HostPolicy?.IsTrusted != true ? "Подтвердите политику хоста при сохранении" :
         !File.Exists(executable) ? "Не найден v8-ci.exe — укажите файл CLI" : !SelectionValid ? "Выберите pipeline и параметры запуска" : "";
     public string ExecutablePath { get => executable; set { if (!InputsEditable || executable == value) return; executable = value; Invalidate(); Changed(); } }
+    public bool NeedsPolicyReview => documents.HostPolicy is { IsTrusted: false } && InputsEditable;
     public string? SelectedPipeline { get => pipeline; set { if (refreshingChoices || !InputsEditable || pipeline == value) return; pipeline = value; Invalidate(); Changed(); } }
     public RunProfileChoice? SelectedProfile { get => profile; set { if (refreshingChoices || !InputsEditable || profile == value) return; profile = value; Invalidate(); Changed(); Changed(nameof(IsDocker)); } }
     public bool IsStaged { get => staged; set { if (!InputsEditable || staged == value) return; staged = value; Invalidate(); Changed(); } }
@@ -142,7 +143,7 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
     private void Input(ref string field, string value, [CallerMemberName] string? name = null)
     { if (!InputsEditable || field == value) return; field = value; Invalidate(); Changed(name); }
     private void Invalidate() { revision++; readiness = null; if (!active) { Status = "Не проверено"; Plan.Clear(); } AvailabilityChanged(); }
-    private void AvailabilityChanged() { foreach (var name in new[] { nameof(CanCheck), nameof(CanRun), nameof(CanCancel), nameof(InputsEditable), nameof(IsBusy), nameof(IsActive), nameof(Prerequisite), nameof(ActiveLockedPaths), nameof(ActiveOperationId) }) Changed(name); }
+    private void AvailabilityChanged() { foreach (var name in new[] { nameof(CanCheck), nameof(CanRun), nameof(CanCancel), nameof(InputsEditable), nameof(IsBusy), nameof(IsActive), nameof(Prerequisite), nameof(NeedsPolicyReview), nameof(ActiveLockedPaths), nameof(ActiveOperationId) }) Changed(name); }
     private void Busy(bool value) { busy = value; AvailabilityChanged(); }
 
     private async Task<OperationSnapshot> BuildAsync(bool plan)

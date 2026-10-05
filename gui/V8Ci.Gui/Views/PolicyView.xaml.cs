@@ -49,8 +49,9 @@ public partial class PolicyView : UserControl
     {
         if (Workspace is not { } workspace) return;
         await workspace.RefreshAsync(CancellationToken.None);
-        if (Workspace != workspace) return;
-        Render(workspace);
+        if (Dispatcher.HasShutdownStarted) return;
+        if (Dispatcher.CheckAccess()) { if (Workspace == workspace) Render(workspace); }
+        else await Dispatcher.InvokeAsync(() => { if (Workspace == workspace) Render(workspace); });
     }
     private void Render(PolicyWorkspace workspace)
     {

@@ -63,23 +63,24 @@ public sealed class ConfigurationFormView : UserControl
             if (document.Role == DocumentRole.TestSettings)
             {
                 if (Section != "Тесты") continue;
-                panel.Children.Add(new TextBlock { Text = System.IO.Path.GetFileName(document.Path), ToolTip = document.Path, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 12, 0, 8) });
-                var formats = new ComboBox { SelectedValuePath = "Tag", Tag = "format:" + document.Path, ToolTip = "Формат файла параметров тестов" };
-                System.Windows.Automation.AutomationProperties.SetName(formats, "Формат параметров тестов: " + System.IO.Path.GetFileName(document.Path));
-                formats.Items.Add(new ComboBoxItem { Tag = "vanessa", Content = "Vanessa Automation · параметры VA" });
-                formats.Items.Add(new ComboBoxItem { Tag = "vanessa-runner", Content = "vanessa-runner · параметры запуска" });
-                formats.SelectedValue = format;
-                formats.SelectionChanged += (_, _) =>
-                {
-                    if (formats.SelectedValue is string selected) Apply(() => Documents.SetTestSettingsFormat(document.Path, selected), true);
-                };
-                panel.Children.Add(formats);
-                var message = new TextBlock { Tag = "validation:", TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 8) };
-                message.SetResourceReference(ForegroundProperty, "ErrorBrush");
-                validationLabels.Add((document.Path, "", message)); UpdateValidationLabel(document.Path, "", message); panel.Children.Add(message);
+                AddTestFile(panel, document, format);
+                continue;
             }
             if (format is null) continue;
             var form = new ConfigurationForm(Documents, document.Path, format);
+            if (Section == "Тесты" && document.Role is DocumentRole.Runner or DocumentRole.RunnerLocal)
+            {
+                panel.Children.Add(new TextBlock { Text = System.IO.Path.GetFileName(document.Path), ToolTip = document.Path, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 12, 0, 8) });
+                if (document.IsSyntaxValid && !document.IsReadOnly)
+                    foreach (var path in new[] { "tests.execution_timeout_seconds", "tests.va.params_path", "tests.va.profile", "tests.va.timeouts.total_ms" })
+                    {
+                        var keys = path.Split('.');
+                        if (form.Descriptor(keys) is not null && (document.Role == DocumentRole.Runner || form.ReadValue(keys) is not null))
+                            panel.Children.Add(Row(form, keys, 1));
+                    }
+                AddSourceEditor(panel, document);
+                continue;
+            }
             var roots = form.Fields.Where(f => !f.JsonPath.Contains('.') && (f.Section == Section || form.Fields.Any(child => child.JsonPath.StartsWith(f.JsonPath + ".", StringComparison.Ordinal) && child.Section == Section))).OrderBy(f => Order(f.JsonPath)).ToArray();
             if (roots.Length == 0) continue;
             if (document.Role != DocumentRole.TestSettings)
@@ -102,6 +103,53 @@ public sealed class ConfigurationFormView : UserControl
         }
     }
 
+    private void AddTestFile(StackPanel panel, ConfigurationDocument document, string? format)
+    {
+        panel.Children.Add(new TextBlock { Text = System.IO.Path.GetFileName(document.Path), ToolTip = document.Path, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 16, 0, 8) });
+        if (format is not null && document.IsSyntaxValid && !document.IsReadOnly)
+        {
+            var form = new ConfigurationForm(Documents!, document.Path, format);
+            foreach (var key in format == "vanessa" ? new[] { "Lang", "КаталогФич", "ДелатьОтчетВФорматеАллюр", "ОтчетAllure.КаталогВыгрузкиAllure" } : new[] { "КаталогФич", "КаталогOutputAllure", "КаталогOutputJUnit" })
+                if (form.Descriptor(key.Split('.')) is { } field && field.Editor is not ("Object" or "NamedCollection" or "Collection" or "Variant"))
+                    panel.Children.Add(Row(form, key.Split('.'), 1));
+        }
+        AddSourceEditor(panel, document);
+        var issues = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 8) };
+        issues.SetResourceReference(ForegroundProperty, "ErrorBrush");
+        validationLabels.Add((document.Path, "*", issues)); UpdateValidationLabel(document.Path, "*", issues); panel.Children.Add(issues);
+    }
+
+    private void AddSourceEditor(StackPanel panel, ConfigurationDocument document)
+    {
+        var text = new TextBox { DataContext = document, Tag = "source:" + document.Path, IsReadOnly = document.IsReadOnly,
+            AcceptsReturn = true, AcceptsTab = true, FontFamily = new FontFamily("Consolas"), MinHeight = 240, MaxHeight = 420,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto };
+        text.SetBinding(TextBox.TextProperty, new System.Windows.Data.Binding(nameof(ConfigurationDocument.Draft)) { Source = document, Mode = System.Windows.Data.BindingMode.OneWay });
+        text.TextChanged += (_, _) => { if (text.Text != document.Draft) Apply(() => document.Draft = text.Text, false); };
+        System.Windows.Automation.AutomationProperties.SetName(text, "Редактор файла " + System.IO.Path.GetFileName(document.Path));
+        var body = new StackPanel(); body.Children.Add(text);
+        if (document.Role == DocumentRole.TestSettings)
+        {
+            var formats = new ComboBox { SelectedValuePath = "Tag", Tag = "format:" + document.Path, ToolTip = "Формат файла параметров тестов", Margin = new Thickness(0, 8, 0, 8) };
+            System.Windows.Automation.AutomationProperties.SetName(formats, "Формат параметров тестов: " + System.IO.Path.GetFileName(document.Path));
+            formats.Items.Add(new ComboBoxItem { Tag = "vanessa", Content = "Vanessa Automation" });
+            formats.Items.Add(new ComboBoxItem { Tag = "vanessa-runner", Content = "vanessa-runner" });
+            formats.SelectedValue = Documents!.GetFormat(document);
+            formats.SelectionChanged += (_, _) => { if (formats.SelectedValue is string selected) Apply(() => Documents!.SetTestSettingsFormat(document.Path, selected), true); };
+            body.Children.Add(formats);
+        }
+        var messages = new ItemsControl { ItemsSource = document.Diagnostics };
+        messages.SetBinding(ItemsControl.ItemsSourceProperty, new System.Windows.Data.Binding(nameof(ConfigurationDocument.Diagnostics)) { Source = document });
+        messages.DisplayMemberPath = nameof(DocumentDiagnostic.DisplayMessage);
+        messages.SetResourceReference(ForegroundProperty, "ErrorBrush"); body.Children.Add(messages);
+        var path = new TextBlock { Text = document.Path, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 8, 0, 8) };
+        path.SetResourceReference(ForegroundProperty, "MutedBrush"); body.Children.Add(path);
+        var editor = new Expander { Tag = "source-editor:" + document.Path, Header = "Открыть и редактировать файл", IsExpanded = false, Content = body, Margin = new Thickness(0, 8, 0, 12) };
+        var before = document.Draft;
+        editor.Collapsed += (_, _) => { if (before != document.Draft) Rebuild(); };
+        panel.Children.Add(editor);
+    }
+
     private FrameworkElement Row(ConfigurationForm form, string[] keys, int depth)
     {
         var panel = new StackPanel();
@@ -117,7 +165,7 @@ public sealed class ConfigurationFormView : UserControl
 
     private void UpdateValidationLabel(string documentPath, string pointer, TextBlock label)
     {
-        label.Text = string.Join("\n", diagnostics.Where(issue => issue.DocumentPath == documentPath && issue.Pointer == pointer).Select(issue => issue.Message).Distinct());
+        label.Text = string.Join("\n", diagnostics.Where(issue => issue.DocumentPath == documentPath && (pointer == "*" || issue.Pointer == pointer)).Select(issue => issue.Message).Distinct());
         label.Visibility = label.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
     }
 
@@ -220,6 +268,8 @@ public sealed class ConfigurationFormView : UserControl
             input = text;
         }
         input.Tag = FieldValidation.Pointer(keys);
+        input.ToolTip ??= field?.Tooltip ?? Label(keys[^1]);
+        ToolTipService.SetShowOnDisabled(input, true);
         System.Windows.Automation.AutomationProperties.SetName(input, Label(keys[^1]));
         if (editor == "Path" && input is TextBox pathInput)
         {

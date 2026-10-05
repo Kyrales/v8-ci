@@ -54,9 +54,10 @@ public sealed class ConfigurationDocument : INotifyPropertyChanged
         }
     }
 
-    internal ConfigurationDocument(string path, DocumentRole role, byte[]? bytes)
+    internal ConfigurationDocument(string path, DocumentRole role, byte[]? bytes, string? protectionAlias = null)
     {
         Path = path; Role = role;
+        ProtectionAlias = protectionAlias;
         OriginalText = Decode(bytes ?? []);
         OriginalBytes = bytes;
         draft = OriginalText;
@@ -64,12 +65,20 @@ public sealed class ConfigurationDocument : INotifyPropertyChanged
         IsReadOnly = role == DocumentRole.Orchestrator && SchemaVersion is not null and not 2;
     }
 
+    internal string? ProtectionAlias { get; }
     private string Decode(byte[] bytes)
     {
         if (Role == DocumentRole.ProtectedEnvironment)
         {
             if (bytes.Length == 0) return "";
-            var plaintext = ProtectedData.Unprotect(bytes, ProtectedEntropy(), DataProtectionScope.CurrentUser);
+            byte[] plaintext;
+            try { plaintext = ProtectedData.Unprotect(bytes, ProtectedEntropy(), DataProtectionScope.CurrentUser); }
+            catch (CryptographicException) when (ProtectionAlias is not null && !string.Equals(ProtectionAlias, Path, StringComparison.OrdinalIgnoreCase))
+            {
+                // MSIX can redirect LocalAppData between creating a file and reopening it.
+                // Accept only the exact requested alias, still protected for this Windows user.
+                plaintext = ProtectedData.Unprotect(bytes, SHA256.HashData(Encoding.UTF8.GetBytes(ProtectionAlias.ToUpperInvariant())), DataProtectionScope.CurrentUser);
+            }
             try { return new UTF8Encoding(false, true).GetString(plaintext); }
             finally { CryptographicOperations.ZeroMemory(plaintext); }
         }

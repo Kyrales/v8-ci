@@ -28,6 +28,7 @@ public sealed class EnvironmentWorkspace
     }
     private readonly DocumentSet documents;
     private readonly ConfigurationDocument protectedDocument;
+    private readonly string? defaultPlainPath;
     public EnvironmentSource Source => ReadStored().Source;
     public string? PlainPath => ReadStored().PlainPath;
     public string ProtectedPath => protectedDocument.Path;
@@ -46,7 +47,11 @@ public sealed class EnvironmentWorkspace
         WriteStored(stored);
     }
     private EnvironmentWorkspace(DocumentSet documents, ConfigurationDocument protectedDocument)
-    { this.documents = documents; this.protectedDocument = protectedDocument; }
+    {
+        this.documents = documents; this.protectedDocument = protectedDocument;
+        var candidate = Path.Combine(documents.Project.RepositoryPath, ".env");
+        defaultPlainPath = File.Exists(candidate) ? candidate : null;
+    }
 
     public static async Task<EnvironmentWorkspace> LoadAsync(DocumentSet documents, string? root, CancellationToken ct)
     {
@@ -64,7 +69,8 @@ public sealed class EnvironmentWorkspace
 
     private StoredEnvironment ReadStored()
     {
-        if (protectedDocument.Draft.Length == 0) return new() { Version = 1, ProjectId = documents.Project.Id };
+        if (protectedDocument.Draft.Length == 0) return new() { Version = 1, ProjectId = documents.Project.Id,
+            Source = defaultPlainPath is null ? EnvironmentSource.Protected : EnvironmentSource.PlainFile, PlainPath = defaultPlainPath };
         try
         {
             var stored = JsonSerializer.Deserialize<StoredEnvironment>(protectedDocument.Draft) ?? throw new JsonException();

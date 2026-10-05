@@ -24,7 +24,7 @@ public sealed class ExternalComparison
     internal ExternalComparison(DocumentSet owner, ConfigurationDocument document, byte[]? bytes)
     {
         Owner = owner; Path = document.Path; Bytes = bytes;
-        DiskText = document.ReviewText(new ConfigurationDocument(document.Path, document.Role, bytes).OriginalText);
+        DiskText = document.ReviewText(new ConfigurationDocument(document.Path, document.Role, bytes, document.ProtectionAlias).OriginalText);
         DraftText = document.ReviewText(document.Draft); DraftHash = document.DraftHash;
     }
 }
@@ -84,7 +84,7 @@ public sealed class DocumentSet
         var canonical = Resolve(path);
         if (documents.TryGetValue(canonical, out var existing)) return existing;
         var bytes = await ReadBytesAsync(canonical, ct).ConfigureAwait(false);
-        var document = new ConfigurationDocument(canonical, role, bytes);
+        var document = new ConfigurationDocument(canonical, role, bytes, role == DocumentRole.ProtectedEnvironment ? Path.GetFullPath(path, ConfigurationRoot) : null);
         documents.Add(canonical, document);
         document.Changed += (_, _) => Notify();
         Notify();

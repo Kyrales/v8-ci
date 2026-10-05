@@ -32,6 +32,11 @@ public sealed class DockerClient(string executable, OperationSnapshot owner, IRe
         }
         return values;
     }
+    public async Task<string> CurrentContextAsync(CancellationToken ct)
+    {
+        var value = (await runtime.ProbeAsync(owner, ["context", "show"], ct).ConfigureAwait(false)).Trim();
+        ValidateContext(value); return value;
+    }
     public async Task<IReadOnlyList<DockerImage>> ListImagesAsync(string context, CancellationToken ct)
     {
         ValidateContext(context);
