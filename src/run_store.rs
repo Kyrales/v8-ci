@@ -4848,9 +4848,7 @@ fn windows_atomic_replace(dir: &Dir, root: &Path, source: &Path, target: &Path) 
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_RENAME_INFO, FileRenameInfo, FileRenameInfoEx, SetFileInformationByHandle,
     };
-    use windows_sys::Win32::System::WindowsProgramming::{
-        FILE_RENAME_FLAG_POSIX_SEMANTICS, FILE_RENAME_FLAG_REPLACE_IF_EXISTS,
-    };
+    use windows_sys::Win32::System::WindowsProgramming::FILE_RENAME_FLAG_REPLACE_IF_EXISTS;
 
     // The source is renamed through its opened handle. Non-delete-sharing handles keep the
     // canonical run root and every source/target ancestor bound while the kernel resolves the
@@ -4870,8 +4868,10 @@ fn windows_atomic_replace(dir: &Dir, root: &Path, source: &Path, target: &Path) 
     let mut buffer = vec![0_u8; buffer_size];
     let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
     unsafe {
-        (*info).Anonymous.Flags =
-            FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
+        // POSIX replacement reproducibly leaves a target that rejects later replacements
+        // on Windows when JSON content changes. Normal replacement preserves atomic
+        // visibility and reports a sharing violation while a reader holds the old file.
+        (*info).Anonymous.Flags = FILE_RENAME_FLAG_REPLACE_IF_EXISTS;
         (*info).RootDirectory = std::ptr::null_mut();
         (*info).FileNameLength = (target_name.len() * 2) as u32;
         std::ptr::copy_nonoverlapping(
@@ -4934,7 +4934,7 @@ fn windows_retry_rename(
     for attempt in 0..MAX_RETRIES {
         match operation() {
             Ok(()) => return Ok(()),
-            Err(error) if matches!(error.raw_os_error(), Some(5 | 32 | 33)) => {
+            Err(error) if matches!(error.raw_os_error(), Some(32 | 33)) => {
                 pause(std::time::Duration::from_millis(2_u64 << attempt));
             }
             Err(error) => return Err(error),
@@ -5260,7 +5260,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_rename_retries_only_transient_errors_with_a_bound() {
-        for code in [5, 32, 33] {
+        for code in [32, 33] {
             let mut attempts = 0;
             let mut pauses = Vec::new();
             let result = windows_retry_rename(
@@ -5284,26 +5284,26 @@ mod tests {
         let result = windows_retry_rename(
             || {
                 attempts += 1;
-                Err(io::Error::from_raw_os_error(5))
+                Err(io::Error::from_raw_os_error(32))
             },
             |_| {},
         );
         assert_eq!(attempts, 13);
-        assert_eq!(result.expect_err("bounded retry").raw_os_error(), Some(5));
+        assert_eq!(result.expect_err("bounded retry").raw_os_error(), Some(32));
 
         let mut attempts = 0;
         windows_retry_rename(
             || {
                 attempts += 1;
                 if attempts < 9 {
-                    Err(io::Error::from_raw_os_error(5))
+                    Err(io::Error::from_raw_os_error(32))
                 } else {
                     Ok(())
                 }
             },
             |_| {},
         )
-        .expect("transient access denial can outlive the shortest backoff");
+        .expect("transient sharing violation can outlive the shortest backoff");
         assert_eq!(attempts, 9);
     }
 
@@ -5315,7 +5315,7 @@ mod tests {
             || {
                 attempts += 1;
                 if attempts < 13 {
-                    Err(io::Error::from_raw_os_error(5))
+                    Err(io::Error::from_raw_os_error(32))
                 } else {
                     Ok(())
                 }
@@ -5330,7 +5330,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_rename_does_not_retry_permanent_or_fallback_errors() {
-        for code in [2, 87] {
+        for code in [2, 5, 87] {
             let mut attempts = 0;
             let result = windows_retry_rename(
                 || {
@@ -5399,5 +5399,52 @@ mod tests {
                 .expect("stabilize parents");
 
         assert!(fs::rename(store.root(), store.root().with_extension("swapped")).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "Windows replacement differential; preserves failure evidence"]
+    fn windows_native_temporary_creation_differential() {
+        for capability_creation in [false, true] {
+            let temp = tempdir().expect("temporary fixture");
+            let mut store = RunStore::create(temp.path(), RedactionSet::default()).expect("store");
+            for iteration in 0..20000 {
+                let temporary = PathBuf::from(format!(".run.json.{}.tmp", Uuid::new_v4()));
+                store.record.version += 1;
+                let file = if capability_creation {
+                    let mut options = CapOpenOptions::new();
+                    options.write(true).create_new(true);
+                    store
+                        .dir
+                        .open_with(&temporary, &options)
+                        .expect("capability create")
+                        .into_std()
+                } else {
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(store.root.join(&temporary))
+                        .expect("native create")
+                };
+                let mut writer = BufWriter::new(file);
+                serde_json::to_writer_pretty(&mut writer, &store.record).expect("serialize");
+                writer.flush().expect("flush");
+                writer.get_ref().sync_all().expect("sync");
+                drop(writer);
+                if let Err(error) =
+                    windows_atomic_replace(&store.dir, &store.root, &temporary, Path::new(RUN_FILE))
+                {
+                    let run = store.root.clone();
+                    let evidence = temp.keep();
+                    panic!(
+                        "capability_creation={capability_creation}; iteration={iteration}; evidence={}; run={}; source={}; error={error}",
+                        evidence.display(),
+                        run.display(),
+                        temporary.display()
+                    );
+                }
+            }
+            eprintln!("capability_creation={capability_creation}; passed=20000");
+        }
     }
 }

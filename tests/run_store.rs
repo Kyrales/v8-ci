@@ -583,6 +583,25 @@ fn journal_recovery_requeues_only_the_interrupted_running_step() {
     assert!(store.recover_interrupted_steps().unwrap().is_empty());
 }
 
+#[cfg(windows)]
+#[test]
+#[ignore = "Windows replacement diagnostic; preserves temporary evidence on failure"]
+fn repeated_run_updates_preserve_failure_evidence() {
+    let temp = tempdir().unwrap();
+    let mut store = create_store(temp.path()).unwrap();
+    for iteration in 0..16384 {
+        if let Err(error) = store.record_cumulative_outcome(AppExitCode::Success) {
+            let run_root = store.root().to_owned();
+            let evidence_root = temp.keep();
+            panic!(
+                "iteration={iteration}; evidence={}; run={}; error={error}",
+                evidence_root.display(),
+                run_root.display()
+            );
+        }
+    }
+}
+
 #[test]
 fn staged_publication_atomically_replaces_existing_artifact() {
     let temp = tempdir().expect("temp dir");
