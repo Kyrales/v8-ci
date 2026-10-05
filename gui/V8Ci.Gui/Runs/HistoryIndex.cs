@@ -99,7 +99,7 @@ public sealed class HistoryIndex(OperationRegistry? operations = null, IReadOnly
                 entries.Add(new HistoryEntry(Guid.Parse(Path.GetFileName(root)), root, project, record?.ConfigurationPath ?? mapping?.ConfigurationPath, pipeline, profile, started, duration, observation, record?.Id)
                     { AllureUrl = publication.HasEvidence ? publication.Url?.AbsoluteUri : savedUrl is null ? null : new ResultLinks().ResolveAllure(savedUrl, secrets)?.AbsoluteUri,
                       AllureStatus = publication.HasEvidence ? publication.Status : null,
-                      ManagedBinding = record is null ? mapping?.ManagedBindings.FirstOrDefault(binding => ManagedHistoryIdentity.Matches(binding, root)) : null });
+                      ManagedBinding = mapping?.ManagedBindings.FirstOrDefault(binding => ManagedHistoryIdentity.Matches(binding, root)) });
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or KeyNotFoundException or ArgumentException or DecoderFallbackException)
             { errors.Add("Не удалось прочитать запуск: " + Path.GetFileName(root)); }

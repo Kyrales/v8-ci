@@ -11,6 +11,22 @@ namespace V8Ci.Gui.Tests;
 
 public sealed class CliClientTests
 {
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task HistoryCleanUsesJsonForPreviewAndActualSweep(bool dryRun)
+    {
+        await WithProject((project, documents) =>
+        {
+            var snapshot = new CommandBuilder(TestExecutable).Create(project, documents,
+                new CleanRequest(TimeSpan.FromDays(30), null, dryRun), new Dictionary<string, string>());
+            Assert.Contains("--json", snapshot.Arguments);
+            Assert.DoesNotContain("--gui-events", snapshot.Arguments);
+            Assert.DoesNotContain("--gui-control", snapshot.Arguments);
+            Assert.Equal(dryRun, snapshot.Arguments.Contains("--dry-run"));
+            return Task.CompletedTask;
+        });
+    }
     [Fact]
     public async Task ContinuationUsesHandoffImageAndHashesFixedInputs()
     {
