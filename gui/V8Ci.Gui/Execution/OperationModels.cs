@@ -53,4 +53,6 @@ public sealed record OperationRecord(Guid Id, ProjectIdentity Project, Operation
     public IReadOnlyList<string> ResourceKeys { get; init; } = [];
     public string Pipeline { get; init; } = "";
     public int? ExitCode { get; init; }
+    public string? AllureUrl { get; init; }
+    public string? ConfigurationPath { get; init; }
 }

@@ -80,5 +80,5 @@ public sealed partial class ShellViewModel
         if (record is not null) await Run.ObserveRecoveredAsync(record, ct);
     }
     public void DisposeOperations()
-    { foreach (var model in runModels.Values) model.Dispose(); Operations.Changed -= OperationsChanged; Operations.Dispose(); }
+    { historicalDisplay?.Dispose(); foreach (var model in runModels.Values) model.Dispose(); Operations.Changed -= OperationsChanged; Operations.Dispose(); }
 }

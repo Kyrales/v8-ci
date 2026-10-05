@@ -53,7 +53,7 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
             runModels[Documents.Project.Id] = model;
         }
         else model.SetWorkspace(Documents, EnvironmentSettings);
-        Run = model; Changed(nameof(Run));
+        Run = model; Changed(nameof(Run)); BindHistory();
     }
     private IReadOnlySet<string> CurrentLockedPaths() => LockedPaths().Concat(Operations.GetLockedPaths()).Concat(runModels.Values.SelectMany(model => model.ActiveLockedPaths)).ToHashSet(StringComparer.OrdinalIgnoreCase);
     public IReadOnlySet<string> GetLockedPaths() => CurrentLockedPaths();
@@ -308,6 +308,7 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
     public async Task SelectBuildAsync(BuildCardViewModel build, CancellationToken ct)
     {
         if (!await SelectProjectAsync(build.Project, ct)) return;
+        historicalDisplay?.Dispose(); historicalDisplay = null; Changed(nameof(RunDisplay));
         SelectedOperationId = build.OperationId;
         if (Run?.ActiveOperationId != build.OperationId && Operations.Records.FirstOrDefault(record => record.Id == build.OperationId) is { } record)
             await Run!.ObserveRecoveredAsync(record, ct);

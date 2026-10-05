@@ -58,7 +58,8 @@ public sealed class OperationRegistry : IDisposable
             var record = new OperationRecord(snapshot.Id, project, snapshot.Kind, Path.GetFullPath(snapshot.Executable), [], project.RepositoryPath,
                 paths, null, null, null, null, null, ReadinessService.Argument(snapshot.Arguments, "--docker-context"),
                 ReadinessService.Argument(snapshot.Arguments, "--expected-docker-endpoint"), OperationState.Starting, DateTimeOffset.UtcNow)
-                { ResourceKeys = keys, Pipeline = pipeline.Length > 256 ? pipeline[..256] : pipeline };
+                { ResourceKeys = keys, Pipeline = pipeline.Length > 256 ? pipeline[..256] : pipeline,
+                    ConfigurationPath = ReadinessService.Argument(snapshot.Arguments, "--config") is { } config ? DocumentPaths.Canonical(config) : null };
             var leases = new List<FileStream>();
             try
             {
@@ -93,6 +94,14 @@ public sealed class OperationRegistry : IDisposable
         Update(id, record => record with { RunId = runId, RunRoot = canonical });
     }
     public void MarkCancelling(Guid id) => Update(id, record => IsBlocking(record) ? record with { State = OperationState.Cancelling } : record);
+    public void RecordAllure(Guid id, string candidate)
+    {
+        var uri = new V8Ci.Gui.Runs.ResultLinks().ResolveAllure(candidate) ?? throw new IOException("Ссылка отчёта не подтверждена.");
+        var values = ReadSensitiveValues(id);
+        if (values.SelectMany(value => new[] { value }.Concat(value.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)))
+            .Any(value => value.Length != 0 && candidate.Contains(value, StringComparison.Ordinal))) throw new IOException("Ссылка отчёта содержит закрытое значение.");
+        Update(id, record => record with { AllureUrl = uri.AbsoluteUri });
+    }
     public void Release(Guid id, int? exitCode = null)
     {
         Update(id, record => record with { State = exitCode == 0 ? OperationState.Succeeded :
@@ -124,6 +133,17 @@ public sealed class OperationRegistry : IDisposable
         catch (Exception error) when (error is CryptographicException or JsonException or ArgumentException)
         { throw new IOException("Не удалось восстановить маскирование журнала операции.", error); }
         finally { if (plaintext is not null) CryptographicOperations.ZeroMemory(plaintext); }
+    }
+    public IReadOnlyList<string> ReadRunSensitiveValues(ProjectIdentity project, Guid runId, string runRoot)
+    {
+        Refresh();
+        var canonical = ProjectCatalog.FinalPath(Path.GetFullPath(runRoot));
+        var matching = Records.Where(record => record.RunRoot?.Equals(canonical, StringComparison.OrdinalIgnoreCase) == true).ToArray();
+        if (matching.Length == 0 || matching.Any(record => record.Project.Id != project.Id || record.RunId != runId))
+            throw new IOException("Не удалось подтвердить операции сборки для маскирования журнала.");
+        var values = matching.SelectMany(record => ReadSensitiveValues(record.Id)).Distinct(StringComparer.Ordinal).ToArray();
+        _ = new V8Ci.Gui.Runs.LogReader(values);
+        return values;
     }
     private void WriteSecrets(Guid id, IReadOnlyList<string> values)
     {
@@ -177,7 +197,7 @@ public sealed class OperationRegistry : IDisposable
                     record.Project.Id != Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(Path.TrimEndingDirectorySeparator(record.Project.RepositoryPath).ToUpperInvariant()))).ToLowerInvariant() ||
                     record.LockedPaths.Count > 4096 || record.LockedPaths.Any(path => !Path.IsPathFullyQualified(path)) || record.ResourceKeys is null ||
                     record.ResourceKeys.Count > 4096 || record.ResourceKeys.Any(key => key is null || key.Length is 0 or > 4096 || key.Any(char.IsControl)) ||
-                    record.Pipeline is null || record.Pipeline.Length > 256 || !Enum.IsDefined(record.State) || !Enum.IsDefined(record.Kind) || record.Arguments is null || record.Arguments.Count != 0)
+                    record.Pipeline is null || record.Pipeline.Length > 256 || record.ConfigurationPath is { } config && !Path.IsPathFullyQualified(config) || record.AllureUrl is { } url && new V8Ci.Gui.Runs.ResultLinks().ResolveAllure(url) is null || !Enum.IsDefined(record.State) || !Enum.IsDefined(record.Kind) || record.Arguments is null || record.Arguments.Count != 0)
                     throw new JsonException();
                 loaded.Add(record.Id, record);
             }

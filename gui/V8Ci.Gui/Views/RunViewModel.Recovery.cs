@@ -21,7 +21,8 @@ public sealed partial class RunViewModel
             recoveredOperationId = record.Id;
             try
             {
-                var secrets = operations!.ReadSensitiveValues(record.Id);
+                var secrets = record.RunId is { } savedId && record.RunRoot is { } savedRoot
+                    ? operations!.ReadRunSensitiveValues(record.Project, savedId, savedRoot) : operations!.ReadSensitiveValues(record.Id);
                 operationSecrets = secrets.SelectMany(value => new[] { value }.Concat(value.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)))
                     .Where(value => value.Length != 0).Distinct(StringComparer.Ordinal).OrderByDescending(value => value.Length).ToArray();
                 RunLog = new(secrets); Changed(nameof(RunLog));
@@ -37,9 +38,12 @@ public sealed partial class RunViewModel
                     trackedRoot = root; trackedRunId = runId.ToString(); RunParametersExpanded = false;
                 }
             }
-            catch (IOException) { Error = "Не удалось восстановить безопасный просмотр запуска. Проверьте реестр операций."; }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
+            { Error = "Не удалось восстановить безопасный просмотр запуска. Проверьте реестр операций."; }
         }
         recoveredState = record.State; recoveredAlive = record.State is OperationState.Running or OperationState.Cancelling;
+        AllureReport = record.AllureUrl is { } report ? new V8Ci.Gui.Runs.ResultLinks().ResolveAllure(report, operationSecrets) : null;
+        Changed(nameof(AllureReport)); Changed(nameof(HasAllureReport)); Changed(nameof(AllureStatus));
         Status = record.State switch { OperationState.Unknown => "Статус неизвестен", OperationState.Interrupted => "Процесс завершён · итог запуска проверяется по файлам CLI",
             OperationState.Succeeded or OperationState.Failed => $"Команда завершена: код {record.ExitCode?.ToString() ?? "неизвестен"}", OperationState.Detached => "Операция отвязана", _ => "Выполняется · восстановлено наблюдение" };
         Changed(nameof(CanDetachRecovered)); AvailabilityChanged();

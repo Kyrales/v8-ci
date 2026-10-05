@@ -23,6 +23,14 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer operationTimer = new() { Interval = TimeSpan.FromSeconds(2) };
 
     public MainWindow() : this(new ShellViewModel(), new ProjectCatalog()) { }
+    private async void OpenHistoryResults(object sender, EventArgs args)
+    { if (Model.History?.Selected is { } entry) await Model.OpenHistoryResultsAsync(entry, CancellationToken.None); }
+    private void BackToHistory(object sender, EventArgs args) => Model.ReturnToHistory();
+    private async void RepeatHistory(object sender, EventArgs args)
+    {
+        var entry = sender is HistoryView ? Model.History?.Selected : Model.RunDisplay?.HistoryResult;
+        if (entry is not null) await Model.RepeatHistoryAsync(entry, CancellationToken.None);
+    }
     public MainWindow(ShellViewModel model, ProjectCatalog catalog)
     {
         this.catalog = catalog;

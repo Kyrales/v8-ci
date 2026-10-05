@@ -578,6 +578,237 @@ public sealed class RunViewModelTests
         });
     }
 
+    [Fact]
+    public async Task RepeatUsesCurrentConfigurationAndDoesNotRestoreOldSecrets()
+    {
+        await WithRun(async (model, documents, root) =>
+        {
+            var oldRoot = Path.Combine(root, "old-run"); Directory.CreateDirectory(oldRoot);
+            var journal = Path.Combine(oldRoot, "run.json"); await File.WriteAllTextAsync(journal, "historical-result");
+            var old = new V8Ci.Gui.Runs.HistoryEntry(Guid.NewGuid(), oldRoot, documents.Project, documents.ConfigurationPath, "ci", "local", null, null,
+                new("old", oldRoot, "terminal", false, [], []), null);
+            model.SelectedPipeline = "unit";
+            var hashes = documents.Documents.ToDictionary(file => file.Path, file => file.DraftHash);
+            Assert.True(model.PrepareRepeat(old), model.Error);
+            Assert.Equal("ci", model.SelectedPipeline); Assert.Equal("local", model.SelectedProfile?.Name);
+            Assert.False(model.CanRun);
+            Assert.All(documents.Documents, file => Assert.Equal(hashes[file.Path], file.DraftHash));
+            Assert.Equal("historical-result", await File.ReadAllTextAsync(journal));
+            documents.SetYamlValue(documents.ConfigurationPath, ["infobase", "password"], "${CURRENT_PASSWORD}");
+            Assert.False(model.PrepareRepeat(old));
+            foreach (var file in documents.Documents.Where(file => file.NeedsDiffApproval)) documents.ApproveRewrite(file.Path, file.DraftHash);
+            Assert.True((await new SaveCoordinator(Path.Combine(root, "backups")).SaveAsync(documents, new HashSet<string>(), CancellationToken.None)).Success);
+            Assert.True(model.PrepareRepeat(old));
+            Assert.Contains("CURRENT_PASSWORD", documents.Get(documents.ConfigurationPath).Draft);
+            Assert.True(model.PrepareRepeat(old with { Pipeline = "removed", Profile = "removed" }));
+            Assert.Null(model.SelectedPipeline); Assert.Null(model.SelectedProfile); Assert.False(model.CanCheck);
+        });
+    }
+
+    [Fact]
+    public async Task HistoryResultsUseSeparateDisplayAndReturnPreservesFiltersAndNextRun()
+    {
+        await WithRun(async (original, documents, root) =>
+        {
+            var shell = new ShellViewModel(new SaveCoordinator(Path.Combine(root, "backups")), Path.Combine(root, "environment"), Path.Combine(root, "policies"));
+            try
+            {
+                Assert.True(await shell.SelectProjectAsync(documents.Project, CancellationToken.None));
+                shell.Run!.ExecutablePath = original.ExecutablePath;
+                shell.Run.SelectedPipeline = "unit";
+                var runId = Guid.NewGuid(); var runRoot = Path.Combine(documents.Project.RepositoryPath, "build", "v8-ci", runId.ToString()); Directory.CreateDirectory(runRoot);
+                await File.WriteAllTextAsync(Path.Combine(runRoot, "run.json"), "{\"version\":1,\"lifecycle\":{\"phase\":\"terminal\"},\"terminal_exit\":\"success\",\"states\":{},\"artifacts\":{}}");
+                await File.WriteAllTextAsync(Path.Combine(runRoot, "plan.json"), "{\"nodes\":[]}");
+                await shell.History!.RefreshAsync(CancellationToken.None);
+                var entry = Assert.Single(shell.History.Entries);
+                shell.History.Search = runId.ToString()[..8]; shell.History.Selected = entry;
+                Assert.True(await shell.OpenHistoryResultsAsync(entry, CancellationToken.None));
+                Assert.Equal(0, shell.SelectedSection);
+                Assert.NotSame(shell.Run, shell.RunDisplay);
+                Assert.True(shell.RunDisplay!.IsHistoryMode);
+                Assert.False(shell.RunDisplay.CanCheck);
+                Assert.Equal(runId.ToString(), shell.RunDisplay.CurrentRun!.RunId);
+                Assert.Equal("unit", shell.Run.SelectedPipeline);
+                shell.ReturnToHistory();
+                Assert.Equal(8, shell.SelectedSection); Assert.Same(entry, shell.History.Selected);
+                Assert.Equal(runId.ToString()[..8], shell.History.Search);
+                Assert.Same(shell.Run, shell.RunDisplay);
+                Sta.Run(() =>
+                {
+                    var window = new MainWindow(shell, new ProjectCatalog(Path.Combine(root, "projects.json")));
+                    try
+                    {
+                        window.Width = 1024; window.Height = 720; window.Show();
+                        var deadline = DateTime.UtcNow.AddSeconds(5);
+                        while (shell.History.IsBusy && DateTime.UtcNow < deadline)
+                        {
+                            var frame = new DispatcherFrame();
+                            window.Dispatcher.BeginInvoke(() => frame.Continue = false, DispatcherPriority.ContextIdle);
+                            Dispatcher.PushFrame(frame);
+                        }
+                        window.Dispatcher.Invoke(() => { }, DispatcherPriority.ContextIdle);
+                        var historyView = Descendants(window).OfType<HistoryView>().Single();
+                        Assert.True(historyView.IsVisible); Assert.Same(shell.History, historyView.DataContext);
+                        Assert.Single(Descendants(historyView).OfType<ListBox>(), list => System.Windows.Automation.AutomationProperties.GetName(list) == "История сборок").SelectedIndex = 0;
+                        Assert.True(Assert.Single(Descendants(historyView).OfType<Button>(), button => Equals(button.Content, "Открыть результаты")).IsEnabled);
+                        if (Environment.GetEnvironmentVariable("V8_CI_GUI_RENDER_DIR") is { } output)
+                        {
+                            Directory.CreateDirectory(output);
+                            foreach (var size in new[] { new Size(1280, 900), new Size(1024, 720) })
+                            {
+                                window.Width = size.Width; window.Height = size.Height;
+                                var content = (FrameworkElement)window.Content;
+                                content.Measure(size); content.Arrange(new Rect(new Point(), size)); content.UpdateLayout();
+                                var bitmap = new RenderTargetBitmap((int)size.Width, (int)size.Height, 96, 96, PixelFormats.Pbgra32); bitmap.Render(content);
+                                var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(bitmap));
+                                using var stream = File.Create(Path.Combine(output, $"g10-history-{size.Width}.png")); encoder.Save(stream);
+                            }
+                            var previousContext = SynchronizationContext.Current;
+                            SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(window.Dispatcher));
+                            var open = shell.OpenHistoryResultsAsync(shell.History.Selected!, CancellationToken.None);
+                            while (!open.IsCompleted)
+                            {
+                                var frame = new DispatcherFrame();
+                                window.Dispatcher.BeginInvoke(() => frame.Continue = false, DispatcherPriority.ContextIdle);
+                                Dispatcher.PushFrame(frame);
+                            }
+                            Assert.True(open.GetAwaiter().GetResult());
+                            SynchronizationContext.SetSynchronizationContext(previousContext);
+                            var bindingFrame = new DispatcherFrame();
+                            window.Dispatcher.BeginInvoke(() => bindingFrame.Continue = false, DispatcherPriority.ContextIdle);
+                            Dispatcher.PushFrame(bindingFrame); window.UpdateLayout();
+                            Assert.Equal(0, shell.SelectedSection);
+                            var displayed = Descendants(window).OfType<RunView>().Single();
+                            Assert.True(displayed.IsVisible, $"visibility={displayed.Visibility}, tab={((TabControl)window.FindName("NavigationTabs")).SelectedIndex}, context={ReferenceEquals(displayed.DataContext, shell.RunDisplay)}, section={shell.SelectedSection}");
+                            foreach (var size in new[] { new Size(1280, 900), new Size(1024, 720) })
+                            {
+                                window.Width = size.Width; window.Height = size.Height;
+                                var content = (FrameworkElement)window.Content;
+                                content.Measure(size); content.Arrange(new Rect(new Point(), size)); content.UpdateLayout();
+                                var bitmap = new RenderTargetBitmap((int)size.Width, (int)size.Height, 96, 96, PixelFormats.Pbgra32); bitmap.Render(content);
+                                var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(bitmap));
+                                using var stream = File.Create(Path.Combine(output, $"g10-shell-results-{size.Width}.png")); encoder.Save(stream);
+                            }
+                        }
+                    }
+                    finally { window.Close(); }
+                });
+            }
+            finally { shell.DisposeOperations(); }
+        });
+    }
+
+    [Fact]
+    public async Task ActualAllurePublicationSurvivesRestartInGuiHistory()
+    {
+        await WithRun(async (original, documents, root) =>
+        {
+            var runRoot = Path.Combine(documents.Project.RepositoryPath, "build", "v8-ci", Guid.NewGuid().ToString());
+            var registryPath = Path.Combine(root, "operations");
+            using (var registry = new OperationRegistry(registryPath))
+            using (var model = new RunViewModel(documents, original.EnvironmentSettings, original.ExecutablePath,
+                inheritedEnvironment: () => new Dictionary<string, string> { ["V8CI_TEST_RUN_ROOT"] = @"\\?\" + runRoot, ["V8CI_TEST_REPORT_URL"] = "https://reports.example/run/1" }, operations: registry))
+            {
+                Assert.True(await model.CheckAsync(CancellationToken.None), model.Error);
+                Assert.NotNull(await model.StartAsync(CancellationToken.None));
+                await model.Observation!.WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.Equal("https://reports.example/run/1", model.AllureReport!.AbsoluteUri);
+                Assert.Equal("https://reports.example/run/1", registry.Records.Last().AllureUrl);
+                var record = registry.Records.Last();
+                await File.WriteAllTextAsync(Path.Combine(runRoot, "artifact.json"), "{}");
+                await File.WriteAllTextAsync(Path.Combine(runRoot, "run.json"), """
+                    {"version":2,"lifecycle":{"phase":"terminal"},"terminal_exit":"test","states":{},
+                     "artifacts":{"report":{"relative_path":"artifact.json","size":2,"sha256":""}},
+                     "errors":[{"step":"v8.test.va","code":"failed","message":"failed check"}],
+                     "cleanup":{"removed":[],"remaining":[],"retained":false}}
+                    """);
+                using var result = new RunViewModel(documents, original.EnvironmentSettings, original.ExecutablePath);
+                var resultEntry = Assert.Single(await new V8Ci.Gui.Runs.HistoryIndex(registry).LoadAsync(documents.Project, CancellationToken.None));
+                await result.ObserveHistoryAsync(resultEntry, [], CancellationToken.None);
+                Assert.Equal("Нет данных", result.ResultTestCounts);
+                Assert.Equal("Очистка завершена · удалено: 0", result.ResultCleanup);
+                Assert.Equal(runRoot, result.GetArtifactFolder(Assert.Single(result.ResultArtifacts)));
+                File.Delete(Path.Combine(runRoot, "artifact.json"));
+                Assert.Null(result.GetArtifactFolder(Assert.Single(result.ResultArtifacts)));
+                Sta.Run(() =>
+                {
+                    var view = new RunView { DataContext = result };
+                    var window = new Window { Content = view, Width = 1280, Height = 900 };
+                    window.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("/v8-ci_gui;component/Theme/Colors.xaml", UriKind.Relative) });
+                    window.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("/v8-ci_gui;component/Theme/Controls.xaml", UriKind.Relative) });
+                    window.Background = (Brush)window.FindResource("BackgroundBrush"); window.Foreground = (Brush)window.FindResource("TextBrush");
+                    window.FontFamily = new FontFamily("Segoe UI"); window.FontSize = 14;
+                    try
+                    {
+                        window.Show(); view.Measure(new Size(1280, 900)); view.Arrange(new Rect(0, 0, 1280, 900)); view.UpdateLayout();
+                        Assert.Contains(Descendants(view).OfType<Button>(), button => Equals(button.Content, "Allure: открыть отчёт ↗") && button.IsEnabled);
+                        Assert.Contains(Descendants(view).OfType<TextBlock>(), block => block.Text == "failed check");
+                        Assert.DoesNotContain(Descendants(view).OfType<Button>(), button => Equals(button.Content, "Запустить CI") && button.IsVisible);
+                        if (Environment.GetEnvironmentVariable("V8_CI_GUI_RENDER_DIR") is { } output)
+                        {
+                            Directory.CreateDirectory(output);
+                            var surface = new Border { Background = window.Background, Child = null };
+                            surface.Measure(new Size(1280, 900)); surface.Arrange(new Rect(0, 0, 1280, 900));
+                            var bitmap = new RenderTargetBitmap(1280, 900, 96, 96, PixelFormats.Pbgra32); bitmap.Render(surface); bitmap.Render(view);
+                            var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(bitmap));
+                            using var stream = File.Create(Path.Combine(output, "g10-results-1280.png")); encoder.Save(stream);
+                        }
+                    }
+                    finally { window.Close(); }
+                });
+            }
+            using var restarted = new OperationRegistry(registryPath);
+            var entry = Assert.Single(await new V8Ci.Gui.Runs.HistoryIndex(restarted).LoadAsync(documents.Project, CancellationToken.None));
+            Assert.Equal("https://reports.example/run/1", entry.AllureUrl);
+            Assert.Null(new V8Ci.Gui.Runs.ResultLinks().ResolveAllure("https://reports.example/[скрыто]"));
+        });
+    }
+
+    [Fact]
+    [Trait("Category", "Workstation")]
+    public async Task RealCliHistoryAndRepeatCreateDistinctRunsWithCurrentSettings()
+    {
+        var cli = Environment.GetEnvironmentVariable("V8CI_GUI_COMPANION_ACCEPTANCE") ?? throw new InvalidOperationException("Set V8CI_GUI_COMPANION_ACCEPTANCE to the real CLI.");
+        var runnerSource = Environment.GetEnvironmentVariable("V8CI_GUI_RUNNER_FIXTURE") ?? throw new InvalidOperationException("Set V8CI_GUI_RUNNER_FIXTURE to the test runner.");
+        await WithRun(async (original, documents, root) =>
+        {
+            var runner = Path.Combine(root, "test-runner.exe"); File.Copy(runnerSource, runner);
+            await File.WriteAllTextAsync(Path.ChangeExtension(runner, ".release"), "release");
+            await File.WriteAllTextAsync(Path.Combine(documents.Project.RepositoryPath, "seed.1CD"), "test-only seed");
+            documents.SetYamlValue(documents.ConfigurationPath, ["infobase", "seed"], "seed.1CD");
+            foreach (var file in documents.Documents.Where(file => file.NeedsDiffApproval)) documents.ApproveRewrite(file.Path, file.DraftHash);
+            Assert.True((await new SaveCoordinator(Path.Combine(root, "backups")).SaveAsync(documents, new HashSet<string>(), CancellationToken.None)).Success);
+            var environment = Environment.GetEnvironmentVariables().Cast<System.Collections.DictionaryEntry>()
+                .ToDictionary(entry => (string)entry.Key, entry => (string)entry.Value!, StringComparer.OrdinalIgnoreCase);
+            environment["V8_CI_RUNNER"] = runner;
+            using var registry = new OperationRegistry(Path.Combine(root, "operations"));
+            using var model = new RunViewModel(documents, original.EnvironmentSettings, cli, inheritedEnvironment: () => environment, operations: registry);
+            Assert.True(await model.CheckAsync(CancellationToken.None), model.Error);
+            var first = await model.StartAsync(CancellationToken.None); Assert.NotNull(first);
+            await model.Observation!.WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.True(await first.Completion == 0, string.Join("\n", model.Log.Select(line => line.Text)));
+            Assert.NotNull(model.CurrentRun);
+            Assert.NotNull(registry.Records.Last().RunRoot);
+            var entry = Assert.Single(await new V8Ci.Gui.Runs.HistoryIndex(registry).LoadAsync(documents.Project, CancellationToken.None));
+            Assert.Equal("terminal", entry.Observation.State); Assert.Equal("success", entry.Observation.TerminalExit);
+            Assert.Equal("ci", entry.Pipeline); Assert.Equal("local", entry.Profile);
+            var originalJournal = await File.ReadAllBytesAsync(Path.Combine(entry.RunRoot, "run.json"));
+            await File.AppendAllTextAsync(documents.ConfigurationPath, "# current repeat config\n");
+            var reloaded = await DocumentSet.LoadAsync(documents.Project, CancellationToken.None);
+            var reloadedEnvironment = await EnvironmentWorkspace.LoadAsync(reloaded, Path.Combine(root, "environment"), CancellationToken.None);
+            await PolicyWorkspace.LoadAsync(reloaded, reloadedEnvironment, Path.Combine(root, "policies"), CancellationToken.None);
+            model.SetWorkspace(reloaded, reloadedEnvironment);
+            Assert.True(model.PrepareRepeat(entry), model.Error);
+            Assert.True(model.CanCheck, model.Prerequisite + "\n" + string.Join("\n", reloaded.Documents.Where(file => file.IsDirty || !file.CanSave).Select(file => file.Path + ": " + file.IsDirty)));
+            Assert.True(await model.CheckAsync(CancellationToken.None), model.Error);
+            var second = await model.StartAsync(CancellationToken.None); Assert.NotNull(second);
+            await model.Observation!.WaitAsync(TimeSpan.FromSeconds(30)); Assert.Equal(0, await second.Completion);
+            var history = await new V8Ci.Gui.Runs.HistoryIndex(registry).LoadAsync(documents.Project, CancellationToken.None);
+            Assert.Equal(2, history.Count); Assert.Equal(2, history.Select(item => item.RunId).Distinct().Count());
+            Assert.Equal(originalJournal, await File.ReadAllBytesAsync(Path.Combine(entry.RunRoot, "run.json")));
+        });
+    }
+
     private static IEnumerable<DependencyObject> Descendants(DependencyObject parent)
     {
         for (var index = 0; index < VisualTreeHelper.GetChildrenCount(parent); index++)
