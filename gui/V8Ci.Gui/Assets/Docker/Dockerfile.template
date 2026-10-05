@@ -3,6 +3,7 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends {{PACKAGES}} && rm -rf /var/lib/apt/lists/* && locale-gen ru_RU.UTF-8
 COPY scripts/install.sh /tmp/install.sh
+COPY scripts/prune-edt-natives.sh /tmp/prune-edt-natives.sh
 RUN --mount=type=bind,source=inputs,target=/distr,readonly cp /distr/platform.run /tmp/platform.run && cp /distr/edt.tar.gz /tmp/edt.tar.gz && bash /tmp/install.sh && rm -rf /tmp/*
 COPY inputs/v8-runner /usr/local/bin/v8-runner
 RUN chmod 0755 /usr/local/bin/v8-runner && runner_version="$(/usr/local/bin/v8-runner --version)" && test "$runner_version" = 'v8-runner {{RUNNER_VERSION}}' && test -x /opt/1cv8/x86_64/{{ONEC_VERSION}}/1cv8 && grep -Fx 'product.version={{EDT_VERSION}}' /opt/1C/1CE/components/1cedt/configuration/config.ini

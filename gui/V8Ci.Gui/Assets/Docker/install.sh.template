@@ -15,6 +15,7 @@ edt="$(find /opt/1C/1CE -type f -name 1cedt -print -quit)"
 test -n "$edt"
 mkdir -p /opt/1C/1CE/components
 ln -sfn "$(dirname "$edt")" /opt/1C/1CE/components/1cedt
+bash /tmp/prune-edt-natives.sh "$(dirname "$edt")/plugins" {{ONEC_BRANCH}}
 java="$(find /opt/1C/1CE/components -path '*/bin/java' -not -path '*/1c-edt-*/bin/java' -type f -print -quit)"
 test -n "$java"
 ln -sfn "$(dirname "$(dirname "$java")")" "$(dirname "$edt")/jre"

@@ -13,8 +13,10 @@ namespace V8Ci.Gui.Tests;
 
 public sealed class EnvironmentEditorTests
 {
-    [Fact]
-    public void OnlySelectedValueIsRevealedAndTypingImmediatelyChangesSharedDraft()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void OnlySelectedValueIsRevealedAndTypingImmediatelyChangesSharedDraft(bool projectBindings)
     {
         Sta.Run(() =>
         {
@@ -26,7 +28,8 @@ public sealed class EnvironmentEditorTests
                 var documents = DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None).GetAwaiter().GetResult();
                 var workspace = EnvironmentWorkspace.LoadAsync(documents, Path.Combine(root, "outside"), CancellationToken.None).GetAwaiter().GetResult();
                 workspace.Set("FIRST", EnvValueKind.SecretReference, "first-canary"); workspace.Set("SECOND", EnvValueKind.SecretReference, "second-canary");
-                var editor = new EnvironmentEditor(new(workspace, documents), () => Task.FromResult(true));
+                if(!projectBindings)workspace.Set("ONEC_VERSION",EnvValueKind.Value,"8.5.1.1522");
+                var editor = new EnvironmentEditor(new(workspace, documents,includeProjectBindings:projectBindings), () => Task.FromResult(true));
                 try
                 {
                     if (Environment.GetEnvironmentVariable("V8_CI_GUI_RENDER_DIR") is { } output)
@@ -35,9 +38,15 @@ public sealed class EnvironmentEditorTests
                         content.Measure(new Size(900, 650)); content.Arrange(new Rect(0, 0, 900, 650)); content.UpdateLayout();
                         var bitmap = new RenderTargetBitmap(900, 650, 96, 96, PixelFormats.Pbgra32); bitmap.Render(content);
                         var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(bitmap));
-                        using var stream = File.Create(Path.Combine(output, "g4-environment-900.png")); encoder.Save(stream);
+                        using var stream = File.Create(Path.Combine(output, projectBindings ? "g4-environment-900.png" : "g13-build-parameters-900.png")); encoder.Save(stream);
                     }
                     Assert.DoesNotContain(Elements(editor).OfType<TextBlock>(), text => text.Text.Contains("canary"));
+                    if(!projectBindings)Assert.All(Elements(editor).OfType<ComboBox>().Where(combo=>combo.Name is "ProfileChoice" or "SourceChoice"),combo=>Assert.Equal(Visibility.Collapsed,combo.Visibility));
+                    if(!projectBindings)
+                    {
+                        var version=Assert.Single(Elements(editor).OfType<TextBox>(),box=>Equals(box.Tag,"value:ONEC_VERSION"));
+                        Assert.Equal("8.5.1.1522",version.Text);version.Text="8.5.1.1600";Assert.Equal(version.Text,workspace.ReadValue("ONEC_VERSION"));
+                    }
                     Elements(editor).OfType<Button>().Single(button => Equals(button.Tag, "reveal:FIRST")).RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
                     Assert.Single(Elements(editor).OfType<TextBlock>(), text => text.Tag is string tag && tag.StartsWith("revealed:"));
                     Elements(editor).OfType<Button>().Single(button => Equals(button.Tag, "reveal:SECOND")).RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));

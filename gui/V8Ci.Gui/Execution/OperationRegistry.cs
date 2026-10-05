@@ -67,7 +67,7 @@ public sealed class OperationRegistry : IDisposable
             foreach (var secret in snapshot.SensitiveValues.Where(secret => secret.Length != 0)) pipeline = pipeline.Replace(secret, "[скрыто]", StringComparison.Ordinal);
             var record = new OperationRecord(snapshot.Id, project, snapshot.Kind, Path.GetFullPath(snapshot.Executable), [], project.RepositoryPath,
                 paths, null, null, null, null, null, ReadinessService.Argument(snapshot.Arguments, "--docker-context") ??
-                    (snapshot.Kind is OperationKind.DockerPull or OperationKind.DockerBuild ? ReadinessService.Argument(snapshot.Arguments, "--context") : null),
+                    (snapshot.Kind is OperationKind.DockerPull or OperationKind.DockerBuild ? snapshot.DockerContext ?? ReadinessService.Argument(snapshot.Arguments, "--context") : null),
                 snapshot.DockerEndpoint ?? ReadinessService.Argument(snapshot.Arguments, "--expected-docker-endpoint"), OperationState.Starting, DateTimeOffset.UtcNow)
                 { ResourceKeys = keys, Pipeline = pipeline.Length > 256 ? pipeline[..256] : pipeline,
                     ConfigurationPath = ReadinessService.Argument(snapshot.Arguments, "--config") is { } config ? DocumentPaths.Canonical(config) : null };
@@ -127,6 +127,16 @@ public sealed class OperationRegistry : IDisposable
     {
         Update(id, record => record with { State = exitCode == 0 ? OperationState.Succeeded :
             record.Kind is OperationKind.DockerBuild or OperationKind.DockerPull ? OperationState.Unknown : OperationState.Failed, ExitCode = exitCode });
+    }
+    internal void ReleaseTemporaryInputLeases(Guid id,IReadOnlyList<string> paths)
+    {
+        var selected=paths.Select(path=>Path.GetFullPath(path)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        lock(gate)
+        {
+            if(!fileLeases.TryGetValue(id,out var leases))return;
+            foreach(var stream in leases.Where(stream=>selected.Contains(stream.Name)).ToArray())
+            {stream.Dispose();leases.Remove(stream);}
+        }
     }
     public void Detach(Guid id) => Update(id, record => record.State == OperationState.Unknown ? record with { State = OperationState.Detached } : throw new InvalidOperationException("Отвязать можно только неизвестную операцию."));
     internal void SetRecovered(OperationRecord observation) => Update(observation.Id, record =>

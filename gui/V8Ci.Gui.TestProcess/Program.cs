@@ -92,6 +92,7 @@ if (Environment.GetEnvironmentVariable("V8CI_TEST_DOCKER_STATE") is { } dockerSt
         Console.Error.WriteLine("build output build-private-canary");
         if (state.RootElement.TryGetProperty("buildWait", out var marker))
         {
+            if (state.RootElement.TryGetProperty("buildPidFile", out var pidFile)) await File.WriteAllTextAsync(pidFile.GetString()!, Environment.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture));
             await File.WriteAllTextAsync(marker.GetString()!, "started");
             if (state.RootElement.TryGetProperty("buildContinue", out var continuation))
                 while (!File.Exists(continuation.GetString())) await Task.Delay(10);

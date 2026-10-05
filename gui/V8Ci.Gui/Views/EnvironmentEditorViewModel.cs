@@ -15,9 +15,10 @@ public sealed class EnvironmentEditorViewModel
     public DocumentSet Documents { get; }
     public string SelectedProfile { get; set; }
     private readonly IReadOnlyDictionary<string, string> inherited;
-    public EnvironmentEditorViewModel(EnvironmentWorkspace workspace, DocumentSet documents, IReadOnlyDictionary<string, string>? inherited = null)
+    public bool IncludeProjectBindings { get; }
+    public EnvironmentEditorViewModel(EnvironmentWorkspace workspace, DocumentSet documents, IReadOnlyDictionary<string, string>? inherited = null, bool includeProjectBindings = true)
     {
-        Workspace = workspace; Documents = documents;
+        Workspace = workspace; Documents = documents; IncludeProjectBindings = includeProjectBindings;
         this.inherited = inherited is null ? Environment.GetEnvironmentVariables().Cast<System.Collections.DictionaryEntry>()
             .ToDictionary(entry => (string)entry.Key, entry => entry.Value?.ToString() ?? "", StringComparer.OrdinalIgnoreCase) : new Dictionary<string, string>(inherited, StringComparer.OrdinalIgnoreCase);
         var selected = Root()?["default_profile"]?.ToString();
@@ -25,6 +26,7 @@ public sealed class EnvironmentEditorViewModel
     }
     private JsonObject? Root()
     {
+        if(!IncludeProjectBindings)return null;
         var document = Documents.Get(Documents.ConfigurationPath);
         return document.IsSyntaxValid && !document.IsReadOnly ? new ConfigurationForm(Documents, document.Path, "orchestrator").ReadValue([]) as JsonObject : null;
     }
@@ -84,7 +86,7 @@ public sealed class EnvironmentEditorViewModel
         {
             var entries = Workspace.Current.Entries.ToDictionary(entry => entry.Name, StringComparer.OrdinalIgnoreCase);
             var credentials = Credentials;
-            var names = entries.Keys.Concat(Workspace.DeclaredNames).Concat(Documents.SourceDocuments.SelectMany(document =>
+            var names = entries.Keys.Concat(Workspace.DeclaredNames).Concat((IncludeProjectBindings ? Documents.SourceDocuments : []).SelectMany(document =>
                 Regex.Matches(document.Draft, @"\$\{([A-Za-z_][A-Za-z0-9_]*)\}").Select(match => match.Groups[1].Value)))
                 .Concat(credentials.Where(credential => !credential.HasLiteral).Select(credential => credential.Variable)).Distinct(StringComparer.OrdinalIgnoreCase)
                 .OrderBy(name => { var index = credentials.ToList().FindIndex(binding => binding.Variable.Equals(name, StringComparison.OrdinalIgnoreCase)); return index < 0 ? int.MaxValue : index; })

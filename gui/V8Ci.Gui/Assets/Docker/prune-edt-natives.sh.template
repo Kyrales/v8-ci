@@ -1,0 +1,15 @@
+#!/bin/bash
+set -euo pipefail
+plugins="${1:?EDT plugins directory is required}"
+branch="${2:?Platform branch is required}"
+[[ "$branch" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+test -d "$plugins"
+found=false
+for native in "$plugins"/com._1c.g5.v8.dt.natives.library.v8.*; do
+    test -e "$native" || continue
+    case "$(basename "$native")" in
+        "com._1c.g5.v8.dt.natives.library.v${branch}."*) found=true ;;
+        com._1c.g5.v8.dt.natives.library.v8.*) rm -rf -- "$native" ;;
+    esac
+done
+test "$found" = true

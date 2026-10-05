@@ -23,14 +23,18 @@ public sealed record OperationSnapshot
     public string? DockerImageReference { get; }
     public IReadOnlyList<string> ResourceKeys { get; }
     public string? DockerEndpoint { get; }
+    public string? DockerContext { get; }
+    public bool CancelProcessTree { get; }
 
     public OperationSnapshot(Guid id, ProjectIdentity project, OperationKind kind, string executable,
         IReadOnlyList<string> arguments, string workingDirectory,
         IReadOnlyDictionary<string, string> environment, IReadOnlyList<string> lockedPaths, IReadOnlyList<string>? sensitiveValues = null,
         IReadOnlyDictionary<string, string?>? fileHashes = null, bool configurationReady = false, string? dockerImageReference = null,
-        IReadOnlyList<string>? resourceKeys = null, string? dockerEndpoint = null)
+        IReadOnlyList<string>? resourceKeys = null, string? dockerEndpoint = null, bool cancelProcessTree = false, string? dockerContext = null)
     {
         Id = id; Project = project; Kind = kind; Executable = executable;
+        CancelProcessTree = cancelProcessTree;
+        DockerContext = dockerContext;
         Arguments = Array.AsReadOnly(arguments.ToArray());
         WorkingDirectory = workingDirectory;
         Environment = new ReadOnlyDictionary<string, string>(new Dictionary<string, string>(environment, StringComparer.OrdinalIgnoreCase));
@@ -43,7 +47,7 @@ public sealed record OperationSnapshot
         DockerEndpoint = dockerEndpoint;
     }
     public OperationSnapshot WithOperation(Guid id, OperationKind? kind = null) => new(id, Project, kind ?? Kind, Executable, Arguments,
-        WorkingDirectory, Environment, LockedPaths, SensitiveValues, FileHashes, ConfigurationReady, DockerImageReference, ResourceKeys, DockerEndpoint);
+        WorkingDirectory, Environment, LockedPaths, SensitiveValues, FileHashes, ConfigurationReady, DockerImageReference, ResourceKeys, DockerEndpoint, CancelProcessTree, DockerContext);
 }
 
 public sealed record OperationRecord(Guid Id, ProjectIdentity Project, OperationKind Kind,

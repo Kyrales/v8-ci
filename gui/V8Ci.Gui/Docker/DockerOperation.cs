@@ -1,4 +1,4 @@
-﻿using System.IO;
+using System.IO;
 using System.Text.Json;
 using V8Ci.Gui.Execution;
 
@@ -25,7 +25,8 @@ public sealed class DockerOperation(string executable, OperationRegistry registr
     {
         if (IsBusy) throw new InvalidOperationException("Дождитесь завершения операции Docker.");
         IsBusy = true; Changed?.Invoke();
-        Observation = ExecuteAsync(owner, context, request.Reference, request, ct); return Observation;
+        var frozen = request.Freeze();
+        Observation = ExecuteAsync(owner, context, frozen.Reference, frozen, ct); return Observation;
     }
     private async Task<DockerOperationResult> ExecuteAsync(OperationSnapshot owner, string context, string reference, DockerBuildRequest? build, CancellationToken ct)
     {
@@ -34,6 +35,8 @@ public sealed class DockerOperation(string executable, OperationRegistry registr
         try
         {
             var client = new DockerClient(executable, owner, probeEnvironment); client.ValidateReference(reference);
+            if (build?.BuildArguments?.Values.Any(value=>owner.SensitiveValues.Any(secret=>secret.Length!=0 && value.Contains(secret,StringComparison.Ordinal)))==true)
+                throw new InvalidOperationException("Закрытые значения нельзя передавать в Docker build args.");
             var expected = await client.InspectContextAsync(context, cancellation.Token);
             var environment = DockerRuntime.CreateHostEnvironment(owner.Environment);
             if (probeEnvironment is not null) foreach (var pair in probeEnvironment) environment[pair.Key] = pair.Value;
@@ -48,12 +51,31 @@ public sealed class DockerOperation(string executable, OperationRegistry registr
                 arguments.AddRange(["build", "--iidfile", iidFile, "--tag", reference, "--file", Path.GetFullPath(build.DockerfilePath)]);
                 if (build.NoCache) arguments.Add("--no-cache");
                 if (build.PullBase) arguments.Add("--pull");
+                foreach (var pair in build.BuildArguments ?? new Dictionary<string,string>()) arguments.AddRange(["--build-arg", pair.Key + "=" + pair.Value]);
                 arguments.Add(Path.GetFullPath(build.ContextDirectory));
             }
             else arguments.AddRange(["image", "pull", reference]);
-            var snapshot = new OperationSnapshot(Guid.NewGuid(), owner.Project, build is null ? OperationKind.DockerPull : OperationKind.DockerBuild, executable,
+            var launchExecutable = executable;
+            if (build?.Adapter is { } adapter)
+            {
+                launchExecutable = adapter.Executable;
+                arguments = ["-NoProfile", "-NonInteractive", "-File", adapter.ScriptPath, "-DockerExecutable", executable,
+                    "-DockerContext", context, "-IidFile", iidFile!, "-Reference", reference,
+                    "-Dockerfile", Path.GetFullPath(build.DockerfilePath), "-BuildContext", Path.GetFullPath(build.ContextDirectory)];
+                if (build.NoCache) arguments.Add("-NoCache");
+                if (build.PullBase) arguments.Add("-PullBase");
+                if (build.BuildArguments is not null)
+                {
+                    var parameters = Path.Combine(iidDirectory!, "build-parameters.json");
+                    await File.WriteAllTextAsync(parameters, JsonSerializer.Serialize(build.BuildArguments), cancellation.Token);
+                    using var stream = File.OpenRead(parameters);
+                    hashes[parameters] = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(stream)); lockedPaths.Add(parameters);
+                    arguments.AddRange(["-BuildParameters", parameters]);
+                }
+            }
+            var snapshot = new OperationSnapshot(Guid.NewGuid(), owner.Project, build is null ? OperationKind.DockerPull : OperationKind.DockerBuild, launchExecutable,
                 arguments, owner.WorkingDirectory, environment, lockedPaths, owner.SensitiveValues,
-                hashes, dockerImageReference: reference, resourceKeys: [V8Ci.Gui.Docker.DockerResourceIdentity.Key(expected.Endpoint, reference)], dockerEndpoint: expected.Endpoint);
+                hashes, dockerImageReference: reference, resourceKeys: [V8Ci.Gui.Docker.DockerResourceIdentity.Key(expected.Endpoint, reference)], dockerEndpoint: expected.Endpoint, cancelProcessTree: build?.Adapter is not null, dockerContext: context);
             await registry.ReserveAsync(snapshot, cancellation.Token); ActiveOperationId = snapshot.Id; Changed?.Invoke();
             if (expected != await client.InspectContextAsync(context, cancellation.Token)) throw new IOException("Docker context изменился перед обновлением.");
             invocation = await new CliClient().StartAsync(snapshot, cancellation.Token);
@@ -103,10 +125,59 @@ public sealed class DockerOperation(string executable, OperationRegistry registr
             }
         }
     }
+    public Task<DockerOperationResult> RunLegacyAsync(OperationSnapshot owner,string context,ScriptPreparation preparation,CancellationToken ct)
+    {
+        if(IsBusy) throw new InvalidOperationException("Дождитесь завершения операции Docker.");
+        IsBusy=true;Changed?.Invoke();Observation=ExecuteLegacyAsync(owner,context,preparation,ct);return Observation;
+    }
+    private async Task<DockerOperationResult> ExecuteLegacyAsync(OperationSnapshot owner,string context,ScriptPreparation preparation,CancellationToken ct)
+    {
+        cancellation=CancellationTokenSource.CreateLinkedTokenSource(ct);int? exit=null;Guid? idResult=null;
+        try
+        {
+            var client=new DockerClient(executable,owner,probeEnvironment);client.ValidateReference(preparation.ExpectedReference);
+            var endpoint=await client.InspectContextAsync(context,cancellation.Token);
+            var hashes=owner.FileHashes.ToDictionary(pair=>pair.Key,pair=>pair.Value,StringComparer.OrdinalIgnoreCase);
+            foreach(var pair in preparation.Snapshot.FileHashes) hashes[pair.Key]=pair.Value;
+            var environment=new Dictionary<string,string>(preparation.Snapshot.Environment,StringComparer.OrdinalIgnoreCase);
+            environment["DOCKER_CONTEXT"]=context;environment["PUSH_IMAGE"]="false";environment["DOCKER_SYSTEM_PRUNE"]="false";
+            var snapshot=new OperationSnapshot(Guid.NewGuid(),owner.Project,OperationKind.DockerBuild,preparation.Snapshot.Executable,
+                preparation.Snapshot.Arguments,preparation.Snapshot.WorkingDirectory,environment,hashes.Keys.ToArray(),owner.SensitiveValues.Concat(preparation.Snapshot.SensitiveValues).Distinct(StringComparer.Ordinal).ToArray(),hashes,
+                dockerImageReference:preparation.ExpectedReference,resourceKeys:[DockerResourceIdentity.Key(endpoint.Endpoint,preparation.ExpectedReference)],
+                dockerEndpoint:endpoint.Endpoint,cancelProcessTree:true,dockerContext:context);
+            await registry.ReserveAsync(snapshot,cancellation.Token);ActiveOperationId=snapshot.Id;idResult=snapshot.Id;Changed?.Invoke();
+            if(endpoint!=await client.InspectContextAsync(context,cancellation.Token)) throw new IOException("Docker context изменился перед запуском скрипта.");
+            invocation=await new CliClient().StartAsync(snapshot,cancellation.Token);registry.AttachProcess(snapshot.Id,invocation.Identity);
+            cancellation.Token.ThrowIfCancellationRequested();
+            await foreach(var line in invocation.Output.ReadAllAsync(cancellation.Token)) Output?.Invoke(line);
+            exit=await invocation.Completion;
+        }
+        catch(OperationCanceledException)
+        {
+            if(invocation is { } child) { await child.SendCancelAsync();exit=await child.Completion; }
+        }
+        catch(Exception error) when(error is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or JsonException or TimeoutException)
+        {
+            if(invocation is { } child && !child.Completion.IsCompleted) { await child.SendCancelAsync();exit=await child.Completion; }
+            Output?.Invoke(new(CliOutputStream.StandardError,"Не удалось выполнить внешний скрипт. Проверьте файл и Docker context."));
+        }
+        finally
+        {
+            try {if(ActiveOperationId is { } id) registry.Release(id,null);}
+            finally
+            {
+                try {if(idResult is { } id)registry.ReleaseTemporaryInputLeases(id,[preparation.EnvironmentPath]);}
+                finally {invocation=null;ActiveOperationId=null;cancellation.Dispose();cancellation=null;IsBusy=false;Changed?.Invoke();}
+            }
+        }
+        // Neither a tag file nor exit0 proves the immutable image produced by a legacy script.
+        return new(idResult,false,idResult is not null,exit,null);
+    }
     public async Task CancelAsync()
     {
+        if (ActiveOperationId is { } id) registry.MarkCancelling(id);
         cancellation?.Cancel();
-        if (invocation is { } child) { await child.SendCancelAsync(); if (ActiveOperationId is { } id) registry.MarkCancelling(id); }
+        if (invocation is { } child) await child.SendCancelAsync();
     }
     public async Task WaitForIdleAsync() { if (Observation is { } task) await task; }
     public void Dispose() { Output = null; Changed = null; }

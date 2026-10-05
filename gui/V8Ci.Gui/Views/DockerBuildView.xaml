@@ -20,10 +20,39 @@
      <Button Content="Добавить файлы…" Click="AddInputs" HorizontalAlignment="Left"/>
      <Expander Header="Итоговый тег" Foreground="{DynamicResource TextBrush}" Margin="0,14,0,0"><ItemsControl ItemsSource="{Binding Build.Identity}" ItemTemplate="{StaticResource BuildField}" Margin="0,12,0,0"/></Expander>
     </StackPanel>
+    <StackPanel><StackPanel.Style><Style TargetType="StackPanel"><Setter Property="Visibility" Value="Collapsed"/><Style.Triggers><DataTrigger Binding="{Binding IsScriptMode}" Value="True"><Setter Property="Visibility" Value="Visible"/></DataTrigger></Style.Triggers></Style></StackPanel.Style>
+     <TextBlock Text="Скрипт сборки" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,14"/>
+     <ComboBox ItemsSource="{Binding ScriptAdapters}" SelectedValue="{Binding ScriptAdapterMethod}" SelectedValuePath="Id" DisplayMemberPath="Label" Margin="0,0,0,14" AutomationProperties.Name="Адаптер скрипта сборки"/>
+     <StackPanel><StackPanel.Style><Style TargetType="StackPanel"><Setter Property="Visibility" Value="Collapsed"/><Style.Triggers><DataTrigger Binding="{Binding IsControlledScript}" Value="True"><Setter Property="Visibility" Value="Visible"/></DataTrigger></Style.Triggers></Style></StackPanel.Style>
+      <ItemsControl ItemsSource="{Binding Build.ControlledScriptFields}" ItemTemplate="{StaticResource BuildField}"/>
+      <ItemsControl ItemsSource="{Binding Build.ScriptVersions}" ItemTemplate="{StaticResource BuildField}"/>
+      <ItemsControl ItemsSource="{Binding Build.ScriptSeed}" ItemTemplate="{StaticResource BuildField}"/>
+      <Expander Header="Итоговый тег" Foreground="{DynamicResource TextBrush}"><ItemsControl ItemsSource="{Binding Build.Identity}" ItemTemplate="{StaticResource BuildField}" Margin="0,12,0,0"/></Expander>
+     </StackPanel>
+     <StackPanel><StackPanel.Style><Style TargetType="StackPanel"><Setter Property="Visibility" Value="Collapsed"/><Style.Triggers><DataTrigger Binding="{Binding IsLegacyScript}" Value="True"><Setter Property="Visibility" Value="Visible"/></DataTrigger></Style.Triggers></Style></StackPanel.Style>
+      <ItemsControl ItemsSource="{Binding Build.LegacyScriptFields}" ItemTemplate="{StaticResource BuildField}"/>
+      <Button Content="Параметры и пароли сборки" Click="EditBuildParameters" HorizontalAlignment="Left" Margin="0,0,0,12"/>
+      <StackPanel Margin="0,0,0,12"><StackPanel.Style><Style TargetType="StackPanel"><Setter Property="Visibility" Value="Collapsed"/><Style.Triggers><DataTrigger Binding="{Binding IsCustomScript}" Value="True"><Setter Property="Visibility" Value="Visible"/></DataTrigger></Style.Triggers></Style></StackPanel.Style>
+       <TextBlock Text="Аргументы" FontWeight="SemiBold" Margin="0,0,0,8"/>
+       <ItemsControl ItemsSource="{Binding Build.ScriptArguments}"><ItemsControl.ItemTemplate><DataTemplate><DockPanel Margin="0,0,0,8"><Button Content="×" Click="RemoveScriptArgument" DockPanel.Dock="Right" Margin="8,0,0,0" ToolTip="Удалить аргумент"/><TextBox Text="{Binding Value,UpdateSourceTrigger=PropertyChanged}" MaxLength="4096" AutomationProperties.Name="Аргумент скрипта" ToolTip="Одна строка списка — один аргумент. Пароли задайте в защищённых параметрах."/></DockPanel></DataTemplate></ItemsControl.ItemTemplate></ItemsControl>
+       <Button Content="Добавить аргумент" Click="AddScriptArgument" HorizontalAlignment="Left"/>
+       <Expander Header="Ожидаемый образ" Foreground="{DynamicResource TextBrush}" Margin="0,12,0,0"><ItemsControl ItemsSource="{Binding Build.Identity}" ItemTemplate="{StaticResource BuildField}" Margin="0,8,0,0"/></Expander>
+      </StackPanel>
+      <WrapPanel Margin="0,0,0,12">
+       <WrapPanel.Style><Style TargetType="WrapPanel"><Setter Property="Visibility" Value="Collapsed"/><Style.Triggers><DataTrigger Binding="{Binding IsOnecLegacyScript}" Value="True"><Setter Property="Visibility" Value="Visible"/></DataTrigger></Style.Triggers></Style></WrapPanel.Style>
+       <CheckBox Content="Пересобрать базу 1С" IsChecked="{Binding Build.RebuildOnecPlatform}" Foreground="{DynamicResource TextBrush}" Margin="0,0,16,8" ToolTip="Передать REBUILD_ONEC_PLATFORM=true выбранному скрипту."/>
+       <CheckBox Content="Пересобрать базу EDT" IsChecked="{Binding Build.RebuildEdt}" Foreground="{DynamicResource TextBrush}" Margin="0,0,0,8" ToolTip="Передать REBUILD_EDT=true выбранному скрипту."/>
+      </WrapPanel>
+      <Button Content="Прочитать скрипт" Click="ReviewScript" HorizontalAlignment="Left" Margin="0,0,0,12"/>
+      <Expander Header="Содержимое скрипта" Foreground="{DynamicResource TextBrush}" Margin="0,0,0,12"><TextBox Text="{Binding ScriptPreview,Mode=OneWay}" IsReadOnly="True" FontFamily="Consolas" Height="220" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"/></Expander>
+      <TextBlock Text="{Binding ScriptReviewHash}" FontFamily="Consolas" TextWrapping="Wrap" Foreground="{DynamicResource MutedBrush}" Margin="0,0,0,12"/>
+      <CheckBox Content="Доверяю этой версии скрипта" IsChecked="{Binding ScriptTrusted}" IsEnabled="{Binding CanTrustScript}" Foreground="{DynamicResource TextBrush}" ToolTip="Скрипт может изменять файлы и Docker. GUI не ограничивает произвольный код и не применяет его образ к CI автоматически."/>
+     </StackPanel>
+    </StackPanel>
    </StackPanel></Border>
    <Border Grid.Column="2" Background="{DynamicResource RaisedBrush}" CornerRadius="8" Padding="16"><StackPanel>
     <TextBlock Text="Файлы сборки" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,14"/>
-    <TextBlock Text="Dockerfile" Foreground="{DynamicResource MutedBrush}"/><TextBlock Text="{Binding DockerfileDisplayPath}" FontFamily="Consolas" TextWrapping="Wrap" Margin="0,6,0,14" ToolTip="{Binding RecipePath}"/>
+    <TextBlock Text="{Binding RecipeFileLabel}" Foreground="{DynamicResource MutedBrush}"/><TextBlock Text="{Binding DockerfileDisplayPath}" FontFamily="Consolas" TextWrapping="Wrap" Margin="0,6,0,14" ToolTip="{Binding DockerfileDisplayPath}"/>
     <TextBlock Text="Параметры" Foreground="{DynamicResource MutedBrush}"/><TextBlock Text="{Binding BuildParametersPath}" FontFamily="Consolas" TextWrapping="Wrap" Margin="0,6,0,14"/>
     <TextBlock Text="Настройки GUI" Foreground="{DynamicResource MutedBrush}"/><TextBlock Text=".v8-ci/gui/docker.json" FontFamily="Consolas" TextWrapping="Wrap" Margin="0,6,0,14"/>
     <ContentControl Content="{Binding Build.ContextPath}" ContentTemplate="{StaticResource BuildField}" IsEnabled="{Binding InputsEditable}"/>

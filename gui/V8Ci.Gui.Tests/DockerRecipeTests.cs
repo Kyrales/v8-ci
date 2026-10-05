@@ -14,6 +14,50 @@ namespace V8Ci.Gui.Tests;
 
 public sealed class DockerRecipeTests
 {
+    [Theory]
+    [InlineData("8.3.27.1859", "8.3.27")]
+    [InlineData("8.5.1.1522", "8.5.1")]
+    public void GeneratedRecipeUsesSelectedPlatformVersionAndNativeBranch(string version, string branch)
+    {
+        var settings = new DockerBuildSettings { OnecVersion = version, RunnerVersion = "0.11.2", Repository = "project-ci" };
+        var files = new RecipeBuilder().Generate(new ProjectIdentity("fixture", Path.GetTempPath()), settings);
+        var installer = files[".v8-ci/docker/scripts/install.sh"];
+        Assert.Contains($"/opt/1cv8/x86_64/{version}/1cv8", installer);
+        Assert.Contains($"bash /tmp/prune-edt-natives.sh \"$(dirname \"$edt\")/plugins\" {branch}\n", installer);
+        Assert.DoesNotContain("{{", installer);
+        Assert.Contains($"ONEC_VERSION={version}\n", files[".v8-ci/docker/build.env"]);
+    }
+
+    [Theory]
+    [InlineData("8.3.27.1859;touch marker")]
+    [InlineData("$(touch marker)")]
+    [InlineData("8.3.27")]
+    public void GeneratedRecipeRejectsUnsafeOrIncompletePlatformVersion(string version)
+    {
+        var settings = new DockerBuildSettings { OnecVersion = version, RunnerVersion = "0.11.2", Repository = "project-ci" };
+        Assert.Throws<InvalidOperationException>(() => new RecipeBuilder().Generate(new ProjectIdentity("fixture", Path.GetTempPath()), settings));
+    }
+
+    [Fact]
+    [Trait("Category","Workstation")]
+    public async Task GeneratedEdtCleanupKeepsSelectedPlatformAndUnrelatedPlugins()
+    {
+        var root=Directory.CreateTempSubdirectory("v8-ci-edt-native-cleanup-").FullName;
+        try
+        {
+            var generated=new RecipeBuilder().Generate(ProjectCatalog.Resolve(root),new DockerBuildSettings {Repository="fixture",RunnerVersion="0.11.2"});
+            await File.WriteAllTextAsync(Path.Combine(root,"cleanup.sh"),generated[".v8-ci/docker/scripts/prune-edt-natives.sh"]);
+            var docker=Environment.GetEnvironmentVariable("V8CI_GUI_DOCKER_ACCEPTANCE")??throw new InvalidOperationException("Set Docker acceptance executable.");
+            var context=Environment.GetEnvironmentVariable("V8CI_GUI_DOCKER_CONTEXT")??throw new InvalidOperationException("Set Docker context.");
+            using var process=new System.Diagnostics.Process {StartInfo=new(docker){UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true}};
+            foreach(var argument in new[]{"--context",context,"run","--rm","--network","none","--entrypoint","/bin/bash","--mount","type=bind,source="+root+",target=/probe,readonly","ubuntu:22.04","-c",
+                "set -euo pipefail; mkdir -p /tmp/plugins/{com._1c.g5.v8.dt.natives.library.v8.3.27.linux_fixture,com._1c.g5.v8.dt.natives.library.v8.5.1.linux_fixture,unrelated}; printf keep >/tmp/plugins/unrelated/payload; bash /probe/cleanup.sh /tmp/plugins 8.5.1; test ! -e /tmp/plugins/com._1c.g5.v8.dt.natives.library.v8.3.27.linux_fixture; test -d /tmp/plugins/com._1c.g5.v8.dt.natives.library.v8.5.1.linux_fixture; test \"$(cat /tmp/plugins/unrelated/payload)\" = keep; test \"$(find /tmp/plugins -mindepth 1 -maxdepth 1 | wc -l)\" -eq 2"})process.StartInfo.ArgumentList.Add(argument);
+            Assert.True(process.Start());var output=process.StandardOutput.ReadToEndAsync();var error=process.StandardError.ReadToEndAsync();
+            using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(30));await process.WaitForExitAsync(deadline.Token);
+            Assert.True(process.ExitCode==0,await output+await error);
+        }
+        finally {Directory.Delete(root,true);}
+    }
     [Fact]
     [Trait("Category", "Workstation")]
     public async Task RealGeneratedRecipeBuildUsesLocalLicensedDistributions()
@@ -46,6 +90,15 @@ public sealed class DockerRecipeTests
             limits = "Actual generated Ubuntu22.04 recipe from existing local licensed platform ZIP and offline EDT archive; runner and DT copied from installed immutable legal CI image. Source files unchanged; acceptance image/workspace retained. No push/prune, no Otus configuration update or CI execution; Ubuntu24.04 full platform installation not proven." }, new JsonSerializerOptions { WriteIndented = true }));
         Assert.True(succeeded, string.Join('\n', model.Log.TakeLast(32).Select(line => line.Text)) + "\n" + model.Error);
         Assert.True(model.ImageReady); Assert.False(model.EnvironmentApplied); Assert.Equal(OperationState.Succeeded, Assert.Single(registry.Records).State);
+        using(var smoke=new System.Diagnostics.Process {StartInfo=new(executable){UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true}})
+        {
+            foreach(var argument in new[]{"--context",context,"run","--rm","--network","none","--entrypoint","/bin/bash",model.SelectedImage!.Id,"-lc",
+                "set -euo pipefail; plugins=/opt/1C/1CE/components/1cedt/plugins; test -z \"$(find \"$plugins\" -maxdepth 1 -name 'com._1c.g5.v8.dt.natives.library.v8.3.*' -print -quit)\"; test -n \"$(find \"$plugins\" -maxdepth 1 -name 'com._1c.g5.v8.dt.natives.library.v8.5.1.*' -print -quit)\"; /usr/local/bin/v8-runner --version; /opt/1C/1CE/components/1cedt/jre/bin/java -version; dependencies=$(ldd /opt/1cv8/x86_64/8.5.1.1522/1cv8); ! grep -q 'not found' <<<\"$dependencies\"; du -sh /opt/1C/1CE /opt/1cv8"})smoke.StartInfo.ArgumentList.Add(argument);
+            Assert.True(smoke.Start());var output=smoke.StandardOutput.ReadToEndAsync();var error=smoke.StandardError.ReadToEndAsync();
+            await smoke.WaitForExitAsync(deadline.Token);var diagnostics=await output+await error;
+            await File.WriteAllTextAsync(report+".runtime.log",diagnostics);
+            Assert.True(smoke.ExitCode==0,diagnostics);
+        }
         Assert.False(File.Exists(documents.ConfigurationPath));
         foreach (var input in original) { Assert.Equal(input.Value.Length, new FileInfo(input.Key).Length); Assert.Equal(input.Value.Modified, File.GetLastWriteTimeUtc(input.Key)); }
     }

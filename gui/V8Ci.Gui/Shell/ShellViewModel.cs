@@ -251,7 +251,7 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
                     await ReplaceImportDocumentsAsync(clean, ct);
                 }
             }
-            var draft = await new ProjectImport(ImportRoot, environmentRoot).PrepareAsync(source, SelectedProject, Documents, ct, options);
+            var draft = await new ProjectImport(ImportRoot, environmentRoot,environmentRoot is null ? null : Path.Combine(environmentRoot,"build-environments")).PrepareAsync(source, SelectedProject, Documents, ct, options);
             importBase = Documents;
             importBaseHashes = Documents.Documents.ToDictionary(file => file.Path, file => file.DraftHash, StringComparer.OrdinalIgnoreCase);
             preparedImport = draft; Error = null; return draft;

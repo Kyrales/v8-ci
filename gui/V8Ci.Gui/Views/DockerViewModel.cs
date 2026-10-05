@@ -21,6 +21,7 @@ public sealed partial class DockerViewModel : INotifyPropertyChanged, IDisposabl
     private readonly string? executable;
     private readonly Func<IReadOnlyDictionary<string, string>> inheritedEnvironment;
     private readonly IReadOnlyDictionary<string, string>? probeEnvironment;
+    private readonly string? buildEnvironmentRoot;
     private DockerOperation? operation;
     private CancellationTokenSource? checking;
     private bool busy, refreshingProfiles;
@@ -55,7 +56,9 @@ public sealed partial class DockerViewModel : INotifyPropertyChanged, IDisposabl
         get { try { return IsSecretVariable(variable) || SafeReference(environment.ReadValue(variable) ?? "") != (environment.ReadValue(variable) ?? "") ? "[скрыто]" : environment.ReadValue(variable) ?? "Не задан"; } catch (Exception error) when (error is IOException or InvalidOperationException) { return "Окружение недоступно"; } }
     }
     private bool IsSecretVariable(string name) => SensitiveValuesCollector.IsSecretVariable(documents, environment, name);
-    private string SafeReference(string value) => SensitiveValuesCollector.ContainsSecret(documents, environment, value) ? "" : value;
+    private string SafeReference(string value) => SensitiveValuesCollector.ContainsSecret(documents, environment, value) ||
+        buildEnvironment is { } parameters && parameters.Current.Entries.Where(entry=>entry.Kind==EnvValueKind.SecretReference || IsBuildCredential(entry.Name))
+            .Select(entry=>parameters.ReadValue(entry.Name)).Where(secret=>!string.IsNullOrEmpty(secret)).Any(secret=>value.Contains(secret!,StringComparison.Ordinal)) ? "" : value;
     private bool Blocked => registry.Diagnostic is not null || registry.Active.Any(record => record.Id != operation?.ActiveOperationId &&
         (record.Project.Id == documents.Project.Id || record.LockedPaths.Intersect(documents.Documents.Select(file => file.Path), StringComparer.OrdinalIgnoreCase).Any()));
     public bool IsBusy => busy || operation?.IsBusy == true;
@@ -72,9 +75,10 @@ public sealed partial class DockerViewModel : INotifyPropertyChanged, IDisposabl
     public Func<CancellationToken, Task<bool>> SaveAfterSuccess { get; set; } = _ => Task.FromResult(false);
 
     public DockerViewModel(DocumentSet documents, EnvironmentWorkspace environment, ImageSettings settings, OperationRegistry registry, string? executable = null,
-        Func<IReadOnlyDictionary<string, string>>? inheritedEnvironment = null, IReadOnlyDictionary<string, string>? probeEnvironment = null)
+        Func<IReadOnlyDictionary<string, string>>? inheritedEnvironment = null, IReadOnlyDictionary<string, string>? probeEnvironment = null,string? buildEnvironmentRoot=null)
     {
         this.documents = documents; this.environment = environment; this.settings = settings; this.registry = registry; this.executable = executable; this.probeEnvironment = probeEnvironment;
+        this.buildEnvironmentRoot=buildEnvironmentRoot;
         this.inheritedEnvironment = inheritedEnvironment ?? (() => System.Environment.GetEnvironmentVariables().Cast<System.Collections.DictionaryEntry>()
             .ToDictionary(entry => (string)entry.Key, entry => (string)entry.Value!, StringComparer.OrdinalIgnoreCase));
         ResolveBeforeOperation = _ => Task.FromResult(!this.documents.IsDirty && !this.documents.HasUnresolvedWrites);
@@ -87,11 +91,13 @@ public sealed partial class DockerViewModel : INotifyPropertyChanged, IDisposabl
     }
     private void LoadSettings()
     {
+        buildEnvironment=null;
+        ResetScriptReview();
         Build = new DockerBuildForm(settings, () => InputsEditable, SafeReference, BuildSettingsChanged); Changed(nameof(Build));
         try { context = settings.Context; reference = settings.Reference; variable = settings.Variable; applyAfterPull = settings.ApplyAfterPull; RefreshProfiles(settings.Profile); Error = null; }
         catch (Exception error) when (error is IOException or InvalidOperationException or JsonException)
         { Error = "Проверьте файл .v8-ci/gui/docker.json."; }
-        foreach (var name in new[] { nameof(Mode), nameof(BuildMethod), nameof(IsOwnMode), nameof(IsExistingMode), nameof(IsGeneratedMode), nameof(IsReadyMode), nameof(Context), nameof(Reference), nameof(Variable), nameof(ApplyAfterPull), nameof(EnvironmentPath), nameof(CurrentReference), nameof(Error) }) Changed(name);
+        foreach (var name in new[] { nameof(Mode), nameof(BuildMethod), nameof(IsOwnMode), nameof(IsExistingMode), nameof(IsGeneratedMode), nameof(IsReadyMode), nameof(IsScriptMode), nameof(IsControlledScript), nameof(IsLegacyScript), nameof(IsCustomScript), nameof(IsOnecLegacyScript), nameof(ScriptAdapterMethod), nameof(RecipeFileLabel), nameof(DockerfileDisplayPath), nameof(BuildParametersPath), nameof(Context), nameof(Reference), nameof(Variable), nameof(ApplyAfterPull), nameof(EnvironmentPath), nameof(CurrentReference), nameof(Error) }) Changed(name);
         if (context.Length != 0 && !Contexts.Contains(context)) Contexts.Add(context);
         Changed(nameof(Context));
         if (reference.Length == 0 && !IsBusy) LoadProfileReference();

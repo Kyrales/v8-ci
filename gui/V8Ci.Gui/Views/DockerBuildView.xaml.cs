@@ -10,6 +10,16 @@ public partial class DockerBuildView : UserControl
     private async void Generate(object sender, RoutedEventArgs args) { if (DataContext is DockerViewModel model) await model.GenerateAsync(CancellationToken.None); }
     private async void LoadRecipe(object sender, RoutedEventArgs args) { if (DataContext is DockerViewModel model) await model.LoadExistingRecipeAsync(CancellationToken.None); }
     private async void ClearContext(object sender, RoutedEventArgs args) { if (DataContext is DockerViewModel model) await model.ClearPreparedContextAsync(CancellationToken.None); }
+    private async void ReviewScript(object sender,RoutedEventArgs args){if(DataContext is DockerViewModel model)await model.ReviewScriptAsync(CancellationToken.None);}
+    private async void EditBuildParameters(object sender,RoutedEventArgs args)
+    {
+        if(DataContext is not DockerViewModel model)return;
+        var editor=await model.CreateBuildParametersEditorAsync(CancellationToken.None);
+        if(editor is null)return;
+        new EnvironmentEditor(editor,()=>model.ResolveBeforeOperation(CancellationToken.None)) {Owner=Window.GetWindow(this)}.ShowDialog();
+    }
+    private void AddScriptArgument(object sender,RoutedEventArgs args){if(DataContext is DockerViewModel model)model.Build.AddScriptArgument();}
+    private void RemoveScriptArgument(object sender,RoutedEventArgs args){if(DataContext is DockerViewModel model && (sender as FrameworkElement)?.DataContext is DockerScriptArgumentRow row)model.Build.RemoveScriptArgument(row);}
     private void AddInputs(object sender, RoutedEventArgs args)
     {
         if (DataContext is not DockerViewModel { InputsEditable: true } model) return;
@@ -20,7 +30,7 @@ public partial class DockerBuildView : UserControl
     private void Browse(object sender, RoutedEventArgs args)
     {
         if ((sender as FrameworkElement)?.DataContext is not DockerBuildField field) return;
-        if (field.Key == "contextPath")
+        if (field.Key is "contextPath" or "script.repository" or "script.cwd")
         {
             var folder = new Microsoft.Win32.OpenFolderDialog { Title = field.Label, Multiselect = false };
             if (folder.ShowDialog(Window.GetWindow(this)) == true) field.Value = folder.FolderName;
