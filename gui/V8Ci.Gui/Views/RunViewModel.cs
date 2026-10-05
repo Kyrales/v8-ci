@@ -17,6 +17,9 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
 {
     private DocumentSet documents;
     private readonly ReadinessService checker;
+    private readonly OperationRegistry? operations;
+    private Guid? activeOperationId;
+    public Guid? ActiveOperationId => activeOperationId;
     private readonly Func<IReadOnlyDictionary<string, string>> inheritedEnvironment;
     private long revision;
     private bool busy, active, disposed;
@@ -47,14 +50,16 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
     public ObservableCollection<PlannedStage> Plan { get; } = [];
     public string RepositoryPath => documents.Project.RepositoryPath;
     public bool IsBusy => busy;
-    public bool IsActive => active;
-    public bool InputsEditable => !busy && !active;
-    public bool CanCheck => InputsEditable && SelectionValid && documents.CanExecute && documents.HostPolicy?.IsTrusted == true && File.Exists(executable);
+    public bool IsActive => active || recoveredAlive;
+    public bool InputsEditable => !busy && !IsActive;
+    public bool CanCheck => InputsEditable && !WorkspaceBlocked && SelectionValid && documents.CanExecute && documents.HostPolicy?.IsTrusted == true && File.Exists(executable);
+    private bool WorkspaceBlocked => operations?.Diagnostic is not null || operations?.Active.Any(record => record.Id != activeOperationId &&
+        (record.Project.Id == documents.Project.Id || record.LockedPaths.Intersect(documents.Documents.Select(document => document.Path), StringComparer.OrdinalIgnoreCase).Any())) == true;
     public bool CanRun => CanCheck && readiness?.CanRun == true;
     public bool CanCancel => checking is not null || active && invocation?.CanCancel == true;
     public string? Error { get => error; private set { error = value; Changed(); } }
     public string Status { get => status; private set { status = value; Changed(); } }
-    public string Prerequisite => documents.IsDirty ? "Сохраните изменения" : documents.ImportGuard?.IsBlocked == true ? "Заполните настройки после копирования" :
+    public string Prerequisite => WorkspaceBlocked ? "Проект или его файлы заняты другой операцией" : documents.IsDirty ? "Сохраните изменения" : documents.ImportGuard?.IsBlocked == true ? "Заполните настройки после копирования" :
         !documents.CanExecute ? "Проверьте настройки проекта" : documents.HostPolicy?.IsTrusted != true ? "Подтвердите политику хоста при сохранении" :
         !File.Exists(executable) ? "Не найден v8-ci.exe — укажите файл CLI" : !SelectionValid ? "Выберите pipeline и параметры запуска" : "";
     public string ExecutablePath { get => executable; set { if (!InputsEditable || executable == value) return; executable = value; Invalidate(); Changed(); } }
@@ -89,11 +94,13 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
         (!continuing ? !string.IsNullOrWhiteSpace(handoffOut) : !string.IsNullOrWhiteSpace(handoffIn)));
 
     public RunViewModel(DocumentSet documents, EnvironmentWorkspace environment, string? executable = null, ReadinessService? checker = null,
-        Func<IReadOnlyDictionary<string, string>>? inheritedEnvironment = null)
+        Func<IReadOnlyDictionary<string, string>>? inheritedEnvironment = null, OperationRegistry? operations = null)
     {
         this.documents = documents; EnvironmentSettings = environment;
         this.executable = executable ?? Path.Combine(AppContext.BaseDirectory, "v8-ci.exe");
         this.checker = checker ?? new();
+        this.operations = operations;
+        if (operations is not null) operations.Changed += AvailabilityChanged;
         this.inheritedEnvironment = inheritedEnvironment ?? (() => Environment.GetEnvironmentVariables().Cast<System.Collections.DictionaryEntry>()
             .ToDictionary(entry => (string)entry.Key, entry => (string)entry.Value!, StringComparer.OrdinalIgnoreCase));
         Subscribe(); RefreshChoices(true);
@@ -135,7 +142,7 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
     private void Input(ref string field, string value, [CallerMemberName] string? name = null)
     { if (!InputsEditable || field == value) return; field = value; Invalidate(); Changed(name); }
     private void Invalidate() { revision++; readiness = null; if (!active) { Status = "Не проверено"; Plan.Clear(); } AvailabilityChanged(); }
-    private void AvailabilityChanged() { foreach (var name in new[] { nameof(CanCheck), nameof(CanRun), nameof(CanCancel), nameof(InputsEditable), nameof(IsBusy), nameof(IsActive), nameof(Prerequisite), nameof(ActiveLockedPaths) }) Changed(name); }
+    private void AvailabilityChanged() { foreach (var name in new[] { nameof(CanCheck), nameof(CanRun), nameof(CanCancel), nameof(InputsEditable), nameof(IsBusy), nameof(IsActive), nameof(Prerequisite), nameof(ActiveLockedPaths), nameof(ActiveOperationId) }) Changed(name); }
     private void Busy(bool value) { busy = value; AvailabilityChanged(); }
 
     private async Task<OperationSnapshot> BuildAsync(bool plan)
@@ -176,10 +183,17 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
         var startedRevision = revision; Error = null; Status = "Проверка…";
         checking = CancellationTokenSource.CreateLinkedTokenSource(ct);
         Busy(true);
+        CliInvocation? child = null;
+        var ui = SynchronizationContext.Current;
         try
         {
             var snapshot = await BuildAsync(false);
-            var result = await checker.CheckAsync(snapshot, checking.Token);
+            ReserveProbe(snapshot.WithOperation(snapshot.Id, OperationKind.Validate));
+            var result = await checker.CheckAsync(snapshot, checking.Token, launched => OnContextAsync(ui, () =>
+            {
+                child = launched;
+                AttachOwnedProcess(launched);
+            }));
             if (startedRevision != revision) { Error = "Настройки изменились во время проверки."; return false; }
             readiness = result;
             Error = result.CanRun ? null : string.Join("\n", result.Diagnostics);
@@ -189,7 +203,7 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
         catch (OperationCanceledException) { Status = "Проверка отменена"; return false; }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or JsonException or KeyNotFoundException or FormatException)
         { Error = "Не удалось проверить настройки и зависимости."; Status = "Проверка не пройдена"; return false; }
-        finally { checking.Dispose(); checking = null; Busy(false); }
+        finally { FinishProbe(child); checking.Dispose(); checking = null; Busy(false); }
     }
 
     public async Task<bool> ShowPlanAsync(CancellationToken ct)
@@ -204,6 +218,7 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
         try
         {
             var snapshot = await BuildAsync(true);
+            ReserveProbe(snapshot);
             var compatibility = await new CliCompatibility().CheckAsync(snapshot, deadline.Token);
             if (!compatibility.CanRun) { Error = string.Join("\n", compatibility.Diagnostics); return false; }
             // Plan is a standalone JSON document; GUI event mode sends it to stderr.
@@ -211,6 +226,7 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
                 snapshot.Arguments.Where(argument => argument is not ("--gui-events" or "--gui-control")).ToArray(), snapshot.WorkingDirectory,
                 snapshot.Environment, snapshot.LockedPaths, sensitiveValues: []);
             child = await new CliClient().StartAsync(probe, deadline.Token);
+            AttachOwnedProcess(child);
             var diagnosticSecrets = snapshot.SensitiveValues.SelectMany(value => value.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
                 .Distinct(StringComparer.Ordinal).OrderByDescending(value => value.Length).ToArray();
             var text = new System.Text.StringBuilder(); var oversized = false;
@@ -247,7 +263,40 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or JsonException or KeyNotFoundException or FormatException)
         { Error = "Не удалось получить план CLI."; return false; }
-        finally { checking.Dispose(); checking = null; Busy(false); }
+        finally
+        {
+            if (child is not null && !child.Completion.IsCompleted)
+                try { await child.StopProbeAsync(); }
+                catch (Exception failure) when (failure is IOException or TimeoutException) { Error = "Не удалось завершить просмотр плана CLI."; }
+            FinishProbe(child); checking.Dispose(); checking = null; Busy(false);
+        }
+    }
+
+    private void ReserveProbe(OperationSnapshot snapshot)
+    {
+        if (operations is not null) activeOperationId = operations.Reserve(snapshot).Id;
+        activeSnapshot = snapshot;
+        AvailabilityChanged();
+    }
+    private void AttachOwnedProcess(CliInvocation child)
+    {
+        if (activeOperationId is not { } id) return;
+        try { operations!.AttachProcess(id, child.Identity); }
+        catch (IOException) { Error = "CLI запущен, но не удалось обновить реестр операций. Дождитесь завершения проверки."; }
+    }
+    private void FinishProbe(CliInvocation? child)
+    {
+        if (activeOperationId is { } id && (child is null || child.Completion.IsCompletedSuccessfully))
+            try { operations!.Release(id, child is null ? 1 : child.Completion.Result); }
+            catch (IOException) { Error = "Не удалось обновить реестр завершённой проверки. Выполните проверку восстановления."; }
+        activeOperationId = null; activeSnapshot = null;
+    }
+    private static Task OnContextAsync(SynchronizationContext? context, Action action)
+    {
+        if (context is null || ReferenceEquals(context, SynchronizationContext.Current)) { action(); return Task.CompletedTask; }
+        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        context.Post(_ => { try { action(); completion.SetResult(); } catch (Exception failure) { completion.SetException(failure); } }, null);
+        return completion.Task;
     }
 
     public async Task<CliInvocation?> StartAsync(CancellationToken ct)
@@ -260,13 +309,29 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
             var startingRevision = revision;
             if (!await ready.IsCurrentAsync(ready.PreparedSnapshot, ct) || startingRevision != revision || !documents.CanExecute || documents.HostPolicy?.IsTrusted != true)
             { Invalidate(); Error = "Настройки, CLI или Docker изменились. Повторите проверку."; return null; }
-            StartTracking(ready.PreparedSnapshot);
-            invocation = await new CliClient().StartAsync(ready.PreparedSnapshot, ct);
-            activeSnapshot = ready.PreparedSnapshot; active = true; Status = "Выполняется"; Observation = ObserveAsync(invocation);
+            var launch = ready.PreparedSnapshot.WithOperation(Guid.NewGuid());
+            if (operations is not null) activeOperationId = operations.Reserve(launch).Id;
+            StartTracking(launch);
+            invocation = await new CliClient().StartAsync(launch, ct);
+            activeSnapshot = launch; active = true; Status = "Выполняется";
+            if (activeOperationId is { } operationId)
+                try { operations!.AttachProcess(operationId, invocation.Identity); }
+                catch (IOException) { Error = "CLI запущен, но не удалось обновить реестр операций. Не закрывайте GUI до завершения."; }
+            Observation = ObserveAsync(invocation);
             return invocation;
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException)
-        { Error = "Не удалось запустить CLI."; Invalidate(); return null; }
+        {
+            if (invocation is null && activeOperationId is { } id)
+            { try { operations!.Release(id); } catch (IOException) { } activeOperationId = null; }
+            Error = exception is ResourceBusyException ? exception.Message : "Не удалось запустить CLI."; Invalidate(); return null;
+        }
+        catch (OperationCanceledException)
+        {
+            if (invocation is null && activeOperationId is { } id)
+            { try { operations!.Release(id); } catch (IOException) { } activeOperationId = null; }
+            throw;
+        }
         finally { Busy(false); }
     }
     private async Task ObserveAsync(CliInvocation child)
@@ -284,7 +349,14 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
             if (child.DroppedOutputLines != 0) Append(new(CliOutputStream.StandardError, $"Пропущено строк: {child.DroppedOutputLines}."));
         }
         catch (Exception exception) when (exception is IOException or InvalidOperationException) { Status = "Состояние неизвестно"; Error = "Проверьте состояние запуска и журнал CLI."; }
-        finally { StopTracking(); active = false; activeSnapshot = null; invocation = null; readiness = null; RefreshChoices(false); AvailabilityChanged(); }
+        finally
+        {
+            StopTracking();
+            if (activeOperationId is { } id && child.Completion.IsCompletedSuccessfully)
+                try { operations!.Release(id, child.Completion.Result); }
+                catch (IOException) { Error = "Не удалось обновить реестр завершённой операции. Выполните проверку восстановления."; }
+            active = false; activeSnapshot = null; invocation = null; activeOperationId = null; readiness = null; RefreshChoices(false); AvailabilityChanged();
+        }
     }
     private void Append(CliOutput line)
     {
@@ -295,9 +367,13 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
     public async Task CancelAsync()
     {
         if (checking is not null) { Status = "Отмена…"; checking.Cancel(); return; }
-        if (invocation is { CanCancel: true } child) { Status = "Отмена…"; await child.SendCancelAsync(); }
+        if (invocation is { CanCancel: true } child)
+        {
+            Status = "Отмена…"; await child.SendCancelAsync();
+            if (activeOperationId is { } id) try { operations!.MarkCancelling(id); } catch (IOException) { Error = "Не удалось сохранить отметку отмены. Дождитесь завершения CLI."; }
+        }
     }
-    public void Dispose() { disposed = true; Unsubscribe(); checking?.Cancel(); StopTracking(); }
+    public void Dispose() { disposed = true; Unsubscribe(); if (operations is not null) operations.Changed -= AvailabilityChanged; checking?.Cancel(); StopTracking(); }
     public event PropertyChangedEventHandler? PropertyChanged;
     private void Changed([CallerMemberName] string? name = null) => PropertyChanged?.Invoke(this, new(name));
 }

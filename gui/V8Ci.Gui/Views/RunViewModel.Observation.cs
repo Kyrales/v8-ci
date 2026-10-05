@@ -33,6 +33,7 @@ public sealed partial class RunViewModel
     private void StartTracking(OperationSnapshot snapshot)
     {
         StopTracking(); runReader = new(); trackedRoot = null; trackedRunId = null;
+        recoveredOperationId = null; recoveredAlive = false; recoveredState = null; Changed(nameof(CanDetachRecovered));
         CurrentRun = null; InvocationExitCode = null; Stages.Clear();
         RunParametersExpanded = true;
         operationSecrets = snapshot.SensitiveValues.SelectMany(value => value.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
@@ -65,6 +66,9 @@ public sealed partial class RunViewModel
             if (trackedRoot is not null && (trackedRoot != canonical || trackedRunId != id)) throw new JsonException();
             if (trackedRoot is null) RunParametersExpanded = false;
             trackedRoot = canonical; trackedRunId = id;
+            if (activeOperationId is { } operationId)
+                try { operations!.AttachRun(operationId, Guid.Parse(id!), canonical); }
+                catch (IOException) { Error = "Не удалось сохранить каталог запуска в реестре операций."; }
             await RefreshRunAsync(CancellationToken.None);
             if (polling is null)
             {

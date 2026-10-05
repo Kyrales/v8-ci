@@ -12,6 +12,8 @@ namespace V8Ci.Gui.Views;
 
 public partial class RunView : UserControl
 {
+    public event EventHandler? DetachRequested;
+    private void DetachRecovered(object sender, RoutedEventArgs args) => DetachRequested?.Invoke(this, EventArgs.Empty);
     private readonly DispatcherTimer freshness = new() { Interval = TimeSpan.FromSeconds(1) };
     private CancellationTokenSource? refreshLifetime;
     private RunViewModel? subscribedModel;

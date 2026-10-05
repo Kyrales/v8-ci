@@ -27,7 +27,7 @@
 
   <Target Name="CopyTestProcess" AfterTargets="Build">
     <ItemGroup>
-      <TestProcessFiles Include="../V8Ci.Gui.TestProcess/bin/$(Configuration)/net10.0-windows/*" />
+      <TestProcessFiles Include="../V8Ci.Gui.TestProcess/bin/$(Configuration)/net10.0-windows/win-x64/*" />
     </ItemGroup>
     <Copy SourceFiles="@(TestProcessFiles)" DestinationFolder="$(OutDir)TestProcess" />
   </Target>

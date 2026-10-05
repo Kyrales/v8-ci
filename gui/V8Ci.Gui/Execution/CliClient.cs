@@ -57,6 +57,8 @@ public sealed class CliInvocation
     private long stdoutLines, stderrLines;
     private bool cancelSent;
     private readonly bool readOnlyProbe;
+    private readonly bool dockerOperation;
+    public bool DockerOutcomeUncertain => dockerOperation && cancelSent;
     public CliProcessIdentity Identity { get; }
     public ChannelReader<CliOutput> Output => output.Reader;
     public Task<int> Completion { get; }
@@ -73,7 +75,8 @@ public sealed class CliInvocation
             DockerRuntime.IsInspectionArguments(snapshot.Arguments) ||
             snapshot.Arguments.Count >= 6 && snapshot.Arguments[0] == "--config" &&
             snapshot.Arguments[2] == "--policy" && snapshot.Arguments[4] == "plan");
-        CanCancel = snapshot.Kind is OperationKind.Validate or OperationKind.Run or OperationKind.Continue or OperationKind.Cleanup;
+        dockerOperation = snapshot.Kind is OperationKind.DockerPull or OperationKind.DockerBuild;
+        CanCancel = dockerOperation || snapshot.Kind is OperationKind.Validate or OperationKind.Run or OperationKind.Continue or OperationKind.Cleanup;
         redactions = snapshot.SensitiveValues.SelectMany(value => value.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
             .Distinct(StringComparer.Ordinal).OrderByDescending(value => value.Length).ToArray();
         Completion = FinishAsync();
@@ -101,6 +104,13 @@ public sealed class CliInvocation
         try
         {
             if (cancelSent || Completion.IsCompleted) return;
+            if (dockerOperation)
+            {
+                try { process.Kill(entireProcessTree: false); cancelSent = true; }
+                catch (Exception error) when (error is Win32Exception or InvalidOperationException or ObjectDisposedException)
+                { if (!Completion.IsCompleted) throw new IOException("Не удалось остановить клиент Docker. Результат операции daemon нужно проверить отдельно."); }
+                return;
+            }
             try
             {
                 await process.StandardInput.WriteLineAsync("{\"protocol\":1,\"command\":\"cancel\"}").ConfigureAwait(false);

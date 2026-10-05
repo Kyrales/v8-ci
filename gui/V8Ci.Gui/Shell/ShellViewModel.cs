@@ -7,12 +7,13 @@ using V8Ci.Gui.Configuration;
 using V8Ci.Gui.Projects;
 using V8Ci.Gui.Security;
 using V8Ci.Gui.Views;
+using V8Ci.Gui.Execution;
 
 namespace V8Ci.Gui.Shell;
 
 public enum DirtySwitchChoice { Save, Discard, Cancel }
 
-public sealed class ShellViewModel : INotifyPropertyChanged
+public sealed partial class ShellViewModel : INotifyPropertyChanged
 {
     public string WindowTitle { get; } = "v8-ci " + typeof(ShellViewModel).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()!.InformationalVersion;
     public string BrandTitle => WindowTitle;
@@ -47,13 +48,15 @@ public sealed class ShellViewModel : INotifyPropertyChanged
         if (Documents is null || EnvironmentSettings is null) return;
         if (!runModels.TryGetValue(Documents.Project.Id, out var model))
         {
-            model = new RunViewModel(Documents, EnvironmentSettings);
+            model = new RunViewModel(Documents, EnvironmentSettings, operations: Operations);
+            model.PropertyChanged += RunStateChanged;
             runModels[Documents.Project.Id] = model;
         }
         else model.SetWorkspace(Documents, EnvironmentSettings);
         Run = model; Changed(nameof(Run));
     }
-    private IReadOnlySet<string> CurrentLockedPaths() => LockedPaths().Concat(runModels.Values.SelectMany(model => model.ActiveLockedPaths)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+    private IReadOnlySet<string> CurrentLockedPaths() => LockedPaths().Concat(Operations.GetLockedPaths()).Concat(runModels.Values.SelectMany(model => model.ActiveLockedPaths)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+    public IReadOnlySet<string> GetLockedPaths() => CurrentLockedPaths();
     public PolicyWorkspace? PolicySettings => Documents?.HostPolicy;
     private readonly string? environmentRoot;
     private readonly string? policyRoot;
@@ -65,20 +68,23 @@ public sealed class ShellViewModel : INotifyPropertyChanged
     public Func<IReadOnlyList<string>, Task<bool>> ConfirmPlaintext { get; set; } = _ => Task.FromResult(false);
     private ConfigurationDocument? selectedDocument;
     public ConfigurationDocument? SelectedDocument { get => selectedDocument; set { selectedDocument = value; Changed(); } }
-    public bool CanReviewSave => !IsBusy && Documents?.Documents.Any(d => d.IsDirty) == true && Documents.Documents.All(d => !d.IsDirty || (!d.IsReadOnly && d.IsSyntaxValid));
-    public bool CanRestore => !IsBusy && Documents?.CanRestore == true;
+    public bool CanReviewSave => !IsBusy && !OperationBlocksSave && Documents?.Documents.Any(d => d.IsDirty) == true && Documents.Documents.All(d => !d.IsDirty || (!d.IsReadOnly && d.IsSyntaxValid));
+    public bool CanRestore => !IsBusy && !OperationBlocksSave && Documents?.CanRestore == true;
     public SaveCoordinator SaveCoordinator => saver;
     public string DocumentStatus => Documents is null ? "" : Documents.HasUnresolvedWrites ? "Сохранение не завершено" : Documents.IsDirty ? "Есть несохранённые изменения" : "Изменения сохранены";
     public IReadOnlyList<string> FieldDiagnostics { get; private set; } = [];
     public IReadOnlyList<string> ImportDiagnostics => Documents?.ImportGuard?.PendingLabels ?? [];
-    public bool CanSave => !IsBusy && Documents?.CanSave == true;
+    public bool CanSave => !IsBusy && !OperationBlocksSave && Documents?.CanSave == true;
     public Func<DocumentSet, CancellationToken, Task<DirtySwitchChoice>> ResolveDirty { get; set; } = (_, _) => Task.FromResult(DirtySwitchChoice.Cancel);
     public Func<IReadOnlySet<string>> LockedPaths { get; set; } = () => new HashSet<string>();
-    public ShellViewModel(SaveCoordinator? saver = null, string? environmentRoot = null, string? policyRoot = null)
+    public ShellViewModel(SaveCoordinator? saver = null, string? environmentRoot = null, string? policyRoot = null, OperationRegistry? operations = null)
     {
         this.environmentRoot = environmentRoot;
         this.policyRoot = policyRoot ?? (environmentRoot is null ? null : Path.Combine(environmentRoot, "policies"));
         this.saver = saver ?? new SaveCoordinator();
+        Operations = operations ?? new OperationRegistry(environmentRoot is null ? null : Path.Combine(environmentRoot, "operations"));
+        Operations.Changed += OperationsChanged;
+        UpdateOperationCards();
         ActiveBuilds.CollectionChanged += (_, _) => { Changed(nameof(VisibleBuilds)); Changed(nameof(ActiveBuildCount)); Changed(nameof(AllBuildsLabel)); };
     }
 
@@ -122,6 +128,7 @@ public sealed class ShellViewModel : INotifyPropertyChanged
         Documents.Changed += DocumentsChanged;
         selectedProject = project;
         BindRun();
+        await BindRecoveredAsync(ct);
         var restored = navigation.GetValueOrDefault(project.Id);
         SelectedSection = restored?.Section ?? 0;
         SelectedOperationId = restored?.OperationId;
@@ -157,6 +164,7 @@ public sealed class ShellViewModel : INotifyPropertyChanged
             Error = result.Success ? null : string.Join("\n", result.Diagnostics);
             return result.Success;
         }
+        catch (IOException error) { Error = error.Message; return false; }
         finally { IsBusy = false; }
     }
 
@@ -191,6 +199,7 @@ public sealed class ShellViewModel : INotifyPropertyChanged
     public async Task<bool> SaveDocumentsAsync(CancellationToken ct)
     {
         if (IsBusy || Documents is null) return false;
+        if (OperationBlocksSave) { Error = "Файлы проекта заняты выполняющейся или неизвестной операцией."; return false; }
         IsBusy = true;
         try
         {
@@ -199,6 +208,7 @@ public sealed class ShellViewModel : INotifyPropertyChanged
             Error = result.Success ? null : string.Join("\n", result.Diagnostics);
             return result.Success;
         }
+        catch (IOException error) { Error = error.Message; return false; }
         finally { IsBusy = false; }
     }
 
@@ -299,6 +309,8 @@ public sealed class ShellViewModel : INotifyPropertyChanged
     {
         if (!await SelectProjectAsync(build.Project, ct)) return;
         SelectedOperationId = build.OperationId;
+        if (Run?.ActiveOperationId != build.OperationId && Operations.Records.FirstOrDefault(record => record.Id == build.OperationId) is { } record)
+            await Run!.ObserveRecoveredAsync(record, ct);
         UpdateBuildSelection();
         SelectedSection = 0;
         Changed(nameof(SelectedOperationId));
@@ -314,8 +326,11 @@ public sealed class ShellViewModel : INotifyPropertyChanged
     private void Changed([CallerMemberName] string? name = null) => PropertyChanged?.Invoke(this, new(name));
 }
 
-public sealed class BuildCardViewModel(ProjectIdentity project, Guid operationId, string pipeline, string state, string stage, string duration) : INotifyPropertyChanged
+public sealed class BuildCardViewModel(ProjectIdentity project, Guid operationId, string pipeline, string state, string stage, string duration, string kindLabel = "CI") : INotifyPropertyChanged
 {
+    public string KindLabel => kindLabel;
+    internal void Update(string newState, string newStage, string newDuration)
+    { state = newState; stage = newStage; duration = newDuration; PropertyChanged?.Invoke(this, new(nameof(Detail))); PropertyChanged?.Invoke(this, new(nameof(FullDescription))); }
     private bool isSelected;
     public bool IsSelected { get => isSelected; internal set { isSelected = value; PropertyChanged?.Invoke(this, new(nameof(IsSelected))); PropertyChanged?.Invoke(this, new(nameof(SelectedCaption))); } }
     public string SelectedCaption => IsSelected ? "Выбрана" : "";

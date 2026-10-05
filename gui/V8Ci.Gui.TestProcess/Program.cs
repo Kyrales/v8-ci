@@ -1,10 +1,50 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.IO;
 
 Console.OutputEncoding = new UTF8Encoding(false);
 Console.InputEncoding = new UTF8Encoding(false);
 static void Event(string name, object? payload = null) => Console.WriteLine(JsonSerializer.Serialize(new { protocol = 1, @event = name, payload }));
+if (args.Length == 4 && args[0] == "--owner-gui")
+{
+    var registry = new V8Ci.Gui.Execution.OperationRegistry(args[1]);
+    var project = V8Ci.Gui.Projects.ProjectCatalog.Resolve(args[2]);
+    var runRoot = Path.Combine(project.RepositoryPath, "build", "v8-ci", Guid.NewGuid().ToString());
+    var snapshot = new V8Ci.Gui.Execution.OperationSnapshot(Guid.NewGuid(), project, V8Ci.Gui.Execution.OperationKind.Run,
+        Environment.ProcessPath!, ["run", "ci", "--wait-control"], project.RepositoryPath,
+        new Dictionary<string, string> { ["V8CI_TEST_RUN_ROOT"] = runRoot, ["V8CI_TEST_IGNORE_EOF"] = "1" },
+        [Path.Combine(project.RepositoryPath, "v8ci.yaml")], ["private-canary"]);
+    registry.Reserve(snapshot);
+    var child = await new V8Ci.Gui.Execution.CliClient().StartAsync(snapshot, CancellationToken.None);
+    registry.AttachProcess(snapshot.Id, child.Identity);
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+    while (true)
+    {
+        var line = await child.Output.ReadAsync(timeout.Token);
+        if (!line.Text.Contains("run-started", StringComparison.Ordinal)) continue;
+        registry.AttachRun(snapshot.Id, Guid.Parse(Path.GetFileName(runRoot)), runRoot); break;
+    }
+    var guiFinished = new TaskCompletionSource();
+    var thread = new Thread(() =>
+    {
+        try
+        {
+            var shell = new V8Ci.Gui.Shell.ShellViewModel(environmentRoot: Path.Combine(args[1], "environment"), operations: registry);
+            shell.RefreshOperationsAsync(CancellationToken.None).GetAwaiter().GetResult();
+            shell.SelectProjectAsync(project, CancellationToken.None).GetAwaiter().GetResult();
+            var window = new V8Ci.Gui.Shell.MainWindow(shell, new V8Ci.Gui.Projects.ProjectCatalog(Path.Combine(args[1], "projects.json")))
+                { ShowInTaskbar = false, ShowActivated = false, Left = -10000, Top = -10000, WindowStartupLocation = System.Windows.WindowStartupLocation.Manual };
+            window.Show();
+            File.WriteAllText(args[3], JsonSerializer.Serialize(new { operationId = snapshot.Id, identity = child.Identity, runRoot }));
+            System.Windows.Threading.Dispatcher.Run();
+            guiFinished.SetResult();
+        }
+        catch (Exception error) { guiFinished.SetException(error); }
+    }) { IsBackground = true };
+    thread.SetApartmentState(ApartmentState.STA); thread.Start();
+    await guiFinished.Task; return 0;
+}
 if (Environment.GetEnvironmentVariable("V8CI_TEST_DOCKER_STATE") is { } dockerState)
 {
     if (Environment.GetEnvironmentVariable("V8CI_TEST_DOCKER_CALLS") is { } dockerCalls)
@@ -86,6 +126,7 @@ if (args.Contains("--wait-control") || args.Contains("run") && Environment.GetEn
             return 130;
         }
     }
+    if (Environment.GetEnvironmentVariable("V8CI_TEST_IGNORE_EOF") == "1") await Task.Delay(Timeout.Infinite);
     Event("stdin-eof"); return 0;
 }
 if (args.Contains("--flood"))

@@ -9,6 +9,7 @@ using V8Ci.Gui.Projects;
 using V8Ci.Gui.Configuration;
 using V8Ci.Gui.Views;
 using V8Ci.Gui.Security;
+using System.Windows.Threading;
 
 namespace V8Ci.Gui.Shell;
 
@@ -18,13 +19,15 @@ public partial class MainWindow : Window
     public ObservableCollection<ProjectIdentity> Projects => catalog.Projects;
     public ShellViewModel Model { get; }
     private bool closeConfirmed;
+    private bool closeWaiting;
+    private readonly DispatcherTimer operationTimer = new() { Interval = TimeSpan.FromSeconds(2) };
 
     public MainWindow() : this(new ShellViewModel(), new ProjectCatalog()) { }
     public MainWindow(ShellViewModel model, ProjectCatalog catalog)
     {
         this.catalog = catalog;
         Model = model;
-        Model.Error = catalog.LoadDiagnostic;
+        Model.Error = catalog.LoadDiagnostic ?? Model.Operations.Diagnostic;
         InitializeComponent();
         DataContext = model;
         Model.ResolveDirty = (documents, _) => Task.FromResult(ChooseDirtyAction(documents));
@@ -33,6 +36,9 @@ public partial class MainWindow : Window
             "Сохранение env-файла", MessageBoxButton.OKCancel, MessageBoxImage.Warning) == MessageBoxResult.OK);
         Model.ReviewPolicy = draft => Dispatcher.InvokeAsync(() => ChoosePolicyAccess(draft)).Task;
         Closing += ConfirmClose;
+        operationTimer.Tick += async (_, _) => await Model.RefreshOperationsAsync(CancellationToken.None);
+        Loaded += async (_, _) => { await Model.RefreshOperationsAsync(CancellationToken.None); operationTimer.Start(); };
+        Closed += (_, _) => { operationTimer.Stop(); Model.DisposeOperations(); };
     }
 
     private async void ChooseProject(object sender, RoutedEventArgs e)
@@ -203,7 +209,7 @@ public partial class MainWindow : Window
             var dialog = new Window { Owner = this, Title = "Файлы на диске → сохранённая основа · справа черновики", Width = 950, Height = 650, Content = panel, WindowStartupLocation = WindowStartupLocation.CenterOwner };
             confirm.Click += (_, _) => dialog.DialogResult = true;
             if (dialog.ShowDialog() != true) return;
-            var result = await Model.SaveCoordinator.AcceptCurrentAsync(documents, review, Model.LockedPaths(), CancellationToken.None);
+            var result = await Model.SaveCoordinator.AcceptCurrentAsync(documents, review, Model.GetLockedPaths(), CancellationToken.None);
             Model.Error = result.Success ? null : string.Join("\n", result.Diagnostics);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Text.DecoderFallbackException)
@@ -219,7 +225,28 @@ public partial class MainWindow : Window
     private async void ConfirmClose(object? sender, System.ComponentModel.CancelEventArgs e)
     {
         if (closeConfirmed) return;
+        if (closeWaiting) { e.Cancel = true; return; }
         if (Model.IsBusy) { e.Cancel = true; return; }
+        if (Model.HasOwnedOperations || Model.Operations.Active.Count != 0)
+        {
+            e.Cancel = true;
+            if (Model.HasUncancellableOperations)
+            {
+                MessageBox.Show(this, "Есть восстановленные операции. Их stdin недоступен: отменить их из этого окна нельзя. Дождитесь завершения либо проверьте и отвяжите операции с неизвестным статусом.", "Активные операции", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            if (MessageBox.Show(this, "Отменить активные операции и закрыть приложение после завершения CLI и очистки?", "Закрытие приложения", MessageBoxButton.OKCancel, MessageBoxImage.Question, MessageBoxResult.Cancel) != MessageBoxResult.OK) return;
+            closeWaiting = true;
+            try
+            {
+                await Model.CancelOwnedAndWaitAsync();
+                if (Model.Operations.Active.Count != 0) { Model.Error = "Проверьте реестр операций перед закрытием."; return; }
+                _ = Dispatcher.BeginInvoke(new Action(Close));
+            }
+            catch (IOException error) { Model.Error = error.Message; }
+            finally { closeWaiting = false; }
+            return;
+        }
         if (Model.Documents is not { IsDirty: true } documents) return;
         e.Cancel = true;
         var choice = ChooseDirtyAction(documents);
@@ -249,7 +276,12 @@ public partial class MainWindow : Window
     {
         if (Model.ActiveBuildCount == 0) return;
         var list = new ListBox { ItemsSource = Model.ActiveBuilds, DisplayMemberPath = nameof(BuildCardViewModel.FullDescription), Margin = new Thickness(16) };
-        var dialog = new Window { Owner = this, Title = "Сборки проектов", Width = 720, Height = 420, Content = list, WindowStartupLocation = WindowStartupLocation.CenterOwner };
+        var panel = new DockPanel();
+        var detach = new Button { Content = "Отвязать неизвестную операцию…", IsEnabled = false, Margin = new Thickness(16, 0, 16, 16), HorizontalAlignment = HorizontalAlignment.Left };
+        DockPanel.SetDock(detach, Dock.Bottom); panel.Children.Add(detach); panel.Children.Add(list);
+        list.SelectionChanged += (_, _) => detach.IsEnabled = list.SelectedItem is BuildCardViewModel selected && Model.Operations.Active.Any(record => record.Id == selected.OperationId && record.State == V8Ci.Gui.Execution.OperationState.Unknown);
+        detach.Click += (_, _) => { if (list.SelectedItem is BuildCardViewModel selected) ConfirmDetach(selected.OperationId); };
+        var dialog = new Window { Owner = this, Title = "Сборки проектов", Width = 720, Height = 420, Content = panel, WindowStartupLocation = WindowStartupLocation.CenterOwner };
         async void Select()
         {
             if (list.SelectedItem is not BuildCardViewModel build) return;
@@ -259,5 +291,13 @@ public partial class MainWindow : Window
         list.MouseDoubleClick += (_, _) => Select();
         list.KeyDown += (_, e) => { if (e.Key == Key.Enter) Select(); };
         dialog.ShowDialog();
+    }
+    private void DetachRecovered(object sender, EventArgs args)
+    { if (Model.Run?.RecoveredOperationId is { } id) ConfirmDetach(id); }
+    private void ConfirmDetach(Guid id)
+    {
+        if (MessageBox.Show(this, "После проверки процессов отвязать эту операцию? GUI снимет свои блокировки. CLI продолжит работу, базы и контейнеры останутся, состояние сборки не изменится.", "Отвязать операцию", MessageBoxButton.OKCancel, MessageBoxImage.Question, MessageBoxResult.Cancel) != MessageBoxResult.OK) return;
+        try { Model.DetachUnknown(id); }
+        catch (Exception error) when (error is IOException or InvalidOperationException) { Model.Error = "Не удалось отвязать операцию. Повторите проверку состояния."; }
     }
 }
