@@ -190,6 +190,7 @@ public sealed class ReadinessTests
             Assert.Contains("--expected-docker-endpoint", validation); Assert.Contains("--expected-docker-image-id", validation);
             Assert.Contains(imageId, validation);
             Assert.Contains(imageId, result.PreparedSnapshot.Arguments);
+            Assert.Contains("docker-tag|npipe:////./pipe/dockerDesktopLinuxEngine|registry.example/ci:latest", result.PreparedSnapshot.ResourceKeys);
             Assert.True(await result.IsCurrentAsync(result.PreparedSnapshot, CancellationToken.None));
             await File.WriteAllTextAsync(state, JsonSerializer.Serialize(new { context = "desktop-linux", endpoint = "tcp://changed.example:2376", imageId }));
             Assert.False(await result.IsCurrentAsync(result.PreparedSnapshot, CancellationToken.None));

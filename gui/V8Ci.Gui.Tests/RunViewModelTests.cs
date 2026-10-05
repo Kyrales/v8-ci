@@ -699,6 +699,64 @@ public sealed class RunViewModelTests
     }
 
     [Fact]
+    public async Task DockerContextIsSharedWithRunAndBothViewsUseOneModel()
+    {
+        await WithRun(async (_, documents, root) =>
+        {
+            await File.WriteAllTextAsync(documents.ConfigurationPath, (await File.ReadAllTextAsync(documents.ConfigurationPath)).Replace("executor: {type: local}", "executor: {type: docker, image: '${CI_IMAGE}'}", StringComparison.Ordinal));
+            var shell = new ShellViewModel(environmentRoot: Path.Combine(root, "environment"));
+            try
+            {
+                Assert.True(await shell.SelectProjectAsync(documents.Project, CancellationToken.None));
+                Assert.NotNull(shell.DockerSettings);
+                shell.DockerSettings.Context = "desktop-linux";
+                Assert.Equal("desktop-linux", shell.Run!.DockerContext);
+                shell.Run.DockerContext = "another-context";
+                Assert.Equal("another-context", shell.DockerSettings.Context);
+                var dockerImage = new V8Ci.Gui.Docker.DockerImage("registry.gitflic.ru/project/rt-vt/onec-images/otus-jenkinsexample-edt-ci:8.5.1.1522_2026.1.2_dt",
+                    "sha256:" + new string('a', 64), 3760981959, "another-context", "npipe:////./pipe/dockerDesktopLinuxEngine", "test-fingerprint");
+                shell.DockerSettings.Images.Add(dockerImage); shell.DockerSettings.SelectedImage = dockerImage;
+                Assert.True(shell.Documents!.IsDirty);
+                foreach (var file in shell.Documents.Documents.Where(file => file.NeedsDiffApproval)) shell.Documents.ApproveRewrite(file.Path, file.DraftHash);
+                Assert.True((await new SaveCoordinator(Path.Combine(root, "backups")).SaveAsync(shell.Documents, new HashSet<string>(), CancellationToken.None)).Success);
+                Sta.Run(() =>
+                {
+                    var window = new MainWindow(shell, new ProjectCatalog(Path.Combine(root, "projects.json")));
+                    try
+                    {
+                        shell.SelectedSection = 5; window.Show(); window.Dispatcher.Invoke(() => { }, DispatcherPriority.ContextIdle); window.UpdateLayout();
+                        var view = Assert.Single(Descendants(window).OfType<DockerView>());
+                        Assert.True(view.IsVisible); Assert.Same(shell.DockerSettings, view.DataContext);
+                        Assert.Equal("another-context", Assert.Single(Descendants(view).OfType<ComboBox>(), combo => System.Windows.Automation.AutomationProperties.GetName(combo) == "Docker context образа").SelectedItem);
+                        Assert.Contains(Descendants(view).OfType<Button>(), button => Equals(button.Content, "Обновить список"));
+                        Assert.DoesNotContain(Descendants(view).OfType<Button>(), button => Equals(button.Content, "Запустить CI"));
+                        if (Environment.GetEnvironmentVariable("V8_CI_GUI_RENDER_DIR") is { } output)
+                        {
+                            Directory.CreateDirectory(output);
+                            foreach (var size in new[] { new Size(1280, 900), new Size(1024, 720) })
+                            {
+                                window.Width = size.Width; window.Height = size.Height;
+                                var content = (FrameworkElement)window.Content;
+                                content.Measure(size); content.Arrange(new Rect(new Point(), size)); content.UpdateLayout();
+                                var bitmap = new RenderTargetBitmap((int)size.Width, (int)size.Height, 96, 96, PixelFormats.Pbgra32); bitmap.Render(content);
+                                var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(bitmap));
+                                using var stream = File.Create(Path.Combine(output, $"g11-docker-{size.Width}.png")); encoder.Save(stream);
+                            }
+                        }
+                        shell.SelectedSection = 0; window.Dispatcher.Invoke(() => { }, DispatcherPriority.ContextIdle); window.UpdateLayout();
+                        var preparationExpander = Assert.Single(Descendants(window).OfType<Expander>(), expander => Equals(expander.Header, "Подготовка образа Docker"));
+                        Assert.True(preparationExpander.IsVisible); preparationExpander.IsExpanded = true; window.UpdateLayout();
+                        var preparation = Descendants(window).OfType<DockerOperationView>().Where(control => control.IsVisible).ToArray();
+                        Assert.Single(preparation);
+                        Assert.All(preparation, control => Assert.Same(shell.DockerSettings, control.DataContext));
+                    }
+                    finally { window.Close(); }
+                });
+            }
+            finally { shell.DisposeOperations(); }
+        });
+    }
+    [Fact]
     public async Task ActualAllurePublicationSurvivesRestartInGuiHistory()
     {
         await WithRun(async (original, documents, root) =>

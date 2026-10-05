@@ -13,10 +13,13 @@ internal static class DockerSettingsFields
     internal static bool Known(string path, JsonNode? value)
     {
         if (path == "version") return value is JsonValue version && version.TryGetValue<int>(out var number) && number == 1;
-        if (path is "noCache" or "pullBase") return value is JsonValue boolean && boolean.TryGetValue<bool>(out _);
+        if (path is "noCache" or "pullBase" or "applyAfterPull") return value is JsonValue boolean && boolean.TryGetValue<bool>(out _);
+        if (path == "profile" && value is null) return true;
         if (value is not JsonValue scalar || !scalar.TryGetValue<string>(out var text)) return false;
         if (IsPath(path)) return !text.Contains('\0') && !text.Contains('\r') && !text.Contains('\n');
         if (path == "mode") return text is "ready" or "generated" or "dockerfile" or "script";
+        if (path == "envVariable") return Security.EnvDocument.ValidName(text);
+        if (path == "profile") return text.Length is > 0 and <= 256 && !text.Any(char.IsControl);
         if (path == "seed") return text is "file" or "server";
         if (path is "onecVersion" or "edtVersion") return Regex.IsMatch(text, @"\A[0-9]+(?:\.[0-9]+)*\z", RegexOptions.CultureInvariant);
         if (path is "registry" or "repository" or "tag" or "baseImage" or "imageReference" or "runnerVersion" or "dockerContext" || path.StartsWith("packages.", StringComparison.Ordinal))

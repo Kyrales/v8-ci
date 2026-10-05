@@ -1,4 +1,4 @@
-using System.IO;
+﻿using System.IO;
 using System.Text;
 using System.Text.Json;
 using System.Security.Cryptography;
@@ -45,10 +45,10 @@ public sealed class OperationRegistry : IDisposable
             var project = ProjectCatalog.Resolve(snapshot.Project.RepositoryPath);
             if (project.Id != snapshot.Project.Id || snapshot.Id == Guid.Empty || records.ContainsKey(snapshot.Id)) throw new IOException("Идентификатор операции или проекта изменился.");
             var paths = snapshot.LockedPaths.Select(DocumentPaths.Canonical).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-            var keys = snapshot.ResourceKeys.Distinct(StringComparer.Ordinal).ToArray();
+            var keys = snapshot.ResourceKeys.Select(V8Ci.Gui.Docker.DockerResourceIdentity.NormalizeKey).Distinct(StringComparer.Ordinal).ToArray();
             if (paths.Length > 4096 || keys.Length > 4096 || keys.Any(key => key.Length is 0 or > 4096 || key.Any(char.IsControl))) throw new IOException("Недопустимые ресурсы операции.");
             foreach (var active in records.Values.Where(IsBlocking))
-                if (active.Project.Id == project.Id || active.LockedPaths.Intersect(paths, StringComparer.OrdinalIgnoreCase).Any() || active.ResourceKeys.Intersect(keys, StringComparer.Ordinal).Any())
+                if (active.Project.Id == project.Id || active.LockedPaths.Intersect(paths, StringComparer.OrdinalIgnoreCase).Any() || active.ResourceKeys.Select(V8Ci.Gui.Docker.DockerResourceIdentity.NormalizeKey).Intersect(keys, StringComparer.Ordinal).Any())
                     throw new ResourceBusyException("Проект, файл или Docker tag используется другой операцией.");
             var pipeline = snapshot.Kind switch {
                 OperationKind.Run => ReadinessService.Argument(snapshot.Arguments, "run") ?? "", OperationKind.Continue => "Продолжение",
@@ -56,8 +56,9 @@ public sealed class OperationRegistry : IDisposable
                 OperationKind.Clean => "Очистка истории", OperationKind.DockerPull => "Обновление образа", OperationKind.DockerBuild => "Сборка образа", _ => "" };
             foreach (var secret in snapshot.SensitiveValues.Where(secret => secret.Length != 0)) pipeline = pipeline.Replace(secret, "[скрыто]", StringComparison.Ordinal);
             var record = new OperationRecord(snapshot.Id, project, snapshot.Kind, Path.GetFullPath(snapshot.Executable), [], project.RepositoryPath,
-                paths, null, null, null, null, null, ReadinessService.Argument(snapshot.Arguments, "--docker-context"),
-                ReadinessService.Argument(snapshot.Arguments, "--expected-docker-endpoint"), OperationState.Starting, DateTimeOffset.UtcNow)
+                paths, null, null, null, null, null, ReadinessService.Argument(snapshot.Arguments, "--docker-context") ??
+                    (snapshot.Kind is OperationKind.DockerPull or OperationKind.DockerBuild ? ReadinessService.Argument(snapshot.Arguments, "--context") : null),
+                snapshot.DockerEndpoint ?? ReadinessService.Argument(snapshot.Arguments, "--expected-docker-endpoint"), OperationState.Starting, DateTimeOffset.UtcNow)
                 { ResourceKeys = keys, Pipeline = pipeline.Length > 256 ? pipeline[..256] : pipeline,
                     ConfigurationPath = ReadinessService.Argument(snapshot.Arguments, "--config") is { } config ? DocumentPaths.Canonical(config) : null };
             var leases = new List<FileStream>();
@@ -94,6 +95,17 @@ public sealed class OperationRegistry : IDisposable
         Update(id, record => record with { RunId = runId, RunRoot = canonical });
     }
     public void MarkCancelling(Guid id) => Update(id, record => IsBlocking(record) ? record with { State = OperationState.Cancelling } : record);
+    public void RecordDockerImage(Guid id, V8Ci.Gui.Docker.DockerImage image)
+    {
+        if (!System.Text.RegularExpressions.Regex.IsMatch(image.Id, @"\Asha256:[a-f0-9]{64}\z") ||
+            image.Reference.Length is 0 or > 1024 || image.Reference.Any(char.IsControl)) throw new IOException("Недопустимая идентичность образа.");
+        if (ReadSensitiveValues(id).Any(secret => secret.Length != 0 && image.Reference.Contains(secret, StringComparison.Ordinal)))
+            throw new IOException("Имя образа содержит закрытое значение.");
+        Update(id, record => record.Kind is OperationKind.DockerPull or OperationKind.DockerBuild &&
+            record.DockerContext == image.Context && record.DockerEndpoint == image.Endpoint &&
+            record.ResourceKeys.Contains(V8Ci.Gui.Docker.DockerResourceIdentity.Key(image.Endpoint, image.Reference))
+            ? record with { DockerImageId = image.Id, DockerImageReference = image.Reference } : throw new IOException("Образ принадлежит другой операции Docker."));
+    }
     public void RecordAllure(Guid id, string candidate)
     {
         var uri = new V8Ci.Gui.Runs.ResultLinks().ResolveAllure(candidate) ?? throw new IOException("Ссылка отчёта не подтверждена.");
@@ -197,7 +209,9 @@ public sealed class OperationRegistry : IDisposable
                     record.Project.Id != Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(Path.TrimEndingDirectorySeparator(record.Project.RepositoryPath).ToUpperInvariant()))).ToLowerInvariant() ||
                     record.LockedPaths.Count > 4096 || record.LockedPaths.Any(path => !Path.IsPathFullyQualified(path)) || record.ResourceKeys is null ||
                     record.ResourceKeys.Count > 4096 || record.ResourceKeys.Any(key => key is null || key.Length is 0 or > 4096 || key.Any(char.IsControl)) ||
-                    record.Pipeline is null || record.Pipeline.Length > 256 || record.ConfigurationPath is { } config && !Path.IsPathFullyQualified(config) || record.AllureUrl is { } url && new V8Ci.Gui.Runs.ResultLinks().ResolveAllure(url) is null || !Enum.IsDefined(record.State) || !Enum.IsDefined(record.Kind) || record.Arguments is null || record.Arguments.Count != 0)
+                    record.Pipeline is null || record.Pipeline.Length > 256 || record.DockerImageId is { } imageId && !System.Text.RegularExpressions.Regex.IsMatch(imageId, @"\Asha256:[a-f0-9]{64}\z") ||
+                    record.DockerImageReference is { } imageRef && (imageRef.Length is 0 or > 1024 || imageRef.Any(char.IsControl)) ||
+                    record.ConfigurationPath is { } config && !Path.IsPathFullyQualified(config) || record.AllureUrl is { } url && new V8Ci.Gui.Runs.ResultLinks().ResolveAllure(url) is null || !Enum.IsDefined(record.State) || !Enum.IsDefined(record.Kind) || record.Arguments is null || record.Arguments.Count != 0)
                     throw new JsonException();
                 loaded.Add(record.Id, record);
             }

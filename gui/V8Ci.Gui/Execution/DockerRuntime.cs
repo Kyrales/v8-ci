@@ -45,7 +45,7 @@ public sealed class DockerRuntime(string executable, IReadOnlyDictionary<string,
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or TimeoutException or KeyNotFoundException or ArgumentException) { return false; }
     }
 
-    private async Task<(string Endpoint, string Fingerprint)> InspectContextAsync(OperationSnapshot owner, string context, CancellationToken ct)
+    internal async Task<(string Endpoint, string Fingerprint)> InspectContextAsync(OperationSnapshot owner, string context, CancellationToken ct)
     {
         using var parsed = JsonDocument.Parse(await ProbeAsync(owner, ["context", "inspect", context], ct).ConfigureAwait(false));
         var records = parsed.RootElement;
@@ -73,12 +73,14 @@ public sealed class DockerRuntime(string executable, IReadOnlyDictionary<string,
     }
 
     internal static bool IsInspectionArguments(IReadOnlyList<string> args) => args.SequenceEqual(new[] { "context", "show" }) ||
+        args.SequenceEqual(new[] { "context", "ls", "--format", "{{json .}}" }) ||
         args.Count == 3 && args[0] == "context" && args[1] == "inspect" ||
-        args.Count == 7 && args[0] == "--context" && args[2] == "image" && args[3] == "inspect" && args[5] == "--format" && args[6] == "{{json .Id}}";
+        args.Count == 7 && args[0] == "--context" && args[2] == "image" && args[3] == "inspect" && args[5] == "--format" && args[6] is "{{json .Id}}" or V8Ci.Gui.Docker.DockerClient.InspectFormat ||
+        args.Count == 7 && args[0] == "--context" && args[2] == "image" && args[3] == "ls" && args[4] == "--no-trunc" && args[5] == "--format" && args[6] == "{{json .}}";
 
-    private async Task<string> ProbeAsync(OperationSnapshot owner, IReadOnlyList<string> args, CancellationToken ct)
+    internal async Task<string> ProbeAsync(OperationSnapshot owner, IReadOnlyList<string> args, CancellationToken ct)
     {
-        var environment = owner.Environment.Where(entry => hostEnvironment.Contains(entry.Key)).ToDictionary(entry => entry.Key, entry => entry.Value, StringComparer.OrdinalIgnoreCase);
+        var environment = CreateHostEnvironment(owner.Environment);
         if (probeEnvironment is not null) foreach (var entry in probeEnvironment) environment[entry.Key] = entry.Value;
         var snapshot = new OperationSnapshot(Guid.NewGuid(), owner.Project, OperationKind.Plan, executable, args, owner.WorkingDirectory, environment, [], sensitiveValues: []);
         var invocation = await new CliClient().StartAsync(snapshot, ct).ConfigureAwait(false);
@@ -102,4 +104,6 @@ public sealed class DockerRuntime(string executable, IReadOnlyDictionary<string,
             throw new TimeoutException("Истекло время проверки Docker.");
         }
     }
+    internal static Dictionary<string, string> CreateHostEnvironment(IReadOnlyDictionary<string, string> environment)
+        => environment.Where(entry => hostEnvironment.Contains(entry.Key)).ToDictionary(entry => entry.Key, entry => entry.Value, StringComparer.OrdinalIgnoreCase);
 }

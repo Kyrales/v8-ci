@@ -94,6 +94,7 @@ public sealed class ConfigurationDocument : INotifyPropertyChanged
             if (Role == DocumentRole.ProtectedEnvironment && Draft.Length == 0) return;
             if (Role == DocumentRole.PolicyPreferences && Draft.Length == 0) return;
             if (Role == DocumentRole.ImportPreferences && Draft.Length == 0) return;
+            if (Role == DocumentRole.DockerPreferences && Draft.Length == 0) return;
             if (Role == DocumentRole.ProtectedEnvironment || System.IO.Path.GetExtension(Path).Equals(".json", StringComparison.OrdinalIgnoreCase))
             {
                 using var json = JsonDocument.Parse(Draft);

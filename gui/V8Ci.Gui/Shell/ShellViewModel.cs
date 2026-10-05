@@ -128,6 +128,7 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
         Documents.Changed += DocumentsChanged;
         selectedProject = project;
         BindRun();
+        await BindDockerAsync(ct);
         await BindRecoveredAsync(ct);
         var restored = navigation.GetValueOrDefault(project.Id);
         SelectedSection = restored?.Section ?? 0;
@@ -184,6 +185,7 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
             Documents = loaded;
             EnvironmentSettings = environment; Changed(nameof(EnvironmentSettings));
             BindRun();
+            await BindDockerAsync(ct);
             Changed(nameof(PolicySettings));
             Documents.Changed += DocumentsChanged;
             SelectedDocument = loaded.Get(loaded.ConfigurationPath);
@@ -298,6 +300,7 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
         if (Documents is not null) Documents.Changed -= DocumentsChanged;
         Documents = loaded; EnvironmentSettings = environment;
         BindRun();
+        await BindDockerAsync(ct);
         SelectedDocument = loaded.Get(loaded.ConfigurationPath);
         loaded.Changed += DocumentsChanged;
         Changed(nameof(EnvironmentSettings)); Changed(nameof(PolicySettings));
@@ -310,7 +313,7 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
         if (!await SelectProjectAsync(build.Project, ct)) return;
         historicalDisplay?.Dispose(); historicalDisplay = null; Changed(nameof(RunDisplay));
         SelectedOperationId = build.OperationId;
-        if (Run?.ActiveOperationId != build.OperationId && Operations.Records.FirstOrDefault(record => record.Id == build.OperationId) is { } record)
+        if (Run?.ActiveOperationId != build.OperationId && DockerSettings?.ActiveOperationId != build.OperationId && Operations.Records.FirstOrDefault(record => record.Id == build.OperationId) is { } record)
             await Run!.ObserveRecoveredAsync(record, ct);
         UpdateBuildSelection();
         SelectedSection = 0;
