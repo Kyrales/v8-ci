@@ -3,27 +3,93 @@ using System.Windows;
 using System.Windows.Controls;
 using Microsoft.Win32;
 using System.Windows.Threading;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Windows.Input;
+using V8Ci.Gui.Runs;
 
 namespace V8Ci.Gui.Views;
 
 public partial class RunView : UserControl
 {
-    private readonly DispatcherTimer freshness = new() { Interval = TimeSpan.FromSeconds(5) };
+    private readonly DispatcherTimer freshness = new() { Interval = TimeSpan.FromSeconds(1) };
     private CancellationTokenSource? refreshLifetime;
+    private RunViewModel? subscribedModel;
+    private RunLogViewModel? subscribedLog;
+    private DateTime nextReadinessCheck;
     public RunView()
     {
         InitializeComponent();
-        Loaded += (_, _) => { refreshLifetime ??= new(); freshness.Start(); };
-        Unloaded += (_, _) => { freshness.Stop(); refreshLifetime?.Cancel(); refreshLifetime?.Dispose(); refreshLifetime = null; };
+        Loaded += (_, _) => { refreshLifetime ??= new(); AttachLog(); freshness.Start(); };
+        Unloaded += (_, _) => { freshness.Stop(); DetachLog(); refreshLifetime?.Cancel(); refreshLifetime?.Dispose(); refreshLifetime = null; };
+        DataContextChanged += (_, _) => { if (IsLoaded) AttachLog(); };
         freshness.Tick += async (_, _) => await RefreshReadinessAsync();
         IsVisibleChanged += async (_, _) => { if (IsVisible && IsLoaded) await RefreshReadinessAsync(); };
     }
     private async Task RefreshReadinessAsync()
     {
-        if (!IsVisible || Model is not { CanRun: true } model || refreshLifetime is not { } lifetime) return;
-        try { await model.RefreshReadinessAsync(lifetime.Token); }
+        if (!IsVisible || Model is not { } model || refreshLifetime is not { } lifetime) return;
+        try
+        {
+            if (model.CanRun && DateTime.UtcNow >= nextReadinessCheck)
+            { nextReadinessCheck = DateTime.UtcNow.AddSeconds(5); await model.RefreshReadinessAsync(lifetime.Token); }
+            if (model.CurrentRun is not null)
+            {
+                if (!model.IsActive) await model.RefreshRunAsync(lifetime.Token);
+                await model.RunLog.ReadNextPageAsync(lifetime.Token);
+            }
+        }
         catch (OperationCanceledException) { }
     }
+    private void AttachLog()
+    {
+        DetachLog(); subscribedModel = Model; subscribedLog = Model?.RunLog;
+        if (subscribedModel is not null) subscribedModel.PropertyChanged += ModelChanged;
+        if (subscribedLog is not null) subscribedLog.RowsChanged += ScrollLogToLatest;
+    }
+    private void DetachLog()
+    {
+        if (subscribedModel is not null) subscribedModel.PropertyChanged -= ModelChanged;
+        if (subscribedLog is not null) subscribedLog.RowsChanged -= ScrollLogToLatest;
+        subscribedModel = null; subscribedLog = null;
+    }
+    private void ModelChanged(object? sender, PropertyChangedEventArgs args) { if (args.PropertyName == nameof(RunViewModel.RunLog)) AttachLog(); }
+    private void ScrollLogToLatest()
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (IsLoaded && Model?.RunLog.AutoScroll == true && StageLogList.Items.Count != 0)
+                StageLogList.ScrollIntoView(StageLogList.Items[^1]);
+        }, DispatcherPriority.Background);
+    }
+    private void StageSelected(object sender, SelectionChangedEventArgs args)
+    { if (args.AddedItems.OfType<StageNode>().FirstOrDefault() is { } stage && Model is { } model) model.RunLog.SelectedStageId = stage.SourceId; }
+    private void LogWheel(object sender, MouseWheelEventArgs args) { if (args.Delta > 0) Model?.RunLog.UserScrolledUp(); }
+    private void LogKey(object sender, KeyEventArgs args) { if (args.Key is Key.Up or Key.PageUp or Key.Home) Model?.RunLog.UserScrolledUp(); }
+    private void LogScrolled(object sender, ScrollChangedEventArgs args)
+    { if (args.VerticalChange < 0 && StageLogList.IsMouseCaptureWithin) Model?.RunLog.UserScrolledUp(); }
+    private void JumpToLatest(object sender, RoutedEventArgs args) => Model?.RunLog.JumpToLatest();
+    private void CopyLog(object sender, RoutedEventArgs args)
+    {
+        if (Model?.RunLog.CopyVisibleText() is { Length: > 0 } text)
+            try { Clipboard.SetText(text); } catch (System.Runtime.InteropServices.ExternalException) { ShowLogError("Буфер обмена занят. Повторите копирование."); }
+    }
+    private void OpenLog(object sender, RoutedEventArgs args)
+    {
+        try
+        {
+            if (Model is { } model && model.RunLog.GetOpenablePath(model.RunLog.SelectedStageId) is { } path)
+                Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or Win32Exception or ArgumentException)
+        { ShowLogError("Не удалось открыть файл журнала."); }
+    }
+    private async void RefreshLog(object sender, RoutedEventArgs args)
+    {
+        if (Model is not { } model) return;
+        await model.RefreshRunAsync(CancellationToken.None); await model.RunLog.ReadNextPageAsync(CancellationToken.None);
+    }
+    private void ShowLogError(string message) => MessageBox.Show(Window.GetWindow(this), message, "Журнал", MessageBoxButton.OK, MessageBoxImage.Information);
     private RunViewModel? Model => DataContext as RunViewModel;
     private async void Check(object sender, RoutedEventArgs e) { if (Model is { } model) await model.CheckAsync(CancellationToken.None); }
     private async void ShowPlan(object sender, RoutedEventArgs e) { if (Model is { } model) await model.ShowPlanAsync(CancellationToken.None); }

@@ -16,6 +16,143 @@ namespace V8Ci.Gui.Tests;
 public sealed class RunViewModelTests
 {
     [Fact]
+    public async Task StageCardsAndJournalBindToObservedRun()
+    {
+        await WithRun(async (model, documents, root) =>
+        {
+            var runRoot = Path.Combine(documents.Project.RepositoryPath, "build", "v8-ci", Guid.NewGuid().ToString());
+            model.EnvironmentSettings.Set("V8CI_TEST_RUN_ROOT", EnvValueKind.Value, runRoot);
+            Assert.True((await new SaveCoordinator(Path.Combine(root, "backups")).SaveAsync(documents, new HashSet<string>(), CancellationToken.None)).Success);
+            Assert.True(await model.CheckAsync(CancellationToken.None), model.Error);
+            Assert.NotNull(await model.StartAsync(CancellationToken.None));
+            await model.Observation!.WaitAsync(TimeSpan.FromSeconds(10));
+            var planPath = Path.Combine(runRoot, "plan.json");
+            var planText = await File.ReadAllTextAsync(planPath);
+            await File.WriteAllTextAsync(planPath, planText.Replace("\"dependencies\":[]", "\"dependencies\":[{\"artifact\":{\"producer\":\"source-fixture\"}}]", StringComparison.Ordinal));
+            var retainedCard = Assert.Single(model.Stages);
+            await model.RunLog.ReadNextPageAsync(CancellationToken.None);
+            await model.RefreshRunAsync(CancellationToken.None);
+            Assert.Same(retainedCard, Assert.Single(model.Stages));
+            Assert.Equal(1, Assert.Single(model.Stages).Attempt);
+            Assert.InRange(Assert.Single(model.Stages).DurationMs!.Value, 4000, 20000);
+            Assert.False(model.RunParametersExpanded);
+            var shell = new ShellViewModel(new SaveCoordinator(Path.Combine(root, "backups")), Path.Combine(root, "environment"), Path.Combine(root, "policies"));
+            Assert.True(await shell.SelectProjectAsync(documents.Project, CancellationToken.None));
+            Sta.Run(() =>
+            {
+                var window = new MainWindow(shell, new ProjectCatalog(Path.Combine(root, "projects.json"))) { Width = 1280, Height = 900 };
+                try
+                {
+                    window.Show(); window.Dispatcher.Invoke(() => { }, DispatcherPriority.ContextIdle);
+                    var view = Descendants(window).OfType<RunView>().Single(); view.DataContext = model;
+                    window.Dispatcher.Invoke(() => { }, DispatcherPriority.ContextIdle);
+                    var cards = (ListBox)view.FindName("StageCards");
+                    Assert.Single(cards.Items.Cast<object>());
+                    cards.SelectedIndex = 0;
+                    Assert.Equal("v8.prepare", model.RunLog.SelectedStageId);
+                    var item = (ListBoxItem)cards.ItemContainerGenerator.ContainerFromIndex(0);
+                    var dependencies = Descendants(item).OfType<Expander>().Single();
+                    Assert.Equal(Visibility.Visible, dependencies.Visibility);
+                    dependencies.IsExpanded = true;
+                    var refresh = model.RefreshRunAsync(CancellationToken.None);
+                    if (!refresh.IsCompleted)
+                    {
+                        var frame = new DispatcherFrame();
+                        _ = refresh.ContinueWith(_ => window.Dispatcher.BeginInvoke(() => frame.Continue = false));
+                        Dispatcher.PushFrame(frame);
+                    }
+                    refresh.GetAwaiter().GetResult();
+                    window.Dispatcher.Invoke(() => { }, DispatcherPriority.ContextIdle);
+                    Assert.Equal(0, cards.SelectedIndex);
+                    Assert.Same(item, cards.ItemContainerGenerator.ContainerFromIndex(0));
+                    Assert.True(dependencies.IsExpanded);
+                    var log = (ListBox)view.FindName("StageLogList");
+                    Assert.Equal(2, log.Items.Count);
+                    if (Environment.GetEnvironmentVariable("V8_CI_GUI_RENDER_DIR") is { } output)
+                    {
+                        Directory.CreateDirectory(output);
+                        foreach (var size in new[] { new Size(1280, 900), new Size(1024, 720) })
+                        {
+                            window.Width = size.Width; window.Height = size.Height;
+                            var content = (FrameworkElement)window.Content;
+                            content.Measure(size); content.Arrange(new Rect(new Point(), size)); content.UpdateLayout();
+                            var bitmap = new RenderTargetBitmap((int)size.Width, (int)size.Height, 96, 96, PixelFormats.Pbgra32); bitmap.Render(content);
+                            var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(bitmap));
+                            using var stream = File.Create(Path.Combine(output, $"g8-run-{size.Width}.png")); encoder.Save(stream);
+                            DependencyObject? ancestor = view;
+                            while (ancestor is not null && ancestor is not ScrollViewer) ancestor = VisualTreeHelper.GetParent(ancestor);
+                            var scroll = Assert.IsType<ScrollViewer>(ancestor);
+                            scroll.ScrollToVerticalOffset(400); content.UpdateLayout();
+                            var logBitmap = new RenderTargetBitmap((int)size.Width, (int)size.Height, 96, 96, PixelFormats.Pbgra32); logBitmap.Render(content);
+                            var logEncoder = new PngBitmapEncoder(); logEncoder.Frames.Add(BitmapFrame.Create(logBitmap));
+                            using var logStream = File.Create(Path.Combine(output, $"g8-log-{size.Width}.png")); logEncoder.Save(logStream);
+                            scroll.ScrollToTop(); content.UpdateLayout();
+                        }
+                    }
+                }
+                finally { window.Close(); }
+            });
+        });
+    }
+    [Fact]
+    public async Task RunPollingReadsChangedJournalWithoutProcessOutput()
+    {
+        await WithRun(async (model, documents, root) =>
+        {
+            var runRoot = Path.Combine(documents.Project.RepositoryPath, "build", "v8-ci", Guid.NewGuid().ToString());
+            model.EnvironmentSettings.Set("V8CI_TEST_RUN_ROOT", EnvValueKind.Value, runRoot);
+            model.EnvironmentSettings.Set("V8CI_TEST_RUN_WAIT_CONTROL", EnvValueKind.Value, "1");
+            Assert.True((await new SaveCoordinator(Path.Combine(root, "backups")).SaveAsync(documents, new HashSet<string>(), CancellationToken.None)).Success);
+            Assert.True(await model.CheckAsync(CancellationToken.None), model.Error);
+            var child = await model.StartAsync(CancellationToken.None); Assert.NotNull(child);
+            try
+            {
+                var limit = DateTime.UtcNow.AddSeconds(5);
+                while (model.CurrentRun is null && DateTime.UtcNow < limit) await Task.Delay(20);
+                Assert.NotNull(model.CurrentRun);
+                await File.WriteAllTextAsync(Path.Combine(runRoot, "run.json"), "{\"version\":2,\"lifecycle\":{\"phase\":\"running\"},\"states\":{\"v8.prepare\":{\"state\":\"succeeded\"}},\"attempt_history\":{},\"artifacts\":{},\"terminal_exit\":null}");
+                while (model.Stages.Single().State != "succeeded" && DateTime.UtcNow < limit) await Task.Delay(20);
+                Assert.Equal("succeeded", Assert.Single(model.Stages).State);
+                Assert.False(child.Completion.IsCompleted);
+            }
+            finally { await child.SendCancelAsync(); await model.Observation!.WaitAsync(TimeSpan.FromSeconds(10)); }
+        });
+    }
+
+    [Fact]
+    public async Task RunEventCannotReadAnUndeclaredRoot()
+    {
+        await WithRun(async (model, documents, root) =>
+        {
+            model.EnvironmentSettings.Set("V8CI_TEST_RUN_ROOT", EnvValueKind.Value, Path.Combine(root, "foreign", Guid.NewGuid().ToString()));
+            Assert.True((await new SaveCoordinator(Path.Combine(root, "backups")).SaveAsync(documents, new HashSet<string>(), CancellationToken.None)).Success);
+            Assert.True(await model.CheckAsync(CancellationToken.None), model.Error);
+            Assert.NotNull(await model.StartAsync(CancellationToken.None));
+            await model.Observation!.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Null(model.CurrentRun);
+            Assert.Empty(model.Stages);
+            Assert.Contains("неподтверждённое событие", model.Error);
+        });
+    }
+    [Fact]
+    public async Task RunStartedLoadsStageGraphAndKeepsRunStateAfterInvocationExit()
+    {
+        await WithRun(async (model, documents, root) =>
+        {
+            var runRoot = Path.Combine(documents.Project.RepositoryPath, "build", "v8-ci", Guid.NewGuid().ToString());
+            model.EnvironmentSettings.Set("V8CI_TEST_RUN_ROOT", EnvValueKind.Value, runRoot);
+            Assert.True((await new SaveCoordinator(Path.Combine(root, "backups")).SaveAsync(documents, new HashSet<string>(), CancellationToken.None)).Success);
+            Assert.True(await model.CheckAsync(CancellationToken.None), model.Error);
+            Assert.NotNull(await model.StartAsync(CancellationToken.None));
+            await model.Observation!.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal(0, model.InvocationExitCode);
+            Assert.Equal("running", model.CurrentRun!.State);
+            Assert.Equal(runRoot, model.CurrentRun.Root);
+            Assert.Equal("running", Assert.Single(model.Stages).State);
+            Assert.Contains("В работе", model.RunStatus);
+        });
+    }
+    [Fact]
     public async Task PlanDiagnosticsHideEveryLineOfProtectedSecret()
     {
         await WithRun(async (model, documents, root) =>

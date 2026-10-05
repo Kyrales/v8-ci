@@ -1,0 +1,143 @@
+using System.IO;
+using System.Text.Json;
+using V8Ci.Gui.Execution;
+using V8Ci.Gui.Projects;
+
+namespace V8Ci.Gui.Runs;
+
+public sealed record StageAttempt(int Number, string Outcome, long DurationMs);
+public sealed record TestCounters(long Total, long Passed, long Failed, long Skipped, long Errors);
+public sealed record ObservedStageLog(string StepId, string RelativePath, string Lifecycle);
+public sealed record ObservedArtifact(string Name, string RelativePath, long Size, string Sha256);
+public sealed record ObservedStage(string Id, string State, IReadOnlyList<StageAttempt> Attempts, TestCounters? Counters);
+public sealed record RunObservation(string RunId, string Root, string State, bool IsStale,
+    IReadOnlyList<ObservedStage> Stages, IReadOnlyList<PlannedStage> Plan)
+{
+    public int? InvocationExit { get; init; }
+    public DateTimeOffset UpdatedAt { get; init; } = DateTimeOffset.UtcNow;
+    public IReadOnlyList<ObservedStageLog> StageLogs { get; init; } = [];
+    public IReadOnlyList<ObservedArtifact> Artifacts { get; init; } = [];
+    public string? TerminalExit { get; init; }
+    public ulong Generation { get; init; }
+    public RunObservation WithInvocationExit(int exit) => this with { InvocationExit = exit };
+}
+
+public sealed class RunReader
+{
+    private readonly Dictionary<string, RunObservation> lastGood = new(StringComparer.OrdinalIgnoreCase);
+    private readonly SemaphoreSlim gate = new(1, 1);
+
+    public async Task<RunObservation> ReadAsync(string runRoot, CancellationToken ct)
+    {
+        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(runRoot));
+        await gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            try
+            {
+                if (!ProjectCatalog.FinalPath(root).Equals(root, StringComparison.OrdinalIgnoreCase)) throw new IOException("Корень запуска изменился.");
+                var runText = await ReadBoundedAsync(root, "run.json", ct).ConfigureAwait(false);
+                var planText = await ReadBoundedAsync(root, "plan.json", ct).ConfigureAwait(false);
+                if (runText != await ReadBoundedAsync(root, "run.json", ct).ConfigureAwait(false)) throw new IOException("Состояние изменилось во время чтения.");
+                using var parsed = JsonDocument.Parse(runText);
+                StrictJson.RequireUniqueKeys(parsed.RootElement);
+                var run = parsed.RootElement;
+                var generation = run.GetProperty("version").GetUInt64();
+                if (lastGood.TryGetValue(root, out var known) && generation < known.Generation) throw new JsonException();
+                var phase = run.GetProperty("lifecycle").GetProperty("phase").GetString();
+                if (phase is not ("running" or "cleanup-pending" or "terminalizing" or "terminal")) throw new JsonException();
+                var states = run.GetProperty("states");
+                if (states.ValueKind != JsonValueKind.Object) throw new JsonException();
+                var stages = new List<ObservedStage>();
+                foreach (var entry in states.EnumerateObject())
+                {
+                    if (stages.Count >= 4096 || entry.Name.Length > 256 || stages.Any(stage => stage.Id == entry.Name)) throw new JsonException();
+                    var state = entry.Value.GetProperty("state").GetString();
+                    if (state is not ("pending" or "ready" or "running" or "succeeded" or "test-failed" or "infra-failed" or "cancelled" or "skipped")) throw new JsonException();
+                    var attempts = new List<StageAttempt>();
+                    if (run.TryGetProperty("attempt_history", out var history) && history.TryGetProperty(entry.Name, out var records))
+                    {
+                        if (records.ValueKind != JsonValueKind.Array || records.GetArrayLength() > 4096) throw new JsonException();
+                        foreach (var record in records.EnumerateArray())
+                        {
+                            var number = record.GetProperty("attempt").GetInt32();
+                            var duration = record.GetProperty("duration_ms").GetInt64();
+                            var outcome = record.GetProperty("outcome").GetString();
+                            if (number <= 0 || duration < 0 || string.IsNullOrWhiteSpace(outcome) || outcome.Length > 64 ||
+                                attempts.Count != 0 && number <= attempts[^1].Number) throw new JsonException();
+                            attempts.Add(new(number, outcome, duration));
+                        }
+                    }
+                    TestCounters? counters = null;
+                    if (run.TryGetProperty("test_statistics", out var statistics) && statistics.TryGetProperty(entry.Name, out var values))
+                    {
+                        long Count(string name) { var count = values.GetProperty(name).GetInt64(); if (count is < 0 or > uint.MaxValue) throw new JsonException(); return count; }
+                        counters = new(Count("total"), Count("passed"), Count("failed"), Count("skipped"), Count("errors"));
+                        if (counters.Passed + counters.Failed + counters.Skipped + counters.Errors > counters.Total) throw new JsonException();
+                    }
+                    stages.Add(new(entry.Name, state, attempts.AsReadOnly(), counters));
+                }
+                var plan = CliPlan.Parse(planText);
+                if (stages.Any(stage => !plan.Any(node => node.Id == stage.Id))) throw new JsonException();
+                var logs = new List<ObservedStageLog>();
+                if (run.TryGetProperty("stage_logs", out var logMetadata))
+                    foreach (var entry in logMetadata.EnumerateObject())
+                    {
+                        var id = entry.Value.GetProperty("step_id").GetString();
+                        var position = entry.Value.GetProperty("plan_position").GetInt32();
+                        var path = entry.Value.GetProperty("relative_path").GetString();
+                        var lifecycle = entry.Value.GetProperty("lifecycle").GetString();
+                        if (logs.Count >= 4096 || id != entry.Name || !plan.Any(stage => stage.Id == id && stage.Order == position + 1) ||
+                            !SafeRelative(path) || lifecycle is not ("opening" or "active" or "completed") || logs.Any(log => log.StepId == id || log.RelativePath.Equals(path, StringComparison.OrdinalIgnoreCase))) throw new JsonException();
+                        logs.Add(new(id!, path!, lifecycle));
+                    }
+                var artifacts = new List<ObservedArtifact>();
+                if (run.TryGetProperty("artifacts", out var artifactMetadata))
+                    foreach (var entry in artifactMetadata.EnumerateObject())
+                    {
+                        var path = entry.Value.GetProperty("relative_path").GetString();
+                        var size = entry.Value.GetProperty("size").GetInt64();
+                        var hash = entry.Value.TryGetProperty("sha256", out var sha) ? sha.GetString() : "";
+                        if (artifacts.Count >= 4096 || entry.Name.Length > 256 || !SafeRelative(path) || size < 0 || hash is null ||
+                            hash.Length != 0 && (hash.Length != 64 || !hash.All(char.IsAsciiHexDigit)) || artifacts.Any(artifact => artifact.Name == entry.Name)) throw new JsonException();
+                        artifacts.Add(new(entry.Name, path!, size, hash));
+                    }
+                var terminal = run.TryGetProperty("terminal_exit", out var exit) && exit.ValueKind != JsonValueKind.Null ? exit.GetString() : null;
+                if (terminal is not (null or "success" or "test" or "config" or "infra" or "cancelled")) throw new JsonException();
+                var observation = new RunObservation(Path.GetFileName(root), root, phase, false, stages.AsReadOnly(), plan)
+                    { StageLogs = logs.AsReadOnly(), Artifacts = artifacts.AsReadOnly(), TerminalExit = terminal, Generation = generation };
+                if (lastGood.Count >= 64 && !lastGood.ContainsKey(root)) lastGood.Remove(lastGood.Keys.First());
+                lastGood[root] = observation;
+                return observation;
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or KeyNotFoundException or FormatException or System.Text.DecoderFallbackException)
+            {
+                return lastGood.TryGetValue(root, out var previous) ? previous with { IsStale = true } :
+                    new(Path.GetFileName(root), root, "unknown", true, [], []);
+            }
+        }
+        finally { gate.Release(); }
+    }
+
+    internal static bool SafeRelative(string? path)
+        => !string.IsNullOrWhiteSpace(path) && path.Length <= 4096 && !Path.IsPathRooted(path) && !path.Contains(':') && !path.Any(char.IsControl) &&
+            path.Split(['/', '\\']).All(part => part.Length != 0 && part is not ("." or "..") && !part.EndsWith('.') && !part.EndsWith(' '));
+
+    private static async Task<string> ReadBoundedAsync(string root, string name, CancellationToken ct)
+    {
+        var path = Path.Combine(root, name);
+        if (!ProjectCatalog.FinalPath(path).Equals(path, StringComparison.OrdinalIgnoreCase)) throw new IOException("Путь журнала изменился.");
+        await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 4096, FileOptions.Asynchronous);
+        const int limit = 4 * 1024 * 1024;
+        if (stream.Length > limit) throw new IOException("Журнал слишком большой.");
+        using var buffer = new MemoryStream();
+        var bytes = new byte[8192];
+        int count;
+        while ((count = await stream.ReadAsync(bytes, ct).ConfigureAwait(false)) != 0)
+        {
+            if (buffer.Length + count > limit) throw new IOException("Журнал слишком большой.");
+            buffer.Write(bytes, 0, count);
+        }
+        return new System.Text.UTF8Encoding(false, true).GetString(buffer.ToArray());
+    }
+}

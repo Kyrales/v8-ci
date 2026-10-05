@@ -19,6 +19,7 @@ public static class CliPlan
             return value;
         }
         using var parsed = JsonDocument.Parse(text);
+        StrictJson.RequireUniqueKeys(parsed.RootElement);
         var nodes = parsed.RootElement.GetProperty("nodes");
         if (nodes.ValueKind != JsonValueKind.Array || nodes.GetArrayLength() > 4096) throw new JsonException();
         var result = new List<PlannedStage>();

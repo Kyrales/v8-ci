@@ -13,7 +13,7 @@ namespace V8Ci.Gui.Views;
 public sealed record RunProfileChoice(string? Name, string Label);
 public sealed record RunLogLine(DateTimeOffset Timestamp, string Source, string Text);
 
-public sealed class RunViewModel : INotifyPropertyChanged, IDisposable
+public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
 {
     private DocumentSet documents;
     private readonly ReadinessService checker;
@@ -260,6 +260,7 @@ public sealed class RunViewModel : INotifyPropertyChanged, IDisposable
             var startingRevision = revision;
             if (!await ready.IsCurrentAsync(ready.PreparedSnapshot, ct) || startingRevision != revision || !documents.CanExecute || documents.HostPolicy?.IsTrusted != true)
             { Invalidate(); Error = "Настройки, CLI или Docker изменились. Повторите проверку."; return null; }
+            StartTracking(ready.PreparedSnapshot);
             invocation = await new CliClient().StartAsync(ready.PreparedSnapshot, ct);
             activeSnapshot = ready.PreparedSnapshot; active = true; Status = "Выполняется"; Observation = ObserveAsync(invocation);
             return invocation;
@@ -272,13 +273,18 @@ public sealed class RunViewModel : INotifyPropertyChanged, IDisposable
     {
         try
         {
-            await foreach (var line in child.Output.ReadAllAsync()) Append(line);
+            await foreach (var line in child.Output.ReadAllAsync())
+            {
+                if (line.Stream == CliOutputStream.StandardOutput) await ConsumeRunEventAsync(line);
+                else Append(line);
+            }
             var exit = await child.Completion;
+            await CompleteTrackingAsync(exit);
             Status = exit switch { 0 => "Команда завершена", 130 => "Отменено", _ => $"Завершено с кодом {exit}" };
             if (child.DroppedOutputLines != 0) Append(new(CliOutputStream.StandardError, $"Пропущено строк: {child.DroppedOutputLines}."));
         }
         catch (Exception exception) when (exception is IOException or InvalidOperationException) { Status = "Состояние неизвестно"; Error = "Проверьте состояние запуска и журнал CLI."; }
-        finally { active = false; activeSnapshot = null; invocation = null; readiness = null; RefreshChoices(false); AvailabilityChanged(); }
+        finally { StopTracking(); active = false; activeSnapshot = null; invocation = null; readiness = null; RefreshChoices(false); AvailabilityChanged(); }
     }
     private void Append(CliOutput line)
     {
@@ -291,7 +297,7 @@ public sealed class RunViewModel : INotifyPropertyChanged, IDisposable
         if (checking is not null) { Status = "Отмена…"; checking.Cancel(); return; }
         if (invocation is { CanCancel: true } child) { Status = "Отмена…"; await child.SendCancelAsync(); }
     }
-    public void Dispose() { disposed = true; Unsubscribe(); checking?.Cancel(); }
+    public void Dispose() { disposed = true; Unsubscribe(); checking?.Cancel(); StopTracking(); }
     public event PropertyChangedEventHandler? PropertyChanged;
     private void Changed([CallerMemberName] string? name = null) => PropertyChanged?.Invoke(this, new(name));
 }
