@@ -64,6 +64,14 @@ if (args.Contains("plan"))
     Console.WriteLine("{\"nodes\":[{\"id\":\"v8.prepare\",\"ordinal\":0,\"step\":{\"type\":\"built-in\",\"kind\":\"v8.prepare\"},\"dependencies\":[]},{\"id\":\"v8.cleanup\",\"ordinal\":1,\"step\":{\"type\":\"built-in\",\"kind\":\"v8.cleanup\"},\"dependencies\":[{\"pipeline-terminal\":{\"nodes\":[\"v8.prepare\"]}}]}]}");
     return 0;
 }
+if (args.Contains("run") && Environment.GetEnvironmentVariable("V8CI_TEST_RUN_ROOT") is { } observedRoot)
+{
+    Directory.CreateDirectory(observedRoot);
+    await File.WriteAllTextAsync(Path.Combine(observedRoot, "run.json"), "{\"version\":1,\"lifecycle\":{\"phase\":\"running\"},\"states\":{\"v8.prepare\":{\"state\":\"running\"}},\"attempt_history\":{},\"artifacts\":{},\"terminal_exit\":null,\"stage_logs\":{\"v8.prepare\":{\"step_id\":\"v8.prepare\",\"plan_position\":0,\"relative_path\":\"v8_prepare.log\",\"lifecycle\":\"active\"}}}");
+    await File.WriteAllTextAsync(Path.Combine(observedRoot, "v8_prepare.log"), $"{DateTimeOffset.Now.AddSeconds(-5):O} [ПОПЫТКА] Начало: 1 из максимум 1\n{DateTimeOffset.Now:O} [STDOUT] Подготовка базы\n");
+    await File.WriteAllTextAsync(Path.Combine(observedRoot, "plan.json"), "{\"nodes\":[{\"id\":\"v8.prepare\",\"ordinal\":0,\"step\":{\"type\":\"built-in\",\"kind\":\"v8.prepare\"},\"dependencies\":[]}]}");
+    Console.WriteLine(JsonSerializer.Serialize(new { protocol = 1, @event = "run-started", run_id = Path.GetFileName(observedRoot), run_root = observedRoot }));
+}
 if (args.Contains("--wait-control") || args.Contains("run") && Environment.GetEnvironmentVariable("V8CI_TEST_RUN_WAIT_CONTROL") == "1")
 {
     if (Environment.GetEnvironmentVariable("V8CI_TEST_ENV") is { } secret) Console.Error.WriteLine("password=" + secret);

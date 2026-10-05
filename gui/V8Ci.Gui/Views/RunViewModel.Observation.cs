@@ -1,0 +1,136 @@
+using System.Collections.ObjectModel;
+using System.IO;
+using System.Text.Json;
+using V8Ci.Gui.Execution;
+using V8Ci.Gui.Projects;
+using V8Ci.Gui.Runs;
+
+namespace V8Ci.Gui.Views;
+
+public sealed partial class RunViewModel
+{
+    private RunReader runReader = new();
+    private string? trackedRoot, trackedRunId;
+    private string[] allowedRunRoots = [], operationSecrets = [];
+    private CancellationTokenSource? polling;
+    private Task? pollingTask;
+    private bool refreshingRun;
+    private bool parametersExpanded = true;
+    public bool RunParametersExpanded { get => parametersExpanded; set { if (parametersExpanded == value) return; parametersExpanded = value; Changed(); } }
+    public RunObservation? CurrentRun { get; private set; }
+    public bool HasCurrentRun => CurrentRun is not null;
+    public int? InvocationExitCode { get; private set; }
+    public ObservableCollection<StageNode> Stages { get; } = [];
+    public RunLogViewModel RunLog { get; private set; } = new();
+    public string RunStatus => CurrentRun is not { } run ? "" :
+        (run.IsStale ? "Состояние устарело · " : "") + (run.State switch {
+            "running" => "В работе", "cleanup-pending" => "Ожидает очистки",
+            "terminalizing" => "Завершается", "terminal" => run.TerminalExit switch {
+                "success" => "Успешно", "test" => "Тесты не пройдены", "config" => "Ошибка настроек", "infra" => "Ошибка инфраструктуры", "cancelled" => "Отменено", _ => "Завершено" }, _ => "Состояние неизвестно" });
+    public string RunUpdated => CurrentRun is { } run ? $"Обновлено {run.UpdatedAt.ToLocalTime():HH:mm:ss}" : "";
+    public string InvocationStatus => InvocationExitCode is { } exit ? $"Команда CLI завершена: код {exit}" : "";
+
+    private void StartTracking(OperationSnapshot snapshot)
+    {
+        StopTracking(); runReader = new(); trackedRoot = null; trackedRunId = null;
+        CurrentRun = null; InvocationExitCode = null; Stages.Clear();
+        RunParametersExpanded = true;
+        operationSecrets = snapshot.SensitiveValues.SelectMany(value => value.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+            .Distinct(StringComparer.Ordinal).OrderByDescending(value => value.Length).ToArray();
+        RunLog = new(snapshot.SensitiveValues); Changed(nameof(RunLog));
+        var configuration = ReadinessService.Argument(snapshot.Arguments, "--config")!;
+        allowedRunRoots = new[] { Path.Combine(Path.GetDirectoryName(configuration)!, "build", "v8-ci") }
+            .Concat(documents.HostPolicy?.Settings.Continuation.ManagedStateRoots.Values.AsEnumerable() ?? [])
+            .Select(Path.GetFullPath).ToArray();
+        TrackingChanged();
+    }
+
+    private async Task ConsumeRunEventAsync(CliOutput line)
+    {
+        try
+        {
+            using var json = JsonDocument.Parse(line.Text);
+            StrictJson.RequireUniqueKeys(json.RootElement);
+            var root = json.RootElement;
+            if (!line.IsTerminated || root.GetProperty("protocol").GetInt32() != 1) throw new JsonException();
+            if (root.GetProperty("event").GetString() != "run-started") return;
+            var id = root.GetProperty("run_id").GetString();
+            var path = root.GetProperty("run_root").GetString();
+            if (!Guid.TryParseExact(id, "D", out _) || path is null || !Path.IsPathFullyQualified(path)) throw new JsonException();
+            var canonical = ProjectCatalog.FinalPath(path);
+            if (!canonical.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(path)), StringComparison.OrdinalIgnoreCase) ||
+                !Path.GetFileName(canonical).Equals(id, StringComparison.OrdinalIgnoreCase) ||
+                !allowedRunRoots.Any(allowed => canonical.StartsWith(Path.TrimEndingDirectorySeparator(allowed) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)))
+                throw new JsonException();
+            if (trackedRoot is not null && (trackedRoot != canonical || trackedRunId != id)) throw new JsonException();
+            if (trackedRoot is null) RunParametersExpanded = false;
+            trackedRoot = canonical; trackedRunId = id;
+            await RefreshRunAsync(CancellationToken.None);
+            if (polling is null)
+            {
+                polling = new(); pollingTask = PollRunAsync(polling.Token);
+            }
+        }
+        catch (Exception error) when (error is JsonException or IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or KeyNotFoundException or FormatException)
+        { Error = "CLI вернул неподтверждённое событие запуска. Проверьте журнал команды."; }
+    }
+
+    private async Task PollRunAsync(CancellationToken ct)
+    {
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                await Task.Delay(750, ct);
+                await RefreshRunAsync(ct);
+            }
+        }
+        catch (OperationCanceledException) { }
+    }
+
+    public async Task RefreshRunAsync(CancellationToken ct)
+    {
+        if (disposed || trackedRoot is null || refreshingRun) return;
+        refreshingRun = true;
+        try
+        {
+            var observation = await runReader.ReadAsync(trackedRoot, ct);
+            if (disposed) return;
+            CurrentRun = observation with { RunId = trackedRunId!, InvocationExit = InvocationExitCode };
+            RunLog.UpdateObservation(CurrentRun);
+            string Mask(string text) { foreach (var secret in operationSecrets) text = text.Replace(secret, "[скрыто]", StringComparison.Ordinal); return text; }
+            var index = 0;
+            foreach (var original in StageGraph.Build(CurrentRun, false))
+            {
+                var attempt = original.Attempt; var duration = original.DurationMs;
+                if (original.State == "running" && RunLog.AttemptFor(original.SourceId) is { } timing)
+                { attempt = timing.Number; duration = Math.Max(0, (long)((timing.EndedAt ?? DateTimeOffset.UtcNow) - timing.StartedAt).TotalMilliseconds); }
+                var stage = new StageNode(Mask(original.Id), original.Parent, Mask(original.Name), original.State, attempt, duration, Mask(original.Dependencies)) { SourceId = original.SourceId };
+                var existing = Stages.FirstOrDefault(card => card.SourceId == stage.SourceId);
+                if (existing is null) Stages.Insert(index, stage);
+                else { existing.UpdateFrom(stage); var previousIndex = Stages.IndexOf(existing); if (previousIndex != index) Stages.Move(previousIndex, index); }
+                index++;
+            }
+            while (Stages.Count > index) Stages.RemoveAt(Stages.Count - 1);
+            TrackingChanged();
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            if (CurrentRun is { } previous) CurrentRun = previous with { IsStale = true };
+            TrackingChanged();
+        }
+        finally { refreshingRun = false; }
+    }
+
+    private async Task CompleteTrackingAsync(int exit)
+    {
+        polling?.Cancel();
+        if (pollingTask is { } pending) await pending;
+        InvocationExitCode = exit;
+        await RefreshRunAsync(CancellationToken.None);
+        TrackingChanged();
+    }
+    private void StopTracking() { polling?.Cancel(); polling?.Dispose(); polling = null; pollingTask = null; }
+    private void TrackingChanged()
+    { Changed(nameof(CurrentRun)); Changed(nameof(HasCurrentRun)); Changed(nameof(RunStatus)); Changed(nameof(RunUpdated)); Changed(nameof(InvocationExitCode)); Changed(nameof(InvocationStatus)); }
+}
