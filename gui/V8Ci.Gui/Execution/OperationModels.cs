@@ -22,12 +22,13 @@ public sealed record OperationSnapshot
     public bool ConfigurationReady { get; }
     public string? DockerImageReference { get; }
     public IReadOnlyList<string> ResourceKeys { get; }
+    public string? DockerEndpoint { get; }
 
     public OperationSnapshot(Guid id, ProjectIdentity project, OperationKind kind, string executable,
         IReadOnlyList<string> arguments, string workingDirectory,
         IReadOnlyDictionary<string, string> environment, IReadOnlyList<string> lockedPaths, IReadOnlyList<string>? sensitiveValues = null,
         IReadOnlyDictionary<string, string?>? fileHashes = null, bool configurationReady = false, string? dockerImageReference = null,
-        IReadOnlyList<string>? resourceKeys = null)
+        IReadOnlyList<string>? resourceKeys = null, string? dockerEndpoint = null)
     {
         Id = id; Project = project; Kind = kind; Executable = executable;
         Arguments = Array.AsReadOnly(arguments.ToArray());
@@ -39,9 +40,10 @@ public sealed record OperationSnapshot
         ConfigurationReady = configurationReady;
         DockerImageReference = dockerImageReference;
         ResourceKeys = Array.AsReadOnly((resourceKeys ?? []).ToArray());
+        DockerEndpoint = dockerEndpoint;
     }
     public OperationSnapshot WithOperation(Guid id, OperationKind? kind = null) => new(id, Project, kind ?? Kind, Executable, Arguments,
-        WorkingDirectory, Environment, LockedPaths, SensitiveValues, FileHashes, ConfigurationReady, DockerImageReference, ResourceKeys);
+        WorkingDirectory, Environment, LockedPaths, SensitiveValues, FileHashes, ConfigurationReady, DockerImageReference, ResourceKeys, DockerEndpoint);
 }
 
 public sealed record OperationRecord(Guid Id, ProjectIdentity Project, OperationKind Kind,
@@ -55,4 +57,6 @@ public sealed record OperationRecord(Guid Id, ProjectIdentity Project, Operation
     public int? ExitCode { get; init; }
     public string? AllureUrl { get; init; }
     public string? ConfigurationPath { get; init; }
+    public string? DockerImageId { get; init; }
+    public string? DockerImageReference { get; init; }
 }

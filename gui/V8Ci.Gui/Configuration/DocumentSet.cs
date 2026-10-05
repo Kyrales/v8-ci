@@ -54,7 +54,7 @@ public sealed class DocumentSet
     public IReadOnlyList<string> ReferenceDiagnostics { get; private set; } = [];
     public bool IsDirty => HasUnresolvedWrites || documents.Values.Any(d => d.IsDirty);
     public bool CanExecute => !IsDirty && ImportGuard?.IsBlocked != true && ReferenceDiagnostics.Count == 0 &&
-        documents.Values.All(d => d.CanSave && !d.HasExternalChange && (d.OriginalBytes is not null || d.Role is DocumentRole.Dockerfile or DocumentRole.ProtectedEnvironment or DocumentRole.HostPolicy or DocumentRole.PolicyPreferences or DocumentRole.ImportPreferences)) &&
+        documents.Values.All(d => d.CanSave && !d.HasExternalChange && (d.OriginalBytes is not null || d.Role is DocumentRole.Dockerfile or DocumentRole.ProtectedEnvironment or DocumentRole.HostPolicy or DocumentRole.PolicyPreferences or DocumentRole.ImportPreferences or DocumentRole.DockerPreferences)) &&
         Get(ConfigurationPath).SchemaVersion == 2;
     public bool CanSave => documents.Values.Any(d => d.IsDirty) && documents.Values.All(d => !d.IsDirty || d.CanSave);
     public event EventHandler? Changed;

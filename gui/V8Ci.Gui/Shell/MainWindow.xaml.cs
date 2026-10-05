@@ -151,6 +151,7 @@ public partial class MainWindow : Window
         }) { Owner = this };
         editor.ShowDialog();
     }
+    private void DockerEnvironment(object? sender, EventArgs args) => OpenEnvironment(sender ?? this, new RoutedEventArgs());
 
     private void CopyProjectSettings(object sender, RoutedEventArgs e)
     {

@@ -58,8 +58,31 @@ if (Environment.GetEnvironmentVariable("V8CI_TEST_DOCKER_STATE") is { } dockerSt
         Console.WriteLine(JsonSerializer.Serialize(new[] { new { Name = context, Endpoints = new { docker = new { Host = state.RootElement.GetProperty("endpoint").GetString() } },
             TLSMaterial = new { docker = tls is null ? Array.Empty<string>() : new[] { "ca.pem" } }, Storage = new { TLSPath = tls ?? "" } } }, new JsonSerializerOptions { WriteIndented = true }));
     }
+    else if (args.SequenceEqual(new[] { "context", "ls", "--format", "{{json .}}" })) Console.WriteLine(JsonSerializer.Serialize(new { Name = context }));
+    else if (args.Length == 7 && args[0] == "--context" && args[1] == context && args[2] == "image" && args[3] == "ls")
+    {
+        foreach (var image in state.RootElement.GetProperty("images").EnumerateArray())
+        {
+            var reference = image.GetProperty("reference").GetString()!; var colon = reference.LastIndexOf(':');
+            Console.WriteLine(JsonSerializer.Serialize(new { ID = image.GetProperty("id").GetString(), Repository = reference[..colon], Tag = reference[(colon + 1)..], Size = "10.2GB" }));
+        }
+    }
     else if (args.Length == 7 && args[0] == "--context" && args[1] == context && args[2] == "image" && args[3] == "inspect")
-        Console.WriteLine(JsonSerializer.Serialize(state.RootElement.GetProperty("imageId").GetString()));
+    {
+        if (args[6] == "{{json .Id}}") Console.WriteLine(JsonSerializer.Serialize(state.RootElement.GetProperty("imageId").GetString()));
+        else
+        {
+            var image = state.RootElement.GetProperty("images").EnumerateArray().Single(item => item.GetProperty("id").GetString() == args[4] || item.GetProperty("reference").GetString() == args[4]);
+            Console.WriteLine(JsonSerializer.Serialize(new { Id = image.GetProperty("id").GetString(), Size = image.GetProperty("size").GetInt64() }));
+        }
+    }
+    else if (args.Length == 5 && args[0] == "--context" && args[1] == context && args[2] == "image" && args[3] == "pull")
+    {
+        Console.Error.WriteLine("pull output private-project-canary");
+        if (state.RootElement.TryGetProperty("pullWait", out var marker))
+        { await File.WriteAllTextAsync(marker.GetString()!, "started"); await Task.Delay(Timeout.Infinite); }
+        return state.RootElement.TryGetProperty("pullExit", out var exit) ? exit.GetInt32() : 0;
+    }
     else return 3;
     return 0;
 }

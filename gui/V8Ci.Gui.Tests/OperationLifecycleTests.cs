@@ -1,4 +1,4 @@
-using System.IO;
+﻿using System.IO;
 using System.Text.Json;
 using System.Diagnostics;
 using System.Security.Cryptography;
@@ -136,6 +136,26 @@ public sealed class OperationLifecycleTests
             Assert.Equal(2, registry.Active.Count);
             registry.Release(first.Id); registry.Release(second.Id);
             Assert.Empty(registry.Active);
+        });
+    }
+
+    [Theory]
+    [InlineData("alpine:3.22", "docker.io/library/alpine:3.22")]
+    [InlineData("alpine", "index.docker.io/library/alpine:latest")]
+    [InlineData("team/image", "docker.io/team/image:latest")]
+    public void DockerAliasesShareReservationAcrossPullAndCi(string first, string second)
+    {
+        WithRegistry((registry, root) =>
+        {
+            OperationSnapshot Build(string project, OperationKind kind, string reference)
+            {
+                var original = Snapshot(root, project);
+                return new(original.Id, original.Project, kind, original.Executable, [], original.WorkingDirectory,
+                    new Dictionary<string, string>(), [], [], resourceKeys: ["docker-tag|endpoint|" + reference]);
+            }
+            registry.Reserve(Build("first", OperationKind.DockerPull, first));
+            Assert.Throws<ResourceBusyException>(() => registry.Reserve(Build("second", OperationKind.Run, second)));
+            Assert.Single(registry.Active);
         });
     }
 
