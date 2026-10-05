@@ -12,7 +12,7 @@ using V8Ci.Gui.Security;
 
 namespace V8Ci.Gui.Views;
 
-public sealed class DockerViewModel : INotifyPropertyChanged, IDisposable
+public sealed partial class DockerViewModel : INotifyPropertyChanged, IDisposable
 {
     private DocumentSet documents;
     private EnvironmentWorkspace environment;
@@ -87,10 +87,11 @@ public sealed class DockerViewModel : INotifyPropertyChanged, IDisposable
     }
     private void LoadSettings()
     {
+        Build = new DockerBuildForm(settings, () => InputsEditable, SafeReference, BuildSettingsChanged); Changed(nameof(Build));
         try { context = settings.Context; reference = settings.Reference; variable = settings.Variable; applyAfterPull = settings.ApplyAfterPull; RefreshProfiles(settings.Profile); Error = null; }
         catch (Exception error) when (error is IOException or InvalidOperationException or JsonException)
         { Error = "Проверьте файл .v8-ci/gui/docker.json."; }
-        foreach (var name in new[] { nameof(Context), nameof(Reference), nameof(Variable), nameof(ApplyAfterPull), nameof(EnvironmentPath), nameof(CurrentReference), nameof(Error) }) Changed(name);
+        foreach (var name in new[] { nameof(Mode), nameof(BuildMethod), nameof(IsOwnMode), nameof(IsExistingMode), nameof(IsGeneratedMode), nameof(IsReadyMode), nameof(Context), nameof(Reference), nameof(Variable), nameof(ApplyAfterPull), nameof(EnvironmentPath), nameof(CurrentReference), nameof(Error) }) Changed(name);
         if (context.Length != 0 && !Contexts.Contains(context)) Contexts.Add(context);
         Changed(nameof(Context));
         if (reference.Length == 0 && !IsBusy) LoadProfileReference();
@@ -193,7 +194,8 @@ public sealed class DockerViewModel : INotifyPropertyChanged, IDisposable
             if (autoApply)
             {
                 if (!ReferenceEquals(source, documents) || !ReferenceEquals(sourceEnvironment, environment) ||
-                    source.Documents.Any(file => !sourceDrafts.TryGetValue(file.Path, out var hash) || hash != file.DraftHash))
+                    source.Documents.Any(file => !sourceDrafts.TryGetValue(file.Path, out var hash) || hash != file.DraftHash) ||
+                    !await ReadinessService.FilesMatchAsync(owner, checking.Token))
                 { Status = "Образ готов, настройки не применены"; return true; }
                 new ImageApplication(environment, targetProfile).PrepareApply(documents, targetVariable, result.Image);
                 EnvironmentApplied = await SaveAfterSuccess(checking.Token);
@@ -210,7 +212,7 @@ public sealed class DockerViewModel : INotifyPropertyChanged, IDisposable
     public async Task CancelAsync() { checking?.Cancel(); if (operation is not null) await operation.CancelAsync(); }
     public async Task WaitForIdleAsync() { while (busy) await Task.Delay(25); if (operation is not null) await operation.WaitForIdleAsync(); }
     private void StateChanged()
-    { foreach (var name in new[] { nameof(IsBusy), nameof(ActiveOperationId), nameof(InputsEditable), nameof(CanPull), nameof(CanApply), nameof(CanCancel), nameof(Status), nameof(Error), nameof(ImageReady), nameof(EnvironmentApplied), nameof(CurrentReference) }) Changed(name); }
+    { foreach (var name in new[] { nameof(CanOpenPreparedContext), nameof(CanClearPreparedContext), nameof(CanBuild), nameof(CanGenerate), nameof(IsBusy), nameof(ActiveOperationId), nameof(InputsEditable), nameof(CanPull), nameof(CanApply), nameof(CanCancel), nameof(Status), nameof(Error), nameof(ImageReady), nameof(EnvironmentApplied), nameof(CurrentReference) }) Changed(name); }
     public void Dispose() { documents.Changed -= DocumentsChanged; registry.Changed -= StateChanged; if (operation is not null) { operation.Changed -= StateChanged; operation.Output -= Append; operation.Dispose(); } }
     public event PropertyChangedEventHandler? PropertyChanged;
     private void Changed([CallerMemberName] string? name = null) => PropertyChanged?.Invoke(this, new(name));

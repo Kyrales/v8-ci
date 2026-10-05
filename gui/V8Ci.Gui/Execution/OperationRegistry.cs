@@ -39,7 +39,17 @@ public sealed class OperationRegistry : IDisposable
     }
     public OperationRecord Reserve(OperationSnapshot snapshot)
     {
-        var result = InGate(() =>
+        var result = ReserveCore(snapshot, CancellationToken.None);
+        Changed?.Invoke(); return result;
+    }
+    internal async Task<OperationRecord> ReserveAsync(OperationSnapshot snapshot, CancellationToken ct)
+    {
+        var result = await Task.Run(() => ReserveCore(snapshot, ct), ct);
+        Changed?.Invoke(); return result;
+    }
+    private OperationRecord ReserveCore(OperationSnapshot snapshot, CancellationToken ct)
+    {
+        return InGate(() =>
         {
             Load();
             var project = ProjectCatalog.Resolve(snapshot.Project.RepositoryPath);
@@ -70,7 +80,7 @@ public sealed class OperationRegistry : IDisposable
                     if (!File.Exists(path))
                     { if (expected.Value is not null) throw new IOException("Файл операции удалён."); continue; }
                     var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read); leases.Add(stream);
-                    if (expected.Key is not null && !ConfigurationDocument.Hash(ReadBytes(stream)).Equals(expected.Value, StringComparison.OrdinalIgnoreCase))
+                    if (expected.Key is not null && !HashLease(stream, snapshot.Kind, ct).Equals(expected.Value, StringComparison.OrdinalIgnoreCase))
                         throw new IOException("Файл изменился перед резервированием операции.");
                 }
                 WriteSecrets(record.Id, snapshot.SensitiveValues);
@@ -78,7 +88,6 @@ public sealed class OperationRegistry : IDisposable
             }
             catch { foreach (var stream in leases) stream.Dispose(); throw; }
         });
-        Changed?.Invoke(); return result;
     }
 
     public void AttachProcess(Guid id, CliProcessIdentity identity) => Update(id, record =>
@@ -233,10 +242,15 @@ public sealed class OperationRegistry : IDisposable
         }
         finally { if (File.Exists(temporary)) File.Delete(temporary); }
     }
-    private static byte[] ReadBytes(Stream stream)
+    private static string HashLease(Stream stream, OperationKind kind, CancellationToken ct)
     {
-        if (stream.Length > 10 * 1024 * 1024) throw new IOException("Файл операции слишком большой.");
-        using var output = new MemoryStream(); stream.CopyTo(output); return output.ToArray();
+        var maximum = kind == OperationKind.DockerBuild ? 16L * 1024 * 1024 * 1024 : 10L * 1024 * 1024;
+        if (stream.Length > maximum) throw new IOException("Файл операции слишком большой.");
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var buffer = new byte[128 * 1024];
+        int read;
+        while ((read = stream.Read(buffer)) != 0) { ct.ThrowIfCancellationRequested(); hash.AppendData(buffer, 0, read); }
+        return Convert.ToHexString(hash.GetHashAndReset());
     }
     public void Dispose()
     { lock (gate) { foreach (var leases in fileLeases.Values) foreach (var stream in leases) stream.Dispose(); fileLeases.Clear(); } }

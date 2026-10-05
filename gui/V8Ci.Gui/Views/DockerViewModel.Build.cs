@@ -1,0 +1,161 @@
+﻿using System.IO;
+using System.Text;
+using System.Text.Json;
+using V8Ci.Gui.Docker;
+using V8Ci.Gui.Execution;
+
+namespace V8Ci.Gui.Views;
+
+public sealed partial class DockerViewModel
+{
+    public DockerBuildForm Build { get; private set; } = null!;
+    public string Mode { get { try { return settings.Read()["mode"]?.GetValue<string>() ?? "ready"; } catch (Exception error) when (error is IOException or JsonException or InvalidOperationException) { return "ready"; } }
+        set { if (!InputsEditable || value is not ("ready" or "generated" or "dockerfile")) return; SetSetting(() => { settings.Set("mode", value); if (value != "ready") settings.Set("buildMethod", value); }); Changed(); Changed(nameof(BuildMethod)); Changed(nameof(IsReadyMode)); Changed(nameof(IsGeneratedMode)); Changed(nameof(IsExistingMode)); Changed(nameof(IsOwnMode)); BuildSettingsChanged(); } }
+    public IReadOnlyList<DockerBuildMethodChoice> BuildMethods { get; } = [new("generated", "Шаблон GUI"), new("dockerfile", "Существующий Dockerfile")];
+    public string BuildMethod { get => Mode != "ready" ? Mode : settings.Read()["buildMethod"]?.GetValue<string>() ?? "generated"; set => Mode = value; }
+    public bool IsOwnMode => Mode is "generated" or "dockerfile";
+    public bool IsExistingMode => Mode == "dockerfile";
+    public bool IsReadyMode => Mode == "ready";
+    public bool IsGeneratedMode => Mode == "generated";
+    public string BuildReference { get { try { var value = new RecipeBuilder().Reference(Build.Snapshot(context)); return SafeReference(value).Length == 0 ? "[скрыто]" : value; } catch (Exception error) when (error is ArgumentException or InvalidOperationException or IOException or JsonException) { return "Проверьте имя образа"; } } }
+    public string RecipePath => Path.Combine(documents.Project.RepositoryPath, ".v8-ci", "docker");
+    public string DockerfileDisplayPath => IsExistingMode ? Build.RecipePaths[0].Value : ".v8-ci/docker/Dockerfile";
+    public string BuildParametersPath => IsExistingMode ? ".v8-ci/gui/docker.json" : ".v8-ci/docker/build.env";
+    private readonly System.Collections.ObjectModel.ObservableCollection<string> preparedContexts = [];
+    private System.Collections.ObjectModel.ReadOnlyObservableCollection<string>? preparedContextsView;
+    public System.Collections.ObjectModel.ReadOnlyObservableCollection<string> PreparedContexts => preparedContextsView ??= new(preparedContexts);
+    private string? preparedContextPath;
+    public string? PreparedContextPath
+    {
+        get => preparedContextPath;
+        set { if (IsBusy || value is not null && !preparedContexts.Contains(value)) return; preparedContextPath = value; Changed(); StateChanged(); }
+    }
+    public bool CanClearPreparedContext => !IsBusy && preparedContextPath is { } path && preparedContexts.Contains(path) && Directory.Exists(path) &&
+        registry.CanUseProject(documents.Project) && !registry.GetLockedPaths().Any(locked => locked.Equals(path, StringComparison.OrdinalIgnoreCase) || locked.StartsWith(path + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase));
+    public bool CanOpenPreparedContext => preparedContextPath is { } path && Directory.Exists(path);
+    public async Task ClearPreparedContextAsync(CancellationToken ct)
+    {
+        if (!CanClearPreparedContext || preparedContextPath is not { } path) return;
+        busy = true; checking = CancellationTokenSource.CreateLinkedTokenSource(ct); Error = null; StateChanged();
+        try
+        {
+            await BuildContext.ClearPreparedAsync(path, registry.GetLockedPaths(), checking.Token);
+            preparedContexts.Remove(path); preparedContextPath = preparedContexts.LastOrDefault(); Changed(nameof(PreparedContextPath));
+            Status = "Копии файлов контекста удалены";
+        }
+        catch (OperationCanceledException) { Status = "Очистка контекста остановлена"; }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
+        { Error = "Контекст не удалён. Проверьте состояние операции и каталог."; }
+        finally { checking.Dispose(); checking = null; busy = false; StateChanged(); }
+    }
+    public string DockerfilePreview
+    {
+        get { try { var path = IsExistingMode ? Path.GetFullPath(Build.RecipePaths[0].Value, documents.Project.RepositoryPath) : Path.Combine(RecipePath, "Dockerfile"); var text = documents.Get(path).Draft; return SafeReference(text) == text ? text : "[скрыто]"; } catch (Exception error) when (error is KeyNotFoundException or IOException or ArgumentException or InvalidOperationException or JsonException) { return ""; } }
+    }
+    public bool CanGenerate => InputsEditable && IsGeneratedMode;
+    public bool CanBuild => InputsEditable && IsOwnMode && context.Length != 0 && !IsSecretVariable(variable);
+    private void BuildSettingsChanged() { Changed(nameof(BuildReference)); Changed(nameof(CanBuild)); Changed(nameof(CanGenerate)); Changed(nameof(DockerfilePreview)); Changed(nameof(DockerfileDisplayPath)); Changed(nameof(BuildParametersPath)); }
+    public async Task LoadExistingRecipeAsync(CancellationToken ct)
+    {
+        if (!InputsEditable || !IsExistingMode) return;
+        busy = true; checking = CancellationTokenSource.CreateLinkedTokenSource(ct); Error = null; StateChanged();
+        try
+        {
+            var source = documents; var build = Build.Snapshot(context, Mode);
+            foreach (var pair in new[] { (build.DockerfilePath, Configuration.DocumentRole.Dockerfile), (build.DockerignorePath, Configuration.DocumentRole.DockerBuildFile) })
+            {
+                if (pair.Item1.Length == 0 && pair.Item2 == Configuration.DocumentRole.DockerBuildFile) continue;
+                var file = await source.AddDocumentAsync(Path.GetFullPath(pair.Item1, source.Project.RepositoryPath), pair.Item2, checking.Token);
+                if (file.Role != pair.Item2 || file.OriginalHash is null) throw new IOException("Файл рецепта не найден или занят другим документом.");
+            }
+            if (ReferenceEquals(source, documents)) { Changed(nameof(DockerfilePreview)); Status = "Dockerfile подключён"; }
+        }
+        catch (OperationCanceledException) { Status = "Подключение отменено"; }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or JsonException)
+        { Error = "Проверьте пути Dockerfile и .dockerignore."; }
+        finally { checking.Dispose(); checking = null; busy = false; StateChanged(); }
+    }
+    private Dictionary<string, string> ExistingRecipe(DockerBuildSettings build)
+    {
+        var result = new Dictionary<string, string>();
+        foreach (var pair in new[] { (build.DockerfilePath, "Dockerfile", Configuration.DocumentRole.Dockerfile), (build.DockerignorePath, ".dockerignore", Configuration.DocumentRole.DockerBuildFile) })
+        {
+            if (pair.Item1.Length == 0 && pair.Item2 == ".dockerignore") continue;
+            var document = documents.Get(Path.GetFullPath(pair.Item1, documents.Project.RepositoryPath));
+            if (document.Role != pair.Item3 || document.OriginalHash is null || document.IsDirty || document.HasExternalChange) throw new IOException("Подключите и сохраните выбранный рецепт.");
+            result[pair.Item2] = document.Draft;
+        }
+        return result;
+    }
+    public async Task GenerateAsync(CancellationToken ct)
+    {
+        if (!CanGenerate) return;
+        busy = true; Error = null; StateChanged();
+        try
+        {
+            var snapshot = Build.Snapshot(context); var builder = new RecipeBuilder();
+            if (builder.Generate(documents.Project, snapshot).Values.Any(text => SensitiveValuesCollector.ContainsSecret(documents, environment, text)))
+                throw new InvalidOperationException("Рецепт содержит закрытое значение.");
+            await builder.PrepareDraftsAsync(documents, snapshot, ct);
+            Changed(nameof(DockerfilePreview)); Status = "Файлы сборки подготовлены · просмотрите изменения и сохраните";
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or JsonException)
+        { Error = "Проверьте параметры шаблона и файлы рецепта."; }
+        finally { busy = false; StateChanged(); }
+    }
+    public async Task<bool> BuildAsync(CancellationToken ct)
+    {
+        if (!CanBuild) return false;
+        busy = true; checking = CancellationTokenSource.CreateLinkedTokenSource(ct); ImageReady = false; EnvironmentApplied = false; Error = null;
+        string? prepared = null; StateChanged();
+        try
+        {
+            if (!await ResolveBeforeOperation(checking.Token)) { Status = "Сборка отменена"; return false; }
+            checking.Token.ThrowIfCancellationRequested();
+            var build = Build.Snapshot(context, Mode); var builder = new RecipeBuilder();
+            var targetReference = builder.Reference(build);
+            if (SafeReference(targetReference) != targetReference || documents.IsDirty || documents.HasUnresolvedWrites || documents.ImportGuard?.IsBlocked == true || !environment.Current.IsValid || !settings.Document.IsSyntaxValid) throw new InvalidOperationException("Сохраните параметры и исправьте диагностику.");
+            Dictionary<string, string> recipe;
+            if (build.Method == "generated")
+            {
+                var generated = builder.Generate(documents.Project, build);
+                recipe = generated.Keys.ToDictionary(path => path[".v8-ci/docker/".Length..], path => documents.Get(Path.Combine(documents.Project.RepositoryPath, path)).Draft);
+                if (generated.Keys.Any(path => documents.Get(Path.Combine(documents.Project.RepositoryPath, path)).OriginalHash is null)) throw new IOException("Сначала создайте и сохраните рецепт.");
+            }
+            else recipe = ExistingRecipe(build);
+            if (recipe.Values.Any(text => SensitiveValuesCollector.ContainsSecret(documents, environment, text))) throw new InvalidOperationException("Рецепт содержит закрытое значение.");
+            var owner = await OwnerAsync(); var source = documents; var sourceEnvironment = environment;
+            var sourceDrafts = source.Documents.ToDictionary(file => file.Path, file => file.DraftHash);
+            var targetProfile = profile?.Name; var targetVariable = variable;
+            Status = "Подготовка контекста"; StateChanged();
+            prepared = build.Method == "generated" ? await BuildContext.PrepareAsync(source.Project, build, checking.Token) : await BuildContext.PrepareExistingAsync(source.Project, build, recipe, checking.Token);
+            preparedContexts.Add(prepared); preparedContextPath = prepared; Changed(nameof(PreparedContextPath));
+            foreach (var pair in recipe.Where(pair => build.Method == "generated" && pair.Key != "build.env"))
+            {
+                var path = Path.Combine(prepared, pair.Key);
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!); await File.WriteAllTextAsync(path, pair.Value, new UTF8Encoding(false), checking.Token);
+            }
+            operation ??= new(owner.Executable, registry, probeEnvironment); operation.Changed -= StateChanged; operation.Changed += StateChanged; operation.Output -= Append; operation.Output += Append;
+            Log.Clear(); Status = "Сборка образа"; StateChanged();
+            var result = await operation.BuildAsync(owner, build.Context, new(targetReference, prepared, Path.Combine(prepared, "Dockerfile"), build.NoCache, build.PullBase), checking.Token);
+            if (!result.Succeeded || result.Image is null) { Status = result.Uncertain ? "Статус сборки неизвестен · проверьте Docker" : "Сборка отменена"; return false; }
+            selectedImage = result.Image; reference = result.Image.Reference; ImageReady = true; Status = "Образ собран"; Changed(nameof(SelectedImage)); Changed(nameof(Reference));
+            if (build.ApplyAfterBuild)
+            {
+                if (!ReferenceEquals(source, documents) || !ReferenceEquals(sourceEnvironment, environment) || source.Documents.Any(file => !sourceDrafts.TryGetValue(file.Path, out var hash) || hash != file.DraftHash) ||
+                    !await ReadinessService.FilesMatchAsync(owner, checking.Token))
+                { Status = "Образ собран, настройки не применены"; return true; }
+                new ImageApplication(environment, targetProfile).PrepareApply(documents, targetVariable, result.Image);
+                EnvironmentApplied = await SaveAfterSuccess(checking.Token);
+                Status = EnvironmentApplied ? "Образ собран, настройки сохранены" : "Образ собран, настройки не применены";
+            }
+            return true;
+        }
+        catch (OperationCanceledException) { Status = ImageReady ? "Образ собран, настройки не применены" : "Сборка отменена"; return ImageReady; }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or JsonException or KeyNotFoundException or TimeoutException)
+        { Status = ImageReady ? "Образ собран, настройки не применены" : "Сборка не выполнена"; Error = "Проверьте сохранённый рецепт, дистрибутивы и Docker context."; return ImageReady; }
+        finally { checking.Dispose(); checking = null; busy = false; StateChanged(); }
+    }
+}
+
+public sealed record DockerBuildMethodChoice(string Id, string Label);
