@@ -307,6 +307,7 @@ pub(crate) struct ExecutionOutcome {
     pub status: ExecutionStatus,
     #[serde(default)]
     pub errors: Vec<ExecutionError>,
+    #[serde(default)]
     pub diagnostics: Vec<String>,
     #[serde(default)]
     pub payload: Option<serde_json::Value>,

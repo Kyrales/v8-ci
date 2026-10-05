@@ -286,7 +286,25 @@ public sealed class OperationLifecycleTests
     private static async Task WithRegistryAsync(Func<OperationRegistry, string, Task> action)
     {
         var root = Path.Combine(Path.GetTempPath(), "v8-ci-operations-" + Guid.NewGuid()); Directory.CreateDirectory(root);
+        Exception? failure = null;
         try { using var registry = new OperationRegistry(Path.Combine(root, "operations")); await action(registry, root); }
-        finally { Directory.Delete(root, true); }
+        catch (Exception error) { failure = error; throw; }
+        finally
+        {
+            try { await DeleteExitedFixtureAsync(root); }
+            catch (IOException) when (failure is not null) { /* Preserve the original failure and its fixture for diagnosis. */ }
+            catch (IOException error) { throw new IOException($"Fixture cleanup failed; retained root: {root}", error); }
+        }
+    }
+    private static async Task DeleteExitedFixtureAsync(string root)
+    {
+        // The killed WPF process can leave a briefly busy file after its exit has been observed.
+        // Retry only sharing/lock violations, never access-denied or a test assertion.
+        for (var attempt = 0; ; attempt++)
+        {
+            try { Directory.Delete(root, true); return; }
+            catch (IOException error) when ((error.HResult & 0xffff) is 32 or 33 && attempt < 8)
+            { await Task.Delay(20 << attempt); }
+        }
     }
 }

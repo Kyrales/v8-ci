@@ -51,6 +51,9 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v6
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
       - name: Install Rust 1.98
         shell: pwsh
         run: rustup toolchain install 1.98.0 --profile minimal --target x86_64-pc-windows-msvc
@@ -60,14 +63,14 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $target = 'x86_64-pc-windows-msvc'
           $archive = "v8-ci-$target.zip"
-          cargo +1.98.0 build --locked --release --target $target
-          New-Item -ItemType Directory -Force dist, smoke | Out-Null
-          Copy-Item "target/$target/release/v8-ci.exe" dist/v8-ci.exe
-          Compress-Archive -Path dist/v8-ci.exe -DestinationPath $archive
+          ./tools/publish-gui.ps1 -OutputDirectory dist
+          New-Item -ItemType Directory -Force smoke | Out-Null
+          Compress-Archive -Path dist/* -DestinationPath $archive
           $hash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  $archive" | Set-Content -Encoding ascii "$archive.sha256"
           Expand-Archive $archive smoke
           & smoke/v8-ci.exe --help
+          if ($LASTEXITCODE -ne 0) { throw 'CLI smoke failed.' }
       - uses: actions/upload-artifact@v7
         with:
           name: v8-ci-x86_64-pc-windows-msvc

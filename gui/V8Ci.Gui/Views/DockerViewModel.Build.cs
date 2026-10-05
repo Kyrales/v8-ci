@@ -1,4 +1,4 @@
-﻿using System.IO;
+using System.IO;
 using System.Text;
 using System.Text.Json;
 using V8Ci.Gui.Docker;
@@ -176,7 +176,7 @@ public sealed partial class DockerViewModel
                 if (!ReferenceEquals(source, documents) || !ReferenceEquals(sourceEnvironment, environment) || source.Documents.Any(file => !sourceDrafts.TryGetValue(file.Path, out var hash) || hash != file.DraftHash) ||
                     !await ReadinessService.FilesMatchAsync(owner, checking.Token))
                 { Status = "Образ собран, настройки не применены"; return true; }
-                new ImageApplication(environment, targetProfile).PrepareApply(documents, targetVariable, result.Image);
+                new ImageApplication(environment, targetProfile, settings).PrepareApply(documents, targetVariable, result.Image);
                 EnvironmentApplied = await SaveAfterSuccess(checking.Token);
                 Status = EnvironmentApplied ? "Образ собран, настройки сохранены" : "Образ собран, настройки не применены";
             }

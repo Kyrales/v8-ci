@@ -11,6 +11,42 @@ namespace V8Ci.Gui.Tests;
 
 public sealed class CliClientTests
 {
+    [Fact]
+    public async Task AppliedImageIdentityIsPassedToFirstRunWithoutAReadinessSnapshot()
+    {
+        await WithProject(async (project, documents) =>
+        {
+            documents.SetYamlValue(documents.ConfigurationPath, ["executor", "type"], "docker");
+            documents.SetYamlValue(documents.ConfigurationPath, ["executor", "image"], "fixture:latest");
+            var settings = await V8Ci.Gui.Docker.ImageSettings.LoadAsync(documents, CancellationToken.None);
+            var id = "sha256:" + new string('a', 64);
+            settings.RecordAppliedImage(documents.ReadYamlScalar(documents.ConfigurationPath, ["default_profile"]), new("fixture:latest", id, 1, "desktop-linux", "npipe:////./pipe/selected", "fingerprint"));
+            var snapshot = new CommandBuilder(TestExecutable).Create(project, documents,
+                new RunRequest(new(null, "ci", false)), new Dictionary<string, string>());
+            Assert.Equal(id, snapshot.Arguments[snapshot.Arguments.ToList().IndexOf("--expected-docker-image-id") + 1]);
+            Assert.Equal("npipe:////./pipe/selected", snapshot.Arguments[snapshot.Arguments.ToList().IndexOf("--expected-docker-endpoint") + 1]);
+            Assert.Equal("desktop-linux", snapshot.Arguments[snapshot.Arguments.ToList().IndexOf("--docker-context") + 1]);
+            Assert.Throws<InvalidOperationException>(() => new CommandBuilder(TestExecutable).Create(project, documents,
+                new RunRequest(new(null, "ci", false)), new Dictionary<string, string>(), dockerContext: "other"));
+            var plan = new CommandBuilder(TestExecutable).Create(project, documents, new PlanRequest("ci", null), new Dictionary<string, string>());
+            Assert.DoesNotContain("--expected-docker-image-id", plan.Arguments);
+        });
+    }
+
+    [Fact]
+    public async Task DockerPlanOmitsExecutionOnlyContextFlag()
+    {
+        await WithProject((project, documents) =>
+        {
+            documents.SetYamlValue(documents.ConfigurationPath, ["executor", "type"], "docker");
+            documents.SetYamlValue(documents.ConfigurationPath, ["executor", "image"], "fixture:latest");
+            var snapshot = new CommandBuilder(TestExecutable).Create(project, documents,
+                new PlanRequest("ci", null), new Dictionary<string, string>(), dockerContext: "desktop-linux");
+            Assert.Equal("fixture:latest", snapshot.DockerImageReference);
+            Assert.DoesNotContain("--docker-context", snapshot.Arguments);
+            return Task.CompletedTask;
+        });
+    }
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

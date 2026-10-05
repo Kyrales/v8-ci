@@ -1,7 +1,8 @@
-﻿using System.IO;
+using System.IO;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using V8Ci.Gui.Configuration;
+using V8Ci.Gui.Execution;
 
 namespace V8Ci.Gui.Docker;
 
@@ -21,6 +22,32 @@ public sealed class ImageSettings
     public string Variable => Text("envVariable") ?? "CI_IMAGE";
     public string? Profile => Text("profile");
     public bool ApplyAfterPull => Read()["applyAfterPull"]?.GetValue<bool>() ?? false;
+    public void RecordAppliedImage(string? profile, DockerImage image)
+    {
+        var entries = Read()["appliedImages"] as JsonArray ?? new JsonArray();
+        var retained = new JsonArray(entries.Where(entry =>
+            !string.Equals(entry?["configuration"]?.GetValue<string>(), documents.ConfigurationPath, StringComparison.OrdinalIgnoreCase) ||
+            entry?["profile"]?.GetValue<string>() != profile).Select(entry => entry?.DeepClone()).ToArray());
+        retained.Add(new JsonObject { ["configuration"] = documents.ConfigurationPath, ["profile"] = profile,
+            ["reference"] = image.Reference, ["context"] = image.Context, ["endpoint"] = image.Endpoint, ["imageId"] = image.Id });
+        SetValue("appliedImages", retained);
+    }
+
+    internal static DockerExpectation? AppliedImage(DocumentSet documents, string? profile, string reference)
+    {
+        var file = documents.Documents.FirstOrDefault(document => document.Role == DocumentRole.DockerPreferences);
+        if (file is null || file.Draft.Length == 0) return null;
+        var settings = new ImageSettings(documents, file);
+        var entry = (settings.Read()["appliedImages"] as JsonArray)?.FirstOrDefault(entry =>
+            string.Equals(entry?["configuration"]?.GetValue<string>(), documents.ConfigurationPath, StringComparison.OrdinalIgnoreCase) &&
+            entry?["profile"]?.GetValue<string>() == profile && entry?["reference"]?.GetValue<string>() == reference);
+        if (entry is null) return null;
+        var context = entry["context"]?.GetValue<string>(); var endpoint = entry["endpoint"]?.GetValue<string>(); var id = entry["imageId"]?.GetValue<string>();
+        if (string.IsNullOrWhiteSpace(context) || string.IsNullOrWhiteSpace(endpoint) || id is null ||
+            !System.Text.RegularExpressions.Regex.IsMatch(id, @"\Asha256:[a-f0-9]{64}\z"))
+            throw new IOException("Исправьте сохранённую идентичность образа Docker.");
+        return new(context, endpoint, id);
+    }
     private string? Text(string key) => Read()[key]?.GetValue<string>();
     internal JsonObject Read()
     {
@@ -35,7 +62,7 @@ public sealed class ImageSettings
     internal void SetScriptArguments(IEnumerable<string> arguments)=>SetValue("script.arguments",new JsonArray(arguments.Select(value=>(JsonNode?)JsonValue.Create(value)).ToArray()));
     private void SetValue(string key, JsonNode? value)
     {
-        if (key is not ("dockerContext" or "imageReference" or "envVariable" or "profile" or "applyAfterPull" or "mode" or "buildMethod" or "contextInputs" or "dockerignorePath" or "registry" or "repository" or "tag" or "baseImage" or "onecVersion" or "edtVersion" or "runnerVersion" or "seed" or "noCache" or "pullBase" or "applyAfterBuild" or "dockerfilePath" or "contextPath" or "buildEnvPath" or "packages") && !key.StartsWith("distributions.", StringComparison.Ordinal) && !key.StartsWith("script.",StringComparison.Ordinal)) throw new ArgumentException("Неизвестное поле Docker.");
+        if (key is not ("appliedImages" or "dockerContext" or "imageReference" or "envVariable" or "profile" or "applyAfterPull" or "mode" or "buildMethod" or "contextInputs" or "dockerignorePath" or "registry" or "repository" or "tag" or "baseImage" or "onecVersion" or "edtVersion" or "runnerVersion" or "seed" or "noCache" or "pullBase" or "applyAfterBuild" or "dockerfilePath" or "contextPath" or "buildEnvPath" or "packages") && !key.StartsWith("distributions.", StringComparison.Ordinal) && !key.StartsWith("script.",StringComparison.Ordinal)) throw new ArgumentException("Неизвестное поле Docker.");
         var root = Read();
         var keys = key.Split('.');
         JsonNode? current = root;

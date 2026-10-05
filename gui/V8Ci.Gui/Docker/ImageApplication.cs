@@ -7,7 +7,7 @@ using V8Ci.Gui.Execution;
 
 namespace V8Ci.Gui.Docker;
 
-public sealed class ImageApplication(EnvironmentWorkspace environment, string? profile)
+public sealed class ImageApplication(EnvironmentWorkspace environment, string? profile, ImageSettings settings)
 {
     public void PrepareApply(DocumentSet documents, string variableName, DockerImage image)
     {
@@ -29,6 +29,7 @@ public sealed class ImageApplication(EnvironmentWorkspace environment, string? p
             throw new ArgumentException("Выберите проверенный образ Docker и имя переменной окружения.");
         if (SensitiveValuesCollector.IsSecretVariable(documents, environment, variableName) || SensitiveValuesCollector.ContainsSecret(documents, environment, image.Reference))
             throw new InvalidOperationException("Переменная образа занята защищённым значением. Выберите другую переменную или исправьте ссылку профиля.");
+        settings.RecordAppliedImage(selectedProfile, image);
         environment.Set(variableName, EnvValueKind.Value, image.Reference);
         if (previous != "${" + variableName + "}")
         {

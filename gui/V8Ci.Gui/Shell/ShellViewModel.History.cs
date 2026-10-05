@@ -64,7 +64,9 @@ public sealed partial class ShellViewModel
         if (!histories.TryGetValue(project.Id, out var history))
         {
             history = new(project, async () => new HistoryIndex(Operations,
-                runModels.Values.Select(model => HistoryMappings.Apply(model.HistoryMapping, model.ManagedHistoryRoots)).ToArray(),
+                runModels.Values.Select(model => HistoryMappings.Apply(model.HistoryMapping, model.ManagedHistoryRoots))
+                    .Concat(runModels.Values.SelectMany(model => configurationPaths.GetKnown(model.HistoryMapping.Project).Select(path =>
+                        new HistoryProjectMapping(model.HistoryMapping.Project, path, [Path.Combine(Path.GetDirectoryName(path)!, "build", "v8-ci")])))).ToArray(),
                 await runModels[project.Id].GetHistorySecretsAsync()), HistoryMappings);
             histories.Add(project.Id, history);
         }
@@ -82,8 +84,8 @@ public sealed partial class ShellViewModel
             var currentSecrets = await Run.GetHistorySecretsAsync();
             var secrets = entry.OperationId is not null ? Operations.ReadRunSensitiveValues(entry.Project, entry.RunId, entry.RunRoot)
                 .Concat(currentSecrets).Distinct(StringComparer.Ordinal).ToArray() : currentSecrets;
-            display = new(Documents, EnvironmentSettings, Run.ExecutablePath);
-            await display.ObserveHistoryAsync(entry, secrets, ct);
+            display = new(Documents, EnvironmentSettings, Run.ExecutablePath, operations: Operations);
+            await display.ObserveHistoryAsync(entry, secrets, ct, configurationPaths.GetKnown(entry.Project));
             historicalDisplay?.Dispose(); historicalDisplay = display; Changed(nameof(RunDisplay)); SelectedSection = 0;
             return true;
         }

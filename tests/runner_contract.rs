@@ -23,6 +23,21 @@ use v8_ci::runner::{
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/runner");
 
 #[test]
+fn successful_0112_test_allows_omitted_empty_execution_diagnostics() {
+    let bytes = br#"{"ok":true,"command":"test","duration_ms":20,"data":{"ok":true,"target":"all","mode":"compact","error_kind":null,"diagnostics":[],"retained_paths":null,"report":{"summary":{"total":17,"passed":17,"failed":0,"skipped":0,"errors":0}},"execution":{"status":"succeeded","metrics":{"total":17,"passed":17,"failed":0,"skipped":0,"errors":0},"payload":{"summary":{"total":17,"passed":17,"failed":0,"skipped":0,"errors":0},"suites":[],"extracted_errors":[]}}},"warnings":[],"steps":[]}"#;
+    assert_eq!(
+        classify(
+            RunnerCommand::TestYaxunit,
+            ProcessStatus::Exited(0),
+            bytes,
+            &identity("0.11.2")
+        )
+        .expect("actual 0.11.2 success omits empty execution diagnostics"),
+        CommandOutcome::Succeeded
+    );
+}
+
+#[test]
 fn exact_0112_version_and_launch_envelopes_are_strictly_classified() {
     let verified_identity = identity("0.11.2");
     for (command, fixture) in [
