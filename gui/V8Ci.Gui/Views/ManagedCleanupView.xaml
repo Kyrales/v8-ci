@@ -1,0 +1,19 @@
+<UserControl x:Class="V8Ci.Gui.Views.ManagedCleanupView"
+ xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+ xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Background="{DynamicResource BackgroundBrush}" Foreground="{DynamicResource TextBrush}" FontFamily="Segoe UI" FontSize="14">
+ <UserControl.Resources><ResourceDictionary><ResourceDictionary.MergedDictionaries><ResourceDictionary Source="/v8-ci_gui;component/Theme/ReportTables.xaml"/></ResourceDictionary.MergedDictionaries></ResourceDictionary></UserControl.Resources>
+ <Grid Margin="20"><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+  <StackPanel>
+   <TextBlock Text="Managed ресурсы" FontSize="24" FontWeight="SemiBold"/>
+   <TextBlock Text="{Binding Info.Request.RunId}" FontFamily="Consolas" Margin="0,12,0,4"/>
+   <TextBlock Text="{Binding Info.RunRoot}" TextWrapping="Wrap"/>
+   <TextBlock Text="{Binding Info.Request.Docker.Context}" Margin="0,10,0,4"/><TextBlock Text="{Binding Info.Request.Docker.Endpoint}" TextWrapping="Wrap"/>
+   <TextBlock Text="Сохранённый список ресурсов. CLI проверит владение и фактическое состояние перед очисткой." TextWrapping="Wrap" Margin="0,12,0,12" Foreground="{DynamicResource MutedBrush}"/>
+   <WrapPanel><Button Content="Очистить ресурсы" Click="Execute" IsEnabled="{Binding CanStart}" Margin="0,0,12,0"/><Button Content="Отменить" Click="Cancel" IsEnabled="{Binding IsBusy}"/></WrapPanel>
+   <TextBlock Text="{Binding Status}" Margin="0,12,0,8"/>
+   <TextBlock Text="{Binding Summary}"/>
+  </StackPanel>
+  <TabControl Grid.Row="1" Margin="0,14,0,0"><TabItem Header="Ресурсы"><DataGrid ItemsSource="{Binding Info.Resources}" AutoGenerateColumns="False" IsReadOnly="True" CanUserAddRows="False"><DataGrid.Columns><DataGridTextColumn Header="Тип" Binding="{Binding KindLabel}" Width="180"/><DataGridTextColumn Header="Путь" Binding="{Binding Path}" Width="*"/></DataGrid.Columns></DataGrid></TabItem><TabItem Header="Журнал"><ListBox ItemsSource="{Binding Log}" FontFamily="Consolas"/></TabItem></TabControl>
+  <TextBlock Grid.Row="2" Text="{Binding Error}" Foreground="{DynamicResource ErrorBrush}" TextWrapping="Wrap" Margin="0,12,0,0"/>
+ </Grid>
+</UserControl>

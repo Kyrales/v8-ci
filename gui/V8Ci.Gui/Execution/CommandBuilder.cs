@@ -16,7 +16,7 @@ public sealed class CommandBuilder(string executable)
         if (project != documents.Project) throw new ArgumentException("Настройки принадлежат другому проекту.");
         var policy = documents.HostPolicy?.EffectivePath ?? throw new InvalidOperationException("Политика хоста не выбрана.");
         var args = new List<string> { "--config", Path.GetFullPath(documents.ConfigurationPath), "--policy", Path.GetFullPath(policy) };
-        var jsonPreview = request is CleanRequest { DryRun: true };
+        var jsonPreview = request is CleanRequest;
         if (!jsonPreview) args.AddRange(["--gui-events", "--gui-control"]);
         void Option(string flag, string? value)
         {
@@ -72,7 +72,8 @@ public sealed class CommandBuilder(string executable)
                 if (clean.OlderThan <= TimeSpan.Zero) throw new ArgumentException("Срок хранения должен быть положительным.");
                 kind = OperationKind.Clean; args.Add("clean"); Option("--older-than", clean.OlderThan.TotalSeconds.ToString("0.#########", CultureInfo.InvariantCulture) + "s");
                 Option("--root-id", clean.RootId);
-                if (clean.DryRun) args.AddRange(["--dry-run", "--json"]);
+                if (clean.DryRun) args.Add("--dry-run");
+                args.Add("--json");
                 break;
             default: throw new ArgumentException("Неизвестная команда CLI.");
         }

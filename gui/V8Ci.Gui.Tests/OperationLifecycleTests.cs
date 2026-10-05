@@ -41,15 +41,18 @@ public sealed class OperationLifecycleTests
             var project = Snapshot(root, "first").Project;
             await File.WriteAllTextAsync(Path.Combine(project.RepositoryPath, "v8ci.yaml"), "version: 2\ninfobase: {type: file}\npipelines: {ci: [v8.prepare]}\n");
             var marker = Path.Combine(root, "owner-ready.json");
-            var start = new ProcessStartInfo(Path.Combine(AppContext.BaseDirectory, "TestProcess", "V8Ci.Gui.TestProcess.exe")) { UseShellExecute = false, CreateNoWindow = true };
+            var start = new ProcessStartInfo(Path.Combine(AppContext.BaseDirectory, "TestProcess", "V8Ci.Gui.TestProcess.exe"))
+                { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true, RedirectStandardOutput = true };
             foreach (var argument in new[] { "--owner-gui", Path.Combine(root, "operations"), project.RepositoryPath, marker }) start.ArgumentList.Add(argument);
             using var owner = Process.Start(start)!;
+            var ownerError = owner.StandardError.ReadToEndAsync(); var ownerOutput = owner.StandardOutput.ReadToEndAsync();
             Process? child = null;
             try
             {
                 var deadline = DateTime.UtcNow.AddSeconds(20);
                 while (!File.Exists(marker) && !owner.HasExited && DateTime.UtcNow < deadline) await Task.Delay(25);
-                Assert.True(File.Exists(marker), $"Owner fixture did not initialize; exited={owner.HasExited}");
+                Assert.True(File.Exists(marker), $"Owner fixture did not initialize; exited={owner.HasExited}" +
+                    (owner.HasExited ? "\n" + await ownerError + "\n" + await ownerOutput : ""));
                 using var payload = JsonDocument.Parse(await File.ReadAllTextAsync(marker));
                 var identity = payload.RootElement.GetProperty("identity").Deserialize<CliProcessIdentity>()!;
                 child = Process.GetProcessById(identity.ProcessId);
@@ -65,7 +68,7 @@ public sealed class OperationLifecycleTests
             }
             finally
             {
-                if (!owner.HasExited) { owner.Kill(); await owner.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10)); }
+                if (!owner.HasExited) { owner.Kill(entireProcessTree: child is null); await owner.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10)); }
                 if (child is not null) { if (!child.HasExited) { child.Kill(); await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10)); } child.Dispose(); }
             }
         });

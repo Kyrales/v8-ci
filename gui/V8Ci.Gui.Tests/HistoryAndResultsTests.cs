@@ -50,6 +50,15 @@ public sealed class HistoryAndResultsTests
                 { ManagedBindings = [binding with { CiProjectIdentity = "https://gitflic.ru/team/other" }] };
             var index = new HistoryIndex(mappings: [restored, otherMapping]);
             Assert.Single(await index.LoadAsync(project, CancellationToken.None)); Assert.Empty(await index.LoadAsync(other, CancellationToken.None));
+            using (var registry = new OperationRegistry(Path.Combine(root, "operations")))
+            {
+                var operation = new OperationSnapshot(Guid.NewGuid(), project, OperationKind.Run, Path.Combine(root, "cli.exe"), ["run", "ci"], project.RepositoryPath,
+                    new Dictionary<string, string>(), [], []);
+                registry.Reserve(operation); registry.AttachRun(operation.Id, runId, run); registry.Release(operation.Id, 0);
+                var recorded = Assert.Single(await new HistoryIndex(registry, [restored, otherMapping]).LoadAsync(project, CancellationToken.None));
+                Assert.Equal(binding, recorded.ManagedBinding);
+                Assert.Equal(operation.Id, recorded.OperationId);
+            }
             Assert.Empty(await new HistoryIndex(mappings: [restored, otherMapping with { ManagedBindings = [binding] }]).LoadAsync(project, CancellationToken.None));
             var original = await File.ReadAllTextAsync(identityPath);
             await File.WriteAllTextAsync(identityPath, original.Replace(contextHash, new string('0', 64), StringComparison.Ordinal));

@@ -211,11 +211,11 @@
 
 **Interfaces:** Produces `CleanPreview.Parse(string json) -> CleanPreview`; model Complete/Roots/Actions/Counters, CanDelete=false при incomplete/errors. Consumes C5 clean JSON и G7/G9 operation transport. Managed cleanup выбирает конкретный run_id/root_id и использует сохранённую Docker identity C3.
 
-- [ ] Написать `IncompletePreviewCannotDelete`, `ActiveAndRetainedSkipsAreNormal`, `ChangedSweepShowsActualOutcome`, `ManagedCleanupDoesNotPretendDryRun`: `Assert.False(incomplete.CanDelete); Assert.True(completeWithSkips.CanDelete); Assert.Equal(actualDeleted, displayedDeleted); Assert.DoesNotContain("--dry-run", cleanupArgs);`.
-- [ ] Выполнить `dotnet test gui/V8Ci.Gui.sln --filter CleanPreviewTests`; ожидается FAIL.
-- [ ] Реализовать dry-run preview со scope/root/path/size/counters и отдельную фактическую clean команду с recheck CLI. Ошибки обхода запрещают delete; pre-store errors видны в журнале. Managed cleanup показывает сохранённые ресурсы как информацию, не гарантированный preview, и повторно проверяет ownership/context на CLI стороне. GUI самостоятельно базы/контейнеры не удаляет.
-- [ ] Повторить тест; ожидается PASS, сравнить fixture и реальный temp run store C5.
-- [ ] Добавить файлы G14 и `git commit -m "feat(gui): preview history cleanup and managed resource removal"`.
+- [x] Написать `IncompletePreviewCannotDelete`, `ActiveAndRetainedSkipsAreNormal`, `ChangedSweepShowsActualOutcome`, `ManagedCleanupDoesNotPretendDryRun`: `Assert.False(incomplete.CanDelete); Assert.True(completeWithSkips.CanDelete); Assert.Equal(actualDeleted, displayedDeleted); Assert.DoesNotContain("--dry-run", cleanupArgs);`.
+- [x] Выполнить `dotnet test gui/V8Ci.Gui.sln --filter CleanPreviewTests`; ожидается FAIL.
+- [x] Реализовать dry-run preview со scope/root/path/size/counters и отдельную фактическую clean команду с recheck CLI. Ошибки обхода запрещают delete; pre-store errors видны в журнале. Managed cleanup показывает сохранённые ресурсы как информацию, не гарантированный preview, и повторно проверяет ownership/context на CLI стороне. GUI самостоятельно базы/контейнеры не удаляет.
+- [x] Повторить тест; ожидается PASS, сравнить fixture и реальный temp run store C5.
+- [x] Добавить файлы G14 и `git commit -m "feat(gui): preview history cleanup and managed resource removal"`.
 
 ### G15. Автономная поставка, UX и сквозная приёмка
 

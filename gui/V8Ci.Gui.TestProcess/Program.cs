@@ -6,6 +6,11 @@ using System.IO;
 Console.OutputEncoding = new UTF8Encoding(false);
 Console.InputEncoding = new UTF8Encoding(false);
 static void Event(string name, object? payload = null) => Console.WriteLine(JsonSerializer.Serialize(new { protocol = 1, @event = name, payload }));
+if (args.Contains("clean") && Environment.GetEnvironmentVariable("V8CI_TEST_CLEAN_REPORT") is { } cleanReport)
+{
+    Console.WriteLine(await File.ReadAllTextAsync(cleanReport));
+    return 0;
+}
 if (args.Length == 4 && args[0] == "--owner-gui")
 {
     var registry = new V8Ci.Gui.Execution.OperationRegistry(args[1]);
@@ -36,7 +41,9 @@ if (args.Length == 4 && args[0] == "--owner-gui")
             var window = new V8Ci.Gui.Shell.MainWindow(shell, new V8Ci.Gui.Projects.ProjectCatalog(Path.Combine(args[1], "projects.json")))
                 { ShowInTaskbar = false, ShowActivated = false, Left = -10000, Top = -10000, WindowStartupLocation = System.Windows.WindowStartupLocation.Manual };
             window.Show();
-            File.WriteAllText(args[3], JsonSerializer.Serialize(new { operationId = snapshot.Id, identity = child.Identity, runRoot }));
+            var markerTemporary = args[3] + ".tmp";
+            File.WriteAllText(markerTemporary, JsonSerializer.Serialize(new { operationId = snapshot.Id, identity = child.Identity, runRoot }));
+            File.Move(markerTemporary, args[3]);
             System.Windows.Threading.Dispatcher.Run();
             guiFinished.SetResult();
         }
