@@ -12,7 +12,7 @@ public sealed class DockerBuildField(string key, string label, string defaultVal
     public string Key => key;
     public string Label => label;
     public string Tooltip => tooltip;
-    public bool IsPath => key.StartsWith("distributions.", StringComparison.Ordinal) || key is "dockerfilePath" or "dockerignorePath" or "contextPath";
+    public bool IsPath => key.StartsWith("distributions.", StringComparison.Ordinal) || key is "dockerfilePath" or "dockerignorePath" or "contextPath" or "buildEnvPath" or "script.path" or "script.cwd" or "script.executable" or "script.repository";
     public string Value
     {
         get { JsonNode? node = settings.Read(); foreach (var part in key.Split('.')) node = node?[part]; var value = node?.GetValue<string>() ?? defaultValue; return safeValue(value) == value ? value : "[скрыто]"; }
@@ -28,11 +28,43 @@ public sealed class DockerBuildForm(ImageSettings settings, Func<bool> canEdit, 
     private DockerBuildField? contextPath;
     public DockerBuildField ContextPath => contextPath ??= Field("contextPath", "Каталог контекста", ".v8-ci/docker/context", "Для каждой сборки создаётся отдельный подкаталог. Исходные файлы сохраняются.");
     public IReadOnlyList<DockerBuildField> Identity => identity ??= [Field("registry", "Registry / namespace", "", "Например registry.gitflic.ru/project/rt-vt/onec-images"), Field("repository", "Repository", "", "Имя итогового CI-образа."), Field("tag", "Tag", "latest", "Тег образа, до 128 символов."), Field("baseImage", "Базовый Linux-образ", "ubuntu:22.04", "Шаблон: Ubuntu 22.04. Для другой базы выберите собственный Dockerfile." )];
-    public IReadOnlyList<DockerBuildField> Versions => versions ??= [Field("onecVersion", "Версия 1С", "8.5.1.1522", "Linux x64, ветка 8.5.1."), Field("edtVersion", "Версия EDT", "2026.1.2", "Offline Linux x64, ветка 2026.1."), Field("runnerVersion", "Версия v8-runner", "0.11.2", "Готовый Linux x64 binary, ветка 0.11."), Field("seed", "Seed: file / server", "file", "file — 1Cv8.1CD; server — готовый .dt."), Field("packages", "Дополнительные пакеты", "", "Через пробел: curl, git, postgresql-client, unzip.")];
+    public IReadOnlyList<DockerBuildField> Versions => versions ??= [Field("onecVersion", "Версия 1С", "8.5.1.1522", "Версия выбранного дистрибутива Linux x64, например 8.3.27.1859."), Field("edtVersion", "Версия EDT", "2026.1.2", "Offline Linux x64, ветка 2026.1."), Field("runnerVersion", "Версия v8-runner", "0.11.2", "Готовый Linux x64 binary, ветка 0.11."), Field("seed", "Seed: file / server", "file", "file — 1Cv8.1CD; server — готовый .dt."), Field("packages", "Дополнительные пакеты", "", "Через пробел: curl, git, postgresql-client, unzip.")];
     public IEnumerable<DockerBuildField> PrimaryVersions => Versions.Where(item => item.Key != "packages");
     public IEnumerable<DockerBuildField> Extras => Identity.Concat(Versions.Where(item => item.Key == "packages"));
     public IReadOnlyList<DockerBuildField> Inputs => inputs ??= [Field("distributions.platform", "Дистрибутив 1С", "", "Локальный .run или ZIP с Linux-установщиком .run для x64."), Field("distributions.edt", "Дистрибутив EDT", "", "Локальный offline .tar.gz для Linux x64."), Field("distributions.runner", "v8-runner для Linux", "", "Готовый binary v8-runner."), Field("distributions.seed", "Seed-база", "", "1Cv8.1CD или .dt; каталог базы не копируется целиком.")];
     public IReadOnlyList<DockerBuildField> RecipePaths => recipePaths ??= [Field("dockerfilePath", "Dockerfile", ".v8-ci/docker/Dockerfile", "Явно выбранный Dockerfile, в том числе из другого репозитория."), Field("dockerignorePath", ".dockerignore", "", "Необязательно; правило применяется к подготовленному списку файлов.")];
+    private IReadOnlyList<DockerBuildField>? scriptFields;
+    public IReadOnlyList<DockerBuildField> ScriptFields => scriptFields ??=
+        [Field("script.repository","Каталог onec-images","","Поддерживаемая версия: " + OnecImagesRecipe.SupportedRevision),
+         Field("script.projectName","Имя проекта для сборки","","Буквы, цифры, точка, дефис и подчёркивание."),
+         Field("script.runnerRevision","Revision v8-runner","develop","Git revision для сборки Linux runner."),
+         Field("script.runnerRepository","Репозиторий v8-runner","https://github.com/Kyrales/v8-runner-rust.git","HTTPS URL без учётных данных."),
+         Field("script.path","Внешний скрипт","","Выбранный скрипт выполняется только после просмотра и подтверждения доверия."),
+         Field("buildEnvPath","Файл параметров сборки","","Разбирается как данные; исходный файл не передаётся в source/eval."),
+         Field("script.executable","Исполняемый файл","","По умолчанию PowerShell 7. Для произвольного скрипта можно выбрать Bash или другой интерпретатор."),
+         Field("script.cwd","Рабочий каталог","","Необязательно: по умолчанию каталог скрипта.")];
+    public IEnumerable<DockerBuildField> ControlledScriptFields => ScriptFields.Take(4);
+    public IEnumerable<DockerBuildField> LegacyScriptFields => ScriptFields.Skip(4);
+    public IEnumerable<DockerBuildField> ScriptVersions => Versions.Where(item=>item.Key is "onecVersion" or "edtVersion" or "seed");
+    public IEnumerable<DockerBuildField> ScriptSeed => Inputs.Where(item=>item.Key=="distributions.seed");
+    private ObservableCollection<DockerScriptArgumentRow>? scriptArguments;
+    public ObservableCollection<DockerScriptArgumentRow> ScriptArguments
+    {
+        get
+        {
+            if(scriptArguments is not null)return scriptArguments;
+            scriptArguments=[];
+            if(settings.Read()["script"]?["arguments"] is JsonArray arguments)
+            {
+                if(arguments.Count>256)throw new InvalidOperationException("Слишком много аргументов скрипта.");
+                foreach(var argument in arguments)scriptArguments.Add(new(argument?.GetValue<string>()??"",canEdit,safeValue,SaveScriptArguments));
+            }
+            return scriptArguments;
+        }
+    }
+    public void AddScriptArgument(){if(!canEdit() || ScriptArguments.Count>=256)return;ScriptArguments.Add(new("",canEdit,safeValue,SaveScriptArguments));SaveScriptArguments();}
+    public void RemoveScriptArgument(DockerScriptArgumentRow row){if(!canEdit())return;ScriptArguments.Remove(row);SaveScriptArguments();}
+    private void SaveScriptArguments(){settings.SetScriptArguments(ScriptArguments.Select(row=>row.ReadForOperation()));changed();}
     public ObservableCollection<DockerContextInputRow> CustomInputs
     {
         get
@@ -55,9 +87,11 @@ public sealed class DockerBuildForm(ImageSettings settings, Func<bool> canEdit, 
     public void RemoveContextFile(DockerContextInputRow row) { if (!canEdit()) return; CustomInputs.Remove(row); SaveInputs(); }
     private void SaveInputs() { settings.SetContextInputs(CustomInputs.Select(row => row.Node)); changed(); }
     public bool NoCache { get => Bool("noCache"); set => SetBool("noCache", value); }
+    public bool RebuildOnecPlatform { get => Bool("script.rebuildPlatform"); set => SetBool("script.rebuildPlatform", value); }
+    public bool RebuildEdt { get => Bool("script.rebuildEdt"); set => SetBool("script.rebuildEdt", value); }
     public bool PullBase { get => Bool("pullBase"); set => SetBool("pullBase", value); }
     public bool ApplyAfterBuild { get => Bool("applyAfterBuild"); set => SetBool("applyAfterBuild", value); }
-    private bool Bool(string key) => settings.Read()[key]?.GetValue<bool>() ?? false;
+    private bool Bool(string key) { JsonNode? node=settings.Read(); foreach(var part in key.Split('.')) node=node?[part]; return node?.GetValue<bool>() ?? false; }
     private void SetBool(string key, bool value, [CallerMemberName] string? property = null) { if (!canEdit()) return; settings.Set(key, value); PropertyChanged?.Invoke(this, new(property)); changed(); }
     public DockerBuildSettings Snapshot(string context, string method = "generated")
     {
@@ -67,8 +101,21 @@ public sealed class DockerBuildForm(ImageSettings settings, Func<bool> canEdit, 
             OnecVersion = Value("onecVersion"), EdtVersion = Value("edtVersion"), RunnerVersion = Value("runnerVersion"), SeedMode = Value("seed"),
             Packages = Value("packages").Split(' ', StringSplitOptions.RemoveEmptyEntries), PlatformDistribution = Value("distributions.platform"),
             EdtDistribution = Value("distributions.edt"), RunnerDistribution = Value("distributions.runner"), SeedPath = Value("distributions.seed"),
-            Context = context, NoCache = NoCache, PullBase = PullBase, ApplyAfterBuild = ApplyAfterBuild };
+            Context = context, NoCache = NoCache, RebuildOnecPlatform = RebuildOnecPlatform, RebuildEdt = RebuildEdt, PullBase = PullBase, ApplyAfterBuild = ApplyAfterBuild,
+            OnecImagesDirectory = ScriptFields.Single(field=>field.Key=="script.repository").Value, ProjectName = ScriptFields.Single(field=>field.Key=="script.projectName").Value,
+            RunnerRevision = ScriptFields.Single(field=>field.Key=="script.runnerRevision").Value, RunnerRepository = ScriptFields.Single(field=>field.Key=="script.runnerRepository").Value,
+            ScriptPath = ScriptFields.Single(field=>field.Key=="script.path").Value, BuildEnvironmentPath = ScriptFields.Single(field=>field.Key=="buildEnvPath").Value,
+            ScriptExecutable = ScriptFields.Single(field=>field.Key=="script.executable").Value, ScriptWorkingDirectory = ScriptFields.Single(field=>field.Key=="script.cwd").Value,
+            ScriptArguments=ScriptArguments.Select(row=>row.ReadForOperation()).ToArray() };
     }
+    public event PropertyChangedEventHandler? PropertyChanged;
+}
+
+public sealed class DockerScriptArgumentRow(string initial,Func<bool> canEdit,Func<string,string> safeValue,Action changed):INotifyPropertyChanged
+{
+    private string value=initial;
+    internal string ReadForOperation()=>safeValue(value)==value ? value : throw new InvalidOperationException("Уберите закрытое значение из аргументов скрипта.");
+    public string Value {get=>safeValue(value)==value ? value : "[скрыто]";set {if(!canEdit() || value.Contains('\0') || safeValue(value)!=value)return;this.value=value;PropertyChanged?.Invoke(this,new(nameof(Value)));changed();}}
     public event PropertyChangedEventHandler? PropertyChanged;
 }
 

@@ -4,10 +4,14 @@ using V8Ci.Gui.Projects;
 
 namespace V8Ci.Gui.Docker;
 
-public sealed record DockerBuildRequest(string Reference, string ContextDirectory, string DockerfilePath, bool NoCache = false, bool PullBase = false)
+public sealed record DockerBuildRequest(string Reference, string ContextDirectory, string DockerfilePath, bool NoCache = false, bool PullBase = false, ScriptBuildLaunch? Adapter = null,
+    IReadOnlyDictionary<string, string>? BuildArguments = null)
 {
+    public void Validate() => ScriptAdapter.ValidateControlledBuildArguments(BuildArguments);
+    internal DockerBuildRequest Freeze() => this with { BuildArguments = BuildArguments is null ? null : new System.Collections.ObjectModel.ReadOnlyDictionary<string,string>(BuildArguments.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal)) };
     internal async Task<IReadOnlyDictionary<string, string?>> FreezeFilesAsync(CancellationToken ct)
     {
+        Validate();
         var root = ProjectCatalog.FinalPath(Path.GetFullPath(ContextDirectory));
         if (!Directory.Exists(root) || !root.Equals(Path.GetFullPath(ContextDirectory), StringComparison.OrdinalIgnoreCase))
             throw new IOException("Контекст сборки изменился.");
@@ -34,6 +38,15 @@ public sealed record DockerBuildRequest(string Reference, string ContextDirector
         }
         var dockerfile = Path.GetFullPath(DockerfilePath);
         if (!files.ContainsKey(dockerfile)) throw new IOException("Dockerfile должен находиться в подготовленном контексте.");
+        if (Adapter is not null)
+        {
+            var path = Path.GetFullPath(Adapter.ScriptPath);
+            for (var current = path; current is not null; current = Path.GetDirectoryName(current))
+                if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0) throw new IOException("Путь адаптера содержит ссылку.");
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, FileOptions.Asynchronous);
+            if (stream.Length > 1024 * 1024 || !ProjectCatalog.FinalPath(path).Equals(path, StringComparison.OrdinalIgnoreCase)) throw new IOException("Файл адаптера изменился.");
+            files[path] = Convert.ToHexString(await SHA256.HashDataAsync(stream, ct));
+        }
         return files;
     }
 }

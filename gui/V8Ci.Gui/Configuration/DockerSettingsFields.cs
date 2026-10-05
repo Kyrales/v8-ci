@@ -8,12 +8,13 @@ namespace V8Ci.Gui.Configuration;
 internal static class DockerSettingsFields
 {
     internal static bool IsPath(string path) => path is "dockerfilePath" or "dockerignorePath" or "buildEnvPath" or "contextPath" or
-        "script.path" or "script.cwd" || path.StartsWith("distributions.", StringComparison.Ordinal) || Regex.IsMatch(path, @"\AcontextInputs\.[0-9]+\.source\z");
+        "script.path" or "script.cwd" or "script.repository" or "script.executable" || path.StartsWith("distributions.", StringComparison.Ordinal) || Regex.IsMatch(path, @"\AcontextInputs\.[0-9]+\.source\z");
+    internal static bool IsExecutableAlias(string text) => text is "pwsh" or "pwsh.exe" or "bash" or "bash.exe";
     internal static bool IsRecipe(string path) => path is "dockerfilePath" or "dockerignorePath" or "buildEnvPath" or "script.path";
     internal static bool Known(string path, JsonNode? value)
     {
         if (path == "version") return value is JsonValue version && version.TryGetValue<int>(out var number) && number == 1;
-        if (path is "noCache" or "pullBase" or "applyAfterPull" or "applyAfterBuild") return value is JsonValue boolean && boolean.TryGetValue<bool>(out _);
+        if (path is "noCache" or "pullBase" or "applyAfterPull" or "applyAfterBuild" or "script.rebuildPlatform" or "script.rebuildEdt") return value is JsonValue boolean && boolean.TryGetValue<bool>(out _);
         if (path == "packages") return value is JsonValue packages && packages.TryGetValue<string>(out var packageText) && packageText.Split(' ', StringSplitOptions.RemoveEmptyEntries).All(package => package is "curl" or "git" or "postgresql-client" or "unzip");
         if (path == "profile" && value is null) return true;
         if (value is not JsonValue scalar || !scalar.TryGetValue<string>(out var text)) return false;
@@ -23,13 +24,16 @@ internal static class DockerSettingsFields
         if (path == "envVariable") return Security.EnvDocument.ValidName(text);
         if (path == "profile") return text.Length is > 0 and <= 256 && !text.Any(char.IsControl);
         if (path == "seed") return text is "file" or "server";
+        if (path == "script.adapter") return text is "controlled" or "legacy" or "custom";
+        if (path == "script.projectName") return Regex.IsMatch(text,@"\A[A-Za-z0-9][A-Za-z0-9._-]*\z");
+        if (path == "script.runnerRevision") return Regex.IsMatch(text,@"\A[A-Za-z0-9][A-Za-z0-9._/-]*\z") && !text.Contains("..",StringComparison.Ordinal);
+        if (path == "script.runnerRepository") return Uri.TryCreate(text,UriKind.Absolute,out var repository) && repository.Scheme=="https" && repository.UserInfo.Length==0 && repository.Query.Length==0 && repository.Fragment.Length==0;
         if (path is "onecVersion" or "edtVersion") return Regex.IsMatch(text, @"\A[0-9]+(?:\.[0-9]+)*\z", RegexOptions.CultureInvariant);
         if (path is "registry" or "repository" or "tag" or "baseImage" or "imageReference" or "runnerVersion" or "dockerContext" || path.StartsWith("packages.", StringComparison.Ordinal))
         {
             var literal = Regex.Replace(text, @"\$\{[A-Za-z_][A-Za-z0-9_]*\}", "variable", RegexOptions.CultureInvariant);
             return Regex.IsMatch(literal, @"\A[a-zA-Z0-9][a-zA-Z0-9._/:@+-]*\z", RegexOptions.CultureInvariant) && !literal.Contains("://", StringComparison.Ordinal);
         }
-        if (path == "script.executable") return text is "pwsh" or "pwsh.exe" or "bash" or "bash.exe";
         return false;
     }
     internal static string? ImageReference(JsonNode? settings)

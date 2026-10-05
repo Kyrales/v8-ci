@@ -14,7 +14,7 @@ public sealed partial class ShellViewModel
         var projectId = Documents.Project.Id; var settings = await ImageSettings.LoadAsync(Documents, ct);
         if (!dockerModels.TryGetValue(projectId, out var model))
         {
-            model = new(Documents, EnvironmentSettings, settings, Operations); dockerModels[projectId] = model;
+            model = new(Documents, EnvironmentSettings, settings, Operations,buildEnvironmentRoot:environmentRoot is null ? null : System.IO.Path.Combine(environmentRoot,"build-environments")); dockerModels[projectId] = model;
             model.PropertyChanged += DockerStateChanged;
             model.ResolveBeforeOperation = async token =>
             {

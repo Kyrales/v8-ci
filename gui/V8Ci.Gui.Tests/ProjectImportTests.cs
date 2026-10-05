@@ -14,6 +14,34 @@ namespace V8Ci.Gui.Tests;
 public sealed class ProjectImportTests
 {
     [Fact]
+    public async Task BuildParametersCopyRebasesSeedAndClearsSecretsAndOutputImageName()
+    {
+        await WithProjects(async(source,target,current)=>
+        {
+            var stateRoot=Path.Combine(Path.GetDirectoryName(source)!,"gui-state");
+            var buildRoot=Path.Combine(stateRoot,"build-environments");
+            var sourceDocuments=await DocumentSet.LoadAsync(ProjectCatalog.Resolve(source),CancellationToken.None);
+            var sourceParameters=await EnvironmentWorkspace.LoadAsync(sourceDocuments,buildRoot,CancellationToken.None);
+            sourceParameters.Set("ONEC_VERSION",EnvValueKind.Value,"8.5.1.1522");
+            sourceParameters.Set("BASE_IB_PATH",EnvValueKind.Value,Path.Combine(source,"seed","base.dt"));
+            sourceParameters.Set("CI_PROJECT_NAME",EnvValueKind.Value,"old_project");
+            sourceParameters.Set("CI_IMAGE_NAME",EnvValueKind.Value,"source-ci");
+            sourceParameters.Set("ServerPassword1C",EnvValueKind.SecretReference,"copy-private-canary");
+            sourceParameters.Set("UNCLASSIFIED",EnvValueKind.Value,"another-private-canary");
+            Assert.True((await new SaveCoordinator(Path.Combine(stateRoot,"backups")).SaveAsync(sourceDocuments,new HashSet<string>(),CancellationToken.None)).Success);
+            var sourceBytes=await File.ReadAllBytesAsync(sourceParameters.ProtectedPath);
+            var draft=await new ProjectImport(stateRoot,buildEnvironmentRoot:buildRoot).PrepareAsync(source,target,current,CancellationToken.None);
+            var targetParameters=await EnvironmentWorkspace.LoadAsync(draft.Documents,buildRoot,CancellationToken.None);
+            Assert.Equal("8.5.1.1522",targetParameters.ReadValue("ONEC_VERSION"));
+            Assert.Equal(Path.Combine(target.RepositoryPath,"seed","base.dt"),targetParameters.ReadValue("BASE_IB_PATH"));
+            Assert.Equal("target",targetParameters.ReadValue("CI_PROJECT_NAME"));
+            Assert.Null(targetParameters.ReadValue("CI_IMAGE_NAME"));Assert.Null(targetParameters.ReadValue("ServerPassword1C"));Assert.Null(targetParameters.ReadValue("UNCLASSIFIED"));
+            Assert.Contains("ServerPassword1C",draft.RequiredVariables);Assert.Contains("CI_IMAGE_NAME",draft.RequiredVariables);
+            Assert.DoesNotContain("canary",string.Join("\n",draft.Documents.Documents.Select(file=>file.Draft)));
+            Assert.Equal(sourceBytes,await File.ReadAllBytesAsync(sourceParameters.ProtectedPath));
+        });
+    }
+    [Fact]
     public async Task ImportRebasesInternalAbsoluteAndRelativePaths()
     {
         await WithProjects(async (source, target, current) =>
@@ -593,6 +621,32 @@ public sealed class ProjectImportTests
             Assert.False(draft.Documents.ImportGuard.IsBlocked);
             Assert.False(File.Exists(destination));
             Assert.Equal(json, await File.ReadAllTextAsync(settings));
+        });
+    }
+
+    [Theory]
+    [InlineData("pwsh")]
+    [InlineData("tools/interpreter.exe")]
+    public async Task CustomScriptExecutableAliasIsPreservedAndLocalPathIsRebased(string executable)
+    {
+        await WithProjects(async (source, target, current) =>
+        {
+            var settings = Path.Combine(source, ".v8-ci", "gui", "docker.json");
+            Directory.CreateDirectory(Path.GetDirectoryName(settings)!);
+            var originalExecutable = executable == "pwsh" ? executable : Path.Combine(source, executable);
+            await File.WriteAllTextAsync(settings, System.Text.Json.JsonSerializer.Serialize(new
+            {
+                version = 1, mode = "script", script = new { adapter = "custom", executable = originalExecutable }
+            }));
+            var draft = await new ProjectImport(Path.Combine(Path.GetDirectoryName(target.RepositoryPath)!, "state"))
+                .PrepareAsync(source, target, current, CancellationToken.None);
+            Assert.Empty(draft.UnresolvedPaths);
+            var destination = Path.Combine(target.RepositoryPath, ".v8-ci", "gui", "docker.json");
+            var form = new ConfigurationForm(draft.Documents, destination, "docker-settings");
+            var copied = form.ReadValue(["script", "executable"])!.GetValue<string>();
+            if (executable == "pwsh") Assert.Equal(executable, copied);
+            else Assert.Equal(Path.GetFullPath(executable, target.RepositoryPath), Path.GetFullPath(copied, target.RepositoryPath));
+            Assert.Contains(originalExecutable.Replace("\\", "\\\\"), await File.ReadAllTextAsync(settings));
         });
     }
 

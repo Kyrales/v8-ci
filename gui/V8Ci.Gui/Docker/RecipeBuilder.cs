@@ -21,10 +21,10 @@ public sealed class RecipeBuilder
     {
         var reference = Reference(settings);
         if (settings.BaseImage != "ubuntu:22.04" ||
-            !Regex.IsMatch(settings.OnecVersion, @"\A8\.5\.1\.[0-9]+\z") ||
+            !Regex.IsMatch(settings.OnecVersion, @"\A8\.[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}\z") ||
             !Regex.IsMatch(settings.EdtVersion, @"\A2026\.1\.[0-9]+\z") ||
             !Regex.IsMatch(settings.RunnerVersion, @"\A0\.11\.[0-9]+\z") || settings.SeedMode is not ("file" or "server"))
-            throw new InvalidOperationException("Шаблон поддерживает Linux x64: Ubuntu 22.04, 1С 8.5.1, EDT 2026.1 и v8-runner 0.11. Для другого сочетания выберите собственный Dockerfile.");
+            throw new InvalidOperationException("Для шаблона нужны Ubuntu 22.04, версия платформы 1С в формате 8.x.x.x, EDT 2026.1 и v8-runner 0.11 для Linux x64. Для другого сочетания выберите собственный Dockerfile.");
         var extra = new HashSet<string>(["curl", "git", "postgresql-client", "unzip"], StringComparer.Ordinal);
         if (settings.Packages.Count > 16 || settings.Packages.Any(package => !extra.Contains(package)))
             throw new InvalidOperationException("Выберите пакеты из поддерживаемого списка.");
@@ -34,7 +34,8 @@ public sealed class RecipeBuilder
         var packages = "locales ca-certificates " + gtk + " " + glib + " " + webkit + " libfontconfig1 libodbc2 libgsf-1-114 libsm6 libglu1-mesa libxtst6 dbus-x11 iproute2 xvfb xkb-data scrot";
         if (settings.Packages.Count != 0) packages += " " + string.Join(' ', settings.Packages.Distinct(StringComparer.Ordinal));
         var replacements = new Dictionary<string, string> { ["BASE_IMAGE"] = settings.BaseImage, ["PACKAGES"] = packages,
-            ["ONEC_VERSION"] = settings.OnecVersion, ["EDT_VERSION"] = settings.EdtVersion, ["RUNNER_VERSION"] = settings.RunnerVersion,
+            ["ONEC_VERSION"] = settings.OnecVersion, ["ONEC_BRANCH"] = string.Join('.', settings.OnecVersion.Split('.').Take(3)),
+            ["EDT_VERSION"] = settings.EdtVersion, ["RUNNER_VERSION"] = settings.RunnerVersion,
             ["SEED_FILE"] = settings.SeedMode == "server" ? "base.dt" : "1Cv8.1CD" };
         string Template(string name)
         {
@@ -47,6 +48,7 @@ public sealed class RecipeBuilder
         return new Dictionary<string, string> {
             [".v8-ci/docker/Dockerfile"] = Template("Dockerfile"), [".v8-ci/docker/.dockerignore"] = Template("dockerignore"),
             [".v8-ci/docker/scripts/install.sh"] = Template("install.sh"), [".v8-ci/docker/scripts/entrypoint.sh"] = Template("entrypoint.sh"),
+            [".v8-ci/docker/scripts/prune-edt-natives.sh"] = Template("prune-edt-natives.sh"),
             [".v8-ci/docker/build.env"] = $"CI_IMAGE={reference}\nONEC_VERSION={settings.OnecVersion}\nEDT_VERSION={settings.EdtVersion}\nV8_RUNNER_VERSION={settings.RunnerVersion}\nSEED_MODE={settings.SeedMode}\nPUSH_IMAGE=false\nDOCKER_SYSTEM_PRUNE=false\n" };
     }
     public async Task PrepareDraftsAsync(DocumentSet documents, DockerBuildSettings settings, CancellationToken ct)

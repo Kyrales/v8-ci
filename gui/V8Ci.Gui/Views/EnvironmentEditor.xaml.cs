@@ -17,6 +17,12 @@ public partial class EnvironmentEditor : Window
     public EnvironmentEditor(EnvironmentEditorViewModel model, Func<Task<bool>> save)
     {
         Model = model; this.save = save; rebuilding = true; InitializeComponent();
+        if(!model.IncludeProjectBindings)
+        {
+            Title=EditorTitle.Text="Параметры сборки";
+            ProfileChoice.Visibility=Visibility.Collapsed;SourceChoice.Visibility=Visibility.Collapsed;
+            ((FrameworkElement)CredentialsPanel.Parent).Visibility=Visibility.Collapsed;
+        }
         RepositoryLabel.Text = model.Documents.Project.RepositoryPath; RepositoryLabel.ToolTip = RepositoryLabel.Text;
         Closed += (_, _) => { revealed = null; RowsPanel.Children.Clear(); };
         Closing += (_, args) => { if (busy) args.Cancel = true; };
@@ -68,24 +74,31 @@ public partial class EnvironmentEditor : Window
         Grid.SetColumn(kind, 1); grid.Children.Add(kind);
         var original = Model.ReadValue(row.Name) ?? "";
         TextBlock? revealedLabel = null;
-        var value = new PasswordBox { Password = original, Tag = "value:" + row.Name, Padding = new Thickness(10, 8, 10, 8) };
+        var plainBuildValue=!Model.IncludeProjectBindings && row.Kind!=EnvValueKind.SecretReference &&
+            !DockerViewModel.IsBuildCredential(row.Name) && Docker.ScriptAdapter.IsKnownLegacyParameter(row.Name);
+        var passwordValue = new PasswordBox { Password = original, Tag = "value:" + row.Name, Padding = new Thickness(10, 8, 10, 8) };
+        var textValue = new TextBox { Text = original, Tag = "value:" + row.Name, Padding = new Thickness(10, 8, 10, 8) };
+        FrameworkElement value = plainBuildValue ? textValue : passwordValue;
+        string InputValue()=>plainBuildValue ? textValue.Text : passwordValue.Password;
         value.SetResourceReference(ForegroundProperty, "TextBrush"); value.SetResourceReference(BackgroundProperty, "RaisedBrush"); value.SetResourceReference(BorderBrushProperty, "BorderBrush");
         System.Windows.Automation.AutomationProperties.SetName(value, "Значение " + row.Name);
         Grid.SetColumn(value, 2); grid.Children.Add(value);
-        value.PasswordChanged += (_, _) => Apply(() =>
+        void ValueChanged()=>Apply(() =>
         {
             var state = kind.SelectedValue is EnvValueKind selected && selected is EnvValueKind.Value or EnvValueKind.SecretReference ? selected :
-                Model.Workspace.Source == EnvironmentSource.Protected ? EnvValueKind.SecretReference : EnvValueKind.Value;
-            Model.Set(row.Name, state, value.Password);
-            if (revealedLabel is not null) revealedLabel.Text = value.Password;
+                Model.Workspace.Source == EnvironmentSource.Protected && !plainBuildValue ? EnvValueKind.SecretReference : EnvValueKind.Value;
+            Model.Set(row.Name, state, InputValue());
+            if (revealedLabel is not null) revealedLabel.Text = InputValue();
             rebuilding = true; kind.SelectedValue = state; rebuilding = false;
         }, false);
+        if(plainBuildValue)textValue.TextChanged+=(_,_)=>ValueChanged();else passwordValue.PasswordChanged+=(_,_)=>ValueChanged();
         kind.SelectionChanged += (_, _) =>
         {
             if (rebuilding || kind.SelectedValue is not EnvValueKind selected) return;
-            Apply(() => Model.Set(row.Name, selected, selected is EnvValueKind.Unset ? null : selected == EnvValueKind.Empty ? "" : value.Password), true);
+            Apply(() => Model.Set(row.Name, selected, selected is EnvValueKind.Unset ? null : selected == EnvValueKind.Empty ? "" : InputValue()), true);
         };
         var reveal = new Button { Content = revealed == row.Name ? "Скрыть" : "Показать", Margin = new Thickness(8, 0, 0, 0), Tag = "reveal:" + row.Name };
+        if(plainBuildValue)reveal.Visibility=Visibility.Collapsed;
         System.Windows.Automation.AutomationProperties.SetName(reveal, "Показать или скрыть " + row.Name);
         reveal.Click += (_, _) => { revealed = revealed == row.Name ? null : row.Name; Rebuild(); };
         Grid.SetColumn(reveal, 3); grid.Children.Add(reveal);

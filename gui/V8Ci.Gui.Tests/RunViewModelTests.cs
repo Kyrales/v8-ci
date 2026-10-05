@@ -702,6 +702,7 @@ public sealed class RunViewModelTests
     [InlineData("ready")]
     [InlineData("generated")]
     [InlineData("dockerfile")]
+    [InlineData("script")]
     public async Task DockerContextIsSharedWithRunAndBothViewsUseOneModel(string mode)
     {
         var custom = mode != "ready";
@@ -723,13 +724,14 @@ public sealed class RunViewModelTests
                 if (custom)
                 {
                     shell.DockerSettings.Mode = mode;
+                    Assert.Equal(mode, shell.DockerSettings.Mode);
                     shell.DockerSettings.Build.Identity.Single(field => field.Key == "registry").Value = "registry.gitflic.ru/project/rt-vt/onec-images";
                     shell.DockerSettings.Build.Identity.Single(field => field.Key == "repository").Value = "otus-jenkinsexample-edt-ci";
                     shell.DockerSettings.Build.Identity.Single(field => field.Key == "tag").Value = "8.5.1.1522_2026.1.2_dt";
                     shell.DockerSettings.Build.Versions.Single(field => field.Key == "seed").Value = "server";
                     foreach (var field in shell.DockerSettings.Build.Inputs) field.Value = Path.Combine(root, "distributions", field.Key switch { "distributions.platform" => "setup.run", "distributions.edt" => "edt-2026.1.2.tar.gz", "distributions.runner" => "v8-runner", _ => "base.dt" });
                     if (mode == "generated") await shell.DockerSettings.GenerateAsync(CancellationToken.None);
-                    else
+                    else if (mode == "dockerfile")
                     {
                         var selectedRecipe = Path.Combine(root, "Dockerfile.external"); await File.WriteAllTextAsync(selectedRecipe, "FROM fixture\n");
                         var input = Path.Combine(root, "runtime.conf"); await File.WriteAllTextAsync(input, "fixture setting");
@@ -737,7 +739,7 @@ public sealed class RunViewModelTests
                         await shell.DockerSettings.LoadExistingRecipeAsync(CancellationToken.None);
                     }
                     Assert.Null(shell.DockerSettings.Error);
-                    Assert.Contains(mode == "generated" ? "FROM ubuntu:22.04" : "FROM fixture", shell.DockerSettings.DockerfilePreview);
+                    if (mode != "script") Assert.Contains(mode == "generated" ? "FROM ubuntu:22.04" : "FROM fixture", shell.DockerSettings.DockerfilePreview);
                     Assert.Contains("registry.gitflic.ru/project/rt-vt/onec-images/otus-jenkinsexample-edt-ci", shell.DockerSettings.BuildReference);
                 }
                 Assert.True(shell.Documents!.IsDirty);
@@ -765,7 +767,7 @@ public sealed class RunViewModelTests
                                 content.Measure(size); content.Arrange(new Rect(new Point(), size)); content.UpdateLayout();
                                 var bitmap = new RenderTargetBitmap((int)size.Width, (int)size.Height, 96, 96, PixelFormats.Pbgra32); bitmap.Render(content);
                                 var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(bitmap));
-                                using var stream = File.Create(Path.Combine(output, $"{(mode == "dockerfile" ? "g12-docker-existing" : custom ? "g12-docker-build" : "g11-docker")}-{size.Width}.png")); encoder.Save(stream);
+                                using var stream = File.Create(Path.Combine(output, $"{(mode == "script" ? "g13-docker-script" : mode == "dockerfile" ? "g12-docker-existing" : custom ? "g12-docker-build" : "g11-docker")}-{size.Width}.png")); encoder.Save(stream);
                             }
                         }
                         shell.SelectedSection = 0; window.Dispatcher.Invoke(() => { }, DispatcherPriority.ContextIdle); window.UpdateLayout();

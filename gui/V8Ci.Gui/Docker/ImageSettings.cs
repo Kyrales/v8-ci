@@ -32,9 +32,10 @@ public sealed class ImageSettings
     public void Set(string key, string? value) => SetValue(key, value is null ? null : JsonValue.Create(value));
     public void Set(string key, bool value) => SetValue(key, JsonValue.Create(value));
     internal void SetContextInputs(IEnumerable<JsonObject> inputs) => SetValue("contextInputs", new JsonArray(inputs.Select(node => (JsonNode?)node.DeepClone()).ToArray()));
+    internal void SetScriptArguments(IEnumerable<string> arguments)=>SetValue("script.arguments",new JsonArray(arguments.Select(value=>(JsonNode?)JsonValue.Create(value)).ToArray()));
     private void SetValue(string key, JsonNode? value)
     {
-        if (key is not ("dockerContext" or "imageReference" or "envVariable" or "profile" or "applyAfterPull" or "mode" or "buildMethod" or "contextInputs" or "dockerignorePath" or "registry" or "repository" or "tag" or "baseImage" or "onecVersion" or "edtVersion" or "runnerVersion" or "seed" or "noCache" or "pullBase" or "applyAfterBuild" or "dockerfilePath" or "contextPath" or "packages") && !key.StartsWith("distributions.", StringComparison.Ordinal)) throw new ArgumentException("Неизвестное поле Docker.");
+        if (key is not ("dockerContext" or "imageReference" or "envVariable" or "profile" or "applyAfterPull" or "mode" or "buildMethod" or "contextInputs" or "dockerignorePath" or "registry" or "repository" or "tag" or "baseImage" or "onecVersion" or "edtVersion" or "runnerVersion" or "seed" or "noCache" or "pullBase" or "applyAfterBuild" or "dockerfilePath" or "contextPath" or "buildEnvPath" or "packages") && !key.StartsWith("distributions.", StringComparison.Ordinal) && !key.StartsWith("script.",StringComparison.Ordinal)) throw new ArgumentException("Неизвестное поле Docker.");
         var root = Read();
         var keys = key.Split('.');
         JsonNode? current = root;

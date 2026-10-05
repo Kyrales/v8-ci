@@ -15,7 +15,7 @@ public sealed record ImportDraft(DocumentSet Documents, IReadOnlyList<string> Un
     public IReadOnlyDictionary<string, string?> SourceHashes { get; init; } = new Dictionary<string, string?>();
 }
 
-public sealed class ProjectImport(string? stateRoot = null, string? environmentRoot = null)
+public sealed partial class ProjectImport(string? stateRoot = null, string? environmentRoot = null,string? buildEnvironmentRoot=null)
 {
     public async Task<ImportDraft> PrepareAsync(string sourceRepository, ProjectIdentity target, DocumentSet current, CancellationToken ct, ImportOptions? options = null)
     {
@@ -237,6 +237,7 @@ public sealed class ProjectImport(string? stateRoot = null, string? environmentR
             }
         }
         if (envBytes is not null) excluded.Add(envPath);
+        await ImportBuildParametersAsync(sourceDocuments,documents,MapPath,keepPaths,sourceHashes,variables,excluded,ct);
         // Resource approval applies to the actual copied name, including an image
         // stored in the project's protected environment, rather than its ${NAME} reference.
         for (var index = 0; index < restrictions.Count; index++)
@@ -383,6 +384,7 @@ public sealed class ProjectImport(string? stateRoot = null, string? environmentR
         {
             var field = string.Join(".", leaf.Keys);
             if (!DockerSettingsFields.IsPath(field) || leaf.Value is not JsonValue scalar || !scalar.TryGetValue<string>(out var text) || string.IsNullOrEmpty(text)) continue;
+            if (field == "script.executable" && DockerSettingsFields.IsExecutableAlias(text)) continue;
             if (text.Contains("${", StringComparison.Ordinal)) { unresolved.Add(destination + " · " + field + ": укажите путь без переменной"); continue; }
             var originalPath = CanonicalRequested(Path.GetFullPath(text, source));
             var mapped = mapPath(originalPath);
