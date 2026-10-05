@@ -1,4 +1,4 @@
-using System.IO;
+﻿using System.IO;
 using V8Ci.Gui.Configuration;
 using V8Ci.Gui.Execution;
 using V8Ci.Gui.Projects;
@@ -698,9 +698,13 @@ public sealed class RunViewModelTests
         });
     }
 
-    [Fact]
-    public async Task DockerContextIsSharedWithRunAndBothViewsUseOneModel()
+    [Theory]
+    [InlineData("ready")]
+    [InlineData("generated")]
+    [InlineData("dockerfile")]
+    public async Task DockerContextIsSharedWithRunAndBothViewsUseOneModel(string mode)
     {
+        var custom = mode != "ready";
         await WithRun(async (_, documents, root) =>
         {
             await File.WriteAllTextAsync(documents.ConfigurationPath, (await File.ReadAllTextAsync(documents.ConfigurationPath)).Replace("executor: {type: local}", "executor: {type: docker, image: '${CI_IMAGE}'}", StringComparison.Ordinal));
@@ -716,6 +720,26 @@ public sealed class RunViewModelTests
                 var dockerImage = new V8Ci.Gui.Docker.DockerImage("registry.gitflic.ru/project/rt-vt/onec-images/otus-jenkinsexample-edt-ci:8.5.1.1522_2026.1.2_dt",
                     "sha256:" + new string('a', 64), 3760981959, "another-context", "npipe:////./pipe/dockerDesktopLinuxEngine", "test-fingerprint");
                 shell.DockerSettings.Images.Add(dockerImage); shell.DockerSettings.SelectedImage = dockerImage;
+                if (custom)
+                {
+                    shell.DockerSettings.Mode = mode;
+                    shell.DockerSettings.Build.Identity.Single(field => field.Key == "registry").Value = "registry.gitflic.ru/project/rt-vt/onec-images";
+                    shell.DockerSettings.Build.Identity.Single(field => field.Key == "repository").Value = "otus-jenkinsexample-edt-ci";
+                    shell.DockerSettings.Build.Identity.Single(field => field.Key == "tag").Value = "8.5.1.1522_2026.1.2_dt";
+                    shell.DockerSettings.Build.Versions.Single(field => field.Key == "seed").Value = "server";
+                    foreach (var field in shell.DockerSettings.Build.Inputs) field.Value = Path.Combine(root, "distributions", field.Key switch { "distributions.platform" => "setup.run", "distributions.edt" => "edt-2026.1.2.tar.gz", "distributions.runner" => "v8-runner", _ => "base.dt" });
+                    if (mode == "generated") await shell.DockerSettings.GenerateAsync(CancellationToken.None);
+                    else
+                    {
+                        var selectedRecipe = Path.Combine(root, "Dockerfile.external"); await File.WriteAllTextAsync(selectedRecipe, "FROM fixture\n");
+                        var input = Path.Combine(root, "runtime.conf"); await File.WriteAllTextAsync(input, "fixture setting");
+                        shell.DockerSettings.Build.RecipePaths[0].Value = selectedRecipe; shell.DockerSettings.Build.AddContextFile(input);
+                        await shell.DockerSettings.LoadExistingRecipeAsync(CancellationToken.None);
+                    }
+                    Assert.Null(shell.DockerSettings.Error);
+                    Assert.Contains(mode == "generated" ? "FROM ubuntu:22.04" : "FROM fixture", shell.DockerSettings.DockerfilePreview);
+                    Assert.Contains("registry.gitflic.ru/project/rt-vt/onec-images/otus-jenkinsexample-edt-ci", shell.DockerSettings.BuildReference);
+                }
                 Assert.True(shell.Documents!.IsDirty);
                 foreach (var file in shell.Documents.Documents.Where(file => file.NeedsDiffApproval)) shell.Documents.ApproveRewrite(file.Path, file.DraftHash);
                 Assert.True((await new SaveCoordinator(Path.Combine(root, "backups")).SaveAsync(shell.Documents, new HashSet<string>(), CancellationToken.None)).Success);
@@ -726,6 +750,7 @@ public sealed class RunViewModelTests
                     {
                         shell.SelectedSection = 5; window.Show(); window.Dispatcher.Invoke(() => { }, DispatcherPriority.ContextIdle); window.UpdateLayout();
                         var view = Assert.Single(Descendants(window).OfType<DockerView>());
+                        Assert.Equal(custom, Assert.Single(Descendants(view).OfType<DockerBuildView>()).IsVisible);
                         Assert.True(view.IsVisible); Assert.Same(shell.DockerSettings, view.DataContext);
                         Assert.Equal("another-context", Assert.Single(Descendants(view).OfType<ComboBox>(), combo => System.Windows.Automation.AutomationProperties.GetName(combo) == "Docker context образа").SelectedItem);
                         Assert.Contains(Descendants(view).OfType<Button>(), button => Equals(button.Content, "Обновить список"));
@@ -740,7 +765,7 @@ public sealed class RunViewModelTests
                                 content.Measure(size); content.Arrange(new Rect(new Point(), size)); content.UpdateLayout();
                                 var bitmap = new RenderTargetBitmap((int)size.Width, (int)size.Height, 96, 96, PixelFormats.Pbgra32); bitmap.Render(content);
                                 var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(bitmap));
-                                using var stream = File.Create(Path.Combine(output, $"g11-docker-{size.Width}.png")); encoder.Save(stream);
+                                using var stream = File.Create(Path.Combine(output, $"{(mode == "dockerfile" ? "g12-docker-existing" : custom ? "g12-docker-build" : "g11-docker")}-{size.Width}.png")); encoder.Save(stream);
                             }
                         }
                         shell.SelectedSection = 0; window.Dispatcher.Invoke(() => { }, DispatcherPriority.ContextIdle); window.UpdateLayout();

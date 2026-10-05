@@ -1,4 +1,4 @@
-using System.Text.Json.Nodes;
+﻿using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 
 namespace V8Ci.Gui.Configuration;
@@ -8,16 +8,18 @@ namespace V8Ci.Gui.Configuration;
 internal static class DockerSettingsFields
 {
     internal static bool IsPath(string path) => path is "dockerfilePath" or "dockerignorePath" or "buildEnvPath" or "contextPath" or
-        "script.path" or "script.cwd" || path.StartsWith("distributions.", StringComparison.Ordinal);
+        "script.path" or "script.cwd" || path.StartsWith("distributions.", StringComparison.Ordinal) || Regex.IsMatch(path, @"\AcontextInputs\.[0-9]+\.source\z");
     internal static bool IsRecipe(string path) => path is "dockerfilePath" or "dockerignorePath" or "buildEnvPath" or "script.path";
     internal static bool Known(string path, JsonNode? value)
     {
         if (path == "version") return value is JsonValue version && version.TryGetValue<int>(out var number) && number == 1;
-        if (path is "noCache" or "pullBase" or "applyAfterPull") return value is JsonValue boolean && boolean.TryGetValue<bool>(out _);
+        if (path is "noCache" or "pullBase" or "applyAfterPull" or "applyAfterBuild") return value is JsonValue boolean && boolean.TryGetValue<bool>(out _);
+        if (path == "packages") return value is JsonValue packages && packages.TryGetValue<string>(out var packageText) && packageText.Split(' ', StringSplitOptions.RemoveEmptyEntries).All(package => package is "curl" or "git" or "postgresql-client" or "unzip");
         if (path == "profile" && value is null) return true;
         if (value is not JsonValue scalar || !scalar.TryGetValue<string>(out var text)) return false;
         if (IsPath(path)) return !text.Contains('\0') && !text.Contains('\r') && !text.Contains('\n');
-        if (path == "mode") return text is "ready" or "generated" or "dockerfile" or "script";
+        if (Regex.IsMatch(path, @"\AcontextInputs\.[0-9]+\.target\z")) return text.Length is > 0 and <= 4096 && !text.Any(char.IsControl) && !text.Contains(':') && !text.Split(['/', '\\']).Any(part => part is "" or "." or "..");
+        if (path is "mode" or "buildMethod") return text is "ready" or "generated" or "dockerfile" or "script";
         if (path == "envVariable") return Security.EnvDocument.ValidName(text);
         if (path == "profile") return text.Length is > 0 and <= 256 && !text.Any(char.IsControl);
         if (path == "seed") return text is "file" or "server";

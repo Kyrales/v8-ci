@@ -1,4 +1,4 @@
-using System.Security.Cryptography;
+﻿using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.IO;
@@ -69,18 +69,48 @@ if (Environment.GetEnvironmentVariable("V8CI_TEST_DOCKER_STATE") is { } dockerSt
     }
     else if (args.Length == 7 && args[0] == "--context" && args[1] == context && args[2] == "image" && args[3] == "inspect")
     {
-        if (args[6] == "{{json .Id}}") Console.WriteLine(JsonSerializer.Serialize(state.RootElement.GetProperty("imageId").GetString()));
+        if (args[6] == "{{json .Id}}")
+        {
+            var inspectedId = args[4].StartsWith("sha256:", StringComparison.Ordinal) ? args[4] : state.RootElement.GetProperty("imageId").GetString();
+            Console.WriteLine(JsonSerializer.Serialize(inspectedId));
+            if (args[4].StartsWith("sha256:", StringComparison.Ordinal) && state.RootElement.TryGetProperty("moveTagOnImmutableProbe", out var nextId) && nextId.ValueKind == JsonValueKind.String)
+            {
+                var changed = System.Text.Json.Nodes.JsonNode.Parse(await File.ReadAllTextAsync(dockerState))!;
+                changed["imageId"] = nextId.GetString();
+                changed.AsObject().Remove("moveTagOnImmutableProbe");
+                await File.WriteAllTextAsync(dockerState, changed.ToJsonString());
+            }
+        }
         else
         {
             var image = state.RootElement.GetProperty("images").EnumerateArray().Single(item => item.GetProperty("id").GetString() == args[4] || item.GetProperty("reference").GetString() == args[4]);
             Console.WriteLine(JsonSerializer.Serialize(new { Id = image.GetProperty("id").GetString(), Size = image.GetProperty("size").GetInt64() }));
         }
     }
+    else if (args.Length >= 10 && args[0] == "--context" && args[1] == context && args[2] == "build")
+    {
+        Console.Error.WriteLine("build output build-private-canary");
+        if (state.RootElement.TryGetProperty("buildWait", out var marker))
+        {
+            await File.WriteAllTextAsync(marker.GetString()!, "started");
+            if (state.RootElement.TryGetProperty("buildContinue", out var continuation))
+                while (!File.Exists(continuation.GetString())) await Task.Delay(10);
+            else await Task.Delay(Timeout.Infinite);
+        }
+        if (!state.RootElement.TryGetProperty("buildMissingIid", out var missing) || !missing.GetBoolean())
+            await File.WriteAllTextAsync(args[Array.IndexOf(args, "--iidfile") + 1], (state.RootElement.TryGetProperty("buildIid", out var iid) ? iid.GetString() : state.RootElement.GetProperty("imageId").GetString()) + "\n");
+        return state.RootElement.TryGetProperty("buildExit", out var exit) ? exit.GetInt32() : 0;
+    }
     else if (args.Length == 5 && args[0] == "--context" && args[1] == context && args[2] == "image" && args[3] == "pull")
     {
         Console.Error.WriteLine("pull output private-project-canary");
         if (state.RootElement.TryGetProperty("pullWait", out var marker))
-        { await File.WriteAllTextAsync(marker.GetString()!, "started"); await Task.Delay(Timeout.Infinite); }
+        {
+            await File.WriteAllTextAsync(marker.GetString()!, "started");
+            if (state.RootElement.TryGetProperty("pullContinue", out var continuation))
+                while (!File.Exists(continuation.GetString())) await Task.Delay(10);
+            else await Task.Delay(Timeout.Infinite);
+        }
         return state.RootElement.TryGetProperty("pullExit", out var exit) ? exit.GetInt32() : 0;
     }
     else return 3;

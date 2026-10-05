@@ -1,10 +1,12 @@
-using System.Windows;
+﻿using System.Windows;
 using System.Windows.Controls;
 namespace V8Ci.Gui.Views;
 public partial class DockerView : UserControl
 {
     public event EventHandler? EnvironmentRequested;
     public DockerView() => InitializeComponent();
+    private void ReadyMode(object sender, RoutedEventArgs args) { if (DataContext is DockerViewModel model) model.Mode = "ready"; }
+    private void GeneratedMode(object sender, RoutedEventArgs args) { if (DataContext is DockerViewModel model) model.Mode = model.BuildMethod; }
     private async void Refresh(object sender, RoutedEventArgs args) { if (DataContext is DockerViewModel model) await model.RefreshAsync(CancellationToken.None); }
     private async void Apply(object sender, RoutedEventArgs args) { if (DataContext is DockerViewModel model) await model.ApplySelectedAsync(CancellationToken.None); }
     private void OpenEnvironment(object sender, RoutedEventArgs args) => EnvironmentRequested?.Invoke(this, EventArgs.Empty);
