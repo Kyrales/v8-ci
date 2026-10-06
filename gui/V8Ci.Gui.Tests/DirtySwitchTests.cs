@@ -18,7 +18,7 @@ public sealed class DirtySwitchTests
             var second = Directory.CreateDirectory(Path.Combine(root, "second")).FullName;
             var config = Path.Combine(first, "v8ci.yaml");
             await File.WriteAllTextAsync(config, "version: 2\ndefault_pipeline: ci\n");
-            var model = new ShellViewModel(new SaveCoordinator(Path.Combine(root, "backups")));
+            var model = new ShellViewModel(new SaveCoordinator(Path.Combine(root, "backups")), operations: new V8Ci.Gui.Execution.OperationRegistry(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "v8-ci-shell-test-" + Guid.NewGuid())));
             await model.SelectProjectAsync(ProjectCatalog.Resolve(first), CancellationToken.None);
             model.Documents!.SetYamlValue(config, ["default_pipeline"], "check");
             var decision = new TaskCompletionSource<DirtySwitchChoice>();
@@ -51,7 +51,7 @@ public sealed class DirtySwitchTests
             var second = Directory.CreateDirectory(Path.Combine(root, "second")).FullName;
             var config = Path.Combine(first, "v8ci.yaml");
             await File.WriteAllTextAsync(config, "version: 2\ndefault_pipeline: ci\n");
-            var model = new ShellViewModel(new SaveCoordinator(Path.Combine(root, "backups")));
+            var model = new ShellViewModel(new SaveCoordinator(Path.Combine(root, "backups")), operations: new V8Ci.Gui.Execution.OperationRegistry(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "v8-ci-shell-test-" + Guid.NewGuid())));
             await model.SelectProjectAsync(ProjectCatalog.Resolve(first), CancellationToken.None);
             model.Documents!.SetYamlValue(config, ["default_pipeline"], "check");
             model.ResolveDirty = (_, _) => Task.FromResult(choice);
@@ -79,7 +79,7 @@ public sealed class DirtySwitchTests
             var second = Directory.CreateDirectory(Path.Combine(root, "second")).FullName;
             var config = Path.Combine(first, "v8ci.yaml");
             await File.WriteAllTextAsync(config, "version: 2\ndefault_pipeline: ci\n");
-            var model = new ShellViewModel(new SaveCoordinator(Path.Combine(root, "backups"), (_, _, _) => throw new IOException()));
+            var model = new ShellViewModel(new SaveCoordinator(Path.Combine(root, "backups"), (_, _, _) => throw new IOException()), operations: new V8Ci.Gui.Execution.OperationRegistry(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "v8-ci-shell-test-" + Guid.NewGuid())));
             await model.SelectProjectAsync(ProjectCatalog.Resolve(first), CancellationToken.None);
             model.Documents!.SetYamlValue(config, ["default_pipeline"], "check");
             model.ResolveDirty = (_, _) => Task.FromResult(DirtySwitchChoice.Save);

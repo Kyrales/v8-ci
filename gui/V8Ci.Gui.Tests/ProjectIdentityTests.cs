@@ -74,7 +74,7 @@ public sealed class ProjectIdentityTests
         var expected = Regex.Match(package, "(?m)^version\\s*=\\s*\"([^\"]+)\"").Groups[1].Value;
         var assembly = typeof(ShellViewModel).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()!.InformationalVersion;
         Assert.Equal(expected, assembly);
-        var shell = new ShellViewModel();
+        var shell = new ShellViewModel(operations: new V8Ci.Gui.Execution.OperationRegistry(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "v8-ci-shell-test-" + Guid.NewGuid())));
         Assert.Equal($"v8-ci {expected}", shell.WindowTitle);
         Assert.Equal("v8-ci", shell.BrandTitle);
     }

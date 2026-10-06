@@ -430,7 +430,7 @@ public sealed class ProjectImportTests
         await WithProjects(async (source, target, _) =>
         {
             var stateRoot = Path.Combine(Path.GetDirectoryName(target.RepositoryPath)!, "shell-state");
-            var shell = new ShellViewModel(new SaveCoordinator(Path.Combine(stateRoot, "backups")), Path.Combine(stateRoot, "environment"));
+            var shell = new ShellViewModel(new SaveCoordinator(Path.Combine(stateRoot, "backups")), Path.Combine(stateRoot, "environment"), operations: new V8Ci.Gui.Execution.OperationRegistry(Path.Combine(stateRoot, "operations")));
             Assert.True(await shell.SelectProjectAsync(target, CancellationToken.None));
             var current = shell.Documents;
             var prepared = await shell.PrepareImportAsync(source, new(), CancellationToken.None);
@@ -454,7 +454,7 @@ public sealed class ProjectImportTests
         await WithProjects(async (source, target, _) =>
         {
             var stateRoot = Path.Combine(Path.GetDirectoryName(target.RepositoryPath)!, "shell-state");
-            var shell = new ShellViewModel(new SaveCoordinator(Path.Combine(stateRoot, "backups")), Path.Combine(stateRoot, "environment"));
+            var shell = new ShellViewModel(new SaveCoordinator(Path.Combine(stateRoot, "backups")), Path.Combine(stateRoot, "environment"), operations: new V8Ci.Gui.Execution.OperationRegistry(Path.Combine(stateRoot, "operations")));
             Assert.True(await shell.SelectProjectAsync(target, CancellationToken.None));
             var prepared = await shell.PrepareImportAsync(source, new(), CancellationToken.None);
             Assert.NotNull(prepared);
@@ -476,7 +476,7 @@ public sealed class ProjectImportTests
         await WithProjects(async (source, target, _) =>
         {
             var stateRoot = Path.Combine(Path.GetDirectoryName(target.RepositoryPath)!, "shell-state");
-            var shell = new ShellViewModel(new SaveCoordinator(Path.Combine(stateRoot, "backups")), Path.Combine(stateRoot, "environment"));
+            var shell = new ShellViewModel(new SaveCoordinator(Path.Combine(stateRoot, "backups")), Path.Combine(stateRoot, "environment"), operations: new V8Ci.Gui.Execution.OperationRegistry(Path.Combine(stateRoot, "operations")));
             Assert.True(await shell.SelectProjectAsync(target, CancellationToken.None));
             var model = new ImportSettingsViewModel(shell) { SourceRepository = source };
             Assert.True(await model.PrepareAsync(CancellationToken.None));
@@ -497,7 +497,7 @@ public sealed class ProjectImportTests
             var stateRoot = Path.Combine(Path.GetDirectoryName(target.RepositoryPath)!, "shell-state");
             await File.WriteAllTextAsync(Path.Combine(source, "v8ci.yaml"), "version: 2\nexecutor: {type: docker, image: '${CI_IMAGE}'}\ninfobase: {type: file}\npipelines: {}\n");
             await File.WriteAllTextAsync(Path.Combine(source, ".env"), "CI_IMAGE=registry.example/source:tag\n");
-            var shell = new ShellViewModel(new SaveCoordinator(Path.Combine(stateRoot, "backups")), Path.Combine(stateRoot, "environment"));
+            var shell = new ShellViewModel(new SaveCoordinator(Path.Combine(stateRoot, "backups")), Path.Combine(stateRoot, "environment"), operations: new V8Ci.Gui.Execution.OperationRegistry(Path.Combine(stateRoot, "operations")));
             Assert.True(await shell.SelectProjectAsync(target, CancellationToken.None));
             var prepared = await shell.PrepareImportAsync(source, new(), CancellationToken.None);
             Assert.NotNull(prepared);
@@ -575,7 +575,7 @@ public sealed class ProjectImportTests
         {
             var stateRoot = Path.Combine(Path.GetDirectoryName(target.RepositoryPath)!, "shell-state");
             await File.WriteAllTextAsync(Path.Combine(source, ".env"), "PASSWORD=source-canary\n");
-            var shell = new ShellViewModel(new SaveCoordinator(Path.Combine(stateRoot, "backups")), Path.Combine(stateRoot, "environment"));
+            var shell = new ShellViewModel(new SaveCoordinator(Path.Combine(stateRoot, "backups")), Path.Combine(stateRoot, "environment"), operations: new V8Ci.Gui.Execution.OperationRegistry(Path.Combine(stateRoot, "operations")));
             Assert.True(await shell.SelectProjectAsync(target, CancellationToken.None));
             var current = shell.Documents;
             var prepared = await shell.PrepareImportAsync(source, new(), CancellationToken.None);
@@ -686,7 +686,7 @@ public sealed class ProjectImportTests
         {
             var stateRoot = Path.Combine(Path.GetDirectoryName(target.RepositoryPath)!, "shell-state");
             await File.WriteAllTextAsync(Path.Combine(source, "v8ci.yaml"), "version: 2\nexecutor: {type: docker, image: 'registry.example/source:tag'}\ninfobase: {type: file}\npipelines: {}\n");
-            var shell = new ShellViewModel(new SaveCoordinator(Path.Combine(stateRoot, "backups")), Path.Combine(stateRoot, "environment"));
+            var shell = new ShellViewModel(new SaveCoordinator(Path.Combine(stateRoot, "backups")), Path.Combine(stateRoot, "environment"), operations: new V8Ci.Gui.Execution.OperationRegistry(Path.Combine(stateRoot, "operations")));
             Assert.True(await shell.SelectProjectAsync(target, CancellationToken.None));
             var model = new ImportSettingsViewModel(shell) { SourceRepository = source };
             Assert.True(await model.PrepareAsync(CancellationToken.None));
@@ -708,7 +708,7 @@ public sealed class ProjectImportTests
         {
             var stateRoot = Path.Combine(Path.GetDirectoryName(target.RepositoryPath)!, "shell-state");
             await File.WriteAllTextAsync(Path.Combine(source, "v8ci.yaml"), "version: 2\nexecutor: {type: docker, image: 'registry.example/source:tag'}\ninfobase: {type: file}\npipelines: {}\nnotify:\n  send:\n    telegram:\n      chat_id: '${CHAT_ID}'\n");
-            var shell = new ShellViewModel(new SaveCoordinator(Path.Combine(stateRoot, "backups")), Path.Combine(stateRoot, "environment"));
+            var shell = new ShellViewModel(new SaveCoordinator(Path.Combine(stateRoot, "backups")), Path.Combine(stateRoot, "environment"), operations: new V8Ci.Gui.Execution.OperationRegistry(Path.Combine(stateRoot, "operations")));
             Assert.True(await shell.SelectProjectAsync(target, CancellationToken.None));
             var model = new ImportSettingsViewModel(shell) { SourceRepository = source };
             Assert.True(await model.PrepareAsync(CancellationToken.None));
@@ -1040,7 +1040,7 @@ public sealed class ProjectImportTests
         await WithProjects(async (source, target, _) =>
         {
             var stateRoot = Path.Combine(Path.GetDirectoryName(target.RepositoryPath)!, "shell-state");
-            var shell = new ShellViewModel(new SaveCoordinator(Path.Combine(stateRoot, "backups")), Path.Combine(stateRoot, "environment"));
+            var shell = new ShellViewModel(new SaveCoordinator(Path.Combine(stateRoot, "backups")), Path.Combine(stateRoot, "environment"), operations: new V8Ci.Gui.Execution.OperationRegistry(Path.Combine(stateRoot, "operations")));
             Assert.True(await shell.SelectProjectAsync(target, CancellationToken.None));
             var model = new ImportSettingsViewModel(shell) { SourceRepository = source };
             Assert.True(await model.PrepareAsync(CancellationToken.None));
@@ -1060,6 +1060,7 @@ public sealed class ProjectImportTests
                 {
                     var bitmap = new RenderTargetBitmap(1000, 700, 96, 96, PixelFormats.Pbgra32); bitmap.Render(content);
                     var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(bitmap));
+                    Directory.CreateDirectory(output);
                     using var stream = File.Create(Path.Combine(output, "g6-import-1000.png")); encoder.Save(stream);
                 }
             }
