@@ -1040,6 +1040,38 @@ public sealed class RunViewModelTests
         });
     }
 
+    [Theory]
+    [InlineData("terminal")]
+    [InlineData("running")]
+    public async Task RunSummaryShowsStartAndTotalDuration(string phase)
+    {
+        await WithRun(async (model, documents, _) =>
+        {
+            var started = DateTimeOffset.Now.AddMinutes(-5);
+            var root = Path.Combine(documents.Project.RepositoryPath, "build", "v8-ci", Guid.NewGuid().ToString());
+            Directory.CreateDirectory(root);
+            await File.WriteAllTextAsync(Path.Combine(root, "run.json"), System.Text.Json.JsonSerializer.Serialize(new
+            {
+                version = 2, lifecycle = new { phase }, terminal_exit = phase == "terminal" ? "success" : null, states = new { },
+                started_unix_ms = started.ToUnixTimeMilliseconds(), duration_ms = phase == "terminal" ? 90061000L : 0L
+            }));
+            await File.WriteAllTextAsync(Path.Combine(root, "plan.json"), "{\"nodes\":[]}");
+            var entry = Assert.Single(await new V8Ci.Gui.Runs.HistoryIndex().LoadAsync(documents.Project, CancellationToken.None));
+            await model.ObserveHistoryAsync(entry, [], CancellationToken.None);
+            Assert.Equal("Начало: " + started.ToLocalTime().ToString("dd.MM.yyyy HH:mm:ss"), model.ResultStartedLabel);
+            var duration = model.ResultDurationLabel;
+            if (phase == "terminal") Assert.Equal("Длительность: 25:01:01", duration);
+            else Assert.StartsWith("Длительность: 00:05:", duration);
+            Sta.Run(() =>
+            {
+                var view = new RunView { DataContext = model };
+                view.Measure(new Size(1024, 1500)); view.Arrange(new Rect(0, 0, 1024, 1500)); view.UpdateLayout();
+                Assert.Contains(Descendants(view).OfType<TextBlock>(), text => text.Text == model.ResultStartedLabel);
+                Assert.Contains(Descendants(view).OfType<TextBlock>(), text => text.Text == model.ResultDurationLabel);
+            });
+        });
+    }
+
     [Fact]
     public async Task ActualAllurePublicationSurvivesRestartInGuiHistory()
     {
