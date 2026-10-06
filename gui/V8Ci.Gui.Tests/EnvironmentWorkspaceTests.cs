@@ -7,6 +7,37 @@ namespace V8Ci.Gui.Tests;
 
 public sealed class EnvironmentWorkspaceTests
 {
+    [Theory]
+    [InlineData(false, "ref: refs/heads/feature/30_ext_otkat", "feature-30-ext-otkat")]
+    [InlineData(true, "ref: refs/heads/Release/1.2", "release-1-2")]
+    [InlineData(false, "0123456789abcdef0123456789abcdef01234567", "local")]
+    public async Task MissingAllureProjectUsesCurrentBranchWithoutWritingFiles(bool worktree, string head, string expected)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "v8-ci-auto-allure-" + Guid.NewGuid()); Directory.CreateDirectory(root);
+        try
+        {
+            var git = Path.Combine(root, worktree ? "git-worktree" : ".git"); Directory.CreateDirectory(git);
+            if (worktree) await File.WriteAllTextAsync(Path.Combine(root, ".git"), "gitdir: git-worktree\n");
+            var headPath = Path.Combine(git, "HEAD"); await File.WriteAllTextAsync(headPath, head + "\n");
+            await File.WriteAllTextAsync(Path.Combine(root, "v8ci.yaml"), "version: 2\nreport:\n  publish:\n    allure:\n      project_id: ${ALLURE_PROJECT_ID}\npipelines: {}\n");
+            await File.WriteAllTextAsync(Path.Combine(root, "v8project.yaml"), "workPath: work\n");
+            var envPath = Path.Combine(root, ".env"); await File.WriteAllTextAsync(envPath, "# unchanged\n");
+            var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None);
+            var workspace = await EnvironmentWorkspace.LoadAsync(documents, Path.Combine(root, "storage"), CancellationToken.None);
+            var snapshot = await workspace.CreateSnapshotAsync(new Dictionary<string, string>());
+            Assert.Equal(expected, snapshot.GetValueOrDefault("ALLURE_PROJECT_ID"));
+            Assert.Equal("# unchanged\n", await File.ReadAllTextAsync(envPath));
+            Assert.False(documents.IsDirty);
+            await File.WriteAllTextAsync(headPath, "ref: refs/heads/develop\n");
+            Assert.Equal("develop", (await workspace.CreateSnapshotAsync(new Dictionary<string, string>()))["ALLURE_PROJECT_ID"]);
+            Assert.Equal(expected, snapshot["ALLURE_PROJECT_ID"]);
+            Assert.Equal("explicit", (await workspace.CreateSnapshotAsync(new Dictionary<string, string> { ["ALLURE_PROJECT_ID"] = "explicit" }))["ALLURE_PROJECT_ID"]);
+            workspace.Set("ALLURE_PROJECT_ID", EnvValueKind.Value, "custom-project");
+            Assert.Equal("custom-project", (await workspace.CreateSnapshotAsync(new Dictionary<string, string>()))["ALLURE_PROJECT_ID"]);
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
     [Fact]
     public async Task InvalidLinesCanBeRemovedWithHashGuardAndUnknownLinesStayUntilExplicitRemoval()
     {

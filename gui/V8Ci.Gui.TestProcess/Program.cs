@@ -6,9 +6,26 @@ using System.IO;
 Console.OutputEncoding = new UTF8Encoding(false);
 Console.InputEncoding = new UTF8Encoding(false);
 static void Event(string name, object? payload = null) => Console.WriteLine(JsonSerializer.Serialize(new { protocol = 1, @event = name, payload }));
+if (args.Contains("clean") && Environment.GetEnvironmentVariable("V8CI_TEST_CLEAN_ERROR") is { } cleanError)
+{ Console.Error.WriteLine(cleanError); return 2; }
 if (args.Contains("clean") && Environment.GetEnvironmentVariable("V8CI_TEST_CLEAN_REPORT") is { } cleanReport)
 {
     Console.WriteLine(await File.ReadAllTextAsync(cleanReport));
+    return 0;
+}
+if (args.Contains("clean") && Environment.GetEnvironmentVariable("V8CI_TEST_EXACT_CLEAN") == "1")
+{
+    string Argument(string name) => args[Array.IndexOf(args, name) + 1];
+    var id = Guid.Parse(Argument("--run-id")).ToString();
+    if (!args.Contains("--local") || args.Contains("--root-id")) return 2;
+    var parent = Path.Combine(Path.GetDirectoryName(Argument("--config"))!, "build", "v8-ci");
+    var target = Path.Combine(parent, id); var preview = args.Contains("--dry-run");
+    if (!Directory.Exists(target)) return 2;
+    if (!preview) Directory.Delete(target, true); // Temporary fixture only; production GUI delegates deletion to Rust CLI.
+    Console.WriteLine(JsonSerializer.Serialize(new { protocol = 1, command = "clean", dry_run = preview, older_than_seconds = 1,
+        complete = true, roots = new[] { new { root_id = "local", path = parent, kind = "local" } },
+        actions = new[] { new { run_id = id, root_id = "local", path = target, outcome = preview ? "would-remove" : "removed", size_bytes = 0 } },
+        counters = new { examined = 1, deleted = preview ? 0 : 1, skipped = 0, failed = 0, candidate_size_bytes = 0, deleted_size_bytes = 0 }, diagnostics = Array.Empty<object>() }));
     return 0;
 }
 if (args.Length == 4 && args[0] == "--owner-gui")
@@ -167,6 +184,7 @@ if (args.Contains("plan"))
 }
 if (args.Contains("run") && Environment.GetEnvironmentVariable("V8CI_TEST_RUN_ROOT") is { } observedRoot)
 {
+    if (observedRoot == "__AUTO_RUN_ROOT__") observedRoot = Path.Combine(Environment.CurrentDirectory, "build", "v8-ci", Guid.NewGuid().ToString());
     Directory.CreateDirectory(observedRoot);
     await File.WriteAllTextAsync(Path.Combine(observedRoot, "run.json"), "{\"version\":1,\"lifecycle\":{\"phase\":\"running\"},\"states\":{\"v8.prepare\":{\"state\":\"running\"}},\"attempt_history\":{},\"artifacts\":{},\"terminal_exit\":null,\"stage_logs\":{\"v8.prepare\":{\"step_id\":\"v8.prepare\",\"plan_position\":0,\"relative_path\":\"v8_prepare.log\",\"lifecycle\":\"active\"}}}");
     await File.WriteAllTextAsync(Path.Combine(observedRoot, "v8_prepare.log"), $"{DateTimeOffset.Now.AddSeconds(-5):O} [ПОПЫТКА] Начало: 1 из максимум 1\n{DateTimeOffset.Now:O} [STDOUT] Подготовка базы\n");

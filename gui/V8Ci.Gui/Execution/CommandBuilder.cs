@@ -71,7 +71,14 @@ public sealed class CommandBuilder(string executable)
             case CleanRequest clean:
                 if (clean.OlderThan <= TimeSpan.Zero) throw new ArgumentException("Срок хранения должен быть положительным.");
                 kind = OperationKind.Clean; args.Add("clean"); Option("--older-than", clean.OlderThan.TotalSeconds.ToString("0.#########", CultureInfo.InvariantCulture) + "s");
-                Option("--root-id", clean.RootId);
+                if (clean.LocalRun)
+                {
+                    if (clean.RootId is not null || clean.RunId is null) throw new ArgumentException("Для локальной сборки укажите ID без каталога CI.");
+                    args.Add("--local");
+                }
+                else Option("--root-id", clean.RootId);
+                if (clean.RunId is { } runId)
+                { if (runId == Guid.Empty || (!clean.LocalRun && string.IsNullOrEmpty(clean.RootId))) throw new ArgumentException("Укажите ID сборки и каталог истории."); Option("--run-id", runId.ToString()); }
                 if (clean.DryRun) args.Add("--dry-run");
                 args.Add("--json");
                 break;
@@ -141,8 +148,29 @@ public sealed class CommandBuilder(string executable)
             if (File.Exists(path)) { using var stream = File.OpenRead(path); hashes[path] = Convert.ToHexString(SHA256.HashData(stream)); }
             else hashes[path] = null;
         }
+        var resourceKeys = new List<string>();
+        if (kind == OperationKind.Run)
+        {
+            resourceKeys.Add("run-isolation|v1");
+            var form = new ConfigurationForm(documents, documents.ConfigurationPath, "orchestrator");
+            var infobase = (profile is null ? null : form.ReadValue(["profiles", profile, "infobase"])) ?? form.ReadValue(["infobase"]);
+            if (infobase is System.Text.Json.Nodes.JsonObject server && server["type"]?.ToString() == "server")
+            {
+                string Expand(string value) => Regex.Replace(value, @"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", match => environment.GetValueOrDefault(match.Groups[1].Value) ?? match.Value);
+                var host = Expand(server["server"]?.ToString() ?? "").Trim().ToLowerInvariant();
+                if (server["databases"] is System.Text.Json.Nodes.JsonObject databases)
+                    foreach (var database in databases.Select(item => item.Value?.ToString()).OfType<string>())
+                    {
+                        var identity = host + "|" + database.Trim().ToLowerInvariant();
+                        resourceKeys.Add("server-db|" + Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(identity))));
+                        var dbmsIdentity = Expand(server["dbms"]?["server"]?.ToString() ?? "").Trim().ToLowerInvariant() + "|" + database.Trim().ToLowerInvariant();
+                        resourceKeys.Add("dbms-db|" + Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(dbmsIdentity))));
+                    }
+                else throw new InvalidOperationException("Для серверного профиля нужны явные имена баз этапов.");
+            }
+        }
         return new(Guid.NewGuid(), project, kind, Path.GetFullPath(Require(executable)), args, project.RepositoryPath, environment,
-            hashes.Keys.ToArray(), sensitiveValues, hashes, documents.CanExecute && documents.HostPolicy?.IsTrusted == true, image);
+            hashes.Keys.ToArray(), sensitiveValues, hashes, documents.CanExecute && documents.HostPolicy?.IsTrusted == true, image, resourceKeys);
     }
 
     private static string Require(string value) => !string.IsNullOrWhiteSpace(value) && !value.Contains('\0')
