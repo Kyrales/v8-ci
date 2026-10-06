@@ -17,7 +17,7 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
 {
     public string WindowTitle { get; } = "v8-ci " + typeof(ShellViewModel).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()!.InformationalVersion;
     public string BrandTitle => "v8-ci";
-    public IReadOnlyList<string> Sections { get; } = ["Запуск", "Проект", "Базы и профили", "Конвейер", "Тесты", "Docker", "Интеграции", "Политика хоста", "История"];
+    public IReadOnlyList<string> Sections { get; } = ["Запуск", "Проект", "Базы и профили", "Конвейер", "Тесты", "Docker", "Интеграции", "История"];
     public ObservableCollection<BuildCardViewModel> ActiveBuilds { get; } = [];
     public IEnumerable<BuildCardViewModel> VisibleBuilds => ActiveBuilds.Take(2);
     public int ActiveBuildCount => ActiveBuilds.Count;
@@ -44,7 +44,26 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
     public DocumentSet? Documents { get; private set; }
     public EnvironmentWorkspace? EnvironmentSettings { get; private set; }
     private readonly Dictionary<string, RunViewModel> runModels = new(StringComparer.Ordinal);
+    private readonly List<RunViewModel> retainedRuns = [];
+    private IEnumerable<RunViewModel> AllRunModels => runModels.Values.Concat(retainedRuns).Distinct();
     public RunViewModel? Run { get; private set; }
+    public bool PrepareAdditionalRun()
+    {
+        if (IsBusy || Documents is null || EnvironmentSettings is null || Run is null || !Documents.CanExecute)
+        { Error = "Для новой сборки нужны сохранённые настройки проекта."; return false; }
+        if (Run.IsBusy) { Error = "Дождитесь завершения проверки параметров."; return false; }
+        var previous = Run;
+        if (previous.IsActive) retainedRuns.Add(previous);
+        else { previous.PropertyChanged -= RunStateChanged; previous.Dispose(); }
+        Run = new(Documents, EnvironmentSettings, previous.ExecutablePath, operations: Operations);
+        Run.SelectedProfile = Run.Profiles.FirstOrDefault(profile => profile.Name == previous.SelectedProfile?.Name);
+        Run.SelectedPipeline = previous.SelectedPipeline; Run.DockerContext = previous.DockerContext;
+        Run.PropertyChanged += RunStateChanged; runModels[Documents.Project.Id] = Run;
+        DockerSettings?.RefreshTarget();
+        historicalDisplay?.Dispose(); historicalDisplay = null; SelectedOperationId = null;
+        Changed(nameof(Run)); Changed(nameof(RunDisplay)); Changed(nameof(SelectedOperationId));
+        UpdateBuildSelection(); SelectedSection = 0; return true;
+    }
     private void BindRun()
     {
         if (Documents is null || EnvironmentSettings is null) return;
@@ -57,7 +76,7 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
         else model.SetWorkspace(Documents, EnvironmentSettings);
         Run = model; Changed(nameof(Run)); BindHistory();
     }
-    private IReadOnlySet<string> CurrentLockedPaths() => LockedPaths().Concat(Operations.GetLockedPaths()).Concat(runModels.Values.SelectMany(model => model.ActiveLockedPaths)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+    private IReadOnlySet<string> CurrentLockedPaths() => LockedPaths().Concat(Operations.GetLockedPaths()).Concat(AllRunModels.SelectMany(model => model.ActiveLockedPaths)).ToHashSet(StringComparer.OrdinalIgnoreCase);
     public IReadOnlySet<string> GetLockedPaths() => CurrentLockedPaths();
     public PolicyWorkspace? PolicySettings => Documents?.HostPolicy;
     private readonly string? environmentRoot;
@@ -68,10 +87,12 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
     private IReadOnlyDictionary<string, string>? importBaseHashes;
     public Func<PolicyDraft, Task<PolicyReviewChoice>> ReviewPolicy { get; set; } = _ => Task.FromResult(PolicyReviewChoice.SaveUntrusted);
     public Func<IReadOnlyList<string>, Task<bool>> ConfirmPlaintext { get; set; } = _ => Task.FromResult(false);
+    public Func<string, Task<bool>> ConfirmImageApplication { get; set; } = _ => Task.FromResult(false);
     private ConfigurationDocument? selectedDocument;
     public ConfigurationDocument? SelectedDocument { get => selectedDocument; set { selectedDocument = value; Changed(); } }
     public bool CanReviewSave => !IsBusy && !OperationBlocksSave && Documents?.Documents.Any(d => d.IsDirty) == true && Documents.Documents.All(d => !d.IsDirty || (!d.IsReadOnly && d.IsSyntaxValid));
     public bool CanRestore => !IsBusy && !OperationBlocksSave && Documents?.CanRestore == true;
+    public bool ShowRecoveryActions => Documents?.HasUnresolvedWrites == true || Documents?.CanRestore == true;
     public SaveCoordinator SaveCoordinator => saver;
     public string DocumentStatus => Documents is null ? "" : Documents.HasUnresolvedWrites ? "Сохранение не завершено" : Documents.IsDirty ? "Есть несохранённые изменения" : "Изменения сохранены";
     public IReadOnlyList<string> FieldDiagnostics { get; private set; } = [];
@@ -148,10 +169,11 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
         var restored = navigation.GetValueOrDefault(project.Id);
         SelectedSection = restored?.Section ?? 0;
         SelectedOperationId = restored?.OperationId;
+        Changed(nameof(RunDisplay));
         UpdateBuildSelection();
         Error = null;
         Changed(nameof(SelectedProject)); Changed(nameof(RepositoryPath)); Changed(nameof(HasProject)); Changed(nameof(IsEmpty));
-        Changed(nameof(SelectedOperationId)); Changed(nameof(IsDockerOperationSelected));
+        Changed(nameof(SelectedOperationId)); Changed(nameof(IsDockerOperationSelected)); Changed(nameof(IsRecoveredDockerSelected)); Changed(nameof(RecoveredDockerMessage));
         DocumentsChanged(this, EventArgs.Empty);
         return true;
         }
@@ -167,7 +189,7 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
         FieldDiagnostics = Documents is null ? [] : FieldValidation.Validate(Documents);
         Changed(nameof(FieldDiagnostics));
         Changed(nameof(ImportDiagnostics));
-        Changed(nameof(Documents)); Changed(nameof(ConfigurationPath)); Changed(nameof(CanSave)); Changed(nameof(CanReviewSave)); Changed(nameof(CanRestore)); Changed(nameof(DocumentStatus));
+        Changed(nameof(Documents)); Changed(nameof(ConfigurationPath)); Changed(nameof(CanSave)); Changed(nameof(CanReviewSave)); Changed(nameof(CanRestore)); Changed(nameof(ShowRecoveryActions)); Changed(nameof(DocumentStatus));
     }
 
     public async Task<bool> RestoreDocumentsAsync(CancellationToken ct)
@@ -325,16 +347,21 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
     public Guid? SelectedOperationId { get; private set; }
     public bool IsDockerOperationSelected => Operations.Records.Any(record => record.Id == SelectedOperationId &&
         record.Project.Id == SelectedProject?.Id && record.Kind is OperationKind.DockerBuild or OperationKind.DockerPull);
+    public bool IsRecoveredDockerSelected => IsDockerOperationSelected && DockerSettings?.ActiveOperationId != SelectedOperationId;
+    public string RecoveredDockerMessage => !IsRecoveredDockerSelected ? "" :
+        $"Операция Docker {SelectedOperationId}: {Operations.Records.First(record => record.Id == SelectedOperationId).State}.\nОперация запущена другим экземпляром приложения. Журнал и отмена здесь недоступны. Проверьте состояние в Docker Desktop.";
     public async Task SelectBuildAsync(BuildCardViewModel build, CancellationToken ct)
     {
         if (!await SelectProjectAsync(build.Project, ct)) return;
         historicalDisplay?.Dispose(); historicalDisplay = null; Changed(nameof(RunDisplay));
         SelectedOperationId = build.OperationId;
-        if (Run?.ActiveOperationId != build.OperationId && DockerSettings?.ActiveOperationId != build.OperationId && Operations.Records.FirstOrDefault(record => record.Id == build.OperationId) is { } record)
+        var selectedLiveDisplay = AllRunModels.FirstOrDefault(model => model.ActiveOperationId == build.OperationId);
+        Changed(nameof(RunDisplay));
+        if (selectedLiveDisplay is null && Run?.ActiveOperationId != build.OperationId && DockerSettings?.ActiveOperationId != build.OperationId && Operations.Records.FirstOrDefault(record => record.Id == build.OperationId) is { } record)
             await Run!.ObserveRecoveredAsync(record, ct);
         UpdateBuildSelection();
         SelectedSection = 0;
-        Changed(nameof(SelectedOperationId)); Changed(nameof(IsDockerOperationSelected));
+        Changed(nameof(SelectedOperationId)); Changed(nameof(IsDockerOperationSelected)); Changed(nameof(IsRecoveredDockerSelected)); Changed(nameof(RecoveredDockerMessage));
     }
 
     private void UpdateBuildSelection()
@@ -347,19 +374,21 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
     private void Changed([CallerMemberName] string? name = null) => PropertyChanged?.Invoke(this, new(name));
 }
 
-public sealed class BuildCardViewModel(ProjectIdentity project, Guid operationId, string pipeline, string state, string stage, string duration, string kindLabel = "CI") : INotifyPropertyChanged
+public sealed class BuildCardViewModel(ProjectIdentity project, Guid operationId, string pipeline, string state, string stage, string duration, string kindLabel = "CI", Guid? runId = null) : INotifyPropertyChanged
 {
     public string KindLabel => kindLabel;
-    internal void Update(string newState, string newStage, string newDuration)
-    { state = newState; stage = newStage; duration = newDuration; PropertyChanged?.Invoke(this, new(nameof(Detail))); PropertyChanged?.Invoke(this, new(nameof(FullDescription))); }
+    internal void Update(string newState, string newStage, string newDuration, Guid? newRunId)
+    { state = newState; stage = newStage; duration = newDuration; runId = newRunId; foreach (var name in new[] { nameof(Detail), nameof(FullDescription), nameof(ShortId), nameof(RunIdText), nameof(CanCopyRunId) }) PropertyChanged?.Invoke(this, new(name)); }
     private bool isSelected;
     public bool IsSelected { get => isSelected; internal set { isSelected = value; PropertyChanged?.Invoke(this, new(nameof(IsSelected))); PropertyChanged?.Invoke(this, new(nameof(SelectedCaption))); } }
     public string SelectedCaption => IsSelected ? "Выбрана" : "";
     public event PropertyChangedEventHandler? PropertyChanged;
     public ProjectIdentity Project { get; } = project;
     public Guid OperationId { get; } = operationId;
-    public string ShortId => OperationId.ToString("N")[..8];
+    public bool CanCopyRunId => runId is not null;
+    public string RunIdText => runId?.ToString() ?? "";
+    public string ShortId => runId?.ToString("N")[..8] ?? "ещё не получен";
     public string Heading => $"{Project.Name} · {pipeline}";
     public string Detail => $"{state} · {stage} · {duration}";
-    public string FullDescription => $"{Project.RepositoryPath}\n{Heading}\n{Detail}\n{OperationId}";
+    public string FullDescription => $"{Project.RepositoryPath}\n{Heading}\n{Detail}\nID сборки: {(CanCopyRunId ? RunIdText : "ещё не получен")}";
 }

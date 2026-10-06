@@ -13,11 +13,13 @@ public sealed partial class ShellViewModel
     private readonly HashSet<Guid> managedCards = [];
     private bool OperationBlocksSave => Operations.Diagnostic is not null || Documents is not null && Operations.Active.Any(record =>
         record.Project.Id == Documents.Project.Id || record.LockedPaths.Intersect(Documents.Documents.Select(document => document.Path), StringComparer.OrdinalIgnoreCase).Any());
-    public bool HasOwnedOperations => runModels.Values.Any(model => model.IsBusy || model.ActiveOperationId is not null) || dockerModels.Values.Any(model => model.IsBusy || model.ActiveOperationId is not null);
-    public bool HasUncancellableOperations => Operations.Active.Any(record => !runModels.Values.Any(model => model.ActiveOperationId == record.Id) && !dockerModels.Values.Any(model => model.ActiveOperationId == record.Id));
+    public bool HasOwnedOperations => AllRunModels.Any(model => model.IsBusy || model.ActiveOperationId is not null) || dockerModels.Values.Any(model => model.IsBusy || model.ActiveOperationId is not null);
+    public bool HasUncancellableOperations => Operations.Active.Any(record => !AllRunModels.Any(model => model.ActiveOperationId == record.Id) && !dockerModels.Values.Any(model => model.ActiveOperationId == record.Id));
     private void RunStateChanged(object? sender, PropertyChangedEventArgs args)
     {
-        if (args.PropertyName is nameof(RunViewModel.Status) or nameof(RunViewModel.CurrentRun) or nameof(RunViewModel.ActiveOperationId)) UpdateOperationCards();
+        if (sender is RunViewModel selected && ReferenceEquals(selected, Run) && args.PropertyName is nameof(RunViewModel.SelectedProfile) or nameof(RunViewModel.IsContinuation) or nameof(RunViewModel.IsStaged)) DockerSettings?.RefreshTarget();
+        if (args.PropertyName is nameof(RunViewModel.Status) or nameof(RunViewModel.CurrentRun) or nameof(RunViewModel.ActiveOperationId))
+        { UpdateOperationCards(); Changed(nameof(RunDisplay)); }
         if (sender is RunViewModel run && ReferenceEquals(run, Run) && args.PropertyName == nameof(RunViewModel.DockerContext) && DockerSettings is { InputsEditable: true } docker && docker.ProjectId == Documents?.Project.Id) docker.Context = run.DockerContext;
     }
     private void OperationsChanged()
@@ -29,17 +31,18 @@ public sealed partial class ShellViewModel
         { ActiveBuilds.Remove(removed); managedCards.Remove(removed.OperationId); }
         foreach (var record in records)
         {
-            var model = runModels.GetValueOrDefault(record.Project.Id);
+            var model = AllRunModels.FirstOrDefault(model => model.ActiveOperationId == record.Id || model.RecoveredOperationId == record.Id);
             var stage = model?.Stages.FirstOrDefault(stage => stage.State == "running")?.Name ?? "—";
             var state = record.State switch { OperationState.Starting or OperationState.Prepared => "Подготовка", OperationState.Cancelling => "Отмена…", OperationState.Unknown => "Статус неизвестен", _ => "Выполняется" };
             var elapsed = DateTimeOffset.UtcNow - record.CreatedAt;
             var duration = $"{Math.Max(0, (long)elapsed.TotalHours):00}:{Math.Max(0, elapsed.Minutes):00}:{Math.Max(0, elapsed.Seconds):00}";
             var card = ActiveBuilds.FirstOrDefault(card => card.OperationId == record.Id);
-            if (card is null) { card = new(record.Project, record.Id, record.Pipeline, state, stage, duration, record.Kind is OperationKind.DockerBuild or OperationKind.DockerPull ? "Docker" : "CI"); ActiveBuilds.Add(card); managedCards.Add(record.Id); }
-            else card.Update(state, stage, duration);
-            if ((model?.ActiveOperationId == record.Id || dockerModels.GetValueOrDefault(record.Project.Id)?.ActiveOperationId == record.Id) && SelectedProject?.Id == record.Project.Id && SelectedOperationId is null) SelectedOperationId = record.Id;
+            if (card is null) { card = new(record.Project, record.Id, record.Pipeline, state, stage, duration, record.Kind is OperationKind.DockerBuild or OperationKind.DockerPull ? "Docker" : "CI", record.RunId); ActiveBuilds.Add(card); managedCards.Add(record.Id); }
+            else card.Update(state, stage, duration, record.RunId);
+            if ((Run?.ActiveOperationId == record.Id || dockerModels.GetValueOrDefault(record.Project.Id)?.ActiveOperationId == record.Id) && SelectedProject?.Id == record.Project.Id && SelectedOperationId is null)
+            { SelectedOperationId = record.Id; Changed(nameof(RunDisplay)); }
         }
-        UpdateBuildSelection(); Changed(nameof(SelectedOperationId)); Changed(nameof(IsDockerOperationSelected));
+        UpdateBuildSelection(); Changed(nameof(SelectedOperationId)); Changed(nameof(IsDockerOperationSelected)); Changed(nameof(IsRecoveredDockerSelected)); Changed(nameof(RecoveredDockerMessage));
     }
     public async Task RefreshOperationsAsync(CancellationToken ct)
     {
@@ -47,11 +50,11 @@ public sealed partial class ShellViewModel
         reconciling = true;
         try
         {
-            var owned = runModels.Values.Select(model => model.ActiveOperationId).Concat(dockerModels.Values.Select(model => model.ActiveOperationId)).OfType<Guid>().ToHashSet();
+            var owned = AllRunModels.Select(model => model.ActiveOperationId).Concat(dockerModels.Values.Select(model => model.ActiveOperationId)).OfType<Guid>().ToHashSet();
             await new OperationRecovery(Operations).ReconcileAsync(ct, owned);
             foreach (var record in Operations.Records) recovered[record.Id] = record;
             foreach (var record in Operations.Records)
-                if (runModels.TryGetValue(record.Project.Id, out var model) && model.ActiveOperationId is null && model.RecoveredOperationId == record.Id) await model.ObserveRecoveredAsync(record, ct);
+                foreach (var model in AllRunModels.Where(model => model.ActiveOperationId is null && model.RecoveredOperationId == record.Id)) await model.ObserveRecoveredAsync(record, ct);
             UpdateOperationCards(); Changed(nameof(CanSave)); Changed(nameof(CanRestore)); Changed(nameof(CanReviewSave));
         }
         catch (IOException error) { Error = error.Message; }
@@ -59,7 +62,7 @@ public sealed partial class ShellViewModel
     }
     public async Task CancelOwnedAndWaitAsync()
     {
-        var models = runModels.Values.Where(model => model.IsBusy || model.ActiveOperationId is not null).ToArray();
+        var models = AllRunModels.Where(model => model.IsBusy || model.ActiveOperationId is not null).ToArray();
         foreach (var model in models)
         {
             await model.CancelAsync();
@@ -74,7 +77,7 @@ public sealed partial class ShellViewModel
     public void DetachUnknown(Guid id)
     {
         Operations.Detach(id); recovered.Remove(id);
-        foreach (var model in runModels.Values) model.ReleaseRecovered(id);
+        foreach (var model in AllRunModels) model.ReleaseRecovered(id);
         OperationsChanged();
     }
     private async Task BindRecoveredAsync(CancellationToken ct)
@@ -84,5 +87,5 @@ public sealed partial class ShellViewModel
         if (record is not null) await Run.ObserveRecoveredAsync(record, ct);
     }
     public void DisposeOperations()
-    { historicalDisplay?.Dispose(); foreach (var model in dockerModels.Values) { model.PropertyChanged -= DockerStateChanged; model.Dispose(); } foreach (var model in runModels.Values) model.Dispose(); Operations.Changed -= OperationsChanged; Operations.Dispose(); }
+    { historicalDisplay?.Dispose(); foreach (var model in dockerModels.Values) { model.PropertyChanged -= DockerStateChanged; model.Dispose(); } foreach (var model in AllRunModels) model.Dispose(); Operations.Changed -= OperationsChanged; Operations.Dispose(); }
 }

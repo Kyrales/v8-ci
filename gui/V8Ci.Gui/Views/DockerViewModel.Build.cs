@@ -173,6 +173,7 @@ public sealed partial class DockerViewModel
             selectedImage = result.Image; reference = result.Image.Reference; ImageReady = true; Status = "Образ собран"; Changed(nameof(SelectedImage)); Changed(nameof(Reference));
             if (build.ApplyAfterBuild)
             {
+                if (!await ConfirmApplyAsync()) { Status = "Образ собран, настройки не применены"; return true; }
                 if (!ReferenceEquals(source, documents) || !ReferenceEquals(sourceEnvironment, environment) || source.Documents.Any(file => !sourceDrafts.TryGetValue(file.Path, out var hash) || hash != file.DraftHash) ||
                     !await ReadinessService.FilesMatchAsync(owner, checking.Token))
                 { Status = "Образ собран, настройки не применены"; return true; }

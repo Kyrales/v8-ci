@@ -57,7 +57,7 @@ public sealed class NativePublishTests
             var nativeRoot = AutomationElement.FromHandle(mainWindow);
             var tabs = nativeRoot.FindAll(TreeScope.Descendants,
                 new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TabItem)).Cast<AutomationElement>().ToArray();
-            Assert.Equal(9, tabs.Length);
+            Assert.Equal(8, tabs.Length);
             var navigationNames = tabs.Select(tab => tab.Current.Name).ToArray();
             Assert.All(navigationNames, name => Assert.False(string.IsNullOrWhiteSpace(name)));
             Assert.All(tabs, tab => Assert.True(tab.TryGetCurrentPattern(SelectionItemPattern.Pattern, out _), "Navigation must expose its selection pattern."));

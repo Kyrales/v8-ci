@@ -11,6 +11,38 @@ namespace V8Ci.Gui.Tests;
 
 public sealed class DockerImageTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SharedImageVariableRequiresExplicitApplicationApproval(bool accept)
+    {
+        var root = Directory.CreateTempSubdirectory("v8-ci-shared-image-").FullName;
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(root, "v8ci.yaml"), "version: 2\nprofiles:\n  first:\n    executor: {type: docker, image: '${CI_IMAGE}'}\n  second:\n    executor: {type: docker, image: '${CI_IMAGE}'}\npipelines: {ci: [v8.prepare]}\n");
+            var envFile = Path.Combine(root, ".env"); await File.WriteAllTextAsync(envFile, "CI_IMAGE=old:tag\n");
+            var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None);
+            var environment = await EnvironmentWorkspace.LoadAsync(documents, Path.Combine(root, "protected"), CancellationToken.None);
+            await environment.UsePlainFileAsync(envFile, CancellationToken.None); environment.AcceptPlaintextPaths([envFile]);
+            var settings = await ImageSettings.LoadAsync(documents, CancellationToken.None);
+            settings.Set("dockerContext", "desktop-linux"); settings.Set("imageReference", Reference); settings.Set("profile", "first");
+            foreach (var file in documents.Documents.Where(file => file.NeedsDiffApproval)) documents.ApproveRewrite(file.Path, file.DraftHash);
+            Assert.True((await new SaveCoordinator(Path.Combine(root, "backups")).SaveAsync(documents, new HashSet<string>(), CancellationToken.None)).Success);
+            var state = Path.Combine(root, "docker.json"); var id = "sha256:" + new string('a', 64);
+            await File.WriteAllTextAsync(state, JsonSerializer.Serialize(new { context = "desktop-linux", endpoint = "npipe:////./pipe/dockerDesktopLinuxEngine", imageId = id, images = new[] { new { reference = Reference, id, size = 123L } } }));
+            using var registry = new OperationRegistry(Path.Combine(root, "operations"));
+            using var model = new DockerViewModel(documents, environment, settings, registry, Path.Combine(AppContext.BaseDirectory, "TestProcess", "V8Ci.Gui.TestProcess.exe"), inheritedEnvironment: () => new Dictionary<string, string>(), probeEnvironment: new Dictionary<string, string> { ["V8CI_TEST_DOCKER_STATE"] = state });
+            model.RunTargetProfile = () => "second";
+            string? confirmation = null; model.ConfirmImageApplication = message => { confirmation = message; return Task.FromResult(accept); };
+            await model.RefreshAsync(CancellationToken.None); model.SelectedImage = Assert.Single(model.Images);
+            Assert.Equal(accept, await model.ApplySelectedAsync(CancellationToken.None));
+            Assert.Contains("first", confirmation); Assert.Contains("second", confirmation); Assert.Contains("CI_IMAGE", confirmation);
+            Assert.Equal(accept ? Reference : "old:tag", environment.ReadValue("CI_IMAGE"));
+            Assert.Equal("first", model.SelectedProfile!.Name);
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
     private const string Reference = "registry.gitflic.ru/project/rt-vt/onec-images/otus-jenkinsexample-edt-ci:8.5.1.1522_2026.1.2_dt";
     [Fact]
     public async Task ChangedEndpointAfterPullCannotApplyOrRecordImage()

@@ -25,19 +25,27 @@ public sealed partial class RunViewModel
     public RunLogViewModel RunLog { get; private set; } = new();
     public string RunStatus => CurrentRun is not { } run ? "" :
         (run.IsStale ? "Состояние устарело · " : "") + (run.State switch {
-            "running" => "В работе", "cleanup-pending" => "Ожидает очистки",
+            "running" => run.Plan.Count == 0 && run.Stages.Count == 0 ? "Подготовка к запуску" : "В работе", "cleanup-pending" => "Ожидает очистки",
             "terminalizing" => "Завершается", "terminal" => run.TerminalExit switch {
                 "success" => "Успешно", "test" => "Тесты не пройдены", "config" => "Ошибка настроек", "infra" => "Ошибка инфраструктуры", "cancelled" => "Отменено", _ => "Завершено" }, _ => "Состояние неизвестно" });
-    public string RunUpdated => CurrentRun is { } run ? $"Обновлено {run.UpdatedAt.ToLocalTime():HH:mm:ss}" : "";
     public string InvocationStatus => InvocationExitCode is { } exit ? $"Команда CLI завершена: код {exit}" : "";
 
-    private void StartTracking(OperationSnapshot snapshot)
+    private void ClearDisplayedRun()
     {
         StopTracking(); runReader = new(); trackedRoot = null; trackedRunId = null;
+        displayedOperationId = null;
         recoveredOperationId = null; recoveredAlive = false; recoveredState = null; Changed(nameof(CanDetachRecovered));
         CurrentRun = null; InvocationExitCode = null; Stages.Clear();
         AllureReport = null; allurePublicationStatus = null; Changed(nameof(AllureReport)); Changed(nameof(HasAllureReport)); Changed(nameof(AllureStatus));
         RunParametersExpanded = true;
+        allowedRunRoots = []; operationSecrets = [];
+        RunLog = new(); Changed(nameof(RunLog));
+        TrackingChanged();
+    }
+
+    private void StartTracking(OperationSnapshot snapshot)
+    {
+        ClearDisplayedRun();
         operationSecrets = snapshot.SensitiveValues.SelectMany(value => new[] { value }.Concat(value.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)))
             .Distinct(StringComparer.Ordinal).OrderByDescending(value => value.Length).ToArray();
         RunLog = new(snapshot.SensitiveValues); Changed(nameof(RunLog));
@@ -161,5 +169,5 @@ public sealed partial class RunViewModel
     }
     private void StopTracking() { trackingGeneration++; polling?.Cancel(); polling?.Dispose(); polling = null; pollingTask = null; }
     private void TrackingChanged()
-    { Changed(nameof(CurrentRun)); Changed(nameof(HasCurrentRun)); Changed(nameof(RunStatus)); Changed(nameof(RunUpdated)); Changed(nameof(InvocationExitCode)); Changed(nameof(InvocationStatus)); ResultChanged(); }
+    { Changed(nameof(CurrentRun)); Changed(nameof(HasCurrentRun)); Changed(nameof(RunStatus)); Changed(nameof(InvocationExitCode)); Changed(nameof(InvocationStatus)); ResultChanged(); }
 }

@@ -15,6 +15,47 @@ namespace V8Ci.Gui.Tests;
 public sealed class DockerRecipeTests
 {
     [Theory]
+    [Trait("Category", "Workstation")]
+    [InlineData("file", "1Cv8.1CD")]
+    [InlineData("server", "base.dt")]
+    public async Task GeneratedDockerignoreAllowsRequiredBuildFiles(string seedMode, string seedFile)
+    {
+        var root = Directory.CreateTempSubdirectory("v8-ci-context-contract-").FullName;
+        try
+        {
+            var context = Path.Combine(root, "context"); Directory.CreateDirectory(context);
+            var recipe = new RecipeBuilder().Generate(ProjectCatalog.Resolve(root), new DockerBuildSettings { Repository = "fixture", RunnerVersion = "0.11.2", SeedMode = seedMode });
+            const string prefix = ".v8-ci/docker/";
+            foreach (var pair in recipe.Where(pair => pair.Key.StartsWith(prefix) && pair.Key != prefix + "Dockerfile"))
+            {
+                var path = Path.Combine(context, pair.Key[prefix.Length..]); Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                await File.WriteAllTextAsync(path, pair.Value);
+            }
+            Directory.CreateDirectory(Path.Combine(context, "inputs"));
+            foreach (var input in new[] { "platform.run", "edt.tar.gz", "v8-runner", seedFile })
+                await File.WriteAllTextAsync(Path.Combine(context, "inputs", input), "fixture");
+            await File.WriteAllTextAsync(Path.Combine(context, ".env"), "secret-canary");
+            var copies = recipe[prefix + "Dockerfile"].Split('\n').Where(line => line.StartsWith("COPY ", StringComparison.Ordinal));
+            await File.WriteAllTextAsync(Path.Combine(context, "Dockerfile"), "FROM scratch\n" + string.Join('\n', copies) + "\nCOPY inputs /inputs\nCOPY . /context\n");
+            var docker = Environment.GetEnvironmentVariable("V8CI_GUI_DOCKER_ACCEPTANCE") ?? throw new InvalidOperationException("Set Docker acceptance executable.");
+            var dockerContext = Environment.GetEnvironmentVariable("V8CI_GUI_DOCKER_CONTEXT") ?? throw new InvalidOperationException("Set Docker context.");
+            using var process = new System.Diagnostics.Process { StartInfo = new(docker) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true } };
+            var outputPath = Path.Combine(root, "export");
+            foreach (var argument in new[] { "--context", dockerContext, "build", "--network", "none", "--output", "type=local,dest=" + outputPath, context }) process.StartInfo.ArgumentList.Add(argument);
+            Assert.True(process.Start()); var output = process.StandardOutput.ReadToEndAsync(); var error = process.StandardError.ReadToEndAsync();
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+            try { await process.WaitForExitAsync(deadline.Token); }
+            catch { if (!process.HasExited) { process.Kill(true); await process.WaitForExitAsync(); } throw; }
+            Assert.True(process.ExitCode == 0, await output + await error);
+            Assert.True(File.Exists(Path.Combine(outputPath, "tmp", "prune-edt-natives.sh")));
+            Assert.All(new[] { "platform.run", "edt.tar.gz", "v8-runner", seedFile }, name => Assert.True(File.Exists(Path.Combine(outputPath, "inputs", name))));
+            Assert.False(File.Exists(Path.Combine(outputPath, "context", ".env")));
+            Assert.False(File.Exists(Path.Combine(outputPath, "context", "build.env")));
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Theory]
     [InlineData("8.3.27.1859", "8.3.27")]
     [InlineData("8.5.1.1522", "8.5.1")]
     public void GeneratedRecipeUsesSelectedPlatformVersionAndNativeBranch(string version, string branch)

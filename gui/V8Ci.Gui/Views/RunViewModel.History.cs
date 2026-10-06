@@ -14,8 +14,10 @@ public sealed partial class RunViewModel
     public bool HasAllureReport => AllureReport is not null;
     private string? allurePublicationStatus;
     public string AllureStatus => HasAllureReport ? "Allure: открыть отчёт ↗" : allurePublicationStatus ?? "Allure: нет данных";
-    public string ResultTestCounts => CurrentRun is { } run ? ResultSummary.TestCounts(run) : "Нет данных";
-    public string ResultCleanup => CurrentRun is { } run ? ResultSummary.CleanupStatus(run) : "Очистка: нет данных";
+    public string ResultTestCounts => CurrentRun is { } run ? MaskResult(ResultSummary.TestResults(run)) : "Нет данных";
+    public string ResultExecutionStatus => RunStatus + (Stages.Where(stage => stage.State == "running").Select(stage => stage.Name).ToArray() is { Length: > 0 } names ? " · " + string.Join(", ", names) : "");
+    public string ResultCleanup => CurrentRun is { Cleanup: not null } run ? ResultSummary.CleanupStatus(run) : "";
+    public bool ShowAllureControl => HasAllureReport || allurePublicationStatus is not null || CurrentRun?.State == "terminal";
     public string ResultRunId => CurrentRun?.RunId ?? "";
     public IReadOnlyList<ObservedIssue> ResultIssues => CurrentRun?.Issues.Select(issue => issue with
         { Step = issue.Step is { } step ? MaskResult(step) : null, Code = MaskResult(issue.Code), Message = MaskResult(issue.Message) }).ToArray() ?? [];
@@ -27,7 +29,7 @@ public sealed partial class RunViewModel
     private string MaskResult(string value)
     { foreach (var secret in operationSecrets) value = value.Replace(secret, "[скрыто]", StringComparison.Ordinal); return value; }
     private void ResultChanged()
-    { foreach (var name in new[] { nameof(ResultTestCounts), nameof(ResultCleanup), nameof(ResultRunId), nameof(ResultIssues), nameof(ResultArtifacts) }) Changed(name); }
+    { foreach (var name in new[] { nameof(ResultTestCounts), nameof(ResultExecutionStatus), nameof(ResultCleanup), nameof(ShowAllureControl), nameof(ResultRunId), nameof(ResultIssues), nameof(ResultArtifacts) }) Changed(name); }
     public string? GetArtifactFolder(ResultArtifact artifact)
     {
         if (CurrentRun is not { } run || !run.Artifacts.Any(item => item.RelativePath == artifact.RelativePath)) return null;

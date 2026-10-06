@@ -3,7 +3,7 @@
  Background="{DynamicResource BackgroundBrush}" Foreground="{DynamicResource TextBrush}" FontFamily="Segoe UI" FontSize="14">
  <Window.Resources><ResourceDictionary><ResourceDictionary.MergedDictionaries><ResourceDictionary Source="/v8-ci_gui;component/Theme/Colors.xaml"/><ResourceDictionary Source="/v8-ci_gui;component/Theme/Controls.xaml"/></ResourceDictionary.MergedDictionaries></ResourceDictionary></Window.Resources>
  <Grid x:Name="EditorBody" Margin="24" Background="{DynamicResource BackgroundBrush}"><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-  <StackPanel><TextBlock x:Name="EditorTitle" Text="Переменные и пароли" FontSize="24" FontWeight="SemiBold" Margin="0,0,0,12"/><TextBlock x:Name="RepositoryLabel" TextTrimming="CharacterEllipsis" Foreground="{DynamicResource MutedBrush}" Margin="0,0,0,16"/></StackPanel>
+  <StackPanel><TextBlock x:Name="EditorTitle" Text="Переменные и пароли" FontSize="20" FontWeight="SemiBold" Margin="0,0,0,12"/><TextBlock x:Name="RepositoryLabel" TextTrimming="CharacterEllipsis" Foreground="{DynamicResource MutedBrush}" Margin="0,0,0,16"/></StackPanel>
   <StackPanel Grid.Row="1" Margin="0,0,0,16">
    <ComboBox x:Name="ProfileChoice" SelectedValuePath="Tag" SelectionChanged="ProfileChanged" AutomationProperties.Name="Профиль учётных данных" Margin="0,0,0,8"/>
    <ComboBox x:Name="SourceChoice" SelectedValuePath="Tag" SelectionChanged="SourceChanged" AutomationProperties.Name="Источник окружения">

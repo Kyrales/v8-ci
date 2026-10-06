@@ -13,6 +13,38 @@ namespace V8Ci.Gui.Tests;
 
 public sealed class CleanPreviewTests
 {
+    [Fact]
+    public async Task FailedCliReportShowsTheRedactedReason()
+    {
+        var root = Directory.CreateTempSubdirectory("v8-ci-clean-error-").FullName;
+        try
+        {
+            using var registry = new OperationRegistry(Path.Combine(root, "operations"));
+            using var service = new CleanService(registry);
+            var snapshot = new OperationSnapshot(Guid.NewGuid(), ProjectCatalog.Resolve(root), OperationKind.Clean,
+                Path.Combine(AppContext.BaseDirectory, "TestProcess", "V8Ci.Gui.TestProcess.exe"), ["clean", "--dry-run", "--json"], root,
+                new Dictionary<string, string> { ["V8CI_TEST_CLEAN_ERROR"] = "fixture failure: private-canary" }, [], ["private-canary"]);
+            var failure = await Assert.ThrowsAsync<IOException>(() => service.PreviewAsync(snapshot, CancellationToken.None));
+            Assert.Contains("fixture failure", failure.Message); Assert.Contains("[скрыто]", failure.Message);
+            Assert.DoesNotContain("private-canary", failure.Message); Assert.False(service.CanDelete);
+        }
+        finally { Directory.Delete(root, true); }
+    }
+    [Theory]
+    [InlineData("C:\\fixture\\build\\v8-ci", "\\\\?\\C:\\fixture\\build\\v8-ci")]
+    [InlineData("\\\\server\\share\\v8-ci", "\\\\?\\UNC\\server\\share\\v8-ci")]
+    public void WindowsExtendedPathsReferToTheSameRoot(string root, string extendedRoot)
+    {
+        var id = Guid.NewGuid().ToString();
+        var json = JsonSerializer.Serialize(new { protocol = 1, command = "clean", dry_run = true, older_than_seconds = 1,
+            complete = true, roots = new[] { new { root_id = "local", path = root, kind = "local" } },
+            actions = new[] { new { run_id = id, root_id = "local", path = extendedRoot + "\\" + id, outcome = "would-remove", size_bytes = 1 } },
+            counters = new { examined = 1, deleted = 0, skipped = 0, failed = 0, candidate_size_bytes = 1, deleted_size_bytes = 0 }, diagnostics = Array.Empty<object>() });
+        var report = CleanPreview.Parse(json);
+        Assert.True(report.CanDelete);
+        Assert.Equal(root + "\\" + id, Assert.Single(report.Actions).Path);
+        Assert.ThrowsAny<Exception>(() => CleanPreview.Parse(json.Replace(extendedRoot.Replace("\\", "\\\\") + "\\\\" + id, extendedRoot.Replace("\\", "\\\\") + "-outside\\\\" + id, StringComparison.Ordinal)));
+    }
     internal static string Report(bool complete = true, bool dryRun = true, int deleted = 0, int skipped = 2, int failed = 0) =>
         JsonSerializer.Serialize(new { protocol = 1, command = "clean", dry_run = dryRun, older_than_seconds = 86400, complete,
             roots = new[] { new { root_id = "local", path = "C:/fixture/build/v8-ci", kind = "local" } },
@@ -131,6 +163,47 @@ public sealed class CleanPreviewTests
 
     [Fact]
     [Trait("Category", "Workstation")]
+    public async Task RealCliExactAndBulkCleanNormalizeWindowsPathsAndDeleteOnlyTemporaryRuns()
+    {
+        var executable = Environment.GetEnvironmentVariable("V8CI_GUI_CLEAN_ACCEPTANCE") ?? throw new InvalidOperationException("Set V8CI_GUI_CLEAN_ACCEPTANCE.");
+        var root = Directory.CreateTempSubdirectory("v8-ci-clean-windows-paths-").FullName;
+        try
+        {
+            var id = Guid.NewGuid(); var sibling = Guid.NewGuid();
+            foreach (var runId in new[] { id, sibling })
+            {
+                var folder = Directory.CreateDirectory(Path.Combine(root, "build", "v8-ci", runId.ToString())).FullName;
+                await File.WriteAllTextAsync(Path.Combine(folder, "run.json"), """
+                    {"version":1,"started_unix_ms":1,"states":{},"artifacts":{},"database_payloads":[],
+                     "cleanup":{"removed":[],"remaining":[],"retained":false,"entries":[],"total_bytes":0,"total_duration_ms":0},"terminal_exit":"success",
+                     "lifecycle":{"phase":"terminal","exit":"success","retained":false},"publication":null}
+                    """);
+            }
+            using var registry = new OperationRegistry(Path.Combine(root, "operations"));
+            using var service = new CleanService(registry);
+            OperationSnapshot Snapshot(bool preview, bool exact)
+            {
+                var args = new List<string> { "clean", "--json", "--older-than", "1s" };
+                if (exact) args.AddRange(["--local", "--run-id", id.ToString()]);
+                if (preview) args.Add("--dry-run");
+                return new(Guid.NewGuid(), ProjectCatalog.Resolve(root), OperationKind.Clean, executable, args, root, new Dictionary<string, string>(), []);
+            }
+            var target = Path.Combine(root, "build", "v8-ci", id.ToString());
+            var exactPreview = await service.PreviewAsync(Snapshot(true, true), CancellationToken.None);
+            Assert.True(exactPreview.Complete, JsonSerializer.Serialize(exactPreview));
+            Assert.Equal(target, Assert.Single(exactPreview.Actions).Path);
+            Assert.True(Directory.Exists(target));
+            Assert.Single((await service.DeleteAsync(Snapshot(false, true), CancellationToken.None)).Actions);
+            Assert.False(Directory.Exists(target)); Assert.True(Directory.Exists(Path.Combine(root, "build", "v8-ci", sibling.ToString())));
+            Assert.Equal(sibling.ToString(), Assert.Single((await service.PreviewAsync(Snapshot(true, false), CancellationToken.None)).Actions).RunId);
+            Assert.Single((await service.DeleteAsync(Snapshot(false, false), CancellationToken.None)).Actions);
+            Assert.False(Directory.Exists(Path.Combine(root, "build", "v8-ci", sibling.ToString())));
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    [Trait("Category", "Workstation")]
     public async Task RealCleanPreviewAndSweepUseTemporaryRunStore()
     {
         var executable = Environment.GetEnvironmentVariable("V8CI_GUI_CLEAN_ACCEPTANCE") ?? throw new InvalidOperationException("Set V8CI_GUI_CLEAN_ACCEPTANCE.");
@@ -184,6 +257,7 @@ public sealed class CleanPreviewTests
                         if (content is CleanPreviewView) Assert.False(model.CanDelete);
                         if (Environment.GetEnvironmentVariable("V8_CI_GUI_RENDER_DIR") is { } output)
                         {
+                            Directory.CreateDirectory(output);
                             var bitmap = new RenderTargetBitmap(900, 650, 96, 96, PixelFormats.Pbgra32); bitmap.Render(content);
                             var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(bitmap));
                             using var stream = File.Create(Path.Combine(output, name + ".png")); encoder.Save(stream);

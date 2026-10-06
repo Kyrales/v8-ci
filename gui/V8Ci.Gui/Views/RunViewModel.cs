@@ -50,11 +50,14 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
     public ObservableCollection<PlannedStage> Plan { get; } = [];
     public string RepositoryPath => documents.Project.RepositoryPath;
     public bool IsBusy => busy;
+    private Guid? displayedOperationId;
+    public Guid? DisplayOperationId => displayedOperationId ?? recoveredOperationId;
     public bool IsActive => active || recoveredAlive;
     public bool InputsEditable => !IsHistoryMode && !busy && !IsActive;
     public bool CanCheck => InputsEditable && !WorkspaceBlocked && SelectionValid && documents.CanExecute && documents.HostPolicy?.IsTrusted == true && File.Exists(executable);
     private bool WorkspaceBlocked => operations?.Diagnostic is not null || operations?.Active.Any(record => record.Id != activeOperationId &&
-        (record.Project.Id == documents.Project.Id || record.LockedPaths.Intersect(documents.Documents.Select(document => document.Path), StringComparer.OrdinalIgnoreCase).Any())) == true;
+        (record.Project.Id == documents.Project.Id || record.LockedPaths.Intersect(documents.Documents.Select(document => document.Path), StringComparer.OrdinalIgnoreCase).Any()) &&
+        !(record.Project.Id == documents.Project.Id && record.ConfigurationPath == documents.ConfigurationPath && record.Kind is OperationKind.Run or OperationKind.Validate or OperationKind.Plan && record.State is not (OperationState.Unknown or OperationState.Interrupted))) == true;
     public bool CanRun => CanCheck && readiness?.CanRun == true;
     public bool CanCancel => checking is not null || active && invocation?.CanCancel == true;
     public string? Error { get => error; private set { error = value; Changed(); } }
@@ -64,15 +67,15 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
         !File.Exists(executable) ? "Не найден v8-ci.exe — укажите файл CLI" : !SelectionValid ? "Выберите pipeline и параметры запуска" : "";
     public string ExecutablePath { get => executable; set { if (!InputsEditable || executable == value) return; executable = value; Invalidate(); Changed(); } }
     public bool NeedsPolicyReview => documents.HostPolicy is { IsTrusted: false } && InputsEditable;
-    public string? SelectedPipeline { get => pipeline; set { if (refreshingChoices || !InputsEditable || pipeline == value) return; pipeline = value; Invalidate(); Changed(); } }
-    public RunProfileChoice? SelectedProfile { get => profile; set { if (refreshingChoices || !InputsEditable || profile == value) return; profile = value; Invalidate(); Changed(); Changed(nameof(IsDocker)); } }
-    public bool IsStaged { get => staged; set { if (!InputsEditable || staged == value) return; staged = value; Invalidate(); Changed(); } }
-    public bool IsContinuation { get => continuing; set { if (!InputsEditable || continuing == value) return; continuing = value; Invalidate(); Changed(); } }
+    public string? SelectedPipeline { get => pipeline; set { if (refreshingChoices || !InputsEditable || pipeline == value) return; pipeline = value; Invalidate(); Changed(); SegmentChoicesChanged(); } }
+    public RunProfileChoice? SelectedProfile { get => profile; set { if (refreshingChoices || !InputsEditable || profile == value) return; profile = value; Invalidate(); Changed(); Changed(nameof(IsDocker)); Changed(nameof(EffectiveProfileName)); } }
+    public bool IsStaged { get => staged; set { if (!InputsEditable || staged == value) return; staged = value; Invalidate(); Changed(); SegmentChoicesChanged(); } }
+    public bool IsContinuation { get => continuing; set { if (!InputsEditable || continuing == value) return; continuing = value; if (!value) handoffIn = ""; Invalidate(); Changed(); Changed(nameof(HandoffIn)); SegmentChoicesChanged(); } }
     public bool KeepFailed { get => keepFailed; set { if (!InputsEditable || keepFailed == value) return; keepFailed = value; Invalidate(); Changed(); } }
-    public string Through { get => through; set => Input(ref through, value); }
-    public string ContextFile { get => context; set => Input(ref context, value); }
-    public string CiProvider { get => provider; set => Input(ref provider, value); }
-    public string HandoffIn { get => handoffIn; set => Input(ref handoffIn, value); }
+    public string Through { get => through; set => Input(ref through, value ?? ""); }
+    public string ContextFile { get => context; set { if (!InputsEditable) return; if (!string.IsNullOrWhiteSpace(value)) { provider = ""; Changed(nameof(CiProvider)); } Input(ref context, value); SegmentChoicesChanged(); } }
+    public string CiProvider { get => provider; set { if (!InputsEditable) return; if (!string.IsNullOrWhiteSpace(value)) { context = ""; Changed(nameof(ContextFile)); } Input(ref provider, value); SegmentChoicesChanged(); } }
+    public string HandoffIn { get => handoffIn; set { Input(ref handoffIn, value); SegmentChoicesChanged(); } }
     public string HandoffOut { get => handoffOut; set => Input(ref handoffOut, value); }
     public string DockerContext { get => dockerContext; set => Input(ref dockerContext, value); }
     public Task? Observation { get; private set; }
@@ -90,7 +93,7 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
             catch (InvalidOperationException) { return false; }
         }
     }
-    private bool SelectionValid => profile is not null && pipeline is not null && Pipelines.Contains(pipeline) && (!staged ||
+    private bool SelectionValid => (IsContinuing || profile is not null && pipeline is not null && Pipelines.Contains(pipeline)) && (!staged ||
         !string.IsNullOrWhiteSpace(through) && (string.IsNullOrWhiteSpace(context) != string.IsNullOrWhiteSpace(provider)) &&
         (!continuing ? !string.IsNullOrWhiteSpace(handoffOut) : !string.IsNullOrWhiteSpace(handoffIn)));
 
@@ -137,7 +140,7 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
             if (pipeline is not null && !Pipelines.Contains(pipeline)) pipeline = null;
         }
         catch (Exception exception) when (exception is InvalidOperationException or JsonException) { Profiles.Clear(); Pipelines.Clear(); profile = null; pipeline = null; }
-        Changed(nameof(SelectedProfile)); Changed(nameof(SelectedPipeline)); Changed(nameof(IsDocker)); AvailabilityChanged();
+        Changed(nameof(SelectedProfile)); Changed(nameof(SelectedPipeline)); Changed(nameof(IsDocker)); Changed(nameof(EffectiveProfileName)); SegmentChoicesChanged(); AvailabilityChanged();
         refreshingChoices = false;
     }
     private void Input(ref string field, string value, [CallerMemberName] string? name = null)
@@ -161,13 +164,24 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
     }
     private static string? Empty(string value) => string.IsNullOrWhiteSpace(value) ? null : value;
 
+    private async Task<bool> AllureProjectIsCurrentAsync(OperationSnapshot prepared)
+    {
+        if (!EnvironmentSettings.RequiresAllureProjectId) return true;
+        try
+        {
+            var current = await EnvironmentSettings.CreateSnapshotAsync(inheritedEnvironment());
+            return current.GetValueOrDefault("ALLURE_PROJECT_ID") == prepared.Environment.GetValueOrDefault("ALLURE_PROJECT_ID");
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException) { return false; }
+    }
+
     public async Task<bool> RefreshReadinessAsync(CancellationToken ct)
     {
         if (disposed || busy || active || refreshingReadiness || readiness is not { CanRun: true } ready) return false;
         refreshingReadiness = true;
         try
         {
-            var current = await ready.IsCurrentAsync(ready.PreparedSnapshot, ct);
+            var current = await ready.IsCurrentAsync(ready.PreparedSnapshot, ct) && await AllureProjectIsCurrentAsync(ready.PreparedSnapshot);
             if (!ReferenceEquals(readiness, ready) || disposed || busy || active) return false;
             if (!current)
             {
@@ -181,6 +195,7 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
     public async Task<bool> CheckAsync(CancellationToken ct)
     {
         if (!CanCheck) return false;
+        ClearDisplayedRun();
         var startedRevision = revision; Error = null; Status = "Проверка…";
         checking = CancellationTokenSource.CreateLinkedTokenSource(ct);
         Busy(true);
@@ -210,6 +225,18 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
     public async Task<bool> ShowPlanAsync(CancellationToken ct)
     {
         if (!CanCheck) return false;
+        if (IsContinuing)
+        {
+            try
+            {
+                ct.ThrowIfCancellationRequested(); ClearDisplayedRun(); Plan.Clear();
+                foreach (var stage in ReadContinuationPlan()) Plan.Add(stage);
+                Status = "План исходной сборки · проверка пакета перед запуском"; Error = null; return true;
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or ArgumentException or KeyNotFoundException or FormatException)
+            { Error = "Не удалось прочитать план пакета состояния. Проверьте каталог и целостность пакета."; return false; }
+        }
+        ClearDisplayedRun();
         checking = CancellationTokenSource.CreateLinkedTokenSource(ct);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(checking.Token);
         deadline.CancelAfter(TimeSpan.FromSeconds(30));
@@ -310,10 +337,11 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
         {
             var ready = readiness;
             var startingRevision = revision;
-            if (!await ready.IsCurrentAsync(ready.PreparedSnapshot, ct) || startingRevision != revision || !documents.CanExecute || documents.HostPolicy?.IsTrusted != true)
+            if (!await ready.IsCurrentAsync(ready.PreparedSnapshot, ct) || !await AllureProjectIsCurrentAsync(ready.PreparedSnapshot) || startingRevision != revision || !documents.CanExecute || documents.HostPolicy?.IsTrusted != true)
             { Invalidate(); Error = "Настройки, CLI или Docker изменились. Повторите проверку."; return null; }
             var launch = ready.PreparedSnapshot.WithOperation(Guid.NewGuid());
             if (operations is not null) activeOperationId = operations.Reserve(launch).Id;
+            displayedOperationId = launch.Id;
             invocation = await new CliClient().StartAsync(launch, ct);
             activeSnapshot = launch; active = true; Status = "Выполняется";
             if (activeOperationId is { } operationId)
@@ -368,7 +396,7 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
             line.Text.IndexOf("; url=", publication.Length, StringComparison.Ordinal) is var marker && marker >= publication.Length)
         {
             var url = line.Text[(marker + 6)..];
-            if (new V8Ci.Gui.Runs.ResultLinks().ResolveAllure(url) is { } report)
+            if (new V8Ci.Gui.Runs.ResultLinks().ResolveAllure(url, operationSecrets) is { } report)
             {
                 AllureReport = report; Changed(nameof(AllureReport)); Changed(nameof(HasAllureReport)); Changed(nameof(AllureStatus));
                 if (activeOperationId is { } id)
