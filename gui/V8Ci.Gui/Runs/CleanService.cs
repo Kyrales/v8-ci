@@ -39,11 +39,13 @@ public sealed class CleanService(OperationRegistry registry) : IDisposable
         {
             await registry.ReserveAsync(snapshot, ct); reserved = true;
             child = await new CliClient().StartAsync(snapshot, ct); registry.AttachProcess(snapshot.Id, child.Identity);
-            var text = new StringBuilder();
+            var text = new StringBuilder(); var errors = new Queue<string>();
             // A launched sweep must be observed to completion; GUI never deletes files itself.
             await foreach (var line in child.Output.ReadAllAsync())
             {
                 Output?.Invoke(line);
+                if (line.Stream == CliOutputStream.StandardError)
+                { errors.Enqueue(line.Text); if (errors.Count > 4) errors.Dequeue(); }
                 if (line.Stream == CliOutputStream.StandardOutput)
                 {
                     if (text.Length + line.Text.Length > 4 * 1024 * 1024) throw new IOException("Отчёт очистки слишком большой.");
@@ -52,7 +54,10 @@ public sealed class CleanService(OperationRegistry registry) : IDisposable
             }
             exit = await child.Completion;
             if (child.DroppedOutputLines != 0) throw new IOException("Отчёт очистки получен не полностью.");
-            var report = CleanPreview.Parse(text.ToString());
+            CleanPreview report;
+            try { report = CleanPreview.Parse(text.ToString()); }
+            catch (System.Text.Json.JsonException failure)
+            { throw new IOException("CLI не вернул допустимый отчёт очистки." + (errors.Count == 0 ? "" : "\n" + string.Join("\n", errors)), failure); }
             if (report.DryRun != preview || exit != 0 && report.Complete) throw new IOException("CLI не подтвердил результат очистки.");
             Report = report;
             if (exit == 0 && report.CanDelete) { previewOwner = snapshot; previewExecutableHash = executableHash; }

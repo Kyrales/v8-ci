@@ -16,16 +16,27 @@ public sealed class HistoryMappingStore(string? path = null)
             .OfType<ManagedHistoryBinding>().ToArray();
     public HistoryProjectMapping Apply(HistoryProjectMapping mapping, IReadOnlyList<ManagedHistoryBinding> availableRoots)
         => mapping with { ManagedBindings = GetBindings(mapping, availableRoots) };
-    public void Save(ProjectIdentity project, string configuration, IReadOnlyList<ManagedHistoryBinding> bindings)
+    public IReadOnlyList<StoredHistoryMapping> GetStored(HistoryProjectMapping mapping)
+        => Read().Where(item => item.ProjectId == mapping.Project.Id && item.ConfigurationPath.Equals(mapping.ConfigurationPath, StringComparison.OrdinalIgnoreCase)).ToArray();
+    public void RemoveStored(HistoryProjectMapping mapping, StoredHistoryMapping selected)
     {
-        if (ProjectCatalog.Resolve(project.RepositoryPath) != project) throw new IOException("Каталог проекта изменился.");
+        if (selected.ProjectId != mapping.Project.Id || !selected.ConfigurationPath.Equals(mapping.ConfigurationPath, StringComparison.OrdinalIgnoreCase)) throw new IOException("Связь принадлежит другому проекту.");
+        Write(mapping.Project, values => values.Where(item => item != selected).ToArray());
+    }
+    public void Save(ProjectIdentity project, string configuration, IReadOnlyList<ManagedHistoryBinding> bindings, IReadOnlySet<string>? availableRootIds = null)
+    {
         var additions = bindings.Select(binding => new StoredHistoryMapping(project.Id, Path.GetFullPath(configuration), binding.RootId, binding.CiProjectIdentity)).ToArray();
         foreach (var item in additions) Validate(item);
+        Write(project, existing => existing.Where(item => item.ProjectId != project.Id || !item.ConfigurationPath.Equals(configuration, StringComparison.OrdinalIgnoreCase) ||
+                availableRootIds is not null && !availableRootIds.Contains(item.RootId)).Concat(additions).Distinct().ToArray());
+    }
+    private void Write(ProjectIdentity project, Func<StoredHistoryMapping[], StoredHistoryMapping[]> update)
+    {
+        if (ProjectCatalog.Resolve(project.RepositoryPath) != project) throw new IOException("Каталог проекта изменился.");
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         if (!ResultLinks.UnchangedPhysicalPath(Path.GetDirectoryName(path)!)) throw new IOException("Каталог настроек истории изменился.");
         using var lease = new FileStream(path + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
-        var values = Read().Where(item => item.ProjectId != project.Id || !item.ConfigurationPath.Equals(configuration, StringComparison.OrdinalIgnoreCase))
-            .Concat(additions).Distinct().ToArray();
+        var values = update(Read());
         if (values.Length > 4096) throw new IOException("Слишком много связей истории.");
         var bytes = JsonSerializer.SerializeToUtf8Bytes(values);
         if (bytes.Length > 1024 * 1024) throw new IOException("Настройки истории слишком большие.");

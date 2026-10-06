@@ -8,6 +8,65 @@ namespace V8Ci.Gui.Tests;
 public sealed class RunObservationTests
 {
     [Fact]
+    public async Task PreflightWithoutPlanIsFreshAndTransitionsToStages()
+    {
+        await WithFixture(async root =>
+        {
+            var runPath = Path.Combine(root, "run.json"); var planPath = Path.Combine(root, "plan.json");
+            var originalRun = await File.ReadAllTextAsync(runPath); var originalPlan = await File.ReadAllTextAsync(planPath);
+            var initial = """{"version":1,"plan_written":false,"lifecycle":{"phase":"running"},"states":{},"terminal_exit":null}""";
+            await File.WriteAllTextAsync(runPath, initial); File.Delete(planPath);
+            var reader = new RunReader();
+            var preparing = await reader.ReadAsync(root, CancellationToken.None);
+            Assert.False(preparing.IsStale); Assert.Equal("running", preparing.State); Assert.Empty(preparing.Plan);
+            await File.WriteAllTextAsync(planPath, originalPlan); await File.WriteAllTextAsync(runPath, originalRun);
+            var running = await reader.ReadAsync(root, CancellationToken.None);
+            Assert.False(running.IsStale); Assert.NotEmpty(running.Stages);
+            await File.WriteAllTextAsync(runPath, initial.Replace("\"version\":1", "\"version\":4")); File.Delete(planPath);
+            var stale = await reader.ReadAsync(root, CancellationToken.None);
+            Assert.True(stale.IsStale); Assert.Equal(running.Stages, stale.Stages);
+        });
+    }
+
+    [Fact]
+    public async Task HistoryMetadataUsesTheValidatedRunSnapshot()
+    {
+        await WithFixture(async root =>
+        {
+            var path = Path.Combine(root, "run.json");
+            var json = JsonNode.Parse(await File.ReadAllTextAsync(path))!;
+            json["started_unix_ms"] = 1700000000000L; json["duration_ms"] = 42000; json["profile"] = "server";
+            await File.WriteAllTextAsync(path, json.ToJsonString());
+            var observation = await new RunReader().ReadAsync(root, CancellationToken.None);
+            Assert.False(observation.IsStale);
+            Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(1700000000000L), observation.StartedAt);
+            Assert.Equal(42000L, observation.DurationMs); Assert.Equal("server", observation.Profile);
+            json["started_unix_ms"] = long.MaxValue;
+            await File.WriteAllTextAsync(path, json.ToJsonString());
+            Assert.True((await new RunReader().ReadAsync(root, CancellationToken.None)).IsStale);
+        });
+    }
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public async Task MissingPlanIsAllowedOnlyForTerminalPreflightFailure(bool planWritten, bool stale)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "v8-ci-no-plan-" + Guid.NewGuid()); Directory.CreateDirectory(root);
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(root, "run.json"), JsonSerializer.Serialize(new
+            {
+                version = 6, plan_written = planWritten, lifecycle = new { phase = "terminal" }, terminal_exit = "infra",
+                states = new { }, artifacts = new { }, errors = new[] { new { code = "preflight.executor", message = "invalid runner version envelope" } }
+            }));
+            var run = await new RunReader().ReadAsync(root, CancellationToken.None);
+            Assert.Equal(stale, run.IsStale);
+            if (!stale) { Assert.Empty(run.Plan); Assert.Equal("invalid runner version envelope", Assert.Single(run.Issues).Message); }
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
     public async Task LogSeekCannotExposeSecretSuffixWithoutRedactionContext()
     {
         var path = Path.Combine(Path.GetTempPath(), "v8-ci-log-seek-" + Guid.NewGuid());

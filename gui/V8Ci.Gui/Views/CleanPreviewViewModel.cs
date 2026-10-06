@@ -56,7 +56,7 @@ public sealed class CleanPreviewViewModel(CleanService service,
                 report.Complete ? "Очистка завершена" : "Очистка завершена с ошибками";
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or System.Text.Json.JsonException)
-        { service.Invalidate(); Error = "Очистка не завершена. Проверьте журнал CLI и обновите предварительный просмотр."; Status = "Очистка не завершена"; }
+        { service.Invalidate(); Error = error is IOException or InvalidOperationException ? error.Message : "CLI вернул некорректный отчёт очистки. Проверьте журнал CLI."; Status = "Очистка не завершена"; }
         finally { service.Output -= Capture; busy = false; Refresh(); }
     }
     private void Refresh()

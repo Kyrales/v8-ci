@@ -8,6 +8,68 @@ namespace V8Ci.Gui.Tests;
 public sealed class HistoryAndResultsTests
 {
     [Fact]
+    public async Task EditingAvailableHistoryBindingPreservesUnavailableStoredBinding()
+    {
+        var root = Directory.CreateTempSubdirectory("v8-ci-history-unavailable-").FullName;
+        try
+        {
+            var project = ProjectCatalog.Resolve(root); var mapping = new HistoryProjectMapping(project, Path.Combine(root, "v8ci.yaml"), []);
+            var old = new ManagedHistoryBinding("old", Path.Combine(root, "old"), "https://gitflic.ru/team/old");
+            var next = new ManagedHistoryBinding("new", Path.Combine(root, "new"), "https://gitflic.ru/team/new");
+            var store = new HistoryMappingStore(Path.Combine(root, "preferences", "history.json")); store.Save(project, mapping.ConfigurationPath, [old]);
+            var view = new V8Ci.Gui.Views.HistoryViewModel(project, () => Task.FromResult(new HistoryIndex()), store);
+            view.SetManagedRoots(mapping, [next]); view.SelectedManagedRoot = next; view.CiProjectIdentity = next.CiProjectIdentity;
+            await view.SaveManagedBindingAsync(false, CancellationToken.None);
+            Assert.Equal(2, store.GetBindings(mapping, [old, next]).Count);
+            view.SetManagedRoots(mapping, []);
+            Assert.True(view.HasCiHistorySettings); Assert.Equal(2, view.UnavailableBindings.Count);
+            view.SelectedUnavailableBinding = view.UnavailableBindings.Single(item => item.RootId == "old");
+            await view.RemoveUnavailableBindingAsync(CancellationToken.None);
+            Assert.Single(store.GetBindings(mapping, [old, next]));
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public void HistoryActionsFollowSelectedRunKindAndSafeFolder()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "v8-ci-history-actions-" + Guid.NewGuid());
+        Directory.CreateDirectory(root);
+        try
+        {
+            var project = ProjectCatalog.Resolve(root); var id = Guid.NewGuid();
+            var runRoot = Path.Combine(root, "build", "v8-ci", id.ToString()); Directory.CreateDirectory(runRoot);
+            var observed = new RunObservation(id.ToString(), runRoot, "terminal", false, [], []) { TerminalExit = "success", Cleanup = new(0, 0, false) };
+            var entry = new HistoryEntry(id, runRoot, project, Path.Combine(root, "v8ci.yaml"), "ci", "file", null, null, observed, null);
+            var model = new V8Ci.Gui.Views.HistoryViewModel(project, () => Task.FromResult(new HistoryIndex()));
+            model.Selected = entry;
+            Assert.False(model.HasManagedSelection);
+            Assert.True(model.CanDeleteSelected);
+            Assert.Equal(runRoot, model.GetSelectedFolder());
+            model.Selected = entry with { Observation = observed with { State = "running" } };
+            Assert.False(model.CanDeleteSelected);
+            model.Selected = entry with { Observation = observed with { Cleanup = new(0, 1, true) } };
+            Assert.False(model.CanDeleteSelected);
+            model.Selected = entry with { ManagedBinding = new("ci", root, "project") };
+            Assert.True(model.HasManagedSelection);
+            Directory.Delete(runRoot);
+            Assert.Null(model.GetSelectedFolder());
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public void TestResultsIdentifyCompletedAndRunningSuitesSeparately()
+    {
+        var run = new RunObservation("run", "root", "running", false,
+            [new("v8.test.yaxunit", "succeeded", [], new(184, 180, 0, 4, 0)), new("v8.test.va", "running", [], null)],
+            [new("v8.test.yaxunit", 1, "YAxUnit", ""), new("v8.test.va", 2, "Vanessa", "")]);
+        var text = ResultSummary.TestResults(run);
+        Assert.Contains("YAxUnit · Успешно: Всего: 184", text);
+        Assert.Contains("Vanessa · В работе: результатов пока нет", text);
+    }
+
+    [Fact]
     public async Task RecordedRunRemainsVisibleAndOpenableAfterConfigurationDirectoryChanges()
     {
         var root = Path.Combine(Path.GetTempPath(), "v8-ci-history-config-" + Guid.NewGuid()); Directory.CreateDirectory(root);
@@ -254,6 +316,7 @@ public sealed class HistoryAndResultsTests
                 new Dictionary<string, string>(), [], ["private-canary"]);
             registry.Reserve(snapshot);
             Assert.Throws<IOException>(() => registry.RecordAllure(snapshot.Id, "https://reports.example/private-canary"));
+            Assert.Throws<IOException>(() => registry.RecordAllure(snapshot.Id, "https://reports.example/private%2Dcanary"));
             Assert.Null(Assert.Single(registry.Records).AllureUrl);
             Assert.Throws<IOException>(() => registry.RecordAllure(snapshot.Id, "file:///C:/secret"));
             registry.RecordAllure(snapshot.Id, "https://reports.example/run/1");
