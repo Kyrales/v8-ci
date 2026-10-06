@@ -10,4 +10,4 @@ public sealed record PlanRequest(string Pipeline, string? Profile) : CliRequest;
 public sealed record RunRequest(RunSelection Selection, StagedOptions? Staged = null, DockerExpectation? Docker = null) : CliRequest;
 public sealed record ContinueRequest(StagedOptions Staged, DockerExpectation? Docker = null) : CliRequest;
 public sealed record CleanupRequest(Guid RunId, string? RootId = null, DockerExpectation? Docker = null) : CliRequest;
-public sealed record CleanRequest(TimeSpan OlderThan, string? RootId, bool DryRun) : CliRequest;
+public sealed record CleanRequest(TimeSpan OlderThan, string? RootId, bool DryRun, Guid? RunId = null, bool LocalRun = false) : CliRequest;

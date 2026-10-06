@@ -58,8 +58,23 @@ public sealed class OperationRegistry : IDisposable
             var keys = snapshot.ResourceKeys.Select(V8Ci.Gui.Docker.DockerResourceIdentity.NormalizeKey).Distinct(StringComparer.Ordinal).ToArray();
             if (paths.Length > 4096 || keys.Length > 4096 || keys.Any(key => key.Length is 0 or > 4096 || key.Any(char.IsControl))) throw new IOException("Недопустимые ресурсы операции.");
             foreach (var active in records.Values.Where(IsBlocking))
-                if (active.Project.Id == project.Id || active.LockedPaths.Intersect(paths, StringComparer.OrdinalIgnoreCase).Any() || active.ResourceKeys.Select(V8Ci.Gui.Docker.DockerResourceIdentity.NormalizeKey).Intersect(keys, StringComparer.Ordinal).Any())
+            {
+                var sharedReads = active.Project.Id == project.Id && active.ConfigurationPath is not null &&
+                    active.ConfigurationPath == ReadinessService.Argument(snapshot.Arguments, "--config") &&
+                    snapshot.Kind is OperationKind.Run or OperationKind.Validate or OperationKind.Plan &&
+                    active.Kind is OperationKind.Run or OperationKind.Validate or OperationKind.Plan && active.State is not (OperationState.Unknown or OperationState.Interrupted) &&
+                    (snapshot.Kind != OperationKind.Run || active.Kind != OperationKind.Run || keys.Contains("run-isolation|v1") && active.ResourceKeys.Contains("run-isolation|v1"));
+                var conflicts = active.ResourceKeys.Select(V8Ci.Gui.Docker.DockerResourceIdentity.NormalizeKey)
+                    .Intersect(keys, StringComparer.Ordinal).Where(key => key != "run-isolation|v1").ToArray();
+                if (sharedReads)
+                {
+                    if (snapshot.Kind == OperationKind.Run && active.Kind == OperationKind.Run && conflicts.Any(key => key != "run-isolation|v1" && !key.StartsWith("docker-tag|", StringComparison.Ordinal)))
+                        throw new ResourceBusyException("Серверная база используется другой сборкой. Выберите другой профиль с отдельными базами.");
+                    continue;
+                }
+                if (active.Project.Id == project.Id || active.LockedPaths.Intersect(paths, StringComparer.OrdinalIgnoreCase).Any() || conflicts.Length > 0)
                     throw new ResourceBusyException("Проект, файл или Docker tag используется другой операцией.");
+            }
             var pipeline = snapshot.Kind switch {
                 OperationKind.Run => ReadinessService.Argument(snapshot.Arguments, "run") ?? "", OperationKind.Continue => "Продолжение",
                 OperationKind.Validate => "Проверка", OperationKind.Plan => "План", OperationKind.Cleanup => "Очистка ресурсов",
@@ -117,10 +132,8 @@ public sealed class OperationRegistry : IDisposable
     }
     public void RecordAllure(Guid id, string candidate)
     {
-        var uri = new V8Ci.Gui.Runs.ResultLinks().ResolveAllure(candidate) ?? throw new IOException("Ссылка отчёта не подтверждена.");
         var values = ReadSensitiveValues(id);
-        if (values.SelectMany(value => new[] { value }.Concat(value.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)))
-            .Any(value => value.Length != 0 && candidate.Contains(value, StringComparison.Ordinal))) throw new IOException("Ссылка отчёта содержит закрытое значение.");
+        var uri = new V8Ci.Gui.Runs.ResultLinks().ResolveAllure(candidate, values) ?? throw new IOException("Ссылка отчёта не подтверждена или содержит закрытое значение.");
         Update(id, record => record with { AllureUrl = uri.AbsoluteUri });
     }
     public void Release(Guid id, int? exitCode = null)

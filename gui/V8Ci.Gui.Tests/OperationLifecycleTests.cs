@@ -10,6 +10,24 @@ namespace V8Ci.Gui.Tests;
 public sealed class OperationLifecycleTests
 {
     [Fact]
+    public void CompatibleRunsShareReadLeasesButServerBasesAndMaintenanceStayExclusive()
+    {
+        WithRegistry((registry, root) =>
+        {
+            var original = Snapshot(root, "first"); var config = original.LockedPaths[0]; File.WriteAllText(config, "version: 2");
+            OperationSnapshot Create(OperationKind kind, string[] keys) => new(Guid.NewGuid(), original.Project, kind, original.Executable,
+                ["--config", config, "run", "ci"], original.WorkingDirectory, original.Environment, original.LockedPaths, [], resourceKeys: keys.Append("run-isolation|v1").ToArray());
+            var first = Create(OperationKind.Run, ["docker-tag|endpoint|image:latest", "server-db|base"]); registry.Reserve(first);
+            var second = Create(OperationKind.Run, ["docker-tag|endpoint|image:latest", "server-db|other"]); registry.Reserve(second);
+            Assert.Equal(2, registry.Active.Count);
+            Assert.Throws<ResourceBusyException>(() => registry.Reserve(Create(OperationKind.Run, ["server-db|base"])));
+            Assert.Throws<ResourceBusyException>(() => registry.Reserve(Create(OperationKind.Clean, [])));
+            Assert.Throws<ResourceBusyException>(() => registry.Reserve(Create(OperationKind.DockerBuild, ["docker-tag|endpoint|image:latest"])));
+            Assert.Throws<IOException>(() => File.WriteAllText(config, "changed"));
+        });
+    }
+
+    [Fact]
     public async Task CancelledDockerClientKeepsDaemonOutcomeUnknownUntilChecked()
     {
         await WithRegistryAsync(async (registry, root) =>

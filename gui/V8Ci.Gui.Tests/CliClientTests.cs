@@ -12,6 +12,22 @@ namespace V8Ci.Gui.Tests;
 public sealed class CliClientTests
 {
     [Fact]
+    public async Task SelectedCleanDistinguishesLocalHistoryFromCiRootNamedLocal()
+    {
+        await WithProject((project, documents) =>
+        {
+            var id = Guid.NewGuid();
+            var builder = new CommandBuilder(TestExecutable);
+            var local = builder.Create(project, documents, new CleanRequest(TimeSpan.FromSeconds(1), null, true, id, LocalRun: true), new Dictionary<string, string>());
+            Assert.Contains("--local", local.Arguments); Assert.DoesNotContain("--root-id", local.Arguments);
+            var managed = builder.Create(project, documents, new CleanRequest(TimeSpan.FromSeconds(1), "local", true, id), new Dictionary<string, string>());
+            Assert.Contains("--root-id", managed.Arguments); Assert.DoesNotContain("--local", managed.Arguments);
+            Assert.Throws<ArgumentException>(() => builder.Create(project, documents, new CleanRequest(TimeSpan.FromSeconds(1), "local", true, id, LocalRun: true), new Dictionary<string, string>()));
+            return Task.CompletedTask;
+        });
+    }
+
+    [Fact]
     public async Task AppliedImageIdentityIsPassedToFirstRunWithoutAReadinessSnapshot()
     {
         await WithProject(async (project, documents) =>
