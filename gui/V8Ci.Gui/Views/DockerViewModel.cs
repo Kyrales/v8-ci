@@ -178,8 +178,12 @@ public sealed partial class DockerViewModel : INotifyPropertyChanged, IDisposabl
         if (!CanApply) return false; var selected = selectedImage!; busy = true; checking = CancellationTokenSource.CreateLinkedTokenSource(ct); Error = null; StateChanged();
         try
         {
-            var owner = await OwnerAsync(); var current = await new DockerClient(owner.Executable, owner, probeEnvironment).InspectAsync(context, reference, checking.Token);
+            var owner = await OwnerAsync(); var drafts = documents.Documents.ToDictionary(file => file.Path, file => file.DraftHash);
+            var current = await new DockerClient(owner.Executable, owner, probeEnvironment).InspectAsync(context, reference, checking.Token);
             if (current != selected) throw new IOException("Образ или Docker context изменился.");
+            if (!await ConfirmApplyAsync()) { Status = "Применение отменено"; return false; }
+            if (documents.Documents.Any(file => !drafts.TryGetValue(file.Path, out var hash) || hash != file.DraftHash) ||
+                !await ReadinessService.FilesMatchAsync(owner, checking.Token)) throw new IOException("Настройки изменились во время выбора образа.");
             new ImageApplication(environment, profile?.Name, settings).PrepareApply(documents, variable, current);
             Status = "Образ выбран · сохраните настройки"; return true;
         }
@@ -204,6 +208,7 @@ public sealed partial class DockerViewModel : INotifyPropertyChanged, IDisposabl
             selectedImage = result.Image; ImageReady = true; Status = "Образ готов"; Changed(nameof(SelectedImage));
             if (autoApply)
             {
+                if (!await ConfirmApplyAsync()) { Status = "Образ готов, настройки не применены"; return true; }
                 if (!ReferenceEquals(source, documents) || !ReferenceEquals(sourceEnvironment, environment) ||
                     source.Documents.Any(file => !sourceDrafts.TryGetValue(file.Path, out var hash) || hash != file.DraftHash) ||
                     !await ReadinessService.FilesMatchAsync(owner, checking.Token))
@@ -223,7 +228,7 @@ public sealed partial class DockerViewModel : INotifyPropertyChanged, IDisposabl
     public async Task CancelAsync() { checking?.Cancel(); if (operation is not null) await operation.CancelAsync(); }
     public async Task WaitForIdleAsync() { while (busy) await Task.Delay(25); if (operation is not null) await operation.WaitForIdleAsync(); }
     private void StateChanged()
-    { foreach (var name in new[] { nameof(CanOpenPreparedContext), nameof(CanClearPreparedContext), nameof(CanBuild), nameof(CanGenerate), nameof(IsBusy), nameof(ActiveOperationId), nameof(InputsEditable), nameof(CanPull), nameof(CanApply), nameof(CanCancel), nameof(Status), nameof(Error), nameof(ImageReady), nameof(EnvironmentApplied), nameof(CurrentReference) }) Changed(name); }
+    { RefreshTarget(); foreach (var name in new[] { nameof(CanOpenPreparedContext), nameof(CanClearPreparedContext), nameof(CanBuild), nameof(CanGenerate), nameof(IsBusy), nameof(ActiveOperationId), nameof(InputsEditable), nameof(CanPull), nameof(CanApply), nameof(CanCancel), nameof(Status), nameof(Error), nameof(ImageReady), nameof(EnvironmentApplied), nameof(CurrentReference) }) Changed(name); }
     public void Dispose() { documents.Changed -= DocumentsChanged; registry.Changed -= StateChanged; if (operation is not null) { operation.Changed -= StateChanged; operation.Output -= Append; operation.Dispose(); } }
     public event PropertyChangedEventHandler? PropertyChanged;
     private void Changed([CallerMemberName] string? name = null) => PropertyChanged?.Invoke(this, new(name));

@@ -14,12 +14,25 @@ namespace V8Ci.Gui.Tests;
 public sealed class ShellTests
 {
     [Fact]
+    public void BuildCardDisplaysRunIdentityInsteadOfOperationIdentity()
+    {
+        var operationId = Guid.NewGuid(); var runId = Guid.NewGuid();
+        var card = new BuildCardViewModel(new ProjectIdentity("project", "F:\\project"), operationId, "ci", "В работе", "Подготовка", "00:01", runId: runId);
+        Assert.Equal(runId.ToString(), card.RunIdText);
+        Assert.Contains(runId.ToString(), card.FullDescription);
+        Assert.DoesNotContain(operationId.ToString(), card.FullDescription);
+        var pending = new BuildCardViewModel(card.Project, operationId, "ci", "Подготовка", "—", "00:00");
+        Assert.False(pending.CanCopyRunId);
+        Assert.DoesNotContain(operationId.ToString(), pending.FullDescription);
+    }
+
+    [Fact]
     public async Task PreviouslySelectedConfigurationKeepsCliOnlyHistoryAfterRestart()
     {
         var root = Path.Combine(Path.GetTempPath(), "v8-ci-cli-history-config-" + Guid.NewGuid()); Directory.CreateDirectory(root);
         var first = Path.Combine(root, "first", "v8ci.yaml"); var second = Path.Combine(root, "second", "v8ci.yaml");
         var preferences = Path.Combine(root, "preferences"); var project = ProjectCatalog.Resolve(root);
-        var shell = new ShellViewModel(environmentRoot: preferences); ShellViewModel? reopened = null;
+        var shell = new ShellViewModel(environmentRoot: preferences, operations: new V8Ci.Gui.Execution.OperationRegistry(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "v8-ci-shell-test-" + Guid.NewGuid()))); ShellViewModel? reopened = null;
         try
         {
             foreach (var config in new[] { first, second })
@@ -30,7 +43,7 @@ public sealed class ShellTests
             await File.WriteAllTextAsync(Path.Combine(run, "run.json"), "{\"version\":1,\"lifecycle\":{\"phase\":\"terminal\"},\"terminal_exit\":\"success\",\"states\":{},\"artifacts\":{}}");
             await File.WriteAllTextAsync(Path.Combine(run, "plan.json"), "{\"nodes\":[]}");
             Assert.True(await shell.SelectConfigurationAsync(second, CancellationToken.None));
-            reopened = new ShellViewModel(environmentRoot: preferences);
+            reopened = new ShellViewModel(environmentRoot: preferences, operations: new V8Ci.Gui.Execution.OperationRegistry(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "v8-ci-shell-test-" + Guid.NewGuid())));
             Assert.True(await reopened.SelectProjectAsync(project, CancellationToken.None));
             Assert.Equal(second, reopened.Documents!.ConfigurationPath);
             await reopened.History!.RefreshAsync(CancellationToken.None);
@@ -100,7 +113,7 @@ public sealed class ShellTests
         await File.WriteAllTextAsync(configuration, "schema_version: 2\nproject: ../repository/v8project.yaml\n");
         var preferences = Path.Combine(root, "preferences");
         var project = ProjectCatalog.Resolve(repository);
-        var shell = new ShellViewModel(environmentRoot: preferences);
+        var shell = new ShellViewModel(environmentRoot: preferences, operations: new V8Ci.Gui.Execution.OperationRegistry(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "v8-ci-shell-test-" + Guid.NewGuid())));
         ShellViewModel? reopened = null;
         try
         {
@@ -109,7 +122,7 @@ public sealed class ShellTests
             Assert.Equal(configuration, shell.Documents!.ConfigurationPath);
             Assert.Equal(project, shell.SelectedProject);
             Assert.Equal(repository, shell.RepositoryPath);
-            reopened = new ShellViewModel(environmentRoot: preferences);
+            reopened = new ShellViewModel(environmentRoot: preferences, operations: new V8Ci.Gui.Execution.OperationRegistry(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "v8-ci-shell-test-" + Guid.NewGuid())));
             Assert.True(await reopened.SelectProjectAsync(project, CancellationToken.None));
             Assert.Equal(configuration, reopened.Documents!.ConfigurationPath);
             Assert.False(File.Exists(Path.Combine(repository, "v8ci.yaml")));
@@ -205,7 +218,7 @@ public sealed class ShellTests
     {
         var first = new ProjectIdentity("first", "C:\\first");
         var second = new ProjectIdentity("second", "C:\\second");
-        var model = new ShellViewModel();
+        var model = new ShellViewModel(operations: new V8Ci.Gui.Execution.OperationRegistry(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "v8-ci-shell-test-" + Guid.NewGuid())));
         var build = new BuildCardViewModel(first, Guid.NewGuid(), "ci", "Выполняется", "Тесты", "00:05");
         model.ActiveBuilds.Add(build);
         await model.SelectBuildAsync(build, CancellationToken.None);
@@ -214,13 +227,13 @@ public sealed class ShellTests
         Assert.Null(model.SelectedOperationId);
         Assert.False(build.IsSelected);
         Assert.Equal(0, model.SelectedSection);
-        model.SelectedSection = 8;
+        model.SelectedSection = 7;
         await model.SelectProjectAsync(first, CancellationToken.None);
         Assert.Equal(5, model.SelectedSection);
         Assert.Equal(build.OperationId, model.SelectedOperationId);
         Assert.True(build.IsSelected);
         await model.SelectProjectAsync(second, CancellationToken.None);
-        Assert.Equal(8, model.SelectedSection);
+        Assert.Equal(7, model.SelectedSection);
         Assert.Null(model.SelectedOperationId);
     }
 
@@ -238,7 +251,8 @@ public sealed class ShellTests
                 var catalog = new ProjectCatalog(Path.Combine(root, "projects.json"));
                 var first = catalog.Open(Path.Combine(root, "first"));
                 var second = catalog.Open(Path.Combine(root, "second"));
-                var model = new ShellViewModel();
+                using var registry = new V8Ci.Gui.Execution.OperationRegistry(Path.Combine(root, "operations"));
+                var model = new ShellViewModel(operations: registry);
                 window = new MainWindow(model, catalog) { Width = 1024, Height = 720 };
                 var content = (FrameworkElement)window.Content;
                 content.Measure(new Size(1024, 720));
@@ -246,7 +260,7 @@ public sealed class ShellTests
                 Pump();
                 var pathBox = (TextBox)window.FindName("ProjectPathBox");
                 var tabs = (TabControl)window.FindName("NavigationTabs");
-                Assert.Equal(9, tabs.Items.Count);
+                Assert.Equal(8, tabs.Items.Count);
                 Assert.Equal("Запуск", tabs.Items[0]);
                 model.SelectProjectAsync(first, CancellationToken.None).GetAwaiter().GetResult();
                 for (var i = 0; i < 9; i++)

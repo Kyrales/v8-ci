@@ -9,7 +9,7 @@ public partial class ManagedCleanupView : UserControl
     private async void Execute(object sender, RoutedEventArgs args)
     {
         if (DataContext is not ManagedCleanupViewModel { CanStart: true } model) return;
-        if (MessageBox.Show(Window.GetWindow(this), "Очистить ресурсы выбранного managed запуска?", "Managed ресурсы",
+        if (MessageBox.Show(Window.GetWindow(this), "Очистить оставшиеся базы и контейнеры выбранного запуска CI?", "Ресурсы CI",
             MessageBoxButton.OKCancel, MessageBoxImage.Warning) == MessageBoxResult.OK) await model.ExecuteAsync(CancellationToken.None);
     }
     private async void Cancel(object sender, RoutedEventArgs args)

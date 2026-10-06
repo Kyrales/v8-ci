@@ -24,9 +24,12 @@ public sealed partial class ShellViewModel
                 return choice switch { DirtySwitchChoice.Save => await SaveDocumentsAsync(token), DirtySwitchChoice.Discard => await ReloadDocumentsAsync(token), _ => false };
             };
             model.SaveAfterSuccess = token => SelectedProject?.Id == projectId ? SaveDocumentsAsync(token) : Task.FromResult(false);
+            model.RunTargetProfile = () => SelectedProject?.Id == projectId && Run is { IsDocker: true } run && !run.IsContinuing ? run.EffectiveProfileName : null;
+            model.ConfirmImageApplication = message => ConfirmImageApplication(message);
         }
         else model.SetWorkspace(Documents, EnvironmentSettings, settings);
         DockerSettings = model; Changed(nameof(DockerSettings));
+        model.RefreshTarget();
         if (Run is { InputsEditable: true }) Run.DockerContext = model.Context;
     }
     private void DockerStateChanged(object? sender, PropertyChangedEventArgs args)

@@ -43,6 +43,7 @@ public partial class MainWindow : Window
             "Значения, включая пароли, будут сохранены открытым текстом:\n\n" + string.Join("\n", paths),
             "Сохранение env-файла", MessageBoxButton.OKCancel, MessageBoxImage.Warning) == MessageBoxResult.OK);
         Model.ReviewPolicy = draft => Dispatcher.InvokeAsync(() => ChoosePolicyAccess(draft)).Task;
+        Model.ConfirmImageApplication = message => Dispatcher.InvokeAsync(() => MessageBox.Show(this, message, "Применение образа", MessageBoxButton.OKCancel, MessageBoxImage.Information, MessageBoxResult.Cancel) == MessageBoxResult.OK).Task;
         Closing += ConfirmClose;
         operationTimer.Tick += async (_, _) => await Model.RefreshOperationsAsync(CancellationToken.None);
         Loaded += async (_, _) =>
@@ -301,6 +302,10 @@ public partial class MainWindow : Window
         if (Model.ActiveBuildCount == 0) return;
         var list = new ListBox { ItemsSource = Model.ActiveBuilds, DisplayMemberPath = nameof(BuildCardViewModel.FullDescription), Margin = new Thickness(16) };
         var panel = new DockPanel();
+        var copy = new Button { Content = "Копировать ID сборки", IsEnabled = false, Margin = new Thickness(16, 0, 16, 8), HorizontalAlignment = HorizontalAlignment.Left };
+        DockPanel.SetDock(copy, Dock.Bottom); panel.Children.Add(copy);
+        copy.SetBinding(IsEnabledProperty, new System.Windows.Data.Binding("SelectedItem.CanCopyRunId") { Source = list, FallbackValue = false, TargetNullValue = false });
+        copy.Click += (_, _) => { if (list.SelectedItem is BuildCardViewModel build) CopyBuildIdToClipboard(build); };
         var detach = new Button { Content = "Отвязать неизвестную операцию…", IsEnabled = false, Margin = new Thickness(16, 0, 16, 16), HorizontalAlignment = HorizontalAlignment.Left };
         DockPanel.SetDock(detach, Dock.Bottom); panel.Children.Add(detach); panel.Children.Add(list);
         list.SelectionChanged += (_, _) => detach.IsEnabled = list.SelectedItem is BuildCardViewModel selected && Model.Operations.Active.Any(record => record.Id == selected.OperationId && record.State == V8Ci.Gui.Execution.OperationState.Unknown);
@@ -318,6 +323,15 @@ public partial class MainWindow : Window
     }
     private void DetachRecovered(object sender, EventArgs args)
     { if (Model.Run?.RecoveredOperationId is { } id) ConfirmDetach(id); }
+    private void PrepareAdditionalRun(object sender, EventArgs args) => Model.PrepareAdditionalRun();
+    private void CopyBuildId(object sender, RoutedEventArgs e)
+    { e.Handled = true; if ((sender as FrameworkElement)?.DataContext is BuildCardViewModel build) CopyBuildIdToClipboard(build); }
+    private void CopyBuildIdToClipboard(BuildCardViewModel build)
+    {
+        if (!build.CanCopyRunId) return;
+        try { Clipboard.SetText(build.RunIdText); }
+        catch (System.Runtime.InteropServices.ExternalException) { Model.Error = "Буфер обмена занят. Повторите копирование."; }
+    }
     private void ConfirmDetach(Guid id)
     {
         if (MessageBox.Show(this, "После проверки процессов отвязать эту операцию? GUI снимет свои блокировки. CLI продолжит работу, базы и контейнеры останутся, состояние сборки не изменится.", "Отвязать операцию", MessageBoxButton.OKCancel, MessageBoxImage.Question, MessageBoxResult.Cancel) != MessageBoxResult.OK) return;

@@ -55,8 +55,48 @@ public sealed partial class ShellViewModel
                 SensitiveValuesCollector.Collect(documents, environment, values));
         }, roots) { SelectedRoot = roots[0] };
     }
-    public RunViewModel? RunDisplay => historicalDisplay ?? Run;
+    public RunViewModel? RunDisplay => historicalDisplay ?? AllRunModels.FirstOrDefault(model =>
+        model.RepositoryPath == RepositoryPath && SelectedOperationId is { } id &&
+        model.DisplayOperationId == id) ?? Run;
     public HistoryViewModel? History { get; private set; }
+    public async Task<bool> DeleteHistoryRunAsync(HistoryEntry entry, CancellationToken ct)
+    {
+        if (IsBusy || Documents is not { } documents || EnvironmentSettings is not { } environment || Run is not { } run ||
+            History?.Selected != entry || History.CanDeleteSelected != true || History.GetSelectedFolder() is null || !documents.CanExecute || documents.HostPolicy?.IsTrusted != true)
+        { Error = "Выберите завершённую сборку без оставшихся ресурсов и сохраните настройки."; return false; }
+        var configuration = entry.ConfigurationPath;
+        var rootId = entry.ManagedBinding?.RootId ?? "local";
+        if (entry.ManagedBinding is { } binding)
+        {
+            if (!HistoryMappings.GetBindings(run.HistoryMapping, run.ManagedHistoryRoots).Contains(binding) || !ManagedHistoryIdentity.Matches(binding, entry.RunRoot))
+            { Error = "Связь истории CI изменилась."; return false; }
+        }
+        else if (configuration is null || !string.Equals(Path.GetDirectoryName(entry.RunRoot), Path.Combine(Path.GetDirectoryName(configuration)!, "build", "v8-ci"), StringComparison.OrdinalIgnoreCase))
+        { Error = "Каталог локальной сборки не подтверждён."; return false; }
+        if (entry.ManagedBinding is null && !string.Equals(configuration, documents.ConfigurationPath, StringComparison.OrdinalIgnoreCase))
+        { Error = "Выберите конфигурацию, которой принадлежит эта сборка, перед удалением."; return false; }
+        IsBusy = true;
+        try
+        {
+            var inherited = System.Environment.GetEnvironmentVariables().Cast<System.Collections.DictionaryEntry>().ToDictionary(pair => (string)pair.Key, pair => (string)pair.Value!, StringComparer.OrdinalIgnoreCase);
+            var values = await environment.CreateSnapshotAsync(inherited);
+            OperationSnapshot Snapshot(bool preview) => new CommandBuilder(run.ExecutablePath).Create(documents.Project, documents,
+                new CleanRequest(TimeSpan.FromSeconds(1), entry.ManagedBinding?.RootId, preview, entry.RunId, LocalRun: entry.ManagedBinding is null), values, SensitiveValuesCollector.Collect(documents, environment, values));
+            using var service = new CleanService(Operations);
+            var preview = await service.PreviewAsync(Snapshot(true), ct);
+            bool Exact(CleanPreview report, string outcome) => report.Complete && report.Counters.Failed == 0 && report.Actions.Count == 1 &&
+                report.Actions[0].RunId == entry.RunId.ToString() && report.Actions[0].RootId == rootId && report.Actions[0].Outcome == outcome &&
+                string.Equals(report.Actions[0].Path, entry.RunRoot, StringComparison.OrdinalIgnoreCase);
+            if (!Exact(preview, "would-remove")) { Error = "Сборка не может быть удалена: она активна, изменилась или содержит оставшиеся ресурсы."; return false; }
+            var result = await service.DeleteAsync(Snapshot(false), ct);
+            if (!Exact(result, "removed")) { Error = "Удаление не подтверждено. Обновите историю."; return false; }
+            if (historicalDisplay?.ResultRunId == entry.RunId.ToString()) { historicalDisplay.Dispose(); historicalDisplay = null; Changed(nameof(RunDisplay)); }
+            await History.RefreshAsync(ct); Error = null; return true;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or System.Text.Json.JsonException)
+        { Error = error is IOException or InvalidOperationException ? error.Message : "Не удалось удалить сборку: CLI вернул некорректный отчёт."; return false; }
+        finally { IsBusy = false; }
+    }
     private void BindHistory()
     {
         historicalDisplay?.Dispose(); historicalDisplay = null; Changed(nameof(RunDisplay));
@@ -93,7 +133,7 @@ public sealed partial class ShellViewModel
         { display?.Dispose(); Error = "Не удалось открыть безопасный просмотр результатов."; return false; }
     }
     public void ReturnToHistory()
-    { historicalDisplay?.Dispose(); historicalDisplay = null; Changed(nameof(RunDisplay)); SelectedSection = 8; }
+    { historicalDisplay?.Dispose(); historicalDisplay = null; Changed(nameof(RunDisplay)); SelectedSection = 7; }
     public async Task<bool> RepeatHistoryAsync(HistoryEntry entry, CancellationToken ct)
     {
         if (Documents?.IsDirty == true)
@@ -104,7 +144,8 @@ public sealed partial class ShellViewModel
             else if (!await ReloadDocumentsAsync(ct)) return false;
         }
         if (Run?.PrepareRepeat(entry) != true) { Error = Run?.Error; return false; }
-        historicalDisplay?.Dispose(); historicalDisplay = null; Changed(nameof(RunDisplay)); SelectedSection = 0;
+        historicalDisplay?.Dispose(); historicalDisplay = null; SelectedOperationId = null;
+        UpdateBuildSelection(); Changed(nameof(SelectedOperationId)); Changed(nameof(RunDisplay)); SelectedSection = 0;
         return true;
     }
 }

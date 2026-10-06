@@ -16,6 +16,8 @@ public partial class RunView : UserControl
     public event EventHandler? HistoryBackRequested;
     public event EventHandler? HistoryRepeatRequested;
     public event EventHandler? PolicyReviewRequested;
+    public event EventHandler? NewRunRequested;
+    private void NewRun(object sender, RoutedEventArgs args) => NewRunRequested?.Invoke(this, EventArgs.Empty);
     private void ReviewPolicy(object sender, RoutedEventArgs args) => PolicyReviewRequested?.Invoke(this, EventArgs.Empty);
     private void BackToHistory(object sender, RoutedEventArgs args) => HistoryBackRequested?.Invoke(this, EventArgs.Empty);
     private void RepeatHistory(object sender, RoutedEventArgs args) => HistoryRepeatRequested?.Invoke(this, EventArgs.Empty);
@@ -100,6 +102,11 @@ public partial class RunView : UserControl
     private void CopyLog(object sender, RoutedEventArgs args)
     {
         if (Model?.RunLog.CopyVisibleText() is { Length: > 0 } text)
+            try { Clipboard.SetText(text); } catch (System.Runtime.InteropServices.ExternalException) { ShowLogError("Буфер обмена занят. Повторите копирование."); }
+    }
+    private void CopyRunId(object sender, RoutedEventArgs args)
+    {
+        if (Model?.ResultRunId is { Length: > 0 } text)
             try { Clipboard.SetText(text); } catch (System.Runtime.InteropServices.ExternalException) { ShowLogError("Буфер обмена занят. Повторите копирование."); }
     }
     private void OpenLog(object sender, RoutedEventArgs args)
