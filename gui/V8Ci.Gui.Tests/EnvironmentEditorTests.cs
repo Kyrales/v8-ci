@@ -68,7 +68,7 @@ public sealed class EnvironmentEditorTests
         {
             File.WriteAllText(Path.Combine(root, "v8ci.yaml"), "version: 2\npipelines: {}\n");
             File.WriteAllText(Path.Combine(root, "v8project.yaml"), "workPath: work\n");
-            var model = new ShellViewModel(new SaveCoordinator(Path.Combine(root, "backups")), Path.Combine(root, "outside"));
+            var model = new ShellViewModel(new SaveCoordinator(Path.Combine(root, "backups")), Path.Combine(root, "outside"), operations: new V8Ci.Gui.Execution.OperationRegistry(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "v8-ci-shell-test-" + Guid.NewGuid())));
             Assert.True(await model.SelectProjectAsync(ProjectCatalog.Resolve(root), CancellationToken.None));
             var env = Path.Combine(root, ".env"); await model.EnvironmentSettings!.UsePlainFileAsync(env, CancellationToken.None);
             model.EnvironmentSettings.Set("PASSWORD", EnvValueKind.Value, "canary");

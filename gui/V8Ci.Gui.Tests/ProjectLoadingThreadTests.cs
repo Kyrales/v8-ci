@@ -23,7 +23,7 @@ public sealed class ProjectLoadingThreadTests
             {
                 File.WriteAllText(Path.Combine(root, "v8ci.yaml"), "version: 2\ndefault_profile: server\ndefault_pipeline: ci\nprofiles:\n  server:\n    executor: {type: docker, image: example:latest}\n    infobase: {type: server}\npipelines:\n  ci: [v8.prepare]\n");
                 File.WriteAllText(Path.Combine(root, ".v8-ci", "gui", "docker.json"), "{\"version\":1,\"dockerContext\":\"desktop-linux\"}");
-                var model = new ShellViewModel(environmentRoot: Path.Combine(root, "state"));
+                var model = new ShellViewModel(environmentRoot: Path.Combine(root, "state"), operations: new V8Ci.Gui.Execution.OperationRegistry(Path.Combine(root, "operations")));
                 window = new MainWindow(model, new ProjectCatalog(Path.Combine(root, "projects.json")))
                     { Left = -20000, Top = -20000, ShowInTaskbar = false };
                 window.Show();
