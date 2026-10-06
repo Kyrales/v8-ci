@@ -130,3 +130,44 @@ fn run_requires_pipeline_without_default_config() {
         .failure()
         .code(2);
 }
+#[test]
+fn exact_clean_requires_a_valid_uuid_and_explicit_root() {
+    let help = Command::cargo_bin("v8-ci")
+        .unwrap()
+        .args(["clean", "--help"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&help.stdout).contains("--run-id"));
+    assert!(String::from_utf8_lossy(&help.stdout).contains("--local"));
+    for args in [
+        vec!["clean", "--run-id", "59b2ace8-3308-48a3-8056-2c426fe7bd7b"],
+        vec!["clean", "--run-id", "invalid", "--local"],
+        vec!["clean", "--local"],
+        vec![
+            "clean",
+            "--run-id",
+            "59b2ace8-3308-48a3-8056-2c426fe7bd7b",
+            "--local",
+            "--root-id",
+            "default",
+        ],
+    ] {
+        Command::cargo_bin("v8-ci")
+            .unwrap()
+            .args(args)
+            .assert()
+            .failure()
+            .code(2);
+    }
+}
+#[test]
+fn bulk_clean_local_root_still_requires_managed_policy() {
+    let temp = tempfile::tempdir().unwrap();
+    Command::cargo_bin("v8-ci")
+        .unwrap()
+        .current_dir(temp.path())
+        .args(["clean", "--root-id", "local", "--dry-run"])
+        .assert()
+        .failure()
+        .code(2);
+}

@@ -127,3 +127,52 @@ fn partial_root_scan_keeps_json_report() {
     assert_eq!(std::fs::read(&bad).unwrap(), b"ordinary file");
     assert!(good.is_dir());
 }
+#[test]
+fn exact_clean_cli_local_keeps_json_contract_and_ignores_age() {
+    let root = tempfile::tempdir().unwrap();
+    let mut target = RunStore::create(&root.path().join("build"), RedactionSet::default()).unwrap();
+    target.finish(AppExitCode::Success, false).unwrap();
+    let path = target.root().to_owned();
+    let id = path.file_name().unwrap().to_str().unwrap().to_owned();
+    drop(target);
+    let corrupt = path
+        .parent()
+        .unwrap()
+        .join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir(&corrupt).unwrap();
+    std::fs::write(corrupt.join("run.json"), b"broken").unwrap();
+    for preview in [true, false] {
+        let mut command = assert_cmd::Command::cargo_bin("v8-ci").unwrap();
+        command.current_dir(root.path()).args([
+            "clean",
+            "--json",
+            "--older-than",
+            "999999h",
+            "--run-id",
+            &id,
+            "--local",
+        ]);
+        if preview {
+            command.arg("--dry-run");
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["protocol"], 1);
+        assert_eq!(report["complete"], true);
+        assert_eq!(report["roots"].as_array().unwrap().len(), 1);
+        assert_eq!(report["roots"][0]["root_id"], "local");
+        assert_eq!(report["actions"].as_array().unwrap().len(), 1);
+        assert_eq!(report["actions"][0]["run_id"], id);
+        assert_eq!(
+            report["actions"][0]["outcome"],
+            if preview { "would-remove" } else { "removed" }
+        );
+        assert_eq!(path.exists(), preview);
+        assert!(corrupt.exists());
+    }
+}

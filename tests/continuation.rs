@@ -338,6 +338,7 @@ fn clean_removes_old_terminal_run_and_index() {
     let report = RunStore::clean_managed(
         &policy,
         &CleanOptions {
+            run_id: None,
             completed_before_unix_ms: u128::MAX,
             root_id: Some("default".to_owned()),
             dry_run: false,
@@ -371,6 +372,7 @@ fn clean_uses_a_strict_completion_time_boundary() {
     let at_boundary = RunStore::clean_managed(
         &policy,
         &CleanOptions {
+            run_id: None,
             completed_before_unix_ms: 200,
             root_id: Some("default".to_owned()),
             dry_run: false,
@@ -383,6 +385,7 @@ fn clean_uses_a_strict_completion_time_boundary() {
     let after_boundary = RunStore::clean_managed(
         &policy,
         &CleanOptions {
+            run_id: None,
             completed_before_unix_ms: 201,
             root_id: Some("default".to_owned()),
             dry_run: false,
@@ -463,6 +466,7 @@ fn clean_removes_stale_unlocked_runs_created_by_an_older_binary() {
     let report = RunStore::clean_managed(
         &policy,
         &CleanOptions {
+            run_id: None,
             completed_before_unix_ms: u128::MAX,
             root_id: Some("default".to_owned()),
             dry_run: false,
@@ -513,6 +517,7 @@ fn clean_removes_stale_unlocked_provisional_run() {
     let report = RunStore::clean_managed(
         &policy,
         &CleanOptions {
+            run_id: None,
             completed_before_unix_ms: u128::MAX,
             root_id: Some("default".to_owned()),
             dry_run: false,
@@ -534,6 +539,7 @@ fn clean_rejects_unknown_root_id() {
         RunStore::clean_managed(
             &policy,
             &CleanOptions {
+                run_id: None,
                 completed_before_unix_ms: u128::MAX,
                 root_id: Some("unknown".to_owned()),
                 dry_run: false,
@@ -559,6 +565,7 @@ fn clean_handles_more_than_1024_pipeline_directories() {
     let report = RunStore::clean_managed(
         &policy,
         &CleanOptions {
+            run_id: None,
             completed_before_unix_ms: u128::MAX,
             root_id: Some("default".to_owned()),
             dry_run: false,
@@ -581,6 +588,7 @@ fn clean_dry_run_reports_without_deleting() {
     let report = RunStore::clean_managed(
         &policy,
         &CleanOptions {
+            run_id: None,
             completed_before_unix_ms: u128::MAX,
             root_id: Some("default".to_owned()),
             dry_run: true,
@@ -602,6 +610,7 @@ fn clean_skips_run_with_active_lease() {
     let report = RunStore::clean_managed(
         &policy,
         &CleanOptions {
+            run_id: None,
             completed_before_unix_ms: u128::MAX,
             root_id: Some("default".to_owned()),
             dry_run: false,
@@ -623,6 +632,7 @@ fn clean_keeps_retained_run() {
     let report = RunStore::clean_managed(
         &policy,
         &CleanOptions {
+            run_id: None,
             completed_before_unix_ms: u128::MAX,
             root_id: Some("default".to_owned()),
             dry_run: false,
@@ -647,6 +657,7 @@ fn clean_recovers_missing_leases_without_removing_metadata_for_a_kept_run() {
     let report = RunStore::clean_managed(
         &policy,
         &CleanOptions {
+            run_id: None,
             completed_before_unix_ms: u128::MAX,
             root_id: Some("default".to_owned()),
             dry_run: false,
@@ -680,6 +691,7 @@ fn clean_finishes_an_eligible_run_after_its_index_was_removed() {
     let report = RunStore::clean_managed(
         &policy,
         &CleanOptions {
+            run_id: None,
             completed_before_unix_ms: u128::MAX,
             root_id: Some("default".to_owned()),
             dry_run: false,
@@ -792,6 +804,7 @@ fn clean_managed_treats_a_missing_state_root_as_empty() {
     let report = RunStore::clean_managed(
         &policy,
         &CleanOptions {
+            run_id: None,
             completed_before_unix_ms: u128::MAX,
             root_id: None,
             dry_run: false,
@@ -820,6 +833,7 @@ fn clean_keeps_run_with_unknown_identity_fields() {
     let report = RunStore::clean_managed(
         &policy,
         &CleanOptions {
+            run_id: None,
             completed_before_unix_ms: u128::MAX,
             root_id: Some("default".to_owned()),
             dry_run: false,
@@ -852,6 +866,7 @@ fn clean_keeps_run_when_index_does_not_match_identity() {
     let report = RunStore::clean_managed(
         &policy,
         &CleanOptions {
+            run_id: None,
             completed_before_unix_ms: u128::MAX,
             root_id: Some("default".to_owned()),
             dry_run: false,
@@ -1183,4 +1198,112 @@ fn trusted_bootstrap_rejects_writable_or_symlinked_binary() {
     let link = tools.join("linked-v8-ci");
     symlink(&binary, &link).unwrap();
     assert!(verify_trusted_binary(&link, &policy(temp.path())).is_err());
+}
+#[test]
+fn exact_clean_managed_removes_only_selected_fresh_terminal_run() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::create_dir_all(temp.path().join("state")).unwrap();
+    let policy = policy(temp.path());
+    let target = terminal_store(&policy, false);
+    let path = target.root().to_owned();
+    let id = target.locator().unwrap().run_id.clone();
+    drop(target);
+    let other = terminal_store(&policy, false);
+    let other_path = other.root().to_owned();
+    drop(other);
+    let corrupt = path
+        .parent()
+        .unwrap()
+        .join(uuid::Uuid::new_v4().to_string());
+    fs::create_dir(&corrupt).unwrap();
+    fs::write(corrupt.join("run.json"), b"broken").unwrap();
+    let mut options = CleanOptions {
+        run_id: Some(id.clone()),
+        root_id: Some("default".into()),
+        completed_before_unix_ms: 0,
+        dry_run: true,
+    };
+    let report = RunStore::clean_managed(&policy, &options).unwrap();
+    assert_eq!(report.failed, 0);
+    assert_eq!(report.examined, 1);
+    assert_eq!(report.actions[0].run_id, id);
+    assert_eq!(report.actions[0].outcome, CleanActionOutcome::WouldRemove);
+    assert!(path.exists());
+    options.dry_run = false;
+    let report = RunStore::clean_managed(&policy, &options).unwrap();
+    assert_eq!(report.removed, 1);
+    assert!(!path.exists());
+    assert!(other_path.exists());
+    assert!(corrupt.exists());
+}
+
+#[test]
+fn exact_clean_managed_never_removes_abandoned_nonterminal_run() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::create_dir_all(temp.path().join("state")).unwrap();
+    let policy = policy(temp.path());
+    let store = RunStore::create_invocation(
+        &policy,
+        "default",
+        &context(),
+        executable_identity(),
+        RedactionSet::default(),
+    )
+    .unwrap();
+    let path = store.root().to_owned();
+    let id = store.locator().unwrap().run_id.clone();
+    drop(store);
+    let options = CleanOptions {
+        run_id: Some(id),
+        root_id: Some("default".into()),
+        completed_before_unix_ms: u128::MAX,
+        dry_run: false,
+    };
+    let report = RunStore::clean_managed(&policy, &options).unwrap();
+    assert_eq!(report.failed, 0);
+    assert_eq!(report.skipped, 1);
+    assert!(path.exists());
+}
+#[test]
+fn exact_clean_root_named_local_selects_managed_history() {
+    let temp = tempfile::tempdir().unwrap();
+    for name in ["state", "locks", "exports", "tools"] {
+        fs::create_dir_all(temp.path().join(name)).unwrap();
+    }
+    let policy = policy(temp.path());
+    let store = terminal_store(&policy, false);
+    let run_path = store.root().to_owned();
+    let id = store.locator().unwrap().run_id.clone();
+    drop(store);
+    let local_path = temp.path().join("build/v8-ci").join(&id);
+    fs::create_dir_all(&local_path).unwrap();
+    fs::write(local_path.join("run.json"), b"broken").unwrap();
+    let path = |name: &str| temp.path().join(name).to_string_lossy().replace('\\', "/");
+    let policy_file = temp.path().join("policy.yaml");
+    fs::write(&policy_file, format!("continuation:\n  managed_state_roots: {{ local: '{}' }}\n  ci_export_roots: ['{}']\n  durable_lock_root: '{}'\n  runner_instance_id: test-runner\n  process_lease: 30s\n  max_handoff_bytes: 1048576\n  max_handoff_files: 32\n  max_handoff_file_bytes: 524288\n  trusted_tool_roots: ['{}']\n", path("state"), path("exports"), path("locks"), path("tools"))).unwrap();
+    let output = Command::cargo_bin("v8-ci")
+        .unwrap()
+        .current_dir(temp.path())
+        .args([
+            "--policy",
+            policy_file.to_str().unwrap(),
+            "clean",
+            "--run-id",
+            &id,
+            "--root-id",
+            "local",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["roots"][0]["kind"], "managed");
+    assert_eq!(report["actions"][0]["run_id"], id);
+    assert!(!run_path.exists());
+    assert!(local_path.exists());
 }

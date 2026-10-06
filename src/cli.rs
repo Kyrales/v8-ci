@@ -124,7 +124,14 @@ pub enum Command {
         #[arg(long)]
         root_id: Option<String>,
     },
+    #[command(group(clap::ArgGroup::new("clean_target_root").args(["root_id", "local"])))]
     Clean {
+        /// Remove only this terminal run, ignoring the age filter. Requires --root-id or --local.
+        #[arg(long, value_parser = parse_uuid, requires = "clean_target_root")]
+        run_id: Option<String>,
+        /// Select local result history for an exact run.
+        #[arg(long, requires = "run_id", conflicts_with = "root_id")]
+        local: bool,
         #[arg(long, conflicts_with_all = ["gui_events", "gui_control"])]
         json: bool,
         #[arg(long, default_value = "24h", value_parser = parse_positive_duration)]
