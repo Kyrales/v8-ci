@@ -172,6 +172,8 @@ async fn run_cli_inner(
         .await;
     }
     if let Command::Clean {
+        run_id,
+        local,
         json,
         older_than,
         root_id,
@@ -183,6 +185,8 @@ async fn run_cli_inner(
             &policy,
             *older_than,
             root_id.clone(),
+            run_id.clone(),
+            *local,
             *dry_run,
             *json,
         );
@@ -1488,6 +1492,7 @@ fn clean_stale_managed_runs(policy: &HostPolicy) {
         .unwrap_or_default();
     let cutoff = now.saturating_sub(ABANDONED_RUN_RETENTION).as_millis();
     let options = run_store::CleanOptions {
+        run_id: None,
         completed_before_unix_ms: cutoff,
         root_id: None,
         dry_run: false,
@@ -1510,15 +1515,19 @@ fn clean_state(
     policy: &HostPolicy,
     older_than: std::time::Duration,
     root_id: Option<String>,
+    run_id: Option<String>,
+    local: bool,
     dry_run: bool,
     json: bool,
 ) -> Result<AppExitCode, AppError> {
-    if root_id.is_some() && !policy.continuation().is_enabled() {
+    let local_target = local;
+    if root_id.is_some() && !local_target && !policy.continuation().is_enabled() {
         return Err(AppError::Config(
             "clean --root-id requires an enabled --policy continuation configuration".to_owned(),
         ));
     }
     if let Some(id) = root_id.as_deref()
+        && !local_target
         && !policy.continuation().managed_state_roots.contains_key(id)
     {
         return Err(AppError::Config(format!(
@@ -1529,16 +1538,21 @@ fn clean_state(
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|error| AppError::Unavailable(error.to_string()))?
         .as_millis();
-    let cutoff = now
-        .checked_sub(older_than.as_millis())
-        .ok_or_else(|| AppError::Config("clean retention exceeds current Unix time".to_owned()))?;
+    let cutoff = if run_id.is_some() {
+        0
+    } else {
+        now.checked_sub(older_than.as_millis()).ok_or_else(|| {
+            AppError::Config("clean retention exceeds current Unix time".to_owned())
+        })?
+    };
     let options = run_store::CleanOptions {
+        run_id,
         completed_before_unix_ms: cutoff,
-        root_id,
+        root_id: if local { Some("local".into()) } else { root_id },
         dry_run,
     };
     let mut roots = Vec::new();
-    let mut report = if options.root_id.is_none() {
+    let mut report = if options.root_id.is_none() || local_target {
         let build_root = std::path::absolute(
             config_path
                 .parent()
@@ -1556,7 +1570,7 @@ fn clean_state(
     } else {
         CleanReport::default()
     };
-    if policy.continuation().is_enabled() {
+    if policy.continuation().is_enabled() && !local_target {
         for (id, path) in &policy.continuation().managed_state_roots {
             if options
                 .root_id

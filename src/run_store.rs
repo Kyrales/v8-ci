@@ -90,6 +90,7 @@ pub enum CleanupCandidate {
 
 #[derive(Clone, Debug)]
 pub struct CleanOptions {
+    pub run_id: Option<String>,
     pub completed_before_unix_ms: u128,
     pub root_id: Option<String>,
     pub dry_run: bool,
@@ -2509,6 +2510,15 @@ impl RunStore {
         options: &CleanOptions,
         scan: &dyn Fn(&Path) -> Result<Vec<PathBuf>, RunStoreError>,
     ) -> Result<CleanReport, RunStoreError> {
+        if options.run_id.is_some()
+            && (options.root_id.is_none()
+                || options
+                    .run_id
+                    .as_deref()
+                    .is_some_and(|id| Uuid::parse_str(id).is_err()))
+        {
+            return Err(RunStoreError::InvalidManagedIdentity);
+        }
         if !policy.is_enabled() {
             return Err(RunStoreError::InvalidManagedIdentity);
         }
@@ -2566,7 +2576,8 @@ impl RunStore {
                     }
                 };
                 for pipeline in pipelines {
-                    let runs = match scan(&pipeline) {
+                    let runs = match selected_clean_runs(&pipeline, options.run_id.as_deref(), scan)
+                    {
                         Ok(value) => value,
                         Err(_) => {
                             report.record_failure(&pipeline, "scan pipeline");
@@ -2616,6 +2627,7 @@ impl RunStore {
                             &run_id,
                             &pipeline_dir,
                             options.completed_before_unix_ms,
+                            options.run_id.is_some(),
                         );
                         let (bytes, eligible) = match decision {
                             Ok(value) => value,
@@ -2692,13 +2704,16 @@ impl RunStore {
                             outcome: CleanActionOutcome::Removed,
                         });
                     }
-                    if !options.dry_run && !has_uuid_run_directory(&pipeline) {
+                    if !options.dry_run
+                        && options.run_id.is_none()
+                        && !has_uuid_run_directory(&pipeline)
+                    {
                         remove_empty_dir(&pipeline.join(INVOCATION_INDEX_DIR));
                         remove_empty_dir(&pipeline.join(LEASES_DIR));
                         remove_empty_dir(&pipeline);
                     }
                 }
-                if !options.dry_run {
+                if !options.dry_run && options.run_id.is_none() {
                     remove_empty_dir(&project);
                 }
             }
@@ -2710,12 +2725,25 @@ impl RunStore {
         build_root: &Path,
         options: &CleanOptions,
     ) -> Result<CleanReport, RunStoreError> {
+        if options.run_id.is_some()
+            && (options.root_id.as_deref() != Some("local")
+                || options
+                    .run_id
+                    .as_deref()
+                    .is_some_and(|id| Uuid::parse_str(id).is_err()))
+        {
+            return Err(RunStoreError::InvalidManagedIdentity);
+        }
         if !build_root.exists() || !build_root.join("v8-ci").exists() {
             return Ok(CleanReport::default());
         }
         let (runs_path, runs) = managed_runs(build_root, false)?;
         let mut report = CleanReport::default();
-        for run in read_directories_streaming(&runs_path)? {
+        for run in selected_clean_runs(
+            &runs_path,
+            options.run_id.as_deref(),
+            &read_directories_streaming,
+        )? {
             report.examined += 1;
             let Some(run_id) = run.file_name().and_then(|value| value.to_str()) else {
                 report.skipped += 1;
@@ -2736,15 +2764,18 @@ impl RunStore {
                 report.skipped += 1;
                 continue;
             };
-            let (bytes, eligible) =
-                match local_clean_candidate(&run, options.completed_before_unix_ms) {
-                    Ok(value) => value,
-                    Err(_) => {
-                        report.record_failure(&run, "inspect or clean run");
-                        drop(lease);
-                        continue;
-                    }
-                };
+            let (bytes, eligible) = match local_clean_candidate(
+                &run,
+                options.completed_before_unix_ms,
+                options.run_id.is_some(),
+            ) {
+                Ok(value) => value,
+                Err(_) => {
+                    report.record_failure(&run, "inspect or clean run");
+                    drop(lease);
+                    continue;
+                }
+            };
             if !eligible {
                 report.skipped += 1;
                 drop(lease);
@@ -4040,6 +4071,22 @@ fn read_directories_streaming(root: &Path) -> Result<Vec<PathBuf>, RunStoreError
         .collect()
 }
 
+fn selected_clean_runs(
+    root: &Path,
+    run_id: Option<&str>,
+    scan: &dyn Fn(&Path) -> Result<Vec<PathBuf>, RunStoreError>,
+) -> Result<Vec<PathBuf>, RunStoreError> {
+    let Some(run_id) = run_id else {
+        return scan(root);
+    };
+    let target = root.join(run_id);
+    match fs::symlink_metadata(&target) {
+        Ok(_) => Ok(vec![target]),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(io_error("inspect selected clean run", target, error)),
+    }
+}
+
 fn clean_candidate(
     expected_runner_id: &str,
     project: &Path,
@@ -4048,9 +4095,15 @@ fn clean_candidate(
     run_id: &str,
     pipeline_dir: &Dir,
     completed_before_unix_ms: u128,
+    exact: bool,
 ) -> Result<(u64, bool), RunStoreError> {
     reject_absolute_reparse_chain(run)?;
-    if !managed_clean_record_is_eligible(run, completed_before_unix_ms)? {
+    let eligible = if exact {
+        clean_record_is_eligible(run, None)?
+    } else {
+        managed_clean_record_is_eligible(run, completed_before_unix_ms)?
+    };
+    if !eligible {
         return Ok((0, false));
     }
     let identity_bytes = fs::read(run.join(IDENTITY_FILE))
@@ -4118,9 +4171,17 @@ fn clean_candidate(
 fn local_clean_candidate(
     run: &Path,
     completed_before_unix_ms: u128,
+    exact: bool,
 ) -> Result<(u64, bool), RunStoreError> {
     reject_absolute_reparse_chain(run)?;
-    if !clean_record_is_eligible(run, completed_before_unix_ms)? {
+    if !clean_record_is_eligible(
+        run,
+        if exact {
+            None
+        } else {
+            Some(completed_before_unix_ms)
+        },
+    )? {
         return Ok((0, false));
     }
     Ok((logical_size_nofollow(run)?, true))
@@ -4128,7 +4189,7 @@ fn local_clean_candidate(
 
 fn clean_record_is_eligible(
     run: &Path,
-    completed_before_unix_ms: u128,
+    completed_before_unix_ms: Option<u128>,
 ) -> Result<bool, RunStoreError> {
     let record: RunRecord = serde_json::from_slice(
         &fs::read(run.join(RUN_FILE))
@@ -4148,7 +4209,8 @@ fn clean_record_is_eligible(
     let Some(completed) = record.started_unix_ms.checked_add(record.duration_ms) else {
         return Ok(false);
     };
-    let eligible_age = record.started_unix_ms > 0 && completed < completed_before_unix_ms;
+    let eligible_age = completed_before_unix_ms
+        .is_none_or(|cutoff| record.started_unix_ms > 0 && completed < cutoff);
     Ok(eligible_lifecycle && eligible_cleanup && eligible_age)
 }
 
@@ -4168,7 +4230,7 @@ fn managed_clean_record_is_eligible(
             && record.started_unix_ms < completed_before_unix_ms
             && record.server_barrier.is_none());
     }
-    clean_record_is_eligible(run, completed_before_unix_ms)
+    clean_record_is_eligible(run, Some(completed_before_unix_ms))
 }
 
 fn release_abandoned_reservation(
@@ -5086,6 +5148,7 @@ mod tests {
         let report = RunStore::clean_managed(
             &policy,
             &CleanOptions {
+                run_id: None,
                 completed_before_unix_ms: u128::MAX,
                 root_id: None,
                 dry_run: true,
@@ -5115,6 +5178,7 @@ mod tests {
             max_handoff_file_bytes: 524288,
         };
         let options = CleanOptions {
+            run_id: None,
             completed_before_unix_ms: u128::MAX,
             root_id: None,
             dry_run: true,
