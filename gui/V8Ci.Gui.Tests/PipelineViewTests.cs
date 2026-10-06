@@ -235,8 +235,7 @@ public sealed class PipelineViewTests
                 var documents = DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), Path.Combine(root, "v8ci.yaml"), CancellationToken.None, preferencesRoot: Path.Combine(root, "preferences")).GetAwaiter().GetResult();
                 var view = new ConfigurationFormView { Documents = documents, Section = "Конвейер" };
                 view.Measure(new Size(800, 900)); view.Arrange(new Rect(0, 0, 800, 900));
-                var parallel = Descendants(view).OfType<CheckBox>().Single(c => Equals(c.Content, "Параллельное выполнение тестов"));
-                Assert.False(parallel.IsEnabled);
+                Assert.DoesNotContain(Descendants(view).OfType<CheckBox>(), c => Equals(c.Content, "Параллельное выполнение тестов"));
                 var choice = Descendants(view).OfType<ComboBox>().Single(c => ReferenceEquals(c.ItemsSource, PipelineEditor.Kinds));
                 choice.SelectedItem = "exec";
                 var form = new ConfigurationForm(documents, config, "orchestrator");
