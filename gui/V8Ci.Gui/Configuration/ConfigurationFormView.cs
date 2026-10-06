@@ -44,19 +44,6 @@ public sealed class ConfigurationFormView : UserControl
         var panel = new StackPanel(); Content = panel;
         error.SetResourceReference(TextBlock.ForegroundProperty, "ErrorBrush"); panel.Children.Add(error);
         if (Documents is null) return;
-        if (Section == "Конвейер")
-        {
-            var parallel = new CheckBox { Content = "Параллельное выполнение тестов", IsEnabled = PipelineEditor.CanEnableParallel, ToolTip = "Текущий CLI выполняет этапы последовательно.", Margin = new Thickness(0, 0, 0, 12) };
-            ToolTipService.SetShowOnDisabled(parallel, true);
-            System.Windows.Automation.AutomationProperties.SetHelpText(parallel, "Текущий CLI выполняет этапы последовательно.");
-            parallel.SetResourceReference(ForegroundProperty, "TextBrush"); panel.Children.Add(parallel);
-            if (!PipelineEditor.CanEnableParallel)
-            {
-                var availability = new TextBlock { Text = "CLI выполняет этапы последовательно", Margin = new Thickness(0, 0, 0, 12) };
-                availability.SetResourceReference(ForegroundProperty, "MutedBrush");
-                panel.Children.Add(availability);
-            }
-        }
         foreach (var document in Documents.Documents)
         {
             var format = Documents.GetFormat(document);
@@ -72,24 +59,42 @@ public sealed class ConfigurationFormView : UserControl
             {
                 panel.Children.Add(new TextBlock { Text = System.IO.Path.GetFileName(document.Path), ToolTip = document.Path, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 12, 0, 8) });
                 if (document.IsSyntaxValid && !document.IsReadOnly)
-                    foreach (var path in new[] { "tests.execution_timeout_seconds", "tests.va.params_path", "tests.va.profile", "tests.va.timeouts.total_ms" })
+                {
+                    foreach (var group in new[] {
+                        (Name: "Общие настройки", Paths: new[] { "tests.execution_timeout_seconds" }),
+                        (Name: "YAxUnit", Paths: new[] { "tests.yaxunit.timeouts.startup_ms", "tests.yaxunit.timeouts.run_ms", "tests.yaxunit.timeouts.total_ms" }),
+                        (Name: "Vanessa Automation", Paths: new[] { "tests.va.params_path", "tests.va.profile", "tests.va.timeouts.total_ms" }) })
                     {
-                        var keys = path.Split('.');
-                        if (form.Descriptor(keys) is not null && (document.Role == DocumentRole.Runner || form.ReadValue(keys) is not null))
-                            panel.Children.Add(Row(form, keys, 1));
+                        var fields = group.Paths.Where(path => form.Descriptor(path.Split('.')) is not null && (document.Role == DocumentRole.Runner || form.ReadValue(path.Split('.')) is not null)).ToArray();
+                        if (fields.Length == 0) continue;
+                        var body = new StackPanel();
+                        body.Children.Add(new TextBlock { Text = group.Name, FontSize = 16, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 8) });
+                        foreach (var path in fields) body.Children.Add(Row(form, path.Split('.'), 1));
+                        var card = new Border();
+                        card.Child = body; card.CornerRadius = new CornerRadius(8); card.Padding = new Thickness(10); card.Margin = new Thickness(0, 0, 0, 8);
+                        card.SetResourceReference(Border.BackgroundProperty, "RaisedBrush"); panel.Children.Add(card);
                     }
+                }
                 AddSourceEditor(panel, document);
                 continue;
             }
             var roots = form.Fields.Where(f => !f.JsonPath.Contains('.') && (f.Section == Section || form.Fields.Any(child => child.JsonPath.StartsWith(f.JsonPath + ".", StringComparison.Ordinal) && child.Section == Section))).OrderBy(f => Order(f.JsonPath)).ToArray();
+            var runnerBases = Section == "Базы и профили" && document.Role is DocumentRole.Runner or DocumentRole.RunnerLocal;
+            if (runnerBases && document.IsSyntaxValid && !document.IsReadOnly) roots = roots.Where(field => form.ReadValue([field.JsonPath]) is not null).ToArray();
             if (roots.Length == 0) continue;
-            if (document.Role != DocumentRole.TestSettings)
+            var target = panel;
+            if (runnerBases)
+            {
+                target = new StackPanel { Margin = new Thickness(12, 8, 0, 0) };
+                panel.Children.Add(new Expander { Header = "Дополнительно: базы v8-runner · " + System.IO.Path.GetFileName(document.Path), Content = target, IsExpanded = false, Margin = new Thickness(0, 12, 0, 0), ToolTip = document.Path });
+            }
+            else if (document.Role != DocumentRole.TestSettings)
                 panel.Children.Add(new TextBlock { Text = System.IO.Path.GetFileName(document.Path), ToolTip = document.Path, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 12, 0, 8) });
             if (document.IsReadOnly || !document.IsSyntaxValid)
             { panel.Children.Add(new TextBlock { Text = document.IsReadOnly ? "Файл доступен только для просмотра." : "Исправьте исходный текст файла.", TextWrapping = TextWrapping.Wrap }); continue; }
             try
             {
-                foreach (var field in roots) panel.Children.Add(Row(form, [field.JsonPath], 0));
+                foreach (var field in roots) target.Children.Add(Row(form, [field.JsonPath], 0));
                 if (FieldCatalog.AllowsAdditionalRootFields(format) && Section == "Тесты")
                 {
                     if (form.ReadValue([]) is JsonObject root)
@@ -105,7 +110,7 @@ public sealed class ConfigurationFormView : UserControl
 
     private void AddTestFile(StackPanel panel, ConfigurationDocument document, string? format)
     {
-        panel.Children.Add(new TextBlock { Text = System.IO.Path.GetFileName(document.Path), ToolTip = document.Path, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 16, 0, 8) });
+        panel.Children.Add(new TextBlock { Text = "Vanessa Automation · " + System.IO.Path.GetFileName(document.Path), ToolTip = document.Path, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 16, 0, 8) });
         if (format is not null && document.IsSyntaxValid && !document.IsReadOnly)
         {
             var form = new ConfigurationForm(Documents!, document.Path, format);
@@ -188,7 +193,7 @@ public sealed class ConfigurationFormView : UserControl
         if (editor == "Step") return StepRow(form, keys, value, depth);
         if (value is JsonObject or JsonArray || editor is "Object" or "Collection" or "NamedCollection")
         {
-            var children = new StackPanel { Margin = new Thickness(12, 8, 0, 8) };
+            var children = new StackPanel { Margin = new Thickness(10, 4, 0, 4) };
             var expander = new Expander { Header = Label(keys[^1]), Content = children, Margin = new Thickness(0, 5, 0, 5), IsExpanded = depth == 0 && value is not null, ToolTip = field?.Tooltip };
             expander.SetResourceReference(ForegroundProperty, "TextBrush");
             if (value is null)
@@ -225,7 +230,7 @@ public sealed class ConfigurationFormView : UserControl
             }
             return expander;
         }
-        var grid = new Grid { Margin = new Thickness(0, 4, 0, 4) };
+        var grid = new Grid { Margin = new Thickness(0, 2, 0, 2) };
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(210) }); grid.ColumnDefinitions.Add(new ColumnDefinition());
         grid.Children.Add(new TextBlock { Text = form.Format == "orchestrator" && keys.Length == 1 && keys[0] == "version" ? "Версия схемы" : Label(keys[^1]), VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 12, 0), ToolTip = field?.Tooltip });
         FrameworkElement input;
@@ -316,7 +321,7 @@ public sealed class ConfigurationFormView : UserControl
     private FrameworkElement VariantRow(ConfigurationForm form, string[] keys, int depth, JsonNode? value, FieldDescriptor field)
     {
         var panel = new StackPanel();
-        panel.Children.Add(new TextBlock { Text = Label(keys[^1]), ToolTip = field.Tooltip, Margin = new Thickness(0, 4, 0, 4) });
+        panel.Children.Add(new TextBlock { Text = Label(keys[^1]), ToolTip = field.Tooltip, Margin = new Thickness(0, 2, 0, 2) });
         var kind = value switch
         {
             JsonObject => field.ShapeEditors.Contains("NamedCollection") ? "NamedCollection" : "Object",
