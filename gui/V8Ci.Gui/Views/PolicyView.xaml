@@ -2,7 +2,7 @@
  <StackPanel x:Name="Root">
   <Border Background="{DynamicResource BackgroundBrush}" CornerRadius="8" Padding="16" Margin="0,0,0,16"><StackPanel>
    <TextBlock x:Name="Status" FontSize="18" FontWeight="SemiBold"/>
-   <TextBox x:Name="PolicyPath" IsReadOnly="True" BorderThickness="0" Background="Transparent" Margin="0,8,0,0" AutomationProperties.Name="Файл политики хоста" HorizontalScrollBarVisibility="Auto"/>
+   <TextBox x:Name="PolicyPath" IsReadOnly="True" BorderThickness="0" Background="Transparent" Padding="0" TextWrapping="Wrap" Margin="0,8,0,0" AutomationProperties.Name="Файл политики хоста" HorizontalScrollBarVisibility="Disabled"/>
   </StackPanel></Border>
   <WrapPanel Margin="0,0,0,18">
    <Button Content="Автоматическая политика" Click="UseGenerated" Margin="0,0,10,8"/>

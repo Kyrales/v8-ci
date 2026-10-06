@@ -15,6 +15,7 @@ public sealed partial class RunViewModel
     private CancellationTokenSource? polling;
     private Task? pollingTask;
     private bool refreshingRun;
+    private long trackingGeneration;
     private bool parametersExpanded = true;
     public bool RunParametersExpanded { get => parametersExpanded; set { if (parametersExpanded == value) return; parametersExpanded = value; Changed(); } }
     public RunObservation? CurrentRun { get; private set; }
@@ -104,16 +105,20 @@ public sealed partial class RunViewModel
     public async Task RefreshRunAsync(CancellationToken ct)
     {
         if (disposed || trackedRoot is null || refreshingRun) return;
+        var generation = trackingGeneration;
+        var root = trackedRoot;
+        var runId = trackedRunId;
+        var reader = runReader;
         refreshingRun = true;
         try
         {
-            var observation = await runReader.ReadAsync(trackedRoot, ct);
-            if (disposed) return;
-            CurrentRun = observation with { RunId = trackedRunId!, InvocationExit = InvocationExitCode };
+            var observation = await reader.ReadAsync(root, ct);
+            if (disposed || generation != trackingGeneration) return;
+            CurrentRun = observation with { RunId = runId!, InvocationExit = InvocationExitCode };
             if (!observation.IsStale)
             {
                 var publication = await new ReportPublicationReader().ReadAsync(CurrentRun, operationSecrets, ct);
-                if (disposed) return;
+                if (disposed || generation != trackingGeneration) return;
                 if (publication.HasEvidence)
                 {
                     AllureReport = publication.Url; allurePublicationStatus = publication.Status;
@@ -139,6 +144,7 @@ public sealed partial class RunViewModel
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
+            if (generation != trackingGeneration) return;
             if (CurrentRun is { } previous) CurrentRun = previous with { IsStale = true };
             TrackingChanged();
         }
@@ -153,7 +159,7 @@ public sealed partial class RunViewModel
         await RefreshRunAsync(CancellationToken.None);
         TrackingChanged();
     }
-    private void StopTracking() { polling?.Cancel(); polling?.Dispose(); polling = null; pollingTask = null; }
+    private void StopTracking() { trackingGeneration++; polling?.Cancel(); polling?.Dispose(); polling = null; pollingTask = null; }
     private void TrackingChanged()
     { Changed(nameof(CurrentRun)); Changed(nameof(HasCurrentRun)); Changed(nameof(RunStatus)); Changed(nameof(RunUpdated)); Changed(nameof(InvocationExitCode)); Changed(nameof(InvocationStatus)); ResultChanged(); }
 }

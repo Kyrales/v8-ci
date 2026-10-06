@@ -208,6 +208,174 @@ async fn vanessa_publishes_only_regular_top_level_allure_files() {
 }
 
 #[tokio::test]
+async fn vanessa_preserves_nested_diagnostics_after_private_cleanup_without_configs() {
+    let mut harness = Harness::new([Ok(scripted(1, fixture("test-failed.json")))]);
+    let private = harness.store.root().join("steps/va/attempt-1/private");
+    fs::create_dir_all(private.join("build/out/allure/bdd")).unwrap();
+    fs::write(
+        private.join("build/out/allure/bdd/scenario-result.json"),
+        b"{}",
+    )
+    .unwrap();
+    fs::create_dir_all(private.join("build/out/errors/nested")).unwrap();
+    fs::write(
+        private.join("build/out/errors/nested/error.txt"),
+        "Ошибка входа provider-secret",
+    )
+    .unwrap();
+    fs::create_dir_all(private.join("build/out/testclient")).unwrap();
+    let utf16 = [0xff, 0xfe]
+        .into_iter()
+        .chain(
+            "Сообщение клиента provider-secret"
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes),
+        )
+        .collect::<Vec<_>>();
+    fs::write(private.join("build/out/testclient/client.log"), utf16).unwrap();
+    fs::write(private.join("build/out/errors/form.mxl"), b"\0\xff\x01MXL").unwrap();
+    let log_path = harness.store.root().join("v8_test_va.log");
+    let stage = v8_ci::stage_log::StageLogWriter::open(log_path.clone(), RedactionSet::default())
+        .await
+        .unwrap();
+    let result = harness
+        .execute_with_log(
+            TestStep::Vanessa,
+            1,
+            Some(v8_ci::process::ProcessLogContext {
+                stage_id: "v8_test_va".to_owned(),
+                process_id: "va".to_owned(),
+                command: "va".to_owned(),
+                stage: stage.handle(),
+                redactions: RedactionSet::default(),
+            }),
+        )
+        .await;
+    stage.finish("test_failed").await.unwrap();
+    assert_eq!(result.outcome, TestOutcome::TestFailed);
+    assert_eq!(result.artifacts.len(), 4);
+    assert!(!private.exists());
+    let diagnostics = harness
+        .store
+        .root()
+        .join("results/diagnostics/va/attempt-1");
+    assert_eq!(
+        fs::read_to_string(diagnostics.join("errors/nested/error.txt")).unwrap(),
+        "Ошибка входа [REDACTED]"
+    );
+    assert_eq!(
+        fs::read_to_string(diagnostics.join("testclient/client.log")).unwrap(),
+        "Сообщение клиента [REDACTED]"
+    );
+    assert!(!diagnostics.join("effective.yaml").exists());
+    assert!(!diagnostics.join("va-params.json").exists());
+    assert_eq!(
+        fs::read(diagnostics.join("errors/form.mxl")).unwrap(),
+        b"\0\xff\x01MXL"
+    );
+    let log = fs::read_to_string(log_path).unwrap();
+    assert!(log.contains("Ошибка входа [REDACTED]"));
+    assert!(log.contains("Сообщение клиента [REDACTED]"));
+    assert!(!log.contains("provider-secret"));
+    assert!(!log.contains("MXL"));
+}
+
+#[tokio::test]
+async fn vanessa_rejects_diagnostic_directory_links_before_publishing() {
+    for nested in [false, true] {
+        let mut harness = Harness::new([Ok(scripted(0, fixture("test-ok.json")))]);
+        let out = harness
+            .store
+            .root()
+            .join("steps/va/attempt-1/private/build/out");
+        fs::create_dir_all(out.join("allure/bdd")).unwrap();
+        fs::write(out.join("allure/bdd/scenario-result.json"), b"{}").unwrap();
+        let target = harness.temp.path().join("external-diagnostics");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("secret.txt"), b"external secret").unwrap();
+        let link = if nested {
+            fs::create_dir_all(out.join("errors")).unwrap();
+            out.join("errors/escape")
+        } else {
+            out.join("errors")
+        };
+        create_directory_link(&target, &link);
+        let result = harness.execute(TestStep::Vanessa, 1).await;
+        assert_eq!(result.outcome, TestOutcome::InfraFailed);
+        assert!(result.artifacts.is_empty());
+        assert!(!harness.store.root().join("results/diagnostics/va").exists());
+        assert!(target.join("secret.txt").is_file());
+    }
+}
+
+#[tokio::test]
+async fn vanessa_timeout_preserves_diagnostics_without_allure_results() {
+    for empty in [false, true] {
+        let mut harness = Harness::new([Err(ProcessError::Timeout)]);
+        let private = harness.store.root().join("steps/va/attempt-1/private");
+        if empty {
+            fs::create_dir_all(private.join("build/out/allure/bdd")).unwrap();
+        }
+        fs::create_dir_all(private.join("build/out/errors")).unwrap();
+        fs::create_dir_all(private.join("build/out/testclient")).unwrap();
+        fs::write(
+            private.join("build/out/errors/error.json"),
+            b"{\"error\":\"failed\"}",
+        )
+        .unwrap();
+        fs::write(
+            private.join("build/out/testclient/client.log"),
+            "Ошибка клиента provider-secret",
+        )
+        .unwrap();
+        let log_path = harness.store.root().join("v8_test_va.log");
+        let stage =
+            v8_ci::stage_log::StageLogWriter::open(log_path.clone(), RedactionSet::default())
+                .await
+                .unwrap();
+        let result = harness
+            .execute_with_log(
+                TestStep::Vanessa,
+                1,
+                Some(v8_ci::process::ProcessLogContext {
+                    stage_id: "v8_test_va".to_owned(),
+                    process_id: "va".to_owned(),
+                    command: "va".to_owned(),
+                    stage: stage.handle(),
+                    redactions: RedactionSet::default(),
+                }),
+            )
+            .await;
+        stage.finish("infra_failed").await.unwrap();
+        assert_eq!(result.outcome, TestOutcome::InfraFailed);
+        assert_eq!(result.failure.as_ref().unwrap().code, "test.artifact");
+        assert_eq!(result.artifacts.len(), 2);
+        assert!(private.exists());
+        let saved = fs::read_to_string(
+            harness
+                .store
+                .root()
+                .join("results/diagnostics/va/attempt-1/testclient/client.log"),
+        )
+        .unwrap();
+        assert!(saved.contains("Ошибка клиента"));
+        assert!(!saved.contains("provider-secret"));
+        assert!(
+            fs::read_to_string(log_path)
+                .unwrap()
+                .contains("Ошибка клиента")
+        );
+        assert!(
+            !harness
+                .store
+                .root()
+                .join("results/tests/va/attempt-1")
+                .exists()
+        );
+    }
+}
+
+#[tokio::test]
 async fn vanessa_timeout_with_confirmed_failed_allure_result_is_test_failed() {
     let mut harness = Harness::new([Err(ProcessError::Timeout)]);
     let allure = harness
@@ -479,6 +647,15 @@ impl Harness {
     }
 
     async fn execute(&mut self, step: TestStep, attempt: u32) -> v8_ci::steps::test::TestResult {
+        self.execute_with_log(step, attempt, None).await
+    }
+
+    async fn execute_with_log(
+        &mut self,
+        step: TestStep,
+        attempt: u32,
+        log: Option<v8_ci::process::ProcessLogContext>,
+    ) -> v8_ci::steps::test::TestResult {
         let context = ExecutorContext::Local(
             LocalExecutor::prepare(
                 LocalExecutorConfig {
@@ -507,28 +684,32 @@ impl Harness {
             self.prepared_path.clone(),
             ResourceLease::new(Vec::new()),
         ));
-        TestStepExecutor::new(
+        let mut executor = TestStepExecutor::new(
             &self.provider,
             &context,
             RedactionSet::from_secrets([v8_ci::config::SecretString::new("provider-secret")]),
-        )
-        .execute(
-            &mut self.store,
-            TestRequest {
-                id: match step {
-                    TestStep::Yaxunit => "yaxunit",
-                    TestStep::Vanessa => "va",
+        );
+        if let Some(log) = log {
+            executor = executor.with_log(log);
+        }
+        executor
+            .execute(
+                &mut self.store,
+                TestRequest {
+                    id: match step {
+                        TestStep::Yaxunit => "yaxunit",
+                        TestStep::Vanessa => "va",
+                    },
+                    attempt,
+                    step,
+                    prepared: &prepared,
+                    primary_config: self.project.join("v8project.yaml"),
+                    credentials: None,
+                    dbms: None,
                 },
-                attempt,
-                step,
-                prepared: &prepared,
-                primary_config: self.project.join("v8project.yaml"),
-                credentials: None,
-                dbms: None,
-            },
-            CancellationToken::new(),
-        )
-        .await
+                CancellationToken::new(),
+            )
+            .await
     }
 }
 

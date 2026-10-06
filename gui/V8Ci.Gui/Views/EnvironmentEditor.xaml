@@ -13,6 +13,10 @@
    <TextBlock x:Name="ErrorLabel" Foreground="{DynamicResource ErrorBrush}" TextWrapping="Wrap" Margin="0,8,0,0" AutomationProperties.LiveSetting="Assertive"/>
   </StackPanel>
   <ScrollViewer x:Name="ValuesScroller" Grid.Row="2" VerticalScrollBarVisibility="Auto"><StackPanel><Expander Foreground="{DynamicResource TextBrush}" Header="Связи с YAML" IsExpanded="False" Margin="0,0,0,16"><StackPanel x:Name="CredentialsPanel" Margin="0,8,0,0"/></Expander><StackPanel x:Name="RowsPanel"/></StackPanel></ScrollViewer>
-  <DockPanel Grid.Row="3" Margin="0,16,0,0"><StackPanel DockPanel.Dock="Right" Orientation="Horizontal"><Button Content="Готово" Click="Finish" Margin="0,0,8,0"/><Button x:Name="SaveEnvironmentButton" Content="Сохранить" Click="Save" Style="{StaticResource PrimaryButton}"/></StackPanel><StackPanel Orientation="Horizontal"><TextBox x:Name="NewName" MinWidth="150" ToolTip="Имя переменной: буквы, цифры и знак подчёркивания" AutomationProperties.Name="Имя новой переменной"/><Button Content="Добавить" Click="Add" Margin="8,0,0,0"/></StackPanel></DockPanel>
+  <Grid Grid.Row="3" Margin="0,16,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+   <TextBlock Text="Новая переменная" Foreground="{DynamicResource MutedBrush}" Margin="0,0,0,6"/>
+   <DockPanel Grid.Row="1" Margin="0,0,16,0"><Button DockPanel.Dock="Right" Content="Добавить" Click="Add" Margin="8,0,0,0"/><TextBox x:Name="NewName" MinWidth="150" ToolTip="Имя переменной: буквы, цифры и знак подчёркивания" AutomationProperties.Name="Имя новой переменной"/></DockPanel>
+   <StackPanel Grid.Row="1" Grid.Column="1" Orientation="Horizontal"><Button Content="Готово" Click="Finish" Margin="0,0,8,0"/><Button x:Name="SaveEnvironmentButton" Content="Сохранить" Click="Save" Style="{StaticResource PrimaryButton}"/></StackPanel>
+  </Grid>
  </Grid>
 </Window>
