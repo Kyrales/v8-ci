@@ -23,6 +23,9 @@ public sealed record RunObservation(string RunId, string Root, string State, boo
     public ulong Generation { get; init; }
     public IReadOnlyList<ObservedIssue> Issues { get; init; } = [];
     public ObservedCleanup? Cleanup { get; init; }
+    public DateTimeOffset? StartedAt { get; init; }
+    public long? DurationMs { get; init; }
+    public string? Profile { get; init; }
     public RunObservation WithInvocationExit(int exit) => this with { InvocationExit = exit };
 }
 
@@ -41,7 +44,6 @@ public sealed class RunReader
             {
                 if (!ProjectCatalog.FinalPath(root).Equals(root, StringComparison.OrdinalIgnoreCase)) throw new IOException("Корень запуска изменился.");
                 var runText = await ReadBoundedAsync(root, "run.json", ct).ConfigureAwait(false);
-                var planText = await ReadBoundedAsync(root, "plan.json", ct).ConfigureAwait(false);
                 if (runText != await ReadBoundedAsync(root, "run.json", ct).ConfigureAwait(false)) throw new IOException("Состояние изменилось во время чтения.");
                 using var parsed = JsonDocument.Parse(runText);
                 StrictJson.RequireUniqueKeys(parsed.RootElement);
@@ -81,6 +83,15 @@ public sealed class RunReader
                     }
                     stages.Add(new(entry.Name, state, attempts.AsReadOnly(), counters));
                 }
+                var preflightFailure = phase == "terminal" && stages.Count == 0 &&
+                    run.TryGetProperty("plan_written", out var written) && written.ValueKind == JsonValueKind.False &&
+                    run.TryGetProperty("terminal_exit", out var earlyExit) && earlyExit.GetString() is "infra" or "config" or "cancelled";
+                var preparing = phase == "running" && stages.Count == 0 &&
+                    run.TryGetProperty("plan_written", out var planWritten) && planWritten.ValueKind == JsonValueKind.False &&
+                    (!run.TryGetProperty("terminal_exit", out var terminalExit) || terminalExit.ValueKind == JsonValueKind.Null) &&
+                    (!lastGood.TryGetValue(root, out var prior) || prior.Plan.Count == 0);
+                var planText = preflightFailure || preparing ? "{\"nodes\":[]}" : await ReadBoundedAsync(root, "plan.json", ct).ConfigureAwait(false);
+                if (runText != await ReadBoundedAsync(root, "run.json", ct).ConfigureAwait(false)) throw new IOException("Состояние изменилось во время чтения.");
                 var plan = CliPlan.Parse(planText);
                 if (stages.Any(stage => !plan.Any(node => node.Id == stage.Id))) throw new JsonException();
                 var logs = new List<ObservedStageLog>();
@@ -128,13 +139,18 @@ public sealed class RunReader
                     if (removed.ValueKind != JsonValueKind.Array || remaining.ValueKind != JsonValueKind.Array || removed.GetArrayLength() > 4096 || remaining.GetArrayLength() > 4096) throw new JsonException();
                     cleanup = new(removed.GetArrayLength(), remaining.GetArrayLength(), cleaned.GetProperty("retained").GetBoolean());
                 }
+                DateTimeOffset? started = run.TryGetProperty("started_unix_ms", out var stamp) && stamp.TryGetInt64(out var milliseconds) && milliseconds > 0 ? DateTimeOffset.FromUnixTimeMilliseconds(milliseconds) : null;
+                long? runDuration = run.TryGetProperty("duration_ms", out var elapsed) && elapsed.TryGetInt64(out var value) && value >= 0 ? value : null;
+                var profile = run.TryGetProperty("profile", out var selected) && selected.ValueKind == JsonValueKind.String ? selected.GetString() : null;
+                if (profile?.Length > 256 || profile?.Any(char.IsControl) == true) profile = null;
                 var observation = new RunObservation(Path.GetFileName(root), root, phase, false, stages.AsReadOnly(), plan)
-                    { StageLogs = logs.AsReadOnly(), Artifacts = artifacts.AsReadOnly(), TerminalExit = terminal, Generation = generation, Issues = issues.AsReadOnly(), Cleanup = cleanup };
+                    { StageLogs = logs.AsReadOnly(), Artifacts = artifacts.AsReadOnly(), TerminalExit = terminal, Generation = generation, Issues = issues.AsReadOnly(), Cleanup = cleanup,
+                        StartedAt = started, DurationMs = runDuration, Profile = profile };
                 if (lastGood.Count >= 64 && !lastGood.ContainsKey(root)) lastGood.Remove(lastGood.Keys.First());
                 lastGood[root] = observation;
                 return observation;
             }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or KeyNotFoundException or FormatException or System.Text.DecoderFallbackException)
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or KeyNotFoundException or FormatException or ArgumentException or System.Text.DecoderFallbackException)
             {
                 return lastGood.TryGetValue(root, out var previous) ? previous with { IsStale = true } :
                     new(Path.GetFileName(root), root, "unknown", true, [], []);

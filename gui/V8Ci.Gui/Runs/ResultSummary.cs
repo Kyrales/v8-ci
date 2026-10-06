@@ -2,6 +2,19 @@ namespace V8Ci.Gui.Runs;
 
 public static class ResultSummary
 {
+    public static string TestResults(RunObservation run)
+    {
+        var results = run.Stages.Where(stage => stage.Id.StartsWith("v8.test.", StringComparison.Ordinal) || stage.Counters is not null)
+            .Select(stage =>
+            {
+                var name = run.Plan.FirstOrDefault(item => item.Id == stage.Id)?.Name ?? stage.Id;
+                var status = new StageNode(stage.Id, null, name, stage.State, 0, null).StatusText;
+                var counts = stage.Counters is null ? "результатов пока нет" : TestCounts(run with { Stages = [stage] });
+                return $"{name} · {status}: {counts}";
+            }).ToArray();
+        return results.Length == 0 ? "Нет данных" : string.Join("\n", results);
+    }
+
     public static string TestCounts(RunObservation run)
     {
         var counters = run.Stages.Select(stage => stage.Counters).OfType<TestCounters>().ToArray();

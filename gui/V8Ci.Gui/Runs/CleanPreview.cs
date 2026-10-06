@@ -2,6 +2,7 @@ using System.IO;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using V8Ci.Gui.Execution;
+using V8Ci.Gui.Projects;
 
 namespace V8Ci.Gui.Runs;
 
@@ -24,6 +25,13 @@ public sealed record CleanPreview(int Protocol, string Command, bool DryRun, dou
         StrictJson.RequireUniqueKeys(document.RootElement);
         var options = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower, RespectRequiredConstructorParameters = true };
         var result = JsonSerializer.Deserialize<CleanPreview>(json, options) ?? throw new JsonException();
+        static string Normalize(string path) => Path.IsPathFullyQualified(path)
+            ? ProjectCatalog.NormalizeAbsolutePath(path) : throw new JsonException("В отчёте очистки нужен абсолютный путь.");
+        if (result.Roots is not null && result.Actions is not null)
+            result = result with {
+                Roots = result.Roots.Select(root => root is null ? root! : root with { Path = Normalize(root.Path) }).ToArray(),
+                Actions = result.Actions.Select(action => action is null ? action! : action with { Path = Normalize(action.Path) }).ToArray()
+            };
         if (result.Protocol != 1 || result.Command != "clean" || !double.IsFinite(result.OlderThanSeconds) || result.OlderThanSeconds <= 0 ||
             result.Roots is null || result.Actions is null || result.Counters is null || result.Diagnostics is null ||
             result.Roots.Count > 4096 || result.Actions.Count > 100000 || result.Diagnostics.Count > 100000 ||

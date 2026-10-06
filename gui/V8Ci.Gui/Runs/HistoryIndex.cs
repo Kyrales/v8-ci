@@ -84,20 +84,9 @@ public sealed class HistoryIndex(OperationRegistry? operations = null, IReadOnly
             {
                 var observation = await reader.ReadAsync(root, ct).ConfigureAwait(false);
                 if (observation.IsStale) { errors.Add("Не удалось прочитать запуск: " + Path.GetFileName(root)); continue; }
-                var file = Path.Combine(root, "run.json");
-                if (!ResultLinks.UnchangedPhysicalPath(file)) throw new IOException("Файл истории содержит перенаправление.");
-                await using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                if (stream.Length > 4 * 1024 * 1024) throw new IOException("Файл истории слишком большой.");
-                using var buffer = new MemoryStream(); var bytes = new byte[8192]; int count;
-                while ((count = await stream.ReadAsync(bytes, ct).ConfigureAwait(false)) != 0)
-                { if (buffer.Length + count > 4 * 1024 * 1024) throw new IOException("Файл истории слишком большой."); buffer.Write(bytes, 0, count); }
-                using var parsed = JsonDocument.Parse(new UTF8Encoding(false, true).GetString(buffer.ToArray()));
-                StrictJson.RequireUniqueKeys(parsed.RootElement); var run = parsed.RootElement;
-                if (run.GetProperty("version").GetUInt64() != observation.Generation) throw new IOException("Запуск изменился во время чтения истории.");
-                DateTimeOffset? started = run.TryGetProperty("started_unix_ms", out var stamp) && stamp.TryGetInt64(out var milliseconds) && milliseconds > 0 ? DateTimeOffset.FromUnixTimeMilliseconds(milliseconds) : null;
-                long? duration = run.TryGetProperty("duration_ms", out var elapsed) && elapsed.TryGetInt64(out var value) && value >= 0 ? value : null;
-                var profile = run.TryGetProperty("profile", out var selected) && selected.ValueKind == JsonValueKind.String ? selected.GetString() : null;
-                if (profile?.Length > 256 || profile?.Any(char.IsControl) == true) profile = null;
+                var started = observation.StartedAt;
+                var duration = observation.DurationMs;
+                var profile = observation.Profile;
                 var pipeline = record?.Kind == OperationKind.Run && !string.IsNullOrWhiteSpace(record.Pipeline) ? record.Pipeline : null;
                 var secrets = (record is null ? Array.Empty<string>() : operations!.ReadRunSensitiveValues(project, Guid.Parse(Path.GetFileName(root)), root)).Concat(sensitiveValues ?? []).ToArray();
                 foreach (var secret in secrets.SelectMany(value => new[] { value }.Concat(value.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)))
