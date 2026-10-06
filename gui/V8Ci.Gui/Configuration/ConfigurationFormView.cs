@@ -216,7 +216,8 @@ public sealed class ConfigurationFormView : UserControl
                 foreach (var name in childNames.Where(name => Relevant(form, keys, name, mapping)))
                 {
                     var entry = new StackPanel(); entry.Children.Add(Row(form, [.. keys, name], depth + 1));
-                    if (mapping.ContainsKey(name)) entry.Children.Add(Button("Удалить", () => form.Remove([.. keys, name])));
+                    if (mapping.ContainsKey(name) && mapping[name] is not JsonValue)
+                        entry.Children.Add(Button("Удалить", () => form.Remove([.. keys, name])));
                     children.Children.Add(entry);
                 }
                 if (editor == "NamedCollection" || field?.CanAddFields == true)
@@ -299,10 +300,13 @@ public sealed class ConfigurationFormView : UserControl
             input = group;
         }
         Grid.SetColumn(input, 1); grid.Children.Add(input);
-        if (depth == 0 && value is not null && !(form.Format == "orchestrator" && keys[0] == "version"))
+        if (value is not null && !int.TryParse(keys[^1], out _) &&
+            !(form.Format == "orchestrator" && keys.Length == 1 && keys[0] == "version"))
         {
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             var remove = Button("Удалить", () => form.Remove(keys));
+            remove.Margin = new Thickness(8, 0, 0, 0);
+            remove.VerticalAlignment = VerticalAlignment.Center;
             remove.ToolTip = "Удалить поле из файла";
             Grid.SetColumn(remove, 2); grid.Children.Add(remove);
         }
@@ -391,7 +395,8 @@ public sealed class ConfigurationFormView : UserControl
                 var row = Row(form, [.. keys, key], depth + 1);
                 if (key == "retry" && !PipelineEditor.CanRetry(kind)) row.IsEnabled = false;
                 panel.Children.Add(row);
-                if (mapping.ContainsKey(key)) panel.Children.Add(Button("Удалить настройку", () => form.Remove([.. keys, key])));
+                if (mapping.ContainsKey(key) && mapping[key] is not JsonValue)
+                    panel.Children.Add(Button("Удалить настройку", () => form.Remove([.. keys, key])));
             }
             panel.Children.Add(Button("Краткая запись", () => PipelineEditor.Collapse(form, keys), mapping.Count == 1 && kind != "exec"));
         }

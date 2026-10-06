@@ -4934,7 +4934,9 @@ fn windows_retry_rename(
     for attempt in 0..MAX_RETRIES {
         match operation() {
             Ok(()) => return Ok(()),
-            Err(error) if matches!(error.raw_os_error(), Some(32 | 33)) => {
+            // Normal replacement can return ACCESS_DENIED while a delete-sharing
+            // GUI reader holds the destination. Keep retries bounded for real ACL errors.
+            Err(error) if matches!(error.raw_os_error(), Some(5 | 32 | 33)) => {
                 pause(std::time::Duration::from_millis(2_u64 << attempt));
             }
             Err(error) => return Err(error),
@@ -5259,8 +5261,29 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn windows_json_update_survives_gui_reader() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let temp = tempdir().unwrap();
+        let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(7)
+            .open(store.root().join("run.json"))
+            .unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(reader);
+        });
+        store.record.version += 1;
+        let result = store.persist();
+        release.join().unwrap();
+        result.expect("GUI reader must not fail a run state update");
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn windows_rename_retries_only_transient_errors_with_a_bound() {
-        for code in [32, 33] {
+        for code in [5, 32, 33] {
             let mut attempts = 0;
             let mut pauses = Vec::new();
             let result = windows_retry_rename(
@@ -5330,7 +5353,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_rename_does_not_retry_permanent_or_fallback_errors() {
-        for code in [2, 5, 87] {
+        for code in [2, 87] {
             let mut attempts = 0;
             let result = windows_retry_rename(
                 || {

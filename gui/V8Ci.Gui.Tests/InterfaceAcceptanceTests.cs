@@ -110,6 +110,14 @@ public sealed class InterfaceAcceptanceTests
                 foreach (var size in new[] { new Size(1024, 720), new Size(1380, 900) })
                 {
                     window.Width = size.Width; window.Height = size.Height;
+                    Pump(); window.UpdateLayout();
+                    var picker = Descendants(window).OfType<Button>().Single(button =>
+                        System.Windows.Automation.AutomationProperties.GetName(button) == "Выбрать каталог проекта");
+                    var projects = (ComboBox)window.FindName("RecentProjects");
+                    var fieldCenter = projects.TranslatePoint(new Point(0, projects.ActualHeight / 2), window).Y;
+                    var buttonCenter = picker.TranslatePoint(new Point(0, picker.ActualHeight / 2), window).Y;
+                    Assert.InRange(Math.Abs(fieldCenter - buttonCenter), 0, 1);
+                    Assert.InRange(Math.Abs(projects.ActualHeight - picker.ActualHeight), 0, 1);
                     for (var index = 0; index < 9; index++)
                     {
                         navigation.SelectedIndex = index; Pump(); window.UpdateLayout();
@@ -136,6 +144,23 @@ public sealed class InterfaceAcceptanceTests
                         }
                         report.Add(new { section = model.SectionTitle, size.Width, size.Height, navigationHeight = navigation.ActualHeight,
                             pathWidth = path.ActualWidth, project = path.Text, monitorDpi = VisualTreeHelper.GetDpi(window).PixelsPerInchX });
+                        var expanded = new List<Expander>();
+                        for (var depth = 0; depth < 8; depth++)
+                        {
+                            var closed = Descendants(navigation).OfType<Expander>().Where(item => item.IsVisible && !item.IsExpanded &&
+                                !(item.Tag is string tag && tag.StartsWith("source-editor:", StringComparison.Ordinal))).ToArray();
+                            if (closed.Length == 0) break;
+                            foreach (var expander in closed) { expanded.Add(expander); expander.IsExpanded = true; }
+                            Pump(); window.UpdateLayout();
+                        }
+                        var pageScroll = Descendants(navigation).OfType<ScrollViewer>().First(scroll => scroll.Content is StackPanel { DataContext: ShellViewModel });
+                        foreach (var position in new[] { 0.0, 0.5, 1.0 })
+                        {
+                            pageScroll.ScrollToVerticalOffset(pageScroll.ScrollableHeight * position); Pump(); window.UpdateLayout();
+                            Capture(window, Path.Combine(output, $"expanded-{index + 1:00}-{size.Width}-{position * 100:0}.png"));
+                        }
+                        foreach (var expander in expanded) expander.IsExpanded = false;
+                        pageScroll.ScrollToTop(); Pump();
                     }
                 }
                 if (model.History?.Selected is { } completedRun)

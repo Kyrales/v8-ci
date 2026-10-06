@@ -1334,9 +1334,9 @@ impl PrepareOperations for RuntimePrepareOperations<'_, '_> {
             .with_log(self.log.clone())
             .push("v8-prepare/push", config, cancellation)
             .await
-            .map_err(|_| PrepareError::OperationFailed {
+            .map_err(|error| PrepareError::Configuration {
                 operation: "runner push",
-                outcome: CommandOutcome::InfraFailed,
+                message: self.redactions.redact(&error.to_string()),
             })
     }
 

@@ -76,6 +76,6 @@ public sealed class ProjectIdentityTests
         Assert.Equal(expected, assembly);
         var shell = new ShellViewModel();
         Assert.Equal($"v8-ci {expected}", shell.WindowTitle);
-        Assert.Equal(shell.WindowTitle, shell.BrandTitle);
+        Assert.Equal("v8-ci", shell.BrandTitle);
     }
 }

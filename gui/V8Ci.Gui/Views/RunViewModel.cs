@@ -303,7 +303,9 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
     public async Task<CliInvocation?> StartAsync(CancellationToken ct)
     {
         if (!CanRun || readiness is null) return null;
-        Busy(true); Error = null;
+        Busy(true); Error = null; Status = "Подготовка запуска…";
+        StartTracking(readiness.PreparedSnapshot);
+        Log.Clear();
         try
         {
             var ready = readiness;
@@ -312,7 +314,6 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
             { Invalidate(); Error = "Настройки, CLI или Docker изменились. Повторите проверку."; return null; }
             var launch = ready.PreparedSnapshot.WithOperation(Guid.NewGuid());
             if (operations is not null) activeOperationId = operations.Reserve(launch).Id;
-            StartTracking(launch);
             invocation = await new CliClient().StartAsync(launch, ct);
             activeSnapshot = launch; active = true; Status = "Выполняется";
             if (activeOperationId is { } operationId)

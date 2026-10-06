@@ -16,6 +16,23 @@ namespace V8Ci.Gui.Tests;
 public sealed class RunViewModelTests
 {
     [Fact]
+    public async Task StartingClearsPreviousResultBeforePreflightCompletes()
+    {
+        await WithRun(async (model, _, _) =>
+        {
+            Assert.True(await model.CheckAsync(CancellationToken.None), model.Error);
+            typeof(RunViewModel).GetProperty(nameof(RunViewModel.CurrentRun))!.SetValue(model,
+                new V8Ci.Gui.Runs.RunObservation(Guid.NewGuid().ToString(), "old", "terminal", false, [], []));
+            Assert.True(model.HasCurrentRun);
+            var starting = model.StartAsync(CancellationToken.None);
+            var clearedImmediately = !model.HasCurrentRun;
+            var child = await starting;
+            if (child is not null) await model.Observation!.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.True(clearedImmediately, "The old result remained visible during launch checks.");
+        });
+    }
+
+    [Fact]
     public async Task LostOwnerRestoresObservationAndOriginalSecretMaskWithoutStdin()
     {
         await WithRun(async (fixture, documents, root) =>

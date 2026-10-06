@@ -249,25 +249,72 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
             TestStep::Yaxunit => format!("results/tests/yaxunit/attempt-{}", request.attempt),
             TestStep::Vanessa => format!("results/tests/va/attempt-{}", request.attempt),
         };
+        let mut diagnostic_artifacts = Vec::new();
         let artifacts = match request.step {
             TestStep::Yaxunit => publish_junit(store, &public_result_root, &junit),
-            TestStep::Vanessa => publish_allure(store, &attempt_root, &public_result_root),
+            TestStep::Vanessa => publish_va_diagnostics(
+                store,
+                &attempt_root,
+                &format!("results/diagnostics/va/attempt-{}", request.attempt),
+                &self.redactions,
+            )
+            .and_then(|saved| {
+                diagnostic_artifacts = saved;
+                publish_allure(store, &attempt_root, &public_result_root)
+            }),
         };
         let artifacts = match artifacts {
             Ok(artifacts) => {
                 if confirmed_va_failure {
                     outcome = TestOutcome::TestFailed;
                 }
-                artifacts
+                diagnostic_artifacts.extend(artifacts);
+                diagnostic_artifacts
             }
             Err(message) => {
                 if outcome != TestOutcome::Cancelled {
                     outcome = TestOutcome::InfraFailed;
                     failure = Some(FailureReason::new("test.artifact", message));
                 }
-                Vec::new()
+                diagnostic_artifacts
             }
         };
+        if let Some(log) = &self.log {
+            for artifact in &artifacts {
+                if !artifact
+                    .relative_path
+                    .starts_with("results/diagnostics/va/")
+                {
+                    continue;
+                }
+                let imported = async {
+                    let bytes = read_nofollow(&store.root().join(&artifact.relative_path))
+                        .map_err(|error| error.to_string())?;
+                    if std::str::from_utf8(&bytes).is_err() || bytes.contains(&0) {
+                        return Ok(());
+                    }
+                    log.stage
+                        .message("ЛОГ-ФАЙЛ", format!("VA: {}", artifact.relative_path))
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    log.stage
+                        .log_file_content(&bytes)
+                        .await
+                        .map_err(|error| error.to_string())
+                }
+                .await;
+                if let Err(message) = imported {
+                    failure = Some(FailureReason::new(
+                        "test.diagnostic-log",
+                        self.redactions.redact(&message),
+                    ));
+                    if outcome != TestOutcome::Cancelled {
+                        outcome = TestOutcome::InfraFailed;
+                    }
+                    break;
+                }
+            }
+        }
         let _ = fs::remove_dir_all(&junit_stage);
         if let Some(parent) = junit_stage.parent() {
             let _ = fs::remove_dir(parent);
@@ -460,6 +507,112 @@ fn publish_allure(
     }
     fs::remove_dir_all(private).map_err(|_| "failed to clean private Vanessa output")?;
     Ok(artifacts)
+}
+
+fn publish_va_diagnostics(
+    store: &mut RunStore,
+    attempt_root: &Path,
+    diagnostic_root: &str,
+    redactions: &RedactionSet,
+) -> Result<Vec<ArtifactMetadata>, &'static str> {
+    let private = attempt_root.join("private");
+    let mut artifacts = Vec::new();
+    let mut diagnostics = Vec::new();
+    for name in ["errors", "testclient"] {
+        let directory = private.join("build/out").join(name);
+        match fs::symlink_metadata(&directory) {
+            Ok(_) => collect_diagnostics(
+                &directory,
+                &format!("{diagnostic_root}/{name}"),
+                &mut diagnostics,
+            )?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err("failed to read Vanessa diagnostic root"),
+        }
+    }
+    for (path, destination, name) in diagnostics {
+        let bytes =
+            read_nofollow(&path).map_err(|_| "Vanessa diagnostic is not a safe regular file")?;
+        let text = if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
+            let little_endian = bytes[0] == 0xff;
+            let units = bytes[2..]
+                .chunks_exact(2)
+                .map(|pair| {
+                    if little_endian {
+                        u16::from_le_bytes([pair[0], pair[1]])
+                    } else {
+                        u16::from_be_bytes([pair[0], pair[1]])
+                    }
+                })
+                .collect::<Vec<_>>();
+            if (bytes.len() - 2) % 2 == 0 {
+                String::from_utf16(&units).ok()
+            } else {
+                None
+            }
+        } else {
+            std::str::from_utf8(&bytes)
+                .ok()
+                .filter(|text| !text.contains('\0'))
+                .map(str::to_owned)
+        };
+        let staged = store
+            .root()
+            .join("staging/va-diagnostics")
+            .join(Uuid::new_v4().to_string())
+            .join(&name);
+        fs::create_dir_all(staged.parent().expect("diagnostic stage parent"))
+            .map_err(|_| "failed to stage Vanessa diagnostic")?;
+        let safe_bytes = text
+            .map(|text| redactions.redact(&text).into_bytes())
+            .unwrap_or(bytes);
+        fs::write(&staged, safe_bytes).map_err(|_| "failed to stage Vanessa diagnostic")?;
+        let destination = ArtifactDestination::new(Path::new(&destination).join(&name))
+            .map_err(|_| "Vanessa diagnostic destination is unsafe")?;
+        artifacts.push(
+            store
+                .publish_artifact(&staged, &destination)
+                .map_err(|_| "failed to publish Vanessa diagnostic")?,
+        );
+    }
+    Ok(artifacts)
+}
+
+fn collect_diagnostics(
+    directory: &Path,
+    destination: &str,
+    files: &mut Vec<(PathBuf, String, String)>,
+) -> Result<(), &'static str> {
+    let metadata = fs::symlink_metadata(directory)
+        .map_err(|_| "failed to read Vanessa diagnostic directory")?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() || windows_reparse(&metadata) {
+        return Err("Vanessa diagnostic directory is unsafe");
+    }
+    let mut entries = fs::read_dir(directory)
+        .map_err(|_| "failed to read Vanessa diagnostic directory")?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| "failed to enumerate Vanessa diagnostics")?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let metadata =
+            fs::symlink_metadata(&path).map_err(|_| "failed to read Vanessa diagnostic")?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| "Vanessa diagnostic name is not UTF-8")?;
+        if metadata.file_type().is_symlink() || windows_reparse(&metadata) {
+            return Err("Vanessa diagnostic is unsafe");
+        }
+        if metadata.is_dir() {
+            collect_diagnostics(&path, &format!("{destination}/{name}"), files)?;
+        } else if metadata.is_file() {
+            files.push((path, destination.to_owned(), name));
+        } else {
+            return Err("Vanessa diagnostic is not a safe regular file");
+        }
+    }
+    Ok(())
 }
 
 fn allure_has_confirmed_failure(attempt_root: &Path) -> bool {

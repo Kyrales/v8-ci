@@ -16,7 +16,7 @@ public enum DirtySwitchChoice { Save, Discard, Cancel }
 public sealed partial class ShellViewModel : INotifyPropertyChanged
 {
     public string WindowTitle { get; } = "v8-ci " + typeof(ShellViewModel).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()!.InformationalVersion;
-    public string BrandTitle => WindowTitle;
+    public string BrandTitle => "v8-ci";
     public IReadOnlyList<string> Sections { get; } = ["Запуск", "Проект", "Базы и профили", "Конвейер", "Тесты", "Docker", "Интеграции", "Политика хоста", "История"];
     public ObservableCollection<BuildCardViewModel> ActiveBuilds { get; } = [];
     public IEnumerable<BuildCardViewModel> VisibleBuilds => ActiveBuilds.Take(2);
