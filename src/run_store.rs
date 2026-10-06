@@ -2626,8 +2626,7 @@ impl RunStore {
                             &run,
                             &run_id,
                             &pipeline_dir,
-                            options.completed_before_unix_ms,
-                            options.run_id.is_some(),
+                            options,
                         );
                         let (bytes, eligible) = match decision {
                             Ok(value) => value,
@@ -4094,14 +4093,13 @@ fn clean_candidate(
     run: &Path,
     run_id: &str,
     pipeline_dir: &Dir,
-    completed_before_unix_ms: u128,
-    exact: bool,
+    options: &CleanOptions,
 ) -> Result<(u64, bool), RunStoreError> {
     reject_absolute_reparse_chain(run)?;
-    let eligible = if exact {
+    let eligible = if options.run_id.is_some() {
         clean_record_is_eligible(run, None)?
     } else {
-        managed_clean_record_is_eligible(run, completed_before_unix_ms)?
+        managed_clean_record_is_eligible(run, options.completed_before_unix_ms)?
     };
     if !eligible {
         return Ok((0, false));

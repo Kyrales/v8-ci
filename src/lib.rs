@@ -183,12 +183,14 @@ async fn run_cli_inner(
         return clean_state(
             &cli.config,
             &policy,
-            *older_than,
-            root_id.clone(),
-            run_id.clone(),
-            *local,
-            *dry_run,
-            *json,
+            CleanCommandOptions {
+                older_than: *older_than,
+                root_id: root_id.clone(),
+                run_id: run_id.clone(),
+                local: *local,
+                dry_run: *dry_run,
+                json: *json,
+            },
         );
     }
     if let Command::Continue {
@@ -1510,16 +1512,28 @@ fn clean_stale_managed_runs(policy: &HostPolicy) {
     }
 }
 
-fn clean_state(
-    config_path: &std::path::Path,
-    policy: &HostPolicy,
+struct CleanCommandOptions {
     older_than: std::time::Duration,
     root_id: Option<String>,
     run_id: Option<String>,
     local: bool,
     dry_run: bool,
     json: bool,
+}
+
+fn clean_state(
+    config_path: &std::path::Path,
+    policy: &HostPolicy,
+    options: CleanCommandOptions,
 ) -> Result<AppExitCode, AppError> {
+    let CleanCommandOptions {
+        older_than,
+        root_id,
+        run_id,
+        local,
+        dry_run,
+        json,
+    } = options;
     let local_target = local;
     if root_id.is_some() && !local_target && !policy.continuation().is_enabled() {
         return Err(AppError::Config(
