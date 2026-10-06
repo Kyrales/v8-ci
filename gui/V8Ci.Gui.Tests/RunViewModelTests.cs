@@ -1014,6 +1014,33 @@ public sealed class RunViewModelTests
     }
 
     [Fact]
+    public async Task ArtifactListShowsMainFoldersInsteadOfThousandsOfFiles()
+    {
+        await WithRun(async (model, documents, _) =>
+        {
+            var id = Guid.NewGuid();
+            var runRoot = Path.Combine(documents.Project.RepositoryPath, "build", "v8-ci", id.ToString());
+            var paths = Enumerable.Range(0, 1500).Select(index => $"results/tests/va/attempt-1/{index}-result.json")
+                .Concat(["results/tests/yaxunit/attempt-1/report.xml", "results/diagnostics/va/attempt-1/testclient/log.txt", "results/publications/report.publish/report.html", "results/publications/report.publish/result.json"]).ToArray();
+            foreach (var path in new[] { paths[0], paths[1500], paths[1501], paths[1502] })
+            { var file = Path.Combine(runRoot, path); Directory.CreateDirectory(Path.GetDirectoryName(file)!); await File.WriteAllTextAsync(file, "{}"); }
+            await File.WriteAllTextAsync(Path.Combine(runRoot, "run.json"), System.Text.Json.JsonSerializer.Serialize(new
+            {
+                version = 2, lifecycle = new { phase = "terminal" }, terminal_exit = "success", states = new { },
+                artifacts = paths.ToDictionary(path => path, path => new { relative_path = path, size = 2, sha256 = "" })
+            }));
+            await File.WriteAllTextAsync(Path.Combine(runRoot, "plan.json"), "{\"nodes\":[]}");
+            var entry = Assert.Single(await new V8Ci.Gui.Runs.HistoryIndex().LoadAsync(documents.Project, CancellationToken.None));
+            await model.ObserveHistoryAsync(entry, [], CancellationToken.None);
+            Assert.Equal(4, model.ResultArtifacts.Count);
+            Assert.All(model.ResultArtifacts, folder => Assert.True(folder.Available));
+            Assert.All(model.ResultArtifacts, folder => Assert.Equal(Path.GetFullPath(Path.Combine(runRoot, folder.RelativePath)), model.GetArtifactFolder(folder)));
+            Assert.Contains(model.ResultArtifacts, folder => folder.RelativePath == "results/tests/va");
+            Assert.Equal(1500, model.ResultArtifacts.Single(folder => folder.RelativePath == "results/tests/va").FileCount);
+        });
+    }
+
+    [Fact]
     public async Task ActualAllurePublicationSurvivesRestartInGuiHistory()
     {
         await WithRun(async (original, documents, root) =>

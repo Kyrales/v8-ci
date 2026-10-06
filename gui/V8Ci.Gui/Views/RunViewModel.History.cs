@@ -5,7 +5,7 @@ using V8Ci.Gui.Execution;
 
 namespace V8Ci.Gui.Views;
 
-public sealed record ResultArtifact(string Name, string RelativePath, long Size, string Sha256, bool Available, string Status);
+public sealed record ResultArtifact(string Name, string RelativePath, int FileCount, bool Available, string Status);
 
 public sealed partial class RunViewModel
 {
@@ -21,20 +21,37 @@ public sealed partial class RunViewModel
     public string ResultRunId => CurrentRun?.RunId ?? "";
     public IReadOnlyList<ObservedIssue> ResultIssues => CurrentRun?.Issues.Select(issue => issue with
         { Step = issue.Step is { } step ? MaskResult(step) : null, Code = MaskResult(issue.Code), Message = MaskResult(issue.Message) }).ToArray() ?? [];
-    public IReadOnlyList<ResultArtifact> ResultArtifacts => CurrentRun?.Artifacts.Select(artifact =>
+    public IReadOnlyList<ResultArtifact> ResultArtifacts => CurrentRun is not { } run ? [] : run.Artifacts
+        .GroupBy(artifact => ArtifactFolder(artifact.RelativePath), StringComparer.OrdinalIgnoreCase)
+        .OrderBy(group => group.Key, StringComparer.OrdinalIgnoreCase).Select(group =>
+        {
+            var available = group.Any(artifact => new ResultLinks().ResolveArtifact(run.Root, artifact.RelativePath) is not null);
+            var name = group.Key switch
+            {
+                "results/tests/yaxunit" => "YAxUnit · результаты", "results/tests/va" => "Vanessa Automation · результаты",
+                "results/diagnostics/va" => "Vanessa Automation · диагностика", "results/diagnostics/yaxunit" => "YAxUnit · диагностика",
+                "results/publications/report.publish" => "Отчёты", "results/publications/release.publish" => "Публикация релиза",
+                "." => "Каталог сборки", "results" => "Результаты и файлы сборки", _ => group.Key
+            };
+            return new ResultArtifact(MaskResult(name), group.Key, group.Count(), available, available ? "Открыть папку" : "Папка или файлы недоступны");
+        }).ToArray();
+    private static string ArtifactFolder(string path)
     {
-        var available = new ResultLinks().ResolveArtifact(CurrentRun.Root, artifact.RelativePath) is not null;
-        return new ResultArtifact(MaskResult(artifact.Name), artifact.RelativePath, artifact.Size, artifact.Sha256, available, available ? "Открыть папку" : "Файл не найден или путь изменился");
-    }).ToArray() ?? [];
+        var parts = path.Replace('\\', '/').Split('/');
+        if (parts.Length == 1) return ".";
+        var depth = parts[0] == "results" && parts.Length >= 3 ? 2 : 1;
+        if (parts.Length >= 4 && parts[0] == "results" && parts[1] is "tests" or "diagnostics" or "publications") depth = 3;
+        return string.Join('/', parts.Take(depth));
+    }
     private string MaskResult(string value)
     { foreach (var secret in operationSecrets) value = value.Replace(secret, "[скрыто]", StringComparison.Ordinal); return value; }
     private void ResultChanged()
     { foreach (var name in new[] { nameof(ResultTestCounts), nameof(ResultExecutionStatus), nameof(ResultCleanup), nameof(ShowAllureControl), nameof(ResultRunId), nameof(ResultIssues), nameof(ResultArtifacts) }) Changed(name); }
     public string? GetArtifactFolder(ResultArtifact artifact)
     {
-        if (CurrentRun is not { } run || !run.Artifacts.Any(item => item.RelativePath == artifact.RelativePath)) return null;
-        var path = new ResultLinks().ResolveArtifact(run.Root, artifact.RelativePath);
-        return path is null ? null : Directory.Exists(path) ? path : Path.GetDirectoryName(path);
+        if (CurrentRun is not { } run || !run.Artifacts.Any(item => ArtifactFolder(item.RelativePath).Equals(artifact.RelativePath, StringComparison.OrdinalIgnoreCase) &&
+            new ResultLinks().ResolveArtifact(run.Root, item.RelativePath) is not null)) return null;
+        return artifact.RelativePath == "." ? run.Root : new ResultLinks().ResolveArtifact(run.Root, artifact.RelativePath);
     }
     public HistoryEntry? HistoryResult { get; private set; }
     public async Task<IReadOnlyList<string>> GetHistorySecretsAsync() => SensitiveValuesCollector.Collect(documents, EnvironmentSettings,
