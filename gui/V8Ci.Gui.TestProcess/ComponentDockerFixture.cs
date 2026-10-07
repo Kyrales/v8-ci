@@ -31,8 +31,9 @@ internal static class ComponentDockerFixture
         {
             foreach (var row in images.Where(row => args.Length != 9 || row!["reference"]!.GetValue<string>() == args[8]["reference=".Length..]))
             {
-                var reference = row!["reference"]!.GetValue<string>(); var colon = reference.LastIndexOf(':');
-                Console.WriteLine(JsonSerializer.Serialize(new { ID = row["id"]!.GetValue<string>(), Repository = reference[..colon], Tag = reference[(colon + 1)..] }));
+                var reference = row!["reference"]!.GetValue<string>(); var digest = reference.IndexOf('@');
+                var name = digest < 0 ? reference : reference[..digest]; var colon = name.LastIndexOf(':');
+                Console.WriteLine(JsonSerializer.Serialize(new { ID = row["id"]!.GetValue<string>(), Repository = colon < 0 ? name : name[..colon], Tag = colon < 0 ? "<none>" : name[(colon + 1)..], Digest = digest < 0 ? "<none>" : reference[(digest + 1)..] }));
             }
             return 0;
         }
@@ -51,6 +52,12 @@ internal static class ComponentDockerFixture
             var row = Find(args[4]); if (row is null) return 4; Tag(row, args[5]);
             if (args[5] == target && args[4] == candidateId) state["targetWasPromoted"] = true;
             await Save(); return 0;
+        }
+        if (args[2] == "image" && args[3] == "pull")
+        {
+            var row = state["pullImages"]?.AsArray().FirstOrDefault(row => row!["reference"]!.GetValue<string>() == args[4]);
+            if (row is null) return 4;
+            Tag(row, args[4]); store[row["id"]!.GetValue<string>()] = row.DeepClone(); await Save(); return 0;
         }
         if (args[2] == "image" && args[3] == "rm")
         { var row = images.FirstOrDefault(row => row!["reference"]!.GetValue<string>() == args[4]); if (row is null) return 4; images.Remove(row); await Save(); return 0; }

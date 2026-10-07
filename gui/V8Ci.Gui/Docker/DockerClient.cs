@@ -108,6 +108,30 @@ public sealed class DockerClient(string executable, OperationSnapshot owner, IRe
         if (image.Id != id || image.Endpoint != before.Endpoint || image.ContextFingerprint != before.Fingerprint) throw new IOException("Docker tag изменился во время поиска.");
         return image;
     }
+    public async Task<DockerImage?> FindDigestAsync(string context, string reference, CancellationToken ct)
+    {
+        ValidateContext(context); ValidateReference(reference); ComponentImageRecipe.ValidateReference(reference);
+        if (!reference.Contains("@sha256:", StringComparison.Ordinal)) throw new ArgumentException("Укажите именованный digest образа.");
+        var before = await InspectContextAsync(context, ct).ConfigureAwait(false);
+        var rows = Lines(await runtime.ProbeAsync(owner, ["--context", context, "image", "ls", "--no-trunc", "--digests", "--format", "{{json .}}"], ct).ConfigureAwait(false));
+        string? id = null;
+        foreach (var line in rows)
+        {
+            using var parsed = Parse(line); var row = parsed.RootElement;
+            var repository = row.GetProperty("Repository").GetString(); var digest = row.GetProperty("Digest").GetString();
+            if (repository is null or "<none>" || digest is null or "<none>") continue;
+            var found = repository + "@" + digest; ValidateReference(found);
+            if (DockerResourceIdentity.Key(before.Endpoint, reference) != DockerResourceIdentity.Key(before.Endpoint, found)) continue;
+            var candidate = row.GetProperty("ID").GetString() ?? throw new JsonException(); ValidateId(candidate);
+            if (id is not null && id != candidate) throw new IOException("Docker вернул неоднозначный digest.");
+            id = candidate;
+        }
+        if (before != await InspectContextAsync(context, ct).ConfigureAwait(false)) throw new IOException("Docker context изменился во время поиска digest.");
+        if (id is null) return null;
+        var image = await InspectAsync(context, reference, ct).ConfigureAwait(false);
+        if (image.Id != id || image.Endpoint != before.Endpoint || image.ContextFingerprint != before.Fingerprint) throw new IOException("Docker digest изменился во время поиска.");
+        return image;
+    }
     private async Task<long> ReadSizeAsync(string context, string reference, string expectedId, CancellationToken ct)
     {
         var text = await runtime.ProbeAsync(owner, ["--context", context, "image", "inspect", reference, "--format", InspectFormat], ct).ConfigureAwait(false);

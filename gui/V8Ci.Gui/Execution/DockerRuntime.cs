@@ -76,6 +76,7 @@ public sealed class DockerRuntime(string executable, IReadOnlyDictionary<string,
         args.SequenceEqual(new[] { "context", "ls", "--format", "{{json .}}" }) ||
         args.Count == 3 && args[0] == "context" && args[1] == "inspect" ||
         args.Count == 7 && args[0] == "--context" && args[2] == "image" && args[3] == "inspect" && args[5] == "--format" && args[6] is "{{json .Id}}" or V8Ci.Gui.Docker.DockerClient.InspectFormat or V8Ci.Gui.Docker.DockerClient.ComponentFormat ||
+        args.Count == 8 && args[0] == "--context" && args[2] == "image" && args[3] == "ls" && args[4] == "--no-trunc" && args[5] == "--digests" && args[6] == "--format" && args[7] == "{{json .}}" ||
         (args.Count == 7 || args.Count == 9 && args[7] == "--filter" && args[8].StartsWith("reference=", StringComparison.Ordinal)) &&
         args[0] == "--context" && args[2] == "image" && args[3] == "ls" && args[4] == "--no-trunc" && args[5] == "--format" && args[6] == "{{json .}}";
 

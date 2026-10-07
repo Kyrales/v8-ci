@@ -132,7 +132,7 @@ public sealed class ComponentBuildOperation(string executable, OperationRegistry
             for (var index = 0; index < references.Length; index++)
             {
                 var reference = references[index];
-                var missing = !reference.Contains('@') && await client.FindTagAsync(settings.Context, reference, ct) is null;
+                var missing = (reference.Contains('@') ? await client.FindDigestAsync(settings.Context, reference, ct) : await client.FindTagAsync(settings.Context, reference, ct)) is null;
                 if (settings.PullBase || missing) await Run(["image", "pull", reference], index == 0 ? "Получение образа платформы 1С" : "Получение образа EDT", ct);
                 Stage(index == 0 ? "Проверка платформы 1С" : "Проверка EDT");
                 var image = await client.InspectComponentAsync(settings.Context, reference, versions[index], index == 1, ct);
