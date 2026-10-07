@@ -84,11 +84,11 @@
 
 **Interfaces:** `SeedPreparation.PrepareAsync(OperationSnapshot owner, DockerBuildSettings settings, string ownedDirectory, CancellationToken ct)` возвращает путь payload и проверенные входные hashes; вывод передаётся в существующий поток операции. `FindDesigner(string version, string explicitPath)` возвращает подтверждённый executable либо диагностическую ошибку.
 
-- [ ] Тесты `FileSeedCopiedWithoutSourceChanges`, `ServerSeedUsesDumpIBArgumentList`, `DesignerMissingOrVersionMismatch`, `CancelDumpDoesNotApplyOrDeleteSource`, `RestartDuringDumpKeepsProcessLeaseAndPrivateContext`: пути с кириллицей/пробелами, пустой .dt, exit!=0, пароль скрыт, чужой процесс не останавливается.
-- [ ] Запустить фильтр `DockerSeedTests`, подтвердить FAIL.
-- [ ] Реализовать копирование и DumpIB через CliClient/OperationSnapshot с таймаутом 30 минут, отдельным OperationKind.SeedPreparation, Kill только своего Process с entireProcessTree:true при отмене, ожиданием выхода и редактированием stdout/stderr и designer.log. Нельзя писать JSON cancel в stdin Designer. Автопоиск по установленным каталогам 1С и PATH, соответствие запрошенной версии, ручное переопределение. Контекст только внутри собственного каталога операции; payload без файлов лицензий/паролей. Проверить лимит 16 GiB на входе и после выгрузки.
-- [ ] Запустить фильтр, подтвердить PASS.
-- [ ] Commit `feat(gui): prepare seed databases for Docker images`.
+- [x] Тесты `FileSeedCopiedWithoutSourceChanges`, `ServerSeedUsesDumpIBArgumentList`, `DesignerMissingOrVersionMismatch`, `CancelDumpDoesNotApplyOrDeleteSource`, `RestartDuringDumpKeepsProcessLeaseAndPrivateContext`: пути с кириллицей/пробелами, пустой .dt, exit!=0, пароль скрыт, чужой процесс не останавливается.
+- [x] Запустить фильтр `DockerSeedTests`, подтвердить FAIL.
+- [x] Реализовать копирование и DumpIB через CliClient/OperationSnapshot с таймаутом 30 минут, отдельным OperationKind.SeedPreparation, Kill только своего Process с entireProcessTree:true при отмене, ожиданием выхода и редактированием stdout/stderr и designer.log. Нельзя писать JSON cancel в stdin Designer. Автопоиск по установленным каталогам 1С и PATH, соответствие запрошенной версии, ручное переопределение. Контекст только внутри собственного каталога операции; payload без файлов лицензий/паролей. Проверить лимит 16 GiB на входе и после выгрузки.
+- [x] Запустить фильтр, подтвердить PASS.
+- [x] Commit `feat(gui): prepare seed databases for Docker images`.
 
 ### Task 3: Встроенный Dockerfile и жизненный цикл сборки
 

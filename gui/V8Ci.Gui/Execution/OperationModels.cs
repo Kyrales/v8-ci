@@ -4,7 +4,7 @@ using V8Ci.Gui.Projects;
 
 namespace V8Ci.Gui.Execution;
 
-public enum OperationKind { Validate, Plan, Run, Continue, Cleanup, Clean, DockerPull, DockerBuild }
+public enum OperationKind { Validate, Plan, Run, Continue, Cleanup, Clean, DockerPull, DockerBuild, SeedPreparation }
 public enum OperationState { Prepared, Starting, Running, Cancelling, Succeeded, Failed, Unknown, Interrupted, Detached }
 
 public sealed record OperationSnapshot

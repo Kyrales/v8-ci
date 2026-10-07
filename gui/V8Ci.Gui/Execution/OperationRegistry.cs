@@ -78,7 +78,7 @@ public sealed class OperationRegistry : IDisposable
             var pipeline = snapshot.Kind switch {
                 OperationKind.Run => ReadinessService.Argument(snapshot.Arguments, "run") ?? "", OperationKind.Continue => "Продолжение",
                 OperationKind.Validate => "Проверка", OperationKind.Plan => "План", OperationKind.Cleanup => "Очистка ресурсов",
-                OperationKind.Clean => "Очистка истории", OperationKind.DockerPull => "Обновление образа", OperationKind.DockerBuild => "Сборка образа", _ => "" };
+                OperationKind.Clean => "Очистка истории", OperationKind.DockerPull => "Обновление образа", OperationKind.DockerBuild => "Сборка образа", OperationKind.SeedPreparation => "Выгрузка базы для образа", _ => "" };
             foreach (var secret in snapshot.SensitiveValues.Where(secret => secret.Length != 0)) pipeline = pipeline.Replace(secret, "[скрыто]", StringComparison.Ordinal);
             var record = new OperationRecord(snapshot.Id, project, snapshot.Kind, Path.GetFullPath(snapshot.Executable), [], project.RepositoryPath,
                 paths, null, null, null, null, null, ReadinessService.Argument(snapshot.Arguments, "--docker-context") ??
@@ -267,7 +267,7 @@ public sealed class OperationRegistry : IDisposable
     }
     private static string HashLease(Stream stream, OperationKind kind, CancellationToken ct)
     {
-        var maximum = kind == OperationKind.DockerBuild ? 16L * 1024 * 1024 * 1024 : 10L * 1024 * 1024;
+        var maximum = kind is OperationKind.DockerBuild or OperationKind.SeedPreparation ? 16L * 1024 * 1024 * 1024 : 10L * 1024 * 1024;
         if (stream.Length > maximum) throw new IOException("Файл операции слишком большой.");
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         var buffer = new byte[128 * 1024];
