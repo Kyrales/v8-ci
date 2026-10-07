@@ -1116,7 +1116,8 @@ public sealed class RunViewModelTests
                     {
                         window.Show(); view.Measure(new Size(1280, 900)); view.Arrange(new Rect(0, 0, 1280, 900)); view.UpdateLayout();
                         Assert.Contains(Descendants(view).OfType<Button>(), button => Equals(button.Content, "Allure: открыть отчёт ↗") && button.IsEnabled);
-                        Assert.Contains(Descendants(view).OfType<TextBlock>(), block => block.Text == "failed check");
+                        Assert.DoesNotContain(Descendants(view).OfType<TextBlock>(), block => block.Text == "failed check");
+                        Assert.Contains(result.ResultIssues, issue => issue.Message == "failed check");
                         Assert.DoesNotContain(Descendants(view).OfType<Button>(), button => Equals(button.Content, "Запустить CI") && button.IsVisible);
                         if (Environment.GetEnvironmentVariable("V8_CI_GUI_RENDER_DIR") is { } output)
                         {

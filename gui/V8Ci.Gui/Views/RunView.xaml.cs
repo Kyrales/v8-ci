@@ -39,8 +39,6 @@ public partial class RunView : UserControl
         }
         catch (Exception error) when (error is Win32Exception or IOException or UnauthorizedAccessException) { ShowLogError("Не удалось открыть папку артефакта."); }
     }
-    private void IssueSelected(object sender, SelectionChangedEventArgs args)
-    { if (args.AddedItems.OfType<ObservedIssue>().FirstOrDefault()?.Step is { } step && Model is { } model) model.RunLog.SelectedStageId = step; }
     private void DetachRecovered(object sender, RoutedEventArgs args) => DetachRequested?.Invoke(this, EventArgs.Empty);
     private readonly DispatcherTimer freshness = new() { Interval = TimeSpan.FromSeconds(1) };
     private CancellationTokenSource? refreshLifetime;
