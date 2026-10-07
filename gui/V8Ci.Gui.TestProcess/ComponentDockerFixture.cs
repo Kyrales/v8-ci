@@ -60,7 +60,10 @@ internal static class ComponentDockerFixture
             Tag(row, args[4]); store[row["id"]!.GetValue<string>()] = row.DeepClone(); await Save(); return 0;
         }
         if (args[2] == "image" && args[3] == "rm")
-        { var row = images.FirstOrDefault(row => row!["reference"]!.GetValue<string>() == args[4]); if (row is null) return 4; images.Remove(row); await Save(); return 0; }
+        {
+            if (scenario == "cleanup" && args[4].StartsWith("v8-ci-component-build:", StringComparison.Ordinal)) return 9;
+            var row = images.FirstOrDefault(row => row!["reference"]!.GetValue<string>() == args[4]); if (row is null) return 4; images.Remove(row); await Save(); return 0;
+        }
         if (args[2] == "build")
         {
             if (state["buildWait"] is { } marker)
