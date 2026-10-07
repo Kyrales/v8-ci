@@ -32,7 +32,7 @@ public sealed partial class DockerViewModel
         IsControlledScript ? Path.Combine(Build.ScriptFields.Single(item=>item.Key=="script.repository").Value,"src","ci","Dockerfile") :
         IsExistingMode ? Build.RecipePaths[0].Value : ".v8-ci/docker/Dockerfile";
     public string BuildParametersPath => IsLegacyScript ? Build.ScriptFields.Single(item=>item.Key=="buildEnvPath").Value :
-        IsExistingMode || IsControlledScript ? ".v8-ci/gui/docker.json" : ".v8-ci/docker/build.env";
+        IsExistingMode || IsControlledScript || IsComponentsMode ? ".v8-ci/gui/docker.json" : ".v8-ci/docker/build.env";
     private readonly System.Collections.ObjectModel.ObservableCollection<string> preparedContexts = [];
     private System.Collections.ObjectModel.ReadOnlyObservableCollection<string>? preparedContextsView;
     public System.Collections.ObjectModel.ReadOnlyObservableCollection<string> PreparedContexts => preparedContextsView ??= new(preparedContexts);
@@ -62,7 +62,7 @@ public sealed partial class DockerViewModel
     }
     public string DockerfilePreview
     {
-        get { try { var path = IsExistingMode ? Path.GetFullPath(Build.RecipePaths[0].Value, documents.Project.RepositoryPath) : Path.Combine(RecipePath, "Dockerfile"); var text = documents.Get(path).Draft; return SafeReference(text) == text ? text : "[скрыто]"; } catch (Exception error) when (error is KeyNotFoundException or IOException or ArgumentException or InvalidOperationException or JsonException) { return ""; } }
+        get { try { if (IsComponentsMode) { var build = Build.Snapshot(context, BuildMethod); var recipe = new ComponentImageRecipe().Generate(build, build.ComponentPlatformImage, build.ComponentEdtImage)["Dockerfile"]; return SafeReference(recipe) == recipe ? recipe : "[скрыто]"; } var path = IsExistingMode ? Path.GetFullPath(Build.RecipePaths[0].Value, documents.Project.RepositoryPath) : Path.Combine(RecipePath, "Dockerfile"); var text = documents.Get(path).Draft; return SafeReference(text) == text ? text : "[скрыто]"; } catch (Exception error) when (error is KeyNotFoundException or IOException or ArgumentException or InvalidOperationException or JsonException) { return ""; } }
     }
     public bool CanGenerate => InputsEditable && IsGeneratedMode;
     public bool CanBuild => InputsEditable && IsOwnMode && context.Length != 0 && !IsSecretVariable(variable) && (!IsLegacyScript || scriptTrusted);
@@ -122,7 +122,7 @@ public sealed partial class DockerViewModel
         string? prepared = null; ControlledScriptPreparation? adapter = null; StateChanged();
         try
         {
-            if(IsLegacyScript)await LoadBuildEnvironmentAsync(checking.Token);
+            if(IsLegacyScript || IsComponentsMode)await LoadBuildEnvironmentAsync(checking.Token);
             if (!await ResolveBeforeOperation(checking.Token)) { Status = "Сборка отменена"; return false; }
             checking.Token.ThrowIfCancellationRequested();
             var build = WithBuildParameters(Build.Snapshot(context, Mode)); var builder = new RecipeBuilder();
@@ -134,6 +134,7 @@ public sealed partial class DockerViewModel
             }
             var targetReference = builder.Reference(build);
             if (SafeReference(targetReference) != targetReference || documents.IsDirty || documents.HasUnresolvedWrites || documents.ImportGuard?.IsBlocked == true || !environment.Current.IsValid || !settings.Document.IsSyntaxValid) throw new InvalidOperationException("Сохраните параметры и исправьте диагностику.");
+            if (IsComponentsMode) return await BuildComponentsAsync(build, checking.Token);
             Dictionary<string, string> recipe;
             if (build.Method == "generated")
             {
@@ -186,7 +187,7 @@ public sealed partial class DockerViewModel
         }
         catch (OperationCanceledException) { Status = ImageReady ? "Образ собран, настройки не применены" : "Сборка отменена"; return ImageReady; }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or JsonException or KeyNotFoundException or TimeoutException)
-        { Status = ImageReady ? "Образ собран, настройки не применены" : "Сборка не выполнена"; Error = error is ScriptPrerequisiteException ? error.Message : "Проверьте сохранённый рецепт, дистрибутивы и Docker context."; return ImageReady; }
+        { Status = ImageReady ? "Образ собран, настройки не применены" : "Сборка не выполнена"; Error = error is ScriptPrerequisiteException ? error.Message : IsComponentsMode ? SafeReference(error.Message) == error.Message ? error.Message : "Сборка не выполнена: сообщение содержит закрытые значения." : "Проверьте сохранённый рецепт, дистрибутивы и Docker context."; return ImageReady; }
         finally { try { adapter?.Dispose(); } finally { checking.Dispose(); checking = null; busy = false; StateChanged(); } }
     }
 }

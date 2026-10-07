@@ -10,14 +10,15 @@ public sealed partial class OperationRegistry
 {
     public void RecordComponentCheckpoint(Guid id, ComponentBuildCheckpoint checkpoint)
     {
-        var frozen = checkpoint with { ComponentAliases = checkpoint.ComponentAliases.ToArray() };
+        var frozen = checkpoint with { ComponentAliases = checkpoint.ComponentAliases.ToArray(), ComponentImageIds = checkpoint.ComponentImageIds.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal) };
         if (ReadSensitiveValues(id).Any(secret => secret.Length != 0 && JsonSerializer.Serialize(frozen).Contains(secret, StringComparison.Ordinal)))
             throw new IOException("Запись сборки содержит закрытое значение.");
         Update(id, record =>
         {
             if (!IsBlocking(record) || !ValidComponentCheckpoint(record, frozen)) throw new IOException("Контрольная точка не соответствует операции сборки.");
             if (record.ComponentBuild is { } previous && (previous.WorkspaceDirectory != frozen.WorkspaceDirectory || previous.CandidateReference != frozen.CandidateReference ||
-                previous.TargetReference != frozen.TargetReference || previous.OldTargetId != frozen.OldTargetId || !previous.ComponentAliases.SequenceEqual(frozen.ComponentAliases) ||
+                previous.TargetReference != frozen.TargetReference || previous.OldTargetId != frozen.OldTargetId || previous.ContextFingerprint != frozen.ContextFingerprint || !previous.ComponentAliases.SequenceEqual(frozen.ComponentAliases) ||
+                previous.ComponentImageIds.Any(pair => !frozen.ComponentImageIds.TryGetValue(pair.Key, out var value) || value != pair.Value) ||
                 previous.CandidateId is not null && previous.CandidateId != frozen.CandidateId))
                 throw new IOException("Идентичность сборки изменилась.");
             return record with { ComponentBuild = frozen, LockedPaths = record.LockedPaths.Append(Path.GetFullPath(frozen.WorkspaceDirectory)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray() };
@@ -35,6 +36,9 @@ public sealed partial class OperationRegistry
             Id(checkpoint.OldTargetId) && Id(checkpoint.CandidateId) && Enum.IsDefined(checkpoint.Phase) &&
             (checkpoint.Phase is not (ComponentBuildPhase.Promoting or ComponentBuildPhase.Promoted or ComponentBuildPhase.RollingBack) || checkpoint.CandidateId is not null) &&
             checkpoint.ComponentAliases is { Count: <= 2 } && checkpoint.ComponentAliases.All(Reference) &&
+            (checkpoint.ContextFingerprint is null || Regex.IsMatch(checkpoint.ContextFingerprint, @"\A[A-Fa-f0-9]{64}\z")) &&
+            (checkpoint.RuntimeContainerName is null || Regex.IsMatch(checkpoint.RuntimeContainerName, @"\Av8-ci-component-" + record.Id.ToString("N") + @"-[a-f0-9]{8}\z")) &&
+            checkpoint.ComponentImageIds is { Count: <= 2 } && checkpoint.ComponentImageIds.All(pair => checkpoint.ComponentAliases.Contains(pair.Key) && pair.Value is not null && Id(pair.Value)) &&
             checkpoint.ComponentAliases.Append(checkpoint.TargetReference).Append(checkpoint.CandidateReference).All(reference => record.ResourceKeys.Contains(DockerResourceIdentity.Key(record.DockerEndpoint, reference)));
     }
 

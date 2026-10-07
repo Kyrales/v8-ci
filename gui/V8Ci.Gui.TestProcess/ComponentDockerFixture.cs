@@ -1,0 +1,79 @@
+using System.IO;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+
+internal static class ComponentDockerFixture
+{
+    public static async Task<int> RunAsync(string[] args, string path)
+    {
+        var state = JsonNode.Parse(await File.ReadAllTextAsync(path))!.AsObject();
+        var context = state["context"]!.GetValue<string>(); var endpoint = state["endpoint"]!.GetValue<string>();
+        var images = state["images"]!.AsArray(); var target = state["targetReference"]!.GetValue<string>();
+        var candidateId = state["candidateId"]!.GetValue<string>(); var scenario = state["scenario"]!.GetValue<string>();
+        var store = state["imageStore"]?.AsObject() ?? new JsonObject();
+        if (state["imageStore"] is null)
+        {
+            foreach (var row in images) store[row!["id"]!.GetValue<string>()] = row.DeepClone();
+            state["imageStore"] = store;
+        }
+        JsonNode? Find(string reference) => images.FirstOrDefault(row => row!["reference"]!.GetValue<string>() == reference) ?? store[reference];
+        void Tag(JsonNode image, string reference)
+        {
+            var old = images.FirstOrDefault(row => row!["reference"]!.GetValue<string>() == reference); if (old is not null) images.Remove(old);
+            var copy = image.DeepClone(); copy["reference"] = reference; images.Add(copy);
+        }
+        async Task Save() => await File.WriteAllTextAsync(path, state.ToJsonString());
+        if (args.SequenceEqual(new[] { "context", "show" })) { Console.WriteLine(context); return 0; }
+        if (args.SequenceEqual(new[] { "context", "inspect", context }))
+        { Console.WriteLine(JsonSerializer.Serialize(new[] { new { Name = context, Endpoints = new { docker = new { Host = endpoint } }, TLSMaterial = new { docker = Array.Empty<string>() }, Storage = new { TLSPath = "" } } })); return 0; }
+        if (args.Length < 3 || args[0] != "--context" || args[1] != context) return 3;
+        if (args[2] == "image" && args[3] == "ls")
+        {
+            foreach (var row in images.Where(row => args.Length != 9 || row!["reference"]!.GetValue<string>() == args[8]["reference=".Length..]))
+            {
+                var reference = row!["reference"]!.GetValue<string>(); var colon = reference.LastIndexOf(':');
+                Console.WriteLine(JsonSerializer.Serialize(new { ID = row["id"]!.GetValue<string>(), Repository = reference[..colon], Tag = reference[(colon + 1)..] }));
+            }
+            return 0;
+        }
+        if (args[2] == "image" && args[3] == "inspect")
+        {
+            if (args[4] == target && scenario == "promotion-inspect" && state["targetWasPromoted"]?.GetValue<bool>() == true && state["targetInspectFailed"]?.GetValue<bool>() != true)
+            { state["targetInspectFailed"] = true; await Save(); return 9; }
+            var row = Find(args[4]); if (row is null) return 4;
+            if (args[6] == "{{json .Id}}") Console.WriteLine(JsonSerializer.Serialize(row["id"]!.GetValue<string>()));
+            else if (args[6].Contains(".Config.Labels", StringComparison.Ordinal)) Console.WriteLine(JsonSerializer.Serialize(new { Id = row["id"]!.GetValue<string>(), Os = "linux", Architecture = "amd64", Labels = row["labels"] }));
+            else Console.WriteLine(JsonSerializer.Serialize(new { Id = row["id"]!.GetValue<string>(), Size = row["size"]!.GetValue<long>() }));
+            return 0;
+        }
+        if (args[2] == "image" && args[3] == "tag")
+        {
+            var row = Find(args[4]); if (row is null) return 4; Tag(row, args[5]);
+            if (args[5] == target && args[4] == candidateId) state["targetWasPromoted"] = true;
+            await Save(); return 0;
+        }
+        if (args[2] == "image" && args[3] == "rm")
+        { var row = images.FirstOrDefault(row => row!["reference"]!.GetValue<string>() == args[4]); if (row is null) return 4; images.Remove(row); await Save(); return 0; }
+        if (args[2] == "build")
+        {
+            if (state["buildWait"] is { } marker)
+            { await File.WriteAllTextAsync(marker.GetValue<string>(), "started"); await Task.Delay(Timeout.Infinite); }
+            var reference = args[Array.IndexOf(args, "--tag") + 1];
+            var row = new JsonObject { ["reference"] = reference, ["id"] = candidateId, ["size"] = 456L, ["labels"] = new JsonObject() };
+            Tag(row, reference); store[candidateId] = row.DeepClone(); await Save();
+            await File.WriteAllTextAsync(args[Array.IndexOf(args, "--iidfile") + 1], candidateId + "\n");
+            Console.WriteLine("candidate-built"); return 0;
+        }
+        if (args[2] == "run")
+        {
+            if (scenario == "layout") return 8;
+            if (scenario == "external-target" && args.Contains(candidateId))
+            {
+                var row = Find(target)!.DeepClone(); row["id"] = "sha256:" + new string('e', 64);
+                store[row["id"]!.GetValue<string>()] = row.DeepClone(); Tag(row, target); await Save();
+            }
+            Console.WriteLine("runtime-checked"); return 0;
+        }
+        return 3;
+    }
+}

@@ -8,7 +8,12 @@ public enum OperationKind { Validate, Plan, Run, Continue, Cleanup, Clean, Docke
 public enum OperationState { Prepared, Starting, Running, Cancelling, Succeeded, Failed, Unknown, Interrupted, Detached }
 public enum ComponentBuildPhase { Preparing, Building, Checking, Promoting, Promoted, RollingBack, Finished }
 public sealed record ComponentBuildCheckpoint(string WorkspaceDirectory, string CandidateReference, string TargetReference,
-    string? OldTargetId, string? CandidateId, ComponentBuildPhase Phase, IReadOnlyList<string> ComponentAliases);
+    string? OldTargetId, string? CandidateId, ComponentBuildPhase Phase, IReadOnlyList<string> ComponentAliases)
+{
+    public string? ContextFingerprint { get; init; }
+    public string? RuntimeContainerName { get; init; }
+    public IReadOnlyDictionary<string, string> ComponentImageIds { get; init; } = new Dictionary<string, string>();
+}
 
 public sealed record OperationSnapshot
 {

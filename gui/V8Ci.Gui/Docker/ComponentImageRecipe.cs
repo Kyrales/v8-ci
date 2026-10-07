@@ -43,7 +43,12 @@ public sealed class ComponentImageRecipe
         for (var current = parent; current is not null; current = Path.GetDirectoryName(current))
             if (File.Exists(current) || Directory.Exists(current) && (File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
                 throw new IOException("Каталог сборки проходит через ссылку или занят файлом.");
-        Directory.CreateDirectory(parent); SeedPreparation.RequireRegular(parent);
+        Directory.CreateDirectory(parent);
+        // Packaged Windows hosts may redirect LocalAppData writes into their private
+        // package store without a filesystem reparse point. Freeze that actual path
+        // for the OS-selected store; caller-selected roots must already be canonical.
+        if (storageRoot is null) parent = V8Ci.Gui.Projects.ProjectCatalog.FinalPath(parent);
+        SeedPreparation.RequireRegular(parent);
         var path = Path.Combine(parent, "v8-ci-docker-context-" + Guid.NewGuid().ToString("N"));
         var security = new DirectorySecurity(); security.SetAccessRuleProtection(true, false);
         foreach (var identity in new[] { WindowsIdentity.GetCurrent().User!, new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null) })
