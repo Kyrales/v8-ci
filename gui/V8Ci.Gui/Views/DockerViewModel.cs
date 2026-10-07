@@ -59,10 +59,10 @@ public sealed partial class DockerViewModel : INotifyPropertyChanged, IDisposabl
     private string SafeReference(string value) => SensitiveValuesCollector.ContainsSecret(documents, environment, value) ||
         buildEnvironment is { } parameters && parameters.Current.Entries.Where(entry=>entry.Kind==EnvValueKind.SecretReference || IsBuildCredential(entry.Name))
             .Select(entry=>parameters.ReadValue(entry.Name)).Where(secret=>!string.IsNullOrEmpty(secret)).Any(secret=>value.Contains(secret!,StringComparison.Ordinal)) ? "" : value;
-    private bool Blocked => registry.Diagnostic is not null || registry.Active.Any(record => record.Id != operation?.ActiveOperationId &&
+    private bool Blocked => registry.Diagnostic is not null || registry.Active.Any(record => record.Id != ActiveOperationId &&
         (record.Project.Id == documents.Project.Id || record.LockedPaths.Intersect(documents.Documents.Select(file => file.Path), StringComparer.OrdinalIgnoreCase).Any()));
     public bool IsBusy => busy || operation?.IsBusy == true;
-    public Guid? ActiveOperationId => operation?.ActiveOperationId;
+    public Guid? ActiveOperationId => componentOperation?.ActiveOperationId ?? operation?.ActiveOperationId;
     public bool InputsEditable => !IsBusy && !Blocked;
     public bool CanPull => InputsEditable && context.Length != 0 && Reference.Length != 0 && !IsSecretVariable(variable);
     public bool CanApply => InputsEditable && profile is not null && !IsSecretVariable(variable) && selectedImage is { } image && image.Reference == Reference && image.Context == context;
@@ -225,11 +225,11 @@ public sealed partial class DockerViewModel : INotifyPropertyChanged, IDisposabl
         finally { checking.Dispose(); checking = null; busy = false; StateChanged(); }
     }
     private void Append(CliOutput line) { if (Log.Count == 2000) Log.RemoveAt(0); Log.Add(new(DateTimeOffset.Now, line.Stream == CliOutputStream.StandardError ? "stderr" : "stdout", line.Text)); }
-    public async Task CancelAsync() { checking?.Cancel(); if (operation is not null) await operation.CancelAsync(); }
-    public async Task WaitForIdleAsync() { while (busy) await Task.Delay(25); if (operation is not null) await operation.WaitForIdleAsync(); }
+    public async Task CancelAsync() { checking?.Cancel(); if (componentOperation is not null) await componentOperation.CancelAsync(); if (operation is not null) await operation.CancelAsync(); }
+    public async Task WaitForIdleAsync() { while (busy) await Task.Delay(25); if (componentOperation is not null) await componentOperation.WaitForIdleAsync(); if (operation is not null) await operation.WaitForIdleAsync(); }
     private void StateChanged()
     { RefreshTarget(); foreach (var name in new[] { nameof(CanOpenPreparedContext), nameof(CanClearPreparedContext), nameof(CanBuild), nameof(CanGenerate), nameof(IsBusy), nameof(ActiveOperationId), nameof(InputsEditable), nameof(CanPull), nameof(CanApply), nameof(CanCancel), nameof(Status), nameof(Error), nameof(ImageReady), nameof(EnvironmentApplied), nameof(CurrentReference) }) Changed(name); }
-    public void Dispose() { documents.Changed -= DocumentsChanged; registry.Changed -= StateChanged; if (operation is not null) { operation.Changed -= StateChanged; operation.Output -= Append; operation.Dispose(); } }
+    public void Dispose() { documents.Changed -= DocumentsChanged; registry.Changed -= StateChanged; if (componentOperation is not null) { componentOperation.Changed -= ComponentOperationChanged; componentOperation.Output -= Append; componentOperation.Dispose(); } if (operation is not null) { operation.Changed -= StateChanged; operation.Output -= Append; operation.Dispose(); } }
     public event PropertyChangedEventHandler? PropertyChanged;
     private void Changed([CallerMemberName] string? name = null) => PropertyChanged?.Invoke(this, new(name));
 }

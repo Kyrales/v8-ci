@@ -18,11 +18,11 @@ public sealed partial class DockerViewModel
     }
     public async Task<EnvironmentEditorViewModel?> CreateBuildParametersEditorAsync(CancellationToken ct,string? root=null)
     {
-        if(!InputsEditable || !IsLegacyScript)return null;
+        if(!InputsEditable || !(IsLegacyScript || IsComponentsMode))return null;
         busy=true;Error=null;ResetScriptReview();StateChanged();
         try
         {
-            var source=documents;var build=Build.Snapshot(context,"script");
+            var source=documents;var build=Build.Snapshot(context,BuildMethod);
             var workspace=await LoadBuildEnvironmentAsync(ct,root);
             if(workspace.Current.Entries.Count==0)
             {
@@ -34,8 +34,8 @@ public sealed partial class DockerViewModel
                     ["BASE_IB_PATH"]=build.SeedPath,["ServerMode1C"]=build.SeedMode=="server" ? "true" : "false",
                     ["V8_RUNNER_REV"]=build.RunnerRevision
                 };
-                if(IsCustomScript)values.Clear();
-                if(build.BuildEnvironmentPath.Length!=0)
+                if(IsCustomScript || IsComponentsMode)values.Clear();
+                if(!IsComponentsMode && build.BuildEnvironmentPath.Length!=0)
                 {
                     var reviewed=await new ScriptAdapter().ReviewAsync(source.Project,build.BuildEnvironmentPath,ct);
                     var parsed=EnvDocument.Parse(reviewed.Text);

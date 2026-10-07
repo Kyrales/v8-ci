@@ -47,21 +47,21 @@ public sealed class EnvironmentWorkspace
         }
         WriteStored(stored);
     }
-    private EnvironmentWorkspace(DocumentSet documents, ConfigurationDocument protectedDocument)
+    private EnvironmentWorkspace(DocumentSet documents, ConfigurationDocument protectedDocument, bool useProjectPlainFile)
     {
         this.documents = documents; this.protectedDocument = protectedDocument;
         var candidate = Path.Combine(documents.Project.RepositoryPath, ".env");
-        defaultPlainPath = File.Exists(candidate) ? candidate : null;
+        defaultPlainPath = useProjectPlainFile && File.Exists(candidate) ? candidate : null;
     }
 
-    public static async Task<EnvironmentWorkspace> LoadAsync(DocumentSet documents, string? root, CancellationToken ct)
+    public static async Task<EnvironmentWorkspace> LoadAsync(DocumentSet documents, string? root, CancellationToken ct, bool useProjectPlainFile = true)
     {
         root ??= Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "v8-ci-gui", "environments");
         var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(documents.Project.Id)));
         var path = Path.Combine(Path.GetFullPath(root), key, "environment.bin");
         var file = await documents.AddDocumentAsync(path, DocumentRole.ProtectedEnvironment, ct).ConfigureAwait(false);
         if (file.Role != DocumentRole.ProtectedEnvironment) throw new IOException("Путь хранилища занят другим документом.");
-        var workspace = new EnvironmentWorkspace(documents, file);
+        var workspace = new EnvironmentWorkspace(documents, file, useProjectPlainFile);
         var stored = workspace.ReadStored();
         if (stored.Source == EnvironmentSource.PlainFile)
             await workspace.AttachPlainFileAsync(stored.PlainPath!, ct).ConfigureAwait(false);

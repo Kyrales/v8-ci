@@ -50,6 +50,8 @@ public sealed class DockerOperation(string executable, OperationRegistry registr
                 throw new InvalidOperationException("Закрытые значения нельзя передавать в Docker build args.");
             var expected = await client.InspectContextAsync(context, cancellation.Token);
             if (reserved && expected.Endpoint != owner.DockerEndpoint) throw new IOException("Docker context отличается от зарезервированной операции.");
+            if (reserved && registry.Active.Single(record => record.Id == owner.Id).ComponentBuild?.ContextFingerprint is { } fingerprint && fingerprint != expected.Fingerprint)
+                throw new IOException("Docker context изменился после проверки компонентов.");
             var environment = DockerRuntime.CreateHostEnvironment(owner.Environment);
             if (probeEnvironment is not null) foreach (var pair in probeEnvironment) environment[pair.Key] = pair.Value;
             var arguments = new List<string> { "--context", context };

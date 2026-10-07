@@ -88,6 +88,8 @@ if (Environment.GetEnvironmentVariable("V8CI_TEST_DOCKER_STATE") is { } dockerSt
     if (Environment.GetEnvironmentVariable("V8CI_TEST_DOCKER_CALLS") is { } dockerCalls)
         await File.AppendAllTextAsync(dockerCalls, JsonSerializer.Serialize(new { args, hasProjectPassword = Environment.GetEnvironmentVariable("IB_PASSWORD") is not null }) + "\n");
     using var state = JsonDocument.Parse(await File.ReadAllTextAsync(dockerState));
+    if (state.RootElement.TryGetProperty("components", out var components) && components.GetBoolean())
+        return await ComponentDockerFixture.RunAsync(args, dockerState);
     var context = state.RootElement.GetProperty("context").GetString();
     if (args.SequenceEqual(new[] { "context", "show" })) Console.WriteLine(context);
     else if (args.Length == 3 && args[0] == "context" && args[1] == "inspect" && args[2] == context)
