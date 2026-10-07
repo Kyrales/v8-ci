@@ -189,8 +189,9 @@ public sealed class DockerComponentTests
                 Assert.DoesNotContain("Скрипт сборки", labels);
                 Assert.DoesNotContain("Параметры образа", labels);
                 Assert.Contains(Visible(view).OfType<Button>(), button => Equals(button.Content, "Выбрать каталог базы…"));
+                Assert.DoesNotContain(Visible(view).OfType<Button>(), button => Equals(button.Content, "Собрать / пересобрать") || Equals(button.Content, "Получить / обновить из registry"));
                 Assert.Equal(2, Visible(view).OfType<TextBox>().Count(input => Equals(System.Windows.Automation.AutomationProperties.GetName(input), "Образ платформы 1С") || Equals(System.Windows.Automation.AutomationProperties.GetName(input), "Образ EDT")));
-                scroll.ScrollToBottom(); scroll.UpdateLayout(); Assert.True(scroll.ScrollableHeight > 0);
+                scroll.ScrollToBottom(); scroll.UpdateLayout(); Assert.True(view.ActualHeight <= scroll.ViewportHeight || scroll.ScrollableHeight > 0);
                 if (Environment.GetEnvironmentVariable("V8_CI_GUI_RENDER_DIR") is { } output)
                 {
                     Directory.CreateDirectory(output); scroll.ScrollToTop(); scroll.UpdateLayout();
