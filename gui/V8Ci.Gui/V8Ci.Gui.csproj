@@ -15,7 +15,7 @@
     <ApplicationIcon>Assets/v8-ci_gui.ico</ApplicationIcon>
   </PropertyGroup>
 
-  <ItemGroup><Resource Include="Assets/v8_logo.jpg" /><Resource Include="Assets/v8-ci_gui.ico" /></ItemGroup>
+  <ItemGroup><Resource Include="Assets/v8_logo_sharp.png" /><Resource Include="Assets/v8-ci_gui.ico" /></ItemGroup>
   <ItemGroup><EmbeddedResource Include="Assets/Schemas/*.json" /><EmbeddedResource Include="Assets/Docker/*.template" WithCulture="false" /><EmbeddedResource Include="Assets/Docker/*.ps1" WithCulture="false" /></ItemGroup>
 
   <ItemGroup>
