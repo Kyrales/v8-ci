@@ -87,6 +87,27 @@ public sealed class DockerClient(string executable, OperationSnapshot owner, IRe
         if (image != await InspectAsync(context, reference, ct).ConfigureAwait(false)) throw new IOException("Компонент или Docker context изменился во время проверки.");
         return image;
     }
+    public async Task<DockerImage?> FindTagAsync(string context, string reference, CancellationToken ct)
+    {
+        ValidateContext(context); ValidateReference(reference); ComponentImageRecipe.ValidateReference(reference);
+        if (reference.Contains('@') || reference.StartsWith("sha256:", StringComparison.Ordinal)) throw new ArgumentException("Укажите имя и тег образа.");
+        var before = await InspectContextAsync(context, ct).ConfigureAwait(false);
+        var rows = Lines(await runtime.ProbeAsync(owner, ["--context", context, "image", "ls", "--no-trunc", "--format", "{{json .}}", "--filter", "reference=" + reference], ct).ConfigureAwait(false));
+        string? id = null;
+        foreach (var line in rows)
+        {
+            using var parsed = Parse(line); var row = parsed.RootElement;
+            var found = row.GetProperty("Repository").GetString() + ":" + row.GetProperty("Tag").GetString(); ValidateReference(found);
+            if (DockerResourceIdentity.Key(before.Endpoint, reference) != DockerResourceIdentity.Key(before.Endpoint, found)) throw new IOException("Docker вернул другой тег.");
+            var candidate = row.GetProperty("ID").GetString() ?? throw new JsonException(); ValidateId(candidate);
+            if (id is not null) throw new IOException("Docker вернул неоднозначный тег."); id = candidate;
+        }
+        if (before != await InspectContextAsync(context, ct).ConfigureAwait(false)) throw new IOException("Docker context изменился во время поиска тега.");
+        if (id is null) return null;
+        var image = await InspectAsync(context, reference, ct).ConfigureAwait(false);
+        if (image.Id != id || image.Endpoint != before.Endpoint || image.ContextFingerprint != before.Fingerprint) throw new IOException("Docker tag изменился во время поиска.");
+        return image;
+    }
     private async Task<long> ReadSizeAsync(string context, string reference, string expectedId, CancellationToken ct)
     {
         var text = await runtime.ProbeAsync(owner, ["--context", context, "image", "inspect", reference, "--format", InspectFormat], ct).ConfigureAwait(false);
