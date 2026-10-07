@@ -5,6 +5,9 @@ public sealed record DockerContextInput(string SourcePath, string TargetPath);
 public sealed record DockerBuildSettings
 {
     public string Method { get; init; } = "generated";
+    public string ComponentPlatformImage { get; init; } = "";
+    public string ComponentEdtImage { get; init; } = "";
+    public string DesignerPath { get; init; } = "";
     public string DockerfilePath { get; init; } = ".v8-ci/docker/Dockerfile";
     public string DockerignorePath { get; init; } = "";
     public string ContextDirectory { get; init; } = ".v8-ci/docker/context";

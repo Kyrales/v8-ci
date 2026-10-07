@@ -39,6 +39,13 @@ public partial class DockerBuildView : UserControl
         var dialog = new Microsoft.Win32.OpenFileDialog { Title = field.Label, CheckFileExists = true, Multiselect = false };
         if (dialog.ShowDialog(Window.GetWindow(this)) == true) field.Value = dialog.FileName;
     }
+    private void BrowseSeedDirectory(object sender, RoutedEventArgs args)
+    {
+        if (DataContext is not DockerViewModel { InputsEditable: true } model) return;
+        var dialog = new Microsoft.Win32.OpenFolderDialog { Title = "Исходная файловая база", Multiselect = false };
+        if (dialog.ShowDialog(Window.GetWindow(this)) == true)
+            model.Build.ComponentSeedFields.Single(field => field.Key == "distributions.seed").Value = dialog.FolderName;
+    }
     private void OpenContext(object sender, RoutedEventArgs args)
     {
         if (DataContext is not DockerViewModel { PreparedContextPath: { } path } || !Directory.Exists(path)) return;

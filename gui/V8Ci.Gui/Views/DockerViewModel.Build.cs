@@ -10,10 +10,11 @@ public sealed partial class DockerViewModel
 {
     public DockerBuildForm Build { get; private set; } = null!;
     public string Mode { get { try { return settings.Read()["mode"]?.GetValue<string>() ?? "ready"; } catch (Exception error) when (error is IOException or JsonException or InvalidOperationException) { return "ready"; } }
-        set { if (!InputsEditable || value is not ("ready" or "generated" or "dockerfile" or "script")) return; SetSetting(() => { settings.Set("mode", value); if (value != "ready") settings.Set("buildMethod", value); }); Changed(); Changed(nameof(BuildMethod)); Changed(nameof(IsReadyMode)); Changed(nameof(IsGeneratedMode)); Changed(nameof(IsExistingMode)); Changed(nameof(IsOwnMode)); Changed(nameof(IsScriptMode)); Changed(nameof(IsControlledScript)); Changed(nameof(IsLegacyScript)); BuildSettingsChanged(); } }
-    public IReadOnlyList<DockerBuildMethodChoice> BuildMethods { get; } = [new("generated", "Шаблон GUI"), new("dockerfile", "Существующий Dockerfile"), new("script","Скрипт сборки")];
+        set { if (!InputsEditable || value is not ("ready" or "generated" or "dockerfile" or "script" or "components")) return; SetSetting(() => { settings.Set("mode", value); if (value != "ready") settings.Set("buildMethod", value); }); Changed(); Changed(nameof(BuildMethod)); Changed(nameof(IsReadyMode)); Changed(nameof(IsGeneratedMode)); Changed(nameof(IsComponentsMode)); Changed(nameof(IsExistingMode)); Changed(nameof(IsOwnMode)); Changed(nameof(IsScriptMode)); Changed(nameof(IsControlledScript)); Changed(nameof(IsLegacyScript)); BuildSettingsChanged(); } }
+    public IReadOnlyList<DockerBuildMethodChoice> BuildMethods { get; } = [new("components", "Из образов 1С и EDT"), new("generated", "Шаблон GUI"), new("dockerfile", "Существующий Dockerfile"), new("script","Скрипт сборки")];
     public string BuildMethod { get => Mode != "ready" ? Mode : settings.Read()["buildMethod"]?.GetValue<string>() ?? "generated"; set => Mode = value; }
-    public bool IsOwnMode => Mode is "generated" or "dockerfile" or "script";
+    public bool IsOwnMode => Mode is "generated" or "dockerfile" or "script" or "components";
+    public bool IsComponentsMode => Mode == "components";
     public bool IsScriptMode => Mode == "script";
     public bool IsControlledScript => IsScriptMode && ScriptAdapterMethod == "controlled";
     public bool IsLegacyScript => IsScriptMode && ScriptAdapterMethod is "legacy" or "custom";
@@ -24,7 +25,7 @@ public sealed partial class DockerViewModel
     public bool IsExistingMode => Mode == "dockerfile";
     public bool IsReadyMode => Mode == "ready";
     public bool IsGeneratedMode => Mode == "generated";
-    public string BuildReference { get { try { var value = new RecipeBuilder().Reference(Build.Snapshot(context)); return SafeReference(value).Length == 0 ? "[скрыто]" : value; } catch (Exception error) when (error is ArgumentException or InvalidOperationException or IOException or JsonException) { return "Проверьте имя образа"; } } }
+    public string BuildReference { get { try { var value = new RecipeBuilder().Reference(Build.Snapshot(context, BuildMethod)); return SafeReference(value).Length == 0 ? "[скрыто]" : value; } catch (Exception error) when (error is ArgumentException or InvalidOperationException or IOException or JsonException) { return "Проверьте имя образа"; } } }
     public string RecipePath => Path.Combine(documents.Project.RepositoryPath, ".v8-ci", "docker");
     public string RecipeFileLabel => IsLegacyScript ? "Скрипт" : "Dockerfile";
     public string DockerfileDisplayPath => IsLegacyScript ? Build.ScriptFields.Single(item=>item.Key=="script.path").Value :

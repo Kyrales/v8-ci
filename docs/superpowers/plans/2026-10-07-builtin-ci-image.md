@@ -74,11 +74,11 @@
 
 **Interfaces:** DockerBuildSettings получает ComponentPlatformImage, ComponentEdtImage, DesignerPath; versions для components хранятся в `components.onecVersion`/`components.edtVersion`, пустые defaults, Snapshot(method=components) переносит их в OnecVersion/EdtVersion без legacy fallback. Ref keys `components.platformImage`/`components.edtImage`, executable `components.designerPath`; existing SeedPath/SeedMode/RunnerRepository/RunnerRevision/Registry/Repository/Tag повторно используются. Method=`components`.
 
-- [ ] Написать тест `ComponentsSettingsRoundTrip`: сохранение/перечитывание всех полей, старые docker.json загружаются без миграционного сброса; секретов нет в JSON.
-- [ ] Запустить `dotnet test gui/V8Ci.Gui.Tests --filter ComponentsSettingsRoundTrip`, зафиксировать FAIL.
-- [ ] Добавить настройки, способ «Из образов 1С и EDT», группы «Компоненты», «Исходная база», «Итоговый образ». Не показывать дистрибутивы или поля внешнего скрипта. Новые component-version поля пустые до ввода/импорта, не наследуют OTUS defaults. Обновить Mode whitelist/IsOwnMode/IsComponentsMode/CanBuild/CanGenerate, reload notifications, Snapshot и UI обработчики. Автогенерация тега не перезаписывает явно заданный тег.
-- [ ] Добавить выбор файла или папки для исходной ИБ, отдельный folder picker для components. Проверить PASS и WPF layout при 1024x720 и 1366x768; поля/кнопки доступны через единственную прокрутку.
-- [ ] Commit `feat(gui): configure CI images from component images`.
+- [x] Написать тест `ComponentsSettingsRoundTrip`: сохранение/перечитывание всех полей, старые docker.json загружаются без миграционного сброса; секретов нет в JSON.
+- [x] Запустить `dotnet test gui/V8Ci.Gui.Tests --filter ComponentsSettingsRoundTrip`, зафиксировать FAIL.
+- [x] Добавить настройки, способ «Из образов 1С и EDT», группы «Компоненты», «Исходная база», «Итоговый образ». Не показывать дистрибутивы или поля внешнего скрипта. Новые component-version поля пустые до ввода/импорта, не наследуют OTUS defaults. Обновить Mode whitelist/IsOwnMode/IsComponentsMode/CanBuild/CanGenerate, reload notifications, Snapshot и UI обработчики. Автогенерация тега не перезаписывает явно заданный тег.
+- [x] Добавить выбор файла или папки для исходной ИБ, отдельный folder picker для components. Проверить PASS и WPF layout при 1024x720 и 1366x768; поля/кнопки доступны через единственную прокрутку.
+- [x] Commit `feat(gui): configure CI images from component images`.
 
 ### Task 2: Подготовка seed и обнаружение платформы
 
