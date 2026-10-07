@@ -18,8 +18,13 @@ def base(active):
     s.box(200,126,1374,704)
     s.text(220,143,'Проект',24,bold=True)
     s.box(1190,140,360,32,'raised',r=5);s.text(1203,144,'Копировать из другого проекта…',17)
-    for x,w,label in [(220,156,'Настройки CI'),(386,188,'Файлы YAML')]:
-        s.box(x,188,w,36,'raised',edge='gold' if label==active else 'border',r=5);s.text(x+12,194,label,17,'gold' if label==active else 'text')
+    if active == 'Файлы YAML':
+        s.d.rectangle((211,135,800,229),fill=C['panel'])
+        s.text(220,143,'Редактор YAML',24,bold=True)
+        s.text(220,195,'Файлы runner',17,'muted')
+        s.d.rectangle((1180,135,1560,178),fill=C['panel'])
+    else:
+        s.box(220,188,252,36,'raised',r=5);s.text(232,194,'Редактировать YAML…',17)
     s.text(220,846,'Изменения сохранены',16,'muted');s.box(1420,844,154,36,'raised',r=5);s.text(1440,851,'Сохранить',17,'faint',True)
     return s
 
@@ -73,8 +78,7 @@ for i,label in enumerate(['Запуск','Проект','Базы и профи�
     s.text(17,125+i*35,label,15)
 s.box(170,114,838,538);s.text(185,125,'Проект',21,bold=True)
 s.box(698,124,293,30,'raised',r=5);s.text(710,129,'Копировать из проекта…',15)
-for x,w,label in [(185,155,'Настройки CI'),(350,158,'Файлы YAML')]:
-    s.box(x,166,w,32,'raised',edge='gold' if x==185 else 'border',r=5);s.text(x+10,171,label,16)
+s.box(185,166,252,32,'raised',r=5);s.text(196,171,'Редактировать YAML…',16)
 s.text(185,214,'v8ci.yaml · Схема 2',15,'muted');s.box(840,207,151,30,'raised',r=5);s.text(850,213,'Редактор YAML',15)
 field(s,185,251,'Pipeline по умолчанию','ci-develop',795,True)
 field(s,185,327,'Профиль по умолчанию','file',795,True)
