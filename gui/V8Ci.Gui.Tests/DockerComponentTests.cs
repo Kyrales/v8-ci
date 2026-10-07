@@ -19,6 +19,37 @@ namespace V8Ci.Gui.Tests;
 
 public sealed class DockerComponentTests
 {
+    [Theory]
+    [InlineData(false, "8.3.27.1859", true)]
+    [InlineData(false, "8.3.27.1860", false)]
+    [InlineData(false, "", false)]
+    [InlineData(true, "2026.1.2", true)]
+    [InlineData(true, "24.04", false)]
+    [InlineData(true, "", false)]
+    public async Task ComponentVersionsUseSpecificMetadataAndImmutableIdentity(bool edt, string actualVersion, bool accepted)
+    {
+        var root = Directory.CreateTempSubdirectory("v8-ci-component-metadata-").FullName;
+        try
+        {
+            var id = "sha256:" + new string('a', 64); var reference = edt ? "fixture-edt:current" : "fixture-platform:current";
+            var expectedVersion = edt ? "2026.1.2" : "8.3.27.1859";
+            var labels = new Dictionary<string, string> { ["org.opencontainers.image.version"] = edt ? "24.04" : actualVersion };
+            if (edt && actualVersion.Length != 0) labels["edt.version"] = actualVersion;
+            var state = Path.Combine(root, "docker.json");
+            await File.WriteAllTextAsync(state, JsonSerializer.Serialize(new { context = "fixture-context", endpoint = "npipe:////./pipe/fixture", imageId = id,
+                images = new[] { new { reference, id, size = 123L, labels } } }));
+            var executable = Path.Combine(AppContext.BaseDirectory, "TestProcess", "V8Ci.Gui.TestProcess.exe");
+            var owner = new OperationSnapshot(Guid.NewGuid(), ProjectCatalog.Resolve(root), OperationKind.Plan, executable, [], root, new Dictionary<string, string>(), [], []);
+            var client = new DockerClient(executable, owner, new Dictionary<string, string> { ["V8CI_TEST_DOCKER_STATE"] = state });
+            if (!accepted) await Assert.ThrowsAsync<IOException>(() => client.InspectComponentAsync("fixture-context", reference, expectedVersion, edt, CancellationToken.None));
+            else
+            {
+                var image = await client.InspectComponentAsync("fixture-context", reference, expectedVersion, edt, CancellationToken.None);
+                Assert.Equal(id, image.Id); Assert.Equal("fixture-context", image.Context);
+            }
+        }
+        finally { Directory.Delete(root, true); }
+    }
     [Fact]
     public void ComponentsRecipeMatchesRuntimeContract()
     {

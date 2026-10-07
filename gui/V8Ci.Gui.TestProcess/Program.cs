@@ -119,6 +119,11 @@ if (Environment.GetEnvironmentVariable("V8CI_TEST_DOCKER_STATE") is { } dockerSt
                 await File.WriteAllTextAsync(dockerState, changed.ToJsonString());
             }
         }
+        else if (args[6].Contains(".Config.Labels", StringComparison.Ordinal))
+        {
+            var image = state.RootElement.GetProperty("images").EnumerateArray().Single(item => item.GetProperty("id").GetString() == args[4] || item.GetProperty("reference").GetString() == args[4]);
+            Console.WriteLine(JsonSerializer.Serialize(new { Id = image.GetProperty("id").GetString(), Os = "linux", Architecture = "amd64", Labels = image.GetProperty("labels") }));
+        }
         else
         {
             var image = state.RootElement.GetProperty("images").EnumerateArray().Single(item => item.GetProperty("id").GetString() == args[4] || item.GetProperty("reference").GetString() == args[4]);
