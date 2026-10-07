@@ -362,13 +362,26 @@ public partial class MainWindow : Window
         try { Clipboard.SetText(build.RunIdText); }
         catch (System.Runtime.InteropServices.ExternalException) { Model.Error = "Буфер обмена занят. Повторите копирование."; }
     }
-    private void ConfirmDetach(Guid id)
+    private async void ConfirmDetach(Guid id)
     {
         var checkpoint = Model.Operations.Active.FirstOrDefault(record => record.Id == id)?.ComponentBuild;
         var message = checkpoint is null ? "После проверки процессов отвязать эту операцию? GUI снимет свои блокировки. CLI продолжит работу, базы и контейнеры останутся, состояние сборки не изменится." :
-            $"Убедитесь, что процесс подготовки и сборка в Docker завершились. Отвязать операцию {id}?\n\nИтоговый тег: {checkpoint.TargetReference}\nПрежний ID: {checkpoint.OldTargetId ?? "образ отсутствовал"}\nID кандидата: {checkpoint.CandidateId ?? "не подтверждён"}\nВременные теги: {string.Join(", ", checkpoint.ComponentAliases.Append(checkpoint.CandidateReference))}\nКаталог: {checkpoint.WorkspaceDirectory}\n\nGUI снимет блокировки, но не остановит Docker и не изменит итоговый тег. Временные теги остаются для проверки в Docker Desktop; копии файлов можно удалить в разделе Docker.";
+            $"Убедитесь, что процесс подготовки и сборка в Docker завершились. Отвязать операцию {id}?\n\nИтоговый тег: {checkpoint.TargetReference}\nПрежний ID: {checkpoint.OldTargetId ?? "образ отсутствовал"}\nID кандидата: {checkpoint.CandidateId ?? "не подтверждён"}\nВременные теги: {string.Join(", ", checkpoint.ComponentAliases.Append(checkpoint.CandidateReference))}\nКаталог: {checkpoint.WorkspaceDirectory}\n\nGUI не остановит Docker. Перед снятием блокировки он сверит итоговый тег и при необходимости предложит восстановить прежний образ. Временные теги остаются для проверки в Docker Desktop; копии файлов можно удалить в разделе Docker.";
         if (MessageBox.Show(this, message, "Отвязать операцию", MessageBoxButton.OKCancel, MessageBoxImage.Question, MessageBoxResult.Cancel) != MessageBoxResult.OK) return;
-        try { Model.DetachUnknown(id); }
-        catch (Exception error) when (error is IOException or InvalidOperationException) { Model.Error = "Не удалось отвязать операцию. Повторите проверку состояния."; }
+        try
+        {
+            if (checkpoint is not null)
+            {
+                using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+                if (!await new V8Ci.Gui.Docker.ComponentBuildRecovery(Model.Operations).RestorePreviousTargetAsync(id, value =>
+                    Task.FromResult(MessageBox.Show(this,
+                        $"Итоговый тег {value.TargetReference} указывает на кандидата незавершённой сборки.\nВосстановить прежний ID {value.OldTargetId ?? "(тег отсутствовал — удалить тег кандидата)"} перед снятием блокировки?",
+                        "Восстановить прежний образ", MessageBoxButton.OKCancel, MessageBoxImage.Question, MessageBoxResult.Cancel) == MessageBoxResult.OK), deadline.Token)) return;
+            }
+            Model.DetachUnknown(id);
+        }
+        catch (OperationCanceledException) { Model.Error = "Проверка восстановления не завершена. Блокировка сохранена."; }
+        catch (Exception error) when (error is IOException or InvalidOperationException or System.Text.Json.JsonException or UnauthorizedAccessException)
+        { Model.Error = "Не удалось отвязать операцию: " + error.Message; }
     }
 }
