@@ -167,6 +167,36 @@ public partial class MainWindow : Window
         }) { Owner = this };
         editor.ShowDialog();
     }
+    private void ProfileEnvironment(object? sender, EventArgs args)
+    {
+        if (Model.IsBusy || Model.EnvironmentSettings is null || Model.Documents is null) return;
+        var editorModel = new EnvironmentEditorViewModel(Model.EnvironmentSettings, Model.Documents)
+        { SelectedProfile = (sender as ConfigurationFormView)?.EditingProfile ?? "" };
+        new EnvironmentEditor(editorModel, async () =>
+        {
+            if (!ReviewChanges(Model.Documents)) return false;
+            return await Model.SaveDocumentsAsync(CancellationToken.None);
+        }) { Owner = this }.ShowDialog();
+    }
+    private void ProfileDocker(object? sender, EventArgs args)
+    {
+        if (Model.DockerSettings is not { } docker) return;
+        var profile = (sender as ConfigurationFormView)?.EditingProfile;
+        var target = docker.Profiles.FirstOrDefault(item => item.Name == profile);
+        if (target is null) { Model.Error = "Для выбранного профиля настройки Docker недоступны."; return; }
+        docker.SelectedProfile = target;
+        if (docker.SelectedProfile?.Name != target.Name) { Model.Error = "Дождитесь завершения операции Docker, чтобы сменить профиль."; return; }
+        Model.SelectedSection = 5;
+    }
+    private void OpenSourceEditor(object sender, RoutedEventArgs args)
+    {
+        if (Model.Documents is not { } documents) return;
+        new SourceEditorWindow(documents, async () =>
+        {
+            if (!ReviewChanges(documents)) return false;
+            return await Model.SaveDocumentsAsync(CancellationToken.None);
+        }, document => { Model.SelectedDocument = document; CompareExternal(this, new RoutedEventArgs()); }) { Owner = this, Resources = Resources }.ShowDialog();
+    }
     private void DockerEnvironment(object? sender, EventArgs args) => OpenEnvironment(sender ?? this, new RoutedEventArgs());
 
     private void CopyProjectSettings(object sender, RoutedEventArgs e)

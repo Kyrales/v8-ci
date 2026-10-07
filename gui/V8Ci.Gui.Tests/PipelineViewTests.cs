@@ -43,45 +43,45 @@ public sealed class PipelineViewTests
             var root = Path.Combine(Path.GetTempPath(), "v8-ci-live-input-" + Guid.NewGuid()); Directory.CreateDirectory(root);
             try
             {
-                var config = Path.Combine(root, "v8ci.yaml"); File.WriteAllText(config, "version: 2\ndefault_pipeline: ci\n");
+                var config = Path.Combine(root, "v8ci.yaml"); File.WriteAllText(config, "version: 2\ncleanup: {timeout: 30s}\n");
                 var documents = DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None).GetAwaiter().GetResult();
                 var view = new ConfigurationFormView { Documents = documents, Section = "Проект" };
-                var input = Descendants(view).OfType<TextBox>().Single(t => Equals(t.Tag, "/default_pipeline"));
-                input.Text = "changed-before-close";
+                var input = Descendants(view).OfType<TextBox>().Single(t => Equals(t.Tag, "/cleanup/timeout"));
+                input.Text = "45s";
                 Assert.True(documents.IsDirty);
-                Assert.Equal("changed-before-close", new ConfigurationForm(documents, config, "orchestrator").ReadValue(["default_pipeline"])!.GetValue<string>());
+                Assert.Equal("45s", new ConfigurationForm(documents, config, "orchestrator").ReadValue(["cleanup", "timeout"])!.GetValue<string>());
             }
             finally { Directory.Delete(root, true); }
         });
     }
 
     [Fact]
-    public void ExtensionModeSwitchKeepsNameAndUnknownFieldsAndHidesInactiveInput()
+    public void RunnerSourceEditorEditsDraftAndPreservesUnknownFields()
     {
         Sta.Run(() =>
         {
-            var root = Path.Combine(Path.GetTempPath(), "v8-ci-extension-view-" + Guid.NewGuid());
-            Directory.CreateDirectory(root);
+            var root = Directory.CreateTempSubdirectory("v8-ci-runner-source-").FullName;
+            SourceEditorWindow? window = null;
             try
             {
-                var runner = Path.Combine(root, "v8project.yaml");
                 File.WriteAllText(Path.Combine(root, "v8ci.yaml"), "version: 2\nproject: v8project.yaml\n");
-                File.WriteAllText(runner, "workPath: work\ntools:\n  client_mcp:\n    extension:\n      name: helper\n      custom: retained\n      source:\n        path: src\n");
-                var documents = DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), Path.Combine(root, "v8ci.yaml"), CancellationToken.None, preferencesRoot: Path.Combine(root, "preferences")).GetAwaiter().GetResult();
-                var view = new ConfigurationFormView { Documents = documents, Section = "Проект" };
-                var selector = Descendants(view).OfType<ComboBox>().Single(c => Equals(c.Tag, "extension-mode:/tools/client_mcp/extension"));
-                Assert.Equal("source", selector.SelectedValue);
-                Assert.DoesNotContain(Descendants(view).OfType<TextBox>(), t => Equals(t.Tag, "/tools/client_mcp/extension/artifact/path"));
-                selector.SelectedValue = "artifact";
-                var form = new ConfigurationForm(documents, runner, "runner");
-                var extension = Assert.IsType<System.Text.Json.Nodes.JsonObject>(form.ReadValue(["tools", "client_mcp", "extension"]));
-                Assert.False(extension.ContainsKey("source"));
-                Assert.Equal("helper", extension["name"]!.GetValue<string>());
-                Assert.Equal("retained", extension["custom"]!.GetValue<string>());
-                Assert.True(documents.Get(runner).NeedsDiffApproval);
-                Assert.DoesNotContain(Descendants(view).OfType<TextBox>(), t => Equals(t.Tag, "/tools/client_mcp/extension/source/path"));
+                var runner = Path.Combine(root, "v8project.yaml");
+                var original = "workPath: old\n# retained\ncustom: retained\n"; File.WriteAllText(runner, original);
+                var documents = DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None).GetAwaiter().GetResult();
+                window = new SourceEditorWindow(documents, () => Task.FromResult(false));
+                var select = Descendants(window).OfType<ComboBox>().Single();
+                select.SelectedItem = documents.Get(runner);
+                var source = Descendants(window).OfType<TextBox>().Single(input => input.AcceptsReturn);
+                source.Text = original.Replace("old", "changed-before-close");
+                Assert.Contains("changed-before-close", documents.Get(runner).Draft);
+                Assert.Contains("# retained\ncustom: retained", documents.Get(runner).Draft);
+                Assert.Equal(original, File.ReadAllText(runner));
+                select.SelectedItem = documents.Get(documents.ConfigurationPath); select.SelectedItem = documents.Get(runner);
+                Assert.Contains("changed-before-close", source.Text);
+                source.Text = "tests: [\n";
+                Assert.False(Descendants(window).OfType<Button>().Single(button => Equals(button.Content, "Сохранить")).IsEnabled);
             }
-            finally { Directory.Delete(root, true); }
+            finally { window?.Close(); Directory.Delete(root, true); }
         });
     }
 
@@ -109,34 +109,6 @@ public sealed class PipelineViewTests
     }
 
     [Fact]
-    public void SchemaVariantCanSwitchFromChannelToDirectoryWithReviewedDiff()
-    {
-        Sta.Run(() =>
-        {
-            var root = Path.Combine(Path.GetTempPath(), "v8-ci-variant-view-" + Guid.NewGuid());
-            Directory.CreateDirectory(root);
-            try
-            {
-                var config = Path.Combine(root, "v8ci.yaml");
-                var runner = Path.Combine(root, "v8project.yaml");
-                File.WriteAllText(config, "version: 2\nproject: v8project.yaml\n");
-                File.WriteAllText(runner, "workPath: work\ninfobase:\n  standalone:\n    exchange: sftp # retained\n");
-                var documents = DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), Path.Combine(root, "v8ci.yaml"), CancellationToken.None, preferencesRoot: Path.Combine(root, "preferences")).GetAwaiter().GetResult();
-                var view = new ConfigurationFormView { Documents = documents, Section = "Базы и профили" };
-                var selector = Descendants(view).OfType<ComboBox>().Single(c => Equals(c.Tag, "shape:/infobase/standalone/exchange"));
-                Assert.Equal("Choice", selector.SelectedValue);
-                selector.SelectedValue = "Object";
-                var form = new ConfigurationForm(documents, runner, "runner");
-                Assert.IsType<System.Text.Json.Nodes.JsonObject>(form.ReadValue(["infobase", "standalone", "exchange"]));
-                Assert.True(documents.Get(runner).NeedsDiffApproval);
-                Assert.Contains("# retained", documents.Get(runner).Draft);
-                Assert.Contains(Descendants(view).OfType<TextBox>(), c => Equals(c.Tag, "/infobase/standalone/exchange/dir"));
-            }
-            finally { Directory.Delete(root, true); }
-        });
-    }
-
-    [Fact]
     public void PathPickerCancelKeepsDraftAndSelectionOnlyEditsDraft()
     {
         Sta.Run(() =>
@@ -147,21 +119,21 @@ public sealed class PipelineViewTests
             {
                 var config = Path.Combine(root, "v8ci.yaml");
                 var runner = Path.Combine(root, "v8project.yaml");
-                File.WriteAllText(config, "version: 2\nproject: v8project.yaml\n");
+                File.WriteAllText(config, "version: 2\nprepare: {migration: {close_epf: old}}\n");
                 File.WriteAllText(runner, "workPath: old\n");
                 var documents = DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), Path.Combine(root, "v8ci.yaml"), CancellationToken.None, preferencesRoot: Path.Combine(root, "preferences")).GetAwaiter().GetResult();
                 var calls = new List<(string Path, string? Value, bool Folder)>();
                 var view = new ConfigurationFormView { Documents = documents, Section = "Проект" };
                 view.PathPicker = (path, value, folder) => { calls.Add((path, value, folder)); return calls.Count == 1 ? null : Path.Combine(root, "Новая папка"); };
-                var browse = Descendants(view).OfType<Button>().Single(b => Equals(b.Tag, "browse:/workPath"));
+                var browse = Descendants(view).OfType<Button>().Single(b => Equals(b.Tag, "browse:/prepare/migration/close_epf"));
                 var folderItem = Assert.IsType<MenuItem>(browse.ContextMenu.Items[1]);
-                var before = documents.Get(runner).Draft;
+                var before = documents.Get(config).Draft;
                 folderItem.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
-                Assert.Equal(before, documents.Get(runner).Draft);
+                Assert.Equal(before, documents.Get(config).Draft);
                 folderItem.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
-                Assert.Equal((runner, "old", true), calls[1]);
-                var form = new ConfigurationForm(documents, runner, "runner");
-                Assert.Equal("Новая папка", form.ReadValue(["workPath"])!.GetValue<string>());
+                Assert.Equal((config, "old", true), calls[1]);
+                var form = new ConfigurationForm(documents, config, "orchestrator");
+                Assert.Equal("Новая папка", form.ReadValue(["prepare", "migration", "close_epf"])!.GetValue<string>());
                 Assert.Equal("workPath: old\n", File.ReadAllText(runner));
             }
             finally { Directory.Delete(root, true); }

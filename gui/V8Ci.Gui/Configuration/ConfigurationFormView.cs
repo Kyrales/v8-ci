@@ -6,7 +6,7 @@ using System.Windows.Media;
 
 namespace V8Ci.Gui.Configuration;
 
-public sealed class ConfigurationFormView : UserControl
+public sealed partial class ConfigurationFormView : UserControl
 {
     public static readonly DependencyProperty DocumentsProperty = DependencyProperty.Register(nameof(Documents), typeof(DocumentSet), typeof(ConfigurationFormView), new PropertyMetadata(null, Changed));
     public static readonly DependencyProperty SectionProperty = DependencyProperty.Register(nameof(Section), typeof(string), typeof(ConfigurationFormView), new PropertyMetadata("Проект", Changed));
@@ -15,7 +15,7 @@ public sealed class ConfigurationFormView : UserControl
     public Func<string, string?, bool, string?>? PathPicker { get; set; }
     private DocumentSet? subscribed;
     private bool mutating;
-    private readonly TextBlock error = new() { TextWrapping = TextWrapping.Wrap };
+    private readonly TextBlock error = new() { TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
     private readonly List<(string DocumentPath, string Pointer, TextBlock Message)> validationLabels = [];
     private IReadOnlyList<FieldDiagnostic> diagnostics = [];
 
@@ -34,7 +34,7 @@ public sealed class ConfigurationFormView : UserControl
         if (subscribed is not null) subscribed.Changed += SourceChanged;
     }
     private void SourceChanged(object? sender, EventArgs args)
-    { if (!mutating) _ = Dispatcher.BeginInvoke(new Action(Rebuild)); }
+    { if (!mutating) { typeDrafts.Clear(); _ = Dispatcher.BeginInvoke(new Action(Rebuild)); } }
 
     private void Rebuild()
     {
@@ -44,6 +44,7 @@ public sealed class ConfigurationFormView : UserControl
         var panel = new StackPanel(); Content = panel;
         error.SetResourceReference(TextBlock.ForegroundProperty, "ErrorBrush"); panel.Children.Add(error);
         if (Documents is null) return;
+        compactFields = Section is "Базы и профили" or "Проект";
         foreach (var document in Documents.Documents)
         {
             var format = Documents.GetFormat(document);
@@ -55,27 +56,14 @@ public sealed class ConfigurationFormView : UserControl
             }
             if (format is null) continue;
             var form = new ConfigurationForm(Documents, document.Path, format);
-            if (Section == "Тесты" && document.Role is DocumentRole.Runner or DocumentRole.RunnerLocal)
+            // Runner configuration is edited only in the standalone source editor.
+            if (document.Role is DocumentRole.Runner or DocumentRole.RunnerLocal) continue;
+            if (document.Role == DocumentRole.Orchestrator && Section is "Базы и профили" or "Проект")
             {
-                panel.Children.Add(new TextBlock { Text = System.IO.Path.GetFileName(document.Path), ToolTip = document.Path, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 12, 0, 8) });
-                if (document.IsSyntaxValid && !document.IsReadOnly)
-                {
-                    foreach (var group in new[] {
-                        (Name: "Общие настройки", Paths: new[] { "tests.execution_timeout_seconds" }),
-                        (Name: "YAxUnit", Paths: new[] { "tests.yaxunit.timeouts.startup_ms", "tests.yaxunit.timeouts.run_ms", "tests.yaxunit.timeouts.total_ms" }),
-                        (Name: "Vanessa Automation", Paths: new[] { "tests.va.params_path", "tests.va.profile", "tests.va.timeouts.total_ms" }) })
-                    {
-                        var fields = group.Paths.Where(path => form.Descriptor(path.Split('.')) is not null && (document.Role == DocumentRole.Runner || form.ReadValue(path.Split('.')) is not null)).ToArray();
-                        if (fields.Length == 0) continue;
-                        var body = new StackPanel();
-                        body.Children.Add(new TextBlock { Text = group.Name, FontSize = 16, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 8) });
-                        foreach (var path in fields) body.Children.Add(Row(form, path.Split('.'), 1));
-                        var card = new Border();
-                        card.Child = body; card.CornerRadius = new CornerRadius(8); card.Padding = new Thickness(10); card.Margin = new Thickness(0, 0, 0, 8);
-                        card.SetResourceReference(Border.BackgroundProperty, "RaisedBrush"); panel.Children.Add(card);
-                    }
-                }
-                AddSourceEditor(panel, document);
+                if (!document.IsSyntaxValid || document.IsReadOnly)
+                    panel.Children.Add(new TextBlock { Text = "Исправьте YAML в редакторе файла.", TextWrapping = TextWrapping.Wrap });
+                else if (Section == "Базы и профили") AddProfiles(panel, form);
+                else AddProject(panel, form);
                 continue;
             }
             var roots = form.Fields.Where(f => !f.JsonPath.Contains('.') && (f.Section == Section || form.Fields.Any(child => child.JsonPath.StartsWith(f.JsonPath + ".", StringComparison.Ordinal) && child.Section == Section))).OrderBy(f => Order(f.JsonPath)).ToArray();
@@ -104,8 +92,18 @@ public sealed class ConfigurationFormView : UserControl
                 }
             }
             catch (Exception exception) when (exception is InvalidOperationException or InvalidCastException or ArgumentException)
-            { error.Text = "Не удалось построить форму для структуры файла."; }
+            { error.Text = "Не удалось построить форму для структуры файла."; error.Visibility = Visibility.Visible; }
         }
+        if (Section == "Базы и профили" && panel.Children.OfType<DockPanel>().FirstOrDefault(item => Equals(item.Tag, "profiles-toolbar")) is { } toolbar)
+        {
+            panel.Children.Remove(toolbar);
+            var grid = new Grid();
+            grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            grid.RowDefinitions.Add(new RowDefinition()); grid.Children.Add(toolbar);
+            var scroll = new ScrollViewer { Content = panel, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
+            Grid.SetRow(scroll, 1); grid.Children.Add(scroll); Content = grid;
+        }
+
     }
 
     private void AddTestFile(StackPanel panel, ConfigurationDocument document, string? format)
@@ -277,7 +275,7 @@ public sealed class ConfigurationFormView : UserControl
         input.ToolTip ??= field?.Tooltip ?? Label(keys[^1]);
         ToolTipService.SetShowOnDisabled(input, true);
         System.Windows.Automation.AutomationProperties.SetName(input, Label(keys[^1]));
-        if (editor == "Path" && input is TextBox pathInput)
+        if (editor == "Path" && input is TextBox pathInput && !pathInput.Text.StartsWith("image:", StringComparison.OrdinalIgnoreCase))
         {
             var group = new DockPanel();
             var browse = new Button { Content = "…", ToolTip = "Выбрать файл или каталог", Padding = new Thickness(10, 4, 10, 4), Margin = new Thickness(6, 0, 0, 0), Tag = "browse:" + FieldValidation.Pointer(keys) };
@@ -305,6 +303,23 @@ public sealed class ConfigurationFormView : UserControl
             input = group;
         }
         Grid.SetColumn(input, 1); grid.Children.Add(input);
+        if (compactFields)
+        {
+            grid.ColumnDefinitions.Clear(); grid.ColumnDefinitions.Add(new ColumnDefinition());
+            grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            Grid.SetColumn(input, 0); Grid.SetRow(input, 1);
+            ((FrameworkElement)grid.Children[0]).Margin = new Thickness(0, 0, 0, 3);
+            if (value is not null && keys[^1] != "type")
+            {
+                var menu = input.ContextMenu ?? new ContextMenu();
+                var reset = new MenuItem { Header = "Убрать явное значение" };
+                reset.Click += (_, _) => Apply(() => form.Remove(keys), true);
+                menu.Items.Add(reset); input.ContextMenu = menu;
+            }
+        }
+        else
+        {
         if (value is not null && !int.TryParse(keys[^1], out _) &&
             !(form.Format == "orchestrator" && keys.Length == 1 && keys[0] == "version"))
         {
@@ -314,6 +329,7 @@ public sealed class ConfigurationFormView : UserControl
             remove.VerticalAlignment = VerticalAlignment.Center;
             remove.ToolTip = "Удалить поле из файла";
             Grid.SetColumn(remove, 2); grid.Children.Add(remove);
+        }
         }
         return grid;
     }
@@ -449,9 +465,9 @@ public sealed class ConfigurationFormView : UserControl
     private void Apply(Action action, bool rebuild)
     {
         mutating = true;
-        try { action(); error.Text = ""; if (rebuild) Rebuild(); else RefreshValidation(); }
+        try { action(); error.Text = ""; error.Visibility = Visibility.Collapsed; if (rebuild) Rebuild(); else RefreshValidation(); }
         catch (Exception exception) when (exception is InvalidOperationException or ArgumentException or FormatException or OverflowException or System.IO.IOException or UnauthorizedAccessException)
-        { error.Text = "Изменение не применено. Проверьте значение и исходный текст."; }
+        { error.Text = "Изменение не применено. Проверьте значение и исходный текст."; error.Visibility = Visibility.Visible; }
         finally { mutating = false; }
     }
     private static bool Matches(string[] pattern, string[] keys) => pattern.Length == keys.Length && pattern.Select((part, index) => part == "*" || part == keys[index]).All(match => match);
