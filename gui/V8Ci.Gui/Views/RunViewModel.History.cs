@@ -14,10 +14,10 @@ public sealed partial class RunViewModel
     public bool HasAllureReport => AllureReport is not null;
     private string? allurePublicationStatus;
     public string AllureStatus => HasAllureReport ? "Allure: открыть отчёт ↗" : allurePublicationStatus ?? "Allure: нет данных";
-    public string ResultTestCounts => CurrentRun is { } run ? MaskResult(ResultSummary.TestResults(run)) : "Нет данных";
+    public string ResultTestCounts => CurrentRun is { } run && run.Stages.Any(stage => stage.Id.StartsWith("v8.test.", StringComparison.Ordinal) || stage.Counters is not null) ? MaskResult(ResultSummary.TestResults(run)) : "";
     public string ResultExecutionStatus => RunStatus + (Stages.Where(stage => stage.State == "running").Select(stage => stage.Name).ToArray() is { Length: > 0 } names ? " · " + string.Join(", ", names) : "");
-    public string ResultCleanup => CurrentRun is { Cleanup: not null } run ? ResultSummary.CleanupStatus(run) : "";
-    public bool ShowAllureControl => HasAllureReport || allurePublicationStatus is not null || CurrentRun?.State == "terminal";
+    public string ResultCleanup => CurrentRun is { Cleanup: not null } run && run.Cleanup != new ObservedCleanup(0, 0, false) ? ResultSummary.CleanupStatus(run) : "";
+    public bool ShowAllureControl => HasAllureReport || allurePublicationStatus is not null;
     public string ResultRunId => CurrentRun?.RunId ?? "";
     public string ResultStartedLabel => "Начало: " + ((CurrentRun?.StartedAt ?? HistoryResult?.StartedAt)?.ToLocalTime().ToString("dd.MM.yyyy HH:mm:ss") ?? "Нет данных");
     public string ResultDurationLabel

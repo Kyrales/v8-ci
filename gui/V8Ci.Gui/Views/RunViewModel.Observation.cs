@@ -28,7 +28,10 @@ public sealed partial class RunViewModel
             "running" => run.Plan.Count == 0 && run.Stages.Count == 0 ? "Подготовка к запуску" : "В работе", "cleanup-pending" => "Ожидает очистки",
             "terminalizing" => "Завершается", "terminal" => run.TerminalExit switch {
                 "success" => "Успешно", "test" => "Тесты не пройдены", "config" => "Ошибка настроек", "infra" => "Ошибка инфраструктуры", "cancelled" => "Отменено", _ => "Завершено" }, _ => "Состояние неизвестно" });
-    public string InvocationStatus => InvocationExitCode is { } exit ? $"Команда CLI завершена: код {exit}" : "";
+    public string InvocationStatus => InvocationExitCode is { } exit &&
+        (CurrentRun is not { State: "terminal", IsStale: false } run || exit != (run.TerminalExit switch
+        { "success" => 0, "test" => 1, "config" => 2, "infra" => 3, "cancelled" => 130, _ => (int?)null }))
+        ? $"Команда CLI завершена: код {exit}" : "";
 
     private void ClearDisplayedRun()
     {
