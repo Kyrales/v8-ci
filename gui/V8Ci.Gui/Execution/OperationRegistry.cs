@@ -9,7 +9,7 @@ namespace V8Ci.Gui.Execution;
 
 public sealed class ResourceBusyException(string message) : IOException(message);
 
-public sealed class OperationRegistry : IDisposable
+public sealed partial class OperationRegistry : IDisposable
 {
     private readonly string directory;
     private readonly object gate = new();
@@ -243,7 +243,8 @@ public sealed class OperationRegistry : IDisposable
                     record.ResourceKeys.Count > 4096 || record.ResourceKeys.Any(key => key is null || key.Length is 0 or > 4096 || key.Any(char.IsControl)) ||
                     record.Pipeline is null || record.Pipeline.Length > 256 || record.DockerImageId is { } imageId && !System.Text.RegularExpressions.Regex.IsMatch(imageId, @"\Asha256:[a-f0-9]{64}\z") ||
                     record.DockerImageReference is { } imageRef && (imageRef.Length is 0 or > 1024 || imageRef.Any(char.IsControl)) ||
-                    record.ConfigurationPath is { } config && !Path.IsPathFullyQualified(config) || record.AllureUrl is { } url && new V8Ci.Gui.Runs.ResultLinks().ResolveAllure(url) is null || !Enum.IsDefined(record.State) || !Enum.IsDefined(record.Kind) || record.Arguments is null || record.Arguments.Count != 0)
+                    record.ConfigurationPath is { } config && !Path.IsPathFullyQualified(config) || record.ComponentBuild is { } checkpoint && !ValidComponentCheckpoint(record, checkpoint) ||
+                    record.AllureUrl is { } url && new V8Ci.Gui.Runs.ResultLinks().ResolveAllure(url) is null || !Enum.IsDefined(record.State) || !Enum.IsDefined(record.Kind) || record.Arguments is null || record.Arguments.Count != 0)
                     throw new JsonException();
                 loaded.Add(record.Id, record);
             }
