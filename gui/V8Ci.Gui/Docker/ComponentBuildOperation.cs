@@ -202,7 +202,22 @@ public sealed class ComponentBuildOperation(string executable, OperationRegistry
                             if (checkpoint.CandidateId is { } imageId) await RemoveTag(candidate, imageId, cleanup.Token);
                             foreach (var pair in checkpoint.ComponentImageIds) await RemoveTag(pair.Key, pair.Value, cleanup.Token);
                         }
-                        catch (Exception error) { uncertain = true; Error = Mask(error.Message, secrets); }
+                        catch (Exception error)
+                        {
+                            uncertain = true; Error = "Временные теги не удалены: " + Mask(error.Message, secrets);
+                            // A failed cleanup must not report an unapplied build while leaving the working tag changed.
+                            if (resultImage is not null)
+                            {
+                                resultImage = null;
+                                try
+                                {
+                                    using var rollback = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+                                    await Rollback(rollback.Token);
+                                    Error += " Прежний итоговый тег восстановлен; временные файлы сохранены для проверки.";
+                                }
+                                catch (Exception failure) { Error += " " + Mask(failure.Message, secrets); }
+                            }
+                        }
                     }
                     else uncertain = true;
                     registry.FinishComponentOperation(id, resultImage is null ? 1 : 0, uncertain);

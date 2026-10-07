@@ -141,6 +141,7 @@ public sealed class ComponentBuildOperationTests
     [InlineData("external-target")]
     [InlineData("digest-present")]
     [InlineData("digest-missing")]
+    [InlineData("cleanup")]
     public async Task ComponentsBuildUsesOwnedCandidateAndPreservesWorkingTargetOnFailure(string scenario)
     {
         var root = Directory.CreateTempSubdirectory("v8-ci-component-operation-").FullName;
@@ -168,7 +169,15 @@ public sealed class ComponentBuildOperationTests
             var images = JsonNode.Parse(await File.ReadAllTextAsync(state))!["images"]!.AsArray();
             var target = images.Single(image => image!["reference"]!.GetValue<string>() == "fixture-ci:target")!;
             Assert.Equal(expectedSuccess ? Id('d') : scenario == "external-target" ? Id('e') : Id('c'), target["id"]!.GetValue<string>());
-            Assert.Empty(registry.Active); Assert.False(Directory.Exists(operation.WorkspaceDirectory));
+            if (scenario == "cleanup")
+            {
+                Assert.True(result.Uncertain); Assert.Null(result.Image);
+                Assert.Equal(OperationState.Unknown, Assert.Single(registry.Active).State);
+                Assert.True(Directory.Exists(operation.WorkspaceDirectory));
+                registry.Detach(result.OperationId!.Value);
+                await BuildContext.ClearPreparedAsync(operation.WorkspaceDirectory!, registry.GetLockedPaths(), CancellationToken.None);
+            }
+            else { Assert.Empty(registry.Active); Assert.False(Directory.Exists(operation.WorkspaceDirectory)); }
             var invocations = (await File.ReadAllLinesAsync(calls)).Select(line => JsonNode.Parse(line)!["args"]!.AsArray().Select(value => value!.GetValue<string>()).ToArray()).ToArray();
             Assert.DoesNotContain(invocations, args => args.Contains("push") || args.Contains("prune") || args.Contains("pwsh") || args.Contains("bash.exe"));
             Assert.All(invocations.Where(args => args[0] == "--context"), args => Assert.Equal("fixture-context", args[1]));
