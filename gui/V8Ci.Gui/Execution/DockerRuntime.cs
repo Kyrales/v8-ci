@@ -75,7 +75,7 @@ public sealed class DockerRuntime(string executable, IReadOnlyDictionary<string,
     internal static bool IsInspectionArguments(IReadOnlyList<string> args) => args.SequenceEqual(new[] { "context", "show" }) ||
         args.SequenceEqual(new[] { "context", "ls", "--format", "{{json .}}" }) ||
         args.Count == 3 && args[0] == "context" && args[1] == "inspect" ||
-        args.Count == 7 && args[0] == "--context" && args[2] == "image" && args[3] == "inspect" && args[5] == "--format" && args[6] is "{{json .Id}}" or V8Ci.Gui.Docker.DockerClient.InspectFormat ||
+        args.Count == 7 && args[0] == "--context" && args[2] == "image" && args[3] == "inspect" && args[5] == "--format" && args[6] is "{{json .Id}}" or V8Ci.Gui.Docker.DockerClient.InspectFormat or V8Ci.Gui.Docker.DockerClient.ComponentFormat ||
         args.Count == 7 && args[0] == "--context" && args[2] == "image" && args[3] == "ls" && args[4] == "--no-trunc" && args[5] == "--format" && args[6] == "{{json .}}";
 
     internal async Task<string> ProbeAsync(OperationSnapshot owner, IReadOnlyList<string> args, CancellationToken ct)

@@ -15,6 +15,7 @@ public sealed record DockerContextIdentity(string Context, string Endpoint, stri
 public sealed class DockerClient(string executable, OperationSnapshot owner, IReadOnlyDictionary<string, string>? probeEnvironment = null)
 {
     internal const string InspectFormat = "{\"Id\":{{json .Id}},\"Size\":{{json .Size}}}";
+    internal const string ComponentFormat = "{\"Id\":{{json .Id}},\"Os\":{{json .Os}},\"Architecture\":{{json .Architecture}},\"Labels\":{{json .Config.Labels}}}";
     private readonly DockerRuntime runtime = new(executable, probeEnvironment);
     public async Task<DockerContextIdentity> InspectContextAsync(string context, CancellationToken ct)
     {
@@ -65,6 +66,26 @@ public sealed class DockerClient(string executable, OperationSnapshot owner, IRe
         var size = await ReadSizeAsync(context, identity.ImageId, identity.ImageId, ct).ConfigureAwait(false);
         if (!await runtime.IsCurrentAsync(owner, identity, ct).ConfigureAwait(false)) throw new IOException("Docker context или tag изменился во время проверки образа.");
         return new(reference, identity.ImageId, size, context, identity.Endpoint, identity.ContextFingerprint);
+    }
+    public async Task<DockerImage> InspectComponentAsync(string context, string reference, string expectedVersion, bool edt, CancellationToken ct)
+    {
+        ComponentImageRecipe.ValidateReference(reference);
+        if (!Regex.IsMatch(expectedVersion, edt ? @"\A[0-9]+(?:\.[0-9]+){1,3}\z" : @"\A8\.[0-9]+\.[0-9]+\.[0-9]+\z"))
+            throw new ArgumentException("Укажите полную версию компонента.");
+        var image = await InspectAsync(context, reference, ct).ConfigureAwait(false);
+        using var metadata = Parse(await runtime.ProbeAsync(owner, ["--context", context, "image", "inspect", image.Id, "--format", ComponentFormat], ct).ConfigureAwait(false));
+        var row = metadata.RootElement;
+        if (row.GetProperty("Id").GetString() != image.Id || row.GetProperty("Os").GetString() != "linux" || row.GetProperty("Architecture").GetString() != "amd64")
+            throw new IOException("Компонент должен быть подтверждённым Linux-образом amd64.");
+        string? version = null;
+        if (row.TryGetProperty("Labels", out var labels) && labels.ValueKind == JsonValueKind.Object)
+        {
+            if (labels.TryGetProperty(edt ? "edt.version" : "onec.version", out var specific)) version = specific.GetString();
+            else if (!edt && labels.TryGetProperty("org.opencontainers.image.version", out var platform)) version = platform.GetString();
+        }
+        if (version != expectedVersion) throw new IOException((edt ? "Образ EDT" : "Образ платформы 1С") + ": версия не подтверждена или отличается от указанной.");
+        if (image != await InspectAsync(context, reference, ct).ConfigureAwait(false)) throw new IOException("Компонент или Docker context изменился во время проверки.");
+        return image;
     }
     private async Task<long> ReadSizeAsync(string context, string reference, string expectedId, CancellationToken ct)
     {
