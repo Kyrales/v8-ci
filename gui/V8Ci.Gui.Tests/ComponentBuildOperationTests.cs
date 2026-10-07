@@ -142,6 +142,7 @@ public sealed class ComponentBuildOperationTests
     [InlineData("digest-present")]
     [InlineData("digest-missing")]
     [InlineData("cleanup")]
+    [InlineData("cached")]
     public async Task ComponentsBuildUsesOwnedCandidateAndPreservesWorkingTargetOnFailure(string scenario)
     {
         var root = Directory.CreateTempSubdirectory("v8-ci-component-operation-").FullName;
@@ -152,7 +153,7 @@ public sealed class ComponentBuildOperationTests
             var platformReference = scenario.StartsWith("digest-") ? "platform@sha256:" + new string('f', 64) : "platform:fixture";
             var platform = Image(platformReference, Id('a'), "onec.version", "8.3.27.1859");
             var fixture = new JsonObject { ["components"] = true, ["context"] = "fixture-context", ["endpoint"] = Endpoint,
-                ["targetReference"] = "fixture-ci:target", ["candidateId"] = Id('d'), ["scenario"] = scenario,
+                ["targetReference"] = "fixture-ci:target", ["candidateId"] = Id(scenario == "cached" ? 'c' : 'd'), ["scenario"] = scenario,
                 ["images"] = new JsonArray(platform, Image("edt:fixture", Id('b'), "edt.version", "2026.1.2"), Image("fixture-ci:target", Id('c'))) };
             if (scenario == "digest-missing") { fixture["images"]!.AsArray().Remove(platform); fixture["pullImages"] = new JsonArray(platform); }
             await File.WriteAllTextAsync(state, fixture.ToJsonString());
@@ -163,12 +164,12 @@ public sealed class ComponentBuildOperationTests
             var result = await operation.BuildAsync(owner, new DockerBuildSettings { Method = "components", Context = "fixture-context",
                 ComponentPlatformImage = platformReference, ComponentEdtImage = "edt:fixture", OnecVersion = "8.3.27.1859", EdtVersion = "2026.1.2",
                 Repository = "fixture-ci", Tag = "target", SeedPath = seed, SeedMode = "file" }, CancellationToken.None);
-            var expectedSuccess = scenario == "success" || scenario.StartsWith("digest-");
+            var expectedSuccess = scenario is "success" or "cached" || scenario.StartsWith("digest-");
             Assert.True(expectedSuccess == result.Succeeded, operation.Error + " | " + operation.Status);
             Assert.Equal("source unchanged", await File.ReadAllTextAsync(seed));
             var images = JsonNode.Parse(await File.ReadAllTextAsync(state))!["images"]!.AsArray();
             var target = images.Single(image => image!["reference"]!.GetValue<string>() == "fixture-ci:target")!;
-            Assert.Equal(expectedSuccess ? Id('d') : scenario == "external-target" ? Id('e') : Id('c'), target["id"]!.GetValue<string>());
+            Assert.Equal(scenario == "cached" ? Id('c') : expectedSuccess ? Id('d') : scenario == "external-target" ? Id('e') : Id('c'), target["id"]!.GetValue<string>());
             if (scenario == "cleanup")
             {
                 Assert.True(result.Uncertain); Assert.Null(result.Image);
