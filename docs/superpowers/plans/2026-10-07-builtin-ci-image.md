@@ -31,7 +31,7 @@
 
 Одна регистрация операции резервирует candidate и итоговый target resource key до окончания smoke/promotion/inspect; не освобождать lease сразу после build. До promotion сохраняется прежний target image ID в несекретной recovery записи. Если tag уже выполнен, но inspect/отмена не подтвердили исход, CI_IMAGE не применяется; восстановить прежний target только если он всё ещё указывает на собственный candidate ID. При отсутствии старого target удалить только собственный alias. При невозможности доказать состояние — «результат продвижения неизвестен», удержать reservation и показать восстановление/проверку вместо ложной гарантии неизменённого target. Recovery тест проверяет crash между tag и inspect.
 
-Максимальный payload — 16 GiB, как в DockerBuildRequest. Preflight проверяет размер исходного файла, после DumpIB — размер результата; слишком большой .dt отклоняется до build. Восстановленная после перезапуска GUI операция не считается успешно завершённой без подтверждённого исхода. Старый рабочий тег защищён до продвижения кандидата; продвижение требует отдельного подтверждения при существующем теге, используемом активным запуском.
+Максимальный payload — 16 GiB, как в DockerBuildRequest. Preflight проверяет размер исходного файла, после DumpIB — размер результата; слишком большой .dt отклоняется до build. Восстановленная после перезапуска GUI операция не считается успешно завершённой без подтверждённого исхода. Если активный CI резервирует проект/целевой tag, GUI предлагает дождаться завершения: подтверждение не обходит registry блокировку. Непосредственно перед promotion target inspect должен совпасть с сохранённым прежним ID (или подтверждённым отсутствием); внешняя смена target останавливает promotion. Docker не предоставляет атомарный compare-and-swap tag: вне кооперирующих GUI клиентов остаётся узкое окно между inspect/tag, которое показывается как ограничение и проверяется повторным inspect.
 
 Для server из каталога ИБ запускается Windows DESIGNER /DumpIB и проверяется непустой .dt; готовый .dt просто копируется. Для file принимается 1Cv8.1CD или каталог с ним. При занятости/ошибке/отмене база не применяется. Snapshot файлов и изолированный контекст предотвращают изменение входов сборки после подготовки. Пользователь обязан обеспечить доступную для копирования/выгрузки исходную базу; GUI не завершает чужие сеансы.
 
@@ -58,6 +58,7 @@
 ## File Structure
 
 - Modify `Docker/DockerBuildSettings.cs`, `Views/DockerBuildForm.cs`: параметры нового способа, сериализация через существующий документ.
+- Modify `Docker/ImageSettings.cs`, `Configuration/DockerSettingsFields.cs`: whitelist component полей и перенос путей при копировании проекта; предыдущий формат сохранён.
 - Create `Docker/ComponentImageRecipe.cs`: генерация рецепта и snapshot входов; reuse BuildContext/RecipeBuilder validations.
 - Create `Docker/SeedPreparation.cs`: обнаружение Windows-платформы, копирование/выгрузка seed через CliClient.
 - Modify `Execution/OperationModels.cs`, `CliClient.cs`: отдельный тип SeedPreparation с процессной отменой вместо CLI JSON; существующие Run/Continue сохраняют протокольную отмену.
@@ -71,7 +72,7 @@
 
 ### Task 1: Настройки и компактная форма
 
-**Interfaces:** DockerBuildSettings получает ComponentPlatformImage, ComponentEdtImage, DesignerPath; existing SeedPath/SeedMode/RunnerRepository/RunnerRevision/Registry/Repository/Tag повторно используются. Build.Snapshot включает поля. Method=`components`.
+**Interfaces:** DockerBuildSettings получает ComponentPlatformImage, ComponentEdtImage, DesignerPath; versions для components хранятся в `components.onecVersion`/`components.edtVersion`, пустые defaults, Snapshot(method=components) переносит их в OnecVersion/EdtVersion без legacy fallback. Ref keys `components.platformImage`/`components.edtImage`, executable `components.designerPath`; existing SeedPath/SeedMode/RunnerRepository/RunnerRevision/Registry/Repository/Tag повторно используются. Method=`components`.
 
 - [ ] Написать тест `ComponentsSettingsRoundTrip`: сохранение/перечитывание всех полей, старые docker.json загружаются без миграционного сброса; секретов нет в JSON.
 - [ ] Запустить `dotnet test gui/V8Ci.Gui.Tests --filter ComponentsSettingsRoundTrip`, зафиксировать FAIL.
@@ -95,9 +96,10 @@
 
 - [ ] Тесты `ComponentsRecipeMatchesRuntimeContract`, `ComponentsBuildUsesSelectedContext`, `CancelledBuildKeepsImageReference`, `SameTagRequiresSuccessfulBuildAndInspect`, `InputsCannotChangeAfterSnapshot`, `ComponentVersionOrLayoutMismatchStopsBeforeSeed`, `CompletedContextRemovedButUnknownRetained`, `TargetTagReservedThroughPromotion`, `PromotionInspectFailureRollsBackOnlyOwnTag`, `CrashAfterPromotionKeepsReservation`. Проверить отсутствие onec-images/pwsh/bash.exe в host invocation, отсутствие секретов и лишних seed-файлов, uid/gid 999 и mode0600.
 - [ ] Запустить фильтр `DockerComponentTests`, подтвердить FAIL.
-- [ ] Встроить многостадийный Dockerfile: platform/EDT из подтверждённых immutable ref/operation aliases, Linux runner из HTTPS репозитория и revision, runtime пакеты/entrypoint эталона (включая EXCP/CONN технологический журнал в /v8-ci-run), seed tar с явными правами через System.Formats.Tar. Очистить лишние platform docs/ExtDst как эталон, не копировать дистрибутивы в слои. Обновление компонентов только при явном флаге PullBase до фиксации aliases/digests.
+- [ ] Встроить многостадийный Dockerfile: platform/EDT из подтверждённых immutable ref/operation aliases, Linux runner из HTTPS репозитория и revision, runtime пакеты/entrypoint эталона (включая EXCP/CONN технологический журнал в /v8-ci-run), seed tar с явными правами через System.Formats.Tar. Ref и версии подставлять только после валидации непосредственно в Dockerfile; BuildArguments использовать лишь существующие разрешённые ключи runner/metadata. Добавить тест FreezeFilesAsync с реальным components request. Очистить лишние platform docs/ExtDst как эталон, не копировать дистрибутивы в слои. Обновление компонентов только при явном флаге PullBase до фиксации aliases/digests.
 - [ ] Подключить в BuildAsync существующий контроль dirty/conflicts, журнал, отмену и inspect. Candidate tag, component identity checks, runtime smoke, затем promotion/inspect и только затем ImageApplication. Фиксировать project/profile/context/image ID; никакого автоматического CI запуска. Диагностика нового способа сообщает конкретный этап/ошибку без общей подсказки про дистрибутивы. Для nonzero/отмены/неизвестного daemon outcome promotion запрещён.
 - [ ] Выполнить фильтр PASS, проверить ошибки недоступного component ref и отсутствие обновления CI_IMAGE при них. Preflight inspect/pull, version labels и runtime/layout проверки обеих компонентных баз выполняются до долгой DumpIB; неизвестные/несовпадающие версии показываются как ошибка, не угадываются.
+- [ ] Проверить `ActiveCiBlocksTargetRebuildWithoutOverride` и `ExternalTargetChangeStopsPromotion`: блокировки не обходятся; внешний target не перезаписывается при несовпадении pre-promotion inspect.
 - [ ] Commit `feat(gui): build CI images without external scripts`.
 
 ### Task 4: Импорт существующего проекта
@@ -124,6 +126,6 @@
 
 - [x] Sol high: план раунд 1, два независимых ревьюера. Приняты замечания: Designer process cancel, candidate/promote вместо прямой смены tag, pin компонентных ID, legacy env parser/база путей/tag mapping, seed limit16GiB, точная семантика no-cache, пустые defaults, folder picker, cleanup/recovery, runtime CI обеих seed modes. Дубликаты объединены, отклонённых замечаний нет.
 - [x] Sol high: план раунд 2, два независимых ревьюера. Приняты: исправить имя import parser в интерфейсе, registry/recovery Designer, private ACL context, lease target/candidate до promotion, rollback/recovery при tag-success/inspect-failure, временные aliases cleanup, допустимый cache-same-ID. Уточнение B: преждевременное удаление при recovery не доказано, принимается как требование restart теста, не как существующий дефект. Отклонённых замечаний нет.
-- [ ] Claude opus-5 medium: план раунд 1/1, проверка и исправление замечаний.
-- [ ] Self-review: все требования покрыты задачами, интерфейсы согласованы.
+- [x] Claude opus-5 medium: план раунд 1/1. Приняты все 4: build args whitelist (refs в валидированный Dockerfile), точная схема отдельных component versions, запрет обхода активной CI блокировки, pre-promotion сравнение target. Отклонённых нет.
+- [x] Self-review: требования покрыты задачами; согласованы поля, Snapshot, parser и lifecycle. Реализация разрешена прямым указанием пользователя после ревью; дополнительный approval handoff не нужен.
 - [ ] Sol: результат реализации, независимое ревью и необходимые исправления.
