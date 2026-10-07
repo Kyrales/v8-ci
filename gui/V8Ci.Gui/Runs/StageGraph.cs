@@ -29,7 +29,8 @@ public sealed class StageNode(string id, string? parent, string name, string sta
         "infra-failed" => "Ошибка инфраструктуры", "cancelled" => "Отменён", "skipped" => "Пропущен", _ => "Ожидает" };
     public string Symbol => State switch { "running" => "▶", "succeeded" => "✓", "test-failed" or "infra-failed" => "!", "cancelled" => "■", _ => "○" };
     public string TimingText => DurationMs is { } duration ? $"{duration / 3600000:00}:{duration / 60000 % 60:00}:{duration / 1000 % 60:00}" : "—";
-    public string AttemptText => Attempt == 0 ? "Попытка —" : $"Попытка {Attempt}";
+    public string DetailsText => Id + (Dependencies.Length == 0 ? "" : "\nЗависимости: " + Dependencies);
+    public string AttemptText => Attempt <= 1 ? "" : $"Попытка {Attempt}";
 }
 
 public static class StageGraph

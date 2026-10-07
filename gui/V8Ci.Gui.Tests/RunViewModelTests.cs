@@ -266,9 +266,9 @@ public sealed class RunViewModelTests
                     cards.SelectedIndex = 0;
                     Assert.Equal("v8.prepare", model.RunLog.SelectedStageId);
                     var item = (ListBoxItem)cards.ItemContainerGenerator.ContainerFromIndex(0);
-                    var dependencies = Descendants(item).OfType<Expander>().Single();
-                    Assert.Equal(Visibility.Visible, dependencies.Visibility);
-                    dependencies.IsExpanded = true;
+                    var stageName = Descendants(item).OfType<TextBlock>().Single(block => block.Text == retainedCard.Name);
+                    Assert.Contains("source-fixture", Assert.IsType<string>(stageName.ToolTip));
+                    Assert.DoesNotContain(Descendants(item).OfType<TextBlock>(), block => block.Text == retainedCard.Id);
                     var refresh = model.RefreshRunAsync(CancellationToken.None);
                     if (!refresh.IsCompleted)
                     {
@@ -280,7 +280,7 @@ public sealed class RunViewModelTests
                     window.Dispatcher.Invoke(() => { }, DispatcherPriority.ContextIdle);
                     Assert.Equal(0, cards.SelectedIndex);
                     Assert.Same(item, cards.ItemContainerGenerator.ContainerFromIndex(0));
-                    Assert.True(dependencies.IsExpanded);
+                    Assert.Contains("source-fixture", Assert.IsType<string>(stageName.ToolTip));
                     var log = (ListBox)view.FindName("StageLogList");
                     Assert.Equal(2, log.Items.Count);
                     if (Environment.GetEnvironmentVariable("V8_CI_GUI_RENDER_DIR") is { } output)
@@ -375,6 +375,17 @@ public sealed class RunViewModelTests
             Assert.Equal(runRoot, model.CurrentRun.Root);
             Assert.Equal("running", Assert.Single(model.Stages).State);
             Assert.Contains("В работе", model.RunStatus);
+            Assert.Equal("Команда CLI завершена: код 0", model.InvocationStatus);
+            var statePath = Path.Combine(runRoot, "run.json");
+            var state = System.Text.Json.Nodes.JsonNode.Parse(await File.ReadAllTextAsync(statePath))!;
+            state["lifecycle"]!["phase"] = "terminal"; state["terminal_exit"] = "success";
+            await File.WriteAllTextAsync(statePath, state.ToJsonString());
+            await model.RefreshRunAsync(CancellationToken.None);
+            Assert.Equal("", model.InvocationStatus);
+            state["terminal_exit"] = "infra";
+            await File.WriteAllTextAsync(statePath, state.ToJsonString());
+            await model.RefreshRunAsync(CancellationToken.None);
+            Assert.Equal("Команда CLI завершена: код 0", model.InvocationStatus);
         });
     }
     [Fact]
@@ -1072,6 +1083,34 @@ public sealed class RunViewModelTests
         });
     }
 
+    [Theory]
+    [InlineData(0, 0, false, "")]
+    [InlineData(1, 0, false, "Очистка завершена · удалено: 1")]
+    [InlineData(0, 1, false, "Очистка не завершена · осталось: 1")]
+    [InlineData(0, 0, true, "Ресурсы сохранены")]
+    public async Task SummaryOmitsEmptyDetailsButKeepsCleanupWarnings(int removed, int remaining, bool retained, string expected)
+    {
+        await WithRun(async (model, documents, _) =>
+        {
+            var root = Path.Combine(documents.Project.RepositoryPath, "build", "v8-ci", Guid.NewGuid().ToString());
+            Directory.CreateDirectory(root);
+            await File.WriteAllTextAsync(Path.Combine(root, "run.json"), System.Text.Json.JsonSerializer.Serialize(new
+            {
+                version = 2, lifecycle = new { phase = "terminal" }, terminal_exit = "success", states = new { },
+                cleanup = new { removed = Enumerable.Range(0, removed).Select(i => $"removed-{i}").ToArray(),
+                    remaining = Enumerable.Range(0, remaining).Select(i => $"remaining-{i}").ToArray(), retained }
+            }));
+            await File.WriteAllTextAsync(Path.Combine(root, "plan.json"), "{\"nodes\":[]}");
+            var entry = Assert.Single(await new V8Ci.Gui.Runs.HistoryIndex().LoadAsync(documents.Project, CancellationToken.None));
+            await model.ObserveHistoryAsync(entry, [], CancellationToken.None);
+            Assert.Equal(expected, model.ResultCleanup);
+            Assert.Empty(model.ResultTestCounts);
+            Assert.False(model.ShowAllureControl);
+            Assert.Empty(new V8Ci.Gui.Runs.StageNode("prepare", null, "Подготовка", "succeeded", 1, 10).AttemptText);
+            Assert.Equal("Попытка 2", new V8Ci.Gui.Runs.StageNode("prepare", null, "Подготовка", "running", 2, 10).AttemptText);
+        });
+    }
+
     [Fact]
     public async Task ActualAllurePublicationSurvivesRestartInGuiHistory()
     {
@@ -1099,8 +1138,8 @@ public sealed class RunViewModelTests
                 using var result = new RunViewModel(documents, original.EnvironmentSettings, original.ExecutablePath);
                 var resultEntry = Assert.Single(await new V8Ci.Gui.Runs.HistoryIndex(registry).LoadAsync(documents.Project, CancellationToken.None));
                 await result.ObserveHistoryAsync(resultEntry, [], CancellationToken.None);
-                Assert.Equal("Нет данных", result.ResultTestCounts);
-                Assert.Equal("Очистка завершена · удалено: 0", result.ResultCleanup);
+                Assert.Equal("", result.ResultTestCounts);
+                Assert.Equal("", result.ResultCleanup);
                 Assert.Equal(runRoot, result.GetArtifactFolder(Assert.Single(result.ResultArtifacts)));
                 File.Delete(Path.Combine(runRoot, "artifact.json"));
                 Assert.Null(result.GetArtifactFolder(Assert.Single(result.ResultArtifacts)));
