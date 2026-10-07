@@ -55,6 +55,7 @@ public sealed class ComponentBuildOperationTests
             Assert.True(model.CanBuild);
             var succeeded = await model.BuildAsync(CancellationToken.None);
             Assert.True((scenario == "success") == succeeded, model.Error);
+            Assert.Empty(model.PreparedContexts); Assert.False(model.HasPreparedContexts);
             if (!succeeded)
             {
                 Assert.False(model.ImageReady); Assert.False(model.EnvironmentApplied);
@@ -138,6 +139,8 @@ public sealed class ComponentBuildOperationTests
     [InlineData("layout")]
     [InlineData("promotion-inspect")]
     [InlineData("external-target")]
+    [InlineData("digest-present")]
+    [InlineData("digest-missing")]
     public async Task ComponentsBuildUsesOwnedCandidateAndPreservesWorkingTargetOnFailure(string scenario)
     {
         var root = Directory.CreateTempSubdirectory("v8-ci-component-operation-").FullName;
@@ -145,22 +148,26 @@ public sealed class ComponentBuildOperationTests
         {
             var seed = Path.Combine(root, "1Cv8.1CD"); await File.WriteAllTextAsync(seed, "source unchanged");
             var state = Path.Combine(root, "docker.json"); var calls = Path.Combine(root, "calls.jsonl");
+            var platformReference = scenario.StartsWith("digest-") ? "platform@sha256:" + new string('f', 64) : "platform:fixture";
+            var platform = Image(platformReference, Id('a'), "onec.version", "8.3.27.1859");
             var fixture = new JsonObject { ["components"] = true, ["context"] = "fixture-context", ["endpoint"] = Endpoint,
                 ["targetReference"] = "fixture-ci:target", ["candidateId"] = Id('d'), ["scenario"] = scenario,
-                ["images"] = new JsonArray(Image("platform:fixture", Id('a'), "onec.version", "8.3.27.1859"), Image("edt:fixture", Id('b'), "edt.version", "2026.1.2"), Image("fixture-ci:target", Id('c'))) };
+                ["images"] = new JsonArray(platform, Image("edt:fixture", Id('b'), "edt.version", "2026.1.2"), Image("fixture-ci:target", Id('c'))) };
+            if (scenario == "digest-missing") { fixture["images"]!.AsArray().Remove(platform); fixture["pullImages"] = new JsonArray(platform); }
             await File.WriteAllTextAsync(state, fixture.ToJsonString());
             var owner = new OperationSnapshot(Guid.NewGuid(), ProjectCatalog.Resolve(root), OperationKind.Plan, Fixture, [], root, new Dictionary<string, string>(), [], []);
             using var registry = new OperationRegistry(Path.Combine(root, "operations"));
             using var operation = new ComponentBuildOperation(Fixture, registry,
                 new Dictionary<string, string> { ["V8CI_TEST_DOCKER_STATE"] = state, ["V8CI_TEST_DOCKER_CALLS"] = calls }, storageRoot: root);
             var result = await operation.BuildAsync(owner, new DockerBuildSettings { Method = "components", Context = "fixture-context",
-                ComponentPlatformImage = "platform:fixture", ComponentEdtImage = "edt:fixture", OnecVersion = "8.3.27.1859", EdtVersion = "2026.1.2",
+                ComponentPlatformImage = platformReference, ComponentEdtImage = "edt:fixture", OnecVersion = "8.3.27.1859", EdtVersion = "2026.1.2",
                 Repository = "fixture-ci", Tag = "target", SeedPath = seed, SeedMode = "file" }, CancellationToken.None);
-            Assert.True((scenario == "success") == result.Succeeded, operation.Error + " | " + operation.Status);
+            var expectedSuccess = scenario == "success" || scenario.StartsWith("digest-");
+            Assert.True(expectedSuccess == result.Succeeded, operation.Error + " | " + operation.Status);
             Assert.Equal("source unchanged", await File.ReadAllTextAsync(seed));
             var images = JsonNode.Parse(await File.ReadAllTextAsync(state))!["images"]!.AsArray();
             var target = images.Single(image => image!["reference"]!.GetValue<string>() == "fixture-ci:target")!;
-            Assert.Equal(scenario == "success" ? Id('d') : scenario == "external-target" ? Id('e') : Id('c'), target["id"]!.GetValue<string>());
+            Assert.Equal(expectedSuccess ? Id('d') : scenario == "external-target" ? Id('e') : Id('c'), target["id"]!.GetValue<string>());
             Assert.Empty(registry.Active); Assert.False(Directory.Exists(operation.WorkspaceDirectory));
             var invocations = (await File.ReadAllLinesAsync(calls)).Select(line => JsonNode.Parse(line)!["args"]!.AsArray().Select(value => value!.GetValue<string>()).ToArray()).ToArray();
             Assert.DoesNotContain(invocations, args => args.Contains("push") || args.Contains("prune") || args.Contains("pwsh") || args.Contains("bash.exe"));
@@ -171,8 +178,9 @@ public sealed class ComponentBuildOperationTests
                 var build = Assert.Single(invocations, args => args.Contains("build"));
                 Assert.NotEqual("fixture-ci:target", build[Array.IndexOf(build, "--tag") + 1]); Assert.DoesNotContain("--pull", build);
             }
-            if (scenario == "success") Assert.Equal("fixture-ci:target", result.Image!.Reference);
+            if (expectedSuccess) Assert.Equal("fixture-ci:target", result.Image!.Reference);
             else Assert.NotNull(operation.Error);
+            if (scenario.StartsWith("digest-")) Assert.Equal(scenario == "digest-missing", invocations.Any(args => args.Contains("pull")));
         }
         finally { Directory.Delete(root, true); }
     }

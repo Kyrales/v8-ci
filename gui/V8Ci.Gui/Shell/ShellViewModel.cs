@@ -348,8 +348,17 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
     public bool IsDockerOperationSelected => Operations.Records.Any(record => record.Id == SelectedOperationId &&
         record.Project.Id == SelectedProject?.Id && record.Kind is OperationKind.DockerBuild or OperationKind.DockerPull);
     public bool IsRecoveredDockerSelected => IsDockerOperationSelected && DockerSettings?.ActiveOperationId != SelectedOperationId;
-    public string RecoveredDockerMessage => !IsRecoveredDockerSelected ? "" :
-        $"Операция Docker {SelectedOperationId}: {Operations.Records.First(record => record.Id == SelectedOperationId).State}.\nОперация запущена другим экземпляром приложения. Журнал и отмена здесь недоступны. Проверьте состояние в Docker Desktop.";
+    public string RecoveredDockerMessage
+    {
+        get
+        {
+            if (!IsRecoveredDockerSelected) return "";
+            var record = Operations.Records.First(record => record.Id == SelectedOperationId);
+            var message = $"Операция Docker {record.Id}. Журнал и отмена этого процесса недоступны. Проверьте состояние в Docker Desktop.";
+            if (record.ComponentBuild is not { } checkpoint) return message;
+            return message + $"\nContext: {record.DockerContext}\nИтоговый тег: {checkpoint.TargetReference}\nКандидат: {checkpoint.CandidateReference}\nВременные файлы: {checkpoint.WorkspaceDirectory}\nОбраз автоматически не применяется. После проверки отвяжите неизвестную операцию в списке сборок; копии можно удалить в разделе Docker.";
+        }
+    }
     public async Task SelectBuildAsync(BuildCardViewModel build, CancellationToken ct)
     {
         if (!await SelectProjectAsync(build.Project, ct)) return;

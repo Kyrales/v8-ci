@@ -36,6 +36,21 @@ public sealed partial class DockerViewModel
     private readonly System.Collections.ObjectModel.ObservableCollection<string> preparedContexts = [];
     private System.Collections.ObjectModel.ReadOnlyObservableCollection<string>? preparedContextsView;
     public System.Collections.ObjectModel.ReadOnlyObservableCollection<string> PreparedContexts => preparedContextsView ??= new(preparedContexts);
+    public bool HasPreparedContexts => preparedContexts.Count != 0;
+    private void DiscoverComponentContexts()
+    {
+        foreach (var missing in preparedContexts.Where(path => !Directory.Exists(path)).ToArray()) preparedContexts.Remove(missing);
+        if (preparedContextPath is not null && !preparedContexts.Contains(preparedContextPath))
+        { preparedContextPath = null; Changed(nameof(PreparedContextPath)); }
+        foreach (var record in registry.Records.Where(record => record.Project.Id == documents.Project.Id && record.ComponentBuild is not null).OrderBy(record => record.CreatedAt))
+        {
+            var path = record.ComponentBuild!.WorkspaceDirectory;
+            if (Directory.Exists(path) && !preparedContexts.Contains(path)) preparedContexts.Add(path);
+        }
+        if (preparedContextPath is null && preparedContexts.Count != 0)
+        { preparedContextPath = preparedContexts.Last(); Changed(nameof(PreparedContextPath)); }
+        Changed(nameof(HasPreparedContexts));
+    }
     private string? preparedContextPath;
     public string? PreparedContextPath
     {

@@ -92,6 +92,7 @@ public sealed partial class DockerViewModel : INotifyPropertyChanged, IDisposabl
     private void LoadSettings()
     {
         buildEnvironment=null;
+        DiscoverComponentContexts();
         ResetScriptReview();
         Build = new DockerBuildForm(settings, () => InputsEditable, SafeReference, BuildSettingsChanged); Changed(nameof(Build));
         try { context = settings.Context; reference = settings.Reference; variable = settings.Variable; applyAfterPull = settings.ApplyAfterPull; RefreshProfiles(settings.Profile); Error = null; }
@@ -228,7 +229,7 @@ public sealed partial class DockerViewModel : INotifyPropertyChanged, IDisposabl
     public async Task CancelAsync() { checking?.Cancel(); if (componentOperation is not null) await componentOperation.CancelAsync(); if (operation is not null) await operation.CancelAsync(); }
     public async Task WaitForIdleAsync() { while (busy) await Task.Delay(25); if (componentOperation is not null) await componentOperation.WaitForIdleAsync(); if (operation is not null) await operation.WaitForIdleAsync(); }
     private void StateChanged()
-    { RefreshTarget(); foreach (var name in new[] { nameof(CanOpenPreparedContext), nameof(CanClearPreparedContext), nameof(CanBuild), nameof(CanGenerate), nameof(IsBusy), nameof(ActiveOperationId), nameof(InputsEditable), nameof(CanPull), nameof(CanApply), nameof(CanCancel), nameof(Status), nameof(Error), nameof(ImageReady), nameof(EnvironmentApplied), nameof(CurrentReference) }) Changed(name); }
+    { DiscoverComponentContexts(); RefreshTarget(); foreach (var name in new[] { nameof(CanOpenPreparedContext), nameof(CanClearPreparedContext), nameof(CanBuild), nameof(CanGenerate), nameof(IsBusy), nameof(ActiveOperationId), nameof(InputsEditable), nameof(CanPull), nameof(CanApply), nameof(CanCancel), nameof(Status), nameof(Error), nameof(ImageReady), nameof(EnvironmentApplied), nameof(CurrentReference) }) Changed(name); }
     public void Dispose() { documents.Changed -= DocumentsChanged; registry.Changed -= StateChanged; if (componentOperation is not null) { componentOperation.Changed -= ComponentOperationChanged; componentOperation.Output -= Append; componentOperation.Dispose(); } if (operation is not null) { operation.Changed -= StateChanged; operation.Output -= Append; operation.Dispose(); } }
     public event PropertyChangedEventHandler? PropertyChanged;
     private void Changed([CallerMemberName] string? name = null) => PropertyChanged?.Invoke(this, new(name));

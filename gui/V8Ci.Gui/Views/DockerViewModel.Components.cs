@@ -23,7 +23,7 @@ public sealed partial class DockerViewModel
         Log.Clear();
         var result = await componentOperation.BuildAsync(owner, build, ct);
         if (componentOperation.WorkspaceDirectory is { } path && Directory.Exists(path))
-        { preparedContexts.Add(path); preparedContextPath = path; Changed(nameof(PreparedContextPath)); }
+        { if (!preparedContexts.Contains(path)) preparedContexts.Add(path); preparedContextPath = path; Changed(nameof(PreparedContextPath)); }
         Status = componentOperation.Status; Error = componentOperation.Error;
         if (!result.Succeeded || result.Image is null) return false;
         selectedImage = result.Image; reference = result.Image.Reference; ImageReady = true;

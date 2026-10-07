@@ -77,6 +77,10 @@
   <TextBlock Text="{Binding BuildReference}" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,0,0,14"/>
   <Button Content="Создать / обновить файлы сборки" Click="Generate" IsEnabled="{Binding CanGenerate}" HorizontalAlignment="Left" Margin="0,0,0,14"><Button.Style><Style TargetType="Button" BasedOn="{StaticResource {x:Type Button}}"><Setter Property="Visibility" Value="Collapsed"/><Style.Triggers><DataTrigger Binding="{Binding IsGeneratedMode}" Value="True"><Setter Property="Visibility" Value="Visible"/></DataTrigger></Style.Triggers></Style></Button.Style></Button>
   <views:DockerOperationView/>
+  <Expander Header="Временные файлы сборки" Margin="0,10,0,0" ToolTip="При неизвестном состоянии копии сохраняются. Удаление доступно после проверки Docker и отвязки операции в списке сборок.">
+   <Expander.Style><Style TargetType="Expander" BasedOn="{StaticResource {x:Type Expander}}"><Setter Property="Visibility" Value="Collapsed"/><Style.Triggers><MultiDataTrigger><MultiDataTrigger.Conditions><Condition Binding="{Binding IsComponentsMode}" Value="True"/><Condition Binding="{Binding HasPreparedContexts}" Value="True"/></MultiDataTrigger.Conditions><Setter Property="Visibility" Value="Visible"/></MultiDataTrigger></Style.Triggers></Style></Expander.Style>
+   <StackPanel Margin="0,6,0,0"><ComboBox ItemsSource="{Binding PreparedContexts}" SelectedItem="{Binding PreparedContextPath}" AutomationProperties.Name="Временный каталог компонентной сборки" ToolTip="{Binding PreparedContextPath}"/><WrapPanel Margin="0,6,0,0"><Button Content="Открыть каталог" Click="OpenContext" IsEnabled="{Binding CanOpenPreparedContext}" Margin="0,0,6,0"/><Button Content="Удалить копии" Click="ClearContext" IsEnabled="{Binding CanClearPreparedContext}"/></WrapPanel></StackPanel>
+  </Expander>
   <Expander Header="Dockerfile" Foreground="{DynamicResource TextBrush}" Margin="0,14,0,14"><TextBox Text="{Binding DockerfilePreview, Mode=OneWay}" IsReadOnly="True" FontFamily="Consolas" Height="220" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto"/></Expander>
  </StackPanel>
 </UserControl>
