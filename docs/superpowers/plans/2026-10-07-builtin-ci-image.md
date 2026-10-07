@@ -94,13 +94,13 @@
 
 **Interfaces:** `ComponentImageRecipe.PrepareAsync(OperationSnapshot owner, DockerBuildSettings settings, CancellationToken ct)` возвращает prepared context, source hashes, build arguments и owned-directory disposal; DockerBuildRequest и DockerOperation.BuildAsync остаются точкой запуска.
 
-- [ ] Тесты `ComponentsRecipeMatchesRuntimeContract`, `ComponentsBuildUsesSelectedContext`, `CancelledBuildKeepsImageReference`, `SameTagRequiresSuccessfulBuildAndInspect`, `InputsCannotChangeAfterSnapshot`, `ComponentVersionOrLayoutMismatchStopsBeforeSeed`, `CompletedContextRemovedButUnknownRetained`, `TargetTagReservedThroughPromotion`, `PromotionInspectFailureRollsBackOnlyOwnTag`, `CrashAfterPromotionKeepsReservation`. Проверить отсутствие onec-images/pwsh/bash.exe в host invocation, отсутствие секретов и лишних seed-файлов, uid/gid 999 и mode0600.
-- [ ] Запустить фильтр `DockerComponentTests`, подтвердить FAIL.
-- [ ] Встроить многостадийный Dockerfile: platform/EDT из подтверждённых immutable ref/operation aliases, Linux runner из HTTPS репозитория и revision, runtime пакеты/entrypoint эталона (включая EXCP/CONN технологический журнал в /v8-ci-run), seed tar с явными правами через System.Formats.Tar. Ref и версии подставлять только после валидации непосредственно в Dockerfile; BuildArguments использовать лишь существующие разрешённые ключи runner/metadata. Добавить тест FreezeFilesAsync с реальным components request. Очистить лишние platform docs/ExtDst как эталон, не копировать дистрибутивы в слои. Обновление компонентов только при явном флаге PullBase до фиксации aliases/digests.
-- [ ] Подключить в BuildAsync существующий контроль dirty/conflicts, журнал, отмену и inspect. Candidate tag, component identity checks, runtime smoke, затем promotion/inspect и только затем ImageApplication. Фиксировать project/profile/context/image ID; никакого автоматического CI запуска. Диагностика нового способа сообщает конкретный этап/ошибку без общей подсказки про дистрибутивы. Для nonzero/отмены/неизвестного daemon outcome promotion запрещён.
-- [ ] Выполнить фильтр PASS, проверить ошибки недоступного component ref и отсутствие обновления CI_IMAGE при них. Preflight inspect/pull, version labels и runtime/layout проверки обеих компонентных баз выполняются до долгой DumpIB; неизвестные/несовпадающие версии показываются как ошибка, не угадываются.
-- [ ] Проверить `ActiveCiBlocksTargetRebuildWithoutOverride` и `ExternalTargetChangeStopsPromotion`: блокировки не обходятся; внешний target не перезаписывается при несовпадении pre-promotion inspect.
-- [ ] Commit `feat(gui): build CI images without external scripts`.
+- [x] Тесты `ComponentsRecipeMatchesRuntimeContract`, `ComponentsBuildUsesSelectedContext`, `CancelledBuildKeepsImageReference`, `SameTagRequiresSuccessfulBuildAndInspect`, `InputsCannotChangeAfterSnapshot`, `ComponentVersionOrLayoutMismatchStopsBeforeSeed`, `CompletedContextRemovedButUnknownRetained`, `TargetTagReservedThroughPromotion`, `PromotionInspectFailureRollsBackOnlyOwnTag`, `CrashAfterPromotionKeepsReservation`. Проверить отсутствие onec-images/pwsh/bash.exe в host invocation, отсутствие секретов и лишних seed-файлов, uid/gid 999 и mode0600.
+- [x] Запустить фильтр `DockerComponentTests`, подтвердить FAIL.
+- [x] Встроить многостадийный Dockerfile: platform/EDT из подтверждённых immutable ref/operation aliases, Linux runner из HTTPS репозитория и revision, runtime пакеты/entrypoint эталона (включая EXCP/CONN технологический журнал в /v8-ci-run), seed tar с явными правами через System.Formats.Tar. Ref и версии подставлять только после валидации непосредственно в Dockerfile; BuildArguments использовать лишь существующие разрешённые ключи runner/metadata. Добавить тест FreezeFilesAsync с реальным components request. Очистить лишние platform docs/ExtDst как эталон, не копировать дистрибутивы в слои. Обновление компонентов только при явном флаге PullBase до фиксации aliases/digests.
+- [x] Подключить в BuildAsync существующий контроль dirty/conflicts, журнал, отмену и inspect. Candidate tag, component identity checks, runtime smoke, затем promotion/inspect и только затем ImageApplication. Фиксировать project/profile/context/image ID; никакого автоматического CI запуска. Диагностика нового способа сообщает конкретный этап/ошибку без общей подсказки про дистрибутивы. Для nonzero/отмены/неизвестного daemon outcome promotion запрещён.
+- [x] Выполнить фильтр PASS, проверить ошибки недоступного component ref и отсутствие обновления CI_IMAGE при них. Preflight inspect/pull, version labels и runtime/layout проверки обеих компонентных баз выполняются до долгой DumpIB; неизвестные/несовпадающие версии показываются как ошибка, не угадываются.
+- [x] Проверить `ActiveCiBlocksTargetRebuildWithoutOverride` и `ExternalTargetChangeStopsPromotion`: блокировки не обходятся; внешний target не перезаписывается при несовпадении pre-promotion inspect.
+- [x] Commit `feat(gui): build CI images without external scripts`.
 
 ### Task 4: Импорт существующего проекта
 
@@ -113,19 +113,40 @@
 
 ### Task 5: Интеграционная приёмка и документация
 
-- [ ] Полный `dotnet test gui/V8Ci.Gui.Tests/V8Ci.Gui.Tests.csproj --filter 'Category!=Workstation'`; все подходящие тесты PASS, старые способы не регрессируют.
-- [ ] Собрать отдельный candidate через tools/publish-gui.ps1; Packaging тесты с V8CI_GUI_PUBLISH_DIR=candidate. Стандартный exe пока не заменять.
-- [ ] Проверить текущие процессы/активные CI; реальную сборку выполнять отдельным acceptance тегом, не менять рабочий CI_IMAGE. Если активные операции используют исходную базу, ждать их завершения и продолжать независимые проверки.
-- [ ] Реальная приёмка OTUS: Windows DumpIB из build/ib_extend, Docker component build, inspect payload/версий/entrypoint; затем две реальные штатные CI pipeline для file и server на отдельных конфигурациях/результатах. Проверить тестовые отчёты, Xvfb, conf.cfg/logcfg.xml и tech-log на хосте. Не запускать конкурирующее выполнение на общей серверной базе; использовать изоляцию штатного CLI.
-- [ ] Измерить длительность и размер/слои нового образа, сравнить с эталонным ~10GB; объяснить любое увеличение первичными слоями, не объявлять успех при неподтверждённой эквивалентности.
-- [ ] Документировать настройки, путь рецепта/контекста, импорт, кеш, ограничения, ссылки на тесты/логи и SHA в docs; обновить GUI описание.
-- [ ] Итоговое независимое ревью Sol high, проверить каждое замечание, исправить и повторить затронутые проверки.
-- [ ] Commit `docs(gui): document builtin CI image build and acceptance`.
+- [x] Полный `dotnet test gui/V8Ci.Gui.Tests/V8Ci.Gui.Tests.csproj --filter 'Category!=Workstation'`; все подходящие тесты PASS, старые способы не регрессируют.
+- [x] Собрать отдельный candidate через tools/publish-gui.ps1; Packaging тесты с V8CI_GUI_PUBLISH_DIR=candidate. Стандартный exe пока не заменять.
+- [x] Проверить текущие процессы/активные CI; реальную сборку выполнять отдельным acceptance тегом, не менять рабочий CI_IMAGE. Если активные операции используют исходную базу, ждать их завершения и продолжать независимые проверки.
+- [x] Реальная приёмка OTUS: Windows DumpIB из build/ib_extend, Docker component build, inspect payload/версий/entrypoint; затем две реальные штатные CI pipeline для file и server на отдельных конфигурациях/результатах. Проверить тестовые отчёты, Xvfb, conf.cfg/logcfg.xml и tech-log на хосте. Не запускать конкурирующее выполнение на общей серверной базе; использовать изоляцию штатного CLI.
+- [x] Измерить длительность и размер/слои нового образа, сравнить с эталонным ~10GB; объяснить любое увеличение первичными слоями, не объявлять успех при неподтверждённой эквивалентности.
+- [x] Документировать настройки, путь рецепта/контекста, импорт, кеш, ограничения, ссылки на тесты/логи и SHA в docs; обновить GUI описание.
+- [x] Итоговое независимое ревью Sol high, проверить каждое замечание, исправить и повторить затронутые проверки.
+- [x] Commit `docs(gui): document builtin CI image build and acceptance`.
 
 ## Review tracking
+
+### Соответствие реализации плану
+
+Task 3 реализован коммитами `6120b06`–`6d28d65`, `f957cdf`, с исправлениями
+`146d525` и `5899462`. RED/GREEN этапы сохранены в локальном журнале выполнения.
+Контракт рецепта и FreezeFilesAsync проверяет `DockerComponentTests`;
+выбранный context, отмену, версии/layout до seed, promotion и внешнюю смену
+target — `ComponentBuildOperationTests`; удержание lease и crash —
+`DockerComponentLifecycleTests`; перезапуск и ручное восстановление —
+`DockerComponentRecoveryTests` и `ComponentBuildRecoveryTests`.
+Контроль изменившихся документов также покрывает `DockerRecipeTests`.
+
+Внутренние интерфейсы уточнены при реализации: `PrepareContextAsync` принимает
+уже подготовленный seed, а `ComponentBuildOperation` владеет всей последовательностью
+и блокировкой. Это позволяет проверить компоненты до долгой выгрузки базы.
+Для всех компонентных ссылок используются уникальные aliases на проверенные
+image ID, включая ссылки с digest: локальный digest сначала разрешается в ID,
+alias проверяется до и после build, build выполняется без `--pull`. Такой способ
+сохраняет фиксацию содержимого и исключает неявное обращение к registry на этапе FROM.
+Имена отдельных тестов объединены в параметризованные сценарии без сокращения
+проверяемого поведения. Повторная сборка с прежним ID из кеша проверена отдельно.
 
 - [x] Sol high: план раунд 1, два независимых ревьюера. Приняты замечания: Designer process cancel, candidate/promote вместо прямой смены tag, pin компонентных ID, legacy env parser/база путей/tag mapping, seed limit16GiB, точная семантика no-cache, пустые defaults, folder picker, cleanup/recovery, runtime CI обеих seed modes. Дубликаты объединены, отклонённых замечаний нет.
 - [x] Sol high: план раунд 2, два независимых ревьюера. Приняты: исправить имя import parser в интерфейсе, registry/recovery Designer, private ACL context, lease target/candidate до promotion, rollback/recovery при tag-success/inspect-failure, временные aliases cleanup, допустимый cache-same-ID. Уточнение B: преждевременное удаление при recovery не доказано, принимается как требование restart теста, не как существующий дефект. Отклонённых замечаний нет.
 - [x] Claude opus-5 medium: план раунд 1/1. Приняты все 4: build args whitelist (refs в валидированный Dockerfile), точная схема отдельных component versions, запрет обхода активной CI блокировки, pre-promotion сравнение target. Отклонённых нет.
 - [x] Self-review: требования покрыты задачами; согласованы поля, Snapshot, parser и lifecycle. Реализация разрешена прямым указанием пользователя после ревью; дополнительный approval handoff не нужен.
-- [ ] Sol: результат реализации, независимое ревью и необходимые исправления.
+- [x] Sol: результат реализации, независимое ревью и необходимые исправления. Два независимых заключения на 3732cb9: новых блокирующих замечаний нет; прежние замечания исправлены и проверены.
