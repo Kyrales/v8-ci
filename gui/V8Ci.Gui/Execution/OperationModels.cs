@@ -6,6 +6,9 @@ namespace V8Ci.Gui.Execution;
 
 public enum OperationKind { Validate, Plan, Run, Continue, Cleanup, Clean, DockerPull, DockerBuild, SeedPreparation }
 public enum OperationState { Prepared, Starting, Running, Cancelling, Succeeded, Failed, Unknown, Interrupted, Detached }
+public enum ComponentBuildPhase { Preparing, Building, Checking, Promoting, Promoted, RollingBack, Finished }
+public sealed record ComponentBuildCheckpoint(string WorkspaceDirectory, string CandidateReference, string TargetReference,
+    string? OldTargetId, string? CandidateId, ComponentBuildPhase Phase, IReadOnlyList<string> ComponentAliases);
 
 public sealed record OperationSnapshot
 {
@@ -63,4 +66,5 @@ public sealed record OperationRecord(Guid Id, ProjectIdentity Project, Operation
     public string? ConfigurationPath { get; init; }
     public string? DockerImageId { get; init; }
     public string? DockerImageReference { get; init; }
+    public ComponentBuildCheckpoint? ComponentBuild { get; init; }
 }

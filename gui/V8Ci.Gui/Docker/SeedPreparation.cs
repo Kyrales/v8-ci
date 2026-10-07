@@ -89,7 +89,9 @@ public sealed class SeedPreparation(OperationRegistry registry, Action<CliOutput
         try
         {
             if (reservationId is null) await registry.ReserveAsync(snapshot, deadline.Token);
-            child = await new CliClient().StartAsync(snapshot, deadline.Token); registry.AttachProcess(id, child.Identity);
+            child = await new CliClient().StartAsync(snapshot, deadline.Token);
+            if (reservationId is null) registry.AttachProcess(id, child.Identity);
+            else registry.AttachComponentProcess(id, snapshot, child.Identity);
             output?.Invoke(new(CliOutputStream.StandardOutput, "Выгрузка исходной базы в .dt"));
             await foreach (var line in child.Output.ReadAllAsync(deadline.Token)) output?.Invoke(line);
             exit = await child.Completion.WaitAsync(deadline.Token); finished = true;
