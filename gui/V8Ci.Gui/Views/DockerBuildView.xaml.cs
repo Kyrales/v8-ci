@@ -7,6 +7,8 @@ namespace V8Ci.Gui.Views;
 public partial class DockerBuildView : UserControl
 {
     public DockerBuildView() => InitializeComponent();
+    private void OpenRun(object sender, RoutedEventArgs args)
+    { if (Window.GetWindow(this)?.DataContext is V8Ci.Gui.Shell.ShellViewModel shell) shell.SelectedSection = 0; }
     private async void Generate(object sender, RoutedEventArgs args) { if (DataContext is DockerViewModel model) await model.GenerateAsync(CancellationToken.None); }
     private async void LoadRecipe(object sender, RoutedEventArgs args) { if (DataContext is DockerViewModel model) await model.LoadExistingRecipeAsync(CancellationToken.None); }
     private async void ClearContext(object sender, RoutedEventArgs args) { if (DataContext is DockerViewModel model) await model.ClearPreparedContextAsync(CancellationToken.None); }
