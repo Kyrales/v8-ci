@@ -783,7 +783,18 @@ fn public_pipeline_publishes_va_allure_and_removes_private_output() {
     );
     let evidence = fs::read_to_string(run.join("results/evidence/allure-dry-run.json"))
         .expect("Allure dry-run evidence");
-    assert!(evidence.contains("junit.xml"), "JUnit input is absent");
+    let evidence_json: serde_json::Value = serde_json::from_str(&evidence).expect("dry-run JSON");
+    assert!(
+        evidence_json["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|file| {
+                file.as_str()
+                    .is_some_and(|name| name.starts_with("junit-") && name.ends_with(".xml"))
+            }),
+        "JUnit input is absent"
+    );
     assert!(evidence.contains("va-result.json"), "VA input is absent");
     assert!(!run.join("steps/v8-test-va/attempt-1/private").exists());
 }
