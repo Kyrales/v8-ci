@@ -58,6 +58,7 @@ public sealed class CliInvocation
     private bool cancelSent;
     private readonly bool readOnlyProbe;
     private readonly bool dockerOperation;
+    private readonly bool seedOperation;
     private readonly bool cancelProcessTree;
     public bool DockerOutcomeUncertain => dockerOperation && cancelSent;
     public CliProcessIdentity Identity { get; }
@@ -77,8 +78,9 @@ public sealed class CliInvocation
             snapshot.Arguments.Count >= 6 && snapshot.Arguments[0] == "--config" &&
             snapshot.Arguments[2] == "--policy" && snapshot.Arguments[4] == "plan");
         dockerOperation = snapshot.Kind is OperationKind.DockerPull or OperationKind.DockerBuild;
-        cancelProcessTree = snapshot.CancelProcessTree;
-        CanCancel = dockerOperation || snapshot.Kind is OperationKind.Validate or OperationKind.Run or OperationKind.Continue or OperationKind.Cleanup;
+        seedOperation = snapshot.Kind == OperationKind.SeedPreparation;
+        cancelProcessTree = seedOperation || snapshot.CancelProcessTree;
+        CanCancel = dockerOperation || seedOperation || snapshot.Kind is OperationKind.Validate or OperationKind.Run or OperationKind.Continue or OperationKind.Cleanup;
         redactions = snapshot.SensitiveValues.SelectMany(value => value.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
             .Distinct(StringComparer.Ordinal).OrderByDescending(value => value.Length).ToArray();
         Completion = FinishAsync();
@@ -106,11 +108,11 @@ public sealed class CliInvocation
         try
         {
             if (cancelSent || Completion.IsCompleted) return;
-            if (dockerOperation)
+            if (dockerOperation || seedOperation)
             {
                 try { process.Kill(entireProcessTree: cancelProcessTree); cancelSent = true; }
                 catch (Exception error) when (error is Win32Exception or InvalidOperationException or ObjectDisposedException)
-                { if (!Completion.IsCompleted) throw new IOException("Не удалось остановить клиент Docker. Результат операции daemon нужно проверить отдельно."); }
+                { if (!Completion.IsCompleted) throw new IOException(seedOperation ? "Не удалось остановить процесс выгрузки базы. Дождитесь его завершения." : "Не удалось остановить клиент Docker. Результат операции daemon нужно проверить отдельно."); }
                 return;
             }
             try

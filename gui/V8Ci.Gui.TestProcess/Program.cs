@@ -5,6 +5,20 @@ using System.IO;
 
 Console.OutputEncoding = new UTF8Encoding(false);
 Console.InputEncoding = new UTF8Encoding(false);
+if (args.Contains("DESIGNER") && args.Contains("/DumpIB"))
+{
+    string Value(string name) => args[Array.IndexOf(args, name) + 1];
+    var source = Path.Combine(Value("/F"), "1Cv8.1CD");
+    var mode = await File.ReadAllTextAsync(source);
+    var secret = args.Contains("/P") ? Value("/P") : "";
+    Console.WriteLine("designer-ready"); Console.Error.WriteLine("password=" + secret);
+    await File.WriteAllTextAsync(Value("/Out"), "Designer log password=" + secret);
+    await File.WriteAllTextAsync(source, "modified by designer fixture");
+    if (mode == "wait") await Task.Delay(TimeSpan.FromMinutes(1));
+    if (mode == "fail") return 9;
+    await File.WriteAllTextAsync(Value("/DumpIB"), mode == "empty" ? "" : "fixture-dt");
+    return 0;
+}
 static void Event(string name, object? payload = null) => Console.WriteLine(JsonSerializer.Serialize(new { protocol = 1, @event = name, payload }));
 if (args.Contains("clean") && Environment.GetEnvironmentVariable("V8CI_TEST_CLEAN_ERROR") is { } cleanError)
 { Console.Error.WriteLine(cleanError); return 2; }
