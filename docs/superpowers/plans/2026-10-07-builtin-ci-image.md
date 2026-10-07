@@ -29,6 +29,8 @@
 
 Перед сборкой компоненты inspect/pull выполняются в выбранном context. RepoDigest используется для FROM, если доступен; для local-only создаётся уникальный operation alias на подтверждённый image ID, build без --pull. Перед и после build alias проверяется; при несовпадении результат не применяется. Сборка всегда идёт под уникальным candidate tag. Только после успешного iid/inspect и runtime smoke candidate продвигается в заданный итоговый tag через docker image tag и повторный inspect. Отмена docker.exe не доказывает остановку daemon: при неопределённом исходе candidate сохраняется для диагностики, target tag и CI_IMAGE не меняются.
 
+Одна регистрация операции резервирует candidate и итоговый target resource key до окончания smoke/promotion/inspect; не освобождать lease сразу после build. До promotion сохраняется прежний target image ID в несекретной recovery записи. Если tag уже выполнен, но inspect/отмена не подтвердили исход, CI_IMAGE не применяется; восстановить прежний target только если он всё ещё указывает на собственный candidate ID. При отсутствии старого target удалить только собственный alias. При невозможности доказать состояние — «результат продвижения неизвестен», удержать reservation и показать восстановление/проверку вместо ложной гарантии неизменённого target. Recovery тест проверяет crash между tag и inspect.
+
 Максимальный payload — 16 GiB, как в DockerBuildRequest. Preflight проверяет размер исходного файла, после DumpIB — размер результата; слишком большой .dt отклоняется до build. Восстановленная после перезапуска GUI операция не считается успешно завершённой без подтверждённого исхода. Старый рабочий тег защищён до продвижения кандидата; продвижение требует отдельного подтверждения при существующем теге, используемом активным запуском.
 
 Для server из каталога ИБ запускается Windows DESIGNER /DumpIB и проверяется непустой .dt; готовый .dt просто копируется. Для file принимается 1Cv8.1CD или каталог с ним. При занятости/ошибке/отмене база не применяется. Snapshot файлов и изолированный контекст предотвращают изменение входов сборки после подготовки. Пользователь обязан обеспечить доступную для копирования/выгрузки исходную базу; GUI не завершает чужие сеансы.
@@ -41,13 +43,17 @@
 
 Подготовленный контекст с seed удаляется автоматически после доказанного завершения собственных процессов при успехе/ошибке/отмене. При неизвестном daemon outcome сохраняется в закрытом каталоге операции с предупреждением и доступной штатной ручной очисткой после проверки; startup recovery не удаляет контекст активной/неизвестной операции. Копии баз не должны накапливаться незаметно.
 
+Контекст components хранится в LocalApplicationData/v8-ci/docker-operations/<operation UUID> с ACL текущего пользователя и SYSTEM; в репозитории только несекретные настройки/рецепт, без seed. Reparse-point проверки до создания/записи/очистки. Подготовка, build и promotion регистрируются в OperationRegistry; OperationRecovery распознаёт SeedPreparation, сверяет PID+creation time+exe hash и сохраняет lease/context при недоказанном завершении.
+
+После подтверждённого promotion/известной ошибки удалять только созданные этой операцией component aliases/candidate tags при совпадении ID/context, без force/prune; конечный tag не трогать. При unknown сохранять aliases до проверки. Совпадение прежнего и нового image ID при полностью кешированной успешной сборке допустимо: доказательство успеха — exit0, iidfile именно этой операции, совпадение iid с candidate/target и проверенный runtime, а не обязательная смена ID.
+
 ## Review Focus
 
 - Пути с пробелами/кириллицей и пароли со спецсимволами: ArgumentList и редактирование журналов, не shell-конкатенация.
 - Выбранный профиль/проект меняется во время подготовки: результат остаётся связан с исходным snapshot.
 - Каталог исходной базы занят, файл пуст, платформы нужной версии нет: понятная ошибка до Docker build, сохранение CI_IMAGE.
 - Отмена/ошибка на каждом этапе: завершён собственный процесс, не удалены чужие каталоги/контейнеры, не применяется образ.
-- Повторная сборка одного тега и смена Docker context: проверяется новый image ID и context fingerprint, старый образ не выдаётся за успешный новый.
+- Повторная сборка одного тега и смена Docker context: проверяется image ID из iidfile именно этой успешной операции и context fingerprint; совпадение с прежним ID допустимо при кешировании.
 
 ## File Structure
 
@@ -55,6 +61,7 @@
 - Create `Docker/ComponentImageRecipe.cs`: генерация рецепта и snapshot входов; reuse BuildContext/RecipeBuilder validations.
 - Create `Docker/SeedPreparation.cs`: обнаружение Windows-платформы, копирование/выгрузка seed через CliClient.
 - Modify `Execution/OperationModels.cs`, `CliClient.cs`: отдельный тип SeedPreparation с процессной отменой вместо CLI JSON; существующие Run/Continue сохраняют протокольную отмену.
+- Modify `Execution/OperationRegistry.cs`, `OperationRecovery.cs`: lease всех стадий, обе ссылки Docker, recovery Designer и promotion, приватный контекст.
 - Modify `Docker/DockerClient.cs`, `DockerOperation.cs`: операции aliases/promotion и runtime smoke кандидата с ограниченным таймаутом, выбранным context и собственной регистрацией.
 - Create `Assets/Docker/components.Dockerfile.template`: встроенная композиция и сборка runner; entrypoint отдельный встроенный ресурс на основе эталона.
 - Modify `Views/DockerViewModel.Build.cs`, `DockerBuildView.xaml`, `DockerBuildView.xaml.cs`: UI и маршрутизация сборки.
@@ -76,7 +83,7 @@
 
 **Interfaces:** `SeedPreparation.PrepareAsync(OperationSnapshot owner, DockerBuildSettings settings, string ownedDirectory, CancellationToken ct)` возвращает путь payload и проверенные входные hashes; вывод передаётся в существующий поток операции. `FindDesigner(string version, string explicitPath)` возвращает подтверждённый executable либо диагностическую ошибку.
 
-- [ ] Тесты `FileSeedCopiedWithoutSourceChanges`, `ServerSeedUsesDumpIBArgumentList`, `DesignerMissingOrVersionMismatch`, `CancelDumpDoesNotApplyOrDeleteSource`: пути с кириллицей/пробелами, пустой .dt, exit!=0, пароль скрыт, чужой процесс не останавливается.
+- [ ] Тесты `FileSeedCopiedWithoutSourceChanges`, `ServerSeedUsesDumpIBArgumentList`, `DesignerMissingOrVersionMismatch`, `CancelDumpDoesNotApplyOrDeleteSource`, `RestartDuringDumpKeepsProcessLeaseAndPrivateContext`: пути с кириллицей/пробелами, пустой .dt, exit!=0, пароль скрыт, чужой процесс не останавливается.
 - [ ] Запустить фильтр `DockerSeedTests`, подтвердить FAIL.
 - [ ] Реализовать копирование и DumpIB через CliClient/OperationSnapshot с таймаутом 30 минут, отдельным OperationKind.SeedPreparation, Kill только своего Process с entireProcessTree:true при отмене, ожиданием выхода и редактированием stdout/stderr и designer.log. Нельзя писать JSON cancel в stdin Designer. Автопоиск по установленным каталогам 1С и PATH, соответствие запрошенной версии, ручное переопределение. Контекст только внутри собственного каталога операции; payload без файлов лицензий/паролей. Проверить лимит 16 GiB на входе и после выгрузки.
 - [ ] Запустить фильтр, подтвердить PASS.
@@ -86,7 +93,7 @@
 
 **Interfaces:** `ComponentImageRecipe.PrepareAsync(OperationSnapshot owner, DockerBuildSettings settings, CancellationToken ct)` возвращает prepared context, source hashes, build arguments и owned-directory disposal; DockerBuildRequest и DockerOperation.BuildAsync остаются точкой запуска.
 
-- [ ] Тесты `ComponentsRecipeMatchesRuntimeContract`, `ComponentsBuildUsesSelectedContext`, `CancelledBuildKeepsImageReference`, `SameTagRequiresSuccessfulBuildAndInspect`, `InputsCannotChangeAfterSnapshot`, `ComponentVersionOrLayoutMismatchStopsBeforeSeed`, `CompletedContextRemovedButUnknownRetained`. Проверить отсутствие onec-images/pwsh/bash.exe в host invocation, отсутствие секретов и лишних seed-файлов, uid/gid 999 и mode0600.
+- [ ] Тесты `ComponentsRecipeMatchesRuntimeContract`, `ComponentsBuildUsesSelectedContext`, `CancelledBuildKeepsImageReference`, `SameTagRequiresSuccessfulBuildAndInspect`, `InputsCannotChangeAfterSnapshot`, `ComponentVersionOrLayoutMismatchStopsBeforeSeed`, `CompletedContextRemovedButUnknownRetained`, `TargetTagReservedThroughPromotion`, `PromotionInspectFailureRollsBackOnlyOwnTag`, `CrashAfterPromotionKeepsReservation`. Проверить отсутствие onec-images/pwsh/bash.exe в host invocation, отсутствие секретов и лишних seed-файлов, uid/gid 999 и mode0600.
 - [ ] Запустить фильтр `DockerComponentTests`, подтвердить FAIL.
 - [ ] Встроить многостадийный Dockerfile: platform/EDT из подтверждённых immutable ref/operation aliases, Linux runner из HTTPS репозитория и revision, runtime пакеты/entrypoint эталона (включая EXCP/CONN технологический журнал в /v8-ci-run), seed tar с явными правами через System.Formats.Tar. Очистить лишние platform docs/ExtDst как эталон, не копировать дистрибутивы в слои. Обновление компонентов только при явном флаге PullBase до фиксации aliases/digests.
 - [ ] Подключить в BuildAsync существующий контроль dirty/conflicts, журнал, отмену и inspect. Candidate tag, component identity checks, runtime smoke, затем promotion/inspect и только затем ImageApplication. Фиксировать project/profile/context/image ID; никакого автоматического CI запуска. Диагностика нового способа сообщает конкретный этап/ошибку без общей подсказки про дистрибутивы. Для nonzero/отмены/неизвестного daemon outcome promotion запрещён.
@@ -95,7 +102,7 @@
 
 ### Task 4: Импорт существующего проекта
 
-**Interfaces:** `ImportComponentParametersAsync(string envPath, CancellationToken ct)` использует EnvDocument parser и protected build workspace, возвращает список неподдерживаемых ключей и черновики; Save остаётся общей точкой записи.
+**Interfaces:** `ImportComponentParametersAsync(string envPath, CancellationToken ct)` использует новый `LegacyBuildEnvImport` parser и protected build workspace, возвращает список неподдерживаемых ключей и черновики; Save остаётся общей точкой записи.
 
 - [ ] Тесты `ImportOtusParametersAsDraft`, `ImportSecretsNotInDockerJson`, `ImportDoesNotExecuteEnv`, `ImportPreservesCustomTagAndReportsUnknownKeys`, `ImportWindowsBackslashesAndRelativeSeed`; fixture реального env без секретов, точный server tag `8.5.1.1522_2026.1.2_dt`, CI_SUFFIX. Shell expressions не исполняются.
 - [ ] Запустить фильтр, подтвердить FAIL; затем реализовать явную кнопку импорта. `ServerMode1C=true` означает server seed; BASE_IB_PATH разрешается относительно выбранного прежнего рабочего каталога, refs строятся из namespace и версий. NO_CACHE/REBUILD/PUSH/PRUNE имеют явную диагностику соответствия новому способу.
@@ -116,7 +123,7 @@
 ## Review tracking
 
 - [x] Sol high: план раунд 1, два независимых ревьюера. Приняты замечания: Designer process cancel, candidate/promote вместо прямой смены tag, pin компонентных ID, legacy env parser/база путей/tag mapping, seed limit16GiB, точная семантика no-cache, пустые defaults, folder picker, cleanup/recovery, runtime CI обеих seed modes. Дубликаты объединены, отклонённых замечаний нет.
-- [ ] Sol: план раунд 2 (обновлённый документ), проверка и исправление замечаний.
+- [x] Sol high: план раунд 2, два независимых ревьюера. Приняты: исправить имя import parser в интерфейсе, registry/recovery Designer, private ACL context, lease target/candidate до promotion, rollback/recovery при tag-success/inspect-failure, временные aliases cleanup, допустимый cache-same-ID. Уточнение B: преждевременное удаление при recovery не доказано, принимается как требование restart теста, не как существующий дефект. Отклонённых замечаний нет.
 - [ ] Claude opus-5 medium: план раунд 1/1, проверка и исправление замечаний.
 - [ ] Self-review: все требования покрыты задачами, интерфейсы согласованы.
 - [ ] Sol: результат реализации, независимое ревью и необходимые исправления.
