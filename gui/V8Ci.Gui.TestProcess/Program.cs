@@ -97,11 +97,13 @@ if (Environment.GetEnvironmentVariable("V8CI_TEST_DOCKER_STATE") is { } dockerSt
             TLSMaterial = new { docker = tls is null ? Array.Empty<string>() : new[] { "ca.pem" } }, Storage = new { TLSPath = tls ?? "" } } }, new JsonSerializerOptions { WriteIndented = true }));
     }
     else if (args.SequenceEqual(new[] { "context", "ls", "--format", "{{json .}}" })) Console.WriteLine(JsonSerializer.Serialize(new { Name = context }));
-    else if (args.Length == 7 && args[0] == "--context" && args[1] == context && args[2] == "image" && args[3] == "ls")
+    else if (args.Length is 7 or 9 && args[0] == "--context" && args[1] == context && args[2] == "image" && args[3] == "ls")
     {
+        if (state.RootElement.TryGetProperty("imageListExit", out var listExit) && listExit.GetInt32() != 0) return listExit.GetInt32();
         foreach (var image in state.RootElement.GetProperty("images").EnumerateArray())
         {
             var reference = image.GetProperty("reference").GetString()!; var colon = reference.LastIndexOf(':');
+            if (args.Length == 9 && reference != args[8]["reference=".Length..]) continue;
             Console.WriteLine(JsonSerializer.Serialize(new { ID = image.GetProperty("id").GetString(), Repository = reference[..colon], Tag = reference[(colon + 1)..], Size = "10.2GB" }));
         }
     }
