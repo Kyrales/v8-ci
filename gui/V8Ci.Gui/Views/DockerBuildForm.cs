@@ -12,7 +12,7 @@ public sealed class DockerBuildField(string key, string label, string defaultVal
     public string Key => key;
     public string Label => label;
     public string Tooltip => tooltip;
-    public bool IsPath => key.StartsWith("distributions.", StringComparison.Ordinal) || key is "dockerfilePath" or "dockerignorePath" or "contextPath" or "buildEnvPath" or "script.path" or "script.cwd" or "script.executable" or "script.repository";
+    public bool IsPath => key.StartsWith("distributions.", StringComparison.Ordinal) || key is "components.designerPath" or "dockerfilePath" or "dockerignorePath" or "contextPath" or "buildEnvPath" or "script.path" or "script.cwd" or "script.executable" or "script.repository";
     public string Value
     {
         get { JsonNode? node = settings.Read(); foreach (var part in key.Split('.')) node = node?[part]; var value = node?.GetValue<string>() ?? defaultValue; return safeValue(value) == value ? value : "[скрыто]"; }
@@ -23,6 +23,18 @@ public sealed class DockerBuildField(string key, string label, string defaultVal
 public sealed class DockerBuildForm(ImageSettings settings, Func<bool> canEdit, Func<string, string> safeValue, Action changed) : INotifyPropertyChanged
 {
     private DockerBuildField Field(string key, string label, string defaultValue, string tooltip) => new(key, label, defaultValue, tooltip, settings, canEdit, safeValue, changed);
+    private IReadOnlyList<DockerBuildField>? componentFields, componentSeedFields;
+    public IReadOnlyList<DockerBuildField> ComponentFields => componentFields ??=
+    [Field("components.platformImage", "Образ платформы 1С", "", "Полная ссылка на готовый Linux-образ платформы."),
+     Field("components.edtImage", "Образ EDT", "", "Полная ссылка на готовый Linux-образ EDT."),
+     Field("components.onecVersion", "Версия платформы", "", "Должна соответствовать выбранному образу и платформе для выгрузки базы."),
+     Field("components.edtVersion", "Версия EDT", "", "Версия внутри выбранного образа EDT.")];
+    public IReadOnlyList<DockerBuildField> ComponentSeedFields => componentSeedFields ??=
+    [Field("distributions.seed", "Исходная база", "", "Каталог файловой ИБ либо готовый файл 1Cv8.1CD или .dt."),
+     Field("components.designerPath", "Платформа для выгрузки .dt", "", "Путь к Windows 1cv8.exe. Если пусто, платформа нужной версии будет найдена автоматически.")];
+    public IEnumerable<DockerBuildField> ComponentRunnerFields => ScriptFields.Where(item => item.Key is "script.runnerRepository" or "script.runnerRevision");
+    public IEnumerable<DockerBuildField> ComponentIdentity => Identity.Where(item => item.Key != "baseImage");
+    public string SeedMode { get => Versions.Single(item => item.Key == "seed").Value; set { Versions.Single(item => item.Key == "seed").Value = value; PropertyChanged?.Invoke(this, new(nameof(SeedMode))); } }
     private IReadOnlyList<DockerBuildField>? identity, versions, inputs, recipePaths;
     private ObservableCollection<DockerContextInputRow>? customInputs;
     private DockerBuildField? contextPath;
@@ -98,7 +110,11 @@ public sealed class DockerBuildForm(ImageSettings settings, Func<bool> canEdit, 
         string Value(string key) => Identity.Concat(Versions).Concat(Inputs).Single(field => field.Key == key).Value;
         return new() { Method = method, DockerfilePath = RecipePaths[0].Value, DockerignorePath = RecipePaths[1].Value, ContextDirectory = ContextPath.Value,
             ContextInputs = CustomInputs.Select(row => new DockerContextInput(row.Source, row.Target)).ToArray(), Registry = Value("registry"), Repository = Value("repository"), Tag = Value("tag"), BaseImage = Value("baseImage"),
-            OnecVersion = Value("onecVersion"), EdtVersion = Value("edtVersion"), RunnerVersion = Value("runnerVersion"), SeedMode = Value("seed"),
+            OnecVersion = method == "components" ? ComponentFields.Single(field => field.Key == "components.onecVersion").Value : Value("onecVersion"),
+            EdtVersion = method == "components" ? ComponentFields.Single(field => field.Key == "components.edtVersion").Value : Value("edtVersion"), RunnerVersion = Value("runnerVersion"), SeedMode = Value("seed"),
+            ComponentPlatformImage = ComponentFields.Single(field => field.Key == "components.platformImage").Value,
+            ComponentEdtImage = ComponentFields.Single(field => field.Key == "components.edtImage").Value,
+            DesignerPath = ComponentSeedFields.Single(field => field.Key == "components.designerPath").Value,
             Packages = Value("packages").Split(' ', StringSplitOptions.RemoveEmptyEntries), PlatformDistribution = Value("distributions.platform"),
             EdtDistribution = Value("distributions.edt"), RunnerDistribution = Value("distributions.runner"), SeedPath = Value("distributions.seed"),
             Context = context, NoCache = NoCache, RebuildOnecPlatform = RebuildOnecPlatform, RebuildEdt = RebuildEdt, PullBase = PullBase, ApplyAfterBuild = ApplyAfterBuild,
