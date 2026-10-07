@@ -18,6 +18,20 @@ public partial class DockerBuildView : UserControl
         if(editor is null)return;
         new EnvironmentEditor(editor,()=>model.ResolveBeforeOperation(CancellationToken.None)) {Owner=Window.GetWindow(this)}.ShowDialog();
     }
+    private async void ImportComponentParameters(object sender, RoutedEventArgs args)
+    {
+        if (DataContext is not DockerViewModel { InputsEditable: true } model) return;
+        var owner = Window.GetWindow(this);
+        var file = new Microsoft.Win32.OpenFileDialog { Title = "Параметры существующей сборки (.env)", CheckFileExists = true, Filter = "Параметры сборки|*.env;.env|Все файлы|*.*" };
+        if (file.ShowDialog(owner) != true) return;
+        var folder = new Microsoft.Win32.OpenFolderDialog { Title = "Рабочий каталог старой сборки — для относительных путей", InitialDirectory = Path.GetDirectoryName(file.FileName)!, Multiselect = false };
+        if (folder.ShowDialog(owner) != true) return;
+        var draft = await model.ImportComponentParametersAsync(file.FileName, folder.FolderName, CancellationToken.None);
+        if (draft is null) return;
+        var message = "Настройки перенесены в форму. Проверьте их и сохраните.\n\nИсходная база: " + draft.Fields["distributions.seed"];
+        if (draft.Notices.Count != 0) message += "\n\n" + string.Join("\n", draft.Notices);
+        MessageBox.Show(owner, message, "Импорт параметров", MessageBoxButton.OK, MessageBoxImage.Information);
+    }
     private void AddScriptArgument(object sender,RoutedEventArgs args){if(DataContext is DockerViewModel model)model.Build.AddScriptArgument();}
     private void RemoveScriptArgument(object sender,RoutedEventArgs args){if(DataContext is DockerViewModel model && (sender as FrameworkElement)?.DataContext is DockerScriptArgumentRow row)model.Build.RemoveScriptArgument(row);}
     private void AddInputs(object sender, RoutedEventArgs args)

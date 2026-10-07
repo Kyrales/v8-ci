@@ -104,12 +104,12 @@
 
 ### Task 4: Импорт существующего проекта
 
-**Interfaces:** `ImportComponentParametersAsync(string envPath, CancellationToken ct)` использует новый `LegacyBuildEnvImport` parser и protected build workspace, возвращает список неподдерживаемых ключей и черновики; Save остаётся общей точкой записи.
+**Interfaces:** `ImportComponentParametersAsync(string envPath, string workingDirectory, CancellationToken ct)` использует новый `LegacyBuildEnvImport` parser и protected build workspace, возвращает список неподдерживаемых ключей и черновики; Save остаётся общей точкой записи. Рабочий каталог выбирается явно в UI, чтобы относительные пути не зависели от расположения перенесённого .env.
 
-- [ ] Тесты `ImportOtusParametersAsDraft`, `ImportSecretsNotInDockerJson`, `ImportDoesNotExecuteEnv`, `ImportPreservesCustomTagAndReportsUnknownKeys`, `ImportWindowsBackslashesAndRelativeSeed`; fixture реального env без секретов, точный server tag `8.5.1.1522_2026.1.2_dt`, CI_SUFFIX. Shell expressions не исполняются.
-- [ ] Запустить фильтр, подтвердить FAIL; затем реализовать явную кнопку импорта. `ServerMode1C=true` означает server seed; BASE_IB_PATH разрешается относительно выбранного прежнего рабочего каталога, refs строятся из namespace и версий. NO_CACHE/REBUILD/PUSH/PRUNE имеют явную диагностику соответствия новому способу.
-- [ ] Проверить PASS; импортировать приёмочный .env только в черновик/изолированный fixture, не менять рабочий проект без необходимости.
-- [ ] Commit `feat(gui): import existing CI image build settings`.
+- [x] Тесты `ImportOtusParametersAsDraft`, `ImportSecretsNotInDockerJson`, `ImportDoesNotExecuteEnv`, `ImportPreservesCustomTagAndReportsUnknownKeys`, `ImportWindowsBackslashesAndRelativeSeed`; fixture реального env без секретов, точный server tag `8.5.1.1522_2026.1.2_dt`, CI_SUFFIX. Shell expressions не исполняются.
+- [x] Запустить фильтр, подтвердить FAIL; затем реализовать явную кнопку импорта. `ServerMode1C=true` означает server seed; BASE_IB_PATH разрешается относительно выбранного прежнего рабочего каталога, refs строятся из namespace и версий. NO_CACHE/REBUILD/PUSH/PRUNE имеют явную диагностику соответствия новому способу.
+- [x] Проверить PASS; импортировать приёмочный .env только в черновик/изолированный fixture, не менять рабочий проект без необходимости.
+- [x] Commit `feat(gui): import existing CI image build settings`.
 
 ### Task 5: Интеграционная приёмка и документация
 
