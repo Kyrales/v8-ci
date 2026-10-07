@@ -9,7 +9,7 @@ public sealed record DockerBuildRequest(string Reference, string ContextDirector
 {
     public void Validate() => ScriptAdapter.ValidateControlledBuildArguments(BuildArguments);
     internal DockerBuildRequest Freeze() => this with { BuildArguments = BuildArguments is null ? null : new System.Collections.ObjectModel.ReadOnlyDictionary<string,string>(BuildArguments.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal)) };
-    internal async Task<IReadOnlyDictionary<string, string?>> FreezeFilesAsync(CancellationToken ct)
+    public async Task<IReadOnlyDictionary<string, string?>> FreezeFilesAsync(CancellationToken ct)
     {
         Validate();
         var root = ProjectCatalog.FinalPath(Path.GetFullPath(ContextDirectory));

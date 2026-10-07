@@ -1,0 +1,73 @@
+#!/bin/bash
+set -euo pipefail
+
+if [[ -n "${ONEC_HASP_SERVER:-}" ]]; then
+  install -d -m 0755 /opt/1cv8/conf
+  nethasp_tmp="$(mktemp /opt/1cv8/conf/.nethasp.ini.XXXXXX)"
+  printf '%s\n' \
+    '[NH_COMMON]' \
+    'NH_TCPIP = Enabled' \
+    'NH_IPX = Disabled' \
+    'NH_NETBIOS = Disabled' \
+    '' \
+    '[NH_TCPIP]' \
+    "NH_SERVER_ADDR = ${ONEC_HASP_SERVER}" \
+    'NH_USE_BROADCAST = Disabled' \
+    >"$nethasp_tmp"
+  chmod 0644 "$nethasp_tmp"
+  mv -f "$nethasp_tmp" /opt/1cv8/conf/nethasp.ini
+fi
+
+install -d -m 0755 /opt/1cv8/conf
+touch /opt/1cv8/conf/conf.cfg
+unsafe_action_setting='DisableUnsafeActionProtection=.*'
+if ! grep -Fxq "$unsafe_action_setting" /opt/1cv8/conf/conf.cfg; then
+  printf '\n%s\n' "$unsafe_action_setting" >>/opt/1cv8/conf/conf.cfg
+fi
+
+# v8-ci монтирует каталог запуска; журнал остаётся на хосте после удаления контейнера.
+if [[ -d /v8-ci-run ]]; then
+  stage=$(printf '%s' "$PWD" | sed 's/[^a-zA-Z0-9_.-]/_/g')
+  stage=${stage:0:160}
+  technology="/v8-ci-run/diagnostics/technology/${stage:-root}"
+  mkdir -p "$technology"
+  cat > /opt/1cv8/conf/logcfg.xml <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<config xmlns="http://v8.1c.ru/v8/tech-log">
+  <log location="$technology" history="24">
+    <event><eq property="name" value="EXCP"/></event>
+    <event><eq property="name" value="CONN"/></event>
+    <property name="all"/>
+  </log>
+</config>
+EOF
+  cp /opt/1cv8/conf/logcfg.xml "$technology/logcfg.xml"
+  printf 'Технологический журнал 1С: %s\n' "$technology" >&2
+fi
+
+export DISPLAY="${DISPLAY:-:99}"
+display_number="${DISPLAY#:}"
+display_number="${display_number%%.*}"
+socket="/tmp/.X11-unix/X${display_number}"
+
+if [[ ! -S "$socket" ]]; then
+  Xvfb "$DISPLAY" -screen 0 1920x1080x24 -nolisten tcp >/tmp/xvfb.log 2>&1 &
+  xvfb_pid=$!
+
+  for _ in {1..100}; do
+    [[ -S "$socket" ]] && break
+    if ! kill -0 "$xvfb_pid" 2>/dev/null; then
+      cat /tmp/xvfb.log >&2
+      wait "$xvfb_pid"
+    fi
+    sleep 0.05
+  done
+
+  if [[ ! -S "$socket" ]]; then
+    echo "Xvfb did not create $socket" >&2
+    cat /tmp/xvfb.log >&2
+    exit 1
+  fi
+fi
+
+exec "$@"

@@ -1,4 +1,8 @@
 using System.IO;
+using System.Formats.Tar;
+using System.IO.Compression;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
@@ -15,6 +19,83 @@ namespace V8Ci.Gui.Tests;
 
 public sealed class DockerComponentTests
 {
+    [Fact]
+    public void ComponentsRecipeMatchesRuntimeContract()
+    {
+        var settings = new DockerBuildSettings { Method = "components", Repository = "fixture-ci", Tag = "candidate", OnecVersion = "8.3.27.1859", EdtVersion = "2026.1.2", SeedMode = "server" };
+        var recipe = new ComponentImageRecipe().Generate(settings, "local-platform:owned", "local-edt:owned");
+        var dockerfile = recipe["Dockerfile"];
+        Assert.Contains("FROM local-platform:owned AS platform", dockerfile);
+        Assert.Contains("FROM local-edt:owned AS edt", dockerfile);
+        Assert.Contains("cargo build --release --locked", dockerfile);
+        Assert.Contains("COPY --from=edt /opt/1C /opt/1C", dockerfile);
+        Assert.DoesNotContain("COPY --from=platform /opt/1cv8 /opt/1cv8", dockerfile);
+        Assert.Contains("base.dt", dockerfile);
+        Assert.Contains("600:999:999", dockerfile);
+        Assert.Contains("EDT_JAVA_XMX=12g", dockerfile);
+        Assert.Contains("logcfg.xml", recipe["entrypoint.sh"]);
+        Assert.Contains("Xvfb", recipe["entrypoint.sh"]);
+        Assert.DoesNotContain("{{", dockerfile);
+        Assert.DoesNotContain("onec-images", dockerfile);
+        Assert.DoesNotContain("platform.run", dockerfile);
+    }
+
+    [Theory]
+    [InlineData("ubuntu:latest\nRUN echo injection")]
+    [InlineData("${CI_PLATFORM_IMAGE}")]
+    [InlineData("https://registry.example/platform")]
+    public void ComponentReferenceMustBeLiteralDockerReference(string reference)
+    {
+        var settings = new DockerBuildSettings { Repository = "fixture-ci", OnecVersion = "8.3.27.1859", EdtVersion = "2026.1.2" };
+        Assert.Throws<InvalidOperationException>(() => new ComponentImageRecipe().Generate(settings, reference, "edt:2026.1.2"));
+    }
+
+    [Theory]
+    [InlineData("file", "1Cv8.1CD")]
+    [InlineData("server", "base.dt")]
+    public async Task ComponentsContextContainsOnlyRecipeAndOwnedSeed(string mode, string name)
+    {
+        var root = Directory.CreateTempSubdirectory("v8-ci-components-context-test-").FullName;
+        string? workspace = null;
+        try
+        {
+            var payload = Path.Combine(root, name); await File.WriteAllTextAsync(payload, "fixture seed");
+            var settings = new DockerBuildSettings { Method = "components", Repository = "fixture-ci", Tag = "candidate", OnecVersion = "8.3.27.1859", EdtVersion = "2026.1.2", SeedMode = mode };
+            workspace = ComponentImageRecipe.CreateWorkspace(root);
+            var acl = new DirectoryInfo(workspace).GetAccessControl();
+            Assert.True(acl.AreAccessRulesProtected);
+            var identities = acl.GetAccessRules(true, true, typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>().Select(rule => rule.IdentityReference.Value).ToArray();
+            Assert.Equal(2, identities.Length);
+            Assert.Contains(WindowsIdentity.GetCurrent().User!.Value, identities);
+            Assert.Contains(new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null).Value, identities);
+            Directory.CreateDirectory(Path.Combine(workspace, "payload"));
+            var ownedPayload = Path.Combine(workspace, "payload", name); File.Copy(payload, ownedPayload);
+            var context = await new ComponentImageRecipe().PrepareContextAsync(settings, "local-platform:owned", "local-edt:owned", new PreparedSeed(ownedPayload, new Dictionary<string, string?>()), workspace, CancellationToken.None);
+            Assert.Equal(new[] { ".dockerignore", "Dockerfile", "base-ib.tar.gz", "entrypoint.sh" }, Directory.GetFiles(context).Select(Path.GetFileName).Order(StringComparer.Ordinal).ToArray());
+            await using (var archive = File.OpenRead(Path.Combine(context, "base-ib.tar.gz")))
+            await using (var gzip = new GZipStream(archive, CompressionMode.Decompress))
+            await using (var tar = new TarReader(gzip))
+            {
+                var entry = await tar.GetNextEntryAsync(); Assert.NotNull(entry);
+                Assert.Equal(name, entry.Name); Assert.Equal(999, entry.Uid); Assert.Equal(999, entry.Gid);
+                Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, entry.Mode);
+                using var text = new StreamReader(entry.DataStream!); Assert.Equal("fixture seed", await text.ReadToEndAsync());
+                Assert.Null(await tar.GetNextEntryAsync());
+            }
+            var request = new DockerBuildRequest("fixture-ci:candidate", context, Path.Combine(context, "Dockerfile"), BuildArguments: ComponentImageRecipe.BuildArguments(settings));
+            Assert.Equal(4, (await request.FreezeFilesAsync(CancellationToken.None)).Count);
+            await Assert.ThrowsAsync<IOException>(() => BuildContext.ClearPreparedAsync(workspace, new HashSet<string> { Path.Combine(context, "Dockerfile") }, CancellationToken.None));
+            Assert.True(Directory.Exists(workspace));
+            await BuildContext.ClearPreparedAsync(workspace, new HashSet<string>(), CancellationToken.None);
+            Assert.False(Directory.Exists(workspace));
+            Assert.Equal("fixture seed", await File.ReadAllTextAsync(payload));
+        }
+        finally
+        {
+            if (workspace is not null && Directory.Exists(workspace)) await BuildContext.ClearPreparedAsync(workspace, new HashSet<string>(), CancellationToken.None);
+            Directory.Delete(root, true);
+        }
+    }
     [Theory]
     [InlineData(1024, 720)]
     [InlineData(1366, 768)]

@@ -1,0 +1,27 @@
+FROM rust:1.95-slim-bookworm AS v8runner-builder
+ARG V8_RUNNER_REPOSITORY
+ARG V8_RUNNER_REV
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates git pkg-config libssl-dev && rm -rf /var/lib/apt/lists/*
+RUN git clone "$V8_RUNNER_REPOSITORY" /tmp/v8-runner && cd /tmp/v8-runner && git checkout "$V8_RUNNER_REV" && cargo build --release --locked && install -m 0755 target/release/v8-runner /usr/local/bin/v8-runner
+
+FROM {{PLATFORM_IMAGE}} AS platform
+USER root
+RUN rm -rf /opt/1cv8/x86_64/{{ONEC_VERSION}}/ExtDst /opt/1cv8/x86_64/{{ONEC_VERSION}}/docs /opt/1cv8/x86_64/{{ONEC_VERSION}}/readme
+FROM {{EDT_IMAGE}} AS edt
+FROM platform
+USER root
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+RUN apt-get -o Acquire::Retries=5 update && echo ttf-mscorefonts-installer msttcorefonts/accepted-mscorefonts-eula select true | debconf-set-selections && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 install -y --no-install-recommends libglu1-mesa libsm6 libxtst6 ttf-mscorefonts-installer libfontconfig1 iproute2 dbus-x11 xvfb scrot xkb-data && rm -rf /var/lib/apt/lists/* /var/cache/debconf /var/cache/apt/* /tmp/* && install -d -m 1777 -o root -g root /tmp/.X11-unix && (getent group 999 >/dev/null || groupadd --system --gid 999 grp1cv8) && (getent passwd 999 >/dev/null || useradd --system --uid 999 --gid 999 --home-dir /home/usr1cv8 --shell /bin/bash usr1cv8) && install -d -m 0700 -o 999 -g 999 /home/usr1cv8 /opt/onec-ci/base-ib
+COPY --from=edt /opt/1C /opt/1C
+COPY --from=v8runner-builder /usr/local/bin/v8-runner /usr/local/bin/v8-runner
+COPY entrypoint.sh /usr/local/bin/ci-entrypoint
+RUN chmod 0755 /usr/local/bin/ci-entrypoint
+ADD base-ib.tar.gz /opt/onec-ci/base-ib/
+RUN payload=/opt/onec-ci/base-ib/{{SEED_FILE}} && test -s "$payload" && test "$(find /opt/onec-ci/base-ib -mindepth 1 -maxdepth 1 -type f | wc -l)" -eq 1 && test "$(stat -c '%a:%u:%g' "$payload")" = "600:999:999" && test -x /opt/1cv8/x86_64/{{ONEC_VERSION}}/1cv8 && test -x /opt/1C/1CE/components/1cedt/1cedt && grep -Fx 'product.version={{EDT_VERSION}}' /opt/1C/1CE/components/1cedt/configuration/config.ini && /usr/local/bin/v8-runner --version
+ENV LANG=ru_RU.UTF-8 LC_ALL=ru_RU.UTF-8 LANGUAGE=ru_RU:ru JAVA_HOME=/opt/1C/1CE/components EDT_JAVA_XMX=12g XKB_CONFIG_ROOT=/usr/share/X11/xkb NO_AT_BRIDGE=1 BASE_IB_DIR=/opt/onec-ci/base-ib
+ENV PATH="/opt/1cv8/x86_64/{{ONEC_VERSION}}:/opt/1C/1CE/components/1cedt:$PATH"
+LABEL onec.version="{{ONEC_VERSION}}" edt.version="{{EDT_VERSION}}"
+WORKDIR /workspace
+ENTRYPOINT ["/usr/local/bin/ci-entrypoint"]
+CMD ["bash"]
