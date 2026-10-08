@@ -54,7 +54,9 @@ public sealed class ComponentImageRecipe
         foreach (var identity in new[] { WindowsIdentity.GetCurrent().User!, new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null) })
             security.AddAccessRule(new FileSystemAccessRule(identity, FileSystemRights.FullControl,
                 InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
-        new DirectoryInfo(path).Create(security); SeedPreparation.RequireRegular(path);
+        new DirectoryInfo(path).Create(security);
+        if (storageRoot is null) path = V8Ci.Gui.Projects.ProjectCatalog.FinalPath(path);
+        SeedPreparation.RequireRegular(path);
         return path;
     }
 
