@@ -165,6 +165,28 @@ public sealed class ShellTests
         }
     }
 
+    [Theory]
+    [InlineData(0, "Образ собран")]
+    [InlineData(1, "Операция Docker")]
+    public async Task CompletedDockerBuildIsNotPresentedAsUnknown(int exitCode, string expected)
+    {
+        var root = Directory.CreateTempSubdirectory("v8-ci-docker-completed-").FullName;
+        using var registry = new OperationRegistry(Path.Combine(root, "operations"));
+        try
+        {
+            var id = Guid.NewGuid();
+            registry.Reserve(new(id, ProjectCatalog.Resolve(root), OperationKind.DockerBuild, Path.Combine(root, "docker.exe"), [], root, new Dictionary<string, string>(), [], []));
+            var shell = new ShellViewModel(environmentRoot: Path.Combine(root, "environment"), operations: registry);
+            await shell.SelectBuildAsync(Assert.Single(shell.ActiveBuilds), CancellationToken.None);
+            registry.Release(id, exitCode);
+            Assert.Contains(expected, shell.RecoveredDockerMessage);
+            if (exitCode == 0) Assert.DoesNotContain("отвяжите неизвестную", shell.RecoveredDockerMessage);
+            else Assert.Contains("Проверьте состояние", shell.RecoveredDockerMessage);
+            shell.DisposeOperations();
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
     [Fact]
     public void RegistryCardsRemainVisibleAcrossTabsAndSelectTheirProject()
     {

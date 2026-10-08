@@ -20,7 +20,7 @@ public sealed partial class DockerViewModel
         if (componentOperation is { } previous) { previous.Changed -= ComponentOperationChanged; previous.Output -= Append; previous.Dispose(); }
         componentOperation = new(owner.Executable, registry, probeEnvironment);
         componentOperation.Changed += ComponentOperationChanged; componentOperation.Output += Append;
-        Log.Clear();
+        ClearOperationLog();
         var result = await componentOperation.BuildAsync(owner, build, ct);
         if (componentOperation.WorkspaceDirectory is { } path && Directory.Exists(path))
         { if (!preparedContexts.Contains(path)) preparedContexts.Add(path); preparedContextPath = path; Changed(nameof(PreparedContextPath)); }
