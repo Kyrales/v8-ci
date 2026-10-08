@@ -39,7 +39,7 @@ public sealed class SeedPreparation(OperationRegistry registry, Action<CliOutput
 
     internal static void RequireRegular(string path)
     {
-        if (!Path.IsPathFullyQualified(path) || !ProjectCatalog.FinalPath(path).Equals(path, StringComparison.OrdinalIgnoreCase)) throw new IOException("Путь исходной базы или контекста изменился.");
+        if (!Path.IsPathFullyQualified(path) || !ProjectCatalog.FinalPath(path).Equals(path, StringComparison.OrdinalIgnoreCase)) throw new IOException("Путь исходной базы или контекста изменился: " + path + " → " + ProjectCatalog.FinalPath(path));
         for (var current = path; current is not null; current = Path.GetDirectoryName(current))
             if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0) throw new IOException("Путь проходит через ссылку или junction.");
     }
