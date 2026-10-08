@@ -64,6 +64,8 @@ public sealed class ComponentBuildOperationTests
                 Assert.Empty(registry.Active); Assert.NotNull(model.Error); return;
             }
             Assert.True(model.ImageReady); Assert.True(model.EnvironmentApplied); Assert.Equal("fixture-ci:target", environment.ReadValue("CI_IMAGE"));
+            Assert.Null(model.ActiveOperationId);
+            Assert.Equal(Assert.Single(registry.Records).Id, model.DisplayOperationId);
             Assert.Contains("fixture-ci:target", await File.ReadAllTextAsync(env)); Assert.Empty(registry.Active);
             Assert.Equal(Id('d'), Assert.Single(registry.Records).DockerImageId);
             Assert.Contains("FROM platform:fixture", model.DockerfilePreview);

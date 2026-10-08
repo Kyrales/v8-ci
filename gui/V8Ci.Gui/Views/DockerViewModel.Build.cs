@@ -182,7 +182,7 @@ public sealed partial class DockerViewModel
                 Directory.CreateDirectory(Path.GetDirectoryName(path)!); await File.WriteAllTextAsync(path, pair.Value, new UTF8Encoding(false), checking.Token);
             }
             operation ??= new(owner.Executable, registry, probeEnvironment); operation.Changed -= StateChanged; operation.Changed += StateChanged; operation.Output -= Append; operation.Output += Append;
-            Log.Clear(); Status = "Сборка образа"; StateChanged();
+            ClearOperationLog(); Status = "Сборка образа"; StateChanged();
             DockerOperationResult result;
             try { result = await operation.BuildAsync(owner, build.Context, new(targetReference, prepared, Path.Combine(prepared, "Dockerfile"), build.NoCache, build.PullBase,adapter?.Launch,onec?.BuildArguments), checking.Token); }
             finally { adapter?.Dispose(); }

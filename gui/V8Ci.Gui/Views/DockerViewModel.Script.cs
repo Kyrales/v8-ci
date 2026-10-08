@@ -56,7 +56,7 @@ public sealed partial class DockerViewModel
         using var preparation=IsCustomScript ? await new ScriptAdapter().PrepareCustomAsync(owner.Project,build.ScriptPath,build with{ScriptTrustHash=ScriptReviewHash},ct) :
             await new ScriptAdapter().PrepareAsync(owner.Project,build.ScriptPath,build with{ScriptTrustHash=ScriptReviewHash},ct);
         operation??=new(owner.Executable,registry,probeEnvironment);operation.Changed-=StateChanged;operation.Changed+=StateChanged;
-        operation.Output-=Append;operation.Output+=Append;Log.Clear();Status="Выполнение внешнего скрипта";StateChanged();
+        operation.Output-=Append;operation.Output+=Append;ClearOperationLog();Status="Выполнение внешнего скрипта";StateChanged();
         var result=await operation.RunLegacyAsync(owner,build.Context,preparation,ct);
         Status=result.ExitCode==0 ? "Скрипт завершён · образ не подтверждён" : "Результат скрипта неизвестен · проверьте Docker";
         return false;

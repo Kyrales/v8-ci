@@ -63,6 +63,7 @@ public sealed partial class DockerViewModel : INotifyPropertyChanged, IDisposabl
         (record.Project.Id == documents.Project.Id || record.LockedPaths.Intersect(documents.Documents.Select(file => file.Path), StringComparer.OrdinalIgnoreCase).Any()));
     public bool IsBusy => busy || operation?.IsBusy == true;
     public Guid? ActiveOperationId => componentOperation?.ActiveOperationId ?? operation?.ActiveOperationId;
+    public Guid? DisplayOperationId { get; private set; }
     public bool InputsEditable => !IsBusy && !Blocked;
     public bool CanPull => InputsEditable && context.Length != 0 && Reference.Length != 0 && !IsSecretVariable(variable);
     public bool CanApply => InputsEditable && profile is not null && !IsSecretVariable(variable) && selectedImage is { } image && image.Reference == Reference && image.Context == context;
@@ -203,7 +204,7 @@ public sealed partial class DockerViewModel : INotifyPropertyChanged, IDisposabl
             var owner = await OwnerAsync(); var source = documents; var sourceEnvironment = environment; var sourceDrafts = documents.Documents.ToDictionary(file => file.Path, file => file.DraftHash);
             var targetProfile = profile?.Name; var targetVariable = variable; var autoApply = applyAfterPull; var targetContext = context; var targetReference = reference;
             operation ??= new(owner.Executable, registry, probeEnvironment); operation.Changed -= StateChanged; operation.Changed += StateChanged; operation.Output -= Append; operation.Output += Append;
-            Log.Clear(); Status = "Получение образа"; StateChanged();
+            ClearOperationLog(); Status = "Получение образа"; StateChanged();
             var result = await operation.PullAsync(owner, targetContext, targetReference, checking.Token);
             if (!result.Succeeded || result.Image is null) { Status = result.Uncertain ? "Статус обновления неизвестен · проверьте Docker" : "Обновление отменено"; return false; }
             selectedImage = result.Image; ImageReady = true; Status = "Образ готов"; Changed(nameof(SelectedImage));
@@ -229,7 +230,9 @@ public sealed partial class DockerViewModel : INotifyPropertyChanged, IDisposabl
     public async Task CancelAsync() { checking?.Cancel(); if (componentOperation is not null) await componentOperation.CancelAsync(); if (operation is not null) await operation.CancelAsync(); }
     public async Task WaitForIdleAsync() { while (busy) await Task.Delay(25); if (componentOperation is not null) await componentOperation.WaitForIdleAsync(); if (operation is not null) await operation.WaitForIdleAsync(); }
     private void StateChanged()
-    { DiscoverComponentContexts(); RefreshTarget(); foreach (var name in new[] { nameof(CanOpenPreparedContext), nameof(CanClearPreparedContext), nameof(CanBuild), nameof(CanGenerate), nameof(IsBusy), nameof(ActiveOperationId), nameof(InputsEditable), nameof(CanPull), nameof(CanApply), nameof(CanCancel), nameof(Status), nameof(Error), nameof(ImageReady), nameof(EnvironmentApplied), nameof(CurrentReference) }) Changed(name); }
+    { if (ActiveOperationId is { } id) DisplayOperationId = id;
+      DiscoverComponentContexts(); RefreshTarget(); foreach (var name in new[] { nameof(DisplayOperationId), nameof(CanOpenPreparedContext), nameof(CanClearPreparedContext), nameof(CanBuild), nameof(CanGenerate), nameof(IsBusy), nameof(ActiveOperationId), nameof(InputsEditable), nameof(CanPull), nameof(CanApply), nameof(CanCancel), nameof(Status), nameof(Error), nameof(ImageReady), nameof(EnvironmentApplied), nameof(CurrentReference) }) Changed(name); }
+    private void ClearOperationLog() { DisplayOperationId = null; Log.Clear(); }
     public void Dispose() { documents.Changed -= DocumentsChanged; registry.Changed -= StateChanged; if (componentOperation is not null) { componentOperation.Changed -= ComponentOperationChanged; componentOperation.Output -= Append; componentOperation.Dispose(); } if (operation is not null) { operation.Changed -= StateChanged; operation.Output -= Append; operation.Dispose(); } }
     public event PropertyChangedEventHandler? PropertyChanged;
     private void Changed([CallerMemberName] string? name = null) => PropertyChanged?.Invoke(this, new(name));
