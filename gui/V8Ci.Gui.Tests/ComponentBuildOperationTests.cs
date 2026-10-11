@@ -58,6 +58,7 @@ public sealed class ComponentBuildOperationTests
             Assert.Empty(model.PreparedContexts); Assert.False(model.HasPreparedContexts);
             if (!succeeded)
             {
+                Assert.Contains(model.Log, line => line.Text.Contains("Итог: Сборка не выполнена") && line.Text.Contains(model.Error!));
                 Assert.False(model.ImageReady); Assert.False(model.EnvironmentApplied);
                 Assert.Equal("old:tag", environment.ReadValue("CI_IMAGE"));
                 Assert.Equal("CI_IMAGE=old:tag\n", await File.ReadAllTextAsync(env));
@@ -68,6 +69,7 @@ public sealed class ComponentBuildOperationTests
             Assert.Equal(Assert.Single(registry.Records).Id, model.DisplayOperationId);
             Assert.Contains("fixture-ci:target", await File.ReadAllTextAsync(env)); Assert.Empty(registry.Active);
             Assert.Equal(Id('d'), Assert.Single(registry.Records).DockerImageId);
+            Assert.Contains(model.Log, line => line.Text.Contains("Итог: Образ собран") && line.Text.Contains("fixture-ci:target") && line.Text.Contains(Id('d')));
             Assert.Contains("FROM platform:fixture", model.DockerfilePreview);
         }
         finally { Directory.Delete(root, true); }
