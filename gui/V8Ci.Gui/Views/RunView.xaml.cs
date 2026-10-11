@@ -124,6 +124,13 @@ public partial class RunView : UserControl
     }
     private void ShowLogError(string message) => MessageBox.Show(Window.GetWindow(this), message, "Журнал", MessageBoxButton.OK, MessageBoxImage.Information);
     private RunViewModel? Model => DataContext as RunViewModel;
+    private void PipelineSelected(object sender, SelectionChangedEventArgs args)
+    {
+        // Refreshing ItemsSource must not write its temporary empty selection back to the model.
+        if (sender is ComboBox { SelectedItem: string pipeline } picker &&
+            (picker.IsDropDownOpen || picker.IsKeyboardFocusWithin) && Model is { } model)
+            model.SelectedPipeline = pipeline;
+    }
     private async void Check(object sender, RoutedEventArgs e) { if (Model is { } model) await model.CheckAsync(CancellationToken.None); }
     private async void ShowPlan(object sender, RoutedEventArgs e) { if (Model is { } model) await model.ShowPlanAsync(CancellationToken.None); }
     private async void Start(object sender, RoutedEventArgs e) { if (Model is { } model) await model.StartWithCheckAsync(CancellationToken.None); }
