@@ -539,6 +539,11 @@ public sealed class RunViewModelTests
                 try
                 {
                     window.Show(); window.Dispatcher.Invoke(() => { }, DispatcherPriority.ContextIdle);
+                    var picker = (ComboBox)view.FindName("PipelinePicker");
+                    first.Pipelines.Clear();
+                    window.Dispatcher.Invoke(() => { }, DispatcherPriority.ContextIdle);
+                    Assert.Equal("unit", first.SelectedPipeline);
+                    first.SetWorkspace(documents, first.EnvironmentSettings);
                     view.DataContext = second;
                     window.Dispatcher.Invoke(() => { }, DispatcherPriority.ContextIdle);
                     Assert.Equal("ci", second.SelectedPipeline);
@@ -546,6 +551,10 @@ public sealed class RunViewModelTests
                     view.DataContext = first;
                     window.Dispatcher.Invoke(() => { }, DispatcherPriority.ContextIdle);
                     Assert.Equal("unit", first.SelectedPipeline);
+                    picker.IsDropDownOpen = true;
+                    picker.SelectedItem = "ci";
+                    Assert.Equal("ci", first.SelectedPipeline);
+                    picker.IsDropDownOpen = false;
                 }
                 finally { window.Close(); }
             });
@@ -566,13 +575,32 @@ public sealed class RunViewModelTests
             Assert.Equal("ci-develop", model.SelectedPipeline);
             using var registry = new OperationRegistry(Path.Combine(root, "ui-operations"));
             var shell = new ShellViewModel(new SaveCoordinator(Path.Combine(root, "ui-backups")), Path.Combine(root, "ui-environment"), Path.Combine(root, "ui-policies"), operations: registry);
-            Assert.True(await shell.SelectProjectAsync(documents.Project, CancellationToken.None));
+            var other = Directory.CreateDirectory(Path.Combine(root, "other-project")).FullName;
+            await File.WriteAllTextAsync(Path.Combine(other, "v8ci.yaml"), "version: 2\ndefault_pipeline: other\nprofiles: {file: {executor: {type: local}}}\npipelines: {other: [v8.prepare]}\n");
             Sta.Run(() =>
             {
                 var window = new MainWindow(shell, new ProjectCatalog(Path.Combine(root, "ui-projects.json"))) { Width = 1100, Height = 800, Left = -20000, Top = -20000, ShowInTaskbar = false, WindowStartupLocation = WindowStartupLocation.Manual };
                 try
                 {
                     window.Show(); window.Dispatcher.Invoke(() => { }, DispatcherPriority.ContextIdle);
+                    var firstSelection = window.Dispatcher.Invoke(() => shell.SelectProjectAsync(ProjectCatalog.Resolve(other), CancellationToken.None));
+                    while (!firstSelection.IsCompleted)
+                    {
+                        var frame = new DispatcherFrame();
+                        window.Dispatcher.BeginInvoke(() => frame.Continue = false, DispatcherPriority.ContextIdle);
+                        Dispatcher.PushFrame(frame);
+                    }
+                    Assert.True(firstSelection.GetAwaiter().GetResult());
+                    var selecting = window.Dispatcher.Invoke(() => shell.SelectProjectAsync(documents.Project, CancellationToken.None));
+                    var deadline = DateTime.UtcNow.AddSeconds(10);
+                    while (!selecting.IsCompleted && DateTime.UtcNow < deadline)
+                    {
+                        var frame = new DispatcherFrame();
+                        window.Dispatcher.BeginInvoke(() => frame.Continue = false, DispatcherPriority.ContextIdle);
+                        Dispatcher.PushFrame(frame);
+                    }
+                    Assert.True(selecting.GetAwaiter().GetResult());
+                    window.Dispatcher.Invoke(() => { }, DispatcherPriority.ContextIdle);
                     var view = Descendants(window).OfType<RunView>().Single();
                     Assert.Equal("ci-develop", shell.Run!.SelectedPipeline);
                     Assert.Equal("ci-develop", ((System.Windows.Controls.ComboBox)view.FindName("PipelinePicker")).SelectedItem);
