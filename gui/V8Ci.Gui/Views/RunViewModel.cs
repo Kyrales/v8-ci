@@ -59,6 +59,8 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
         (record.Project.Id == documents.Project.Id || record.LockedPaths.Intersect(documents.Documents.Select(document => document.Path), StringComparer.OrdinalIgnoreCase).Any()) &&
         !(record.Project.Id == documents.Project.Id && record.ConfigurationPath == documents.ConfigurationPath && record.Kind is OperationKind.Run or OperationKind.Validate or OperationKind.Plan && record.State is not (OperationState.Unknown or OperationState.Interrupted))) == true;
     public bool CanRun => CanCheck && readiness?.CanRun == true;
+    private bool startingWithCheck;
+    public bool CanStart => CanCheck && !startingWithCheck;
     public bool CanCancel => checking is not null || active && invocation?.CanCancel == true;
     public string? Error { get => error; private set { error = value; Changed(); } }
     public string Status { get => status; private set { status = value; Changed(); } }
@@ -146,7 +148,7 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
     private void Input(ref string field, string value, [CallerMemberName] string? name = null)
     { if (!InputsEditable || field == value) return; field = value; Invalidate(); Changed(name); }
     private void Invalidate() { revision++; readiness = null; if (!active) { Status = "Не проверено"; Plan.Clear(); } AvailabilityChanged(); }
-    private void AvailabilityChanged() { foreach (var name in new[] { nameof(CanCheck), nameof(CanRun), nameof(CanCancel), nameof(InputsEditable), nameof(IsBusy), nameof(IsActive), nameof(Prerequisite), nameof(NeedsPolicyReview), nameof(ActiveLockedPaths), nameof(ActiveOperationId) }) Changed(name); }
+    private void AvailabilityChanged() { foreach (var name in new[] { nameof(CanCheck), nameof(CanRun), nameof(CanStart), nameof(CanCancel), nameof(InputsEditable), nameof(IsBusy), nameof(IsActive), nameof(Prerequisite), nameof(NeedsPolicyReview), nameof(ActiveLockedPaths), nameof(ActiveOperationId) }) Changed(name); }
     private void Busy(bool value) { busy = value; AvailabilityChanged(); }
 
     private async Task<OperationSnapshot> BuildAsync(bool plan)
@@ -325,6 +327,18 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         context.Post(_ => { try { action(); completion.SetResult(); } catch (Exception failure) { completion.SetException(failure); } }, null);
         return completion.Task;
+    }
+
+    public async Task<CliInvocation?> StartWithCheckAsync(CancellationToken ct)
+    {
+        if (!CanStart) return null;
+        startingWithCheck = true; Changed(nameof(CanStart));
+        try
+        {
+            if (!await RefreshReadinessAsync(ct) && !await CheckAsync(ct)) return null;
+            return await StartAsync(ct);
+        }
+        finally { startingWithCheck = false; Changed(nameof(CanStart)); }
     }
 
     public async Task<CliInvocation?> StartAsync(CancellationToken ct)
