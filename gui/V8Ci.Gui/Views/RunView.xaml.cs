@@ -126,7 +126,7 @@ public partial class RunView : UserControl
     private RunViewModel? Model => DataContext as RunViewModel;
     private async void Check(object sender, RoutedEventArgs e) { if (Model is { } model) await model.CheckAsync(CancellationToken.None); }
     private async void ShowPlan(object sender, RoutedEventArgs e) { if (Model is { } model) await model.ShowPlanAsync(CancellationToken.None); }
-    private async void Start(object sender, RoutedEventArgs e) { if (Model is { } model) await model.StartAsync(CancellationToken.None); }
+    private async void Start(object sender, RoutedEventArgs e) { if (Model is { } model) await model.StartWithCheckAsync(CancellationToken.None); }
     private async void ConfigureStaged(object sender, RoutedEventArgs e)
     {
         if (Model is not { PolicySettings: { IsExternal: false } policy } model) return;

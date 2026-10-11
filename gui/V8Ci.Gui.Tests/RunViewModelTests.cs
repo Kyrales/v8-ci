@@ -435,6 +435,30 @@ public sealed class RunViewModelTests
         });
     }
     [Fact]
+    public async Task StartWithCheckRunsWithoutSeparateValidationClick()
+    {
+        await WithRun(async (model, _, _) =>
+        {
+            Assert.False(model.CanRun);
+            Assert.True(model.CanStart);
+            Assert.NotNull(await model.StartWithCheckAsync(CancellationToken.None));
+            await model.Observation!.WaitAsync(TimeSpan.FromSeconds(10));
+        });
+    }
+    [Fact]
+    public async Task StartWithCheckStopsWhenValidationFails()
+    {
+        await WithRun(async (model, documents, root) =>
+        {
+            model.EnvironmentSettings.Set("V8CI_TEST_VALIDATE_EXIT", EnvValueKind.Value, "1");
+            Assert.True((await new SaveCoordinator(Path.Combine(root, "backups")).SaveAsync(documents, new HashSet<string>(), CancellationToken.None)).Success);
+            Assert.Null(await model.StartWithCheckAsync(CancellationToken.None));
+            Assert.False(model.IsActive);
+            Assert.Null(model.Observation);
+            Assert.Equal("Проверка не пройдена", model.Status);
+        });
+    }
+    [Fact]
     public async Task StagedHandoffUsesConfiguredExportRootAndPreservesManualChoice()
     {
         await WithRun((model, documents, root) =>
