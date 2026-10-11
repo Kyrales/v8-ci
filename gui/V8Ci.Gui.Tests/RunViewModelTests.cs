@@ -526,6 +526,62 @@ public sealed class RunViewModelTests
         });
     }
     [Fact]
+    public async Task PipelinePickerSelectsDefaultWhenSwitchingProjectModels()
+    {
+        await WithRun((first, documents, root) =>
+        {
+            using var second = new RunViewModel(documents, first.EnvironmentSettings);
+            first.SelectedPipeline = "unit";
+            Sta.Run(() =>
+            {
+                var view = new RunView { DataContext = first };
+                var window = new Window { Content = view, Width = 1100, Height = 800, Left = -20000, Top = -20000, ShowInTaskbar = false, WindowStartupLocation = WindowStartupLocation.Manual };
+                try
+                {
+                    window.Show(); window.Dispatcher.Invoke(() => { }, DispatcherPriority.ContextIdle);
+                    view.DataContext = second;
+                    window.Dispatcher.Invoke(() => { }, DispatcherPriority.ContextIdle);
+                    Assert.Equal("ci", second.SelectedPipeline);
+                    Assert.Equal("ci", ((System.Windows.Controls.ComboBox)view.FindName("PipelinePicker")).SelectedItem);
+                    view.DataContext = first;
+                    window.Dispatcher.Invoke(() => { }, DispatcherPriority.ContextIdle);
+                    Assert.Equal("unit", first.SelectedPipeline);
+                }
+                finally { window.Close(); }
+            });
+            return Task.CompletedTask;
+        });
+    }
+    [Fact]
+    public async Task PipelinePickerSelectsNonFirstDefaultFromConfiguration()
+    {
+        await WithRun(async (original, documents, root) =>
+        {
+            var source = Environment.GetEnvironmentVariable("V8CI_GUI_PIPELINE_CONFIG");
+            await File.WriteAllTextAsync(documents.ConfigurationPath, source is null
+                ? "version: 2\ndefault_pipeline: ci-develop\ndefault_profile: file\nprofiles: {file: {executor: {type: local}}}\npipelines: {ci: [v8.prepare], ci-develop: [v8.prepare]}\n"
+                : await File.ReadAllTextAsync(source));
+            var loaded = await DocumentSet.LoadAsync(documents.Project, CancellationToken.None);
+            using var model = new RunViewModel(loaded, original.EnvironmentSettings);
+            Assert.Equal("ci-develop", model.SelectedPipeline);
+            using var registry = new OperationRegistry(Path.Combine(root, "ui-operations"));
+            var shell = new ShellViewModel(new SaveCoordinator(Path.Combine(root, "ui-backups")), Path.Combine(root, "ui-environment"), Path.Combine(root, "ui-policies"), operations: registry);
+            Assert.True(await shell.SelectProjectAsync(documents.Project, CancellationToken.None));
+            Sta.Run(() =>
+            {
+                var window = new MainWindow(shell, new ProjectCatalog(Path.Combine(root, "ui-projects.json"))) { Width = 1100, Height = 800, Left = -20000, Top = -20000, ShowInTaskbar = false, WindowStartupLocation = WindowStartupLocation.Manual };
+                try
+                {
+                    window.Show(); window.Dispatcher.Invoke(() => { }, DispatcherPriority.ContextIdle);
+                    var view = Descendants(window).OfType<RunView>().Single();
+                    Assert.Equal("ci-develop", shell.Run!.SelectedPipeline);
+                    Assert.Equal("ci-develop", ((System.Windows.Controls.ComboBox)view.FindName("PipelinePicker")).SelectedItem);
+                }
+                finally { window.Close(); shell.DisposeOperations(); }
+            });
+        });
+    }
+    [Fact]
     public async Task ChangingSelectionInvalidatesReadinessWithoutEditingDocuments()
     {
         await WithRun(async (model, documents, _) =>
