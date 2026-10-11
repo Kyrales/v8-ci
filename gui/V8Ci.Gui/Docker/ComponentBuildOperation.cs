@@ -233,6 +233,10 @@ public sealed class ComponentBuildOperation(string executable, OperationRegistry
             finally { ActiveOperationId = null; cancellation!.Dispose(); cancellation = null; IsBusy = false; Changed?.Invoke(); }
         }
         Status = uncertain ? "Результат операции неизвестен · проверьте Docker" : resultImage is not null ? "Образ собран" : "Сборка не выполнена";
+        var summary = "Итог: " + Status;
+        if (!uncertain && resultImage is not null) summary += " · " + resultImage.Reference + " · ID: " + resultImage.Id;
+        if (Error is not null) summary += " · " + Error;
+        Output?.Invoke(new(CliOutputStream.StandardOutput, Mask(summary, secrets)));
         Changed?.Invoke(); return new(reserved ? id : null, resultImage is not null && !uncertain, uncertain, resultImage is null ? 1 : 0, uncertain ? null : resultImage);
     }
 
