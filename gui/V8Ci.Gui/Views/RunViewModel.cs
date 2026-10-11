@@ -138,7 +138,7 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
             if (form.ReadValue(["profiles"]) is JsonObject profiles) foreach (var pair in profiles) Profiles.Add(new(pair.Key, pair.Key));
             profile = initial && defaultProfile is not null ? Profiles.FirstOrDefault(item => item.Name == defaultProfile) : Profiles.FirstOrDefault(item => item.Name == selectedName);
             Pipelines.Clear(); if (form.ReadValue(["pipelines"]) is JsonObject pipelines) foreach (var pair in pipelines) Pipelines.Add(pair.Key);
-            if (initial) pipeline = form.ReadValue(["default_pipeline"])?.GetValue<string>();
+            if (initial || pipeline is null) pipeline = form.ReadValue(["default_pipeline"])?.GetValue<string>();
             if (pipeline is not null && !Pipelines.Contains(pipeline)) pipeline = null;
         }
         catch (Exception exception) when (exception is InvalidOperationException or JsonException) { Profiles.Clear(); Pipelines.Clear(); profile = null; pipeline = null; }

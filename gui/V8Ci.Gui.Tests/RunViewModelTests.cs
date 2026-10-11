@@ -489,6 +489,43 @@ public sealed class RunViewModelTests
         });
     }
     [Fact]
+    public async Task PipelinePickerRetainsDefaultAfterConfigurationRefresh()
+    {
+        await WithRun((model, documents, _) =>
+        {
+            Sta.Run(() =>
+            {
+                var view = new RunView { DataContext = model };
+                var window = new Window { Content = view, Width = 1100, Height = 800, Left = -20000, Top = -20000, ShowInTaskbar = false, WindowStartupLocation = WindowStartupLocation.Manual };
+                try
+                {
+                    window.Show();
+                    window.Dispatcher.Invoke(() => { }, DispatcherPriority.ContextIdle);
+                    documents.SetYamlValue(documents.ConfigurationPath, ["cleanup", "timeout"], "10m");
+                    window.Dispatcher.Invoke(() => { }, DispatcherPriority.ContextIdle);
+                    Assert.Equal("ci", model.SelectedPipeline);
+                    Assert.Equal("ci", ((System.Windows.Controls.ComboBox)view.FindName("PipelinePicker")).SelectedItem);
+                }
+                finally { window.Close(); }
+            });
+            return Task.CompletedTask;
+        });
+    }
+    [Fact]
+    public async Task RefreshRestoresDefaultPipelineWhenSelectionIsEmpty()
+    {
+        await WithRun((model, documents, _) =>
+        {
+            model.SelectedPipeline = null;
+            model.SetWorkspace(documents, model.EnvironmentSettings);
+            Assert.Equal("ci", model.SelectedPipeline);
+            model.SelectedPipeline = "unit";
+            model.SetWorkspace(documents, model.EnvironmentSettings);
+            Assert.Equal("unit", model.SelectedPipeline);
+            return Task.CompletedTask;
+        });
+    }
+    [Fact]
     public async Task ChangingSelectionInvalidatesReadinessWithoutEditingDocuments()
     {
         await WithRun(async (model, documents, _) =>
@@ -789,11 +826,7 @@ public sealed class RunViewModelTests
                         var historyList = Descendants(historyView).OfType<ListBox>().Single(list => System.Windows.Automation.AutomationProperties.GetName(list) == "История сборок");
                         DependencyObject? pageParent = VisualTreeHelper.GetParent(historyView);
                         while (pageParent is not null && pageParent is not ScrollViewer) pageParent = VisualTreeHelper.GetParent(pageParent);
-                        var page = Assert.IsType<ScrollViewer>(pageParent);
-                        var forwarded = 0;
-                        page.AddHandler(System.Windows.Input.Mouse.MouseWheelEvent, new System.Windows.Input.MouseWheelEventHandler((_, _) => forwarded++), true);
-                        historyList.RaiseEvent(new System.Windows.Input.MouseWheelEventArgs(System.Windows.Input.Mouse.PrimaryDevice, 0, 120) { RoutedEvent = System.Windows.Input.Mouse.PreviewMouseWheelEvent });
-                        Assert.Equal(1, forwarded);
+                        Assert.Null(pageParent); // History owns its bounded list/detail scrolling.
                         if (Environment.GetEnvironmentVariable("V8_CI_GUI_RENDER_DIR") is { } output)
                         {
                             Directory.CreateDirectory(output);
