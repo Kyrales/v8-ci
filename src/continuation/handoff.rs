@@ -24,6 +24,8 @@ pub struct HandoffManifestV1 {
     pub frontier: StepId,
     pub outcomes: BTreeMap<StepId, StepState>,
     pub artifacts: Vec<HandoffArtifact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docker_image_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -114,6 +116,15 @@ impl HandoffExporter {
                 frontier,
                 outcomes,
                 artifacts,
+                docker_image_id: serde_json::from_slice::<serde_json::Value>(&read_source_file(
+                    &source_root,
+                    Path::new("run.json"),
+                    policy.max_handoff_file_bytes,
+                )?)?
+                .get("docker_identity")
+                .and_then(|value| value.get("image_id"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned),
             };
             let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
             if manifest_bytes.len() as u64 > policy.max_handoff_file_bytes
@@ -284,7 +295,10 @@ fn identity_sha256(identity: &RunIdentity) -> Result<String, HandoffError> {
     ))
 }
 
-fn validate_output(policy: &ContinuationPolicy, output: &Path) -> Result<(), HandoffError> {
+pub(crate) fn validate_output(
+    policy: &ContinuationPolicy,
+    output: &Path,
+) -> Result<(), HandoffError> {
     if output.exists() || !output.is_absolute() {
         return Err(HandoffError::InvalidPath);
     }

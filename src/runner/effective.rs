@@ -43,6 +43,49 @@ const OPTIONAL_VA_OUTPUT_DIRECTORIES: &[(&[&str], &str)] = &[
     ),
 ];
 
+/// Check project-owned inputs using the same normalized layers and path walker
+/// as effective config generation, without writing an effective config.
+pub(crate) fn validate_project_inputs(
+    primary: &Path,
+    project_root: &Path,
+) -> Result<(), EffectiveConfigError> {
+    let primary_dir = primary
+        .parent()
+        .ok_or(EffectiveConfigError::MissingParent)?;
+    let mut config: Value =
+        serde_yaml::from_slice(&fs::read(primary).map_err(|error| io(primary, error))?)
+            .map_err(EffectiveConfigError::Yaml)?;
+    normalize_layer(&mut config)?;
+    let overlay = primary_dir.join("v8project.local.yaml");
+    if overlay.is_file() {
+        let mut local: Value =
+            serde_yaml::from_slice(&fs::read(&overlay).map_err(|error| io(&overlay, error))?)
+                .map_err(EffectiveConfigError::Yaml)?;
+        normalize_layer(&mut local)?;
+        merge(&mut config, local);
+    }
+    let root = project_root
+        .canonicalize()
+        .map_err(|error| io(project_root, error))?;
+    let mut mapper = |path: &Path| {
+        let path = path.canonicalize().ok()?;
+        if !path.starts_with(&root) {
+            return None;
+        }
+        Utf8PathBuf::from_path_buf(path).ok()
+    };
+    for keys in [
+        &["source-set", "*", "path"][..],
+        &["tools", "client_mcp", "extension", "source", "path"],
+        &["tests", "va", "params_path"],
+        &["tests", "va", "profiles", "*", "feature_path"],
+        &["tests", "va", "profiles", "*", "features_to_run", "*"],
+    ] {
+        map_paths(&mut config, keys, primary_dir, &mut mapper)?;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AssignedDbms {
     pub kind: String,
@@ -765,16 +808,17 @@ fn write_private(path: &Path, contents: &str) -> Result<(), EffectiveConfigError
 }
 
 #[cfg(windows)]
-fn secure_windows_acl(path: &Path) -> Result<(), EffectiveConfigError> {
+pub(crate) fn secure_windows_acl(path: &Path) -> Result<(), EffectiveConfigError> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE,
     };
     use windows_sys::Win32::Security::Authorization::{SE_FILE_OBJECT, SetNamedSecurityInfoW};
     use windows_sys::Win32::Security::{
-        ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, AddAccessAllowedAceEx, DACL_SECURITY_INFORMATION,
-        GetLengthSid, GetTokenInformation, InitializeAcl, PROTECTED_DACL_SECURITY_INFORMATION,
-        TOKEN_QUERY, TOKEN_USER, TokenUser,
+        ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, AddAccessAllowedAceEx, CONTAINER_INHERIT_ACE,
+        DACL_SECURITY_INFORMATION, GetLengthSid, GetTokenInformation, InitializeAcl,
+        OBJECT_INHERIT_ACE, PROTECTED_DACL_SECURITY_INFORMATION, TOKEN_QUERY, TOKEN_USER,
+        TokenUser,
     };
     use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -810,7 +854,19 @@ fn secure_windows_acl(path: &Path) -> Result<(), EffectiveConfigError> {
         let mut acl_data = vec![0_u8; acl_size];
         let acl = acl_data.as_mut_ptr().cast::<ACL>();
         if unsafe { InitializeAcl(acl, acl_size as u32, ACL_REVISION) } == 0
-            || unsafe { AddAccessAllowedAceEx(acl, ACL_REVISION, 0, FILE_ALL_ACCESS, sid) } == 0
+            || unsafe {
+                AddAccessAllowedAceEx(
+                    acl,
+                    ACL_REVISION,
+                    if path.is_dir() {
+                        CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE
+                    } else {
+                        0
+                    },
+                    FILE_ALL_ACCESS,
+                    sid,
+                )
+            } == 0
         {
             return Err(io(path, std::io::Error::last_os_error()));
         }

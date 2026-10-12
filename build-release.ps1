@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
-    [string]$Version
+    [string]$Version,
+    [string]$OutputDirectory
 )
 
 $ErrorActionPreference = 'Stop'
@@ -8,7 +9,13 @@ Set-StrictMode -Version Latest
 
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '.')).Path
 $cargoToml = Join-Path $repo 'Cargo.toml'
-$releaseRoot = Join-Path $repo 'build/release'
+$releaseRoot = if ($OutputDirectory) { [IO.Path]::GetFullPath($OutputDirectory, $repo) } else { Join-Path $repo 'build/release' }
+if ($OutputDirectory -and (Test-Path -LiteralPath $releaseRoot)) {
+    if (-not (Test-Path -LiteralPath $releaseRoot -PathType Container) -or
+        @(Get-ChildItem -LiteralPath $releaseRoot -Force).Count -ne 0) {
+        throw 'OutputDirectory must be an empty directory; existing files will not be removed.'
+    }
+}
 
 if (-not $Version) {
     $match = Select-String -Path $cargoToml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
@@ -19,6 +26,8 @@ if (-not $Version) {
 if ($Version -notmatch '^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$') {
     throw "Invalid version: $Version"
 }
+$packageVersion = [regex]::Match([IO.File]::ReadAllText($cargoToml), '(?ms)^\[package\]\s*\r?\n(?:(?!^\[).)*?^version\s*=\s*"([^"]+)"').Groups[1].Value
+if ($Version -ne $packageVersion) { throw 'Release version must match Cargo.toml [package].version.' }
 
 function Invoke-Native([string]$File, [string[]]$Arguments) {
     & $File @Arguments
@@ -32,13 +41,14 @@ if (-not (Test-Path -LiteralPath $releaseRoot)) {
 $windowsDir = Join-Path $releaseRoot 'windows'
 $linuxDir = Join-Path $releaseRoot 'linux'
 foreach ($currentDir in @($windowsDir, $linuxDir)) {
+    $resolved = [IO.Path]::GetFullPath($currentDir)
+    if (-not $resolved.StartsWith([IO.Path]::GetFullPath($releaseRoot).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) { throw 'Unsafe release cleanup path.' }
     if (Test-Path -LiteralPath $currentDir) { Remove-Item -LiteralPath $currentDir -Recurse -Force }
 }
 New-Item -ItemType Directory -Force -Path $windowsDir, (Join-Path $linuxDir 'gnu'), (Join-Path $linuxDir 'musl') | Out-Null
 
 Write-Host 'Building Windows...'
-Invoke-Native 'cargo' @('+1.98.0', 'build', '--locked', '--release', '--target', 'x86_64-pc-windows-msvc')
-Copy-Item (Join-Path $repo 'target/x86_64-pc-windows-msvc/release/v8-ci.exe') (Join-Path $windowsDir 'v8-ci.exe')
+& (Join-Path $repo 'tools/publish-gui.ps1') -OutputDirectory $windowsDir
 
 if (-not (Get-Command docker -ErrorAction SilentlyContinue)) { throw 'Docker is required for Linux builds.' }
 $mount = "type=bind,source=$repo,target=/workspace"
@@ -73,6 +83,9 @@ try {
     if (Test-Path -LiteralPath $archive) { Remove-Item -LiteralPath $archive -Force }
     Compress-Archive -Path (Join-Path $staging '*') -DestinationPath $archive -CompressionLevel Optimal
 } finally {
+    $resolvedStaging = [IO.Path]::GetFullPath($staging)
+    $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+    if (-not $resolvedStaging.StartsWith($tempRoot, [StringComparison]::OrdinalIgnoreCase) -or [IO.Path]::GetFileName($resolvedStaging) -notmatch '^v8-ci-package-[0-9a-f]{32}$') { throw 'Unsafe package cleanup path.' }
     if (Test-Path -LiteralPath $staging) { Remove-Item -LiteralPath $staging -Recurse -Force }
 }
 

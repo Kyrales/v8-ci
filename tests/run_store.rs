@@ -583,6 +583,25 @@ fn journal_recovery_requeues_only_the_interrupted_running_step() {
     assert!(store.recover_interrupted_steps().unwrap().is_empty());
 }
 
+#[cfg(windows)]
+#[test]
+#[ignore = "Windows replacement diagnostic; preserves temporary evidence on failure"]
+fn repeated_run_updates_preserve_failure_evidence() {
+    let temp = tempdir().unwrap();
+    let mut store = create_store(temp.path()).unwrap();
+    for iteration in 0..16384 {
+        if let Err(error) = store.record_cumulative_outcome(AppExitCode::Success) {
+            let run_root = store.root().to_owned();
+            let evidence_root = temp.keep();
+            panic!(
+                "iteration={iteration}; evidence={}; run={}; error={error}",
+                evidence_root.display(),
+                run_root.display()
+            );
+        }
+    }
+}
+
 #[test]
 fn staged_publication_atomically_replaces_existing_artifact() {
     let temp = tempdir().expect("temp dir");
@@ -745,6 +764,7 @@ fn clean_local_removes_only_eligible_run_directories() {
     let report = RunStore::clean_local(
         temp.path(),
         &CleanOptions {
+            run_id: None,
             completed_before_unix_ms: u128::MAX,
             root_id: None,
             dry_run: false,
@@ -788,6 +808,7 @@ fn clean_local_dry_run_and_safety_gates_preserve_runs() {
     let report = RunStore::clean_local(
         temp.path(),
         &CleanOptions {
+            run_id: None,
             completed_before_unix_ms: completion,
             root_id: None,
             dry_run: true,
@@ -1627,4 +1648,91 @@ fn destination(path: &str) -> ArtifactDestination {
 
 fn create_store(path: &Path) -> Result<RunStore, RunStoreError> {
     RunStore::create(path, RedactionSet::default())
+}
+#[test]
+fn exact_clean_local_preview_and_delete_only_fresh_target() {
+    let temp = tempdir().unwrap();
+    let mut target = create_store(temp.path()).unwrap();
+    target.finish(AppExitCode::Success, false).unwrap();
+    let target_path = target.root().to_owned();
+    let id = target_path
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    drop(target);
+    let mut other = create_store(temp.path()).unwrap();
+    other.finish(AppExitCode::Success, false).unwrap();
+    let other_path = other.root().to_owned();
+    drop(other);
+    let corrupt = temp
+        .path()
+        .join("v8-ci")
+        .join(uuid::Uuid::new_v4().to_string());
+    fs::create_dir(&corrupt).unwrap();
+    fs::write(corrupt.join("run.json"), b"broken").unwrap();
+    let mut options = CleanOptions {
+        run_id: Some(id.clone()),
+        root_id: Some("local".into()),
+        completed_before_unix_ms: 0,
+        dry_run: true,
+    };
+    let report = RunStore::clean_local(temp.path(), &options).unwrap();
+    assert_eq!(report.examined, 1);
+    assert_eq!(report.failed, 0);
+    assert_eq!(report.actions.len(), 1);
+    assert_eq!(report.actions[0].run_id, id);
+    assert_eq!(report.actions[0].outcome, CleanActionOutcome::WouldRemove);
+    assert!(target_path.exists());
+    options.dry_run = false;
+    let report = RunStore::clean_local(temp.path(), &options).unwrap();
+    assert_eq!(report.removed, 1);
+    assert!(!target_path.exists());
+    assert!(other_path.exists());
+    assert!(corrupt.exists());
+}
+
+#[test]
+fn exact_clean_local_requires_local_root_and_preserves_active_retained_and_resources() {
+    let temp = tempdir().unwrap();
+    let mut store = create_store(temp.path()).unwrap();
+    store.finish(AppExitCode::Success, false).unwrap();
+    let run = store.root().to_owned();
+    let mut options = CleanOptions {
+        run_id: Some(run.file_name().unwrap().to_str().unwrap().into()),
+        root_id: None,
+        completed_before_unix_ms: u128::MAX,
+        dry_run: false,
+    };
+    assert!(RunStore::clean_local(temp.path(), &options).is_err());
+    options.root_id = Some("default".into());
+    assert!(RunStore::clean_local(temp.path(), &options).is_err());
+    options.root_id = Some("local".into());
+    assert_eq!(
+        RunStore::clean_local(temp.path(), &options)
+            .unwrap()
+            .removed,
+        0
+    );
+    drop(store);
+    let file = run.join("run.json");
+    let original: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    for (pointer, value) in [
+        ("/lifecycle/retained", serde_json::json!(true)),
+        ("/cleanup/remaining", serde_json::json!(["prepared/db"])),
+        (
+            "/database_payloads",
+            serde_json::json!([{"kind":"prepared-dump","relative":"prepared/prepared.dt"}]),
+        ),
+    ] {
+        let mut record = original.clone();
+        *record.pointer_mut(pointer).unwrap() = value;
+        fs::write(&file, serde_json::to_vec(&record).unwrap()).unwrap();
+        let report = RunStore::clean_local(temp.path(), &options).unwrap();
+        assert_eq!(report.failed, 0);
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.removed, 0);
+        assert!(run.exists());
+    }
 }

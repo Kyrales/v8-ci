@@ -585,7 +585,11 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             ..
         })) = execution.publication.as_ref()
         {
-            println!("Report publication: published; project={project_id}; url={report_url}");
+            if crate::gui_protocol::events_enabled() {
+                eprintln!("Report publication: published; project={project_id}; url={report_url}");
+            } else {
+                println!("Report publication: published; project={project_id}; url={report_url}");
+            }
         }
         finish_publication(store, "report.publish", &execution, &self.config.redactions)
     }
@@ -1330,9 +1334,9 @@ impl PrepareOperations for RuntimePrepareOperations<'_, '_> {
             .with_log(self.log.clone())
             .push("v8-prepare/push", config, cancellation)
             .await
-            .map_err(|_| PrepareError::OperationFailed {
+            .map_err(|error| PrepareError::Configuration {
                 operation: "runner push",
-                outcome: CommandOutcome::InfraFailed,
+                message: self.redactions.redact(&error.to_string()),
             })
     }
 

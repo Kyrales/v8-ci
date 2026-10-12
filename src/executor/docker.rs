@@ -4,7 +4,478 @@ use camino::Utf8Component;
 use uuid::Uuid;
 
 const DOCKER_TIMEOUT: Duration = Duration::from_secs(30);
+const RUNNER_PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+const CLEANUP_BUDGET: Duration = Duration::from_secs(60);
+
+#[cfg(test)]
+mod connection_tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    #[test]
+    fn snapshot_copies_only_selected_tls_and_survives_source_retarget() {
+        let source = tempfile::tempdir().unwrap();
+        let identity = DockerIdentity {
+            context: "tls-context".into(),
+            endpoint: "tcp://original:2376".into(),
+            image_id: "sha256:original".into(),
+        };
+        let hash = format!("{:x}", Sha256::digest(identity.context.as_bytes()));
+        let tls = source
+            .path()
+            .join("contexts/tls")
+            .join(&hash)
+            .join("docker");
+        std::fs::create_dir_all(&tls).unwrap();
+        for file in ["ca.pem", "cert.pem", "key.pem"] {
+            std::fs::write(tls.join(file), file).unwrap();
+        }
+        std::fs::write(source.path().join("config.json"), "registry-secret-canary").unwrap();
+        let metadata = serde_json::json!({"Name": identity.context,
+            "Endpoints":{"docker":{"Host":identity.endpoint,"SkipTLSVerify":true}},
+            "TLSMaterial":{"docker":["ca.pem","cert.pem","key.pem"]}});
+        let frozen = frozen_context_from_metadata(&identity, &metadata, source.path()).unwrap();
+        let path = frozen.path().to_owned();
+        std::fs::write(tls.join("key.pem"), "changed-key").unwrap();
+        assert_eq!(
+            std::fs::read(path.join("contexts/tls").join(&hash).join("docker/key.pem")).unwrap(),
+            b"key.pem"
+        );
+        assert!(!path.join("config.json").exists());
+        let meta: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(path.join("contexts/meta").join(&hash).join("meta.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(meta["Endpoints"]["docker"]["Host"], "tcp://original:2376");
+        assert_eq!(meta["Endpoints"]["docker"]["SkipTLSVerify"], true);
+        drop(frozen);
+        assert!(!path.exists());
+        let mut traversal = metadata;
+        traversal["TLSMaterial"]["docker"] = serde_json::json!(["../outside"]);
+        assert!(matches!(
+            frozen_context_from_metadata(&identity, &traversal, source.path()),
+            Err(ExecutorError::DockerContextUnavailable)
+        ));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires installed Docker and V8_CI_TEST_DOCKER_CONTEXT; readonly, no daemon calls"]
+    async fn installed_docker_reads_operation_snapshot() {
+        let context = std::env::var("V8_CI_TEST_DOCKER_CONTEXT").unwrap();
+        let executable = resolve_executable(Path::new("docker")).unwrap();
+        let port = crate::process::SystemProcessPort::new();
+        let cwd = std::env::current_dir().unwrap();
+        let endpoint = docker_identity_query(
+            &port,
+            &executable,
+            &cwd,
+            &[
+                "--context",
+                &context,
+                "context",
+                "inspect",
+                "--format",
+                "{{.Endpoints.docker.Host}}",
+                &context,
+            ],
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let identity = DockerIdentity {
+            context: context.clone(),
+            endpoint,
+            image_id: String::new(),
+        };
+        let frozen = freeze_docker_context(
+            &identity,
+            &port,
+            &executable,
+            &cwd,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let mut request = docker_process_request(
+            executable,
+            [
+                "--context",
+                &context,
+                "context",
+                "inspect",
+                "--format",
+                "{{.Endpoints.docker.Host}}",
+                &context,
+            ]
+            .into_iter()
+            .map(OsString::from)
+            .collect(),
+            cwd,
+            BTreeMap::new(),
+            DOCKER_TIMEOUT,
+            ProcessSensitivity::normal(RedactionSet::default()),
+        )
+        .unwrap();
+        pin_request_config(&mut request, Some(&frozen));
+        let output = port.run(request, CancellationToken::new()).await.unwrap();
+        assert_eq!(output.status, ProcessStatus::Exited(0));
+        assert_eq!(output.stdout.text.trim(), identity.endpoint);
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DockerIdentity {
+    pub context: String,
+    pub endpoint: String,
+    pub image_id: String,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DockerExecutionOptions {
+    pub context: Option<String>,
+    pub expected_image_id: Option<String>,
+    pub expected_endpoint: Option<String>,
+}
+
+impl DockerExecutionOptions {
+    pub fn pin_cleanup(&self, saved: Option<&DockerIdentity>) -> Result<Self, ExecutorError> {
+        let Some(saved) = saved else {
+            if self.context.as_ref().is_some_and(|value| !value.is_empty())
+                && self
+                    .expected_endpoint
+                    .as_ref()
+                    .is_some_and(|value| !value.is_empty())
+            {
+                return Ok(self.clone()); // Explicit daemon mapping for legacy history.
+            }
+            return Err(ExecutorError::MissingDockerIdentity);
+        };
+        if saved.context.is_empty() || saved.endpoint.is_empty() || saved.image_id.is_empty() {
+            return Err(ExecutorError::MissingDockerIdentity);
+        }
+        if self
+            .context
+            .as_ref()
+            .is_some_and(|value| value != &saved.context)
+            || self
+                .expected_endpoint
+                .as_ref()
+                .is_some_and(|value| value != &saved.endpoint)
+        {
+            return Err(ExecutorError::DockerEndpointMismatch);
+        }
+        if self
+            .expected_image_id
+            .as_ref()
+            .is_some_and(|value| value != &saved.image_id)
+        {
+            return Err(ExecutorError::DockerImageMismatch);
+        }
+        Ok(Self {
+            context: Some(saved.context.clone()),
+            expected_endpoint: Some(saved.endpoint.clone()),
+            expected_image_id: Some(saved.image_id.clone()),
+        })
+    }
+    pub fn is_requested(&self) -> bool {
+        self.context.is_some()
+            || self.expected_image_id.is_some()
+            || self.expected_endpoint.is_some()
+    }
+
+    pub fn pin_continuation(
+        &self,
+        original: Option<&DockerIdentity>,
+    ) -> Result<Self, ExecutorError> {
+        let original = original
+            .filter(|identity| !identity.image_id.is_empty())
+            .ok_or(ExecutorError::MissingDockerIdentity)?;
+        if self
+            .expected_image_id
+            .as_ref()
+            .is_some_and(|expected| expected != &original.image_id)
+        {
+            return Err(ExecutorError::DockerImageMismatch);
+        }
+        Ok(Self {
+            // The receiving host can select its own context/endpoint, while
+            // every segment must use the original immutable image.
+            context: self.context.clone(),
+            expected_endpoint: self.expected_endpoint.clone(),
+            expected_image_id: Some(original.image_id.clone()),
+        })
+    }
+}
+
+pub async fn verify_docker_endpoint(
+    identity: &DockerIdentity,
+    port: &dyn ProcessPort,
+    executable: &Path,
+    cwd: &Path,
+    cancellation: CancellationToken,
+) -> Result<(), ExecutorError> {
+    let endpoint = docker_identity_query(
+        port,
+        executable,
+        cwd,
+        &[
+            "--context",
+            &identity.context,
+            "context",
+            "inspect",
+            "--format",
+            "{{.Endpoints.docker.Host}}",
+            &identity.context,
+        ],
+        cancellation,
+    )
+    .await?;
+    if endpoint != identity.endpoint {
+        return Err(ExecutorError::DockerEndpointMismatch);
+    }
+    Ok(())
+}
+
+/// Resolve and verify before any probe or container is started. Never switch
+/// the user's global Docker context or rely on a cleared process environment.
+#[allow(clippy::too_many_arguments)]
+pub async fn resolve_docker_identity(
+    port: &dyn ProcessPort,
+    executable: &Path,
+    cwd: &Path,
+    context: Option<&str>,
+    image: &str,
+    expected_id: Option<&str>,
+    expected_endpoint: Option<&str>,
+    cancellation: CancellationToken,
+) -> Result<DockerIdentity, ExecutorError> {
+    let context = match context {
+        Some(name) if !name.trim().is_empty() => name.to_owned(),
+        Some(_) => return Err(ExecutorError::DockerContextUnavailable),
+        None => {
+            docker_identity_query(
+                port,
+                executable,
+                cwd,
+                &["context", "show"],
+                cancellation.clone(),
+            )
+            .await?
+        }
+    };
+    let endpoint = docker_identity_query(
+        port,
+        executable,
+        cwd,
+        &[
+            "--context",
+            &context,
+            "context",
+            "inspect",
+            "--format",
+            "{{.Endpoints.docker.Host}}",
+            &context,
+        ],
+        cancellation.clone(),
+    )
+    .await?;
+    if expected_endpoint.is_some_and(|expected| expected != endpoint) {
+        return Err(ExecutorError::DockerEndpointMismatch);
+    }
+    let image_id = docker_identity_query(
+        port,
+        executable,
+        cwd,
+        &[
+            "--context",
+            &context,
+            "image",
+            "inspect",
+            "--format",
+            "{{.Id}}",
+            image,
+        ],
+        cancellation,
+    )
+    .await?;
+    if expected_id.is_some_and(|expected| expected != image_id) {
+        return Err(ExecutorError::DockerImageMismatch);
+    }
+    Ok(DockerIdentity {
+        context,
+        endpoint,
+        image_id,
+    })
+}
+
+// Docker's context store must not depend on a cleared child environment or
+// container HOME/USERPROFILE values. Global --config takes precedence over env.
+fn docker_process_request(
+    executable: PathBuf,
+    mut args: Vec<OsString>,
+    cwd: PathBuf,
+    env: BTreeMap<OsString, OsString>,
+    timeout: Duration,
+    sensitivity: ProcessSensitivity,
+) -> Result<ProcessRequest, ExecutorError> {
+    let directory = trusted_docker_config()?;
+    let offset = if args.first().is_some_and(|arg| arg == "--context") {
+        2
+    } else {
+        0
+    };
+    args.splice(
+        offset..offset,
+        [OsString::from("--config"), directory.into_os_string()],
+    );
+    Ok(process_request(
+        executable,
+        args,
+        cwd,
+        env,
+        timeout,
+        sensitivity,
+    ))
+}
+
+fn trusted_docker_config() -> Result<PathBuf, ExecutorError> {
+    std::env::var_os("DOCKER_CONFIG")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+                .map(|home| PathBuf::from(home).join(".docker"))
+        })
+        .filter(|path| path.is_absolute())
+        .ok_or(ExecutorError::DockerContextUnavailable)
+}
+
+fn pin_request_config(request: &mut ProcessRequest, frozen: Option<&tempfile::TempDir>) {
+    if let Some(frozen) = frozen {
+        let index = request
+            .args
+            .iter()
+            .position(|arg| arg == "--config")
+            .expect("Docker requests always specify client config");
+        request.args[index + 1] = frozen.path().as_os_str().to_owned();
+    }
+}
+
+async fn freeze_docker_context(
+    identity: &DockerIdentity,
+    port: &dyn ProcessPort,
+    executable: &Path,
+    cwd: &Path,
+    cancellation: CancellationToken,
+) -> Result<tempfile::TempDir, ExecutorError> {
+    let invalid = || ExecutorError::DockerContextUnavailable;
+    let json = docker_identity_query(
+        port,
+        executable,
+        cwd,
+        &[
+            "--context",
+            &identity.context,
+            "context",
+            "inspect",
+            "--format",
+            "{{json .}}",
+            &identity.context,
+        ],
+        cancellation,
+    )
+    .await?;
+    let metadata: serde_json::Value = serde_json::from_str(&json).map_err(|_| invalid())?;
+    frozen_context_from_metadata(identity, &metadata, &trusted_docker_config()?)
+}
+
+fn frozen_context_from_metadata(
+    identity: &DockerIdentity,
+    metadata: &serde_json::Value,
+    source_config: &Path,
+) -> Result<tempfile::TempDir, ExecutorError> {
+    use sha2::{Digest, Sha256};
+    let invalid = || ExecutorError::DockerContextUnavailable;
+    if metadata["Name"].as_str() != Some(&identity.context) {
+        return Err(invalid());
+    }
+    if metadata["Endpoints"]["docker"]["Host"].as_str() != Some(&identity.endpoint) {
+        return Err(ExecutorError::DockerEndpointMismatch);
+    }
+    let frozen = tempfile::Builder::new()
+        .prefix("v8-ci-docker-")
+        .tempdir()
+        .map_err(|_| invalid())?;
+    // Protect the directory before writing any connection credentials. Children
+    // inherit this DACL; Unix TempDir is created with mode 0700.
+    #[cfg(windows)]
+    crate::runner::effective::secure_windows_acl(frozen.path()).map_err(|_| invalid())?;
+    let hash = format!("{:x}", Sha256::digest(identity.context.as_bytes()));
+    let meta_directory = frozen.path().join("contexts/meta").join(&hash);
+    std::fs::create_dir_all(&meta_directory).map_err(|_| invalid())?;
+    let meta = serde_json::json!({"Name": identity.context,
+        "Endpoints": {"docker": metadata["Endpoints"]["docker"]}});
+    std::fs::write(
+        meta_directory.join("meta.json"),
+        serde_json::to_vec(&meta).map_err(|_| invalid())?,
+    )
+    .map_err(|_| invalid())?;
+    // Copy only Docker TLS files. Registry auth, unrelated contexts and other
+    // client settings never enter the operation snapshot or run artifacts.
+    if let Some(files) = metadata["TLSMaterial"]["docker"].as_array() {
+        let source = source_config
+            .join("contexts/tls")
+            .join(&hash)
+            .join("docker");
+        let destination = frozen
+            .path()
+            .join("contexts/tls")
+            .join(&hash)
+            .join("docker");
+        std::fs::create_dir_all(&destination).map_err(|_| invalid())?;
+        for file in files {
+            let file = file
+                .as_str()
+                .filter(|file| matches!(*file, "ca.pem" | "cert.pem" | "key.pem"))
+                .ok_or_else(invalid)?;
+            let path = source.join(file);
+            let info = std::fs::symlink_metadata(&path).map_err(|_| invalid())?;
+            if !info.is_file() || info.len() > 1024 * 1024 {
+                return Err(invalid());
+            }
+            let bytes = std::fs::read(path).map_err(|_| invalid())?;
+            std::fs::write(destination.join(file), bytes).map_err(|_| invalid())?;
+        }
+    }
+    Ok(frozen)
+}
+
+async fn docker_identity_query(
+    port: &dyn ProcessPort,
+    executable: &Path,
+    cwd: &Path,
+    args: &[&str],
+    cancellation: CancellationToken,
+) -> Result<String, ExecutorError> {
+    let request = docker_process_request(
+        executable.to_owned(),
+        args.iter().map(OsString::from).collect(),
+        cwd.to_owned(),
+        BTreeMap::new(),
+        DOCKER_TIMEOUT,
+        ProcessSensitivity::normal(RedactionSet::default()),
+    )?;
+    let output = port.run(request, cancellation).await?;
+    let value = output.stdout.text.trim();
+    if output.status != ProcessStatus::Exited(0)
+        || output.stdout.truncated
+        || value.is_empty()
+        || value.contains(['\r', '\n'])
+    {
+        return Err(ExecutorError::DockerContextUnavailable);
+    }
+    Ok(value.to_owned())
+}
 
 pub struct DockerExecutor<'a> {
     config: DockerExecutorConfig,
@@ -12,6 +483,8 @@ pub struct DockerExecutor<'a> {
     layout: ExecutorLayout,
     port: &'a dyn ProcessPort,
     identity: RunnerIdentity,
+    docker_identity: Option<DockerIdentity>,
+    frozen_context: Option<tempfile::TempDir>,
     mounts: Vec<MountRequest>,
 }
 
@@ -23,37 +496,100 @@ impl<'a> DockerExecutor<'a> {
         port: &'a dyn ProcessPort,
         cancellation: CancellationToken,
     ) -> Result<Self, ExecutorError> {
+        Self::prepare_internal(config, policy, layout, port, cancellation, None).await
+    }
+
+    pub async fn prepare_with_options(
+        config: DockerExecutorConfig,
+        policy: HostPolicy,
+        layout: ExecutorLayout,
+        port: &'a dyn ProcessPort,
+        cancellation: CancellationToken,
+        options: DockerExecutionOptions,
+    ) -> Result<Self, ExecutorError> {
+        Self::prepare_internal(config, policy, layout, port, cancellation, Some(options)).await
+    }
+
+    async fn prepare_internal(
+        config: DockerExecutorConfig,
+        policy: HostPolicy,
+        layout: ExecutorLayout,
+        port: &'a dyn ProcessPort,
+        cancellation: CancellationToken,
+        options: Option<DockerExecutionOptions>,
+    ) -> Result<Self, ExecutorError> {
         let mounts = validate_mounts(&config.mounts, &policy, &layout)?;
-        let inspect = process_request(
-            layout.docker_executable.clone(),
-            [
-                "image",
-                "inspect",
-                "--format",
-                "{{.Id}}",
-                config.image.as_str(),
-            ]
-            .into_iter()
-            .map(OsString::from)
-            .collect(),
-            layout.project_root.clone(),
-            BTreeMap::new(),
-            DOCKER_TIMEOUT,
-            ProcessSensitivity::normal(RedactionSet::default()),
-        );
-        let output = port.run(inspect, cancellation.clone()).await?;
-        if output.status != ProcessStatus::Exited(0) {
-            return Err(ExecutorError::InvalidImageIdentity);
-        }
-        let image_id = output.stdout.text.trim().to_owned();
-        if image_id.is_empty() {
-            return Err(ExecutorError::InvalidImageIdentity);
-        }
+        reject_docker_control_environment(&filtered_env(&config.env, &policy))?;
+        let docker_identity = if let Some(options) = options {
+            Some(
+                resolve_docker_identity(
+                    port,
+                    &layout.docker_executable,
+                    &layout.project_root,
+                    options.context.as_deref(),
+                    &config.image,
+                    options.expected_image_id.as_deref(),
+                    options.expected_endpoint.as_deref(),
+                    cancellation.clone(),
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        let frozen_context = if let Some(identity) = &docker_identity {
+            Some(
+                freeze_docker_context(
+                    identity,
+                    port,
+                    &layout.docker_executable,
+                    &layout.project_root,
+                    cancellation.clone(),
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        let image_id = if let Some(identity) = &docker_identity {
+            identity.image_id.clone()
+        } else {
+            let inspect = docker_process_request(
+                layout.docker_executable.clone(),
+                [
+                    "image",
+                    "inspect",
+                    "--format",
+                    "{{.Id}}",
+                    config.image.as_str(),
+                ]
+                .into_iter()
+                .map(OsString::from)
+                .collect(),
+                layout.project_root.clone(),
+                BTreeMap::new(),
+                DOCKER_TIMEOUT,
+                ProcessSensitivity::normal(RedactionSet::default()),
+            )?;
+            let output = port.run(inspect, cancellation.clone()).await?;
+            if output.status != ProcessStatus::Exited(0) {
+                return Err(ExecutorError::InvalidImageIdentity);
+            }
+            let image_id = output.stdout.text.trim().to_owned();
+            if image_id.is_empty() || output.stdout.truncated {
+                return Err(ExecutorError::InvalidImageIdentity);
+            }
+            image_id
+        };
 
         let probe_name = container_name(&layout.run_id, "runner-probe", 0);
-        let probe_args = docker_run_args(
-            &config,
+        let environment = docker_run_environment(
+            &filtered_env(&config.env, &policy),
+            &BTreeMap::new(),
             &policy,
+        );
+        let mut probe_args = docker_run_args(
+            &config,
             &layout,
             &mounts,
             &image_id,
@@ -63,19 +599,22 @@ impl<'a> DockerExecutor<'a> {
             Path::new("v8-runner"),
             &[OsString::from("--json-message"), OsString::from("version")],
         )?;
-        let probe = process_request(
+        insert_environment_names(&mut probe_args, &environment, &image_id);
+        prefix_context(&mut probe_args, docker_identity.as_ref());
+        let mut probe = docker_process_request(
             layout.docker_executable.clone(),
             probe_args,
             layout.project_root.clone(),
-            BTreeMap::new(),
-            DOCKER_TIMEOUT,
+            environment,
+            RUNNER_PROBE_TIMEOUT,
             with_env_redactions(
                 ProcessSensitivity::normal(RedactionSet::default()),
                 &config.env,
                 &BTreeMap::new(),
                 &policy,
             ),
-        );
+        )?;
+        pin_request_config(&mut probe, frozen_context.as_ref());
         let mut context = Self {
             config,
             policy,
@@ -86,13 +625,21 @@ impl<'a> DockerExecutor<'a> {
                 image_id: Some(image_id),
                 version: Version::new(0, 0, 0),
             },
+            docker_identity,
+            frozen_context,
             mounts,
         };
         let output = match port.run(probe, cancellation).await {
             Ok(output) => output,
-            Err(error @ (ProcessError::Cancelled | ProcessError::Timeout)) => {
-                context.cleanup(&probe_name, "runner-probe", None).await?;
-                return Err(ExecutorError::Process(error));
+            Err(error) if process_may_have_started(&error) => {
+                return Err(context
+                    .cleanup_failure(
+                        &probe_name,
+                        "runner-probe",
+                        None,
+                        ExecutorError::Process(error),
+                    )
+                    .await);
             }
             Err(error) => return Err(ExecutorError::Process(error)),
         };
@@ -103,6 +650,10 @@ impl<'a> DockerExecutor<'a> {
 
     pub fn identity(&self) -> &RunnerIdentity {
         &self.identity
+    }
+
+    pub fn docker_identity(&self) -> Option<&DockerIdentity> {
+        self.docker_identity.as_ref()
     }
 
     pub fn probe_runner(&self) -> &RunnerIdentity {
@@ -143,6 +694,7 @@ impl<'a> DockerExecutor<'a> {
         command: ExecutorCommand,
         cancellation: CancellationToken,
     ) -> Result<ProcessOutput, ExecutorError> {
+        self.verify_endpoint(cancellation.clone()).await?;
         let owning_log = command.log.clone();
         let image_id = self
             .identity
@@ -153,7 +705,6 @@ impl<'a> DockerExecutor<'a> {
         let cwd = self.map_path(&command.cwd)?;
         let mut args = docker_run_args(
             &self.config,
-            &self.policy,
             &self.layout,
             &self.mounts,
             image_id,
@@ -169,28 +720,35 @@ impl<'a> DockerExecutor<'a> {
             &command.env,
             &self.policy,
         );
-        insert_command_env(&mut args, command.env, &self.policy, image_id);
+        let environment = docker_run_environment(
+            &filtered_env(&self.config.env, &self.policy),
+            &command.env,
+            &self.policy,
+        );
+        reject_docker_control_environment(&environment)?;
+        insert_environment_names(&mut args, &environment, image_id);
+        prefix_context(&mut args, self.docker_identity.as_ref());
         let log = super::actual_process_log(
             owning_log,
             format!("docker:{}", command.id.step()),
             &self.layout.docker_executable,
             &args,
         );
-        let mut request = process_request(
+        let mut request = docker_process_request(
             self.layout.docker_executable.clone(),
             args,
             self.layout.project_root.clone(),
-            BTreeMap::new(),
+            environment,
             command.timeout,
             sensitivity,
-        );
+        )?;
         request.log = log.clone();
+        pin_request_config(&mut request, self.frozen_context.as_ref());
         match self.port.run(request, cancellation).await {
             Ok(output) => Ok(output),
-            Err(error @ (ProcessError::Cancelled | ProcessError::Timeout)) => {
-                self.cleanup(&name, command.id.step(), log).await?;
-                Err(ExecutorError::Process(error))
-            }
+            Err(error) if process_may_have_started(&error) => Err(self
+                .cleanup_failure(&name, command.id.step(), log, ExecutorError::Process(error))
+                .await),
             Err(error) => Err(ExecutorError::Process(error)),
         }
     }
@@ -218,64 +776,122 @@ impl<'a> DockerExecutor<'a> {
         Ok(output.status == ProcessStatus::Exited(0))
     }
 
+    async fn cleanup_failure(
+        &self,
+        name: &str,
+        step: &str,
+        log: Option<crate::process::ProcessLogContext>,
+        primary: ExecutorError,
+    ) -> ExecutorError {
+        match self.cleanup(name, step, log).await {
+            Ok(()) => primary,
+            Err(cleanup) => ExecutorError::CleanupAfterFailure {
+                primary: Box::new(primary),
+                cleanup: Box::new(cleanup),
+            },
+        }
+    }
+
     async fn cleanup(
         &self,
         name: &str,
         step: &str,
         log: Option<crate::process::ProcessLogContext>,
     ) -> Result<(), ExecutorError> {
-        let inspect = self
-            .docker_control(&[
-                "inspect",
-                "--format",
-                "{{ index .Config.Labels \"v8-ci.run\" }}|{{ index .Config.Labels \"v8-ci.step\" }}",
-                name,
-            ], log.clone())
-            .await?;
-        let expected = format!("{}|{}", self.layout.run_id, step);
-        if inspect.status != ProcessStatus::Exited(0) {
-            return Ok(());
-        }
-        if inspect.stdout.text.trim() != expected {
-            return Err(ExecutorError::ContainerOwnershipMismatch {
-                name: name.to_owned(),
-            });
-        }
-        let _ = self
-            .docker_control(&["stop", "--time", "2", name], log.clone())
-            .await?;
-        let _ = self.docker_control(&["kill", name], log.clone()).await?;
-        let final_inspect = self.docker_control(&["inspect", name], log).await?;
-        if final_inspect.status == ProcessStatus::Exited(0) {
-            return Err(ExecutorError::ContainerStillPresent {
-                name: name.to_owned(),
-            });
-        }
-        Ok(())
+        // Killing the CLI does not cancel daemon-side create. Until a container is
+        // discovered, an empty successful list cannot prove creation has finished.
+        let deadline = tokio::time::Instant::now() + CLEANUP_BUDGET;
+        tokio::time::timeout_at(deadline, async {
+            self.verify_endpoint(CancellationToken::new()).await?;
+            let filter = format!("name=^/{name}$");
+            loop {
+                let listed = self.docker_control(
+                    &["ps", "--all", "--no-trunc", "--filter", &filter, "--format", "{{.ID}}"],
+                    log.clone(),
+                ).await?;
+                if listed.status != ProcessStatus::Exited(0) || listed.stdout.truncated {
+                    return Err(ExecutorError::CleanupUncertain { name: name.to_owned() });
+                }
+                let id = listed.stdout.text.trim();
+                if id.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    continue;
+                }
+                if id.len() != 64 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                    return Err(ExecutorError::CleanupUncertain { name: name.to_owned() });
+                }
+                let inspected = self.docker_control(
+                    &["inspect", "--format",
+                        "{{.Id}}|{{ index .Config.Labels \"v8-ci.run\" }}|{{ index .Config.Labels \"v8-ci.step\" }}", id],
+                    log.clone(),
+                ).await?;
+                if inspected.status != ProcessStatus::Exited(0) || inspected.stdout.truncated {
+                    return Err(ExecutorError::CleanupUncertain { name: name.to_owned() });
+                }
+                let expected = format!("{id}|{}|{step}", self.layout.run_id);
+                if inspected.stdout.text.trim() != expected {
+                    return Err(ExecutorError::ContainerOwnershipMismatch { name: name.to_owned() });
+                }
+                let removed = self.docker_control(
+                    &["rm", "--force", "--volumes", id], log.clone(),
+                ).await?;
+                if removed.status != ProcessStatus::Exited(0) {
+                    return Err(ExecutorError::CleanupUncertain { name: name.to_owned() });
+                }
+                for check_filter in [format!("id={id}"), filter.clone()] {
+                    let checked = self.docker_control(
+                        &["ps", "--all", "--no-trunc", "--filter", &check_filter, "--format", "{{.ID}}"],
+                        log.clone(),
+                    ).await?;
+                    if checked.status != ProcessStatus::Exited(0) || checked.stdout.truncated {
+                        return Err(ExecutorError::CleanupUncertain { name: name.to_owned() });
+                    }
+                    if !checked.stdout.text.trim().is_empty() {
+                        return Err(ExecutorError::ContainerStillPresent { name: name.to_owned() });
+                    }
+                }
+                return Ok(());
+            }
+        }).await.unwrap_or_else(|_| Err(ExecutorError::CleanupUncertain { name: name.to_owned() }))
     }
-
     async fn docker_control(
         &self,
         args: &[&str],
         log: Option<crate::process::ProcessLogContext>,
     ) -> Result<ProcessOutput, ExecutorError> {
-        let arguments = args.iter().map(OsString::from).collect::<Vec<_>>();
+        let mut arguments = args.iter().map(OsString::from).collect::<Vec<_>>();
+        prefix_context(&mut arguments, self.docker_identity.as_ref());
         let log = super::actual_process_log(
             log,
             "docker-control",
             &self.layout.docker_executable,
             &arguments,
         );
-        let mut request = process_request(
+        let mut request = docker_process_request(
             self.layout.docker_executable.clone(),
             arguments,
             self.layout.project_root.clone(),
             BTreeMap::new(),
             CLEANUP_TIMEOUT,
             ProcessSensitivity::normal(RedactionSet::default()),
-        );
+        )?;
         request.log = log;
+        pin_request_config(&mut request, self.frozen_context.as_ref());
         Ok(self.port.run(request, CancellationToken::new()).await?)
+    }
+
+    async fn verify_endpoint(&self, cancellation: CancellationToken) -> Result<(), ExecutorError> {
+        if let Some(identity) = &self.docker_identity {
+            verify_docker_endpoint(
+                identity,
+                self.port,
+                &self.layout.docker_executable,
+                &self.layout.project_root,
+                cancellation,
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     fn path_mappings(&self) -> Result<Vec<(PathBuf, Utf8PathBuf)>, ExecutorError> {
@@ -294,6 +910,32 @@ impl<'a> DockerExecutor<'a> {
         }
         mappings.sort_by_key(|left| std::cmp::Reverse(left.0.as_os_str().len()));
         Ok(mappings)
+    }
+}
+
+fn prefix_context(args: &mut Vec<OsString>, identity: Option<&DockerIdentity>) {
+    if let Some(identity) = identity {
+        args.splice(
+            0..0,
+            [
+                OsString::from("--context"),
+                OsString::from(&identity.context),
+            ],
+        );
+    }
+}
+
+fn reject_docker_control_environment(
+    env: &BTreeMap<OsString, OsString>,
+) -> Result<(), ExecutorError> {
+    if env.keys().any(|key| {
+        key.to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("DOCKER_")
+    }) {
+        Err(ExecutorError::DockerControlEnvironment)
+    } else {
+        Ok(())
     }
 }
 
@@ -352,7 +994,6 @@ fn validate_mounts(
 #[allow(clippy::too_many_arguments)]
 fn docker_run_args(
     config: &DockerExecutorConfig,
-    policy: &HostPolicy,
     layout: &ExecutorLayout,
     mounts: &[MountRequest],
     image_id: &str,
@@ -392,13 +1033,6 @@ fn docker_run_args(
             mount.read_only,
         );
     }
-    for (name, value) in filtered_env(&config.env, policy) {
-        args.push(OsString::from("--env"));
-        let mut pair = name;
-        pair.push("=");
-        pair.push(value);
-        args.push(pair);
-    }
     for (host, address) in &config.extra_hosts {
         args.push(OsString::from("--add-host"));
         args.push(OsString::from(format!("{host}:{address}")));
@@ -409,10 +1043,25 @@ fn docker_run_args(
     Ok(args)
 }
 
-fn insert_command_env(
-    args: &mut Vec<OsString>,
-    env: BTreeMap<OsString, OsString>,
+fn docker_run_environment(
+    executor_env: &BTreeMap<OsString, OsString>,
+    command_env: &BTreeMap<OsString, OsString>,
     policy: &HostPolicy,
+) -> BTreeMap<OsString, OsString> {
+    executor_env
+        .iter()
+        .chain(command_env)
+        .filter(|(name, _)| {
+            name.to_str()
+                .is_some_and(|name| policy.allowed_env.contains(name))
+        })
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect()
+}
+
+fn insert_environment_names(
+    args: &mut Vec<OsString>,
+    env: &BTreeMap<OsString, OsString>,
     image_id: &str,
 ) {
     let image = args
@@ -420,16 +1069,8 @@ fn insert_command_env(
         .position(|arg| arg == image_id)
         .unwrap_or(args.len());
     let extra = env
-        .into_iter()
-        .filter(|(name, _)| {
-            name.to_str()
-                .is_some_and(|name| policy.allowed_env.contains(name))
-        })
-        .flat_map(|(mut name, value)| {
-            name.push("=");
-            name.push(value);
-            [OsString::from("--env"), name]
-        })
+        .keys()
+        .flat_map(|name| [OsString::from("--env"), name.clone()])
         .collect::<Vec<_>>();
     args.splice(image..image, extra);
 }
@@ -466,5 +1107,15 @@ fn container_name(run: &str, step: &str, attempt: u32) -> String {
         sanitize(run),
         sanitize(step),
         &Uuid::new_v4().simple().to_string()[..8]
+    )
+}
+
+fn process_may_have_started(error: &ProcessError) -> bool {
+    matches!(
+        error,
+        ProcessError::Cancelled
+            | ProcessError::Timeout
+            | ProcessError::Io { .. }
+            | ProcessError::Shutdown { .. }
     )
 }

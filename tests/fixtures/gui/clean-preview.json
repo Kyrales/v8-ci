@@ -1,0 +1,1 @@
+{"protocol":1,"command":"clean","dry_run":true,"older_than_seconds":86400.0,"complete":true,"roots":[{"root_id":"local","path":"C:/project/build/v8-ci","kind":"local"}],"actions":[],"counters":{"examined":0,"deleted":0,"skipped":0,"failed":0,"candidate_size_bytes":0,"deleted_size_bytes":0},"diagnostics":[]}

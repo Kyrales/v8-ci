@@ -44,6 +44,58 @@ use v8_ci::steps::make_cf::{
     validated_cf_artifact,
 };
 
+#[test]
+fn gui_contract_manifest_matches_help_and_fixtures() {
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/gui");
+    let manifest: serde_json::Value = serde_json::from_slice(
+        &fs::read(fixtures.join("contract-manifest.json")).expect("GUI contract manifest"),
+    )
+    .unwrap();
+    assert_eq!(manifest["protocol"], 1);
+    assert_eq!(manifest["minimum_cli_version"], "0.1.14");
+    assert_eq!(manifest["minimum_runner_version"], "0.11.2");
+    for (command, flags) in manifest["commands"].as_object().unwrap() {
+        let mut invocation = assert_cmd::Command::cargo_bin("v8-ci").unwrap();
+        if command != "root" {
+            invocation.arg(command);
+        }
+        let output = invocation.arg("--help").output().unwrap();
+        assert!(output.status.success());
+        let help = String::from_utf8(output.stdout).unwrap();
+        for flag in flags.as_array().unwrap() {
+            assert!(
+                help.contains(flag.as_str().unwrap()),
+                "{command} lacks {flag}"
+            );
+        }
+    }
+    for (event, file) in manifest["event_fixtures"].as_object().unwrap() {
+        let value: serde_json::Value =
+            serde_json::from_slice(&fs::read(fixtures.join(file.as_str().unwrap())).unwrap())
+                .unwrap();
+        assert_eq!(value["protocol"], 1);
+        assert_eq!(value["event"], event.as_str());
+        let dto: v8_ci::gui_protocol::GuiEvent = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(dto).unwrap(), value);
+    }
+    let clean: v8_ci::clean_report::CleanJsonReport = serde_json::from_slice(
+        &fs::read(fixtures.join(manifest["clean_fixture"].as_str().unwrap())).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(clean.protocol, 1);
+    assert!(clean.complete && clean.dry_run);
+    let output = assert_cmd::Command::cargo_bin("v8-ci")
+        .unwrap()
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().trim(),
+        format!("v8-ci {}", env!("CARGO_PKG_VERSION"))
+    );
+}
+
 fn archive_context(kind: RefKind, name: &str) -> CiContext {
     CiContext {
         provider: CiProvider::Gitflic,
@@ -660,6 +712,9 @@ fn report_merges_safe_partial_results_and_rejects_duplicates() {
     assert!(
         collect_result_files(root.path(), &[root.path().join("yaxunit.json"), duplicate]).is_err()
     );
+    let junit = root.path().join("junit.xml");
+    fs::write(&junit, b"<testsuite/>").unwrap();
+    assert!(collect_result_files(root.path(), &[junit.clone(), junit]).is_err());
 }
 
 #[test]
@@ -669,6 +724,76 @@ fn report_rejects_result_traversal_before_publication() {
     let escaped = outside.path().join("results.json");
     fs::write(&escaped, b"{}").expect("escaped");
     assert!(collect_result_files(root.path(), &[escaped]).is_err());
+}
+
+#[tokio::test]
+async fn allure_publishes_junit_retries_with_distinct_names_and_unchanged_contents() {
+    let workspace = tempdir().expect("workspace");
+    let first = workspace.path().join("tests/yaxunit/attempt-1/junit.xml");
+    let second = workspace.path().join("tests/yaxunit/attempt-2/junit.xml");
+    let attachment = workspace.path().join("screenshot.png");
+    for path in [&first, &second] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+    }
+    fs::write(&first, b"<testsuite name=\"first\"/>").unwrap();
+    fs::write(&second, b"<testsuite name=\"second\"/>").unwrap();
+    fs::write(&attachment, b"screenshot").unwrap();
+    let request = ReportRequest {
+        results_root: workspace.path().to_path_buf(),
+        results: vec![first.clone(), second.clone(), attachment],
+    };
+    let (endpoint, trace, server) = recording_server(6);
+    let publisher = AllurePublisher::for_local_test(
+        endpoint,
+        "project".into(),
+        workspace.path().join("locks"),
+        Duration::from_secs(1),
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    let dry_run = publisher
+        .publish(
+            request.clone(),
+            PublishMode::DryRun,
+            CancellationToken::new(),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .expect("retry files must not collide");
+    let ReportPublication::DryRun { evidence } = dry_run else {
+        panic!("dry run")
+    };
+    let dry_files =
+        serde_json::from_slice::<serde_json::Value>(&evidence.bytes).unwrap()["files"].clone();
+    let publication = publisher
+        .publish(
+            request,
+            PublishMode::Live,
+            CancellationToken::new(),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    server.join().unwrap();
+    let ReportPublication::Published { files, .. } = publication else {
+        panic!("published")
+    };
+    assert_eq!(serde_json::json!(files), dry_files);
+    assert_ne!(files[0], files[1]);
+    assert!(files[0].ends_with(".xml") && files[1].ends_with(".xml"));
+    assert_eq!(files[2], "screenshot.png");
+    let trace = trace.lock().unwrap();
+    let upload = trace
+        .iter()
+        .find(|request| request.starts_with("POST /allure-docker-service/send-results"))
+        .unwrap();
+    for name in &files {
+        assert!(upload.contains(&format!("filename=\"{name}\"")));
+    }
+    assert!(upload.contains("<testsuite name=\"first\"/>"));
+    assert!(upload.contains("<testsuite name=\"second\"/>"));
+    assert_eq!(fs::read(first).unwrap(), b"<testsuite name=\"first\"/>");
+    assert_eq!(fs::read(second).unwrap(), b"<testsuite name=\"second\"/>");
 }
 
 #[test]

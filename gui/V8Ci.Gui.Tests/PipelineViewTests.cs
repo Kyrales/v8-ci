@@ -1,0 +1,227 @@
+using System.IO;
+using System.Windows;
+using System.Windows.Controls;
+using V8Ci.Gui.Configuration;
+using V8Ci.Gui.Projects;
+
+namespace V8Ci.Gui.Tests;
+
+public sealed class PipelineViewTests
+{
+    [Fact]
+    public void TestFileEditorPreservesOpenObjectTypes()
+    {
+        Sta.Run(() =>
+        {
+            var root = Path.Combine(Path.GetTempPath(), "v8-ci-open-fields-" + Guid.NewGuid()); Directory.CreateDirectory(root);
+            try
+            {
+                var config = Path.Combine(root, "v8ci.yaml"); File.WriteAllText(config, "version: 2\n");
+                var parameters = Path.Combine(root, "params.json");
+                File.WriteAllText(parameters, "{\"Version\":\"1.2.041.1\",\"ОтчетJUnit\":{\"CustomFlag\":true,\"CustomCount\":3}}");
+                var documents = DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), config, CancellationToken.None, preferencesRoot: Path.Combine(root, "preferences")).GetAwaiter().GetResult();
+                documents.AddDocumentAsync(parameters, DocumentRole.TestSettings, CancellationToken.None).GetAwaiter().GetResult();
+                var view = new ConfigurationFormView { Documents = documents, Section = "Тесты" };
+                var source = Descendants(view).OfType<TextBox>().Single(t => Equals(t.Tag, "source:" + parameters));
+                source.Text = "{\"Version\":\"1.2.041.1\",\"ОтчетJUnit\":{\"CustomFlag\":false,\"CustomCount\":7,\"AnotherFlag\":false},\"CustomRoot\":\"\"}";
+                var form = new ConfigurationForm(documents, parameters, "vanessa");
+                Assert.False(form.ReadValue(["ОтчетJUnit", "CustomFlag"])!.GetValue<bool>());
+                Assert.Equal(7m, form.ReadValue(["ОтчетJUnit", "CustomCount"])!.GetValue<decimal>());
+                Assert.False(form.ReadValue(["ОтчетJUnit", "AnotherFlag"])!.GetValue<bool>());
+                Assert.Equal("", form.ReadValue(["CustomRoot"])!.GetValue<string>());
+                Assert.True(documents.Get(parameters).IsDirty);
+            }
+            finally { Directory.Delete(root, true); }
+        });
+    }
+
+    [Fact]
+    public void TypedValueReachesDraftBeforeFocusIsLost()
+    {
+        Sta.Run(() =>
+        {
+            var root = Path.Combine(Path.GetTempPath(), "v8-ci-live-input-" + Guid.NewGuid()); Directory.CreateDirectory(root);
+            try
+            {
+                var config = Path.Combine(root, "v8ci.yaml"); File.WriteAllText(config, "version: 2\ncleanup: {timeout: 30s}\n");
+                var documents = DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None).GetAwaiter().GetResult();
+                var view = new ConfigurationFormView { Documents = documents, Section = "Проект" };
+                var input = Descendants(view).OfType<TextBox>().Single(t => Equals(t.Tag, "/cleanup/timeout"));
+                input.Text = "45s";
+                Assert.True(documents.IsDirty);
+                Assert.Equal("45s", new ConfigurationForm(documents, config, "orchestrator").ReadValue(["cleanup", "timeout"])!.GetValue<string>());
+            }
+            finally { Directory.Delete(root, true); }
+        });
+    }
+
+    [Fact]
+    public void RunnerSourceEditorEditsDraftAndPreservesUnknownFields()
+    {
+        Sta.Run(() =>
+        {
+            var root = Directory.CreateTempSubdirectory("v8-ci-runner-source-").FullName;
+            SourceEditorWindow? window = null;
+            try
+            {
+                File.WriteAllText(Path.Combine(root, "v8ci.yaml"), "version: 2\nproject: v8project.yaml\n");
+                var runner = Path.Combine(root, "v8project.yaml");
+                var original = "workPath: old\n# retained\ncustom: retained\n"; File.WriteAllText(runner, original);
+                var documents = DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None).GetAwaiter().GetResult();
+                window = new SourceEditorWindow(documents, () => Task.FromResult(false));
+                var select = Descendants(window).OfType<ComboBox>().Single();
+                select.SelectedItem = documents.Get(runner);
+                var source = Descendants(window).OfType<TextBox>().Single(input => input.AcceptsReturn);
+                source.Text = original.Replace("old", "changed-before-close");
+                Assert.Contains("changed-before-close", documents.Get(runner).Draft);
+                Assert.Contains("# retained\ncustom: retained", documents.Get(runner).Draft);
+                Assert.Equal(original, File.ReadAllText(runner));
+                select.SelectedItem = documents.Get(documents.ConfigurationPath); select.SelectedItem = documents.Get(runner);
+                Assert.Contains("changed-before-close", source.Text);
+                source.Text = "tests: [\n";
+                Assert.False(Descendants(window).OfType<Button>().Single(button => Equals(button.Content, "Сохранить")).IsEnabled);
+            }
+            finally { window?.Close(); Directory.Delete(root, true); }
+        });
+    }
+
+    [Fact]
+    public void UnknownTestFormatStillOffersSourceWithoutChangingJson()
+    {
+        Sta.Run(() =>
+        {
+            var root = Path.Combine(Path.GetTempPath(), "v8-ci-format-view-" + Guid.NewGuid());
+            Directory.CreateDirectory(root);
+            try
+            {
+                File.WriteAllText(Path.Combine(root, "v8ci.yaml"), "version: 2\n");
+                var parameters = Path.Combine(root, "params.json");
+                File.WriteAllText(parameters, "{\"ДелатьОтчетВФорматеjUnit\":true}");
+                var documents = DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), Path.Combine(root, "v8ci.yaml"), CancellationToken.None, preferencesRoot: Path.Combine(root, "preferences")).GetAwaiter().GetResult();
+                var document = documents.AddDocumentAsync(parameters, DocumentRole.TestSettings, CancellationToken.None).GetAwaiter().GetResult();
+                var view = new ConfigurationFormView { Documents = documents, Section = "Тесты" };
+                Assert.Single(Descendants(view).OfType<TextBox>(), c => Equals(c.Tag, "source:" + parameters));
+                Assert.False(document.IsDirty);
+                Assert.Equal("{\"ДелатьОтчетВФорматеjUnit\":true}", document.Draft);
+            }
+            finally { Directory.Delete(root, true); }
+        });
+    }
+
+    [Fact]
+    public void PathPickerCancelKeepsDraftAndSelectionOnlyEditsDraft()
+    {
+        Sta.Run(() =>
+        {
+            var root = Path.Combine(Path.GetTempPath(), "v8-ci-path-view-" + Guid.NewGuid());
+            Directory.CreateDirectory(root);
+            try
+            {
+                var config = Path.Combine(root, "v8ci.yaml");
+                var runner = Path.Combine(root, "v8project.yaml");
+                File.WriteAllText(config, "version: 2\nprepare: {migration: {close_epf: old}}\n");
+                File.WriteAllText(runner, "workPath: old\n");
+                var documents = DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), Path.Combine(root, "v8ci.yaml"), CancellationToken.None, preferencesRoot: Path.Combine(root, "preferences")).GetAwaiter().GetResult();
+                var calls = new List<(string Path, string? Value, bool Folder)>();
+                var view = new ConfigurationFormView { Documents = documents, Section = "Проект" };
+                view.PathPicker = (path, value, folder) => { calls.Add((path, value, folder)); return calls.Count == 1 ? null : Path.Combine(root, "Новая папка"); };
+                var browse = Descendants(view).OfType<Button>().Single(b => Equals(b.Tag, "browse:/prepare/migration/close_epf"));
+                var folderItem = Assert.IsType<MenuItem>(browse.ContextMenu.Items[1]);
+                var before = documents.Get(config).Draft;
+                folderItem.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+                Assert.Equal(before, documents.Get(config).Draft);
+                folderItem.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+                Assert.Equal((config, "old", true), calls[1]);
+                var form = new ConfigurationForm(documents, config, "orchestrator");
+                Assert.Equal("Новая папка", form.ReadValue(["prepare", "migration", "close_epf"])!.GetValue<string>());
+                Assert.Equal("workPath: old\n", File.ReadAllText(runner));
+            }
+            finally { Directory.Delete(root, true); }
+        });
+    }
+
+    [Fact]
+    public void InlineValidationClearsAfterEditingActualField()
+    {
+        Sta.Run(() =>
+        {
+            var root = Path.Combine(Path.GetTempPath(), "v8-ci-inline-view-" + Guid.NewGuid());
+            Directory.CreateDirectory(root);
+            try
+            {
+                var config = Path.Combine(root, "v8ci.yaml");
+                File.WriteAllText(config, "version: 2\ncleanup:\n  timeout: bad\n");
+                var documents = DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), Path.Combine(root, "v8ci.yaml"), CancellationToken.None, preferencesRoot: Path.Combine(root, "preferences")).GetAwaiter().GetResult();
+                var view = new ConfigurationFormView { Documents = documents, Section = "Проект" };
+                var message = Descendants(view).OfType<TextBlock>().Single(t => Equals(t.Tag, "validation:/cleanup/timeout"));
+                Assert.Equal("некорректное значение.", message.Text);
+                var input = Descendants(view).OfType<TextBox>().Single(t => Equals(t.Tag, "/cleanup/timeout"));
+                input.Text = "30s";
+                input.RaiseEvent(new System.Windows.Input.KeyboardFocusChangedEventArgs(System.Windows.Input.Keyboard.PrimaryDevice, 0, input, null)
+                    { RoutedEvent = System.Windows.Input.Keyboard.LostKeyboardFocusEvent });
+                Assert.Equal("", message.Text);
+                Assert.Equal(Visibility.Collapsed, message.Visibility);
+                Assert.Contains("30s", documents.Get(config).Draft);
+            }
+            finally { Directory.Delete(root, true); }
+        });
+    }
+
+    [Fact]
+    public void BooleanUnsetRemovesFieldRatherThanWritingFalse()
+    {
+        Sta.Run(() =>
+        {
+            var root = Path.Combine(Path.GetTempPath(), "v8-ci-unset-view-" + Guid.NewGuid());
+            Directory.CreateDirectory(root);
+            try
+            {
+                var config = Path.Combine(root, "v8ci.yaml");
+                File.WriteAllText(config, "version: 2\ncleanup:\n  enabled: true\n  timeout: 30s\n");
+                var documents = DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), Path.Combine(root, "v8ci.yaml"), CancellationToken.None, preferencesRoot: Path.Combine(root, "preferences")).GetAwaiter().GetResult();
+                var view = new ConfigurationFormView { Documents = documents, Section = "Проект" };
+                var checkbox = Descendants(view).OfType<CheckBox>().Single();
+                checkbox.IsChecked = null;
+                checkbox.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+                var form = new ConfigurationForm(documents, config, "orchestrator");
+                var cleanup = Assert.IsType<System.Text.Json.Nodes.JsonObject>(form.ReadValue(["cleanup"]));
+                Assert.False(cleanup.ContainsKey("enabled"));
+                Assert.Equal("30s", cleanup["timeout"]!.GetValue<string>());
+                Assert.True(documents.Get(config).NeedsDiffApproval);
+            }
+            finally { Directory.Delete(root, true); }
+        });
+    }
+
+    [Fact]
+    public void SelectingExecInActualFormCreatesDetailedStepAndParallelIsDisabled()
+    {
+        Sta.Run(() =>
+        {
+            var root = Path.Combine(Path.GetTempPath(), "v8-ci-pipeline-view-" + Guid.NewGuid());
+            Directory.CreateDirectory(root);
+            try
+            {
+                var config = Path.Combine(root, "v8ci.yaml");
+                File.WriteAllText(config, "version: 2\npipelines:\n  ci:\n    - v8.test.va\n");
+                var documents = DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), Path.Combine(root, "v8ci.yaml"), CancellationToken.None, preferencesRoot: Path.Combine(root, "preferences")).GetAwaiter().GetResult();
+                var view = new ConfigurationFormView { Documents = documents, Section = "Конвейер" };
+                view.Measure(new Size(800, 900)); view.Arrange(new Rect(0, 0, 800, 900));
+                Assert.DoesNotContain(Descendants(view).OfType<CheckBox>(), c => Equals(c.Content, "Параллельное выполнение тестов"));
+                var choice = Descendants(view).OfType<ComboBox>().Single(c => ReferenceEquals(c.ItemsSource, PipelineEditor.Kinds));
+                choice.SelectedItem = "exec";
+                var form = new ConfigurationForm(documents, config, "orchestrator");
+                Assert.Equal("exec", form.ReadValue(["pipelines", "ci", "0", "step"])!.GetValue<string>());
+                Assert.Contains(Descendants(view).OfType<TextBlock>(), t => t.Text == "Команда");
+                Assert.DoesNotContain(Descendants(view).OfType<TextBlock>(), t => t.Text == "Повторы");
+            }
+            finally { Directory.Delete(root, true); }
+        });
+    }
+    private static IEnumerable<DependencyObject> Descendants(DependencyObject node)
+    {
+        yield return node;
+        foreach (var child in LogicalTreeHelper.GetChildren(node).OfType<DependencyObject>())
+            foreach (var item in Descendants(child)) yield return item;
+    }
+}

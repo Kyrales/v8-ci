@@ -1,0 +1,19 @@
+FROM {{BASE_IMAGE}}
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends {{PACKAGES}} && rm -rf /var/lib/apt/lists/* && locale-gen ru_RU.UTF-8
+COPY scripts/install.sh /tmp/install.sh
+COPY scripts/prune-edt-natives.sh /tmp/prune-edt-natives.sh
+RUN --mount=type=bind,source=inputs,target=/distr,readonly cp /distr/platform.run /tmp/platform.run && cp /distr/edt.tar.gz /tmp/edt.tar.gz && bash /tmp/install.sh && rm -rf /tmp/*
+COPY inputs/v8-runner /usr/local/bin/v8-runner
+RUN chmod 0755 /usr/local/bin/v8-runner && runner_version="$(/usr/local/bin/v8-runner --version)" && test "$runner_version" = 'v8-runner {{RUNNER_VERSION}}' && test -x /opt/1cv8/x86_64/{{ONEC_VERSION}}/1cv8 && grep -Fx 'product.version={{EDT_VERSION}}' /opt/1C/1CE/components/1cedt/configuration/config.ini
+COPY inputs/{{SEED_FILE}} /opt/onec-ci/base-ib/{{SEED_FILE}}
+RUN chmod 0600 /opt/onec-ci/base-ib/{{SEED_FILE}}
+COPY scripts/entrypoint.sh /usr/local/bin/ci-entrypoint
+RUN chmod 0755 /usr/local/bin/ci-entrypoint && mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix
+ENV LANG=ru_RU.UTF-8 LC_ALL=ru_RU.UTF-8 LANGUAGE=ru_RU:ru BASE_IB_DIR=/opt/onec-ci/base-ib XKB_CONFIG_ROOT=/usr/share/X11/xkb NO_AT_BRIDGE=1
+ENV PATH="/opt/1cv8/x86_64/{{ONEC_VERSION}}:/opt/1C/1CE/components/1cedt:$PATH"
+LABEL onec.version="{{ONEC_VERSION}}" edt.version="{{EDT_VERSION}}" v8-runner.version="{{RUNNER_VERSION}}"
+WORKDIR /workspace
+ENTRYPOINT ["/usr/local/bin/ci-entrypoint"]
+CMD ["bash"]

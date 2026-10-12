@@ -1,5 +1,6 @@
 mod generation;
 mod handoff;
+pub(crate) use handoff::validate_output as validate_handoff_output;
 mod identity;
 mod reservation;
 

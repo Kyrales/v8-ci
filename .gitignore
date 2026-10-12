@@ -1,5 +1,6 @@
 .agents/
 build/
+artifacts/
 target/
 .superpowers/
 docs/specs/

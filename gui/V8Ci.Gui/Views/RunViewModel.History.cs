@@ -1,0 +1,127 @@
+using System.IO;
+using V8Ci.Gui.Configuration;
+using V8Ci.Gui.Runs;
+using V8Ci.Gui.Execution;
+
+namespace V8Ci.Gui.Views;
+
+public sealed record ResultArtifact(string Name, string RelativePath, int FileCount, bool Available, string Status);
+
+public sealed partial class RunViewModel
+{
+    public bool IsHistoryMode { get; private set; }
+    public Uri? AllureReport { get; private set; }
+    public bool HasAllureReport => AllureReport is not null;
+    private string? allurePublicationStatus;
+    public string AllureStatus => HasAllureReport ? "Allure: открыть отчёт ↗" : allurePublicationStatus ?? "Allure: нет данных";
+    public string ResultTestCounts => CurrentRun is { } run && run.Stages.Any(stage => stage.Id.StartsWith("v8.test.", StringComparison.Ordinal) || stage.Counters is not null) ? MaskResult(ResultSummary.TestResults(run)) : "";
+    public string ResultExecutionStatus => RunStatus + (Stages.Where(stage => stage.State == "running").Select(stage => stage.Name).ToArray() is { Length: > 0 } names ? " · " + string.Join(", ", names) : "");
+    public string ResultCleanup => CurrentRun is { Cleanup: not null } run && run.Cleanup != new ObservedCleanup(0, 0, false) ? ResultSummary.CleanupStatus(run) : "";
+    public bool ShowAllureControl => HasAllureReport || allurePublicationStatus is not null;
+    public string ResultRunId => CurrentRun?.RunId ?? "";
+    private string? resultBranch;
+    public string ResultBranchLabel => "Ветка: " + (resultBranch is null ? "Не зафиксирована" : MaskResult(resultBranch));
+    public string ResultStartedLabel => "Начало: " + ((CurrentRun?.StartedAt ?? HistoryResult?.StartedAt)?.ToLocalTime().ToString("dd.MM.yyyy HH:mm:ss") ?? "Нет данных");
+    public string ResultDurationLabel
+    {
+        get
+        {
+            long? milliseconds = CurrentRun?.DurationMs ?? HistoryResult?.DurationMs;
+            if (CurrentRun is { State: "running" or "cleanup-pending" or "terminalizing" } &&
+                (CurrentRun.StartedAt ?? HistoryResult?.StartedAt) is { } start)
+                milliseconds = Math.Max(0, (long)(DateTimeOffset.UtcNow - start).TotalMilliseconds);
+            if (milliseconds is null) return "Длительность: Нет данных";
+            var seconds = milliseconds.Value / 1000;
+            return $"Длительность: {seconds / 3600:00}:{seconds / 60 % 60:00}:{seconds % 60:00}";
+        }
+    }
+    public IReadOnlyList<ObservedIssue> ResultIssues => CurrentRun?.Issues.Select(issue => issue with
+        { Step = issue.Step is { } step ? MaskResult(step) : null, Code = MaskResult(issue.Code), Message = MaskResult(issue.Message) }).ToArray() ?? [];
+    public IReadOnlyList<ResultArtifact> ResultArtifacts => CurrentRun is not { } run ? [] : run.Artifacts
+        .GroupBy(artifact => ArtifactFolder(artifact.RelativePath), StringComparer.OrdinalIgnoreCase)
+        .OrderBy(group => group.Key, StringComparer.OrdinalIgnoreCase).Select(group =>
+        {
+            var available = group.Any(artifact => new ResultLinks().ResolveArtifact(run.Root, artifact.RelativePath) is not null);
+            var name = group.Key switch
+            {
+                "results/tests/yaxunit" => "YAxUnit · результаты", "results/tests/va" => "Vanessa Automation · результаты",
+                "results/diagnostics/va" => "Vanessa Automation · диагностика", "results/diagnostics/yaxunit" => "YAxUnit · диагностика",
+                "results/publications/report.publish" => "Отчёты", "results/publications/release.publish" => "Публикация релиза",
+                "." => "Каталог сборки", "results" => "Результаты и файлы сборки", _ => group.Key
+            };
+            return new ResultArtifact(MaskResult(name), group.Key, group.Count(), available, available ? "Открыть папку" : "Папка или файлы недоступны");
+        }).ToArray();
+    private static string ArtifactFolder(string path)
+    {
+        var parts = path.Replace('\\', '/').Split('/');
+        if (parts.Length == 1) return ".";
+        var depth = parts[0] == "results" && parts.Length >= 3 ? 2 : 1;
+        if (parts.Length >= 4 && parts[0] == "results" && parts[1] is "tests" or "diagnostics" or "publications") depth = 3;
+        return string.Join('/', parts.Take(depth));
+    }
+    private string MaskResult(string value)
+    { foreach (var secret in operationSecrets) value = value.Replace(secret, "[скрыто]", StringComparison.Ordinal); return value; }
+    private void ResultChanged()
+    { foreach (var name in new[] { nameof(ResultTestCounts), nameof(ResultExecutionStatus), nameof(ResultCleanup), nameof(ShowAllureControl), nameof(ResultRunId), nameof(ResultBranchLabel), nameof(ResultStartedLabel), nameof(ResultDurationLabel), nameof(ResultIssues), nameof(ResultArtifacts) }) Changed(name); }
+    public string? GetArtifactFolder(ResultArtifact artifact)
+    {
+        if (CurrentRun is not { } run || !run.Artifacts.Any(item => ArtifactFolder(item.RelativePath).Equals(artifact.RelativePath, StringComparison.OrdinalIgnoreCase) &&
+            new ResultLinks().ResolveArtifact(run.Root, item.RelativePath) is not null)) return null;
+        return artifact.RelativePath == "." ? run.Root : new ResultLinks().ResolveArtifact(run.Root, artifact.RelativePath);
+    }
+    public HistoryEntry? HistoryResult { get; private set; }
+    public async Task<IReadOnlyList<string>> GetHistorySecretsAsync() => SensitiveValuesCollector.Collect(documents, EnvironmentSettings,
+        await EnvironmentSettings.CreateSnapshotAsync(inheritedEnvironment()));
+    public HistoryProjectMapping HistoryMapping => new(documents.Project, documents.ConfigurationPath,
+        new[] { Path.Combine(documents.ConfigurationRoot, "build", "v8-ci") }
+            .Concat(documents.HostPolicy?.Settings.Continuation.ManagedStateRoots.Values.AsEnumerable() ?? []).ToArray());
+    public IReadOnlyList<ManagedHistoryBinding> ManagedHistoryRoots => documents.HostPolicy?.Settings.Continuation.ManagedStateRoots
+        .Select(pair => new ManagedHistoryBinding(pair.Key, pair.Value, "")).ToArray() ?? [];
+    public async Task ObserveHistoryAsync(HistoryEntry entry, IReadOnlyList<string> secrets, CancellationToken ct, IReadOnlyList<string>? knownConfigurations = null)
+    {
+        operations?.Refresh();
+        var recordedRoot = entry.OperationId is { } operationId && operations?.Records.Any(record =>
+            record.Id == operationId && record.Project.Id == entry.Project.Id && record.RunId == entry.RunId &&
+            string.Equals(record.RunRoot, entry.RunRoot, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(record.ConfigurationPath, entry.ConfigurationPath, StringComparison.OrdinalIgnoreCase)) == true;
+        var knownLocalRoot = entry.ConfigurationPath is { } configuration && knownConfigurations?.Any(path =>
+            string.Equals(path, configuration, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(Path.GetDirectoryName(entry.RunRoot), Path.Combine(Path.GetDirectoryName(path)!, "build", "v8-ci"), StringComparison.OrdinalIgnoreCase)) == true;
+        if (activeOperationId is not null || entry.Project.Id != documents.Project.Id ||
+            entry.ManagedBinding is { } binding && !ManagedHistoryIdentity.Matches(binding, entry.RunRoot) ||
+            !Path.GetFileName(entry.RunRoot).Equals(entry.RunId.ToString(), StringComparison.OrdinalIgnoreCase) ||
+            !ResultLinks.UnchangedPhysicalPath(entry.RunRoot) || !recordedRoot && !knownLocalRoot && !HistoryMapping.RunRoots.Any(parent =>
+                entry.RunRoot.StartsWith(Path.TrimEndingDirectorySeparator(Path.GetFullPath(parent)) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)))
+            throw new IOException("Каталог результатов не подтверждён.");
+        StopTracking(); runReader = new(); HistoryResult = entry; IsHistoryMode = true;
+        resultBranch = entry.GitBranchName;
+        AllureReport = entry.AllureUrl is { } url ? new ResultLinks().ResolveAllure(url, secrets) : null;
+        allurePublicationStatus = entry.AllureStatus;
+        Changed(nameof(AllureReport)); Changed(nameof(HasAllureReport)); Changed(nameof(AllureStatus));
+        trackedRoot = entry.RunRoot; trackedRunId = entry.RunId.ToString();
+        operationSecrets = secrets.SelectMany(value => new[] { value }.Concat(value.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)))
+            .Where(value => value.Length != 0).Distinct(StringComparer.Ordinal).OrderByDescending(value => value.Length).ToArray();
+        RunLog = new(secrets); Changed(nameof(RunLog)); RunParametersExpanded = false;
+        Changed(nameof(IsHistoryMode)); Changed(nameof(HistoryResult)); AvailabilityChanged();
+        await RefreshRunAsync(ct);
+    }
+
+    public bool PrepareRepeat(HistoryEntry entry)
+    {
+        if (!InputsEditable || WorkspaceBlocked) { Error = "Дождитесь завершения операции проекта."; return false; }
+        if (documents.IsDirty) { Error = "Сохраните или отмените изменения перед повтором."; return false; }
+        try
+        {
+            if (entry.Project.Id != documents.Project.Id || entry.ConfigurationPath is { } configuration &&
+                !DocumentPaths.Canonical(configuration).Equals(documents.ConfigurationPath, StringComparison.OrdinalIgnoreCase))
+            { Error = "Выберите настройки проекта этой сборки."; return false; }
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
+        { Error = "Не удалось проверить настройки проекта этой сборки."; return false; }
+        IsContinuation = false; IsStaged = false;
+        SelectedProfile = entry.Profile is null ? null : Profiles.FirstOrDefault(choice => choice.Name == entry.Profile);
+        SelectedPipeline = entry.Pipeline is { } name && Pipelines.Contains(name) ? name : null;
+        Invalidate(); Error = null;
+        return true;
+    }
+}

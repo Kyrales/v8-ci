@@ -182,6 +182,10 @@ pub struct CanonicalConfigSnapshot {
     pub canonical: serde_json::Value,
     pub secret_refs: BTreeSet<SecretRef>,
     pub resources: BTreeMap<String, ResourceProvenance>,
+    /// Original execution identity; covered by the snapshot fingerprint.
+    /// Absence retains byte-for-byte serialization of legacy snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docker_identity: Option<crate::executor::DockerIdentity>,
 }
 
 impl CanonicalConfigSnapshot {
@@ -220,6 +224,7 @@ impl CanonicalConfigSnapshot {
             canonical,
             secret_refs: secret_refs.into_iter().collect(),
             resources,
+            docker_identity: None,
         })
     }
 

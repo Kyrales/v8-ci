@@ -1,0 +1,46 @@
+name: windows-gui
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: ['gui/**', 'tools/publish-gui.ps1', 'Cargo.toml', 'Cargo.lock', 'src/**', '.github/workflows/windows-gui.yml']
+  push:
+    branches: [main, 'feature/**']
+    paths: ['gui/**', 'tools/publish-gui.ps1', 'Cargo.toml', 'Cargo.lock', 'src/**', '.github/workflows/windows-gui.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+      - name: Install Rust
+        run: rustup toolchain install 1.98.0 --profile minimal --target x86_64-pc-windows-msvc
+      - name: Restore locked dependencies
+        run: dotnet restore gui/V8Ci.Gui.sln --locked-mode
+      - name: Build
+        run: dotnet build gui/V8Ci.Gui.sln -c Release --no-restore
+      - name: Test
+        run: dotnet test gui/V8Ci.Gui.sln -c Release --no-build --filter 'Category!=Packaging&Category!=Workstation' --logger 'trx;LogFileName=gui.trx'
+      - name: Publish
+        run: ./tools/publish-gui.ps1 -OutputDirectory artifacts/gui-win-x64
+      - name: Verify actual release
+        run: |
+          $env:V8CI_GUI_PUBLISH_DIR = (Resolve-Path artifacts/gui-win-x64).Path
+          dotnet test gui/V8Ci.Gui.sln -c Release --no-build --filter 'Category=Packaging' --logger 'trx;LogFileName=packaging.trx'
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: windows-gui-verification
+          path: |
+            artifacts/gui-win-x64/**
+            gui/**/TestResults/*.trx
+          if-no-files-found: error
