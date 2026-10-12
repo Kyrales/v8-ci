@@ -19,6 +19,8 @@ public sealed partial class RunViewModel
     public string ResultCleanup => CurrentRun is { Cleanup: not null } run && run.Cleanup != new ObservedCleanup(0, 0, false) ? ResultSummary.CleanupStatus(run) : "";
     public bool ShowAllureControl => HasAllureReport || allurePublicationStatus is not null;
     public string ResultRunId => CurrentRun?.RunId ?? "";
+    private string? resultBranch;
+    public string ResultBranchLabel => "Ветка: " + (resultBranch is null ? "Не зафиксирована" : MaskResult(resultBranch));
     public string ResultStartedLabel => "Начало: " + ((CurrentRun?.StartedAt ?? HistoryResult?.StartedAt)?.ToLocalTime().ToString("dd.MM.yyyy HH:mm:ss") ?? "Нет данных");
     public string ResultDurationLabel
     {
@@ -60,7 +62,7 @@ public sealed partial class RunViewModel
     private string MaskResult(string value)
     { foreach (var secret in operationSecrets) value = value.Replace(secret, "[скрыто]", StringComparison.Ordinal); return value; }
     private void ResultChanged()
-    { foreach (var name in new[] { nameof(ResultTestCounts), nameof(ResultExecutionStatus), nameof(ResultCleanup), nameof(ShowAllureControl), nameof(ResultRunId), nameof(ResultStartedLabel), nameof(ResultDurationLabel), nameof(ResultIssues), nameof(ResultArtifacts) }) Changed(name); }
+    { foreach (var name in new[] { nameof(ResultTestCounts), nameof(ResultExecutionStatus), nameof(ResultCleanup), nameof(ShowAllureControl), nameof(ResultRunId), nameof(ResultBranchLabel), nameof(ResultStartedLabel), nameof(ResultDurationLabel), nameof(ResultIssues), nameof(ResultArtifacts) }) Changed(name); }
     public string? GetArtifactFolder(ResultArtifact artifact)
     {
         if (CurrentRun is not { } run || !run.Artifacts.Any(item => ArtifactFolder(item.RelativePath).Equals(artifact.RelativePath, StringComparison.OrdinalIgnoreCase) &&
@@ -92,6 +94,7 @@ public sealed partial class RunViewModel
                 entry.RunRoot.StartsWith(Path.TrimEndingDirectorySeparator(Path.GetFullPath(parent)) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)))
             throw new IOException("Каталог результатов не подтверждён.");
         StopTracking(); runReader = new(); HistoryResult = entry; IsHistoryMode = true;
+        resultBranch = entry.GitBranchName;
         AllureReport = entry.AllureUrl is { } url ? new ResultLinks().ResolveAllure(url, secrets) : null;
         allurePublicationStatus = entry.AllureStatus;
         Changed(nameof(AllureReport)); Changed(nameof(HasAllureReport)); Changed(nameof(AllureStatus));

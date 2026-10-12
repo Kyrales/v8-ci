@@ -16,7 +16,6 @@ public sealed record HistoryEntry(Guid RunId, string RunRoot, ProjectIdentity Pr
 {
     public string? GitBranchName { get; init; }
     public string GitBranchLabel => GitBranchName ?? "Не зафиксирована";
-    public string? GitBranchSummary => GitBranchName is null ? null : "Ветка: " + GitBranchName;
     public string? AllureUrl { get; init; }
     public string? AllureStatus { get; init; }
     public ManagedHistoryBinding? ManagedBinding { get; init; }

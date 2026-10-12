@@ -356,6 +356,7 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
             { Invalidate(); Error = "Настройки, CLI или Docker изменились. Повторите проверку."; return null; }
             var launch = ready.PreparedSnapshot.WithOperation(Guid.NewGuid()) with
                 { GitBranchName = branch };
+            resultBranch = branch; Changed(nameof(ResultBranchLabel));
             if (operations is not null) activeOperationId = operations.Reserve(launch).Id;
             displayedOperationId = launch.Id;
             invocation = await new CliClient().StartAsync(launch, ct);

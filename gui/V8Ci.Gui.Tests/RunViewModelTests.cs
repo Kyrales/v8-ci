@@ -1213,7 +1213,8 @@ public sealed class RunViewModelTests
             }));
             await File.WriteAllTextAsync(Path.Combine(root, "plan.json"), "{\"nodes\":[]}");
             var entry = Assert.Single(await new V8Ci.Gui.Runs.HistoryIndex().LoadAsync(documents.Project, CancellationToken.None));
-            await model.ObserveHistoryAsync(entry, [], CancellationToken.None);
+            await model.ObserveHistoryAsync(entry with { GitBranchName = "feature/build-source" }, [], CancellationToken.None);
+            Assert.Equal("Ветка: feature/build-source", model.ResultBranchLabel);
             Assert.Equal("Начало: " + started.ToLocalTime().ToString("dd.MM.yyyy HH:mm:ss"), model.ResultStartedLabel);
             var duration = model.ResultDurationLabel;
             if (phase == "terminal") Assert.Equal("Длительность: 25:01:01", duration);
@@ -1224,6 +1225,7 @@ public sealed class RunViewModelTests
                 view.Measure(new Size(1024, 1500)); view.Arrange(new Rect(0, 0, 1024, 1500)); view.UpdateLayout();
                 Assert.Contains(Descendants(view).OfType<TextBlock>(), text => text.Text == model.ResultStartedLabel);
                 Assert.Contains(Descendants(view).OfType<TextBlock>(), text => text.Text == model.ResultDurationLabel);
+                Assert.Contains(Descendants(view).OfType<TextBlock>(), text => text.Text == "Ветка: feature/build-source");
             });
         });
     }

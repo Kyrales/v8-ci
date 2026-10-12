@@ -37,6 +37,7 @@ public sealed partial class RunViewModel
     {
         StopTracking(); runReader = new(); trackedRoot = null; trackedRunId = null;
         displayedOperationId = null;
+        resultBranch = null;
         recoveredOperationId = null; recoveredAlive = false; recoveredState = null; Changed(nameof(CanDetachRecovered));
         CurrentRun = null; InvocationExitCode = null; Stages.Clear();
         AllureReport = null; allurePublicationStatus = null; Changed(nameof(AllureReport)); Changed(nameof(HasAllureReport)); Changed(nameof(AllureStatus));
