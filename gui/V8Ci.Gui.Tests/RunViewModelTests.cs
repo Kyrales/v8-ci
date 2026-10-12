@@ -154,10 +154,12 @@ public sealed class RunViewModelTests
     [Fact]
     public async Task ShellRunsTwoProjectsSelectsAndCancelsOnlyOne()
     {
-        await WithRun(async (fixture, documents, root) =>
+        await Sta.RunAsync(() => WithRun(async (fixture, documents, root) =>
         {
             var shell = new ShellViewModel(new SaveCoordinator(Path.Combine(root, "backups")), Path.Combine(root, "environment"), Path.Combine(root, "policies"), operations: new OperationRegistry(Path.Combine(root, "operations")));
             shell.ReviewPolicy = _ => Task.FromResult(PolicyReviewChoice.Accept);
+            var uiThread = Environment.CurrentManagedThreadId;
+            shell.ActiveBuilds.CollectionChanged += (_, _) => Assert.Equal(uiThread, Environment.CurrentManagedThreadId);
             CliInvocation? first = null, second = null;
             try
             {
@@ -188,7 +190,7 @@ public sealed class RunViewModelTests
                 if (second is not null) { await second.SendCancelAsync(); await second.Completion.WaitAsync(TimeSpan.FromSeconds(10)); }
                 shell.DisposeOperations();
             }
-        });
+        }));
     }
 
     [Fact]
