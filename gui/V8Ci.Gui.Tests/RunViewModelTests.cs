@@ -1066,10 +1066,12 @@ public sealed class RunViewModelTests
     [Fact]
     public async Task SameProjectAdditionalRunKeepsIndependentSelectionAndCancellation()
     {
-        await WithRun(async (fixture, documents, root) =>
+        await Sta.RunAsync(() => WithRun(async (fixture, documents, root) =>
         {
             var shell = new ShellViewModel(new SaveCoordinator(Path.Combine(root, "backups")), Path.Combine(root, "environment"), Path.Combine(root, "policies"), operations: new OperationRegistry(Path.Combine(root, "operations")));
             shell.ReviewPolicy = _ => Task.FromResult(PolicyReviewChoice.Accept);
+            var uiThread = Environment.CurrentManagedThreadId;
+            shell.ActiveBuilds.CollectionChanged += (_, _) => Assert.Equal(uiThread, Environment.CurrentManagedThreadId);
             try
             {
                 Assert.True(await shell.SelectProjectAsync(documents.Project, CancellationToken.None));
@@ -1115,7 +1117,7 @@ public sealed class RunViewModelTests
                 Assert.Same(secondModel, shell.RunDisplay);
             }
             finally { await shell.CancelOwnedAndWaitAsync().WaitAsync(TimeSpan.FromSeconds(10)); shell.DisposeOperations(); }
-        });
+        }));
     }
 
     [Fact]
