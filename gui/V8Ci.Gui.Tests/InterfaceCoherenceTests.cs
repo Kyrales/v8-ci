@@ -25,8 +25,10 @@ public sealed class InterfaceCoherenceTests
         });
     }
 
-    [Fact]
-    public void HistoryFillsNavigationPageWithoutOuterScroll()
+    [Theory]
+    [InlineData(720)]
+    [InlineData(900)]
+    public void HistoryFillsNavigationPageWithoutOuterScroll(int height)
     {
         Sta.Run(() =>
         {
@@ -36,16 +38,20 @@ public sealed class InterfaceCoherenceTests
             var window = new MainWindow(model, new V8Ci.Gui.Projects.ProjectCatalog(System.IO.Path.Combine(root, "projects.json")))
             {
                 Left = -20000, Top = -20000, ShowInTaskbar = false, WindowStartupLocation = WindowStartupLocation.Manual,
-                DataContext = new HistoryLayoutModel()
+                DataContext = new HistoryLayoutModel(), Height = height
             };
             window.Show();
             window.Dispatcher.Invoke(() => { }, System.Windows.Threading.DispatcherPriority.ContextIdle);
-            window.Measure(new Size(1380, 900));
-            window.Arrange(new Rect(0, 0, 1380, 900));
+            window.Measure(new Size(1380, height));
+            window.Arrange(new Rect(0, 0, 1380, height));
             window.UpdateLayout();
             var view = All(window).OfType<HistoryView>().Single(item => item.Visibility == Visibility.Visible);
             var list = All(view).OfType<ListBox>().First();
-            Assert.True(list.ActualHeight > 500, $"History list height: {list.ActualHeight}");
+            var page = Assert.IsType<Grid>(VisualTreeHelper.GetParent(view));
+            var viewBottom = view.TranslatePoint(new Point(0, view.ActualHeight), page).Y;
+            Assert.InRange(viewBottom, page.ActualHeight - 1, page.ActualHeight);
+            var listBottom = list.TranslatePoint(new Point(0, list.ActualHeight), view).Y;
+            Assert.InRange(listBottom, view.ActualHeight - 30, view.ActualHeight);
             DependencyObject? ancestor = VisualTreeHelper.GetParent(view);
             while (ancestor is not null)
             {
