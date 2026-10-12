@@ -14,6 +14,9 @@ public sealed record HistoryProjectMapping(ProjectIdentity Project, string Confi
 public sealed record HistoryEntry(Guid RunId, string RunRoot, ProjectIdentity Project, string? ConfigurationPath,
     string? Pipeline, string? Profile, DateTimeOffset? StartedAt, long? DurationMs, RunObservation Observation, Guid? OperationId)
 {
+    public string? GitBranchName { get; init; }
+    public string GitBranchLabel => GitBranchName ?? "Не зафиксирована";
+    public string? GitBranchSummary => GitBranchName is null ? null : "Ветка: " + GitBranchName;
     public string? AllureUrl { get; init; }
     public string? AllureStatus { get; init; }
     public ManagedHistoryBinding? ManagedBinding { get; init; }
@@ -88,14 +91,15 @@ public sealed class HistoryIndex(OperationRegistry? operations = null, IReadOnly
                 var duration = observation.DurationMs;
                 var profile = observation.Profile;
                 var pipeline = record?.Kind == OperationKind.Run && !string.IsNullOrWhiteSpace(record.Pipeline) ? record.Pipeline : null;
+                var branch = record?.GitBranchName;
                 var secrets = (record is null ? Array.Empty<string>() : operations!.ReadRunSensitiveValues(project, Guid.Parse(Path.GetFileName(root)), root)).Concat(sensitiveValues ?? []).ToArray();
                 foreach (var secret in secrets.SelectMany(value => new[] { value }.Concat(value.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)))
                     .Where(value => value.Length != 0).Distinct(StringComparer.Ordinal).OrderByDescending(value => value.Length))
-                { profile = profile?.Replace(secret, "[скрыто]", StringComparison.Ordinal); pipeline = pipeline?.Replace(secret, "[скрыто]", StringComparison.Ordinal); }
+                { profile = profile?.Replace(secret, "[скрыто]", StringComparison.Ordinal); pipeline = pipeline?.Replace(secret, "[скрыто]", StringComparison.Ordinal); branch = branch?.Replace(secret, "[скрыто]", StringComparison.Ordinal); }
                 var publication = await new ReportPublicationReader().ReadAsync(observation, secrets, ct).ConfigureAwait(false);
                 var savedUrl = matchingRecords.LastOrDefault(item => item.AllureUrl is not null)?.AllureUrl;
                 entries.Add(new HistoryEntry(Guid.Parse(Path.GetFileName(root)), root, project, record?.ConfigurationPath ?? mapping?.ConfigurationPath, pipeline, profile, started, duration, observation, record?.Id)
-                    { AllureUrl = publication.HasEvidence ? publication.Url?.AbsoluteUri : savedUrl is null ? null : new ResultLinks().ResolveAllure(savedUrl, secrets)?.AbsoluteUri,
+                    { GitBranchName = branch, AllureUrl = publication.HasEvidence ? publication.Url?.AbsoluteUri : savedUrl is null ? null : new ResultLinks().ResolveAllure(savedUrl, secrets)?.AbsoluteUri,
                       AllureStatus = publication.HasEvidence ? publication.Status : null,
                       ManagedBinding = mapping?.ManagedBindings.FirstOrDefault(binding => ManagedHistoryIdentity.Matches(binding, root)) });
             }

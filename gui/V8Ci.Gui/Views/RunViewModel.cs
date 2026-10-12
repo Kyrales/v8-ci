@@ -351,9 +351,11 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
         {
             var ready = readiness;
             var startingRevision = revision;
+            var branch = await V8Ci.Gui.Projects.GitBranch.ReadAsync(documents.Project.RepositoryPath);
             if (!await ready.IsCurrentAsync(ready.PreparedSnapshot, ct) || !await AllureProjectIsCurrentAsync(ready.PreparedSnapshot) || startingRevision != revision || !documents.CanExecute || documents.HostPolicy?.IsTrusted != true)
             { Invalidate(); Error = "Настройки, CLI или Docker изменились. Повторите проверку."; return null; }
-            var launch = ready.PreparedSnapshot.WithOperation(Guid.NewGuid());
+            var launch = ready.PreparedSnapshot.WithOperation(Guid.NewGuid()) with
+                { GitBranchName = branch };
             if (operations is not null) activeOperationId = operations.Reserve(launch).Id;
             displayedOperationId = launch.Id;
             invocation = await new CliClient().StartAsync(launch, ct);

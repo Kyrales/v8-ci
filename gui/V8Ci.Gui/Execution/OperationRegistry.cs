@@ -84,7 +84,7 @@ public sealed partial class OperationRegistry : IDisposable
                 paths, null, null, null, null, null, ReadinessService.Argument(snapshot.Arguments, "--docker-context") ??
                     (snapshot.Kind is OperationKind.DockerPull or OperationKind.DockerBuild ? snapshot.DockerContext ?? ReadinessService.Argument(snapshot.Arguments, "--context") : null),
                 snapshot.DockerEndpoint ?? ReadinessService.Argument(snapshot.Arguments, "--expected-docker-endpoint"), OperationState.Starting, DateTimeOffset.UtcNow)
-                { ResourceKeys = keys, Pipeline = pipeline.Length > 256 ? pipeline[..256] : pipeline,
+                { GitBranchName = snapshot.GitBranchName, ResourceKeys = keys, Pipeline = pipeline.Length > 256 ? pipeline[..256] : pipeline,
                     ConfigurationPath = ReadinessService.Argument(snapshot.Arguments, "--config") is { } config ? DocumentPaths.Canonical(config) : null };
             var leases = new List<FileStream>();
             try

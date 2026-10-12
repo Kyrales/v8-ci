@@ -85,13 +85,14 @@ public sealed class HistoryAndResultsTests
             using (var registry = new OperationRegistry(registryPath))
             {
                 var operation = Guid.NewGuid();
-                registry.Reserve(new(operation, project, OperationKind.Run, Path.Combine(root, "cli.exe"), ["--config", config, "run", "ci"], root, new Dictionary<string, string>(), []));
+                registry.Reserve(new(operation, project, OperationKind.Run, Path.Combine(root, "cli.exe"), ["--config", config, "run", "ci"], root, new Dictionary<string, string>(), []) { GitBranchName = "feature/saved-branch" });
                 registry.AttachRun(operation, id, run); registry.Release(operation, 0);
             }
             using var restarted = new OperationRegistry(registryPath);
             var index = new HistoryIndex(restarted, [new(project, external, [Path.Combine(root, "external", "build", "v8-ci")])]);
             var entry = Assert.Single(await index.LoadAsync(project, CancellationToken.None));
             Assert.Equal(config, entry.ConfigurationPath);
+            Assert.Equal("feature/saved-branch", entry.GitBranchName);
             var documents = await V8Ci.Gui.Configuration.DocumentSet.LoadAsync(project, external, CancellationToken.None);
             var environment = await V8Ci.Gui.Security.EnvironmentWorkspace.LoadAsync(documents, Path.Combine(root, "environment"), CancellationToken.None);
             using var display = new V8Ci.Gui.Views.RunViewModel(documents, environment, operations: restarted);
@@ -253,15 +254,16 @@ public sealed class HistoryAndResultsTests
             using var registry = new OperationRegistry(Path.Combine(root, "operations"));
             var origin = Guid.NewGuid(); var continuation = Guid.NewGuid(); var config = Path.Combine(root, "v8ci.yaml");
             registry.Reserve(new(origin, project, OperationKind.Run, Path.Combine(root, "cli.exe"), ["--config", config, "run", "nightly"], root,
-                new Dictionary<string, string>(), [], ["old-secret"]));
+                new Dictionary<string, string>(), [], ["old-secret"]) { GitBranchName = "feature/saved-branch" });
             registry.AttachRun(origin, runId, run); registry.RecordAllure(origin, "https://reports.example/original"); registry.Release(origin, 0);
             registry.Reserve(new(continuation, project, OperationKind.Continue, Path.Combine(root, "cli.exe"), ["continue"], root,
-                new Dictionary<string, string>(), [], ["new-secret"]));
+                new Dictionary<string, string>(), [], ["new-secret"]) { GitBranchName = "feature/other-branch" });
             registry.AttachRun(continuation, runId, run); registry.Release(continuation, 0);
             var index = new HistoryIndex(registry, [new(project, config, [runs])]);
             var entry = Assert.Single(await index.LoadAsync(project, CancellationToken.None));
             Assert.Equal("nightly", entry.Pipeline); Assert.Equal(origin, entry.OperationId);
-            Assert.Equal(config, entry.ConfigurationPath); Assert.Equal("[скрыто]-[скрыто]", entry.Profile);
+            Assert.Equal(config, entry.ConfigurationPath);
+            Assert.Equal("feature/saved-branch", entry.GitBranchName); Assert.Equal("[скрыто]-[скрыто]", entry.Profile);
             Assert.Equal("https://reports.example/original", entry.AllureUrl);
             var secrets = registry.ReadRunSensitiveValues(project, runId, run);
             Assert.Contains("old-secret", secrets); Assert.Contains("new-secret", secrets);
