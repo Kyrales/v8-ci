@@ -1,0 +1,330 @@
+using System.IO;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using V8Ci.Gui.Runs;
+
+namespace V8Ci.Gui.Tests;
+
+public sealed class RunObservationTests
+{
+    [Fact]
+    public async Task PreflightWithoutPlanIsFreshAndTransitionsToStages()
+    {
+        await WithFixture(async root =>
+        {
+            var runPath = Path.Combine(root, "run.json"); var planPath = Path.Combine(root, "plan.json");
+            var originalRun = await File.ReadAllTextAsync(runPath); var originalPlan = await File.ReadAllTextAsync(planPath);
+            var initial = """{"version":1,"plan_written":false,"lifecycle":{"phase":"running"},"states":{},"terminal_exit":null}""";
+            await File.WriteAllTextAsync(runPath, initial); File.Delete(planPath);
+            var reader = new RunReader();
+            var preparing = await reader.ReadAsync(root, CancellationToken.None);
+            Assert.False(preparing.IsStale); Assert.Equal("running", preparing.State); Assert.Empty(preparing.Plan);
+            await File.WriteAllTextAsync(planPath, originalPlan); await File.WriteAllTextAsync(runPath, originalRun);
+            var running = await reader.ReadAsync(root, CancellationToken.None);
+            Assert.False(running.IsStale); Assert.NotEmpty(running.Stages);
+            await File.WriteAllTextAsync(runPath, initial.Replace("\"version\":1", "\"version\":4")); File.Delete(planPath);
+            var stale = await reader.ReadAsync(root, CancellationToken.None);
+            Assert.True(stale.IsStale); Assert.Equal(running.Stages, stale.Stages);
+        });
+    }
+
+    [Fact]
+    public async Task HistoryMetadataUsesTheValidatedRunSnapshot()
+    {
+        await WithFixture(async root =>
+        {
+            var path = Path.Combine(root, "run.json");
+            var json = JsonNode.Parse(await File.ReadAllTextAsync(path))!;
+            json["started_unix_ms"] = 1700000000000L; json["duration_ms"] = 42000; json["profile"] = "server";
+            await File.WriteAllTextAsync(path, json.ToJsonString());
+            var observation = await new RunReader().ReadAsync(root, CancellationToken.None);
+            Assert.False(observation.IsStale);
+            Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(1700000000000L), observation.StartedAt);
+            Assert.Equal(42000L, observation.DurationMs); Assert.Equal("server", observation.Profile);
+            json["started_unix_ms"] = long.MaxValue;
+            await File.WriteAllTextAsync(path, json.ToJsonString());
+            Assert.True((await new RunReader().ReadAsync(root, CancellationToken.None)).IsStale);
+        });
+    }
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public async Task MissingPlanIsAllowedOnlyForTerminalPreflightFailure(bool planWritten, bool stale)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "v8-ci-no-plan-" + Guid.NewGuid()); Directory.CreateDirectory(root);
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(root, "run.json"), JsonSerializer.Serialize(new
+            {
+                version = 6, plan_written = planWritten, lifecycle = new { phase = "terminal" }, terminal_exit = "infra",
+                states = new { }, artifacts = new { }, errors = new[] { new { code = "preflight.executor", message = "invalid runner version envelope" } }
+            }));
+            var run = await new RunReader().ReadAsync(root, CancellationToken.None);
+            Assert.Equal(stale, run.IsStale);
+            if (!stale) { Assert.Empty(run.Plan); Assert.Equal("invalid runner version envelope", Assert.Single(run.Issues).Message); }
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public async Task LogSeekCannotExposeSecretSuffixWithoutRedactionContext()
+    {
+        var path = Path.Combine(Path.GetTempPath(), "v8-ci-log-seek-" + Guid.NewGuid());
+        try
+        {
+            await File.WriteAllTextAsync(path, "private-canary");
+            var reader = new LogReader(["private-canary"]);
+            await Assert.ThrowsAsync<IOException>(() => reader.ReadPageAsync(path, 8, 128, CancellationToken.None, completed: true));
+            var page = await reader.ReadPageAsync(path, 0, 128, CancellationToken.None, completed: true);
+            Assert.Equal("[скрыто]", page.Text);
+        }
+        finally { File.Delete(path); }
+    }
+    [Fact]
+    public async Task JournalGenerationCannotMoveBackwards()
+    {
+        await WithFixture(async root =>
+        {
+            var reader = new RunReader();
+            var before = await reader.ReadAsync(root, CancellationToken.None);
+            var path = Path.Combine(root, "run.json");
+            var run = JsonNode.Parse(await File.ReadAllTextAsync(path))!;
+            run["version"] = 2;
+            run["states"]!["v8.test.yaxunit"]!["state"] = "succeeded";
+            await File.WriteAllTextAsync(path, run.ToJsonString());
+            var after = await reader.ReadAsync(root, CancellationToken.None);
+            Assert.True(after.IsStale);
+            Assert.Equal(before.Stages, after.Stages);
+        });
+    }
+    [Theory]
+    [InlineData("run.json")]
+    [InlineData("plan.json")]
+    public async Task DuplicateJsonKeysPreserveLastGoodObservation(string filename)
+    {
+        await WithFixture(async root =>
+        {
+            var reader = new RunReader();
+            var before = await reader.ReadAsync(root, CancellationToken.None);
+            Assert.False(before.IsStale);
+            var path = Path.Combine(root, filename);
+            var text = await File.ReadAllTextAsync(path);
+            text = filename == "run.json" ? text.Replace("\"version\":3", "\"version\":0,\"version\":3", StringComparison.Ordinal) :
+                text.Replace("\"ordinal\":0", "\"ordinal\":99,\"ordinal\":0", StringComparison.Ordinal);
+            await File.WriteAllTextAsync(path, text);
+            var after = await reader.ReadAsync(root, CancellationToken.None);
+            Assert.True(after.IsStale);
+            Assert.Equal(before.UpdatedAt, after.UpdatedAt);
+            Assert.Equal(before.Stages, after.Stages);
+        });
+    }
+    [Fact]
+    public async Task RunningStageDoesNotReuseCompletedAttemptTiming()
+    {
+        await WithFixture(async root =>
+        {
+            var file = Path.Combine(root, "run.json");
+            var run = JsonNode.Parse(await File.ReadAllTextAsync(file))!;
+            run["attempt_history"]!["v8.test.yaxunit"]![1]!["outcome"] = "test-failed";
+            await File.WriteAllTextAsync(file, run.ToJsonString());
+            var observation = await new RunReader().ReadAsync(root, CancellationToken.None);
+            var stage = StageGraph.Build(observation, false).Single(stage => stage.Id == "v8.test.yaxunit");
+            Assert.Equal(0, stage.Attempt);
+            Assert.Null(stage.DurationMs);
+        });
+    }
+    [Fact]
+    public async Task StageLogMetadataComesFromJournalAndTraversalKeepsLastGood()
+    {
+        await WithFixture(async root =>
+        {
+            var file = Path.Combine(root, "run.json");
+            var run = JsonNode.Parse(await File.ReadAllTextAsync(file))!;
+            run["stage_logs"] = JsonNode.Parse("""
+                {"v8.test.yaxunit":{"step_id":"v8.test.yaxunit","plan_position":0,"relative_path":"v8_test_yaxunit.log","lifecycle":"active"}}
+                """);
+            run["artifacts"] = JsonNode.Parse("""
+                {"report":{"relative_path":"results/report.xml","size":5,"sha256":""}}
+                """);
+            await File.WriteAllTextAsync(file, run.ToJsonString());
+            var reader = new RunReader();
+            var valid = await reader.ReadAsync(root, CancellationToken.None);
+            Assert.False(valid.IsStale);
+            Assert.Equal("v8_test_yaxunit.log", Assert.Single(valid.StageLogs).RelativePath);
+            Assert.Equal("results/report.xml", Assert.Single(valid.Artifacts).RelativePath);
+            run["stage_logs"]!["v8.test.yaxunit"]!["relative_path"] = "../foreign.log";
+            await File.WriteAllTextAsync(file, run.ToJsonString());
+            var stale = await reader.ReadAsync(root, CancellationToken.None);
+            Assert.True(stale.IsStale);
+            Assert.Equal(valid.StageLogs, stale.StageLogs);
+        });
+    }
+    [Fact]
+    public async Task GrowingLogDoesNotFlushUnfinishedSecretAtCurrentEof()
+    {
+        var path = Path.Combine(Path.GetTempPath(), "v8-ci-live-log-" + Guid.NewGuid());
+        const string secret = "growing-private-canary";
+        try
+        {
+            await File.WriteAllTextAsync(path, "before growing-private");
+            var reader = new LogReader([secret]);
+            var first = await reader.ReadPageAsync(path, 0, 128, CancellationToken.None);
+            Assert.True(first.IsEndOfFile);
+            Assert.DoesNotContain("growing", first.Text);
+            await File.AppendAllTextAsync(path, "-canary after");
+            var second = await reader.ReadPageAsync(path, first.NextOffset, 128, CancellationToken.None, completed: true);
+            Assert.Equal("before [скрыто] after", first.Text + second.Text);
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
+    public async Task ReplacedLogRestartsAtNewFileIdentity()
+    {
+        var path = Path.Combine(Path.GetTempPath(), "v8-ci-replaced-log-" + Guid.NewGuid());
+        try
+        {
+            await File.WriteAllTextAsync(path, "old payload");
+            var reader = new LogReader();
+            var first = await reader.ReadPageAsync(path, 0, 4, CancellationToken.None);
+            File.Move(path, path + ".old");
+            await File.WriteAllTextAsync(path, "new payload");
+            var replacement = await reader.ReadPageAsync(path, first.NextOffset, 128, CancellationToken.None, completed: true);
+            Assert.True(replacement.WasReset);
+            Assert.Equal("new payload", replacement.Text);
+        }
+        finally { File.Delete(path); File.Delete(path + ".old"); }
+    }
+    [Fact]
+    public async Task LogReadIsBounded()
+    {
+        var path = Path.Combine(Path.GetTempPath(), "v8-ci-журнал-" + Guid.NewGuid() + ".log");
+        try
+        {
+            await File.WriteAllTextAsync(path, new string('я', 100000));
+            var page = await new LogReader().ReadPageAsync(path, 0, 1024, CancellationToken.None);
+            Assert.InRange(page.BytesRead, 1, 1024);
+            Assert.Equal(page.BytesRead, page.NextOffset);
+            Assert.False(page.IsEndOfFile);
+            Assert.DoesNotContain("�", page.Text);
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
+    public async Task SecretSplitAcrossBuffersIsRedacted()
+    {
+        var path = Path.Combine(Path.GetTempPath(), "v8-ci-log-" + Guid.NewGuid());
+        var persisted = path + ".redacted";
+        const string secret = "buffer-private-canary";
+        try
+        {
+            await File.WriteAllTextAsync(path, "начало " + secret + "\nконец");
+            var reader = new LogReader([secret]);
+            var displayed = new System.Text.StringBuilder(); long offset = 0;
+            while (true)
+            {
+                var page = await reader.ReadPageAsync(path, offset, 9, CancellationToken.None, completed: true);
+                displayed.Append(page.Text); offset = page.NextOffset;
+                if (page.IsEndOfFile) break;
+            }
+            await File.WriteAllTextAsync(persisted, displayed.ToString());
+            Assert.DoesNotContain(secret, displayed.ToString());
+            Assert.DoesNotContain(secret, await File.ReadAllTextAsync(persisted));
+            Assert.Contains("[скрыто]", displayed.ToString());
+            Assert.Contains("начало", displayed.ToString());
+            Assert.Contains("конец", displayed.ToString());
+        }
+        finally { File.Delete(path); File.Delete(persisted); }
+    }
+    [Fact]
+    public async Task InvocationFinishDoesNotMarkRunComplete()
+    {
+        await WithFixture(async root =>
+        {
+            var observation = await new RunReader().ReadAsync(root, CancellationToken.None);
+            var finishedInvocation = observation.WithInvocationExit(0);
+            Assert.Equal(0, finishedInvocation.InvocationExit);
+            Assert.Equal("running", finishedInvocation.State);
+        });
+    }
+
+    [Fact]
+    public async Task ParallelFixtureShowsTwoRunningChildren()
+    {
+        await WithFixture(async root =>
+        {
+            var observation = await new RunReader().ReadAsync(root, CancellationToken.None);
+            var graph = StageGraph.Build(observation, true);
+            Assert.Equal(2, graph.Count(node => node.State == "running"));
+            Assert.All(graph.Where(node => node.State == "running"), node => Assert.Equal("tests", node.Parent));
+            Assert.Equal("waiting", graph.Single(node => node.Id == "report.publish").State);
+            Assert.All(StageGraph.Build(observation, false), node => Assert.Null(node.Parent));
+        });
+    }
+
+    [Fact]
+    public async Task AttemptsAndKnownCountersComeFromJournal()
+    {
+        await WithFixture(async root =>
+        {
+            var observation = await new RunReader().ReadAsync(root, CancellationToken.None);
+            var node = StageGraph.Build(observation, true).Single(stage => stage.Id == "v8.test.yaxunit");
+            Assert.Equal(2, node.Attempt);
+            Assert.Equal(120, node.DurationMs);
+            var stage = observation.Stages.Single(stage => stage.Id == "v8.test.yaxunit");
+            Assert.Equal(10, stage.Counters!.Total);
+            Assert.Equal(2, stage.Attempts.Count);
+            Assert.Null(observation.Stages.Single(stage => stage.Id == "v8.test.va").Counters);
+        });
+    }
+
+    private static async Task WithFixture(Func<string, Task> action)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "v8-ci-observation-" + Guid.NewGuid());
+        Directory.CreateDirectory(root);
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(root, "run.json"), """
+                {"version":3,"lifecycle":{"phase":"running"},"states":{
+                "v8.test.yaxunit":{"state":"running"},"v8.test.va":{"state":"running"},"report.publish":{"state":"pending"}},
+                "attempt_history":{"v8.test.yaxunit":[{"attempt":1,"outcome":"infra-failed","duration_ms":20},
+                {"attempt":2,"outcome":"running","duration_ms":120}]},
+                "test_statistics":{"v8.test.yaxunit":{"total":10,"passed":7,"failed":1,"skipped":1,"errors":1}},
+                "artifacts":{},"terminal_exit":null}
+                """);
+            await File.WriteAllTextAsync(Path.Combine(root, "plan.json"), JsonSerializer.Serialize(new {
+                nodes = new[] { "v8.test.yaxunit", "v8.test.va", "report.publish" }.Select((id, ordinal) =>
+                    new { id, ordinal, step = new { type = "built-in", kind = id }, dependencies = Array.Empty<object>() }) }));
+            await action(root);
+        }
+        finally { Directory.Delete(root, true); }
+    }
+    [Fact]
+    public async Task PartialJsonKeepsLastGoodState()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "v8-ci-observation-" + Guid.NewGuid());
+        Directory.CreateDirectory(root);
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(root, "run.json"), """
+                {"version":1,"lifecycle":{"phase":"running"},"states":{"v8.prepare":{"state":"running"}},
+                "attempt_history":{},"artifacts":{},"terminal_exit":null}
+                """);
+            await File.WriteAllTextAsync(Path.Combine(root, "plan.json"), """
+                {"nodes":[{"id":"v8.prepare","ordinal":0,"step":{"type":"built-in","kind":"v8.prepare"},"dependencies":[]}]}
+                """);
+            var reader = new RunReader();
+            var previous = await reader.ReadAsync(root, CancellationToken.None);
+            Assert.False(previous.IsStale);
+            Assert.Equal("running", previous.State);
+            await File.WriteAllTextAsync(Path.Combine(root, "run.json"), "{\"version\":2,");
+            var partial = await reader.ReadAsync(root, CancellationToken.None);
+            Assert.True(partial.IsStale);
+            Assert.Equal(previous.RunId, partial.RunId);
+            Assert.Equal("running", partial.State);
+            Assert.Equal("running", Assert.Single(StageGraph.Build(partial, false)).State);
+        }
+        finally { Directory.Delete(root, true); }
+    }
+}

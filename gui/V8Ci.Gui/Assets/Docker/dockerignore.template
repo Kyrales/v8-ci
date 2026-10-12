@@ -1,0 +1,10 @@
+**
+!Dockerfile
+!scripts/
+!scripts/install.sh
+!scripts/entrypoint.sh
+!inputs/
+!inputs/platform.run
+!inputs/edt.tar.gz
+!inputs/v8-runner
+!inputs/{{SEED_FILE}}

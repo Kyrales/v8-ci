@@ -1,0 +1,16 @@
+#!/bin/bash
+set -euo pipefail
+export DISPLAY="${DISPLAY:-:99}"
+number="${DISPLAY#:}"
+number="${number%%.*}"
+if [[ ! -S "/tmp/.X11-unix/X${number}" ]]; then
+    Xvfb "$DISPLAY" -screen 0 1920x1080x24 -nolisten tcp >/tmp/xvfb.log 2>&1 &
+    pid=$!
+    for _ in {1..100}; do
+        [[ -S "/tmp/.X11-unix/X${number}" ]] && break
+        kill -0 "$pid" 2>/dev/null || { cat /tmp/xvfb.log; exit 1; }
+        sleep 0.05
+    done
+    [[ -S "/tmp/.X11-unix/X${number}" ]] || { cat /tmp/xvfb.log; exit 1; }
+fi
+exec "$@"

@@ -10,7 +10,8 @@ use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 use v8_ci::config::{DockerExecutorConfig, HostPolicy, MountRequest, RedactionSet, SecretString};
 use v8_ci::executor::{
-    DockerExecutor, ExecutionId, ExecutorCommand, ExecutorError, ExecutorLayout,
+    DockerExecutionOptions, DockerExecutor, ExecutionId, ExecutorCommand, ExecutorError,
+    ExecutorLayout,
 };
 use v8_ci::process::{ProcessError, ProcessSensitivity, ProcessStatus, SystemProcessPort};
 
@@ -20,8 +21,22 @@ async fn real_docker_lifecycle_without_1c() {
         eprintln!("Docker contour unavailable: docker CLI was not found");
         return;
     };
+    let context = std::env::var("V8_CI_DOCKER_TEST_CONTEXT").unwrap_or_else(|_| {
+        let output = Command::new(&docker)
+            .args(["context", "show"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    });
     if !Command::new(&docker)
-        .args(["version", "--format", "{{.Server.Version}}"])
+        .args([
+            "--context",
+            &context,
+            "version",
+            "--format",
+            "{{.Server.Version}}",
+        ])
         .output()
         .is_ok_and(|output| output.status.success())
     {
@@ -38,7 +53,7 @@ async fn real_docker_lifecycle_without_1c() {
         "V8_CI_DOCKER_TEST_IMAGE must be pinned by digest"
     );
     if !Command::new(&docker)
-        .args(["image", "inspect", &image])
+        .args(["--context", &context, "image", "inspect", &image])
         .output()
         .is_ok_and(|output| output.status.success())
     {
@@ -88,9 +103,222 @@ async fn real_docker_lifecycle_without_1c() {
         run_id: run_id.clone(),
     };
     let port = SystemProcessPort::new();
-    let executor = DockerExecutor::prepare(config, policy, layout, &port, CancellationToken::new())
-        .await
-        .expect("prepare pinned Docker executor");
+    let inspected = Command::new(&docker)
+        .args([
+            "--context",
+            &context,
+            "image",
+            "inspect",
+            "--format",
+            "{{.Id}}",
+            &config.image,
+        ])
+        .output()
+        .unwrap();
+    assert!(inspected.status.success());
+    let image_id = String::from_utf8(inspected.stdout)
+        .unwrap()
+        .trim()
+        .to_owned();
+    let inspected = Command::new(&docker)
+        .args([
+            "--context",
+            &context,
+            "context",
+            "inspect",
+            &context,
+            "--format",
+            "{{.Endpoints.docker.Host}}",
+        ])
+        .output()
+        .unwrap();
+    assert!(inspected.status.success());
+    let endpoint = String::from_utf8(inspected.stdout)
+        .unwrap()
+        .trim()
+        .to_owned();
+    let options = DockerExecutionOptions {
+        context: Some(context.clone()),
+        expected_image_id: Some(image_id),
+        expected_endpoint: Some(endpoint),
+    };
+    let wrong = DockerExecutionOptions {
+        expected_image_id: Some(format!("sha256:{}", "0".repeat(64))),
+        ..options.clone()
+    };
+    assert!(matches!(
+        DockerExecutor::prepare_with_options(
+            config.clone(),
+            policy.clone(),
+            layout.clone(),
+            &port,
+            CancellationToken::new(),
+            wrong
+        )
+        .await,
+        Err(ExecutorError::DockerImageMismatch)
+    ));
+    if let (Ok(alternate_context), Ok(alternate_image)) = (
+        std::env::var("V8_CI_DOCKER_TEST_ALTERNATE_CONTEXT"),
+        std::env::var("V8_CI_DOCKER_TEST_ALTERNATE_IMAGE"),
+    ) {
+        let inspect = Command::new(&docker)
+            .args([
+                "context",
+                "inspect",
+                &alternate_context,
+                "--format",
+                "{{.Endpoints.docker.Host}}",
+            ])
+            .output()
+            .expect("alternate context");
+        assert!(inspect.status.success());
+        let alternate_endpoint = String::from_utf8(inspect.stdout).unwrap().trim().to_owned();
+        assert_ne!(
+            Some(&alternate_endpoint),
+            options.expected_endpoint.as_ref()
+        );
+        let mut fixture = OwnedDockerIdentityFixture {
+            docker: docker.clone(),
+            base_context: context.clone(),
+            context: format!("v8-ci-integration-{}", uuid::Uuid::new_v4()),
+            image: format!("v8-ci-integration:{}", uuid::Uuid::new_v4()),
+            context_created: false,
+            image_created: false,
+        };
+        assert!(
+            !Command::new(&docker)
+                .args(["context", "inspect", &fixture.context])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            !Command::new(&docker)
+                .args(["--context", &context, "image", "inspect", &fixture.image])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new(&docker)
+                .args([
+                    "context",
+                    "create",
+                    &fixture.context,
+                    "--docker",
+                    &format!("host={}", options.expected_endpoint.as_ref().unwrap())
+                ])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        fixture.context_created = true;
+        assert!(
+            Command::new(&docker)
+                .args([
+                    "context",
+                    "update",
+                    &fixture.context,
+                    "--docker",
+                    &format!("host={alternate_endpoint}")
+                ])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let changed_context = DockerExecutionOptions {
+            context: Some(fixture.context.clone()),
+            ..options.clone()
+        };
+        assert!(matches!(
+            DockerExecutor::prepare_with_options(
+                config.clone(),
+                policy.clone(),
+                layout.clone(),
+                &port,
+                CancellationToken::new(),
+                changed_context
+            )
+            .await,
+            Err(ExecutorError::DockerEndpointMismatch)
+        ));
+
+        assert!(
+            Command::new(&docker)
+                .args(["--context", &context, "tag", &config.image, &fixture.image])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        fixture.image_created = true;
+        let alternate = Command::new(&docker)
+            .args([
+                "--context",
+                &context,
+                "image",
+                "inspect",
+                "--format",
+                "{{.Id}}",
+                &alternate_image,
+            ])
+            .output()
+            .unwrap();
+        assert!(alternate.status.success());
+        assert_ne!(
+            String::from_utf8(alternate.stdout).unwrap().trim(),
+            options.expected_image_id.as_deref().unwrap()
+        );
+        assert!(
+            Command::new(&docker)
+                .args([
+                    "--context",
+                    &context,
+                    "tag",
+                    &alternate_image,
+                    &fixture.image
+                ])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let changed_image = DockerExecutorConfig {
+            image: fixture.image.clone(),
+            ..config.clone()
+        };
+        assert!(matches!(
+            DockerExecutor::prepare_with_options(
+                changed_image,
+                policy.clone(),
+                layout.clone(),
+                &port,
+                CancellationToken::new(),
+                options.clone()
+            )
+            .await,
+            Err(ExecutorError::DockerImageMismatch)
+        ));
+        assert!(fixture.remove());
+        eprintln!(
+            "Real Docker identity cases passed: changed endpoint under same private context name; retagged private reference"
+        );
+    }
+    let executor = DockerExecutor::prepare_with_options(
+        config,
+        policy,
+        layout,
+        &port,
+        CancellationToken::new(),
+        options,
+    )
+    .await
+    .expect("prepare pinned Docker executor");
     assert!(
         executor
             .identity()
@@ -102,6 +330,7 @@ async fn real_docker_lifecycle_without_1c() {
     assert_eq!(
         run(
             &executor,
+            &project,
             "/usr/bin/test",
             ["-r", "/workspace/marker"],
             "read"
@@ -110,24 +339,38 @@ async fn real_docker_lifecycle_without_1c() {
         ProcessStatus::Exited(0)
     );
     assert_ne!(
-        run(&executor, "/bin/touch", ["/workspace/denied"], "ro").await,
+        run(
+            &executor,
+            &project,
+            "/bin/touch",
+            ["/workspace/denied"],
+            "ro"
+        )
+        .await,
         ProcessStatus::Exited(0)
     );
     assert_eq!(
-        run(&executor, "/bin/touch", ["/v8-ci-run/writable"], "rw").await,
+        run(
+            &executor,
+            &project,
+            "/bin/touch",
+            ["/v8-ci-run/writable"],
+            "rw"
+        )
+        .await,
         ProcessStatus::Exited(0)
     );
     assert!(run_root.join("writable").is_file());
     let environment = executor
         .run(
-            command("/usr/bin/env", std::iter::empty::<&str>(), "env"),
+            command(&project, "/usr/bin/env", std::iter::empty::<&str>(), "env"),
             CancellationToken::new(),
         )
         .await
         .expect("environment probe");
     assert!(environment.stdout.text.contains("V8_CI_ALLOWED=[REDACTED]"));
 
-    let mut hanging = command("/bin/sleep", ["30"], "timeout");
+    let mut hanging = command(&project, "/bin/sleep", ["30"], "timeout");
     hanging.timeout = Duration::from_millis(250);
     assert!(matches!(
         executor.run(hanging, CancellationToken::new()).await,
@@ -135,6 +378,8 @@ async fn real_docker_lifecycle_without_1c() {
     ));
     let leftovers = Command::new(&docker)
         .args([
+            "--context",
+            &context,
             "ps",
             "-a",
             "--filter",
@@ -148,20 +393,76 @@ async fn real_docker_lifecycle_without_1c() {
     assert!(leftovers.stdout.is_empty());
 }
 
+struct OwnedDockerIdentityFixture {
+    docker: PathBuf,
+    base_context: String,
+    context: String,
+    image: String,
+    context_created: bool,
+    image_created: bool,
+}
+impl OwnedDockerIdentityFixture {
+    fn remove(&mut self) -> bool {
+        if self.image_created {
+            if !Command::new(&self.docker)
+                .args([
+                    "--context",
+                    &self.base_context,
+                    "image",
+                    "rm",
+                    "--no-prune",
+                    &self.image,
+                ])
+                .output()
+                .is_ok_and(|output| output.status.success())
+            {
+                return false;
+            }
+            self.image_created = false;
+        }
+        if self.context_created {
+            if !Command::new(&self.docker)
+                .args(["context", "rm", &self.context])
+                .output()
+                .is_ok_and(|output| output.status.success())
+            {
+                return false;
+            }
+            self.context_created = false;
+        }
+        true
+    }
+}
+impl Drop for OwnedDockerIdentityFixture {
+    fn drop(&mut self) {
+        if !self.remove() {
+            eprintln!(
+                "Owned Docker identity fixture cleanup failed: {} {}",
+                self.context, self.image
+            );
+        }
+    }
+}
+
 async fn run<const N: usize>(
     executor: &DockerExecutor<'_>,
+    project: &Path,
     executable: &str,
     args: [&str; N],
     step: &str,
 ) -> ProcessStatus {
     executor
-        .run(command(executable, args, step), CancellationToken::new())
+        .run(
+            command(project, executable, args, step),
+            CancellationToken::new(),
+        )
         .await
         .expect("Docker integration command")
         .status
 }
 
 fn command(
+    project: &Path,
     executable: &str,
     args: impl IntoIterator<Item = impl Into<OsString>>,
     step: &str,
@@ -169,7 +470,7 @@ fn command(
     ExecutorCommand {
         executable: PathBuf::from(executable),
         args: args.into_iter().map(Into::into).collect(),
-        cwd: PathBuf::from("."),
+        cwd: project.to_owned(),
         env: BTreeMap::new(),
         timeout: Duration::from_secs(10),
         sensitivity: ProcessSensitivity::normal(RedactionSet::default()),

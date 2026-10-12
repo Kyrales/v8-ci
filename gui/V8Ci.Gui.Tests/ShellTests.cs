@@ -1,0 +1,349 @@
+using System.IO;
+using System.Text.Json;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Threading;
+using V8Ci.Gui.Execution;
+using V8Ci.Gui.Projects;
+using V8Ci.Gui.Shell;
+
+namespace V8Ci.Gui.Tests;
+
+public sealed class ShellTests
+{
+    [Fact]
+    public void BuildCardDisplaysRunIdentityInsteadOfOperationIdentity()
+    {
+        var operationId = Guid.NewGuid(); var runId = Guid.NewGuid();
+        var card = new BuildCardViewModel(new ProjectIdentity("project", "F:\\project"), operationId, "ci", "В работе", "Подготовка", "00:01", runId: runId);
+        Assert.Equal(runId.ToString(), card.RunIdText);
+        Assert.Contains(runId.ToString(), card.FullDescription);
+        Assert.DoesNotContain(operationId.ToString(), card.FullDescription);
+        var pending = new BuildCardViewModel(card.Project, operationId, "ci", "Подготовка", "—", "00:00");
+        Assert.False(pending.CanCopyRunId);
+        Assert.DoesNotContain(operationId.ToString(), pending.FullDescription);
+    }
+
+    [Fact]
+    public async Task PreviouslySelectedConfigurationKeepsCliOnlyHistoryAfterRestart()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "v8-ci-cli-history-config-" + Guid.NewGuid()); Directory.CreateDirectory(root);
+        var first = Path.Combine(root, "first", "v8ci.yaml"); var second = Path.Combine(root, "second", "v8ci.yaml");
+        var preferences = Path.Combine(root, "preferences"); var project = ProjectCatalog.Resolve(root);
+        var shell = new ShellViewModel(environmentRoot: preferences, operations: new V8Ci.Gui.Execution.OperationRegistry(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "v8-ci-shell-test-" + Guid.NewGuid()))); ShellViewModel? reopened = null;
+        try
+        {
+            foreach (var config in new[] { first, second })
+            { Directory.CreateDirectory(Path.GetDirectoryName(config)!); await File.WriteAllTextAsync(config, "version: 2\npipelines: {ci: []}\n"); }
+            Assert.True(await shell.SelectProjectAsync(project, CancellationToken.None));
+            Assert.True(await shell.SelectConfigurationAsync(first, CancellationToken.None));
+            var id = Guid.NewGuid(); var run = Path.Combine(root, "first", "build", "v8-ci", id.ToString()); Directory.CreateDirectory(run);
+            await File.WriteAllTextAsync(Path.Combine(run, "run.json"), "{\"version\":1,\"lifecycle\":{\"phase\":\"terminal\"},\"terminal_exit\":\"success\",\"states\":{},\"artifacts\":{}}");
+            await File.WriteAllTextAsync(Path.Combine(run, "plan.json"), "{\"nodes\":[]}");
+            Assert.True(await shell.SelectConfigurationAsync(second, CancellationToken.None));
+            reopened = new ShellViewModel(environmentRoot: preferences, operations: new V8Ci.Gui.Execution.OperationRegistry(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "v8-ci-shell-test-" + Guid.NewGuid())));
+            Assert.True(await reopened.SelectProjectAsync(project, CancellationToken.None));
+            Assert.Equal(second, reopened.Documents!.ConfigurationPath);
+            await reopened.History!.RefreshAsync(CancellationToken.None);
+            var entry = Assert.Single(reopened.History.Entries);
+            Assert.Equal(first, entry.ConfigurationPath); Assert.Null(entry.OperationId);
+            Assert.True(await reopened.OpenHistoryResultsAsync(entry, CancellationToken.None));
+            Assert.Equal(id.ToString(), reopened.RunDisplay!.CurrentRun!.RunId);
+            Assert.Equal(second, reopened.Documents.ConfigurationPath);
+            reopened.ReturnToHistory();
+        }
+        finally { shell.DisposeOperations(); reopened?.DisposeOperations(); Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public void DockerCardRevealsPreparationPanelWithoutDockerCiProfile()
+    {
+        Sta.Run(() =>
+        {
+            var root = Path.Combine(Path.GetTempPath(), "v8-ci-docker-panel-" + Guid.NewGuid()); Directory.CreateDirectory(root);
+            using var registry = new OperationRegistry(Path.Combine(root, "operations"));
+            MainWindow? window = null;
+            try
+            {
+                var shell = new ShellViewModel(environmentRoot: Path.Combine(root, "environment"), operations: registry);
+                var project = ProjectCatalog.Resolve(root);
+                registry.Reserve(new(Guid.NewGuid(), project, OperationKind.DockerBuild, Path.Combine(root, "docker.exe"), ["build"], root, new Dictionary<string, string>(), [], []));
+                var selection = shell.SelectBuildAsync(Assert.Single(shell.ActiveBuilds), CancellationToken.None);
+                var waiting = System.Diagnostics.Stopwatch.StartNew();
+                while (!selection.IsCompleted && waiting.Elapsed < TimeSpan.FromSeconds(10)) Pump();
+                Assert.True(selection.IsCompleted, "Project selection did not finish");
+                selection.GetAwaiter().GetResult();
+                Assert.False(shell.Run!.IsDocker);
+                window = new MainWindow(shell, new ProjectCatalog(Path.Combine(root, "projects.json")));
+                var content = (FrameworkElement)window.Content;
+                content.Measure(new Size(1024, 720)); content.Arrange(new Rect(0, 0, 1024, 720)); Pump(); content.UpdateLayout();
+                var panel = Assert.Single(VisualChildren(content).OfType<Expander>(), control => control.Name == "DockerPreparation");
+                Assert.Equal(Visibility.Visible, panel.Visibility);
+                Assert.True(panel.IsExpanded);
+            }
+            finally
+            {
+                foreach (var record in registry.Active)
+                { window?.Model.Run?.ReleaseRecovered(record.Id); registry.Release(record.Id, 0); }
+                if (window?.Model.Documents is { } documents)
+                    foreach (var document in documents.Documents) document.Draft = document.OriginalText;
+                window?.Close(); registry.Dispose(); Directory.Delete(root, true);
+            }
+        });
+    }
+
+    private static IEnumerable<DependencyObject> VisualChildren(DependencyObject parent)
+    {
+        for (var index = 0; index < VisualTreeHelper.GetChildrenCount(parent); index++)
+        {
+            var child = VisualTreeHelper.GetChild(parent, index); yield return child;
+            foreach (var descendant in VisualChildren(child)) yield return descendant;
+        }
+    }
+
+    [Fact]
+    public async Task ExternalConfigurationIsRememberedWithoutChangingRepositoryIdentity()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "v8-ci-external-config-" + Guid.NewGuid());
+        var repository = Path.Combine(root, "repository");
+        var configuration = Path.Combine(root, "ci", "v8ci.yaml");
+        Directory.CreateDirectory(repository); Directory.CreateDirectory(Path.GetDirectoryName(configuration)!);
+        await File.WriteAllTextAsync(configuration, "schema_version: 2\nproject: ../repository/v8project.yaml\n");
+        var preferences = Path.Combine(root, "preferences");
+        var project = ProjectCatalog.Resolve(repository);
+        var shell = new ShellViewModel(environmentRoot: preferences, operations: new V8Ci.Gui.Execution.OperationRegistry(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "v8-ci-shell-test-" + Guid.NewGuid())));
+        ShellViewModel? reopened = null;
+        try
+        {
+            Assert.True(await shell.SelectProjectAsync(project, CancellationToken.None));
+            Assert.True(await shell.SelectConfigurationAsync(configuration, CancellationToken.None));
+            Assert.Equal(configuration, shell.Documents!.ConfigurationPath);
+            Assert.Equal(project, shell.SelectedProject);
+            Assert.Equal(repository, shell.RepositoryPath);
+            reopened = new ShellViewModel(environmentRoot: preferences, operations: new V8Ci.Gui.Execution.OperationRegistry(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "v8-ci-shell-test-" + Guid.NewGuid())));
+            Assert.True(await reopened.SelectProjectAsync(project, CancellationToken.None));
+            Assert.Equal(configuration, reopened.Documents!.ConfigurationPath);
+            Assert.False(File.Exists(Path.Combine(repository, "v8ci.yaml")));
+            reopened.Documents.Get(configuration).Draft += "# pending edit\n";
+            Assert.False(await reopened.SelectConfigurationAsync(Path.Combine(repository, "v8ci.yaml"), CancellationToken.None));
+            Assert.Equal(configuration, reopened.Documents.ConfigurationPath);
+            reopened.Documents.Get(configuration).Draft = reopened.Documents.Get(configuration).OriginalText;
+            var operation = reopened.Operations.Reserve(new(Guid.NewGuid(), project, OperationKind.Run,
+                Path.Combine(root, "v8-ci.exe"), ["run", "ci"], repository, new Dictionary<string, string>(), [], []));
+            Assert.False(await reopened.SelectConfigurationAsync(Path.Combine(repository, "v8ci.yaml"), CancellationToken.None));
+            Assert.Equal(configuration, reopened.Documents.ConfigurationPath);
+            reopened.Operations.Release(operation.Id, 0);
+        }
+        finally { shell.DisposeOperations(); reopened?.DisposeOperations(); Directory.Delete(root, true); }
+    }
+
+    [Theory]
+    [InlineData(OperationKind.DockerBuild)]
+    [InlineData(OperationKind.DockerPull)]
+    public async Task SelectingDockerCardOpensOperationInUnifiedRunTab(OperationKind kind)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "v8-ci-docker-card-" + Guid.NewGuid());
+        Directory.CreateDirectory(root);
+        using var registry = new OperationRegistry(Path.Combine(root, "operations"));
+        try
+        {
+            var project = ProjectCatalog.Resolve(root);
+            var id = Guid.NewGuid();
+            registry.Reserve(new(id, project, kind, Path.Combine(root, "docker.exe"), ["build"], root, new Dictionary<string, string>(), [], []));
+            var shell = new ShellViewModel(environmentRoot: Path.Combine(root, "environment"), operations: registry);
+            await shell.SelectBuildAsync(Assert.Single(shell.ActiveBuilds), CancellationToken.None);
+            Assert.Equal(0, shell.SelectedSection);
+            Assert.True(shell.IsDockerOperationSelected);
+            Assert.Equal(id, shell.SelectedOperationId);
+        }
+        finally
+        {
+            foreach (var record in registry.Active) registry.Release(record.Id);
+            registry.Dispose(); Directory.Delete(root, true);
+        }
+    }
+
+    [Theory]
+    [InlineData(0, "Образ собран")]
+    [InlineData(1, "Операция Docker")]
+    public async Task CompletedDockerBuildIsNotPresentedAsUnknown(int exitCode, string expected)
+    {
+        var root = Directory.CreateTempSubdirectory("v8-ci-docker-completed-").FullName;
+        using var registry = new OperationRegistry(Path.Combine(root, "operations"));
+        try
+        {
+            var id = Guid.NewGuid();
+            registry.Reserve(new(id, ProjectCatalog.Resolve(root), OperationKind.DockerBuild, Path.Combine(root, "docker.exe"), [], root, new Dictionary<string, string>(), [], []));
+            var shell = new ShellViewModel(environmentRoot: Path.Combine(root, "environment"), operations: registry);
+            await shell.SelectBuildAsync(Assert.Single(shell.ActiveBuilds), CancellationToken.None);
+            registry.Release(id, exitCode);
+            Assert.Contains(expected, shell.RecoveredDockerMessage);
+            if (exitCode == 0) Assert.DoesNotContain("отвяжите неизвестную", shell.RecoveredDockerMessage);
+            else Assert.Contains("Проверьте состояние", shell.RecoveredDockerMessage);
+            shell.DisposeOperations();
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public void RegistryCardsRemainVisibleAcrossTabsAndSelectTheirProject()
+    {
+        Sta.Run(() =>
+        {
+            var root = Path.Combine(Path.GetTempPath(), "v8-ci-gui-cards-" + Guid.NewGuid()); Directory.CreateDirectory(root);
+            using var registry = new OperationRegistry(Path.Combine(root, "operations"));
+            MainWindow? window = null;
+            try
+            {
+                var shell = new ShellViewModel(environmentRoot: Path.Combine(root, "environment"), operations: registry);
+                foreach (var name in new[] { "first", "second" })
+                {
+                    var path = Path.Combine(root, name); Directory.CreateDirectory(path);
+                    var project = ProjectCatalog.Resolve(path);
+                    registry.Reserve(new(Guid.NewGuid(), project, OperationKind.Run, Path.Combine(root, "v8-ci.exe"), ["run", "ci"], path, new Dictionary<string, string>(), [], []));
+                }
+                Assert.Equal(2, shell.ActiveBuilds.Count);
+                var selected = shell.ActiveBuilds[1];
+                shell.SelectBuildAsync(selected, CancellationToken.None).GetAwaiter().GetResult();
+                Assert.Equal(selected.Project, shell.SelectedProject);
+                Assert.Equal(selected.OperationId, shell.SelectedOperationId);
+                window = new MainWindow(shell, new ProjectCatalog(Path.Combine(root, "projects.json")));
+                var content = (FrameworkElement)window.Content;
+                foreach (var size in new[] { new Size(1280, 900), new Size(1024, 720) })
+                {
+                    window.Width = size.Width; window.Height = size.Height;
+                    shell.SelectedSection = 5;
+                    content.Measure(size); content.Arrange(new Rect(new Point(), size)); Pump(); content.UpdateLayout();
+                    Assert.True(selected.IsSelected);
+                    Assert.Equal(2, shell.VisibleBuilds.Count());
+                    if (Environment.GetEnvironmentVariable("V8_CI_GUI_RENDER_DIR") is { } output)
+                    {
+                        Directory.CreateDirectory(output);
+                        var bitmap = new RenderTargetBitmap((int)size.Width, (int)size.Height, 96, 96, PixelFormats.Pbgra32); bitmap.Render(content);
+                        var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(bitmap));
+                        using var stream = File.Create(Path.Combine(output, $"g9-active-{size.Width}.png")); encoder.Save(stream);
+                    }
+                }
+            }
+            finally
+            {
+                foreach (var record in registry.Active) registry.Release(record.Id);
+                window?.Close(); registry.Dispose(); Directory.Delete(root, true);
+            }
+        });
+    }
+
+    [Fact]
+    public async Task ReturningToProjectRestoresItsTabAndOperation()
+    {
+        var first = new ProjectIdentity("first", "C:\\first");
+        var second = new ProjectIdentity("second", "C:\\second");
+        var model = new ShellViewModel(operations: new V8Ci.Gui.Execution.OperationRegistry(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "v8-ci-shell-test-" + Guid.NewGuid())));
+        var build = new BuildCardViewModel(first, Guid.NewGuid(), "ci", "Выполняется", "Тесты", "00:05");
+        model.ActiveBuilds.Add(build);
+        await model.SelectBuildAsync(build, CancellationToken.None);
+        model.SelectedSection = 5;
+        await model.SelectProjectAsync(second, CancellationToken.None);
+        Assert.Null(model.SelectedOperationId);
+        Assert.False(build.IsSelected);
+        Assert.Equal(0, model.SelectedSection);
+        model.SelectedSection = 7;
+        await model.SelectProjectAsync(first, CancellationToken.None);
+        Assert.Equal(7, model.SelectedSection);
+        Assert.Equal(build.OperationId, model.SelectedOperationId);
+        Assert.True(build.IsSelected);
+        await model.SelectProjectAsync(second, CancellationToken.None);
+        Assert.Equal(7, model.SelectedSection);
+        Assert.Null(model.SelectedOperationId);
+    }
+
+    [Fact]
+    public async Task NineTabsShareProjectAndSelectingBuildOpensItsProject()
+    {
+        await Sta.RunAsync(async () =>
+        {
+            var root = Path.Combine(Path.GetTempPath(), "v8-ci-gui-shell-" + Guid.NewGuid());
+            Directory.CreateDirectory(Path.Combine(root, "first"));
+            Directory.CreateDirectory(Path.Combine(root, "second"));
+            MainWindow? window = null;
+            try
+            {
+                var catalog = new ProjectCatalog(Path.Combine(root, "projects.json"));
+                var first = catalog.Open(Path.Combine(root, "first"));
+                var second = catalog.Open(Path.Combine(root, "second"));
+                using var registry = new V8Ci.Gui.Execution.OperationRegistry(Path.Combine(root, "operations"));
+                var model = new ShellViewModel(operations: registry);
+                window = new MainWindow(model, catalog) { Width = 1024, Height = 720 };
+                var content = (FrameworkElement)window.Content;
+                content.Measure(new Size(1024, 720));
+                content.Arrange(new Rect(0, 0, 1024, 720));
+                Pump();
+                var pathBox = (TextBox)window.FindName("ProjectPathBox");
+                var tabs = (TabControl)window.FindName("NavigationTabs");
+                Assert.Equal(8, tabs.Items.Count);
+                Assert.Equal("Запуск", tabs.Items[0]);
+                await model.SelectProjectAsync(first, CancellationToken.None);
+                for (var i = 0; i < 9; i++)
+                {
+                    tabs.SelectedIndex = i;
+                    Pump();
+                    Assert.Equal(first.RepositoryPath, pathBox.Text);
+                    Assert.Equal(first, model.SelectedProject);
+                }
+                await model.SelectProjectAsync(second, CancellationToken.None);
+                Pump();
+                Assert.Equal(7, tabs.SelectedIndex);
+                Assert.Equal(second.RepositoryPath, pathBox.Text);
+                for (var i = 0; i < 3; i++) model.ActiveBuilds.Add(new(first, Guid.NewGuid(), "ci", "Выполняется", "Тесты", "00:42"));
+                Assert.Equal(2, model.VisibleBuilds.Count());
+                Assert.Equal("Все 3", model.AllBuildsLabel);
+                await model.SelectBuildAsync(model.ActiveBuilds[2], CancellationToken.None);
+                Pump();
+                Assert.Equal(0, tabs.SelectedIndex);
+                Assert.Equal(first.RepositoryPath, pathBox.Text);
+                Assert.Equal(model.ActiveBuilds[2].OperationId, model.SelectedOperationId);
+                Assert.True(model.ActiveBuilds[2].IsSelected);
+                Assert.False(model.ActiveBuilds[0].IsSelected);
+                content.Measure(new Size(1024, 720));
+                content.Arrange(new Rect(0, 0, 1024, 720));
+                content.UpdateLayout();
+                Assert.True(pathBox.ActualWidth > 200);
+                var output = Environment.GetEnvironmentVariable("V8_CI_GUI_RENDER_DIR");
+                if (output is not null)
+                {
+                    Directory.CreateDirectory(output);
+                    var bitmap = new RenderTargetBitmap(1024, 720, 96, 96, PixelFormats.Pbgra32);
+                    bitmap.Render(content);
+                    var encoder = new PngBitmapEncoder();
+                    encoder.Frames.Add(BitmapFrame.Create(bitmap));
+                    using var stream = File.Create(Path.Combine(output, "g1-shell-1024.png"));
+                    encoder.Save(stream);
+                }
+                var reloaded = new ProjectCatalog(Path.Combine(root, "projects.json"));
+                Assert.Equal(2, reloaded.Projects.Count);
+            }
+            finally { window?.Close(); Directory.Delete(root, true); }
+        });
+    }
+
+    [Fact]
+    public void OperationSnapshotCopiesInputsAndDoesNotSerializeEnvironment()
+    {
+        var args = new List<string> { "run", "--gui-events" };
+        var env = new Dictionary<string, string> { ["PASSWORD"] = "snapshot-secret-canary" };
+        var paths = new List<string> { "v8ci.yaml" };
+        var snapshot = new OperationSnapshot(Guid.NewGuid(), new("id", "C:\\project"), OperationKind.Run,
+            "v8-ci.exe", args, "C:\\project", env, paths);
+        args[0] = "clean"; env["PASSWORD"] = "changed"; paths.Clear();
+        Assert.Equal("run", snapshot.Arguments[0]);
+        Assert.Equal("snapshot-secret-canary", snapshot.Environment["PASSWORD"]);
+        Assert.Single(snapshot.LockedPaths);
+        var serialized = JsonSerializer.Serialize(snapshot);
+        Assert.DoesNotContain("snapshot-secret-canary", serialized);
+        Assert.DoesNotContain("PASSWORD", serialized);
+    }
+
+    private static void Pump() => Dispatcher.CurrentDispatcher.Invoke(() => { }, DispatcherPriority.ContextIdle);
+}

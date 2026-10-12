@@ -1,0 +1,15 @@
+<Project>
+  <PropertyGroup>
+    <CargoManifestPath>$(MSBuildThisFileDirectory)..\Cargo.toml</CargoManifestPath>
+    <CargoPackageVersion>$([System.Text.RegularExpressions.Regex]::Match($([System.IO.File]::ReadAllText('$(CargoManifestPath)')), '(?ms)^\[package\]\s*\r?\n(?:(?!^\[).)*?^version\s*=\s*&quot;([^&quot;]+)&quot;').Groups[1].Value)</CargoPackageVersion>
+    <Version>$(CargoPackageVersion)</Version>
+    <InformationalVersion>$(CargoPackageVersion)</InformationalVersion>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <Deterministic>true</Deterministic>
+    <CargoVersionPattern>^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*)?(?:\+[0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*)?$</CargoVersionPattern>
+  </PropertyGroup>
+  <Target Name="ValidateUnifiedVersion" BeforeTargets="PrepareForBuild">
+    <Error Condition="!$([System.Text.RegularExpressions.Regex]::IsMatch('$(CargoPackageVersion)', '$(CargoVersionPattern)'))" Text="Cargo.toml [package].version отсутствует или имеет неверный формат." />
+  </Target>
+</Project>

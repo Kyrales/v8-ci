@@ -1,0 +1,86 @@
+﻿<UserControl x:Class="V8Ci.Gui.Views.DockerBuildView" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:views="clr-namespace:V8Ci.Gui.Views" Foreground="{DynamicResource TextBrush}">
+ <UserControl.Resources><ResourceDictionary><ResourceDictionary.MergedDictionaries><ResourceDictionary Source="../Theme/Controls.xaml"/></ResourceDictionary.MergedDictionaries>
+  <DataTemplate x:Key="BuildField"><StackPanel Margin="0,0,16,14"><TextBlock Text="{Binding Label}" Foreground="{DynamicResource MutedBrush}" Margin="0,0,0,6"/><DockPanel><Button Content="…" DockPanel.Dock="Right" Click="Browse" Margin="6,0,0,0" ToolTip="Выбрать файл"><Button.Style><Style TargetType="Button" BasedOn="{StaticResource {x:Type Button}}"><Setter Property="Visibility" Value="Collapsed"/><Style.Triggers><DataTrigger Binding="{Binding IsPath}" Value="True"><Setter Property="Visibility" Value="Visible"/></DataTrigger></Style.Triggers></Style></Button.Style></Button><TextBox Text="{Binding Value, UpdateSourceTrigger=PropertyChanged}" MaxLength="4096" ToolTip="{Binding Tooltip}" AutomationProperties.Name="{Binding Label}" HorizontalScrollBarVisibility="Auto"/></DockPanel></StackPanel></DataTemplate>
+ </ResourceDictionary></UserControl.Resources>
+ <StackPanel>
+  <TextBlock Text="Способ сборки" Foreground="{DynamicResource MutedBrush}" Margin="0,12,0,6"/><ComboBox ItemsSource="{Binding BuildMethods}" SelectedValue="{Binding BuildMethod}" SelectedValuePath="Id" DisplayMemberPath="Label" IsEnabled="{Binding InputsEditable}" AutomationProperties.Name="Способ сборки Docker образа"/>
+  <StackPanel IsEnabled="{Binding InputsEditable}" Margin="0,10,0,0">
+   <StackPanel.Style><Style TargetType="StackPanel"><Setter Property="Visibility" Value="Collapsed"/><Style.Triggers><DataTrigger Binding="{Binding IsComponentsMode}" Value="True"><Setter Property="Visibility" Value="Visible"/></DataTrigger></Style.Triggers></Style></StackPanel.Style>
+   <DockPanel Margin="0,0,0,8"><Button Content="Импортировать параметры сборки…" Click="ImportComponentParameters" DockPanel.Dock="Right" ToolTip="Перенести настройки старого .env в черновик. Файл не выполняется."/><TextBlock Text="Компоненты" FontWeight="SemiBold" VerticalAlignment="Center"/></DockPanel>
+   <ItemsControl ItemsSource="{Binding Build.ComponentFields}" ItemTemplate="{StaticResource BuildField}"><ItemsControl.ItemsPanel><ItemsPanelTemplate><UniformGrid Columns="2"/></ItemsPanelTemplate></ItemsControl.ItemsPanel></ItemsControl>
+   <TextBlock Text="Исходная база" FontWeight="SemiBold" Margin="0,2,0,8"/>
+   <DockPanel Margin="0,0,0,8"><Button Content="Выбрать каталог базы…" DockPanel.Dock="Right" Click="BrowseSeedDirectory" Margin="8,0,0,0"/><ComboBox SelectedValue="{Binding Build.SeedMode}" SelectedValuePath="Tag" AutomationProperties.Name="Формат базы в образе"><ComboBoxItem Content="Файловая база · 1Cv8.1CD" Tag="file"/><ComboBoxItem Content="Серверная база · выгрузка .dt" Tag="server"/></ComboBox></DockPanel>
+   <ItemsControl ItemsSource="{Binding Build.ComponentSeedFields}" ItemTemplate="{StaticResource BuildField}"/>
+   <Button Content="Пользователь и пароль исходной базы…" Click="EditBuildParameters" HorizontalAlignment="Left" Margin="0,0,0,10"/>
+   <TextBlock Text="Итоговый образ" FontWeight="SemiBold" Margin="0,2,0,8"/>
+   <ItemsControl ItemsSource="{Binding Build.ComponentIdentity}" ItemTemplate="{StaticResource BuildField}"><ItemsControl.ItemsPanel><ItemsPanelTemplate><UniformGrid Columns="3"/></ItemsPanelTemplate></ItemsControl.ItemsPanel></ItemsControl>
+   <Expander Header="v8-runner" IsExpanded="False" Margin="0,2,0,8"><ItemsControl ItemsSource="{Binding Build.ComponentRunnerFields}" ItemTemplate="{StaticResource BuildField}" Margin="0,8,0,0"/></Expander>
+  </StackPanel>
+  <Grid views:AdaptivePanels.Enabled="True" Margin="0,16,0,14"><Grid.ColumnDefinitions><ColumnDefinition Width="3*"/><ColumnDefinition Width="16"/><ColumnDefinition Width="2*"/></Grid.ColumnDefinitions>
+   <Grid.Style><Style TargetType="Grid"><Style.Triggers><DataTrigger Binding="{Binding IsComponentsMode}" Value="True"><Setter Property="Visibility" Value="Collapsed"/></DataTrigger></Style.Triggers></Style></Grid.Style>
+   <Border Background="{DynamicResource RaisedBrush}" CornerRadius="8" Padding="16"><StackPanel IsEnabled="{Binding InputsEditable}">
+    <StackPanel><StackPanel.Style><Style TargetType="StackPanel"><Setter Property="Visibility" Value="Collapsed"/><Style.Triggers><DataTrigger Binding="{Binding IsGeneratedMode}" Value="True"><Setter Property="Visibility" Value="Visible"/></DataTrigger></Style.Triggers></Style></StackPanel.Style>
+    <TextBlock Text="Параметры образа" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,14"/>
+    <ItemsControl ItemsSource="{Binding Build.PrimaryVersions}" ItemTemplate="{StaticResource BuildField}"><ItemsControl.ItemsPanel><ItemsPanelTemplate><UniformGrid Columns="2"/></ItemsPanelTemplate></ItemsControl.ItemsPanel></ItemsControl>
+    <Expander Header="Дистрибутивы и seed" Foreground="{DynamicResource TextBrush}"><ItemsControl ItemsSource="{Binding Build.Inputs}" ItemTemplate="{StaticResource BuildField}" Margin="0,12,0,0"/></Expander>
+    <Expander Header="Тег, базовый образ и пакеты" Foreground="{DynamicResource TextBrush}" Margin="0,12,0,0"><ItemsControl ItemsSource="{Binding Build.Extras}" ItemTemplate="{StaticResource BuildField}" Margin="0,12,0,0"/></Expander>
+    </StackPanel>
+    <StackPanel><StackPanel.Style><Style TargetType="StackPanel"><Setter Property="Visibility" Value="Collapsed"/><Style.Triggers><DataTrigger Binding="{Binding IsExistingMode}" Value="True"><Setter Property="Visibility" Value="Visible"/></DataTrigger></Style.Triggers></Style></StackPanel.Style>
+     <ItemsControl ItemsSource="{Binding Build.RecipePaths}" ItemTemplate="{StaticResource BuildField}"/>
+     <Button Content="Подключить Dockerfile" Click="LoadRecipe" HorizontalAlignment="Left" Margin="0,0,0,12"/>
+     <TextBlock Text="Файлы контекста" FontWeight="SemiBold" Margin="0,6,0,12"/>
+     <ItemsControl ItemsSource="{Binding Build.CustomInputs}"><ItemsControl.ItemTemplate><DataTemplate><Border BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="6" Padding="10" Margin="0,0,0,10"><StackPanel><TextBox Text="{Binding Source, Mode=OneWay}" IsReadOnly="True" ToolTip="{Binding Source}" HorizontalScrollBarVisibility="Auto"/><DockPanel Margin="0,8,0,0"><Button Content="Удалить" Click="RemoveInput" DockPanel.Dock="Right" Padding="10,6" Margin="8,0,0,0"/><TextBox Text="{Binding Target, UpdateSourceTrigger=PropertyChanged}" MaxLength="4096" ToolTip="Относительный путь внутри контекста Docker." AutomationProperties.Name="Путь файла в Docker context"/></DockPanel></StackPanel></Border></DataTemplate></ItemsControl.ItemTemplate></ItemsControl>
+     <Button Content="Добавить файлы…" Click="AddInputs" HorizontalAlignment="Left"/>
+     <Expander Header="Итоговый тег" Foreground="{DynamicResource TextBrush}" Margin="0,14,0,0"><ItemsControl ItemsSource="{Binding Build.Identity}" ItemTemplate="{StaticResource BuildField}" Margin="0,12,0,0"/></Expander>
+    </StackPanel>
+    <StackPanel><StackPanel.Style><Style TargetType="StackPanel"><Setter Property="Visibility" Value="Collapsed"/><Style.Triggers><DataTrigger Binding="{Binding IsScriptMode}" Value="True"><Setter Property="Visibility" Value="Visible"/></DataTrigger></Style.Triggers></Style></StackPanel.Style>
+     <TextBlock Text="Скрипт сборки" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,14"/>
+     <ComboBox ItemsSource="{Binding ScriptAdapters}" SelectedValue="{Binding ScriptAdapterMethod}" SelectedValuePath="Id" DisplayMemberPath="Label" Margin="0,0,0,14" AutomationProperties.Name="Адаптер скрипта сборки"/>
+     <StackPanel><StackPanel.Style><Style TargetType="StackPanel"><Setter Property="Visibility" Value="Collapsed"/><Style.Triggers><DataTrigger Binding="{Binding IsControlledScript}" Value="True"><Setter Property="Visibility" Value="Visible"/></DataTrigger></Style.Triggers></Style></StackPanel.Style>
+      <ItemsControl ItemsSource="{Binding Build.ControlledScriptFields}" ItemTemplate="{StaticResource BuildField}"/>
+      <ItemsControl ItemsSource="{Binding Build.ScriptVersions}" ItemTemplate="{StaticResource BuildField}"/>
+      <ItemsControl ItemsSource="{Binding Build.ScriptSeed}" ItemTemplate="{StaticResource BuildField}"/>
+      <Expander Header="Итоговый тег" Foreground="{DynamicResource TextBrush}"><ItemsControl ItemsSource="{Binding Build.Identity}" ItemTemplate="{StaticResource BuildField}" Margin="0,12,0,0"/></Expander>
+     </StackPanel>
+     <StackPanel><StackPanel.Style><Style TargetType="StackPanel"><Setter Property="Visibility" Value="Collapsed"/><Style.Triggers><DataTrigger Binding="{Binding IsLegacyScript}" Value="True"><Setter Property="Visibility" Value="Visible"/></DataTrigger></Style.Triggers></Style></StackPanel.Style>
+      <ItemsControl ItemsSource="{Binding Build.LegacyScriptFields}" ItemTemplate="{StaticResource BuildField}"/>
+      <Button Content="Параметры и пароли сборки" Click="EditBuildParameters" HorizontalAlignment="Left" Margin="0,0,0,12"/>
+      <StackPanel Margin="0,0,0,12"><StackPanel.Style><Style TargetType="StackPanel"><Setter Property="Visibility" Value="Collapsed"/><Style.Triggers><DataTrigger Binding="{Binding IsCustomScript}" Value="True"><Setter Property="Visibility" Value="Visible"/></DataTrigger></Style.Triggers></Style></StackPanel.Style>
+       <TextBlock Text="Аргументы" FontWeight="SemiBold" Margin="0,0,0,8"/>
+       <ItemsControl ItemsSource="{Binding Build.ScriptArguments}"><ItemsControl.ItemTemplate><DataTemplate><DockPanel Margin="0,0,0,8"><Button Content="×" Click="RemoveScriptArgument" DockPanel.Dock="Right" Margin="8,0,0,0" ToolTip="Удалить аргумент"/><TextBox Text="{Binding Value,UpdateSourceTrigger=PropertyChanged}" MaxLength="4096" AutomationProperties.Name="Аргумент скрипта" ToolTip="Одна строка списка — один аргумент. Пароли задайте в защищённых параметрах."/></DockPanel></DataTemplate></ItemsControl.ItemTemplate></ItemsControl>
+       <Button Content="Добавить аргумент" Click="AddScriptArgument" HorizontalAlignment="Left"/>
+       <Expander Header="Ожидаемый образ" Foreground="{DynamicResource TextBrush}" Margin="0,12,0,0"><ItemsControl ItemsSource="{Binding Build.Identity}" ItemTemplate="{StaticResource BuildField}" Margin="0,8,0,0"/></Expander>
+      </StackPanel>
+      <WrapPanel Margin="0,0,0,12">
+       <WrapPanel.Style><Style TargetType="WrapPanel"><Setter Property="Visibility" Value="Collapsed"/><Style.Triggers><DataTrigger Binding="{Binding IsOnecLegacyScript}" Value="True"><Setter Property="Visibility" Value="Visible"/></DataTrigger></Style.Triggers></Style></WrapPanel.Style>
+       <CheckBox Content="Пересобрать базу 1С" IsChecked="{Binding Build.RebuildOnecPlatform}" Foreground="{DynamicResource TextBrush}" Margin="0,0,16,8" ToolTip="Передать REBUILD_ONEC_PLATFORM=true выбранному скрипту."/>
+       <CheckBox Content="Пересобрать базу EDT" IsChecked="{Binding Build.RebuildEdt}" Foreground="{DynamicResource TextBrush}" Margin="0,0,0,8" ToolTip="Передать REBUILD_EDT=true выбранному скрипту."/>
+      </WrapPanel>
+      <Button Content="Прочитать скрипт" Click="ReviewScript" HorizontalAlignment="Left" Margin="0,0,0,12"/>
+      <Expander Header="Содержимое скрипта" Foreground="{DynamicResource TextBrush}" Margin="0,0,0,12"><TextBox Text="{Binding ScriptPreview,Mode=OneWay}" IsReadOnly="True" FontFamily="Consolas" Height="220" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"/></Expander>
+      <TextBlock Text="{Binding ScriptReviewHash}" FontFamily="Consolas" TextWrapping="Wrap" Foreground="{DynamicResource MutedBrush}" Margin="0,0,0,12"/>
+      <CheckBox Content="Доверяю этой версии скрипта" IsChecked="{Binding ScriptTrusted}" IsEnabled="{Binding CanTrustScript}" Foreground="{DynamicResource TextBrush}" ToolTip="Скрипт может изменять файлы и Docker. GUI не ограничивает произвольный код и не применяет его образ к CI автоматически."/>
+     </StackPanel>
+    </StackPanel>
+   </StackPanel></Border>
+   <Border Grid.Column="2" Background="{DynamicResource RaisedBrush}" CornerRadius="8" Padding="16"><StackPanel>
+    <TextBlock Text="Файлы сборки" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,14"/>
+    <TextBlock Text="{Binding RecipeFileLabel}" Foreground="{DynamicResource MutedBrush}"/><TextBlock Text="{Binding DockerfileDisplayPath}" FontFamily="Consolas" TextWrapping="Wrap" Margin="0,6,0,14" ToolTip="{Binding DockerfileDisplayPath}"/>
+    <TextBlock Text="Параметры" Foreground="{DynamicResource MutedBrush}"/><TextBlock Text="{Binding BuildParametersPath}" FontFamily="Consolas" TextWrapping="Wrap" Margin="0,6,0,14"/>
+    <TextBlock Text="Настройки GUI" Foreground="{DynamicResource MutedBrush}"/><TextBlock Text=".v8-ci/gui/docker.json" FontFamily="Consolas" TextWrapping="Wrap" Margin="0,6,0,14"/>
+    <ContentControl Content="{Binding Build.ContextPath}" ContentTemplate="{StaticResource BuildField}" IsEnabled="{Binding InputsEditable}"/>
+    <ComboBox ItemsSource="{Binding PreparedContexts}" SelectedItem="{Binding PreparedContextPath}" IsEnabled="{Binding InputsEditable}" Margin="0,0,0,10" AutomationProperties.Name="Подготовленный контекст сборки" ToolTip="{Binding PreparedContextPath}"/>
+    <WrapPanel><Button Content="Открыть контекст" Click="OpenContext" IsEnabled="{Binding CanOpenPreparedContext}" Margin="0,0,8,8"/><Button Content="Удалить копии" Click="ClearContext" IsEnabled="{Binding CanClearPreparedContext}" Margin="0,0,0,8" ToolTip="Удалить выбранный подготовленный контекст. Исходные файлы сохраняются."/></WrapPanel>
+   </StackPanel></Border>
+  </Grid>
+  <WrapPanel IsEnabled="{Binding InputsEditable}" Margin="0,0,0,10"><CheckBox Content="Без кеша" IsChecked="{Binding Build.NoCache}" Margin="0,0,20,8" Foreground="{DynamicResource TextBrush}" ToolTip="Отключить кеш всех стадий текущей сборки, включая сборку v8-runner."/><CheckBox Content="Обновить базовый образ" IsChecked="{Binding Build.PullBase}" Margin="0,0,20,8" Foreground="{DynamicResource TextBrush}" ToolTip="Для способа из компонентов — получить свежие образы платформы и EDT перед фиксацией их ID."/><CheckBox Content="Использовать после успеха" IsChecked="{Binding Build.ApplyAfterBuild}" Margin="0,0,0,8" Foreground="{DynamicResource TextBrush}" ToolTip="После проверенной сборки сохранить итоговый ref в окружении выбранного профиля."/></WrapPanel>
+  <TextBlock Text="{Binding BuildReference}" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,0,0,14"/>
+  <Button Content="Создать / обновить файлы сборки" Click="Generate" IsEnabled="{Binding CanGenerate}" HorizontalAlignment="Left" Margin="0,0,0,14"><Button.Style><Style TargetType="Button" BasedOn="{StaticResource {x:Type Button}}"><Setter Property="Visibility" Value="Collapsed"/><Style.Triggers><DataTrigger Binding="{Binding IsGeneratedMode}" Value="True"><Setter Property="Visibility" Value="Visible"/></DataTrigger></Style.Triggers></Style></Button.Style></Button>
+  <Button Content="Перейти к запуску →" Click="OpenRun" HorizontalAlignment="Left" Margin="0,4,0,0" ToolTip="Сборка и получение образа находятся в разделе Запуск, в блоке Подготовка образа Docker."/>
+  <Expander Header="Временные файлы сборки" Margin="0,10,0,0" ToolTip="При неизвестном состоянии копии сохраняются. Удаление доступно после проверки Docker и отвязки операции в списке сборок.">
+   <Expander.Style><Style TargetType="Expander" BasedOn="{StaticResource {x:Type Expander}}"><Setter Property="Visibility" Value="Collapsed"/><Style.Triggers><MultiDataTrigger><MultiDataTrigger.Conditions><Condition Binding="{Binding IsComponentsMode}" Value="True"/><Condition Binding="{Binding HasPreparedContexts}" Value="True"/></MultiDataTrigger.Conditions><Setter Property="Visibility" Value="Visible"/></MultiDataTrigger></Style.Triggers></Style></Expander.Style>
+   <StackPanel Margin="0,6,0,0"><ComboBox ItemsSource="{Binding PreparedContexts}" SelectedItem="{Binding PreparedContextPath}" AutomationProperties.Name="Временный каталог компонентной сборки" ToolTip="{Binding PreparedContextPath}"/><WrapPanel Margin="0,6,0,0"><Button Content="Открыть каталог" Click="OpenContext" IsEnabled="{Binding CanOpenPreparedContext}" Margin="0,0,6,0"/><Button Content="Удалить копии" Click="ClearContext" IsEnabled="{Binding CanClearPreparedContext}"/></WrapPanel></StackPanel>
+  </Expander>
+  <Expander Header="Dockerfile" Foreground="{DynamicResource TextBrush}" Margin="0,14,0,14"><TextBox Text="{Binding DockerfilePreview, Mode=OneWay}" IsReadOnly="True" FontFamily="Consolas" Height="220" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto"/></Expander>
+ </StackPanel>
+</UserControl>

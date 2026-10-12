@@ -183,6 +183,8 @@ fn fake_docker_with_seed_probe(temp: &tempfile::TempDir, seed_exists: bool) -> s
 fn main() {{
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     writeln!(std::fs::OpenOptions::new().create(true).append(true).open({trace:?}).unwrap(), "{{}}", args.join(" ")).unwrap();
+    let mut args = args;
+    if args.first().is_some_and(|arg| arg == "--config") {{ args.drain(..2); }}
     if args.starts_with(&["image".into(), "inspect".into()]) {{ println!("sha256:fake"); return; }}
     let volumes = args.windows(2).filter(|pair| pair[0] == "--volume").map(|pair| pair[1].clone()).collect::<Vec<_>>();
     let map = |value: &str| -> std::path::PathBuf {{
@@ -497,7 +499,7 @@ fn docker_validate_uses_a_private_writable_root_and_read_only_project_mount() {
     );
     assert!(!temp.path().join("build").exists());
     let trace = fs::read_to_string(temp.path().join("docker-calls.log")).unwrap();
-    let run = trace.lines().find(|line| line.starts_with("run ")).unwrap();
+    let run = trace.lines().find(|line| line.contains(" run ")).unwrap();
     let volumes = run
         .split_whitespace()
         .skip_while(|arg| *arg != "--volume")
@@ -781,7 +783,18 @@ fn public_pipeline_publishes_va_allure_and_removes_private_output() {
     );
     let evidence = fs::read_to_string(run.join("results/evidence/allure-dry-run.json"))
         .expect("Allure dry-run evidence");
-    assert!(evidence.contains("junit.xml"), "JUnit input is absent");
+    let evidence_json: serde_json::Value = serde_json::from_str(&evidence).expect("dry-run JSON");
+    assert!(
+        evidence_json["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|file| {
+                file.as_str()
+                    .is_some_and(|name| name.starts_with("junit-") && name.ends_with(".xml"))
+            }),
+        "JUnit input is absent"
+    );
     assert!(evidence.contains("va-result.json"), "VA input is absent");
     assert!(!run.join("steps/v8-test-va/attempt-1/private").exists());
 }
@@ -802,8 +815,9 @@ fn live_report_registers_exact_emailable_html() {
     fs::write(&policy, "").expect("policy fixture");
     let runner = fake_runner(&temp, "success");
 
-    Command::cargo_bin("v8-ci")
+    let output = Command::cargo_bin("v8-ci")
         .expect("v8-ci binary")
+        .arg("--gui-events")
         .env("V8_CI_RUNNER", runner)
         .args([
             "--config",
@@ -813,8 +827,20 @@ fn live_report_registers_exact_emailable_html() {
             "run",
         ])
         .assert()
-        .success();
+        .success()
+        .get_output()
+        .clone();
     server.join().expect("Allure server");
+    let events = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<serde_json::Value>(line).expect("only JSONL on GUI stdout")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[1]["event"], "invocation-finished");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Report publication: published"));
 
     let run = single_run_root(&temp);
     let html_path = "results/publications/report.publish/report.html";
@@ -1734,7 +1760,8 @@ fn five_processes_continue_one_managed_run_without_checkout_or_repeating_steps()
     let second = temp.path().join("exports/second");
     let third = temp.path().join("exports/third");
     let fourth = temp.path().join("exports/fourth");
-    Command::new(&binary)
+    let first_output = Command::new(&binary)
+        .arg("--gui-events")
         .env("V8_CI_RUNNER", &runner)
         .env("V8_CI_DESIGNER", &runner)
         .args([
@@ -1752,7 +1779,26 @@ fn five_processes_continue_one_managed_run_without_checkout_or_repeating_steps()
             first.to_str().unwrap(),
         ])
         .assert()
-        .success();
+        .success()
+        .get_output()
+        .clone();
+    let first_events = String::from_utf8(first_output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(first_events.len(), 2);
+    assert_eq!(first_events[0]["event"], "run-started");
+    assert_eq!(first_events[1]["event"], "invocation-finished");
+    assert_eq!(first_events[1]["exit_code"], 0);
+    let first_root = std::path::PathBuf::from(first_events[0]["run_root"].as_str().unwrap());
+    assert!(first_root.is_absolute());
+    let first_state: serde_json::Value =
+        serde_json::from_slice(&fs::read(first_root.join("run.json")).unwrap()).unwrap();
+    assert_ne!(
+        first_state["lifecycle"]["phase"], "terminal",
+        "invocation finish is not run completion"
+    );
     let diagnostic = String::from_utf8(fs::read(first.join("run.json")).unwrap()).unwrap();
     assert!(!diagnostic.contains("1Cv8.1CD"), "{diagnostic}");
     let calls = fs::read_to_string(temp.path().join("runner-calls.log")).unwrap();
@@ -1790,7 +1836,8 @@ fn five_processes_continue_one_managed_run_without_checkout_or_repeating_steps()
         serde_json::to_vec_pretty(&generation_json).unwrap(),
     )
     .unwrap();
-    Command::new(&binary)
+    let continued = Command::new(&binary)
+        .arg("--gui-events")
         .env("V8_CI_RUNNER", &runner)
         .env("V8_CI_DESIGNER", &runner)
         .args([
@@ -1807,7 +1854,17 @@ fn five_processes_continue_one_managed_run_without_checkout_or_repeating_steps()
             second.to_str().unwrap(),
         ])
         .assert()
-        .success();
+        .success()
+        .get_output()
+        .clone();
+    let continued_events = String::from_utf8(continued.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(continued_events.len(), 2);
+    assert_eq!(continued_events[0]["run_id"], first_events[0]["run_id"]);
+    assert_eq!(continued_events[1]["event"], "invocation-finished");
     Command::new(&binary)
         .env("V8_CI_RUNNER", &runner)
         .env("V8_CI_DESIGNER", &runner)

@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use reqwest::Method;
 use reqwest::multipart::{Form, Part};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -121,7 +122,7 @@ impl ReportPublisher for AllurePublisher {
         for batch in files.chunks(100) {
             let mut form = Form::new();
             for path in batch {
-                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                let name = result_file_name(path);
                 let length = fs::metadata(path)?.len();
                 let file = tokio::fs::File::open(path).await?;
                 let body = reqwest::Body::wrap_stream(ReaderStream::new(file));
@@ -330,7 +331,7 @@ pub fn collect_result_files(
         if !path.starts_with(&root) || !metadata.is_file() || metadata.file_type().is_symlink() {
             return Err(IntegrationError::UnsafeResult(candidate.clone()));
         }
-        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let name = result_file_name(&path);
         if !names.insert(name.clone()) {
             return Err(IntegrationError::DuplicateResult(name));
         }
@@ -340,10 +341,19 @@ pub fn collect_result_files(
 }
 
 fn file_names(files: &[PathBuf]) -> Vec<String> {
-    files
-        .iter()
-        .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
-        .collect()
+    files.iter().map(|path| result_file_name(path)).collect()
+}
+
+fn result_file_name(path: &Path) -> String {
+    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+    // Allure receives a flat directory; each JUnit retry must keep its own XML.
+    // Keep other names intact because Allure JSON can reference attachments by name.
+    if name == "junit.xml" {
+        let digest = Sha256::digest(path.as_os_str().as_encoded_bytes());
+        format!("junit-{digest:x}.xml")
+    } else {
+        name
+    }
 }
 fn urlencoding(value: &str) -> String {
     url::form_urlencoded::byte_serialize(value.as_bytes()).collect()

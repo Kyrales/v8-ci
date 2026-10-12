@@ -1,0 +1,36 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="coverlet.collector" Version="6.0.4" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="3.1.4" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Content Include="xunit.runner.json" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="../V8Ci.Gui/Assets/Schemas/*.json" Link="Schemas/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="../../src/config/model.rs" Link="Contracts/orchestrator-model.rs" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="../../tests/fixtures/config/*.yaml" Link="Fixtures/Config/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <RuntimeHostConfigurationOption Include="Switch.System.Windows.Media.ShouldRenderEvenWhenNoDisplayDevicesAreAvailable" Value="true" />
+    <ProjectReference Include="../V8Ci.Gui/V8Ci.Gui.csproj" />
+    <ProjectReference Include="../V8Ci.Gui.TestProcess/V8Ci.Gui.TestProcess.csproj" ReferenceOutputAssembly="false" />
+    <Using Include="Xunit" />
+  </ItemGroup>
+
+  <Target Name="CopyTestProcess" AfterTargets="Build">
+    <ItemGroup>
+      <TestProcessFiles Include="../V8Ci.Gui.TestProcess/bin/$(Configuration)/net10.0-windows/win-x64/*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(TestProcessFiles)" DestinationFolder="$(OutDir)TestProcess" />
+  </Target>
+
+</Project>
