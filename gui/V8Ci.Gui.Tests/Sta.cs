@@ -5,6 +5,26 @@ namespace V8Ci.Gui.Tests;
 
 internal static class Sta
 {
+    public static async Task RunAsync(Func<Task> action)
+    {
+        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var thread = new Thread(() =>
+        {
+            var dispatcher = Dispatcher.CurrentDispatcher;
+            SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(dispatcher));
+            dispatcher.BeginInvoke(new Action(async () =>
+            {
+                try { await action(); completion.SetResult(); }
+                catch (Exception error) { completion.SetException(error); }
+                finally { dispatcher.InvokeShutdown(); }
+            }));
+            Dispatcher.Run();
+        }) { IsBackground = true };
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        await completion.Task.WaitAsync(TimeSpan.FromSeconds(45));
+    }
+
     public static void Run(Action action)
     {
         Exception? failure = null;
