@@ -4,7 +4,9 @@ use camino::Utf8Component;
 use uuid::Uuid;
 
 const DOCKER_TIMEOUT: Duration = Duration::from_secs(30);
+const RUNNER_PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+const CLEANUP_BUDGET: Duration = Duration::from_secs(60);
 
 #[cfg(test)]
 mod connection_tests {
@@ -604,7 +606,7 @@ impl<'a> DockerExecutor<'a> {
             probe_args,
             layout.project_root.clone(),
             environment,
-            DOCKER_TIMEOUT,
+            RUNNER_PROBE_TIMEOUT,
             with_env_redactions(
                 ProcessSensitivity::normal(RedactionSet::default()),
                 &config.env,
@@ -629,9 +631,15 @@ impl<'a> DockerExecutor<'a> {
         };
         let output = match port.run(probe, cancellation).await {
             Ok(output) => output,
-            Err(error @ (ProcessError::Cancelled | ProcessError::Timeout)) => {
-                context.cleanup(&probe_name, "runner-probe", None).await?;
-                return Err(ExecutorError::Process(error));
+            Err(error) if process_may_have_started(&error) => {
+                return Err(context
+                    .cleanup_failure(
+                        &probe_name,
+                        "runner-probe",
+                        None,
+                        ExecutorError::Process(error),
+                    )
+                    .await);
             }
             Err(error) => return Err(ExecutorError::Process(error)),
         };
@@ -738,10 +746,9 @@ impl<'a> DockerExecutor<'a> {
         pin_request_config(&mut request, self.frozen_context.as_ref());
         match self.port.run(request, cancellation).await {
             Ok(output) => Ok(output),
-            Err(error @ (ProcessError::Cancelled | ProcessError::Timeout)) => {
-                self.cleanup(&name, command.id.step(), log).await?;
-                Err(ExecutorError::Process(error))
-            }
+            Err(error) if process_may_have_started(&error) => Err(self
+                .cleanup_failure(&name, command.id.step(), log, ExecutorError::Process(error))
+                .await),
             Err(error) => Err(ExecutorError::Process(error)),
         }
     }
@@ -769,43 +776,84 @@ impl<'a> DockerExecutor<'a> {
         Ok(output.status == ProcessStatus::Exited(0))
     }
 
+    async fn cleanup_failure(
+        &self,
+        name: &str,
+        step: &str,
+        log: Option<crate::process::ProcessLogContext>,
+        primary: ExecutorError,
+    ) -> ExecutorError {
+        match self.cleanup(name, step, log).await {
+            Ok(()) => primary,
+            Err(cleanup) => ExecutorError::CleanupAfterFailure {
+                primary: Box::new(primary),
+                cleanup: Box::new(cleanup),
+            },
+        }
+    }
+
     async fn cleanup(
         &self,
         name: &str,
         step: &str,
         log: Option<crate::process::ProcessLogContext>,
     ) -> Result<(), ExecutorError> {
-        self.verify_endpoint(CancellationToken::new()).await?;
-        let inspect = self
-            .docker_control(&[
-                "inspect",
-                "--format",
-                "{{ index .Config.Labels \"v8-ci.run\" }}|{{ index .Config.Labels \"v8-ci.step\" }}",
-                name,
-            ], log.clone())
-            .await?;
-        let expected = format!("{}|{}", self.layout.run_id, step);
-        if inspect.status != ProcessStatus::Exited(0) {
-            return Ok(());
-        }
-        if inspect.stdout.text.trim() != expected {
-            return Err(ExecutorError::ContainerOwnershipMismatch {
-                name: name.to_owned(),
-            });
-        }
-        let _ = self
-            .docker_control(&["stop", "--time", "2", name], log.clone())
-            .await?;
-        let _ = self.docker_control(&["kill", name], log.clone()).await?;
-        let final_inspect = self.docker_control(&["inspect", name], log).await?;
-        if final_inspect.status == ProcessStatus::Exited(0) {
-            return Err(ExecutorError::ContainerStillPresent {
-                name: name.to_owned(),
-            });
-        }
-        Ok(())
+        // Killing the CLI does not cancel daemon-side create. Until a container is
+        // discovered, an empty successful list cannot prove creation has finished.
+        let deadline = tokio::time::Instant::now() + CLEANUP_BUDGET;
+        tokio::time::timeout_at(deadline, async {
+            self.verify_endpoint(CancellationToken::new()).await?;
+            let filter = format!("name=^/{name}$");
+            loop {
+                let listed = self.docker_control(
+                    &["ps", "--all", "--no-trunc", "--filter", &filter, "--format", "{{.ID}}"],
+                    log.clone(),
+                ).await?;
+                if listed.status != ProcessStatus::Exited(0) || listed.stdout.truncated {
+                    return Err(ExecutorError::CleanupUncertain { name: name.to_owned() });
+                }
+                let id = listed.stdout.text.trim();
+                if id.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    continue;
+                }
+                if id.len() != 64 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                    return Err(ExecutorError::CleanupUncertain { name: name.to_owned() });
+                }
+                let inspected = self.docker_control(
+                    &["inspect", "--format",
+                        "{{.Id}}|{{ index .Config.Labels \"v8-ci.run\" }}|{{ index .Config.Labels \"v8-ci.step\" }}", id],
+                    log.clone(),
+                ).await?;
+                if inspected.status != ProcessStatus::Exited(0) || inspected.stdout.truncated {
+                    return Err(ExecutorError::CleanupUncertain { name: name.to_owned() });
+                }
+                let expected = format!("{id}|{}|{step}", self.layout.run_id);
+                if inspected.stdout.text.trim() != expected {
+                    return Err(ExecutorError::ContainerOwnershipMismatch { name: name.to_owned() });
+                }
+                let removed = self.docker_control(
+                    &["rm", "--force", "--volumes", id], log.clone(),
+                ).await?;
+                if removed.status != ProcessStatus::Exited(0) {
+                    return Err(ExecutorError::CleanupUncertain { name: name.to_owned() });
+                }
+                for check_filter in [format!("id={id}"), filter.clone()] {
+                    let checked = self.docker_control(
+                        &["ps", "--all", "--no-trunc", "--filter", &check_filter, "--format", "{{.ID}}"],
+                        log.clone(),
+                    ).await?;
+                    if checked.status != ProcessStatus::Exited(0) || checked.stdout.truncated {
+                        return Err(ExecutorError::CleanupUncertain { name: name.to_owned() });
+                    }
+                    if !checked.stdout.text.trim().is_empty() {
+                        return Err(ExecutorError::ContainerStillPresent { name: name.to_owned() });
+                    }
+                }
+                return Ok(());
+            }
+        }).await.unwrap_or_else(|_| Err(ExecutorError::CleanupUncertain { name: name.to_owned() }))
     }
-
     async fn docker_control(
         &self,
         args: &[&str],
@@ -1059,5 +1107,15 @@ fn container_name(run: &str, step: &str, attempt: u32) -> String {
         sanitize(run),
         sanitize(step),
         &Uuid::new_v4().simple().to_string()[..8]
+    )
+}
+
+fn process_may_have_started(error: &ProcessError) -> bool {
+    matches!(
+        error,
+        ProcessError::Cancelled
+            | ProcessError::Timeout
+            | ProcessError::Io { .. }
+            | ProcessError::Shutdown { .. }
     )
 }

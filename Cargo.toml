@@ -36,6 +36,7 @@ process-wrap = { version = "8", default-features = false, features = ["kill-on-d
 
 [dev-dependencies]
 assert_cmd = "2"
+tokio = { version = "1", features = ["test-util"] }
 
 [build-dependencies]
 winres = "0.1"
