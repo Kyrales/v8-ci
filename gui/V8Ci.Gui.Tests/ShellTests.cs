@@ -251,7 +251,7 @@ public sealed class ShellTests
         Assert.Equal(0, model.SelectedSection);
         model.SelectedSection = 7;
         await model.SelectProjectAsync(first, CancellationToken.None);
-        Assert.Equal(5, model.SelectedSection);
+        Assert.Equal(7, model.SelectedSection);
         Assert.Equal(build.OperationId, model.SelectedOperationId);
         Assert.True(build.IsSelected);
         await model.SelectProjectAsync(second, CancellationToken.None);
@@ -260,9 +260,9 @@ public sealed class ShellTests
     }
 
     [Fact]
-    public void NineTabsShareProjectAndSelectingBuildOpensItsProject()
+    public async Task NineTabsShareProjectAndSelectingBuildOpensItsProject()
     {
-        Sta.Run(() =>
+        await Sta.RunAsync(async () =>
         {
             var root = Path.Combine(Path.GetTempPath(), "v8-ci-gui-shell-" + Guid.NewGuid());
             Directory.CreateDirectory(Path.Combine(root, "first"));
@@ -284,7 +284,7 @@ public sealed class ShellTests
                 var tabs = (TabControl)window.FindName("NavigationTabs");
                 Assert.Equal(8, tabs.Items.Count);
                 Assert.Equal("Запуск", tabs.Items[0]);
-                model.SelectProjectAsync(first, CancellationToken.None).GetAwaiter().GetResult();
+                await model.SelectProjectAsync(first, CancellationToken.None);
                 for (var i = 0; i < 9; i++)
                 {
                     tabs.SelectedIndex = i;
@@ -292,14 +292,14 @@ public sealed class ShellTests
                     Assert.Equal(first.RepositoryPath, pathBox.Text);
                     Assert.Equal(first, model.SelectedProject);
                 }
-                model.SelectProjectAsync(second, CancellationToken.None).GetAwaiter().GetResult();
+                await model.SelectProjectAsync(second, CancellationToken.None);
                 Pump();
-                Assert.Equal(0, tabs.SelectedIndex);
+                Assert.Equal(7, tabs.SelectedIndex);
                 Assert.Equal(second.RepositoryPath, pathBox.Text);
                 for (var i = 0; i < 3; i++) model.ActiveBuilds.Add(new(first, Guid.NewGuid(), "ci", "Выполняется", "Тесты", "00:42"));
                 Assert.Equal(2, model.VisibleBuilds.Count());
                 Assert.Equal("Все 3", model.AllBuildsLabel);
-                model.SelectBuildAsync(model.ActiveBuilds[2], CancellationToken.None).GetAwaiter().GetResult();
+                await model.SelectBuildAsync(model.ActiveBuilds[2], CancellationToken.None);
                 Pump();
                 Assert.Equal(0, tabs.SelectedIndex);
                 Assert.Equal(first.RepositoryPath, pathBox.Text);

@@ -169,7 +169,8 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
         await BindDockerAsync(ct);
         await BindRecoveredAsync(ct);
         var restored = navigation.GetValueOrDefault(project.Id);
-        SelectedSection = restored?.Section ?? 0;
+        SelectedSection = SelectedSection == 7 ? 7 : restored?.Section ?? 0;
+        if (SelectedSection == 7 && History is { } history) await history.RefreshAsync(ct);
         SelectedOperationId = restored?.OperationId;
         Changed(nameof(RunDisplay));
         UpdateBuildSelection();
