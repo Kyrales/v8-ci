@@ -298,7 +298,7 @@ async fn run_cli_inner(
                 resolve_pipeline(&config, pipeline)?;
             }
             let process = SystemProcessPort::new();
-            let validation_root = ValidationRoot::create()?;
+            let mut validation_root = ValidationRoot::create()?;
             let project_root = config
                 .project
                 .parent()
@@ -321,14 +321,26 @@ async fn run_cli_inner(
                     .then(|| docker_options.clone()),
             )
             .await
-            .map_err(executor_bootstrap_error)?;
+            .map_err(|error| {
+                if matches!(error, executor::ExecutorError::CleanupAfterFailure { .. }) {
+                    validation_root.preserve();
+                    eprintln!("[v8-ci] [WARN] Cleanup could not be confirmed; retained validation root: {}", validation_root.path().display());
+                }
+                executor_bootstrap_error(error)
+            })?;
             eprintln!(
                 "[v8-ci] [INFO] Validation: runtime checks started; v8-runner version {}",
                 context.identity().version
             );
             composition::validate_runtime(&config, &context, cancellation)
                 .await
-                .map_err(config_error)?;
+                .map_err(|error| {
+                    if config_error_needs_retention(&error) {
+                        validation_root.preserve();
+                        eprintln!("[v8-ci] [WARN] Cleanup could not be confirmed; retained validation root: {}", validation_root.path().display());
+                    }
+                    config_error(error)
+                })?;
             eprintln!("[v8-ci] [INFO] Validation: runtime checks passed");
             Ok(AppExitCode::Success)
         }
@@ -364,7 +376,11 @@ async fn run_cli_inner(
     }
 }
 
-struct ValidationRoot(std::path::PathBuf);
+fn config_error_needs_retention(error: &config::ConfigError) -> bool {
+    matches!(error, config::ConfigError::CleanupUncertain { .. })
+}
+
+struct ValidationRoot(std::path::PathBuf, bool);
 
 impl ValidationRoot {
     fn create() -> Result<Self, AppError> {
@@ -372,17 +388,23 @@ impl ValidationRoot {
         std::fs::create_dir(&path).map_err(|error| {
             AppError::Unavailable(format!("cannot create private validation root: {error}"))
         })?;
-        Ok(Self(path))
+        Ok(Self(path, false))
     }
 
     fn path(&self) -> &std::path::Path {
         &self.0
     }
+
+    fn preserve(&mut self) {
+        self.1 = true;
+    }
 }
 
 impl Drop for ValidationRoot {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        if !self.1 {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 }
 
@@ -1973,6 +1995,20 @@ fn write_summary(store: &RunStore, summary: &scheduler::RunSummary) -> std::io::
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn validation_root_is_retained_only_when_cleanup_is_uncertain() {
+        let root = super::ValidationRoot::create().unwrap();
+        let path = root.path().to_owned();
+        drop(root);
+        assert!(!path.exists());
+
+        let mut root = super::ValidationRoot::create().unwrap();
+        let path = root.path().to_owned();
+        root.preserve();
+        drop(root);
+        assert!(path.exists());
+        std::fs::remove_dir_all(path).unwrap();
+    }
     #[test]
     fn resumed_docker_uses_saved_id_instead_of_retagged_reference() {
         let configured = config::ExecutorConfig::Docker(config::DockerExecutorConfig {

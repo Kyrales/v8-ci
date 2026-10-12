@@ -30,10 +30,11 @@ async fn all_docker_calls_use_selected_context_including_cancel_cleanup() {
         output("npipe:////./pipe/test"),
         Err(ProcessError::Cancelled),
         output("npipe:////./pipe/test"),
-        output("run-42|secure"),
+        output("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        output("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|run-42|secure"),
         output(""),
         output(""),
-        failed(),
+        output(""),
     ]);
     let options = DockerExecutionOptions {
         context: Some("test-context".into()),
@@ -82,7 +83,7 @@ async fn all_docker_calls_use_selected_context_including_cancel_cleanup() {
         if request
             .args
             .iter()
-            .any(|arg| matches!(arg.to_str(), Some("run" | "stop" | "kill")))
+            .any(|arg| matches!(arg.to_str(), Some("run" | "rm" | "ps")))
             || request.args.iter().any(|arg| arg == "inspect")
                 && !request
                     .args
@@ -188,7 +189,9 @@ async fn cleanup_rejects_changed_endpoint_without_removing_container() {
         },
     )
     .await;
-    assert!(matches!(result, Err(ExecutorError::DockerEndpointMismatch)));
+    assert!(
+        matches!(result, Err(ExecutorError::CleanupAfterFailure { cleanup, .. }) if matches!(*cleanup, ExecutorError::DockerEndpointMismatch))
+    );
     let requests = port.requests();
     assert_eq!(requests.len(), 5);
     assert!(!requests.iter().any(|request| {
@@ -274,6 +277,181 @@ fn output(stdout: &str) -> Result<ProcessOutput, ProcessError> {
 
 fn failed() -> Result<ProcessOutput, ProcessError> {
     Ok(ProcessOutput::exited(1))
+}
+
+#[tokio::test]
+async fn docker_runner_probe_has_sixty_second_budget() {
+    let harness = Harness::new();
+    let port = RecordingPort::new([output("sha256:image"), output(version_json())]);
+    DockerExecutor::prepare(
+        docker_config(),
+        harness.policy(),
+        harness.layout(),
+        &port,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(port.requests()[1].timeout, Duration::from_secs(60));
+    assert_eq!(port.requests()[0].timeout, Duration::from_secs(30));
+}
+
+#[tokio::test]
+async fn late_created_probe_is_found_and_removed_by_verified_id() {
+    let harness = Harness::new();
+    let id = "a".repeat(64);
+    let port = RecordingPort::new([
+        output("sha256:image"),
+        Err(ProcessError::Timeout),
+        output(""),
+        output(&id),
+        output(&format!("{id}|run-42|runner-probe")),
+        output(""),
+        output(""),
+        output(""),
+    ]);
+    let error = match DockerExecutor::prepare(
+        docker_config(),
+        harness.policy(),
+        harness.layout(),
+        &port,
+        CancellationToken::new(),
+    )
+    .await
+    {
+        Ok(_) => panic!("probe should fail"),
+        Err(error) => error,
+    };
+    assert!(matches!(
+        error,
+        ExecutorError::Process(ProcessError::Timeout)
+    ));
+    let requests = port.requests();
+    let removal = requests
+        .iter()
+        .find(|request| request.args.iter().any(|arg| arg == "rm"))
+        .expect("late-created container must be explicitly removed");
+    assert_eq!(args(removal), ["rm", "--force", "--volumes", &id]);
+    assert!(
+        requests[2..]
+            .iter()
+            .all(|request| request.timeout <= Duration::from_secs(5))
+    );
+}
+
+#[tokio::test]
+async fn unavailable_cleanup_preserves_timeout_and_reports_uncertainty() {
+    let harness = Harness::new();
+    let port = RecordingPort::new([output("sha256:image"), Err(ProcessError::Timeout), failed()]);
+    let error = match DockerExecutor::prepare(
+        docker_config(),
+        harness.policy(),
+        harness.layout(),
+        &port,
+        CancellationToken::new(),
+    )
+    .await
+    {
+        Ok(_) => panic!("probe should fail"),
+        Err(error) => error,
+    };
+    let message = error.to_string();
+    assert!(message.contains("timed out"), "{message}");
+    assert!(message.contains("cleanup"), "{message}");
+    assert!(message.contains("uncertain"), "{message}");
+}
+
+#[tokio::test]
+async fn cleanup_inspect_or_removal_failure_never_claims_success() {
+    let harness = Harness::new();
+    let id = "a".repeat(64);
+    for inspect_fails in [true, false] {
+        let mut responses = vec![
+            output("sha256:image"),
+            Err(ProcessError::Cancelled),
+            output(&id),
+        ];
+        if !inspect_fails {
+            responses.push(output(&format!("{id}|run-42|runner-probe")));
+        }
+        responses.push(failed());
+        let port = RecordingPort::new(responses);
+        let error = match DockerExecutor::prepare(
+            docker_config(),
+            harness.policy(),
+            harness.layout(),
+            &port,
+            CancellationToken::new(),
+        )
+        .await
+        {
+            Ok(_) => panic!("cancelled probe should fail"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, ExecutorError::CleanupAfterFailure { primary, cleanup }
+            if matches!(*primary, ExecutorError::Process(ProcessError::Cancelled))
+            && matches!(*cleanup, ExecutorError::CleanupUncertain { .. }))
+        );
+        let removals = port
+            .requests()
+            .iter()
+            .filter(|request| request.args.iter().any(|arg| arg == "rm"))
+            .count();
+        assert_eq!(removals, usize::from(!inspect_fails));
+    }
+}
+
+struct UnfinishedCreatePort {
+    list_hangs: bool,
+}
+
+#[async_trait]
+impl ProcessPort for UnfinishedCreatePort {
+    async fn run(
+        &self,
+        request: ProcessRequest,
+        _: CancellationToken,
+    ) -> Result<ProcessOutput, ProcessError> {
+        if request.args.iter().any(|arg| arg == "image") {
+            return output("sha256:image");
+        }
+        if request.args.iter().any(|arg| arg == "run") {
+            return Err(ProcessError::Timeout);
+        }
+        assert!(request.args.iter().any(|arg| arg == "ps"));
+        if self.list_hangs {
+            std::future::pending().await
+        } else {
+            output("")
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn cleanup_deadline_bounds_both_missing_container_and_hung_daemon() {
+    let harness = Harness::new();
+    for list_hangs in [false, true] {
+        let started = tokio::time::Instant::now();
+        let port = UnfinishedCreatePort { list_hangs };
+        let error = match DockerExecutor::prepare(
+            docker_config(),
+            harness.policy(),
+            harness.layout(),
+            &port,
+            CancellationToken::new(),
+        )
+        .await
+        {
+            Ok(_) => panic!("probe should fail"),
+            Err(error) => error,
+        };
+        assert_eq!(started.elapsed(), Duration::from_secs(60));
+        assert!(
+            matches!(error, ExecutorError::CleanupAfterFailure { cleanup, .. }
+            if matches!(*cleanup, ExecutorError::CleanupUncertain { .. }))
+        );
+    }
 }
 
 fn version_json() -> &'static str {
@@ -388,10 +566,11 @@ async fn docker_secrets_are_env_only_for_executor_command_and_probe() {
         output(version_json()),
         output("ok"),
         Err(ProcessError::Cancelled),
-        output("run-42|secure2"),
+        output("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        output("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|run-42|secure2"),
         output(""),
         output(""),
-        failed(),
+        output(""),
     ]);
     let mut policy = harness.policy();
     policy.allowed_env.insert("EMPTY".to_owned());
@@ -899,16 +1078,19 @@ async fn local_runs_direct_argv_and_maps_host_paths() {
 }
 
 #[tokio::test]
-async fn cancellation_verifies_ownership_then_stops_kills_and_confirms_absence() {
+async fn cancellation_verifies_ownership_then_removes_id_and_confirms_absence() {
     let harness = Harness::new();
     let port = RecordingPort::new([
         output("sha256:image"),
         output(version_json()),
         Err(ProcessError::Cancelled),
-        output("run-42|cancel-step"),
-        output("stopped"),
-        output("killed"),
-        failed(),
+        output("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        output(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|run-42|cancel-step",
+        ),
+        output(""),
+        output(""),
+        output(""),
     ]);
     let context = DockerExecutor::prepare(
         docker_config(),
@@ -946,7 +1128,7 @@ async fn cancellation_verifies_ownership_then_stops_kills_and_confirms_absence()
         .iter()
         .map(|request| args(request)[0].clone())
         .collect();
-    assert_eq!(cleanup, ["inspect", "stop", "kill", "inspect"]);
+    assert_eq!(cleanup, ["ps", "inspect", "rm", "ps", "ps"]);
 }
 
 #[tokio::test]
@@ -956,7 +1138,10 @@ async fn cleanup_never_targets_container_with_wrong_owner_labels() {
         output("sha256:image"),
         output(version_json()),
         Err(ProcessError::Timeout),
-        output("other-run|cancel-step"),
+        output("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        output(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|other-run|cancel-step",
+        ),
     ]);
     let context = DockerExecutor::prepare(
         docker_config(),
@@ -985,9 +1170,9 @@ async fn cleanup_never_targets_container_with_wrong_owner_labels() {
         .expect_err("ownership mismatch");
     assert!(matches!(
         error,
-        ExecutorError::ContainerOwnershipMismatch { .. }
+        ExecutorError::CleanupAfterFailure { cleanup, .. } if matches!(*cleanup, ExecutorError::ContainerOwnershipMismatch { .. })
     ));
-    assert_eq!(port.requests().len(), 4);
+    assert_eq!(port.requests().len(), 5);
 }
 
 #[tokio::test]
@@ -996,10 +1181,13 @@ async fn cancelled_runner_probe_cleans_owned_ephemeral_container() {
     let port = RecordingPort::new([
         output("sha256:image"),
         Err(ProcessError::Cancelled),
-        output("run-42|runner-probe"),
-        output("stopped"),
-        output("killed"),
-        failed(),
+        output("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        output(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|run-42|runner-probe",
+        ),
+        output(""),
+        output(""),
+        output(""),
     ]);
     let error = match DockerExecutor::prepare(
         docker_config(),
@@ -1021,7 +1209,7 @@ async fn cancelled_runner_probe_cleans_owned_ephemeral_container() {
         .iter()
         .map(|request| args(request)[0].clone())
         .collect();
-    assert_eq!(actions, ["inspect", "stop", "kill", "inspect"]);
+    assert_eq!(actions, ["ps", "inspect", "rm", "ps", "ps"]);
 }
 
 #[tokio::test]

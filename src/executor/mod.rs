@@ -248,6 +248,9 @@ impl RuntimeProbe for ExecutorContext<'_> {
 fn config_probe_error(error: ExecutorError) -> ConfigError {
     match error {
         ExecutorError::Process(ProcessError::Cancelled) => ConfigError::Cancelled,
+        e @ ExecutorError::CleanupAfterFailure { .. } => ConfigError::CleanupUncertain {
+            message: e.to_string(),
+        },
         error => ConfigError::RuntimeProbe {
             message: error.to_string(),
         },
@@ -295,6 +298,13 @@ pub enum ExecutorError {
     ContainerOwnershipMismatch { name: String },
     #[error("Docker container {name} survived bounded cleanup")]
     ContainerStillPresent { name: String },
+    #[error("Docker container {name} cleanup is uncertain (creation may still be in progress)")]
+    CleanupUncertain { name: String },
+    #[error("{primary}; cleanup failed: {cleanup}")]
+    CleanupAfterFailure {
+        primary: Box<ExecutorError>,
+        cleanup: Box<ExecutorError>,
+    },
 }
 
 pub(crate) fn parse_version(

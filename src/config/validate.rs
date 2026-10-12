@@ -1198,7 +1198,7 @@ pub async fn validate_runtime(
             paths.push(path);
         }
         for path in paths {
-            let exists = await_probe(
+            let exists = await_probe_with_cleanup(
                 probe.image_path_exists(docker, path, cancellation.clone()),
                 &cancellation,
             )
@@ -1224,6 +1224,22 @@ async fn await_probe<T>(
     };
     check_cancelled(cancellation)?;
     result
+}
+
+async fn await_probe_with_cleanup<T>(
+    future: impl Future<Output = Result<T, ConfigError>>,
+    cancellation: &CancellationToken,
+) -> Result<T, ConfigError> {
+    tokio::pin!(future);
+    tokio::select! {
+        biased;
+        result = &mut future => result,
+        _ = cancellation.cancelled() => {
+            // DockerExecutor observes the same token and must finish its bounded
+            // ownership-safe cleanup before this future is dropped.
+            future.await
+        }
+    }
 }
 
 fn add_image_seed<'a>(source: &'a InfobaseSource, paths: &mut Vec<&'a Utf8Path>) {
