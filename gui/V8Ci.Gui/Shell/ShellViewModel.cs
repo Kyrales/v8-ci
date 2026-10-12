@@ -163,6 +163,8 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
         SelectedDocument = loaded.Get(loaded.ConfigurationPath);
         Documents.Changed += DocumentsChanged;
         selectedProject = project;
+        GitBranchName = null; Changed(nameof(GitBranchName)); Changed(nameof(HasGitBranch));
+        await RefreshGitBranchAsync();
         BindRun();
         await BindDockerAsync(ct);
         await BindRecoveredAsync(ct);

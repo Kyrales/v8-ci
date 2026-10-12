@@ -16,6 +16,7 @@
   </Border>
    <Button Grid.Column="2" Content="GitHub ↗" Click="OpenRepository" Margin="12,0,0,0" Padding="10,8" VerticalAlignment="Center" AutomationProperties.Name="Репозиторий v8-ci на GitHub"/>
   </Grid>
+  <TextBlock Grid.Row="1" Text="{Binding GitBranchName, StringFormat=Ветка: {0}}" Visibility="{Binding HasGitBranch, Converter={StaticResource BoolToVisibility}}" Margin="72,0,0,6" Foreground="{DynamicResource MutedBrush}" FontSize="12" TextTrimming="CharacterEllipsis" ToolTip="{Binding GitBranchName}" AutomationProperties.Name="Текущая ветка Git"/>
   <Border Grid.Row="2" Background="{DynamicResource SurfaceBrush}" CornerRadius="8" Padding="8" Margin="0,0,0,8">
    <Border.Style><Style TargetType="Border"><Style.Triggers><DataTrigger Binding="{Binding ActiveBuildCount}" Value="0"><Setter Property="Visibility" Value="Collapsed"/></DataTrigger></Style.Triggers></Style></Border.Style>
    <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="135"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>

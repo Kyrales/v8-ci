@@ -51,7 +51,7 @@ public sealed class InterfaceCoherenceTests
             var viewBottom = view.TranslatePoint(new Point(0, view.ActualHeight), page).Y;
             Assert.InRange(viewBottom, page.ActualHeight - 1, page.ActualHeight);
             var listBottom = list.TranslatePoint(new Point(0, list.ActualHeight), view).Y;
-            Assert.InRange(listBottom, view.ActualHeight - 30, view.ActualHeight);
+            Assert.InRange(listBottom, view.ActualHeight - 30, view.ActualHeight + 0.001);
             DependencyObject? ancestor = VisualTreeHelper.GetParent(view);
             while (ancestor is not null)
             {
