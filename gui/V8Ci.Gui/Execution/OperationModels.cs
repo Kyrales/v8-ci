@@ -17,6 +17,7 @@ public sealed record ComponentBuildCheckpoint(string WorkspaceDirectory, string 
 
 public sealed record OperationSnapshot
 {
+    public string? GitBranchName { get; init; }
     public Guid Id { get; }
     public ProjectIdentity Project { get; }
     public OperationKind Kind { get; }
@@ -55,7 +56,7 @@ public sealed record OperationSnapshot
         DockerEndpoint = dockerEndpoint;
     }
     public OperationSnapshot WithOperation(Guid id, OperationKind? kind = null) => new(id, Project, kind ?? Kind, Executable, Arguments,
-        WorkingDirectory, Environment, LockedPaths, SensitiveValues, FileHashes, ConfigurationReady, DockerImageReference, ResourceKeys, DockerEndpoint, CancelProcessTree, DockerContext);
+        WorkingDirectory, Environment, LockedPaths, SensitiveValues, FileHashes, ConfigurationReady, DockerImageReference, ResourceKeys, DockerEndpoint, CancelProcessTree, DockerContext) { GitBranchName = GitBranchName };
 }
 
 public sealed record OperationRecord(Guid Id, ProjectIdentity Project, OperationKind Kind,
@@ -64,6 +65,7 @@ public sealed record OperationRecord(Guid Id, ProjectIdentity Project, Operation
     string? ExecutableIdentity, Guid? RunId, string? RunRoot, string? DockerContext,
     string? DockerEndpoint, OperationState State, DateTimeOffset CreatedAt)
 {
+    public string? GitBranchName { get; init; }
     public IReadOnlyList<string> ResourceKeys { get; init; } = [];
     public string Pipeline { get; init; } = "";
     public int? ExitCode { get; init; }
