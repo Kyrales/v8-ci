@@ -98,6 +98,7 @@ public sealed class HistoryAndResultsTests
             using var display = new V8Ci.Gui.Views.RunViewModel(documents, environment, operations: restarted);
             await display.ObserveHistoryAsync(entry, [], CancellationToken.None);
             Assert.True(display.IsHistoryMode); Assert.Equal(id.ToString(), display.CurrentRun!.RunId);
+            Assert.Equal("Ветка: feature/saved-branch", display.ResultBranchLabel);
         }
         finally { Directory.Delete(root, true); }
     }

@@ -19,6 +19,8 @@ public sealed partial class RunViewModel
             trackedRoot = null; trackedRunId = null; operationSecrets = [];
             RunLog = new(); Changed(nameof(RunLog));
             recoveredOperationId = record.Id;
+            resultBranch = record.Kind == OperationKind.Run ? record.GitBranchName : operations?.Records
+                .FirstOrDefault(origin => origin.Kind == OperationKind.Run && origin.RunId is not null && origin.RunId == record.RunId)?.GitBranchName;
             try
             {
                 var secrets = record.RunId is { } savedId && record.RunRoot is { } savedRoot
