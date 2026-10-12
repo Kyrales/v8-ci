@@ -45,7 +45,7 @@ public partial class MainWindow : Window
         Model.ReviewPolicy = draft => Dispatcher.InvokeAsync(() => ChoosePolicyAccess(draft)).Task;
         Model.ConfirmImageApplication = message => Dispatcher.InvokeAsync(() => MessageBox.Show(this, message, "Применение образа", MessageBoxButton.OKCancel, MessageBoxImage.Information, MessageBoxResult.Cancel) == MessageBoxResult.OK).Task;
         Closing += ConfirmClose;
-        operationTimer.Tick += async (_, _) => await Model.RefreshOperationsAsync(CancellationToken.None);
+        operationTimer.Tick += async (_, _) => { await Model.RefreshOperationsAsync(CancellationToken.None); await Model.RefreshGitBranchAsync(); };
         Loaded += async (_, _) =>
         {
             var compatibility = await new V8Ci.Gui.Execution.StartupCliCheck().CheckAsync(AppContext.BaseDirectory, CancellationToken.None);
