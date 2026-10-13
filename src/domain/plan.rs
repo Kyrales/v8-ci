@@ -1,5 +1,5 @@
 use super::{ArtifactKind, StepId, StepOrdinal, StepPayload};
-use crate::config::{ExecSpec, PublishMode, SecretRef, SecretString, StepKind};
+use crate::config::{ExecSpec, PublishMode, SecretRef, SecretString, StepKind, VaStepSelection};
 use serde::ser::{Serialize, SerializeStruct, Serializer};
 use serde::{Deserialize, Serialize as DeriveSerialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -72,12 +72,22 @@ impl Completion {
     }
 }
 
+#[derive(Clone, Debug, DeriveSerialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VaGroup {
+    pub index: usize,
+    pub selection: Option<VaStepSelection>,
+    pub database: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct PlanNode {
     id: StepId,
     ordinal: StepOrdinal,
     payload: StepPayload,
     publish_mode: Option<PublishMode>,
+    pipeline_ordinal: Option<StepOrdinal>,
+    va_group: Option<VaGroup>,
     dependencies: Vec<Dependency>,
 }
 
@@ -93,6 +103,8 @@ impl PlanNode {
             ordinal,
             payload,
             publish_mode: None,
+            pipeline_ordinal: None,
+            va_group: None,
             dependencies,
         }
     }
@@ -100,6 +112,20 @@ impl PlanNode {
     pub(crate) fn with_publish_mode(mut self, publish_mode: Option<PublishMode>) -> Self {
         self.publish_mode = publish_mode;
         self
+    }
+
+    pub(crate) fn with_group_metadata(
+        mut self,
+        pipeline_ordinal: Option<StepOrdinal>,
+        va_group: Option<VaGroup>,
+    ) -> Self {
+        self.pipeline_ordinal = pipeline_ordinal;
+        self.va_group = va_group;
+        self
+    }
+
+    pub fn va_group(&self) -> Option<&VaGroup> {
+        self.va_group.as_ref()
     }
 
     pub fn id(&self) -> &StepId {
@@ -124,7 +150,16 @@ impl Serialize for PlanNode {
     where
         S: Serializer,
     {
-        let mut node = serializer.serialize_struct("PlanNode", 4)?;
+        let mut node = serializer.serialize_struct(
+            "PlanNode",
+            4 + usize::from(self.pipeline_ordinal.is_some()) + usize::from(self.va_group.is_some()),
+        )?;
+        if let Some(ordinal) = self.pipeline_ordinal {
+            node.serialize_field("pipeline_ordinal", &ordinal)?;
+        }
+        if let Some(group) = &self.va_group {
+            node.serialize_field("va_group", group)?;
+        }
         node.serialize_field("id", &self.id)?;
         node.serialize_field("ordinal", &self.ordinal)?;
         node.serialize_field(
@@ -139,6 +174,7 @@ impl Serialize for PlanNode {
 #[derive(DeriveSerialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 enum StablePayload<'a> {
+    VaBarrier,
     BuiltIn {
         kind: &'static str,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -165,6 +201,7 @@ impl<'a> From<(&'a StepPayload, Option<PublishMode>)> for StablePayload<'a> {
                 timeout_ms: timeout.map(|value| value.as_millis()),
                 retry: *retry,
             },
+            StepPayload::VaBarrier => Self::VaBarrier,
             StepPayload::Exec(spec) => Self::Exec {
                 timeout_ms: spec.timeout.map(|value| value.as_millis()),
                 env_names: spec.env.keys().map(String::as_str).collect(),
@@ -198,12 +235,17 @@ struct ExecutableNodeSnapshot {
     payload: ExecutablePayloadSnapshot,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     publish_mode: Option<PublishMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pipeline_ordinal: Option<StepOrdinal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    va_group: Option<VaGroup>,
     dependencies: Vec<Dependency>,
 }
 
 #[derive(Clone, Debug, DeriveSerialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 enum ExecutablePayloadSnapshot {
+    VaBarrier,
     BuiltIn {
         kind: StepKind,
         timeout_ms: Option<u64>,
@@ -239,6 +281,7 @@ impl ExecutablePlanSnapshotV1 {
                         timeout_ms: timeout.map(duration_millis),
                         retry: *retry,
                     },
+                    StepPayload::VaBarrier => ExecutablePayloadSnapshot::VaBarrier,
                     StepPayload::Exec(spec) => ExecutablePayloadSnapshot::Exec {
                         command: spec.command.clone(),
                         args: spec.args.clone(),
@@ -252,6 +295,8 @@ impl ExecutablePlanSnapshotV1 {
                     },
                 },
                 publish_mode: node.publish_mode,
+                pipeline_ordinal: node.pipeline_ordinal,
+                va_group: node.va_group.clone(),
                 dependencies: node.dependencies.clone(),
             })
             .collect();
@@ -282,6 +327,7 @@ impl ExecutablePlanSnapshotV1 {
             .into_iter()
             .map(|node| {
                 let payload = match node.payload {
+                    ExecutablePayloadSnapshot::VaBarrier => StepPayload::VaBarrier,
                     ExecutablePayloadSnapshot::BuiltIn {
                         kind,
                         timeout_ms,
@@ -317,7 +363,8 @@ impl ExecutablePlanSnapshotV1 {
                 };
                 Ok(
                     PlanNode::new(node.id, node.ordinal, payload, node.dependencies)
-                        .with_publish_mode(node.publish_mode),
+                        .with_publish_mode(node.publish_mode)
+                        .with_group_metadata(node.pipeline_ordinal, node.va_group),
                 )
             })
             .collect::<Result<Vec<_>, ExecutablePlanSnapshotError>>()?;
@@ -394,16 +441,26 @@ impl Plan {
     pub fn exec(&self, id: &StepId) -> Option<&crate::config::ExecSpec> {
         match self.node(id)?.payload() {
             StepPayload::Exec(spec) => Some(spec),
-            StepPayload::BuiltIn { .. } => None,
+            StepPayload::BuiltIn { .. } | StepPayload::VaBarrier => None,
         }
     }
 
     pub fn prefix_through(&self, target: &StepId) -> Result<PlanPrefix<'_>, PlannerError> {
         let target_node = self
             .node(target)
+            .or_else(|| {
+                (target.as_str() == "v8.test.va")
+                    .then(|| self.node(&StepId::new("v8.test.va.barrier")))
+                    .flatten()
+            })
             .ok_or_else(|| PlannerError::UnknownTarget {
                 target: target.clone(),
             })?;
+        if target_node.va_group.is_some() {
+            return Err(PlannerError::UnknownTarget {
+                target: target.clone(),
+            });
+        }
         let nodes = self
             .nodes
             .iter()
@@ -448,6 +505,7 @@ impl Plan {
             }
             let project_bound = match node.payload() {
                 StepPayload::Exec(_) => true,
+                StepPayload::VaBarrier => false,
                 StepPayload::BuiltIn { kind, .. } => {
                     matches!(kind, StepKind::Prepare | StepKind::Yaxunit | StepKind::Va)
                 }
@@ -506,7 +564,69 @@ impl Plan {
     }
 }
 
+fn validate_group_metadata(nodes: &[PlanNode]) -> Result<(), PlannerError> {
+    let groups = nodes
+        .iter()
+        .filter(|node| node.va_group.is_some())
+        .collect::<Vec<_>>();
+    let barriers = nodes
+        .iter()
+        .filter(|node| matches!(node.payload, StepPayload::VaBarrier))
+        .collect::<Vec<_>>();
+    if groups.is_empty() {
+        if !barriers.is_empty() || nodes.iter().any(|node| node.pipeline_ordinal.is_some()) {
+            return Err(PlannerError::InvalidVaGroup);
+        }
+        return Ok(());
+    }
+    if barriers.len() != 1 {
+        return Err(PlannerError::InvalidVaGroup);
+    }
+    let first = groups[0].ordinal.get();
+    let mut databases = BTreeSet::new();
+    let assigned = groups[0]
+        .va_group
+        .as_ref()
+        .is_some_and(|group| group.database.is_some());
+    for (index, node) in groups.iter().enumerate() {
+        let group = node.va_group.as_ref().ok_or(PlannerError::InvalidVaGroup)?;
+        if node.payload.built_in_kind() != Some(StepKind::Va)
+            || group.index != index
+            || node.ordinal.get() != first + index as u32
+            || group.database.is_some() != assigned
+        {
+            return Err(PlannerError::InvalidVaGroup);
+        }
+        if let Some(name) = &group.database {
+            if name.trim().is_empty()
+                || name.contains(',')
+                || !databases.insert(name.to_lowercase())
+            {
+                return Err(PlannerError::InvalidVaGroup);
+            }
+        }
+    }
+    if barriers[0].ordinal.get() != first + groups.len() as u32
+        || barriers[0].pipeline_ordinal.is_some()
+    {
+        return Err(PlannerError::InvalidVaGroup);
+    }
+    for (position, node) in nodes
+        .iter()
+        .filter(|node| !matches!(node.payload, StepPayload::VaBarrier))
+        .enumerate()
+    {
+        if node.pipeline_ordinal != Some(StepOrdinal::new(position as u32))
+            || (node.payload.built_in_kind() == Some(StepKind::Va) && node.va_group.is_none())
+        {
+            return Err(PlannerError::InvalidVaGroup);
+        }
+    }
+    Ok(())
+}
+
 fn validate_semantics(nodes: &[PlanNode]) -> Result<(), PlannerError> {
+    validate_group_metadata(nodes)?;
     let segmented = nodes
         .iter()
         .any(|node| node.payload.built_in_kind() == Some(StepKind::Cleanup));
@@ -514,14 +634,24 @@ fn validate_semantics(nodes: &[PlanNode]) -> Result<(), PlannerError> {
         .iter()
         .filter_map(|node| match &node.payload {
             StepPayload::BuiltIn { kind, .. } if kind.is_test() => Some(node.id.clone()),
-            StepPayload::BuiltIn { .. } | StepPayload::Exec(_) => None,
+            StepPayload::BuiltIn { .. } | StepPayload::Exec(_) | StepPayload::VaBarrier => None,
         })
         .collect::<Vec<_>>();
 
     for (position, node) in nodes.iter().enumerate() {
         let expected_id = match &node.payload {
+            StepPayload::BuiltIn {
+                kind: StepKind::Va, ..
+            } if node.va_group.is_some() => StepId::new(format!(
+                "v8.test.va.{}",
+                node.pipeline_ordinal.unwrap_or(node.ordinal).get()
+            )),
             StepPayload::BuiltIn { kind, .. } => StepId::new(kind.identity()),
-            StepPayload::Exec(_) => StepId::new(format!("exec.{}", node.ordinal.get())),
+            StepPayload::Exec(_) => StepId::new(format!(
+                "exec.{}",
+                node.pipeline_ordinal.unwrap_or(node.ordinal).get()
+            )),
+            StepPayload::VaBarrier => StepId::new("v8.test.va.barrier"),
         };
         if node.id != expected_id {
             return Err(PlannerError::InvalidNodeIdentity {
@@ -529,7 +659,14 @@ fn validate_semantics(nodes: &[PlanNode]) -> Result<(), PlannerError> {
             });
         }
 
-        let expected_dependencies = match &node.payload {
+        let mut expected_dependencies = match &node.payload {
+            StepPayload::VaBarrier => vec![Dependency::all_selected_tests_terminal(
+                nodes
+                    .iter()
+                    .filter(|node| node.va_group.is_some())
+                    .map(|node| node.id.clone())
+                    .collect(),
+            )],
             StepPayload::BuiltIn {
                 kind: StepKind::Yaxunit | StepKind::Va,
                 ..
@@ -601,6 +738,14 @@ fn validate_semantics(nodes: &[PlanNode]) -> Result<(), PlannerError> {
                 ..
             } => return Err(PlannerError::ReportWithoutTests),
         };
+        if let Some(barrier) = nodes
+            .iter()
+            .find(|candidate| matches!(candidate.payload, StepPayload::VaBarrier))
+        {
+            if node.ordinal > barrier.ordinal {
+                expected_dependencies.push(Dependency::pipeline_terminal(vec![barrier.id.clone()]));
+            }
+        }
         if node.dependencies != expected_dependencies {
             return Err(PlannerError::InvalidDependencies {
                 id: node.id.clone(),
@@ -646,6 +791,12 @@ fn visit(
 
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum PlannerError {
+    #[error("invalid VA group metadata or block barrier")]
+    InvalidVaGroup,
+    #[error("all VA steps must form one contiguous block")]
+    SplitVaBlock,
+    #[error("server VA database list does not match the groups")]
+    VaDatabaseCount,
     #[error("unknown pipeline {name}")]
     UnknownPipeline { name: String },
     #[error("retry is allowed only for test step {step}")]

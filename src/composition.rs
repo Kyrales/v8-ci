@@ -1126,6 +1126,7 @@ impl StoreStepExecutor for PipelineStepExecutor<'_, '_, '_> {
         };
         *self.operation_log.lock().expect("stage log lock") = Some(process_log.clone());
         let outcome = match node.payload() {
+            StepPayload::VaBarrier => StepExecutionOutcome::Succeeded,
             StepPayload::Exec(spec) => {
                 let result = ExecStep::new(
                     self.executor,

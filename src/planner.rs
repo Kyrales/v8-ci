@@ -1,5 +1,9 @@
-use crate::config::{PipelineConfig, PublishMode, ResolvedConfig, StepKind, StepSpec};
-use crate::domain::{ArtifactKind, Dependency, Plan, PlanNode, StepId, StepOrdinal, StepPayload};
+use crate::config::{
+    InfobaseConfig, PipelineConfig, PublishMode, ResolvedConfig, StepKind, StepSpec,
+};
+use crate::domain::{
+    ArtifactKind, Dependency, Plan, PlanNode, StepId, StepOrdinal, StepPayload, VaGroup,
+};
 use std::collections::BTreeSet;
 
 pub use crate::domain::PlannerError;
@@ -33,26 +37,76 @@ impl Planner {
                 StepSpec::Exec(_) => None,
             })
             .collect::<Vec<_>>();
-        let tests = built_ins
+        let va_positions = pipeline
+            .steps
             .iter()
-            .filter(|kind| kind.is_test())
-            .map(|kind| StepId::new(kind.identity()))
+            .enumerate()
+            .filter_map(|(position, step)| {
+                matches!(
+                    step,
+                    StepSpec::BuiltIn {
+                        step: StepKind::Va,
+                        ..
+                    }
+                )
+                .then_some(position)
+            })
             .collect::<Vec<_>>();
+        if let (Some(first), Some(last)) = (va_positions.first(), va_positions.last()) {
+            if last - first + 1 != va_positions.len() {
+                return Err(PlannerError::SplitVaBlock);
+            }
+        }
+        let grouped = va_positions.len() > 1
+            || pipeline.steps.iter().any(|step| {
+                matches!(
+                    step,
+                    StepSpec::BuiltIn {
+                        step: StepKind::Va,
+                        va_selection: Some(_),
+                        ..
+                    }
+                )
+            });
+        let instance_id = |position: usize, kind: StepKind| {
+            if kind == StepKind::Va && grouped {
+                StepId::new(format!("v8.test.va.{position}"))
+            } else {
+                StepId::new(kind.identity())
+            }
+        };
+        let tests = pipeline
+            .steps
+            .iter()
+            .enumerate()
+            .filter_map(|(position, spec)| match spec {
+                StepSpec::BuiltIn { step, .. } if step.is_test() => {
+                    Some(instance_id(position, *step))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let va_ids = va_positions
+            .iter()
+            .map(|position| instance_id(*position, StepKind::Va))
+            .collect::<Vec<_>>();
+        let barrier_id = StepId::new("v8.test.va.barrier");
         let has_prepare = built_ins.contains(&StepKind::Prepare);
         let has_make_cf = built_ins.contains(&StepKind::MakeCf);
         let mut nodes = Vec::with_capacity(pipeline.steps.len());
 
         for (position, step) in pipeline.steps.iter().enumerate() {
-            let ordinal =
-                StepOrdinal::new(u32::try_from(position).map_err(|_| PlannerError::TooManySteps)?);
-            let (id, payload, dependencies) = match step {
+            let ordinal = StepOrdinal::new(
+                u32::try_from(nodes.len()).map_err(|_| PlannerError::TooManySteps)?,
+            );
+            let (id, payload, mut dependencies) = match step {
                 StepSpec::BuiltIn {
                     step,
                     timeout,
                     retry,
                     ..
                 } => {
-                    let id = StepId::new(step.identity());
+                    let id = instance_id(position, *step);
                     let dependencies = dependencies_for(
                         resolved.version,
                         *step,
@@ -81,9 +135,59 @@ impl Planner {
             let publish_mode = payload
                 .built_in_kind()
                 .and_then(|kind| publication_mode(resolved, kind));
+            if grouped && va_positions.last().is_some_and(|last| position > *last) {
+                dependencies.push(Dependency::pipeline_terminal(vec![barrier_id.clone()]));
+            }
+            let group = if grouped {
+                match step {
+                    StepSpec::BuiltIn {
+                        step: StepKind::Va,
+                        va_selection,
+                        ..
+                    } => {
+                        let index = va_positions
+                            .iter()
+                            .position(|value| *value == position)
+                            .ok_or(PlannerError::TooManySteps)?;
+                        let database = match &resolved.infobase {
+                            InfobaseConfig::Server(server) => Some(
+                                server
+                                    .databases
+                                    .va_names()
+                                    .get(index)
+                                    .ok_or(PlannerError::VaDatabaseCount)?
+                                    .to_string(),
+                            ),
+                            InfobaseConfig::File(_) => None,
+                        };
+                        Some(VaGroup {
+                            index,
+                            selection: va_selection.clone(),
+                            database,
+                        })
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let pipeline_ordinal = grouped.then(|| StepOrdinal::new(position as u32));
             nodes.push(
-                PlanNode::new(id, ordinal, payload, dependencies).with_publish_mode(publish_mode),
+                PlanNode::new(id, ordinal, payload, dependencies)
+                    .with_publish_mode(publish_mode)
+                    .with_group_metadata(pipeline_ordinal, group),
             );
+            if grouped && va_positions.last() == Some(&position) {
+                let ordinal = StepOrdinal::new(
+                    u32::try_from(nodes.len()).map_err(|_| PlannerError::TooManySteps)?,
+                );
+                nodes.push(PlanNode::new(
+                    barrier_id.clone(),
+                    ordinal,
+                    StepPayload::VaBarrier,
+                    vec![Dependency::all_selected_tests_terminal(va_ids.clone())],
+                ));
+            }
         }
         Plan::try_new(nodes)
     }
@@ -176,6 +280,9 @@ fn reject_duplicate_built_ins(config: &PipelineConfig) -> Result<(), PlannerErro
         StepSpec::BuiltIn { step, .. } => Some(*step),
         StepSpec::Exec(_) => None,
     }) {
+        if kind == StepKind::Va {
+            continue;
+        }
         let id = StepId::new(kind.identity());
         if !identities.insert(id.clone()) {
             return Err(PlannerError::DuplicateIdentity { id });

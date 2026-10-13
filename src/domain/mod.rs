@@ -4,7 +4,7 @@ mod step;
 
 pub use plan::{
     Completion, Dependency, ExecutablePlanSnapshotError, ExecutablePlanSnapshotV1, Plan, PlanNode,
-    PlanPrefix, PlannerError,
+    PlanPrefix, PlannerError, VaGroup,
 };
 pub use state::{ReasonCode, StateReason, StepState, aggregate_exit, continuation_allows};
 pub use step::{ArtifactKind, StepId, StepOrdinal, StepPayload};
