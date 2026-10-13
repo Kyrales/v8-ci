@@ -118,16 +118,16 @@
 - Effective VAParams apply step filters over profile tag filters, preserve feature/export paths, and emit explicit zero-selection metadata.
 - Server consumer materialization resolves the indexed VA assignment, acquires an independent lease, and records it under the group ID.
 
-- [ ] Add failing tests for tag precedence, profile-filter override, export-scenario availability, indexed server bases, and lease collision rejection.
+- [x] Add failing tests for tag precedence, profile-filter override, export-scenario availability, indexed server bases, and lease collision rejection.
 - [x] Implement per-group effective config and runner argument/parameter propagation.
 - [x] Implement indexed server assignment, independent leases, and cleanup on failure/cancellation.
-- [ ] Define the exact v8-runner response field and version/capability requirement for
+- [x] Define the exact v8-runner response field and version/capability requirement for
   explicit zero selection before coding the parser. Add contract fixtures in
   `src/runner/compat.rs` and `tests/runner_contract.rs` for confirmed zero,
   missing signal, contradictory signal, and missing Allure output; old runners must
   fail validation or retain the existing infrastructure-error behavior.
-- [ ] Run the focused runner, server, and materialization tests.
-- [ ] Commit configuration and isolation changes.
+- [x] Run the focused runner, server, and materialization tests.
+- [x] Commit configuration and isolation changes.
 
 ### Task 5: Retry, timeout, and publication policy
 
@@ -182,15 +182,15 @@
 - The editor reads/writes `tag` and `untag` on each VA step and displays the contiguous-block validation error.
 - Run history displays group ID, tags, assigned database/container, outcome, retry attempts, and zero-selection status.
 
-- [ ] Add failing GUI tests for editing fields, validation of split blocks, removal of
+- [x] Add failing GUI tests for editing fields, validation of split blocks, removal of
   `tag`/`untag` when changing a step away from VA, unknown-field rejection, and rendering
   multiple group outcomes.
-- [ ] Implement orchestrator field metadata, editor bindings, shared validation messages,
+- [x] Implement orchestrator field metadata, editor bindings, shared validation messages,
   and roundtrip behavior; runner's `v8project.schema.json` is changed only if it owns
   the relevant document, not by assumption.
-- [ ] Implement run-summary/history group projection while preserving legacy single-VA display.
-- [ ] Run the focused GUI test suite.
-- [ ] Commit GUI changes.
+- [x] Implement run-summary/history group projection while preserving legacy single-VA display.
+- [x] Run the focused GUI test suite.
+- [x] Commit GUI changes.
 
 ### Task 8: End-to-end verification and documentation
 
@@ -199,6 +199,6 @@
 - Test: targeted Rust/GUI suites plus Docker/server acceptance fixtures
 
 - [x] Add configuration examples for Docker and server multi-group VA, including retry and report publication.
-- [ ] Run all targeted Rust tests, GUI tests, schema validation, and available Docker/server acceptance tests.
-- [ ] Verify mixed success/timeout, export scenarios, overlapping tags, empty selection, cleanup, staged frontier, and continuation evidence.
+- [x] Run all targeted Rust tests, GUI tests, schema validation, and available Docker/server acceptance tests.
+- [x] Verify mixed success/timeout, export scenarios, overlapping tags, empty selection, cleanup, staged frontier, and continuation evidence.
 - [x] Review `git diff` and `git status`, then commit the implemented feature; live 1C acceptance remains environment-dependent.
