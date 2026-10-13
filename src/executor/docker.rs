@@ -648,6 +648,12 @@ impl<'a> DockerExecutor<'a> {
         Ok(context)
     }
 
+    pub(crate) fn recorded_container_name(&self, id: &ExecutionId) -> Option<String> {
+        id.container_nonce.map(|nonce| {
+            container_name_with_nonce(&self.layout.run_id, id.step(), id.attempt, nonce)
+        })
+    }
+
     pub fn identity(&self) -> &RunnerIdentity {
         &self.identity
     }
@@ -701,7 +707,11 @@ impl<'a> DockerExecutor<'a> {
             .image_id
             .as_deref()
             .ok_or(ExecutorError::InvalidImageIdentity)?;
-        let name = container_name(&self.layout.run_id, command.id.step(), command.id.attempt);
+        let name = self
+            .recorded_container_name(&command.id)
+            .unwrap_or_else(|| {
+                container_name(&self.layout.run_id, command.id.step(), command.id.attempt)
+            });
         let cwd = self.map_path(&command.cwd)?;
         let mut args = docker_run_args(
             &self.config,
@@ -1102,11 +1112,15 @@ fn docker_mount_source(source: &Path) -> OsString {
 }
 
 fn container_name(run: &str, step: &str, attempt: u32) -> String {
+    container_name_with_nonce(run, step, attempt, Uuid::new_v4())
+}
+
+fn container_name_with_nonce(run: &str, step: &str, attempt: u32, nonce: Uuid) -> String {
     format!(
         "v8-ci-{}-{}-{attempt}-{}",
         sanitize(run),
         sanitize(step),
-        &Uuid::new_v4().simple().to_string()[..8]
+        &nonce.simple().to_string()[..8]
     )
 }
 

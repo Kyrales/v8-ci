@@ -1916,3 +1916,43 @@ fn retry_cleanup_removes_only_the_requested_group_databases() {
             .exists()
     );
 }
+
+#[test]
+fn va_execution_history_preserves_each_database_and_exact_container() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = create_store(temp.path()).unwrap();
+    store
+        .begin_va_execution("v8.test.va.1", 1, "bases/va-1")
+        .unwrap();
+    store
+        .note_va_container("v8.test.va.1/attempt-1", "owned-first")
+        .unwrap();
+    store
+        .begin_va_execution("v8.test.va.1", 2, "bases/va-1-retry")
+        .unwrap();
+    store
+        .note_va_container("v8.test.va.1/attempt-2", "owned-second")
+        .unwrap();
+    store
+        .begin_va_execution("v8.test.va.2", 1, "bases/va-2")
+        .unwrap();
+    let record = run_json(&store);
+    let attempts = &record["va_group_executions"]["v8.test.va.1"];
+    assert_eq!(attempts[0]["container"], "owned-first");
+    assert_eq!(attempts[1]["database"], "bases/va-1-retry");
+    assert_eq!(attempts[1]["container"], "owned-second");
+    assert_eq!(
+        record["va_group_executions"]["v8.test.va.2"][0]["container"],
+        serde_json::Value::Null
+    );
+    assert!(
+        store
+            .begin_va_execution("v8.test.va.barrier", 1, "base")
+            .is_err()
+    );
+    assert!(
+        store
+            .begin_va_execution("v8.test.va.1", 2, "duplicate")
+            .is_err()
+    );
+}

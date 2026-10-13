@@ -166,6 +166,37 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
                 );
             }
         };
+        if request.step == TestStep::Vanessa {
+            let step = if matches!(request.id, "va" | "v8-test-va") {
+                "v8.test.va"
+            } else {
+                request.id
+            };
+            let database = match &materialized {
+                PreparedInfobase::File(file) => file
+                    .database()
+                    .strip_prefix(store.root())
+                    .unwrap_or(file.database())
+                    .to_string_lossy()
+                    .replace('\\', "/"),
+                PreparedInfobase::Server(server) => server.database_name().to_owned(),
+            };
+            if let Err(error) =
+                store.with(|store| store.begin_va_execution(step, request.attempt, &database))
+            {
+                return TestResult {
+                    outcome: TestOutcome::InfraFailed,
+                    failure: Some(FailureReason::new(
+                        "test.history",
+                        self.redactions.redact(&error.to_string()),
+                    )),
+                    attempt_root,
+                    artifacts: Vec::new(),
+                    materialized: Some(materialized),
+                    summary: None,
+                };
+            }
+        }
         if cancellation.is_cancelled() {
             return TestResult {
                 outcome: TestOutcome::Cancelled,

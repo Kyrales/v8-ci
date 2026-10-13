@@ -1238,6 +1238,92 @@ impl RunStore {
             .saturating_sub(self.record.started_unix_ms)
     }
 
+    pub fn begin_va_execution(
+        &mut self,
+        step: &str,
+        attempt: u32,
+        database: &str,
+    ) -> Result<(), RunStoreError> {
+        self.ensure_running("record VA execution")?;
+        let group = step
+            .strip_prefix("v8.test.va.")
+            .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()));
+        let planned = if self.record.plan_written {
+            let plan: NotificationPlan = read_json(&self.dir, Path::new(PLAN_FILE))?;
+            plan.nodes.iter().any(|node| {
+                node.id.as_str() == step && (node.va_group.is_some() || step == "v8.test.va")
+            })
+        } else {
+            true
+        };
+        if !(step == "v8.test.va" || group)
+            || !planned
+            || attempt == 0
+            || database.trim().is_empty()
+            || database.len() > 4096
+            || database.chars().any(char::is_control)
+            || self
+                .record
+                .va_group_executions
+                .get(step)
+                .is_some_and(|records| {
+                    records
+                        .last()
+                        .is_some_and(|record| record.attempt >= attempt)
+                })
+        {
+            return Err(RunStoreError::InvalidTestStatistics);
+        }
+        let database = self.redactions.redact(database);
+        self.record
+            .va_group_executions
+            .entry(step.to_owned())
+            .or_default()
+            .push(VaGroupExecution {
+                attempt,
+                database,
+                container: None,
+                empty_selection: false,
+            });
+        self.persist()
+    }
+
+    pub fn note_va_container(
+        &mut self,
+        diagnostic_step: &str,
+        container: &str,
+    ) -> Result<(), RunStoreError> {
+        self.ensure_running("record VA container")?;
+        let Some((step, attempt)) = diagnostic_step.rsplit_once("/attempt-") else {
+            return Ok(());
+        };
+        let Ok(attempt) = attempt.parse::<u32>() else {
+            return Ok(());
+        };
+        let step = if matches!(step, "va" | "v8-test-va") {
+            "v8.test.va"
+        } else {
+            step
+        };
+        let Some(record) = self
+            .record
+            .va_group_executions
+            .get_mut(step)
+            .and_then(|records| records.iter_mut().find(|record| record.attempt == attempt))
+        else {
+            return Ok(());
+        };
+        if container.trim().is_empty()
+            || container.len() > 256
+            || container.chars().any(char::is_control)
+            || record.container.is_some()
+        {
+            return Err(RunStoreError::InvalidTestStatistics);
+        }
+        record.container = Some(self.redactions.redact(container));
+        self.persist()
+    }
+
     pub fn record_test_statistics(
         &mut self,
         step: &str,
@@ -3490,6 +3576,14 @@ pub struct TestStatistics {
     pub errors: u32,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VaGroupExecution {
+    pub attempt: u32,
+    pub database: String,
+    pub container: Option<String>,
+    pub empty_selection: bool,
+}
+
 pub type NotificationStepRecord = (String, StepState, u128, Option<TestStatistics>);
 
 const fn is_zero_u32(value: &u32) -> bool {
@@ -3690,6 +3784,8 @@ struct RunRecord {
     attempt_history: BTreeMap<String, Vec<AttemptRecord>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     test_statistics: BTreeMap<String, TestStatistics>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    va_group_executions: BTreeMap<String, Vec<VaGroupExecution>>,
     #[serde(default)]
     errors: Vec<RunMessage>,
     #[serde(default)]
