@@ -42,17 +42,17 @@
 **Interfaces:**
 - `StepSpec::BuiltIn` carries optional `VaStepSelection { tag: Vec<String>, untag: Vec<String> }` for VA only.
 - `DatabaseAssignments.va` preserves the legacy single-name representation while exposing a normalized ordered list to server validation.
-- Validation returns a specific error for non-contiguous VA steps, malformed tag entries, duplicate/short/long server lists, and unsupported local parallel execution.
+- Validation returns a specific error for non-contiguous VA steps, malformed tag entries, duplicate/short/long server lists. Local repeated VA remains valid and runs sequentially.
 
-- [ ] Add failing tests for three repeated VA steps, legacy single VA, tag normalization,
+- [x] Add failing tests for three repeated VA steps, legacy single VA, tag normalization,
   and a non-VA step splitting the block. Stable planner IDs are tested in Task 2.
-- [ ] Add failing tests for server list cardinality and conflicts with `prepare`/`yaxunit`.
-- [ ] Implement serde fields `tag` and `untag` with comma splitting, trimming, duplicate removal, and empty-value handling.
-- [ ] Implement pipeline-level validation and normalized server assignment resolution
+- [x] Add failing tests for server list cardinality and conflicts with `prepare`/`yaxunit`.
+- [x] Implement serde fields `tag` and `untag` with comma splitting, trimming, duplicate removal, and empty-value handling.
+- [x] Implement pipeline-level validation and normalized server assignment resolution
   without changing legacy one-name configs; do not reject local repeated VA, only keep
   its execution sequential.
-- [ ] Run `cargo test --test config --test planner` and verify the new cases pass.
-- [ ] Commit the model and validation changes.
+- [x] Run `cargo test --test config --test planner` and verify the new cases pass.
+- [x] Commit the model and validation changes.
 
 ### Task 2: Stable plan IDs, barrier, and staged frontier
 

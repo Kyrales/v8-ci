@@ -91,7 +91,7 @@ fn resolve_config_with_segment_scope(
     {
         return Err(ConfigError::ImageLocatorWithLocalExecutor);
     }
-    let pipelines = raw
+    let pipelines: BTreeMap<String, PipelineConfig> = raw
         .pipelines
         .iter()
         .map(|(name, steps)| {
@@ -105,6 +105,36 @@ fn resolve_config_with_segment_scope(
             .map(|pipeline| (name.clone(), pipeline))
         })
         .collect::<Result<_, _>>()?;
+    if let InfobaseConfig::Server(server) = &infobase {
+        server.databases.validate_names()?;
+        let selected = request.pipeline.as_ref().or(raw.default_pipeline.as_ref());
+        for (name, pipeline) in &pipelines {
+            if selected.is_some_and(|selected| selected != name) {
+                continue;
+            }
+            let groups = pipeline
+                .steps
+                .iter()
+                .filter(|step| {
+                    matches!(
+                        step,
+                        StepSpec::BuiltIn {
+                            step: StepKind::Va,
+                            ..
+                        }
+                    )
+                })
+                .count();
+            let databases = server.databases.va_names().len();
+            if groups > 0 && groups != databases {
+                return Err(ConfigError::VaDatabaseCount {
+                    pipeline: name.clone(),
+                    groups,
+                    databases,
+                });
+            }
+        }
+    }
     let allure = raw
         .allure
         .as_ref()
@@ -505,12 +535,21 @@ fn resolve_pipeline(
                 step: parse_step(step)?,
                 timeout: None,
                 retry: 0,
+                va_selection: None,
             }),
             RawStepSpec::Extended(spec) if spec.step == "exec" => {
-                if spec.retry.is_present() {
+                if spec.retry.is_present() || spec.tag.is_present() || spec.untag.is_present() {
                     return Err(ConfigError::InvalidStepFields {
                         step: spec.step.clone(),
-                        fields: vec!["retry".to_owned()],
+                        fields: [
+                            (spec.retry.is_present(), "retry"),
+                            (spec.tag.is_present(), "tag"),
+                            (spec.untag.is_present(), "untag"),
+                        ]
+                        .into_iter()
+                        .filter(|(present, _)| *present)
+                        .map(|(_, name)| name.to_owned())
+                        .collect(),
                     });
                 }
                 let command = spec
@@ -552,6 +591,20 @@ fn resolve_pipeline(
                     });
                 }
                 let step = parse_step(&spec.step)?;
+                if step != StepKind::Va && (spec.tag.is_present() || spec.untag.is_present()) {
+                    return Err(ConfigError::InvalidStepFields {
+                        step: spec.step.clone(),
+                        fields: [
+                            (spec.tag.is_present(), "tag"),
+                            (spec.untag.is_present(), "untag"),
+                        ]
+                        .into_iter()
+                        .filter(|(present, _)| *present)
+                        .map(|(_, name)| name.to_owned())
+                        .collect(),
+                    });
+                }
+                let va_selection = resolve_va_selection(spec)?;
                 let retry = spec.retry.value().copied().unwrap_or_default();
                 if retry > 0 && !step.is_test() {
                     return Err(ConfigError::InvalidRetry {
@@ -566,11 +619,70 @@ fn resolve_pipeline(
                         .map(|value| parse_duration(value))
                         .transpose()?,
                     retry,
+                    va_selection,
                 })
             }
         })
         .collect::<Result<_, _>>()?;
-    Ok(PipelineConfig { steps })
+    let pipeline = PipelineConfig { steps };
+    validate_va_block(&pipeline)?;
+    Ok(pipeline)
+}
+
+fn resolve_va_selection(spec: &RawExtendedStep) -> Result<Option<VaStepSelection>, ConfigError> {
+    fn tags(value: &Presence<String>, field: &'static str) -> Result<Vec<String>, ConfigError> {
+        if matches!(value, Presence::Null) {
+            return Err(ConfigError::InvalidVaTags {
+                field,
+                value: "null".into(),
+            });
+        }
+        let Some(value) = value.value().filter(|value| !value.trim().is_empty()) else {
+            return Ok(Vec::new());
+        };
+        let mut tags = Vec::new();
+        for entry in value.split(',') {
+            let tag = entry.trim().trim_start_matches('@');
+            if tag.is_empty() || tag.chars().any(char::is_whitespace) || tag.contains('@') {
+                return Err(ConfigError::InvalidVaTags {
+                    field,
+                    value: value.clone(),
+                });
+            }
+            if !tags.iter().any(|existing| existing == tag) {
+                tags.push(tag.to_owned());
+            }
+        }
+        Ok(tags)
+    }
+    let tag = tags(&spec.tag, "tag")?;
+    let mut untag = tags(&spec.untag, "untag")?;
+    untag.retain(|value| !tag.contains(value));
+    Ok((!tag.is_empty() || !untag.is_empty()).then_some(VaStepSelection { tag, untag }))
+}
+
+fn validate_va_block(pipeline: &PipelineConfig) -> Result<(), ConfigError> {
+    let positions = pipeline
+        .steps
+        .iter()
+        .enumerate()
+        .filter_map(|(i, step)| {
+            matches!(
+                step,
+                StepSpec::BuiltIn {
+                    step: StepKind::Va,
+                    ..
+                }
+            )
+            .then_some(i)
+        })
+        .collect::<Vec<_>>();
+    if let (Some(first), Some(last)) = (positions.first(), positions.last()) {
+        if last - first + 1 != positions.len() {
+            return Err(ConfigError::SplitVaBlock);
+        }
+    }
+    Ok(())
 }
 
 fn resolve_exec(
@@ -1015,6 +1127,7 @@ pub fn validate_static(config: &ResolvedConfig) -> Result<(), ConfigError> {
         }
     }
     if let InfobaseConfig::Server(server) = &config.infobase {
+        server.databases.validate_names()?;
         validate_resolved_lock(&server.locks, &config.policy)?;
     }
     if let Some(allure) = &config.allure {
@@ -1028,6 +1141,7 @@ pub fn validate_static(config: &ResolvedConfig) -> Result<(), ConfigError> {
         validate_publication("telegram", &telegram.api_url)?;
     }
     for pipeline in config.pipelines.values() {
+        validate_va_block(pipeline)?;
         if config.version == 2 {
             validate_v2_pipeline(pipeline)?;
         }

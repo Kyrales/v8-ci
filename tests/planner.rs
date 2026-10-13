@@ -13,6 +13,7 @@ use v8_ci::planner::{Planner, PlannerError};
 
 fn built_in(step: StepKind) -> StepSpec {
     StepSpec::BuiltIn {
+        va_selection: None,
         step,
         timeout: None,
         retry: 0,
@@ -330,6 +331,7 @@ fn exposes_built_in_kind_without_exposing_mutation() {
 
 fn built_in_with_retry(step: StepKind, retry: u8) -> StepSpec {
     StepSpec::BuiltIn {
+        va_selection: None,
         step,
         timeout: None,
         retry,

@@ -138,7 +138,7 @@ materialized-копии и server lease; при неудачной очистк�
 `results/tests/va/v8.test.va.3/attempt-1` и
 `results/diagnostics/va/v8.test.va.3/attempt-1`. До загрузки в общий Allure-набор
 файлы группируются по этому namespace; при совпадении basename генерируется
-стабильное имя с суффиксом group ID, и все ссылки на attachments в соответствующих
+стабильное имя с суффиксом group ID и attempt, и все ссылки на attachments в соответствующих
 JSON обновляются согласованно. Legacy-одиночный запуск продолжает использовать
 старые пути.
 
