@@ -894,16 +894,17 @@ fn combine_session_barrier(
 }
 
 fn validate(config: &ServerProviderConfig) -> Result<(), ServerProviderError> {
-    let normalized = [
-        config.assignments.prepare.trim().to_ascii_lowercase(),
-        config.assignments.yaxunit.trim().to_ascii_lowercase(),
-        config.assignments.va.trim().to_ascii_lowercase(),
-    ];
-    if normalized.iter().any(String::is_empty) {
+    let names = [
+        config.assignments.prepare.trim(),
+        config.assignments.yaxunit.trim(),
+    ]
+    .into_iter()
+    .chain(config.assignments.va_names())
+    .collect::<Vec<_>>();
+    if names.iter().any(|name| name.is_empty()) {
         return Err(ServerProviderError::InvalidAssignment);
     }
-    let unique = normalized.iter().collect::<std::collections::BTreeSet<_>>();
-    if unique.len() != 3 {
+    if config.assignments.validate_names().is_err() {
         return Err(ServerProviderError::AssignmentCollision);
     }
     DatabaseLockKey::new(&config.cluster_endpoint, &config.assignments.prepare)?;

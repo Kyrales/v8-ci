@@ -1284,11 +1284,14 @@ pub async fn validate_runtime(
     }
 
     if let InfobaseConfig::Server(server) = &config.infobase {
+        server.databases.validate_names()?;
         for reference in [
-            &server.databases.prepare,
-            &server.databases.yaxunit,
-            &server.databases.va,
-        ] {
+            server.databases.prepare.trim(),
+            server.databases.yaxunit.trim(),
+        ]
+        .into_iter()
+        .chain(server.databases.va_names())
+        {
             let exists = await_probe(
                 probe.server_ref_exists(server, reference, cancellation.clone()),
                 &cancellation,
@@ -1296,7 +1299,7 @@ pub async fn validate_runtime(
             .await?;
             if !exists {
                 return Err(ConfigError::ServerRefMissing {
-                    reference: reference.clone(),
+                    reference: reference.to_owned(),
                 });
             }
         }

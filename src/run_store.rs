@@ -1244,7 +1244,17 @@ impl RunStore {
         statistics: TestStatistics,
     ) -> Result<(), RunStoreError> {
         self.ensure_running("record test statistics")?;
-        if !matches!(step, "v8.test.yaxunit" | "v8.test.va")
+        let is_test = if matches!(step, "v8.test.yaxunit" | "v8.test.va") {
+            true
+        } else if step.starts_with("v8.test.va.") {
+            let plan: NotificationPlan = read_json(&self.dir, Path::new(PLAN_FILE))?;
+            plan.nodes
+                .iter()
+                .any(|node| node.id.as_str() == step && node.va_group.is_some())
+        } else {
+            false
+        };
+        if !is_test
             || statistics
                 .passed
                 .saturating_add(statistics.failed)
@@ -3725,6 +3735,8 @@ struct NotificationPlan {
 struct NotificationPlanNode {
     id: StepId,
     ordinal: crate::domain::StepOrdinal,
+    #[serde(default)]
+    va_group: Option<crate::domain::VaGroup>,
 }
 
 fn attempt_reason_key(step: &str) -> &str {

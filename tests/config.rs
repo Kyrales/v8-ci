@@ -1824,3 +1824,24 @@ fn server_va_assignments_match_selected_pipeline_and_reject_collisions() {
         );
     }
 }
+
+#[tokio::test]
+async fn runtime_probes_each_va_database_in_csv_order() {
+    let mut config = resolved("server.yaml");
+    let InfobaseConfig::Server(server) = &mut config.infobase else {
+        panic!("server fixture")
+    };
+    server.databases.va = "va_first, va_second,va_third".to_owned();
+    let probe = FakeProbe::default();
+    validate_runtime(&config, &probe, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        &probe.calls()[3..],
+        &[
+            ProbeCall::ServerRef("va_first".to_owned()),
+            ProbeCall::ServerRef("va_second".to_owned()),
+            ProbeCall::ServerRef("va_third".to_owned()),
+        ]
+    );
+}
