@@ -176,6 +176,20 @@ pub trait InfobaseProvider: Send + Sync {
         cancellation: CancellationToken,
     ) -> Result<PreparedInfobase, InfobaseError>;
 
+    async fn materialize_for_test_shared(
+        &self,
+        store: &mut crate::run_store::RunStoreAccess<'_>,
+        prepared: &PreparedInfobase,
+        identity: &str,
+        cancellation: CancellationToken,
+    ) -> Result<PreparedInfobase, InfobaseError> {
+        // Legacy adapters retain their sequential contract. Shared workers must
+        // implement the store-free materialization boundary explicitly.
+        let store = store.borrowed_store().ok_or(InfobaseError::WrongProvider)?;
+        self.materialize_for_test(store, prepared, identity, cancellation)
+            .await
+    }
+
     async fn export_prepared_cf(
         &self,
         _store: &mut RunStore,

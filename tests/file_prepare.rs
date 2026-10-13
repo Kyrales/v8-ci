@@ -433,3 +433,42 @@ async fn failed_wait_missing_or_bad_bsp_marker_and_failed_after_never_publish() 
         assert!(!store.root().join("prepared/1Cv8.1CD").exists());
     }
 }
+
+#[tokio::test]
+async fn shared_group_materialization_uses_distinct_prepared_copies() {
+    let (_root, mut store) = store();
+    let provider =
+        FileInfobaseProvider::new(FileExecutionScope::Local, Arc::new(FakeSeeds::default()));
+    let staged = provider
+        .stage(&mut store, &InfobaseSource::Empty, CancellationToken::new())
+        .await
+        .unwrap();
+    let prepared = provider
+        .publish_prepared(&mut store, staged, CancellationToken::new())
+        .await
+        .unwrap();
+    let shared = v8_ci::run_store::SharedRunStore::new(&mut store);
+    let mut a = shared.access();
+    let mut b = shared.access();
+    let (first, second) = tokio::join!(
+        provider.materialize_for_test_shared(
+            &mut a,
+            &prepared,
+            "v8.test.va.1/attempt-1",
+            CancellationToken::new()
+        ),
+        provider.materialize_for_test_shared(
+            &mut b,
+            &prepared,
+            "v8.test.va.2/attempt-1",
+            CancellationToken::new()
+        )
+    );
+    let first = first.unwrap();
+    let second = second.unwrap();
+    assert!(prepared_path(&first).ends_with("steps/v8.test.va.1/attempt-1/infobase/1Cv8.1CD"));
+    assert!(prepared_path(&second).ends_with("steps/v8.test.va.2/attempt-1/infobase/1Cv8.1CD"));
+    fs::write(prepared_path(&first), b"first-only").unwrap();
+    assert_ne!(fs::read(prepared_path(&second)).unwrap(), b"first-only");
+    assert_ne!(fs::read(prepared_path(&prepared)).unwrap(), b"first-only");
+}

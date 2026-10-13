@@ -77,6 +77,37 @@ pub trait StepExecutor: Send + Sync {
     }
 }
 
+#[derive(Clone)]
+pub struct VaBlockStage {
+    pub node: PlanNode,
+    pub context: StageExecutionContext,
+}
+
+pub type VaWorkerFuture<'worker> =
+    Pin<Box<dyn Future<Output = (StepId, StepExecutionOutcome)> + Send + 'worker>>;
+
+/// Drives every group, regardless of a sibling's outcome. There is deliberately
+/// no concurrency limit: the YAML block itself determines the worker count.
+pub async fn join_va_workers(
+    mut workers: Vec<VaWorkerFuture<'_>>,
+) -> Vec<(StepId, StepExecutionOutcome)> {
+    let mut outcomes = Vec::with_capacity(workers.len());
+    while !workers.is_empty() {
+        let (position, outcome) = poll_fn(|context| {
+            for (position, worker) in workers.iter_mut().enumerate() {
+                if let Poll::Ready(outcome) = worker.as_mut().poll(context) {
+                    return Poll::Ready((position, outcome));
+                }
+            }
+            Poll::Pending
+        })
+        .await;
+        drop(workers.swap_remove(position));
+        outcomes.push(outcome);
+    }
+    outcomes
+}
+
 #[async_trait]
 pub trait StoreStepExecutor: Send {
     async fn execute(
@@ -86,6 +117,19 @@ pub trait StoreStepExecutor: Send {
         context: StageExecutionContext,
         cancellation: CancellationToken,
     ) -> StepExecutionOutcome;
+
+    fn supports_va_block(&self) -> bool {
+        false
+    }
+
+    async fn execute_va_block(
+        &mut self,
+        _store: &mut RunStore,
+        _stages: Vec<VaBlockStage>,
+        _cancellation: CancellationToken,
+    ) -> Vec<(StepId, StepExecutionOutcome)> {
+        Vec::new()
+    }
 
     async fn quiesce_before_retry(
         &mut self,
@@ -254,6 +298,19 @@ impl<'store> Scheduler<'store> {
             if statuses.values().all(NodeStatus::is_terminal) {
                 break;
             }
+            if self
+                .try_execute_va_block(
+                    plan,
+                    executor,
+                    &mut statuses,
+                    &mut outcomes,
+                    &mut ready,
+                    &mut start_order,
+                )
+                .await?
+            {
+                continue;
+            }
             let Some((_ordinal, id)) = ready.pop_first() else {
                 return Err(SchedulerError::Stalled);
             };
@@ -368,6 +425,19 @@ impl<'store> Scheduler<'store> {
             if statuses.values().all(NodeStatus::is_terminal) {
                 break;
             }
+            if self
+                .try_execute_va_block(
+                    plan,
+                    executor,
+                    &mut statuses,
+                    &mut outcomes,
+                    &mut ready,
+                    &mut start_order,
+                )
+                .await?
+            {
+                continue;
+            }
             let Some((_ordinal, id)) = ready.pop_first() else {
                 return Err(SchedulerError::Stalled);
             };
@@ -400,6 +470,80 @@ impl<'store> Scheduler<'store> {
             outcomes,
             start_order,
         })
+    }
+
+    async fn try_execute_va_block(
+        &mut self,
+        plan: &Plan,
+        executor: &mut dyn StoreStepExecutor,
+        statuses: &mut BTreeMap<StepId, NodeStatus>,
+        outcomes: &mut BTreeMap<StepId, StepExecutionOutcome>,
+        ready: &mut BTreeSet<(StepOrdinal, StepId)>,
+        start_order: &mut Vec<StepId>,
+    ) -> Result<bool, SchedulerError> {
+        if !executor.supports_va_block()
+            || !ready
+                .first()
+                .and_then(|(_, id)| plan.node(id))
+                .is_some_and(|node| node.va_group().is_some())
+        {
+            return Ok(false);
+        }
+        let groups = ready
+            .iter()
+            .filter_map(|(_, id)| plan.node(id))
+            .filter(|node| node.va_group().is_some())
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut writers = BTreeMap::new();
+        let mut stages = Vec::with_capacity(groups.len());
+        for node in groups {
+            let id = node.id().clone();
+            ready.remove(&(node.ordinal(), id.clone()));
+            let writer = self.open_stage_writer(&id).await?;
+            stages.push(VaBlockStage {
+                node,
+                context: StageExecutionContext {
+                    attempt: 1,
+                    log: writer.handle(),
+                },
+            });
+            self.store.transition(&id, StepState::Running)?;
+            statuses.insert(id.clone(), NodeStatus::Running);
+            start_order.push(id.clone());
+            if let Some(progress) = &self.progress {
+                progress.emit(
+                    ProgressLevel::Info,
+                    format!("Step started: {}; attempt=1", id.as_str()),
+                );
+            }
+            writers.insert(id, writer);
+        }
+        let returned = executor
+            .execute_va_block(self.store, stages, self.cancellation.child_token())
+            .await;
+        let returned_len = returned.len();
+        let mut returned = returned.into_iter().collect::<BTreeMap<_, _>>();
+        let valid = returned_len == writers.len()
+            && returned.len() == writers.len()
+            && returned.keys().all(|id| writers.contains_key(id));
+        for (id, writer) in writers {
+            let outcome = if !valid {
+                StepExecutionOutcome::infra(
+                    "va.worker-contract",
+                    "VA block returned an incomplete or duplicate group outcome",
+                )
+            } else if self.cancellation.is_cancelled() {
+                StepExecutionOutcome::Cancelled
+            } else {
+                returned
+                    .remove(&id)
+                    .ok_or_else(|| SchedulerError::MissingNode { step: id.clone() })?
+            };
+            self.terminalize_with_writer(&id, outcome, writer, statuses, outcomes)
+                .await?;
+        }
+        Ok(true)
     }
 
     fn prepare_stage_logs(&mut self, plan: &Plan) -> Result<(), SchedulerError> {

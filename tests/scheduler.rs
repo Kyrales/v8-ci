@@ -620,3 +620,125 @@ async fn cancellation_during_quiescence_does_not_start_a_retry_attempt() {
     assert_eq!(executor.starts(), ["v8.prepare", "v8.test.yaxunit"]);
     assert_eq!(summary.exit_code(), AppExitCode::Cancelled);
 }
+
+struct BlockExecutor {
+    fake: FakeExecutor,
+}
+
+#[async_trait]
+impl v8_ci::scheduler::StoreStepExecutor for BlockExecutor {
+    async fn execute(
+        &mut self,
+        _store: &mut RunStore,
+        node: &PlanNode,
+        context: StageExecutionContext,
+        cancellation: CancellationToken,
+    ) -> StepExecutionOutcome {
+        self.fake.execute(node, context, cancellation).await
+    }
+    fn supports_va_block(&self) -> bool {
+        true
+    }
+    async fn execute_va_block(
+        &mut self,
+        store: &mut RunStore,
+        stages: Vec<v8_ci::scheduler::VaBlockStage>,
+        cancellation: CancellationToken,
+    ) -> Vec<(StepId, StepExecutionOutcome)> {
+        let states = store.state_snapshot();
+        assert!(
+            stages.iter().all(
+                |stage| states.get(stage.node.id()) == Some(&v8_ci::domain::StepState::Running)
+            )
+        );
+        let fake = &self.fake;
+        let workers = stages
+            .into_iter()
+            .map(|stage| {
+                let cancellation = cancellation.child_token();
+                Box::pin(async move {
+                    let outcome = fake.execute(&stage.node, stage.context, cancellation).await;
+                    (stage.node.id().clone(), outcome)
+                }) as v8_ci::scheduler::VaWorkerFuture<'_>
+            })
+            .collect();
+        v8_ci::scheduler::join_va_workers(workers).await
+    }
+}
+
+#[tokio::test]
+async fn store_scheduler_runs_every_va_group_together_and_waits_after_failure() {
+    let plan = plan(vec![
+        built_in(StepKind::Prepare),
+        built_in(StepKind::Va),
+        built_in(StepKind::Va),
+        built_in(StepKind::Va),
+        built_in(StepKind::Va),
+        built_in(StepKind::Va),
+        exec("after"),
+    ]);
+    let fake = FakeExecutor::scripted([("v8.test.va.2", StepExecutionOutcome::TestFailed)]);
+    for id in [
+        "v8.test.va.1",
+        "v8.test.va.2",
+        "v8.test.va.3",
+        "v8.test.va.4",
+        "v8.test.va.5",
+    ] {
+        fake.delay(id, Duration::from_millis(30));
+    }
+    let mut executor = BlockExecutor { fake };
+    let temp = tempdir().unwrap();
+    let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+    let summary = Scheduler::new(&mut store, CancellationToken::new())
+        .run_serial(&plan, &mut executor)
+        .await
+        .unwrap();
+    assert_eq!(executor.fake.maximum_active.load(Ordering::SeqCst), 5);
+    assert_eq!(summary.exit_code(), AppExitCode::Test);
+    for id in [
+        "v8.test.va.1",
+        "v8.test.va.3",
+        "v8.test.va.4",
+        "v8.test.va.5",
+        "exec.6",
+    ] {
+        assert_eq!(
+            summary.outcome(&StepId::new(id)),
+            Some(&StepExecutionOutcome::Succeeded)
+        );
+    }
+    assert_eq!(executor.fake.starts().last().unwrap(), "exec.6");
+}
+
+#[tokio::test]
+async fn staged_store_scheduler_runs_the_whole_va_block() {
+    let plan = plan(vec![
+        built_in(StepKind::Prepare),
+        built_in(StepKind::Va),
+        built_in(StepKind::Va),
+        exec("after"),
+    ]);
+    let prefix = plan.prefix_through(&StepId::new("v8.test.va")).unwrap();
+    let fake = FakeExecutor::default();
+    fake.delay("v8.test.va.1", Duration::from_millis(20));
+    fake.delay("v8.test.va.2", Duration::from_millis(20));
+    let mut executor = BlockExecutor { fake };
+    let temp = tempdir().unwrap();
+    let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+    store.write_plan(&plan).unwrap();
+    let summary = Scheduler::new(&mut store, CancellationToken::new())
+        .run_serial_prefix(&plan, &prefix, &mut executor)
+        .await
+        .unwrap();
+    assert_eq!(executor.fake.maximum_active.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        summary.outcome(&StepId::new("v8.test.va.1")),
+        Some(&StepExecutionOutcome::Succeeded)
+    );
+    assert_eq!(
+        summary.outcome(&StepId::new("v8.test.va.2")),
+        Some(&StepExecutionOutcome::Succeeded)
+    );
+    assert!(summary.outcome(&StepId::new("exec.3")).is_none());
+}

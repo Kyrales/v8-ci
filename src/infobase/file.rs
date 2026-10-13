@@ -2,7 +2,7 @@ use super::{
     FileInfobase, InfobaseError, InfobaseProvider, PreparedInfobase, ResourceLease, StagedInfobase,
 };
 use crate::config::{InfobaseSource, SeedLocator};
-use crate::run_store::{ArtifactDestination, DatabasePayloadKind, RunStore};
+use crate::run_store::{ArtifactDestination, DatabasePayloadKind, RunStore, RunStoreAccess};
 use async_trait::async_trait;
 use camino::Utf8PathBuf;
 use std::fs;
@@ -161,6 +161,22 @@ impl InfobaseProvider for FileInfobaseProvider<'_> {
         identity: &str,
         cancellation: CancellationToken,
     ) -> Result<PreparedInfobase, InfobaseError> {
+        self.materialize_for_test_shared(
+            &mut RunStoreAccess::new(store),
+            prepared,
+            identity,
+            cancellation,
+        )
+        .await
+    }
+
+    async fn materialize_for_test_shared(
+        &self,
+        store: &mut RunStoreAccess<'_>,
+        prepared: &PreparedInfobase,
+        identity: &str,
+        cancellation: CancellationToken,
+    ) -> Result<PreparedInfobase, InfobaseError> {
         Self::ensure_active(&cancellation)?;
         let Some(identity_path) = safe_test_identity(identity) else {
             return Err(InfobaseError::InvalidTestIdentity {
@@ -176,9 +192,11 @@ impl InfobaseProvider for FileInfobaseProvider<'_> {
             .join(identity_path)
             .join("infobase");
         let database = directory.join("1Cv8.1CD");
-        let payload = store.allocate_file_infobase(DatabasePayloadKind::StepInfobase, &database)?;
+        let payload = store.with(|store| {
+            store.allocate_file_infobase(DatabasePayloadKind::StepInfobase, &database)
+        })?;
         fs::copy(prepared.database(), &database)?;
-        store.verify_file_infobase(&database)?;
+        store.with(|store| store.verify_file_infobase(&database))?;
         Ok(PreparedInfobase::File(FileInfobase::new(
             database,
             prepared.lease().with(payload),
@@ -203,7 +221,7 @@ fn safe_test_identity(identity: &str) -> Option<PathBuf> {
     if !segments.iter().all(|segment| {
         !segment.is_empty()
             && segment.chars().all(|character| {
-                character.is_ascii_alphanumeric() || matches!(character, '-' | '_')
+                character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.')
             })
     }) {
         return None;

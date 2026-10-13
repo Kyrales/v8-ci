@@ -33,6 +33,9 @@ struct FakeServer {
     fail_once: Mutex<Option<String>>,
     failures: Mutex<BTreeSet<String>>,
     cancel_on: Mutex<Option<String>>,
+    restore_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
+    restore_references: Mutex<Vec<String>>,
+    fail_restore_refs: Mutex<BTreeSet<String>>,
 }
 
 #[async_trait]
@@ -92,11 +95,24 @@ impl ServerOperations for FakeServer {
 
     async fn restore(
         &self,
-        _reference: &str,
+        reference: &str,
         _dump: &SeedLocator,
-        _cancellation: CancellationToken,
+        cancellation: CancellationToken,
     ) -> Result<(), ServerOperationError> {
-        self.action("restore", &_cancellation)?;
+        self.restore_references
+            .lock()
+            .unwrap()
+            .push(reference.to_owned());
+        let barrier = self.restore_barrier.lock().unwrap().clone();
+        if let Some(barrier) = barrier {
+            barrier.wait().await;
+        }
+        self.action("restore", &cancellation)?;
+        if self.fail_restore_refs.lock().unwrap().contains(reference) {
+            return Err(ServerOperationError::Failed {
+                message: "group restore failed".into(),
+            });
+        }
         Ok(())
     }
 
@@ -963,4 +979,73 @@ fn server_ref(value: &PreparedInfobase) -> &str {
         PreparedInfobase::Server(server) => server.reference(),
         PreparedInfobase::File(_) => panic!("server expected"),
     }
+}
+
+#[tokio::test]
+async fn shared_server_workers_restore_distinct_bases_and_isolate_failure() {
+    let temp = tempfile::tempdir().unwrap();
+    let lock_root = temp.path().join("locks");
+    fs::create_dir(&lock_root).unwrap();
+    let seed = temp.path().join("seed.dt");
+    fs::write(&seed, b"seed").unwrap();
+    let operations = Arc::new(FakeServer::default());
+    let provider = ServerProvider::new(config(&lock_root), operations.clone()).unwrap();
+    let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+    let staged = provider
+        .restore_prepare(
+            &mut store,
+            &InfobaseSource::DumpDt(SeedLocator::Host(seed)),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let prepared = provider
+        .snapshot_prepared(&mut store, staged, CancellationToken::new())
+        .await
+        .unwrap();
+    let mut first_config = config(&lock_root);
+    first_config.assignments.va = "ci_va_first".into();
+    let mut second_config = config(&lock_root);
+    second_config.assignments.va = "ci_va_second".into();
+    let first = ServerProvider::new(first_config, operations.clone()).unwrap();
+    let second = ServerProvider::new(second_config, operations.clone()).unwrap();
+    *operations.restore_barrier.lock().unwrap() = Some(Arc::new(tokio::sync::Barrier::new(2)));
+    operations
+        .fail_restore_refs
+        .lock()
+        .unwrap()
+        .insert("Srvr=host.example:1545;Ref=ci_va_second".into());
+    let shared = v8_ci::run_store::SharedRunStore::new(&mut store);
+    let mut a = shared.access();
+    let mut b = shared.access();
+    let (ok, failed) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(
+            first.materialize_for_test_shared(
+                &mut a,
+                &prepared,
+                "v8.test.va.1/attempt-1",
+                CancellationToken::new()
+            ),
+            second.materialize_for_test_shared(
+                &mut b,
+                &prepared,
+                "v8.test.va.2/attempt-1",
+                CancellationToken::new()
+            )
+        )
+    })
+    .await
+    .expect("database restores must overlap outside store transactions");
+    assert_eq!(
+        server_ref(&ok.unwrap()),
+        "Srvr=host.example:1545;Ref=ci_va_first"
+    );
+    assert!(failed.is_err());
+    drop(a);
+    drop(b);
+    drop(shared);
+    assert!(store.group_server_barriers().is_empty());
+    let references = operations.restore_references.lock().unwrap();
+    assert!(references.contains(&"Srvr=host.example:1545;Ref=ci_va_first".to_string()));
+    assert!(references.contains(&"Srvr=host.example:1545;Ref=ci_va_second".to_string()));
 }

@@ -1,3 +1,6 @@
+mod access;
+pub use access::{RunStoreAccess, SharedRunStore};
+
 use crate::ci_context::CiContext;
 use crate::config::RedactionSet;
 use crate::config::{CanonicalConfigSnapshot, ContinuationPolicy};
@@ -43,7 +46,7 @@ pub struct RunStore {
     dir: Dir,
     record: RunRecord,
     redactions: RedactionSet,
-    pending_attempt_reason: Option<RunMessage>,
+    pending_attempt_reasons: BTreeMap<String, RunMessage>,
     _lease: RunLease,
     managed: Option<ManagedBinding>,
     #[cfg(test)]
@@ -162,7 +165,7 @@ impl RunStore {
                 ..RunRecord::default()
             },
             redactions,
-            pending_attempt_reason: None,
+            pending_attempt_reasons: BTreeMap::new(),
             _lease: lease,
             managed: None,
             #[cfg(test)]
@@ -214,7 +217,7 @@ impl RunStore {
                 ..RunRecord::default()
             },
             redactions,
-            pending_attempt_reason: None,
+            pending_attempt_reasons: BTreeMap::new(),
             _lease: lease,
             managed: Some(ManagedBinding {
                 locator: locator.clone(),
@@ -488,7 +491,7 @@ impl RunStore {
                 dir,
                 record,
                 redactions,
-                pending_attempt_reason: None,
+                pending_attempt_reasons: BTreeMap::new(),
                 _lease: lease,
                 managed: Some(ManagedBinding {
                     locator: locator.clone(),
@@ -542,7 +545,7 @@ impl RunStore {
             dir,
             record,
             redactions,
-            pending_attempt_reason: None,
+            pending_attempt_reasons: BTreeMap::new(),
             _lease: lease,
             managed: Some(ManagedBinding {
                 locator: locator.clone(),
@@ -877,7 +880,11 @@ impl RunStore {
         destination: &Path,
     ) -> Result<(), RunStoreError> {
         self.ensure_running("begin server barrier")?;
-        if self.record.server_barrier.is_some() || reference.is_empty() || reference.len() > 1_024 {
+        if self.record.server_barrier.is_some()
+            || !self.record.server_group_barriers.is_empty()
+            || reference.is_empty()
+            || reference.len() > 1_024
+        {
             return Err(RunStoreError::InvalidServerBarrier);
         }
         let relative = safe_relative(destination.strip_prefix(&self.root).map_err(|_| {
@@ -927,6 +934,84 @@ impl RunStore {
 
     pub fn clear_server_barrier(&mut self) -> Result<(), RunStoreError> {
         self.record.server_barrier = None;
+        self.persist()
+    }
+
+    pub fn begin_group_server_barrier(
+        &mut self,
+        group: &str,
+        reference: &str,
+        destination: &Path,
+    ) -> Result<(), RunStoreError> {
+        self.ensure_running("begin VA group server barrier")?;
+        if group
+            .strip_prefix("v8.test.va.")
+            .and_then(|ordinal| ordinal.parse::<u32>().ok())
+            .is_none()
+            || reference.is_empty()
+            || reference.len() > 1024
+            || self.record.server_barrier.is_some()
+            || self.record.server_group_barriers.contains_key(group)
+            || self
+                .record
+                .server_group_barriers
+                .values()
+                .any(|intent| intent.reference.eq_ignore_ascii_case(reference))
+        {
+            return Err(RunStoreError::InvalidServerBarrier);
+        }
+        let relative = safe_relative(destination.strip_prefix(&self.root).map_err(|_| {
+            RunStoreError::PathEscape {
+                path: destination.to_path_buf(),
+            }
+        })?)?;
+        if !relative.starts_with(Path::new("staging/cf").join(group))
+            || relative.extension().and_then(|value| value.to_str()) != Some("cf")
+        {
+            return Err(RunStoreError::InvalidServerBarrier);
+        }
+        self.record.server_group_barriers.insert(
+            group.to_owned(),
+            ServerBarrierIntent {
+                reference: reference.to_owned(),
+                destination: relative,
+                phase: ServerBarrierPhase::Intent,
+            },
+        );
+        self.persist()
+    }
+
+    pub fn advance_group_server_barrier(
+        &mut self,
+        group: &str,
+        phase: ServerBarrierPhase,
+    ) -> Result<(), RunStoreError> {
+        self.ensure_running("advance VA group server barrier")?;
+        let barrier = self
+            .record
+            .server_group_barriers
+            .get_mut(group)
+            .ok_or(RunStoreError::InvalidServerBarrier)?;
+        if !matches!(
+            (barrier.phase, phase),
+            (ServerBarrierPhase::Intent, ServerBarrierPhase::Denied)
+                | (ServerBarrierPhase::Denied, ServerBarrierPhase::Quiesced)
+                | (ServerBarrierPhase::Quiesced, ServerBarrierPhase::Exported)
+        ) {
+            return Err(RunStoreError::InvalidServerBarrier);
+        }
+        barrier.phase = phase;
+        self.persist()
+    }
+
+    pub fn group_server_barriers(&self) -> &BTreeMap<String, ServerBarrierIntent> {
+        &self.record.server_group_barriers
+    }
+
+    pub fn clear_group_server_barrier(&mut self, group: &str) -> Result<(), RunStoreError> {
+        if self.record.server_group_barriers.remove(group).is_none() {
+            return Err(RunStoreError::InvalidServerBarrier);
+        }
         self.persist()
     }
 
@@ -1235,13 +1320,16 @@ impl RunStore {
                 attempt,
                 outcome: self.redactions.redact(outcome),
                 duration_ms,
-                reason: self.pending_attempt_reason.take().or_else(|| {
-                    default_attempt_reason(outcome).map(|(code, message)| RunMessage {
-                        step: Some(step.as_str().to_owned()),
-                        code: code.to_owned(),
-                        message: message.to_owned(),
-                    })
-                }),
+                reason: self
+                    .pending_attempt_reasons
+                    .remove(step.as_str())
+                    .or_else(|| {
+                        default_attempt_reason(outcome).map(|(code, message)| RunMessage {
+                            step: Some(step.as_str().to_owned()),
+                            code: code.to_owned(),
+                            message: message.to_owned(),
+                        })
+                    }),
             });
         self.persist()
     }
@@ -1265,7 +1353,8 @@ impl RunStore {
     ) -> Result<(), RunStoreError> {
         let issue = self.issue(Some(step), code, message);
         self.record.errors.push(issue.clone());
-        self.pending_attempt_reason = Some(issue);
+        self.pending_attempt_reasons
+            .insert(attempt_reason_key(step).to_owned(), issue);
         self.persist()
     }
 
@@ -1275,7 +1364,10 @@ impl RunStore {
         code: &str,
         message: &str,
     ) -> Result<(), RunStoreError> {
-        self.pending_attempt_reason = Some(self.issue(Some(step), code, message));
+        self.pending_attempt_reasons.insert(
+            attempt_reason_key(step).to_owned(),
+            self.issue(Some(step), code, message),
+        );
         self.persist()
     }
 
@@ -1287,7 +1379,8 @@ impl RunStore {
     ) -> Result<(), RunStoreError> {
         let issue = self.issue(Some(step), code, message);
         self.record.warnings.push(issue.clone());
-        self.pending_attempt_reason = Some(issue);
+        self.pending_attempt_reasons
+            .insert(attempt_reason_key(step).to_owned(), issue);
         self.persist()
     }
 
@@ -2312,7 +2405,7 @@ impl RunStore {
     }
 
     fn cleanup_infobases_unchecked(&mut self) -> Result<CleanupOutcome, RunStoreError> {
-        if self.record.server_barrier.is_some() {
+        if self.record.server_barrier.is_some() || !self.record.server_group_barriers.is_empty() {
             return Err(RunStoreError::InvalidServerBarrier);
         }
         let mut entries = Vec::new();
@@ -2857,7 +2950,7 @@ impl RunStore {
                 dir,
                 record,
                 redactions: RedactionSet::default(),
-                pending_attempt_reason: None,
+                pending_attempt_reasons: BTreeMap::new(),
                 _lease: lease,
                 managed: None,
                 #[cfg(test)]
@@ -3571,6 +3664,8 @@ struct RunRecord {
     reservation: Option<PersistedReservation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     server_barrier: Option<ServerBarrierIntent>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    server_group_barriers: BTreeMap<String, ServerBarrierIntent>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -3630,6 +3725,14 @@ struct NotificationPlan {
 struct NotificationPlanNode {
     id: StepId,
     ordinal: crate::domain::StepOrdinal,
+}
+
+fn attempt_reason_key(step: &str) -> &str {
+    match step.split('/').next().unwrap_or(step) {
+        "va" => "v8.test.va",
+        "yaxunit" => "v8.test.yaxunit",
+        identity => identity,
+    }
 }
 
 fn default_attempt_reason(outcome: &str) -> Option<(&'static str, &'static str)> {
@@ -4226,7 +4329,8 @@ fn managed_clean_record_is_eligible(
     ) {
         return Ok(record.started_unix_ms > 0
             && record.started_unix_ms < completed_before_unix_ms
-            && record.server_barrier.is_none());
+            && record.server_barrier.is_none()
+            && record.server_group_barriers.is_empty());
     }
     clean_record_is_eligible(run, Some(completed_before_unix_ms))
 }
