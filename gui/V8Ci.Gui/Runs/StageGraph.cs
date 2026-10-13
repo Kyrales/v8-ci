@@ -4,6 +4,8 @@ namespace V8Ci.Gui.Runs;
 
 public sealed class StageNode(string id, string? parent, string name, string state, int attempt, long? durationMs, string dependencies = "") : INotifyPropertyChanged
 {
+    public string GroupDetails { get; private set; } = "";
+    internal void SetGroupDetails(string value) => GroupDetails = value;
     public string Id { get; private set; } = id;
     public string? Parent { get; private set; } = parent;
     public string Name { get; private set; } = name;
@@ -18,9 +20,9 @@ public sealed class StageNode(string id, string? parent, string name, string sta
     {
         if (SourceId != current.SourceId) throw new ArgumentException("Этап изменился.");
         if (Id == current.Id && Parent == current.Parent && Name == current.Name && State == current.State &&
-            Attempt == current.Attempt && DurationMs == current.DurationMs && Dependencies == current.Dependencies) return;
+            Attempt == current.Attempt && DurationMs == current.DurationMs && Dependencies == current.Dependencies && GroupDetails == current.GroupDetails) return;
         Id = current.Id; Parent = current.Parent; Name = current.Name; State = current.State;
-        Attempt = current.Attempt; DurationMs = current.DurationMs; Dependencies = current.Dependencies;
+        Attempt = current.Attempt; DurationMs = current.DurationMs; Dependencies = current.Dependencies; GroupDetails = current.GroupDetails;
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(null));
     }
     public string GroupHeading => Parent == "tests" ? "Параллельная тестовая группа" : "";
@@ -29,7 +31,7 @@ public sealed class StageNode(string id, string? parent, string name, string sta
         "infra-failed" => "Ошибка инфраструктуры", "cancelled" => "Отменён", "skipped" => "Пропущен", _ => "Ожидает" };
     public string Symbol => State switch { "running" => "▶", "succeeded" => "✓", "test-failed" or "infra-failed" => "!", "cancelled" => "■", _ => "○" };
     public string TimingText => DurationMs is { } duration ? $"{duration / 3600000:00}:{duration / 60000 % 60:00}:{duration / 1000 % 60:00}" : "—";
-    public string DetailsText => Id + (Dependencies.Length == 0 ? "" : "\nЗависимости: " + Dependencies);
+    public string DetailsText => Id + (GroupDetails.Length == 0 ? "" : "\n" + GroupDetails) + (Dependencies.Length == 0 ? "" : "\nЗависимости: " + Dependencies);
     public string AttemptText => Attempt <= 1 ? "" : $"Попытка {Attempt}";
 }
 
@@ -41,8 +43,12 @@ public static class StageGraph
             var observed = observation.Stages.FirstOrDefault(state => state.Id == stage.Id);
             var attempt = observed?.Attempts.LastOrDefault();
             if (observed?.State == "running" && attempt?.Outcome != "running") attempt = null;
-            return new StageNode(stage.Id, parallelCapability && stage.Id.StartsWith("v8.test.", StringComparison.Ordinal) ? "tests" : null, stage.Name,
+            var grouped = !stage.IsVaBarrier && (stage.VaGroupIndex is not null && observation.VaGroupsParallel || parallelCapability && stage.Id.StartsWith("v8.test.", StringComparison.Ordinal));
+            var node = new StageNode(stage.Id, grouped ? "tests" : null, stage.Name,
                 observed?.State is { } value ? value is "pending" ? "waiting" : value : "waiting",
                 attempt?.Number ?? 0, attempt?.DurationMs, stage.Dependencies);
+            var execution = observed?.Executions.LastOrDefault();
+            node.SetGroupDetails(stage.GroupDetails + (execution?.Container is { } container ? " · Контейнер: " + container : ""));
+            return node;
         }).ToArray();
 }

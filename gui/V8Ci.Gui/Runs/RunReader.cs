@@ -9,12 +9,15 @@ public sealed record StageAttempt(int Number, string Outcome, long DurationMs);
 public sealed record TestCounters(long Total, long Passed, long Failed, long Skipped, long Errors);
 public sealed record ObservedStageLog(string StepId, string RelativePath, string Lifecycle);
 public sealed record ObservedArtifact(string Name, string RelativePath, long Size, string Sha256);
-public sealed record ObservedStage(string Id, string State, IReadOnlyList<StageAttempt> Attempts, TestCounters? Counters);
+public sealed record VaGroupExecution(int Attempt, string Database, string? Container, bool EmptySelection);
+public sealed record ObservedStage(string Id, string State, IReadOnlyList<StageAttempt> Attempts, TestCounters? Counters)
+{ public IReadOnlyList<VaGroupExecution> Executions { get; init; } = []; }
 public sealed record ObservedIssue(string? Step, string Code, string Message, bool Warning);
 public sealed record ObservedCleanup(int Removed, int Remaining, bool Retained);
 public sealed record RunObservation(string RunId, string Root, string State, bool IsStale,
     IReadOnlyList<ObservedStage> Stages, IReadOnlyList<PlannedStage> Plan)
 {
+    public bool VaGroupsParallel { get; init; }
     public int? InvocationExit { get; init; }
     public DateTimeOffset UpdatedAt { get; init; } = DateTimeOffset.UtcNow;
     public IReadOnlyList<ObservedStageLog> StageLogs { get; init; } = [];
@@ -81,7 +84,22 @@ public sealed class RunReader
                         counters = new(Count("total"), Count("passed"), Count("failed"), Count("skipped"), Count("errors"));
                         if (counters.Passed + counters.Failed + counters.Skipped + counters.Errors > counters.Total) throw new JsonException();
                     }
-                    stages.Add(new(entry.Name, state, attempts.AsReadOnly(), counters));
+                    var executions = new List<VaGroupExecution>();
+                    if (run.TryGetProperty("va_group_executions", out var groupExecutions) && groupExecutions.TryGetProperty(entry.Name, out var executionValues))
+                    {
+                        if (executionValues.ValueKind != JsonValueKind.Array || executionValues.GetArrayLength() > 4096) throw new JsonException();
+                        foreach (var execution in executionValues.EnumerateArray())
+                        {
+                            var number = execution.GetProperty("attempt").GetInt32();
+                            var database = execution.GetProperty("database").GetString();
+                            var container = execution.GetProperty("container").ValueKind == JsonValueKind.Null ? null : execution.GetProperty("container").GetString();
+                            var empty = execution.GetProperty("empty_selection").GetBoolean();
+                            if (number <= 0 || executions.Count > 0 && number <= executions[^1].Attempt || string.IsNullOrWhiteSpace(database) || database.Length > 4096 || database.Any(char.IsControl) || container?.Length > 256 || container?.Any(char.IsControl) == true || container is not null && string.IsNullOrWhiteSpace(container)) throw new JsonException();
+                            executions.Add(new(number, database, container, empty));
+                        }
+                    }
+                    if (executions.Count > 0 && executions[^1].EmptySelection && counters is not null && counters.Total > 0) throw new JsonException();
+                    stages.Add(new(entry.Name, state, attempts.AsReadOnly(), counters) {Executions = executions.AsReadOnly()});
                 }
                 var preflightFailure = phase == "terminal" && stages.Count == 0 &&
                     run.TryGetProperty("plan_written", out var written) && written.ValueKind == JsonValueKind.False &&
@@ -144,7 +162,7 @@ public sealed class RunReader
                 var profile = run.TryGetProperty("profile", out var selected) && selected.ValueKind == JsonValueKind.String ? selected.GetString() : null;
                 if (profile?.Length > 256 || profile?.Any(char.IsControl) == true) profile = null;
                 var observation = new RunObservation(Path.GetFileName(root), root, phase, false, stages.AsReadOnly(), plan)
-                    { StageLogs = logs.AsReadOnly(), Artifacts = artifacts.AsReadOnly(), TerminalExit = terminal, Generation = generation, Issues = issues.AsReadOnly(), Cleanup = cleanup,
+                    { VaGroupsParallel = run.TryGetProperty("runner_identity", out var runner) && runner.ValueKind == JsonValueKind.Object && runner.TryGetProperty("image_id", out var image) && image.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(image.GetString()), StageLogs = logs.AsReadOnly(), Artifacts = artifacts.AsReadOnly(), TerminalExit = terminal, Generation = generation, Issues = issues.AsReadOnly(), Cleanup = cleanup,
                         StartedAt = started, DurationMs = runDuration, Profile = profile };
                 if (lastGood.Count >= 64 && !lastGood.ContainsKey(root)) lastGood.Remove(lastGood.Keys.First());
                 lastGood[root] = observation;

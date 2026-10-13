@@ -4,13 +4,18 @@ public static class ResultSummary
 {
     public static string TestResults(RunObservation run)
     {
-        var results = run.Stages.Where(stage => stage.Id.StartsWith("v8.test.", StringComparison.Ordinal) || stage.Counters is not null)
+        var results = run.Stages.Where(stage => stage.Id != "v8.test.va.barrier").Where(stage => stage.Id.StartsWith("v8.test.", StringComparison.Ordinal) || stage.Counters is not null)
             .Select(stage =>
             {
-                var name = run.Plan.FirstOrDefault(item => item.Id == stage.Id)?.Name ?? stage.Id;
+                var planned = run.Plan.FirstOrDefault(item => item.Id == stage.Id);
+                var name = planned?.Name ?? stage.Id;
                 var status = new StageNode(stage.Id, null, name, stage.State, 0, null).StatusText;
                 var counts = stage.Counters is null ? "результатов пока нет" : TestCounts(run with { Stages = [stage] });
-                return $"{name} · {status}: {counts}";
+                var execution = stage.Executions.LastOrDefault();
+                if (execution?.EmptySelection == true) counts = "Отбор пуст: 0 сценариев";
+                var details = planned?.GroupDetails;
+                if (execution?.Container is { } container) details += " · Контейнер: " + container;
+                return $"{name} · {status}: {counts}" + (string.IsNullOrEmpty(details) ? "" : " · " + details);
             }).ToArray();
         return results.Length == 0 ? "Нет данных" : string.Join("\n", results);
     }

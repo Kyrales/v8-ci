@@ -18,7 +18,7 @@ public sealed partial class RunViewModel
         {
             try
             {
-                if (IsContinuing) return ReadContinuationPlan().Select(stage => stage.Id).ToArray();
+                if (IsContinuing) return ReadContinuationPlan().Select(stage => stage.VaGroupIndex is not null || stage.IsVaBarrier ? "v8.test.va" : stage.Id).Distinct(StringComparer.Ordinal).ToArray();
                 return new ConfigurationForm(documents, documents.ConfigurationPath, "orchestrator").ReadValue(["pipelines", SelectedPipeline ?? ""]) is JsonArray stages
                     ? stages.Select(stage => stage is JsonObject item ? item["step"]?.GetValue<string>() : stage?.GetValue<string>())
                         .OfType<string>().Where(PipelineEditor.BuiltInSteps.Contains).Distinct().ToArray() : [];

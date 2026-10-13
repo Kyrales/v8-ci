@@ -31,13 +31,22 @@ public sealed class RunViewModelTests
         });
     }
 
-    [Fact]
-    public async Task ContinuationStageChoicesUsePackagePlanAndRejectTampering()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ContinuationStageChoicesUsePackagePlanAndRejectTampering(bool groups)
     {
         await WithRun(async (model, _, root) =>
         {
             var handoff = Path.Combine(root, "handoff"); Directory.CreateDirectory(handoff);
             var plan = """{"nodes":[{"id":"v8.test.va","ordinal":0,"step":{"type":"built-in","kind":"v8.test.va"},"dependencies":[]}]}""";
+            if (groups) plan = """
+                {"nodes":[
+                  {"id":"v8.test.va.1","ordinal":1,"step":{"type":"built-in","kind":"v8.test.va"},"va_group":{"index":0,"selection":{"tag":["sales"],"untag":[]},"database":null},"dependencies":[]},
+                  {"id":"v8.test.va.2","ordinal":2,"step":{"type":"built-in","kind":"v8.test.va"},"va_group":{"index":1,"selection":{"tag":[],"untag":["sales"]},"database":null},"dependencies":[]},
+                  {"id":"v8.test.va.barrier","ordinal":3,"step":{"type":"va-barrier"},"dependencies":[]}
+                ]}
+                """;
             var bytes = System.Text.Encoding.UTF8.GetBytes(plan);
             await File.WriteAllBytesAsync(Path.Combine(handoff, "plan.json"), bytes);
             await File.WriteAllTextAsync(Path.Combine(handoff, "handoff.json"), System.Text.Json.JsonSerializer.Serialize(new { version = 1, artifacts = new[] { new { path = "plan.json", size = bytes.Length, sha256 = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)).ToLowerInvariant() } } }));
@@ -45,7 +54,8 @@ public sealed class RunViewModelTests
             Assert.Equal(new[] { "v8.test.va" }, model.ThroughChoices);
             model.SelectedPipeline = "unit"; Assert.Equal(new[] { "v8.test.va" }, model.ThroughChoices);
             model.CiProvider = "gitflic"; model.Through = "v8.test.va";
-            Assert.True(await model.ShowPlanAsync(CancellationToken.None)); Assert.Equal("v8.test.va", Assert.Single(model.Plan).Id);
+            Assert.True(await model.ShowPlanAsync(CancellationToken.None));
+            Assert.Equal(groups ? new[] { "v8.test.va.1", "v8.test.va.2", "v8.test.va.barrier" } : new[] { "v8.test.va" }, model.Plan.Select(stage => stage.Id));
             await File.AppendAllTextAsync(Path.Combine(handoff, "plan.json"), " ");
             Assert.Empty(model.ThroughChoices);
         });
