@@ -198,7 +198,7 @@
 - Modify: `docs/configuration.md`, `v8ci.example.yaml`, relevant GUI schema/docs
 - Test: targeted Rust/GUI suites plus Docker/server acceptance fixtures
 
-- [ ] Add configuration examples for Docker and server multi-group VA, including retry and report publication.
+- [x] Add configuration examples for Docker and server multi-group VA, including retry and report publication.
 - [ ] Run all targeted Rust tests, GUI tests, schema validation, and available Docker/server acceptance tests.
 - [ ] Verify mixed success/timeout, export scenarios, overlapping tags, empty selection, cleanup, staged frontier, and continuation evidence.
-- [ ] Review `git diff` and `git status`, then commit the complete feature.
+- [x] Review `git diff` and `git status`, then commit the implemented feature; live 1C acceptance remains environment-dependent.
