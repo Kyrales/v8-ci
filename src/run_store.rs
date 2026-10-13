@@ -2409,6 +2409,65 @@ impl RunStore {
         Ok(())
     }
 
+    /// Checks durable evidence before allowing VA report collection.
+    pub fn va_resources_quiescent(&self) -> bool {
+        self.record.server_barrier.is_none()
+            && self.record.server_group_barriers.is_empty()
+            && !self.record.attempt_history.iter().any(|(id, attempts)| {
+                id.starts_with("v8.test.va.")
+                    && attempts.iter().any(|attempt| {
+                        attempt.reason.as_ref().is_some_and(|reason| {
+                            matches!(
+                                reason.code.as_str(),
+                                "test.cleanup-uncertain" | "runner.cleanup-uncertain"
+                            )
+                        })
+                    })
+            })
+    }
+
+    /// Removes only registered private infobases for one VA group after its
+    /// processes have stopped; sibling workers and prepared artifacts stay owned.
+    pub fn cleanup_va_group_infobases(&mut self, group: &str) -> Result<(), RunStoreError> {
+        self.ensure_running("cleanup VA group infobases")?;
+        if !group.strip_prefix("v8.test.va.").is_some_and(|ordinal| {
+            !ordinal.is_empty() && ordinal.bytes().all(|b| b.is_ascii_digit())
+        }) || self.record.server_barrier.is_some()
+            || self.record.server_group_barriers.contains_key(group)
+        {
+            return Err(RunStoreError::InvalidServerBarrier);
+        }
+        let prefix = Path::new("steps").join(group);
+        let payloads = self
+            .record
+            .database_payloads
+            .iter()
+            .filter(|payload| {
+                payload.kind == DatabasePayloadKind::StepInfobase
+                    && payload.relative.starts_with(&prefix)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        for payload in payloads {
+            match self.remove_payload(&payload) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(io_error(
+                        "cleanup VA group infobase",
+                        self.root.join(&payload.relative),
+                        error,
+                    ));
+                }
+            }
+            self.record
+                .database_payloads
+                .retain(|registered| registered != &payload);
+            self.persist()?;
+        }
+        Ok(())
+    }
+
     pub fn cleanup_infobases(&mut self) -> Result<CleanupOutcome, RunStoreError> {
         self.ensure_running("cleanup infobases")?;
         self.cleanup_infobases_unchecked()

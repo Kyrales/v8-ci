@@ -69,6 +69,7 @@ pub struct RunnerClient<'executor, 'context, 'store> {
     redactions: RedactionSet,
     timeout: Duration,
     test_summary: Option<TestSummary>,
+    resources_quiescent: bool,
     log: Option<crate::process::ProcessLogContext>,
 }
 
@@ -92,12 +93,17 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
             redactions,
             timeout: Duration::from_secs(300),
             test_summary: None,
+            resources_quiescent: true,
             log: None,
         }
     }
 
     pub(crate) const fn test_summary(&self) -> Option<TestSummary> {
         self.test_summary
+    }
+
+    pub(crate) fn resources_quiescent(&self) -> bool {
+        self.resources_quiescent
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
@@ -386,6 +392,15 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
                 handled
             }
             Err(error) => {
+                if matches!(
+                    &error,
+                    ExecutorError::CleanupAfterFailure { .. }
+                        | ExecutorError::CleanupUncertain { .. }
+                        | ExecutorError::ContainerStillPresent { .. }
+                        | ExecutorError::ContainerOwnershipMismatch { .. }
+                ) {
+                    self.resources_quiescent = false;
+                }
                 self.publish(&diagnostic_step, "v8-runner.json", b"")?;
                 self.publish(&diagnostic_step, "stdout.log", b"")?;
                 self.publish(&diagnostic_step, "stderr.log", b"")?;
@@ -402,7 +417,15 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
                     Some(&message),
                 )?;
                 self.store.with(|store| {
-                    store.record_attempt_error(&diagnostic_step, "runner.process", &message)
+                    store.record_attempt_error(
+                        &diagnostic_step,
+                        if self.resources_quiescent {
+                            "runner.process"
+                        } else {
+                            "runner.cleanup-uncertain"
+                        },
+                        &message,
+                    )
                 })?;
                 Ok(outcome)
             }

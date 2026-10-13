@@ -224,7 +224,7 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
                 format!("failed to create JUnit staging directory: {error}"),
             );
         }
-        let (runner_outcome, summary) = {
+        let (runner_outcome, summary, resources_quiescent) = {
             let mut runner = RunnerClient::with_store_access(
                 self.executor,
                 store.reborrow(),
@@ -251,7 +251,7 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
                         .await
                 }
             };
-            (outcome, runner.test_summary())
+            (outcome, runner.test_summary(), runner.resources_quiescent())
         };
         let confirmed_va_failure = request.step == TestStep::Vanessa
             && matches!(&runner_outcome, Ok(CommandOutcome::InfraFailed))
@@ -355,6 +355,13 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
         let _ = fs::remove_dir_all(&junit_stage);
         if let Some(parent) = junit_stage.parent() {
             let _ = fs::remove_dir(parent);
+        }
+        if !resources_quiescent {
+            outcome = TestOutcome::InfraFailed;
+            failure = Some(FailureReason::new(
+                "test.cleanup-uncertain",
+                "test process/container cleanup was not confirmed",
+            ));
         }
         TestResult {
             outcome,

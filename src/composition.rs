@@ -24,14 +24,16 @@ use crate::process::{
     ProcessError, ProcessLogContext, ProcessSensitivity, ProcessStatus, resolve_executable,
 };
 use crate::run_store::{
-    ArtifactDestination, ArtifactMetadata, DatabasePayloadKind, ExternalPublicationIntent, RunStore,
+    ArtifactDestination, ArtifactMetadata, DatabasePayloadKind, ExternalPublicationIntent,
+    RunStore, RunStoreAccess, SharedRunStore,
 };
 use crate::runner::{
     AssignedCredentials, AssignedDbms, AssignedInfobase, CommandOutcome, EffectiveConfigBuilder,
     RunnerClient,
 };
 use crate::scheduler::{
-    FailureReason, StageExecutionContext, StepExecutionOutcome, StoreStepExecutor,
+    FailureReason, StageExecutionContext, StepExecutionOutcome, StoreStepExecutor, VaBlockStage,
+    VaWorkerFuture, join_va_workers,
 };
 use crate::steps::exec::ExecStep;
 use crate::steps::make_cf::{
@@ -297,11 +299,135 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         store: &mut RunStore,
         id: &str,
         step: TestStep,
+        selection: Option<crate::config::VaStepSelection>,
         timeout: Duration,
         log: ProcessLogContext,
         cancellation: CancellationToken,
     ) -> StepExecutionOutcome {
-        if let Err(error) = store.verify_reservation() {
+        self.test_access(
+            &mut RunStoreAccess::new(store),
+            id,
+            step,
+            selection,
+            timeout,
+            log,
+            cancellation,
+        )
+        .await
+    }
+
+    async fn run_va_group(
+        &mut self,
+        store: &mut RunStoreAccess<'_>,
+        node: &PlanNode,
+        log: ProcessLogContext,
+        cancellation: CancellationToken,
+    ) -> StepExecutionOutcome {
+        let id = node.id().clone();
+        let timeout = match node.payload() {
+            StepPayload::BuiltIn { timeout, .. } => timeout.unwrap_or(Duration::from_secs(300)),
+            _ => Duration::from_secs(300),
+        };
+        let retries = match node.payload() {
+            StepPayload::BuiltIn { retry, .. } => *retry,
+            _ => 0,
+        };
+        let mut attempt = 1;
+        let outcome = loop {
+            let started = std::time::Instant::now();
+            let attempt_cancellation = cancellation.child_token();
+            let outcome = {
+                let execution = self.test_access(
+                    store,
+                    id.as_str(),
+                    TestStep::Vanessa,
+                    node.va_group().and_then(|group| group.selection.clone()),
+                    timeout,
+                    log.clone(),
+                    attempt_cancellation.clone(),
+                );
+                tokio::pin!(execution);
+                tokio::select! {
+                    outcome = &mut execution => outcome,
+                    _ = tokio::time::sleep(timeout) => {
+                        attempt_cancellation.cancel();
+                        // Keep ownership until process and restore cleanup finish.
+                        let drained = execution.await;
+                        if matches!(&drained, StepExecutionOutcome::InfraFailedWithReason { reason } if reason.code == "test.cleanup-uncertain") { drained }
+                        else if cancellation.is_cancelled() { StepExecutionOutcome::Cancelled }
+                        else { StepExecutionOutcome::infra("va.timeout", "VA group exceeded its execution timeout") }
+                    }
+                }
+            };
+            let name = match &outcome {
+                StepExecutionOutcome::Succeeded => "succeeded",
+                StepExecutionOutcome::TestFailed => "test-failed",
+                StepExecutionOutcome::Cancelled => "cancelled",
+                StepExecutionOutcome::Skipped { .. } => "skipped",
+                _ => "infra-failed",
+            };
+            let recorded = store.with(|store| {
+                if let StepExecutionOutcome::InfraFailedWithReason { reason } = &outcome {
+                    store.record_attempt_reason(id.as_str(), &reason.code, &reason.message)?;
+                }
+                store.record_attempt(&id, attempt, name, started.elapsed().as_millis())
+            });
+            if let Err(error) = recorded {
+                break StepExecutionOutcome::infra("va.attempt-record", error.to_string());
+            }
+            let retryable = matches!(
+                outcome,
+                StepExecutionOutcome::TestFailed
+                    | StepExecutionOutcome::InfraFailed
+                    | StepExecutionOutcome::InfraFailedWithReason { .. }
+            );
+            if !retryable || attempt > u32::from(retries) || cancellation.is_cancelled() {
+                break outcome;
+            }
+            if matches!(&outcome, StepExecutionOutcome::InfraFailedWithReason { reason } if reason.code == "test.cleanup-uncertain")
+            {
+                break StepExecutionOutcome::infra(
+                    "retry.quiescence",
+                    "VA process/container cleanup was not confirmed",
+                );
+            }
+            if store.with(|store| store.group_server_barriers().contains_key(id.as_str())) {
+                break StepExecutionOutcome::infra(
+                    "retry.quiescence",
+                    "VA group has an uncleared server operation",
+                );
+            }
+            self.materialized.clear();
+            if let Err(error) = store.with(|store| store.cleanup_va_group_infobases(id.as_str())) {
+                break StepExecutionOutcome::infra("retry.quiescence", error.to_string());
+            }
+            if log
+                .stage
+                .message(
+                    "ПОВТОР",
+                    format!("{}: следующая попытка={}", id.as_str(), attempt + 1),
+                )
+                .await
+                .is_err()
+            {
+                break StepExecutionOutcome::infra("va.stage-log", "failed to log VA retry");
+            }
+            attempt += 1;
+        };
+        outcome
+    }
+
+    async fn test_access(
+        &mut self,
+        store: &mut RunStoreAccess<'_>,
+        id: &str,
+        step: TestStep,
+        selection: Option<crate::config::VaStepSelection>,
+        timeout: Duration,
+        log: ProcessLogContext,
+        cancellation: CancellationToken,
+    ) -> StepExecutionOutcome {
+        if let Err(error) = store.with(|store| store.verify_reservation()) {
             return StepExecutionOutcome::infra("test.reservation", error.to_string());
         }
         let Some(prepared) = self.prepared.as_ref() else {
@@ -310,10 +436,14 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                 "prepared infobase is unavailable",
             );
         };
-        let safe_id = match (&self.config.infobase, step) {
-            (InfobaseConfig::Server(_), TestStep::Yaxunit) => "yaxunit".to_owned(),
-            (InfobaseConfig::Server(_), TestStep::Vanessa) => "va".to_owned(),
-            (InfobaseConfig::File(_), _) => id.replace('.', "-"),
+        let safe_id = if id.starts_with("v8.test.va.") {
+            id.to_owned()
+        } else {
+            match (&self.config.infobase, step) {
+                (InfobaseConfig::Server(_), TestStep::Yaxunit) => "yaxunit".to_owned(),
+                (InfobaseConfig::Server(_), TestStep::Vanessa) => "va".to_owned(),
+                (InfobaseConfig::File(_), _) => id.replace('.', "-"),
+            }
         };
         let attempt = self.attempts.entry(safe_id.clone()).or_default();
         *attempt += 1;
@@ -324,10 +454,10 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         )
         .with_timeout(timeout)
         .with_log(log.clone())
-        .execute(
+        .execute_with_store_access(
             store,
             TestRequest {
-                selection: None,
+                selection,
                 id: &safe_id,
                 attempt: *attempt,
                 step,
@@ -367,16 +497,18 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             }
         }
         if let Some(summary) = result.summary
-            && let Err(error) = store.record_test_statistics(
-                id,
-                crate::run_store::TestStatistics {
-                    total: summary.total,
-                    passed: summary.passed,
-                    failed: summary.failed,
-                    skipped: summary.skipped,
-                    errors: summary.errors,
-                },
-            )
+            && let Err(error) = store.with(|store| {
+                store.record_test_statistics(
+                    id,
+                    crate::run_store::TestStatistics {
+                        total: summary.total,
+                        passed: summary.passed,
+                        failed: summary.failed,
+                        skipped: summary.skipped,
+                        errors: summary.errors,
+                    },
+                )
+            })
         {
             return infra(&self.config.redactions, "test.statistics", error);
         }
@@ -1038,6 +1170,28 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
     }
 }
 
+fn is_va_group_id(id: &str) -> bool {
+    id.strip_prefix("v8.test.va.")
+        .is_some_and(|ordinal| !ordinal.is_empty() && ordinal.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn safe_va_collection(
+    store: &RunStore,
+    states: &BTreeMap<StepId, crate::domain::StepState>,
+) -> bool {
+    store.va_resources_quiescent() && safe_va_states(states)
+}
+
+fn safe_va_states(states: &BTreeMap<StepId, crate::domain::StepState>) -> bool {
+    states.iter().all(|(id, state)| match state {
+        crate::domain::StepState::Cancelled { .. } => false,
+        crate::domain::StepState::InfraFailed => {
+            is_va_group_id(id.as_str()) || id.as_str() == "v8.test.va.barrier"
+        }
+        _ => true,
+    })
+}
+
 fn server_cf_staging_path(store: &RunStore) -> PathBuf {
     store
         .server_barrier()
@@ -1115,10 +1269,18 @@ impl StoreStepExecutor for PipelineStepExecutor<'_, '_, '_> {
         if cancellation.is_cancelled() {
             return StepExecutionOutcome::Cancelled;
         }
-        if !crate::domain::continuation_allows(
-            node.id().as_str(),
-            store.state_snapshot().into_values(),
-        ) {
+        let states = store.state_snapshot();
+        let diagnostic_va_collection = matches!(
+            node.payload(),
+            StepPayload::VaBarrier
+                | StepPayload::BuiltIn {
+                    kind: StepKind::ReportPublish,
+                    ..
+                }
+        ) && safe_va_collection(store, &states);
+        if !diagnostic_va_collection
+            && !crate::domain::continuation_allows(node.id().as_str(), states.into_values())
+        {
             return StepExecutionOutcome::Skipped {
                 cause: crate::domain::StateReason::new(
                     crate::domain::ReasonCode::Policy,
@@ -1135,7 +1297,25 @@ impl StoreStepExecutor for PipelineStepExecutor<'_, '_, '_> {
         };
         *self.operation_log.lock().expect("stage log lock") = Some(process_log.clone());
         let outcome = match node.payload() {
-            StepPayload::VaBarrier => StepExecutionOutcome::Succeeded,
+            StepPayload::VaBarrier => {
+                let states = store.state_snapshot();
+                if states.iter().any(|(id, state)| {
+                    is_va_group_id(id.as_str())
+                        && matches!(state, crate::domain::StepState::InfraFailed)
+                }) {
+                    StepExecutionOutcome::infra(
+                        "va.block",
+                        "one or more VA groups failed with an infrastructure error",
+                    )
+                } else if states.iter().any(|(id, state)| {
+                    is_va_group_id(id.as_str())
+                        && matches!(state, crate::domain::StepState::TestFailed)
+                }) {
+                    StepExecutionOutcome::TestFailed
+                } else {
+                    StepExecutionOutcome::Succeeded
+                }
+            }
             StepPayload::Exec(spec) => {
                 let result = ExecStep::new(
                     self.executor,
@@ -1162,6 +1342,7 @@ impl StoreStepExecutor for PipelineStepExecutor<'_, '_, '_> {
                         store,
                         node.id().as_str(),
                         TestStep::Yaxunit,
+                        None,
                         timeout.unwrap_or(Duration::from_secs(300)),
                         process_log.clone(),
                         cancellation,
@@ -1173,6 +1354,7 @@ impl StoreStepExecutor for PipelineStepExecutor<'_, '_, '_> {
                         store,
                         node.id().as_str(),
                         TestStep::Vanessa,
+                        node.va_group().and_then(|group| group.selection.clone()),
                         timeout.unwrap_or(Duration::from_secs(300)),
                         process_log.clone(),
                         cancellation,
@@ -1196,6 +1378,114 @@ impl StoreStepExecutor for PipelineStepExecutor<'_, '_, '_> {
         };
         *self.operation_log.lock().expect("stage log lock") = None;
         outcome
+    }
+
+    fn supports_va_block(&self) -> bool {
+        true
+    }
+
+    async fn execute_va_block(
+        &mut self,
+        store: &mut RunStore,
+        stages: Vec<VaBlockStage>,
+        cancellation: CancellationToken,
+    ) -> Vec<(StepId, StepExecutionOutcome)> {
+        if cancellation.is_cancelled() {
+            return stages
+                .into_iter()
+                .map(|stage| (stage.node.id().clone(), StepExecutionOutcome::Cancelled))
+                .collect();
+        }
+        if !safe_va_states(&store.state_snapshot()) {
+            return stages
+                .into_iter()
+                .map(|stage| {
+                    (
+                        stage.node.id().clone(),
+                        StepExecutionOutcome::Skipped {
+                            cause: crate::domain::StateReason::new(
+                                crate::domain::ReasonCode::Policy,
+                                "previous non-VA failure blocks database operations",
+                            ),
+                        },
+                    )
+                })
+                .collect();
+        }
+        let shared = SharedRunStore::new(store);
+        let completed = Mutex::new(Vec::new());
+        let run_id = shared
+            .access()
+            .root()
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        let mut workers: Vec<VaWorkerFuture<'_>> = Vec::new();
+        for stage in stages {
+            let mut config = self.config.clone();
+            if let InfobaseConfig::Server(server) = &mut config.infobase
+                && let Some(database) = stage
+                    .node
+                    .va_group()
+                    .and_then(|group| group.database.as_ref())
+            {
+                server.databases.va = database.clone();
+            }
+            let mut access = shared.access();
+            let prepared = self.prepared.clone();
+            let executor = self.executor;
+            let completed = &completed;
+            let cancellation = cancellation.child_token();
+            let run_id = run_id.clone();
+            workers.push(Box::pin(async move {
+                let id = stage.node.id().clone();
+                let mut worker = match PipelineStepExecutor::new(&config, executor, run_id) {
+                    Ok(worker) => worker,
+                    Err(error) => {
+                        return (
+                            id,
+                            StepExecutionOutcome::infra("va.worker-config", error.to_string()),
+                        );
+                    }
+                };
+                worker.prepared = prepared;
+                let log = ProcessLogContext {
+                    stage_id: id.as_str().to_owned(),
+                    process_id: id.as_str().to_owned(),
+                    command: id.as_str().to_owned(),
+                    stage: stage.context.log,
+                    redactions: config.redactions.clone(),
+                };
+                *worker.operation_log.lock().expect("worker log lock") = Some(log.clone());
+                let outcome = worker
+                    .run_va_group(&mut access, &stage.node, log, cancellation)
+                    .await;
+                completed.lock().expect("completed workers lock").push((
+                    worker.test_artifacts,
+                    worker.materialized,
+                    worker.attempts,
+                ));
+                (id, outcome)
+            }));
+        }
+        let outcomes = if matches!(self.config.executor, ExecutorConfig::Local(_)) {
+            let mut outcomes = Vec::with_capacity(workers.len());
+            for worker in workers {
+                outcomes.push(worker.await);
+            }
+            outcomes
+        } else {
+            join_va_workers(workers).await
+        };
+        for (artifacts, materialized, attempts) in
+            completed.into_inner().expect("completed workers lock")
+        {
+            self.test_artifacts.extend(artifacts);
+            self.materialized.extend(materialized);
+            self.attempts.extend(attempts);
+        }
+        outcomes
     }
 
     fn take_progress_message(&mut self) -> Option<String> {
@@ -2869,4 +3159,588 @@ pub(crate) enum CompositionError {
         #[source]
         source: ProcessError,
     },
+}
+
+#[cfg(test)]
+mod va_block_tests {
+    use super::*;
+    use crate::executor::{DockerExecutor, ExecutorLayout, LocalExecutor};
+    use crate::infobase::{FileInfobase, ResourceLease};
+    use crate::process::{CapturedOutput, ProcessOutput, ProcessPort, ProcessRequest};
+    use crate::scheduler::VaBlockStage;
+    use std::fs;
+
+    struct OverlappingRunner {
+        barrier: tokio::sync::Barrier,
+        invocations: Mutex<Vec<(String, String)>>,
+        mode: u8,
+        run_root: PathBuf,
+        containers: Mutex<BTreeMap<String, (String, String)>>,
+        container_counter: std::sync::atomic::AtomicUsize,
+        cleaned: std::sync::atomic::AtomicUsize,
+    }
+    #[async_trait]
+    impl ProcessPort for OverlappingRunner {
+        async fn run(
+            &self,
+            request: ProcessRequest,
+            cancellation: CancellationToken,
+        ) -> Result<ProcessOutput, ProcessError> {
+            let mut args = request
+                .args
+                .iter()
+                .map(|arg| arg.to_string_lossy().to_string())
+                .collect::<Vec<_>>();
+            if args.first().is_some_and(|arg| arg == "--config") {
+                args.drain(..2);
+            }
+            let control_output = match args.first().map(String::as_str) {
+                Some("image") => Some("sha256:test-worker-image".to_owned()),
+                Some("ps") => {
+                    let filter =
+                        args[args.iter().position(|arg| arg == "--filter").unwrap() + 1].as_str();
+                    Some(
+                        self.containers
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .filter(|(id, (name, _))| {
+                                filter == format!("id={id}") || filter == format!("name=^/{name}$")
+                            })
+                            .map(|(id, _)| id.clone())
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    )
+                }
+                Some("inspect") => {
+                    let id = args.last().unwrap();
+                    let containers = self.containers.lock().unwrap();
+                    Some(format!("{id}|overlap|{}", containers[id].1))
+                }
+                Some("rm") => {
+                    if self.mode != 8 {
+                        self.containers.lock().unwrap().remove(args.last().unwrap());
+                    }
+                    Some(String::new())
+                }
+                _ => None,
+            };
+            if self.mode == 8 && args.first().is_some_and(|arg| arg == "rm") {
+                return Ok(ProcessOutput {
+                    status: ProcessStatus::Exited(1),
+                    stdout: CapturedOutput::default(),
+                    stderr: CapturedOutput::default(),
+                    duration: Duration::from_millis(1),
+                });
+            }
+            if let Some(text) = control_output {
+                return Ok(ProcessOutput {
+                    status: ProcessStatus::Exited(0),
+                    stdout: CapturedOutput {
+                        text,
+                        truncated: false,
+                    },
+                    stderr: CapturedOutput::default(),
+                    duration: Duration::from_millis(1),
+                });
+            }
+            let stdout = if request.args.iter().any(|arg| arg == "version") {
+                include_str!("../tests/fixtures/runner/version-ok.json")
+            } else {
+                let position = request
+                    .args
+                    .iter()
+                    .rposition(|arg| arg == "--config")
+                    .expect("effective config argument");
+                let mapped_config = request.args[position + 1].to_string_lossy();
+                let config_path = if let Some(relative) = mapped_config.strip_prefix("/v8-ci-run") {
+                    self.run_root.join(relative.trim_start_matches(['/', '\\']))
+                } else {
+                    PathBuf::from(&request.args[position + 1])
+                };
+                let container_id = if args.first().is_some_and(|arg| arg == "run") {
+                    let name =
+                        args[args.iter().position(|arg| arg == "--name").unwrap() + 1].clone();
+                    let step = args
+                        .iter()
+                        .find_map(|arg| arg.strip_prefix("v8-ci.step="))
+                        .unwrap()
+                        .to_owned();
+                    let id = format!(
+                        "{:064x}",
+                        self.container_counter
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                            + 1
+                    );
+                    let mut containers = self.containers.lock().unwrap();
+                    assert!(
+                        !containers.values().any(|(existing, _)| existing == &name),
+                        "duplicate container name"
+                    );
+                    containers.insert(id.clone(), (name, step));
+                    Some(id)
+                } else {
+                    None
+                };
+                let config: serde_yaml::Value = serde_yaml::from_slice(
+                    &fs::read(config_path.parent().unwrap().join("v8project.local.yaml"))
+                        .unwrap_or_else(|error| {
+                            panic!("mapped={mapped_config}; host={config_path:?}; {error}")
+                        }),
+                )
+                .unwrap();
+                self.invocations.lock().unwrap().push((
+                    config_path.to_string_lossy().to_string(),
+                    config["infobases"]["origin"]["connection"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned(),
+                ));
+                let private = config_path.parent().unwrap();
+                let output = private.join("build/out/allure/bdd");
+                fs::create_dir_all(&output).unwrap();
+                fs::write(output.join("shared-result.json"), b"{}").unwrap();
+                let initial = config_path.to_string_lossy().contains("attempt-1");
+                if initial && self.mode != 7 {
+                    tokio::time::timeout(Duration::from_secs(3), self.barrier.wait())
+                        .await
+                        .expect("production workers must overlap");
+                }
+                let first = config_path.to_string_lossy().contains("v8.test.va.1");
+                let effective: serde_yaml::Value =
+                    serde_yaml::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+                assert_eq!(
+                    effective["tests"]["va"]["profiles"]["default"]["filter_tags"][0].as_str(),
+                    Some(if first { "first" } else { "second" })
+                );
+                if self.mode == 2 && first
+                    || self.mode == 3
+                    || matches!(self.mode, 5 | 8) && first && initial
+                {
+                    cancellation.cancelled().await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    self.cleaned
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    return Err(ProcessError::Cancelled);
+                }
+                if let Some(id) = container_id {
+                    self.containers.lock().unwrap().remove(&id);
+                }
+                if self.mode == 1 && first || matches!(self.mode, 4 | 6) && first && initial {
+                    "invalid runner envelope"
+                } else {
+                    include_str!("../tests/fixtures/runner/test-ok.json")
+                }
+            };
+            Ok(ProcessOutput {
+                status: ProcessStatus::Exited(0),
+                stdout: CapturedOutput {
+                    text: stdout.to_owned(),
+                    truncated: false,
+                },
+                stderr: CapturedOutput::default(),
+                duration: Duration::from_millis(1),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn production_va_workers_overlap_and_merge_isolated_artifacts() {
+        run_workers(0).await;
+    }
+    #[tokio::test]
+    async fn production_va_failure_keeps_sibling_results() {
+        run_workers(1).await;
+    }
+    #[tokio::test]
+    async fn production_va_timeout_waits_for_cleanup_and_keeps_sibling_results() {
+        run_workers(2).await;
+    }
+    #[tokio::test]
+    async fn production_va_global_cancellation_waits_for_each_worker_cleanup() {
+        run_workers(3).await;
+    }
+
+    #[tokio::test]
+    async fn production_va_retries_only_failed_group_on_fresh_database() {
+        run_workers(4).await;
+    }
+    #[tokio::test]
+    async fn production_va_timeout_retries_after_cleanup() {
+        run_workers(5).await;
+    }
+    #[tokio::test]
+    async fn production_va_retry_is_blocked_by_uncleared_group_barrier() {
+        run_workers(6).await;
+    }
+
+    #[tokio::test]
+    async fn production_va_local_groups_execute_in_pipeline_order() {
+        run_workers(7).await;
+    }
+
+    #[tokio::test]
+    async fn production_va_uncertain_container_cleanup_blocks_retry_only_for_its_group() {
+        run_workers(8).await;
+    }
+
+    #[tokio::test]
+    async fn production_va_block_does_not_start_after_unsafe_prepare_failure() {
+        run_workers(11).await;
+    }
+
+    async fn run_workers(mode: u8) {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+        let primary = project.join("v8project.yaml");
+        fs::write(&primary, "basePath: .\nworkPath: build\ninfobase: {connection: old}\ntests:\n  va:\n    params_path: VAParams.json\n").unwrap();
+        fs::write(project.join("VAParams.json"), "{}").unwrap();
+        let seed = project.join("seed.1CD");
+        fs::write(&seed, b"seed").unwrap();
+        let yaml = format!(
+            "version: 1\ninfobase: {{ type: file, seed: '{}' }}\npipelines:\n  ci:\n    - v8.prepare\n    - {{ step: v8.test.va, tag: first }}\n    - {{ step: v8.test.va, tag: second }}\n    - report.publish\n",
+            seed.display()
+        );
+        let mut config = crate::config::resolve_config(
+            serde_yaml::from_str(&yaml).unwrap(),
+            crate::config::Selection::default(),
+            &crate::config::HostPolicy::deny_all(),
+        )
+        .unwrap();
+        config.project = primary;
+        if mode != 7 {
+            config.executor = ExecutorConfig::Docker(crate::config::DockerExecutorConfig {
+                image: "worker-test-image".to_owned(),
+                env: BTreeMap::new(),
+                extra_hosts: BTreeMap::new(),
+                mounts: vec![],
+            });
+        }
+        if matches!(mode, 2 | 5 | 8) {
+            if let crate::config::StepSpec::BuiltIn { timeout, .. } =
+                &mut config.pipelines.get_mut("ci").unwrap().steps[1]
+            {
+                *timeout = Some(Duration::from_millis(150));
+            }
+        }
+        if matches!(mode, 4 | 5 | 6 | 8) {
+            if let crate::config::StepSpec::BuiltIn { retry, .. } =
+                &mut config.pipelines.get_mut("ci").unwrap().steps[1]
+            {
+                *retry = 1;
+            }
+        }
+        let plan = crate::planner::Planner::build(&config, "ci").unwrap();
+        let mut store = RunStore::create(temp.path(), config.redactions.clone()).unwrap();
+        store.write_plan(&plan).unwrap();
+        if mode == 11 {
+            let prepare = StepId::new("v8.prepare");
+            store
+                .transition(&prepare, crate::domain::StepState::Ready)
+                .unwrap();
+            store
+                .transition(&prepare, crate::domain::StepState::Running)
+                .unwrap();
+            store
+                .transition(&prepare, crate::domain::StepState::InfraFailed)
+                .unwrap();
+        }
+        if mode == 6 {
+            let marker = store.root().join("staging/cf/v8.test.va.1/barrier.cf");
+            store
+                .begin_group_server_barrier("v8.test.va.1", "Srvr=host;Ref=first", &marker)
+                .unwrap();
+        }
+        let prepared = store.root().join("prepared/1Cv8.1CD");
+        fs::create_dir_all(prepared.parent().unwrap()).unwrap();
+        store
+            .allocate_file_infobase(DatabasePayloadKind::PreparedOneCd, &prepared)
+            .unwrap();
+        fs::write(&prepared, b"prepared").unwrap();
+        let port = OverlappingRunner {
+            barrier: tokio::sync::Barrier::new(2),
+            invocations: Mutex::new(vec![]),
+            mode,
+            run_root: store.root().to_owned(),
+            containers: Mutex::new(BTreeMap::new()),
+            container_counter: std::sync::atomic::AtomicUsize::new(0),
+            cleaned: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let layout = ExecutorLayout {
+            project_root: project.clone(),
+            run_root: store.root().to_owned(),
+            run_id: "overlap".into(),
+            runner_executable: temp.path().join("runner.exe"),
+            docker_executable: temp.path().join("docker.exe"),
+        };
+        let mut policy = config.policy.clone();
+        policy.mount_roots.push(project);
+        let context = match &config.executor {
+            ExecutorConfig::Local(local) => ExecutorContext::Local(
+                LocalExecutor::prepare(
+                    local.clone(),
+                    policy,
+                    layout,
+                    &port,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap(),
+            ),
+            ExecutorConfig::Docker(docker) => ExecutorContext::Docker(
+                DockerExecutor::prepare(
+                    docker.clone(),
+                    policy,
+                    layout,
+                    &port,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap(),
+            ),
+        };
+        let mut executor = PipelineStepExecutor::new(&config, &context, "overlap".into()).unwrap();
+        executor.prepared = Some(PreparedInfobase::File(FileInfobase::new(
+            prepared,
+            ResourceLease::new(vec![]),
+        )));
+        let mut writers = vec![];
+        let mut stages = vec![];
+        for node in plan.nodes().iter().filter(|node| node.va_group().is_some()) {
+            let writer = crate::stage_log::StageLogWriter::open(
+                store.root().join(format!("{}.log", node.id().as_str())),
+                config.redactions.clone(),
+            )
+            .await
+            .unwrap();
+            stages.push(VaBlockStage {
+                node: node.clone(),
+                context: StageExecutionContext {
+                    attempt: 1,
+                    log: writer.handle(),
+                },
+            });
+            writers.push(writer);
+        }
+        let cancellation = CancellationToken::new();
+        if mode == 3 {
+            let token = cancellation.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                token.cancel();
+            });
+        }
+        let outcomes = executor
+            .execute_va_block(&mut store, stages, cancellation)
+            .await;
+        assert_eq!(outcomes.len(), 2);
+        if mode == 11 {
+            assert!(
+                outcomes
+                    .iter()
+                    .all(|(_, outcome)| matches!(outcome, StepExecutionOutcome::Skipped { .. }))
+            );
+            assert!(port.invocations.lock().unwrap().is_empty());
+            for writer in writers {
+                writer.finish("skipped").await.unwrap();
+            }
+            return;
+        }
+        assert_eq!(
+            port.containers.lock().unwrap().len(),
+            if mode == 8 { 1 } else { 0 }
+        );
+        let first = &outcomes
+            .iter()
+            .find(|(id, _)| id.as_str() == "v8.test.va.1")
+            .unwrap()
+            .1;
+        let second = &outcomes
+            .iter()
+            .find(|(id, _)| id.as_str() == "v8.test.va.2")
+            .unwrap()
+            .1;
+        if mode == 3 {
+            assert_eq!(*first, StepExecutionOutcome::Cancelled);
+            assert_eq!(*second, StepExecutionOutcome::Cancelled);
+            assert_eq!(port.cleaned.load(std::sync::atomic::Ordering::SeqCst), 2);
+        } else {
+            assert_eq!(*second, StepExecutionOutcome::Succeeded);
+            if matches!(mode, 0 | 4 | 5 | 7) {
+                assert_eq!(*first, StepExecutionOutcome::Succeeded);
+            } else {
+                assert!(
+                    matches!(
+                        first,
+                        StepExecutionOutcome::InfraFailed
+                            | StepExecutionOutcome::InfraFailedWithReason { .. }
+                    ),
+                    "{outcomes:?}"
+                );
+            }
+            if matches!(mode, 6 | 8) {
+                assert!(
+                    matches!(first, StepExecutionOutcome::InfraFailedWithReason { reason } if reason.code == "retry.quiescence")
+                );
+            }
+            if mode == 2 {
+                assert!(
+                    matches!(first, StepExecutionOutcome::InfraFailedWithReason { reason } if reason.code == "va.timeout")
+                );
+                assert_eq!(port.cleaned.load(std::sync::atomic::Ordering::SeqCst), 1);
+            }
+        }
+        let run: serde_json::Value =
+            serde_json::from_slice(&fs::read(store.root().join("run.json")).unwrap()).unwrap();
+        for id in ["v8.test.va.1", "v8.test.va.2"] {
+            assert_eq!(
+                run["attempt_history"][id].as_array().unwrap().len(),
+                if matches!(mode, 4 | 5) && id == "v8.test.va.1" {
+                    2
+                } else {
+                    1
+                }
+            );
+        }
+        assert_eq!(executor.materialized.len(), 2);
+        assert_eq!(
+            executor.test_artifacts.len(),
+            if matches!(mode, 4 | 5) { 3 } else { 2 }
+        );
+        for (id, outcome) in &outcomes {
+            store
+                .transition(id, crate::domain::StepState::Ready)
+                .unwrap();
+            store
+                .transition(id, crate::domain::StepState::Running)
+                .unwrap();
+            let state = match outcome {
+                StepExecutionOutcome::Succeeded => crate::domain::StepState::Succeeded,
+                StepExecutionOutcome::Cancelled => crate::domain::StepState::Cancelled {
+                    reason: crate::domain::StateReason::new(
+                        crate::domain::ReasonCode::Policy,
+                        "user cancelled",
+                    ),
+                },
+                StepExecutionOutcome::TestFailed => crate::domain::StepState::TestFailed,
+                _ => crate::domain::StepState::InfraFailed,
+            };
+            store.transition(id, state).unwrap();
+        }
+        let barrier = plan
+            .nodes()
+            .iter()
+            .find(|node| node.id().as_str() == "v8.test.va.barrier")
+            .unwrap();
+        let barrier_writer = crate::stage_log::StageLogWriter::open(
+            store.root().join("barrier-test.log"),
+            config.redactions.clone(),
+        )
+        .await
+        .unwrap();
+        let joined = executor
+            .execute(
+                &mut store,
+                barrier,
+                StageExecutionContext {
+                    attempt: 1,
+                    log: barrier_writer.handle(),
+                },
+                CancellationToken::new(),
+            )
+            .await;
+        let state = if matches!(mode, 3 | 6 | 8) {
+            assert!(matches!(joined, StepExecutionOutcome::Skipped { .. }));
+            crate::domain::StepState::Skipped {
+                reason: crate::domain::StateReason::new(
+                    crate::domain::ReasonCode::Policy,
+                    "unsafe VA block",
+                ),
+            }
+        } else if matches!(mode, 1 | 2) {
+            assert!(matches!(
+                joined,
+                StepExecutionOutcome::InfraFailedWithReason { .. }
+            ));
+            crate::domain::StepState::InfraFailed
+        } else {
+            assert_eq!(joined, StepExecutionOutcome::Succeeded);
+            crate::domain::StepState::Succeeded
+        };
+        store
+            .transition(barrier.id(), crate::domain::StepState::Ready)
+            .unwrap();
+        store
+            .transition(barrier.id(), crate::domain::StepState::Running)
+            .unwrap();
+        store.transition(barrier.id(), state).unwrap();
+        barrier_writer.finish("finished").await.unwrap();
+        let report = plan
+            .nodes()
+            .iter()
+            .find(|node| node.id().as_str() == "report.publish")
+            .unwrap();
+        let report_writer = crate::stage_log::StageLogWriter::open(
+            store.root().join("report-test.log"),
+            config.redactions.clone(),
+        )
+        .await
+        .unwrap();
+        let published = executor
+            .execute(
+                &mut store,
+                report,
+                StageExecutionContext {
+                    attempt: 1,
+                    log: report_writer.handle(),
+                },
+                CancellationToken::new(),
+            )
+            .await;
+        if matches!(mode, 3 | 6 | 8) {
+            assert!(matches!(published, StepExecutionOutcome::Skipped { .. }));
+        } else {
+            assert_eq!(
+                published,
+                StepExecutionOutcome::Succeeded,
+                "safe group failure must permit report publication"
+            );
+        }
+        report_writer.finish("finished").await.unwrap();
+        let invocations = port.invocations.lock().unwrap();
+        assert_eq!(invocations.len(), if matches!(mode, 4 | 5) { 3 } else { 2 });
+        if mode == 7 {
+            assert!(invocations[0].0.contains("v8.test.va.1"));
+            assert!(invocations[1].0.contains("v8.test.va.2"));
+        }
+        assert_ne!(invocations[0].0, invocations[1].0);
+        assert_ne!(invocations[0].1, invocations[1].1);
+        drop(invocations);
+        for writer in writers {
+            writer.finish("succeeded").await.unwrap();
+        }
+        if !matches!(mode, 6 | 8) {
+            assert_eq!(
+                executor.cleanup(&mut store).await,
+                StepExecutionOutcome::Succeeded
+            );
+            for path in [
+                "prepared/1Cv8.1CD",
+                "steps/v8.test.va.1/attempt-1/infobase",
+                "steps/v8.test.va.2/attempt-1/infobase",
+            ] {
+                assert!(
+                    !store.root().join(path).exists(),
+                    "database remains after pipeline cleanup: {path}"
+                );
+            }
+            assert!(
+                !store
+                    .root()
+                    .join("steps/v8.test.va.1/attempt-2/infobase")
+                    .exists()
+            );
+        }
+    }
 }
