@@ -70,6 +70,7 @@ pub struct RunnerClient<'executor, 'context, 'store> {
     timeout: Duration,
     test_summary: Option<TestSummary>,
     resources_quiescent: bool,
+    confirmed_empty_selection: bool,
     log: Option<crate::process::ProcessLogContext>,
 }
 
@@ -94,12 +95,17 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
             timeout: Duration::from_secs(300),
             test_summary: None,
             resources_quiescent: true,
+            confirmed_empty_selection: false,
             log: None,
         }
     }
 
     pub(crate) const fn test_summary(&self) -> Option<TestSummary> {
         self.test_summary
+    }
+
+    pub(crate) fn confirmed_empty_selection(&self) -> bool {
+        self.confirmed_empty_selection
     }
 
     pub(crate) fn resources_quiescent(&self) -> bool {
@@ -300,6 +306,24 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
                 cancellation,
             )
             .await;
+        if matches!(
+            &result,
+            Err(ExecutorError::CleanupAfterFailure { .. }
+                | ExecutorError::CleanupUncertain { .. }
+                | ExecutorError::ContainerStillPresent { .. }
+                | ExecutorError::ContainerOwnershipMismatch { .. }
+                | ExecutorError::Process(ProcessError::Shutdown { .. }))
+        ) {
+            self.resources_quiescent = false;
+            let _ = self.store.with(|store| {
+                store.mark_va_group_unsafe(
+                    &diagnostic_step
+                        .split("/attempt-")
+                        .next()
+                        .unwrap_or(&diagnostic_step),
+                )
+            });
+        }
 
         self.import_external_logs(&diagnostic_step, &cwd).await?;
 
@@ -331,8 +355,10 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
                                     CommandOutcome::Succeeded | CommandOutcome::TestFailed
                                 )
                             {
-                                self.test_summary =
+                                let (summary, empty) =
                                     compat::test_summary(command, output.stdout.text.as_bytes())?;
+                                self.test_summary = summary;
+                                self.confirmed_empty_selection = empty;
                             }
                             self.publish_result(
                                 &diagnostic_step,
@@ -402,6 +428,7 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
                         | ExecutorError::CleanupUncertain { .. }
                         | ExecutorError::ContainerStillPresent { .. }
                         | ExecutorError::ContainerOwnershipMismatch { .. }
+                        | ExecutorError::Process(ProcessError::Shutdown { .. })
                 ) {
                     self.resources_quiescent = false;
                 }

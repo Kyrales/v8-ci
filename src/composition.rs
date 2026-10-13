@@ -399,6 +399,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             }
             self.materialized.clear();
             if let Err(error) = store.with(|store| store.cleanup_va_group_infobases(id.as_str())) {
+                let _ = store.with(|store| store.mark_va_group_unsafe(id.as_str()));
                 break StepExecutionOutcome::infra("retry.quiescence", error.to_string());
             }
             if log
