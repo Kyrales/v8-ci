@@ -2672,10 +2672,9 @@ impl ServerOperations for RuntimeServerOperations<'_, '_> {
                 )
                 .await
                 .map(|_| ())
-                .map_err(|fallback| ServerOperationError::Failed {
-                    message: format!(
-                        "authenticated restore failed: {primary}; unauthenticated restore failed: {fallback}"
-                    ),
+                .map_err(|fallback| match fallback {
+                    uncertain @ ServerOperationError::Uncertain { .. } => uncertain,
+                    error => ServerOperationError::Failed { message: format!("authenticated restore failed: {primary}; unauthenticated restore failed: {error}") },
                 }),
             Err(error) => Err(error),
         }
