@@ -742,3 +742,45 @@ async fn staged_store_scheduler_runs_the_whole_va_block() {
     );
     assert!(summary.outcome(&StepId::new("exec.3")).is_none());
 }
+
+#[tokio::test]
+async fn legacy_va_with_retry_does_not_repeat_infrastructure_failure() {
+    let plan = plan(vec![
+        built_in(StepKind::Prepare),
+        built_in_with_retry(StepKind::Va, 2),
+    ]);
+    assert!(
+        plan.node(&StepId::new("v8.test.va"))
+            .unwrap()
+            .va_group()
+            .is_none()
+    );
+    let fake = FakeExecutor::scripted([
+        ("v8.test.va", StepExecutionOutcome::InfraFailed),
+        ("v8.test.va", StepExecutionOutcome::Succeeded),
+    ]);
+    let (summary, record) = run(&plan, &fake, 1, CancellationToken::new()).await;
+    assert_eq!(summary.exit_code(), AppExitCode::Infra);
+    assert_eq!(fake.starts(), ["v8.prepare", "v8.test.va"]);
+    assert_eq!(
+        record["attempt_history"]["v8.test.va"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let mut executor = BlockExecutor {
+        fake: FakeExecutor::scripted([
+            ("v8.test.va", StepExecutionOutcome::InfraFailed),
+            ("v8.test.va", StepExecutionOutcome::Succeeded),
+        ]),
+    };
+    let temp = tempdir().unwrap();
+    let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+    let summary = Scheduler::new(&mut store, CancellationToken::new())
+        .run_serial(&plan, &mut executor)
+        .await
+        .unwrap();
+    assert_eq!(summary.exit_code(), AppExitCode::Infra);
+    assert_eq!(executor.fake.starts(), ["v8.prepare", "v8.test.va"]);
+}

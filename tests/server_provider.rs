@@ -1060,3 +1060,69 @@ async fn shared_server_workers_restore_distinct_bases_and_isolate_failure() {
     assert!(references.contains(&"Srvr=host.example:1545;Ref=ci_va_first".to_string()));
     assert!(references.contains(&"Srvr=host.example:1545;Ref=ci_va_second".to_string()));
 }
+
+#[tokio::test]
+async fn waiting_for_one_server_database_lock_does_not_block_the_other_group() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("locks");
+    fs::create_dir_all(&root).unwrap();
+    let operations = Arc::new(FakeServer::default());
+    let mut blocked_config = config(&root);
+    blocked_config.assignments.va = "blocked_va".into();
+    blocked_config.locks.timeout = Duration::from_millis(800);
+    let held = lock::acquire(
+        &root,
+        &DatabaseLockKey::new(&blocked_config.cluster_endpoint, "blocked_va").unwrap(),
+        &LockOwner {
+            run_id: "other-run".into(),
+            host: "test-host".into(),
+        },
+        Duration::from_millis(100),
+    )
+    .unwrap();
+    let blocked = ServerProvider::new(blocked_config, operations.clone()).unwrap();
+    let mut free_config = config(&root);
+    free_config.assignments.va = "free_va".into();
+    let free = ServerProvider::new(free_config, operations).unwrap();
+    let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+    let seed = store.root().join("prepared/source.dt");
+    fs::create_dir_all(seed.parent().unwrap()).unwrap();
+    fs::write(&seed, b"prepared").unwrap();
+    let prepared = PreparedInfobase::Server(v8_ci::infobase::ServerInfobase::new(
+        "Srvr=host.example:1545;Ref=ci_prepare".into(),
+        "ci_prepare".into(),
+        Some(SeedLocator::Host(seed)),
+        v8_ci::infobase::ResourceLease::new(vec![]),
+    ));
+    let shared = v8_ci::run_store::SharedRunStore::new(&mut store);
+    let mut a = shared.access();
+    let mut b = shared.access();
+    let started = Instant::now();
+    let (failed, completed) = tokio::join!(
+        blocked.materialize_for_test_shared(
+            &mut a,
+            &prepared,
+            "v8.test.va.1/attempt-1",
+            CancellationToken::new()
+        ),
+        async {
+            let result = free
+                .materialize_for_test_shared(
+                    &mut b,
+                    &prepared,
+                    "v8.test.va.2/attempt-1",
+                    CancellationToken::new(),
+                )
+                .await;
+            (result, started.elapsed())
+        }
+    );
+    assert!(failed.is_err());
+    assert!(completed.0.is_ok());
+    assert!(
+        completed.1 < Duration::from_millis(400),
+        "free group waited for unrelated database lock: {:?}",
+        completed.1
+    );
+    drop(held);
+}

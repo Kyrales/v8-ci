@@ -425,7 +425,9 @@ impl<'operations> ServerProvider<'operations> {
             .snapshot()
             .ok_or(ServerProviderError::MissingSnapshot)?;
         let database = self.config.assignments.va.trim();
-        let lease = self.acquire_at(store.root(), database, &cancellation)?;
+        let lease = self
+            .acquire_consumer_lock(store.root(), database, cancellation.clone())
+            .await?;
         lease.lock.mark_dirty("VA group restore incomplete")?;
         let reference = self.reference(database);
         self.probe(&reference, cancellation.clone()).await?;
@@ -577,6 +579,39 @@ impl<'operations> ServerProvider<'operations> {
         cancellation: &CancellationToken,
     ) -> Result<ObservedLease, ServerProviderError> {
         self.acquire_at(store.root(), database, cancellation)
+    }
+
+    async fn acquire_consumer_lock(
+        &self,
+        run_root: &Path,
+        database: &str,
+        cancellation: CancellationToken,
+    ) -> Result<ObservedLease, ServerProviderError> {
+        let root = match self.config.locks.mode {
+            LockMode::Shared => self.config.locks.root.clone(),
+            LockMode::Local => run_root.join("diagnostics/server-locks"),
+        };
+        let key = DatabaseLockKey::new(&self.config.cluster_endpoint, database)?;
+        let owner = LockOwner {
+            run_id: self.config.run_id.clone(),
+            host: self.config.host.clone(),
+        };
+        let timeout = self.config.locks.timeout;
+        // Blocking filesystem lock waits must not stop polling sibling workers.
+        let lock = tokio::task::spawn_blocking(move || {
+            lock::acquire_cancellable(&root, &key, &owner, timeout, &cancellation)
+        })
+        .await
+        .map_err(|error| ServerProviderError::Io(std::io::Error::other(error.to_string())))?
+        .map_err(|error| match error {
+            LockError::Cancelled => ServerProviderError::Cancelled,
+            error => ServerProviderError::Lock(error),
+        })?;
+        self.operations.lifecycle_event("lock");
+        Ok(ObservedLease {
+            lock,
+            operations: self.lease_operations.clone(),
+        })
     }
 
     fn acquire_at(

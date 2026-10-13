@@ -1866,3 +1866,53 @@ fn test_statistics_accept_real_va_group_ids_and_reject_foreign_groups() {
         1
     );
 }
+
+#[test]
+fn retry_cleanup_removes_only_the_requested_group_databases() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = create_store(temp.path()).unwrap();
+    for group in ["v8.test.va.1", "v8.test.va.2"] {
+        let database = store
+            .root()
+            .join(format!("steps/{group}/attempt-1/infobase/1Cv8.1CD"));
+        store
+            .allocate_file_infobase(DatabasePayloadKind::StepInfobase, &database)
+            .unwrap();
+        fs::write(&database, group).unwrap();
+    }
+    let prepared = store.root().join("prepared/1Cv8.1CD");
+    store
+        .allocate_file_infobase(DatabasePayloadKind::PreparedOneCd, &prepared)
+        .unwrap();
+    fs::write(&prepared, b"prepared").unwrap();
+    store.cleanup_va_group_infobases("v8.test.va.1").unwrap();
+    assert!(
+        !store
+            .root()
+            .join("steps/v8.test.va.1/attempt-1/infobase")
+            .exists()
+    );
+    assert!(
+        store
+            .root()
+            .join("steps/v8.test.va.2/attempt-1/infobase/1Cv8.1CD")
+            .exists()
+    );
+    assert!(prepared.exists());
+    assert!(
+        store
+            .cleanup_va_group_infobases("v8.test.va.barrier")
+            .is_err()
+    );
+    let marker = store.root().join("staging/cf/v8.test.va.2/barrier.cf");
+    store
+        .begin_group_server_barrier("v8.test.va.2", "Srvr=host;Ref=second", &marker)
+        .unwrap();
+    assert!(store.cleanup_va_group_infobases("v8.test.va.2").is_err());
+    assert!(
+        store
+            .root()
+            .join("steps/v8.test.va.2/attempt-1/infobase/1Cv8.1CD")
+            .exists()
+    );
+}

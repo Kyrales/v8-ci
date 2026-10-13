@@ -91,19 +91,19 @@
   independent executor/provider contexts and group-scoped logs. A `RunStoreAccess` view
   serializes short synchronous registration and artifact transactions on one owned
   store; no shared transaction may retain its guard during an async operation.
-- The ordinary and staged production paths dispatch the block executor rather than `run_serial` for multiple VA nodes; local executor keeps the existing serial path.
+- The ordinary and staged production paths dispatch the block executor for grouped VA nodes; the local executor drives these workers sequentially. Legacy single VA retains the existing serial path.
 
 - [x] Add a failing scheduler test with two delayed workers and a following step; assert both workers overlap and the following step waits for both terminal outcomes.
 - [x] Add a failing test where one worker fails or times out and the sibling completes; assert the block aggregates failure without cancellation.
 - [x] Refactor `TestStepExecutor`, `RunnerClient`, and `InfobaseProvider` calls so the
   long-running portion uses the worker interface and short registration events own the
   mutable store.
-- [ ] Add a production-composition test with a fake runner/provider proving two groups
+- [x] Add a production-composition test with a fake runner/provider proving two groups
   overlap while store updates remain serialized.
-- [ ] Implement worker lifecycle, barrier completion, cancellation handling, and serialized store mutations.
-- [ ] Wire ordinary and staged production paths and preserve single-step and local sequential execution.
-- [ ] Run focused scheduler/e2e tests and verify no resource remains after cancellation.
-- [ ] Commit the execution changes.
+- [x] Implement worker lifecycle, barrier completion, cancellation handling, and serialized store mutations.
+- [x] Wire ordinary and staged production paths and preserve single-step and local sequential execution.
+- [x] Run focused scheduler/e2e tests and verify no resource remains after cancellation.
+- [x] Commit the execution changes.
 
 ### Task 4: Per-group VA configuration and server isolation
 
@@ -119,8 +119,8 @@
 - Server consumer materialization resolves the indexed VA assignment, acquires an independent lease, and records it under the group ID.
 
 - [ ] Add failing tests for tag precedence, profile-filter override, export-scenario availability, indexed server bases, and lease collision rejection.
-- [ ] Implement per-group effective config and runner argument/parameter propagation.
-- [ ] Implement indexed server assignment, independent leases, and cleanup on failure/cancellation.
+- [x] Implement per-group effective config and runner argument/parameter propagation.
+- [x] Implement indexed server assignment, independent leases, and cleanup on failure/cancellation.
 - [ ] Define the exact v8-runner response field and version/capability requirement for
   explicit zero selection before coding the parser. Add contract fixtures in
   `src/runner/compat.rs` and `tests/runner_contract.rs` for confirmed zero,
@@ -141,11 +141,11 @@
 - `quiesce_before_retry` confirms process termination, materialized cleanup, and server lease release; failure produces `retry.quiescence` for that group only.
 - Report publication is allowed after group-level failure/timeout but remains blocked after global cancellation or unsafe resource state.
 
-- [ ] Add failing tests for legacy retry compatibility, tagged timeout retry, infra retry, quiescence failure, and sibling continuation.
-- [ ] Implement outcome classification and group-specific retry policy.
-- [ ] Implement publication continuation exception and preserve global cancellation safeguards.
-- [ ] Run scheduler, continuation, and report publication tests.
-- [ ] Commit retry and publication changes.
+- [x] Add failing tests for legacy retry compatibility, tagged timeout retry, infra retry, quiescence failure, and sibling continuation.
+- [x] Implement outcome classification and group-specific retry policy.
+- [x] Implement publication continuation exception and preserve global cancellation safeguards.
+- [x] Run scheduler, continuation, and report publication tests.
+- [x] Commit retry and publication changes.
 
 ### Task 6: Artifact namespace and Allure merge
 
@@ -165,9 +165,9 @@
   identical basenames across repeated attempts of one group, and legacy path compatibility.
 - [x] Implement group-scoped destinations and metadata registration.
 - [x] Implement deterministic Allure collision renaming with attachment-reference updates.
-- [ ] Verify cleanup and continuation can recover all group artifacts.
+- [x] Verify cleanup and continuation can recover all group artifacts.
 - [x] Run focused artifact and integration tests.
-- [ ] Commit artifact changes.
+- [x] Commit artifact changes.
 
 ### Task 7: GUI configuration and run history
 
