@@ -218,6 +218,30 @@ public sealed class PipelineViewTests
             finally { Directory.Delete(root, true); }
         });
     }
+    [Fact]
+    public void VaStepDisplaysBothTagEditorsAndWritesDraft()
+    {
+        Sta.Run(() =>
+        {
+            var root = Directory.CreateTempSubdirectory("v8-ci-va-editors-").FullName;
+            try
+            {
+                var config = Path.Combine(root, "v8ci.yaml");
+                File.WriteAllText(config, "version: 2\npipelines: {ci: [{step: v8.test.va}]}\n");
+                var documents = DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), config, CancellationToken.None, preferencesRoot: Path.Combine(root, "preferences")).GetAwaiter().GetResult();
+                var view = new ConfigurationFormView {Documents = documents, Section = "Конвейер"};
+                var tag = Assert.Single(Descendants(view).OfType<TextBox>(), input => Equals(input.Tag, "/pipelines/ci/0/tag"));
+                var untag = Assert.Single(Descendants(view).OfType<TextBox>(), input => Equals(input.Tag, "/pipelines/ci/0/untag"));
+                tag.Text = "sales,stock"; untag.Text = "slow";
+                var form = new ConfigurationForm(documents, config, "orchestrator");
+                Assert.Equal("sales,stock", form.ReadValue(["pipelines", "ci", "0", "tag"])!.GetValue<string>());
+                Assert.Equal("slow", form.ReadValue(["pipelines", "ci", "0", "untag"])!.GetValue<string>());
+                Assert.DoesNotContain(Descendants(view).OfType<CheckBox>(), input => Equals(input.Content, "Параллельное выполнение тестов"));
+            }
+            finally {Directory.Delete(root, true);}
+        });
+    }
+
     private static IEnumerable<DependencyObject> Descendants(DependencyObject node)
     {
         yield return node;

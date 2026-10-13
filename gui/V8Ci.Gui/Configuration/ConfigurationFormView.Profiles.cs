@@ -27,6 +27,7 @@ public sealed partial class ConfigurationFormView
             var current = form.ReadValue([key])?.ToString();
             if (current is not null && !values.Contains(current)) values.Add(current);
             var choice = new ComboBox { ItemsSource = values, SelectedItem = current ?? "Не задан", Tag = "/" + key };
+            System.Windows.Automation.AutomationProperties.SetName(choice, Label(key));
             choice.SelectionChanged += (_, _) => Apply(() => { if (choice.SelectedItem is string next && next != "Не задан") form.SetValue([key], JsonValue.Create(next)); else form.Remove([key]); }, false);
             cell.Children.Add(choice); pairs.Children.Add(cell);
         }
@@ -140,6 +141,7 @@ public sealed partial class ConfigurationFormView
             if (grid.Children[1] is ComboBox && form.Descriptor(keys) is { } descriptor)
             {
                 var choice = new ComboBox { SelectedValuePath = "Tag", Tag = FieldValidation.Pointer(keys), Padding = new Thickness(6, 2, 6, 2) };
+                System.Windows.Automation.AutomationProperties.SetName(choice, label);
                 foreach (var value in descriptor.Options)
                     choice.Items.Add(new ComboBoxItem { Tag = value, Content = value switch { "file" => "Файловая", "server" => "Серверная", "local" => "На компьютере", "docker" => "Docker", "postgresql" => "PostgreSQL", "mssql" => "Microsoft SQL Server", _ => value } });
                 choice.SelectedValue = form.ReadValue(keys)?.ToString();

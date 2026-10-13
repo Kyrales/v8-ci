@@ -40,7 +40,9 @@ internal static class OrchestratorFields
             Add(prefix + ".dbms.kind", "Choice", section, "enum", "postgresql", "mssql");
             Texts(prefix + ".dbms.", section, "server", "user", "password");
             Add(prefix + ".cluster_auth", "Object", section, "object"); Texts(prefix + ".cluster_auth.", section, "user", "password");
-            Add(prefix + ".databases", "Object", section, "object"); Texts(prefix + ".databases.", section, "prepare", "yaxunit", "va");
+            Add(prefix + ".databases", "Object", section, "object"); Texts(prefix + ".databases.", section, "prepare", "yaxunit");
+            Add(prefix + ".databases.va", "Text", section, "va-database-csv");
+            fields[prefix + ".databases.va"] = fields[prefix + ".databases.va"] with { Tooltip = "Имена баз Vanessa через запятую в порядке этапов конвейера. Для каждого этапа нужна отдельная база. Имена должны отличаться от баз подготовки и YAxUnit." };
             Locks(prefix + ".locks", section);
         }
         Add("version", "Number", "Проект", "schema-v2");
@@ -61,6 +63,12 @@ internal static class OrchestratorFields
             Add(prefix + ".args", "Collection", section, "strings"); Add(prefix + ".env", "Collection", section, "env-names");
             Add(prefix + ".args.*", "Text", section, "string"); Add(prefix + ".env.*", "Text", section, "env-name");
             Add(prefix + ".timeout", "Duration", section, "duration");
+        }
+        foreach (var name in new[] { "tag", "untag" })
+        {
+            var path = "pipelines.*.*." + name;
+            Add(path, "Text", "Конвейер", "va-tag-csv");
+            fields[path] = fields[path] with { Tooltip = "Теги фича-файлов через запятую. При совпадении tag имеет приоритет над untag. Пустая строка сохраняет фильтры профиля." };
         }
         Add("pipelines.*.*.step", "Choice", "Конвейер", "step-name", PipelineEditor.Kinds.ToArray()); Add("pipelines.*.*.retry", "Number", "Конвейер", "test-retry");
         foreach (var prefix in new[] { "report", "report.publish", "release", "release.publish", "notify", "notify.send" }) Add(prefix, "Object", "Интеграции", "object");

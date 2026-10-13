@@ -410,6 +410,7 @@ public sealed partial class ConfigurationFormView : UserControl
         else
         {
             var names = mapping.Select(p => p.Key).Concat(new[] { "timeout" }).Concat(PipelineEditor.CanRetry(kind) ? ["retry"] : Array.Empty<string>())
+                 .Concat(kind == "v8.test.va" ? ["tag", "untag"] : Array.Empty<string>())
                 .Concat(kind == "exec" ? ["command", "args", "cwd", "env"] : Array.Empty<string>()).Where(p => p != "step").Distinct(StringComparer.Ordinal);
             foreach (var key in names)
             {

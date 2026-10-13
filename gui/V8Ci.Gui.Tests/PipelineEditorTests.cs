@@ -20,13 +20,29 @@ public sealed class PipelineEditorTests
             var form = new ConfigurationForm(documents, config, "orchestrator");
             PipelineEditor.Expand(form, ["pipelines", "ci", "0"]);
             form.SetValue(["pipelines", "ci", "0", "custom_key"], JsonValue.Create("untouched"));
+            form.SetValue(["pipelines", "ci", "0", "tag"], JsonValue.Create("sales"));
+            form.SetValue(["pipelines", "ci", "0", "untag"], JsonValue.Create("slow"));
             PipelineEditor.SetKind(form, ["pipelines", "ci", "0"], "v8.test.yaxunit");
+            Assert.Null(form.ReadValue(["pipelines", "ci", "0", "tag"]));
+            Assert.Null(form.ReadValue(["pipelines", "ci", "0", "untag"]));
             Assert.Equal("untouched", form.ReadValue(["pipelines", "ci", "0", "custom_key"])!.GetValue<string>());
             Assert.Throws<InvalidOperationException>(() => PipelineEditor.Collapse(form, ["pipelines", "ci", "0"]));
             Assert.True(PipelineEditor.CanRetry("v8.test.yaxunit"));
             Assert.False(PipelineEditor.CanRetry("v8.make.cf"));
         }
         finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public void VaTagFieldsHaveTypedEditorsAndCannotBeNull()
+    {
+        foreach (var name in new[] {"tag", "untag"})
+        {
+            var field = Assert.Single(FieldCatalog.All, f => f.Document == "orchestrator" && f.JsonPath == "pipelines.*.*." + name);
+            Assert.Equal("Text", field.Editor);
+            Assert.Equal("va-tag-csv", field.ValidationRule);
+            Assert.False(field.AllowsNull);
+        }
     }
 
     [Fact]

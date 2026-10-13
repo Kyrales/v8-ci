@@ -154,4 +154,58 @@ public sealed class FieldValidationTests
         var document = Path.Combine(Path.GetTempPath(), "external", "runner", "v8project.yaml");
         Assert.Equal(Path.Combine(Path.GetTempPath(), "external", "runner", "src"), FieldValidation.ResolvePath(document, "src"));
     }
+    [Theory]
+    [InlineData("[{step: v8.test.va, tag: sales}, v8.make.cf, {step: v8.test.va, tag: stock}]", "/pipelines/ci/2")]
+    [InlineData("[{step: v8.test.yaxunit, tag: sales}]", "/pipelines/ci/0/tag")]
+    [InlineData("[{step: exec, command: tool, untag: sales}]", "/pipelines/ci/0/untag")]
+    [InlineData("[{step: v8.test.va, tag: null}]", "/pipelines/ci/0/tag")]
+    [InlineData("[{step: v8.test.va, tag: [sales]}]", "/pipelines/ci/0/tag")]
+    [InlineData("[{step: v8.test.va, tag: 'sales,,stock'}]", "/pipelines/ci/0/tag")]
+    [InlineData("[{step: v8.test.va, untag: 'tag one'}]", "/pipelines/ci/0/untag")]
+    [InlineData("[{step: v8.test.va, typo_tag: sales}]", "/pipelines/ci/0/typo_tag")]
+    public async Task VaGroupValidationMatchesCli(string steps, string pointer)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "v8-ci-va-validation-" + Guid.NewGuid());
+        Directory.CreateDirectory(root);
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(root, "v8ci.yaml"), "version: 2\npipelines: {ci: " + steps + "}\n");
+            var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None);
+            Assert.Contains(FieldValidation.ValidateDetailed(documents), issue => issue.Pointer == pointer);
+        }
+        finally {Directory.Delete(root, true);}
+    }
+
+    [Fact]
+    public async Task OverlappingVaTagsAndLegacyScalarStepsAreValid()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "v8-ci-va-valid-" + Guid.NewGuid());
+        Directory.CreateDirectory(root);
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(root, "v8ci.yaml"), "version: 2\npipelines:\n  ci:\n    - v8.prepare\n    - {step: v8.test.va, tag: '@sales, stock', untag: sales}\n    - {step: v8.test.va, tag: sales}\n    - v8.test.va\n");
+            var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None);
+            Assert.DoesNotContain(FieldValidation.ValidateDetailed(documents), issue => issue.DocumentPath == Path.Combine(root, "v8ci.yaml"));
+        }
+        finally {Directory.Delete(root, true);}
+    }
+
+    [Theory]
+    [InlineData("va1,,va2")]
+    [InlineData("va1,VA1")]
+    [InlineData("prepare_db,va2")]
+    [InlineData("va1,yaxunit_db")]
+    public async Task VaDatabaseCsvRejectsEmptyAndConflictingAssignments(string databases)
+    {
+        var root = Directory.CreateTempSubdirectory("v8-ci-va-databases-").FullName;
+        try
+        {
+            var path = Path.Combine(root, "v8ci.yaml");
+            await File.WriteAllTextAsync(path, "version: 2\ninfobase:\n  type: server\n  databases:\n    prepare: prepare_db\n    yaxunit: yaxunit_db\n    va: \"" + databases + "\"\npipelines: {ci: [v8.test.va]}\n");
+            var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None);
+            Assert.Contains(FieldValidation.ValidateDetailed(documents), issue => issue.DocumentPath == path && issue.Pointer == "/infobase/databases/va");
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
 }

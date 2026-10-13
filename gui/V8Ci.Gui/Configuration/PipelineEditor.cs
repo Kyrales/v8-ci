@@ -27,6 +27,7 @@ public static class PipelineEditor
         if (form.ReadValue(keys) is not JsonObject mapping)
         { form.SetValue(keys, kind == "exec" ? new JsonObject { ["step"] = kind } : JsonValue.Create(kind)); return; }
         mapping["step"] = kind;
+        if (kind != "v8.test.va") { mapping.Remove("tag"); mapping.Remove("untag"); }
         if (kind == "exec") mapping.Remove("retry");
         else
         {

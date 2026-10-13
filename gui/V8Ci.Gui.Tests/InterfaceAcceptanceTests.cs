@@ -18,7 +18,7 @@ public sealed class InterfaceAcceptanceTests
 {
     [Fact]
     [Trait("Category", "Workstation")]
-    public void KeyboardTraversalAndFieldNamesAcrossNineSections()
+    public void KeyboardTraversalAndFieldNamesAcrossAllSections()
     {
         var projectPath = Environment.GetEnvironmentVariable("V8CI_GUI_UI_PROJECT") ?? throw new InvalidOperationException("Set a disposable project.");
         var output = Environment.GetEnvironmentVariable("V8CI_GUI_KEYBOARD_REPORT") ?? throw new InvalidOperationException("Set keyboard report path.");
@@ -36,7 +36,7 @@ public sealed class InterfaceAcceptanceTests
             {
                 window.Show(); Pump();
                 var navigation = (TabControl)window.FindName("NavigationTabs");
-                for (var section = 0; section < 9; section++)
+                for (var section = 0; section < model.Sections.Count; section++)
                 {
                     navigation.SelectedIndex = section; Pump();
                     foreach (var expander in Descendants(window).OfType<Expander>().Where(item => item.IsVisible).ToArray()) expander.IsExpanded = true;
@@ -52,7 +52,7 @@ public sealed class InterfaceAcceptanceTests
                             var peer = UIElementAutomationPeer.CreatePeerForElement(element);
                             var label = peer?.GetName() ?? "";
                             labels.Add(new { control = element.GetType().Name, name = label });
-                            if (string.IsNullOrWhiteSpace(label)) unnamed.Add(model.SectionTitle + ": " + element.GetType().Name + " " + (element as FrameworkElement)?.Name);
+                            if (string.IsNullOrWhiteSpace(label)) unnamed.Add(model.SectionTitle + ": " + element.GetType().Name + " " + (element as FrameworkElement)?.Name + " tag=" + (element as FrameworkElement)?.Tag + " parent=" + (VisualTreeHelper.GetParent(element) as FrameworkElement)?.Name);
                         }
                         if (!element.MoveFocus(new TraversalRequest(FocusNavigationDirection.Next))) break;
                         Pump();
@@ -83,7 +83,7 @@ public sealed class InterfaceAcceptanceTests
 
     [Fact]
     [Trait("Category", "Workstation")]
-    public void LoadedNineScreensKeepProjectAndKeyboardAccessAtTwoSizes()
+    public void LoadedAllScreensKeepProjectAndKeyboardAccessAtTwoSizes()
     {
         var projectPath = Environment.GetEnvironmentVariable("V8CI_GUI_UI_PROJECT") ?? throw new InvalidOperationException("Set V8CI_GUI_UI_PROJECT to a disposable project.");
         var output = Environment.GetEnvironmentVariable("V8CI_GUI_UI_REPORT") ?? throw new InvalidOperationException("Set V8CI_GUI_UI_REPORT to a new evidence directory.");
@@ -118,10 +118,10 @@ public sealed class InterfaceAcceptanceTests
                     var buttonCenter = picker.TranslatePoint(new Point(0, picker.ActualHeight / 2), window).Y;
                     Assert.InRange(Math.Abs(fieldCenter - buttonCenter), 0, 1);
                     Assert.InRange(Math.Abs(projects.ActualHeight - picker.ActualHeight), 0, 1);
-                    for (var index = 0; index < 9; index++)
+                    for (var index = 0; index < model.Sections.Count; index++)
                     {
                         navigation.SelectedIndex = index; Pump(); window.UpdateLayout();
-                        if (index == 8 && model.History is { } history)
+                        if (index == model.Sections.Count - 1 && model.History is { } history)
                         {
                             Wait(history.RefreshAsync(CancellationToken.None));
                             history.Selected = history.Entries.FirstOrDefault();
