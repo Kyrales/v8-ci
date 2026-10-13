@@ -2445,6 +2445,15 @@ impl<'executor, 'context> RuntimeServerOperations<'executor, 'context> {
                 crate::executor::ExecutorError::Process(ProcessError::Cancelled) => {
                     ServerOperationError::Cancelled
                 }
+                crate::executor::ExecutorError::CleanupAfterFailure { .. }
+                | crate::executor::ExecutorError::CleanupUncertain { .. }
+                | crate::executor::ExecutorError::ContainerStillPresent { .. }
+                | crate::executor::ExecutorError::ContainerOwnershipMismatch { .. }
+                | crate::executor::ExecutorError::Process(ProcessError::Shutdown { .. }) => {
+                    ServerOperationError::Uncertain {
+                        message: error.to_string(),
+                    }
+                }
                 error => ServerOperationError::Failed {
                     message: error.to_string(),
                 },
@@ -2653,6 +2662,7 @@ impl ServerOperations for RuntimeServerOperations<'_, '_> {
         {
             Ok(_) => Ok(()),
             Err(ServerOperationError::Cancelled) => Err(ServerOperationError::Cancelled),
+            Err(uncertain @ ServerOperationError::Uncertain { .. }) => Err(uncertain),
             Err(primary) if authenticated => self
                 .command(
                     "server-restore-unauthenticated",
