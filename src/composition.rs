@@ -3177,6 +3177,7 @@ mod va_block_tests {
         run_root: PathBuf,
         containers: Mutex<BTreeMap<String, (String, String)>>,
         container_counter: std::sync::atomic::AtomicUsize,
+        seen_names: Mutex<Vec<String>>,
         cleaned: std::sync::atomic::AtomicUsize,
     }
     #[async_trait]
@@ -3277,6 +3278,7 @@ mod va_block_tests {
                         !containers.values().any(|(existing, _)| existing == &name),
                         "duplicate container name"
                     );
+                    self.seen_names.lock().unwrap().push(name.clone());
                     containers.insert(id.clone(), (name, step));
                     Some(id)
                 } else {
@@ -3465,6 +3467,7 @@ mod va_block_tests {
             run_root: store.root().to_owned(),
             containers: Mutex::new(BTreeMap::new()),
             container_counter: std::sync::atomic::AtomicUsize::new(0),
+            seen_names: Mutex::new(Vec::new()),
             cleaned: std::sync::atomic::AtomicUsize::new(0),
         };
         let layout = ExecutorLayout {
@@ -3551,6 +3554,21 @@ mod va_block_tests {
             port.containers.lock().unwrap().len(),
             if mode == 8 { 1 } else { 0 }
         );
+        if mode == 0 {
+            let record: serde_json::Value =
+                serde_json::from_slice(&fs::read(store.root().join("run.json")).unwrap()).unwrap();
+            let mut names = Vec::new();
+            for group in ["v8.test.va.1", "v8.test.va.2"] {
+                let attempt = &record["va_group_executions"][group][0];
+                assert_eq!(attempt["attempt"], 1);
+                assert!(attempt["database"].as_str().unwrap().contains(group));
+                names.push(attempt["container"].as_str().unwrap().to_owned());
+            }
+            names.sort();
+            let mut actual = port.seen_names.lock().unwrap().clone();
+            actual.sort();
+            assert_eq!(names, actual, "history must store the actual Docker names");
+        }
         let first = &outcomes
             .iter()
             .find(|(id, _)| id.as_str() == "v8.test.va.1")

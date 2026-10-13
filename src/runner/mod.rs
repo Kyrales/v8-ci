@@ -250,7 +250,11 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
         preserve_output: Option<&Path>,
         cancellation: CancellationToken,
     ) -> Result<CommandOutcome, RunnerClientError> {
-        let execution_id = ExecutionId::new(step, 0);
+        let execution_id = ExecutionId::recorded(step, 0);
+        if let Some(container) = self.executor.recorded_container_name(&execution_id) {
+            self.store
+                .with(|store| store.note_va_container(step, &container))?;
+        }
         let diagnostic_step = step.to_owned();
         self.publish_effective_connection(&diagnostic_step, config.path())?;
         let mapped_config = self.executor.map_path(config.path())?;

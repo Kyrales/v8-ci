@@ -64,6 +64,7 @@ pub struct RunnerIdentity {
 pub struct ExecutionId {
     step: String,
     attempt: u32,
+    container_nonce: Option<uuid::Uuid>,
 }
 
 impl ExecutionId {
@@ -71,7 +72,14 @@ impl ExecutionId {
         Self {
             step: sanitize(&step.into()),
             attempt,
+            container_nonce: None,
         }
+    }
+
+    pub(crate) fn recorded(step: &str, attempt: u32) -> Self {
+        let mut id = Self::new(step, attempt);
+        id.container_nonce = Some(uuid::Uuid::new_v4());
+        id
     }
 
     pub fn step(&self) -> &str {
@@ -153,6 +161,13 @@ impl<'a> ExecutorContext<'a> {
         match self {
             Self::Local(context) => context.identity(),
             Self::Docker(context) => context.identity(),
+        }
+    }
+
+    pub(crate) fn recorded_container_name(&self, id: &ExecutionId) -> Option<String> {
+        match self {
+            Self::Local(_) => None,
+            Self::Docker(context) => context.recorded_container_name(id),
         }
     }
 
