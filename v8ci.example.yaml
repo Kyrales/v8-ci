@@ -39,7 +39,7 @@ profiles:
       databases:
         prepare: project_ci_prepare
         yaxunit: project_ci_yaxunit
-        va: project_ci_va
+        va: "project_ci_va_1,project_ci_va_2"
       locks:
         mode: local
         root: build/locks
@@ -92,7 +92,12 @@ pipelines:
     - step: v8.test.yaxunit
       timeout: 20m
       retry: 1
-    - v8.test.va
+    - step: v8.test.va
+      timeout: 15m
+      tag: "Закупки,Продажи"
+    - step: v8.test.va
+      timeout: 10m
+      untag: "Дымовые"
     - report.publish
     - v8.make.cf
     - release.publish
