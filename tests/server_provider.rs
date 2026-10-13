@@ -36,6 +36,7 @@ struct FakeServer {
     restore_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
     restore_references: Mutex<Vec<String>>,
     fail_restore_refs: Mutex<BTreeSet<String>>,
+    uncertain_restore_refs: Mutex<BTreeSet<String>>,
 }
 
 #[async_trait]
@@ -108,6 +109,16 @@ impl ServerOperations for FakeServer {
             barrier.wait().await;
         }
         self.action("restore", &cancellation)?;
+        if self
+            .uncertain_restore_refs
+            .lock()
+            .unwrap()
+            .contains(reference)
+        {
+            return Err(ServerOperationError::Uncertain {
+                message: "restore process did not stop".into(),
+            });
+        }
         if self.fail_restore_refs.lock().unwrap().contains(reference) {
             return Err(ServerOperationError::Failed {
                 message: "group restore failed".into(),
@@ -994,6 +1005,15 @@ fn server_ref(value: &PreparedInfobase) -> &str {
 
 #[tokio::test]
 async fn shared_server_workers_restore_distinct_bases_and_isolate_failure() {
+    shared_restore_failure(false).await;
+}
+
+#[tokio::test]
+async fn uncertain_server_restore_keeps_only_its_barrier_and_blocks_publication() {
+    shared_restore_failure(true).await;
+}
+
+async fn shared_restore_failure(uncertain: bool) {
     let temp = tempfile::tempdir().unwrap();
     let lock_root = temp.path().join("locks");
     fs::create_dir(&lock_root).unwrap();
@@ -1021,11 +1041,14 @@ async fn shared_server_workers_restore_distinct_bases_and_isolate_failure() {
     let first = ServerProvider::new(first_config, operations.clone()).unwrap();
     let second = ServerProvider::new(second_config, operations.clone()).unwrap();
     *operations.restore_barrier.lock().unwrap() = Some(Arc::new(tokio::sync::Barrier::new(2)));
-    operations
-        .fail_restore_refs
-        .lock()
-        .unwrap()
-        .insert("Srvr=host.example:1545;Ref=ci_va_second".into());
+    if uncertain {
+        &operations.uncertain_restore_refs
+    } else {
+        &operations.fail_restore_refs
+    }
+    .lock()
+    .unwrap()
+    .insert("Srvr=host.example:1545;Ref=ci_va_second".into());
     let shared = v8_ci::run_store::SharedRunStore::new(&mut store);
     let mut a = shared.access();
     let mut b = shared.access();
@@ -1055,7 +1078,11 @@ async fn shared_server_workers_restore_distinct_bases_and_isolate_failure() {
     drop(a);
     drop(b);
     drop(shared);
-    assert!(store.group_server_barriers().is_empty());
+    assert_eq!(store.group_server_barriers().len(), usize::from(uncertain));
+    assert_eq!(store.va_resources_quiescent(), !uncertain);
+    if uncertain {
+        assert!(store.group_server_barriers().contains_key("v8.test.va.2"));
+    }
     let references = operations.restore_references.lock().unwrap();
     assert!(references.contains(&"Srvr=host.example:1545;Ref=ci_va_first".to_string()));
     assert!(references.contains(&"Srvr=host.example:1545;Ref=ci_va_second".to_string()));

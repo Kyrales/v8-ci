@@ -880,3 +880,51 @@ async fn tagged_groups_publish_separate_attempts_and_rewrite_attachment_sources(
         v8_ci::integrations::allure::collect_result_files(harness.store.root(), &files).unwrap();
     assert_eq!(batch.len(), 6);
 }
+
+#[tokio::test]
+async fn confirmed_empty_va_requires_absent_or_empty_allure_and_is_saved() {
+    let mut record: serde_json::Value = serde_json::from_str(&fixture("test-ok.json")).unwrap();
+    record["data"]["report"] = serde_json::json!({"summary":{"total":0,"passed":0,"failed":0,"skipped":0,"errors":0},"selection":{"version":1,"source":"vanessa","completed":true,"selected_scenarios":0}});
+    for populated in [false, true] {
+        let mut harness = Harness::new([Ok(scripted(0, &record.to_string()))]);
+        if populated {
+            let allure = harness
+                .store
+                .root()
+                .join("steps/v8.test.va.1/attempt-1/private/build/out/allure/bdd");
+            fs::create_dir_all(&allure).unwrap();
+            fs::write(allure.join("one-result.json"), br#"{"status":"passed"}"#).unwrap();
+        }
+        let result = harness
+            .execute_id_with_log(TestStep::Vanessa, 1, "v8.test.va.1", None)
+            .await;
+        assert_eq!(
+            result.outcome,
+            if populated {
+                TestOutcome::InfraFailed
+            } else {
+                TestOutcome::Succeeded
+            }
+        );
+        let history: serde_json::Value =
+            serde_json::from_slice(&fs::read(harness.store.root().join("run.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            history["va_group_executions"]["v8.test.va.1"][0]["empty_selection"],
+            !populated
+        );
+    }
+}
+
+#[tokio::test]
+async fn local_va_unconfirmed_shutdown_stays_unsafe() {
+    let mut harness = Harness::new([Err(ProcessError::Shutdown {
+        kind: std::io::ErrorKind::Other,
+    })]);
+    let result = harness
+        .execute_id_with_log(TestStep::Vanessa, 1, "v8.test.va.1", None)
+        .await;
+    assert_eq!(result.outcome, TestOutcome::InfraFailed);
+    assert_eq!(result.failure.unwrap().code, "test.cleanup-uncertain");
+    assert!(!harness.store.va_resources_quiescent());
+}

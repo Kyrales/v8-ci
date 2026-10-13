@@ -23,49 +23,61 @@ pub(crate) fn test_summary(
     bytes: &[u8],
 ) -> Result<(Option<TestSummary>, bool), UnsupportedContract> {
     let envelope: Envelope<TestData> = parse(bytes, command)?;
-    let report = envelope.data.report.clone();
-    let summary = report
-        .as_ref()
-        .and_then(|report| report.get("summary").cloned())
-        .or(envelope.data.execution.metrics);
-    let confirmed_empty = envelope
+    let report_summary = envelope
         .data
         .report
         .as_ref()
-        .and_then(|report| report.get("selection"))
-        .and_then(|selection| {
-            selection
-                .get("version")
+        .and_then(|report| report.get("summary"));
+    let metrics = envelope.data.execution.metrics.as_ref();
+    let parsed = report_summary
+        .or(metrics)
+        .cloned()
+        .and_then(|summary| serde_json::from_value::<TestSummary>(summary).ok());
+    let selection = envelope
+        .data
+        .report
+        .as_ref()
+        .and_then(|report| report.get("selection"));
+    let mut confirmed_empty = false;
+    if let Some(selection) = selection {
+        let valid_signal = selection.get("version").and_then(|value| value.as_u64()) == Some(1)
+            && selection.get("source").and_then(|value| value.as_str()) == Some("vanessa")
+            && selection.get("completed").and_then(|value| value.as_bool()) == Some(true)
+            && selection
+                .get("selected_scenarios")
                 .and_then(|value| value.as_u64())
-                .zip(selection.get("source").and_then(|value| value.as_str()))
-        })
-        .is_some_and(|(version, source)| {
-            version == 1
-                && source == "vanessa"
-                && envelope
-                    .data
-                    .report
-                    .as_ref()
-                    .and_then(|report| report.get("selection"))
-                    .and_then(|selection| selection.get("completed"))
-                    .and_then(|value| value.as_bool())
-                    == Some(true)
-                && envelope
-                    .data
-                    .report
-                    .as_ref()
-                    .and_then(|report| report.get("selection"))
-                    .and_then(|selection| selection.get("selected_scenarios"))
-                    .and_then(|value| value.as_u64())
-                    == Some(0)
+                == Some(0);
+        let zero = |summary: TestSummary| {
+            summary.total == 0
+                && summary.passed == 0
+                && summary.failed == 0
+                && summary.skipped == 0
+                && summary.errors == 0
+        };
+        let metrics_consistent = metrics.is_none_or(|metrics| {
+            !["total", "passed", "failed", "skipped", "errors"]
+                .iter()
+                .any(|key| metrics.get(*key).is_some())
+                || serde_json::from_value::<TestSummary>(metrics.clone()).is_ok_and(zero)
         });
-    let parsed = summary.and_then(|summary| serde_json::from_value(summary).ok());
-    if confirmed_empty && parsed.is_some_and(|summary: TestSummary| summary.total != 0) {
-        return Err(envelope_error(
-            command,
-            "empty selection disagrees with test summary",
-        ));
+        if command != RunnerCommand::TestVa
+            || !valid_signal
+            || !parsed.is_some_and(zero)
+            || !metrics_consistent
+            || !envelope.ok
+            || !envelope.data.ok
+            || envelope.data.execution.status != ExecutionStatus::Succeeded
+            || !envelope.data.execution.errors.is_empty()
+            || !envelope.data.execution.interruptions.is_empty()
+        {
+            return Err(envelope_error(
+                command,
+                "invalid or contradictory empty VA selection evidence",
+            ));
+        }
+        confirmed_empty = true;
     }
+
     Ok((parsed, confirmed_empty))
 }
 
@@ -506,6 +518,45 @@ mod tests {
                 .unwrap()
                 .1,
             true
+        );
+    }
+
+    #[test]
+    fn empty_selection_requires_successful_va_and_complete_zero_summary() {
+        let baseline = serde_json::json!({"ok":true,"command":"test","duration_ms":20,"data":{"ok":true,"target":"all","mode":"compact","error_kind":null,"diagnostics":[],"retained_paths":null,"report":{"summary":{"total":0,"passed":0,"failed":0,"skipped":0,"errors":0},"selection":{"version":1,"source":"vanessa","completed":true,"selected_scenarios":0}},"execution":{"status":"succeeded","errors":[],"diagnostics":[],"payload":null}},"warnings":[],"steps":[]});
+        let mut invalid = Vec::new();
+        let mut no_summary = baseline.clone();
+        no_summary["data"]["report"]
+            .as_object_mut()
+            .unwrap()
+            .remove("summary");
+        invalid.push(no_summary);
+        let mut invalid_counts = baseline.clone();
+        invalid_counts["data"]["report"]["summary"]["passed"] = serde_json::json!(1);
+        invalid.push(invalid_counts);
+        let mut disagreeing_metrics = baseline.clone();
+        disagreeing_metrics["data"]["execution"]["metrics"] =
+            serde_json::json!({"total":1,"passed":1,"failed":0,"skipped":0,"errors":0});
+        invalid.push(disagreeing_metrics);
+        let mut unsuccessful = baseline.clone();
+        unsuccessful["data"]["execution"]["status"] = serde_json::json!("failed");
+        invalid.push(unsuccessful);
+        for record in invalid {
+            assert!(
+                super::test_summary(
+                    super::RunnerCommand::TestVa,
+                    &serde_json::to_vec(&record).unwrap()
+                )
+                .is_err(),
+                "invalid signal accepted: {record}"
+            );
+        }
+        assert!(
+            super::test_summary(
+                super::RunnerCommand::TestYaxunit,
+                &serde_json::to_vec(&baseline).unwrap()
+            )
+            .is_err()
         );
     }
 

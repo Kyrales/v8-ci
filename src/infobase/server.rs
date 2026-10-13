@@ -456,7 +456,13 @@ impl<'operations> ServerProvider<'operations> {
         }
         .await;
         let cleanup = self.operations.allow_sessions(&reference).await;
-        if result.is_ok() && cleanup.is_ok() {
+        let uncertain = matches!(
+            &result,
+            Err(ServerProviderError::Operation(
+                ServerOperationError::Uncertain { .. }
+            ))
+        );
+        if cleanup.is_ok() && !uncertain {
             store.with(|store| store.clear_group_server_barrier(group))?;
         }
         combine_session_barrier(result, cleanup)?;

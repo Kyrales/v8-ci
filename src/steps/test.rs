@@ -318,9 +318,6 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
             TestStep::Vanessa => format!("results/tests/va/{va_relative_root}"),
         };
         let mut diagnostic_artifacts = Vec::new();
-        if confirmed_empty_selection && request.step == TestStep::Vanessa {
-            let _ = store.with(|store| store.mark_va_empty_selection(&diagnostic_step));
-        }
         let artifacts = match request.step {
             TestStep::Yaxunit => publish_junit(store, &public_result_root, &junit),
             TestStep::Vanessa => publish_va_diagnostics(
@@ -332,6 +329,10 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
             .and_then(|saved| {
                 diagnostic_artifacts = saved;
                 if confirmed_empty_selection {
+                    verify_empty_allure(&attempt_root)?;
+                    store
+                        .with(|store| store.mark_va_empty_selection(&diagnostic_step))
+                        .map_err(|_| "failed to save confirmed empty VA selection")?;
                     Ok(Vec::new())
                 } else {
                     publish_allure(
@@ -548,6 +549,36 @@ fn read_nofollow(path: &Path) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
     Ok(bytes)
+}
+
+fn verify_empty_allure(attempt_root: &Path) -> Result<(), &'static str> {
+    let mut path = attempt_root.to_path_buf();
+    for component in ["private", "build", "out", "allure", "bdd"] {
+        path.push(component);
+        match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Ok(metadata) if metadata.is_dir() && regular_directory_nofollow(&metadata) => {}
+            _ => return Err("empty VA selection has unsafe allure directory"),
+        }
+    }
+    let mut entries =
+        fs::read_dir(&path).map_err(|_| "failed to inspect empty allure directory")?;
+    if entries.next().is_some() {
+        return Err("empty VA selection contradicts existing allure artifacts");
+    }
+    Ok(())
+}
+
+fn regular_directory_nofollow(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x400 == 0
+    }
+    #[cfg(not(windows))]
+    {
+        !metadata.file_type().is_symlink()
+    }
 }
 
 fn publish_allure(
