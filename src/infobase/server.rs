@@ -456,7 +456,7 @@ impl<'operations> ServerProvider<'operations> {
         }
         .await;
         let cleanup = self.operations.allow_sessions(&reference).await;
-        if cleanup.is_ok() {
+        if result.is_ok() && cleanup.is_ok() {
             store.with(|store| store.clear_group_server_barrier(group))?;
         }
         combine_session_barrier(result, cleanup)?;
@@ -986,6 +986,8 @@ fn infobase_error(error: ServerProviderError) -> InfobaseError {
 pub enum ServerOperationError {
     #[error("server operation failed: {message}")]
     Failed { message: String },
+    #[error("server operation cleanup is uncertain: {message}")]
+    Uncertain { message: String },
     #[error("server operation timed out: {operation}")]
     Timeout { operation: &'static str },
     #[error("server operation was cancelled")]
