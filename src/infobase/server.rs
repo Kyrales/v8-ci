@@ -6,7 +6,9 @@ use super::{
 use crate::config::{
     Credentials, DatabaseAssignments, HostPolicy, InfobaseSource, LockConfig, LockMode, SeedLocator,
 };
-use crate::run_store::{ArtifactDestination, DatabasePayloadKind, RunStore, ServerBarrierPhase};
+use crate::run_store::{
+    ArtifactDestination, DatabasePayloadKind, RunStore, RunStoreAccess, ServerBarrierPhase,
+};
 use async_trait::async_trait;
 use std::fs;
 #[cfg(feature = "acceptance-fault-injection")]
@@ -397,6 +399,74 @@ impl<'operations> ServerProvider<'operations> {
         )))
     }
 
+    async fn restore_consumer_shared(
+        &self,
+        store: &mut RunStoreAccess<'_>,
+        prepared: &PreparedInfobase,
+        identity: &str,
+        cancellation: CancellationToken,
+    ) -> Result<PreparedInfobase, ServerProviderError> {
+        let group = identity
+            .split('/')
+            .next()
+            .ok_or_else(|| ServerProviderError::InvalidConsumer(identity.to_owned()))?;
+        if group
+            .strip_prefix("v8.test.va.")
+            .and_then(|value| value.parse::<u32>().ok())
+            .is_none()
+            || self.config.assignments.va_names().len() != 1
+        {
+            return Err(ServerProviderError::InvalidConsumer(identity.to_owned()));
+        }
+        let PreparedInfobase::Server(prepared) = prepared else {
+            return Err(ServerProviderError::WrongProvider);
+        };
+        let dump = prepared
+            .snapshot()
+            .ok_or(ServerProviderError::MissingSnapshot)?;
+        let database = self.config.assignments.va.trim();
+        let lease = self.acquire_at(store.root(), database, &cancellation)?;
+        lease.lock.mark_dirty("VA group restore incomplete")?;
+        let reference = self.reference(database);
+        self.probe(&reference, cancellation.clone()).await?;
+        let marker = store
+            .root()
+            .join("staging/cf")
+            .join(group)
+            .join("session-barrier.cf");
+        store.with(|store| store.begin_group_server_barrier(group, &reference, &marker))?;
+        let result = async {
+            ensure_active(&cancellation)?;
+            self.operations
+                .deny_sessions(&reference, cancellation.clone())
+                .await?;
+            store.with(|store| {
+                store.advance_group_server_barrier(group, ServerBarrierPhase::Denied)
+            })?;
+            self.quiesce(&reference, cancellation.clone()).await?;
+            store.with(|store| {
+                store.advance_group_server_barrier(group, ServerBarrierPhase::Quiesced)
+            })?;
+            self.operations
+                .restore(&reference, dump, cancellation.clone())
+                .await?;
+            ensure_active(&cancellation)
+        }
+        .await;
+        let cleanup = self.operations.allow_sessions(&reference).await;
+        if cleanup.is_ok() {
+            store.with(|store| store.clear_group_server_barrier(group))?;
+        }
+        combine_session_barrier(result, cleanup)?;
+        lease.lock.clear_dirty()?;
+        Ok(PreparedInfobase::Server(ServerInfobase::new(
+            reference,
+            database.to_owned(),
+            None,
+            ResourceLease::holding(lease),
+        )))
+    }
+
     pub async fn export_prepared_cf(
         &self,
         store: &mut RunStore,
@@ -487,11 +557,16 @@ impl<'operations> ServerProvider<'operations> {
         &self,
         store: &mut RunStore,
     ) -> Result<(), ServerProviderError> {
-        let Some(pending) = store.server_barrier().cloned() else {
-            return Ok(());
-        };
-        self.operations.allow_sessions(&pending.reference).await?;
-        store.clear_server_barrier()?;
+        if let Some(pending) = store.server_barrier().cloned() {
+            self.operations.allow_sessions(&pending.reference).await?;
+            store.clear_server_barrier()?;
+        }
+        let groups = store.group_server_barriers().clone();
+        for (group, pending) in groups {
+            validated_barrier_destination(store.root(), &pending.destination)?;
+            self.operations.allow_sessions(&pending.reference).await?;
+            store.clear_group_server_barrier(&group)?;
+        }
         Ok(())
     }
 
@@ -501,9 +576,18 @@ impl<'operations> ServerProvider<'operations> {
         database: &str,
         cancellation: &CancellationToken,
     ) -> Result<ObservedLease, ServerProviderError> {
+        self.acquire_at(store.root(), database, cancellation)
+    }
+
+    fn acquire_at(
+        &self,
+        run_root: &Path,
+        database: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<ObservedLease, ServerProviderError> {
         let root = match self.config.locks.mode {
             LockMode::Shared => self.config.locks.root.clone(),
-            LockMode::Local => store.root().join("diagnostics/server-locks"),
+            LockMode::Local => run_root.join("diagnostics/server-locks"),
         };
         let key = DatabaseLockKey::new(&self.config.cluster_endpoint, database)?;
         let lock = lock::acquire_cancellable(
@@ -733,6 +817,25 @@ impl InfobaseProvider for ServerProvider<'_> {
         self.restore_consumer(store, prepared, identity, cancellation)
             .await
             .map_err(infobase_error)
+    }
+
+    async fn materialize_for_test_shared(
+        &self,
+        store: &mut RunStoreAccess<'_>,
+        prepared: &PreparedInfobase,
+        identity: &str,
+        cancellation: CancellationToken,
+    ) -> Result<PreparedInfobase, InfobaseError> {
+        if identity.starts_with("v8.test.va.") {
+            self.restore_consumer_shared(store, prepared, identity, cancellation)
+                .await
+                .map_err(infobase_error)
+        } else {
+            let store = store.borrowed_store().ok_or(InfobaseError::WrongProvider)?;
+            self.restore_consumer(store, prepared, identity, cancellation)
+                .await
+                .map_err(infobase_error)
+        }
     }
 
     async fn export_prepared_cf(

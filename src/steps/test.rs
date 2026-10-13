@@ -1,7 +1,7 @@
 use crate::config::RedactionSet;
 use crate::executor::ExecutorContext;
 use crate::infobase::{InfobaseError, InfobaseProvider, PreparedInfobase};
-use crate::run_store::{ArtifactDestination, ArtifactMetadata, RunStore};
+use crate::run_store::{ArtifactDestination, ArtifactMetadata, RunStore, RunStoreAccess};
 use crate::runner::{
     AssignedCredentials, AssignedDbms, AssignedInfobase, CommandOutcome, EffectiveConfigBuilder,
     RunnerClient, TestSummary,
@@ -119,6 +119,16 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
         request: TestRequest<'_>,
         cancellation: CancellationToken,
     ) -> TestResult {
+        self.execute_with_store_access(&mut RunStoreAccess::new(store), request, cancellation)
+            .await
+    }
+
+    pub async fn execute_with_store_access(
+        &self,
+        store: &mut RunStoreAccess<'_>,
+        request: TestRequest<'_>,
+        cancellation: CancellationToken,
+    ) -> TestResult {
         let attempt_root = match attempt_root(store, request.id, request.attempt) {
             Some(root) => root,
             None => {
@@ -142,7 +152,7 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
         let identity = format!("{}/attempt-{}", request.id, request.attempt);
         let materialized = match self
             .provider
-            .materialize_for_test(store, request.prepared, &identity, cancellation.clone())
+            .materialize_for_test_shared(store, request.prepared, &identity, cancellation.clone())
             .await
         {
             Ok(value) => value,
@@ -211,8 +221,12 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
             );
         }
         let (runner_outcome, summary) = {
-            let mut runner = RunnerClient::new(self.executor, store, self.redactions.clone())
-                .with_timeout(self.timeout);
+            let mut runner = RunnerClient::with_store_access(
+                self.executor,
+                store.reborrow(),
+                self.redactions.clone(),
+            )
+            .with_timeout(self.timeout);
             if let Some(log) = self.log.clone() {
                 runner = runner.with_log(log);
             }
@@ -354,12 +368,13 @@ impl TestResult {
     }
 }
 
-fn attempt_root(store: &RunStore, id: &str, attempt: u32) -> Option<PathBuf> {
+fn attempt_root(store: &RunStoreAccess<'_>, id: &str, attempt: u32) -> Option<PathBuf> {
     if attempt == 0
         || id.is_empty()
-        || !id
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+        || matches!(id, "." | "..")
+        || !id.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.')
+        })
     {
         return None;
     }
@@ -389,7 +404,7 @@ fn assignment(
 }
 
 fn publish_junit(
-    store: &mut RunStore,
+    store: &mut RunStoreAccess<'_>,
     destination_root: &str,
     source: &Path,
 ) -> Result<Vec<ArtifactMetadata>, &'static str> {
@@ -463,7 +478,7 @@ fn read_nofollow(path: &Path) -> std::io::Result<Vec<u8>> {
 }
 
 fn publish_allure(
-    store: &mut RunStore,
+    store: &mut RunStoreAccess<'_>,
     attempt_root: &Path,
     destination_root: &str,
 ) -> Result<Vec<ArtifactMetadata>, &'static str> {
@@ -510,7 +525,7 @@ fn publish_allure(
 }
 
 fn publish_va_diagnostics(
-    store: &mut RunStore,
+    store: &mut RunStoreAccess<'_>,
     attempt_root: &Path,
     diagnostic_root: &str,
     redactions: &RedactionSet,
@@ -573,7 +588,7 @@ fn publish_va_diagnostics(
             .map_err(|_| "Vanessa diagnostic destination is unsafe")?;
         artifacts.push(
             store
-                .publish_artifact(&staged, &destination)
+                .with(|store| store.publish_artifact(&staged, &destination))
                 .map_err(|_| "failed to publish Vanessa diagnostic")?,
         );
     }
@@ -682,7 +697,7 @@ mod tests {
 }
 
 fn publish_copy(
-    store: &mut RunStore,
+    store: &mut RunStoreAccess<'_>,
     source: &Path,
     destination_root: &str,
     name: &str,
@@ -700,6 +715,6 @@ fn publish_copy(
     let destination = ArtifactDestination::new(Path::new(destination_root).join(name))
         .map_err(|_| "artifact destination is unsafe")?;
     store
-        .publish_artifact(&staged, &destination)
+        .with(|store| store.publish_artifact(&staged, &destination))
         .map_err(|_| "failed to publish test artifact")
 }

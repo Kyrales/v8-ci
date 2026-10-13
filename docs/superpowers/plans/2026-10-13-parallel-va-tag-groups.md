@@ -88,13 +88,14 @@
 - Add a block execution entry point that accepts the ordered VA nodes and returns one outcome per group plus a barrier outcome.
 - Before production wiring, introduce a worker request/result interface that does not
   hold `&mut RunStore` during runner execution or database materialization. Workers use
-  independent executor/provider contexts; they return typed registration events and
-  group-scoped logs to one owner that serializes `RunStore` transitions and artifacts.
+  independent executor/provider contexts and group-scoped logs. A `RunStoreAccess` view
+  serializes short synchronous registration and artifact transactions on one owned
+  store; no shared transaction may retain its guard during an async operation.
 - The ordinary and staged production paths dispatch the block executor rather than `run_serial` for multiple VA nodes; local executor keeps the existing serial path.
 
-- [ ] Add a failing scheduler test with two delayed workers and a following step; assert both workers overlap and the following step waits for both terminal outcomes.
-- [ ] Add a failing test where one worker fails or times out and the sibling completes; assert the block aggregates failure without cancellation.
-- [ ] Refactor `TestStepExecutor`, `RunnerClient`, and `InfobaseProvider` calls so the
+- [x] Add a failing scheduler test with two delayed workers and a following step; assert both workers overlap and the following step waits for both terminal outcomes.
+- [x] Add a failing test where one worker fails or times out and the sibling completes; assert the block aggregates failure without cancellation.
+- [x] Refactor `TestStepExecutor`, `RunnerClient`, and `InfobaseProvider` calls so the
   long-running portion uses the worker interface and short registration events own the
   mutable store.
 - [ ] Add a production-composition test with a fake runner/provider proving two groups

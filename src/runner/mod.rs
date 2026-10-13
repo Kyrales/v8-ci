@@ -14,7 +14,7 @@ use crate::config::RedactionSet;
 use crate::domain::StepId;
 use crate::executor::{ExecutionId, ExecutorCommand, ExecutorContext, ExecutorError};
 use crate::process::{ProcessError, ProcessSensitivity};
-use crate::run_store::{ArtifactDestination, RunStore, RunStoreError};
+use crate::run_store::{ArtifactDestination, RunStore, RunStoreAccess, RunStoreError};
 use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, OpenOptions as CapOpenOptions};
 use serde::Serialize;
@@ -65,7 +65,7 @@ async fn read_after_bind_mount(path: &Path) -> Option<Vec<u8>> {
 
 pub struct RunnerClient<'executor, 'context, 'store> {
     executor: &'executor ExecutorContext<'context>,
-    store: &'store mut RunStore,
+    store: RunStoreAccess<'store>,
     redactions: RedactionSet,
     timeout: Duration,
     test_summary: Option<TestSummary>,
@@ -76,6 +76,14 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
     pub fn new(
         executor: &'executor ExecutorContext<'context>,
         store: &'store mut RunStore,
+        redactions: RedactionSet,
+    ) -> Self {
+        Self::with_store_access(executor, RunStoreAccess::new(store), redactions)
+    }
+
+    pub fn with_store_access(
+        executor: &'executor ExecutorContext<'context>,
+        store: RunStoreAccess<'store>,
         redactions: RedactionSet,
     ) -> Self {
         Self {
@@ -324,21 +332,27 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
                                 None,
                             )?;
                             match outcome {
-                                CommandOutcome::TestFailed => self.store.record_attempt_warning(
-                                    &diagnostic_step,
-                                    "runner.test-failed",
-                                    "v8-runner reported test failures",
-                                )?,
-                                CommandOutcome::InfraFailed => self.store.record_attempt_error(
-                                    &diagnostic_step,
-                                    "runner.infra-failed",
-                                    "v8-runner reported an infrastructure failure",
-                                )?,
-                                CommandOutcome::Cancelled => self.store.record_attempt_error(
-                                    &diagnostic_step,
-                                    "runner.cancelled",
-                                    "v8-runner reported cancellation",
-                                )?,
+                                CommandOutcome::TestFailed => self.store.with(|store| {
+                                    store.record_attempt_warning(
+                                        &diagnostic_step,
+                                        "runner.test-failed",
+                                        "v8-runner reported test failures",
+                                    )
+                                })?,
+                                CommandOutcome::InfraFailed => self.store.with(|store| {
+                                    store.record_attempt_error(
+                                        &diagnostic_step,
+                                        "runner.infra-failed",
+                                        "v8-runner reported an infrastructure failure",
+                                    )
+                                })?,
+                                CommandOutcome::Cancelled => self.store.with(|store| {
+                                    store.record_attempt_error(
+                                        &diagnostic_step,
+                                        "runner.cancelled",
+                                        "v8-runner reported cancellation",
+                                    )
+                                })?,
                                 CommandOutcome::Succeeded => {}
                             }
                             Ok(outcome)
@@ -352,11 +366,13 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
                                 None,
                                 Some(&message),
                             )?;
-                            self.store.record_attempt_error(
-                                &diagnostic_step,
-                                "runner.contract",
-                                &message,
-                            )?;
+                            self.store.with(|store| {
+                                store.record_attempt_error(
+                                    &diagnostic_step,
+                                    "runner.contract",
+                                    &message,
+                                )
+                            })?;
                             Err(RunnerClientError::Unsupported(error))
                         }
                     }
@@ -385,8 +401,9 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
                     Some(outcome),
                     Some(&message),
                 )?;
-                self.store
-                    .record_attempt_error(&diagnostic_step, "runner.process", &message)?;
+                self.store.with(|store| {
+                    store.record_attempt_error(&diagnostic_step, "runner.process", &message)
+                })?;
                 Ok(outcome)
             }
         }
@@ -403,7 +420,10 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
         let log = log_context.stage;
         let stage = StepId::new(log_context.stage_id);
         let operation_root = directory.parent().unwrap_or(directory);
-        let operation_dir = match self.store.open_managed_dir(operation_root) {
+        let operation_dir = match self
+            .store
+            .with(|store| store.open_managed_dir(operation_root))
+        {
             Ok(dir) => dir,
             Err(error) => {
                 log.message(
@@ -533,7 +553,10 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
                 "{operation}:{:x}:{name}:{hash}",
                 sha2::Sha256::digest(path.to_string_lossy().as_bytes())
             );
-            let offset = self.store.external_log_import_offset(&identity).min(length);
+            let offset = self
+                .store
+                .with(|store| store.external_log_import_offset(&identity))
+                .min(length);
             if offset == length {
                 continue;
             }
@@ -542,8 +565,9 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
             log.flush()
                 .await
                 .map_err(|error| RunnerClientError::ExternalLog(error.to_string()))?;
-            self.store
-                .prepare_external_log_import(&stage, identity.clone(), length)?;
+            self.store.with(|store| {
+                store.prepare_external_log_import(&stage, identity.clone(), length)
+            })?;
             let imported = async {
                 let time_zone = if name.starts_with("logs/mcp/") || name.starts_with("edt/") {
                     "; время записей=UTC"
@@ -626,10 +650,12 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
             .await;
             if let Err(error) = imported {
                 let _ = log.flush().await;
-                self.store.abort_external_log_import(&identity)?;
+                self.store
+                    .with(|store| store.abort_external_log_import(&identity))?;
                 return Err(error);
             }
-            self.store.commit_external_log_import(&identity)?;
+            self.store
+                .with(|store| store.commit_external_log_import(&identity))?;
         }
         Ok(())
     }
@@ -698,7 +724,8 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
         let staged = staged_dir.join(name);
         fs::write(&staged, bytes).map_err(RunnerClientError::Io)?;
         let destination = ArtifactDestination::new(Path::new("steps").join(step).join(name))?;
-        self.store.publish_artifact(&staged, &destination)?;
+        self.store
+            .with(|store| store.publish_artifact(&staged, &destination))?;
         Ok(())
     }
 }

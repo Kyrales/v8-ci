@@ -1737,3 +1737,89 @@ fn exact_clean_local_requires_local_root_and_preserves_active_retained_and_resou
         assert!(run.exists());
     }
 }
+
+#[test]
+fn concurrent_group_attempt_reasons_remain_with_their_group() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+    store
+        .record_attempt_error(
+            "v8.test.va.1/attempt-1",
+            "first.failure",
+            "first group failed",
+        )
+        .unwrap();
+    store
+        .record_attempt_warning(
+            "v8.test.va.2/attempt-1",
+            "second.failure",
+            "second group failed",
+        )
+        .unwrap();
+    store
+        .record_attempt(&StepId::new("v8.test.va.1"), 1, "infra-failed", 1)
+        .unwrap();
+    store
+        .record_attempt(&StepId::new("v8.test.va.2"), 1, "test-failed", 1)
+        .unwrap();
+    let summary = store.summary_value(AppExitCode::Infra);
+    assert_eq!(
+        summary["attempt_history"]["v8.test.va.1"][0]["reason"]["code"],
+        "first.failure"
+    );
+    assert_eq!(
+        summary["attempt_history"]["v8.test.va.2"][0]["reason"]["code"],
+        "second.failure"
+    );
+}
+
+#[test]
+fn parallel_server_barriers_are_persisted_and_released_independently() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+    for (group, database) in [("v8.test.va.1", "first"), ("v8.test.va.2", "second")] {
+        let destination = store
+            .root()
+            .join(format!("staging/cf/{group}/session-barrier.cf"));
+        store
+            .begin_group_server_barrier(group, &format!("Srvr=host;Ref={database}"), &destination)
+            .unwrap();
+        store
+            .advance_group_server_barrier(group, v8_ci::run_store::ServerBarrierPhase::Denied)
+            .unwrap();
+    }
+    assert_eq!(
+        run_json(&store)["server_group_barriers"]
+            .as_object()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(store.cleanup_infobases().is_err());
+    store.clear_group_server_barrier("v8.test.va.1").unwrap();
+    assert_eq!(store.group_server_barriers().len(), 1);
+    assert!(store.cleanup_infobases().is_err());
+    assert_eq!(
+        store.group_server_barriers()["v8.test.va.2"].reference,
+        "Srvr=host;Ref=second"
+    );
+    store.clear_group_server_barrier("v8.test.va.2").unwrap();
+    assert!(store.cleanup_infobases().is_ok());
+}
+
+#[test]
+fn legacy_attempt_diagnostic_aliases_keep_the_public_step_reason() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+    store
+        .record_attempt_warning("va/attempt-1", "runner.test-failed", "VA failed")
+        .unwrap();
+    store
+        .record_attempt(&StepId::new("v8.test.va"), 1, "test-failed", 1)
+        .unwrap();
+    let summary = store.summary_value(AppExitCode::Test);
+    assert_eq!(
+        summary["attempt_history"]["v8.test.va"][0]["reason"]["code"],
+        "runner.test-failed"
+    );
+}

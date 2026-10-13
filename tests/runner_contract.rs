@@ -1199,7 +1199,7 @@ fn process_output(status: i32, stdout: String, stderr: &str) -> ProcessOutput {
 }
 
 async fn local_context<'a>(
-    port: &'a RecordingPort,
+    port: &'a dyn ProcessPort,
     project: &Path,
     run_root: &Path,
     runner: &Path,
@@ -1363,4 +1363,82 @@ fn assert_private(path: &Path) {
         !text.contains("Everyone") && !text.contains("BUILTIN\\Users"),
         "{text}"
     );
+}
+
+struct OverlapPort {
+    barrier: tokio::sync::Barrier,
+    active: std::sync::atomic::AtomicUsize,
+    maximum: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl ProcessPort for OverlapPort {
+    async fn run(
+        &self,
+        request: ProcessRequest,
+        _: CancellationToken,
+    ) -> Result<ProcessOutput, ProcessError> {
+        if request.args.iter().any(|arg| arg == "version") {
+            return Ok(process_output(
+                0,
+                String::from_utf8(load("version-ok.json")).unwrap(),
+                "",
+            ));
+        }
+        let active = self
+            .active
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        self.maximum
+            .fetch_max(active, std::sync::atomic::Ordering::SeqCst);
+        self.barrier.wait().await;
+        tokio::task::yield_now().await;
+        self.active
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(process_output(
+            0,
+            String::from_utf8(load("push-ok.json")).unwrap(),
+            "",
+        ))
+    }
+}
+
+#[tokio::test]
+async fn shared_store_clients_overlap_and_retain_both_diagnostics() {
+    let temp = tempdir().unwrap();
+    let project = temp.path().join("project");
+    fs::create_dir_all(&project).unwrap();
+    fs::write(project.join("v8project.yaml"), "basePath: .\n").unwrap();
+    let runner = temp.path().join("runner.exe");
+    fs::write(&runner, []).unwrap();
+    let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+    let root = store.root().to_path_buf();
+    let port = OverlapPort {
+        barrier: tokio::sync::Barrier::new(2),
+        active: 0.into(),
+        maximum: 0.into(),
+    };
+    let context = local_context(&port, &project, &root, &runner).await;
+    let config_a = effective(&project, root.join("steps/group_a/private"));
+    let config_b = effective(&project, root.join("steps/group_b/private"));
+    let shared = v8_ci::run_store::SharedRunStore::new(&mut store);
+    let mut first =
+        RunnerClient::with_store_access(&context, shared.access(), RedactionSet::default());
+    let mut second =
+        RunnerClient::with_store_access(&context, shared.access(), RedactionSet::default());
+    let (a, b) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(
+            first.push("group_a", config_a, CancellationToken::new()),
+            second.push("group_b", config_b, CancellationToken::new())
+        )
+    })
+    .await
+    .expect("store ownership must not serialize running processes");
+    assert_eq!(a.unwrap(), CommandOutcome::Succeeded);
+    assert_eq!(b.unwrap(), CommandOutcome::Succeeded);
+    assert_eq!(port.maximum.load(std::sync::atomic::Ordering::SeqCst), 2);
+    for group in ["group_a", "group_b"] {
+        assert!(root.join(format!("steps/{group}/result.json")).is_file());
+        assert!(root.join(format!("steps/{group}/v8-runner.json")).is_file());
+    }
 }
