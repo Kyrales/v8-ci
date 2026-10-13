@@ -783,6 +783,7 @@ async fn run_initial_segment_from_cli(
     let prefix = plan
         .prefix_through(&target)
         .map_err(|error| AppError::Config(error.to_string()))?;
+    let target = prefix.target.clone();
     let executable_plan = domain::ExecutablePlanSnapshotV1::from_plan(&plan);
     let identity = store
         .bind_plan(&snapshot, &executable_plan, &plan)
@@ -1125,6 +1126,7 @@ async fn continue_pipeline(
     let prefix = plan
         .prefix_through(&target)
         .map_err(|error| AppError::Config(error.to_string()))?;
+    let target = prefix.target.clone();
     store
         .reconcile_stage_logs()
         .map_err(|error| AppError::Unavailable(error.to_string()))?;
@@ -1243,7 +1245,7 @@ async fn continue_pipeline(
         })
         .filter_map(|node| match node.payload() {
             domain::StepPayload::BuiltIn { kind, .. } => Some(*kind),
-            domain::StepPayload::Exec(_) => None,
+            domain::StepPayload::Exec(_) | domain::StepPayload::VaBarrier => None,
         })
         .collect::<Vec<_>>();
     let selection = Selection {

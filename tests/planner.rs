@@ -521,7 +521,9 @@ fn retains_explicit_exec_payload_with_unique_identity_and_no_dependencies() {
             assert_eq!(spec.cwd, PathBuf::from("project/subdir"));
             assert_eq!(spec.timeout, None);
         }
-        StepPayload::BuiltIn { .. } => panic!("expected retained exec payload"),
+        StepPayload::BuiltIn { .. } | StepPayload::VaBarrier => {
+            panic!("expected retained exec payload")
+        }
     }
 }
 
@@ -588,4 +590,133 @@ fn repeated_json_is_identical_and_contains_no_exec_secrets() {
         assert!(!String::from_utf8_lossy(&first).contains(secret));
         assert!(!debug.contains(secret));
     }
+}
+
+#[test]
+fn repeated_va_groups_have_stable_ids_and_wait_before_following_exec() {
+    let config = config_with_steps(vec![
+        built_in(StepKind::Prepare),
+        built_in(StepKind::Va),
+        built_in(StepKind::Va),
+        StepSpec::Exec(ExecSpec {
+            command: PathBuf::from("check"),
+            args: vec![],
+            cwd: PathBuf::from("."),
+            env: BTreeMap::new(),
+            timeout: None,
+        }),
+    ]);
+    let plan = Planner::build(&config, "ci").unwrap();
+    let prefix = plan.prefix_through(&id("v8.test.va")).unwrap();
+    assert_eq!(prefix.target.as_str(), "v8.test.va.barrier");
+    assert_eq!(
+        prefix
+            .nodes
+            .iter()
+            .map(|node| node.id().as_str())
+            .collect::<Vec<_>>(),
+        [
+            "v8.prepare",
+            "v8.test.va.1",
+            "v8.test.va.2",
+            "v8.test.va.barrier"
+        ]
+    );
+    let first = vec![
+        Completion::artifact_succeeded(id("v8.prepare")),
+        Completion::terminal(id("v8.test.va.1")),
+    ];
+    assert!(!plan.ready_after(&first).contains(&id("exec.3")));
+    let both = [first, vec![Completion::terminal(id("v8.test.va.2"))]].concat();
+    assert!(plan.ready_after(&both).contains(&id("v8.test.va.barrier")));
+    assert!(!plan.ready_after(&both).contains(&id("exec.3")));
+    let complete = [both, vec![Completion::terminal(id("v8.test.va.barrier"))]].concat();
+    assert!(plan.ready_after(&complete).contains(&id("exec.3")));
+}
+
+#[test]
+fn filtered_va_snapshot_retains_selection_and_legacy_id_remains_unchanged() {
+    let mut va = built_in(StepKind::Va);
+    if let StepSpec::BuiltIn { va_selection, .. } = &mut va {
+        *va_selection = Some(v8_ci::config::VaStepSelection {
+            tag: vec!["sales".into()],
+            untag: vec!["slow".into()],
+        });
+    }
+    let plan = Planner::build(
+        &config_with_steps(vec![built_in(StepKind::Prepare), va]),
+        "ci",
+    )
+    .unwrap();
+    assert!(plan.node(&id("v8.test.va.1")).is_some());
+    let bytes = serde_json::to_vec(&ExecutablePlanSnapshotV1::from_plan(&plan)).unwrap();
+    let restored = ExecutablePlanSnapshotV1::decode_strict(&bytes)
+        .unwrap()
+        .into_plan()
+        .unwrap();
+    let group = restored
+        .node(&id("v8.test.va.1"))
+        .unwrap()
+        .va_group()
+        .unwrap();
+    assert_eq!(group.selection.as_ref().unwrap().tag, ["sales"]);
+    assert_eq!(group.selection.as_ref().unwrap().untag, ["slow"]);
+    assert_eq!(
+        restored
+            .prefix_through(&id("v8.test.va"))
+            .unwrap()
+            .target
+            .as_str(),
+        "v8.test.va.barrier"
+    );
+    let legacy = Planner::build(
+        &config_with_steps(vec![built_in(StepKind::Prepare), built_in(StepKind::Va)]),
+        "ci",
+    )
+    .unwrap();
+    assert_eq!(
+        legacy
+            .prefix_through(&id("v8.test.va"))
+            .unwrap()
+            .target
+            .as_str(),
+        "v8.test.va"
+    );
+    assert_eq!(legacy.nodes().len(), 2);
+}
+
+#[test]
+fn grouped_snapshot_rejects_partial_frontier_and_corrupt_group_identity() {
+    let plan = Planner::build(
+        &config_with_steps(vec![
+            built_in(StepKind::Prepare),
+            built_in(StepKind::Va),
+            built_in(StepKind::Va),
+        ]),
+        "ci",
+    )
+    .unwrap();
+    assert!(plan.prefix_through(&id("v8.test.va.1")).is_err());
+    for (field, value) in [
+        ("index", serde_json::json!(99)),
+        ("database", serde_json::json!("")),
+    ] {
+        let mut snapshot =
+            serde_json::to_value(ExecutablePlanSnapshotV1::from_plan(&plan)).unwrap();
+        snapshot["nodes"][1]["va_group"][field] = value;
+        assert!(
+            ExecutablePlanSnapshotV1::decode_strict(&serde_json::to_vec(&snapshot).unwrap())
+                .unwrap()
+                .into_plan()
+                .is_err()
+        );
+    }
+    let mut snapshot = serde_json::to_value(ExecutablePlanSnapshotV1::from_plan(&plan)).unwrap();
+    snapshot["nodes"].as_array_mut().unwrap().pop();
+    assert!(
+        ExecutablePlanSnapshotV1::decode_strict(&serde_json::to_vec(&snapshot).unwrap())
+            .unwrap()
+            .into_plan()
+            .is_err()
+    );
 }

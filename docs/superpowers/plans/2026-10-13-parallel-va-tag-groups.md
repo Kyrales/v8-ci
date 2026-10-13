@@ -67,13 +67,13 @@
 - The planner emits one barrier node for the VA block; all group nodes depend on prepare and all following nodes depend on the barrier.
 - `prefix_through(v8.test.va)` resolves the whole VA block in staged mode; executable snapshots retain group ID, filters, and server assignment.
 
-- [ ] Add failing planner tests for repeated IDs, one contiguous block, barrier dependencies, and rejected split blocks.
-- [ ] Add failing staged/continue tests proving the whole block is the frontier and legacy single-VA behavior is unchanged.
-- [ ] Replace duplicate built-in rejection with per-instance IDs while preserving uniqueness for other built-ins.
-- [ ] Add barrier dependency construction and snapshot serialization/restoration for selection and assignment metadata.
-- [ ] Update GUI preflight frontier resolution to understand the block atomically.
-- [ ] Run `cargo test --test planner --test continuation --test cli`.
-- [ ] Commit the plan and staged-execution changes.
+- [x] Add failing planner tests for repeated IDs, one contiguous block, barrier dependencies, and rejected split blocks.
+- [x] Add failing staged/continue tests proving the whole block is the frontier and legacy single-VA behavior is unchanged.
+- [x] Replace duplicate built-in rejection with per-instance IDs while preserving uniqueness for other built-ins.
+- [x] Add barrier dependency construction and snapshot serialization/restoration for selection and assignment metadata.
+- [x] Update GUI preflight frontier resolution to understand the block atomically.
+- [x] Run `cargo test --test planner --test continuation --test cli`.
+- [x] Commit the plan and staged-execution changes.
 
 ### Task 3: Concurrent VA block execution
 

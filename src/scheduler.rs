@@ -739,7 +739,7 @@ fn execute_with_retry<'a>(
     Box::pin(async move {
         let retries = match node.payload() {
             StepPayload::BuiltIn { kind, retry, .. } if kind.is_test() => *retry,
-            StepPayload::BuiltIn { .. } | StepPayload::Exec(_) => 0,
+            StepPayload::BuiltIn { .. } | StepPayload::Exec(_) | StepPayload::VaBarrier => 0,
         };
         let mut retries_left = retries;
         let mut attempts = Vec::new();
@@ -866,7 +866,7 @@ async fn execute_with_retry_store(
 ) -> StepExecutionOutcome {
     let retries = match node.payload() {
         StepPayload::BuiltIn { kind, retry, .. } if kind.is_test() => *retry,
-        StepPayload::BuiltIn { .. } | StepPayload::Exec(_) => 0,
+        StepPayload::BuiltIn { .. } | StepPayload::Exec(_) | StepPayload::VaBarrier => 0,
     };
     let mut retries_left = retries;
     let mut attempt = 0;
