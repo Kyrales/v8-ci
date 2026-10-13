@@ -68,6 +68,7 @@ pub struct TestRequest<'prepared> {
     pub primary_config: PathBuf,
     pub credentials: Option<AssignedCredentials>,
     pub dbms: Option<AssignedDbms>,
+    pub selection: Option<crate::config::VaStepSelection>,
 }
 
 #[derive(Debug)]
@@ -188,6 +189,9 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
                 builder.with_va_params()
             };
         }
+        if let Some(selection) = request.selection {
+            builder = builder.with_va_selection(selection);
+        }
         if let Some(credentials) = request.credentials {
             builder = builder.with_credentials(credentials);
         }
@@ -259,9 +263,23 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
             Ok(CommandOutcome::Cancelled) => TestOutcome::Cancelled,
         };
         let mut failure = None;
+        let grouped_va = request.step == TestStep::Vanessa
+            && request
+                .id
+                .strip_prefix("v8.test.va.")
+                .is_some_and(|ordinal| {
+                    !ordinal.is_empty() && ordinal.bytes().all(|b| b.is_ascii_digit())
+                });
+        let va_namespace =
+            grouped_va.then(|| format!("{}--attempt-{}--", request.id, request.attempt));
+        let va_relative_root = if grouped_va {
+            format!("{}/attempt-{}", request.id, request.attempt)
+        } else {
+            format!("attempt-{}", request.attempt)
+        };
         let public_result_root = match request.step {
             TestStep::Yaxunit => format!("results/tests/yaxunit/attempt-{}", request.attempt),
-            TestStep::Vanessa => format!("results/tests/va/attempt-{}", request.attempt),
+            TestStep::Vanessa => format!("results/tests/va/{va_relative_root}"),
         };
         let mut diagnostic_artifacts = Vec::new();
         let artifacts = match request.step {
@@ -269,12 +287,17 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
             TestStep::Vanessa => publish_va_diagnostics(
                 store,
                 &attempt_root,
-                &format!("results/diagnostics/va/attempt-{}", request.attempt),
+                &format!("results/diagnostics/va/{va_relative_root}"),
                 &self.redactions,
             )
             .and_then(|saved| {
                 diagnostic_artifacts = saved;
-                publish_allure(store, &attempt_root, &public_result_root)
+                publish_allure(
+                    store,
+                    &attempt_root,
+                    &public_result_root,
+                    va_namespace.as_deref(),
+                )
             }),
         };
         let artifacts = match artifacts {
@@ -481,6 +504,7 @@ fn publish_allure(
     store: &mut RunStoreAccess<'_>,
     attempt_root: &Path,
     destination_root: &str,
+    namespace: Option<&str>,
 ) -> Result<Vec<ArtifactMetadata>, &'static str> {
     let private = attempt_root.join("private");
     let source = private.join("build/out/allure/bdd");
@@ -517,11 +541,77 @@ fn publish_allure(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let mut artifacts = Vec::new();
+    let names = entries
+        .iter()
+        .map(|(_, name)| {
+            (
+                name.clone(),
+                format!("{}{name}", namespace.unwrap_or_default()),
+            )
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
     for (path, name) in entries {
-        artifacts.push(publish_copy(store, &path, destination_root, &name)?);
+        let destination_name = &names[&name];
+        if namespace.is_some()
+            && (name.ends_with("-result.json") || name.ends_with("-container.json"))
+        {
+            let bytes = read_nofollow(&path).map_err(|_| "failed to read allure JSON")?;
+            let mut json: serde_json::Value =
+                serde_json::from_slice(&bytes).map_err(|_| "allure JSON is invalid")?;
+            rewrite_allure_sources(&mut json, &names);
+            let staged = store
+                .root()
+                .join("staging/allure-namespaces")
+                .join(Uuid::new_v4().to_string())
+                .join(destination_name);
+            fs::create_dir_all(staged.parent().expect("namespace stage parent"))
+                .map_err(|_| "failed to stage allure JSON")?;
+            fs::write(
+                &staged,
+                serde_json::to_vec(&json).map_err(|_| "failed to encode allure JSON")?,
+            )
+            .map_err(|_| "failed to stage allure JSON")?;
+            artifacts.push(publish_copy(
+                store,
+                &staged,
+                destination_root,
+                destination_name,
+            )?);
+        } else {
+            artifacts.push(publish_copy(
+                store,
+                &path,
+                destination_root,
+                destination_name,
+            )?);
+        }
     }
     fs::remove_dir_all(private).map_err(|_| "failed to clean private Vanessa output")?;
     Ok(artifacts)
+}
+
+fn rewrite_allure_sources(
+    value: &mut serde_json::Value,
+    names: &std::collections::BTreeMap<String, String>,
+) {
+    match value {
+        serde_json::Value::Object(fields) => {
+            if let Some(source) = fields.get_mut("source")
+                && let Some(replacement) = source.as_str().and_then(|name| names.get(name))
+            {
+                *source = serde_json::Value::String(replacement.clone());
+            }
+            for child in fields.values_mut() {
+                rewrite_allure_sources(child, names);
+            }
+        }
+        serde_json::Value::Array(values) => {
+            for child in values {
+                rewrite_allure_sources(child, names);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn publish_va_diagnostics(

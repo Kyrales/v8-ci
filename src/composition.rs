@@ -327,6 +327,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         .execute(
             store,
             TestRequest {
+                selection: None,
                 id: &safe_id,
                 attempt: *attempt,
                 step,
@@ -1084,11 +1085,19 @@ fn restored_test_artifacts(artifacts: Vec<ArtifactMetadata>) -> Vec<ArtifactMeta
                 .components()
                 .map(|component| component.as_os_str())
                 .collect::<Vec<_>>();
-            components.len() == 5
-                && components[0] == "results"
-                && components[1] == "tests"
+            let legacy = components.len() == 5
                 && matches!(components[2].to_string_lossy().as_ref(), "yaxunit" | "va")
-                && components[3].to_string_lossy().starts_with("attempt-")
+                && components[3].to_string_lossy().starts_with("attempt-");
+            let grouped = components.len() == 6
+                && components[2] == "va"
+                && components[3]
+                    .to_string_lossy()
+                    .strip_prefix("v8.test.va.")
+                    .is_some_and(|ordinal| {
+                        !ordinal.is_empty() && ordinal.bytes().all(|b| b.is_ascii_digit())
+                    })
+                && components[4].to_string_lossy().starts_with("attempt-");
+            (legacy || grouped) && components[0] == "results" && components[1] == "tests"
         })
         .collect()
 }
@@ -2489,6 +2498,8 @@ mod tests {
             artifact("results/tests/yaxunit/attempt-1/junit.xml"),
             artifact("steps/v8-test-va/attempt-1/effective-connection.json"),
             artifact("results/tests/va/attempt-1/result.json"),
+            artifact("results/tests/va/v8.test.va.1/attempt-2/result.json"),
+            artifact("results/tests/va/invalid/attempt-1/result.json"),
         ];
 
         assert_eq!(
@@ -2499,6 +2510,7 @@ mod tests {
             [
                 "results/tests/yaxunit/attempt-1/junit.xml",
                 "results/tests/va/attempt-1/result.json",
+                "results/tests/va/v8.test.va.1/attempt-2/result.json",
             ]
         );
     }

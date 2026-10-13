@@ -1,4 +1,4 @@
-use crate::config::SecretString;
+use crate::config::{SecretString, VaStepSelection};
 use crate::executor::ExecutorContext;
 use camino::Utf8PathBuf;
 use serde_yaml::{Mapping, Value};
@@ -120,6 +120,7 @@ pub struct EffectiveConfigBuilder {
     clear_credentials: bool,
     prepare_va_params: bool,
     disable_server_va_licenses: bool,
+    va_selection: Option<VaStepSelection>,
 }
 
 impl EffectiveConfigBuilder {
@@ -136,6 +137,7 @@ impl EffectiveConfigBuilder {
             clear_credentials: false,
             prepare_va_params: false,
             disable_server_va_licenses: false,
+            va_selection: None,
         }
     }
 
@@ -162,6 +164,13 @@ impl EffectiveConfigBuilder {
         self
     }
 
+    pub fn with_va_selection(mut self, mut selection: VaStepSelection) -> Self {
+        selection.untag.retain(|tag| !selection.tag.contains(tag));
+        self.prepare_va_params = true;
+        self.va_selection = Some(selection);
+        self
+    }
+
     pub fn build_with_mapper(
         self,
         mut mapper: impl FnMut(&Path) -> Option<Utf8PathBuf>,
@@ -185,6 +194,9 @@ impl EffectiveConfigBuilder {
         normalize_layer(&mut local_layer)?;
         let mut config = project_layer;
         merge(&mut config, local_layer.clone());
+        if let Some(selection) = &self.va_selection {
+            apply_va_step_filters(&mut config, selection)?;
+        }
 
         let private = self.step_root.join("private");
         let va_params = self
@@ -213,6 +225,7 @@ impl EffectiveConfigBuilder {
                     primary_dir,
                     &private,
                     self.disable_server_va_licenses,
+                    self.va_selection.as_ref(),
                     &workspace_root,
                     &mapped_allure_directory,
                     &mapped_output_directories,
@@ -461,11 +474,49 @@ pub enum EffectiveConfigError {
     Io { message: String },
 }
 
+fn apply_va_step_filters(
+    config: &mut Value,
+    selection: &VaStepSelection,
+) -> Result<(), EffectiveConfigError> {
+    let va = config.get("tests").and_then(|tests| tests.get("va"));
+    let active = va
+        .and_then(|va| va.get("profile"))
+        .and_then(Value::as_str)
+        .unwrap_or("default")
+        .to_owned();
+    let mut profiles = va
+        .and_then(|va| va.get("profiles"))
+        .and_then(Value::as_mapping)
+        .cloned()
+        .unwrap_or_default();
+    if profiles.is_empty() {
+        profiles.insert(Value::String(active), Value::Mapping(Mapping::new()));
+    }
+    for profile in profiles.values_mut() {
+        set(
+            profile,
+            &["filter_tags"],
+            serde_yaml::to_value(&selection.tag).map_err(EffectiveConfigError::Yaml)?,
+        )?;
+        set(
+            profile,
+            &["ignore_tags"],
+            serde_yaml::to_value(&selection.untag).map_err(EffectiveConfigError::Yaml)?,
+        )?;
+    }
+    set(
+        config,
+        &["tests", "va", "profiles"],
+        Value::Mapping(profiles),
+    )
+}
+
 fn prepare_va_params(
     config: &mut Value,
     primary_dir: &Path,
     private: &Path,
     disable_server_va_licenses: bool,
+    selection: Option<&VaStepSelection>,
     workspace_root: &camino::Utf8Path,
     allure_directory: &camino::Utf8Path,
     output_directories: &[(&[&str], Utf8PathBuf)],
@@ -490,6 +541,16 @@ fn prepare_va_params(
     let root = params
         .as_object_mut()
         .ok_or(EffectiveConfigError::InvalidVanessaParams)?;
+    if let Some(selection) = selection {
+        root.insert(
+            "СписокТеговОтбор".into(),
+            serde_json::to_value(&selection.tag)?,
+        );
+        root.insert(
+            "СписокТеговИсключение".into(),
+            serde_json::to_value(&selection.untag)?,
+        );
+    }
     if root
         .get("WorkspaceRoot")
         .is_none_or(serde_json::Value::is_null)

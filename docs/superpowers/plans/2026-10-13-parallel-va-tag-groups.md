@@ -157,16 +157,16 @@
 **Interfaces:**
 - Group results use `results/tests/va/<group_id>/attempt-N`; diagnostics use the matching group namespace.
 - Legacy single VA retains old destinations.
-- Allure merge rewrites duplicate basenames with deterministic full-namespace suffixes
+- Allure merge rewrites basenames with deterministic full-namespace prefixes
   including group ID and attempt, and updates JSON attachment references separately for
   every namespace before upload.
 
-- [ ] Add failing tests for two groups with identical result and attachment basenames,
+- [x] Add failing tests for two groups with identical result and attachment basenames,
   identical basenames across repeated attempts of one group, and legacy path compatibility.
-- [ ] Implement group-scoped destinations and metadata registration.
-- [ ] Implement deterministic Allure collision renaming with attachment-reference updates.
+- [x] Implement group-scoped destinations and metadata registration.
+- [x] Implement deterministic Allure collision renaming with attachment-reference updates.
 - [ ] Verify cleanup and continuation can recover all group artifacts.
-- [ ] Run focused artifact and integration tests.
+- [x] Run focused artifact and integration tests.
 - [ ] Commit artifact changes.
 
 ### Task 7: GUI configuration and run history

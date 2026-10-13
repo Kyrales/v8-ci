@@ -656,6 +656,25 @@ impl Harness {
         attempt: u32,
         log: Option<v8_ci::process::ProcessLogContext>,
     ) -> v8_ci::steps::test::TestResult {
+        self.execute_id_with_log(
+            step,
+            attempt,
+            match step {
+                TestStep::Yaxunit => "yaxunit",
+                TestStep::Vanessa => "va",
+            },
+            log,
+        )
+        .await
+    }
+
+    async fn execute_id_with_log(
+        &mut self,
+        step: TestStep,
+        attempt: u32,
+        id: &str,
+        log: Option<v8_ci::process::ProcessLogContext>,
+    ) -> v8_ci::steps::test::TestResult {
         let context = ExecutorContext::Local(
             LocalExecutor::prepare(
                 LocalExecutorConfig {
@@ -696,10 +715,8 @@ impl Harness {
             .execute(
                 &mut self.store,
                 TestRequest {
-                    id: match step {
-                        TestStep::Yaxunit => "yaxunit",
-                        TestStep::Vanessa => "va",
-                    },
+                    selection: None,
+                    id,
                     attempt,
                     step,
                     prepared: &prepared,
@@ -779,4 +796,87 @@ fn create_directory_link(target: &Path, link: &Path) {
         .status()
         .expect("mklink process");
     assert!(status.success(), "junction creation failed");
+}
+
+#[tokio::test]
+async fn tagged_groups_publish_separate_attempts_and_rewrite_attachment_sources() {
+    let mut harness = Harness::new(std::array::from_fn::<_, 3, _>(|_| {
+        Ok(scripted(0, fixture("test-ok.json")))
+    }));
+    let cases = [
+        ("v8.test.va.1", 1),
+        ("v8.test.va.2", 1),
+        ("v8.test.va.1", 2),
+    ];
+    for (group, attempt) in cases {
+        let allure = harness.store.root().join(format!(
+            "steps/{group}/attempt-{attempt}/private/build/out/allure/bdd"
+        ));
+        fs::create_dir_all(&allure).unwrap();
+        fs::write(
+            allure.join("same-result.json"),
+            br#"{"steps":[{"attachments":[{"source":"same-attachment.txt"}]}]}"#,
+        )
+        .unwrap();
+        fs::write(
+            allure.join("same-attachment.txt"),
+            format!("{group}/{attempt}"),
+        )
+        .unwrap();
+        fs::write(allure.join("raw-attachment.json"), b"not a JSON document").unwrap();
+        let errors = allure.parent().unwrap().parent().unwrap().join("errors");
+        fs::create_dir_all(&errors).unwrap();
+        fs::write(errors.join("same-error.txt"), format!("{group}/{attempt}")).unwrap();
+    }
+    for (group, attempt) in cases {
+        let result = harness
+            .execute_id_with_log(TestStep::Vanessa, attempt, group, None)
+            .await;
+        assert_eq!(result.outcome, TestOutcome::Succeeded);
+        let root = harness
+            .store
+            .root()
+            .join(format!("results/tests/va/{group}/attempt-{attempt}"));
+        let expected_attachment = format!("{group}--attempt-{attempt}--same-attachment.txt");
+        let json: serde_json::Value = serde_json::from_slice(
+            &fs::read(root.join(format!("{group}--attempt-{attempt}--same-result.json"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(root.join(format!("{group}--attempt-{attempt}--raw-attachment.json")))
+                .unwrap(),
+            b"not a JSON document"
+        );
+        assert_eq!(
+            json["steps"][0]["attachments"][0]["source"],
+            expected_attachment
+        );
+        assert_eq!(
+            fs::read_to_string(root.join(expected_attachment)).unwrap(),
+            format!("{group}/{attempt}")
+        );
+        assert_eq!(
+            fs::read_to_string(harness.store.root().join(format!(
+                "results/diagnostics/va/{group}/attempt-{attempt}/errors/same-error.txt"
+            )))
+            .unwrap(),
+            format!("{group}/{attempt}")
+        );
+    }
+    let files = cases
+        .into_iter()
+        .flat_map(|(group, attempt)| {
+            let root = harness
+                .store
+                .root()
+                .join(format!("results/tests/va/{group}/attempt-{attempt}"));
+            [
+                root.join(format!("{group}--attempt-{attempt}--same-result.json")),
+                root.join(format!("{group}--attempt-{attempt}--same-attachment.txt")),
+            ]
+        })
+        .collect::<Vec<_>>();
+    let batch =
+        v8_ci::integrations::allure::collect_result_files(harness.store.root(), &files).unwrap();
+    assert_eq!(batch.len(), 6);
 }

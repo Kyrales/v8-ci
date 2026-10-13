@@ -1442,3 +1442,105 @@ async fn shared_store_clients_overlap_and_retain_both_diagnostics() {
         assert!(root.join(format!("steps/{group}/v8-runner.json")).is_file());
     }
 }
+
+#[test]
+fn step_va_filters_replace_profile_and_template_without_hiding_exports() {
+    let temp = tempdir().unwrap();
+    let project = temp.path().join("project");
+    fs::create_dir_all(project.join("features/exports")).unwrap();
+    fs::write(
+        project.join("features/exports/library.feature"),
+        "@ExportScenarios\nFeature: reusable\n",
+    )
+    .unwrap();
+    fs::write(project.join("v8project.yaml"), "basePath: .\ntests:\n  va:\n    params_path: VAParams.json\n    profile: smoke\n    profiles:\n      smoke:\n        feature_path: features\n        filter_tags: [old]\n        ignore_tags: [sales]\n").unwrap();
+    let original = serde_json::json!({"СписокТеговОтбор":["template"], "СписокТеговИсключение":["old"], "КаталогФич":"features", "КаталогиБиблиотек":["features/exports"]});
+    fs::write(
+        project.join("VAParams.json"),
+        serde_json::to_vec(&original).unwrap(),
+    )
+    .unwrap();
+    let step = temp.path().join("run/steps/v8.test.va.1/attempt-1");
+    let guard = EffectiveConfigBuilder::for_step(
+        project.join("v8project.yaml"),
+        &step,
+        AssignedInfobase::Server {
+            connection: "Srvr=host;Ref=one".into(),
+            database_name: "one".into(),
+            dbms: assigned_dbms(),
+        },
+    )
+    .with_va_selection(v8_ci::config::VaStepSelection {
+        tag: vec!["sales".into()],
+        untag: vec!["sales".into(), "slow".into()],
+    })
+    .build_with_mapper(|path| Utf8PathBuf::from_path_buf(path.to_path_buf()).ok())
+    .unwrap();
+    let yaml: serde_yaml::Value = serde_yaml::from_slice(&fs::read(guard.path()).unwrap()).unwrap();
+    assert_eq!(
+        yaml["tests"]["va"]["profiles"]["smoke"]["filter_tags"],
+        serde_yaml::from_str::<serde_yaml::Value>("[sales]").unwrap()
+    );
+    assert_eq!(
+        yaml["tests"]["va"]["profiles"]["smoke"]["ignore_tags"],
+        serde_yaml::from_str::<serde_yaml::Value>("[slow]").unwrap()
+    );
+    let params: serde_json::Value = serde_json::from_slice(
+        &fs::read(yaml["tests"]["va"]["params_path"].as_str().unwrap()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(params["СписокТеговОтбор"], serde_json::json!(["sales"]));
+    assert_eq!(params["СписокТеговИсключение"], serde_json::json!(["slow"]));
+    assert_eq!(params["КаталогиБиблиотек"], original["КаталогиБиблиотек"]);
+    assert!(
+        yaml["tests"]["va"]["profiles"]["smoke"]["feature_path"]
+            .as_str()
+            .unwrap()
+            .ends_with("features")
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(
+            &fs::read(project.join("VAParams.json")).unwrap()
+        )
+        .unwrap(),
+        original
+    );
+}
+
+#[test]
+fn untag_only_step_clears_existing_inclusion_filters() {
+    let temp = tempdir().unwrap();
+    let project = temp.path().join("project");
+    fs::create_dir_all(&project).unwrap();
+    fs::write(project.join("v8project.yaml"), "tests:\n  va:\n    params_path: VAParams.json\n    profiles:\n      default:\n        filter_tags: [old]\n").unwrap();
+    fs::write(
+        project.join("VAParams.json"),
+        r#"{"СписокТеговОтбор":["old"]}"#,
+    )
+    .unwrap();
+    let guard = EffectiveConfigBuilder::for_step(
+        project.join("v8project.yaml"),
+        temp.path().join("run/steps/one"),
+        AssignedInfobase::Server {
+            connection: "Srvr=host;Ref=one".into(),
+            database_name: "one".into(),
+            dbms: assigned_dbms(),
+        },
+    )
+    .with_va_selection(v8_ci::config::VaStepSelection {
+        tag: vec![],
+        untag: vec!["slow".into()],
+    })
+    .build_with_mapper(|path| Utf8PathBuf::from_path_buf(path.to_path_buf()).ok())
+    .unwrap();
+    let yaml: serde_yaml::Value = serde_yaml::from_slice(&fs::read(guard.path()).unwrap()).unwrap();
+    let params: serde_json::Value = serde_json::from_slice(
+        &fs::read(yaml["tests"]["va"]["params_path"].as_str().unwrap()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(params["СписокТеговОтбор"], serde_json::json!([]));
+    assert_eq!(
+        yaml["tests"]["va"]["profiles"]["default"]["filter_tags"],
+        serde_yaml::from_str::<serde_yaml::Value>("[]").unwrap()
+    );
+}

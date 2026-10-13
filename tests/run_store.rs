@@ -1823,3 +1823,46 @@ fn legacy_attempt_diagnostic_aliases_keep_the_public_step_reason() {
         "runner.test-failed"
     );
 }
+
+#[test]
+fn test_statistics_accept_real_va_group_ids_and_reject_foreign_groups() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = create_store(temp.path()).unwrap();
+    let mut config = resolved_config();
+    let pipeline = config.pipelines.get_mut("ci").unwrap();
+    pipeline.steps.push(v8_ci::config::StepSpec::BuiltIn {
+        step: v8_ci::config::StepKind::Va,
+        timeout: None,
+        retry: 0,
+        va_selection: Some(v8_ci::config::VaStepSelection {
+            tag: vec!["sales".to_owned()],
+            untag: vec![],
+        }),
+    });
+    let plan = Planner::build(&config, "ci").unwrap();
+    store.write_plan(&plan).unwrap();
+    let statistics = v8_ci::run_store::TestStatistics {
+        total: 1,
+        passed: 1,
+        failed: 0,
+        skipped: 0,
+        errors: 0,
+    };
+    let group = plan
+        .nodes()
+        .iter()
+        .find(|node| node.va_group().is_some())
+        .unwrap()
+        .id();
+    store
+        .record_test_statistics(group.as_str(), statistics)
+        .unwrap();
+    assert!(matches!(
+        store.record_test_statistics("v8.test.va.999", statistics),
+        Err(RunStoreError::InvalidTestStatistics)
+    ));
+    assert_eq!(
+        run_json(&store)["test_statistics"][group.as_str()]["total"],
+        1
+    );
+}

@@ -491,6 +491,16 @@ fn validation_rejects_assignment_collision_and_unverified_shared_locking() {
     fs::create_dir_all(&root).unwrap();
     let operations = Arc::new(FakeServer::default());
 
+    let mut csv_collision = config(&root);
+    csv_collision.assignments.va = format!(
+        "va_first, {}",
+        csv_collision.assignments.prepare.to_uppercase()
+    );
+    assert!(matches!(
+        ServerProvider::new(csv_collision, operations.clone()),
+        Err(ServerProviderError::AssignmentCollision)
+    ));
+
     let mut collision = config(&root);
     collision.assignments.va = collision.assignments.yaxunit.clone();
     assert!(matches!(
@@ -878,6 +888,7 @@ async fn common_test_executor_runs_yaxunit_on_a_prepared_server_infobase() {
         .execute(
             &mut store,
             TestRequest {
+                selection: None,
                 id: "yaxunit",
                 attempt: 1,
                 step: TestStep::Yaxunit,
