@@ -21,14 +21,52 @@ pub enum RunnerCommand {
 pub(crate) fn test_summary(
     command: RunnerCommand,
     bytes: &[u8],
-) -> Result<Option<TestSummary>, UnsupportedContract> {
+) -> Result<(Option<TestSummary>, bool), UnsupportedContract> {
     let envelope: Envelope<TestData> = parse(bytes, command)?;
-    let summary = envelope
-        .data
-        .report
+    let report = envelope.data.report.clone();
+    let summary = report
+        .as_ref()
         .and_then(|report| report.get("summary").cloned())
         .or(envelope.data.execution.metrics);
-    Ok(summary.and_then(|summary| serde_json::from_value(summary).ok()))
+    let confirmed_empty = envelope
+        .data
+        .report
+        .as_ref()
+        .and_then(|report| report.get("selection"))
+        .and_then(|selection| {
+            selection
+                .get("version")
+                .and_then(|value| value.as_u64())
+                .zip(selection.get("source").and_then(|value| value.as_str()))
+        })
+        .is_some_and(|(version, source)| {
+            version == 1
+                && source == "vanessa"
+                && envelope
+                    .data
+                    .report
+                    .as_ref()
+                    .and_then(|report| report.get("selection"))
+                    .and_then(|selection| selection.get("completed"))
+                    .and_then(|value| value.as_bool())
+                    == Some(true)
+                && envelope
+                    .data
+                    .report
+                    .as_ref()
+                    .and_then(|report| report.get("selection"))
+                    .and_then(|selection| selection.get("selected_scenarios"))
+                    .and_then(|value| value.as_u64())
+                    == Some(0)
+        });
+    let parsed = summary.and_then(|summary| serde_json::from_value(summary).ok());
+    if confirmed_empty && parsed.is_some_and(|summary: TestSummary| summary.total != 0) {
+        return Err(envelope_error(
+            command,
+            "empty selection disagrees with test summary",
+        ));
+    }
+    Ok((parsed, confirmed_empty))
 }
 
 impl RunnerCommand {
@@ -455,8 +493,19 @@ mod tests {
         let bytes = br#"{"ok":true,"command":"test","duration_ms":20,"data":{"ok":true,"target":"all","mode":"compact","error_kind":null,"diagnostics":[],"retained_paths":null,"report":{"summary":{"total":148,"passed":144,"failed":0,"skipped":4,"errors":0}},"execution":{"status":"succeeded","errors":[],"diagnostics":[],"payload":null}},"warnings":[],"steps":[]}"#;
         let summary = super::test_summary(super::RunnerCommand::TestYaxunit, bytes).unwrap();
         assert_eq!(
-            summary.unwrap().to_string(),
+            summary.0.unwrap().to_string(),
             "total=148; passed=144; failed=0; errors=0; skipped=4"
+        );
+    }
+
+    #[test]
+    fn confirms_empty_selection_only_with_versioned_signal() {
+        let bytes = br#"{"ok":true,"command":"test","duration_ms":20,"data":{"ok":true,"target":"all","mode":"compact","error_kind":null,"diagnostics":[],"retained_paths":null,"report":{"summary":{"total":0,"passed":0,"failed":0,"skipped":0,"errors":0},"selection":{"version":1,"source":"vanessa","completed":true,"selected_scenarios":0}},"execution":{"status":"succeeded","errors":[],"diagnostics":[],"payload":null}},"warnings":[],"steps":[]}"#;
+        assert_eq!(
+            super::test_summary(super::RunnerCommand::TestVa, bytes)
+                .unwrap()
+                .1,
+            true
         );
     }
 
@@ -464,6 +513,6 @@ mod tests {
     fn ignores_missing_or_unknown_test_summary() {
         let bytes = br#"{"ok":true,"command":"test","duration_ms":20,"data":{"ok":true,"target":"all","mode":"compact","error_kind":null,"diagnostics":[],"retained_paths":null,"report":{},"execution":{"status":"succeeded","errors":[],"diagnostics":[],"payload":null,"metrics":{"duration_ms":20}}},"warnings":[],"steps":[]}"#;
         let summary = super::test_summary(super::RunnerCommand::TestVa, bytes).unwrap();
-        assert_eq!(summary, None);
+        assert_eq!(summary, (None, false));
     }
 }

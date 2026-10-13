@@ -255,7 +255,7 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
                 format!("failed to create JUnit staging directory: {error}"),
             );
         }
-        let (runner_outcome, summary, resources_quiescent) = {
+        let (runner_outcome, summary, confirmed_empty_selection, resources_quiescent) = {
             let mut runner = RunnerClient::with_store_access(
                 self.executor,
                 store.reborrow(),
@@ -282,7 +282,12 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
                         .await
                 }
             };
-            (outcome, runner.test_summary(), runner.resources_quiescent())
+            (
+                outcome,
+                runner.test_summary(),
+                runner.confirmed_empty_selection(),
+                runner.resources_quiescent(),
+            )
         };
         let confirmed_va_failure = request.step == TestStep::Vanessa
             && matches!(&runner_outcome, Ok(CommandOutcome::InfraFailed))
@@ -313,6 +318,9 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
             TestStep::Vanessa => format!("results/tests/va/{va_relative_root}"),
         };
         let mut diagnostic_artifacts = Vec::new();
+        if confirmed_empty_selection && request.step == TestStep::Vanessa {
+            let _ = store.with(|store| store.mark_va_empty_selection(&diagnostic_step));
+        }
         let artifacts = match request.step {
             TestStep::Yaxunit => publish_junit(store, &public_result_root, &junit),
             TestStep::Vanessa => publish_va_diagnostics(
@@ -323,12 +331,16 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
             )
             .and_then(|saved| {
                 diagnostic_artifacts = saved;
-                publish_allure(
-                    store,
-                    &attempt_root,
-                    &public_result_root,
-                    va_namespace.as_deref(),
-                )
+                if confirmed_empty_selection {
+                    Ok(Vec::new())
+                } else {
+                    publish_allure(
+                        store,
+                        &attempt_root,
+                        &public_result_root,
+                        va_namespace.as_deref(),
+                    )
+                }
             }),
         };
         let artifacts = match artifacts {

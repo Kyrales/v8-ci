@@ -16,7 +16,7 @@ use cap_std::ambient_authority;
 use cap_std::fs::{Dir, OpenOptions as CapOpenOptions};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -1288,6 +1288,30 @@ impl RunStore {
         self.persist()
     }
 
+    pub fn mark_va_empty_selection(&mut self, diagnostic_step: &str) -> Result<(), RunStoreError> {
+        self.ensure_running("record empty VA selection")?;
+        let Some((step, attempt)) = diagnostic_step.rsplit_once("/attempt-") else {
+            return Ok(());
+        };
+        let Ok(attempt) = attempt.parse::<u32>() else {
+            return Ok(());
+        };
+        let step = if matches!(step, "va" | "v8-test-va") {
+            "v8.test.va"
+        } else {
+            step
+        };
+        if let Some(record) = self
+            .record
+            .va_group_executions
+            .get_mut(step)
+            .and_then(|records| records.iter_mut().find(|record| record.attempt == attempt))
+        {
+            record.empty_selection = true;
+        }
+        self.persist()
+    }
+
     pub fn note_va_container(
         &mut self,
         diagnostic_step: &str,
@@ -2499,6 +2523,7 @@ impl RunStore {
     pub fn va_resources_quiescent(&self) -> bool {
         self.record.server_barrier.is_none()
             && self.record.server_group_barriers.is_empty()
+            && self.record.va_unsafe_groups.is_empty()
             && !self.record.attempt_history.iter().any(|(id, attempts)| {
                 id.starts_with("v8.test.va.")
                     && attempts.iter().any(|attempt| {
@@ -2514,6 +2539,17 @@ impl RunStore {
 
     /// Removes only registered private infobases for one VA group after its
     /// processes have stopped; sibling workers and prepared artifacts stay owned.
+    pub fn mark_va_group_unsafe(&mut self, group: &str) -> Result<(), RunStoreError> {
+        self.ensure_running("record unsafe VA group")?;
+        if !group.strip_prefix("v8.test.va.").is_some_and(|ordinal| {
+            !ordinal.is_empty() && ordinal.bytes().all(|b| b.is_ascii_digit())
+        }) {
+            return Err(RunStoreError::InvalidServerBarrier);
+        }
+        self.record.va_unsafe_groups.insert(group.to_owned());
+        self.persist()
+    }
+
     pub fn cleanup_va_group_infobases(&mut self, group: &str) -> Result<(), RunStoreError> {
         self.ensure_running("cleanup VA group infobases")?;
         if !group.strip_prefix("v8.test.va.").is_some_and(|ordinal| {
@@ -2539,6 +2575,11 @@ impl RunStore {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => {
+                    let _ = self.record_attempt_error(
+                        group,
+                        "test.cleanup-uncertain",
+                        &error.to_string(),
+                    );
                     return Err(io_error(
                         "cleanup VA group infobase",
                         self.root.join(&payload.relative),
@@ -3786,6 +3827,8 @@ struct RunRecord {
     test_statistics: BTreeMap<String, TestStatistics>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     va_group_executions: BTreeMap<String, Vec<VaGroupExecution>>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    va_unsafe_groups: BTreeSet<String>,
     #[serde(default)]
     errors: Vec<RunMessage>,
     #[serde(default)]
