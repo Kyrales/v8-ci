@@ -816,7 +816,8 @@ fn resolves_short_and_extended_steps_and_redacts_secrets() {
         StepSpec::BuiltIn {
             step: StepKind::Prepare,
             timeout: None,
-            retry: 0
+            retry: 0,
+            ..
         }
     ));
     assert!(matches!(
@@ -824,7 +825,8 @@ fn resolves_short_and_extended_steps_and_redacts_secrets() {
         StepSpec::BuiltIn {
             step: StepKind::Yaxunit,
             timeout: Some(duration),
-            retry: 1
+            retry: 1,
+            ..
         } if duration.as_secs() == 1_200
     ));
     let debug = format!("{cfg:?}");
@@ -1714,4 +1716,111 @@ async fn runtime_validation_cancels_a_non_cooperative_pending_probe() {
         task.await.expect("validation task joins"),
         Err(ConfigError::Cancelled)
     ));
+}
+
+fn resolve_va_yaml(steps: &str) -> Result<v8_ci::config::ResolvedConfig, ConfigError> {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("v8ci.yaml");
+    fs::write(
+        &path,
+        format!(
+            "version: 1\ninfobase:\n  type: file\n  seed: '{}'\npipelines:\n  ci:\n{}",
+            fixture("base.1CD").display(),
+            steps
+        ),
+    )
+    .unwrap();
+    let raw = load_config(&path, &TestEnv::default())?;
+    let cfg = resolve_config(raw, Selection::default(), &HostPolicy::deny_all())?;
+    validate_static(&cfg)?;
+    Ok(cfg)
+}
+
+#[test]
+fn va_steps_normalize_independent_filters_with_tag_priority() {
+    let cfg = resolve_va_yaml("    - v8.prepare\n    - step: v8.test.va\n      tag: ' @тег1, тег2,тег1 '\n      untag: 'тег1, тег3'\n    - step: v8.test.va\n      untag: 'тег1,тег2'\n    - step: v8.test.va\n      tag: ''\n").unwrap();
+    let steps = &cfg.pipeline("ci").unwrap().steps;
+    let StepSpec::BuiltIn {
+        va_selection: Some(selection),
+        ..
+    } = &steps[1]
+    else {
+        panic!("missing selection")
+    };
+    assert_eq!(selection.tag, ["тег1", "тег2"]);
+    assert_eq!(selection.untag, ["тег3"]);
+    assert!(matches!(
+        &steps[3],
+        StepSpec::BuiltIn {
+            va_selection: None,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn va_block_cannot_be_split_by_any_other_step() {
+    assert!(
+        resolve_va_yaml(
+            "    - v8.prepare\n    - v8.test.va\n    - v8.test.yaxunit\n    - v8.test.va\n"
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn va_filters_are_rejected_on_other_steps_and_malformed_entries() {
+    for steps in [
+        "    - step: v8.prepare\n      tag: test\n",
+        "    - step: exec\n      command: echo\n      untag: test\n",
+        "    - v8.prepare\n    - step: v8.test.va\n      tag: 'one,,two'\n",
+        "    - v8.prepare\n    - step: v8.test.va\n      tag: '@'\n",
+    ] {
+        assert!(
+            matches!(
+                resolve_va_yaml(steps),
+                Err(ConfigError::InvalidStepFields { .. } | ConfigError::InvalidVaTags { .. })
+            ),
+            "accepted {steps}"
+        );
+    }
+}
+
+#[test]
+fn server_va_assignments_match_selected_pipeline_and_reject_collisions() {
+    for (names, expected) in [
+        ("va_one, va_two", true),
+        ("va_one", false),
+        ("va_one,va_two,va_three", false),
+        ("va_one,VA_ONE", false),
+        ("prepare_ci,va_two", false),
+        ("va_one,", false),
+    ] {
+        let mut raw = load_config(&fixture("server.yaml"), &env_for_fixtures()).unwrap();
+        let v8_ci::config::RawConfig::V1(data) = &mut raw else {
+            panic!("v1 fixture")
+        };
+        data.pipelines = serde_yaml::from_str("ci: [v8.prepare, v8.test.va, v8.test.va]").unwrap();
+        if let Some(RawInfobaseConfig::Server { databases, .. }) =
+            &mut data.profiles.get_mut("server").unwrap().infobase
+        {
+            databases.prepare = "prepare_ci".into();
+            databases.va = names.into();
+        } else {
+            panic!("server fixture")
+        }
+        let result = resolve_config(
+            raw,
+            Selection {
+                profile: None,
+                pipeline: Some("ci".into()),
+            },
+            &policy(),
+        );
+        assert_eq!(
+            result.is_ok(),
+            expected,
+            "names: {names}, result: {result:?}"
+        );
+    }
 }

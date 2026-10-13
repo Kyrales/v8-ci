@@ -14,6 +14,28 @@ fn main() {
     } else if args.starts_with(&["image".into(), "inspect".into()]) {
         if args.last().is_some_and(|arg| arg == "sha256:original") { println!("sha256:original"); }
         else { println!("{}", std::fs::read_to_string(root.join("image-id.txt")).unwrap_or_else(|_| "sha256:original".into())); }
+    } else if args.first().is_some_and(|arg| arg == "ps") {
+        let id = "a".repeat(64);
+        let filter = args.windows(2).find(|pair| pair[0] == "--filter").map(|pair| pair[1].as_str()).unwrap_or("");
+        for entry in std::fs::read_dir(&root).unwrap().filter_map(Result::ok) {
+            let path = entry.path();
+            if path.extension().is_some_and(|extension| extension == "ownership") {
+                let name = path.file_stem().unwrap().to_string_lossy();
+                if filter == format!("id={id}") || filter == format!("name=^/{name}$") { println!("{id}"); }
+            }
+        }
+    } else if args.first().is_some_and(|arg| arg == "rm") {
+        for entry in std::fs::read_dir(&root).unwrap().filter_map(Result::ok) {
+            if entry.path().extension().is_some_and(|extension| extension == "ownership") {
+                std::fs::remove_file(entry.path()).unwrap();
+            }
+        }
+    } else if args.first().is_some_and(|arg| arg == "inspect") && args.last().is_some_and(|arg| arg == &"a".repeat(64)) {
+        for entry in std::fs::read_dir(&root).unwrap().filter_map(Result::ok) {
+            if entry.path().extension().is_some_and(|extension| extension == "ownership") {
+                println!("{}|{}", "a".repeat(64), std::fs::read_to_string(entry.path()).unwrap());
+            }
+        }
     } else if args.first().is_some_and(|arg| arg == "inspect") {
         let path = root.join(args.last().unwrap()).with_extension("ownership");
         if args.iter().any(|arg| arg == "--format") {

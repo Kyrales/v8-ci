@@ -525,6 +525,10 @@ impl<T: Serialize> Serialize for Presence<T> {
 #[serde(deny_unknown_fields)]
 pub struct RawExtendedStep {
     pub step: String,
+    #[serde(default, skip_serializing_if = "Presence::is_missing")]
+    pub tag: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_missing")]
+    pub untag: Presence<String>,
     #[serde(default)]
     pub timeout: Option<String>,
     #[serde(default, skip_serializing_if = "Presence::is_missing")]
@@ -1181,10 +1185,38 @@ pub struct PipelineConfig {
 pub enum StepSpec {
     BuiltIn {
         step: StepKind,
+        va_selection: Option<VaStepSelection>,
         timeout: Option<Duration>,
         retry: u8,
     },
     Exec(ExecSpec),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VaStepSelection {
+    pub tag: Vec<String>,
+    pub untag: Vec<String>,
+}
+
+impl DatabaseAssignments {
+    /// Ordered consumer names; individual entries are checked before execution.
+    pub fn va_names(&self) -> Vec<&str> {
+        self.va.split(',').map(str::trim).collect()
+    }
+
+    pub fn validate_names(&self) -> Result<(), ConfigError> {
+        let mut names = BTreeSet::new();
+        for name in [self.prepare.trim(), self.yaxunit.trim()]
+            .into_iter()
+            .chain(self.va_names())
+        {
+            if name.is_empty() || !names.insert(name.to_lowercase()) {
+                return Err(ConfigError::InvalidDatabaseAssignments);
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -1311,6 +1343,18 @@ pub trait RuntimeProbe: Send + Sync {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
+    #[error("all v8.test.va steps must form one contiguous block")]
+    SplitVaBlock,
+    #[error("invalid VA tag list in {field}: {value}")]
+    InvalidVaTags { field: &'static str, value: String },
+    #[error("server database names must be nonempty and unique across prepare, yaxunit and VA")]
+    InvalidDatabaseAssignments,
+    #[error("pipeline {pipeline} has {groups} VA groups but databases.va has {databases} names")]
+    VaDatabaseCount {
+        pipeline: String,
+        groups: usize,
+        databases: usize,
+    },
     #[error("cannot read configuration {path}: {message}")]
     Io { path: PathBuf, message: String },
     #[error("invalid YAML configuration: {message}")]

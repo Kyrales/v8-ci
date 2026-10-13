@@ -50,6 +50,7 @@ impl Planner {
                     step,
                     timeout,
                     retry,
+                    ..
                 } => {
                     let id = StepId::new(step.identity());
                     let dependencies = dependencies_for(

@@ -528,6 +528,7 @@ fn notification_steps_follow_pipeline_ordinals_instead_of_step_ids() {
             steps: ordered
                 .into_iter()
                 .map(|step| StepSpec::BuiltIn {
+                    va_selection: None,
                     step,
                     timeout: None,
                     retry: 0,
