@@ -7,6 +7,12 @@ namespace V8Ci.Gui.Tests;
 
 public sealed class StageLanePanelTests
 {
+    [Fact]
+    public void ReadyStageIsShownAsWaiting()
+    {
+        Assert.Equal("Ожидает", new StageNode("va", null, "Vanessa", "ready", 0, null).StatusText);
+    }
+
     [Theory]
     [InlineData(1000, true)]
     [InlineData(600, false)]
