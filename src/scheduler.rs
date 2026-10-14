@@ -81,6 +81,135 @@ pub trait StepExecutor: Send + Sync {
 pub struct VaBlockStage {
     pub node: PlanNode,
     pub context: StageExecutionContext,
+    pub progress: Option<ProgressReporter>,
+}
+
+pub(crate) async fn observe_va_attempt(
+    id: &StepId,
+    attempt: u32,
+    maximum: u32,
+    log: &StageLogHandle,
+    progress: Option<&ProgressReporter>,
+    execution: impl Future<Output = StepExecutionOutcome>,
+) -> StepExecutionOutcome {
+    let started = tokio::time::Instant::now();
+    let _ = log
+        .message(
+            "ПОПЫТКА",
+            format!("Начало: {attempt} из максимум {maximum}"),
+        )
+        .await;
+    if let Some(progress) = progress {
+        progress.emit(
+            ProgressLevel::Info,
+            format!(
+                "Attempt started: {}; attempt={attempt}/{maximum}",
+                id.as_str()
+            ),
+        );
+    }
+    tokio::pin!(execution);
+    let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(60));
+    heartbeat.tick().await;
+    let outcome = loop {
+        tokio::select! {
+            biased;
+            outcome = &mut execution => break outcome,
+            _ = heartbeat.tick(), if progress.is_some() => {
+                progress.unwrap().emit(ProgressLevel::Info, format!("Step running: {}; attempt={attempt}; elapsed={}", id.as_str(), format_duration(started.elapsed())));
+            }
+        }
+    };
+    let _ = log
+        .message(
+            "ПОПЫТКА",
+            format!(
+                "Конец: {attempt} из максимум {maximum}; результат={}; длительность={}",
+                localized_outcome(outcome_name(&outcome)),
+                format_human_duration(started.elapsed())
+            ),
+        )
+        .await;
+    if let Some(progress) = progress {
+        progress.emit(
+            ProgressLevel::Info,
+            format!(
+                "Attempt completed: {}; attempt={attempt}; outcome={}",
+                id.as_str(),
+                outcome_name(&outcome)
+            ),
+        );
+    }
+    outcome
+}
+
+#[cfg(test)]
+mod va_progress_tests {
+    use super::*;
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+    impl Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn va_attempt_reports_minutes_and_stops_when_finished() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("group.log");
+        let writer = StageLogWriter::open(path.clone(), Default::default())
+            .await
+            .unwrap();
+        let capture = Capture::default();
+        let progress = ProgressReporter::with_writer(capture.clone());
+        let id = StepId::new("v8.test.va.2");
+        for attempt in 1..=2 {
+            let outcome =
+                observe_va_attempt(&id, attempt, 2, &writer.handle(), Some(&progress), async {
+                    tokio::time::sleep(std::time::Duration::from_secs(if attempt == 1 {
+                        125
+                    } else {
+                        61
+                    }))
+                    .await;
+                    if attempt == 1 {
+                        StepExecutionOutcome::TestFailed
+                    } else {
+                        StepExecutionOutcome::Succeeded
+                    }
+                })
+                .await;
+            assert_eq!(
+                outcome,
+                if attempt == 1 {
+                    StepExecutionOutcome::TestFailed
+                } else {
+                    StepExecutionOutcome::Succeeded
+                }
+            );
+        }
+        let before = capture.0.lock().unwrap().clone();
+        tokio::time::advance(std::time::Duration::from_secs(180)).await;
+        assert_eq!(*capture.0.lock().unwrap(), before);
+        let text = String::from_utf8(before).unwrap();
+        assert!(text.contains("Step running: v8.test.va.2; attempt=1; elapsed=00:01:00"));
+        assert!(text.contains("Step running: v8.test.va.2; attempt=1; elapsed=00:02:00"));
+        assert!(text.contains("Step running: v8.test.va.2; attempt=2; elapsed=00:01:00"));
+        assert_eq!(text.matches("Step running:").count(), 3);
+        assert!(text.contains("Attempt completed: v8.test.va.2; attempt=2; outcome=succeeded"));
+        writer.finish("succeeded").await.unwrap();
+        let log = std::fs::read_to_string(path).unwrap();
+        assert!(log.contains("[ПОПЫТКА] Начало: 2 из максимум 2"));
+        assert_eq!(log.matches("[ПОПЫТКА] Конец:").count(), 2);
+    }
 }
 
 pub type VaWorkerFuture<'worker> =
@@ -503,6 +632,7 @@ impl<'store> Scheduler<'store> {
             let writer = self.open_stage_writer(&id).await?;
             stages.push(VaBlockStage {
                 node,
+                progress: self.progress.clone(),
                 context: StageExecutionContext {
                     attempt: 1,
                     log: writer.handle(),

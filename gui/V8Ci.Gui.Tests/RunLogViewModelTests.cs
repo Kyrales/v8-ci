@@ -8,6 +8,32 @@ namespace V8Ci.Gui.Tests;
 public sealed class RunLogViewModelTests
 {
     [Fact]
+    public async Task ParallelGroupsKeepIndependentTimingWhenOneFinishesAndAnotherRetries()
+    {
+        await WithLog(async (root, observation) =>
+        {
+            var logs = new[] {
+                new ObservedStageLog("v8.test.va.2", "group2.log", "active"),
+                new ObservedStageLog("v8.test.va.3", "group3.log", "active") };
+            foreach (var log in logs)
+                await File.WriteAllTextAsync(Path.Combine(root, log.RelativePath), "2026-10-14T12:28:19+03:00 [ПОПЫТКА] Начало: 1 из максимум 2\n");
+            var model = new RunLogViewModel();
+            model.UpdateObservation(observation with { StageLogs = logs });
+            await model.ReadNextPageAsync(CancellationToken.None);
+            Assert.Equal(DateTimeOffset.Parse("2026-10-14T12:28:19+03:00"), model.AttemptFor("v8.test.va.2")!.StartedAt);
+            Assert.Null(model.AttemptFor("v8.test.va.3")!.EndedAt);
+            await File.AppendAllTextAsync(Path.Combine(root, "group2.log"), "2026-10-14T12:30:19+03:00 [ПОПЫТКА] Конец: 1 из максимум 2; результат=Успешно; длительность=2 мин\n");
+            await File.AppendAllTextAsync(Path.Combine(root, "group3.log"), "2026-10-14T12:30:20+03:00 [ПОПЫТКА] Начало: 2 из максимум 2\n");
+            await model.ReadNextPageAsync(CancellationToken.None);
+            Assert.Equal(DateTimeOffset.Parse("2026-10-14T12:30:19+03:00"), model.AttemptFor("v8.test.va.2")!.EndedAt);
+            Assert.Equal(2, model.AttemptFor("v8.test.va.3")!.Number);
+            Assert.Equal(DateTimeOffset.Parse("2026-10-14T12:30:20+03:00"), model.AttemptFor("v8.test.va.3")!.StartedAt);
+            await model.ReadNextPageAsync(CancellationToken.None);
+            Assert.Null(model.AttemptFor("v8.test.va.3")!.EndedAt);
+        });
+    }
+
+    [Fact]
     public async Task MoreThan64SourcesReachTheirFinalPageWithoutLosingSecretContext()
     {
         await WithLog(async (root, observation) =>

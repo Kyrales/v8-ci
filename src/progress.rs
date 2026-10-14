@@ -52,6 +52,14 @@ pub struct ProgressReporter {
 }
 
 impl ProgressReporter {
+    #[cfg(test)]
+    pub(crate) fn with_writer(writer: impl Write + Send + 'static) -> Self {
+        Self {
+            redactions: RedactionSet::default(),
+            writer: Arc::new(Mutex::new(Box::new(writer))),
+        }
+    }
+
     pub fn stderr(redactions: RedactionSet) -> Self {
         Self {
             redactions,
