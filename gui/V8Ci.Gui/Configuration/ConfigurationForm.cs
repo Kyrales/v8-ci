@@ -30,6 +30,13 @@ public sealed class ConfigurationForm(DocumentSet documents, string documentPath
     {
         if (keys.Count == 0) throw new ArgumentException("Не указан путь поля.");
         var root = Root();
+        if (Format == "orchestrator" && keys.Count == 4 && keys[0] == "pipelines" &&
+            Locate(root, keys.Take(3).ToArray()) is JsonValue step &&
+            step.TryGetValue<string>(out var stepKind) && PipelineEditor.BuiltInSteps.Contains(stepKind))
+        {
+            Write(keys.Take(3).ToArray(), new JsonObject { ["step"] = stepKind, [keys[^1]] = value?.DeepClone() });
+            return;
+        }
         if (Format == "orchestrator" && keys.Count >= 2 && keys[^1] == "type" &&
             value is JsonValue discriminator && discriminator.TryGetValue<string>(out var kind) &&
             Locate(root, keys.Take(keys.Count - 1).ToArray()) is JsonObject configuration && configuration["type"]?.ToString() != kind)

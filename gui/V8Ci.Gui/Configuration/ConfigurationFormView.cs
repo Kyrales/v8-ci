@@ -406,8 +406,7 @@ public sealed partial class ConfigurationFormView : UserControl
         System.Windows.Automation.AutomationProperties.SetName(choice, "Этап pipeline: " + FieldValidation.Pointer(keys));
         choice.SelectionChanged += (_, _) => { if (choice.SelectedItem is string selected) Apply(() => PipelineEditor.SetKind(form, keys, selected), true); };
         panel.Children.Add(choice);
-        if (mapping is null) panel.Children.Add(Button("Подробные настройки", () => PipelineEditor.Expand(form, keys)));
-        else
+        mapping ??= new JsonObject { ["step"] = kind };
         {
             var names = mapping.Select(p => p.Key).Concat(new[] { "timeout" }).Concat(PipelineEditor.CanRetry(kind) ? ["retry"] : Array.Empty<string>())
                  .Concat(kind == "v8.test.va" ? ["tag", "untag"] : Array.Empty<string>())
@@ -420,7 +419,6 @@ public sealed partial class ConfigurationFormView : UserControl
                 if (mapping.ContainsKey(key) && mapping[key] is not JsonValue)
                     panel.Children.Add(Button("Удалить настройку", () => form.Remove([.. keys, key])));
             }
-            panel.Children.Add(Button("Краткая запись", () => PipelineEditor.Collapse(form, keys), mapping.Count == 1 && kind != "exec"));
         }
         return panel;
     }
