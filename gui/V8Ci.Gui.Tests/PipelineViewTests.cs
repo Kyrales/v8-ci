@@ -9,6 +9,42 @@ namespace V8Ci.Gui.Tests;
 public sealed class PipelineViewTests
 {
     [Fact]
+    public async Task TypingWithAnotherDispatcherContextKeepsExpandedFormAndInput()
+    {
+        await Sta.RunAsync(async () =>
+        {
+            var root = Directory.CreateTempSubdirectory("v8-ci-edit-context-").FullName;
+            try
+            {
+                var config = Path.Combine(root, "v8ci.yaml");
+                File.WriteAllText(config, "version: 2\npipelines:\n  ci:\n    - step: v8.test.va\n      timeout: 6m\n");
+                var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None);
+                var view = new ConfigurationFormView { Documents = documents, Section = "Конвейер" };
+                foreach (var item in Descendants(view).OfType<Expander>()) item.IsExpanded = true;
+                var input = Descendants(view).OfType<TextBox>().Single(t => Equals(t.Tag, "/pipelines/ci/0/timeout"));
+                var before = SynchronizationContext.Current;
+                try
+                {
+                    SynchronizationContext.SetSynchronizationContext(new System.Windows.Threading.DispatcherSynchronizationContext(view.Dispatcher));
+                    input.Text = "29m3";
+                }
+                finally { SynchronizationContext.SetSynchronizationContext(before); }
+                await view.Dispatcher.InvokeAsync(() => { }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+                Assert.Same(input, Descendants(view).OfType<TextBox>().Single(t => Equals(t.Tag, input.Tag)));
+                Assert.All(Descendants(view).OfType<Expander>(), item => Assert.True(item.IsExpanded));
+                Assert.Equal("29m3", input.Text);
+                input.Text = "29m";
+                Assert.Equal("29m", new ConfigurationForm(documents, config, "orchestrator").ReadValue(["pipelines", "ci", "0", "timeout"])!.GetValue<string>());
+                var choice = Descendants(view).OfType<ComboBox>().Single(c => ReferenceEquals(c.ItemsSource, PipelineEditor.Kinds));
+                choice.SelectedItem = "v8.test.yaxunit";
+                Assert.All(Descendants(view).OfType<Expander>(), item => Assert.True(item.IsExpanded));
+                Assert.Equal("29m", Descendants(view).OfType<TextBox>().Single(t => Equals(t.Tag, "/pipelines/ci/0/timeout")).Text);
+            }
+            finally { Directory.Delete(root, true); }
+        });
+    }
+
+    [Fact]
     public void ScalarStepEditsParametersWithoutRepresentationButtons()
     {
         Sta.Run(() =>

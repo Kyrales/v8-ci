@@ -39,6 +39,7 @@ public sealed class DocumentSet
     private readonly HashSet<string> loadedFormatPreferences = new(StringComparer.OrdinalIgnoreCase);
     private readonly FormatPreferences formatPreferences;
     private readonly SynchronizationContext? notificationContext = SynchronizationContext.Current;
+    private readonly int notificationThreadId = Environment.CurrentManagedThreadId;
     private readonly HashSet<string> referencedTestSettings = new(StringComparer.OrdinalIgnoreCase);
     public ProjectIdentity Project { get; }
     public string ConfigurationRoot { get; }
@@ -396,7 +397,7 @@ public sealed class DocumentSet
     {
         var handler = Changed;
         if (handler is null) return;
-        if (notificationContext is null || ReferenceEquals(SynchronizationContext.Current, notificationContext))
+        if (notificationContext is null || Environment.CurrentManagedThreadId == notificationThreadId)
             handler(this, EventArgs.Empty);
         else notificationContext.Post(_ => handler(this, EventArgs.Empty), null);
     }
