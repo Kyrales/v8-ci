@@ -322,6 +322,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         node: &PlanNode,
         log: ProcessLogContext,
         cancellation: CancellationToken,
+        progress: Option<crate::progress::ProgressReporter>,
     ) -> StepExecutionOutcome {
         let id = node.id().clone();
         let timeout = match node.payload() {
@@ -336,7 +337,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         let outcome = loop {
             let started = std::time::Instant::now();
             let attempt_cancellation = cancellation.child_token();
-            let outcome = {
+            let outcome = crate::scheduler::observe_va_attempt(&id, attempt, u32::from(retries) + 1, &log.stage, progress.as_ref(), async {
                 let execution = self.test_access(
                     store,
                     id.as_str(),
@@ -358,7 +359,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                         else { StepExecutionOutcome::infra("va.timeout", "VA group exceeded its execution timeout") }
                     }
                 }
-            };
+            }).await;
             let name = match &outcome {
                 StepExecutionOutcome::Succeeded => "succeeded",
                 StepExecutionOutcome::TestFailed => "test-failed",
@@ -1460,7 +1461,7 @@ impl StoreStepExecutor for PipelineStepExecutor<'_, '_, '_> {
                 };
                 *worker.operation_log.lock().expect("worker log lock") = Some(log.clone());
                 let outcome = worker
-                    .run_va_group(&mut access, &stage.node, log, cancellation)
+                    .run_va_group(&mut access, &stage.node, log, cancellation, stage.progress)
                     .await;
                 completed.lock().expect("completed workers lock").push((
                     worker.test_artifacts,
@@ -3529,6 +3530,7 @@ mod va_block_tests {
             .unwrap();
             stages.push(VaBlockStage {
                 node: node.clone(),
+                progress: None,
                 context: StageExecutionContext {
                     attempt: 1,
                     log: writer.handle(),
@@ -3747,6 +3749,12 @@ mod va_block_tests {
         drop(invocations);
         for writer in writers {
             writer.finish("succeeded").await.unwrap();
+        }
+        for id in ["v8.test.va.1", "v8.test.va.2"] {
+            let text = fs::read_to_string(store.root().join(format!("{id}.log"))).unwrap();
+            let attempts = run["attempt_history"][id].as_array().unwrap().len();
+            assert_eq!(text.matches("[ПОПЫТКА] Начало:").count(), attempts);
+            assert_eq!(text.matches("[ПОПЫТКА] Конец:").count(), attempts);
         }
         if !matches!(mode, 6 | 8) {
             assert_eq!(
