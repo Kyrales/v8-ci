@@ -27,7 +27,7 @@ public sealed class StageNode(string id, string? parent, string name, string sta
     }
     public string GroupHeading => Parent == "tests" ? "Параллельная тестовая группа" : "";
     public string StatusText => State switch {
-        "running" => "В работе", "ready" => "Готов", "succeeded" => "Успешно", "test-failed" => "Тесты не пройдены",
+        "running" => "В работе", "ready" => "Ожидает", "succeeded" => "Успешно", "test-failed" => "Тесты не пройдены",
         "infra-failed" => "Ошибка инфраструктуры", "cancelled" => "Отменён", "skipped" => "Пропущен", _ => "Ожидает" };
     public string Symbol => State switch { "running" => "▶", "succeeded" => "✓", "test-failed" or "infra-failed" => "!", "cancelled" => "■", _ => "○" };
     public string TimingText => DurationMs is { } duration ? $"{duration / 3600000:00}:{duration / 60000 % 60:00}:{duration / 1000 % 60:00}" : "—";
