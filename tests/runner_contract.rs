@@ -1483,14 +1483,17 @@ fn step_va_filters_replace_profile_and_template_without_hiding_exports() {
     );
     assert_eq!(
         yaml["tests"]["va"]["profiles"]["smoke"]["ignore_tags"],
-        serde_yaml::from_str::<serde_yaml::Value>("[slow]").unwrap()
+        serde_yaml::from_str::<serde_yaml::Value>("[slow, IgnoreOnCIMainBuild]").unwrap()
     );
     let params: serde_json::Value = serde_json::from_slice(
         &fs::read(yaml["tests"]["va"]["params_path"].as_str().unwrap()).unwrap(),
     )
     .unwrap();
     assert_eq!(params["СписокТеговОтбор"], serde_json::json!(["sales"]));
-    assert_eq!(params["СписокТеговИсключение"], serde_json::json!(["slow"]));
+    assert_eq!(
+        params["СписокТеговИсключение"],
+        serde_json::json!(["slow", "IgnoreOnCIMainBuild"])
+    );
     assert_eq!(params["КаталогиБиблиотек"], original["КаталогиБиблиотек"]);
     assert!(
         yaml["tests"]["va"]["profiles"]["smoke"]["feature_path"]
@@ -1540,7 +1543,102 @@ fn untag_only_step_clears_existing_inclusion_filters() {
     .unwrap();
     assert_eq!(params["СписокТеговОтбор"], serde_json::json!([]));
     assert_eq!(
+        params["СписокТеговИсключение"],
+        serde_json::json!(["slow", "IgnoreOnCIMainBuild"])
+    );
+    assert_eq!(
         yaml["tests"]["va"]["profiles"]["default"]["filter_tags"],
         serde_yaml::from_str::<serde_yaml::Value>("[]").unwrap()
+    );
+}
+
+#[test]
+fn legacy_va_keeps_filters_and_always_excludes_ci_library_roots_without_duplicates() {
+    for ignored in [vec!["draft"], vec!["draft", "@ignoreoncimainbuild"]] {
+        let temp = tempdir().unwrap();
+        let project = temp.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+        let yaml = serde_yaml::to_string(&serde_json::json!({"tests":{"va":{"params_path":"VAParams.json","profiles":{"default":{"filter_tags":["smoke"],"ignore_tags":ignored}}}}})).unwrap();
+        fs::write(project.join("v8project.yaml"), yaml).unwrap();
+        let original = serde_json::json!({"СписокТеговОтбор":["template"],"СписокТеговИсключение":ignored,"КаталогиБиблиотек":["features/exports"]});
+        fs::write(
+            project.join("VAParams.json"),
+            serde_json::to_vec(&original).unwrap(),
+        )
+        .unwrap();
+        let guard = EffectiveConfigBuilder::for_step(
+            project.join("v8project.yaml"),
+            temp.path().join("run/steps/va"),
+            AssignedInfobase::File {
+                database: temp.path().join("database/1Cv8.1CD"),
+            },
+        )
+        .with_va_params()
+        .build_with_mapper(|path| Utf8PathBuf::from_path_buf(path.to_path_buf()).ok())
+        .unwrap();
+        let yaml: serde_yaml::Value =
+            serde_yaml::from_slice(&fs::read(guard.path()).unwrap()).unwrap();
+        let params: serde_json::Value = serde_json::from_slice(
+            &fs::read(yaml["tests"]["va"]["params_path"].as_str().unwrap()).unwrap(),
+        )
+        .unwrap();
+        let expected = if ignored.len() == 1 {
+            serde_json::json!(["draft", "IgnoreOnCIMainBuild"])
+        } else {
+            serde_json::json!(ignored)
+        };
+        assert_eq!(
+            serde_json::to_value(&yaml["tests"]["va"]["profiles"]["default"]["ignore_tags"])
+                .unwrap(),
+            expected
+        );
+        assert_eq!(params["СписокТеговИсключение"], expected);
+        assert_eq!(params["СписокТеговОтбор"], original["СписокТеговОтбор"]);
+        assert_eq!(params["КаталогиБиблиотек"], original["КаталогиБиблиотек"]);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(
+                &fs::read(project.join("VAParams.json")).unwrap()
+            )
+            .unwrap(),
+            original
+        );
+    }
+}
+
+#[test]
+fn legacy_va_empty_profile_preserves_template_exclusion_inheritance() {
+    let temp = tempdir().unwrap();
+    let project = temp.path().join("project");
+    fs::create_dir_all(&project).unwrap();
+    fs::write(project.join("v8project.yaml"), "tests:\n  va:\n    params_path: VAParams.json\n    profiles:\n      default:\n        ignore_tags: []\n").unwrap();
+    fs::write(
+        project.join("VAParams.json"),
+        r#"{"СписокТеговИсключение":["draft"]}"#,
+    )
+    .unwrap();
+    let guard = EffectiveConfigBuilder::for_step(
+        project.join("v8project.yaml"),
+        temp.path().join("run/steps/va"),
+        AssignedInfobase::File {
+            database: temp.path().join("database/1Cv8.1CD"),
+        },
+    )
+    .with_va_params()
+    .build_with_mapper(|path| Utf8PathBuf::from_path_buf(path.to_path_buf()).ok())
+    .unwrap();
+    let yaml: serde_yaml::Value = serde_yaml::from_slice(&fs::read(guard.path()).unwrap()).unwrap();
+    assert!(
+        yaml["tests"]["va"]["profiles"]["default"]["ignore_tags"]
+            .as_sequence()
+            .unwrap()
+            .is_empty()
+    );
+    let params: serde_json::Value = serde_json::from_slice(
+        &fs::read(yaml["tests"]["va"]["params_path"].as_str().unwrap()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        params["СписокТеговИсключение"],
+        serde_json::json!(["draft", "IgnoreOnCIMainBuild"])
     );
 }

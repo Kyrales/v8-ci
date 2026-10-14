@@ -194,8 +194,8 @@ impl EffectiveConfigBuilder {
         normalize_layer(&mut local_layer)?;
         let mut config = project_layer;
         merge(&mut config, local_layer.clone());
-        if let Some(selection) = &self.va_selection {
-            apply_va_step_filters(&mut config, selection)?;
+        if self.prepare_va_params {
+            apply_va_step_filters(&mut config, self.va_selection.as_ref())?;
         }
 
         let private = self.step_root.join("private");
@@ -476,7 +476,7 @@ pub enum EffectiveConfigError {
 
 fn apply_va_step_filters(
     config: &mut Value,
-    selection: &VaStepSelection,
+    selection: Option<&VaStepSelection>,
 ) -> Result<(), EffectiveConfigError> {
     let va = config.get("tests").and_then(|tests| tests.get("va"));
     let active = va
@@ -490,18 +490,38 @@ fn apply_va_step_filters(
         .cloned()
         .unwrap_or_default();
     if profiles.is_empty() {
+        if selection.is_none() {
+            return Ok(());
+        }
         profiles.insert(Value::String(active), Value::Mapping(Mapping::new()));
     }
     for profile in profiles.values_mut() {
-        set(
-            profile,
-            &["filter_tags"],
-            serde_yaml::to_value(&selection.tag).map_err(EffectiveConfigError::Yaml)?,
-        )?;
+        if let Some(selection) = selection {
+            set(
+                profile,
+                &["filter_tags"],
+                serde_yaml::to_value(&selection.tag).map_err(EffectiveConfigError::Yaml)?,
+            )?;
+        }
+        let mut ignored = match selection {
+            Some(selection) => selection.untag.clone(),
+            None => profile
+                .get("ignore_tags")
+                .filter(|value| !value.is_null())
+                .map(|value| serde_yaml::from_value::<Vec<String>>(value.clone()))
+                .transpose()?
+                .unwrap_or_default(),
+        };
+        // An empty profile list inherits exclusions from VAParams. Keep that
+        // inheritance; the private VAParams also contains the CI exclusion.
+        if selection.is_none() && ignored.is_empty() {
+            continue;
+        }
+        add_ci_ignore_tag(&mut ignored);
         set(
             profile,
             &["ignore_tags"],
-            serde_yaml::to_value(&selection.untag).map_err(EffectiveConfigError::Yaml)?,
+            serde_yaml::to_value(&ignored).map_err(EffectiveConfigError::Yaml)?,
         )?;
     }
     set(
@@ -509,6 +529,16 @@ fn apply_va_step_filters(
         &["tests", "va", "profiles"],
         Value::Mapping(profiles),
     )
+}
+
+fn add_ci_ignore_tag(tags: &mut Vec<String>) {
+    const CI_IGNORE_TAG: &str = "IgnoreOnCIMainBuild";
+    if !tags.iter().any(|tag| {
+        tag.trim_start_matches('@')
+            .eq_ignore_ascii_case(CI_IGNORE_TAG)
+    }) {
+        tags.push(CI_IGNORE_TAG.to_owned());
+    }
 }
 
 fn prepare_va_params(
@@ -551,6 +581,17 @@ fn prepare_va_params(
             serde_json::to_value(&selection.untag)?,
         );
     }
+    let mut ignored = root
+        .get("СписокТеговИсключение")
+        .filter(|value| !value.is_null())
+        .map(|value| serde_json::from_value::<Vec<String>>(value.clone()))
+        .transpose()?
+        .unwrap_or_default();
+    add_ci_ignore_tag(&mut ignored);
+    root.insert(
+        "СписокТеговИсключение".into(),
+        serde_json::to_value(&ignored)?,
+    );
     if root
         .get("WorkspaceRoot")
         .is_none_or(serde_json::Value::is_null)
