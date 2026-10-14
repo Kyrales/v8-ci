@@ -55,7 +55,8 @@ public sealed class VaGroupPresentationTests
             var summary = ResultSummary.TestResults(run);
             Assert.Contains("Vanessa · группа 1", summary);
             Assert.Contains("ci_va_1", summary);
-            Assert.Contains("owned-va-1", summary);
+            Assert.DoesNotContain("owned-va-1", summary);
+            Assert.DoesNotContain("Контейнер:", summary);
             Assert.Contains("Отбор пуст: 0 сценариев", summary);
             Assert.DoesNotContain("Завершение Vanessa", summary);
             var local = StageGraph.Build(run with { VaGroupsParallel = false }, false);

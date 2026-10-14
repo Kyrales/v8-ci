@@ -14,7 +14,6 @@ public static class ResultSummary
                 var execution = stage.Executions.LastOrDefault();
                 if (execution?.EmptySelection == true) counts = "Отбор пуст: 0 сценариев";
                 var details = planned?.GroupDetails;
-                if (execution?.Container is { } container) details += " · Контейнер: " + container;
                 return $"{name} · {status}: {counts}" + (string.IsNullOrEmpty(details) ? "" : " · " + details);
             }).ToArray();
         return results.Length == 0 ? "Нет данных" : string.Join("\n", results);

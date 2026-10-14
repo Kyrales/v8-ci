@@ -9,6 +9,31 @@ namespace V8Ci.Gui.Tests;
 public sealed class PipelineViewTests
 {
     [Fact]
+    public void ScalarStepEditsParametersWithoutRepresentationButtons()
+    {
+        Sta.Run(() =>
+        {
+            var root = Directory.CreateTempSubdirectory("v8-ci-step-fields-").FullName;
+            try
+            {
+                var config = Path.Combine(root, "v8ci.yaml");
+                File.WriteAllText(config, "version: 2\npipelines:\n  ci:\n    - v8.test.va\n");
+                var documents = DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None).GetAwaiter().GetResult();
+                var view = new ConfigurationFormView { Documents = documents, Section = "Конвейер" };
+                Assert.False(documents.IsDirty);
+                Assert.DoesNotContain(Descendants(view).OfType<Button>(), b => b.Content is string label &&
+                    label is "Подробные настройки" or "Подробная запись" or "Краткая запись");
+                var tag = Descendants(view).OfType<TextBox>().Single(t => Equals(t.Tag, "/pipelines/ci/0/tag"));
+                tag.Text = "sales";
+                var form = new ConfigurationForm(documents, config, "orchestrator");
+                Assert.Equal("v8.test.va", form.ReadValue(["pipelines", "ci", "0", "step"])!.GetValue<string>());
+                Assert.Equal("sales", form.ReadValue(["pipelines", "ci", "0", "tag"])!.GetValue<string>());
+            }
+            finally { Directory.Delete(root, true); }
+        });
+    }
+
+    [Fact]
     public void TestFileEditorPreservesOpenObjectTypes()
     {
         Sta.Run(() =>
