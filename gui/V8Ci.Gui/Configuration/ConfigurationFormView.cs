@@ -18,6 +18,19 @@ public sealed partial class ConfigurationFormView : UserControl
     private readonly TextBlock error = new() { TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
     private readonly List<(string DocumentPath, string Pointer, TextBlock Message)> validationLabels = [];
     private IReadOnlyList<FieldDiagnostic> diagnostics = [];
+    private DocumentSet? renderedDocuments;
+    private string? renderedSection;
+
+    private static IEnumerable<(string Key, Expander Control)> Expanders(DependencyObject root, string path = "")
+    {
+        if (root is Expander expander)
+        {
+            path += "/" + (expander.Tag?.ToString() ?? expander.Header?.ToString());
+            yield return (path, expander);
+        }
+        foreach (var child in LogicalTreeHelper.GetChildren(root).OfType<DependencyObject>())
+            foreach (var item in Expanders(child, path)) yield return item;
+    }
 
     public ConfigurationFormView()
     {
@@ -37,6 +50,17 @@ public sealed partial class ConfigurationFormView : UserControl
     { if (!mutating) { typeDrafts.Clear(); _ = Dispatcher.BeginInvoke(new Action(Rebuild)); } }
 
     private void Rebuild()
+    {
+        var expanded = ReferenceEquals(renderedDocuments, Documents) && renderedSection == Section
+            ? Expanders(this).GroupBy(item => item.Key).ToDictionary(items => items.Key, items => items.First().Control.IsExpanded)
+            : [];
+        BuildContent();
+        renderedDocuments = Documents; renderedSection = Section;
+        foreach (var (key, control) in Expanders(this))
+            if (expanded.TryGetValue(key, out var value)) control.IsExpanded = value;
+    }
+
+    private void BuildContent()
     {
         validationLabels.Clear();
         diagnostics = Documents is null ? [] : FieldValidation.ValidateDetailed(Documents);
@@ -192,7 +216,7 @@ public sealed partial class ConfigurationFormView : UserControl
         if (value is JsonObject or JsonArray || editor is "Object" or "Collection" or "NamedCollection")
         {
             var children = new StackPanel { Margin = new Thickness(10, 4, 0, 4) };
-            var expander = new Expander { Header = Label(keys[^1]), Content = children, Margin = new Thickness(0, 5, 0, 5), IsExpanded = depth == 0 && value is not null, ToolTip = field?.Tooltip };
+            var expander = new Expander { Tag = form.Document.Path + ":" + FieldValidation.Pointer(keys), Header = Label(keys[^1]), Content = children, Margin = new Thickness(0, 5, 0, 5), IsExpanded = depth == 0 && value is not null, ToolTip = field?.Tooltip };
             expander.SetResourceReference(ForegroundProperty, "TextBrush");
             if (value is null)
             {
