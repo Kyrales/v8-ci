@@ -3,7 +3,7 @@ use crate::domain::{
     StepOrdinal, StepPayload, StepState, aggregate_exit,
 };
 use crate::progress::{ProgressLevel, ProgressReporter, format_duration};
-use crate::run_store::{RunStore, RunStoreError};
+use crate::run_store::{RunStore, RunStoreAccess, RunStoreError};
 use crate::stage_log::{
     StageLogError, StageLogHandle, StageLogWriter, format_human_duration, localized_outcome,
 };
@@ -11,6 +11,7 @@ use async_trait::async_trait;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use tokio_util::sync::CancellationToken;
 
@@ -82,6 +83,45 @@ pub struct VaBlockStage {
     pub node: PlanNode,
     pub context: StageExecutionContext,
     pub progress: Option<ProgressReporter>,
+    pub completion: Option<VaStageCompletion>,
+}
+
+/// Carries the stage journal into its worker without borrowing the scheduler.
+#[derive(Clone)]
+pub struct VaStageCompletion(Arc<Mutex<VaCompletionState>>);
+struct VaCompletionState {
+    writer: Option<StageLogWriter>,
+    finished: Option<(StepExecutionOutcome, Result<(), SchedulerError>)>,
+}
+impl VaStageCompletion {
+    fn new(writer: StageLogWriter) -> Self {
+        Self(Arc::new(Mutex::new(VaCompletionState {
+            writer: Some(writer),
+            finished: None,
+        })))
+    }
+    pub(crate) async fn complete(
+        &self,
+        store: &mut RunStoreAccess<'_>,
+        id: &StepId,
+        outcome: StepExecutionOutcome,
+        progress: Option<&ProgressReporter>,
+    ) {
+        let writer = self.0.lock().expect("VA completion lock").writer.take();
+        if let Some(writer) = writer {
+            let result = finish_stage(store, id, &outcome, writer, progress).await;
+            self.0.lock().expect("VA completion lock").finished = Some((outcome, result));
+        }
+    }
+    fn take(
+        &self,
+    ) -> (
+        Option<StageLogWriter>,
+        Option<(StepExecutionOutcome, Result<(), SchedulerError>)>,
+    ) {
+        let mut state = self.0.lock().expect("VA completion lock");
+        (state.writer.take(), state.finished.take())
+    }
 }
 
 pub(crate) async fn observe_va_attempt(
@@ -630,13 +670,13 @@ impl<'store> Scheduler<'store> {
             let id = node.id().clone();
             ready.remove(&(node.ordinal(), id.clone()));
             let writer = self.open_stage_writer(&id).await?;
+            let log = writer.handle();
+            let completion = VaStageCompletion::new(writer);
             stages.push(VaBlockStage {
                 node,
+                completion: Some(completion.clone()),
                 progress: self.progress.clone(),
-                context: StageExecutionContext {
-                    attempt: 1,
-                    log: writer.handle(),
-                },
+                context: StageExecutionContext { attempt: 1, log },
             });
             self.store.transition(&id, StepState::Running)?;
             statuses.insert(id.clone(), NodeStatus::Running);
@@ -647,7 +687,7 @@ impl<'store> Scheduler<'store> {
                     format!("Step started: {}; attempt=1", id.as_str()),
                 );
             }
-            writers.insert(id, writer);
+            writers.insert(id, completion);
         }
         let returned = executor
             .execute_va_block(self.store, stages, self.cancellation.child_token())
@@ -657,21 +697,37 @@ impl<'store> Scheduler<'store> {
         let valid = returned_len == writers.len()
             && returned.len() == writers.len()
             && returned.keys().all(|id| writers.contains_key(id));
-        for (id, writer) in writers {
+        let mut first_error = None;
+        for (id, completion) in writers {
+            let (writer, finished) = completion.take();
+            if let Some((outcome, result)) = finished {
+                if let Err(error) = result {
+                    first_error.get_or_insert(error);
+                } else {
+                    statuses.insert(id.clone(), NodeStatus::Terminal);
+                    outcomes.insert(id.clone(), outcome);
+                }
+                continue;
+            }
             let outcome = if !valid {
                 StepExecutionOutcome::infra(
                     "va.worker-contract",
                     "VA block returned an incomplete or duplicate group outcome",
                 )
-            } else if self.cancellation.is_cancelled() {
-                StepExecutionOutcome::Cancelled
             } else {
-                returned
-                    .remove(&id)
-                    .ok_or_else(|| SchedulerError::MissingNode { step: id.clone() })?
+                returned.remove(&id).expect("validated VA block outcome")
             };
-            self.terminalize_with_writer(&id, outcome, writer, statuses, outcomes)
-                .await?;
+            if let Some(writer) = writer {
+                if let Err(error) = self
+                    .terminalize_with_writer(&id, outcome, writer, statuses, outcomes)
+                    .await
+                {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
         }
         Ok(true)
     }
@@ -732,44 +788,16 @@ impl<'store> Scheduler<'store> {
         statuses: &mut BTreeMap<StepId, NodeStatus>,
         outcomes: &mut BTreeMap<StepId, StepExecutionOutcome>,
     ) -> Result<(), SchedulerError> {
-        let name = outcome_name(&outcome);
-        if let StepExecutionOutcome::InfraFailedWithReason { reason } = &outcome {
-            self.store
-                .record_error(Some(id.as_str()), &reason.code, &reason.message)?;
-            writer
-                .handle()
-                .message("ОШИБКА", format!("{}: {}", reason.code, reason.message))
-                .await?;
-        } else if let StepExecutionOutcome::Skipped { cause } = &outcome {
-            writer
-                .handle()
-                .message("ЭТАП", format!("Пропущен: {}", cause.message))
-                .await?;
-        } else if outcome == StepExecutionOutcome::Cancelled {
-            writer
-                .handle()
-                .message("ЭТАП", "Отменён до завершения")
-                .await?;
-        }
-        let terminal_state = outcome_state(&outcome);
-        self.store
-            .prepare_stage_log_terminal(id, terminal_state.clone())?;
-        writer.finish(name).await?;
-        self.store.complete_stage_log(id)?;
-        self.store.transition(id, terminal_state)?;
-        self.store.clear_stage_log_terminal(id)?;
+        finish_stage(
+            &mut RunStoreAccess::new(self.store),
+            id,
+            &outcome,
+            writer,
+            self.progress.as_ref(),
+        )
+        .await?;
         statuses.insert(id.clone(), NodeStatus::Terminal);
         outcomes.insert(id.clone(), outcome);
-        if let Some(progress) = &self.progress {
-            progress.emit(
-                if name == "succeeded" {
-                    ProgressLevel::Info
-                } else {
-                    ProgressLevel::Error
-                },
-                format!("Step completed: {}; outcome={name}", id.as_str()),
-            );
-        }
         Ok(())
     }
 
@@ -1318,6 +1346,50 @@ fn persisted_outcome(state: StepState) -> StepExecutionOutcome {
             StepExecutionOutcome::InfraFailed
         }
     }
+}
+
+async fn finish_stage(
+    store: &mut RunStoreAccess<'_>,
+    id: &StepId,
+    outcome: &StepExecutionOutcome,
+    writer: StageLogWriter,
+    progress: Option<&ProgressReporter>,
+) -> Result<(), SchedulerError> {
+    let name = outcome_name(&outcome);
+    if let StepExecutionOutcome::InfraFailedWithReason { reason } = &outcome {
+        store.with(|store| store.record_error(Some(id.as_str()), &reason.code, &reason.message))?;
+        writer
+            .handle()
+            .message("ОШИБКА", format!("{}: {}", reason.code, reason.message))
+            .await?;
+    } else if let StepExecutionOutcome::Skipped { cause } = &outcome {
+        writer
+            .handle()
+            .message("ЭТАП", format!("Пропущен: {}", cause.message))
+            .await?;
+    } else if *outcome == StepExecutionOutcome::Cancelled {
+        writer
+            .handle()
+            .message("ЭТАП", "Отменён до завершения")
+            .await?;
+    }
+    let terminal_state = outcome_state(&outcome);
+    store.with(|store| store.prepare_stage_log_terminal(id, terminal_state.clone()))?;
+    writer.finish(name).await?;
+    store.with(|store| store.complete_stage_log(id))?;
+    store.with(|store| store.transition(id, terminal_state))?;
+    store.with(|store| store.clear_stage_log_terminal(id))?;
+    if let Some(progress) = progress {
+        progress.emit(
+            if name == "succeeded" {
+                ProgressLevel::Info
+            } else {
+                ProgressLevel::Error
+            },
+            format!("Step completed: {}; outcome={name}", id.as_str()),
+        );
+    }
+    Ok(())
 }
 
 fn cancellation_reason() -> StateReason {

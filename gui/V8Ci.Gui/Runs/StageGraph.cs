@@ -42,10 +42,22 @@ public static class StageGraph
         {
             var observed = observation.Stages.FirstOrDefault(state => state.Id == stage.Id);
             var attempt = observed?.Attempts.LastOrDefault();
-            if (observed?.State == "running" && attempt?.Outcome != "running") attempt = null;
+            var observedState = observed?.State;
+            var stageLogCompleted = observation.StageLogs.Any(log =>
+                log.StepId == stage.Id && log.Lifecycle == "completed");
+            if (!stageLogCompleted && observedState == "running" && attempt is not null) attempt = attempt with { DurationMs = null };
+            if (stageLogCompleted && observedState == "running" && attempt is { Outcome: not "running" })
+                observedState = attempt.Outcome switch
+                {
+                    "succeeded" => "succeeded",
+                    "test-failed" => "test-failed",
+                    "cancelled" => "cancelled",
+                    "skipped" => "skipped",
+                    _ => "infra-failed"
+                };
             var grouped = !stage.IsVaBarrier && (stage.VaGroupIndex is not null && observation.VaGroupsParallel || parallelCapability && stage.Id.StartsWith("v8.test.", StringComparison.Ordinal));
             var node = new StageNode(stage.Id, grouped ? "tests" : null, stage.Name,
-                observed?.State is { } value ? value is "pending" ? "waiting" : value : "waiting",
+                observedState is { } value ? value is "pending" ? "waiting" : value : "waiting",
                 attempt?.Number ?? 0, attempt?.DurationMs, stage.Dependencies);
             var execution = observed?.Executions.LastOrDefault();
             node.SetGroupDetails(stage.GroupDetails + (execution?.Container is { } container ? " · Контейнер: " + container : ""));

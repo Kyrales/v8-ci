@@ -16,7 +16,7 @@ use url::Url;
 use v8_ci::ci_context::{CiContext, CiProvider, ProjectIdentity, RefKind};
 use v8_ci::config::PublishMode;
 use v8_ci::config::{RedactionSet, SecretString};
-use v8_ci::domain::StepState;
+use v8_ci::domain::{StepState, VaGroup};
 use v8_ci::integrations::allure::{AllurePublisher, collect_result_files};
 use v8_ci::integrations::gitflic::{
     GitFlicPublisher, automatic_snapshot_tag, validate_release_artifact,
@@ -271,6 +271,7 @@ fn notification_fixture(state: StepState) -> NotificationState {
                 state: StepState::Succeeded,
                 duration_ms: 12 * 60 * 1000 + 41 * 1000,
                 statistics: None,
+                va_group: None,
             },
             NotificationStep {
                 id: "v8.test.yaxunit".into(),
@@ -293,18 +294,21 @@ fn notification_fixture(state: StepState) -> NotificationState {
                 },
                 state,
                 duration_ms: 2 * 60 * 1000 + 18 * 1000,
+                va_group: None,
             },
             NotificationStep {
                 id: "report.publish".into(),
                 state: StepState::Succeeded,
                 duration_ms: 0,
                 statistics: None,
+                va_group: None,
             },
             NotificationStep {
                 id: "v8.make.cf".into(),
                 state: StepState::Succeeded,
                 duration_ms: 5 * 60 * 1000 + 28 * 1000,
                 statistics: None,
+                va_group: None,
             },
         ],
         cf: Some(v8_ci::steps::make_cf::CfArtifact {
@@ -340,6 +344,108 @@ fn test_failure_is_warning_but_infrastructure_is_error() {
         render_notification(&notification_fixture(StepState::InfraFailed)),
         include_str!("fixtures/telegram/infra-failure-ru.txt")
     );
+}
+
+#[test]
+fn grouped_va_notification_has_aggregate_and_group_details() {
+    let mut state = notification_fixture(StepState::Succeeded);
+    state.steps = vec![
+        NotificationStep {
+            id: "v8.test.va.1".into(),
+            state: StepState::Succeeded,
+            duration_ms: 11 * 60 * 1000,
+            statistics: Some(TestStatistics {
+                total: 100,
+                passed: 100,
+                failed: 0,
+                skipped: 0,
+                errors: 0,
+            }),
+            va_group: Some(VaGroup {
+                index: 0,
+                selection: Some(v8_ci::config::VaStepSelection {
+                    tag: vec!["SmokeTest".into()],
+                    untag: vec![],
+                }),
+                database: None,
+            }),
+        },
+        NotificationStep {
+            id: "v8.test.va.2".into(),
+            state: StepState::TestFailed,
+            duration_ms: 12 * 60 * 1000 + 15 * 1000,
+            statistics: Some(TestStatistics {
+                total: 108,
+                passed: 107,
+                failed: 1,
+                skipped: 0,
+                errors: 0,
+            }),
+            va_group: Some(VaGroup {
+                index: 1,
+                selection: Some(v8_ci::config::VaStepSelection {
+                    tag: vec![],
+                    untag: vec!["SmokeTest".into(), "Тег1".into()],
+                }),
+                database: None,
+            }),
+        },
+        NotificationStep {
+            id: "v8.test.va.barrier".into(),
+            state: StepState::Succeeded,
+            duration_ms: 0,
+            statistics: None,
+            va_group: None,
+        },
+    ];
+    let rendered = render_notification(&state);
+    assert!(rendered.contains("Vanessa Automation — ошибки: 207 из 208, ошибок 1, 23 мин 15 сек"));
+    assert!(
+        rendered.contains(
+            "\t- Группа 1 теги: SmokeTest — успешно: 100 из 100, ошибок 0, 11 мин 0 сек\n"
+        )
+    );
+    assert!(rendered.contains(
+        "\t- Группа 2 исключая теги: SmokeTest, Тег1 — ошибки: 107 из 108, ошибок 1, 12 мин 15 сек"
+    ));
+    assert!(rendered.contains("\t- Сборка результатов VA — успешно, 0 сек"));
+    state.steps[1].state = StepState::InfraFailed;
+    let rendered = render_notification(&state);
+    assert!(rendered.contains("Vanessa Automation — инфраструктурная ошибка, 23 мин 15 сек"));
+    assert!(rendered.contains(
+        "Группа 2 исключая теги: SmokeTest, Тег1 — инфраструктурная ошибка, 12 мин 15 сек"
+    ));
+}
+
+#[test]
+fn single_va_notification_keeps_aggregate_and_result_build_line() {
+    let mut state = notification_fixture(StepState::Succeeded);
+    state.steps = vec![NotificationStep {
+        id: "v8.test.va".into(),
+        state: StepState::Succeeded,
+        duration_ms: 11 * 60 * 1000,
+        statistics: Some(TestStatistics {
+            total: 208,
+            passed: 208,
+            failed: 0,
+            skipped: 0,
+            errors: 0,
+        }),
+        va_group: None,
+    }];
+    let rendered = render_notification(&state);
+    assert!(
+        rendered.contains("Vanessa Automation — успешно: 208 из 208, ошибок 0, 11 мин 0 сек\n")
+    );
+    assert!(rendered.contains("\t- Сборка результатов VA — успешно, 0 сек"));
+    state.steps[0].id = "v8.test.va.1".into();
+    state.steps[0].va_group = Some(VaGroup {
+        index: 0,
+        selection: None,
+        database: None,
+    });
+    let rendered = render_notification(&state);
+    assert!(!rendered.contains("Группа 1"));
 }
 
 #[test]

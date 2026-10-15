@@ -1606,7 +1606,48 @@ fn legacy_va_keeps_filters_and_always_excludes_ci_library_roots_without_duplicat
 }
 
 #[test]
-fn legacy_va_empty_profile_preserves_template_exclusion_inheritance() {
+fn legacy_va_null_template_exclusion_is_tolerated() {
+    let temp = tempdir().unwrap();
+    let project = temp.path().join("project");
+    fs::create_dir_all(&project).unwrap();
+    fs::write(
+        project.join("v8project.yaml"),
+        "tests:
+  va:
+    params_path: VAParams.json
+    profiles:
+      default:
+        ignore_tags: []
+",
+    )
+    .unwrap();
+    fs::write(
+        project.join("VAParams.json"),
+        r#"{"СписокТеговИсключение":null}"#,
+    )
+    .unwrap();
+    let guard = EffectiveConfigBuilder::for_step(
+        project.join("v8project.yaml"),
+        temp.path().join("run/steps/va"),
+        AssignedInfobase::File {
+            database: temp.path().join("database/1Cv8.1CD"),
+        },
+    )
+    .with_va_params()
+    .build_with_mapper(|path| Utf8PathBuf::from_path_buf(path.to_path_buf()).ok())
+    .unwrap();
+    let yaml: serde_yaml::Value = serde_yaml::from_slice(&fs::read(guard.path()).unwrap()).unwrap();
+    assert_eq!(
+        yaml["tests"]["va"]["profiles"]["default"]["ignore_tags"]
+            .as_sequence()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn legacy_va_empty_profile_keeps_ci_exclusion_after_runner_overlay() {
     let temp = tempdir().unwrap();
     let project = temp.path().join("project");
     fs::create_dir_all(&project).unwrap();
@@ -1627,11 +1668,14 @@ fn legacy_va_empty_profile_preserves_template_exclusion_inheritance() {
     .build_with_mapper(|path| Utf8PathBuf::from_path_buf(path.to_path_buf()).ok())
     .unwrap();
     let yaml: serde_yaml::Value = serde_yaml::from_slice(&fs::read(guard.path()).unwrap()).unwrap();
-    assert!(
+    assert_eq!(
         yaml["tests"]["va"]["profiles"]["default"]["ignore_tags"]
             .as_sequence()
-            .unwrap()
-            .is_empty()
+            .unwrap(),
+        &vec![
+            serde_yaml::Value::String("draft".into()),
+            serde_yaml::Value::String("IgnoreOnCIMainBuild".into())
+        ]
     );
     let params: serde_json::Value = serde_json::from_slice(
         &fs::read(yaml["tests"]["va"]["params_path"].as_str().unwrap()).unwrap(),

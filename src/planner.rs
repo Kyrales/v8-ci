@@ -70,7 +70,12 @@ impl Planner {
             });
         let instance_id = |position: usize, kind: StepKind| {
             if kind == StepKind::Va && grouped {
-                StepId::new(format!("v8.test.va.{position}"))
+                let group_number = va_positions
+                    .iter()
+                    .position(|value| *value == position)
+                    .expect("VA position must belong to the VA block")
+                    + 1;
+                StepId::new(format!("v8.test.va.{group_number}"))
             } else {
                 StepId::new(kind.identity())
             }

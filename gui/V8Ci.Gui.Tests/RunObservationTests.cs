@@ -119,7 +119,7 @@ public sealed class RunObservationTests
         });
     }
     [Fact]
-    public async Task RunningStageDoesNotReuseCompletedAttemptTiming()
+    public async Task RunningStageKeepsWorkingDuringRetry()
     {
         await WithFixture(async root =>
         {
@@ -129,7 +129,8 @@ public sealed class RunObservationTests
             await File.WriteAllTextAsync(file, run.ToJsonString());
             var observation = await new RunReader().ReadAsync(root, CancellationToken.None);
             var stage = StageGraph.Build(observation, false).Single(stage => stage.Id == "v8.test.yaxunit");
-            Assert.Equal(0, stage.Attempt);
+            Assert.Equal(2, stage.Attempt);
+            Assert.Equal("running", stage.State);
             Assert.Null(stage.DurationMs);
         });
     }
@@ -271,7 +272,7 @@ public sealed class RunObservationTests
             var observation = await new RunReader().ReadAsync(root, CancellationToken.None);
             var node = StageGraph.Build(observation, true).Single(stage => stage.Id == "v8.test.yaxunit");
             Assert.Equal(2, node.Attempt);
-            Assert.Equal(120, node.DurationMs);
+            Assert.Null(node.DurationMs);
             var stage = observation.Stages.Single(stage => stage.Id == "v8.test.yaxunit");
             Assert.Equal(10, stage.Counters!.Total);
             Assert.Equal(2, stage.Attempts.Count);

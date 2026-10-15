@@ -1401,6 +1401,7 @@ impl RunStore {
                         state.clone(),
                         duration,
                         self.record.test_statistics.get(id).copied(),
+                        node.va_group,
                     )
                 })
             })
@@ -3625,7 +3626,13 @@ pub struct VaGroupExecution {
     pub empty_selection: bool,
 }
 
-pub type NotificationStepRecord = (String, StepState, u128, Option<TestStatistics>);
+pub type NotificationStepRecord = (
+    String,
+    StepState,
+    u128,
+    Option<TestStatistics>,
+    Option<crate::domain::VaGroup>,
+);
 
 const fn is_zero_u32(value: &u32) -> bool {
     *value == 0
