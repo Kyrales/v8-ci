@@ -154,6 +154,7 @@ pub struct NotificationStep {
     pub state: crate::domain::StepState,
     pub duration_ms: u128,
     pub statistics: Option<crate::run_store::TestStatistics>,
+    pub va_group: Option<crate::domain::VaGroup>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

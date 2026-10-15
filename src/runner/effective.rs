@@ -194,9 +194,6 @@ impl EffectiveConfigBuilder {
         normalize_layer(&mut local_layer)?;
         let mut config = project_layer;
         merge(&mut config, local_layer.clone());
-        if self.prepare_va_params {
-            apply_va_step_filters(&mut config, self.va_selection.as_ref())?;
-        }
 
         let private = self.step_root.join("private");
         let va_params = self
@@ -477,6 +474,7 @@ pub enum EffectiveConfigError {
 fn apply_va_step_filters(
     config: &mut Value,
     selection: Option<&VaStepSelection>,
+    template_ignored: &[String],
 ) -> Result<(), EffectiveConfigError> {
     let va = config.get("tests").and_then(|tests| tests.get("va"));
     let active = va
@@ -490,9 +488,6 @@ fn apply_va_step_filters(
         .cloned()
         .unwrap_or_default();
     if profiles.is_empty() {
-        if selection.is_none() {
-            return Ok(());
-        }
         profiles.insert(Value::String(active), Value::Mapping(Mapping::new()));
     }
     for profile in profiles.values_mut() {
@@ -512,10 +507,9 @@ fn apply_va_step_filters(
                 .transpose()?
                 .unwrap_or_default(),
         };
-        // An empty profile list inherits exclusions from VAParams. Keep that
-        // inheritance; the private VAParams also contains the CI exclusion.
+        // v8-runner replaces VAParams exclusions with the profile list.
         if selection.is_none() && ignored.is_empty() {
-            continue;
+            ignored = template_ignored.to_vec();
         }
         add_ci_ignore_tag(&mut ignored);
         set(
@@ -571,6 +565,13 @@ fn prepare_va_params(
     let root = params
         .as_object_mut()
         .ok_or(EffectiveConfigError::InvalidVanessaParams)?;
+    let template_ignored = root
+        .get("СписокТеговИсключение")
+        .filter(|value| !value.is_null())
+        .map(|value| serde_json::from_value::<Vec<String>>(value.clone()))
+        .transpose()?
+        .unwrap_or_default();
+    apply_va_step_filters(config, selection, &template_ignored)?;
     if let Some(selection) = selection {
         root.insert(
             "СписокТеговОтбор".into(),

@@ -461,7 +461,81 @@ pub fn render_notification(state: &NotificationState) -> String {
         "{icon} {} #{number}\n{time}\n\nИнициатор: {actor}\n{ref_label}: {reference}\nКоммит: {commit}\nИсточник: {source}\n\nЭтапы:\n",
         state.title
     );
+    let grouped_va = state
+        .steps
+        .iter()
+        .filter(|step| step.va_group.is_some() && step.id.starts_with("v8.test.va."))
+        .collect::<Vec<_>>();
+    let grouped_va_ids = grouped_va
+        .iter()
+        .map(|step| step.id.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    let has_va_barrier = state
+        .steps
+        .iter()
+        .any(|step| step.id == "v8.test.va.barrier");
+    let mut va_rendered = false;
     for step in &state.steps {
+        if !grouped_va_ids.is_empty() && grouped_va_ids.contains(step.id.as_str()) {
+            if va_rendered {
+                continue;
+            }
+            va_rendered = true;
+            let va_steps = grouped_va
+                .iter()
+                .copied()
+                .chain(
+                    state
+                        .steps
+                        .iter()
+                        .filter(|step| step.id == "v8.test.va.barrier"),
+                )
+                .collect::<Vec<_>>();
+            let aggregate = aggregate_va_step(&va_steps);
+            text.push_str(&format!(
+                "  Vanessa Automation — {}\n",
+                va_status(&aggregate)
+            ));
+            for group in &grouped_va {
+                if grouped_va.len() == 1 {
+                    break;
+                }
+                let details =
+                    va_group_details(group.va_group.as_ref().expect("grouped VA metadata"));
+                text.push_str(&format!(
+                    "\t- Группа {} {} — {}\n",
+                    group.va_group.as_ref().expect("grouped VA metadata").index + 1,
+                    details,
+                    va_status(group)
+                ));
+            }
+            continue;
+        }
+        if step.id == "v8.test.va.barrier" {
+            text.push_str(&format!(
+                "\t- Сборка результатов VA — {}, {}\n",
+                notification_step_status(step),
+                format_duration_ru(Duration::from_millis(
+                    step.duration_ms.min(u64::MAX as u128) as u64
+                ))
+            ));
+            continue;
+        }
+        if step.id == "v8.test.va" {
+            text.push_str(&format!("  Vanessa Automation — {}\n", va_status(step)));
+            if !has_va_barrier {
+                let status = if matches!(
+                    step.state,
+                    crate::domain::StepState::Succeeded | crate::domain::StepState::TestFailed
+                ) {
+                    "успешно".to_owned()
+                } else {
+                    notification_step_status(step)
+                };
+                text.push_str(&format!("\t- Сборка результатов VA — {status}, 0 сек\n"));
+            }
+            continue;
+        }
         let label = step_label(&step.id);
         let status = notification_step_status(step);
         text.push_str(&format!("  {label} — {status}"));
@@ -493,6 +567,100 @@ pub fn render_notification(state: &NotificationState) -> String {
         ))
     ));
     text
+}
+
+fn aggregate_va_step(
+    steps: &[&crate::integrations::NotificationStep],
+) -> crate::integrations::NotificationStep {
+    let statistics = steps
+        .iter()
+        .filter_map(|step| step.statistics)
+        .reduce(|left, right| crate::run_store::TestStatistics {
+            total: left.total.saturating_add(right.total),
+            passed: left.passed.saturating_add(right.passed),
+            failed: left.failed.saturating_add(right.failed),
+            skipped: left.skipped.saturating_add(right.skipped),
+            errors: left.errors.saturating_add(right.errors),
+        });
+    let state = if steps
+        .iter()
+        .any(|step| matches!(step.state, crate::domain::StepState::InfraFailed))
+    {
+        crate::domain::StepState::InfraFailed
+    } else if let Some(step) = steps.iter().find(|step| {
+        matches!(
+            step.state,
+            crate::domain::StepState::Cancelled { .. } | crate::domain::StepState::Skipped { .. }
+        )
+    }) {
+        step.state.clone()
+    } else if steps
+        .iter()
+        .any(|step| matches!(step.state, crate::domain::StepState::TestFailed))
+    {
+        crate::domain::StepState::TestFailed
+    } else if steps
+        .iter()
+        .all(|step| matches!(step.state, crate::domain::StepState::Succeeded))
+    {
+        crate::domain::StepState::Succeeded
+    } else {
+        crate::domain::StepState::InfraFailed
+    };
+    crate::integrations::NotificationStep {
+        id: "v8.test.va".into(),
+        state,
+        duration_ms: steps.iter().map(|step| step.duration_ms).sum(),
+        statistics,
+        va_group: None,
+    }
+}
+
+fn va_status(step: &crate::integrations::NotificationStep) -> String {
+    let duration = Duration::from_millis(step.duration_ms.min(u64::MAX as u128) as u64);
+    let mut duration_text = format_duration_ru(duration);
+    if duration.as_secs() >= 60 && duration.as_secs() % 60 == 0 {
+        duration_text.push_str(" 0 сек");
+    }
+    if let Some(summary) = step.statistics
+        && matches!(
+            step.state,
+            crate::domain::StepState::Succeeded | crate::domain::StepState::TestFailed
+        )
+    {
+        let label = if matches!(step.state, crate::domain::StepState::Succeeded) {
+            "успешно"
+        } else {
+            "ошибки"
+        };
+        let errors = summary.failed.saturating_add(summary.errors);
+        let mut value = format!(
+            "{label}: {} из {}, ошибок {errors}",
+            summary.passed, summary.total
+        );
+        if summary.skipped > 0 {
+            value.push_str(&format!(", пропущено {}", summary.skipped));
+        }
+        value.push_str(&format!(", {duration_text}"));
+        return value;
+    }
+    format!("{}, {duration_text}", notification_step_status(step))
+}
+
+fn va_group_details(group: &crate::domain::VaGroup) -> String {
+    match group.selection.as_ref() {
+        Some(selection) if !selection.tag.is_empty() => {
+            let mut details = format!("теги: {}", selection.tag.join(", "));
+            if !selection.untag.is_empty() {
+                details.push_str(&format!(", исключая теги: {}", selection.untag.join(", ")));
+            }
+            details
+        }
+        Some(selection) if !selection.untag.is_empty() => {
+            format!("исключая теги: {}", selection.untag.join(", "))
+        }
+        _ => "теги: все".into(),
+    }
 }
 
 fn notification_step_status(step: &crate::integrations::NotificationStep) -> String {
@@ -536,6 +704,7 @@ fn step_label(id: &str) -> &str {
         "v8.prepare" => "Подготовка базы",
         "v8.test.yaxunit" => "YAxUnit",
         "v8.test.va" => "Vanessa Automation",
+        "v8.test.va.barrier" => "Сборка результатов VA",
         "report.publish" => "Allure report",
         "v8.make.cf" => "Формирование CF",
         "release.publish" => "GitFlic release",

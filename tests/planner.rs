@@ -635,6 +635,29 @@ fn repeated_va_groups_have_stable_ids_and_wait_before_following_exec() {
 }
 
 #[test]
+fn va_group_ids_use_va_ordinal_when_pipeline_has_preceding_steps() {
+    let config = config_with_steps(vec![
+        built_in(StepKind::Prepare),
+        built_in(StepKind::Yaxunit),
+        built_in(StepKind::Va),
+        built_in(StepKind::Va),
+    ]);
+    let plan = Planner::build(&config, "ci").unwrap();
+    assert!(plan.node(&id("v8.test.va.1")).is_some());
+    assert!(plan.node(&id("v8.test.va.2")).is_some());
+    assert!(plan.node(&id("v8.test.va.3")).is_none());
+    let saved = serde_json::to_string(&ExecutablePlanSnapshotV1::from_plan(&plan)).unwrap();
+    let legacy = saved
+        .replace("v8.test.va.2", "v8.test.va.3")
+        .replace("v8.test.va.1", "v8.test.va.2");
+    let restored = ExecutablePlanSnapshotV1::decode_strict(legacy.as_bytes())
+        .unwrap()
+        .into_plan()
+        .unwrap();
+    assert!(restored.node(&id("v8.test.va.3")).is_some());
+}
+
+#[test]
 fn filtered_va_snapshot_retains_selection_and_legacy_id_remains_unchanged() {
     let mut va = built_in(StepKind::Va);
     if let StepSpec::BuiltIn { va_selection, .. } = &mut va {

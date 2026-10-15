@@ -5,7 +5,7 @@ using V8Ci.Gui.Projects;
 
 namespace V8Ci.Gui.Runs;
 
-public sealed record StageAttempt(int Number, string Outcome, long DurationMs);
+public sealed record StageAttempt(int Number, string Outcome, long? DurationMs);
 public sealed record TestCounters(long Total, long Passed, long Failed, long Skipped, long Errors);
 public sealed record ObservedStageLog(string StepId, string RelativePath, string Lifecycle);
 public sealed record ObservedArtifact(string Name, string RelativePath, long Size, string Sha256);

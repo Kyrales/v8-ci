@@ -514,7 +514,8 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         {
             return infra(&self.config.redactions, "test.statistics", error);
         }
-        self.test_artifacts.extend(result.artifacts.iter().cloned());
+        self.test_artifacts
+            .extend(restored_test_artifacts(result.artifacts.clone()));
         if let Some(materialized) = result.materialized {
             self.materialized.push(materialized);
         }
@@ -937,12 +938,15 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             duration_ms: store.notification_duration_ms(),
             steps: steps
                 .into_iter()
-                .map(|(id, state, duration_ms, statistics)| NotificationStep {
-                    id,
-                    state,
-                    duration_ms,
-                    statistics,
-                })
+                .map(
+                    |(id, state, duration_ms, statistics, va_group)| NotificationStep {
+                        id,
+                        state,
+                        duration_ms,
+                        statistics,
+                        va_group,
+                    },
+                )
                 .collect(),
             cf: self.cf_artifact.clone(),
         };
@@ -1442,32 +1446,43 @@ impl StoreStepExecutor for PipelineStepExecutor<'_, '_, '_> {
             let run_id = run_id.clone();
             workers.push(Box::pin(async move {
                 let id = stage.node.id().clone();
-                let mut worker = match PipelineStepExecutor::new(&config, executor, run_id) {
-                    Ok(worker) => worker,
-                    Err(error) => {
-                        return (
-                            id,
-                            StepExecutionOutcome::infra("va.worker-config", error.to_string()),
-                        );
-                    }
-                };
-                worker.prepared = prepared;
-                let log = ProcessLogContext {
-                    stage_id: id.as_str().to_owned(),
-                    process_id: id.as_str().to_owned(),
-                    command: id.as_str().to_owned(),
-                    stage: stage.context.log,
-                    redactions: config.redactions.clone(),
-                };
-                *worker.operation_log.lock().expect("worker log lock") = Some(log.clone());
-                let outcome = worker
-                    .run_va_group(&mut access, &stage.node, log, cancellation, stage.progress)
-                    .await;
-                completed.lock().expect("completed workers lock").push((
-                    worker.test_artifacts,
-                    worker.materialized,
-                    worker.attempts,
-                ));
+                let completion = stage.completion.clone();
+                let progress = stage.progress.clone();
+                let outcome = async {
+                    let mut worker = match PipelineStepExecutor::new(&config, executor, run_id) {
+                        Ok(worker) => worker,
+                        Err(error) => {
+                            return StepExecutionOutcome::infra(
+                                "va.worker-config",
+                                error.to_string(),
+                            );
+                        }
+                    };
+                    worker.prepared = prepared;
+                    let log = ProcessLogContext {
+                        stage_id: id.as_str().to_owned(),
+                        process_id: id.as_str().to_owned(),
+                        command: id.as_str().to_owned(),
+                        stage: stage.context.log,
+                        redactions: config.redactions.clone(),
+                    };
+                    *worker.operation_log.lock().expect("worker log lock") = Some(log.clone());
+                    let outcome = worker
+                        .run_va_group(&mut access, &stage.node, log, cancellation, stage.progress)
+                        .await;
+                    completed.lock().expect("completed workers lock").push((
+                        worker.test_artifacts,
+                        worker.materialized,
+                        worker.attempts,
+                    ));
+                    outcome
+                }
+                .await;
+                if let Some(completion) = completion {
+                    completion
+                        .complete(&mut access, &id, outcome.clone(), progress.as_ref())
+                        .await;
+                }
                 (id, outcome)
             }));
         }
@@ -2801,6 +2816,7 @@ mod tests {
             artifact("results/tests/va/attempt-1/result.json"),
             artifact("results/tests/va/v8.test.va.1/attempt-2/result.json"),
             artifact("results/tests/va/invalid/attempt-1/result.json"),
+            artifact("results/diagnostics/va/v8.test.va.1/attempt-1/errors/same-error.txt"),
         ];
 
         assert_eq!(
@@ -3313,6 +3329,11 @@ mod va_block_tests {
                 let output = private.join("build/out/allure/bdd");
                 fs::create_dir_all(&output).unwrap();
                 fs::write(output.join("shared-result.json"), b"{}").unwrap();
+                if self.mode == 12 {
+                    let errors = private.join("build/out/errors");
+                    fs::create_dir_all(&errors).unwrap();
+                    fs::write(errors.join("same-error.txt"), b"diagnostic").unwrap();
+                }
                 let initial = config_path.to_string_lossy().contains("attempt-1");
                 if initial && self.mode != 7 {
                     tokio::time::timeout(Duration::from_secs(3), self.barrier.wait())
@@ -3326,6 +3347,30 @@ mod va_block_tests {
                     effective["tests"]["va"]["profiles"]["default"]["filter_tags"][0].as_str(),
                     Some(if first { "first" } else { "second" })
                 );
+                if self.mode == 13 && !first {
+                    let observed = tokio::time::timeout(Duration::from_secs(2), async {
+                        loop {
+                            let record: serde_json::Value = serde_json::from_slice(
+                                &fs::read(self.run_root.join("run.json")).unwrap(),
+                            )
+                            .unwrap();
+                            if record["states"]["v8.test.va.1"]["state"] == "succeeded" {
+                                assert_eq!(record["states"]["v8.test.va.2"]["state"], "running");
+                                assert_eq!(
+                                    record["stage_logs"]["v8.test.va.1"]["lifecycle"],
+                                    "completed"
+                                );
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await;
+                    assert!(
+                        observed.is_ok(),
+                        "completed sibling stays running until the whole block ends"
+                    );
+                }
                 if self.mode == 2 && first
                     || self.mode == 3
                     || matches!(self.mode, 5 | 8) && first && initial
@@ -3357,6 +3402,14 @@ mod va_block_tests {
         }
     }
 
+    #[tokio::test]
+    async fn production_va_completed_group_is_persisted_before_sibling_finishes() {
+        run_workers(13).await;
+    }
+    #[tokio::test]
+    async fn production_va_diagnostics_do_not_break_allure_publication() {
+        run_workers(12).await;
+    }
     #[tokio::test]
     async fn production_va_workers_overlap_and_merge_isolated_artifacts() {
         run_workers(0).await;
@@ -3519,6 +3572,33 @@ mod va_block_tests {
             prepared,
             ResourceLease::new(vec![]),
         )));
+        if mode == 13 {
+            let prepare = StepId::new("v8.prepare");
+            store
+                .transition(&prepare, crate::domain::StepState::Ready)
+                .unwrap();
+            store
+                .transition(&prepare, crate::domain::StepState::Running)
+                .unwrap();
+            store
+                .transition(&prepare, crate::domain::StepState::Succeeded)
+                .unwrap();
+            let prefix = plan.prefix_through(&StepId::new("v8.test.va")).unwrap();
+            let summary = crate::scheduler::Scheduler::new(&mut store, CancellationToken::new())
+                .run_serial_prefix(&plan, &prefix, &mut executor)
+                .await
+                .unwrap();
+            assert_eq!(
+                summary.outcome(&StepId::new("v8.test.va.1")),
+                Some(&StepExecutionOutcome::Succeeded)
+            );
+            assert_eq!(
+                summary.outcome(&StepId::new("v8.test.va.2")),
+                Some(&StepExecutionOutcome::Succeeded)
+            );
+            assert!(summary.outcome(&StepId::new("report.publish")).is_none());
+            return;
+        }
         let mut writers = vec![];
         let mut stages = vec![];
         for node in plan.nodes().iter().filter(|node| node.va_group().is_some()) {
@@ -3529,6 +3609,7 @@ mod va_block_tests {
             .await
             .unwrap();
             stages.push(VaBlockStage {
+                completion: None,
                 node: node.clone(),
                 progress: None,
                 context: StageExecutionContext {
@@ -3597,7 +3678,7 @@ mod va_block_tests {
             assert_eq!(port.cleaned.load(std::sync::atomic::Ordering::SeqCst), 2);
         } else {
             assert_eq!(*second, StepExecutionOutcome::Succeeded);
-            if matches!(mode, 0 | 4 | 5 | 7) {
+            if matches!(mode, 0 | 4 | 5 | 7 | 12) {
                 assert_eq!(*first, StepExecutionOutcome::Succeeded);
             } else {
                 assert!(
@@ -3631,6 +3712,26 @@ mod va_block_tests {
                 } else {
                     1
                 }
+            );
+        }
+        if mode == 12 {
+            let candidates = executor
+                .test_artifacts
+                .iter()
+                .map(|a| store.root().join(&a.relative_path))
+                .collect::<Vec<_>>();
+            let collected =
+                crate::integrations::allure::collect_result_files(store.root(), &candidates);
+            assert!(
+                collected.is_ok(),
+                "publication rejected diagnostics: {collected:?}"
+            );
+            assert_eq!(collected.unwrap().len(), 2);
+            assert_eq!(
+                store
+                    .artifact_metadata_with_prefix("results/diagnostics/")
+                    .len(),
+                2
             );
         }
         assert_eq!(executor.materialized.len(), 2);

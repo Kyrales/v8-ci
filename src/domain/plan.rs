@@ -627,6 +627,18 @@ fn validate_group_metadata(nodes: &[PlanNode]) -> Result<(), PlannerError> {
 
 fn validate_semantics(nodes: &[PlanNode]) -> Result<(), PlannerError> {
     validate_group_metadata(nodes)?;
+    // Saved plans before VA-relative numbering used the pipeline position.
+    let legacy_va_ids = nodes
+        .iter()
+        .find(|node| node.va_group.is_some())
+        .is_some_and(|node| {
+            node.id.as_str() != "v8.test.va.1"
+                && node.id
+                    == StepId::new(format!(
+                        "v8.test.va.{}",
+                        node.pipeline_ordinal.unwrap_or(node.ordinal).get()
+                    ))
+        });
     let segmented = nodes
         .iter()
         .any(|node| node.payload.built_in_kind() == Some(StepKind::Cleanup));
@@ -644,7 +656,11 @@ fn validate_semantics(nodes: &[PlanNode]) -> Result<(), PlannerError> {
                 kind: StepKind::Va, ..
             } if node.va_group.is_some() => StepId::new(format!(
                 "v8.test.va.{}",
-                node.pipeline_ordinal.unwrap_or(node.ordinal).get()
+                if legacy_va_ids {
+                    node.pipeline_ordinal.unwrap_or(node.ordinal).get() as usize
+                } else {
+                    node.va_group.as_ref().expect("VA group metadata").index + 1
+                }
             )),
             StepPayload::BuiltIn { kind, .. } => StepId::new(kind.identity()),
             StepPayload::Exec(_) => StepId::new(format!(

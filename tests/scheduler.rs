@@ -784,3 +784,68 @@ async fn legacy_va_with_retry_does_not_repeat_infrastructure_failure() {
     assert_eq!(summary.exit_code(), AppExitCode::Infra);
     assert_eq!(executor.fake.starts(), ["v8.prepare", "v8.test.va"]);
 }
+
+struct CancellingBlockExecutor {
+    trigger: CancellationToken,
+}
+#[async_trait]
+impl v8_ci::scheduler::StoreStepExecutor for CancellingBlockExecutor {
+    async fn execute(
+        &mut self,
+        _store: &mut RunStore,
+        _node: &PlanNode,
+        _context: StageExecutionContext,
+        _cancellation: CancellationToken,
+    ) -> StepExecutionOutcome {
+        StepExecutionOutcome::Succeeded
+    }
+    fn supports_va_block(&self) -> bool {
+        true
+    }
+    async fn execute_va_block(
+        &mut self,
+        _store: &mut RunStore,
+        stages: Vec<v8_ci::scheduler::VaBlockStage>,
+        _cancellation: CancellationToken,
+    ) -> Vec<(StepId, StepExecutionOutcome)> {
+        self.trigger.cancel();
+        stages
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| {
+                (
+                    s.node.id().clone(),
+                    if i == 0 {
+                        StepExecutionOutcome::Succeeded
+                    } else {
+                        StepExecutionOutcome::Cancelled
+                    },
+                )
+            })
+            .collect()
+    }
+}
+#[tokio::test]
+async fn va_cancellation_preserves_completed_sibling() {
+    let plan = plan(vec![
+        built_in(StepKind::Prepare),
+        built_in(StepKind::Va),
+        built_in(StepKind::Va),
+    ]);
+    let temp = tempdir().unwrap();
+    let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+    let token = CancellationToken::new();
+    let summary = Scheduler::new(&mut store, token.clone())
+        .run_serial(&plan, &mut CancellingBlockExecutor { trigger: token })
+        .await
+        .unwrap();
+    assert_eq!(
+        summary.outcome(&StepId::new("v8.test.va.1")),
+        Some(&StepExecutionOutcome::Succeeded)
+    );
+    assert_eq!(
+        summary.outcome(&StepId::new("v8.test.va.2")),
+        Some(&StepExecutionOutcome::Cancelled)
+    );
+    assert_eq!(summary.exit_code(), AppExitCode::Cancelled);
+}
