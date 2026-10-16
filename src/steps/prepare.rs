@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 pub struct PrepareRequest {
     pub source: InfobaseSource,
     pub source_set: SourceSet,
+    pub bsp_mode: Option<BspMode>,
     pub effective_config: Utf8PathBuf,
     pub close_epf: Option<Utf8PathBuf>,
     pub executor_step_root: Utf8PathBuf,
@@ -69,7 +70,10 @@ impl<'provider, 'operations> PrepareStep<'provider, 'operations> {
         cancellation: CancellationToken,
     ) -> Result<PreparedInfobase, PrepareError> {
         ensure_active(&cancellation)?;
-        let bsp = detect_bsp(&request.source_set)?;
+        let bsp = match request.bsp_mode {
+            Some(mode) => mode,
+            None => detect_bsp(&request.source_set)?,
+        };
         let staged = self
             .provider
             .stage(store, &request.source, cancellation.clone())

@@ -112,7 +112,15 @@ pub struct AssignedCredentials {
     pub password: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+pub struct FrozenProjectLayers {
+    pub primary: PathBuf,
+    pub primary_yaml: Vec<u8>,
+    pub local_yaml: Option<Vec<u8>>,
+}
+
 pub struct EffectiveConfigBuilder {
+    frozen_layers: Option<std::sync::Arc<FrozenProjectLayers>>,
     primary: PathBuf,
     step_root: PathBuf,
     assigned: AssignedInfobase,
@@ -130,6 +138,7 @@ impl EffectiveConfigBuilder {
         assigned: AssignedInfobase,
     ) -> Self {
         Self {
+            frozen_layers: None,
             primary: primary.into(),
             step_root: step_root.into(),
             assigned,
@@ -139,6 +148,12 @@ impl EffectiveConfigBuilder {
             disable_server_va_licenses: false,
             va_selection: None,
         }
+    }
+
+    pub fn with_frozen_layers(mut self, layers: std::sync::Arc<FrozenProjectLayers>) -> Self {
+        self.primary = layers.primary.clone();
+        self.frozen_layers = Some(layers);
+        self
     }
 
     pub fn with_credentials(mut self, credentials: AssignedCredentials) -> Self {
@@ -179,17 +194,25 @@ impl EffectiveConfigBuilder {
             .primary
             .parent()
             .ok_or(EffectiveConfigError::MissingParent)?;
-        let mut project_layer: Value = serde_yaml::from_slice(
-            &fs::read(&self.primary).map_err(|error| io(&self.primary, error))?,
-        )
-        .map_err(EffectiveConfigError::Yaml)?;
+        let primary_bytes = if let Some(layers) = &self.frozen_layers {
+            layers.primary_yaml.clone()
+        } else {
+            fs::read(&self.primary).map_err(|error| io(&self.primary, error))?
+        };
+        let mut project_layer: Value =
+            serde_yaml::from_slice(&primary_bytes).map_err(EffectiveConfigError::Yaml)?;
         normalize_layer(&mut project_layer)?;
         let overlay = primary_dir.join("v8project.local.yaml");
-        let mut local_layer: Value = if overlay.is_file() {
-            serde_yaml::from_slice(&fs::read(&overlay).map_err(|error| io(&overlay, error))?)
-                .map_err(EffectiveConfigError::Yaml)?
+        let overlay_bytes = if let Some(layers) = &self.frozen_layers {
+            layers.local_yaml.clone()
+        } else if overlay.is_file() {
+            Some(fs::read(&overlay).map_err(|error| io(&overlay, error))?)
         } else {
-            Value::Mapping(Mapping::new())
+            None
+        };
+        let mut local_layer: Value = match overlay_bytes {
+            Some(bytes) => serde_yaml::from_slice(&bytes).map_err(EffectiveConfigError::Yaml)?,
+            None => Value::Mapping(Mapping::new()),
         };
         normalize_layer(&mut local_layer)?;
         let mut config = project_layer;
@@ -423,7 +446,18 @@ impl EffectiveConfigBuilder {
         self,
         executor: &ExecutorContext<'_>,
     ) -> Result<EffectiveConfigGuard, EffectiveConfigError> {
-        self.build_with_mapper(|path| executor.map_path(path).ok())
+        let builder = match executor {
+            ExecutorContext::Docker(docker) => match docker
+                .prepare_workspace
+                .as_ref()
+                .and_then(|workspace| workspace.frozen_layers.clone())
+            {
+                Some(layers) => self.with_frozen_layers(layers),
+                None => self,
+            },
+            ExecutorContext::Local(_) => self,
+        };
+        builder.build_with_mapper(|path| executor.map_path(path).ok())
     }
 }
 

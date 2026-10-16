@@ -7,7 +7,7 @@ pub(crate) use compat::validate_common;
 pub use compat::{CommandOutcome, RunnerCommand, UnsupportedContract, classify};
 pub use effective::{
     AssignedCredentials, AssignedDbms, AssignedInfobase, EffectiveConfigBuilder,
-    EffectiveConfigError, EffectiveConfigGuard,
+    EffectiveConfigError, EffectiveConfigGuard, FrozenProjectLayers,
 };
 
 use crate::config::RedactionSet;

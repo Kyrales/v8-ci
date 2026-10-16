@@ -171,3 +171,24 @@ fn bulk_clean_local_root_still_requires_managed_policy() {
         .failure()
         .code(2);
 }
+
+#[test]
+fn cleanup_local_is_explicit_and_conflicts_with_managed_root() {
+    use clap::Parser;
+    let id = "59b2ace8-3308-48a3-8056-2c426fe7bd7b";
+    assert!(
+        v8_ci::cli::Cli::try_parse_from(["v8-ci", "cleanup", "--local", "--run-id", id]).is_ok()
+    );
+    assert!(
+        v8_ci::cli::Cli::try_parse_from([
+            "v8-ci",
+            "cleanup",
+            "--local",
+            "--root-id",
+            "root",
+            "--run-id",
+            id
+        ])
+        .is_err()
+    );
+}

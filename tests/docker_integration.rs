@@ -15,6 +15,323 @@ use v8_ci::executor::{
 };
 use v8_ci::process::{ProcessError, ProcessSensitivity, ProcessStatus, SystemProcessPort};
 
+/// Keep run.json and exchange files when a real Docker assertion fails, so an
+/// owned volume can be reconciled instead of losing its ownership journal.
+#[cfg(windows)]
+struct DockerFixtureTemp(Option<TempDir>);
+#[cfg(windows)]
+impl DockerFixtureTemp {
+    fn path(&self) -> &Path {
+        self.0.as_ref().unwrap().path()
+    }
+}
+#[cfg(windows)]
+impl Drop for DockerFixtureTemp {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!(
+                "Failed Docker fixture preserved: {}",
+                self.0.take().unwrap().keep().display()
+            );
+        }
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn docker_prepare_volume_preserves_database_and_complete_logs() {
+    use async_trait::async_trait;
+    use std::sync::Arc;
+    use v8_ci::config::{InfobaseSource, SeedLocator};
+    use v8_ci::executor::{ExecutorContext, docker_prepare::DockerPrepareWorkspace};
+    use v8_ci::infobase::docker_file::DockerFileInfobaseProvider;
+    use v8_ci::infobase::file::SeedOperations;
+    use v8_ci::infobase::{InfobaseProvider, PreparedInfobase, StagedInfobase};
+    use v8_ci::run_store::RunStore;
+    struct Unused;
+    #[async_trait]
+    impl SeedOperations for Unused {
+        async fn initialize_empty(&self, _: &Path, _: CancellationToken) -> Result<(), String> {
+            panic!("unexpected seed operation")
+        }
+        async fn restore_dump(
+            &self,
+            _: &SeedLocator,
+            _: &Path,
+            _: CancellationToken,
+        ) -> Result<(), String> {
+            panic!("unexpected seed operation")
+        }
+        async fn copy_image_onecd(
+            &self,
+            _: &Utf8PathBuf,
+            _: &Path,
+            _: CancellationToken,
+        ) -> Result<(), String> {
+            panic!("unexpected seed operation")
+        }
+    }
+    let image = std::env::var("V8_CI_DOCKER_TEST_IMAGE")
+        .expect("set V8_CI_DOCKER_TEST_IMAGE to existing pinned image");
+    assert!(image.contains("@sha256:"));
+    let context = std::env::var("V8_CI_DOCKER_TEST_CONTEXT").expect("set Docker context");
+    let temp = DockerFixtureTemp(Some(TempDir::new().unwrap()));
+    let project = temp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("v8project.yaml"), "name: snapshot\n").unwrap();
+    std::fs::write(project.join("seed.1CD"), "seed bytes").unwrap();
+    std::fs::write(project.join("Новый файл.bsl"), "dirty-untracked").unwrap();
+    let writable = temp.path().join("external writable");
+    std::fs::create_dir(&writable).unwrap();
+    let external = temp.path().join("external-seed.1CD");
+    std::fs::write(&external, "seed bytes").unwrap();
+    let mut store = RunStore::create(&temp.path().join("build"), RedactionSet::default()).unwrap();
+    let port = SystemProcessPort::new();
+    let docker = DockerExecutor::prepare_with_options(
+        DockerExecutorConfig {
+            image,
+            env: BTreeMap::new(),
+            extra_hosts: BTreeMap::new(),
+            mounts: vec![
+                MountRequest {
+                    source: external.clone(),
+                    target: "/external/seed.1CD".into(),
+                    read_only: true,
+                },
+                MountRequest {
+                    source: writable.clone(),
+                    target: "/external/writable".into(),
+                    read_only: false,
+                },
+            ],
+        },
+        HostPolicy {
+            mount_roots: vec![temp.path().to_path_buf()],
+            allowed_env: BTreeSet::new(),
+            approved_shared_lock_roots: BTreeSet::new(),
+            continuation: Default::default(),
+        },
+        ExecutorLayout {
+            project_root: project.clone(),
+            run_root: store.root().to_path_buf(),
+            docker_executable: find_docker().unwrap(),
+            runner_executable: "v8-runner".into(),
+            run_id: store.root().file_name().unwrap().to_str().unwrap().into(),
+        },
+        &port,
+        CancellationToken::new(),
+        DockerExecutionOptions {
+            context: Some(context),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut workspace =
+        DockerPrepareWorkspace::create(&docker, &mut store, 1, CancellationToken::new())
+            .await
+            .unwrap();
+    std::fs::write(project.join("Configuration.xml"), "late host change").unwrap();
+    let (frozen_format, _) = workspace
+        .freeze_project(
+            &docker,
+            &project.join("v8project.yaml"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        frozen_format,
+        v8_ci::infobase::bsp::SourceFormat::Edt
+    ));
+    let executor = workspace.scoped_executor(&docker);
+    let provider = DockerFileInfobaseProvider {
+        executor: &executor,
+        workspace: &workspace,
+        operations: Arc::new(Unused),
+        project_root: &project,
+        redactions: RedactionSet::default(),
+    };
+    let staged = provider
+        .stage(
+            &mut store,
+            &InfobaseSource::File1Cd(SeedLocator::Host(external)),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let StagedInfobase::File(ref file) = staged else {
+        panic!("file")
+    };
+    assert!(
+        !file.database().exists(),
+        "working database must stay inside Docker"
+    );
+    let database = executor.map_path(file.database()).unwrap();
+    let private = v8_ci::runner::EffectiveConfigBuilder::for_step(
+        project.join("v8project.yaml"),
+        store.root().join("steps/v8-prepare/build"),
+        v8_ci::runner::AssignedInfobase::File {
+            database: file.database().into(),
+        },
+    )
+    .with_credentials(v8_ci::runner::AssignedCredentials {
+        user: "AssignedUser".into(),
+        password: Some("fixture-private-password".into()),
+    })
+    .build(&executor)
+    .unwrap();
+    let overlay = executor
+        .map_path(
+            &private
+                .path()
+                .parent()
+                .unwrap()
+                .join("v8project.local.yaml"),
+        )
+        .unwrap();
+    let script = r#"test "$(cat '/workspace/Новый файл.bsl')" = dirty-untracked
+test ! -w /workspace
+printf 'host bind preserved' > /external/writable/marker
+test -f "$2"
+grep -q AssignedUser "$2"
+grep -q fixture-private-password "$2"
+grep -q -- "${1%/*}" "$2"
+printf '\nprepared' >> "$1"
+mkdir -p /v8-ci-run/steps/v8-prepare/build/edt-workspace/.metadata /v8-ci-run/steps/v8-prepare/logs/platform
+printf 'complete edt log' > /v8-ci-run/steps/v8-prepare/build/edt-workspace/.metadata/.log
+printf 'shutdown' > /v8-ci-run/steps/v8-prepare/build/edt-workspace/.metadata/1cedtcli-shutdown-hook.log
+head -c 2000000 /dev/zero | tr '\0' x > /v8-ci-run/steps/v8-prepare/logs/platform/big.log
+printf 0 > /v8-ci-run/steps/v8-prepare/result.exit
+exit 7
+"#;
+    let output = executor
+        .run(
+            ExecutorCommand {
+                executable: "/bin/bash".into(),
+                args: vec![
+                    "-eu".into(),
+                    "-c".into(),
+                    script.into(),
+                    "fixture".into(),
+                    database.as_str().into(),
+                    overlay.as_str().into(),
+                ],
+                cwd: project.clone(),
+                env: BTreeMap::new(),
+                timeout: Duration::from_secs(60),
+                sensitivity: ProcessSensitivity::normal(RedactionSet::default()),
+                id: ExecutionId::new("v8.prepare", 1),
+                log: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(output.status, ProcessStatus::Exited(7));
+    assert_eq!(
+        std::fs::read(writable.join("marker")).unwrap(),
+        b"host bind preserved"
+    );
+    assert_eq!(
+        std::fs::metadata(store.root().join("steps/v8-prepare/logs/platform/big.log"))
+            .unwrap()
+            .len(),
+        2_000_000
+    );
+    assert_eq!(
+        std::fs::read(
+            store
+                .root()
+                .join("steps/v8-prepare/build/edt-workspace/.metadata/.log")
+        )
+        .unwrap(),
+        b"complete edt log"
+    );
+    // Cancellation must close the tool before exporting its final diagnostics.
+    let cancellation = CancellationToken::new();
+    let trigger = cancellation.clone();
+    let timer = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        trigger.cancel();
+    });
+    let cancelled = executor.run(ExecutorCommand {
+        executable: "/bin/bash".into(),
+        args: vec!["-eu".into(), "-c".into(),
+            "printf 'before cancellation' > /v8-ci-run/steps/v8-prepare/cancel.log; exec sleep 120".into()],
+        cwd: project.clone(), env: BTreeMap::new(), timeout: Duration::from_secs(180),
+        sensitivity: ProcessSensitivity::normal(RedactionSet::default()),
+        id: ExecutionId::new("v8.prepare", 2), log: None,
+    }, cancellation).await;
+    timer.await.unwrap();
+    assert!(matches!(
+        cancelled,
+        Err(ExecutorError::Process(ProcessError::Cancelled))
+    ));
+    assert_eq!(
+        std::fs::read(store.root().join("steps/v8-prepare/cancel.log")).unwrap(),
+        b"before cancellation"
+    );
+    let prepared = provider
+        .publish_prepared(&mut store, staged, CancellationToken::new())
+        .await
+        .unwrap();
+    let PreparedInfobase::File(file) = prepared else {
+        panic!("file")
+    };
+    assert_eq!(
+        std::fs::read(file.database()).unwrap(),
+        b"seed bytes\nprepared"
+    );
+    // Simulate a process restart with a pending volume and missing host logs.
+    // The public recovery command must re-export them before removing the volume.
+    let run_root = store.root().to_owned();
+    let run_id = run_root.file_name().unwrap().to_str().unwrap().to_owned();
+    drop(store);
+    std::fs::remove_file(run_root.join("steps/v8-prepare/logs/platform/big.log")).unwrap();
+    let config_path = temp.path().join("v8ci.yaml");
+    std::fs::write(
+        &config_path,
+        serde_json::to_vec(&serde_json::json!({
+            "version": 1, "project": project.join("v8project.yaml"),
+        "executor": {"type":"local"}, "infobase": {"type":"file"},
+            "pipelines": {"ci": [{"step":"v8.prepare"}]}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    use clap::Parser;
+    let cli = v8_ci::cli::Cli::try_parse_from([
+        "v8-ci",
+        "--config",
+        config_path.to_str().unwrap(),
+        "cleanup",
+        "--local",
+        "--run-id",
+        &run_id,
+    ])
+    .unwrap();
+    assert_eq!(
+        v8_ci::run_cli(cli).await.unwrap(),
+        v8_ci::domain::AppExitCode::Infra
+    );
+    assert_eq!(
+        std::fs::metadata(run_root.join("steps/v8-prepare/logs/platform/big.log"))
+            .unwrap()
+            .len(),
+        2_000_000
+    );
+    let record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(run_root.join("run.json")).unwrap()).unwrap();
+    assert_eq!(record["prepare_workspace"]["state"], "removed");
+    let ExecutorContext::Docker(_) = executor else {
+        panic!("Docker")
+    };
+    eprintln!(
+        "Windows volume smoke executed with real Docker; database, full logs and removal verified"
+    );
+}
+
 #[tokio::test]
 async fn real_docker_lifecycle_without_1c() {
     let Some(docker) = find_docker() else {
@@ -62,6 +379,11 @@ async fn real_docker_lifecycle_without_1c() {
     }
 
     let temp = TempDir::new().expect("integration temp dir");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let project = temp.path().join("project");
     let run_root = temp.path().join("run");
     std::fs::create_dir(&project).expect("project root");

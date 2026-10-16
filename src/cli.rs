@@ -121,7 +121,10 @@ pub enum Command {
         docker: DockerContextArgs,
         #[arg(long, value_parser = parse_uuid)]
         run_id: String,
-        #[arg(long)]
+        /// Recover an abandoned local Docker prepare workspace and retain its logs.
+        #[arg(long, conflicts_with = "root_id")]
+        local: bool,
+        #[arg(long, conflicts_with = "local")]
         root_id: Option<String>,
     },
     #[command(group(clap::ArgGroup::new("clean_target_root").args(["root_id", "local"])))]

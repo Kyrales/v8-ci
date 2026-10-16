@@ -137,6 +137,50 @@ impl CleanReport {
 }
 
 impl RunStore {
+    /// Opens only an abandoned local Docker prepare workspace, retaining its lease.
+    pub fn open_local_workspace(build_root: &Path, id: &str) -> Result<Self, RunStoreError> {
+        if !Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id) {
+            return Err(RunStoreError::InvalidManagedIdentity);
+        }
+        let (runs_path, runs) = managed_runs(build_root, false)?;
+        let leases = open_leases(&runs, &runs_path)?;
+        let lease = RunLease::acquire(&leases, &runs_path, id)?
+            .ok_or_else(|| RunStoreError::LeaseBusy { run_id: id.into() })?;
+        let dir = runs
+            .open_dir_nofollow(id)
+            .map_err(|source| io_error("open local workspace", id, source))?;
+        let record: RunRecord = read_json(&dir, Path::new(RUN_FILE))?;
+        if dir.symlink_metadata(IDENTITY_FILE).is_ok()
+            || dir.symlink_metadata(CONFIG_SNAPSHOT_FILE).is_ok()
+            || !record
+                .prepare_workspace
+                .as_ref()
+                .is_some_and(|workspace| workspace.is_pending() && workspace.run_id == id)
+        {
+            return Err(RunStoreError::InvalidManagedIdentity);
+        }
+        let mut store = Self {
+            root: runs_path.join(id),
+            dir,
+            record,
+            redactions: RedactionSet::default(),
+            pending_attempt_reasons: BTreeMap::new(),
+            _lease: lease,
+            managed: None,
+            #[cfg(test)]
+            fail_after_publication: false,
+            #[cfg(test)]
+            fail_before_publication: false,
+        };
+        store.recover_publication()?;
+        store.preserve_pending_workspace()?;
+        Ok(store)
+    }
+
+    pub(crate) fn selected_profile(&self) -> Option<String> {
+        self.record.profile.clone()
+    }
+
     pub fn create(build_root: &Path, redactions: RedactionSet) -> Result<Self, RunStoreError> {
         let (runs_path, runs) = managed_runs(build_root, true)?;
         Self::reconcile_open(&runs_path, &runs)?;
@@ -691,7 +735,12 @@ impl RunStore {
                         .and_then(|value| value.get("enabled"))
                         .and_then(serde_json::Value::as_bool)
                         .unwrap_or(true);
-                    if !enabled {
+                    if !enabled
+                        && !record
+                            .prepare_workspace
+                            .as_ref()
+                            .is_some_and(|workspace| workspace.is_pending())
+                    {
                         continue;
                     }
                 }
@@ -2602,6 +2651,9 @@ impl RunStore {
     }
 
     fn cleanup_infobases_unchecked(&mut self) -> Result<CleanupOutcome, RunStoreError> {
+        if self.workspace_pending() {
+            return Err(RunStoreError::PendingPrepareWorkspace);
+        }
         if self.record.server_barrier.is_some() || !self.record.server_group_barriers.is_empty() {
             return Err(RunStoreError::InvalidServerBarrier);
         }
@@ -2687,6 +2739,58 @@ impl RunStore {
         )
     }
 
+    pub fn prepare_workspace(
+        &self,
+    ) -> Option<&crate::executor::docker_prepare::PrepareWorkspaceRecord> {
+        self.record.prepare_workspace.as_ref()
+    }
+
+    pub fn write_prepare_workspace(
+        &mut self,
+        record: crate::executor::docker_prepare::PrepareWorkspaceRecord,
+    ) -> Result<(), RunStoreError> {
+        if !matches!(
+            self.record.lifecycle,
+            RunLifecycle::Running | RunLifecycle::CleanupPending
+        ) {
+            return Err(RunStoreError::NotRunning {
+                operation: "write prepare workspace",
+            });
+        }
+        self.record.prepare_workspace = Some(record);
+        self.persist()
+    }
+
+    fn workspace_pending(&self) -> bool {
+        self.record
+            .prepare_workspace
+            .as_ref()
+            .is_some_and(|workspace| workspace.is_pending())
+    }
+
+    fn workspace_exit(&self, requested: AppExitCode) -> AppExitCode {
+        if self
+            .record
+            .errors
+            .iter()
+            .any(|error| error.code == "prepare.workspace-missing")
+        {
+            AppExitCode::Infra
+        } else {
+            requested
+        }
+    }
+
+    fn preserve_pending_workspace(&mut self) -> Result<bool, RunStoreError> {
+        if !self.workspace_pending() {
+            return Ok(false);
+        }
+        self.record.lifecycle = RunLifecycle::CleanupPending;
+        self.record.terminal_exit = Some(AppExitCode::Infra);
+        self.persist()?;
+        Ok(true)
+    }
+
     pub fn finish_with_retention(
         &mut self,
         requested: AppExitCode,
@@ -2700,6 +2804,10 @@ impl RunStore {
                 operation: "finish run",
             });
         }
+        if self.preserve_pending_workspace()? {
+            return Ok(AppExitCode::Infra);
+        }
+        let requested = self.workspace_exit(requested);
         self.record.lifecycle = RunLifecycle::Terminalizing { requested, retain };
         self.persist()?;
         let cleanup = if retain {
@@ -2728,6 +2836,9 @@ impl RunStore {
     }
 
     pub fn cleanup_retained_run(&mut self) -> Result<AppExitCode, RunStoreError> {
+        if self.preserve_pending_workspace()? {
+            return Ok(AppExitCode::Infra);
+        }
         let exit = match self.record.lifecycle {
             RunLifecycle::Terminal {
                 exit,
@@ -2755,11 +2866,19 @@ impl RunStore {
     /// Finalizes a run left in-progress after its owner released the run lease,
     /// then removes only its registered transient payloads.
     pub fn cleanup_abandoned_run(&mut self) -> Result<AppExitCode, RunStoreError> {
+        if self.preserve_pending_workspace()? {
+            return Ok(AppExitCode::Infra);
+        }
         if matches!(
             self.record.lifecycle,
             RunLifecycle::Running | RunLifecycle::CleanupPending
         ) {
-            self.finish_with_retention(AppExitCode::Cancelled, true)?;
+            let requested = if self.record.prepare_workspace.is_some() {
+                self.record.terminal_exit.unwrap_or(AppExitCode::Cancelled)
+            } else {
+                AppExitCode::Cancelled
+            };
+            self.finish_with_retention(requested, true)?;
         }
         self.cleanup_retained_run()
     }
@@ -3159,11 +3278,16 @@ impl RunStore {
                 report.failed += 1;
                 continue;
             }
+            if store.preserve_pending_workspace()? {
+                report.failed += 1;
+                continue;
+            }
             if let RunLifecycle::Terminalizing {
                 requested,
                 retain: true,
             } = store.record.lifecycle
             {
+                let requested = store.workspace_exit(requested);
                 store.record.cleanup =
                     Some(CleanupOutcome::retained(&store.record.database_payloads));
                 store.record.terminal_exit = Some(requested);
@@ -3192,6 +3316,7 @@ impl RunStore {
                 RunLifecycle::Terminal { exit, .. } => exit,
                 RunLifecycle::Running | RunLifecycle::CleanupPending => AppExitCode::Infra,
             };
+            let requested = store.workspace_exit(requested);
             let outcome = store.cleanup_infobases_unchecked()?;
             let exit = if outcome.remaining.is_empty() {
                 requested
@@ -3818,6 +3943,8 @@ enum RunLifecycle {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct RunRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    prepare_workspace: Option<crate::executor::docker_prepare::PrepareWorkspaceRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     docker_identity: Option<crate::executor::DockerIdentity>,
     version: u64,
     #[serde(default)]
@@ -3984,6 +4111,8 @@ struct PersistedRunnerIdentity {
 
 #[derive(Debug, thiserror::Error)]
 pub enum RunStoreError {
+    #[error("Docker prepare workspace still requires export/cleanup")]
+    PendingPrepareWorkspace,
     #[error("run store {operation} failed for {path}: {source}")]
     Io {
         operation: &'static str,
@@ -4513,6 +4642,14 @@ fn clean_record_is_eligible(
         &fs::read(run.join(RUN_FILE))
             .map_err(|source| io_error("read clean run record", run, source))?,
     )?;
+    if record
+        .prepare_workspace
+        .as_ref()
+        .is_some_and(|workspace| workspace.is_pending())
+    {
+        return Ok(false);
+    }
+
     let eligible_lifecycle = matches!(
         record.lifecycle,
         RunLifecycle::Terminal {
@@ -4540,6 +4677,14 @@ fn managed_clean_record_is_eligible(
         &fs::read(run.join(RUN_FILE))
             .map_err(|source| io_error("read clean run record", run, source))?,
     )?;
+    if record
+        .prepare_workspace
+        .as_ref()
+        .is_some_and(|workspace| workspace.is_pending())
+    {
+        return Ok(false);
+    }
+
     if matches!(
         record.lifecycle,
         RunLifecycle::Running | RunLifecycle::CleanupPending

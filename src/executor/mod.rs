@@ -1,4 +1,5 @@
 mod docker;
+pub mod docker_prepare;
 mod local;
 
 pub use docker::{
@@ -274,6 +275,8 @@ fn config_probe_error(error: ExecutorError) -> ConfigError {
 
 #[derive(Debug, Error)]
 pub enum ExecutorError {
+    #[error("Docker prepare workspace: {0}")]
+    PrepareWorkspace(String),
     #[error("staged Docker continuation requires its original immutable image identity")]
     MissingDockerIdentity,
     #[error("Docker execution options require a Docker executor")]

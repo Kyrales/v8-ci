@@ -318,6 +318,7 @@ impl PrepareOperations for FakePrepare {
 
 fn prepare_request(root: &Path, source_set: SourceSet) -> PrepareRequest {
     PrepareRequest {
+        bsp_mode: None,
         source: InfobaseSource::Empty,
         source_set,
         effective_config: Utf8PathBuf::from("/work/effective.yaml"),
