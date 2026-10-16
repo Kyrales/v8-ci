@@ -184,7 +184,14 @@ fn main() {{
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     writeln!(std::fs::OpenOptions::new().create(true).append(true).open({trace:?}).unwrap(), "{{}}", args.join(" ")).unwrap();
     let mut args = args;
-    if args.first().is_some_and(|arg| arg == "--config") {{ args.drain(..2); }}
+    while args.first().is_some_and(|arg| arg == "--config" || arg == "--context") {{ args.drain(..2); }}
+    if args.starts_with(&["context".into(), "show".into()]) {{ println!("fake-context"); return; }}
+    if args.starts_with(&["context".into(), "inspect".into()]) {{
+        if args.iter().any(|arg| arg.contains("json")) {{
+            println!("{{{{\"Name\":\"fake-context\",\"Endpoints\":{{{{\"docker\":{{{{\"Host\":\"tcp://unsupported:2375\"}}}}}}}}}}}}");
+        }} else {{ println!("tcp://unsupported:2375"); }}
+        return;
+    }}
     if args.starts_with(&["image".into(), "inspect".into()]) {{ println!("sha256:fake"); return; }}
     let volumes = args.windows(2).filter(|pair| pair[0] == "--volume").map(|pair| pair[1].clone()).collect::<Vec<_>>();
     let map = |value: &str| -> std::path::PathBuf {{
@@ -1535,28 +1542,49 @@ fn public_run_composes_docker_executor_and_image_seed_provider() {
         .args(["--config", config.to_str().unwrap(), "run"])
         .output()
         .unwrap();
-    assert!(
-        output.status.success(),
-        "status={:?}, trace={}",
-        output.status.code(),
-        fs::read_to_string(temp.path().join("docker-calls.log")).unwrap_or_default()
-    );
-
-    let trace = fs::read_to_string(temp.path().join("docker-calls.log")).unwrap();
-    for operation in [
-        "image inspect",
-        "/usr/bin/test -e /seed/base.1cd",
-        "cp /seed/base.1cd",
-        "push",
-        "test --no-push yaxunit",
-    ] {
-        assert!(trace.contains(operation), "missing {operation} in {trace}");
+    #[cfg(windows)]
+    {
+        assert_eq!(output.status.code(), Some(3));
+        let trace = fs::read_to_string(temp.path().join("docker-calls.log")).unwrap();
+        assert!(!trace.contains("volume create"));
+        let record: serde_json::Value =
+            serde_json::from_slice(&fs::read(single_run_root(&temp).join("run.json")).unwrap())
+                .unwrap();
+        assert!(
+            record["errors"].as_array().unwrap().iter().any(|e| {
+                e["message"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("local Docker Desktop Linux Engine"))
+            }),
+            "record={record}; stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
-    assert!(
-        single_run_root(&temp)
-            .join("steps/v8-test-yaxunit/attempt-1/v8-runner.json")
-            .is_file()
-    );
+    #[cfg(not(windows))]
+    {
+        assert!(
+            output.status.success(),
+            "status={:?}, trace={}",
+            output.status.code(),
+            fs::read_to_string(temp.path().join("docker-calls.log")).unwrap_or_default()
+        );
+
+        let trace = fs::read_to_string(temp.path().join("docker-calls.log")).unwrap();
+        for operation in [
+            "image inspect",
+            "/usr/bin/test -e /seed/base.1cd",
+            "cp /seed/base.1cd",
+            "push",
+            "test --no-push yaxunit",
+        ] {
+            assert!(trace.contains(operation), "missing {operation} in {trace}");
+        }
+        assert!(
+            single_run_root(&temp)
+                .join("steps/v8-test-yaxunit/attempt-1/v8-runner.json")
+                .is_file()
+        );
+    }
 }
 
 #[test]

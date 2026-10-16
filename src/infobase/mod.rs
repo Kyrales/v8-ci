@@ -1,5 +1,6 @@
 pub mod bsp;
 pub mod designer;
+pub mod docker_file;
 pub mod file;
 pub mod lock;
 pub mod server;

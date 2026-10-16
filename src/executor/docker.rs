@@ -311,7 +311,7 @@ pub async fn resolve_docker_identity(
 
 // Docker's context store must not depend on a cleared child environment or
 // container HOME/USERPROFILE values. Global --config takes precedence over env.
-fn docker_process_request(
+pub(super) fn docker_process_request(
     executable: PathBuf,
     mut args: Vec<OsString>,
     cwd: PathBuf,
@@ -350,7 +350,7 @@ fn trusted_docker_config() -> Result<PathBuf, ExecutorError> {
         .ok_or(ExecutorError::DockerContextUnavailable)
 }
 
-fn pin_request_config(request: &mut ProcessRequest, frozen: Option<&tempfile::TempDir>) {
+pub(super) fn pin_request_config(request: &mut ProcessRequest, frozen: Option<&tempfile::TempDir>) {
     if let Some(frozen) = frozen {
         let index = request
             .args
@@ -477,18 +477,73 @@ async fn docker_identity_query(
     Ok(value.to_owned())
 }
 
+#[derive(Clone)]
 pub struct DockerExecutor<'a> {
-    config: DockerExecutorConfig,
-    policy: HostPolicy,
-    layout: ExecutorLayout,
-    port: &'a dyn ProcessPort,
-    identity: RunnerIdentity,
-    docker_identity: Option<DockerIdentity>,
-    frozen_context: Option<tempfile::TempDir>,
-    mounts: Vec<MountRequest>,
+    pub(super) config: DockerExecutorConfig,
+    pub(super) policy: HostPolicy,
+    pub(super) layout: ExecutorLayout,
+    pub(super) port: &'a dyn ProcessPort,
+    pub(super) identity: RunnerIdentity,
+    pub(super) docker_identity: Option<DockerIdentity>,
+    pub(super) frozen_context: Option<std::sync::Arc<tempfile::TempDir>>,
+    pub(super) mounts: Vec<MountRequest>,
+    pub(crate) prepare_workspace:
+        Option<std::sync::Arc<super::docker_prepare::DockerPrepareWorkspace>>,
 }
 
 impl<'a> DockerExecutor<'a> {
+    /// Cleanup uses the recorded image and endpoint without probing a runner or
+    /// remounting project inputs which may no longer exist after a crash.
+    pub(crate) async fn prepare_workspace_cleanup(
+        saved: DockerIdentity,
+        policy: HostPolicy,
+        mut layout: ExecutorLayout,
+        port: &'a dyn ProcessPort,
+        cancellation: CancellationToken,
+        options: DockerExecutionOptions,
+    ) -> Result<Self, ExecutorError> {
+        layout.docker_executable = resolve_executable(&layout.docker_executable)?;
+        let identity = resolve_docker_identity(
+            port,
+            &layout.docker_executable,
+            &layout.project_root,
+            options.context.as_deref(),
+            &saved.image_id,
+            options.expected_image_id.as_deref(),
+            options.expected_endpoint.as_deref(),
+            cancellation.clone(),
+        )
+        .await?;
+        let frozen = freeze_docker_context(
+            &identity,
+            port,
+            &layout.docker_executable,
+            &layout.project_root,
+            cancellation,
+        )
+        .await?;
+        Ok(Self {
+            config: DockerExecutorConfig {
+                image: saved.image_id.clone(),
+                env: BTreeMap::new(),
+                extra_hosts: BTreeMap::new(),
+                mounts: Vec::new(),
+            },
+            policy,
+            layout,
+            port,
+            identity: RunnerIdentity {
+                executable: None,
+                image_id: Some(saved.image_id),
+                version: Version::new(0, 0, 0),
+            },
+            docker_identity: Some(identity),
+            frozen_context: Some(std::sync::Arc::new(frozen)),
+            mounts: Vec::new(),
+            prepare_workspace: None,
+        })
+    }
+
     pub async fn prepare(
         config: DockerExecutorConfig,
         policy: HostPolicy,
@@ -598,6 +653,7 @@ impl<'a> DockerExecutor<'a> {
             Utf8Path::new(PROJECT_CONTAINER_ROOT),
             Path::new("v8-runner"),
             &[OsString::from("--json-message"), OsString::from("version")],
+            None,
         )?;
         insert_environment_names(&mut probe_args, &environment, &image_id);
         prefix_context(&mut probe_args, docker_identity.as_ref());
@@ -626,8 +682,9 @@ impl<'a> DockerExecutor<'a> {
                 version: Version::new(0, 0, 0),
             },
             docker_identity,
-            frozen_context,
+            frozen_context: frozen_context.map(std::sync::Arc::new),
             mounts,
+            prepare_workspace: None,
         };
         let output = match port.run(probe, cancellation).await {
             Ok(output) => output,
@@ -701,6 +758,11 @@ impl<'a> DockerExecutor<'a> {
         cancellation: CancellationToken,
     ) -> Result<ProcessOutput, ExecutorError> {
         self.verify_endpoint(cancellation.clone()).await?;
+        if let Some(workspace) = &self.prepare_workspace {
+            workspace
+                .sync_private_inputs(self, cancellation.clone())
+                .await?;
+        }
         let owning_log = command.log.clone();
         let image_id = self
             .identity
@@ -723,6 +785,7 @@ impl<'a> DockerExecutor<'a> {
             &cwd,
             &command.executable,
             &command.args,
+            self.prepare_workspace.as_deref(),
         )?;
         let sensitivity = with_env_redactions(
             command.sensitivity,
@@ -753,14 +816,33 @@ impl<'a> DockerExecutor<'a> {
             sensitivity,
         )?;
         request.log = log.clone();
-        pin_request_config(&mut request, self.frozen_context.as_ref());
-        match self.port.run(request, cancellation).await {
+        pin_request_config(&mut request, self.frozen_context.as_deref());
+        if let Some(workspace) = &self.prepare_workspace {
+            workspace.begin_process(&name, command.id.step())?;
+        }
+        let result = match self.port.run(request, cancellation).await {
             Ok(output) => Ok(output),
             Err(error) if process_may_have_started(&error) => Err(self
                 .cleanup_failure(&name, command.id.step(), log, ExecutorError::Process(error))
                 .await),
             Err(error) => Err(ExecutorError::Process(error)),
+        };
+        if let Some(workspace) = &self.prepare_workspace {
+            // An uncertain stop forbids reading or removing the only outputs.
+            if !matches!(result, Err(ExecutorError::CleanupAfterFailure { .. })) {
+                workspace.complete_process(self).await?;
+                if let Err(export) = workspace.sync_diagnostics(self).await {
+                    return Err(match result {
+                        Ok(_) => export,
+                        Err(primary) => ExecutorError::CleanupAfterFailure {
+                            primary: Box::new(primary),
+                            cleanup: Box::new(export),
+                        },
+                    });
+                }
+            }
         }
+        result
     }
 
     pub(crate) async fn image_path_exists(
@@ -802,7 +884,7 @@ impl<'a> DockerExecutor<'a> {
         }
     }
 
-    async fn cleanup(
+    pub(super) async fn cleanup(
         &self,
         name: &str,
         step: &str,
@@ -839,8 +921,17 @@ impl<'a> DockerExecutor<'a> {
                     return Err(ExecutorError::CleanupUncertain { name: name.to_owned() });
                 }
                 let expected = format!("{id}|{}|{step}", self.layout.run_id);
+                if let Some(workspace) = &self.prepare_workspace {
+                    let nonce = self.docker_control(&["inspect", "--format", "{{ index .Config.Labels \"v8-ci.nonce\" }}", id], log.clone()).await?;
+                    if nonce.status != ProcessStatus::Exited(0) || nonce.stdout.truncated || nonce.stdout.text.trim() != workspace.record.nonce {
+                        return Err(ExecutorError::ContainerOwnershipMismatch { name: name.to_owned() });
+                    }
+                }
                 if inspected.stdout.text.trim() != expected {
                     return Err(ExecutorError::ContainerOwnershipMismatch { name: name.to_owned() });
+                }
+                if let Some(workspace) = &self.prepare_workspace {
+                    workspace.acknowledge_process()?;
                 }
                 let removed = self.docker_control(
                     &["rm", "--force", "--volumes", id], log.clone(),
@@ -864,7 +955,7 @@ impl<'a> DockerExecutor<'a> {
             }
         }).await.unwrap_or_else(|_| Err(ExecutorError::CleanupUncertain { name: name.to_owned() }))
     }
-    async fn docker_control(
+    pub(super) async fn docker_control(
         &self,
         args: &[&str],
         log: Option<crate::process::ProcessLogContext>,
@@ -886,11 +977,14 @@ impl<'a> DockerExecutor<'a> {
             ProcessSensitivity::normal(RedactionSet::default()),
         )?;
         request.log = log;
-        pin_request_config(&mut request, self.frozen_context.as_ref());
+        pin_request_config(&mut request, self.frozen_context.as_deref());
         Ok(self.port.run(request, CancellationToken::new()).await?)
     }
 
-    async fn verify_endpoint(&self, cancellation: CancellationToken) -> Result<(), ExecutorError> {
+    pub(super) async fn verify_endpoint(
+        &self,
+        cancellation: CancellationToken,
+    ) -> Result<(), ExecutorError> {
         if let Some(identity) = &self.docker_identity {
             verify_docker_endpoint(
                 identity,
@@ -923,7 +1017,7 @@ impl<'a> DockerExecutor<'a> {
     }
 }
 
-fn prefix_context(args: &mut Vec<OsString>, identity: Option<&DockerIdentity>) {
+pub(super) fn prefix_context(args: &mut Vec<OsString>, identity: Option<&DockerIdentity>) {
     if let Some(identity) = identity {
         args.splice(
             0..0,
@@ -1012,6 +1106,7 @@ fn docker_run_args(
     cwd: &Utf8Path,
     executable: &Path,
     command_args: &[OsString],
+    workspace: Option<&super::docker_prepare::DockerPrepareWorkspace>,
 ) -> Result<Vec<OsString>, ExecutorError> {
     let mut args = [
         "run",
@@ -1026,22 +1121,29 @@ fn docker_run_args(
     .into_iter()
     .map(OsString::from)
     .collect::<Vec<_>>();
+    if workspace.is_some() {
+        args.retain(|arg| arg != "--rm");
+    }
     args.push(OsString::from("--workdir"));
     args.push(OsString::from(cwd.as_str()));
-    push_mount(
-        &mut args,
-        &layout.project_root,
-        PROJECT_CONTAINER_ROOT,
-        true,
-    );
-    push_mount(&mut args, &layout.run_root, RUN_CONTAINER_ROOT, false);
-    for mount in mounts {
+    if let Some(workspace) = workspace {
+        args.extend(workspace.mount_args());
+    } else {
         push_mount(
             &mut args,
-            &mount.source,
-            mount.target.as_str(),
-            mount.read_only,
+            &layout.project_root,
+            PROJECT_CONTAINER_ROOT,
+            true,
         );
+        push_mount(&mut args, &layout.run_root, RUN_CONTAINER_ROOT, false);
+        for mount in mounts {
+            push_mount(
+                &mut args,
+                &mount.source,
+                mount.target.as_str(),
+                mount.read_only,
+            );
+        }
     }
     for (host, address) in &config.extra_hosts {
         args.push(OsString::from("--add-host"));
@@ -1085,7 +1187,7 @@ fn insert_environment_names(
     args.splice(image..image, extra);
 }
 
-fn push_mount(args: &mut Vec<OsString>, source: &Path, target: &str, read_only: bool) {
+pub(super) fn push_mount(args: &mut Vec<OsString>, source: &Path, target: &str, read_only: bool) {
     args.push(OsString::from("--volume"));
     let mut value = docker_mount_source(source);
     value.push(":");
@@ -1124,7 +1226,7 @@ fn container_name_with_nonce(run: &str, step: &str, attempt: u32, nonce: Uuid) -
     )
 }
 
-fn process_may_have_started(error: &ProcessError) -> bool {
+pub(super) fn process_may_have_started(error: &ProcessError) -> bool {
     matches!(
         error,
         ProcessError::Cancelled

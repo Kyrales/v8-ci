@@ -906,6 +906,20 @@ impl Display for SecretString {
 pub struct RedactionSet(BTreeSet<SecretString>);
 
 impl RedactionSet {
+    /// Binds recovery to the original secret values without persisting them.
+    pub(crate) fn recovery_fingerprint(&self, nonce: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        digest.update(b"v8-ci.prepare.redactions.v1\0");
+        digest.update(nonce.as_bytes());
+        for value in &self.0 {
+            let bytes = value.expose_secret().as_bytes();
+            digest.update((bytes.len() as u64).to_le_bytes());
+            digest.update(bytes);
+        }
+        format!("{:x}", digest.finalize())
+    }
+
     pub fn from_secrets(values: impl IntoIterator<Item = SecretString>) -> Self {
         let mut redactions = Self::default();
         for value in values {

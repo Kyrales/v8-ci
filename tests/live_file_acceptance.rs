@@ -48,6 +48,68 @@ fn inputs() -> Option<AcceptanceInputs> {
     })
 }
 
+#[cfg(windows)]
+#[test]
+fn docker_prepare_edt_then_host_consumer_preserves_migration_and_logs() {
+    let Some(inputs) = inputs() else { return };
+    assert_acceptance_inputs(&inputs);
+    let temp = tempfile::Builder::new()
+        .prefix("v8-ci-volume-live-")
+        .tempdir()
+        .unwrap();
+    let copied = temp.path().join("project");
+    copy_project_tree(&inputs.edt, &copied);
+    let fixture = acceptance_fixture_in(temp, &inputs, &copied, true);
+    let config = fs::read_to_string(&fixture.config).unwrap().replace(
+        "    - step: v8.test.va\n      timeout: 20m\n      retry: 1\n",
+        "",
+    );
+    let close = copied.join("tools/ЗакрытьПредприятие.epf");
+    assert!(
+        close.is_file(),
+        "live migration fixture requires existing close EPF"
+    );
+    let config = config.replace(
+        "infobase:\n",
+        &format!(
+            "prepare:\n  migration:\n    close_epf: '{}'\n    timeout: 10m\ninfobase:\n",
+            slash(&close)
+        ),
+    );
+    fs::write(&fixture.config, config).unwrap();
+    eprintln!("LIVE evidence directory: {}", fixture.temp.path().display());
+    let run_id = match std::panic::catch_unwind(|| run_cli(&fixture, &inputs.image)) {
+        Ok(id) => id,
+        Err(error) => {
+            eprintln!(
+                "FAILED live evidence preserved: {}",
+                fixture.temp.keep().display()
+            );
+            std::panic::resume_unwind(error);
+        }
+    };
+    let run = fixture.temp.path().join("build/v8-ci").join(&run_id);
+    let record: serde_json::Value =
+        serde_json::from_slice(&fs::read(run.join("run.json")).unwrap()).unwrap();
+    assert_eq!(record["prepare_workspace"]["state"], "removed");
+    let marker = fs::read(run.join("steps/v8-prepare/result.exit")).unwrap();
+    // The plain fixture EPF writes UTF-8 with a BOM. Production BSP validation
+    // still requires exact b"0" before publication and is covered separately.
+    assert_eq!(
+        marker.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&marker),
+        b"0"
+    );
+    assert!(run.join("v8_prepare.log").is_file());
+    assert_effective_connections(&fixture.temp, 2);
+    assert_no_database_payloads(&fixture.temp);
+    assert_no_owned_containers(&[run_id]);
+    let evidence = fixture.temp.keep();
+    eprintln!(
+        "LIVE Windows Docker prepare, migration and ordinary host-base consumer executed; evidence: {}",
+        evidence.display()
+    );
+}
+
 #[test]
 fn edt_prepare_and_full_ci_cleanup_twice() {
     let Some(inputs) = inputs() else { return };

@@ -159,9 +159,22 @@ async fn run_cli_inner(
         return Ok(AppExitCode::Success);
     }
     if let Command::Cleanup {
-        run_id, root_id, ..
+        run_id,
+        root_id,
+        local,
+        ..
     } = &cli.command
     {
+        if *local {
+            return cleanup_local_workspace(
+                &cli.config,
+                &policy,
+                run_id,
+                &docker_options,
+                cancellation,
+            )
+            .await;
+        }
         return cleanup_managed_run(
             &policy,
             run_id,
@@ -1465,6 +1478,72 @@ fn continuation_state_digest(
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 
+async fn cleanup_local_workspace(
+    config_path: &std::path::Path,
+    policy: &HostPolicy,
+    run_id: &str,
+    docker_options: &executor::DockerExecutionOptions,
+    cancellation: tokio_util::sync::CancellationToken,
+) -> Result<AppExitCode, AppError> {
+    let build_root = std::path::absolute(
+        config_path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join("build"),
+    )
+    .map_err(|error| AppError::Unavailable(error.to_string()))?;
+    let mut store = RunStore::open_local_workspace(&build_root, run_id)
+        .map_err(|error| AppError::Unavailable(error.to_string()))?;
+    // Resolve the original profile's secrets before exporting diagnostic content.
+    // If configuration or credentials are unavailable, leave the volume pending.
+    let raw = load_config(config_path, &ProcessEnv).map_err(config_error)?;
+    let config = config::resolve_config(
+        raw,
+        Selection {
+            profile: store.selected_profile(),
+            pipeline: None,
+        },
+        policy,
+    )
+    .map_err(config_error)?;
+    store.set_redactions(config.redactions);
+    let saved = &store
+        .prepare_workspace()
+        .expect("validated local workspace")
+        .docker_identity;
+    let pinned = docker_options
+        .pin_cleanup(Some(saved))
+        .map_err(executor_bootstrap_error)?;
+    let process = SystemProcessPort::new();
+    let executor = executor::DockerExecutor::prepare_workspace_cleanup(
+        saved.clone(),
+        policy.clone(),
+        ExecutorLayout {
+            project_root: store.root().to_owned(),
+            run_root: store.root().to_owned(),
+            docker_executable: executable_from_env("V8_CI_DOCKER", "docker"),
+            runner_executable: executable_from_env("V8_CI_RUNNER", "v8-runner"),
+            run_id: run_id.into(),
+        },
+        &process,
+        cancellation.clone(),
+        pinned,
+    )
+    .await
+    .map_err(executor_bootstrap_error)?;
+    gui_protocol::notify_run_started(store.root())
+        .map_err(|error| AppError::Unavailable(error.to_string()))?;
+    executor::docker_prepare::DockerPrepareWorkspace::reconcile(&executor, &mut store)
+        .await
+        .map_err(executor_bootstrap_error)?;
+    if cancellation.is_cancelled() {
+        return Err(AppError::Cancelled("cleanup cancellation requested".into()));
+    }
+    store
+        .cleanup_abandoned_run()
+        .map_err(|error| AppError::Unavailable(error.to_string()))
+}
+
 async fn cleanup_managed_run(
     policy: &HostPolicy,
     run_id: &str,
@@ -1688,8 +1767,15 @@ async fn reconcile_cleanup_external_state(
         profile: snapshot.selected_profile.clone(),
         pipeline: Some(snapshot.selected_pipeline.clone()),
     };
-    let mut config =
-        config::resolve_config_for_segment(raw, selection, &[], policy).map_err(config_error)?;
+    let pending_workspace = store
+        .prepare_workspace()
+        .is_some_and(|workspace| workspace.is_pending());
+    let mut config = if pending_workspace {
+        config::resolve_config(raw, selection, policy)
+    } else {
+        config::resolve_config_for_segment(raw, selection, &[], policy)
+    }
+    .map_err(config_error)?;
     let pinned_options = if matches!(&config.executor, config::ExecutorConfig::Docker(_)) {
         let pinned = docker_options
             .pin_cleanup(
@@ -1723,7 +1809,11 @@ async fn reconcile_cleanup_external_state(
     } else {
         None
     };
-    if matches!(&config.infobase, config::InfobaseConfig::File(_)) {
+    if matches!(&config.infobase, config::InfobaseConfig::File(_))
+        && !store
+            .prepare_workspace()
+            .is_some_and(|workspace| workspace.is_pending())
+    {
         return Ok(());
     }
     config.project = store.root().join("v8project.yaml");
@@ -1816,9 +1906,13 @@ async fn run_pipeline(
             },
             &process,
             cancellation.clone(),
-            docker_options
-                .is_requested()
-                .then(|| docker_options.clone()),
+            (docker_options.is_requested()
+                || crate::executor::docker_prepare::should_use_workspace(
+                    cfg!(windows),
+                    matches!(config.executor, config::ExecutorConfig::Docker(_)),
+                    matches!(config.infobase, config::InfobaseConfig::File(_)),
+                ))
+            .then(|| docker_options.clone()),
         )
         .await
         {

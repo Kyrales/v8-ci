@@ -27,6 +27,20 @@ fn real_staged_continue_keeps_image_after_retag_and_cleanup_rejects_endpoint_cha
     )
     .unwrap();
     std::fs::write(root.path().join("v8ci.yaml"), "version: 2\ndefault_pipeline: ci\nexecutor:\n  type: docker\n  image: fake-image\ninfobase:\n  type: file\n  seed: image:/seed/base.1cd\ncleanup:\n  enabled: true\npipelines:\n  ci:\n    - v8.prepare\n    - v8.test.yaxunit\n    - report.publish\n    - v8.cleanup\n").unwrap();
+    #[cfg(windows)]
+    {
+        // This test exercises daemon identity and handoff, independently of the
+        // Windows file-volume protocol (covered by docker_prepare integration).
+        let config = std::fs::read_to_string(root.path().join("v8ci.yaml")).unwrap();
+        let locks = root
+            .path()
+            .join("locks/server")
+            .to_string_lossy()
+            .replace('\\', "/");
+        let config = config.replace("  type: file\n  seed: image:/seed/base.1cd", &format!(
+            "  type: server\n  seed: image:/seed/base.dt\n  server: cluster.example\n  user: Admin\n  dbms:\n    kind: postgresql\n    server: db.example\n    user: postgres\n    password: '${{FIXTURE_DB_PASSWORD}}'\n  databases:\n    prepare: ci_prepare\n    yaxunit: ci_yaxunit\n    va: ci_va\n  locks:\n    mode: local\n    root: '{locks}'\n    timeout: 1s"));
+        std::fs::write(root.path().join("v8ci.yaml"), config).unwrap();
+    }
     let cli = root
         .path()
         .join("tools")
@@ -50,7 +64,7 @@ fn real_staged_continue_keeps_image_after_retag_and_cleanup_rejects_endpoint_cha
     );
     let slash = |path: &Path| path.to_string_lossy().replace('\\', "/");
     std::fs::write(root.path().join("policy.yaml"), format!(
-        "continuation:\n  managed_state_roots: {{ default: '{}' }}\n  ci_export_roots: ['{}']\n  durable_lock_root: '{}'\n  runner_instance_id: test-runner\n  process_lease: 30s\n  max_handoff_bytes: 1048576\n  max_handoff_files: 64\n  max_handoff_file_bytes: 524288\n  trusted_tool_roots: ['{}']\n",
+        "allowed_env: [FIXTURE_DB_PASSWORD]\ncontinuation:\n  managed_state_roots: {{ default: '{}' }}\n  ci_export_roots: ['{}']\n  durable_lock_root: '{}'\n  runner_instance_id: test-runner\n  process_lease: 30s\n  max_handoff_bytes: 1048576\n  max_handoff_files: 64\n  max_handoff_file_bytes: 524288\n  trusted_tool_roots: ['{}']\n",
         slash(&root.path().join("state")), slash(&root.path().join("exports")), slash(&root.path().join("locks")), slash(cli.parent().unwrap())
     )).unwrap();
     std::fs::write(root.path().join("context.json"), serde_json::to_vec(&serde_json::json!({
@@ -60,6 +74,7 @@ fn real_staged_continue_keeps_image_after_retag_and_cleanup_rejects_endpoint_cha
         std::process::Command::new(&cli)
             .current_dir(root.path())
             .env("V8_CI_DOCKER", &docker)
+            .env("FIXTURE_DB_PASSWORD", "fixture-secret")
             .args(["--gui-events", "--policy", "policy.yaml"])
             .args(args)
             .output()

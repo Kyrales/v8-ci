@@ -175,6 +175,11 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         &mut self,
         store: &mut RunStore,
     ) -> Result<(), CompositionError> {
+        if let ExecutorContext::Docker(docker) = self.executor {
+            crate::executor::docker_prepare::DockerPrepareWorkspace::reconcile(docker, store)
+                .await
+                .map_err(|error| CompositionError::Server(error.to_string()))?;
+        }
         self.provider
             .reconcile_external_state(store)
             .await
@@ -208,26 +213,73 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             }
             server_mutation = true;
         }
+        let mut workspace = None;
+        let mut scoped_context = None;
+        let mut bsp_mode = None;
+        let mut frozen_source_format = source_format(self.config);
+        if crate::executor::docker_prepare::should_use_workspace(
+            cfg!(windows),
+            matches!(self.executor, ExecutorContext::Docker(_)),
+            matches!(self.config.infobase, InfobaseConfig::File(_)),
+        ) {
+            let ExecutorContext::Docker(docker) = self.executor else {
+                unreachable!()
+            };
+            match Box::pin(
+                crate::executor::docker_prepare::DockerPrepareWorkspace::create_logged(
+                    docker,
+                    store,
+                    1,
+                    cancellation.clone(),
+                    Some(log.clone()),
+                ),
+            )
+            .await
+            {
+                Ok(mut prepared_workspace) => {
+                    match prepared_workspace
+                        .freeze_project(docker, &self.config.project, cancellation.clone())
+                        .await
+                    {
+                        Ok((format, mode)) => {
+                            frozen_source_format = format;
+                            bsp_mode = Some(mode);
+                        }
+                        Err(error) => {
+                            return infra(
+                                &self.config.redactions,
+                                "prepare.snapshot-config",
+                                error,
+                            );
+                        }
+                    }
+                    scoped_context = Some(prepared_workspace.scoped_executor(docker));
+                    workspace = Some(prepared_workspace);
+                }
+                Err(error) => return infra(&self.config.redactions, "prepare.workspace", error),
+            }
+        }
+        let executor = scoped_context.as_ref().unwrap_or(self.executor);
         let root = store.root().join("steps/v8-prepare");
         if let Err(error) = std::fs::create_dir_all(&root) {
             return infra(&self.config.redactions, "prepare.root", error);
         }
-        let mapped_root = match self.executor.map_path(&root) {
+        let mapped_root = match executor.map_path(&root) {
             Ok(path) => path,
             Err(error) => return infra(&self.config.redactions, "prepare.map-root", error),
         };
-        let mapped_config = match self.executor.map_path(&self.config.project) {
+        let mapped_config = match executor.map_path(&self.config.project) {
             Ok(path) => path,
             Err(error) => return infra(&self.config.redactions, "prepare.map-config", error),
         };
         let close_epf = match self.config.prepare.migration.close_epf.as_ref() {
-            Some(SeedLocator::Host(path)) => self.executor.map_path(path).ok(),
+            Some(SeedLocator::Host(path)) => executor.map_path(path).ok(),
             Some(SeedLocator::Image(path)) => Some(path.clone()),
             None => None,
         };
         let source = source(self.config);
         let operations = RuntimePrepareOperations {
-            executor: self.executor,
+            executor,
             primary: self.config.project.clone(),
             step_root: root.clone(),
             assigned: Mutex::new(None),
@@ -236,14 +288,12 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             credentials: credentials(self.config),
             dbms: assigned_dbms(self.config),
             runner_timeout: timeout,
-            log,
+            log: log.clone(),
         };
         let request = PrepareRequest {
+            bsp_mode,
             source: source.clone(),
-            source_set: SourceSet::configuration(
-                project_root(self.config),
-                source_format(self.config),
-            ),
+            source_set: SourceSet::configuration(project_root(self.config), frozen_source_format),
             effective_config: mapped_config,
             close_epf,
             executor_step_root: mapped_root,
@@ -252,9 +302,56 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             use_hw_licenses: self.config.prepare.migration.use_hw_licenses,
             after: self.config.prepare.after.clone(),
         };
-        let result = PrepareStep::new(&*self.provider, &operations)
+        let scoped_operations: Arc<dyn SeedOperations + '_> = Arc::new(RuntimeSeedOperations {
+            executor,
+            designer: configured_executable("V8_CI_DESIGNER", "1cv8"),
+            project_root: project_root(self.config),
+            redactions: self.config.redactions.clone(),
+            log: self.operation_log.clone(),
+        });
+        let project = project_root(self.config);
+        let scoped_provider = workspace.as_ref().map(|workspace| {
+            crate::infobase::docker_file::DockerFileInfobaseProvider {
+                executor,
+                workspace,
+                operations: scoped_operations,
+                project_root: &project,
+                redactions: self.config.redactions.clone(),
+            }
+        });
+        let provider: &dyn InfobaseProvider = match &scoped_provider {
+            Some(provider) => provider,
+            None => &*self.provider,
+        };
+        let mut result = PrepareStep::new(provider, &operations)
             .execute(store, &request, cancellation)
             .await;
+        if workspace.is_some() {
+            let ExecutorContext::Docker(docker) = self.executor else {
+                unreachable!()
+            };
+            if let Err(error) =
+                crate::executor::docker_prepare::DockerPrepareWorkspace::reconcile_logged(
+                    docker,
+                    store,
+                    Some(log.clone()),
+                )
+                .await
+            {
+                let message = match &result {
+                    Ok(_) => error.to_string(),
+                    Err(primary) => format!("{primary}; workspace cleanup: {error}"),
+                };
+                let _ = store.mark_cleanup_pending(
+                    "prepare.workspace",
+                    &self.config.redactions.redact(&message),
+                );
+                result = Err(PrepareError::Configuration {
+                    operation: "prepare workspace cleanup",
+                    message,
+                });
+            }
+        }
         if server_mutation {
             if result.is_err()
                 && let Err(error) = self.provider.reconcile_external_state(store).await
@@ -1153,7 +1250,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         if let Some(log) = self.active_stage_log() {
             let _ = log.message("ОПЕРАЦИЯ", "Очистка начата").await;
         }
-        if let Err(error) = self.provider.reconcile_external_state(store).await {
+        if let Err(error) = self.reconcile_cleanup_external_state(store).await {
             return infra(&self.config.redactions, "cleanup.external-state", error);
         }
         let outcome = if self.config.cleanup.enabled {
