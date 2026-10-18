@@ -149,7 +149,7 @@ fn repository_example_is_valid_schema_v2() {
 
 #[test]
 fn gitlab_context_maps_pipeline_url_and_optional_actor() {
-    let values = BTreeMap::from([
+    let mut values = BTreeMap::from([
         ("CI_SERVER_URL", "https://gitlab.kpkrs.ru"),
         ("CI_PROJECT_NAMESPACE", "otus"),
         ("CI_PROJECT_NAME", "v8_ci_gitlab"),
@@ -170,6 +170,14 @@ fn gitlab_context_maps_pipeline_url_and_optional_actor() {
     ]);
     let context = CiContext::from_gitlab(|name| values.get(name).map(|value| (*value).to_owned()))
         .expect("GitLab context");
+    values.insert("CI_JOB_NAME", "report_publish");
+    let continuation =
+        CiContext::from_gitlab(|name| values.get(name).map(|value| (*value).to_owned()))
+            .expect("continuation context");
+    assert_eq!(
+        context, continuation,
+        "job changes must preserve pipeline identity"
+    );
     assert_eq!(context.provider, CiProvider::Gitlab);
     assert_eq!(
         context.project.as_str(),
