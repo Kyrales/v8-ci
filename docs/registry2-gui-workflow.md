@@ -53,18 +53,33 @@ docker --context desktop-linux tag myproject-ci:0.1.0 registry2.kpkrs.ru/myproje
 
 ## Текущий v8_ci_gitlab
 
-Собранный GUI базовый образ v8_ci_gitlab-ci:0.1.16 можно передать имеющимся helper.
-Он экспортирует локальный base, переносит его на dockerhost, собирает окончательный
-CI image с актуальным v8-ci musl, проверяет, публикует и активирует тег после drain:
+Для GUI используйте базовый образ `registry2.kpkrs.ru/v8_ci_gitlab-base:0.1.16`,
+переменную `V8_CI_BASE_IMAGE` и выключенное «Использовать после успеха».
+Рабочая переменная `V8_CI_IMAGE` продолжает указывать на окончательный `-ci` image.
+Базовый образ не должен заменять его через GUI build/push.
+
+После успешной сборки нажмите «Отправить в registry». Затем выполните helper:
+он получает свежий base из registry на dockerhost, собирает окончательный CI image
+с актуальным v8-ci musl, проверяет, публикует и активирует тег после drain:
 
 ```powershell
 cd C:\Projects\v8_ci_gitlab
 .\tools\ci\update-gitlab-ci-image.ps1 `
-  -BaseImage v8_ci_gitlab-ci:0.1.16 `
-  -TransferBaseImage `
+  -BaseImage registry2.kpkrs.ru/v8_ci_gitlab-base:0.1.16 `
   -ImageTag 0.1.16 `
   -Activate
 ```
 
 Перед вызовом tracked изменения проекта должны быть закоммичены. Helper привязан
 к этому проекту; использовать его для другого без адаптации нельзя.
+Получение base и сборка выполняются до переключения рабочего тега; при ошибке
+этого этапа прежний CI image остаётся активным. Перезапуск runner/registry не нужен.
+Кнопка «Получить / обновить из registry» работает в выбранном GUI Docker context;
+при `desktop-linux` она обновляет образ на ПК, а не на dockerhost.
+
+Если Docker Hub отказал на получении builder image (`auth.docker.io`), сохраните
+полную ошибку из журнала и проверьте получение указанного в ней образа в том же
+context. Успешный pull — проверка связи, после него требуется повторная сборка.
+При неизвестном результате проверьте Docker и реестр операций. Закрытие GUI
+с подтверждением сохраняет запись операции; само по себе оно не отменяет сборку
+на стороне Docker.
