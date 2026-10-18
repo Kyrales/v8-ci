@@ -41,6 +41,7 @@ public sealed class PolicyWorkspace
         JsonSerializer.Deserialize<PolicySettings>(preferences.Draft) ?? throw new InvalidOperationException("Некорректные настройки политики.");
     public string? Diagnostic { get; private set; }
     public void RequestReview() { reviewedHash = null; }
+    public string PrepareLocalAllureLockRoot() => environment.PrepareLocalAllureLockRoot();
     public PolicyDraft? Preview { get; private set; }
     public bool IsTrusted => Preview is { } draft && trust.IsTrusted(documents.Project.Id, draft.ContentHash, draft.Path) &&
         !documents.IsDirty && PreviewMatchesDisk(draft);
