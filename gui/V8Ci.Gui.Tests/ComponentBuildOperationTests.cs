@@ -141,6 +141,7 @@ public sealed class ComponentBuildOperationTests
     [Theory]
     [InlineData("success")]
     [InlineData("layout")]
+    [InlineData("build-failure")]
     [InlineData("promotion-inspect")]
     [InlineData("external-target")]
     [InlineData("digest-present")]
@@ -182,7 +183,14 @@ public sealed class ComponentBuildOperationTests
                 registry.Detach(result.OperationId!.Value);
                 await BuildContext.ClearPreparedAsync(operation.WorkspaceDirectory!, registry.GetLockedPaths(), CancellationToken.None);
             }
-            else { Assert.Empty(registry.Active); Assert.False(Directory.Exists(operation.WorkspaceDirectory)); }
+            else { Assert.False(result.Uncertain, operation.Error); Assert.Empty(registry.Active); Assert.False(Directory.Exists(operation.WorkspaceDirectory)); }
+            if (scenario == "build-failure")
+            {
+                Assert.False(result.Uncertain); Assert.Equal(OperationState.Failed, Assert.Single(registry.Records).State);
+                Assert.Null(Assert.Single(registry.Records).ProcessId);
+                Assert.DoesNotContain(images, image => image!["reference"]!.GetValue<string>().StartsWith("v8-ci-component-", StringComparison.Ordinal));
+                Assert.Contains("кодом 1", operation.Error);
+            }
             var invocations = (await File.ReadAllLinesAsync(calls)).Select(line => JsonNode.Parse(line)!["args"]!.AsArray().Select(value => value!.GetValue<string>()).ToArray()).ToArray();
             Assert.DoesNotContain(invocations, args => args.Contains("push") || args.Contains("prune") || args.Contains("pwsh") || args.Contains("bash.exe"));
             Assert.All(invocations.Where(args => args[0] == "--context"), args => Assert.Equal("fixture-context", args[1]));

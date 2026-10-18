@@ -669,11 +669,18 @@ public sealed class DockerRecipeTests
     }
     [Theory]
     [InlineData(1, false, false, false, false)]
+    [InlineData(1, false, false, false, false, "ERROR: failed to solve: Canceled: context canceled")]
+    [InlineData(1, false, false, false, false, "ERROR: failed to solve: DeadlineExceeded: context deadline exceeded")]
+    [InlineData(1, false, false, false, false, "ERROR: failed to build: failed to solve: rust:1.98: failed to fetch oauth token: auth.docker.io", true)]
+    [InlineData(1, false, false, false, false, "ERROR: failed to solve: process exited with code 1", true)]
+    [InlineData(1, false, false, false, false, "ERROR: failed to solve: process exited with code 1", false, 3)]
+    [InlineData(1, false, false, false, false, "ERROR: failed to solve: rpc error: code = Unavailable desc = error reading from server: EOF")]
+    [InlineData(1, false, false, false, false, "ERROR: rpc error: code = Unavailable desc = error reading from server: EOF")]
     [InlineData(0, true, false, false, false)]
     [InlineData(0, false, true, false, false)]
     [InlineData(0, false, false, true, false)]
     [InlineData(0, false, false, false, true)]
-    public async Task FailedBuildKeepsPreviousImageAndSuccessRequiresIid(int exit, bool missing, bool mismatch, bool success, bool moved)
+    public async Task FailedBuildKeepsPreviousImageAndSuccessRequiresIid(int exit, bool missing, bool mismatch, bool success, bool moved, string? buildError = null, bool terminalFailure = false, int imageListExit = 0)
     {
         var root = Path.Combine(Path.GetTempPath(), "v8-ci-image-build-" + Guid.NewGuid()); Directory.CreateDirectory(root);
         try
@@ -685,7 +692,7 @@ public sealed class DockerRecipeTests
             var id = "sha256:" + new string('a', 64); var reference = "registry.example/project-ci:next";
             var state = Path.Combine(root, "state.json"); var calls = Path.Combine(root, "calls.jsonl");
             await File.WriteAllTextAsync(state, JsonSerializer.Serialize(new { context = "desktop-linux", endpoint = "npipe:////./pipe/dockerDesktopLinuxEngine",
-                imageId = id, buildExit = exit, buildMissingIid = missing, buildIid = mismatch ? "sha256:" + new string('b', 64) : id,
+                imageId = id, buildExit = exit, buildError, imageListExit, buildMissingIid = missing, buildIid = mismatch ? "sha256:" + new string('b', 64) : id,
                 moveTagOnImmutableProbe = moved ? "sha256:" + new string('c', 64) : null,
                 images = new[] { new { reference, id, size = 123L }, new { reference = "replacement:tag", id = "sha256:" + new string('c', 64), size = 456L } } }));
             var executable = Path.Combine(AppContext.BaseDirectory, "TestProcess", "V8Ci.Gui.TestProcess.exe");
@@ -693,11 +700,20 @@ public sealed class DockerRecipeTests
                 new Dictionary<string, string> { ["IB_PASSWORD"] = "build-private-canary", ["PUSH_IMAGE"] = "true" }, [env], ["build-private-canary"]);
             using var registry = new OperationRegistry(Path.Combine(root, "operations"));
             using var operation = new DockerOperation(executable, registry, new Dictionary<string, string> { ["V8CI_TEST_DOCKER_STATE"] = state, ["V8CI_TEST_DOCKER_CALLS"] = calls });
+            var output = new List<CliOutput>(); operation.Output += output.Add;
             var result = await operation.BuildAsync(owner, "desktop-linux", new DockerBuildRequest(reference, context, dockerfile, true, true), CancellationToken.None);
             Assert.Equal(success, result.Succeeded);
             Assert.Equal("CI_IMAGE=previous:tag\n", await File.ReadAllTextAsync(env));
             var record = Assert.Single(registry.Records);
-            Assert.Equal(success ? OperationState.Succeeded : OperationState.Unknown, record.State);
+            Assert.Equal(success ? OperationState.Succeeded : terminalFailure ? OperationState.Failed : OperationState.Unknown, record.State);
+            Assert.Equal(!success && !terminalFailure, result.Uncertain);
+            if (terminalFailure)
+            {
+                Assert.Equal(exit, result.ExitCode); Assert.Empty(registry.Active);
+                Assert.Contains(output, line => line.Stream == CliOutputStream.StandardError && line.Text == buildError);
+                Assert.True(registry.CanUseProject(owner.Project));
+                await File.WriteAllTextAsync(env, "released\n");
+            }
             Assert.Equal(success ? id : null, record.DockerImageId);
             var observed = (await File.ReadAllLinesAsync(calls)).Select(line => JsonDocument.Parse(line)).ToArray();
             try

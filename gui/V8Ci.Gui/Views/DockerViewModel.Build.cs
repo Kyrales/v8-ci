@@ -186,7 +186,7 @@ public sealed partial class DockerViewModel
             DockerOperationResult result;
             try { result = await operation.BuildAsync(owner, build.Context, new(targetReference, prepared, Path.Combine(prepared, "Dockerfile"), build.NoCache, build.PullBase,adapter?.Launch,onec?.BuildArguments), checking.Token); }
             finally { adapter?.Dispose(); }
-            if (!result.Succeeded || result.Image is null) { Status = result.Uncertain ? "Статус сборки неизвестен · проверьте Docker" : "Сборка отменена"; return false; }
+            if (!result.Succeeded || result.Image is null) { Status = result.Uncertain ? "Статус сборки неизвестен · проверьте Docker" : result.ExitCode is { } code && code != 0 ? "Сборка не выполнена · код выхода " + code : "Сборка отменена"; return false; }
             selectedImage = result.Image; reference = result.Image.Reference; ImageReady = true; Status = "Образ собран"; Changed(nameof(SelectedImage)); Changed(nameof(Reference));
             if (build.ApplyAfterBuild)
             {

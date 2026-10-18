@@ -120,6 +120,43 @@ public sealed class DockerComponentLifecycleTests
         finally { Directory.Delete(root, true); }
     }
 
+    [Fact]
+    public async Task ObservedStageExitClearsPidWithoutReleasingReservationAndRejectsLiveOrPreviousChild()
+    {
+        var root = Directory.CreateTempSubdirectory("v8-ci-component-observed-exit-").FullName;
+        var children = new List<CliInvocation>();
+        try
+        {
+            using var registry = new OperationRegistry(Path.Combine(root, "operations"));
+            var workspace = ComponentImageRecipe.CreateWorkspace(root);
+            var owner = new OperationSnapshot(Guid.NewGuid(), ProjectCatalog.Resolve(root), OperationKind.DockerBuild, Fixture, [], root, new Dictionary<string, string>(), [], [],
+                resourceKeys: [Key("fixture-ci:target"), Key("fixture-ci:candidate")], dockerEndpoint: Endpoint, dockerContext: "fixture-context");
+            registry.Reserve(owner);
+            registry.RecordComponentCheckpoint(owner.Id, new(workspace, "fixture-ci:candidate", "fixture-ci:target", null, null, ComponentBuildPhase.Preparing, []));
+            var stage = new OperationSnapshot(owner.Id, owner.Project, OperationKind.SeedPreparation, Fixture, ["plan"], root,
+                new Dictionary<string, string> { ["V8CI_TEST_PLAN_WAIT"] = Path.Combine(root, "started") }, [], []);
+            for (var index = 0; index < 2; index++)
+            {
+                var child = await new CliClient().StartAsync(stage, CancellationToken.None); children.Add(child);
+                registry.AttachComponentProcess(owner.Id, stage, child.Identity);
+                Assert.Throws<IOException>(() => registry.ObserveComponentProcessExit(owner.Id, child));
+                if (index == 1) Assert.Throws<IOException>(() => registry.ObserveComponentProcessExit(owner.Id, children[0]));
+                await child.SendCancelAsync(); await child.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+                registry.ObserveComponentProcessExit(owner.Id, child);
+                Assert.Null(Assert.Single(registry.Active).ProcessId);
+                Assert.False(registry.CanUseProject(owner.Project));
+            }
+            registry.FinishComponentOperation(owner.Id, 1, false); Assert.Empty(registry.Active);
+            await BuildContext.ClearPreparedAsync(workspace, registry.GetLockedPaths(), CancellationToken.None);
+        }
+        finally
+        {
+            foreach (var child in children.Where(child => !child.Completion.IsCompleted))
+            { await child.SendCancelAsync(); await child.Completion.WaitAsync(TimeSpan.FromSeconds(10)); }
+            Directory.Delete(root, true);
+        }
+    }
+
     private const string Endpoint = "npipe:////./pipe/fixture";
     private static string Fixture => Path.Combine(AppContext.BaseDirectory, "TestProcess", "V8Ci.Gui.TestProcess.exe");
     private static string Id(char value) => "sha256:" + new string(value, 64);

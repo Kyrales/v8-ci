@@ -57,6 +57,18 @@ public sealed partial class OperationRegistry
             State = identity.CreationTime is null ? OperationState.Unknown : OperationState.Running };
     });
 
+    public void ObserveComponentProcessExit(Guid id, CliInvocation invocation) => Update(id, record =>
+    {
+        var identity = invocation.Identity;
+        if (record.ComponentBuild is null || !IsBlocking(record) || !invocation.Completion.IsCompletedSuccessfully ||
+            record.ProcessId != identity.ProcessId || record.ProcessCreationTime != identity.CreationTime ||
+            record.ExecutableIdentity != identity.ExecutableHash ||
+            !record.Executable.Equals(Path.GetFullPath(identity.Executable), StringComparison.OrdinalIgnoreCase))
+            throw new IOException("Завершение процесса этапа сборки не подтверждено владельцем.");
+        // Completion observes the process handle; a later PID lookup can belong to a different process.
+        return record with { ProcessId = null, ProcessCreationTime = null, ExecutableIdentity = null };
+    });
+
     public async Task AddComponentInputLeasesAsync(Guid id, IReadOnlyDictionary<string, string?> hashes, CancellationToken ct)
     {
         var frozen = hashes.ToDictionary(pair => DocumentPaths.Canonical(pair.Key), pair => pair.Value, StringComparer.OrdinalIgnoreCase);
