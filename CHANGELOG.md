@@ -11,11 +11,15 @@
   context сохранён.
 - Добавлена конфигурационная модель GitLab release provider и маршрутизация
   публикации CF/checksum в GitLab Generic Package Registry и Release API.
-- Подготовлена независимая копия EDT-проекта `v8_ci_gitlab` с default branch
+- Для загрузки пакетов через `CI_JOB_TOKEN` используется `JOB-TOKEN`;
+  повторная публикация проверяет commit существующего тега. Очистка snapshot
+  удаляет старые Release, теги и соответствующие Generic Package версии.
+- Подготовлена независимая копия EDT-проекта `v8_ci_gitlab` с локальной веткой
   `develop`, feature/develop/tag pipeline routes, Linux policy и operator docs.
 - Добавлены Compose-схемы Registry, GitLab Runner и отдельного Allure Docker
   Service на `dockerhost`, а также скрипт сборки/публикации CI image с digest и
   rollback metadata.
+- Развёртывание на `dockerhost` и реальные GitLab pipelines ещё не проверены.
 - Локальная release-сборка подтверждена стандартным `build-release.ps1`:
   Windows EXE, Linux GNU/musl binaries, SHA-256 files и архив
   `build/release/v8_ci_v0_1_16.zip`.
