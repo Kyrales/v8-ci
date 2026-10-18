@@ -22,7 +22,7 @@ pub struct GitLabPublisher {
 
 impl GitLabPublisher {
     pub fn new(
-        api_url: Url,
+        mut api_url: Url,
         project: String,
         token: String,
         registry_token: String,
@@ -39,6 +39,10 @@ impl GitLabPublisher {
             return Err(IntegrationError::InvalidResponse(
                 "invalid GitLab project identity",
             ));
+        }
+        // CI_API_V4_URL has no trailing slash; preserve its last path segment on join.
+        if !api_url.path().ends_with('/') {
+            api_url.set_path(&format!("{}/", api_url.path()));
         }
         Ok(Self {
             client: BoundedHttpClient::new(api_url, connect_timeout)?,
