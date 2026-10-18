@@ -78,11 +78,11 @@ public sealed partial class OperationRegistry : IDisposable
             var pipeline = snapshot.Kind switch {
                 OperationKind.Run => ReadinessService.Argument(snapshot.Arguments, "run") ?? "", OperationKind.Continue => "Продолжение",
                 OperationKind.Validate => "Проверка", OperationKind.Plan => "План", OperationKind.Cleanup => "Очистка ресурсов",
-                OperationKind.DockerPush => "Отправка образа", OperationKind.Clean => "Очистка истории", OperationKind.DockerPull => "Обновление образа", OperationKind.DockerBuild => "Сборка образа", OperationKind.SeedPreparation => "Выгрузка базы для образа", _ => "" };
+                OperationKind.DockerUpdate => "Обновление сервера", OperationKind.DockerPush => "Отправка образа", OperationKind.Clean => "Очистка истории", OperationKind.DockerPull => "Обновление образа", OperationKind.DockerBuild => "Сборка образа", OperationKind.SeedPreparation => "Выгрузка базы для образа", _ => "" };
             foreach (var secret in snapshot.SensitiveValues.Where(secret => secret.Length != 0)) pipeline = pipeline.Replace(secret, "[скрыто]", StringComparison.Ordinal);
             var record = new OperationRecord(snapshot.Id, project, snapshot.Kind, Path.GetFullPath(snapshot.Executable), [], project.RepositoryPath,
                 paths, null, null, null, null, null, ReadinessService.Argument(snapshot.Arguments, "--docker-context") ??
-                    (snapshot.Kind is OperationKind.DockerPull or OperationKind.DockerBuild or OperationKind.DockerPush ? snapshot.DockerContext ?? ReadinessService.Argument(snapshot.Arguments, "--context") : null),
+                    (snapshot.Kind is OperationKind.DockerPull or OperationKind.DockerBuild or OperationKind.DockerPush or OperationKind.DockerUpdate ? snapshot.DockerContext ?? ReadinessService.Argument(snapshot.Arguments, "--context") : null),
                 snapshot.DockerEndpoint ?? ReadinessService.Argument(snapshot.Arguments, "--expected-docker-endpoint"), OperationState.Starting, DateTimeOffset.UtcNow)
                 { GitBranchName = snapshot.GitBranchName, ResourceKeys = keys, Pipeline = pipeline.Length > 256 ? pipeline[..256] : pipeline,
                     ConfigurationPath = ReadinessService.Argument(snapshot.Arguments, "--config") is { } config ? DocumentPaths.Canonical(config) : null };
@@ -125,7 +125,7 @@ public sealed partial class OperationRegistry : IDisposable
             image.Reference.Length is 0 or > 1024 || image.Reference.Any(char.IsControl)) throw new IOException("Недопустимая идентичность образа.");
         if (ReadSensitiveValues(id).Any(secret => secret.Length != 0 && image.Reference.Contains(secret, StringComparison.Ordinal)))
             throw new IOException("Имя образа содержит закрытое значение.");
-        Update(id, record => record.Kind is OperationKind.DockerPull or OperationKind.DockerBuild or OperationKind.DockerPush &&
+        Update(id, record => record.Kind is OperationKind.DockerPull or OperationKind.DockerBuild or OperationKind.DockerPush or OperationKind.DockerUpdate &&
             record.DockerContext == image.Context && record.DockerEndpoint == image.Endpoint &&
             record.ResourceKeys.Contains(V8Ci.Gui.Docker.DockerResourceIdentity.Key(image.Endpoint, image.Reference))
             ? record with { DockerImageId = image.Id, DockerImageReference = image.Reference } : throw new IOException("Образ принадлежит другой операции Docker."));
@@ -139,7 +139,7 @@ public sealed partial class OperationRegistry : IDisposable
     public void Release(Guid id, int? exitCode = null)
     {
         Update(id, record => record with { State = exitCode == 0 ? OperationState.Succeeded :
-            record.Kind is OperationKind.DockerBuild or OperationKind.DockerPull or OperationKind.DockerPush ? OperationState.Unknown : OperationState.Failed, ExitCode = exitCode });
+            record.Kind is OperationKind.DockerBuild or OperationKind.DockerPull or OperationKind.DockerPush or OperationKind.DockerUpdate ? OperationState.Unknown : OperationState.Failed, ExitCode = exitCode });
     }
     internal void FinishFailedDockerBuild(Guid id, CliInvocation invocation) => Update(id, record =>
         record.Kind == OperationKind.DockerBuild && record.ComponentBuild is null && invocation.Completion.IsCompletedSuccessfully && invocation.Completion.Result != 0 &&
@@ -148,6 +148,25 @@ public sealed partial class OperationRegistry : IDisposable
         record.Executable.Equals(Path.GetFullPath(invocation.Identity.Executable), StringComparison.OrdinalIgnoreCase)
             ? record with { State = OperationState.Failed, ExitCode = invocation.Completion.Result }
             : throw new IOException("Не подтверждено завершение неудачной сборки Docker."));
+
+    internal void FinishServerImageUpdate(Guid id, CliInvocation invocation, bool uncertain) => Update(id, record =>
+    {
+        var identity = invocation.Identity;
+        if (record.Kind != OperationKind.DockerUpdate || !IsBlocking(record) || !invocation.Completion.IsCompletedSuccessfully ||
+            record.ProcessId != identity.ProcessId || record.ProcessCreationTime != identity.CreationTime ||
+            record.ExecutableIdentity != identity.ExecutableHash ||
+            !record.Executable.Equals(Path.GetFullPath(identity.Executable), StringComparison.OrdinalIgnoreCase))
+            throw new IOException("Завершение обновления сервера не подтверждено владельцем.");
+        // Completion observes the original process handle, avoiding later PID reuse.
+        var exit = invocation.Completion.Result;
+        return record with { ProcessId = null, ProcessCreationTime = null, ExecutableIdentity = null, ExitCode = exit,
+            State = uncertain || invocation.DockerOutcomeUncertain ? OperationState.Unknown : exit == 0 ? OperationState.Succeeded : OperationState.Failed };
+    });
+
+    internal void FinishUnstartedServerImageUpdate(Guid id) => Update(id, record =>
+        record.Kind == OperationKind.DockerUpdate && record.ProcessId is null
+            ? record with { State = OperationState.Failed }
+            : throw new IOException("Операция обновления сервера уже запущена."));
 
     internal void ReleaseTemporaryInputLeases(Guid id,IReadOnlyList<string> paths)
     {

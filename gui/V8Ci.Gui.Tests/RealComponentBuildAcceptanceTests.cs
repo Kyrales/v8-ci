@@ -16,6 +16,29 @@ namespace V8Ci.Gui.Tests;
 public sealed class RealComponentBuildAcceptanceTests
 {
     [Fact]
+    public async Task PublishAndUpdateConfiguredServerThroughGui()
+    {
+        if (Environment.GetEnvironmentVariable("V8CI_GUI_SERVER_UPDATE") != "1") return;
+        var project = Environment.GetEnvironmentVariable("V8CI_GUI_SERVER_PROJECT")!;
+        var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(project), CancellationToken.None);
+        var environment = await EnvironmentWorkspace.LoadAsync(documents, null, CancellationToken.None);
+        var settings = await ImageSettings.LoadAsync(documents, CancellationToken.None);
+        using var registry = new OperationRegistry(Path.Combine(Path.GetTempPath(), "v8-ci-real-server-" + Guid.NewGuid()));
+        using var model = new DockerViewModel(documents, environment, settings, registry, Environment.GetEnvironmentVariable("V8CI_GUI_DOCKER_ACCEPTANCE"));
+        using var log = new StreamWriter(Environment.GetEnvironmentVariable("V8CI_GUI_SERVER_LOG")!) { AutoFlush = true };
+        model.Log.CollectionChanged += (_, args) => { if (args.NewItems is not null) foreach (var line in args.NewItems.OfType<RunLogLine>()) log.WriteLine(line.Text); };
+        model.ConfirmPostPush = _ => Task.FromResult(true);
+        model.ResolveBeforeOperation = _ => Task.FromResult(true);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(15));
+        Assert.True(model.PostPushEnabled);
+        Assert.True(await model.PushAsync(timeout.Token), model.Status + "\n" + model.Error);
+        Assert.Equal("Образ отправлен в registry · сервер обновлён", model.Status);
+        Assert.Empty(registry.Active);
+        Assert.Equal(2, registry.Records.Count);
+        Assert.Contains(model.Log, line => line.Text.StartsWith("server_update_verified="));
+    }
+
+    [Fact]
     public async Task PushExistingBaseThroughGui()
     {
         if (Environment.GetEnvironmentVariable("V8CI_GUI_COMPONENT_PUSH") != "1") return;
