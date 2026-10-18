@@ -146,7 +146,9 @@ public sealed partial class PolicyBuilder(string? policiesRoot = null)
                 }
         var allure = usedSteps.Contains("report.publish") ? root["report"]?["publish"]?["allure"] as JsonObject : null;
         Fields(allure, "report.publish.allure", "service_url", "project_id"); Lock(allure?["locks"] as JsonObject, "report.publish.allure.locks");
-        if (usedSteps.Contains("release.publish")) Fields(root["release"]?["publish"]?["gitflic"] as JsonObject, "release.publish.gitflic", "api_url", "project", "token", "registry_token");
+        if (usedSteps.Contains("release.publish"))
+            foreach (var provider in new[] { "gitflic", "gitlab" })
+                Fields(root["release"]?["publish"]?[provider] as JsonObject, "release.publish." + provider, "api_url", "project", "token", "registry_token");
         if (usedSteps.Contains("notify.send")) Fields(root["notify"]?["send"]?["telegram"] as JsonObject, "notify.send.telegram", "api_url", "chat_id", "token");
         if (exceptions is not null)
         {
