@@ -159,7 +159,7 @@ Allure запускается по [examples/allure/compose.yaml](../../../examp
 Схема повторяет `sppr-allure` на `192.168.1.145`: API `2.44.0`, UI `7.0.0`,
 healthchecks, `restart: unless-stopped` и история последних 25 отчётов.
 
-Для отдельного контура используется `COMPOSE_PROJECT_NAME=v8-ci-gitlab-allure`
+Для отдельного контура используется `COMPOSE_PROJECT_NAME=v8-ci-gitlab`
 и собственный volume проектов; storage `sppr` не переиспользуется.
 Предлагаемые настройки для `dockerman`: bind `192.168.1.59`, API `5050`,
 UI `5252`, публичный API URL `http://192.168.1.59:5050`.

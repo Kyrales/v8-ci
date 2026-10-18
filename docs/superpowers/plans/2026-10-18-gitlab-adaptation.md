@@ -132,7 +132,7 @@
 - Create: `deploy-v8-ci-dockerman.cmd` and `.ps1`, mirroring the existing 145 deploy helper with pinned dockerman SSH, musl binary, version/SHA checks, atomic replacement and rollback.
 
 - [ ] Run Rust formatter, unit/integration tests and GitLab context contract tests.
-- [ ] Run local EDT validation/build using the copied project configuration.
+- [x] Run local EDT validation/build using the copied project configuration. Local blank infobase uses an ignored v8project.local.yaml user override; build/local-edt-build-retry.log confirms all three source sets loaded.
 - [ ] Execute the protected GitLab test branch and tag pipeline; record exact pipeline IDs, SHA, jobs, Generic Package files, Release links, Allure project/report ID and cleanup result.
 - [ ] Set/verify GitLab default branch `develop`; run a feature branch and prove no
   Release/CF publication, then run `develop` and a tag and prove release files,
@@ -149,6 +149,6 @@
 - Local HTTP fixture now verifies package upload authentication, tag reconciliation by commit, Release asset links and deletion of old Release/tag/exact Generic Package ID. It does not substitute for a real GitLab pipeline.
 - Registry and Allure API/UI are healthy on dockerman; runner ID 1 is online. GitLab default branch is develop, version tags are protected, release token is project-scoped and protected. CI image a90532d946fe22e5ed8514361d54a570e2899d23fc3f95c3dfed4e94421dc4fb is activated; rollback to ebcb92834a49c818699c879cdd769f5f80f9edd830a059292ac69ac63de6b123 and restoration were verified. Real pipeline acceptance is in progress.
 
-- Additional SOL/high review rounds found missing tag publication and activation/deploy races; corrected in project commits 2f5c148, 071b373, 15c1506 and v8-ci ca7f80c. Regression config/continuation/release suites: 139 passed. GitLab job-name handoff regression corrected with RED/GREEN evidence in 99a5fba. Runtime acceptance continues on pipeline 12.
+- Additional SOL/high review rounds found missing tag publication and activation/deploy races; corrected in project commits 2f5c148, 071b373, 15c1506 and v8-ci ca7f80c. Regression config/continuation/release suites: 139 passed. GitLab job-name handoff regression corrected with RED/GREEN evidence in 99a5fba. Runtime acceptance continues after pipeline 13.
 
 - 2026-10-18: full Rust suite 548 passed, 4 ignored (32 suites); pre-existing Windows Ctrl-Break integration case excluded after two failures. Subsequent GitLab URL regression and complete publisher suite: 54 passed. Pipeline 13: prepare, YAxUnit 99/99, VA 2/2 + 2/2, Allure published; Release 404 traced to CI_API_V4_URL path join and fixed in 8323038. Cleanup retry job 84 released resources. Unique image tags added in project 28c2019 after live retag invalidated the old RepoDigest.
