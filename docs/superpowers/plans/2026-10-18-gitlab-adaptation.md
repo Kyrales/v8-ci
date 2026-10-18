@@ -165,3 +165,10 @@ Continuation jobs use GIT_STRATEGY=empty rather than preserving the shared shell
 
 All tasks above completed. Final pipeline18 jobs106–111 success on final binary189028... and image66a3...; CF/checksum downloaded and verified, Allure report5 retained, cleanup resources released with zero sweep failures. Project origin/develop equals37a6e41 (docs-only successor of tested fd5a78f). Feature16 and tag17 successful; test branch removed as requested. Two SOL high rounds completed with fixes and follow-up review closure. Final release archive includes updated0.1.16 changelog and all four verified binaries. Evidence: docs/gitlab-acceptance-2026-10-18.md. Known Windows Ctrl-Break case excluded; optional Telegram disabled because credentials were not supplied.
 
+
+### Task 6: Separate shared infrastructure (approved 2026-10-18)
+
+- [ ] Split canonical shared Compose/Dockerfile into tools/docker in v8-ci; keep project Compose Allure-only and document existing compatible mounts.
+- [ ] Update standalone deployment runner name and docs; validate both Compose files and PowerShell syntax.
+- [ ] Commit prepared configuration; pause/drain runner, back up deployment, migrate only runner/registry to stack v8-ci and restore prior pause state.
+- [ ] Verify stack membership, exact registry digest, Allure history, deploy helper and a real develop CI pipeline; record evidence and commit completed checklist.

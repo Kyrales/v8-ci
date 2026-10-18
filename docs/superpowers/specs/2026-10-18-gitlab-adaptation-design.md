@@ -239,3 +239,23 @@ Continuation jobs use GIT_STRATEGY=empty rather than preserving the shared shell
 
 Release publication config selects exactly one provider per project (GitFlic or GitLab). Defining both is rejected before resolving either provider's credentials, preventing cross-provider endpoint/token use. Verified by config regression test in e42df6d.
 
+
+## Дополнение: общая инфраструктура v8-ci (согласовано 2026-10-18)
+
+Runner и Registry выделяются в отдельный Compose stack `v8-ci`; stack
+`v8-ci-gitlab` содержит только Allure API/UI проекта. Каноническая схема общей
+инфраструктуры хранится в v8-ci/tools/docker, проектная схема Allure — в
+v8_ci_gitlab/tools/ci/docker-compose.gitlab.yml. Существующие bind-каталоги
+/srv/v8-ci-gitlab/{runner,registry,work,state,exports,locks,tools} сохраняются
+как совместимые пути; имя каталога не задаёт владельца Compose stack.
+Registry endpoint 127.0.0.1:5051, image digests, runner registration ID1 и
+runner_instance_id не меняются. Новые контейнеры v8-ci-runner-1 и
+v8-ci-registry-1; deploy helper проверяет новое имя runner. Allure контейнеры,
+порты, история и каталоги остаются прежними. Доступ runner к другим проектам
+задаётся отдельно в GitLab: существующая project registration не расширяется
+автоматически. В дальнейшем один контейнер runner может обслуживать другие
+разрешённые регистрации, а общий registry — другие image repositories.
+Миграция выполняется без активных pipeline, с паузой runner и backup Compose.
+Откат: остановить новые runner/registry без удаления данных, вернуть сохранённый
+объединённый compose и запустить прежние runner/registry. После миграции нужны
+проверки двух составов stack, registry digest, Allure history и реальный CI.
