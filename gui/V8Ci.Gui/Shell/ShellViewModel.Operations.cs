@@ -37,7 +37,7 @@ public sealed partial class ShellViewModel
             var elapsed = DateTimeOffset.UtcNow - record.CreatedAt;
             var duration = $"{Math.Max(0, (long)elapsed.TotalHours):00}:{Math.Max(0, elapsed.Minutes):00}:{Math.Max(0, elapsed.Seconds):00}";
             var card = ActiveBuilds.FirstOrDefault(card => card.OperationId == record.Id);
-            if (card is null) { card = new(record.Project, record.Id, record.Pipeline, state, stage, duration, record.Kind is OperationKind.DockerBuild or OperationKind.DockerPull or OperationKind.DockerPush ? "Docker" : "CI", record.RunId); ActiveBuilds.Add(card); managedCards.Add(record.Id); }
+            if (card is null) { card = new(record.Project, record.Id, record.Pipeline, state, stage, duration, record.Kind is OperationKind.DockerBuild or OperationKind.DockerPull or OperationKind.DockerPush or OperationKind.DockerUpdate ? "Docker" : "CI", record.RunId); ActiveBuilds.Add(card); managedCards.Add(record.Id); }
             else card.Update(state, stage, duration, record.RunId);
             if ((Run?.ActiveOperationId == record.Id || dockerModels.GetValueOrDefault(record.Project.Id)?.ActiveOperationId == record.Id) && SelectedProject?.Id == record.Project.Id && SelectedOperationId is null)
             { SelectedOperationId = record.Id; Changed(nameof(RunDisplay)); }

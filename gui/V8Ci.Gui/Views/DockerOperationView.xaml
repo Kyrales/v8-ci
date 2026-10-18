@@ -5,6 +5,7 @@
   <TextBlock Style="{StaticResource OptionalText}" Text="{Binding RunTargetSummary}" TextWrapping="Wrap" Margin="0,0,0,4"/>
   <TextBlock Style="{StaticResource OptionalText}" Text="{Binding ApplicationImpact}" TextWrapping="Wrap" Foreground="{DynamicResource AccentBrush}" Margin="0,0,0,4"/>
   <TextBlock Text="{Binding Reference}" TextWrapping="Wrap" FontWeight="SemiBold" Margin="0,0,0,8"/>
+  <TextBlock Text="{Binding PostPushSummary}" Style="{StaticResource OptionalText}" TextWrapping="Wrap" Margin="0,0,0,8"/>
   <WrapPanel><Button Content="Собрать / пересобрать" Click="Build" IsEnabled="{Binding CanBuild}" Margin="0,0,8,8"/><Button Content="Получить / обновить из registry" Click="Pull" IsEnabled="{Binding CanPull}" Margin="0,0,8,8"/><Button Content="Отправить в registry" Click="Push" IsEnabled="{Binding CanPush}" Margin="0,0,8,8" ToolTip="Отправить полное имя образа с тегом в registry. Используется сохранённый docker login."/>
       <Button Content="Отменить операцию" Click="Cancel" IsEnabled="{Binding CanCancel}" Margin="0,0,0,8"/></WrapPanel>
   <TextBlock Text="{Binding Status}" Margin="0,6,0,0" TextWrapping="Wrap"/><TextBlock Style="{StaticResource OptionalText}" Text="{Binding Error}" Foreground="{DynamicResource ErrorBrush}" TextWrapping="Wrap" Margin="0,8,0,0"/>

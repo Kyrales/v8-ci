@@ -77,9 +77,9 @@ public sealed class CliInvocation
             DockerRuntime.IsInspectionArguments(snapshot.Arguments) ||
             snapshot.Arguments.Count >= 6 && snapshot.Arguments[0] == "--config" &&
             snapshot.Arguments[2] == "--policy" && snapshot.Arguments[4] == "plan");
-        dockerOperation = snapshot.Kind is OperationKind.DockerPull or OperationKind.DockerBuild or OperationKind.DockerPush;
+        dockerOperation = snapshot.Kind is OperationKind.DockerPull or OperationKind.DockerBuild or OperationKind.DockerPush or OperationKind.DockerUpdate;
         seedOperation = snapshot.Kind == OperationKind.SeedPreparation;
-        cancelProcessTree = seedOperation || snapshot.CancelProcessTree;
+        cancelProcessTree = seedOperation || snapshot.Kind == OperationKind.DockerUpdate || snapshot.CancelProcessTree;
         CanCancel = dockerOperation || seedOperation || snapshot.Kind is OperationKind.Validate or OperationKind.Run or OperationKind.Continue or OperationKind.Cleanup;
         redactions = snapshot.SensitiveValues.SelectMany(value => value.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
             .Distinct(StringComparer.Ordinal).OrderByDescending(value => value.Length).ToArray();

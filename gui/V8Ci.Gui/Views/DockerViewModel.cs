@@ -61,8 +61,8 @@ public sealed partial class DockerViewModel : INotifyPropertyChanged, IDisposabl
             .Select(entry=>parameters.ReadValue(entry.Name)).Where(secret=>!string.IsNullOrEmpty(secret)).Any(secret=>value.Contains(secret!,StringComparison.Ordinal)) ? "" : value;
     private bool Blocked => registry.Diagnostic is not null || registry.Active.Any(record => record.Id != ActiveOperationId &&
         (record.Project.Id == documents.Project.Id || record.LockedPaths.Intersect(documents.Documents.Select(file => file.Path), StringComparer.OrdinalIgnoreCase).Any()));
-    public bool IsBusy => busy || operation?.IsBusy == true;
-    public Guid? ActiveOperationId => componentOperation?.ActiveOperationId ?? operation?.ActiveOperationId;
+    public bool IsBusy => busy || operation?.IsBusy == true || serverUpdate?.IsBusy == true;
+    public Guid? ActiveOperationId => serverUpdate?.ActiveOperationId ?? componentOperation?.ActiveOperationId ?? operation?.ActiveOperationId;
     public Guid? DisplayOperationId { get; private set; }
     public bool InputsEditable => !IsBusy && !Blocked;
     public bool CanPull => InputsEditable && context.Length != 0 && Reference.Length != 0 && !IsSecretVariable(variable);
@@ -92,7 +92,7 @@ public sealed partial class DockerViewModel : INotifyPropertyChanged, IDisposabl
     }
     private void LoadSettings()
     {
-        buildEnvironment=null;
+        buildEnvironment=null; reviewedPostPush = null; PostPushChanged();
         DiscoverComponentContexts();
         ResetScriptReview();
         Build = new DockerBuildForm(settings, () => InputsEditable, SafeReference, BuildSettingsChanged); Changed(nameof(Build));
@@ -200,11 +200,13 @@ public sealed partial class DockerViewModel : INotifyPropertyChanged, IDisposabl
         if (!CanPush) return false;
         busy = true; checking = CancellationTokenSource.CreateLinkedTokenSource(ct); Error = null;
         Status = "Подготовка отправки"; StateChanged();
+        var published = false;
         try
         {
             if (!await ResolveBeforeOperation(checking.Token)) { Status = "Отправка отменена"; return false; }
             checking.Token.ThrowIfCancellationRequested();
             var owner = await OwnerAsync(); var targetContext = context; var targetReference = reference;
+            var postPush = await PreparePostPushAsync(targetReference, checking.Token);
             operation ??= new(owner.Executable, registry, probeEnvironment);
             operation.Changed -= StateChanged; operation.Changed += StateChanged;
             operation.Output -= Append; operation.Output += Append;
@@ -212,11 +214,13 @@ public sealed partial class DockerViewModel : INotifyPropertyChanged, IDisposabl
             var result = await operation.PushAsync(owner, targetContext, targetReference, checking.Token);
             Status = result.Succeeded ? "Образ отправлен в registry" : result.Uncertain ? "Отправка не подтверждена · проверьте журнал и registry" : "Образ не отправлен";
             if (!result.Succeeded) Error = "Проверьте локальный образ, доступ к registry и docker login. Подробности в журнале.";
+            published = result.Succeeded;
+            if (published && postPush is not null) return await UpdateServerAfterPushAsync(owner, postPush, checking.Token);
             return result.Succeeded;
         }
-        catch (OperationCanceledException) { Status = "Отправка отменена"; return false; }
+        catch (OperationCanceledException) { Status = published ? "Образ отправлен · обновление сервера отменено или не подтверждено" : "Отправка отменена"; return false; }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or ArgumentException or TimeoutException or KeyNotFoundException)
-        { Status = "Образ не отправлен"; Error = "Проверьте настройки Docker и доступ к registry."; return false; }
+        { Status = published ? "Образ отправлен · обновление сервера не выполнено" : "Образ не отправлен"; Error = "Проверьте настройки Docker и обновления сервера. Подробности в журнале."; Append(new(CliOutputStream.StandardError, SafeReference(error.Message))); return false; }
         finally { checking.Dispose(); checking = null; busy = false; StateChanged(); }
     }
     public async Task<bool> PullAsync(CancellationToken ct)
@@ -252,13 +256,13 @@ public sealed partial class DockerViewModel : INotifyPropertyChanged, IDisposabl
         finally { checking.Dispose(); checking = null; busy = false; StateChanged(); }
     }
     private void Append(CliOutput line) { if (Log.Count == 2000) Log.RemoveAt(0); Log.Add(new(DateTimeOffset.Now, line.Stream == CliOutputStream.StandardError ? "stderr" : "stdout", line.Text)); }
-    public async Task CancelAsync() { checking?.Cancel(); if (componentOperation is not null) await componentOperation.CancelAsync(); if (operation is not null) await operation.CancelAsync(); }
-    public async Task WaitForIdleAsync() { while (busy) await Task.Delay(25); if (componentOperation is not null) await componentOperation.WaitForIdleAsync(); if (operation is not null) await operation.WaitForIdleAsync(); }
+    public async Task CancelAsync() { checking?.Cancel(); if (serverUpdate is not null) await serverUpdate.CancelAsync(); if (componentOperation is not null) await componentOperation.CancelAsync(); if (operation is not null) await operation.CancelAsync(); }
+    public async Task WaitForIdleAsync() { while (busy) await Task.Delay(25); if (serverUpdate is not null) await serverUpdate.WaitForIdleAsync(); if (componentOperation is not null) await componentOperation.WaitForIdleAsync(); if (operation is not null) await operation.WaitForIdleAsync(); }
     private void StateChanged()
     { if (ActiveOperationId is { } id) DisplayOperationId = id;
       DiscoverComponentContexts(); RefreshTarget(); foreach (var name in new[] { nameof(DisplayOperationId), nameof(CanOpenPreparedContext), nameof(CanClearPreparedContext), nameof(CanBuild), nameof(CanGenerate), nameof(IsBusy), nameof(ActiveOperationId), nameof(InputsEditable), nameof(CanPull), nameof(CanPush), nameof(CanApply), nameof(CanCancel), nameof(Status), nameof(Error), nameof(ImageReady), nameof(EnvironmentApplied), nameof(CurrentReference) }) Changed(name); }
     private void ClearOperationLog() { DisplayOperationId = null; Log.Clear(); }
-    public void Dispose() { documents.Changed -= DocumentsChanged; registry.Changed -= StateChanged; if (componentOperation is not null) { componentOperation.Changed -= ComponentOperationChanged; componentOperation.Output -= Append; componentOperation.Dispose(); } if (operation is not null) { operation.Changed -= StateChanged; operation.Output -= Append; operation.Dispose(); } }
+    public void Dispose() { serverUpdate?.Dispose(); documents.Changed -= DocumentsChanged; registry.Changed -= StateChanged; if (componentOperation is not null) { componentOperation.Changed -= ComponentOperationChanged; componentOperation.Output -= Append; componentOperation.Dispose(); } if (operation is not null) { operation.Changed -= StateChanged; operation.Output -= Append; operation.Dispose(); } }
     public event PropertyChangedEventHandler? PropertyChanged;
     private void Changed([CallerMemberName] string? name = null) => PropertyChanged?.Invoke(this, new(name));
 }

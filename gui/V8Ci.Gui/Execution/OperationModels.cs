@@ -4,7 +4,7 @@ using V8Ci.Gui.Projects;
 
 namespace V8Ci.Gui.Execution;
 
-public enum OperationKind { Validate, Plan, Run, Continue, Cleanup, Clean, DockerPull, DockerBuild, SeedPreparation, DockerPush }
+public enum OperationKind { Validate, Plan, Run, Continue, Cleanup, Clean, DockerPull, DockerBuild, SeedPreparation, DockerPush, DockerUpdate }
 public enum OperationState { Prepared, Starting, Running, Cancelling, Succeeded, Failed, Unknown, Interrupted, Detached }
 public enum ComponentBuildPhase { Preparing, Building, Checking, Promoting, Promoted, RollingBack, Finished }
 public sealed record ComponentBuildCheckpoint(string WorkspaceDirectory, string CandidateReference, string TargetReference,

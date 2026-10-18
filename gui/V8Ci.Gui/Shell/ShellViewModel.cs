@@ -349,7 +349,7 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
 
     public Guid? SelectedOperationId { get; private set; }
     public bool IsDockerOperationSelected => Operations.Records.Any(record => record.Id == SelectedOperationId &&
-        record.Project.Id == SelectedProject?.Id && record.Kind is OperationKind.DockerBuild or OperationKind.DockerPull or OperationKind.DockerPush);
+        record.Project.Id == SelectedProject?.Id && record.Kind is OperationKind.DockerBuild or OperationKind.DockerPull or OperationKind.DockerPush or OperationKind.DockerUpdate);
     public bool IsRecoveredDockerSelected => IsDockerOperationSelected && DockerSettings?.DisplayOperationId != SelectedOperationId;
     public bool RecoveredDockerBlocksControls => IsRecoveredDockerSelected && Operations.Records.Any(record => record.Id == SelectedOperationId && record.State is not (OperationState.Succeeded or OperationState.Failed or OperationState.Detached));
     public string RecoveredDockerMessage
@@ -360,10 +360,11 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
             var record = Operations.Records.First(record => record.Id == SelectedOperationId);
             if (record.State is OperationState.Succeeded or OperationState.Failed)
             {
-                var status = record.State == OperationState.Failed ? "Сборка образа завершилась ошибкой" :
+                var status = record.Kind == OperationKind.DockerUpdate ? (record.State == OperationState.Failed ? "Обновление сервера завершилось ошибкой" : "Сервер обновлён") : record.State == OperationState.Failed ? "Сборка образа завершилась ошибкой" :
                     record.Kind == OperationKind.DockerPush ? "Образ отправлен в registry" : record.Kind == OperationKind.DockerPull ? "Образ получен" : "Образ собран";
                 return $"{status} · код {record.ExitCode}\n{record.DockerImageReference}\n{record.DockerImageId}";
             }
+            if (record.Kind == OperationKind.DockerUpdate) return $"Обновление сервера {record.Id}. Журнал и отмена этого процесса недоступны. Проверьте результат на сервере; удалённая операция могла продолжиться.";
             var message = $"Операция Docker {record.Id}. Журнал и отмена этого процесса недоступны. Проверьте состояние в Docker и registry.";
             if (record.ComponentBuild is not { } checkpoint) return message;
             return message + $"\nContext: {record.DockerContext}\nИтоговый тег: {checkpoint.TargetReference}\nКандидат: {checkpoint.CandidateReference}\nВременные файлы: {checkpoint.WorkspaceDirectory}\nОбраз автоматически не применяется. После проверки отвяжите неизвестную операцию в списке сборок; копии можно удалить в разделе Docker.";
