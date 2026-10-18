@@ -362,6 +362,19 @@ impl BoundedHttpClient {
         self.send(builder, cancellation, deadline).await
     }
 
+    pub(crate) async fn request_with_header(
+        &self,
+        method: Method,
+        path: &str,
+        header: reqwest::header::HeaderName,
+        value: &str,
+        cancellation: CancellationToken,
+        deadline: Instant,
+    ) -> Result<(StatusCode, Vec<u8>), IntegrationError> {
+        let builder = self.request_builder(method, path)?.header(header, value);
+        self.send(builder, cancellation, deadline).await
+    }
+
     pub(crate) fn public_url(&self, path: &str) -> Result<Url, IntegrationError> {
         let url = self
             .origin
