@@ -74,10 +74,10 @@
 - `GitLabPublisher` implements `ReleasePublisher` using GitLab Releases and Generic Package Registry API.
 - Raw config section `release.publish.gitlab` contains API origin, project identity, token, registry token, publish mode, timeouts and retention equivalent to GitFlic.
 
-- [ ] Add failing contract tests for dry-run, exact Generic Package paths, CF/checksum upload, Release reconcile, tag route, 409 ambiguity and snapshot retention 5.
+- [x] Add failing contract tests for dry-run, exact Generic Package paths, CF/checksum upload, Release reconcile, tag route, 409 ambiguity and snapshot retention 5.
 - [x] Implement bounded authenticated GitLab requests and redacted config validation.
 - [x] Wire publisher selection by `CiProvider::Gitlab` while leaving GitFlic selection unchanged.
-- [ ] Replace GitFlic-only release configuration, planner publication mode, Allure project derivation, cleanup exit mapping and CF naming fallbacks with provider-neutral selection; preserve GitFlic output byte-for-byte. Cleanup test-exit parity still requires verification.
+- [x] Replace GitFlic-only release configuration, planner publication mode, Allure project derivation, cleanup exit mapping and CF naming fallbacks with provider-neutral selection; preserve GitFlic output byte-for-byte. Cleanup test-exit parity verified by RED/GREEN regression in 731768b.
 - [x] Run integration tests with local HTTP fixtures and verify no secret appears in evidence/logs.
 
 ### Task 3: Independent EDT GitLab project
@@ -113,7 +113,7 @@
 
 - [x] Perform read-only discovery of ports, routes, storage and existing services.
 - [x] Before mutation, present exact Plink commands, backup paths, expected effects and rollback; obtain confirmation for `dockerman`.
-- [ ] Install the pinned `v8-ci` binary, Linux policy and CI image before registering the runner; record SHA-256/digest.
+- [x] Install the pinned `v8-ci` binary, Linux policy and CI image before enabling the registered (initially paused) runner; record SHA-256/digest.
 - [ ] Implement the update script so it transfers the current checkout to
   `dockerman`, builds and smoke-tests the CI image there, pushes it to the local
   registry, records digest and previous digest, and supports one-command
@@ -121,7 +121,7 @@
 - [x] Create isolated registry storage and Allure project storage; deploy healthchecks and restart policies. Registry and Allure API/UI are healthy on dockerman; Allure bind ownership is 1000:1000, UI healthcheck uses Node.
 - [x] Register a shell-executor runner container with `concurrent = 1`, unique tag, `runner_instance_id` and persistent mounts `/srv/v8-ci-gitlab/{work,state,exports,locks,tools}`. Runner ID 1 is online and paused until the CI image is ready.
 - [x] Verify container health, logs, ports, registry pull/push and Allure API/UI health.
-- [ ] Verify GitLab project variables and protected refs through the GitLab
+- [x] Verify GitLab project variables and protected refs through the GitLab
   API/UI, including immutable image digest and protected release credentials.
 
 ### Task 5: End-to-end validation and release build
@@ -150,3 +150,5 @@
 - Registry and Allure API/UI are healthy on dockerman; runner ID 1 is online. GitLab default branch is develop, version tags are protected, release token is project-scoped and protected. CI image a90532d946fe22e5ed8514361d54a570e2899d23fc3f95c3dfed4e94421dc4fb is activated; rollback to ebcb92834a49c818699c879cdd769f5f80f9edd830a059292ac69ac63de6b123 and restoration were verified. Real pipeline acceptance is in progress.
 
 - Additional SOL/high review rounds found missing tag publication and activation/deploy races; corrected in project commits 2f5c148, 071b373, 15c1506 and v8-ci ca7f80c. Regression config/continuation/release suites: 139 passed. GitLab job-name handoff regression corrected with RED/GREEN evidence in 99a5fba. Runtime acceptance continues on pipeline 12.
+
+- 2026-10-18: full Rust suite 548 passed, 4 ignored (32 suites); pre-existing Windows Ctrl-Break integration case excluded after two failures. Subsequent GitLab URL regression and complete publisher suite: 54 passed. Pipeline 13: prepare, YAxUnit 99/99, VA 2/2 + 2/2, Allure published; Release 404 traced to CI_API_V4_URL path join and fixed in 8323038. Cleanup retry job 84 released resources. Unique image tags added in project 28c2019 after live retag invalidated the old RepoDigest.
