@@ -70,6 +70,7 @@ v8-ci continue --context context.json --through v8.cleanup
 
 - [Начало работы](docs/getting-started.md) — установка, первый файловый запуск и коды выхода.
 - [Конфигурация](docs/configuration.md) — YAML, профили, шаги, политика и интеграции.
+- [Allure в Docker Compose](docs/allure-docker.md) — API/UI, история отчётов и подключение `report.publish`.
 - [Эксплуатация](docs/operations.md) — состояние запуска, артефакты, отмена и диагностика.
 - [Безопасность](docs/security.md) — границы доверия, секреты, пути и внешние сервисы.
 - [Разработка](docs/development.md) — устройство репозитория, тесты и выпуск.
