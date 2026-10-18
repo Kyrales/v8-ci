@@ -56,6 +56,7 @@ impl Cli {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 pub enum CiContextSource {
     Gitflic,
+    Gitlab,
 }
 
 #[derive(Subcommand)]

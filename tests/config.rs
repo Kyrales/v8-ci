@@ -148,6 +148,68 @@ fn repository_example_is_valid_schema_v2() {
 }
 
 #[test]
+fn gitlab_context_maps_pipeline_url_and_optional_actor() {
+    let values = BTreeMap::from([
+        ("CI_SERVER_URL", "https://gitlab.kpkrs.ru"),
+        ("CI_PROJECT_NAMESPACE", "otus"),
+        ("CI_PROJECT_NAME", "v8_ci_gitlab"),
+        (
+            "CI_PROJECT_URL",
+            "https://gitlab.kpkrs.ru/otus/v8_ci_gitlab",
+        ),
+        ("CI_PIPELINE_ID", "42"),
+        ("CI_PIPELINE_IID", "7"),
+        ("CI_JOB_NAME", "v8_ci"),
+        ("CI_COMMIT_SHA", "0123456789abcdef"),
+        ("CI_COMMIT_REF_NAME", "develop"),
+        ("CI_PIPELINE_SOURCE", "push"),
+        (
+            "CI_PIPELINE_URL",
+            "https://gitlab.kpkrs.ru/otus/v8_ci_gitlab/-/pipelines/42",
+        ),
+    ]);
+    let context = CiContext::from_gitlab(|name| values.get(name).map(|value| (*value).to_owned()))
+        .expect("GitLab context");
+    assert_eq!(context.provider, CiProvider::Gitlab);
+    assert_eq!(
+        context.project.as_str(),
+        "https://gitlab.kpkrs.ru/otus/v8_ci_gitlab"
+    );
+    assert_eq!(
+        context.pipeline_url.unwrap().as_str(),
+        "https://gitlab.kpkrs.ru/otus/v8_ci_gitlab/-/pipelines/42"
+    );
+    assert_eq!(context.actor, None);
+}
+
+#[test]
+fn gitlab_context_rejects_mismatched_tag_and_foreign_project_url() {
+    let mut values = BTreeMap::from([
+        ("CI_SERVER_URL", "https://gitlab.kpkrs.ru"),
+        ("CI_PROJECT_NAMESPACE", "otus"),
+        ("CI_PROJECT_NAME", "v8_ci_gitlab"),
+        (
+            "CI_PROJECT_URL",
+            "https://gitlab.kpkrs.ru/otus/v8_ci_gitlab",
+        ),
+        ("CI_PIPELINE_ID", "42"),
+        ("CI_COMMIT_SHA", "0123456789abcdef"),
+        ("CI_COMMIT_REF_NAME", "release"),
+    ]);
+    values.insert("CI_COMMIT_TAG", "other");
+    assert!(matches!(
+        CiContext::from_gitlab(|name| values.get(name).map(|value| (*value).to_owned())),
+        Err(v8_ci::ci_context::CiContextError::InvalidRefKind)
+    ));
+    values.insert("CI_COMMIT_TAG", "release");
+    values.insert("CI_PROJECT_URL", "https://gitlab.kpkrs.ru/other/project");
+    assert!(matches!(
+        CiContext::from_gitlab(|name| values.get(name).map(|value| (*value).to_owned())),
+        Err(v8_ci::ci_context::CiContextError::InvalidProjectIdentity)
+    ));
+}
+
+#[test]
 fn selected_pipeline_does_not_resolve_unused_telegram_secrets() {
     let env = TestEnv::new(&[("TELEGRAM_TOKEN", "telegram-secret")]);
     let temp = tempfile::tempdir().expect("config directory");

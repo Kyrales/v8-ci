@@ -244,6 +244,9 @@ approved_shared_lock_roots: [C:\ci-locks]
 
 ## Интеграции
 
+Если Allure ещё не установлен, используйте [готовую Compose-схему API/UI](allure-docker.md)
+с отдельным хранилищем истории и инструкцией подключения `report.publish`.
+
 Доступны Allure (`allure`), GitFlic (`gitflic`) и Telegram (`telegram`). Поля Allure и GitFlic
 показаны в [примере](../v8ci.example.yaml); Telegram использует `api_url`, `chat_id`, `token`,
 `request_timeout`, `publish_mode`. Режимы:
