@@ -279,8 +279,9 @@ if [ -f "/volume/m0/$module" ]; then printf bsp > /exchange/bsp; else printf pla
     }
     async fn preflight_inputs(
         &self,
-        executor: &DockerExecutor<'_>,
         cancellation: CancellationToken,
+        primary: Option<&Path>,
+        additional_inputs: &[PathBuf],
     ) -> Result<(), ExecutorError> {
         std::fs::create_dir_all(self.exchange_root()).map_err(failure)?;
         for (index, mapping) in self
@@ -295,40 +296,38 @@ if [ -f "/volume/m0/$module" ]; then printf bsp > /exchange/bsp; else printf pla
                 .parent()
                 .filter(|root| root.file_name().is_some_and(|n| n == "v8-ci"))
                 .unwrap_or(&self.run_root);
-            let files = snapshot_inventory(&mapping.host, &[excluded.to_path_buf()])?;
-            write_inventory(&self.exchange_root(), index, &files)?;
-            if mapping.file {
-                let fingerprint = files
-                    .values()
-                    .next()
-                    .ok_or_else(|| failure("missing input file"))?;
-                self.input_helper(
-                    executor,
-                    "printf '%s  %s\n' \"$2\" \"$1\" | sha256sum --quiet -c -",
-                    &[
-                        format!("/input{index}").into(),
-                        fingerprint.sha256.clone().into(),
-                    ],
-                    false,
-                    cancellation.clone(),
-                )
-                .await?;
-                continue;
+            let excluded = vec![excluded.to_path_buf()];
+            let mut output = None;
+            let mut preserved = Vec::new();
+            if index == 0 {
+                let default_primary = mapping.host.join("v8project.yaml");
+                if let Some(primary) = primary.or_else(|| {
+                    default_primary
+                        .is_file()
+                        .then_some(default_primary.as_path())
+                }) {
+                    let (work, inputs) =
+                        crate::runner::effective::snapshot_paths(primary).map_err(failure)?;
+                    output = Some(work);
+                    preserved = inputs;
+                    preserved.extend(additional_inputs.iter().cloned());
+                }
             }
-            self.input_helper(
-                executor,
-                r#"command -v tar sha256sum find stat cp mkdir >/dev/null
-cd "$1"
-[ ! -s "$2" ] || sha256sum --quiet -c "$2"
-"#,
-                &[
-                    format!("/input{index}").into(),
-                    format!("/exchange/input-{index}.sha256").into(),
-                ],
-                false,
-                cancellation.clone(),
-            )
-            .await?;
+            let root = mapping.host.clone();
+            let token = cancellation.clone();
+            let files = tokio::task::spawn_blocking(move || {
+                snapshot_inventory_with_inputs(
+                    &root,
+                    &excluded,
+                    output.as_deref(),
+                    &preserved,
+                    &token,
+                    false,
+                )
+            })
+            .await
+            .map_err(failure)??;
+            write_inventory(&self.exchange_root(), index, &files)?;
         }
         Ok(())
     }
@@ -354,20 +353,14 @@ cd "$1"
             .filter(|(_, m)| m.read_only)
         {
             if mapping.file {
-                let manifest = std::fs::read_to_string(
-                    self.exchange_root().join(format!("input-{index}.sha256")),
-                )
-                .map_err(failure)?;
-                let hash = manifest
-                    .get(..64)
-                    .ok_or_else(|| failure("invalid input manifest"))?;
+                let expected_size = std::fs::metadata(&mapping.host).map_err(failure)?.len();
                 self.input_helper(
                     executor,
-                    "cp -- \"$1\" \"$2\"; printf '%s  %s\n' \"$3\" \"$2\" | sha256sum --quiet -c -",
+                    "cp -- \"$1\" \"$2\"; test \"$(stat -c %s -- \"$2\")\" = \"$3\"",
                     &[
                         format!("/input{index}").into(),
                         format!("/volume/m{index}").into(),
-                        hash.into(),
+                        expected_size.to_string().into(),
                     ],
                     true,
                     cancellation.clone(),
@@ -381,14 +374,11 @@ cd "$1"
 tar -C "$1" --null --verbatim-files-from -T "$3" -cf /volume/input.tar
 tar -C "$2" -xf /volume/input.tar
 rm /volume/input.tar
-cd "$2"
-[ ! -s "$4" ] || sha256sum --quiet -c "$4"
 "#,
                 &[
                     format!("/input{index}").into(),
                     format!("/volume/m{index}").into(),
                     format!("/exchange/input-{index}.files").into(),
-                    format!("/exchange/input-{index}.sha256").into(),
                 ],
                 true,
                 cancellation.clone(),
@@ -414,7 +404,6 @@ cd "$2"
         collect_files(
             &self.run_root.join("steps/v8-prepare"),
             &self.run_root,
-            &[],
             &mut files,
             &|path| {
                 path.components().any(|c| c.as_os_str() == "private")
@@ -424,6 +413,9 @@ cd "$2"
                             || n == "va-params.json"
                     })
             },
+            &|_| true,
+            &cancellation,
+            false,
         )?;
         for relative in files.keys() {
             let target = private.join(relative);
@@ -552,7 +544,7 @@ cp --parents -- "$1" /exchange/database/
         attempt: u32,
         cancellation: CancellationToken,
     ) -> Result<Self, ExecutorError> {
-        Self::create_logged(executor, store, attempt, cancellation, None).await
+        Self::create_logged(executor, store, attempt, cancellation, None, None, &[]).await
     }
 
     pub(crate) async fn create_logged(
@@ -561,6 +553,8 @@ cp --parents -- "$1" /exchange/database/
         attempt: u32,
         cancellation: CancellationToken,
         log: Option<crate::process::ProcessLogContext>,
+        primary: Option<&Path>,
+        additional_inputs: &[PathBuf],
     ) -> Result<Self, ExecutorError> {
         let identity = executor
             .docker_identity()
@@ -623,7 +617,7 @@ cp --parents -- "$1" /exchange/database/
             .write_prepare_workspace(workspace.record.clone())
             .map_err(store_error)?;
         if let Err(primary) = workspace
-            .preflight_inputs(executor, cancellation.clone())
+            .preflight_inputs(cancellation.clone(), primary, additional_inputs)
             .await
         {
             if let Err(cleanup) = Self::reconcile(executor, store).await {
@@ -1115,27 +1109,71 @@ pub fn snapshot_inventory(
     root: &Path,
     excluded: &[PathBuf],
 ) -> Result<BTreeMap<String, FileFingerprint>, ExecutorError> {
+    snapshot_inventory_with_inputs(root, excluded, None, &[], &CancellationToken::new(), true)
+}
+
+fn snapshot_inventory_with_inputs(
+    root: &Path,
+    excluded: &[PathBuf],
+    output: Option<&Path>,
+    preserved: &[PathBuf],
+    cancellation: &CancellationToken,
+    hash_contents: bool,
+) -> Result<BTreeMap<String, FileFingerprint>, ExecutorError> {
+    reject_link(root, &std::fs::symlink_metadata(root).map_err(failure)?)?;
+    let root = super::canonical(root)?;
+    let excluded = excluded
+        .iter()
+        .map(|p| super::canonical(p))
+        .collect::<Result<Vec<_>, _>>()?;
+    let output = output.map(super::canonical).transpose()?;
+    let preserved = preserved
+        .iter()
+        .map(|p| super::canonical(p))
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .filter(|p| output.as_ref().is_some_and(|work| p.starts_with(work)))
+        .collect::<Vec<_>>();
     let mut files = BTreeMap::new();
     let anchor = if root.is_file() {
         root.parent()
             .ok_or_else(|| failure("missing input parent"))?
     } else {
-        root
+        &root
     };
-    collect_files(root, anchor, excluded, &mut files, &|_| true)?;
+    collect_files(
+        &root,
+        anchor,
+        &mut files,
+        &|_| true,
+        &|path| {
+            !excluded.iter().any(|e| path.starts_with(e))
+                && (!output.as_ref().is_some_and(|work| path.starts_with(work))
+                    || preserved
+                        .iter()
+                        .any(|p| path.starts_with(p) || p.starts_with(path)))
+        },
+        cancellation,
+        hash_contents,
+    )?;
     Ok(files)
 }
 
 fn collect_files(
     path: &Path,
     root: &Path,
-    excluded: &[PathBuf],
     files: &mut BTreeMap<String, FileFingerprint>,
     accept: &dyn Fn(&Path) -> bool,
+    visit: &dyn Fn(&Path) -> bool,
+    cancellation: &CancellationToken,
+    hash_contents: bool,
 ) -> Result<(), ExecutorError> {
-    if excluded.iter().any(|exclude| path.starts_with(exclude))
-        || path.file_name().is_some_and(|n| n == ".git")
-    {
+    if cancellation.is_cancelled() {
+        return Err(ExecutorError::Process(
+            crate::process::ProcessError::Cancelled,
+        ));
+    }
+    if !visit(path) || path.file_name().is_some_and(|n| n == ".git") {
         return Ok(());
     }
     let metadata = match std::fs::symlink_metadata(path) {
@@ -1149,9 +1187,11 @@ fn collect_files(
             collect_files(
                 &entry.map_err(failure)?.path(),
                 root,
-                excluded,
                 files,
                 accept,
+                visit,
+                cancellation,
+                hash_contents,
             )?;
         }
     } else if metadata.is_file() && accept(path) {
@@ -1162,26 +1202,37 @@ fn collect_files(
             .ok_or_else(|| failure("non UTF-8 input"))?
             .replace('\\', "/");
         safe_relative(&relative)?;
-        let mut file = std::fs::File::open(path).map_err(failure)?;
         let mut digest = Sha256::new();
-        let mut size = 0;
-        let mut buf = vec![0u8; 65536];
-        loop {
-            let len = file.read(&mut buf).map_err(failure)?;
-            if len == 0 {
-                break;
+        if hash_contents {
+            let mut file = std::fs::File::open(path).map_err(failure)?;
+            let mut size = 0;
+            let mut buf = vec![0u8; 65536];
+            loop {
+                if cancellation.is_cancelled() {
+                    return Err(ExecutorError::Process(
+                        crate::process::ProcessError::Cancelled,
+                    ));
+                }
+                let len = file.read(&mut buf).map_err(failure)?;
+                if len == 0 {
+                    break;
+                }
+                digest.update(&buf[..len]);
+                size += len as u64;
             }
-            digest.update(&buf[..len]);
-            size += len as u64;
-        }
-        if size != metadata.len() {
-            return Err(failure("input changed while hashing"));
+            if size != metadata.len() {
+                return Err(failure("input changed while hashing"));
+            }
         }
         files.insert(
             relative,
             FileFingerprint {
-                size,
-                sha256: format!("{:x}", digest.finalize()),
+                size: metadata.len(),
+                sha256: if hash_contents {
+                    format!("{:x}", digest.finalize())
+                } else {
+                    String::new()
+                },
             },
         );
     }
@@ -1241,14 +1292,11 @@ fn write_inventory(
     files: &BTreeMap<String, FileFingerprint>,
 ) -> Result<(), ExecutorError> {
     let mut list = Vec::new();
-    let mut sums = String::new();
-    for (path, file) in files {
+    for path in files.keys() {
         list.extend_from_slice(path.as_bytes());
         list.push(0);
-        sums.push_str(&format!("{}  {}\n", file.sha256, path));
     }
     std::fs::write(root.join(format!("input-{index}.files")), list).map_err(failure)?;
-    std::fs::write(root.join(format!("input-{index}.sha256")), sums).map_err(failure)?;
     Ok(())
 }
 
@@ -1455,6 +1503,8 @@ mod tests {
             1,
             CancellationToken::new(),
             Some(log.clone()),
+            None,
+            &[],
         )
         .await
         .unwrap();
@@ -1519,7 +1569,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn docker_prepare_preflight_wrong_input_blocks_create() {
+    async fn docker_prepare_copy_failure_retains_owned_volume_until_cleanup() {
         let temp = tempfile::tempdir().unwrap();
         let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
         let port = Port {
@@ -1535,8 +1585,14 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert_eq!(port.state.lock().unwrap().creates, 0);
+        assert_eq!(port.state.lock().unwrap().creates, 1);
+        assert!(store.prepare_workspace().unwrap().is_pending());
+        port.state.lock().unwrap().bad_input = false;
+        DockerPrepareWorkspace::reconcile(&docker, &mut store)
+            .await
+            .unwrap();
         assert!(!store.prepare_workspace().unwrap().is_pending());
+        assert_eq!(port.state.lock().unwrap().removes, 1);
     }
 
     #[tokio::test]
@@ -1745,6 +1801,223 @@ mod tests {
                 .exchange_root()
                 .join("process-intent.json")
                 .exists()
+        );
+    }
+
+    #[tokio::test]
+    async fn docker_prepare_preflight_excludes_runner_outputs_preserves_explicit_inputs() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+        let port = Port {
+            state: Mutex::new(State::default()),
+            root: store.root().into(),
+        };
+        let docker = executor(&port, temp.path());
+        std::fs::create_dir_all(temp.path().join("build/source")).unwrap();
+        std::fs::create_dir_all(temp.path().join("build/old-workspace")).unwrap();
+        std::fs::write(
+            temp.path().join("v8project.yaml"),
+            "workPath: build\nsource-set:\n  - path: build/source\n  - path: .\n",
+        )
+        .unwrap();
+        std::fs::write(
+            temp.path().join("build/source/dirty.bsl"),
+            b"unsaved-source",
+        )
+        .unwrap();
+        std::fs::write(
+            temp.path().join("build/old-workspace/stale.1CD"),
+            b"old-base",
+        )
+        .unwrap();
+        let workspace = DockerPrepareWorkspace {
+            record: {
+                let mut record = PrepareWorkspaceRecord::intent(
+                    "test",
+                    1,
+                    docker.docker_identity().unwrap().clone(),
+                );
+                record.mappings.push(PreparePathMap {
+                    host: temp.path().into(),
+                    container: "/workspace".into(),
+                    read_only: true,
+                    file: false,
+                });
+                record
+            },
+            run_root: store.root().into(),
+            redactions: RedactionSet::default(),
+            frozen_layers: None,
+            log: None,
+        };
+        workspace
+            .preflight_inputs(CancellationToken::new(), None, &[])
+            .await
+            .unwrap();
+        let manifest =
+            std::fs::read_to_string(workspace.exchange_root().join("input-0.files")).unwrap();
+        assert!(manifest.contains("build/source/dirty.bsl"));
+        assert!(
+            !workspace.exchange_root().join("input-0.sha256").exists(),
+            "input hashing must not run before copy"
+        );
+        assert!(
+            !manifest.contains("stale.1CD"),
+            "runner outputs must not enter project snapshot: {manifest}"
+        );
+        assert!(
+            !manifest.contains("run.json"),
+            "current run must never be snapshotted"
+        );
+        let _ = &mut store;
+    }
+
+    #[tokio::test]
+    async fn docker_prepare_preflight_preserves_seed_and_migration_inputs_inside_work_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+        let port = Port {
+            state: Mutex::new(State::default()),
+            root: store.root().into(),
+        };
+        let docker = executor(&port, temp.path());
+        let seed = temp.path().join("build/seeds/base.1CD");
+        let close_epf = temp.path().join("build/tools/close.epf");
+        std::fs::create_dir_all(seed.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(close_epf.parent().unwrap()).unwrap();
+        std::fs::write(&seed, b"seed").unwrap();
+        std::fs::write(&close_epf, b"close").unwrap();
+        std::fs::write(
+            temp.path().join("v8project.yaml"),
+            "workPath: build\nsource-set:\n  - path: .\n",
+        )
+        .unwrap();
+        let workspace = DockerPrepareWorkspace {
+            record: {
+                let mut record = PrepareWorkspaceRecord::intent(
+                    "test",
+                    1,
+                    docker.docker_identity().unwrap().clone(),
+                );
+                record.mappings.push(PreparePathMap {
+                    host: temp.path().into(),
+                    container: "/workspace".into(),
+                    read_only: true,
+                    file: false,
+                });
+                record
+            },
+            run_root: store.root().into(),
+            redactions: RedactionSet::default(),
+            frozen_layers: None,
+            log: None,
+        };
+        workspace
+            .preflight_inputs(
+                CancellationToken::new(),
+                Some(&temp.path().join("v8project.yaml")),
+                &[seed, close_epf],
+            )
+            .await
+            .unwrap();
+        let manifest =
+            std::fs::read_to_string(workspace.exchange_root().join("input-0.files")).unwrap();
+        assert!(manifest.contains("build/seeds/base.1CD"));
+        assert!(manifest.contains("build/tools/close.epf"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn docker_prepare_preflight_allows_cancellation_while_listing() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+        let port = Port {
+            state: Mutex::new(State::default()),
+            root: store.root().into(),
+        };
+        let docker = executor(&port, temp.path());
+        for index in 0..3000 {
+            std::fs::write(temp.path().join(format!("source-{index}")), b"source").unwrap();
+        }
+        let workspace = DockerPrepareWorkspace {
+            record: {
+                let mut record = PrepareWorkspaceRecord::intent(
+                    "test",
+                    1,
+                    docker.docker_identity().unwrap().clone(),
+                );
+                record.mappings.push(PreparePathMap {
+                    host: temp.path().into(),
+                    container: "/workspace".into(),
+                    read_only: true,
+                    file: false,
+                });
+                record
+            },
+            run_root: store.root().into(),
+            redactions: RedactionSet::default(),
+            frozen_layers: None,
+            log: None,
+        };
+        let token = CancellationToken::new();
+        let cancel = token.clone();
+        let timer = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            cancel.cancel();
+        });
+        let result = workspace.preflight_inputs(token, None, &[]).await;
+        timer.await.unwrap();
+        assert!(
+            matches!(
+                result,
+                Err(ExecutorError::Process(
+                    crate::process::ProcessError::Cancelled
+                ))
+            ),
+            "{result:?}"
+        );
+        assert!(!workspace.exchange_root().join("input-0.sha256").exists());
+    }
+
+    #[test]
+    #[ignore = "read-only inventory of an explicitly supplied real project"]
+    fn docker_prepare_real_project_inventory() {
+        let root =
+            PathBuf::from(std::env::var_os("V8_CI_INVENTORY_PROJECT").expect("project required"));
+        let primary = root.join("v8project.yaml");
+        let (work, inputs) = crate::runner::effective::snapshot_paths(&primary).unwrap();
+        let started = std::time::Instant::now();
+        let files = snapshot_inventory_with_inputs(
+            &root,
+            &[root.join("build/v8-ci")],
+            Some(&work),
+            &inputs,
+            &CancellationToken::new(),
+            false,
+        )
+        .unwrap();
+        assert!(!files.keys().any(|p| p.starts_with("build/")));
+        println!(
+            "REAL PROJECT: files={} bytes={} elapsed_ms={}",
+            files.len(),
+            files.values().map(|f| f.size).sum::<u64>(),
+            started.elapsed().as_millis()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn docker_prepare_excludes_verbatim_run_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let plain = PathBuf::from(temp.path().to_string_lossy().trim_start_matches(r"\\?\"));
+        std::fs::create_dir_all(plain.join("build/v8-ci/old")).unwrap();
+        std::fs::write(plain.join("source.bsl"), b"source").unwrap();
+        std::fs::write(plain.join("build/v8-ci/old/run.json"), b"old").unwrap();
+        let excluded = plain.join("build/v8-ci").canonicalize().unwrap();
+        let files = snapshot_inventory(&plain, &[excluded]).unwrap();
+        assert_eq!(
+            files.len(),
+            1,
+            "normal and verbatim Windows paths must exclude the same tree"
         );
     }
 

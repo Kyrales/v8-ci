@@ -839,6 +839,56 @@ async fn successful_consumer_restore_recovers_and_clears_a_dirty_marker() {
 }
 
 #[tokio::test]
+async fn multiple_va_groups_restore_their_assigned_server_databases() {
+    let temp = tempfile::tempdir().unwrap();
+    let lock_root = temp.path().join("locks");
+    fs::create_dir_all(&lock_root).unwrap();
+    let seed = temp.path().join("seed.dt");
+    fs::write(&seed, b"seed").unwrap();
+    let operations = Arc::new(FakeServer::default());
+    let mut server_config = config(&lock_root);
+    server_config.assignments.va = "ci_va_one,ci_va_two".into();
+    let provider = ServerProvider::new(server_config, operations.clone()).unwrap();
+    let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+    let staged = provider
+        .restore_prepare(
+            &mut store,
+            &InfobaseSource::DumpDt(SeedLocator::Host(seed)),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let prepared = provider
+        .snapshot_prepared(&mut store, staged, CancellationToken::new())
+        .await
+        .unwrap();
+
+    let shared = v8_ci::run_store::SharedRunStore::new(&mut store);
+    let mut access = shared.access();
+    let first = provider
+        .materialize_for_test_shared(
+            &mut access,
+            &prepared,
+            "v8.test.va.1/attempt-1",
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let second = provider
+        .materialize_for_test_shared(
+            &mut access,
+            &prepared,
+            "v8.test.va.2/attempt-1",
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(server_ref(&first), "Srvr=host.example:1545;Ref=ci_va_one");
+    assert_eq!(server_ref(&second), "Srvr=host.example:1545;Ref=ci_va_two");
+}
+
+#[tokio::test]
 async fn common_test_executor_runs_yaxunit_on_a_prepared_server_infobase() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("locks");

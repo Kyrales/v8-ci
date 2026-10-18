@@ -86,6 +86,52 @@ pub(crate) fn validate_project_inputs(
     Ok(())
 }
 
+/// Runner outputs are not snapshot inputs. Explicit input paths inside workPath
+/// (including dirty/untracked sources) still take precedence over that exclusion.
+pub(crate) fn snapshot_paths(
+    primary: &Path,
+) -> Result<(PathBuf, Vec<PathBuf>), EffectiveConfigError> {
+    let directory = primary
+        .parent()
+        .ok_or(EffectiveConfigError::MissingParent)?;
+    let mut config: Value = serde_yaml::from_slice(&fs::read(primary).map_err(|e| io(primary, e))?)
+        .map_err(EffectiveConfigError::Yaml)?;
+    normalize_layer(&mut config)?;
+    let local = directory.join("v8project.local.yaml");
+    if local.is_file() {
+        let mut layer: Value =
+            serde_yaml::from_slice(&fs::read(&local).map_err(|e| io(&local, e))?)
+                .map_err(EffectiveConfigError::Yaml)?;
+        normalize_layer(&mut layer)?;
+        merge(&mut config, layer);
+    }
+    let work = directory.join(
+        config
+            .get("workPath")
+            .and_then(Value::as_str)
+            .unwrap_or("build"),
+    );
+    let mut inputs = vec![primary.to_path_buf(), local];
+    let mut mapper = |path: &Path| {
+        inputs.push(path.to_path_buf());
+        Utf8PathBuf::from_path_buf(path.to_path_buf()).ok()
+    };
+    for keys in [
+        &["source-set", "*", "path"][..],
+        &["tools", "platform", "path"],
+        &["tools", "va", "epf_path"],
+        &["tools", "edt_cli", "path"],
+        &["tools", "client_mcp", "extension", "source", "path"],
+        &["tools", "client_mcp", "extension", "artifact", "path"],
+        &["tests", "va", "params_path"],
+        &["tests", "va", "profiles", "*", "feature_path"],
+        &["tests", "va", "profiles", "*", "features_to_run", "*"],
+    ] {
+        map_paths(&mut config, keys, directory, &mut mapper)?;
+    }
+    Ok((work, inputs))
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AssignedDbms {
     pub kind: String,
