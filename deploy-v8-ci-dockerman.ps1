@@ -47,12 +47,6 @@ $sha256 = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInva
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $upload = "/srv/v8-ci-gitlab/tools/v8-ci.upload-$stamp"
 
-Write-Host "Uploading Linux musl binary to dockerman (192.168.1.59)..."
-Invoke-Native $pscp @(
-    '-batch', '-scp', '-hostkey', $hostKey, '-i', $privateKey,
-    $binary, "${server}:$upload"
-)
-
 $remoteScript = @'
 set -eu
 bin=/srv/v8-ci-gitlab/tools/v8-ci
@@ -65,6 +59,8 @@ stamp=__STAMP__
 manifest_new="${manifest}.new-${stamp}"
 current_version=$($bin --version)
 current_version=${current_version#v8-ci }
+current_sha=$(sha256sum "$bin")
+current_sha=${current_sha%% *}
 backup_bin="${bin}.backup-${current_version}-${stamp}"
 backup_manifest="${manifest}.backup-${current_version}-${stamp}"
 backed=0
@@ -76,13 +72,20 @@ finish() {
     rm -f -- "$upload" "$manifest_new"
     if [ "$rc" -ne 0 ] && [ "$backed" -eq 1 ]; then
         echo "Deployment failed; restoring v8-ci ${current_version}." >&2
-        cp -a -- "$backup_bin" "${bin}.rollback"
-        mv -Tf -- "${bin}.rollback" "$bin"
+        if ! (
+        cp -a -- "$backup_bin" "${bin}.rollback" || exit 1
+        mv -Tf -- "${bin}.rollback" "$bin" || exit 1
         if [ -f "$backup_manifest" ]; then
-            cp -a -- "$backup_manifest" "${manifest}.rollback"
-            mv -Tf -- "${manifest}.rollback" "$manifest"
+            cp -a -- "$backup_manifest" "${manifest}.rollback" || exit 1
+            mv -Tf -- "${manifest}.rollback" "$manifest" || exit 1
         else
-            rm -f -- "$manifest"
+            rm -f -- "$manifest" || exit 1
+        fi
+        [ "$(sha256sum "$bin" | cut -d ' ' -f 1)" = "$current_sha" ] || exit 1
+        [ "$($bin --version)" = "v8-ci $current_version" ] || exit 1
+        ); then
+            echo "ROLLBACK FAILED: inspect binary and manifest before resuming runner." >&2
+            exit 99
         fi
     fi
     exit "$rc"
@@ -143,6 +146,8 @@ $runnerApi = "https://gitlab.kpkrs.ru/api/v4/runners/$RunnerId"
 $runner = Invoke-RestMethod -Headers $headers -Uri $runnerApi
 if ($runner.description -ne 'v8-ci-gitlab-dockerman') { throw 'Unexpected GitLab runner identity.' }
 $wasPaused = [bool]$runner.paused
+$restorePause = $true
+$installAttempted = $false
 try {
     $deadline = (Get-Date).AddMinutes(10)
     do {
@@ -156,11 +161,24 @@ try {
     $null = Invoke-RestMethod -Headers $headers -Uri $runnerApi -Method Put -ContentType 'application/json' -Body '{"paused":true}'
     $pipelines = Invoke-RestMethod -Headers $headers -Uri 'https://gitlab.kpkrs.ru/api/v4/projects/2/pipelines?status=running&per_page=100'
     if (@($pipelines).Count -ne 0) { throw 'A pipeline started during drain; deployment was not applied. Retry after it finishes.' }
+    Write-Host "Uploading Linux musl binary to dockerman (192.168.1.59)..."
+    Invoke-Native $pscp @(
+        '-batch', '-scp', '-hostkey', $hostKey, '-i', $privateKey,
+        $binary, "${server}:$upload"
+    )
+    $installAttempted = $true
     Invoke-Native $plink @(
         '-batch', '-ssh', '-hostkey', $hostKey, '-i', $privateKey,
         $server, $remoteCommand
     )
+} catch {
+    if ($installAttempted) { $restorePause = $false }
+    throw
 } finally {
-    $null = Invoke-RestMethod -Headers $headers -Uri $runnerApi -Method Put -ContentType 'application/json' -Body (@{paused=$wasPaused} | ConvertTo-Json)
+    & $plink -batch -ssh -hostkey $hostKey -i $privateKey $server "rm -f -- '$upload'"
+    if ($LASTEXITCODE -ne 0) { Write-Warning "Could not remove remote upload: $upload" }
+    if ($restorePause) {
+        $null = Invoke-RestMethod -Headers $headers -Uri $runnerApi -Method Put -ContentType 'application/json' -Body (@{paused=$wasPaused} | ConvertTo-Json)
+    } else { Write-Warning 'Installation did not complete successfully; runner remains paused for inspection of the binary and rollback.' }
 }
 Write-Host "Done: v8-ci $version from $commit is installed on dockerman (192.168.1.59)."
