@@ -68,6 +68,12 @@ public sealed partial class ConfigurationFormView : UserControl
         var panel = new StackPanel(); Content = panel;
         error.SetResourceReference(TextBlock.ForegroundProperty, "ErrorBrush"); panel.Children.Add(error);
         if (Documents is null) return;
+        if (Section is "Интеграции" or "Конвейер" or "Тесты")
+        {
+            var environment = new Button { Content = "Переменные и пароли…", HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 0, 0, 8) };
+            environment.Click += (_, _) => EnvironmentRequested?.Invoke(this, EventArgs.Empty);
+            panel.Children.Add(environment);
+        }
         compactFields = Section is "Базы и профили" or "Проект";
         foreach (var document in Documents.Documents)
         {
@@ -278,8 +284,11 @@ public sealed partial class ConfigurationFormView : UserControl
         {
             var original = value?.ToJsonString();
             var initial = value?.ToString() ?? "";
-            if ((field?.SecretReference == true || FieldCatalog.IsSecret(string.Join(".", keys))) && !initial.StartsWith("${", StringComparison.Ordinal)) initial = "";
+            var hiddenLiteral = (field?.SecretReference == true || FieldCatalog.IsSecret(string.Join(".", keys))) && initial.Length > 0 && !initial.StartsWith("${", StringComparison.Ordinal);
+            if (hiddenLiteral) initial = "";
             var text = new TextBox { Text = initial, ToolTip = field?.Tooltip };
+            if (hiddenLiteral)
+                text.ToolTip = "В файле задано буквальное секретное значение; оно скрыто. Укажите ссылку ${ИМЯ_ПЕРЕМЕННОЙ}, затем задайте значение через «Переменные и пароли…».";
             text.TextChanged += (_, _) =>
             {
                 if (text.Text == initial) return;
