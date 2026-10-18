@@ -118,7 +118,7 @@
   `dockerman`, builds and smoke-tests the CI image there, pushes it to the local
   registry, records digest and previous digest, and supports one-command
   rollback; never expose tokens in the build context.
-- [x] Create isolated registry storage and Allure project storage; deploy healthchecks and restart policies.
+- [ ] Create isolated registry storage and Allure project storage; deploy healthchecks and restart policies. Compose definition is prepared and validated locally; remote storage/services are not deployed yet.
 - [ ] Register a shell-executor runner container with `concurrent = 1`, unique tag, `runner_instance_id` and persistent mounts `/srv/v8-ci-gitlab/{work,state,exports,locks,tools}`.
 - [ ] Verify container health, logs, ports, registry pull/push and Allure API/UI health.
 - [ ] Verify GitLab project variables and protected refs through the GitLab
@@ -140,3 +140,9 @@
   runner pull and rollback to the previous digest.
 - [ ] Verify source checkout status and remote SHA separation.
 - [ ] Run `F:\1C\Projects\v8-ci\build-release.ps1` from the v8-ci root and verify standard `build\release` outputs.
+
+### Review evidence (2026-10-18)
+
+- First final review: `gpt-6-sol/high`; confirmed job-token header and image-variable mismatch, snapshot cleanup and tag reconciliation gaps. Corrected locally.
+- Local HTTP fixture now verifies package upload authentication, tag reconciliation by commit, Release asset links and deletion of old Release/tag/exact Generic Package ID. It does not substitute for a real GitLab pipeline.
+- Remote deployment, project default branch and protected variables remain pending access/parameters and the Docker mutation confirmation.

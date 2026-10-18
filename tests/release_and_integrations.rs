@@ -182,6 +182,110 @@ async fn gitlab_release_dry_run_contains_immutable_pair_evidence() {
     assert!(text.contains("snapshot-0123456789ab"));
 }
 
+#[tokio::test]
+async fn gitlab_release_live_uses_job_token_and_cleans_snapshot_resources() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = Url::parse(&format!(
+        "http://{}/api/v4/",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let server = std::thread::spawn(move || {
+        let replies = [
+            ("PUT ", "201 Created", "{}"),
+            ("PUT ", "201 Created", "{}"),
+            (
+                "POST /api/v4/projects/otus%2Fv8_ci_gitlab/repository/tags ",
+                "400 Bad Request",
+                "{}",
+            ),
+            (
+                "GET /api/v4/projects/otus%2Fv8_ci_gitlab/repository/tags/snapshot-0123456789ab ",
+                "200 OK",
+                r#"{"commit":{"id":"0123456789abcdef"}}"#,
+            ),
+            (
+                "POST /api/v4/projects/otus%2Fv8_ci_gitlab/releases ",
+                "201 Created",
+                "{}",
+            ),
+            ("POST ", "201 Created", "{}"),
+            ("POST ", "201 Created", "{}"),
+            (
+                "GET /api/v4/projects/otus%2Fv8_ci_gitlab/releases?per_page=100&page=1 ",
+                "200 OK",
+                r#"[{"tag_name":"snapshot-old","created_at":"2026-01-01"}]"#,
+            ),
+            (
+                "DELETE /api/v4/projects/otus%2Fv8_ci_gitlab/releases/snapshot-old ",
+                "204 No Content",
+                "",
+            ),
+            (
+                "DELETE /api/v4/projects/otus%2Fv8_ci_gitlab/repository/tags/snapshot-old ",
+                "204 No Content",
+                "",
+            ),
+            (
+                "GET /api/v4/projects/otus%2Fv8_ci_gitlab/packages?",
+                "200 OK",
+                r#"[{"id":42,"name":"v8_ci_gitlab","version":"snapshot-old"},{"id":43,"name":"other","version":"snapshot-old"}]"#,
+            ),
+            (
+                "DELETE /api/v4/projects/otus%2Fv8_ci_gitlab/packages/42 ",
+                "204 No Content",
+                "",
+            ),
+        ];
+        for (prefix, status, body) in replies {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let bytes = read_http_request(&mut stream);
+            let request = String::from_utf8_lossy(&bytes);
+            assert!(request.starts_with(prefix), "{request}");
+            let headers = request.split("\r\n\r\n").next().unwrap().to_lowercase();
+            if prefix == "PUT " {
+                assert!(headers.contains("job-token: job-secret"));
+                assert!(!headers.contains("private-token:"));
+            } else {
+                assert!(headers.contains("private-token: api-secret"));
+            }
+            write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+    });
+    let mut request = direct_release_request(RefKind::Branch, "develop", "develop");
+    request.files[0].bytes = vec![0x42; 9 * 1024 * 1024];
+    request.context.provider = CiProvider::Gitlab;
+    request.context.project =
+        ProjectIdentity::new("https://gitlab.kpkrs.ru", "otus", "v8_ci_gitlab").unwrap();
+    let publisher = GitLabPublisher::for_local_test(
+        endpoint,
+        "otus/v8_ci_gitlab".into(),
+        "api-secret".into(),
+        "job-secret".into(),
+        Duration::from_secs(1),
+    )
+    .unwrap()
+    .with_snapshot_retention(1);
+    let outcome = publisher
+        .publish(
+            request,
+            PublishMode::Live,
+            CancellationToken::new(),
+            Instant::now() + Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+    server.join().unwrap();
+    let ReleasePublication::Published { retention, .. } = outcome else {
+        panic!("expected publication");
+    };
+    assert_eq!(retention.deleted_release_objects, 1);
+    assert_eq!(retention.deleted_git_tags, vec!["snapshot-old"]);
+}
+
 fn generic_description(title: &str, version: &str, cf_name: &str) -> String {
     let base = format!(
         "https://registry.gitflic.test/project/group/project/package/-/generic/project/{version}"

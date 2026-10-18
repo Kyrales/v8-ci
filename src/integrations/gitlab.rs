@@ -114,11 +114,13 @@ impl GitLabPublisher {
             .ok_or(IntegrationError::InvalidArtifact(
                 file.metadata.relative_path.clone().into(),
             ))?;
+        let encoded_version =
+            url::form_urlencoded::byte_serialize(version.as_bytes()).collect::<String>();
         let path = format!(
             "projects/{}/packages/generic/{}/{}/{}",
             self.project_path(),
             package,
-            version,
+            encoded_version,
             name
         );
         let (status, _) = self
@@ -127,9 +129,9 @@ impl GitLabPublisher {
                 Method::PUT,
                 &path,
                 file.bytes.clone(),
-                HeaderName::from_static("private-token"),
+                HeaderName::from_static("job-token"),
                 &self.registry_token,
-                cancellation,
+                cancellation.clone(),
                 deadline,
             )
             .await?;
@@ -156,6 +158,7 @@ impl ReleasePublisher for GitLabPublisher {
             return Ok(ReleasePublication::Disabled);
         }
         let tag = Self::tag(&request);
+        let encoded_tag = url::form_urlencoded::byte_serialize(tag.as_bytes()).collect::<String>();
         let package = Self::package_name(&request)?;
         if mode == PublishMode::DryRun {
             let body = serde_json::to_vec(
@@ -188,10 +191,32 @@ impl ReleasePublisher for GitLabPublisher {
                 deadline,
             )
             .await?;
-        if !(status.is_success()
-            || status == StatusCode::BAD_REQUEST
-            || status == StatusCode::CONFLICT)
-        {
+        if status == StatusCode::BAD_REQUEST || status == StatusCode::CONFLICT {
+            let tag_path = format!(
+                "projects/{project}/repository/tags/{}",
+                url::form_urlencoded::byte_serialize(tag.as_bytes()).collect::<String>()
+            );
+            let (verify_status, verify_body) = self
+                .client
+                .request_with_header(
+                    Method::GET,
+                    &tag_path,
+                    HeaderName::from_static("private-token"),
+                    &self.token,
+                    cancellation.clone(),
+                    deadline,
+                )
+                .await?;
+            let matches_commit = verify_status.is_success()
+                && serde_json::from_slice::<serde_json::Value>(&verify_body)
+                    .ok()
+                    .and_then(|value| value.get("commit")?.get("id")?.as_str().map(str::to_owned))
+                    .as_deref()
+                    == Some(request.context.commit_sha.as_str());
+            if !matches_commit {
+                return Err(IntegrationError::Remote(status));
+            }
+        } else if !(status.is_success() || status == StatusCode::CONFLICT) {
             return Err(IntegrationError::Remote(status));
         }
         let release_path = format!("projects/{project}/releases");
@@ -206,12 +231,30 @@ impl ReleasePublisher for GitLabPublisher {
                 body,
                 HeaderName::from_static("private-token"),
                 &self.token,
-                cancellation,
+                cancellation.clone(),
                 deadline,
             )
             .await?;
         if !(status.is_success() || status == StatusCode::CONFLICT) {
             return Err(IntegrationError::Remote(status));
+        }
+        if status == StatusCode::CONFLICT {
+            let (existing_status, existing_body) = self
+                .client
+                .request_with_header(
+                    Method::GET,
+                    &format!("projects/{project}/releases/{encoded_tag}"),
+                    HeaderName::from_static("private-token"),
+                    &self.token,
+                    cancellation.clone(),
+                    deadline,
+                )
+                .await?;
+            let existing: serde_json::Value = serde_json::from_slice(&existing_body)?;
+            if !existing_status.is_success() || existing["tag_name"].as_str() != Some(tag.as_str())
+            {
+                return Err(IntegrationError::InvalidResponse("GitLab release conflict"));
+            }
         }
         let release_id = serde_json::from_slice::<serde_json::Value>(&response)
             .ok()
@@ -229,7 +272,7 @@ impl ReleasePublisher for GitLabPublisher {
                     file.metadata.relative_path.clone().into(),
                 ))?;
             let package_path =
-                format!("projects/{project}/packages/generic/{package}/{tag}/{name}");
+                format!("projects/{project}/packages/generic/{package}/{encoded_tag}/{name}");
             let link_body = serde_json::to_vec(&json!({
                 "name": name,
                 "url": self.client.public_url(&package_path)?.to_string(),
@@ -239,69 +282,99 @@ impl ReleasePublisher for GitLabPublisher {
                 .client
                 .request_json_with_header(
                     Method::POST,
-                    &format!("projects/{project}/releases/{tag}/assets/links"),
+                    &format!("projects/{project}/releases/{encoded_tag}/assets/links"),
                     link_body,
                     HeaderName::from_static("private-token"),
                     &self.token,
-                    CancellationToken::new(),
-                    Instant::now() + Duration::from_secs(30),
+                    cancellation.clone(),
+                    deadline,
                 )
                 .await?;
             if !(link_status.is_success() || link_status == StatusCode::CONFLICT) {
                 return Err(IntegrationError::Remote(link_status));
             }
+            if link_status == StatusCode::CONFLICT {
+                let links = self
+                    .list_all(
+                        &format!("projects/{project}/releases/{encoded_tag}/assets/links"),
+                        cancellation.clone(),
+                        deadline,
+                    )
+                    .await?;
+                let expected_url = self.client.public_url(&package_path)?.to_string();
+                if !links.iter().any(|link| {
+                    link["name"].as_str() == Some(name)
+                        && link["url"].as_str() == Some(expected_url.as_str())
+                }) {
+                    return Err(IntegrationError::InvalidResponse(
+                        "GitLab release link conflict",
+                    ));
+                }
+            }
         }
-        let deleted_release_objects =
-            if request.context.ref_kind == crate::ci_context::RefKind::Branch {
-                self.retain_snapshots(
-                    &project,
-                    &tag,
-                    CancellationToken::new(),
-                    Instant::now() + Duration::from_secs(30),
-                )
+        let retention = if request.context.ref_kind == crate::ci_context::RefKind::Branch {
+            self.retain_snapshots(&project, &tag, cancellation, deadline)
                 .await?
-            } else {
-                0
-            };
+        } else {
+            ReleaseRetention::default()
+        };
         Ok(ReleasePublication::Published {
             release_id,
             uploaded: true,
-            retention: ReleaseRetention {
-                deleted_release_objects,
-                ..ReleaseRetention::default()
-            },
+            retention: ReleaseRetention { ..retention },
         })
     }
 }
 
 impl GitLabPublisher {
+    async fn list_all(
+        &self,
+        path: &str,
+        cancellation: CancellationToken,
+        deadline: Instant,
+    ) -> Result<Vec<serde_json::Value>, IntegrationError> {
+        let mut values = Vec::new();
+        for page in 1.. {
+            let separator = if path.contains('?') { '&' } else { '?' };
+            let (status, body) = self
+                .client
+                .request_with_header(
+                    Method::GET,
+                    &format!("{path}{separator}per_page=100&page={page}"),
+                    HeaderName::from_static("private-token"),
+                    &self.token,
+                    cancellation.clone(),
+                    deadline,
+                )
+                .await?;
+            if !status.is_success() {
+                return Err(IntegrationError::Remote(status));
+            }
+            let items = serde_json::from_slice::<Vec<serde_json::Value>>(&body)
+                .map_err(|_| IntegrationError::InvalidResponse("invalid GitLab list"))?;
+            let complete = items.len() < 100;
+            values.extend(items);
+            if complete {
+                return Ok(values);
+            }
+        }
+        unreachable!()
+    }
+
     async fn retain_snapshots(
         &self,
         project: &str,
         current_tag: &str,
         cancellation: CancellationToken,
         deadline: Instant,
-    ) -> Result<usize, IntegrationError> {
-        let path = format!("projects/{project}/releases?per_page=100");
-        let (status, body) = self
-            .client
-            .request_with_header(
-                Method::GET,
-                &path,
-                HeaderName::from_static("private-token"),
-                &self.token,
+    ) -> Result<ReleaseRetention, IntegrationError> {
+        let mut snapshots = self
+            .list_all(
+                &format!("projects/{project}/releases"),
                 cancellation.clone(),
                 deadline,
             )
-            .await?;
-        if status == StatusCode::NOT_FOUND {
-            return Ok(0);
-        }
-        if !status.is_success() {
-            return Err(IntegrationError::Remote(status));
-        }
-        let mut snapshots = serde_json::from_slice::<Vec<serde_json::Value>>(&body)
-            .map_err(|_| IntegrationError::InvalidResponse("invalid GitLab release list"))?
+            .await?
             .into_iter()
             .filter_map(|value| {
                 let tag = value.get("tag_name")?.as_str()?.to_owned();
@@ -323,7 +396,7 @@ impl GitLabPublisher {
         let stale = snapshots
             .into_iter()
             .skip(self.snapshot_retention.saturating_sub(1));
-        let mut deleted = 0;
+        let mut outcome = ReleaseRetention::default();
         for (_, tag) in stale {
             let delete_path = format!(
                 "projects/{project}/releases/{}",
@@ -340,15 +413,73 @@ impl GitLabPublisher {
                     deadline,
                 )
                 .await?;
-            if status == StatusCode::NOT_FOUND {
-                continue;
-            }
-            if !status.is_success() {
+            if status != StatusCode::NOT_FOUND && !status.is_success() {
                 return Err(IntegrationError::Remote(status));
             }
-            deleted += 1;
+            if status.is_success() {
+                outcome.deleted_release_objects += 1;
+            }
+            let encoded_tag =
+                url::form_urlencoded::byte_serialize(tag.as_bytes()).collect::<String>();
+            let tag_delete_path = format!("projects/{project}/repository/tags/{encoded_tag}");
+            let (tag_status, _) = self
+                .client
+                .request_with_header(
+                    Method::DELETE,
+                    &tag_delete_path,
+                    HeaderName::from_static("private-token"),
+                    &self.token,
+                    cancellation.clone(),
+                    deadline,
+                )
+                .await?;
+            if tag_status != StatusCode::NOT_FOUND && !tag_status.is_success() {
+                return Err(IntegrationError::Remote(tag_status));
+            }
+            if tag_status.is_success() {
+                outcome.deleted_git_tags.push(tag.clone());
+            }
+            let package = url::form_urlencoded::byte_serialize(
+                self.project
+                    .split('/')
+                    .next_back()
+                    .unwrap_or("v8-ci")
+                    .as_bytes(),
+            )
+            .collect::<String>();
+            let package_list_path = format!(
+                "projects/{project}/packages?package_type=generic&package_name={package}&package_version={encoded_tag}"
+            );
+            let packages = self
+                .list_all(&package_list_path, cancellation.clone(), deadline)
+                .await?;
+            for package in packages {
+                if package.get("version").and_then(|v| v.as_str()) != Some(tag.as_str())
+                    || package.get("name").and_then(|v| v.as_str())
+                        != self.project.split('/').next_back()
+                {
+                    continue;
+                }
+                let id = package.get("id").and_then(|v| v.as_u64()).ok_or(
+                    IntegrationError::InvalidResponse("invalid GitLab package id"),
+                )?;
+                let (delete_status, _) = self
+                    .client
+                    .request_with_header(
+                        Method::DELETE,
+                        &format!("projects/{project}/packages/{id}"),
+                        HeaderName::from_static("private-token"),
+                        &self.token,
+                        cancellation.clone(),
+                        deadline,
+                    )
+                    .await?;
+                if delete_status != StatusCode::NOT_FOUND && !delete_status.is_success() {
+                    return Err(IntegrationError::Remote(delete_status));
+                }
+            }
         }
-        Ok(deleted)
+        Ok(outcome)
     }
 }
 

@@ -330,9 +330,6 @@ impl BoundedHttpClient {
         cancellation: CancellationToken,
         deadline: Instant,
     ) -> Result<(StatusCode, Vec<u8>), IntegrationError> {
-        if body.len() > self.max_body {
-            return Err(IntegrationError::BodyTooLarge);
-        }
         let builder = self
             .request_builder(method, path)?
             .header(header, value)
