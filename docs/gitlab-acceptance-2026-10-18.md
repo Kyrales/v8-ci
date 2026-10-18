@@ -17,4 +17,10 @@ Project: https://gitlab.kpkrs.ru/otus/v8_ci_gitlab ; default branch `develop`.
 - Original `otus_JenkinsExample_EDT`: clean, GitHub origin unchanged. Independent copy: GitLab origin only.
 - Two SOL high review rounds: tag release routing, API auth/reconcile, runner activation locks, binary rollback, API base path, unique Docker tags and image predecessor labeling reviewed and corrected. Additional review found stale handoff paths across shell jobs; fixed by `GIT_STRATEGY=empty` in project `74c194d`.
 
-Feature/tag routes and live acceptance of the final continuation workspace change remain in progress; pipeline 15 verifies that change. No completion claim for those checks yet.
+Pipeline 15 (jobs 91–96), commit 74c194d84554608e4a31a247dcab1fb80232f819: all six jobs successful with clean continuation workspaces. Downloaded snapshot CF checksum matches da5446e71b7617ce0d173361521aac9ce8aa485f6170fe6748acb1abae6be2b4.
+
+Feature pipeline 16 (jobs 97–101), same commit: all five jobs successful; no CF/Release job and release/package counts unchanged (2). Allure project ci-gitlab-acceptance created. Branch removed locally and remotely after acceptance at the user's request.
+
+Tag pipeline 17 for annotated v1.0.41.3 is in progress; no completion claim for its result yet.
+
+Final review provider ambiguity fix e42df6d rejects both release providers before reading credentials. RED/GREEN test verified; config 54 + continuation 32 + publisher 54 = 140 passed. Standard release rebuilt after the source fix. Updated image 66a3af8add098972fe06618c890c1aeb6fa9b2dd8aaed40449af09a33748a691 built and smoke-tested, activation pending tag completion.
