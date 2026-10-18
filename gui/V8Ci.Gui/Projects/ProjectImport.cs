@@ -273,7 +273,7 @@ public sealed partial class ProjectImport(string? stateRoot = null, string? envi
     }
 
     private static bool IsResource(string format, string path) => format == "orchestrator" &&
-        (path.EndsWith("executor.image", StringComparison.Ordinal) || path.Contains(".databases.", StringComparison.Ordinal) || path is "report.publish.allure.project_id" or "release.publish.gitflic.project" or "notify.send.telegram.chat_id") ||
+        (path.EndsWith("executor.image", StringComparison.Ordinal) || path.Contains(".databases.", StringComparison.Ordinal) || path is "report.publish.allure.project_id" or "release.publish.gitflic.project" or "release.publish.gitlab.project" or "notify.send.telegram.chat_id") ||
         (format is "runner" or "runner-local") && path.EndsWith(".dbms.name", StringComparison.Ordinal);
     private static bool ImageReference(string value) => Regex.IsMatch(value, @"\A[a-zA-Z0-9][a-zA-Z0-9._/:-]*(?:@sha256:[a-fA-F0-9]{64})?\z", RegexOptions.CultureInvariant) && !value.Contains("://", StringComparison.Ordinal);
     private static string? ReferenceName(string value) => Regex.Match(value, @"\A\$\{([A-Za-z_][A-Za-z0-9_]*)\}\z", RegexOptions.CultureInvariant) is { Success: true } match ? match.Groups[1].Value : null;

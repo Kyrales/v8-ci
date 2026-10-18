@@ -72,16 +72,20 @@ internal static class OrchestratorFields
         }
         Add("pipelines.*.*.step", "Choice", "Конвейер", "step-name", PipelineEditor.Kinds.ToArray()); Add("pipelines.*.*.retry", "Number", "Конвейер", "test-retry");
         foreach (var prefix in new[] { "report", "report.publish", "release", "release.publish", "notify", "notify.send" }) Add(prefix, "Object", "Интеграции", "object");
-        foreach (var prefix in new[] { "report.publish.allure", "release.publish.gitflic", "notify.send.telegram" })
+        foreach (var prefix in new[] { "report.publish.allure", "release.publish.gitflic", "release.publish.gitlab", "notify.send.telegram" })
         {
             Add(prefix, "Object", "Интеграции", "object");
             Add(prefix + ".publish_mode", "Choice", "Интеграции", "enum", "disabled", "dry-run", "live");
             Add(prefix + ".request_timeout", "Duration", "Интеграции", "duration");
         }
         Texts("report.publish.allure.", "Интеграции", "service_url", "project_id"); Locks("report.publish.allure.locks", "Интеграции");
-        Texts("release.publish.gitflic.", "Интеграции", "api_url", "project", "token", "registry_token");
-        Add("release.publish.gitflic.connect_timeout", "Duration", "Интеграции", "duration");
-        Add("release.publish.gitflic.snapshot_retention", "Number", "Интеграции", "nonnegative-integer");
+        foreach (var provider in new[] { "gitflic", "gitlab" })
+        {
+            var prefix = "release.publish." + provider;
+            Texts(prefix + ".", "Интеграции", "api_url", "project", "token", "registry_token");
+            Add(prefix + ".connect_timeout", "Duration", "Интеграции", "duration");
+            Add(prefix + ".snapshot_retention", "Number", "Интеграции", "nonnegative-integer");
+        }
         Texts("notify.send.", "Интеграции", "title", "locale", "timezone");
         Texts("notify.send.telegram.", "Интеграции", "api_url", "chat_id", "token");
         Add("cleanup", "Object", "Проект", "object"); Add("cleanup.enabled", "Boolean", "Проект", "boolean"); Add("cleanup.timeout", "Duration", "Проект", "duration");
@@ -89,7 +93,7 @@ internal static class OrchestratorFields
         {
             "project", "default_profile", "default_pipeline", "executor", "infobase", "profiles.*.executor", "profiles.*.infobase",
             "prepare.migration.close_epf", "prepare.after.*.cwd", "prepare.after.*.timeout",
-            "report.publish.allure", "release.publish.gitflic", "release.publish.gitflic.registry_token", "notify.send.telegram",
+            "report.publish.allure", "release.publish.gitflic", "release.publish.gitflic.registry_token", "release.publish.gitlab", "release.publish.gitlab.registry_token", "notify.send.telegram",
             "pipelines.*.*.timeout", "pipelines.*.*.retry", "pipelines.*.*.command", "pipelines.*.*.args", "pipelines.*.*.cwd", "pipelines.*.*.env"
         };
         foreach (var prefix in new[] { "infobase", "profiles.*.infobase" })
