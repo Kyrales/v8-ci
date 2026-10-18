@@ -21,9 +21,9 @@ Pipeline 15 (jobs 91–96), commit 74c194d84554608e4a31a247dcab1fb80232f819: all
 
 Feature pipeline 16 (jobs 97–101), same commit: all five jobs successful; no CF/Release job and release/package counts unchanged (2). Allure project ci-gitlab-acceptance created. Branch removed locally and remotely after acceptance at the user's request.
 
-Tag pipeline 17 for annotated v1.0.41.3 is in progress; no completion claim for its result yet.
+Tag pipeline 17 for annotated v1.0.41.3 completed successfully; detailed asset verification follows below.
 
-Final review provider ambiguity fix e42df6d rejects both release providers before reading credentials. RED/GREEN test verified; config 54 + continuation 32 + publisher 54 = 140 passed. Standard release rebuilt after the source fix. Updated image 66a3af8add098972fe06618c890c1aeb6fa9b2dd8aaed40449af09a33748a691 built and smoke-tested, activation pending tag completion.
+Final review provider ambiguity fix e42df6d rejects both release providers before reading credentials. RED/GREEN test verified; config 54 + continuation 32 + publisher 54 = 140 passed. Standard release rebuilt after the source fix. Updated image 66a3af8add098972fe06618c890c1aeb6fa9b2dd8aaed40449af09a33748a691 built and smoke-tested, subsequently activated after tag completion.
 
 Latest report endpoints verified for develop and ci-gitlab-acceptance: Allure summary shows 102 passed, 0 failed/broken. Raw job 92/98 artifacts independently confirm two passed VA cases in each group. YAxUnit CLI summary is 99/99; report normalization is reported separately rather than inferring raw counts from the Allure total. SOL high re-review confirmed e42df6d closes provider ambiguity with no new findings.
 
@@ -31,3 +31,5 @@ Latest report endpoints verified for develop and ci-gitlab-acceptance: Allure su
 Tag pipeline 17 for annotated v1.0.41.3: all four jobs 102–105 succeeded, including make.cf, release.publish and resource cleanup. Release v1.0.41.3 assets 1_0_41_3.cf (19,943,558 bytes) and checksum downloaded through Release links, matching SHA-256 468334914e2e4fb6650d45788f98efd36efb5bd5d066de201a9ca9357df34ff2.
 Final binary installed after automatically waiting for tag17: SHA 189028eba7aa5ef90ed0b971143a9e48598d4780d3314984c8f98673946d4169, backup suffix 20261018-154221, runner start time unchanged. Final image 66a3af8add098972fe06618c890c1aeb6fa9b2dd8aaed40449af09a33748a691 activated, previous active a703d277dfb62bb510d3dc502887eda6a1d660f97a8c5b494452c45b3960cb5e retained. develop HEAD/origin fd5a78f38a9d56bf633fa964ef64eb44fea849c0; final pipeline18 verifies installed artifacts.
 
+
+Allure develop report history verified through API: reports 1,2,3,4 retained with latest alias. Project docs-only rollback wording commit37a6e41 pushed with ci.skip while pipeline18 tests executable candidate fd5a78f; code, YAML and Docker files are unchanged between those commits. Both final SOL high reviewers confirmed the last source correction closes P2 with no new confirmed blocker.
