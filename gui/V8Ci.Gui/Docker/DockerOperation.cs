@@ -51,7 +51,7 @@ public sealed class DockerOperation(string executable, OperationRegistry registr
         bool reserved = false, Func<DockerImage, CancellationToken, Task<DockerImage>>? finalize = null, bool push = false)
     {
         cancellation = CancellationTokenSource.CreateLinkedTokenSource(ct); int? exit = null; int? releaseExit = null;
-        string? iidDirectory = null;
+        string? iidDirectory = null; var confirmedBuildFailure = false; var terminalBuildError = false; var transportFailure = false; var componentAttached = false;
         try
         {
             var client = new DockerClient(executable, owner, probeEnvironment); client.ValidateReference(reference);
@@ -109,11 +109,34 @@ public sealed class DockerOperation(string executable, OperationRegistry registr
             if (push && sourceImage != await client.InspectAsync(context, reference, cancellation.Token))
                 throw new IOException("Тег образа изменился перед отправкой.");
             invocation = await new CliClient().StartAsync(snapshot, cancellation.Token);
-            if (reserved) registry.AttachComponentProcess(snapshot.Id, snapshot, invocation.Identity);
+            if (reserved) { registry.AttachComponentProcess(snapshot.Id, snapshot, invocation.Identity); componentAttached = true; }
             else registry.AttachProcess(snapshot.Id, invocation.Identity);
             cancellation.Token.ThrowIfCancellationRequested();
-            await foreach (var line in invocation.Output.ReadAllAsync(cancellation.Token)) Output?.Invoke(line);
+            await foreach (var line in invocation.Output.ReadAllAsync(cancellation.Token))
+            {
+                if (line.Stream == CliOutputStream.StandardError &&
+                    (line.Text.StartsWith("ERROR: failed to build: failed to solve:", StringComparison.Ordinal) ||
+                     line.Text.StartsWith("ERROR: failed to solve:", StringComparison.Ordinal))) terminalBuildError = true;
+                if (line.Stream == CliOutputStream.StandardError &&
+                    (line.Text.Contains("rpc error: code = Unavailable", StringComparison.OrdinalIgnoreCase) ||
+                     line.Text.Contains("error reading from server: EOF", StringComparison.OrdinalIgnoreCase) ||
+                     line.Text.Contains("failed to receive status:", StringComparison.OrdinalIgnoreCase) ||
+                     line.Text.Contains("context canceled", StringComparison.OrdinalIgnoreCase) ||
+                     line.Text.Contains("context cancelled", StringComparison.OrdinalIgnoreCase) ||
+                     line.Text.Contains("deadline exceeded", StringComparison.OrdinalIgnoreCase))) transportFailure = true;
+                Output?.Invoke(line);
+            }
             exit = await invocation.Completion;
+            if (componentAttached) { registry.ObserveComponentProcessExit(snapshot.Id, invocation); componentAttached = false; }
+            // Only the direct client's terminal solver error proves failure; wrappers and lost transport need recovery.
+            if (exit != 0 && build is { Adapter: null } && terminalBuildError && !transportFailure && invocation.DroppedOutputLines == 0 && !invocation.DockerOutcomeUncertain && !cancellation.IsCancellationRequested)
+            {
+                var remaining = await client.FindTagAsync(context, reference, cancellation.Token);
+                if ((reserved && remaining is not null) || expected != await client.InspectContextAsync(context, cancellation.Token))
+                    throw new IOException("Состояние Docker после ошибки сборки не подтверждено.");
+                confirmedBuildFailure = true; releaseExit = exit;
+                return new(snapshot.Id, false, false, exit, null);
+            }
             if (exit != 0 || invocation.DockerOutcomeUncertain) { releaseExit = exit; return new(snapshot.Id, false, true, exit, null); }
             var image = await client.InspectAsync(context, reference, cancellation.Token);
             if (image.Endpoint != expected.Endpoint || image.ContextFingerprint != expected.Fingerprint) throw new IOException("Docker context изменился во время обновления.");
@@ -156,7 +179,16 @@ public sealed class DockerOperation(string executable, OperationRegistry registr
         }
         finally
         {
-            try { if (!reserved && ActiveOperationId is { } id) registry.Release(id, releaseExit); }
+            try
+            {
+                if (componentAttached && invocation?.Completion.IsCompletedSuccessfully == true && ActiveOperationId is { } componentId)
+                    registry.ObserveComponentProcessExit(componentId, invocation);
+                if (!reserved && ActiveOperationId is { } id)
+                {
+                    if (confirmedBuildFailure) registry.FinishFailedDockerBuild(id, invocation!);
+                    else registry.Release(id, releaseExit);
+                }
+            }
             finally
             {
                 try { if (iidDirectory is not null && Directory.Exists(iidDirectory)) { foreach (var file in Directory.GetFiles(iidDirectory)) File.Delete(file); Directory.Delete(iidDirectory); } }

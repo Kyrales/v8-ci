@@ -13,6 +13,58 @@ namespace V8Ci.Gui.Tests;
 
 public sealed class ShellTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ClosingWithUnownedOperationsRequiresConfirmationAndPreservesReservations(bool unknown)
+    {
+        await Sta.RunAsync(() =>
+        {
+            var root = Path.Combine(Path.GetTempPath(), "v8-ci-close-test-" + Guid.NewGuid());
+            Directory.CreateDirectory(root);
+            var registryPath = Path.Combine(root, "operations");
+            var snapshot = new OperationSnapshot(Guid.NewGuid(), ProjectCatalog.Resolve(root), OperationKind.DockerBuild,
+                Path.Combine(root, "docker.exe"), [], root, new Dictionary<string, string>(), [], [],
+                resourceKeys: ["docker-resource"]);
+            MainWindow? window = null;
+            var allowClose = false;
+            try
+            {
+                using var registry = new OperationRegistry(registryPath);
+                registry.Reserve(snapshot);
+                if (unknown) registry.Release(snapshot.Id, 1);
+                var original = Assert.Single(registry.Active);
+                var model = new ShellViewModel(operations: registry);
+                var prompts = 0;
+                window = new MainWindow(model, new ProjectCatalog(Path.Combine(root, "projects.json")), () => { prompts++; return allowClose; });
+                var closed = false;
+                window.Closed += (_, _) => closed = true;
+
+                window.Close();
+                Assert.False(closed);
+                Assert.Equal(1, prompts);
+                Assert.Equal(original, Assert.Single(registry.Active));
+
+                allowClose = true;
+                window.Close();
+                Assert.True(closed);
+                Assert.Equal(2, prompts);
+                using var reopened = new OperationRegistry(registryPath);
+                var retained = Assert.Single(reopened.Active);
+                Assert.Equal(snapshot.Id, retained.Id);
+                Assert.Equal(original.State, retained.State);
+                Assert.Equal(original.ResourceKeys, retained.ResourceKeys);
+            }
+            finally
+            {
+                allowClose = true;
+                window?.Close();
+                Directory.Delete(root, true);
+            }
+            return Task.CompletedTask;
+        });
+    }
+
     [Fact]
     public void BuildCardDisplaysRunIdentityInsteadOfOperationIdentity()
     {

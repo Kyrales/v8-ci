@@ -141,6 +141,14 @@ public sealed partial class OperationRegistry : IDisposable
         Update(id, record => record with { State = exitCode == 0 ? OperationState.Succeeded :
             record.Kind is OperationKind.DockerBuild or OperationKind.DockerPull or OperationKind.DockerPush ? OperationState.Unknown : OperationState.Failed, ExitCode = exitCode });
     }
+    internal void FinishFailedDockerBuild(Guid id, CliInvocation invocation) => Update(id, record =>
+        record.Kind == OperationKind.DockerBuild && record.ComponentBuild is null && invocation.Completion.IsCompletedSuccessfully && invocation.Completion.Result != 0 &&
+        record.ProcessId == invocation.Identity.ProcessId && record.ProcessCreationTime == invocation.Identity.CreationTime &&
+        record.ExecutableIdentity == invocation.Identity.ExecutableHash &&
+        record.Executable.Equals(Path.GetFullPath(invocation.Identity.Executable), StringComparison.OrdinalIgnoreCase)
+            ? record with { State = OperationState.Failed, ExitCode = invocation.Completion.Result }
+            : throw new IOException("Не подтверждено завершение неудачной сборки Docker."));
+
     internal void ReleaseTemporaryInputLeases(Guid id,IReadOnlyList<string> paths)
     {
         var selected=paths.Select(path=>Path.GetFullPath(path)).ToHashSet(StringComparer.OrdinalIgnoreCase);

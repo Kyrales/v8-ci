@@ -47,9 +47,10 @@ public sealed class ComponentBuildOperation(string executable, OperationRegistry
                 new[] { "--context", settings.Context }.Concat(args).ToArray(), owner.WorkingDirectory, environment, [], secrets,
                 dockerEndpoint: expected!.Endpoint, dockerContext: settings.Context);
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token); deadline.CancelAfter(timeout ?? TimeSpan.FromMinutes(10));
+            var attached = false;
             try
             {
-                child = await new CliClient().StartAsync(snapshot, deadline.Token); registry.AttachComponentProcess(id, snapshot, child.Identity);
+                child = await new CliClient().StartAsync(snapshot, deadline.Token); registry.AttachComponentProcess(id, snapshot, child.Identity); attached = true;
                 await foreach (var line in child.Output.ReadAllAsync(deadline.Token)) Output?.Invoke(line);
                 var exit = await child.Completion.WaitAsync(deadline.Token);
                 if (exit != 0)
@@ -67,7 +68,11 @@ public sealed class ComponentBuildOperation(string executable, OperationRegistry
                 else if (child?.DockerOutcomeUncertain == true) uncertain = true;
                 throw;
             }
-            finally { if (child?.Completion.IsCompleted == true) child = null; }
+            finally
+            {
+                if (attached && child?.Completion.IsCompletedSuccessfully == true) registry.ObserveComponentProcessExit(id, child);
+                if (child?.Completion.IsCompleted == true) child = null;
+            }
         }
         async Task Runtime(string image, string script, string label, bool entrypoint, CancellationToken token)
         {
@@ -175,7 +180,9 @@ public sealed class ComponentBuildOperation(string executable, OperationRegistry
             if (!result.Succeeded || result.Image is null)
             {
                 uncertain |= result.Uncertain && !finalized;
-                throw new IOException(Error ?? "Не удалось подтвердить сборку кандидата. Проверьте журнал Docker.");
+                throw new IOException(Error ?? (!result.Uncertain && result.ExitCode is { } code && code != 0
+                    ? "Сборка Docker завершилась с кодом " + code + ". Проверьте журнал Docker."
+                    : "Не удалось подтвердить сборку кандидата. Проверьте журнал Docker."));
             }
             resultImage = result.Image;
         }

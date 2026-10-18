@@ -138,6 +138,14 @@ if (Environment.GetEnvironmentVariable("V8CI_TEST_DOCKER_STATE") is { } dockerSt
     else if (args.Length >= 10 && args[0] == "--context" && args[1] == context && args[2] == "build")
     {
         Console.Error.WriteLine("build output build-private-canary");
+        if (state.RootElement.TryGetProperty("buildError", out var buildError) && buildError.ValueKind == JsonValueKind.String) Console.Error.WriteLine(buildError.GetString());
+        if (state.RootElement.TryGetProperty("buildOutputFlood", out var flood))
+        {
+            while (!File.Exists(flood.GetProperty("start").GetString())) await Task.Delay(10);
+            for (var index = 0; index < 6000; index++) Console.Error.WriteLine("build progress " + index + " " + new string('x', 256));
+            Console.Error.Flush();
+            await File.WriteAllTextAsync(flood.GetProperty("done").GetString()!, "done");
+        }
         if (state.RootElement.TryGetProperty("buildWait", out var marker))
         {
             if (state.RootElement.TryGetProperty("buildPidFile", out var pidFile)) await File.WriteAllTextAsync(pidFile.GetString()!, Environment.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture));
