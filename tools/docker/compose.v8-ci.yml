@@ -1,0 +1,36 @@
+name: v8-ci
+services:
+  registry:
+    image: registry:2.8.3
+    restart: unless-stopped
+    ports:
+      - "${REGISTRY_BIND:-127.0.0.1}:${REGISTRY_PORT:-5051}:5000"
+    environment:
+      REGISTRY_STORAGE_FILESYSTEM_ROOTDIRECTORY: /var/lib/registry
+    volumes:
+      - ${REGISTRY_DATA:-/srv/v8-ci-gitlab/registry}:/var/lib/registry
+    healthcheck:
+      test: [CMD, wget, -qO-, http://127.0.0.1:5000/v2/]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  runner:
+    image: v8-ci-runner:18.5.0
+    build:
+      context: .
+      dockerfile: Dockerfile.runner
+    command: [run, --user, root, --working-directory, /srv/v8-ci-gitlab/work]
+    restart: unless-stopped
+    privileged: true
+    environment:
+      DOCKER_HOST: unix:///var/run/docker.sock
+    volumes:
+      - ${RUNNER_CONFIG:-/srv/v8-ci-gitlab/runner}:/etc/gitlab-runner
+      - ${WORK_ROOT:-/srv/v8-ci-gitlab/work}:/srv/v8-ci-gitlab/work
+      - ${STATE_ROOT:-/srv/v8-ci-gitlab/state}:/srv/v8-ci-gitlab/state
+      - ${EXPORT_ROOT:-/srv/v8-ci-gitlab/exports}:/srv/v8-ci-gitlab/exports
+      - ${LOCK_ROOT:-/srv/v8-ci-gitlab/locks}:/srv/v8-ci-gitlab/locks
+      - ${TOOLS_ROOT:-/srv/v8-ci-gitlab/tools}:/srv/v8-ci-gitlab/tools
+      - /var/run/docker.sock:/var/run/docker.sock
+
