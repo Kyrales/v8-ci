@@ -1,5 +1,9 @@
 # Общий stack v8-ci на dockerman
 
+Для нового хоста см. [инструкцию развёртывания контура для ИИ](../../docs/ai-ci-contour-setup.md).
+Она описывает первичную установку, переносимые параметры и обязательную очистку;
+этот файл фиксирует устройство конкретного dockerman.
+
 `compose.v8-ci.yml` содержит общий GitLab Runner и Docker Registry.
 Проектный Allure разворачивается отдельной схемой в v8_ci_gitlab/tools/ci.
 На сервере общая схема: /srv/v8-ci/deployment/compose.yaml (project v8-ci),
