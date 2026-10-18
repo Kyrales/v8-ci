@@ -29,3 +29,6 @@
 применяйте только после успешной полной release-сборки текущих исходников.
 Обновление исполняемого файла не меняет закреплённый digest CI-образа:
 для него используется `v8_ci_gitlab/tools/ci/update-gitlab-ci-image.ps1`.
+
+Runner находится в общем stack `v8-ci` (контейнер `v8-ci-runner-1`); Registry там же, Allure проекта — в отдельном `v8-ci-gitlab`. Общая Compose-схема: tools/docker/compose.v8-ci.yml. Пути данных и GitLab runner ID сохранены.
+

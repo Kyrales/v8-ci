@@ -36,6 +36,10 @@
   digest работающего pipeline. Continuation-задания очищают старые handoff
   перед загрузкой артефактов через `GIT_STRATEGY=empty`.
 
+- Общие Runner и Registry вынесены в независимый stack `v8-ci`; проектный
+  `v8-ci-gitlab` содержит только Allure. Добавлена общая Compose-схема
+  `tools/docker/compose.v8-ci.yml`; deploy helper использует новое имя runner.
+
 ## [0.1.15] - 2026-10-14
 
 ### Подготовка файловой базы в Docker на Windows

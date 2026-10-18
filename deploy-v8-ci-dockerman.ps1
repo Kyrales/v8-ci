@@ -51,7 +51,7 @@ $remoteScript = @'
 set -eu
 bin=/srv/v8-ci-gitlab/tools/v8-ci
 manifest=/srv/v8-ci-gitlab/tools/v8-ci-release.properties
-container=v8-ci-gitlab-runner-1
+container=v8-ci-runner-1
 upload=__UPLOAD__
 expected_version=__VERSION__
 expected_sha=__SHA256__
