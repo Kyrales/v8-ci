@@ -143,6 +143,8 @@ Get-Content -LiteralPath $CredentialEnvFile | ForEach-Object {
 if (-not $credentials['gitlab_token']) { throw 'Missing gitlab_token in CredentialEnvFile.' }
 $headers = @{ 'PRIVATE-TOKEN' = $credentials['gitlab_token'] }
 $runnerApi = "https://gitlab.kpkrs.ru/api/v4/runners/$RunnerId"
+Invoke-Native $plink @('-batch', '-ssh', '-hostkey', $hostKey, '-i', $privateKey, $server, 'mkdir /srv/v8-ci-gitlab/locks/image-activation.lock')
+try {
 $runner = Invoke-RestMethod -Headers $headers -Uri $runnerApi
 if ($runner.description -ne 'v8-ci-gitlab-dockerman') { throw 'Unexpected GitLab runner identity.' }
 $wasPaused = [bool]$runner.paused
@@ -182,3 +184,7 @@ try {
     } else { Write-Warning 'Installation did not complete successfully; runner remains paused for inspection of the binary and rollback.' }
 }
 Write-Host "Done: v8-ci $version from $commit is installed on dockerman (192.168.1.59)."
+} finally {
+    & $plink -batch -ssh -hostkey $hostKey -i $privateKey $server 'rmdir /srv/v8-ci-gitlab/locks/image-activation.lock'
+    if ($LASTEXITCODE -ne 0) { Write-Warning 'Could not release deployment lock.' }
+}
