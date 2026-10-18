@@ -1,0 +1,150 @@
+using System.IO;
+using System.Text.Json;
+using V8Ci.Gui.Docker;
+using V8Ci.Gui.Execution;
+using V8Ci.Gui.Projects;
+
+namespace V8Ci.Gui.Tests;
+
+public sealed class DockerPushTests
+{
+    private const string Reference = "registry2.kpkrs.ru/project-ci:0.1.16";
+    [Fact]
+    public async Task ExitedPushIsRecoveredAsUnknownAndKeepsResourceLock()
+    {
+        Assert.Equal(6, (int)OperationKind.DockerPull);
+        Assert.Equal(7, (int)OperationKind.DockerBuild);
+        Assert.Equal(8, (int)OperationKind.SeedPreparation);
+        var root = Directory.CreateTempSubdirectory("v8-ci-push-recovery-").FullName;
+        try
+        {
+            var executable = Path.Combine(AppContext.BaseDirectory, "TestProcess", "V8Ci.Gui.TestProcess.exe");
+            var snapshot = new OperationSnapshot(Guid.NewGuid(), ProjectCatalog.Resolve(root), OperationKind.DockerPush,
+                executable, ["--context", "desktop-linux", "image", "push", Reference], root, new Dictionary<string, string>(), [], [],
+                dockerImageReference: Reference, resourceKeys: ["docker-tag|endpoint|" + Reference], dockerEndpoint: "endpoint", dockerContext: "desktop-linux");
+            using (var registry = new OperationRegistry(Path.Combine(root, "operations"))) registry.Reserve(snapshot);
+            using var reopened = new OperationRegistry(Path.Combine(root, "operations"));
+            var record = Assert.Single(await new OperationRecovery(reopened, _ => Task.FromResult(ProcessObservation.Exited)).ReconcileAsync(CancellationToken.None));
+            Assert.Equal(OperationState.Unknown, record.State);
+            Assert.Equal(OperationKind.DockerPush, record.Kind);
+            Assert.Equal("desktop-linux", record.DockerContext);
+            Assert.False(reopened.CanUseProject(snapshot.Project));
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Theory]
+    [InlineData("registry2.kpkrs.ru/project-ci:0.1.16", true)]
+    [InlineData("localhost:5051/team/project:tag", true)]
+    [InlineData("docker.io/team/project:tag", true)]
+    [InlineData("project-ci:latest", false)]
+    [InlineData("registry2.kpkrs.ru/project-ci", false)]
+    [InlineData("registry2.kpkrs.ru/project-ci@sha256:abc", false)]
+    [InlineData("https://registry2.kpkrs.ru/project-ci:tag", false)]
+    public void PushRequiresExplicitRegistryAndTag(string reference, bool valid) =>
+        Assert.Equal(valid, DockerOperation.IsPushReference(reference));
+
+    [Fact]
+    public async Task GuiPushButtonUsesSavedContextAndDoesNotApplyImage() => await Sta.RunAsync(async () =>
+    {
+        var root = Directory.CreateTempSubdirectory("v8-ci-gui-push-").FullName;
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(root, "v8ci.yaml"), "version: 2\nexecutor: {type: docker, image: '${CI_IMAGE}'}\n");
+            var documents = await V8Ci.Gui.Configuration.DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None);
+            var environment = await V8Ci.Gui.Security.EnvironmentWorkspace.LoadAsync(documents, Path.Combine(root, "protected"), CancellationToken.None);
+            var settings = await ImageSettings.LoadAsync(documents, CancellationToken.None);
+            settings.Set("dockerContext", "desktop-linux"); settings.Set("imageReference", Reference); settings.Set("applyAfterPull", true);
+            var state = Path.Combine(root, "docker.json"); var id = "sha256:" + new string('a', 64);
+            await File.WriteAllTextAsync(state, JsonSerializer.Serialize(new { context = "desktop-linux", endpoint = "npipe:////./pipe/dockerDesktopLinuxEngine", imageId = id,
+                images = new[] { new { reference = Reference, id, size = 123L } } }));
+            using var registry = new OperationRegistry(Path.Combine(root, "operations"));
+            using var model = new V8Ci.Gui.Views.DockerViewModel(documents, environment, settings, registry,
+                Path.Combine(AppContext.BaseDirectory, "TestProcess", "V8Ci.Gui.TestProcess.exe"), inheritedEnvironment: () => new Dictionary<string, string>(),
+                probeEnvironment: new Dictionary<string, string> { ["V8CI_TEST_DOCKER_STATE"] = state });
+            model.ResolveBeforeOperation = _ => Task.FromResult(true);
+            model.SaveAfterSuccess = _ => throw new InvalidOperationException("Push must not apply settings");
+            var view = new V8Ci.Gui.Views.DockerOperationView { DataContext = model };
+            var panel = Assert.IsType<System.Windows.Controls.StackPanel>(view.Content);
+            var buttons = panel.Children.OfType<System.Windows.Controls.WrapPanel>().Single().Children.OfType<System.Windows.Controls.Button>();
+            var button = Assert.Single(buttons, item => Equals(item.Content, "Отправить в registry"));
+            view.Measure(new System.Windows.Size(900, 600)); view.Arrange(new System.Windows.Rect(0, 0, 900, 600));
+            Assert.True(button.IsEnabled);
+            var drafts = documents.Documents.ToDictionary(file => file.Path, file => file.DraftHash);
+            button.RaiseEvent(new System.Windows.RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
+            await model.WaitForIdleAsync();
+            Assert.Equal("Образ отправлен в registry", model.Status);
+            Assert.False(model.EnvironmentApplied);
+            Assert.All(documents.Documents, file => Assert.Equal(drafts[file.Path], file.DraftHash));
+            Assert.Null(environment.ReadValue("CI_IMAGE"));
+            Assert.NotEmpty(model.Log);
+            model.Reference = "local-only:latest";
+            System.Windows.Threading.Dispatcher.CurrentDispatcher.Invoke(() => { }, System.Windows.Threading.DispatcherPriority.DataBind);
+            Assert.False(button.IsEnabled);
+        }
+        finally { Directory.Delete(root, true); }
+    });
+
+    [Theory]
+    [InlineData("success")]
+    [InlineData("failure")]
+    [InlineData("tag")]
+    [InlineData("context")]
+    [InlineData("cancel")]
+    [InlineData("invalid")]
+    [InlineData("before-launch")]
+    [InlineData("missing")]
+    public async Task PushUsesContextAndTracksOnlyConfirmedSuccess(string scenario)
+    {
+        var root = Directory.CreateTempSubdirectory("v8-ci-push-").FullName;
+        try
+        {
+            var state = Path.Combine(root, "docker.json");
+            var calls = Path.Combine(root, "calls.jsonl");
+            var marker = Path.Combine(root, "started");
+            var id = "sha256:" + new string('a', 64);
+            void Write(bool changed = false) => File.WriteAllText(state, JsonSerializer.Serialize(new {
+                context = "desktop-linux", endpoint = changed && scenario == "context" ? "tcp://changed:2376" : "npipe:////./pipe/dockerDesktopLinuxEngine",
+                imageId = changed && scenario is "tag" or "before-launch" ? "sha256:" + new string('b', 64) : id,
+                images = new[] { new { reference = Reference, id, size = 123L } },
+                imageMissing = scenario == "missing", pushExit = scenario == "failure" ? 1 : 0, pushWait = scenario == "cancel" ? marker : null }));
+            Write();
+            var executable = Path.Combine(AppContext.BaseDirectory, "TestProcess", "V8Ci.Gui.TestProcess.exe");
+            var owner = new OperationSnapshot(Guid.NewGuid(), ProjectCatalog.Resolve(root), OperationKind.Plan,
+                executable, [], root, new Dictionary<string, string> { ["IB_PASSWORD"] = "private-project-canary" }, [], sensitiveValues: ["private-project-canary"]);
+            using var registry = new OperationRegistry(Path.Combine(root, "operations"));
+            using var operation = new DockerOperation(executable, registry, new Dictionary<string, string> {
+                ["V8CI_TEST_DOCKER_STATE"] = state, ["V8CI_TEST_DOCKER_CALLS"] = calls });
+            var output = new List<string>();
+            operation.Output += line => { output.Add(line.Text); if (line.Text.StartsWith("push output") && scenario is "tag" or "context") Write(true); };
+            operation.Changed += () => { if (scenario == "before-launch" && operation.ActiveOperationId is not null) Write(true); };
+            var pending = operation.PushAsync(owner, "desktop-linux", scenario == "invalid" ? "local-image:latest" : Reference, CancellationToken.None);
+            if (scenario == "cancel")
+            {
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+                while (!File.Exists(marker)) await Task.Delay(10, timeout.Token);
+                Assert.True(operation.IsBusy);
+                await operation.CancelAsync();
+            }
+            var result = await pending.WaitAsync(TimeSpan.FromSeconds(20));
+            Assert.Equal(scenario == "success", result.Succeeded);
+            Assert.False(operation.IsBusy);
+            Assert.DoesNotContain(output, line => line.Contains("private-project-canary"));
+            if (scenario is "invalid" or "missing") { Assert.Empty(registry.Records);
+                if (File.Exists(calls)) Assert.DoesNotContain(File.ReadAllLines(calls), line => line.Contains("\"push\""));
+                return; }
+            var record = Assert.Single(registry.Records);
+            Assert.Equal(OperationKind.DockerPush, record.Kind);
+            Assert.Equal(scenario == "success" ? OperationState.Succeeded : OperationState.Unknown, record.State);
+            Assert.Equal(scenario == "success" ? id : null, record.DockerImageId);
+            var entries = File.ReadAllLines(calls).Select(line => JsonDocument.Parse(line)).ToArray();
+            try
+            {
+                Assert.Equal(scenario != "before-launch", entries.Any(entry => entry.RootElement.GetProperty("args").EnumerateArray().Select(value => value.GetString()).SequenceEqual(new[] { "--context", "desktop-linux", "image", "push", Reference })));
+                Assert.All(entries, entry => Assert.False(entry.RootElement.GetProperty("hasProjectPassword").GetBoolean()));
+            }
+            finally { foreach (var entry in entries) entry.Dispose(); }
+        }
+        finally { Directory.Delete(root, true); }
+    }
+}

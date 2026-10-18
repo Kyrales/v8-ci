@@ -21,6 +21,15 @@ public sealed class DockerOperation(string executable, OperationRegistry registr
         IsBusy = true; Changed?.Invoke();
         Observation = ExecuteAsync(owner, context, reference, null, ct); return Observation;
     }
+    public static bool IsPushReference(string reference) =>
+        System.Text.RegularExpressions.Regex.IsMatch(reference,
+            @"\A(?:localhost|[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+|[a-zA-Z0-9-]+:[0-9]+)(?::[0-9]+)?/[a-z0-9][a-z0-9._/-]*:[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}\z");
+    public Task<DockerOperationResult> PushAsync(OperationSnapshot owner, string context, string reference, CancellationToken ct)
+    {
+        if (IsBusy) throw new InvalidOperationException("Дождитесь завершения операции Docker.");
+        IsBusy = true; Changed?.Invoke();
+        Observation = ExecuteAsync(owner, context, reference, null, ct, push: true); return Observation;
+    }
     public Task<DockerOperationResult> BuildAsync(OperationSnapshot owner, string context, DockerBuildRequest request, CancellationToken ct)
     {
         if (IsBusy) throw new InvalidOperationException("Дождитесь завершения операции Docker.");
@@ -39,19 +48,21 @@ public sealed class DockerOperation(string executable, OperationRegistry registr
         Observation = ExecuteAsync(owner, context, frozen.Reference, frozen, ct, true, finalize); return Observation;
     }
     private async Task<DockerOperationResult> ExecuteAsync(OperationSnapshot owner, string context, string reference, DockerBuildRequest? build, CancellationToken ct,
-        bool reserved = false, Func<DockerImage, CancellationToken, Task<DockerImage>>? finalize = null)
+        bool reserved = false, Func<DockerImage, CancellationToken, Task<DockerImage>>? finalize = null, bool push = false)
     {
         cancellation = CancellationTokenSource.CreateLinkedTokenSource(ct); int? exit = null; int? releaseExit = null;
         string? iidDirectory = null;
         try
         {
             var client = new DockerClient(executable, owner, probeEnvironment); client.ValidateReference(reference);
+            if (push && !IsPushReference(reference)) throw new ArgumentException("Укажите registry/repository:tag для отправки образа.");
             if (build?.BuildArguments?.Values.Any(value=>owner.SensitiveValues.Any(secret=>secret.Length!=0 && value.Contains(secret,StringComparison.Ordinal)))==true)
                 throw new InvalidOperationException("Закрытые значения нельзя передавать в Docker build args.");
             var expected = await client.InspectContextAsync(context, cancellation.Token);
             if (reserved && expected.Endpoint != owner.DockerEndpoint) throw new IOException("Docker context отличается от зарезервированной операции.");
             if (reserved && registry.Active.Single(record => record.Id == owner.Id).ComponentBuild?.ContextFingerprint is { } fingerprint && fingerprint != expected.Fingerprint)
                 throw new IOException("Docker context изменился после проверки компонентов.");
+            var sourceImage = push ? await client.InspectAsync(context, reference, cancellation.Token) : null;
             var environment = DockerRuntime.CreateHostEnvironment(owner.Environment);
             if (probeEnvironment is not null) foreach (var pair in probeEnvironment) environment[pair.Key] = pair.Value;
             var arguments = new List<string> { "--context", context };
@@ -70,7 +81,7 @@ public sealed class DockerOperation(string executable, OperationRegistry registr
                 foreach (var pair in build.BuildArguments ?? new Dictionary<string,string>()) arguments.AddRange(["--build-arg", pair.Key + "=" + pair.Value]);
                 arguments.Add(Path.GetFullPath(build.ContextDirectory));
             }
-            else arguments.AddRange(["image", "pull", reference]);
+            else arguments.AddRange(["image", push ? "push" : "pull", reference]);
             var launchExecutable = executable;
             if (build?.Adapter is { } adapter)
             {
@@ -89,12 +100,14 @@ public sealed class DockerOperation(string executable, OperationRegistry registr
                     arguments.AddRange(["-BuildParameters", parameters]);
                 }
             }
-            var snapshot = new OperationSnapshot(reserved ? owner.Id : Guid.NewGuid(), owner.Project, build is null ? OperationKind.DockerPull : OperationKind.DockerBuild, launchExecutable,
+            var snapshot = new OperationSnapshot(reserved ? owner.Id : Guid.NewGuid(), owner.Project, push ? OperationKind.DockerPush : build is null ? OperationKind.DockerPull : OperationKind.DockerBuild, launchExecutable,
                 arguments, owner.WorkingDirectory, environment, lockedPaths, owner.SensitiveValues,
                 hashes, dockerImageReference: reference, resourceKeys: [V8Ci.Gui.Docker.DockerResourceIdentity.Key(expected.Endpoint, reference)], dockerEndpoint: expected.Endpoint, cancelProcessTree: build?.Adapter is not null, dockerContext: context);
             if (!reserved) await registry.ReserveAsync(snapshot, cancellation.Token);
             ActiveOperationId = snapshot.Id; Changed?.Invoke();
             if (expected != await client.InspectContextAsync(context, cancellation.Token)) throw new IOException("Docker context изменился перед обновлением.");
+            if (push && sourceImage != await client.InspectAsync(context, reference, cancellation.Token))
+                throw new IOException("Тег образа изменился перед отправкой.");
             invocation = await new CliClient().StartAsync(snapshot, cancellation.Token);
             if (reserved) registry.AttachComponentProcess(snapshot.Id, snapshot, invocation.Identity);
             else registry.AttachProcess(snapshot.Id, invocation.Identity);
@@ -104,6 +117,7 @@ public sealed class DockerOperation(string executable, OperationRegistry registr
             if (exit != 0 || invocation.DockerOutcomeUncertain) { releaseExit = exit; return new(snapshot.Id, false, true, exit, null); }
             var image = await client.InspectAsync(context, reference, cancellation.Token);
             if (image.Endpoint != expected.Endpoint || image.ContextFingerprint != expected.Fingerprint) throw new IOException("Docker context изменился во время обновления.");
+            if (sourceImage is not null && image.Id != sourceImage.Id) throw new IOException("Тег образа изменился во время отправки.");
             if (iidFile is not null)
             {
                 if (!File.Exists(iidFile) || new FileInfo(iidFile).Length > 256 || (File.GetAttributes(iidFile) & FileAttributes.ReparsePoint) != 0)

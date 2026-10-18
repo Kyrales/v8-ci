@@ -194,6 +194,31 @@ public sealed partial class DockerViewModel : INotifyPropertyChanged, IDisposabl
         { Error = "Не удалось применить образ. Проверьте профиль, окружение и Docker context."; return false; }
         finally { checking.Dispose(); checking = null; busy = false; StateChanged(); }
     }
+    public bool CanPush => CanPull && DockerOperation.IsPushReference(reference);
+    public async Task<bool> PushAsync(CancellationToken ct)
+    {
+        if (!CanPush) return false;
+        busy = true; checking = CancellationTokenSource.CreateLinkedTokenSource(ct); Error = null;
+        Status = "Подготовка отправки"; StateChanged();
+        try
+        {
+            if (!await ResolveBeforeOperation(checking.Token)) { Status = "Отправка отменена"; return false; }
+            checking.Token.ThrowIfCancellationRequested();
+            var owner = await OwnerAsync(); var targetContext = context; var targetReference = reference;
+            operation ??= new(owner.Executable, registry, probeEnvironment);
+            operation.Changed -= StateChanged; operation.Changed += StateChanged;
+            operation.Output -= Append; operation.Output += Append;
+            ClearOperationLog(); Status = "Отправка образа в registry"; StateChanged();
+            var result = await operation.PushAsync(owner, targetContext, targetReference, checking.Token);
+            Status = result.Succeeded ? "Образ отправлен в registry" : result.Uncertain ? "Отправка не подтверждена · проверьте журнал и registry" : "Образ не отправлен";
+            if (!result.Succeeded) Error = "Проверьте локальный образ, доступ к registry и docker login. Подробности в журнале.";
+            return result.Succeeded;
+        }
+        catch (OperationCanceledException) { Status = "Отправка отменена"; return false; }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or ArgumentException or TimeoutException or KeyNotFoundException)
+        { Status = "Образ не отправлен"; Error = "Проверьте настройки Docker и доступ к registry."; return false; }
+        finally { checking.Dispose(); checking = null; busy = false; StateChanged(); }
+    }
     public async Task<bool> PullAsync(CancellationToken ct)
     {
         if (!CanPull) return false; busy = true; checking = CancellationTokenSource.CreateLinkedTokenSource(ct); ImageReady = false; EnvironmentApplied = false; Error = null; Status = "Подготовка обновления"; StateChanged();
@@ -231,7 +256,7 @@ public sealed partial class DockerViewModel : INotifyPropertyChanged, IDisposabl
     public async Task WaitForIdleAsync() { while (busy) await Task.Delay(25); if (componentOperation is not null) await componentOperation.WaitForIdleAsync(); if (operation is not null) await operation.WaitForIdleAsync(); }
     private void StateChanged()
     { if (ActiveOperationId is { } id) DisplayOperationId = id;
-      DiscoverComponentContexts(); RefreshTarget(); foreach (var name in new[] { nameof(DisplayOperationId), nameof(CanOpenPreparedContext), nameof(CanClearPreparedContext), nameof(CanBuild), nameof(CanGenerate), nameof(IsBusy), nameof(ActiveOperationId), nameof(InputsEditable), nameof(CanPull), nameof(CanApply), nameof(CanCancel), nameof(Status), nameof(Error), nameof(ImageReady), nameof(EnvironmentApplied), nameof(CurrentReference) }) Changed(name); }
+      DiscoverComponentContexts(); RefreshTarget(); foreach (var name in new[] { nameof(DisplayOperationId), nameof(CanOpenPreparedContext), nameof(CanClearPreparedContext), nameof(CanBuild), nameof(CanGenerate), nameof(IsBusy), nameof(ActiveOperationId), nameof(InputsEditable), nameof(CanPull), nameof(CanPush), nameof(CanApply), nameof(CanCancel), nameof(Status), nameof(Error), nameof(ImageReady), nameof(EnvironmentApplied), nameof(CurrentReference) }) Changed(name); }
     private void ClearOperationLog() { DisplayOperationId = null; Log.Clear(); }
     public void Dispose() { documents.Changed -= DocumentsChanged; registry.Changed -= StateChanged; if (componentOperation is not null) { componentOperation.Changed -= ComponentOperationChanged; componentOperation.Output -= Append; componentOperation.Dispose(); } if (operation is not null) { operation.Changed -= StateChanged; operation.Output -= Append; operation.Dispose(); } }
     public event PropertyChangedEventHandler? PropertyChanged;
