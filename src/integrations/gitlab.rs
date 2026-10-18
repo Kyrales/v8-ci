@@ -290,10 +290,13 @@ impl ReleasePublisher for GitLabPublisher {
                     deadline,
                 )
                 .await?;
-            if !(link_status.is_success() || link_status == StatusCode::CONFLICT) {
+            if !(link_status.is_success()
+                || link_status == StatusCode::CONFLICT
+                || link_status == StatusCode::BAD_REQUEST)
+            {
                 return Err(IntegrationError::Remote(link_status));
             }
-            if link_status == StatusCode::CONFLICT {
+            if link_status == StatusCode::CONFLICT || link_status == StatusCode::BAD_REQUEST {
                 let links = self
                     .list_all(
                         &format!("projects/{project}/releases/{encoded_tag}/assets/links"),

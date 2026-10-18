@@ -184,6 +184,11 @@ async fn gitlab_release_dry_run_contains_immutable_pair_evidence() {
 
 #[tokio::test]
 async fn gitlab_release_live_uses_job_token_and_cleans_snapshot_resources() {
+    gitlab_release_live_contract(false).await;
+    gitlab_release_live_contract(true).await;
+}
+
+async fn gitlab_release_live_contract(reconcile: bool) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = Url::parse(&format!(
         "http://{}/api/v4/",
@@ -191,7 +196,7 @@ async fn gitlab_release_live_uses_job_token_and_cleans_snapshot_resources() {
     ))
     .unwrap();
     let server = std::thread::spawn(move || {
-        let replies = [
+        let mut replies = vec![
             ("PUT ", "201 Created", "{}"),
             ("PUT ", "201 Created", "{}"),
             (
@@ -206,11 +211,31 @@ async fn gitlab_release_live_uses_job_token_and_cleans_snapshot_resources() {
             ),
             (
                 "POST /api/v4/projects/otus%2Fv8_ci_gitlab/releases ",
-                "201 Created",
+                if reconcile {
+                    "409 Conflict"
+                } else {
+                    "201 Created"
+                },
                 "{}",
             ),
-            ("POST ", "201 Created", "{}"),
-            ("POST ", "201 Created", "{}"),
+            (
+                "POST ",
+                if reconcile {
+                    "400 Bad Request"
+                } else {
+                    "201 Created"
+                },
+                "{}",
+            ),
+            (
+                "POST ",
+                if reconcile {
+                    "409 Conflict"
+                } else {
+                    "201 Created"
+                },
+                "{}",
+            ),
             (
                 "GET /api/v4/projects/otus%2Fv8_ci_gitlab/releases?per_page=100&page=1 ",
                 "200 OK",
@@ -218,7 +243,11 @@ async fn gitlab_release_live_uses_job_token_and_cleans_snapshot_resources() {
             ),
             (
                 "DELETE /api/v4/projects/otus%2Fv8_ci_gitlab/releases/snapshot-old ",
-                "204 No Content",
+                if reconcile {
+                    "404 Not Found"
+                } else {
+                    "204 No Content"
+                },
                 "",
             ),
             (
@@ -237,6 +266,19 @@ async fn gitlab_release_live_uses_job_token_and_cleans_snapshot_resources() {
                 "",
             ),
         ];
+        if reconcile {
+            replies.insert(
+                5,
+                (
+                    "GET /api/v4/projects/otus%2Fv8_ci_gitlab/releases/snapshot-0123456789ab ",
+                    "200 OK",
+                    r#"{"tag_name":"snapshot-0123456789ab"}"#,
+                ),
+            );
+            replies.insert(7, ("GET /api/v4/projects/otus%2Fv8_ci_gitlab/releases/snapshot-0123456789ab/assets/links?", "200 OK", "[]"));
+            replies.insert(9, ("GET /api/v4/projects/otus%2Fv8_ci_gitlab/releases/snapshot-0123456789ab/assets/links?", "200 OK", "[]"));
+        }
+        let mut last_link = serde_json::Value::Null;
         for (prefix, status, body) in replies {
             let (mut stream, _) = listener.accept().unwrap();
             stream
@@ -245,6 +287,17 @@ async fn gitlab_release_live_uses_job_token_and_cleans_snapshot_resources() {
             let bytes = read_http_request(&mut stream);
             let request = String::from_utf8_lossy(&bytes);
             assert!(request.starts_with(prefix), "{request}");
+            if request.starts_with("POST ")
+                && request.lines().next().unwrap().contains("/assets/links")
+            {
+                last_link =
+                    serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+            }
+            let body = if prefix.contains("/assets/links?") {
+                serde_json::to_string(&vec![last_link.clone()]).unwrap()
+            } else {
+                body.to_owned()
+            };
             let headers = request.split("\r\n\r\n").next().unwrap().to_lowercase();
             if prefix == "PUT " {
                 assert!(headers.contains("job-token: job-secret"));
@@ -282,7 +335,10 @@ async fn gitlab_release_live_uses_job_token_and_cleans_snapshot_resources() {
     let ReleasePublication::Published { retention, .. } = outcome else {
         panic!("expected publication");
     };
-    assert_eq!(retention.deleted_release_objects, 1);
+    assert_eq!(
+        retention.deleted_release_objects,
+        if reconcile { 0 } else { 1 }
+    );
     assert_eq!(retention.deleted_git_tags, vec!["snapshot-old"]);
 }
 
