@@ -13,7 +13,7 @@ No project addresses in universal GUI. No shell command string interpolation for
 ## Review focus
 Partial success and cancellation; trusted script changes after push; correct operation ownership; no duplicate clicks; clean host cache after update.
 
-- [ ] Add backend DockerUpdate operation and lifecycle tests; RED/GREEN.
-- [ ] Add project settings/UI, trust and PushAsync chain, tests; RED/GREEN.
-- [ ] Configure v8_ci_gitlab ignored GUI settings; commit helper/docs and verify full real PushAsync update.
+- [x] Add backend DockerUpdate operation and lifecycle tests; RED/GREEN.
+- [x] Add project settings/UI, trust and PushAsync chain, tests; RED/GREEN.
+- [x] Configure v8_ci_gitlab ignored GUI settings; commit helper/docs and verify full real PushAsync update.
 - [ ] Sol high review, corrections, docs/changelog, standard release and checksums; mark completed and commit.
