@@ -6,6 +6,9 @@
 
 ### GitLab CI
 
+- Для dockerhost добавлен таймер `v8-ci clean --older-than 24h` дважды в сутки,
+  удаляющий историю завершённых запусков без затрагивания активных pipeline.
+
 - Общий registry на dockerhost получил адрес `registry2.kpkrs.ru` с HTTPS,
   авторизацией и ограничением NPM Local Network Only; CI использует тег
   `registry2.kpkrs.ru/v8_ci_gitlab-ci:0.1.16` без digest в переменной.

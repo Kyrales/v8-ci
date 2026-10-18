@@ -1,0 +1,10 @@
+[Unit]
+Description=Prune old v8-ci managed state twice daily
+
+[Timer]
+OnCalendar=*-*-* 06,18:00:00
+Persistent=true
+Unit=v8-ci-state-retention.service
+
+[Install]
+WantedBy=timers.target

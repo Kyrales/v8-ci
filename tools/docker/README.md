@@ -61,3 +61,21 @@ proxy_send_timeout 900s;
 DOCKER_CONFIG указывает на /srv/v8-ci/registry-client. Учётные данные остаются
 в ignored .env проекта и закрытых каталогах сервера; в репозиторий не включаются.
 Текущий CI image: registry2.kpkrs.ru/v8_ci_gitlab-ci:0.1.16, без @sha256.
+## Автоматическая очистка
+
+После pipeline выполняется v8.cleanup (временные ИБ и резервирование).
+Дополнительно v8-ci-state-retention.timer вызывает v8-ci clean --older-than 24h
+--root-id primary в06:00 и18:00 MSK, как на145. Удаляются только завершённые
+managed runs старше суток; активные и незавершённые пропускаются. Unit-файлы
+лежат рядом с Compose, на сервере — в /etc/systemd/system. Первый запуск
+2026-10-18: examined39, removed0, skipped39, failed0. Отключение расписания:
+systemctl disable --now v8-ci-state-retention.timer.
+
+Allure KEEP_HISTORY_LATEST=25; snapshot_retention=5. clean не удаляет Docker
+images, BuildKit cache или registry manifests. На18.10.2026 диск165GB: занято18GB,
+свободно139GB; registry3.6GB, Docker build cache4.8GB (423MB reclaimable).
+Образы очищаются отдельно после смены активного image; глобальный docker system
+prune и registry GC не запускаются расписанием, чтобы сохранить базы сборки
+и rollback. Повторные pipeline не создают новые CI images: image строится
+отдельным update-скриптом. При частых пересборках требуется отдельная политика
+хранения image tags и registry garbage collection.

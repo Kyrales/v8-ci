@@ -1,0 +1,7 @@
+[Unit]
+Description=Prune terminal v8-ci managed state older than 24 hours
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/srv/v8-ci-gitlab/tools/v8-ci --policy /srv/v8-ci-gitlab/tools/v8-ci-policy.yaml clean --older-than 24h --root-id primary
