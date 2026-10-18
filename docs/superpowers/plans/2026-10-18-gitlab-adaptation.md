@@ -50,11 +50,11 @@
 - `CiContextSource::Gitlab` accepted by validate/run/continue.
 - `resolve_ci_context` dispatches GitFlic and GitLab without changing GitFlic behavior.
 
-- [ ] Write failing tests for branch, tag, missing variables, mismatched tag, nested namespace, optional actor, `CI_PIPELINE_URL` and project-origin validation.
-- [ ] Run `cargo test --test config ci_context` and confirm failure.
-- [ ] Implement GitLab variable mapping and CLI dispatch.
-- [ ] Apply GitLab to `ManagedCiEnv` ref-slug generation and the GitFlic-compatible test-exit adaptation where required by cleanup continuation.
-- [ ] Run targeted tests and then `cargo test --lib --tests`.
+- [x] Write failing tests for branch, tag, missing variables, mismatched tag, nested namespace, optional actor, `CI_PIPELINE_URL` and project-origin validation.
+- [x] Run `cargo test --test config ci_context` and confirm failure.
+- [x] Implement GitLab variable mapping and CLI dispatch.
+- [x] Apply GitLab to `ManagedCiEnv` ref-slug generation and the GitFlic-compatible test-exit adaptation where required by cleanup continuation.
+- [x] Run targeted tests and then `cargo test --lib --tests`.
 
 ### Task 2: GitLab release/package publisher
 
@@ -75,8 +75,8 @@
 - Raw config section `release.publish.gitlab` contains API origin, project identity, token, registry token, publish mode, timeouts and retention equivalent to GitFlic.
 
 - [ ] Add failing contract tests for dry-run, exact Generic Package paths, CF/checksum upload, Release reconcile, tag route, 409 ambiguity and snapshot retention 5.
-- [ ] Implement bounded authenticated GitLab requests and redacted config validation.
-- [ ] Wire publisher selection by `CiProvider::Gitlab` while leaving GitFlic selection unchanged.
+- [x] Implement bounded authenticated GitLab requests and redacted config validation.
+- [x] Wire publisher selection by `CiProvider::Gitlab` while leaving GitFlic selection unchanged.
 - [ ] Replace GitFlic-only release configuration, planner publication mode, Allure project derivation, cleanup exit mapping and CF naming fallbacks with provider-neutral selection; preserve GitFlic output byte-for-byte.
 - [ ] Run integration tests with local HTTP fixtures and verify no secret appears in evidence/logs.
 
@@ -90,16 +90,16 @@
 - Create: `doc/ci-process-gitlab.md`
 - Create: `tools/ci/GITLAB-RUNNER.md`
 
-- [ ] Clone the exact recorded source SHA into `F:\1C\Projects\v8_ci_gitlab`, exclude `.env`/tokens and build state, set only the new GitLab remote, then verify original status and remote remain unchanged.
+- [x] Clone the exact recorded source SHA into `F:\1C\Projects\v8_ci_gitlab`, exclude `.env`/tokens and build state, set only the new GitLab remote, then verify original status and remote remain unchanged.
 - [ ] Create and push `develop` in the new project and set it as GitLab default
   branch before enabling release rules; verify the project URL and remote point
   only to `otus/v8_ci_gitlab`.
-- [ ] Port GitFlic Linux YAML stages/rules to GitLab syntax and use `--ci-context gitlab`, including `notify_send*`, three cleanup routes, `needs` and exact handoff names; document AI-review as excluded and do not add an `AI_REVIEW_REQUESTED` exclusion that could create an empty pipeline.
-- [ ] Keep `GIT_STRATEGY: none`, handoff artifact names, `ci-linux`/`ci-develop`/tag routes and cleanup semantics identical.
+- [x] Port GitFlic Linux YAML stages/rules to GitLab syntax and use `--ci-context gitlab`, including `notify_send*`, three cleanup routes, `needs` and exact handoff names; document AI-review as excluded and do not add an `AI_REVIEW_REQUESTED` exclusion that could create an empty pipeline.
+- [x] Keep `GIT_STRATEGY: none`, handoff artifact names, `ci-linux`/`ci-develop`/tag routes and cleanup semantics identical.
 - [ ] Set GitLab project default branch to `develop`; add explicit rules proving
   that only `develop` and tags reach release jobs and that feature/test branches
   cannot publish CF or Release.
-- [ ] Add project-local operator documentation for variables, protected secrets, runner tag, Allure URL and Linux policy roots.
+- [x] Add project-local operator documentation for variables, protected secrets, runner tag, Allure URL and Linux policy roots.
 - [ ] Run YAML lint/CI config validation and staged local validation: `v8-ci validate --staged --through v8.test.va --ci-context gitlab` with synthetic variables.
 
 ### Task 4: Docker infrastructure on dockerman
@@ -111,14 +111,14 @@
 - Create in project: `tools/ci/update-gitlab-ci-image.ps1` (or a documented
   equivalent wrapper) plus its smoke/contract test.
 
-- [ ] Perform read-only discovery of ports, routes, storage and existing services.
+- [x] Perform read-only discovery of ports, routes, storage and existing services.
 - [ ] Before mutation, present exact Plink commands, backup paths, expected effects and rollback; obtain confirmation for `dockerman`.
 - [ ] Install the pinned `v8-ci` binary, Linux policy and CI image before registering the runner; record SHA-256/digest.
 - [ ] Implement the update script so it transfers the current checkout to
   `dockerman`, builds and smoke-tests the CI image there, pushes it to the local
   registry, records digest and previous digest, and supports one-command
   rollback; never expose tokens in the build context.
-- [ ] Create isolated registry storage and Allure project storage; deploy healthchecks and restart policies.
+- [x] Create isolated registry storage and Allure project storage; deploy healthchecks and restart policies.
 - [ ] Register a shell-executor runner container with `concurrent = 1`, unique tag, `runner_instance_id` and persistent mounts `/srv/v8-ci-gitlab/{work,state,exports,locks,tools}`.
 - [ ] Verify container health, logs, ports, registry pull/push and Allure API/UI health.
 - [ ] Verify GitLab project variables and protected refs through the GitLab
