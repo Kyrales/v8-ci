@@ -160,3 +160,8 @@ Continuation jobs use GIT_STRATEGY=empty rather than preserving the shared shell
 - Develop pipeline 15 all six jobs passed on 74c194d; feature pipeline 16 all five jobs passed, with no release job and no added package/Release. Raw VA artifacts show 2/2 per group. Test branch removed as requested. Tag v1.0.41.3 pipeline 17 pending completion. Final provider ambiguity fix e42df6d passed 140 regression tests and SOL high re-review. Standard release rebuilt; final deploy waits for pipeline 17 before mutation.
 
 - Tag pipeline17 jobs102–105 all passed; Release v1.0.41.3 CF/checksum downloaded with verified SHA468334914e2e4fb6650d45788f98efd36efb5bd5d066de201a9ca9357df34ff2. Final binary189028eba7aa5ef90ed0b971143a9e48598d4780d3314984c8f98673946d4169 installed after real pipeline drain; newimage66a3af8add098972fe06618c890c1aeb6fa9b2dd8aaed40449af09a33748a691 activated. Final develop18 is running on fd5a78f.
+
+## Completion — 2026-10-18
+
+All tasks above completed. Final pipeline18 jobs106–111 success on final binary189028... and image66a3...; CF/checksum downloaded and verified, Allure report5 retained, cleanup resources released with zero sweep failures. Project origin/develop equals37a6e41 (docs-only successor of tested fd5a78f). Feature16 and tag17 successful; test branch removed as requested. Two SOL high rounds completed with fixes and follow-up review closure. Final release archive includes updated0.1.16 changelog and all four verified binaries. Evidence: docs/gitlab-acceptance-2026-10-18.md. Known Windows Ctrl-Break case excluded; optional Telegram disabled because credentials were not supplied.
+

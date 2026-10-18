@@ -33,3 +33,10 @@ Final binary installed after automatically waiting for tag17: SHA 189028eba7aa5e
 
 
 Allure develop report history verified through API: reports 1,2,3,4 retained with latest alias. Project docs-only rollback wording commit37a6e41 pushed with ci.skip while pipeline18 tests executable candidate fd5a78f; code, YAML and Docker files are unchanged between those commits. Both final SOL high reviewers confirmed the last source correction closes P2 with no new confirmed blocker.
+
+## Final result
+
+Pipeline18 https://gitlab.kpkrs.ru/otus/v8_ci_gitlab/-/pipelines/18 completed successfully on fd5a78f38a9d56bf633fa964ef64eb44fea849c0; all jobs106–111 succeeded with the final installed binary and image. Release snapshot-fd5a78f38a9d assets downloaded, CF SHA bfd79d22a5b6d1a8e623aef68bb1e711a47b92e21eb33a5928a3d0ff1cd81040 matches checksum. Cleanup111 confirmed resources released and sweep failed=0. Allure develop report5 and latest available; earlier history retained.
+
+Final project HEAD/origin develop37a6e41a72c0b1c9e7cdd7bc66ee771c2a944589 differs from tested fd5a78f only in rollback documentation. Only develop branch remains; annotated v1.0.41.3 and generated snapshot tags retained. Runner1 online, paused=false, locked to project, no untagged jobs. GITLAB_API_TOKEN masked/protected; .env and local overlay untracked. Original source checkout remains clean. All plan tasks complete with the explicitly recorded Windows Ctrl-Break test limitation and optional Telegram integration disabled without credentials.
+
