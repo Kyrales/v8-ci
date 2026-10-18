@@ -24,3 +24,6 @@ Feature pipeline 16 (jobs 97–101), same commit: all five jobs successful; no C
 Tag pipeline 17 for annotated v1.0.41.3 is in progress; no completion claim for its result yet.
 
 Final review provider ambiguity fix e42df6d rejects both release providers before reading credentials. RED/GREEN test verified; config 54 + continuation 32 + publisher 54 = 140 passed. Standard release rebuilt after the source fix. Updated image 66a3af8add098972fe06618c890c1aeb6fa9b2dd8aaed40449af09a33748a691 built and smoke-tested, activation pending tag completion.
+
+Latest report endpoints verified for develop and ci-gitlab-acceptance: Allure summary shows 102 passed, 0 failed/broken. Raw job 92/98 artifacts independently confirm two passed VA cases in each group. YAxUnit CLI summary is 99/99; report normalization is reported separately rather than inferring raw counts from the Allure total. SOL high re-review confirmed e42df6d closes provider ambiguity with no new findings.
+
