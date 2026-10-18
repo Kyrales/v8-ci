@@ -21,6 +21,7 @@ use v8_ci::integrations::allure::{AllurePublisher, collect_result_files};
 use v8_ci::integrations::gitflic::{
     GitFlicPublisher, automatic_snapshot_tag, validate_release_artifact,
 };
+use v8_ci::integrations::gitlab::GitLabPublisher;
 use v8_ci::integrations::telegram::TelegramNotifier;
 use v8_ci::integrations::telegram::{bounded_diagnostics_archive, build_diagnostics_archive};
 use v8_ci::integrations::telegram::{
@@ -147,6 +148,38 @@ fn direct_release_request(kind: RefKind, ref_name: &str, title: &str) -> Release
         context,
         title: title.into(),
     }
+}
+
+#[tokio::test]
+async fn gitlab_release_dry_run_contains_immutable_pair_evidence() {
+    let mut request = direct_release_request(RefKind::Branch, "develop", "develop");
+    request.context.provider = CiProvider::Gitlab;
+    request.context.project =
+        ProjectIdentity::new("https://gitlab.kpkrs.ru", "otus", "v8_ci_gitlab").unwrap();
+    let publisher = GitLabPublisher::for_local_test(
+        Url::parse("http://127.0.0.1:9/api/v4/").unwrap(),
+        "otus/v8_ci_gitlab".into(),
+        "api-token".into(),
+        "registry-token".into(),
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    let result = publisher
+        .publish(
+            request,
+            PublishMode::DryRun,
+            CancellationToken::new(),
+            Instant::now() + Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+    let ReleasePublication::DryRun { evidence } = result else {
+        panic!("expected dry-run evidence");
+    };
+    let text = String::from_utf8(evidence.bytes).unwrap();
+    assert!(text.contains("gitlab"));
+    assert!(text.contains("sha256"));
+    assert!(text.contains("snapshot-0123456789ab"));
 }
 
 fn generic_description(title: &str, version: &str, cf_name: &str) -> String {
