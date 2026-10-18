@@ -77,8 +77,8 @@
 - [ ] Add failing contract tests for dry-run, exact Generic Package paths, CF/checksum upload, Release reconcile, tag route, 409 ambiguity and snapshot retention 5.
 - [x] Implement bounded authenticated GitLab requests and redacted config validation.
 - [x] Wire publisher selection by `CiProvider::Gitlab` while leaving GitFlic selection unchanged.
-- [ ] Replace GitFlic-only release configuration, planner publication mode, Allure project derivation, cleanup exit mapping and CF naming fallbacks with provider-neutral selection; preserve GitFlic output byte-for-byte.
-- [ ] Run integration tests with local HTTP fixtures and verify no secret appears in evidence/logs.
+- [ ] Replace GitFlic-only release configuration, planner publication mode, Allure project derivation, cleanup exit mapping and CF naming fallbacks with provider-neutral selection; preserve GitFlic output byte-for-byte. Cleanup test-exit parity still requires verification.
+- [x] Run integration tests with local HTTP fixtures and verify no secret appears in evidence/logs.
 
 ### Task 3: Independent EDT GitLab project
 
@@ -141,10 +141,12 @@
   runner pull and rollback to the previous digest.
 - [ ] Verify source checkout status and remote SHA separation.
 - [x] Run `F:\1C\Projects\v8-ci\build-release.ps1` from the v8-ci root and verify standard `build\release` outputs. Evidence: build/release-final.log; complete 0.1.16 outputs verified.
-- [x] Run `deploy-v8-ci-dockerman.ps1`, verify installed version/SHA, backup paths and unchanged runner start time. Tested with -SkipBuild after the standard release build; installed musl SHA 1f05dce4a7a3ffda859174ef4d8cd52625ea4f0ec644ee84b2ccb270f026d24b.
+- [x] Run `deploy-v8-ci-dockerman.ps1`, verify installed version/SHA, backup paths and unchanged runner start time. Tested with -SkipBuild after the standard release build; installed musl SHA 849964b620fa6863dc58ad5fada35f40ed4b3a426e51e7eb6883192a853730ee.
 
 ### Review evidence (2026-10-18)
 
 - First final review: `gpt-6-sol/high`; confirmed job-token header and image-variable mismatch, snapshot cleanup and tag reconciliation gaps. Corrected locally.
 - Local HTTP fixture now verifies package upload authentication, tag reconciliation by commit, Release asset links and deletion of old Release/tag/exact Generic Package ID. It does not substitute for a real GitLab pipeline.
 - Registry and Allure API/UI are healthy on dockerman; runner ID 1 is online. GitLab default branch is develop, version tags are protected, release token is project-scoped and protected. CI image a90532d946fe22e5ed8514361d54a570e2899d23fc3f95c3dfed4e94421dc4fb is activated; rollback to ebcb92834a49c818699c879cdd769f5f80f9edd830a059292ac69ac63de6b123 and restoration were verified. Real pipeline acceptance is in progress.
+
+- Additional SOL/high review rounds found missing tag publication and activation/deploy races; corrected in project commits 2f5c148, 071b373, 15c1506 and v8-ci ca7f80c. Regression config/continuation/release suites: 139 passed. GitLab job-name handoff regression corrected with RED/GREEN evidence in 99a5fba. Runtime acceptance continues on pipeline 12.
