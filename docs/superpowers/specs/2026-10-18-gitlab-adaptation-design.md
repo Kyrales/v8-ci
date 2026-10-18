@@ -236,3 +236,6 @@ UI `5252`, публичный API URL `http://192.168.1.59:5050`.
   При ошибке удалённой установки runner остаётся на паузе для проверки.
 
 Continuation jobs use GIT_STRATEGY=empty rather than preserving the shared shell checkout: GitLab clears stale handoff outputs before restoring the needed artifact. Durable run state remains under /srv/v8-ci-gitlab/state, outside the checkout. This GitLab-specific adaptation follows the documented artifact-only job strategy and prevents output-path collisions between interleaved pipelines. See https://docs.gitlab.com/ci/runners/configure_runners/#git-strategy . Project fix 74c194d; live acceptance pipeline 15.
+
+Release publication config selects exactly one provider per project (GitFlic or GitLab). Defining both is rejected before resolving either provider's credentials, preventing cross-provider endpoint/token use. Verified by config regression test in e42df6d.
+
