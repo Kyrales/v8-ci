@@ -214,12 +214,23 @@ UI `5252`, публичный API URL `http://192.168.1.59:5050`.
 - Откат Docker-инфраструктуры — остановка только созданных compose-сервисов и
   сохранение registry volume до отдельного подтверждения удаления.
 
-## Открытые параметры
+## Параметры развёртывания
 
-- registration token или способ регистрации runner в GitLab;
-- DNS/порт и TLS-политика для registry на `dockerman`;
-- точный CI-образ и его digest;
-- имя registry repository, схема тегирования image, путь скрипта обновления и
-  способ доставки/подтверждения GitLab variable с новым digest;
-- GitLab API token и registry token со scopes для Generic Package Registry и
-  Release; artifacts не заменяют release-контракт.
+- GitLab project ID 2, default branch `develop`, project runner ID 1;
+  регистрация через API и локальный `.env`, секреты не входят в Git.
+- Registry доступен Docker daemon на `127.0.0.1:5051`; runner использует тот же
+  daemon через socket. Allure API: `192.168.1.59:5050`, UI: `192.168.1.59:5252`.
+- Образ `127.0.0.1:5051/v8_ci_gitlab-ci` собирается скриптом
+  `tools/ci/update-gitlab-ci-image.ps1`; `-Activate` закрепляет digest в
+  `V8_CI_IMAGE`. Возврат выполняется через `set-gitlab-ci-image.ps1`.
+- Отдельный project access token для Release хранится защищённой переменной
+  `GITLAB_API_TOKEN`; загрузка Generic Package использует `CI_JOB_TOKEN`.
+- Выделены базы `v8_ci_gitlab_prepare`, `v8_ci_gitlab_yaxunit`,
+  `v8_ci_gitlab_va`, `v8_ci_gitlab_va2` на kantor2. Они создаются до первого CI.
+- Контейнеры получают `ONEC_HASP_SERVER` и адреса kantor2/PostgreSQL через
+  `extra_hosts`; bootstrap проверяет начальный staged-сегмент.
+- GitLab `CI_JOB_NAME` не является идентичностью managed pipeline:
+  название задания меняется между `run` и `continue`.
+- Обновление бинарника выполняет `deploy-v8-ci-dockerman.cmd/.ps1`:
+  drain/pause runner, backup, SHA/version checks, атомарная замена и откат.
+  При ошибке удалённой установки runner остаётся на паузе для проверки.
