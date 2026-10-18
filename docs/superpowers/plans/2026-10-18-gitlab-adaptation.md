@@ -168,7 +168,7 @@ All tasks above completed. Final pipeline18 jobs106–111 success on final binar
 
 ### Task 6: Separate shared infrastructure (approved 2026-10-18)
 
-- [ ] Split canonical shared Compose/Dockerfile into tools/docker in v8-ci; keep project Compose Allure-only and document existing compatible mounts.
-- [ ] Update standalone deployment runner name and docs; validate both Compose files and PowerShell syntax.
-- [ ] Commit prepared configuration; pause/drain runner, back up deployment, migrate only runner/registry to stack v8-ci and restore prior pause state.
+- [x] Split canonical shared Compose/Dockerfile into tools/docker in v8-ci; keep project Compose Allure-only and document existing compatible mounts.
+- [x] Update standalone deployment runner name and docs; validate both Compose files and PowerShell syntax.
+- [x] Commit prepared configuration; pause/drain runner, back up deployment, migrate only runner/registry to stack v8-ci and restore prior pause state.
 - [ ] Verify stack membership, exact registry digest, Allure history, deploy helper and a real develop CI pipeline; record evidence and commit completed checklist.

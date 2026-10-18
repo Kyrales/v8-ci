@@ -19,3 +19,18 @@ CF и checksum хранятся в GitLab Package Registry, а не в этом 
 Текущие deploy/image activation scripts проверяют pipeline проекта otus/v8_ci_gitlab;
 перед включением других регистраций необходимо расширить drain на все обслуживаемые
 проекты. До этого многопроектное обслуживание не считается настроенным.
+
+Migration evidence (2026-10-18): shared stack v8-ci deployed at
+/srv/v8-ci/deployment/compose.yaml; old stack retains Allure only. Backup:
+/srv/v8-ci/backups/stack-split-20261018 (includes runner config; root-only).
+Allure container start times were checked unchanged. Registry returned its
+v8_ci_gitlab-ci repository and active digest66a3af8... remained installed.
+Deploy helper live check succeeded against v8-ci-runner-1 without restarting it.
+
+If reverting the stack split, first pause/drain the runner. Restore the old
+runner image tag v8-ci-gitlab-runner:18.5.0 from v8-ci-runner:18.5.0 (same image),
+stop/remove only the new shared runner/registry containers without deleting data,
+restore the backed-up combined Compose and start its runner/registry. Allure
+and bind storage remain unchanged. Restore the matching deploy helper runner
+name when reverting. Registry history was retained; five obsolete local CI images
+were removed by exact references, keeping the active CI image and rebuild base.
