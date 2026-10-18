@@ -16,7 +16,7 @@
 - Новый проект находится в `F:\1C\Projects\v8_ci_gitlab` и использует `https://gitlab.kpkrs.ru/otus/v8_ci_gitlab`.
 - GitLab pipeline повторяет GitFlic stages, commands, handoff, cleanup и exit-code semantics.
 - Continuation jobs выполняются на одном runner и видят общий durable state; prepared база не передаётся artifacts.
-- Docker target для мутаций: `dockerman`, `192.168.1.59`; перед каждой мутацией требуется отдельное подтверждение и rollback-план.
+- Docker target для мутаций: `dockerman`, `192.168.1.59`; развёртывание и обновления согласованы пользователем; операции выполняются с pinned SSH и rollback-планом.
 - Allure storage проекта отделён от `sppr-allure` на `192.168.1.145`.
 - Секреты не помещаются в репозитории, YAML или compose-файлы.
 - GitLab Linux policy получает собственные POSIX roots, `runner_instance_id` и `allowed_env`.
