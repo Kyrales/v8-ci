@@ -27,7 +27,6 @@
 - Registry и отдельный Allure API/UI развёрнуты на `dockerhost`. В живом
   develop pipeline проверены YAxUnit 99/99, две VA-группы по 2/2, Allure,
   CF/checksum, Generic Package, Release и освобождение ресурсов.
-
 - Нормализация GitLab API URL сохраняет `/api/v4`, когда `CI_API_V4_URL`
   задан без завершающего слеша; смена `CI_JOB_NAME` между заданиями
   не нарушает продолжение запуска.
@@ -36,6 +35,7 @@
 - CI image собирается под уникальным тегом; повторная сборка сохраняет
   digest работающего pipeline. Continuation-задания очищают старые handoff
   перед загрузкой артефактов через `GIT_STRATEGY=empty`.
+
 ## [0.1.15] - 2026-10-14
 
 ### Подготовка файловой базы в Docker на Windows
