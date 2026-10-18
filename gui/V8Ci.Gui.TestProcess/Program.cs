@@ -111,6 +111,7 @@ if (Environment.GetEnvironmentVariable("V8CI_TEST_DOCKER_STATE") is { } dockerSt
     }
     else if (args.Length == 7 && args[0] == "--context" && args[1] == context && args[2] == "image" && args[3] == "inspect")
     {
+        if (state.RootElement.TryGetProperty("imageMissing", out var missing) && missing.GetBoolean()) return 1;
         if (args[6] == "{{json .Id}}")
         {
             var inspectedId = args[4].StartsWith("sha256:", StringComparison.Ordinal) ? args[4] : state.RootElement.GetProperty("imageId").GetString();
@@ -149,17 +150,17 @@ if (Environment.GetEnvironmentVariable("V8CI_TEST_DOCKER_STATE") is { } dockerSt
             await File.WriteAllTextAsync(args[Array.IndexOf(args, "--iidfile") + 1], (state.RootElement.TryGetProperty("buildIid", out var iid) ? iid.GetString() : state.RootElement.GetProperty("imageId").GetString()) + "\n");
         return state.RootElement.TryGetProperty("buildExit", out var exit) ? exit.GetInt32() : 0;
     }
-    else if (args.Length == 5 && args[0] == "--context" && args[1] == context && args[2] == "image" && args[3] == "pull")
+    else if (args.Length == 5 && args[0] == "--context" && args[1] == context && args[2] == "image" && args[3] is "pull" or "push")
     {
-        Console.Error.WriteLine("pull output private-project-canary");
-        if (state.RootElement.TryGetProperty("pullWait", out var marker))
+        Console.Error.WriteLine(args[3] + " output private-project-canary");
+        if (state.RootElement.TryGetProperty(args[3] + "Wait", out var marker) && marker.ValueKind == JsonValueKind.String)
         {
             await File.WriteAllTextAsync(marker.GetString()!, "started");
-            if (state.RootElement.TryGetProperty("pullContinue", out var continuation))
+            if (state.RootElement.TryGetProperty(args[3] + "Continue", out var continuation))
                 while (!File.Exists(continuation.GetString())) await Task.Delay(10);
             else await Task.Delay(Timeout.Infinite);
         }
-        return state.RootElement.TryGetProperty("pullExit", out var exit) ? exit.GetInt32() : 0;
+        return state.RootElement.TryGetProperty(args[3] + "Exit", out var exit) ? exit.GetInt32() : 0;
     }
     else return 3;
     return 0;

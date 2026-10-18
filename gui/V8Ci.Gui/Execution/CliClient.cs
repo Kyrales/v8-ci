@@ -77,7 +77,7 @@ public sealed class CliInvocation
             DockerRuntime.IsInspectionArguments(snapshot.Arguments) ||
             snapshot.Arguments.Count >= 6 && snapshot.Arguments[0] == "--config" &&
             snapshot.Arguments[2] == "--policy" && snapshot.Arguments[4] == "plan");
-        dockerOperation = snapshot.Kind is OperationKind.DockerPull or OperationKind.DockerBuild;
+        dockerOperation = snapshot.Kind is OperationKind.DockerPull or OperationKind.DockerBuild or OperationKind.DockerPush;
         seedOperation = snapshot.Kind == OperationKind.SeedPreparation;
         cancelProcessTree = seedOperation || snapshot.CancelProcessTree;
         CanCancel = dockerOperation || seedOperation || snapshot.Kind is OperationKind.Validate or OperationKind.Run or OperationKind.Continue or OperationKind.Cleanup;

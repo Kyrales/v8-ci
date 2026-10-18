@@ -349,7 +349,7 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
 
     public Guid? SelectedOperationId { get; private set; }
     public bool IsDockerOperationSelected => Operations.Records.Any(record => record.Id == SelectedOperationId &&
-        record.Project.Id == SelectedProject?.Id && record.Kind is OperationKind.DockerBuild or OperationKind.DockerPull);
+        record.Project.Id == SelectedProject?.Id && record.Kind is OperationKind.DockerBuild or OperationKind.DockerPull or OperationKind.DockerPush);
     public bool IsRecoveredDockerSelected => IsDockerOperationSelected && DockerSettings?.DisplayOperationId != SelectedOperationId;
     public string RecoveredDockerMessage
     {
@@ -360,10 +360,10 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
             if (record.State is OperationState.Succeeded or OperationState.Failed)
             {
                 var status = record.State == OperationState.Failed ? "Сборка образа завершилась ошибкой" :
-                    record.Kind == OperationKind.DockerPull ? "Образ получен" : "Образ собран";
+                    record.Kind == OperationKind.DockerPush ? "Образ отправлен в registry" : record.Kind == OperationKind.DockerPull ? "Образ получен" : "Образ собран";
                 return $"{status} · код {record.ExitCode}\n{record.DockerImageReference}\n{record.DockerImageId}";
             }
-            var message = $"Операция Docker {record.Id}. Журнал и отмена этого процесса недоступны. Проверьте состояние в Docker Desktop.";
+            var message = $"Операция Docker {record.Id}. Журнал и отмена этого процесса недоступны. Проверьте состояние в Docker и registry.";
             if (record.ComponentBuild is not { } checkpoint) return message;
             return message + $"\nContext: {record.DockerContext}\nИтоговый тег: {checkpoint.TargetReference}\nКандидат: {checkpoint.CandidateReference}\nВременные файлы: {checkpoint.WorkspaceDirectory}\nОбраз автоматически не применяется. После проверки отвяжите неизвестную операцию в списке сборок; копии можно удалить в разделе Docker.";
         }

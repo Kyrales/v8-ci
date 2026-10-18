@@ -1,6 +1,6 @@
 # Локальная сборка GUI и отправка на dockerman
 
-GUI сейчас умеет build/pull/apply, но кнопки push нет. Registry — общий
+GUI умеет собирать, получать, отправлять и применять образы. Registry — общий
 registry2.kpkrs.ru на dockerman, доступ через NPM HTTPS и Local Network Only.
 В каждом проекте используется отдельный repository; пример нового проекта:
 registry2.kpkrs.ru/myproject-ci:0.1.0. Никакие команды ниже не создают проект,
@@ -14,18 +14,22 @@ CI-конфигурацию или GitLab runner registration автоматич
    context (обычно desktop-linux).
 3. Registry: registry2.kpkrs.ru, Repository: myproject-ci, Tag:0.1.0.
    Сохраните. Запуск → Подготовка образа Docker → Собрать / пересобрать.
-4. Отправьте успешно собранный образ из PowerShell на ПК. Используйте тот же
+4. Один раз выполните вход в registry из PowerShell на ПК. Используйте тот же
    context, что в GUI; login спросит пароль интерактивно:
 
 ```powershell
 docker --context desktop-linux login registry2.kpkrs.ru --username v8-ci
-docker --context desktop-linux push registry2.kpkrs.ru/myproject-ci:0.1.0
 ```
 
 Учётные данные registry сохранены в ignored F:\1C\Projects\v8_ci_gitlab\.env,
 REGISTRY_USER/REGISTRY_PASSWORD. Пароль не передавайте аргументом командной строки.
-Registry в настройках GUI задаёт имя, а не выполняет автоматический push.
-Если образ собран с локальным именем, перед push добавьте тег:
+В GUI нажмите **«Отправить в registry»** в блоке «Подготовка образа Docker»
+на вкладке «Запуск». Кнопка отправляет полное имя образа с явным registry и тегом
+в выбранном Docker context. Ход отправки и ошибки доступны в «Журнал Docker»;
+отправку можно отменить. Настройки CI после отправки не меняются автоматически.
+
+Если образ собран с локальным именем, перед отправкой добавьте тег и выберите
+это полное имя в GUI:
 
 ```powershell
 docker --context desktop-linux tag myproject-ci:0.1.0 registry2.kpkrs.ru/myproject-ci:0.1.0

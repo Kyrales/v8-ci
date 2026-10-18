@@ -78,11 +78,11 @@ public sealed partial class OperationRegistry : IDisposable
             var pipeline = snapshot.Kind switch {
                 OperationKind.Run => ReadinessService.Argument(snapshot.Arguments, "run") ?? "", OperationKind.Continue => "Продолжение",
                 OperationKind.Validate => "Проверка", OperationKind.Plan => "План", OperationKind.Cleanup => "Очистка ресурсов",
-                OperationKind.Clean => "Очистка истории", OperationKind.DockerPull => "Обновление образа", OperationKind.DockerBuild => "Сборка образа", OperationKind.SeedPreparation => "Выгрузка базы для образа", _ => "" };
+                OperationKind.DockerPush => "Отправка образа", OperationKind.Clean => "Очистка истории", OperationKind.DockerPull => "Обновление образа", OperationKind.DockerBuild => "Сборка образа", OperationKind.SeedPreparation => "Выгрузка базы для образа", _ => "" };
             foreach (var secret in snapshot.SensitiveValues.Where(secret => secret.Length != 0)) pipeline = pipeline.Replace(secret, "[скрыто]", StringComparison.Ordinal);
             var record = new OperationRecord(snapshot.Id, project, snapshot.Kind, Path.GetFullPath(snapshot.Executable), [], project.RepositoryPath,
                 paths, null, null, null, null, null, ReadinessService.Argument(snapshot.Arguments, "--docker-context") ??
-                    (snapshot.Kind is OperationKind.DockerPull or OperationKind.DockerBuild ? snapshot.DockerContext ?? ReadinessService.Argument(snapshot.Arguments, "--context") : null),
+                    (snapshot.Kind is OperationKind.DockerPull or OperationKind.DockerBuild or OperationKind.DockerPush ? snapshot.DockerContext ?? ReadinessService.Argument(snapshot.Arguments, "--context") : null),
                 snapshot.DockerEndpoint ?? ReadinessService.Argument(snapshot.Arguments, "--expected-docker-endpoint"), OperationState.Starting, DateTimeOffset.UtcNow)
                 { GitBranchName = snapshot.GitBranchName, ResourceKeys = keys, Pipeline = pipeline.Length > 256 ? pipeline[..256] : pipeline,
                     ConfigurationPath = ReadinessService.Argument(snapshot.Arguments, "--config") is { } config ? DocumentPaths.Canonical(config) : null };
@@ -125,7 +125,7 @@ public sealed partial class OperationRegistry : IDisposable
             image.Reference.Length is 0 or > 1024 || image.Reference.Any(char.IsControl)) throw new IOException("Недопустимая идентичность образа.");
         if (ReadSensitiveValues(id).Any(secret => secret.Length != 0 && image.Reference.Contains(secret, StringComparison.Ordinal)))
             throw new IOException("Имя образа содержит закрытое значение.");
-        Update(id, record => record.Kind is OperationKind.DockerPull or OperationKind.DockerBuild &&
+        Update(id, record => record.Kind is OperationKind.DockerPull or OperationKind.DockerBuild or OperationKind.DockerPush &&
             record.DockerContext == image.Context && record.DockerEndpoint == image.Endpoint &&
             record.ResourceKeys.Contains(V8Ci.Gui.Docker.DockerResourceIdentity.Key(image.Endpoint, image.Reference))
             ? record with { DockerImageId = image.Id, DockerImageReference = image.Reference } : throw new IOException("Образ принадлежит другой операции Docker."));
@@ -139,7 +139,7 @@ public sealed partial class OperationRegistry : IDisposable
     public void Release(Guid id, int? exitCode = null)
     {
         Update(id, record => record with { State = exitCode == 0 ? OperationState.Succeeded :
-            record.Kind is OperationKind.DockerBuild or OperationKind.DockerPull ? OperationState.Unknown : OperationState.Failed, ExitCode = exitCode });
+            record.Kind is OperationKind.DockerBuild or OperationKind.DockerPull or OperationKind.DockerPush ? OperationState.Unknown : OperationState.Failed, ExitCode = exitCode });
     }
     internal void ReleaseTemporaryInputLeases(Guid id,IReadOnlyList<string> paths)
     {
