@@ -220,7 +220,37 @@ impl ReleasePublisher for GitLabPublisher {
                     .and_then(|v| v.as_str())
                     .map(str::to_owned)
             })
-            .unwrap_or(tag);
+            .unwrap_or_else(|| tag.clone());
+        for file in &request.files {
+            let name = std::path::Path::new(&file.metadata.relative_path)
+                .file_name()
+                .and_then(|v| v.to_str())
+                .ok_or(IntegrationError::InvalidArtifact(
+                    file.metadata.relative_path.clone().into(),
+                ))?;
+            let package_path =
+                format!("projects/{project}/packages/generic/{package}/{tag}/{name}");
+            let link_body = serde_json::to_vec(&json!({
+                "name": name,
+                "url": self.client.public_url(&package_path)?.to_string(),
+                "link_type": "package"
+            }))?;
+            let (link_status, _) = self
+                .client
+                .request_json_with_header(
+                    Method::POST,
+                    &format!("projects/{project}/releases/{tag}/assets/links"),
+                    link_body,
+                    HeaderName::from_static("private-token"),
+                    &self.token,
+                    CancellationToken::new(),
+                    Instant::now() + Duration::from_secs(30),
+                )
+                .await?;
+            if !(link_status.is_success() || link_status == StatusCode::CONFLICT) {
+                return Err(IntegrationError::Remote(link_status));
+            }
+        }
         Ok(ReleasePublication::Published {
             release_id,
             uploaded: true,
