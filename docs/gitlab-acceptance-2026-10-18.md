@@ -96,3 +96,4 @@ Allure retains25 reports; snapshots5; GitLab handoffs expire1h. clean does not p
 Docker images, BuildKit cache or registry layers. Disk165GB:18GBused139GBfree;
 registry3.6GB, BuildKit cache4.8GB(423MBreclaimable). No scheduled registry GC or
 Docker prune; frequent future image rebuilds need their own retention policy.
+Final standard release build completed successfully (build/release-registry2-final.log), Windows CLI/GUI plus Linux GNU/musl files present and all four SHA-256 files verified. Archive build/release/v8_ci_v0_1_16.zip refreshed with the current changelog. Final live API: pipeline23success; runner1online paused=false.
