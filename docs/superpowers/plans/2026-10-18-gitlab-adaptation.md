@@ -96,7 +96,7 @@
   only to `otus/v8_ci_gitlab`.
 - [x] Port GitFlic Linux YAML stages/rules to GitLab syntax and use `--ci-context gitlab`, including `notify_send*`, three cleanup routes, `needs` and exact handoff names; document AI-review as excluded and do not add an `AI_REVIEW_REQUESTED` exclusion that could create an empty pipeline.
 - [x] Keep `GIT_STRATEGY: empty`, handoff artifact names, `ci-linux`/`ci-develop`/tag routes and cleanup semantics identical.
-- [ ] Set GitLab project default branch to `develop`; add explicit rules proving
+- [x] Set GitLab project default branch to `develop`; add explicit rules proving
   that only `develop` and tags reach release jobs and that feature/test branches
   cannot publish CF or Release.
 - [x] Add project-local operator documentation for variables, protected secrets, runner tag, Allure URL and Linux policy roots.
@@ -156,3 +156,5 @@
 - 2026-10-18 final updater smoke: unique tag 0.1.16-28c20196911e-91b0b039500c, activated digest a703d277dfb62bb510d3dc502887eda6a1d660f97a8c5b494452c45b3960cb5e. Concurrent non-activating rebuild during pipeline 14 produced 46d4af3cd47f4de3e599d42a7cfd57201c57e167a720798f4fec498e668a18db; prior digest still inspectable. Build predecessor output renamed previous_built; setter previous remains active rollback target. Standard release build and actual standalone deploy succeeded; local EDT build succeeded. GitLab CI lint valid=true, no errors/warnings.
 
 Continuation jobs use GIT_STRATEGY=empty rather than preserving the shared shell checkout: GitLab clears stale handoff outputs before restoring the needed artifact. Durable run state remains under /srv/v8-ci-gitlab/state, outside the checkout. This GitLab-specific adaptation follows the documented artifact-only job strategy and prevents output-path collisions between interleaved pipelines. See https://docs.gitlab.com/ci/runners/configure_runners/#git-strategy . Project fix 74c194d; live acceptance pipeline 15.
+
+- Develop pipeline 15 all six jobs passed on 74c194d; feature pipeline 16 all five jobs passed, with no release job and no added package/Release. Raw VA artifacts show 2/2 per group. Test branch removed as requested. Tag v1.0.41.3 pipeline 17 pending completion. Final provider ambiguity fix e42df6d passed 140 regression tests and SOL high re-review. Standard release rebuilt; final deploy waits for pipeline 17 before mutation.
