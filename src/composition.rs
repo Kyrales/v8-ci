@@ -225,6 +225,23 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             let ExecutorContext::Docker(docker) = self.executor else {
                 unreachable!()
             };
+            let mut prepare_inputs = Vec::new();
+            let mut add_host_seed = |source: &crate::config::InfobaseSource| match source {
+                crate::config::InfobaseSource::File1Cd(crate::config::SeedLocator::Host(path))
+                | crate::config::InfobaseSource::DumpDt(crate::config::SeedLocator::Host(path)) => {
+                    prepare_inputs.push(path.clone())
+                }
+                _ => {}
+            };
+            match &self.config.infobase {
+                crate::config::InfobaseConfig::File(file) => add_host_seed(&file.seed),
+                crate::config::InfobaseConfig::Server(server) => add_host_seed(&server.seed),
+            }
+            if let Some(crate::config::SeedLocator::Host(path)) =
+                &self.config.prepare.migration.close_epf
+            {
+                prepare_inputs.push(path.clone());
+            }
             match Box::pin(
                 crate::executor::docker_prepare::DockerPrepareWorkspace::create_logged(
                     docker,
@@ -232,6 +249,8 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                     1,
                     cancellation.clone(),
                     Some(log.clone()),
+                    Some(&self.config.project),
+                    &prepare_inputs,
                 ),
             )
             .await
@@ -246,7 +265,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                             bsp_mode = Some(mode);
                         }
                         Err(error) => {
-                            return infra(
+                            return prepare_workspace_failure(
                                 &self.config.redactions,
                                 "prepare.snapshot-config",
                                 error,
@@ -256,7 +275,13 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                     scoped_context = Some(prepared_workspace.scoped_executor(docker));
                     workspace = Some(prepared_workspace);
                 }
-                Err(error) => return infra(&self.config.redactions, "prepare.workspace", error),
+                Err(error) => {
+                    return prepare_workspace_failure(
+                        &self.config.redactions,
+                        "prepare.workspace",
+                        error,
+                    );
+                }
             }
         }
         let executor = scoped_context.as_ref().unwrap_or(self.executor);
@@ -2010,6 +2035,19 @@ fn notification_intent_completed(outcome: &NotificationOutcome) -> bool {
     )
 }
 
+fn prepare_workspace_failure(
+    redactions: &crate::config::RedactionSet,
+    code: &str,
+    error: crate::executor::ExecutorError,
+) -> StepExecutionOutcome {
+    match error {
+        crate::executor::ExecutorError::Process(ProcessError::Cancelled) => {
+            StepExecutionOutcome::Cancelled
+        }
+        error => infra(redactions, code, error),
+    }
+}
+
 fn infra(
     redactions: &crate::config::RedactionSet,
     code: impl Into<String>,
@@ -2886,6 +2924,28 @@ mod tests {
         NotificationOutcome, PublicationEvidence, ReleasePublication, ReportPublication,
     };
     use sha2::{Digest, Sha256};
+
+    #[test]
+    fn prepare_workspace_and_snapshot_cancellation_keep_cancelled_outcome() {
+        for code in ["prepare.workspace", "prepare.snapshot-config"] {
+            assert_eq!(
+                prepare_workspace_failure(
+                    &RedactionSet::default(),
+                    code,
+                    crate::executor::ExecutorError::Process(ProcessError::Cancelled)
+                ),
+                StepExecutionOutcome::Cancelled,
+            );
+            let result = prepare_workspace_failure(
+                &RedactionSet::default(),
+                code,
+                crate::executor::ExecutorError::PrepareWorkspace("copy failure".into()),
+            );
+            assert!(
+                matches!(result, StepExecutionOutcome::InfraFailedWithReason { reason } if reason.code == code)
+            );
+        }
+    }
 
     #[test]
     fn resumed_server_cf_uses_the_durable_barrier_destination() {

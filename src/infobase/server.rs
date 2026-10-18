@@ -410,21 +410,26 @@ impl<'operations> ServerProvider<'operations> {
             .split('/')
             .next()
             .ok_or_else(|| ServerProviderError::InvalidConsumer(identity.to_owned()))?;
-        if group
+        let ordinal = group
             .strip_prefix("v8.test.va.")
             .and_then(|value| value.parse::<u32>().ok())
-            .is_none()
-            || self.config.assignments.va_names().len() != 1
-        {
-            return Err(ServerProviderError::InvalidConsumer(identity.to_owned()));
-        }
+            .filter(|value| *value > 0)
+            .ok_or_else(|| ServerProviderError::InvalidConsumer(identity.to_owned()))?;
+        let databases = self.config.assignments.va_names();
+        let database = if databases.len() == 1 {
+            databases[0]
+        } else {
+            databases
+                .get(ordinal.saturating_sub(1) as usize)
+                .copied()
+                .ok_or_else(|| ServerProviderError::InvalidConsumer(identity.to_owned()))?
+        };
         let PreparedInfobase::Server(prepared) = prepared else {
             return Err(ServerProviderError::WrongProvider);
         };
         let dump = prepared
             .snapshot()
             .ok_or(ServerProviderError::MissingSnapshot)?;
-        let database = self.config.assignments.va.trim();
         let lease = self
             .acquire_consumer_lock(store.root(), database, cancellation.clone())
             .await?;
