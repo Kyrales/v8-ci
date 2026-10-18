@@ -87,7 +87,7 @@ Jobs и маршруты:
   subsystem доступным; обычный pipeline запускается без `AI_REVIEW_REQUESTED`.
 
 Каждый downstream job получает только нужный handoff через `needs`, задаёт
-`GIT_STRATEGY: none`, использует тот же runner tag и не переносит prepared ИБ
+`GIT_STRATEGY: empty`, использует тот же runner tag и не переносит prepared ИБ
 через artifacts. `notify_send*` вызывает native `notify.send`, когда настроен
 Telegram, и не блокирует обычную тестовую ошибку при успешной публикации
 результата; ошибки транспорта остаются infrastructure failure.
@@ -95,7 +95,7 @@ Telegram, и не блокирует обычную тестовую ошибк�
 Обычная ветка запускает подготовку, YAxUnit, Vanessa Automation, публикацию
 Allure и уведомление. Ветка `develop` дополнительно собирает CF и выполняет
 release/notify. Git tag запускает release-маршрут. Каждый continuation-job
-использует `GIT_STRATEGY: none`, зависит от предыдущего handoff artifact и
+использует `GIT_STRATEGY: empty`, зависит от предыдущего handoff artifact и
 работает на том же физическом runner. Подготовленная ИБ не передаётся
 artifacts: она остаётся в общем durable state/workspace runner.
 
@@ -234,3 +234,5 @@ UI `5252`, публичный API URL `http://192.168.1.59:5050`.
 - Обновление бинарника выполняет `deploy-v8-ci-dockerman.cmd/.ps1`:
   drain/pause runner, backup, SHA/version checks, атомарная замена и откат.
   При ошибке удалённой установки runner остаётся на паузе для проверки.
+
+Continuation jobs use GIT_STRATEGY=empty rather than preserving the shared shell checkout: GitLab clears stale handoff outputs before restoring the needed artifact. Durable run state remains under /srv/v8-ci-gitlab/state, outside the checkout. This GitLab-specific adaptation follows the documented artifact-only job strategy and prevents output-path collisions between interleaved pipelines. See https://docs.gitlab.com/ci/runners/configure_runners/#git-strategy . Project fix 74c194d; live acceptance pipeline 15.
