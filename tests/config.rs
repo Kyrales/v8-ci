@@ -1915,3 +1915,26 @@ async fn runtime_probes_each_va_database_in_csv_order() {
         ]
     );
 }
+
+#[test]
+fn combined_release_providers_are_rejected_before_reading_credentials() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("v8ci.yaml");
+    fs::write(&path, "version: 2\ninfobase: { type: file }\nrelease:\n  publish:\n    gitflic: { api_url: https://gitflic.example/api, project: group/project, token: '${GITFLIC_TOKEN}', connect_timeout: 5s, request_timeout: 30s }\n    gitlab: { api_url: https://gitlab.example/api/v4, project: group/project, token: '${GITLAB_TOKEN}', connect_timeout: 5s, request_timeout: 30s }\npipelines:\n  release: [v8.prepare, v8.make.cf, release.publish, v8.cleanup]\n").unwrap();
+    let env = TestEnv::default();
+    let raw = load_config(&path, &env).unwrap();
+    let error = resolve_config(
+        raw,
+        Selection {
+            profile: None,
+            pipeline: Some("release".into()),
+        },
+        &HostPolicy::deny_all(),
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("only one release provider"),
+        "{error}"
+    );
+    assert!(env.reads().is_empty());
+}
