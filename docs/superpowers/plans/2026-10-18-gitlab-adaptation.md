@@ -133,8 +133,8 @@
 
 - [x] Run Rust formatter, unit/integration tests and GitLab context contract tests. 548 passed, 4 ignored; excluded Windows Ctrl-Break test documented in acceptance evidence.
 - [x] Run local EDT validation/build using the copied project configuration. Local blank infobase uses an ignored v8project.local.yaml user override; build/local-edt-build-retry.log confirms all three source sets loaded.
-- [ ] Execute the protected GitLab test branch and tag pipeline; record exact pipeline IDs, SHA, jobs, Generic Package files, Release links, Allure project/report ID and cleanup result.
-- [ ] Set/verify GitLab default branch `develop`; run a feature branch and prove no
+- [x] Execute the GitLab feature branch and protected tag pipeline; record exact pipeline IDs, SHA, jobs, Generic Package files, Release links, Allure project/report ID and cleanup result.
+- [x] Set/verify GitLab default branch `develop`; run a feature branch and prove no
   Release/CF publication, then run `develop` and a tag and prove release files,
   checksums and Release links exist.
 - [x] Run the image update script from the current PC, verify registry digest,
@@ -158,3 +158,5 @@
 Continuation jobs use GIT_STRATEGY=empty rather than preserving the shared shell checkout: GitLab clears stale handoff outputs before restoring the needed artifact. Durable run state remains under /srv/v8-ci-gitlab/state, outside the checkout. This GitLab-specific adaptation follows the documented artifact-only job strategy and prevents output-path collisions between interleaved pipelines. See https://docs.gitlab.com/ci/runners/configure_runners/#git-strategy . Project fix 74c194d; live acceptance pipeline 15.
 
 - Develop pipeline 15 all six jobs passed on 74c194d; feature pipeline 16 all five jobs passed, with no release job and no added package/Release. Raw VA artifacts show 2/2 per group. Test branch removed as requested. Tag v1.0.41.3 pipeline 17 pending completion. Final provider ambiguity fix e42df6d passed 140 regression tests and SOL high re-review. Standard release rebuilt; final deploy waits for pipeline 17 before mutation.
+
+- Tag pipeline17 jobs102–105 all passed; Release v1.0.41.3 CF/checksum downloaded with verified SHA468334914e2e4fb6650d45788f98efd36efb5bd5d066de201a9ca9357df34ff2. Final binary189028eba7aa5ef90ed0b971143a9e48598d4780d3314984c8f98673946d4169 installed after real pipeline drain; newimage66a3af8add098972fe06618c890c1aeb6fa9b2dd8aaed40449af09a33748a691 activated. Final develop18 is running on fd5a78f.
