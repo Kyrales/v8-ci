@@ -251,11 +251,104 @@ impl ReleasePublisher for GitLabPublisher {
                 return Err(IntegrationError::Remote(link_status));
             }
         }
+        let deleted_release_objects =
+            if request.context.ref_kind == crate::ci_context::RefKind::Branch {
+                self.retain_snapshots(
+                    &project,
+                    &tag,
+                    CancellationToken::new(),
+                    Instant::now() + Duration::from_secs(30),
+                )
+                .await?
+            } else {
+                0
+            };
         Ok(ReleasePublication::Published {
             release_id,
             uploaded: true,
-            retention: ReleaseRetention::default(),
+            retention: ReleaseRetention {
+                deleted_release_objects,
+                ..ReleaseRetention::default()
+            },
         })
+    }
+}
+
+impl GitLabPublisher {
+    async fn retain_snapshots(
+        &self,
+        project: &str,
+        current_tag: &str,
+        cancellation: CancellationToken,
+        deadline: Instant,
+    ) -> Result<usize, IntegrationError> {
+        let path = format!("projects/{project}/releases?per_page=100");
+        let (status, body) = self
+            .client
+            .request_with_header(
+                Method::GET,
+                &path,
+                HeaderName::from_static("private-token"),
+                &self.token,
+                cancellation.clone(),
+                deadline,
+            )
+            .await?;
+        if status == StatusCode::NOT_FOUND {
+            return Ok(0);
+        }
+        if !status.is_success() {
+            return Err(IntegrationError::Remote(status));
+        }
+        let mut snapshots = serde_json::from_slice::<Vec<serde_json::Value>>(&body)
+            .map_err(|_| IntegrationError::InvalidResponse("invalid GitLab release list"))?
+            .into_iter()
+            .filter_map(|value| {
+                let tag = value.get("tag_name")?.as_str()?.to_owned();
+                if tag.starts_with("snapshot-") && tag != current_tag {
+                    Some((
+                        value
+                            .get("created_at")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_owned(),
+                        tag,
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        snapshots.sort_by(|left, right| right.0.cmp(&left.0));
+        let stale = snapshots
+            .into_iter()
+            .skip(self.snapshot_retention.saturating_sub(1));
+        let mut deleted = 0;
+        for (_, tag) in stale {
+            let delete_path = format!(
+                "projects/{project}/releases/{}",
+                url::form_urlencoded::byte_serialize(tag.as_bytes()).collect::<String>()
+            );
+            let (status, _) = self
+                .client
+                .request_with_header(
+                    Method::DELETE,
+                    &delete_path,
+                    HeaderName::from_static("private-token"),
+                    &self.token,
+                    cancellation.clone(),
+                    deadline,
+                )
+                .await?;
+            if status == StatusCode::NOT_FOUND {
+                continue;
+            }
+            if !status.is_success() {
+                return Err(IntegrationError::Remote(status));
+            }
+            deleted += 1;
+        }
+        Ok(deleted)
     }
 }
 
