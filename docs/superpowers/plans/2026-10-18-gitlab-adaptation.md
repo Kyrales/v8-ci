@@ -178,4 +178,4 @@ All tasks above completed. Final pipeline18 jobs106–111 success on final binar
 - [x] Add a regression check for tagged activation and drain ordering; adapt existing image scripts and docs.
 - [x] Back up shared deployment; enable authenticated LAN registry and persistent runner client credentials; retain data and loopback.
 - [x] Give the user exact NPM settings; wait for their manual setup without changing NPM.
-- [ ] Push/pull registry2.kpkrs.ru/v8_ci_gitlab-ci:0.1.16, activate CI variable, run develop pipeline and record evidence; commit completed checklist.
+- [x] Push/pull registry2.kpkrs.ru/v8_ci_gitlab-ci:0.1.16, activate CI variable, run develop pipeline and record evidence; commit completed checklist.

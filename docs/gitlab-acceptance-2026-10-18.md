@@ -50,3 +50,49 @@ Control pipeline20 https://gitlab.kpkrs.ru/otus/v8_ci_gitlab/-/pipelines/20 succ
 Image cleanup removed five explicitly identified obsolete CI images from dockerman's Docker daemon and the superseded v8-ci-gitlab-runner tag. Six images remain: active CI image66a3af8add09, base v8_ci_gitlab-ci:0.1.16, shared v8-ci-runner:18.5.0, registry:2.8.3, Allure API2.44.0 and UI7.0.0. Registry history was retained; this cleanup did not delete manifests or run registry garbage collection. Active CI digest remains 66a3af8add098972fe06618c890c1aeb6fa9b2dd8aaed40449af09a33748a691. For rollback to the old combined Compose, first restore the old runner tag from v8-ci-runner:18.5.0.
 
 At the user's explicit request, release bot user4 (`v8-ci-release`) now has one active non-expiring token: token5, expires_at=null, scope api, project Maintainer40. GITLAB_API_TOKEN remains masked/protected and was updated; the token is also stored as GITLAB_RELEASE_TOKEN in the ignored local project .env. API identity/project and Releases access verified after restoring the global require_personal_access_token_expiry=true setting. Old token2 and intermediate tokens3/4 were revoked. Existing GitLab API defaults assigned expiry when the parameter was omitted; explicit expires_at:null with the expiry requirement temporarily disabled produced the required result. No token values were committed or printed. Runner authentication was not changed.
+## Registry2 domain and readable tag acceptance
+
+User manually created NPM Proxy Host28 registry2.kpkrs.ru ->192.168.1.59:5051,
+certificate52 (npm-52), SSL forced, Access List3 Local Network Only. Read-only
+inspection confirmed deny all with allowed LAN/VPN and existing public hairpin
+address rules; no NPM mutations performed by the agent. Existing registry.kpkrs.ru
+continues to route to server135 unchanged. HTTPS trust validation succeeded.
+Anonymous /v2/ returns401; authenticated catalog200, repository v8_ci_gitlab-ci.
+External source-IP denial was verified from configured ACL, not from an independent
+outside-network client (web tool could not access the endpoint).
+
+Dockerman Compose now enables registry htpasswd authentication, retains loopback
+5051 and publishes192.168.1.59:5051. Root-only auth/client config is outside Git;
+runner has a read-only Docker config mount and DOCKER_CONFIG. Registry healthcheck
+uses / to avoid repeated expected401 warnings. Backup original shared Compose:
+/srv/v8-ci/backups/registry2-20261018/compose.yaml. Registry data was not moved.
+
+Published registry2.kpkrs.ru/v8_ci_gitlab-ci:0.1.16 and verified host push/pull,
+runner-container pull and v8-ci --help smoke. Content identity unchanged66a3af8...
+GitLab V8_CI_IMAGE now contains the clean tag without @sha256. Old local127.0.0.1
+image tag removed after pipeline finished; new registry2 tag and rebuild base kept.
+Docker internal digests and SHA checks remain in place for integrity.
+
+Pipeline23 https://gitlab.kpkrs.ru/otus/v8_ci_gitlab/-/pipelines/23 on
+3839ed0963579c707d7c1d111df9521807660456 succeeded, all jobs118–123 success.
+YAxUnit99/99; VA1 and VA2 succeeded; Allure latest102passed0failed/broken;
+cleanup123 confirmed resources released, sweep examined39 skipped39 failed0.
+Project bbdb085 is a docs-only successor, pushed with ci.skip.
+
+Activation regression RED: old setter rejected ImageReference; GREEN: new setter
+passed clean tag publication after drain, raced-pipeline refusal, unrelated-secret
+selection and lock/pause restoration. Both PowerShell scripts parse without errors;
+Compose config validation passed. Two SOL high reviewers found no confirmed runtime
+P1/P2; one stale digest instruction was corrected in doc/ci-process-gitlab.md.
+Image build helper defaults to registry2 and activates a clean tag only after drain,
+preserving rollback contents when replacing an active tag. GUI build/push workflow
+and its current limitations documented in docs/registry2-gui-workflow.md.
+
+User requested bounded disk use: compared145 timers with dockerman and added
+v8-ci-state-retention.service/timer, clean --older-than24h --root-id primary at
+06:00/18:00 MSK. Dry-run and real service run completed examined39 removed0 skipped39
+failed0, Result=success ExecMainStatus=0. Active/nonterminal runs are skipped.
+Allure retains25 reports; snapshots5; GitLab handoffs expire1h. clean does not prune
+Docker images, BuildKit cache or registry layers. Disk165GB:18GBused139GBfree;
+registry3.6GB, BuildKit cache4.8GB(423MBreclaimable). No scheduled registry GC or
+Docker prune; frequent future image rebuilds need their own retention policy.
