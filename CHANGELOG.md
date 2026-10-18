@@ -20,9 +20,9 @@
   Service на `dockerman`, а также скрипт сборки/публикации CI image с digest и
   rollback metadata.
 - Развёртывание на `dockerman` и реальные GitLab pipelines ещё не проверены.
-- Локальная release-сборка подтверждена стандартным `build-release.ps1`:
-  Windows EXE, Linux GNU/musl binaries, SHA-256 files и архив
-  `build/release/v8_ci_v0_1_16.zip`.
+- Стандартный `build-release.ps1` запущен для версии 0.1.16: Windows EXE и
+  SHA-256 файлы сформированы; Linux GNU/musl этап остановлен из-за недоступности
+  crates.io во время загрузки зависимостей и требует повторного запуска.
 
 ## [0.1.15] - 2026-10-14
 
