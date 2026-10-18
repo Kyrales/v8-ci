@@ -120,7 +120,7 @@
   rollback; never expose tokens in the build context.
 - [x] Create isolated registry storage and Allure project storage; deploy healthchecks and restart policies. Registry and Allure API/UI are healthy on dockerman; Allure bind ownership is 1000:1000, UI healthcheck uses Node.
 - [x] Register a shell-executor runner container with `concurrent = 1`, unique tag, `runner_instance_id` and persistent mounts `/srv/v8-ci-gitlab/{work,state,exports,locks,tools}`. Runner ID 1 is online and paused until the CI image is ready.
-- [ ] Verify container health, logs, ports, registry pull/push and Allure API/UI health.
+- [x] Verify container health, logs, ports, registry pull/push and Allure API/UI health.
 - [ ] Verify GitLab project variables and protected refs through the GitLab
   API/UI, including immutable image digest and protected release credentials.
 
@@ -137,14 +137,14 @@
 - [ ] Set/verify GitLab default branch `develop`; run a feature branch and prove no
   Release/CF publication, then run `develop` and a tag and prove release files,
   checksums and Release links exist.
-- [ ] Run the image update script from the current PC, verify registry digest,
+- [x] Run the image update script from the current PC, verify registry digest,
   runner pull and rollback to the previous digest.
 - [ ] Verify source checkout status and remote SHA separation.
 - [x] Run `F:\1C\Projects\v8-ci\build-release.ps1` from the v8-ci root and verify standard `build\release` outputs. Evidence: build/release-final.log; complete 0.1.16 outputs verified.
-- [x] Run `deploy-v8-ci-dockerman.ps1`, verify installed version/SHA, backup paths and unchanged runner start time. Tested with -SkipBuild after the standard release build; installed musl SHA e77a70aba7a143473cfe09416dd50c090eb7a9fa26212efb4c46ac9ba082982a.
+- [x] Run `deploy-v8-ci-dockerman.ps1`, verify installed version/SHA, backup paths and unchanged runner start time. Tested with -SkipBuild after the standard release build; installed musl SHA 1f05dce4a7a3ffda859174ef4d8cd52625ea4f0ec644ee84b2ccb270f026d24b.
 
 ### Review evidence (2026-10-18)
 
 - First final review: `gpt-6-sol/high`; confirmed job-token header and image-variable mismatch, snapshot cleanup and tag reconciliation gaps. Corrected locally.
 - Local HTTP fixture now verifies package upload authentication, tag reconciliation by commit, Release asset links and deletion of old Release/tag/exact Generic Package ID. It does not substitute for a real GitLab pipeline.
-- Remote deployment, project default branch and protected variables remain pending access/parameters and the Docker mutation confirmation.
+- Registry and Allure API/UI are healthy on dockerman; runner ID 1 is online. GitLab default branch is develop, version tags are protected, release token is project-scoped and protected. CI image a90532d946fe22e5ed8514361d54a570e2899d23fc3f95c3dfed4e94421dc4fb is activated; rollback to ebcb92834a49c818699c879cdd769f5f80f9edd830a059292ac69ac63de6b123 and restoration were verified. Real pipeline acceptance is in progress.
