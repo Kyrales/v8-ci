@@ -191,7 +191,7 @@ async fn gitlab_release_live_uses_job_token_and_cleans_snapshot_resources() {
 async fn gitlab_release_live_contract(reconcile: bool) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = Url::parse(&format!(
-        "http://{}/api/v4/",
+        "http://{}/api/v4",
         listener.local_addr().unwrap()
     ))
     .unwrap();
