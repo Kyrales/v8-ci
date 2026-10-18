@@ -210,7 +210,9 @@ fn publication_mode(config: &ResolvedConfig, kind: StepKind) -> Option<PublishMo
             config
                 .gitflic
                 .as_ref()
-                .map_or(PublishMode::Disabled, |gitflic| gitflic.publish_mode),
+                .map(|provider| provider.publish_mode)
+                .or_else(|| config.gitlab.as_ref().map(|provider| provider.publish_mode))
+                .unwrap_or(PublishMode::Disabled),
         ),
         StepKind::NotifySend => Some(
             config

@@ -169,6 +169,19 @@ fn resolve_config_with_segment_scope(
         })
         .map(|value| resolve_gitflic(value, raw.env.as_ref(), policy, &mut redactions))
         .transpose()?;
+    let gitlab = raw
+        .gitlab
+        .as_ref()
+        .filter(|_| {
+            provider_is_required(
+                segment_steps,
+                &pipelines,
+                request.pipeline.as_deref(),
+                StepKind::ReleasePublish,
+            )
+        })
+        .map(|value| resolve_gitlab(value, raw.env.as_ref(), policy, &mut redactions))
+        .transpose()?;
     let telegram = raw
         .telegram
         .as_ref()
@@ -187,6 +200,7 @@ fn resolve_config_with_segment_scope(
         report_publish: allure.clone(),
         release_publish: ReleasePublishProviders {
             gitflic: gitflic.clone(),
+            gitlab: gitlab.clone(),
         },
         notify_send: NotifySendProviders {
             telegram: telegram.clone(),
@@ -206,6 +220,7 @@ fn resolve_config_with_segment_scope(
         pipelines,
         allure,
         gitflic,
+        gitlab,
         telegram,
         providers,
         notification: NotificationSettings {
@@ -766,6 +781,37 @@ fn resolve_gitflic(
     })
 }
 
+fn resolve_gitlab(
+    raw: &RawGitLabConfig,
+    env: &dyn EnvSource,
+    policy: &HostPolicy,
+    redactions: &mut RedactionSet,
+) -> Result<GitLabConfig, ConfigError> {
+    let api_url = parse_url(&interpolate(&raw.api_url, env, policy)?, "gitlab.api_url")?;
+    validate_publication("gitlab", &api_url)?;
+    if !(1..=100).contains(&raw.snapshot_retention) {
+        return Err(ConfigError::InvalidIntegrationEndpoint {
+            integration: "gitlab".into(),
+            reason: "snapshot_retention must be between 1 and 100".into(),
+        });
+    }
+    let token = resolve_secret(&raw.token, "gitlab.token", env, policy, redactions)?;
+    let registry_token = match &raw.registry_token {
+        Some(value) => resolve_secret(value, "gitlab.registry_token", env, policy, redactions)?,
+        None => token.clone(),
+    };
+    Ok(GitLabConfig {
+        api_url,
+        project: interpolate(&raw.project, env, policy)?,
+        token,
+        registry_token,
+        connect_timeout: parse_duration(&raw.connect_timeout)?,
+        request_timeout: parse_duration(&raw.request_timeout)?,
+        publish_mode: raw.publish_mode,
+        snapshot_retention: raw.snapshot_retention,
+    })
+}
+
 fn resolve_telegram(
     raw: &RawTelegramConfig,
     env: &dyn EnvSource,
@@ -1136,6 +1182,9 @@ pub fn validate_static(config: &ResolvedConfig) -> Result<(), ConfigError> {
     }
     if let Some(gitflic) = &config.gitflic {
         validate_publication("gitflic", &gitflic.api_url)?;
+    }
+    if let Some(gitlab) = &config.gitlab {
+        validate_publication("gitlab", &gitlab.api_url)?;
     }
     if let Some(telegram) = &config.telegram {
         validate_publication("telegram", &telegram.api_url)?;
