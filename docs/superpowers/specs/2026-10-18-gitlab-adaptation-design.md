@@ -263,3 +263,5 @@ v8-ci-registry-1; deploy helper проверяет новое имя runner. All
 ## Registry domain and tagged CI image (approved 2026-10-18)
 
 Use registry2.kpkrs.ru for dockerman; registry.kpkrs.ru on135 remains unchanged. The user configures NPM manually. Publish dockerman port5051 on LAN, retain loopback and data, enable registry authentication, expose through NPM HTTPS. CI reference is registry2.kpkrs.ru/v8_ci_gitlab-ci:0.1.16 without @sha256. Internal Docker identity checks remain. Existing image build/activation helpers must support named tags and avoid replacing an active tag during a managed run. Verify authenticated push/pull, smoke test and a develop pipeline after NPM configuration.
+
+Network access is restricted to LAN through the NPM Local Network Only access list. NPM configuration belongs to the user; no agent mutations on NPM. Registry authentication is enforced by the backend.

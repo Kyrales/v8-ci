@@ -6,6 +6,12 @@
 
 ### GitLab CI
 
+- Общий registry на dockerman получил адрес `registry2.kpkrs.ru` с HTTPS,
+  авторизацией и ограничением NPM Local Network Only; CI использует тег
+  `registry2.kpkrs.ru/v8_ci_gitlab-ci:0.1.16` без digest в переменной.
+  Активация обновляемого тега выполняется после завершения pipeline с откатом.
+
+
 - Добавлен GitLab CI context (`--ci-context gitlab`) со строгой проверкой
   project origin, pipeline URL и branch/tag identity; существующий GitFlic
   context сохранён.
