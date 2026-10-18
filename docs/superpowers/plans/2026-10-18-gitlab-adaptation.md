@@ -114,7 +114,7 @@
 - [x] Perform read-only discovery of ports, routes, storage and existing services.
 - [x] Before mutation, present exact Plink commands, backup paths, expected effects and rollback; obtain confirmation for `dockerman`.
 - [x] Install the pinned `v8-ci` binary, Linux policy and CI image before enabling the registered (initially paused) runner; record SHA-256/digest.
-- [ ] Implement the update script so it transfers the current checkout to
+- [x] Implement the update script so it transfers the current checkout to
   `dockerman`, builds and smoke-tests the CI image there, pushes it to the local
   registry, records digest and previous digest, and supports one-command
   rollback; never expose tokens in the build context.
@@ -139,9 +139,9 @@
   checksums and Release links exist.
 - [x] Run the image update script from the current PC, verify registry digest,
   runner pull and rollback to the previous digest.
-- [ ] Verify source checkout status and remote SHA separation.
+- [x] Verify source checkout status and remote SHA separation. Original checkout clean with its GitHub remote; copy has only the GitLab origin.
 - [x] Run `F:\1C\Projects\v8-ci\build-release.ps1` from the v8-ci root and verify standard `build\release` outputs. Evidence: build/release-final.log; complete 0.1.16 outputs verified.
-- [x] Run `deploy-v8-ci-dockerman.ps1`, verify installed version/SHA, backup paths and unchanged runner start time. Tested with -SkipBuild after the standard release build; installed musl SHA 849964b620fa6863dc58ad5fada35f40ed4b3a426e51e7eb6883192a853730ee.
+- [x] Run `deploy-v8-ci-dockerman.ps1`, verify installed version/SHA, backup paths and unchanged runner start time. Tested with -SkipBuild after the standard release build; installed final musl SHA bd98ca1db49d0e12b4200a3254a7fc17dc7b2a74d57342062294f49ac95a6574; backup suffix 20261018-152443; runner start time unchanged.
 
 ### Review evidence (2026-10-18)
 
@@ -152,3 +152,5 @@
 - Additional SOL/high review rounds found missing tag publication and activation/deploy races; corrected in project commits 2f5c148, 071b373, 15c1506 and v8-ci ca7f80c. Regression config/continuation/release suites: 139 passed. GitLab job-name handoff regression corrected with RED/GREEN evidence in 99a5fba. Runtime acceptance continues after pipeline 13.
 
 - 2026-10-18: full Rust suite 548 passed, 4 ignored (32 suites); pre-existing Windows Ctrl-Break integration case excluded after two failures. Subsequent GitLab URL regression and complete publisher suite: 54 passed. Pipeline 13: prepare, YAxUnit 99/99, VA 2/2 + 2/2, Allure published; Release 404 traced to CI_API_V4_URL path join and fixed in 8323038. Cleanup retry job 84 released resources. Unique image tags added in project 28c2019 after live retag invalidated the old RepoDigest.
+
+- 2026-10-18 final updater smoke: unique tag 0.1.16-28c20196911e-91b0b039500c, activated digest a703d277dfb62bb510d3dc502887eda6a1d660f97a8c5b494452c45b3960cb5e. Concurrent non-activating rebuild during pipeline 14 produced 46d4af3cd47f4de3e599d42a7cfd57201c57e167a720798f4fec498e668a18db; prior digest still inspectable. Build predecessor output renamed previous_built; setter previous remains active rollback target. Standard release build and actual standalone deploy succeeded; local EDT build succeeded. GitLab CI lint valid=true, no errors/warnings.
