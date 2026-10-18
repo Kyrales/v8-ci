@@ -52,6 +52,11 @@ Write-Host 'Building Windows...'
 
 if (-not (Get-Command docker -ErrorAction SilentlyContinue)) { throw 'Docker is required for Linux builds.' }
 $mount = "type=bind,source=$repo,target=/workspace"
+$cargoRegistry = Join-Path ([Environment]::GetFolderPath('UserProfile')) '.cargo/registry'
+$cargoCacheArguments = @()
+if (Test-Path -LiteralPath $cargoRegistry -PathType Container) {
+    $cargoCacheArguments = @('--mount', "type=bind,source=$cargoRegistry,target=/usr/local/cargo/registry")
+}
 foreach ($item in @(
     @{ Name = 'gnu'; Target = 'x86_64-unknown-linux-gnu'; Extra = @() },
     @{ Name = 'musl'; Target = 'x86_64-unknown-linux-musl'; Extra = @(
@@ -65,7 +70,7 @@ foreach ($item in @(
     $commands = @('set -eu') + $item.Extra + @(
         "cargo build --locked --release --target $($item.Target)"
     )
-    Invoke-Native 'docker' @('run', '--rm', '--mount', $mount, '--workdir', '/workspace', 'rust:1.98', 'bash', '-c', ($commands -join '; '))
+    Invoke-Native 'docker' (@('run', '--rm', '--mount', $mount) + $cargoCacheArguments + @('--workdir', '/workspace', 'rust:1.98', 'bash', '-c', ($commands -join '; ')))
     Copy-Item (Join-Path $repo "target/$($item.Target)/release/v8-ci") (Join-Path $linuxDir "$($item.Name)/v8-ci")
 }
 

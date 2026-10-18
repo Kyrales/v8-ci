@@ -91,7 +91,7 @@
 - Create: `tools/ci/GITLAB-RUNNER.md`
 
 - [x] Clone the exact recorded source SHA into `F:\1C\Projects\v8_ci_gitlab`, exclude `.env`/tokens and build state, set only the new GitLab remote, then verify original status and remote remain unchanged.
-- [ ] Create and push `develop` in the new project and set it as GitLab default
+- [x] Create and push `develop` in the new project and set it as GitLab default
   branch before enabling release rules; verify the project URL and remote point
   only to `otus/v8_ci_gitlab`.
 - [x] Port GitFlic Linux YAML stages/rules to GitLab syntax and use `--ci-context gitlab`, including `notify_send*`, three cleanup routes, `needs` and exact handoff names; document AI-review as excluded and do not add an `AI_REVIEW_REQUESTED` exclusion that could create an empty pipeline.
@@ -112,14 +112,14 @@
   equivalent wrapper) plus its smoke/contract test.
 
 - [x] Perform read-only discovery of ports, routes, storage and existing services.
-- [ ] Before mutation, present exact Plink commands, backup paths, expected effects and rollback; obtain confirmation for `dockerman`.
+- [x] Before mutation, present exact Plink commands, backup paths, expected effects and rollback; obtain confirmation for `dockerman`.
 - [ ] Install the pinned `v8-ci` binary, Linux policy and CI image before registering the runner; record SHA-256/digest.
 - [ ] Implement the update script so it transfers the current checkout to
   `dockerman`, builds and smoke-tests the CI image there, pushes it to the local
   registry, records digest and previous digest, and supports one-command
   rollback; never expose tokens in the build context.
-- [ ] Create isolated registry storage and Allure project storage; deploy healthchecks and restart policies. Compose definition is prepared and validated locally; remote storage/services are not deployed yet.
-- [ ] Register a shell-executor runner container with `concurrent = 1`, unique tag, `runner_instance_id` and persistent mounts `/srv/v8-ci-gitlab/{work,state,exports,locks,tools}`.
+- [x] Create isolated registry storage and Allure project storage; deploy healthchecks and restart policies. Registry and Allure API/UI are healthy on dockerman; Allure bind ownership is 1000:1000, UI healthcheck uses Node.
+- [x] Register a shell-executor runner container with `concurrent = 1`, unique tag, `runner_instance_id` and persistent mounts `/srv/v8-ci-gitlab/{work,state,exports,locks,tools}`. Runner ID 1 is online and paused until the CI image is ready.
 - [ ] Verify container health, logs, ports, registry pull/push and Allure API/UI health.
 - [ ] Verify GitLab project variables and protected refs through the GitLab
   API/UI, including immutable image digest and protected release credentials.
@@ -129,6 +129,7 @@
 **Files:**
 - Modify: `docs/superpowers/specs/2026-10-18-gitlab-adaptation-design.md` with final evidence.
 - Modify: `docs/superpowers/plans/2026-10-18-gitlab-adaptation.md` with completed checks.
+- Create: `deploy-v8-ci-dockerman.cmd` and `.ps1`, mirroring the existing 145 deploy helper with pinned dockerman SSH, musl binary, version/SHA checks, atomic replacement and rollback.
 
 - [ ] Run Rust formatter, unit/integration tests and GitLab context contract tests.
 - [ ] Run local EDT validation/build using the copied project configuration.
@@ -139,7 +140,8 @@
 - [ ] Run the image update script from the current PC, verify registry digest,
   runner pull and rollback to the previous digest.
 - [ ] Verify source checkout status and remote SHA separation.
-- [ ] Run `F:\1C\Projects\v8-ci\build-release.ps1` from the v8-ci root and verify standard `build\release` outputs.
+- [x] Run `F:\1C\Projects\v8-ci\build-release.ps1` from the v8-ci root and verify standard `build\release` outputs. Evidence: build/release-final.log; complete 0.1.16 outputs verified.
+- [x] Run `deploy-v8-ci-dockerman.ps1`, verify installed version/SHA, backup paths and unchanged runner start time. Tested with -SkipBuild after the standard release build; installed musl SHA e77a70aba7a143473cfe09416dd50c090eb7a9fa26212efb4c46ac9ba082982a.
 
 ### Review evidence (2026-10-18)
 

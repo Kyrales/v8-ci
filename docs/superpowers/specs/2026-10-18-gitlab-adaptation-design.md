@@ -34,6 +34,9 @@
 9. Собрать CI image для `v8_ci_gitlab` в registry на `dockerman` и добавить
    воспроизводимый скрипт обновления image на `dockerman` из текущего checkout
    разработчика, с публикацией только после локальных smoke/contract checks.
+10. Добавить `deploy-v8-ci-dockerman.cmd` и `.ps1` по образцу deploy для 145:
+    стандартная release-сборка, передача Linux musl бинарника, проверка версии
+    и SHA-256, атомарная установка в `/srv/v8-ci-gitlab/tools`, backup и rollback.
 
 ## Не входит в первую итерацию
 
@@ -75,6 +78,7 @@ Jobs и маршруты:
 - обычная ветка: `bootstrap -> v8_ci -> report_publish -> notify_send -> cleanup`;
 - `develop`: `bootstrap -> v8_ci -> report_publish -> release_develop -> notify_send_develop -> cleanup_develop`;
 - tag: `bootstrap -> v8_ci -> release_tag -> cleanup_tag`;
+- автоматически созданные `snapshot-*` tags не запускают новый pipeline;
 - `develop` назначается default branch в GitLab; release для branch выполняется
   только на нём. Любая другая branch, включая feature/test branch, не создаёт
   Release и не загружает CF в Generic Package Registry;

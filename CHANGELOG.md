@@ -14,15 +14,18 @@
 - Для загрузки пакетов через `CI_JOB_TOKEN` используется `JOB-TOKEN`;
   повторная публикация проверяет commit существующего тега. Очистка snapshot
   удаляет старые Release, теги и соответствующие Generic Package версии.
-- Подготовлена независимая копия EDT-проекта `v8_ci_gitlab` с локальной веткой
+- Подготовлена независимая копия EDT-проекта `v8_ci_gitlab` с основной веткой
   `develop`, feature/develop/tag pipeline routes, Linux policy и operator docs.
 - Добавлены Compose-схемы Registry, GitLab Runner и отдельного Allure Docker
   Service на `dockerman`, а также скрипт сборки/публикации CI image с digest и
   rollback metadata.
-- Развёртывание на `dockerman` и реальные GitLab pipelines ещё не проверены.
-- Стандартный `build-release.ps1` запущен для версии 0.1.16: Windows EXE и
-  SHA-256 файлы сформированы; Linux GNU/musl этап остановлен из-за недоступности
-  crates.io во время загрузки зависимостей и требует повторного запуска.
+- Добавлены `deploy-v8-ci-dockerman.cmd/.ps1`: стандартная сборка, ожидание
+  завершения pipeline, пауза runner, атомарная установка musl-бинарника,
+  проверка версии/SHA-256 и backup с откатом при ошибке.
+- `build-release.ps1` переиспользует локальный Cargo registry cache в Linux
+  контейнерах. Релиз 0.1.16 собран: Windows EXE, Linux GNU/musl, SHA-256 и архив.
+- Registry и отдельный Allure API/UI развёрнуты на `dockerman`; реальные
+  GitLab проверки и релизы проходят отдельную приёмку.
 
 ## [0.1.15] - 2026-10-14
 
