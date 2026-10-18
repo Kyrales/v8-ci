@@ -42,7 +42,7 @@ public sealed partial class ShellViewModel
             if ((Run?.ActiveOperationId == record.Id || dockerModels.GetValueOrDefault(record.Project.Id)?.ActiveOperationId == record.Id) && SelectedProject?.Id == record.Project.Id && SelectedOperationId is null)
             { SelectedOperationId = record.Id; Changed(nameof(RunDisplay)); }
         }
-        UpdateBuildSelection(); Changed(nameof(SelectedOperationId)); Changed(nameof(IsDockerOperationSelected)); Changed(nameof(IsRecoveredDockerSelected)); Changed(nameof(RecoveredDockerMessage));
+        UpdateBuildSelection(); Changed(nameof(SelectedOperationId)); Changed(nameof(IsDockerOperationSelected)); Changed(nameof(IsRecoveredDockerSelected)); Changed(nameof(RecoveredDockerBlocksControls)); Changed(nameof(RecoveredDockerMessage));
     }
     public async Task RefreshOperationsAsync(CancellationToken ct)
     {

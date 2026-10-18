@@ -232,6 +232,18 @@ public sealed class ShellTests
             await shell.SelectBuildAsync(Assert.Single(shell.ActiveBuilds), CancellationToken.None);
             registry.Release(id, exitCode);
             Assert.Contains(expected, shell.RecoveredDockerMessage);
+            Sta.Run(() =>
+            {
+                var window = new Window { DataContext = shell, Content = new V8Ci.Gui.Views.RunView { DataContext = shell.RunDisplay } };
+                try
+                {
+                    window.Show(); Pump(); window.UpdateLayout();
+                    var button = FindButtons(window).Single(button => Equals(button.Content, "Отправить в registry"));
+                    // Release(nonzero) preserves Unknown until independent failure evidence is available.
+                    Assert.Equal(exitCode == 0, button.IsVisible);
+                }
+                finally { window.Close(); }
+            });
             if (exitCode == 0) Assert.DoesNotContain("отвяжите неизвестную", shell.RecoveredDockerMessage);
             else Assert.Contains("Проверьте состояние", shell.RecoveredDockerMessage);
             shell.DisposeOperations();
@@ -398,4 +410,13 @@ public sealed class ShellTests
     }
 
     private static void Pump() => Dispatcher.CurrentDispatcher.Invoke(() => { }, DispatcherPriority.ContextIdle);
+    private static IEnumerable<Button> FindButtons(DependencyObject parent)
+    {
+        foreach (var item in LogicalTreeHelper.GetChildren(parent))
+        {
+            if (item is not DependencyObject child) continue;
+            if (child is Button button) yield return button;
+            foreach (var descendant in FindButtons(child)) yield return descendant;
+        }
+    }
 }
