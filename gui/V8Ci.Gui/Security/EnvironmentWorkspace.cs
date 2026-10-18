@@ -30,6 +30,7 @@ public sealed class EnvironmentWorkspace
     private readonly DocumentSet documents;
     private readonly ConfigurationDocument protectedDocument;
     private readonly string? defaultPlainPath;
+    private string? preparedAllureLockRoot;
     public EnvironmentSource Source => ReadStored().Source;
     public string? PlainPath => ReadStored().PlainPath;
     public string ProtectedPath => protectedDocument.Path;
@@ -178,6 +179,9 @@ public sealed class EnvironmentWorkspace
         var secrets = stored.Source == EnvironmentSource.Protected ? stored.Entries.Where(entry => entry.Kind == EnvValueKind.SecretReference)
             .ToDictionary(entry => entry.Name, entry => entry.Value!, StringComparer.OrdinalIgnoreCase) : null;
         var snapshot = await EnvironmentSnapshot.CreateAsync(documents.Project.Id, Current, inherited, protectedValues: secrets);
+        if (!string.IsNullOrWhiteSpace(preparedAllureLockRoot) && string.IsNullOrWhiteSpace(snapshot.GetValueOrDefault("ALLURE_LOCK_ROOT")))
+            snapshot = new System.Collections.ObjectModel.ReadOnlyDictionary<string, string>(
+                new Dictionary<string, string>(snapshot, StringComparer.OrdinalIgnoreCase) { ["ALLURE_LOCK_ROOT"] = preparedAllureLockRoot });
         if (!RequiresAllureProjectId || !string.IsNullOrWhiteSpace(snapshot.GetValueOrDefault("ALLURE_PROJECT_ID"))) return snapshot;
         var gitPath = Path.Combine(documents.Project.RepositoryPath, ".git");
         // Linked worktrees and submodules store a pointer instead of a .git directory.
@@ -198,4 +202,38 @@ public sealed class EnvironmentWorkspace
     }
 
     public bool RequiresAllureProjectId => documents.Get(documents.ConfigurationPath).Draft.Contains("${ALLURE_PROJECT_ID}", StringComparison.Ordinal);
+    public bool RequiresAllureLockRoot => documents.Get(documents.ConfigurationPath).Draft.Contains("${ALLURE_LOCK_ROOT}", StringComparison.Ordinal);
+
+    public string PrepareLocalAllureLockRoot()
+    {
+        if (!RequiresAllureLockRoot) return "Для проекта локальная блокировка Allure не требуется.";
+        var configured = ReadValue("ALLURE_LOCK_ROOT");
+        if (configured is not null)
+            return configured.Length == 0 ? throw new InvalidOperationException("ALLURE_LOCK_ROOT задан пустым значением. Укажите путь явно.") : "Путь ALLURE_LOCK_ROOT уже задан.";
+        var configuration = documents.Get(documents.ConfigurationPath).Draft;
+        if (Regex.IsMatch(configuration, @"\bmode\s*:\s*shared\b", RegexOptions.IgnoreCase))
+            throw new InvalidOperationException("Для locks.mode=shared укажите общий ALLURE_LOCK_ROOT в окружении проекта; локальный каталог не подходит.");
+        var repository = Path.GetFullPath(documents.Project.RepositoryPath).TrimEnd(Path.DirectorySeparatorChar);
+        var root = Path.Combine(repository, ".v8-ci");
+        var lockRoot = Path.Combine(root, "locks");
+        EnsureSafeDirectory(repository, root);
+        EnsureSafeDirectory(repository, lockRoot);
+        preparedAllureLockRoot = lockRoot;
+        return $"Подготовлен локальный каталог блокировок: {lockRoot}";
+    }
+
+    private static void EnsureSafeDirectory(string repository, string path)
+    {
+        if (File.Exists(path)) throw new IOException($"Путь занят файлом: {path}");
+        if (Directory.Exists(path))
+        {
+            if (new DirectoryInfo(path).Attributes.HasFlag(FileAttributes.ReparsePoint))
+                throw new IOException($"Путь содержит junction/reparse point: {path}");
+            return;
+        }
+        Directory.CreateDirectory(path);
+        var full = Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar);
+        if (!full.StartsWith(repository.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            throw new IOException($"Каталог блокировок выходит за пределы проекта: {path}");
+    }
 }

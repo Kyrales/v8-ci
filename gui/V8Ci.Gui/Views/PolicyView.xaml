@@ -9,6 +9,7 @@
    <Button Content="Выбрать внешний файл…" Click="ChooseExternal" Margin="0,0,10,8"/>
    <Button x:Name="Options" Content="Дополнительные разрешения…" Click="EditOptions" Margin="0,0,10,8"/>
    <Button Content="Проверить разрешения…" Click="ReviewAccess" Margin="0,0,0,8"/>
+   <Button Content="Подготовить окружение…" Click="PrepareEnvironment" Margin="10,0,0,8" ToolTip="Создаёт только локальный каталог блокировок Allure. Общий путь и секреты задаются явно."/>
   </WrapPanel>
   <Grid views:AdaptivePanels.Enabled="True"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="18"/><ColumnDefinition/></Grid.ColumnDefinitions>
    <Border Background="{DynamicResource BackgroundBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="8" Padding="16"><StackPanel>
