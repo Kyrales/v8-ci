@@ -63,6 +63,24 @@ public sealed class ProjectIdentityTests
     }
 
     [Fact]
+    public void ForgetRemovesOnlyCatalogEntryAndKeepsRepository()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "v8-ci-catalog-forget-" + Guid.NewGuid()); Directory.CreateDirectory(root);
+        try
+        {
+            var catalog = new ProjectCatalog(Path.Combine(root, "projects.json"));
+            var repository = Directory.CreateDirectory(Path.Combine(root, "project")).FullName;
+            var project = catalog.Open(repository);
+            Assert.True(catalog.Forget(project));
+            Assert.Empty(catalog.Projects);
+            Assert.True(Directory.Exists(repository));
+            var reloaded = new ProjectCatalog(Path.Combine(root, "projects.json"));
+            Assert.Empty(reloaded.Projects);
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
     public void TitleUsesUnifiedCargoVersion()
     {
         var directory = new DirectoryInfo(AppContext.BaseDirectory);

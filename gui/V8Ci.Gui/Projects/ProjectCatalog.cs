@@ -50,6 +50,20 @@ public sealed class ProjectCatalog
         return project;
     }
 
+    public bool Forget(ProjectIdentity project)
+    {
+        var index = Projects.IndexOf(project);
+        if (index < 0) return false;
+        Projects.RemoveAt(index);
+        try { Persist(); }
+        catch
+        {
+            Projects.Insert(index, project);
+            throw;
+        }
+        return true;
+    }
+
     private void Add(ProjectIdentity project)
     {
         if (!Projects.Any(p => p.Id == project.Id)) Projects.Add(project);
