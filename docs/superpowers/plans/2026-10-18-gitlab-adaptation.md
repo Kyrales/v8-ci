@@ -1,0 +1,142 @@
+# GitLab adaptation Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Перенести рабочее GitFlic-поведение `v8-ci` и EDT pipeline в независимый GitLab-проект `otus/v8_ci_gitlab`, сохранив staged-run, Allure, release и cleanup.
+
+**Architecture:** `v8-ci` получает симметричный GitLab CI-context и GitLab release publisher. Копия EDT-проекта содержит GitLab YAML с теми же стадиями и handoff-контрактом, а GitLab Runner, Docker Registry и отдельный Allure Docker Service работают на `dockerman` с общим durable state для continuation jobs.
+
+**Tech Stack:** Rust, clap, reqwest, serde, GitLab CI YAML, Docker Compose, 1C:EDT, v8-runner, Allure Docker Service.
+
+**Spec:** `docs/superpowers/specs/2026-10-18-gitlab-adaptation-design.md`
+
+## Global Constraints
+
+- Исходный checkout `F:\1C\Projects\otus_JenkinsExample_EDT` не изменяется.
+- Новый проект находится в `F:\1C\Projects\v8_ci_gitlab` и использует `https://gitlab.kpkrs.ru/otus/v8_ci_gitlab`.
+- GitLab pipeline повторяет GitFlic stages, commands, handoff, cleanup и exit-code semantics.
+- Continuation jobs выполняются на одном runner и видят общий durable state; prepared база не передаётся artifacts.
+- Docker target для мутаций: `dockerman`, `192.168.1.59`; перед каждой мутацией требуется отдельное подтверждение и rollback-план.
+- Allure storage проекта отделён от `sppr-allure` на `192.168.1.145`.
+- Секреты не помещаются в репозитории, YAML или compose-файлы.
+- GitLab Linux policy получает собственные POSIX roots, `runner_instance_id` и `allowed_env`.
+- Runner использует shell executor в контейнере, `concurrent = 1` и mounts `/srv/v8-ci-gitlab/{work,state,exports,locks,tools}`.
+- В GitLab default branch устанавливается `develop`; только `develop` и tag
+  маршруты публикуют release, feature/test branches публикуют проверки и
+  Allure без CF/Release.
+- CI image собирается на `dockerman` из текущего checkout через операторский
+  update-script, публикуется в локальный registry по digest и имеет проверяемый
+  rollback на предыдущий digest.
+
+## Review Focus
+
+- GitLab tag mismatch и missing CI variables — тесты context должны fail closed.
+- GitLab project paths with nested namespace — project identity и URL должны нормализоваться как GitFlic.
+- GitLab API 409/404/redirect/ambiguous responses — release publisher не повторяет неоднозначную мутацию.
+- Continuation on a different runner or missing durable state — pipeline завершается инфраструктурной ошибкой.
+- Allure API/UI unavailable — report outcome и notification остаются типизированными, cleanup выполняется.
+- Source EDT config without GitFlic stages — copied project must define all required routes before validation.
+
+### Task 1: GitLab CI context
+
+**Files:**
+- Modify: `src/ci_context.rs`
+- Modify: `src/cli.rs`
+- Modify: `src/lib.rs`
+- Test: `tests/config.rs`
+
+**Interfaces:**
+- `CiContext::from_gitlab(get) -> Result<CiContext, CiContextError>`.
+- `CiContextSource::Gitlab` accepted by validate/run/continue.
+- `resolve_ci_context` dispatches GitFlic and GitLab without changing GitFlic behavior.
+
+- [ ] Write failing tests for branch, tag, missing variables, mismatched tag, nested namespace, optional actor, `CI_PIPELINE_URL` and project-origin validation.
+- [ ] Run `cargo test --test config ci_context` and confirm failure.
+- [ ] Implement GitLab variable mapping and CLI dispatch.
+- [ ] Apply GitLab to `ManagedCiEnv` ref-slug generation and the GitFlic-compatible test-exit adaptation where required by cleanup continuation.
+- [ ] Run targeted tests and then `cargo test --lib --tests`.
+
+### Task 2: GitLab release/package publisher
+
+**Files:**
+- Create: `src/integrations/gitlab.rs`
+- Modify: `src/integrations/mod.rs`
+- Modify: `src/composition.rs`
+- Modify: `src/config/model.rs`
+- Modify: `src/config/validate.rs`
+- Modify: `src/config/snapshot.rs`
+- Modify: `src/planner.rs`
+- Modify: `src/steps/make_cf.rs`
+- Test: `tests/release_and_integrations.rs`
+- Test: `tests/config.rs`, `tests/planner.rs`
+
+**Interfaces:**
+- `GitLabPublisher` implements `ReleasePublisher` using GitLab Releases and Generic Package Registry API.
+- Raw config section `release.publish.gitlab` contains API origin, project identity, token, registry token, publish mode, timeouts and retention equivalent to GitFlic.
+
+- [ ] Add failing contract tests for dry-run, exact Generic Package paths, CF/checksum upload, Release reconcile, tag route, 409 ambiguity and snapshot retention 5.
+- [ ] Implement bounded authenticated GitLab requests and redacted config validation.
+- [ ] Wire publisher selection by `CiProvider::Gitlab` while leaving GitFlic selection unchanged.
+- [ ] Replace GitFlic-only release configuration, planner publication mode, Allure project derivation, cleanup exit mapping and CF naming fallbacks with provider-neutral selection; preserve GitFlic output byte-for-byte.
+- [ ] Run integration tests with local HTTP fixtures and verify no secret appears in evidence/logs.
+
+### Task 3: Independent EDT GitLab project
+
+**Files:**
+- Create: `F:\1C\Projects\v8_ci_gitlab` from the current project tree/history.
+- Create: `.gitlab-ci.yml`
+- Modify: `v8ci.yaml` to add `ci-linux`, `ci-develop`, `report.publish`, `release.publish`, `notify.send` and the project’s `Поступление1`/`Поступление2` VA routing.
+- Create: `v8-ci-policy.yaml` with Linux managed-state/export/lock/tool roots and GitLab/Allure allowed environment names.
+- Create: `doc/ci-process-gitlab.md`
+- Create: `tools/ci/GITLAB-RUNNER.md`
+
+- [ ] Clone the exact recorded source SHA into `F:\1C\Projects\v8_ci_gitlab`, exclude `.env`/tokens and build state, set only the new GitLab remote, then verify original status and remote remain unchanged.
+- [ ] Create and push `develop` in the new project and set it as GitLab default
+  branch before enabling release rules; verify the project URL and remote point
+  only to `otus/v8_ci_gitlab`.
+- [ ] Port GitFlic Linux YAML stages/rules to GitLab syntax and use `--ci-context gitlab`, including `notify_send*`, three cleanup routes, `needs` and exact handoff names; document AI-review as excluded and do not add an `AI_REVIEW_REQUESTED` exclusion that could create an empty pipeline.
+- [ ] Keep `GIT_STRATEGY: none`, handoff artifact names, `ci-linux`/`ci-develop`/tag routes and cleanup semantics identical.
+- [ ] Set GitLab project default branch to `develop`; add explicit rules proving
+  that only `develop` and tags reach release jobs and that feature/test branches
+  cannot publish CF or Release.
+- [ ] Add project-local operator documentation for variables, protected secrets, runner tag, Allure URL and Linux policy roots.
+- [ ] Run YAML lint/CI config validation and staged local validation: `v8-ci validate --staged --through v8.test.va --ci-context gitlab` with synthetic variables.
+
+### Task 4: Docker infrastructure on dockerman
+
+**Files:**
+- Create on `dockerman`: compose project for GitLab Runner, Docker Registry and `v8_ci_gitlab` Allure.
+- Create in project: `tools/ci/docker-compose.gitlab.yml` and `.env.example` without secrets.
+- Create in project: `tools/ci/DOCKERMAN-GITLAB.md`.
+- Create in project: `tools/ci/update-gitlab-ci-image.ps1` (or a documented
+  equivalent wrapper) plus its smoke/contract test.
+
+- [ ] Perform read-only discovery of ports, routes, storage and existing services.
+- [ ] Before mutation, present exact Plink commands, backup paths, expected effects and rollback; obtain confirmation for `dockerman`.
+- [ ] Install the pinned `v8-ci` binary, Linux policy and CI image before registering the runner; record SHA-256/digest.
+- [ ] Implement the update script so it transfers the current checkout to
+  `dockerman`, builds and smoke-tests the CI image there, pushes it to the local
+  registry, records digest and previous digest, and supports one-command
+  rollback; never expose tokens in the build context.
+- [ ] Create isolated registry storage and Allure project storage; deploy healthchecks and restart policies.
+- [ ] Register a shell-executor runner container with `concurrent = 1`, unique tag, `runner_instance_id` and persistent mounts `/srv/v8-ci-gitlab/{work,state,exports,locks,tools}`.
+- [ ] Verify container health, logs, ports, registry pull/push and Allure API/UI health.
+- [ ] Verify GitLab project variables and protected refs through the GitLab
+  API/UI, including immutable image digest and protected release credentials.
+
+### Task 5: End-to-end validation and release build
+
+**Files:**
+- Modify: `docs/superpowers/specs/2026-10-18-gitlab-adaptation-design.md` with final evidence.
+- Modify: `docs/superpowers/plans/2026-10-18-gitlab-adaptation.md` with completed checks.
+
+- [ ] Run Rust formatter, unit/integration tests and GitLab context contract tests.
+- [ ] Run local EDT validation/build using the copied project configuration.
+- [ ] Execute the protected GitLab test branch and tag pipeline; record exact pipeline IDs, SHA, jobs, Generic Package files, Release links, Allure project/report ID and cleanup result.
+- [ ] Set/verify GitLab default branch `develop`; run a feature branch and prove no
+  Release/CF publication, then run `develop` and a tag and prove release files,
+  checksums and Release links exist.
+- [ ] Run the image update script from the current PC, verify registry digest,
+  runner pull and rollback to the previous digest.
+- [ ] Verify source checkout status and remote SHA separation.
+- [ ] Run `F:\1C\Projects\v8-ci\build-release.ps1` from the v8-ci root and verify standard `build\release` outputs.
