@@ -97,7 +97,7 @@ public sealed class InterfaceCoherenceTests
             window.DataContext = new { IsDockerOperationSelected = true };
             view.UpdateLayout();
             Assert.Equal(Visibility.Visible, preparation.Visibility);
-            window.DataContext = new { IsDockerOperationSelected = true, IsRecoveredDockerSelected = true, RecoveredDockerMessage = "Операция запущена другим экземпляром приложения." };
+            window.DataContext = new { IsDockerOperationSelected = true, IsRecoveredDockerSelected = true, RecoveredDockerBlocksControls = true, RecoveredDockerMessage = "Операция запущена другим экземпляром приложения." };
             view.UpdateLayout();
             Assert.Equal(Visibility.Collapsed, All(preparation).OfType<DockerOperationView>().Single().Visibility);
         });
