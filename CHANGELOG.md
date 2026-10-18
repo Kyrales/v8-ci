@@ -24,9 +24,18 @@
   проверка версии/SHA-256 и backup с откатом при ошибке.
 - `build-release.ps1` переиспользует локальный Cargo registry cache в Linux
   контейнерах. Релиз 0.1.16 собран: Windows EXE, Linux GNU/musl, SHA-256 и архив.
-- Registry и отдельный Allure API/UI развёрнуты на `dockerman`; реальные
-  GitLab проверки и релизы проходят отдельную приёмку.
+- Registry и отдельный Allure API/UI развёрнуты на `dockerman`. В живом
+  develop pipeline проверены YAxUnit 99/99, две VA-группы по 2/2, Allure,
+  CF/checksum, Generic Package, Release и освобождение ресурсов.
 
+- Нормализация GitLab API URL сохраняет `/api/v4`, когда `CI_API_V4_URL`
+  задан без завершающего слеша; смена `CI_JOB_NAME` между заданиями
+  не нарушает продолжение запуска.
+- Неоднозначная конфигурация двух release providers отклоняется до чтения
+  credentials. Cleanup сохраняет совместимость с GitFlic для тестовых ошибок.
+- CI image собирается под уникальным тегом; повторная сборка сохраняет
+  digest работающего pipeline. Continuation-задания очищают старые handoff
+  перед загрузкой артефактов через `GIT_STRATEGY=empty`.
 ## [0.1.15] - 2026-10-14
 
 ### Подготовка файловой базы в Docker на Windows
