@@ -2,6 +2,24 @@
 
 Все заметные изменения v8-ci документируются в этом файле.
 
+## [0.1.16] - 2026-10-18
+
+### GitLab CI
+
+- Добавлен GitLab CI context (`--ci-context gitlab`) со строгой проверкой
+  project origin, pipeline URL и branch/tag identity; существующий GitFlic
+  context сохранён.
+- Добавлена конфигурационная модель GitLab release provider и маршрутизация
+  публикации CF/checksum в GitLab Generic Package Registry и Release API.
+- Подготовлена независимая копия EDT-проекта `v8_ci_gitlab` с default branch
+  `develop`, feature/develop/tag pipeline routes, Linux policy и operator docs.
+- Добавлены Compose-схемы Registry, GitLab Runner и отдельного Allure Docker
+  Service на `dockerhost`, а также скрипт сборки/публикации CI image с digest и
+  rollback metadata.
+- Локальная release-сборка подтверждена стандартным `build-release.ps1`:
+  Windows EXE, Linux GNU/musl binaries, SHA-256 files и архив
+  `build/release/v8_ci_v0_1_16.zip`.
+
 ## [0.1.15] - 2026-10-14
 
 ### Подготовка файловой базы в Docker на Windows
