@@ -184,7 +184,7 @@ public partial class MainWindow : Window
     {
         if (Model.IsBusy || Model.EnvironmentSettings is null || Model.Documents is null) return;
         var editorModel = new EnvironmentEditorViewModel(Model.EnvironmentSettings, Model.Documents)
-        { SelectedProfile = (sender as ConfigurationFormView)?.EditingProfile ?? "" };
+        { SelectedProfile = (sender as ConfigurationFormView)?.EditingProfile ?? "", PreferredVariable = (sender as ConfigurationFormView)?.RequestedEnvironmentVariable };
         new EnvironmentEditor(editorModel, async () =>
         {
             if (!ReviewChanges(Model.Documents)) return false;

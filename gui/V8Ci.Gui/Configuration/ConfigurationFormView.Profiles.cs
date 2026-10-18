@@ -12,6 +12,7 @@ public sealed partial class ConfigurationFormView
     private string? editingProfile;
     private string? profileDocument;
     public string? EditingProfile => editingProfile;
+    public string? RequestedEnvironmentVariable { get; private set; }
     public event EventHandler? EnvironmentRequested;
     public event EventHandler? DockerRequested;
 
@@ -111,6 +112,33 @@ public sealed partial class ConfigurationFormView
         else if (executor?["type"]?.ToString() == "docker")
         { var docker = new Button { Content = "Настройки Docker →", Margin = new Thickness(6, 18, 0, 4) }; docker.Click += (_, _) => DockerRequested?.Invoke(this, EventArgs.Empty); execution.Children.Add(docker); }
         ((FrameworkElement)execution.Children[0]).IsEnabled = !inheritedExecutor; panel.Children.Add(execution);
+        if (executor?["type"]?.ToString() == "docker")
+        {
+            AddHeading(panel, "Лицензирование 1С");
+            var licensing = new StackPanel { Margin = new Thickness(0, 0, 0, 8) };
+            var enabled = new CheckBox { Content = "Использовать сервер лицензирования 1С", IsChecked = (executor["env"] as JsonArray)?.Any(value => value?.ToString() == "ONEC_HASP_SERVER") == true, IsEnabled = !inheritedExecutor };
+            System.Windows.Automation.AutomationProperties.SetName(enabled, "Использовать сервер лицензирования 1С");
+            void SetLicensing(bool use) => Apply(() =>
+            {
+                var names = (form.ReadValue([.. effectiveExecutor, "env"]) as JsonArray)?.Select(value => value?.ToString() ?? "").Where(name => name != "ONEC_HASP_SERVER").ToList() ?? [];
+                if (use) names.Add("ONEC_HASP_SERVER");
+                form.SetValue([.. effectiveExecutor, "env"], new JsonArray(names.Select(name => (JsonNode?)JsonValue.Create(name)).ToArray()));
+            }, false);
+            enabled.Checked += (_, _) => SetLicensing(true);
+            enabled.Unchecked += (_, _) => SetLicensing(false);
+            licensing.Children.Add(enabled);
+            licensing.Children.Add(new TextBlock { Text = "Адрес хранится в окружении проекта и передаётся в Docker как ONEC_HASP_SERVER. При выключении сохранённое значение остаётся в окружении.", TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 5, 0, 6) });
+            var configure = new Button { Content = "Сервер лицензирования 1С…", HorizontalAlignment = HorizontalAlignment.Left,
+                ToolTip = inheritedExecutor ? "Сначала нажмите «Настроить выполнение» для этого профиля; значение переменной хранится в окружении проекта." : "Задать значение ONEC_HASP_SERVER в окружении проекта." };
+            System.Windows.Automation.AutomationProperties.SetName(configure, "Настроить сервер лицензирования 1С");
+            configure.Click += (_, _) =>
+            {
+                RequestedEnvironmentVariable = "ONEC_HASP_SERVER";
+                try { EnvironmentRequested?.Invoke(this, EventArgs.Empty); }
+                finally { RequestedEnvironmentVariable = null; }
+            };
+            licensing.Children.Add(configure); panel.Children.Add(licensing);
+        }
         var advanced = new StackPanel();
         if (ib?["type"]?.ToString() == "server")
         {
