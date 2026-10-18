@@ -11,6 +11,7 @@ use url::Url;
 
 pub mod allure;
 pub mod gitflic;
+pub mod gitlab;
 pub mod telegram;
 
 #[derive(Clone, Debug)]
@@ -182,7 +183,7 @@ pub trait Notifier: Send + Sync {
 
 #[derive(Clone)]
 pub(crate) struct BoundedHttpClient {
-    origin: Url,
+    pub(crate) origin: Url,
     client: reqwest::Client,
     max_body: usize,
 }
@@ -315,6 +316,42 @@ impl BoundedHttpClient {
                 format!("token {gitflic_token}"),
             )
             .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .body(body);
+        self.send(builder, cancellation, deadline).await
+    }
+
+    pub(crate) async fn request_raw_with_header(
+        &self,
+        method: Method,
+        path: &str,
+        body: Vec<u8>,
+        header: reqwest::header::HeaderName,
+        value: &str,
+        cancellation: CancellationToken,
+        deadline: Instant,
+    ) -> Result<(StatusCode, Vec<u8>), IntegrationError> {
+        let builder = self
+            .request_builder(method, path)?
+            .header(header, value)
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .body(body);
+        self.send(builder, cancellation, deadline).await
+    }
+
+    pub(crate) async fn request_json_with_header(
+        &self,
+        method: Method,
+        path: &str,
+        body: Vec<u8>,
+        header: reqwest::header::HeaderName,
+        value: &str,
+        cancellation: CancellationToken,
+        deadline: Instant,
+    ) -> Result<(StatusCode, Vec<u8>), IntegrationError> {
+        let builder = self
+            .request_builder(method, path)?
+            .header(header, value)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body);
         self.send(builder, cancellation, deadline).await
     }
