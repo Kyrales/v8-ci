@@ -8,8 +8,9 @@
 После миграции 2026-10-18 существующие bind-каталоги /srv/v8-ci-gitlab сохранены,
 чтобы не переносить registry layers, credentials и durable CI state.
 Оба stack управляются независимо. Остановка Allure не останавливает runner/registry.
-Общий registry остаётся 127.0.0.1:5051, доступен всем CI-проектам этого Docker daemon;
-проекты должны использовать отдельные имена image repositories и закреплять digest.
+Общий registry доступен как registry2.kpkrs.ru через NPM HTTPS с Local Network Only.
+Backend слушает 127.0.0.1:5051 и 192.0.2.59:5051 и требует логин/пароль.
+Проекты используют отдельные repositories и именованные теги.
 CF и checksum хранятся в GitLab Package Registry, а не в этом Docker Registry.
 
 Контейнер runner общий по размещению, но регистрация ID1 пока project-scoped.
@@ -34,3 +35,29 @@ restore the backed-up combined Compose and start its runner/registry. Allure
 and bind storage remain unchanged. Restore the matching deploy helper runner
 name when reverting. Registry history was retained; five obsolete local CI images
 were removed by exact references, keeping the active CI image and rebuild base.
+
+## NPM: настраивает пользователь вручную
+
+- Domain Names: registry2.kpkrs.ru.
+- Scheme: http; Forward IP:192.0.2.59; Forward Port:5051.
+- Cache Assets и Websockets Support: выключены.
+- Access List: Local Network Only с разрешением192.0.2.0/24 и запретом остальных адресов.
+- SSL: отдельный действующий сертификат для registry2.kpkrs.ru, Force SSL включён.
+- Advanced:
+
+```nginx
+client_max_body_size 0;
+proxy_request_buffering off;
+proxy_buffering off;
+proxy_read_timeout 900s;
+proxy_send_timeout 900s;
+```
+
+Логин проверяет сам registry; отдельная парольная авторизация NPM не требуется.
+401 без credentials — ожидаемый ответ registry, 403 вне разрешённых сетей — NPM.
+Существующий registry.kpkrs.ru на135 не меняется. Общая схема требует заранее
+созданных /srv/v8-ci/registry-auth/htpasswd (bcrypt) и закрытого Docker config
+в /srv/v8-ci/registry-client. В runner этот config монтируется read-only,
+DOCKER_CONFIG указывает на /srv/v8-ci/registry-client. Учётные данные остаются
+в ignored .env проекта и закрытых каталогах сервера; в репозиторий не включаются.
+Текущий CI image: registry2.kpkrs.ru/v8_ci_gitlab-ci:0.1.16, без @sha256.
