@@ -1388,8 +1388,10 @@ fn adapt_segment_exit(
     through: &str,
     exit: AppExitCode,
 ) -> AppExitCode {
-    if context_source == Some(CiContextSource::Gitflic)
-        && through == config::StepKind::Cleanup.identity()
+    if matches!(
+        context_source,
+        Some(CiContextSource::Gitflic | CiContextSource::Gitlab)
+    ) && through == config::StepKind::Cleanup.identity()
         && exit == AppExitCode::Test
     {
         AppExitCode::Success
@@ -2201,6 +2203,26 @@ mod tests {
             loaded.continuation().managed_state_roots["primary"],
             temp.path().join("state")
         );
+    }
+
+    #[test]
+    fn gitlab_cleanup_matches_gitflic_exit_mapping() {
+        for exit in [
+            AppExitCode::Success,
+            AppExitCode::Test,
+            AppExitCode::Config,
+            AppExitCode::Infra,
+            AppExitCode::Cancelled,
+        ] {
+            assert_eq!(
+                adapt_segment_exit(Some(CiContextSource::Gitlab), "v8.cleanup", exit),
+                adapt_segment_exit(Some(CiContextSource::Gitflic), "v8.cleanup", exit),
+            );
+            assert_eq!(
+                adapt_segment_exit(Some(CiContextSource::Gitlab), "report.publish", exit),
+                exit,
+            );
+        }
     }
 
     #[test]
