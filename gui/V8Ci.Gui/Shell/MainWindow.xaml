@@ -11,7 +11,10 @@
       <ComboBox x:Name="RecentProjects" ItemsSource="{Binding Projects, RelativeSource={RelativeSource AncestorType=Window}}" SelectedItem="{Binding SelectedProject, Mode=OneWay}" DisplayMemberPath="RepositoryPath" SelectionChanged="RecentProjectChanged" AutomationProperties.Name="Недавние проекты"/>
       <TextBox x:Name="ProjectPathBox" Text="{Binding RepositoryPath, Mode=OneWay}" IsReadOnly="True" Background="{DynamicResource RaisedBrush}" Foreground="{DynamicResource TextBrush}" BorderThickness="0" Padding="6,4" Margin="4,2,32,2" HorizontalScrollBarVisibility="Hidden" ToolTip="{Binding RepositoryPath}" AutomationProperties.Name="Полный путь локального репозитория"/>
      </Grid>
-    <Button Grid.Row="1" Grid.Column="1" Content="…" Click="ChooseProject" Margin="8,0,0,0" Padding="10,0" MinWidth="36" VerticalAlignment="Stretch" ToolTip="Выбрать каталог проекта" AutomationProperties.Name="Выбрать каталог проекта"/>
+     <StackPanel Grid.Row="1" Grid.Column="1" Orientation="Horizontal">
+      <Button Content="…" Click="ChooseProject" Margin="8,0,0,0" Padding="10,0" MinWidth="36" VerticalAlignment="Stretch" ToolTip="Выбрать каталог проекта" AutomationProperties.Name="Выбрать каталог проекта"/>
+      <Button Content="×" Click="ForgetProject" Margin="6,0,0,0" Padding="10,0" MinWidth="36" VerticalAlignment="Stretch" ToolTip="Убрать текущий проект из списка" AutomationProperties.Name="Убрать проект из списка"/>
+     </StackPanel>
    </Grid>
   </Border>
    <Button Grid.Column="2" Content="GitHub ↗" Click="OpenRepository" Margin="12,0,0,0" Padding="10,8" VerticalAlignment="Center" AutomationProperties.Name="Репозиторий v8-ci на GitHub"/>

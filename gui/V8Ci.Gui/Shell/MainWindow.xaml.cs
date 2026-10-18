@@ -67,6 +67,18 @@ public partial class MainWindow : Window
         { Model.Error = "Не удалось открыть проект."; }
     }
 
+    private void ForgetProject(object sender, RoutedEventArgs e)
+    {
+        if (Model.SelectedProject is not { } project) return;
+        var result = MessageBox.Show(this,
+            $"Убрать проект из списка недавних?\n\n{project.RepositoryPath}\n\nФайлы проекта не будут удалены.",
+            "Убрать проект из списка", MessageBoxButton.OKCancel, MessageBoxImage.Question, MessageBoxResult.Cancel);
+        if (result != MessageBoxResult.OK) return;
+        try { catalog.Forget(project); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        { Model.Error = "Не удалось сохранить список проектов."; }
+    }
+
     private async void RecentProjectChanged(object sender, SelectionChangedEventArgs e)
     {
         if (RecentProjects.SelectedItem is not ProjectIdentity project || Model.SelectedProject?.Id == project.Id) return;
