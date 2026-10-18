@@ -100,7 +100,7 @@
   that only `develop` and tags reach release jobs and that feature/test branches
   cannot publish CF or Release.
 - [x] Add project-local operator documentation for variables, protected secrets, runner tag, Allure URL and Linux policy roots.
-- [ ] Run YAML lint/CI config validation and staged local validation: `v8-ci validate --staged --through v8.test.va --ci-context gitlab` with synthetic variables.
+- [x] Run YAML lint/CI config validation and staged validation: the actual Linux bootstrap executes `v8-ci validate --staged --through v8.test.va --ci-context gitlab` with authoritative CI variables (pipeline 14 job 85 passed), supplementing synthetic context unit tests. This replaces the Windows-local staged invocation, which cannot validate Linux runtime policy paths.
 
 ### Task 4: Docker infrastructure on dockerman
 
@@ -131,7 +131,7 @@
 - Modify: `docs/superpowers/plans/2026-10-18-gitlab-adaptation.md` with completed checks.
 - Create: `deploy-v8-ci-dockerman.cmd` and `.ps1`, mirroring the existing 145 deploy helper with pinned dockerman SSH, musl binary, version/SHA checks, atomic replacement and rollback.
 
-- [ ] Run Rust formatter, unit/integration tests and GitLab context contract tests.
+- [x] Run Rust formatter, unit/integration tests and GitLab context contract tests. 548 passed, 4 ignored; excluded Windows Ctrl-Break test documented in acceptance evidence.
 - [x] Run local EDT validation/build using the copied project configuration. Local blank infobase uses an ignored v8project.local.yaml user override; build/local-edt-build-retry.log confirms all three source sets loaded.
 - [ ] Execute the protected GitLab test branch and tag pipeline; record exact pipeline IDs, SHA, jobs, Generic Package files, Release links, Allure project/report ID and cleanup result.
 - [ ] Set/verify GitLab default branch `develop`; run a feature branch and prove no
