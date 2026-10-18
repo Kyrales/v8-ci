@@ -34,6 +34,12 @@ fn resolve_config_with_segment_scope(
     policy: &HostPolicy,
 ) -> Result<ResolvedConfig, ConfigError> {
     let raw = raw.into_normalized();
+    if raw.gitflic.is_some() && raw.gitlab.is_some() {
+        return Err(ConfigError::InvalidIntegrationEndpoint {
+            integration: "release.publish".into(),
+            reason: "configure only one release provider: gitflic or gitlab".into(),
+        });
+    }
     let prepare_in_scope = segment_steps.is_none_or(|steps| steps.contains(&StepKind::Prepare));
     if let Some(name) = raw.default_pipeline.as_ref()
         && !raw.pipelines.contains_key(name)
