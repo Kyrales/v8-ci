@@ -41,7 +41,8 @@ public sealed class ServerImageUpdateOperation(OperationRegistry registry) : IDi
             attached = true;
             await foreach (var line in invocation.Output.ReadAllAsync(ct)) Output?.Invoke(line);
             exit = await invocation.Completion;
-            uncertain = ct.IsCancellationRequested || invocation.DockerOutcomeUncertain;
+            // A failed local helper may have lost SSH while the remote update continues.
+            uncertain = exit != 0 || ct.IsCancellationRequested || invocation.DockerOutcomeUncertain;
         }
         catch (OperationCanceledException) { uncertain = invocation is not null; }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException)

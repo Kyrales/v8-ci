@@ -160,7 +160,7 @@ public sealed partial class OperationRegistry : IDisposable
         // Completion observes the original process handle, avoiding later PID reuse.
         var exit = invocation.Completion.Result;
         return record with { ProcessId = null, ProcessCreationTime = null, ExecutableIdentity = null, ExitCode = exit,
-            State = uncertain || invocation.DockerOutcomeUncertain ? OperationState.Unknown : exit == 0 ? OperationState.Succeeded : OperationState.Failed };
+            State = uncertain || invocation.DockerOutcomeUncertain || exit != 0 ? OperationState.Unknown : OperationState.Succeeded };
     });
 
     internal void FinishUnstartedServerImageUpdate(Guid id) => Update(id, record =>
