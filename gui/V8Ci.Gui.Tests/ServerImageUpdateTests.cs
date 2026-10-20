@@ -36,16 +36,16 @@ public sealed class ServerImageUpdateTests
             };
             var result = await operation.ExecuteAsync(snapshot, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(20));
             Assert.Equal(!cancel && exitCode == 0, result.Succeeded);
-            Assert.Equal(cancel, result.Uncertain);
+            Assert.Equal(cancel || exitCode != 0, result.Uncertain);
             Assert.False(operation.IsBusy);
             Assert.Null(operation.ActiveOperationId);
             var record = Assert.Single(registry.Records);
-            Assert.Equal(cancel ? OperationState.Unknown : exitCode == 0 ? OperationState.Succeeded : OperationState.Failed, record.State);
+            Assert.Equal(cancel || exitCode != 0 ? OperationState.Unknown : OperationState.Succeeded, record.State);
             Assert.Null(record.ProcessId);
             Assert.Contains(lines, line => line.Contains("[скрыто]"));
             Assert.DoesNotContain(lines, line => line.Contains("secret-canary"));
-            Assert.Equal(!cancel, registry.CanUseProject(snapshot.Project));
-            if (cancel)
+            Assert.Equal(!cancel && exitCode == 0, registry.CanUseProject(snapshot.Project));
+            if (cancel || exitCode != 0)
             {
                 var recovered = Assert.Single(await new OperationRecovery(registry, _ => Task.FromResult(ProcessObservation.Exited)).ReconcileAsync(CancellationToken.None));
                 Assert.Equal(OperationState.Unknown, recovered.State);

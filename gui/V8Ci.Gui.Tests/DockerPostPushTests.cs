@@ -46,7 +46,17 @@ public sealed class DockerPostPushTests
             if (scenario is "missing" or "declined") Assert.Empty(registry.Records);
             else if (scenario == "disabled") { Assert.Single(registry.Records); Assert.Equal("Образ отправлен в registry", model.Status); }
             else if (scenario == "changed") { Assert.Single(registry.Records); Assert.False(File.Exists(marker)); Assert.Contains("не выполнено", model.Status); }
-            else { Assert.Equal(2, registry.Records.Count); Assert.Equal("registry.example/project:next", await File.ReadAllTextAsync(marker)); Assert.Contains(scenario == "success" ? "сервер обновлён" : "не выполнено", model.Status); }
+            else
+            {
+                Assert.Equal(2, registry.Records.Count);
+                Assert.Equal("registry.example/project:next", await File.ReadAllTextAsync(marker));
+                Assert.Contains(scenario == "success" ? "сервер обновлён" : "неизвестен", model.Status);
+                if (scenario == "failure")
+                {
+                    Assert.Equal(OperationState.Unknown, registry.Records.Single(record => record.Kind == OperationKind.DockerUpdate).State);
+                    Assert.False(registry.CanUseProject(documents.Project));
+                }
+            }
         }
         finally { Directory.Delete(root,true); }
     }
