@@ -126,7 +126,11 @@ fn parse(bytes: &[u8]) -> Result<(Envelope<CheckData>, SyntaxReport), Unsupporte
         issues.push(SyntaxIssue {
             object: object.clone(),
             message: issue.message.clone(),
-            full_text: format!("{object}{location}: {}", issue.message),
+            full_text: if issue.kind == "module" {
+                format!("{{{object}{location}}}: {}", issue.message)
+            } else {
+                format!("{object}: {}", issue.message)
+            },
             severity: issue.severity,
         });
     }
@@ -155,6 +159,60 @@ fn parse(bytes: &[u8]) -> Result<(Envelope<CheckData>, SyntaxReport), Unsupporte
 
 pub fn parse_syntax_report(bytes: &[u8]) -> Result<SyntaxReport, UnsupportedContract> {
     parse(bytes).map(|(_, report)| report)
+}
+
+/// Restore only diagnostics confirmed by JSON; never filter arbitrary process stdout.
+/// The caller must read a complete, bounded platform log from the private attempt.
+pub fn enrich_syntax_report(
+    report: &mut SyntaxReport,
+    log: &str,
+) -> Result<(), UnsupportedContract> {
+    if !report.completed {
+        return Err(invalid("syntax execution was not completed"));
+    }
+    let normalize = |text: &str| {
+        text.trim_start_matches('\u{feff}')
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let lines = log
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .collect::<Vec<_>>();
+    let mut enriched = Vec::with_capacity(report.issues.len());
+    let mut offset = 0;
+    for issue in &report.issues {
+        let expected = normalize(&issue.full_text);
+        let start = lines
+            .iter()
+            .enumerate()
+            .skip(offset)
+            .find_map(|(index, line)| (normalize(line) == expected).then_some(index))
+            .ok_or_else(|| invalid("platform log does not contain a structured diagnostic"))?;
+        let mut end = start + 1;
+        while end < lines.len()
+            && lines[end].starts_with(char::is_whitespace)
+            && !lines[end].trim().is_empty()
+        {
+            end += 1;
+        }
+        if issue.full_text.starts_with('{')
+            && !lines[start + 1..end]
+                .iter()
+                .any(|line| line.contains("<<?>>"))
+        {
+            return Err(invalid(
+                "module diagnostic continuation is missing from platform log",
+            ));
+        }
+        let mut complete = issue.clone();
+        complete.full_text = lines[start..end].join("\n");
+        enriched.push(complete);
+        offset = end;
+    }
+    report.issues = enriched;
+    Ok(())
 }
 
 pub(crate) fn classify_syntax(

@@ -4,7 +4,8 @@ pub(crate) mod envelope;
 mod syntax;
 
 pub use syntax::{
-    SyntaxInvocation, SyntaxIssue, SyntaxReport, SyntaxSeverity, parse_syntax_report,
+    SyntaxInvocation, SyntaxIssue, SyntaxReport, SyntaxSeverity, enrich_syntax_report,
+    parse_syntax_report,
 };
 
 pub(crate) use compat::validate_common;
