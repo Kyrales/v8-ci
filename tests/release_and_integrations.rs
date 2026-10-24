@@ -583,13 +583,13 @@ fn grouped_va_notification_has_aggregate_and_group_details() {
         NotificationStep {
             id: "v8.test.va.barrier".into(),
             state: StepState::Succeeded,
-            duration_ms: 0,
+            duration_ms: 20 * 60 * 1000,
             statistics: None,
             va_group: None,
         },
     ];
     let rendered = render_notification(&state);
-    assert!(rendered.contains("Vanessa Automation — ошибки: 207 из 208, ошибок 1, 23 мин 15 сек"));
+    assert!(rendered.contains("Vanessa Automation — ошибки: 207 из 208, ошибок 1, 12 мин 15 сек"));
     assert!(
         rendered.contains(
             "\t- Группа 1 теги: SmokeTest — успешно: 100 из 100, ошибок 0, 11 мин 0 сек\n"
@@ -598,13 +598,23 @@ fn grouped_va_notification_has_aggregate_and_group_details() {
     assert!(rendered.contains(
         "\t- Группа 2 исключая теги: SmokeTest, Тег1 — ошибки: 107 из 108, ошибок 1, 12 мин 15 сек"
     ));
-    assert!(rendered.contains("\t- Сборка результатов VA — успешно, 0 сек"));
+    assert!(rendered.contains("\t- Сборка результатов VA — успешно, 20 мин"));
     state.steps[1].state = StepState::InfraFailed;
     let rendered = render_notification(&state);
-    assert!(rendered.contains("Vanessa Automation — инфраструктурная ошибка, 23 мин 15 сек"));
+    assert!(rendered.contains("Vanessa Automation — инфраструктурная ошибка, 12 мин 15 сек"));
     assert!(rendered.contains(
         "Группа 2 исключая теги: SmokeTest, Тег1 — инфраструктурная ошибка, 12 мин 15 сек"
     ));
+    state.steps[0].duration_ms = 13 * 60 * 1000;
+    assert!(
+        render_notification(&state)
+            .contains("Vanessa Automation — инфраструктурная ошибка, 13 мин 0 сек")
+    );
+    state.steps.remove(0);
+    assert!(
+        render_notification(&state)
+            .contains("Vanessa Automation — инфраструктурная ошибка, 12 мин 15 сек")
+    );
 }
 
 #[test]

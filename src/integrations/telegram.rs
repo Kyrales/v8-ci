@@ -610,7 +610,12 @@ fn aggregate_va_step(
     crate::integrations::NotificationStep {
         id: "v8.test.va".into(),
         state,
-        duration_ms: steps.iter().map(|step| step.duration_ms).sum(),
+        duration_ms: steps
+            .iter()
+            .filter(|step| step.va_group.is_some())
+            .map(|step| step.duration_ms)
+            .max()
+            .unwrap_or(0),
         statistics,
         va_group: None,
     }
