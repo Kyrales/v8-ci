@@ -241,6 +241,7 @@ async fn run_epoch(
     let mut unsafe_resources = false;
     let mut error = None;
     loop {
+        let mut advanced_barrier = false;
         if error.is_none() && !stop.is_cancelled() && !unsafe_resources {
             let refresh: Result<(), SchedulerError> = async {
                 for node in plan.nodes() {
@@ -278,6 +279,48 @@ async fn run_epoch(
                     let node = plan
                         .node(&id)
                         .ok_or_else(|| SchedulerError::MissingNode { step: id.clone() })?;
+                    if matches!(node.payload(), StepPayload::VaBarrier) {
+                        ready.pop_first();
+                        let writer = open_writer(&mut store, &id).await?;
+                        store.with(|store| store.transition(&id, StepState::Running))?;
+                        start_order.push(id.clone());
+                        let group_outcomes = outcomes
+                            .iter()
+                            .filter(|(id, _)| {
+                                id.as_str()
+                                    .strip_prefix("v8.test.va.")
+                                    .is_some_and(|ordinal| {
+                                        !ordinal.is_empty()
+                                            && ordinal.bytes().all(|byte| byte.is_ascii_digit())
+                                    })
+                            })
+                            .map(|(_, outcome)| outcome_state(outcome))
+                            .collect::<Vec<_>>();
+                        let outcome = if group_outcomes
+                            .iter()
+                            .any(|state| matches!(state, StepState::InfraFailed))
+                        {
+                            StepExecutionOutcome::infra(
+                                "va.block",
+                                "one or more VA groups failed with an infrastructure error",
+                            )
+                        } else if group_outcomes
+                            .iter()
+                            .any(|state| matches!(state, StepState::TestFailed))
+                        {
+                            StepExecutionOutcome::TestFailed
+                        } else {
+                            StepExecutionOutcome::Succeeded
+                        };
+                        store.with(|store| {
+                            store.record_attempt(&id, 1, outcome_name(&outcome), 0)
+                        })?;
+                        finish_stage(&mut store, &id, &outcome, writer, progress).await?;
+                        statuses.insert(id.clone(), NodeStatus::Terminal);
+                        outcomes.insert(id, outcome);
+                        advanced_barrier = true;
+                        break;
+                    }
                     if !is_check(node) {
                         break;
                     }
@@ -320,6 +363,9 @@ async fn run_epoch(
                 error = Some(failure);
                 stop.cancel();
             }
+        }
+        if advanced_barrier && error.is_none() {
+            continue;
         }
         if active.is_empty() {
             break;
