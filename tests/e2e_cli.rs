@@ -30,6 +30,108 @@ fn minimal_config() -> (tempfile::TempDir, std::path::PathBuf) {
     (temp, config)
 }
 
+#[test]
+fn cli_graph_through_va_then_continue_syntax_and_report() {
+    let temp = tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    for directory in ["workspace", "state", "exports", "locks", "tools"] {
+        fs::create_dir_all(temp.path().join(directory)).unwrap();
+    }
+    let binary = temp
+        .path()
+        .join("tools")
+        .join(if cfg!(windows) { "v8-ci.exe" } else { "v8-ci" });
+    fs::copy(Command::cargo_bin("v8-ci").unwrap().get_program(), &binary).unwrap();
+    let runner = fake_runner(&temp, "success");
+    fs::write(workspace.join("seed.1CD"), b"seed").unwrap();
+    fs::write(workspace.join("exceptions.txt"), "original-known-message\n").unwrap();
+    fs::write(workspace.join("VAParams.json"), "{}").unwrap();
+    fs::write(workspace.join("v8project.yaml"), "format: EDT\nworkPath: build\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: missing-edt\ntests:\n  va:\n    params_path: VAParams.json\n").unwrap();
+    let slash = |path: &std::path::Path| path.to_string_lossy().replace('\\', "/");
+    let config = workspace.join("v8ci.yaml");
+    fs::write(&config, format!("version: 2\ndefault_pipeline: ci\nsyntax:\n  exception_file: exceptions.txt\ninfobase: {{ type: file, seed: seed.1CD }}\nreport:\n  publish:\n    allure:\n      service_url: https://reports.example.org\n      project_id: syntax-tests\n      request_timeout: 5s\n      locks: {{ mode: local, root: '{}' }}\n      publish_mode: dry-run\npipelines:\n  ci:\n    - v8.prepare\n    - step: v8.syntax\n      needs: [v8.prepare]\n    - step: v8.test.yaxunit\n      needs: [v8.prepare]\n    - step: v8.test.va\n      needs: [v8.test.yaxunit]\n    - report.publish\n    - v8.cleanup\n", slash(&temp.path().join("locks/report")))).unwrap();
+    let policy = temp.path().join("policy.yaml");
+    fs::write(&policy, format!("continuation:\n  managed_state_roots: {{ default: '{}' }}\n  ci_export_roots: ['{}']\n  durable_lock_root: '{}'\n  runner_instance_id: graph-test\n  process_lease: 30s\n  max_handoff_bytes: 1048576\n  max_handoff_files: 64\n  max_handoff_file_bytes: 524288\n  trusted_tool_roots: ['{}']\n", slash(&temp.path().join("state")), slash(&temp.path().join("exports")), slash(&temp.path().join("locks")), slash(binary.parent().unwrap()))).unwrap();
+    let context = temp.path().join("context.json");
+    fs::write(&context, r#"{"provider":"gitflic","project":"https://gitflic.ru/company/graph-test","pipeline_id":"42","commit_sha":"0123456789abcdef","ref_name":"main","ref_kind":"branch"}"#).unwrap();
+    let first = temp.path().join("exports/first");
+    Command::new(&binary)
+        .env("V8_CI_RUNNER", &runner)
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "--policy",
+            policy.to_str().unwrap(),
+            "run",
+            "ci",
+            "--through",
+            "v8.test.va",
+            "--context",
+            context.to_str().unwrap(),
+            "--handoff-out",
+            first.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    let calls = fs::read_to_string(temp.path().join("runner-calls.log")).unwrap();
+    assert!(
+        !calls
+            .lines()
+            .any(|line| line.split_whitespace().any(|token| token == "syntax")),
+        "syntax is outside VA dependency closure"
+    );
+    fs::write(workspace.join("exceptions.txt"), "modified-known-message\n").unwrap();
+    fs::remove_file(workspace.join("v8project.yaml")).unwrap();
+    let second = temp.path().join("exports/second");
+    Command::new(&binary)
+        .env("V8_CI_RUNNER", &runner)
+        .args([
+            "--policy",
+            policy.to_str().unwrap(),
+            "continue",
+            "--handoff",
+            first.to_str().unwrap(),
+            "--context",
+            context.to_str().unwrap(),
+            "--through",
+            "report.publish",
+            "--handoff-out",
+            second.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    let calls = fs::read_to_string(temp.path().join("runner-calls.log")).unwrap();
+    for command in ["push", "syntax", "yaxunit", "va"] {
+        assert_eq!(
+            calls
+                .lines()
+                .filter(|line| line.split_whitespace().any(|token| token == command))
+                .count(),
+            1,
+            "{command}: {calls}"
+        );
+    }
+    let run = find_file_option(&temp.path().join("state"), "run.json").unwrap();
+    let root = run.parent().unwrap();
+    assert_eq!(
+        fs::read_to_string(root.join("inputs/syntax-exceptions.txt")).unwrap(),
+        "original-known-message\n"
+    );
+    let evidence: serde_json::Value = serde_json::from_slice(
+        &fs::read(root.join("results/evidence/allure-dry-run.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(evidence["files"].as_array().unwrap().len(), 3);
+    let state: serde_json::Value = serde_json::from_slice(&fs::read(&run).unwrap()).unwrap();
+    assert_eq!(
+        state["attempt_history"]["report.publish"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
 fn write_pipeline(config: &std::path::Path, include_default: bool, steps: &[&str]) {
     let seed = config.parent().expect("config parent").join("seed.1CD");
     let default = if include_default {

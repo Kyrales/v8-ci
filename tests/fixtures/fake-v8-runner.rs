@@ -77,6 +77,10 @@ fn main() {
         println!("{{\"ok\":true,\"command\":\"push\",\"duration_ms\":1,\"data\":{{\"ok\":true,\"provider_dispatched\":true,\"provider\":null,\"steps\":[{{\"source_set\":\"main\",\"mode\":\"full\",\"ok\":true,\"message\":null,\"duration_ms\":1}}],\"duration_ms\":1}},\"warnings\":[],\"steps\":[]}}");
         return;
     }
+    if args.iter().any(|arg| arg == "syntax") {
+        println!("{}", r#"{"ok":true,"command":"check","duration_ms":20,"data":{"provider":{"selected":"designer","origin":{"kind":"default"}},"provider_dispatched":true,"status":"clean","exit_code":0,"check_name":"designer-config","issues":[],"summary":{"errors":0,"warnings":0,"info":0},"duration_ms":20,"platform_log_path":"work/check.log"},"warnings":[],"steps":[]}"#);
+        return;
+    }
     if args.iter().any(|arg| arg == "test") {
         if let Some(position) = args.iter().position(|arg| arg == "--junit-output") {
             std::fs::write(&args[position + 1], "<testsuites/>").expect("write junit");

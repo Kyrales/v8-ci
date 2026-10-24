@@ -129,8 +129,19 @@ impl<'p, 'e, 'c> SyntaxStepExecutor<'p, 'e, 'c> {
         let assigned =
             crate::steps::test::assignment(result.materialized.as_ref().unwrap(), request.dbms)?;
         let mut builder =
-            EffectiveConfigBuilder::for_step(request.primary_config, &attempt_root, assigned)
+            EffectiveConfigBuilder::for_step(&request.primary_config, &attempt_root, assigned)
                 .for_syntax();
+        if let Some(platform) = &request.options.frozen_platform {
+            builder = builder.with_frozen_layers(std::sync::Arc::new(
+                crate::runner::FrozenProjectLayers {
+                    primary: request.primary_config.to_path_buf(),
+                    primary_yaml: serde_yaml::to_string(platform)
+                        .map_err(|e| e.to_string())?
+                        .into_bytes(),
+                    local_yaml: None,
+                },
+            ));
+        }
         builder = match request.credentials {
             Some(credentials) => builder.with_credentials(credentials),
             None => builder.without_credentials(),

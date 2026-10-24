@@ -1988,6 +1988,40 @@ fn syntax_exception_file_must_be_readable_bounded_and_project_local() {
 }
 
 #[test]
+fn syntax_snapshot_keeps_platform_overlay_without_sources_or_credentials() {
+    let root = tempfile::tempdir().unwrap();
+    syntax_yaml(root.path(), "").unwrap();
+    fs::write(root.path().join("v8project.yaml"), "format: EDT\nworkPath: build\ntools:\n  platform:\n    path: tools/onec\n    version: 8.3.27\ninfobase:\n  password: private-password\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: src\n").unwrap();
+    fs::write(root.path().join("v8project.local.yaml"), "tools:\n  platform:\n    version: 8.5.1\ntests:\n  va:\n    params_path: private-va.json\n").unwrap();
+    let selection = Selection {
+        profile: None,
+        pipeline: Some("ci".into()),
+    };
+    let snapshot = load_config(&root.path().join("v8ci.yaml"), &TestEnv::default())
+        .unwrap()
+        .canonical_snapshot(&selection)
+        .unwrap();
+    assert_eq!(
+        snapshot.syntax_platform,
+        Some(serde_json::json!({"tools":{"platform":{"path":"tools/onec","version":"8.5.1"}}}))
+    );
+    fs::write(
+        root.path().join("v8project.local.yaml"),
+        "tools:\n  platform:\n    version: 8.5.2\n",
+    )
+    .unwrap();
+    let changed = load_config(&root.path().join("v8ci.yaml"), &TestEnv::default())
+        .unwrap()
+        .canonical_snapshot(&selection)
+        .unwrap();
+    assert_ne!(snapshot.fingerprint(), changed.fingerprint());
+    fs::remove_file(root.path().join("v8project.yaml")).unwrap();
+    fs::remove_file(root.path().join("v8project.local.yaml")).unwrap();
+    let restored = snapshot.rehydrate(Box::new(TestEnv::default())).unwrap();
+    resolve_config(restored, selection, &HostPolicy::deny_all()).unwrap();
+}
+
+#[test]
 fn syntax_exception_snapshot_is_frozen() {
     let root = tempfile::tempdir().unwrap();
     fs::write(root.path().join("exceptions.txt"), "known message\n").unwrap();

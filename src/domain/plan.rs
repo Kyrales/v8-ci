@@ -641,10 +641,7 @@ impl Plan {
                 StepPayload::Exec(_) => true,
                 StepPayload::VaBarrier => false,
                 StepPayload::BuiltIn { kind, .. } => {
-                    matches!(
-                        kind,
-                        StepKind::Prepare | StepKind::Syntax | StepKind::Yaxunit | StepKind::Va
-                    )
+                    matches!(kind, StepKind::Prepare | StepKind::Yaxunit | StepKind::Va)
                 }
             };
             if project_bound {

@@ -264,10 +264,13 @@ exit 7
         id: ExecutionId::new("v8.prepare", 2), log: None,
     }, cancellation).await;
     timer.await.unwrap();
-    assert!(matches!(
-        cancelled,
-        Err(ExecutorError::Process(ProcessError::Cancelled))
-    ));
+    assert!(
+        matches!(
+            &cancelled,
+            Err(ExecutorError::Process(ProcessError::Cancelled))
+        ),
+        "cancellation must drain and export: {cancelled:?}"
+    );
     assert_eq!(
         std::fs::read(store.root().join("steps/v8-prepare/cancel.log")).unwrap(),
         b"before cancellation"
@@ -779,7 +782,7 @@ async fn run<const N: usize>(
             CancellationToken::new(),
         )
         .await
-        .expect("Docker integration command")
+        .unwrap_or_else(|error| panic!("Docker integration {step}: {error:?}"))
         .status
 }
 

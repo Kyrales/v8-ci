@@ -756,7 +756,7 @@ async fn run_initial_segment_from_cli(
             return Err(AppError::Config(message));
         }
     };
-    let config = match config::resolve_config_for_segment(
+    let mut config = match config::resolve_config_for_segment(
         raw,
         selection,
         &resolution_scope_through(through_kind),
@@ -768,6 +768,7 @@ async fn run_initial_segment_from_cli(
             return Err(config_error(error));
         }
     };
+    config.syntax.frozen_platform = snapshot.syntax_platform.clone();
     store.set_redactions(config.redactions.clone());
     if let Err(error) = validate_static(&config) {
         let _ = store.mark_cleanup_pending("config.validate", &error.to_string());
@@ -1477,7 +1478,19 @@ fn validate_handoff_state(
         if matches!(relative, "run.json" | "plan.json" | "ci-context.json") {
             continue;
         }
-        let expected = artifact_lookup(relative).ok_or_else(|| {
+        let expected = if relative == "inputs/syntax-exceptions.txt" {
+            snapshot
+                .syntax_exceptions
+                .as_ref()
+                .map(|frozen| run_store::ArtifactMetadata {
+                    relative_path: relative.to_owned(),
+                    size: frozen.content.len() as u64,
+                    sha256: frozen.sha256.clone(),
+                })
+        } else {
+            artifact_lookup(relative)
+        }
+        .ok_or_else(|| {
             AppError::Unavailable("handoff artifact is not registered in managed state".to_owned())
         })?;
         if expected.size != artifact.size || expected.sha256 != artifact.sha256 {

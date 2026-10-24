@@ -11,6 +11,7 @@ pub use syntax::{
 pub(crate) use compat::validate_common;
 
 pub use compat::{CommandOutcome, RunnerCommand, UnsupportedContract, classify};
+pub(crate) use effective::syntax_platform_snapshot;
 pub use effective::{
     AssignedCredentials, AssignedDbms, AssignedInfobase, EffectiveConfigBuilder,
     EffectiveConfigError, EffectiveConfigGuard, FrozenProjectLayers,

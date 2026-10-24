@@ -1238,6 +1238,8 @@ pub enum PipelineExecutionMode {
 #[serde(deny_unknown_fields)]
 pub struct SyntaxConfig {
     #[serde(skip)]
+    pub(crate) frozen_platform: Option<serde_json::Value>,
+    #[serde(skip)]
     pub(crate) frozen_exceptions: Option<Vec<u8>>,
     #[serde(default)]
     pub exception_file: Option<PathBuf>,
@@ -1261,6 +1263,7 @@ fn default_syntax_modes() -> Vec<String> {
 impl Default for SyntaxConfig {
     fn default() -> Self {
         Self {
+            frozen_platform: None,
             frozen_exceptions: None,
             exception_file: None,
             modes: default_syntax_modes(),
