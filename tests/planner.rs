@@ -13,6 +13,7 @@ use v8_ci::planner::{Planner, PlannerError};
 
 fn built_in(step: StepKind) -> StepSpec {
     StepSpec::BuiltIn {
+        needs: None,
         va_selection: None,
         step,
         timeout: None,
@@ -56,9 +57,13 @@ fn resolved_config() -> v8_ci::config::ResolvedConfig {
 
 fn config_with_steps(steps: Vec<StepSpec>) -> v8_ci::config::ResolvedConfig {
     let mut config = resolved_config();
-    config
-        .pipelines
-        .insert("ci".to_owned(), PipelineConfig { steps });
+    config.pipelines.insert(
+        "ci".to_owned(),
+        PipelineConfig {
+            steps,
+            execution_mode: Default::default(),
+        },
+    );
     config
 }
 
@@ -331,6 +336,7 @@ fn exposes_built_in_kind_without_exposing_mutation() {
 
 fn built_in_with_retry(step: StepKind, retry: u8) -> StepSpec {
     StepSpec::BuiltIn {
+        needs: None,
         va_selection: None,
         step,
         timeout: None,

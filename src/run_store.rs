@@ -446,6 +446,46 @@ impl RunStore {
         self.persist()
     }
 
+    /// Private immutable input; deliberately excluded from public artifact metadata.
+    pub fn freeze_syntax_exceptions(&mut self, bytes: &[u8]) -> Result<PathBuf, RunStoreError> {
+        let relative = Path::new("inputs/syntax-exceptions.txt");
+        if bytes.len() > 4 * 1024 * 1024 {
+            return Err(RunStoreError::InvalidSyntaxInput);
+        }
+        ensure_parent_dirs(&self.dir, &self.root, relative)?;
+        reject_reparse_chain(&self.dir, Path::new("inputs"))?;
+        let mut options = CapOpenOptions::new();
+        options
+            .write(true)
+            .create_new(true)
+            .follow(FollowSymlinks::No);
+        match self.dir.open_with(relative, &options) {
+            Ok(mut file) => {
+                file.write_all(bytes)
+                    .map_err(|source| io_error("freeze syntax input", relative, source))?;
+                file.sync_all()
+                    .map_err(|source| io_error("sync syntax input", relative, source))?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                let mut read_options = CapOpenOptions::new();
+                read_options.read(true).follow(FollowSymlinks::No);
+                let file = self
+                    .dir
+                    .open_with(relative, &read_options)
+                    .map_err(|source| io_error("read syntax input", relative, source))?;
+                let mut existing = Vec::new();
+                file.take(4 * 1024 * 1024 + 1)
+                    .read_to_end(&mut existing)
+                    .map_err(|source| io_error("check syntax input", relative, source))?;
+                if Sha256::digest(&existing) != Sha256::digest(bytes) {
+                    return Err(RunStoreError::InvalidSyntaxInput);
+                }
+            }
+            Err(source) => return Err(io_error("create syntax input", relative, source)),
+        }
+        Ok(self.root.join(relative))
+    }
+
     pub fn bind_plan(
         &mut self,
         config: &CanonicalConfigSnapshot,
@@ -454,6 +494,12 @@ impl RunStore {
     ) -> Result<RunIdentity, RunStoreError> {
         if self.identity().is_some() || self.record.plan_written {
             return Err(RunStoreError::PlanAlreadyWritten);
+        }
+        if let Some(frozen) = &config.syntax_exceptions {
+            if format!("{:x}", Sha256::digest(frozen.content.as_bytes())) != frozen.sha256 {
+                return Err(RunStoreError::InvalidSyntaxInput);
+            }
+            self.freeze_syntax_exceptions(frozen.content.as_bytes())?;
         }
         let executable_bytes = serde_json::to_vec(executable)?;
         let plan_sha256 = format!("{:x}", Sha256::digest(&executable_bytes));
@@ -4111,6 +4157,8 @@ struct PersistedRunnerIdentity {
 
 #[derive(Debug, thiserror::Error)]
 pub enum RunStoreError {
+    #[error("frozen syntax input is too large or its SHA-256 does not match")]
+    InvalidSyntaxInput,
     #[error("Docker prepare workspace still requires export/cleanup")]
     PendingPrepareWorkspace,
     #[error("run store {operation} failed for {path}: {source}")]

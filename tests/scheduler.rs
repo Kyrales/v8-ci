@@ -24,6 +24,7 @@ fn built_in(step: StepKind) -> StepSpec {
 
 fn built_in_with_retry(step: StepKind, retry: u8) -> StepSpec {
     StepSpec::BuiltIn {
+        needs: None,
         va_selection: None,
         step,
         timeout: None,
@@ -73,9 +74,13 @@ fn plan_with_version(steps: Vec<StepSpec>, version: u8) -> v8_ci::domain::Plan {
     let mut config =
         resolve_config(raw, Selection::default(), &policy).expect("resolve fixture config");
     config.version = version;
-    config
-        .pipelines
-        .insert("ci".to_owned(), PipelineConfig { steps });
+    config.pipelines.insert(
+        "ci".to_owned(),
+        PipelineConfig {
+            steps,
+            execution_mode: Default::default(),
+        },
+    );
     Planner::build(&config, "ci").expect("valid plan")
 }
 
@@ -508,6 +513,7 @@ async fn planner_refuses_retry_for_non_test_steps() {
     config.pipelines.insert(
         "ci".to_owned(),
         PipelineConfig {
+            execution_mode: Default::default(),
             steps: vec![built_in_with_retry(StepKind::Prepare, 1)],
         },
     );

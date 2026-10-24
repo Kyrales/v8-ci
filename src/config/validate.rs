@@ -33,7 +33,11 @@ fn resolve_config_with_segment_scope(
     segment_steps: Option<&[StepKind]>,
     policy: &HostPolicy,
 ) -> Result<ResolvedConfig, ConfigError> {
-    let raw = raw.into_normalized();
+    let mut raw = raw.into_normalized();
+    validate_syntax_settings(&mut raw.syntax, &raw.source_dir)?;
+    if raw.scheduling.max_parallel == 0 {
+        return Err(ConfigError::InvalidScheduling);
+    }
     if raw.gitflic.is_some() && raw.gitlab.is_some() {
         return Err(ConfigError::InvalidIntegrationEndpoint {
             integration: "release.publish".into(),
@@ -117,6 +121,33 @@ fn resolve_config_with_segment_scope(
         for (name, pipeline) in &pipelines {
             if selected.is_some_and(|selected| selected != name) {
                 continue;
+            }
+            if pipeline.steps.iter().any(|step| {
+                matches!(
+                    step,
+                    StepSpec::BuiltIn {
+                        step: StepKind::Syntax,
+                        ..
+                    }
+                )
+            }) {
+                let syntax = server
+                    .databases
+                    .syntax
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .ok_or(ConfigError::InvalidDatabaseAssignments)?;
+                if [
+                    server.databases.prepare.as_str(),
+                    server.databases.yaxunit.as_str(),
+                ]
+                .into_iter()
+                .chain(server.databases.va_names())
+                .any(|name| name.trim().to_lowercase() == syntax.to_lowercase())
+                {
+                    return Err(ConfigError::InvalidDatabaseAssignments);
+                }
             }
             let groups = pipeline
                 .steps
@@ -213,6 +244,8 @@ fn resolve_config_with_segment_scope(
         },
     };
     Ok(ResolvedConfig {
+        syntax: raw.syntax,
+        scheduling: raw.scheduling,
         version: raw.version,
         project: resolve_path(
             &raw.source_dir,
@@ -542,6 +575,93 @@ fn resolve_prepare(
     })
 }
 
+pub(crate) fn validate_syntax_settings(
+    config: &mut SyntaxConfig,
+    source_dir: &Path,
+) -> Result<(), ConfigError> {
+    const MODES: &[&str] = &[
+        "config-log-integrity",
+        "incorrect-references",
+        "thin-client",
+        "web-client",
+        "mobile-client",
+        "server",
+        "external-connection",
+        "external-connection-server",
+        "mobile-app-client",
+        "mobile-app-server",
+        "thick-client-managed-application",
+        "thick-client-server-managed-application",
+        "thick-client-ordinary-application",
+        "thick-client-server-ordinary-application",
+        "mobile-client-digi-sign",
+        "distributive-modules",
+        "unreference-procedures",
+        "handlers-existence",
+        "empty-handlers",
+        "extended-modules-check",
+        "check-use-synchronous-calls",
+        "check-use-modality",
+        "unsupported-functional",
+        "all-extensions",
+    ];
+    let invalid = |reason: String| ConfigError::InvalidSyntaxConfig { reason };
+    if config.modes.is_empty()
+        || config
+            .modes
+            .iter()
+            .any(|mode| !MODES.contains(&mode.as_str()))
+    {
+        return Err(invalid(
+            "modes must be a nonempty list of supported runner check flags".into(),
+        ));
+    }
+    if config.modes.iter().any(|mode| {
+        matches!(
+            mode.as_str(),
+            "check-use-synchronous-calls" | "check-use-modality"
+        )
+    }) && !config
+        .modes
+        .iter()
+        .any(|mode| mode == "extended-modules-check")
+    {
+        return Err(invalid(
+            "check-use-* modes require extended-modules-check".into(),
+        ));
+    }
+    if let Some(path) = &config.exception_file {
+        if config.frozen_exceptions.is_some() {
+            return Ok(());
+        }
+        let resolved = if path.is_absolute() {
+            path.clone()
+        } else {
+            source_dir.join(path)
+        };
+        let path = std::fs::canonicalize(&resolved)
+            .map_err(|error| invalid(format!("{}: {error}", resolved.display())))?;
+        let root = std::fs::canonicalize(source_dir).map_err(|error| invalid(error.to_string()))?;
+        if !path.starts_with(&root) {
+            return Err(invalid("exception_file must be inside the project".into()));
+        }
+        use std::io::Read;
+        let file = std::fs::File::open(&path).map_err(|error| invalid(error.to_string()))?;
+        let mut bytes = Vec::new();
+        file.take(4 * 1024 * 1024 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| invalid(error.to_string()))?;
+        if bytes.len() > 4 * 1024 * 1024 || std::str::from_utf8(&bytes).is_err() {
+            return Err(invalid(
+                "exception_file must be UTF-8 and no larger than 4 MiB".into(),
+            ));
+        }
+        config.exception_file = Some(path);
+        config.frozen_exceptions = Some(bytes);
+    }
+    Ok(())
+}
+
 fn resolve_pipeline(
     raw: &[RawStepSpec],
     source_dir: &Path,
@@ -553,16 +673,22 @@ fn resolve_pipeline(
         .iter()
         .map(|spec| match spec {
             RawStepSpec::Short(step) => Ok(StepSpec::BuiltIn {
+                needs: None,
                 step: parse_step(step)?,
                 timeout: None,
                 retry: 0,
                 va_selection: None,
             }),
             RawStepSpec::Extended(spec) if spec.step == "exec" => {
-                if spec.retry.is_present() || spec.tag.is_present() || spec.untag.is_present() {
+                if spec.needs.is_present()
+                    || spec.retry.is_present()
+                    || spec.tag.is_present()
+                    || spec.untag.is_present()
+                {
                     return Err(ConfigError::InvalidStepFields {
                         step: spec.step.clone(),
                         fields: [
+                            (spec.needs.is_present(), "needs"),
                             (spec.retry.is_present(), "retry"),
                             (spec.tag.is_present(), "tag"),
                             (spec.untag.is_present(), "untag"),
@@ -633,6 +759,23 @@ fn resolve_pipeline(
                     });
                 }
                 Ok(StepSpec::BuiltIn {
+                    needs: match &spec.needs {
+                        Presence::Missing => None,
+                        Presence::Value(values) => Some(
+                            values
+                                .iter()
+                                .map(|value| {
+                                    parse_step(value).map(|_| crate::domain::StepId::new(value))
+                                })
+                                .collect::<Result<_, _>>()?,
+                        ),
+                        Presence::Null => {
+                            return Err(ConfigError::InvalidStepFields {
+                                step: spec.step.clone(),
+                                fields: vec!["needs: null".into()],
+                            });
+                        }
+                    },
                     step,
                     timeout: spec
                         .timeout
@@ -645,7 +788,18 @@ fn resolve_pipeline(
             }
         })
         .collect::<Result<_, _>>()?;
-    let pipeline = PipelineConfig { steps };
+    let execution_mode = if raw
+        .iter()
+        .any(|step| matches!(step, RawStepSpec::Extended(spec) if spec.needs.is_present()))
+    {
+        PipelineExecutionMode::Graph
+    } else {
+        PipelineExecutionMode::Legacy
+    };
+    let pipeline = PipelineConfig {
+        steps,
+        execution_mode,
+    };
     validate_va_block(&pipeline)?;
     Ok(pipeline)
 }
@@ -897,6 +1051,7 @@ fn resolve_lock(
 
 fn parse_step(value: &str) -> Result<StepKind, ConfigError> {
     match value {
+        "v8.syntax" => Ok(StepKind::Syntax),
         "v8.prepare" => Ok(StepKind::Prepare),
         "v8.test.yaxunit" => Ok(StepKind::Yaxunit),
         "v8.test.va" => Ok(StepKind::Va),
@@ -1210,18 +1365,19 @@ pub fn validate_static(config: &ResolvedConfig) -> Result<(), ConfigError> {
             .collect();
         for kind in &kinds {
             let requirement = match kind {
-                StepKind::Yaxunit | StepKind::Va if !kinds.contains(&StepKind::Prepare) => {
+                StepKind::Syntax | StepKind::Yaxunit | StepKind::Va
+                    if !kinds.contains(&StepKind::Prepare) =>
+                {
                     Some("v8.prepare")
                 }
-                StepKind::ReportPublish
-                    if !kinds.contains(&StepKind::Yaxunit) && !kinds.contains(&StepKind::Va) =>
-                {
+                StepKind::ReportPublish if !kinds.iter().any(|kind| kind.is_test()) => {
                     Some("a test step")
                 }
                 StepKind::ReleasePublish if !kinds.contains(&StepKind::MakeCf) => {
                     Some("v8.make.cf")
                 }
                 StepKind::Prepare
+                | StepKind::Syntax
                 | StepKind::Yaxunit
                 | StepKind::Va
                 | StepKind::ReportPublish

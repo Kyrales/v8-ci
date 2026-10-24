@@ -67,7 +67,16 @@ impl RawConfig {
             .source_dir
             .join(config.project.as_deref().unwrap_or("v8project.yaml"));
 
-        CanonicalConfigSnapshot::new(
+        let mut syntax = config.syntax.clone();
+        super::validate::validate_syntax_settings(&mut syntax, &config.source_dir)
+            .map_err(|_| SnapshotError::InvalidSnapshot)?;
+        let syntax_exceptions = syntax
+            .exception_bytes()
+            .map(|bytes| FrozenSyntaxExceptions {
+                content: String::from_utf8(bytes.to_vec()).expect("validated UTF-8"),
+                sha256: format!("{:x}", Sha256::digest(bytes)),
+            });
+        let mut snapshot = CanonicalConfigSnapshot::new(
             2,
             config.source_dir.clone(),
             selected_profile,
@@ -80,7 +89,9 @@ impl RawConfig {
                     canonical_path: project_path,
                 },
             )],
-        )
+        )?;
+        snapshot.syntax_exceptions = syntax_exceptions;
+        Ok(snapshot)
     }
 }
 
@@ -180,7 +191,16 @@ pub enum ResourceProvenance {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct FrozenSyntaxExceptions {
+    pub content: String,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CanonicalConfigSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub syntax_exceptions: Option<FrozenSyntaxExceptions>,
     pub schema_version: u8,
     pub project_root: PathBuf,
     pub selected_profile: Option<String>,
@@ -223,6 +243,7 @@ impl CanonicalConfigSnapshot {
             return Err(SnapshotError::InvalidSnapshot);
         }
         Ok(Self {
+            syntax_exceptions: None,
             schema_version,
             project_root,
             selected_profile,
@@ -248,6 +269,21 @@ impl CanonicalConfigSnapshot {
         let mut raw: RawConfig =
             serde_json::from_value(canonical).map_err(|_| SnapshotError::InvalidSnapshot)?;
         raw.set_runtime(self.project_root.clone(), env);
+        if let Some(frozen) = &self.syntax_exceptions {
+            if frozen.content.len() > 4 * 1024 * 1024
+                || format!("{:x}", Sha256::digest(frozen.content.as_bytes())) != frozen.sha256
+            {
+                return Err(SnapshotError::InvalidSnapshot);
+            }
+            match &mut raw {
+                RawConfig::V1(config) => {
+                    config.syntax.frozen_exceptions = Some(frozen.content.as_bytes().to_vec())
+                }
+                RawConfig::V2(config) => {
+                    config.syntax.frozen_exceptions = Some(frozen.content.as_bytes().to_vec())
+                }
+            }
+        }
         Ok(raw)
     }
 }

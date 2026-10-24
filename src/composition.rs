@@ -238,6 +238,9 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                 crate::config::InfobaseConfig::File(file) => add_host_seed(&file.seed),
                 crate::config::InfobaseConfig::Server(server) => add_host_seed(&server.seed),
             }
+            if self.config.syntax.exception_bytes().is_some() {
+                prepare_inputs.push(store.root().join("inputs/syntax-exceptions.txt"));
+            }
             if let Some(crate::config::SeedLocator::Host(path)) =
                 &self.config.prepare.migration.close_epf
             {
@@ -1477,6 +1480,7 @@ impl StoreStepExecutor for PipelineStepExecutor<'_, '_, '_> {
                 map_command(result, &self.config.redactions, "exec.failed")
             }
             StepPayload::BuiltIn { kind, timeout, .. } => match kind {
+                StepKind::Syntax => StepExecutionOutcome::InfraFailed,
                 StepKind::Prepare => {
                     self.prepare(
                         store,
