@@ -141,6 +141,7 @@ mod tests {
     struct Runtime {
         checks: tokio::sync::Barrier,
         pushed: std::sync::atomic::AtomicUsize,
+        syntax_infra: bool,
     }
 
     #[async_trait]
@@ -167,10 +168,17 @@ mod tests {
             } else {
                 self.checks.wait().await;
                 if args.iter().any(|arg| arg == "syntax") {
-                    (
-                        0,
-                        include_str!("../../tests/fixtures/runner/syntax-clean.json"),
-                    )
+                    if self.syntax_infra {
+                        (
+                            3,
+                            include_str!("../../tests/fixtures/runner/syntax-tool-failed.json"),
+                        )
+                    } else {
+                        (
+                            0,
+                            include_str!("../../tests/fixtures/runner/syntax-clean.json"),
+                        )
+                    }
                 } else {
                     if let Some(index) = args.iter().position(|arg| arg == "--junit-output") {
                         let junit = PathBuf::from(&args[index + 1]);
@@ -205,15 +213,20 @@ mod tests {
 
     #[tokio::test]
     async fn graph_borrowed_runtime_prepare_checks_report_cleanup() {
-        runtime_lifecycle(false).await;
+        runtime_lifecycle(false, false).await;
     }
 
     #[tokio::test]
     async fn graph_managed_resume_uses_persisted_mode() {
-        runtime_lifecycle(true).await;
+        runtime_lifecycle(true, false).await;
     }
 
-    async fn runtime_lifecycle(resume: bool) {
+    #[tokio::test]
+    async fn syntax_infra_still_produces_report_after_workers_terminal_and_blocks_cf() {
+        runtime_lifecycle(false, true).await;
+    }
+
+    async fn runtime_lifecycle(resume: bool, syntax_infra: bool) {
         let temp = tempfile::tempdir().unwrap();
         let project = temp.path().join("project");
         fs::create_dir_all(&project).unwrap();
@@ -226,6 +239,14 @@ mod tests {
             "version: 2\nscheduling: {{ max_parallel: 3 }}\ninfobase: {{ type: file, seed: '{}' }}\npipelines:\n  ci:\n    - v8.prepare\n    - step: v8.syntax\n      needs: [v8.prepare]\n    - step: v8.test.yaxunit\n      needs: [v8.prepare]\n    - step: v8.test.va\n      needs: [v8.prepare]\n    - report.publish\n    - v8.cleanup\n",
             seed.display()
         );
+        let yaml = if syntax_infra {
+            yaml.replace(
+                "    - report.publish",
+                "    - v8.make.cf\n    - report.publish",
+            )
+        } else {
+            yaml
+        };
         let mut config = crate::config::resolve_config(
             serde_yaml::from_str(&yaml).unwrap(),
             crate::config::Selection::default(),
@@ -233,6 +254,17 @@ mod tests {
         )
         .unwrap();
         config.project = primary;
+        config.allure = Some(crate::config::AllureConfig {
+            service_url: "https://reports.example.org".parse().unwrap(),
+            project_id: "syntax-tests".into(),
+            request_timeout: Duration::from_secs(5),
+            locks: crate::config::LockConfig {
+                mode: crate::config::LockMode::Shared,
+                root: temp.path().join("report-locks"),
+                timeout: Duration::from_secs(1),
+            },
+            publish_mode: crate::config::PublishMode::DryRun,
+        });
         let plan = crate::planner::Planner::build(&config, "ci").unwrap();
         let policy = crate::config::ContinuationPolicy {
             managed_state_roots: BTreeMap::from([("test".into(), temp.path().join("state"))]),
@@ -304,6 +336,7 @@ mod tests {
         let port = Runtime {
             checks: tokio::sync::Barrier::new(3),
             pushed: Default::default(),
+            syntax_infra,
         };
         let context = ExecutorContext::Local(
             LocalExecutor::prepare(
@@ -374,11 +407,30 @@ mod tests {
         .unwrap();
         assert_eq!(
             result.exit_code(),
-            crate::domain::AppExitCode::Success,
+            if syntax_infra {
+                crate::domain::AppExitCode::Infra
+            } else {
+                crate::domain::AppExitCode::Success
+            },
             "{:?}",
             result.outcomes()
         );
         assert_eq!(port.pushed.load(std::sync::atomic::Ordering::SeqCst), 1);
+        if syntax_infra {
+            assert!(matches!(
+                result.outcome(&StepId::new("v8.make.cf")),
+                Some(StepExecutionOutcome::Skipped { .. })
+            ));
+        }
+        let evidence: serde_json::Value = serde_json::from_slice(
+            &fs::read(store.root().join("results/evidence/allure-dry-run.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            evidence["files"].as_array().unwrap().len(),
+            3,
+            "syntax, YAxUnit and VA in one report: {evidence}"
+        );
         assert!(
             store
                 .root()
@@ -393,5 +445,21 @@ mod tests {
             result.outcome(&StepId::new("v8.cleanup")),
             Some(&StepExecutionOutcome::Succeeded)
         );
+        if resume {
+            drop(serial);
+            let locator = store.locator().unwrap().clone();
+            let identity = store.identity().unwrap().clone();
+            drop(store);
+            let (opened, _, _) =
+                RunStore::open_managed(&policy, &locator, &identity, &ci, RedactionSet::default())
+                    .unwrap();
+            let steps = opened.notification_steps().unwrap();
+            let syntax = steps.iter().find(|step| step.0 == "v8.syntax").unwrap();
+            assert_eq!(
+                syntax.3.unwrap().total,
+                1,
+                "syntax statistics survive another reopen"
+            );
+        }
     }
 }

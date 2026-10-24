@@ -950,6 +950,15 @@ impl RunStore {
         self.record.artifacts.get(relative).cloned()
     }
 
+    pub(crate) fn latest_completed_attempt(&self, step: &str) -> Option<u32> {
+        self.record
+            .attempt_history
+            .get(step)?
+            .iter()
+            .map(|record| record.attempt)
+            .max()
+    }
+
     pub fn prepared_file_payload(
         &self,
     ) -> Result<Option<(PathBuf, DatabasePayload)>, RunStoreError> {
