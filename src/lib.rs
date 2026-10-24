@@ -680,7 +680,9 @@ impl EnvSource for ManagedCiEnv {
 fn resolution_scope_through(kind: config::StepKind) -> Vec<config::StepKind> {
     use config::StepKind::{NotifySend, Prepare, ReleasePublish, ReportPublish};
     match kind {
-        Prepare | config::StepKind::Yaxunit | config::StepKind::Va => vec![Prepare],
+        Prepare | config::StepKind::Syntax | config::StepKind::Yaxunit | config::StepKind::Va => {
+            vec![Prepare]
+        }
         ReportPublish | config::StepKind::MakeCf => vec![Prepare, ReportPublish],
         ReleasePublish => vec![Prepare, ReportPublish, ReleasePublish],
         NotifySend | config::StepKind::Cleanup => {
@@ -900,6 +902,11 @@ async fn execute_managed_prefix(
     docker_options: Option<executor::DockerExecutionOptions>,
     cancellation: tokio_util::sync::CancellationToken,
 ) -> Result<scheduler::RunSummary, AppError> {
+    if let Some(bytes) = config.syntax.exception_bytes() {
+        store
+            .freeze_syntax_exceptions(bytes)
+            .map_err(|error| AppError::Unavailable(error.to_string()))?;
+    }
     let process = SystemProcessPort::new();
     let project_root = config
         .project
@@ -1878,6 +1885,11 @@ async fn run_pipeline(
         .join("build");
     let mut store = RunStore::create(&build_root, config.redactions.clone())
         .map_err(|error| AppError::Unavailable(error.to_string()))?;
+    if let Some(bytes) = config.syntax.exception_bytes() {
+        store
+            .freeze_syntax_exceptions(bytes)
+            .map_err(|error| AppError::Unavailable(error.to_string()))?;
+    }
     gui_protocol::notify_run_started(store.root())
         .map_err(|error| AppError::Unavailable(error.to_string()))?;
     let run_id = store

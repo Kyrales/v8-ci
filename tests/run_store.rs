@@ -7,6 +7,24 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use tempfile::tempdir;
+
+#[test]
+fn syntax_exception_input_is_private_frozen_and_rechecked() {
+    let temp = tempdir().unwrap();
+    let mut store =
+        v8_ci::run_store::RunStore::create(temp.path(), v8_ci::config::RedactionSet::default())
+            .unwrap();
+    let path = store.freeze_syntax_exceptions(b"known message\n").unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"known message\n");
+    assert_eq!(
+        store.freeze_syntax_exceptions(b"known message\n").unwrap(),
+        path
+    );
+    assert!(store.freeze_syntax_exceptions(b"different\n").is_err());
+    fs::write(&path, b"tampered\n").unwrap();
+    assert!(store.freeze_syntax_exceptions(b"known message\n").is_err());
+    assert!(store.artifact_metadata_with_prefix("inputs/").is_empty());
+}
 use v8_ci::domain::{
     AppExitCode, ExecutablePlanSnapshotV1, ReasonCode, StateReason, StepId, StepState,
     aggregate_exit,
@@ -525,9 +543,11 @@ fn notification_steps_follow_pipeline_ordinals_instead_of_step_ids() {
     config.pipelines.insert(
         "ci".to_owned(),
         PipelineConfig {
+            execution_mode: Default::default(),
             steps: ordered
                 .into_iter()
                 .map(|step| StepSpec::BuiltIn {
+                    needs: None,
                     va_selection: None,
                     step,
                     timeout: None,
@@ -1068,6 +1088,7 @@ fn run_json_never_contains_secret_bearing_exec_details() {
     config.pipelines.insert(
         "ci".to_owned(),
         PipelineConfig {
+            execution_mode: Default::default(),
             steps: vec![StepSpec::Exec(ExecSpec {
                 command: PathBuf::from("command-secret"),
                 args: vec!["argument-secret".to_owned()],
@@ -1831,6 +1852,7 @@ fn test_statistics_accept_real_va_group_ids_and_reject_foreign_groups() {
     let mut config = resolved_config();
     let pipeline = config.pipelines.get_mut("ci").unwrap();
     pipeline.steps.push(v8_ci::config::StepSpec::BuiltIn {
+        needs: None,
         step: v8_ci::config::StepKind::Va,
         timeout: None,
         retry: 0,

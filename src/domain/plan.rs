@@ -507,7 +507,10 @@ impl Plan {
                 StepPayload::Exec(_) => true,
                 StepPayload::VaBarrier => false,
                 StepPayload::BuiltIn { kind, .. } => {
-                    matches!(kind, StepKind::Prepare | StepKind::Yaxunit | StepKind::Va)
+                    matches!(
+                        kind,
+                        StepKind::Prepare | StepKind::Syntax | StepKind::Yaxunit | StepKind::Va
+                    )
                 }
             };
             if project_bound {
@@ -684,7 +687,7 @@ fn validate_semantics(nodes: &[PlanNode]) -> Result<(), PlannerError> {
                     .collect(),
             )],
             StepPayload::BuiltIn {
-                kind: StepKind::Yaxunit | StepKind::Va,
+                kind: StepKind::Syntax | StepKind::Yaxunit | StepKind::Va,
                 ..
             } => vec![Dependency::artifact(
                 StepId::new(StepKind::Prepare.identity()),

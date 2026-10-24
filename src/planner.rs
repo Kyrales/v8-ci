@@ -221,6 +221,7 @@ fn publication_mode(config: &ResolvedConfig, kind: StepKind) -> Option<PublishMo
                 .map_or(PublishMode::Disabled, |telegram| telegram.publish_mode),
         ),
         StepKind::Prepare
+        | StepKind::Syntax
         | StepKind::Yaxunit
         | StepKind::Va
         | StepKind::MakeCf
@@ -313,7 +314,7 @@ fn dependencies_for(
             .any(|node| node.payload().built_in_kind() == Some(kind))
     };
     match kind {
-        StepKind::Yaxunit | StepKind::Va
+        StepKind::Syntax | StepKind::Yaxunit | StepKind::Va
             if !(if version == 2 {
                 preceding_has(StepKind::Prepare)
             } else {
@@ -325,7 +326,7 @@ fn dependencies_for(
                 artifact: ArtifactKind::PreparedInfobase,
             })
         }
-        StepKind::Yaxunit | StepKind::Va => Ok(vec![Dependency::artifact(
+        StepKind::Syntax | StepKind::Yaxunit | StepKind::Va => Ok(vec![Dependency::artifact(
             StepId::new(StepKind::Prepare.identity()),
             ArtifactKind::PreparedInfobase,
         )]),

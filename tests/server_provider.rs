@@ -1024,6 +1024,7 @@ fn config(lock_root: &Path) -> ServerProviderConfig {
     ServerProviderConfig {
         cluster_endpoint: "host.example:1545".to_owned(),
         assignments: DatabaseAssignments {
+            syntax: None,
             prepare: "ci_prepare".to_owned(),
             yaxunit: "ci_yaxunit".to_owned(),
             va: "ci_va".to_owned(),
