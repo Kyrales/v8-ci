@@ -44,8 +44,11 @@ use crate::steps::make_cf::{
 use crate::steps::prepare::{PrepareError, PrepareOperations, PrepareRequest, PrepareStep};
 use crate::steps::publish::{PublishExecution, PublishInput, PublishStep};
 use crate::steps::test::{TestRequest, TestStep, TestStepExecutor};
+
+mod graph;
 use async_trait::async_trait;
 use camino::Utf8PathBuf;
+pub(crate) use graph::GraphPipelineExecutor;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -67,6 +70,7 @@ pub(crate) struct PipelineStepExecutor<'config, 'executor, 'context> {
     cf_artifact: Option<CfArtifact>,
     progress_message: Option<String>,
     operation_log: Arc<Mutex<Option<ProcessLogContext>>>,
+    graph_mode: bool,
 }
 
 impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'context> {
@@ -140,6 +144,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             cf_artifact: None,
             progress_message: None,
             operation_log,
+            graph_mode: false,
         })
     }
 
@@ -420,6 +425,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         }
     }
 
+    #[allow(clippy::too_many_arguments)] // Stage runtime inputs match the shared worker adapter.
     async fn test(
         &mut self,
         store: &mut RunStore,
@@ -460,7 +466,8 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             _ => 0,
         };
         let mut attempt = 1;
-        let outcome = loop {
+
+        loop {
             let started = std::time::Instant::now();
             let attempt_cancellation = cancellation.child_token();
             let outcome = crate::scheduler::observe_va_attempt(&id, attempt, u32::from(retries) + 1, &log.stage, progress.as_ref(), async {
@@ -541,10 +548,10 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                 break StepExecutionOutcome::infra("va.stage-log", "failed to log VA retry");
             }
             attempt += 1;
-        };
-        outcome
+        }
     }
 
+    #[allow(clippy::too_many_arguments)] // Preserve the serial/shared execution contract.
     async fn test_access(
         &mut self,
         store: &mut RunStoreAccess<'_>,
@@ -658,7 +665,18 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         log: ProcessLogContext,
         cancellation: CancellationToken,
     ) -> StepExecutionOutcome {
-        if let Err(error) = store.verify_reservation() {
+        self.syntax_access(&mut RunStoreAccess::new(store), timeout, log, cancellation)
+            .await
+    }
+
+    async fn syntax_access(
+        &mut self,
+        store: &mut RunStoreAccess<'_>,
+        timeout: Duration,
+        log: ProcessLogContext,
+        cancellation: CancellationToken,
+    ) -> StepExecutionOutcome {
+        if let Err(error) = store.with(|store| store.verify_reservation()) {
             return infra(&self.config.redactions, "syntax.reservation", error);
         }
         let Some(prepared) = self.prepared.as_ref() else {
@@ -677,7 +695,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         .with_timeout(timeout)
         .with_log(log.clone())
         .execute_with_store_access(
-            &mut RunStoreAccess::new(store),
+            store,
             crate::steps::syntax::SyntaxRequest {
                 id: "syntax",
                 attempt: *attempt,
@@ -697,16 +715,18 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         self.test_artifacts
             .extend(restored_test_artifacts(result.artifacts));
         if let Some(summary) = result.summary {
-            if let Err(error) = store.record_test_statistics(
-                "v8.syntax",
-                crate::run_store::TestStatistics {
-                    total: summary.total,
-                    passed: summary.passed,
-                    failed: summary.failed,
-                    skipped: summary.skipped,
-                    errors: summary.errors,
-                },
-            ) {
+            if let Err(error) = store.with(|store| {
+                store.record_test_statistics(
+                    "v8.syntax",
+                    crate::run_store::TestStatistics {
+                        total: summary.total,
+                        passed: summary.passed,
+                        failed: summary.failed,
+                        skipped: summary.skipped,
+                        errors: summary.errors,
+                    },
+                )
+            }) {
                 return infra(&self.config.redactions, "syntax.statistics", error);
             }
             self.progress_message = Some(format!("Test summary: v8.syntax; {summary}"));
@@ -1490,6 +1510,10 @@ fn restored_test_artifacts(artifacts: Vec<ArtifactMetadata>) -> Vec<ArtifactMeta
 
 #[async_trait]
 impl StoreStepExecutor for PipelineStepExecutor<'_, '_, '_> {
+    fn prepared_for_workers(&self) -> Option<PreparedInfobase> {
+        self.prepared.clone()
+    }
+
     async fn execute(
         &mut self,
         store: &mut RunStore,
@@ -1498,6 +1522,10 @@ impl StoreStepExecutor for PipelineStepExecutor<'_, '_, '_> {
         cancellation: CancellationToken,
     ) -> StepExecutionOutcome {
         self.progress_message = None;
+        if self.graph_mode {
+            self.test_artifacts =
+                restored_test_artifacts(store.artifact_metadata_with_prefix("results/tests/"));
+        }
         if cancellation.is_cancelled() {
             return StepExecutionOutcome::Cancelled;
         }
@@ -1510,7 +1538,8 @@ impl StoreStepExecutor for PipelineStepExecutor<'_, '_, '_> {
                     ..
                 }
         ) && safe_va_collection(store, &states);
-        if !diagnostic_va_collection
+        if !self.graph_mode
+            && !diagnostic_va_collection
             && !crate::domain::continuation_allows(node.id().as_str(), states.into_values())
         {
             return StepExecutionOutcome::Skipped {
@@ -3753,19 +3782,17 @@ mod va_block_tests {
                 mounts: vec![],
             });
         }
-        if matches!(mode, 2 | 5 | 8) {
-            if let crate::config::StepSpec::BuiltIn { timeout, .. } =
+        if matches!(mode, 2 | 5 | 8)
+            && let crate::config::StepSpec::BuiltIn { timeout, .. } =
                 &mut config.pipelines.get_mut("ci").unwrap().steps[1]
-            {
-                *timeout = Some(Duration::from_millis(150));
-            }
+        {
+            *timeout = Some(Duration::from_millis(150));
         }
-        if matches!(mode, 4 | 5 | 6 | 8) {
-            if let crate::config::StepSpec::BuiltIn { retry, .. } =
+        if matches!(mode, 4 | 5 | 6 | 8)
+            && let crate::config::StepSpec::BuiltIn { retry, .. } =
                 &mut config.pipelines.get_mut("ci").unwrap().steps[1]
-            {
-                *retry = 1;
-            }
+        {
+            *retry = 1;
         }
         let plan = crate::planner::Planner::build(&config, "ci").unwrap();
         let mut store = RunStore::create(temp.path(), config.redactions.clone()).unwrap();
@@ -4109,15 +4136,16 @@ mod va_block_tests {
             );
         }
         report_writer.finish("finished").await.unwrap();
-        let invocations = port.invocations.lock().unwrap();
-        assert_eq!(invocations.len(), if matches!(mode, 4 | 5) { 3 } else { 2 });
-        if mode == 7 {
-            assert!(invocations[0].0.contains("v8.test.va.1"));
-            assert!(invocations[1].0.contains("v8.test.va.2"));
+        {
+            let invocations = port.invocations.lock().unwrap();
+            assert_eq!(invocations.len(), if matches!(mode, 4 | 5) { 3 } else { 2 });
+            if mode == 7 {
+                assert!(invocations[0].0.contains("v8.test.va.1"));
+                assert!(invocations[1].0.contains("v8.test.va.2"));
+            }
+            assert_ne!(invocations[0].0, invocations[1].0);
+            assert_ne!(invocations[0].1, invocations[1].1);
         }
-        assert_ne!(invocations[0].0, invocations[1].0);
-        assert_ne!(invocations[0].1, invocations[1].1);
-        drop(invocations);
         for writer in writers {
             writer.finish("succeeded").await.unwrap();
         }

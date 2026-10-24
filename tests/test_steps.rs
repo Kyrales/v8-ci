@@ -1094,7 +1094,7 @@ async fn tagged_groups_publish_separate_attempts_and_rewrite_attachment_sources(
 
 #[tokio::test]
 async fn confirmed_empty_va_requires_absent_or_empty_allure_and_is_saved() {
-    let mut record: serde_json::Value = serde_json::from_str(&fixture("test-ok.json")).unwrap();
+    let mut record: serde_json::Value = serde_json::from_str(fixture("test-ok.json")).unwrap();
     record["data"]["report"] = serde_json::json!({"summary":{"total":0,"passed":0,"failed":0,"skipped":0,"errors":0},"selection":{"version":1,"source":"vanessa","completed":true,"selected_scenarios":0}});
     for populated in [false, true] {
         let mut harness = Harness::new([Ok(scripted(0, &record.to_string()))]);

@@ -648,6 +648,7 @@ fn add_ci_ignore_tag(tags: &mut Vec<String>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)] // Existing VA parameter and output mapping contract.
 fn prepare_va_params(
     config: &mut Value,
     primary_dir: &Path,

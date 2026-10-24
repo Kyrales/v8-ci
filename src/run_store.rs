@@ -2692,6 +2692,13 @@ impl RunStore {
             })
     }
 
+    pub fn consumer_stage_resources_quiescent(&self, stage: &str) -> bool {
+        valid_consumer_stage(stage)
+            && self.record.server_barrier.is_none()
+            && !self.record.server_group_barriers.contains_key(stage)
+            && !self.record.va_unsafe_groups.contains(stage)
+    }
+
     /// Removes only registered private infobases for one VA group after its
     /// processes have stopped; sibling workers and prepared artifacts stay owned.
     pub fn mark_consumer_unsafe(&mut self, stage: &str) -> Result<(), RunStoreError> {
@@ -2720,24 +2727,19 @@ impl RunStore {
         {
             return Err(RunStoreError::InvalidServerBarrier);
         }
-        let prefix = Path::new("steps").join(group);
-        let alias = match group {
-            "v8.syntax" => Some("syntax"),
-            "v8.test.yaxunit" => Some("yaxunit"),
-            "v8.test.va" => Some("va"),
-            _ => None,
-        }
-        .map(|alias| Path::new("steps").join(alias));
         let payloads = self
             .record
             .database_payloads
             .iter()
             .filter(|payload| {
                 payload.kind == DatabasePayloadKind::StepInfobase
-                    && (payload.relative.starts_with(&prefix)
-                        || alias
-                            .as_ref()
-                            .is_some_and(|alias| payload.relative.starts_with(alias)))
+                    && payload
+                        .relative
+                        .components()
+                        .nth(1)
+                        .and_then(|part| part.as_os_str().to_str())
+                        .and_then(crate::infobase::ConsumerIdentity::parse)
+                        .is_some_and(|consumer| consumer.stage == group)
             })
             .cloned()
             .collect::<Vec<_>>();

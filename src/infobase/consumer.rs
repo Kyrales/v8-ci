@@ -7,37 +7,6 @@ pub(crate) struct ConsumerIdentity {
     pub va_index: Option<usize>,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn consumer_identity_rejects_unknown_and_unsafe_paths() {
-        for identity in [
-            "../syntax",
-            "syntax/../attempt-1",
-            "syntax/attempt-0",
-            "syntax/attempt-1/extra",
-            "syntax\\attempt-1",
-            "v8.test.va.barrier",
-            "v8.test.va.0",
-            "prepare",
-            "unknown/attempt-1",
-            "syntax/",
-        ] {
-            assert!(ConsumerIdentity::parse(identity).is_none(), "{identity}");
-        }
-        for (identity, stage) in [
-            ("syntax/attempt-1", "v8.syntax"),
-            ("yaxunit/attempt-2", "v8.test.yaxunit"),
-            ("va/attempt-1", "v8.test.va"),
-            ("v8.test.va.2/attempt-3", "v8.test.va.2"),
-        ] {
-            assert_eq!(ConsumerIdentity::parse(identity).unwrap().stage, stage);
-        }
-    }
-}
-
 impl ConsumerIdentity {
     pub fn parse(identity: &str) -> Option<Self> {
         let mut parts = identity.split('/');
@@ -75,5 +44,36 @@ impl ConsumerIdentity {
             stage,
             va_index,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn consumer_identity_rejects_unknown_and_unsafe_paths() {
+        for identity in [
+            "../syntax",
+            "syntax/../attempt-1",
+            "syntax/attempt-0",
+            "syntax/attempt-1/extra",
+            "syntax\\attempt-1",
+            "v8.test.va.barrier",
+            "v8.test.va.0",
+            "prepare",
+            "unknown/attempt-1",
+            "syntax/",
+        ] {
+            assert!(ConsumerIdentity::parse(identity).is_none(), "{identity}");
+        }
+        for (identity, stage) in [
+            ("syntax/attempt-1", "v8.syntax"),
+            ("yaxunit/attempt-2", "v8.test.yaxunit"),
+            ("va/attempt-1", "v8.test.va"),
+            ("v8.test.va.2/attempt-3", "v8.test.va.2"),
+        ] {
+            assert_eq!(ConsumerIdentity::parse(identity).unwrap().stage, stage);
+        }
     }
 }

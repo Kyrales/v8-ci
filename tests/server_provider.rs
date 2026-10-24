@@ -1113,6 +1113,181 @@ async fn shared_yaxunit_syntax_and_va_consumers_restore_distinct_databases() {
 }
 
 #[tokio::test]
+async fn server_graph_continue_consumers_without_prepare_uses_verified_dump_and_one_lease() {
+    use v8_ci::{
+        ci_context::{CiContext, CiProvider, ProjectIdentity, RefKind},
+        config::{CanonicalConfigSnapshot, ContinuationPolicy},
+        continuation::{ReservationResource, TrustedBinaryIdentity},
+        domain::{ExecutablePlanSnapshot, StepId, StepState},
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let state = temp.path().join("state");
+    let locks = temp.path().join("locks");
+    fs::create_dir(&state).unwrap();
+    fs::create_dir(&locks).unwrap();
+    let policy = ContinuationPolicy {
+        managed_state_roots: BTreeMap::from([("test".into(), state)]),
+        durable_lock_root: locks.clone(),
+        runner_instance_id: "test-runner".into(),
+        ci_export_roots: vec![temp.path().join("exports")],
+        trusted_tool_roots: vec![temp.path().join("tools")],
+        process_lease: Duration::from_secs(30),
+        max_handoff_bytes: 1024 * 1024,
+        max_handoff_files: 32,
+        max_handoff_file_bytes: 512 * 1024,
+    };
+    let context = CiContext {
+        provider: CiProvider::Gitflic,
+        project: ProjectIdentity::new("https://example.org", "test", "project").unwrap(),
+        pipeline_id: "1".into(),
+        pipeline_number: None,
+        logical_job_name: None,
+        commit_sha: "a".repeat(40),
+        ref_name: "main".into(),
+        ref_kind: RefKind::Branch,
+        source: None,
+        actor: None,
+        pipeline_url: None,
+    };
+    let config: v8_ci::config::RawConfig = serde_yaml::from_str("version: 2\ninfobase: { type: file }\npipelines:\n  ci:\n    - v8.prepare\n    - step: v8.syntax\n      needs: [v8.prepare]\n    - step: v8.test.yaxunit\n      needs: [v8.prepare]\n    - v8.cleanup\n").unwrap();
+    let resolved =
+        v8_ci::config::resolve_config(config, Default::default(), &HostPolicy::deny_all()).unwrap();
+    let plan = v8_ci::planner::Planner::build(&resolved, "ci").unwrap();
+    let snapshot = CanonicalConfigSnapshot::new(
+        2,
+        temp.path().to_owned(),
+        None,
+        "ci".into(),
+        serde_json::json!({}),
+        [],
+        [],
+    )
+    .unwrap();
+    let binary = TrustedBinaryIdentity {
+        product: "v8-ci".into(),
+        version: env!("CARGO_PKG_VERSION").parse().unwrap(),
+        sha256: "a".repeat(64),
+        canonical_path: std::env::current_exe().unwrap(),
+    };
+    let mut store =
+        RunStore::create_invocation(&policy, "test", &context, binary, RedactionSet::default())
+            .unwrap();
+    let identity = store
+        .bind_plan(&snapshot, &ExecutablePlanSnapshot::from_plan(&plan), &plan)
+        .unwrap();
+    let locator = store.locator().unwrap().clone();
+    store
+        .claim_reservation(
+            "server",
+            ReservationResource::Server {
+                cluster_id: "test-cluster".into(),
+                reference: "ci_prepare".into(),
+            },
+        )
+        .unwrap();
+    let operations = Arc::new(FakeServer::default());
+    let mut settings = super_config_for_graph(&locks);
+    settings.run_id = identity.run_id.clone();
+    let provider = ServerProvider::new(settings, operations.clone()).unwrap();
+    let seed = temp.path().join("seed.dt");
+    fs::write(&seed, b"seed").unwrap();
+    let staged = provider
+        .restore_prepare(
+            &mut store,
+            &InfobaseSource::DumpDt(SeedLocator::Host(seed)),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let prepared = provider
+        .snapshot_prepared(&mut store, staged, CancellationToken::new())
+        .await
+        .unwrap();
+    for state in [StepState::Ready, StepState::Running, StepState::Succeeded] {
+        store.transition(&StepId::new("v8.prepare"), state).unwrap();
+    }
+    drop(prepared);
+    drop(store);
+    let (mut store, restored, _) = RunStore::open_managed(
+        &policy,
+        &locator,
+        &identity,
+        &context,
+        RedactionSet::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        restored.execution().mode,
+        v8_ci::config::PipelineExecutionMode::Graph
+    );
+    operations.clear_trace();
+    let hydrated = provider.hydrate_prepared(&store).unwrap().unwrap();
+    assert_eq!(operations.trace(), ["lock"]);
+    *operations.restore_barrier.lock().unwrap() = Some(Arc::new(tokio::sync::Barrier::new(2)));
+    let shared = v8_ci::run_store::SharedRunStore::new(&mut store);
+    let mut a = shared.access();
+    let mut b = shared.access();
+    let (syntax, yaxunit) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(
+            provider.materialize_for_test_shared(
+                &mut a,
+                &hydrated,
+                "syntax/attempt-1",
+                CancellationToken::new()
+            ),
+            provider.materialize_for_test_shared(
+                &mut b,
+                &hydrated,
+                "yaxunit/attempt-1",
+                CancellationToken::new()
+            ),
+        )
+    })
+    .await
+    .unwrap();
+    assert!(server_ref(&syntax.unwrap()).ends_with("Ref=ci_syntax"));
+    assert!(server_ref(&yaxunit.unwrap()).ends_with("Ref=ci_yaxunit"));
+    assert_eq!(
+        operations
+            .trace()
+            .iter()
+            .filter(|event| *event == "lock")
+            .count(),
+        3
+    );
+    assert_eq!(
+        operations
+            .trace()
+            .iter()
+            .filter(|event| *event == "restore")
+            .count(),
+        2
+    );
+    assert!(!operations.trace().iter().any(|event| event == "dump"));
+    drop(a);
+    drop(b);
+    drop(shared);
+    drop(hydrated);
+    operations.clear_trace();
+    fs::write(
+        store.root().join("prepared/prepared.dt"),
+        b"tampered snapshot",
+    )
+    .unwrap();
+    assert!(provider.hydrate_prepared(&store).is_err());
+    assert!(
+        operations.trace().is_empty(),
+        "hash mismatch must fail before acquiring a database lease"
+    );
+}
+
+fn super_config_for_graph(lock_root: &Path) -> ServerProviderConfig {
+    let mut settings = config(lock_root);
+    settings.assignments.syntax = Some("ci_syntax".into());
+    settings
+}
+
+#[tokio::test]
 async fn shared_server_workers_restore_distinct_bases_and_isolate_failure() {
     shared_restore_failure(false).await;
 }

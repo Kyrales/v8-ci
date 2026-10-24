@@ -53,10 +53,10 @@ impl Planner {
                 .then_some(position)
             })
             .collect::<Vec<_>>();
-        if let (Some(first), Some(last)) = (va_positions.first(), va_positions.last()) {
-            if last - first + 1 != va_positions.len() {
-                return Err(PlannerError::SplitVaBlock);
-            }
+        if let (Some(first), Some(last)) = (va_positions.first(), va_positions.last())
+            && last - first + 1 != va_positions.len()
+        {
+            return Err(PlannerError::SplitVaBlock);
         }
         let grouped = va_positions.len() > 1
             || pipeline.steps.iter().any(|step| {
@@ -373,6 +373,7 @@ fn reject_duplicate_built_ins(config: &PipelineConfig) -> Result<(), PlannerErro
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)] // Dependency inputs are resolved together in one planner pass.
 fn dependencies_for(
     version: u8,
     graph: bool,

@@ -516,11 +516,10 @@ mod tests {
     #[test]
     fn confirms_empty_selection_only_with_versioned_signal() {
         let bytes = br#"{"ok":true,"command":"test","duration_ms":20,"data":{"ok":true,"target":"all","mode":"compact","error_kind":null,"diagnostics":[],"retained_paths":null,"report":{"summary":{"total":0,"passed":0,"failed":0,"skipped":0,"errors":0},"selection":{"version":1,"source":"vanessa","completed":true,"selected_scenarios":0}},"execution":{"status":"succeeded","errors":[],"diagnostics":[],"payload":null}},"warnings":[],"steps":[]}"#;
-        assert_eq!(
+        assert!(
             super::test_summary(super::RunnerCommand::TestVa, bytes)
                 .unwrap()
-                .1,
-            true
+                .1
         );
     }
 

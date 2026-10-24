@@ -30,7 +30,17 @@ fn control_paths_reject_escape_and_symlink_root() {
     #[cfg(unix)]
     std::os::unix::fs::symlink(&target, &link).unwrap();
     #[cfg(windows)]
-    std::os::windows::fs::symlink_dir(&target, &link).unwrap();
+    {
+        // Junctions exercise the same reparse-root rejection without requiring
+        // Windows' symbolic-link privilege on developer workstations.
+        let status = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
     assert!(
         acceptance_control_paths(&link, "11111111-1111-1111-1111-111111111111", "intent").is_err()
     );

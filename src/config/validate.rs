@@ -852,10 +852,10 @@ fn validate_va_block(pipeline: &PipelineConfig) -> Result<(), ConfigError> {
             .then_some(i)
         })
         .collect::<Vec<_>>();
-    if let (Some(first), Some(last)) = (positions.first(), positions.last()) {
-        if last - first + 1 != positions.len() {
-            return Err(ConfigError::SplitVaBlock);
-        }
+    if let (Some(first), Some(last)) = (positions.first(), positions.last())
+        && last - first + 1 != positions.len()
+    {
+        return Err(ConfigError::SplitVaBlock);
     }
     Ok(())
 }

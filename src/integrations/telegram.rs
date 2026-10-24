@@ -624,7 +624,7 @@ fn aggregate_va_step(
 fn va_status(step: &crate::integrations::NotificationStep) -> String {
     let duration = Duration::from_millis(step.duration_ms.min(u64::MAX as u128) as u64);
     let mut duration_text = format_duration_ru(duration);
-    if duration.as_secs() >= 60 && duration.as_secs() % 60 == 0 {
+    if duration.as_secs() >= 60 && duration.as_secs().is_multiple_of(60) {
         duration_text.push_str(" 0 сек");
     }
     if let Some(summary) = step.statistics
