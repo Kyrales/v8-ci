@@ -4,6 +4,7 @@ namespace V8Ci.Gui.Execution;
 
 public sealed record PlannedStage(string Id, int Order, string Name, string Dependencies)
 {
+    public IReadOnlyList<string> PredecessorIds { get; init; } = [];
     public int? VaGroupIndex { get; init; }
     public IReadOnlyList<string> IncludeTags { get; init; } = [];
     public IReadOnlyList<string> ExcludeTags { get; init; } = [];
@@ -40,7 +41,7 @@ public static class CliPlan
             if (string.IsNullOrWhiteSpace(id) || id.Length > 256 || id.Any(char.IsControl) || !ids.Add(id) || ordinal < 0 || ordinal == int.MaxValue || !ordinals.Add(ordinal)) throw new JsonException();
             var step = node.GetProperty("step"); var type = step.GetProperty("type").GetString();
             var name = type switch { "exec" => "Команда", "va-barrier" => "Завершение Vanessa", "built-in" => step.GetProperty("kind").GetString()!, _ => "Неизвестный этап" };
-            name = name switch { "v8.prepare" => "Подготовка", "v8.test.yaxunit" => "YAxUnit", "v8.test.va" => "Vanessa", "report.publish" => "Отчёты", "v8.make.cf" => "Сборка CF", "release.publish" => "Публикация", "notify.send" => "Уведомление", "v8.cleanup" => "Очистка", _ => name };
+            name = name switch { "v8.prepare" => "Подготовка", "v8.syntax" => "Синтаксическая проверка", "v8.test.yaxunit" => "YAxUnit", "v8.test.va" => "Vanessa", "report.publish" => "Отчёты", "v8.make.cf" => "Сборка CF", "release.publish" => "Публикация", "notify.send" => "Уведомление", "v8.cleanup" => "Очистка", _ => name };
             int? groupIndex = null; string? database = null;
             IReadOnlyList<string> tags = [], excluded = [];
             if (node.TryGetProperty("va_group", out var group))
@@ -55,8 +56,13 @@ public static class CliPlan
                 name += " · группа " + (groupIndex + 1);
             }
             var dependencies = new List<string>();
+            var predecessors = new List<string>();
             foreach (var dependency in node.GetProperty("dependencies").EnumerateArray())
             {
+                if (dependency.TryGetProperty("artifact", out var source)) predecessors.Add(source.GetProperty("producer").GetString()!);
+                foreach (var key in new[] { "all-selected-tests-terminal", "all-selected-tests-succeeded", "pipeline-terminal" })
+                    if (dependency.TryGetProperty(key, out var sources))
+                        predecessors.AddRange(sources.GetProperty(key == "pipeline-terminal" ? "nodes" : "tests").EnumerateArray().Select(value => value.GetString()!));
                 if (dependency.TryGetProperty("artifact", out var artifact)) dependencies.Add("Артефакт от " + artifact.GetProperty("producer").GetString());
                 else if (dependency.TryGetProperty("all-selected-tests-terminal", out var terminal)) dependencies.Add("Завершение тестов: " + Names(terminal.GetProperty("tests")));
                 else if (dependency.TryGetProperty("all-selected-tests-succeeded", out var succeeded)) dependencies.Add("Успех тестов: " + Names(succeeded.GetProperty("tests")));
@@ -64,7 +70,7 @@ public static class CliPlan
                 else dependencies.Add("Неизвестная зависимость CLI");
             }
             result.Add(new(Mask(id), ordinal + 1, Mask(name), Mask(string.Join(" · ", dependencies)))
-                {VaGroupIndex = groupIndex, IncludeTags = tags, ExcludeTags = excluded, Database = database, IsVaBarrier = type == "va-barrier"});
+                {PredecessorIds = predecessors.Distinct(StringComparer.Ordinal).Select(Mask).ToArray(), VaGroupIndex = groupIndex, IncludeTags = tags, ExcludeTags = excluded, Database = database, IsVaBarrier = type == "va-barrier"});
         }
         return result.OrderBy(stage => stage.Order).ToArray();
     }

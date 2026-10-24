@@ -46,9 +46,12 @@ public sealed class PipelineEditorTests
     }
 
     [Fact]
-    public void ParallelFieldsRequireCapability()
+    public void SyntaxAndGraphFieldsHaveTypedEditors()
     {
-        Assert.False(PipelineEditor.CanEnableParallel);
-        Assert.DoesNotContain(FieldCatalog.All, f => f.Document == "orchestrator" && f.JsonPath.Contains("parallel", StringComparison.OrdinalIgnoreCase));
+        Assert.True(PipelineEditor.CanEnableParallel);
+        Assert.Contains("v8.syntax", PipelineEditor.Kinds);
+        Assert.True(PipelineEditor.CanRetry("v8.syntax"));
+        foreach (var path in new[] { "syntax.exception_file", "syntax.modes", "scheduling.max_parallel", "pipelines.*.*.needs", "infobase.databases.syntax", "profiles.*.infobase.databases.syntax" })
+            Assert.Contains(FieldCatalog.All, f => f.Document == "orchestrator" && f.JsonPath == path);
     }
 }

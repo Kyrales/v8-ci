@@ -2,6 +2,9 @@ version: 2
 project: ../../../example-project/v8project.yaml
 default_pipeline: tests
 
+scheduling:
+  max_parallel: 4
+
 executor:
   type: docker
   image: ${CI_IMAGE}
@@ -20,10 +23,15 @@ pipelines:
   tests:
     - step: v8.prepare
       timeout: 20m
+    - step: v8.syntax
+      needs: [v8.prepare]
+      timeout: 20m
     - step: v8.test.yaxunit
+      needs: [v8.prepare]
       timeout: 20m
       retry: 1
     - step: v8.test.va
+      needs: [v8.test.yaxunit]
       timeout: 20m
       retry: 1
     - v8.cleanup

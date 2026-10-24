@@ -1,0 +1,87 @@
+# Copy beside your project's v8project.yaml and adjust the profiles.
+version: 2
+default_profile: file
+default_pipeline: ci
+scheduling:
+  max_parallel: 4
+syntax:
+  exception_file: syntax-check-exception-file.txt
+  modes:
+    - thin-client
+    - server
+    - unreference-procedures
+    - handlers-existence
+    - empty-handlers
+    - extended-modules-check
+profiles:
+  file:
+    executor:
+      type: local
+    infobase:
+      type: file
+      seed: ${V8_CI_FILE_SEED}
+      user: Admin
+  server:
+    executor:
+      type: local
+    infobase:
+      type: server
+      seed: ${V8_CI_SERVER_SEED}
+      server: onec.example.invalid:1541
+      user: Admin
+      dbms:
+        kind: postgresql
+        server: postgres.example.invalid
+        user: ci
+        password: ${V8_CI_DB_PASSWORD}
+      databases:
+        prepare: example_ci_prepare
+        syntax: example_ci_syntax
+        yaxunit: example_ci_yaxunit
+        va: example_ci_va_smoke,example_ci_va_other
+      locks:
+        mode: local
+        root: build/locks/server
+        timeout: 30s
+report:
+  publish:
+    allure:
+      service_url: https://allure.example.invalid/api
+      project_id: example
+      publish_mode: dry-run
+      request_timeout: 30s
+      locks:
+        mode: local
+        root: build/locks/allure
+notify:
+  send:
+    title: Example CI
+    locale: ru-RU
+    timezone: Europe/Moscow
+    telegram:
+      api_url: https://api.telegram.org
+      chat_id: example-chat
+      token: ${V8_CI_TELEGRAM_TOKEN}
+      request_timeout: 30s
+      publish_mode: disabled
+cleanup:
+  enabled: true
+  timeout: 5m
+pipelines:
+  ci:
+    - v8.prepare
+    - step: v8.syntax
+      needs: [v8.prepare]
+      timeout: 20m
+    - step: v8.test.yaxunit
+      needs: [v8.prepare]
+    - step: v8.test.va
+      needs: [v8.prepare]
+      tag: SmokeTest
+    - step: v8.test.va
+      needs: [v8.prepare]
+      untag: SmokeTest
+    - report.publish
+    - notify.send
+    - v8.cleanup
+

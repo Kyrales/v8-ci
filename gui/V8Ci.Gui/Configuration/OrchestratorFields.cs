@@ -40,7 +40,7 @@ internal static class OrchestratorFields
             Add(prefix + ".dbms.kind", "Choice", section, "enum", "postgresql", "mssql");
             Texts(prefix + ".dbms.", section, "server", "user", "password");
             Add(prefix + ".cluster_auth", "Object", section, "object"); Texts(prefix + ".cluster_auth.", section, "user", "password");
-            Add(prefix + ".databases", "Object", section, "object"); Texts(prefix + ".databases.", section, "prepare", "yaxunit");
+            Add(prefix + ".databases", "Object", section, "object"); Texts(prefix + ".databases.", section, "prepare", "syntax", "yaxunit");
             Add(prefix + ".databases.va", "Text", section, "va-database-csv");
             fields[prefix + ".databases.va"] = fields[prefix + ".databases.va"] with { Tooltip = "Имена баз Vanessa через запятую в порядке этапов конвейера. Для каждого этапа нужна отдельная база. Имена должны отличаться от баз подготовки и YAxUnit." };
             Locks(prefix + ".locks", section);
@@ -48,6 +48,12 @@ internal static class OrchestratorFields
         Add("version", "Number", "Проект", "schema-v2");
         Add("project", "Path", "Проект", "path"); Texts("", "Проект", "default_profile", "default_pipeline");
         Executor("executor"); Infobase("infobase");
+        Add("syntax", "Object", "Тесты", "object");
+        Add("syntax.exception_file", "Path", "Тесты", "path");
+        Add("syntax.modes", "Collection", "Тесты", "nonempty-array");
+        Add("syntax.modes.*", "Choice", "Тесты", "enum", "config-log-integrity", "incorrect-references", "thin-client", "web-client", "mobile-client", "server", "external-connection", "external-connection-server", "mobile-app-client", "mobile-app-server", "thick-client-managed-application", "thick-client-server-managed-application", "thick-client-ordinary-application", "thick-client-server-ordinary-application", "mobile-client-digi-sign", "distributive-modules", "unreference-procedures", "handlers-existence", "empty-handlers", "extended-modules-check", "check-use-synchronous-calls", "check-use-modality", "unsupported-functional", "all-extensions");
+        Add("scheduling", "Object", "Конвейер", "object");
+        Add("scheduling.max_parallel", "Number", "Конвейер", "positive-integer");
         Add("profiles", "NamedCollection", "Базы и профили", "profiles"); Add("profiles.*", "Object", "Базы и профили", "object");
         Executor("profiles.*.executor"); Infobase("profiles.*.infobase");
         Add("prepare", "Object", "Проект", "object"); Add("prepare.migration", "Object", "Проект", "object");
@@ -71,6 +77,8 @@ internal static class OrchestratorFields
             fields[path] = fields[path] with { Tooltip = "Теги фича-файлов через запятую. При совпадении tag имеет приоритет над untag. Пустая строка сохраняет фильтры профиля." };
         }
         Add("pipelines.*.*.step", "Choice", "Конвейер", "step-name", PipelineEditor.Kinds.ToArray()); Add("pipelines.*.*.retry", "Number", "Конвейер", "test-retry");
+        Add("pipelines.*.*.needs", "Collection", "Конвейер", "strings");
+        Add("pipelines.*.*.needs.*", "Text", "Конвейер", "string");
         foreach (var prefix in new[] { "report", "report.publish", "release", "release.publish", "notify", "notify.send" }) Add(prefix, "Object", "Интеграции", "object");
         foreach (var prefix in new[] { "report.publish.allure", "release.publish.gitflic", "release.publish.gitlab", "notify.send.telegram" })
         {

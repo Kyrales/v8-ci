@@ -274,13 +274,11 @@ public sealed class RunViewModelTests
                     window.Show(); window.Dispatcher.Invoke(() => { }, DispatcherPriority.ContextIdle);
                     var view = Descendants(window).OfType<RunView>().Single(); view.DataContext = model;
                     window.Dispatcher.Invoke(() => { }, DispatcherPriority.ContextIdle);
-                    var cards = (ListBox)view.FindName("StageCards");
-                    Assert.Single(cards.Items.Cast<object>());
-                    cards.SelectedIndex = 0;
+                    var graph = Descendants(view).OfType<PipelineGraphView>().Single();
+                    var item = Assert.Single(Descendants(graph).OfType<Button>(), button => Equals(button.Tag, "v8.prepare"));
+                    graph.SelectStage("v8.prepare");
                     Assert.Equal("v8.prepare", model.RunLog.SelectedStageId);
-                    var item = (ListBoxItem)cards.ItemContainerGenerator.ContainerFromIndex(0);
-                    var stageName = Descendants(item).OfType<TextBlock>().Single(block => block.Text == retainedCard.Name);
-                    Assert.Contains("source-fixture", Assert.IsType<string>(stageName.ToolTip));
+                    Assert.Contains("source-fixture", Assert.IsType<string>(item.ToolTip));
                     Assert.DoesNotContain(Descendants(item).OfType<TextBlock>(), block => block.Text == retainedCard.Id);
                     var refresh = model.RefreshRunAsync(CancellationToken.None);
                     if (!refresh.IsCompleted)
@@ -291,15 +289,30 @@ public sealed class RunViewModelTests
                     }
                     refresh.GetAwaiter().GetResult();
                     window.Dispatcher.Invoke(() => { }, DispatcherPriority.ContextIdle);
-                    Assert.Equal(0, cards.SelectedIndex);
-                    Assert.Same(item, cards.ItemContainerGenerator.ContainerFromIndex(0));
-                    Assert.Contains("source-fixture", Assert.IsType<string>(stageName.ToolTip));
+                    Assert.Equal("v8.prepare", graph.SelectedStageId);
+                    Assert.Same(item, Assert.Single(Descendants(graph).OfType<Button>(), button => Equals(button.Tag, "v8.prepare")));
+                    Assert.Contains("source-fixture", Assert.IsType<string>(item.ToolTip));
                     var log = (ListBox)view.FindName("StageLogList");
                     Assert.Equal(2, log.Items.Count);
                     if (Environment.GetEnvironmentVariable("V8_CI_GUI_RENDER_DIR") is { } output)
                     {
                         Directory.CreateDirectory(output);
-                        foreach (var size in new[] { new Size(1280, 900), new Size(1024, 720) })
+                        PlannedStage Node(string id, int order, string name, params string[] predecessors) => new(id, order, name, "") { PredecessorIds = predecessors };
+                        graph.Plan = new[] {
+                            Node("v8.prepare", 0, "Подготовка"),
+                            Node("v8.syntax", 1, "Синтаксическая проверка", "v8.prepare"),
+                            Node("v8.test.yaxunit", 2, "YAxUnit", "v8.prepare"),
+                            Node("v8.test.va.1", 3, "VA · SmokeTest", "v8.test.yaxunit") with { VaGroupIndex = 1 },
+                            Node("v8.test.va.2", 4, "VA · остальные теги", "v8.test.yaxunit") with { VaGroupIndex = 2 },
+                            Node("v8.test.va.barrier", 5, "Завершение VA", "v8.test.va.1", "v8.test.va.2") with { IsVaBarrier = true },
+                            Node("report.publish", 6, "Отчёт", "v8.syntax", "v8.test.yaxunit", "v8.test.va.barrier"),
+                            Node("notify.send", 7, "Уведомление", "report.publish"),
+                            Node("v8.cleanup", 8, "Очистка", "notify.send") };
+                        graph.Stages = new[] {
+                            new V8Ci.Gui.Runs.StageNode("v8.prepare", null, "Подготовка", "succeeded", 1, 30000),
+                            new V8Ci.Gui.Runs.StageNode("v8.syntax", null, "Синтаксическая проверка", "running", 1, 12000),
+                            new V8Ci.Gui.Runs.StageNode("v8.test.yaxunit", null, "YAxUnit", "running", 1, 12000) };
+                        foreach (var size in new[] { new Size(1366, 900), new Size(1024, 720) })
                         {
                             window.Width = size.Width; window.Height = size.Height;
                             var content = (FrameworkElement)window.Content;
@@ -315,16 +328,27 @@ public sealed class RunViewModelTests
                             var logEncoder = new PngBitmapEncoder(); logEncoder.Frames.Add(BitmapFrame.Create(logBitmap));
                             using var logStream = File.Create(Path.Combine(output, $"g8-log-{size.Width}.png")); logEncoder.Save(logStream);
                             scroll.ScrollToTop(); content.UpdateLayout();
+                            var toggle = Assert.Single(Descendants(graph).OfType<Button>(), button => Equals(button.Tag, "toggle-va"));
+                            toggle.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                            content.UpdateLayout();
+                            Assert.True(graph.ExpandedVa);
+                            var expandedBitmap = new RenderTargetBitmap((int)size.Width, (int)size.Height, 96, 96, PixelFormats.Pbgra32); expandedBitmap.Render(content);
+                            var expandedEncoder = new PngBitmapEncoder(); expandedEncoder.Frames.Add(BitmapFrame.Create(expandedBitmap));
+                            using var expandedStream = File.Create(Path.Combine(output, $"g8-expanded-{size.Width}.png")); expandedEncoder.Save(expandedStream);
+                            Assert.Single(Descendants(graph).OfType<Button>(), button => Equals(button.Tag, "toggle-va")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                         }
                     }
-                    cards.Width = 760;
-                    cards.ItemsSource = new[] {
+                    graph.Width = 760;
+                    graph.Plan = new[] {
+                        new PlannedStage("v8.test.yaxunit", 0, "YAxUnit", ""),
+                        new PlannedStage("v8.test.va", 1, "Vanessa Automation", "") };
+                    graph.Stages = new[] {
                         new V8Ci.Gui.Runs.StageNode("v8.test.yaxunit", "tests", "YAxUnit", "infra-failed", 1, 3000),
                         new V8Ci.Gui.Runs.StageNode("v8.test.va", "tests", "Vanessa Automation", "running", 1, 3000) };
-                    cards.UpdateLayout();
+                    graph.UpdateLayout();
                     foreach (var name in new[] { "YAxUnit", "Vanessa Automation" })
                     {
-                        var title = Descendants(cards).OfType<TextBlock>().Single(block => block.Text == name);
+                        var title = Descendants(graph).OfType<TextBlock>().Single(block => block.Text.EndsWith(name, StringComparison.Ordinal));
                         Assert.True(title.ActualWidth >= 120, $"Название {name} зажато до {title.ActualWidth} px.");
                     }
                 }
