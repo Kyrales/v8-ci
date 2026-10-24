@@ -165,6 +165,29 @@ pub struct FrozenProjectLayers {
     pub local_yaml: Option<Vec<u8>>,
 }
 
+/// Only platform discovery is needed to check an already prepared database.
+/// Never snapshot test paths, sources, or connection credentials for this purpose.
+pub(crate) fn syntax_platform_snapshot(
+    primary: &Path,
+) -> Result<serde_json::Value, EffectiveConfigError> {
+    let mut config: Value = serde_yaml::from_slice(&fs::read(primary).map_err(|e| io(primary, e))?)
+        .map_err(EffectiveConfigError::Yaml)?;
+    normalize_layer(&mut config)?;
+    let local = primary.with_file_name("v8project.local.yaml");
+    if local.is_file() {
+        let mut layer: Value =
+            serde_yaml::from_slice(&fs::read(&local).map_err(|e| io(&local, e))?)
+                .map_err(EffectiveConfigError::Yaml)?;
+        normalize_layer(&mut layer)?;
+        merge(&mut config, layer);
+    }
+    let mut minimal = Value::Mapping(Mapping::new());
+    if let Some(platform) = config.get("tools").and_then(|tools| tools.get("platform")) {
+        set(&mut minimal, &["tools", "platform"], platform.clone())?;
+    }
+    serde_yaml::from_value(minimal).map_err(EffectiveConfigError::Yaml)
+}
+
 pub struct EffectiveConfigBuilder {
     frozen_layers: Option<std::sync::Arc<FrozenProjectLayers>>,
     primary: PathBuf,

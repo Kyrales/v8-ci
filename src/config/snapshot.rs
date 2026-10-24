@@ -86,11 +86,24 @@ impl RawConfig {
             [(
                 "project".to_owned(),
                 ResourceProvenance::ProjectBound {
-                    canonical_path: project_path,
+                    canonical_path: project_path.clone(),
                 },
             )],
         )?;
         snapshot.syntax_exceptions = syntax_exceptions;
+        if config.pipelines[&snapshot.selected_pipeline]
+            .iter()
+            .any(|step| match step {
+                super::RawStepSpec::Short(name) => name == "v8.syntax",
+                super::RawStepSpec::Extended(step) => step.step == "v8.syntax",
+            })
+            && project_path.is_file()
+        {
+            snapshot.syntax_platform = Some(
+                crate::runner::syntax_platform_snapshot(&project_path)
+                    .map_err(|_| SnapshotError::InvalidSnapshot)?,
+            );
+        }
         Ok(snapshot)
     }
 }
@@ -200,6 +213,8 @@ pub struct FrozenSyntaxExceptions {
 #[serde(deny_unknown_fields)]
 pub struct CanonicalConfigSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub syntax_platform: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub syntax_exceptions: Option<FrozenSyntaxExceptions>,
     pub schema_version: u8,
     pub project_root: PathBuf,
@@ -243,6 +258,7 @@ impl CanonicalConfigSnapshot {
             return Err(SnapshotError::InvalidSnapshot);
         }
         Ok(Self {
+            syntax_platform: None,
             syntax_exceptions: None,
             schema_version,
             project_root,
@@ -269,6 +285,12 @@ impl CanonicalConfigSnapshot {
         let mut raw: RawConfig =
             serde_json::from_value(canonical).map_err(|_| SnapshotError::InvalidSnapshot)?;
         raw.set_runtime(self.project_root.clone(), env);
+        if let Some(platform) = &self.syntax_platform {
+            match &mut raw {
+                RawConfig::V1(config) => config.syntax.frozen_platform = Some(platform.clone()),
+                RawConfig::V2(config) => config.syntax.frozen_platform = Some(platform.clone()),
+            }
+        }
         if let Some(frozen) = &self.syntax_exceptions {
             if frozen.content.len() > 4 * 1024 * 1024
                 || format!("{:x}", Sha256::digest(frozen.content.as_bytes())) != frozen.sha256
