@@ -37,12 +37,12 @@ public sealed partial class ShellViewModel
             var elapsed = DateTimeOffset.UtcNow - record.CreatedAt;
             var duration = $"{Math.Max(0, (long)elapsed.TotalHours):00}:{Math.Max(0, elapsed.Minutes):00}:{Math.Max(0, elapsed.Seconds):00}";
             var card = ActiveBuilds.FirstOrDefault(card => card.OperationId == record.Id);
-            if (card is null) { card = new(record.Project, record.Id, record.Pipeline, state, stage, duration, record.Kind is OperationKind.DockerBuild or OperationKind.DockerPull ? "Docker" : "CI", record.RunId); ActiveBuilds.Add(card); managedCards.Add(record.Id); }
+            if (card is null) { card = new(record.Project, record.Id, record.Pipeline, state, stage, duration, record.Kind is OperationKind.DockerBuild or OperationKind.DockerPull or OperationKind.DockerPush or OperationKind.DockerUpdate ? "Docker" : "CI", record.RunId); ActiveBuilds.Add(card); managedCards.Add(record.Id); }
             else card.Update(state, stage, duration, record.RunId);
             if ((Run?.ActiveOperationId == record.Id || dockerModels.GetValueOrDefault(record.Project.Id)?.ActiveOperationId == record.Id) && SelectedProject?.Id == record.Project.Id && SelectedOperationId is null)
             { SelectedOperationId = record.Id; Changed(nameof(RunDisplay)); }
         }
-        UpdateBuildSelection(); Changed(nameof(SelectedOperationId)); Changed(nameof(IsDockerOperationSelected)); Changed(nameof(IsRecoveredDockerSelected)); Changed(nameof(RecoveredDockerMessage));
+        UpdateBuildSelection(); Changed(nameof(SelectedOperationId)); Changed(nameof(IsDockerOperationSelected)); Changed(nameof(IsRecoveredDockerSelected)); Changed(nameof(RecoveredDockerBlocksControls)); Changed(nameof(CanDetachRecoveredDocker)); Changed(nameof(RecoveredDockerMessage));
     }
     public async Task RefreshOperationsAsync(CancellationToken ct)
     {
@@ -83,7 +83,9 @@ public sealed partial class ShellViewModel
     private async Task BindRecoveredAsync(CancellationToken ct)
     {
         if (Run is null || Run.ActiveOperationId is not null || Run.HasCurrentRun && Run.RecoveredOperationId is null) return;
-        var record = recovered.Values.Where(record => record.Project.Id == SelectedProject?.Id).OrderByDescending(record => record.CreatedAt).FirstOrDefault();
+        var record = recovered.Values.Where(record => record.Project.Id == SelectedProject?.Id &&
+            record.Kind is not (OperationKind.DockerBuild or OperationKind.DockerPull or OperationKind.DockerPush or OperationKind.DockerUpdate))
+            .OrderByDescending(record => record.CreatedAt).FirstOrDefault();
         if (record is not null) await Run.ObserveRecoveredAsync(record, ct);
     }
     public void DisposeOperations()

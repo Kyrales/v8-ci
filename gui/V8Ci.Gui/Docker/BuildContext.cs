@@ -95,6 +95,7 @@ public static class BuildContext
         try
         {
             var destination = Path.Combine(directory, "inputs"); Directory.CreateDirectory(destination);
+            await CiImageRuntime.StageAsync(directory, ct).ConfigureAwait(false);
             foreach (var input in checkedInputs)
             {
                 ct.ThrowIfCancellationRequested();

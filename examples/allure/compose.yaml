@@ -1,0 +1,40 @@
+name: v8-ci-allure
+
+services:
+  allure:
+    image: frankescobar/allure-docker-service:2.44.0
+    restart: unless-stopped
+    environment:
+      CHECK_RESULTS_EVERY_SECONDS: NONE
+      KEEP_HISTORY: "1"
+      KEEP_HISTORY_LATEST: "25"
+      API_RESPONSE_LESS_VERBOSE: "1"
+    ports:
+      - "${ALLURE_BIND_ADDRESS:-0.0.0.0}:${ALLURE_API_PORT:-5050}:5050"
+    volumes:
+      - "${ALLURE_PROJECTS_PATH:-allure-projects}:/app/allure-docker-api/static/projects"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:5050/allure-docker-service/version"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  allure-ui:
+    image: frankescobar/allure-docker-service-ui:7.0.0
+    restart: unless-stopped
+    depends_on:
+      allure:
+        condition: service_healthy
+    environment:
+      ALLURE_DOCKER_PUBLIC_API_URL: "${ALLURE_PUBLIC_API_URL}"
+      ALLURE_DOCKER_PUBLIC_API_URL_PREFIX: ""
+    ports:
+      - "${ALLURE_BIND_ADDRESS:-0.0.0.0}:${ALLURE_UI_PORT:-5252}:5252"
+    healthcheck:
+      test: ["CMD", "node", "-e", "require(\"http\").get(\"http://127.0.0.1:5252\",r=>process.exit(r.statusCode<400?0:1)).on(\"error\",()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+volumes:
+  allure-projects:

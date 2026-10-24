@@ -58,6 +58,8 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
         Run = new(Documents, EnvironmentSettings, previous.ExecutablePath, operations: Operations);
         Run.SelectedProfile = Run.Profiles.FirstOrDefault(profile => profile.Name == previous.SelectedProfile?.Name);
         Run.SelectedPipeline = previous.SelectedPipeline; Run.DockerContext = previous.DockerContext;
+        Run.ConfirmUpdatedDockerImage = previous.ConfirmUpdatedDockerImage;
+        Run.SaveUpdatedDockerImage = previous.SaveUpdatedDockerImage;
         Run.PropertyChanged += RunStateChanged; runModels[Documents.Project.Id] = Run;
         DockerSettings?.RefreshTarget();
         historicalDisplay?.Dispose(); historicalDisplay = null; SelectedOperationId = null;
@@ -74,6 +76,9 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
             runModels[Documents.Project.Id] = model;
         }
         else model.SetWorkspace(Documents, EnvironmentSettings);
+        var projectId = Documents.Project.Id;
+        model.ConfirmUpdatedDockerImage = message => ConfirmImageApplication(message);
+        model.SaveUpdatedDockerImage = token => SelectedProject?.Id == projectId ? SaveDocumentsAsync(token) : Task.FromResult(false);
         Run = model; Changed(nameof(Run)); BindHistory();
     }
     private IReadOnlySet<string> CurrentLockedPaths() => LockedPaths().Concat(Operations.GetLockedPaths()).Concat(AllRunModels.SelectMany(model => model.ActiveLockedPaths)).ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -176,7 +181,7 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
         UpdateBuildSelection();
         Error = null;
         Changed(nameof(SelectedProject)); Changed(nameof(RepositoryPath)); Changed(nameof(HasProject)); Changed(nameof(IsEmpty));
-        Changed(nameof(SelectedOperationId)); Changed(nameof(IsDockerOperationSelected)); Changed(nameof(IsRecoveredDockerSelected)); Changed(nameof(RecoveredDockerMessage));
+        Changed(nameof(SelectedOperationId)); Changed(nameof(IsDockerOperationSelected)); Changed(nameof(IsRecoveredDockerSelected)); Changed(nameof(RecoveredDockerBlocksControls)); Changed(nameof(CanDetachRecoveredDocker)); Changed(nameof(RecoveredDockerMessage));
         DocumentsChanged(this, EventArgs.Empty);
         return true;
         }
@@ -349,8 +354,10 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
 
     public Guid? SelectedOperationId { get; private set; }
     public bool IsDockerOperationSelected => Operations.Records.Any(record => record.Id == SelectedOperationId &&
-        record.Project.Id == SelectedProject?.Id && record.Kind is OperationKind.DockerBuild or OperationKind.DockerPull);
+        record.Project.Id == SelectedProject?.Id && record.Kind is OperationKind.DockerBuild or OperationKind.DockerPull or OperationKind.DockerPush or OperationKind.DockerUpdate);
     public bool IsRecoveredDockerSelected => IsDockerOperationSelected && DockerSettings?.DisplayOperationId != SelectedOperationId;
+    public bool CanDetachRecoveredDocker => IsRecoveredDockerSelected && Operations.Records.Any(record => record.Id == SelectedOperationId && record.State == OperationState.Unknown);
+    public bool RecoveredDockerBlocksControls => IsRecoveredDockerSelected && Operations.Records.Any(record => record.Id == SelectedOperationId && record.State is not (OperationState.Succeeded or OperationState.Failed or OperationState.Detached));
     public string RecoveredDockerMessage
     {
         get
@@ -359,11 +366,12 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
             var record = Operations.Records.First(record => record.Id == SelectedOperationId);
             if (record.State is OperationState.Succeeded or OperationState.Failed)
             {
-                var status = record.State == OperationState.Failed ? "Сборка образа завершилась ошибкой" :
-                    record.Kind == OperationKind.DockerPull ? "Образ получен" : "Образ собран";
+                var status = record.Kind == OperationKind.DockerUpdate ? (record.State == OperationState.Failed ? "Обновление сервера завершилось ошибкой" : "Сервер обновлён") : record.State == OperationState.Failed ? "Сборка образа завершилась ошибкой" :
+                    record.Kind == OperationKind.DockerPush ? "Образ отправлен в registry" : record.Kind == OperationKind.DockerPull ? "Образ получен" : "Образ собран";
                 return $"{status} · код {record.ExitCode}\n{record.DockerImageReference}\n{record.DockerImageId}";
             }
-            var message = $"Операция Docker {record.Id}. Журнал и отмена этого процесса недоступны. Проверьте состояние в Docker Desktop.";
+            if (record.Kind == OperationKind.DockerUpdate) return $"Обновление сервера {record.Id}. Журнал и отмена этого процесса недоступны. Проверьте результат на сервере; удалённая операция могла продолжиться.";
+            var message = $"Операция Docker {record.Id}. Журнал и отмена этого процесса недоступны. Проверьте состояние в Docker и registry.";
             if (record.ComponentBuild is not { } checkpoint) return message;
             return message + $"\nContext: {record.DockerContext}\nИтоговый тег: {checkpoint.TargetReference}\nКандидат: {checkpoint.CandidateReference}\nВременные файлы: {checkpoint.WorkspaceDirectory}\nОбраз автоматически не применяется. После проверки отвяжите неизвестную операцию в списке сборок; копии можно удалить в разделе Docker.";
         }
@@ -375,11 +383,13 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
         SelectedOperationId = build.OperationId;
         var selectedLiveDisplay = AllRunModels.FirstOrDefault(model => model.ActiveOperationId == build.OperationId);
         Changed(nameof(RunDisplay));
-        if (selectedLiveDisplay is null && Run?.ActiveOperationId != build.OperationId && DockerSettings?.ActiveOperationId != build.OperationId && Operations.Records.FirstOrDefault(record => record.Id == build.OperationId) is { } record)
+        var selectedRecord = Operations.Records.FirstOrDefault(record => record.Id == build.OperationId);
+        var isDocker = selectedRecord?.Kind is OperationKind.DockerBuild or OperationKind.DockerPull or OperationKind.DockerPush or OperationKind.DockerUpdate;
+        if (!isDocker && selectedLiveDisplay is null && Run?.ActiveOperationId != build.OperationId && selectedRecord is { } record)
             await Run!.ObserveRecoveredAsync(record, ct);
         UpdateBuildSelection();
-        SelectedSection = 0;
-        Changed(nameof(SelectedOperationId)); Changed(nameof(IsDockerOperationSelected)); Changed(nameof(IsRecoveredDockerSelected)); Changed(nameof(RecoveredDockerMessage));
+        SelectedSection = isDocker ? 5 : 0;
+        Changed(nameof(SelectedOperationId)); Changed(nameof(IsDockerOperationSelected)); Changed(nameof(IsRecoveredDockerSelected)); Changed(nameof(RecoveredDockerBlocksControls)); Changed(nameof(CanDetachRecoveredDocker)); Changed(nameof(RecoveredDockerMessage));
     }
 
     private void UpdateBuildSelection()

@@ -20,6 +20,7 @@ public partial class MainWindow : Window
     public ShellViewModel Model { get; }
     private bool closeConfirmed;
     private bool closeWaiting;
+    private readonly Func<bool> confirmCloseWithRecordedOperations;
     private readonly DispatcherTimer operationTimer = new() { Interval = TimeSpan.FromSeconds(2) };
 
     public MainWindow() : this(new ShellViewModel(), new ProjectCatalog()) { }
@@ -31,10 +32,13 @@ public partial class MainWindow : Window
         var entry = sender is HistoryView ? Model.History?.Selected : Model.RunDisplay?.HistoryResult;
         if (entry is not null) await Model.RepeatHistoryAsync(entry, CancellationToken.None);
     }
-    public MainWindow(ShellViewModel model, ProjectCatalog catalog)
+    public MainWindow(ShellViewModel model, ProjectCatalog catalog, Func<bool>? confirmCloseWithRecordedOperations = null)
     {
         this.catalog = catalog;
         Model = model;
+        this.confirmCloseWithRecordedOperations = confirmCloseWithRecordedOperations ?? (() => MessageBox.Show(this,
+            "В реестре остались операции, которыми это окно уже не управляет. Закрыть приложение?\n\nЗаписи операций и сведения о занятых ресурсах сохранятся для проверки при следующем запуске. Работающие процессы и Docker продолжат работу.",
+            "Закрытие приложения", MessageBoxButton.OKCancel, MessageBoxImage.Question, MessageBoxResult.Cancel) == MessageBoxResult.OK);
         Model.Error = catalog.LoadDiagnostic ?? Model.Operations.Diagnostic;
         InitializeComponent();
         DataContext = model;
@@ -65,6 +69,18 @@ public partial class MainWindow : Window
         try { await Model.SelectProjectAsync(catalog.Open(picker.FolderName), CancellationToken.None); }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         { Model.Error = "Не удалось открыть проект."; }
+    }
+
+    private void ForgetProject(object sender, RoutedEventArgs e)
+    {
+        if (Model.SelectedProject is not { } project) return;
+        var result = MessageBox.Show(this,
+            $"Убрать проект из списка недавних?\n\n{project.RepositoryPath}\n\nФайлы проекта не будут удалены.",
+            "Убрать проект из списка", MessageBoxButton.OKCancel, MessageBoxImage.Question, MessageBoxResult.Cancel);
+        if (result != MessageBoxResult.OK) return;
+        try { catalog.Forget(project); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        { Model.Error = "Не удалось сохранить список проектов."; }
     }
 
     private async void RecentProjectChanged(object sender, SelectionChangedEventArgs e)
@@ -172,13 +188,28 @@ public partial class MainWindow : Window
     {
         if (Model.IsBusy || Model.EnvironmentSettings is null || Model.Documents is null) return;
         var editorModel = new EnvironmentEditorViewModel(Model.EnvironmentSettings, Model.Documents)
-        { SelectedProfile = (sender as ConfigurationFormView)?.EditingProfile ?? "" };
+        { SelectedProfile = (sender as ConfigurationFormView)?.EditingProfile ?? "", PreferredVariable = (sender as ConfigurationFormView)?.RequestedEnvironmentVariable };
         new EnvironmentEditor(editorModel, async () =>
         {
             if (!ReviewChanges(Model.Documents)) return false;
             return await Model.SaveDocumentsAsync(CancellationToken.None);
         }) { Owner = this }.ShowDialog();
     }
+    private void OpenRunDocker(object? sender, EventArgs args)
+    {
+        if (Model.DockerSettings is { } docker && Model.RunDisplay is { } run)
+        {
+            var target = docker.Profiles.FirstOrDefault(profile => profile.Name == run.EffectiveProfileName);
+            if (target is not null && docker.SelectedProfile != target)
+            {
+                if (docker.InputsEditable) docker.SelectedProfile = target;
+                else Model.Error = "Дождитесь завершения операции Docker, чтобы открыть настройки другого профиля.";
+            }
+        }
+        Model.SelectedSection = 5;
+    }
+    private void DetachRecoveredDocker(object sender, RoutedEventArgs args)
+    { if (Model.CanDetachRecoveredDocker && Model.SelectedOperationId is { } id) ConfirmDetach(id); }
     private void ProfileDocker(object? sender, EventArgs args)
     {
         if (Model.DockerSettings is not { } docker) return;
@@ -283,26 +314,23 @@ public partial class MainWindow : Window
         if (closeConfirmed) return;
         if (closeWaiting) { e.Cancel = true; return; }
         if (Model.IsBusy) { e.Cancel = true; return; }
-        if (Model.HasOwnedOperations || Model.Operations.Active.Count != 0)
+        if (Model.HasOwnedOperations)
         {
             e.Cancel = true;
-            if (Model.HasUncancellableOperations)
-            {
-                MessageBox.Show(this, "Есть восстановленные операции. Их stdin недоступен: отменить их из этого окна нельзя. Дождитесь завершения либо проверьте и отвяжите операции с неизвестным статусом.", "Активные операции", MessageBoxButton.OK, MessageBoxImage.Information);
-                return;
-            }
             if (MessageBox.Show(this, "Отменить активные операции и закрыть приложение после завершения CLI и очистки?", "Закрытие приложения", MessageBoxButton.OKCancel, MessageBoxImage.Question, MessageBoxResult.Cancel) != MessageBoxResult.OK) return;
             closeWaiting = true;
             try
             {
                 await Model.CancelOwnedAndWaitAsync();
-                if (Model.Operations.Active.Count != 0) { Model.Error = "Проверьте реестр операций перед закрытием."; return; }
+                if (Model.HasOwnedOperations) { Model.Error = "Дождитесь завершения управляемых операций перед закрытием."; return; }
                 _ = Dispatcher.BeginInvoke(new Action(Close));
             }
             catch (IOException error) { Model.Error = error.Message; }
             finally { closeWaiting = false; }
             return;
         }
+        if (Model.Operations.Active.Count != 0 && !confirmCloseWithRecordedOperations())
+        { e.Cancel = true; return; }
         if (Model.Documents is not { IsDirty: true } documents) return;
         e.Cancel = true;
         var choice = ChooseDirtyAction(documents);

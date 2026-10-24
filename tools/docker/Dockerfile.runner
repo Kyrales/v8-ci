@@ -1,0 +1,4 @@
+FROM docker:28.5.1-cli AS docker-cli
+FROM gitlab/gitlab-runner:v18.5.0
+COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
+RUN docker --version && git --version && bash --version >/dev/null

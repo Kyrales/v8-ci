@@ -33,6 +33,7 @@ public sealed class ComponentImageAcceptanceTests
         var settings = await ImageSettings.LoadAsync(documents, CancellationToken.None);
         using var registry = new OperationRegistry(Path.Combine(root, "operations"));
         using var model = new DockerViewModel(documents, environment, settings, registry, docker, buildEnvironmentRoot: Path.Combine(root, "build-protected"));
+        model.Reference = model.BuildReference;
         var stamp = DateTimeOffset.UtcNow.ToString("yyyyMMddHHmmss") + "-" + Guid.NewGuid().ToString("N")[..8];
         var reportPath = Path.Combine(reports, mode + "-" + stamp + ".json"); var logPath = Path.ChangeExtension(reportPath, ".log");
         using var log = new StreamWriter(logPath) { AutoFlush = true };
@@ -52,9 +53,9 @@ public sealed class ComponentImageAcceptanceTests
                 foreach (var file in documents.Documents.Where(file => file.NeedsDiffApproval)) documents.ApproveRewrite(file.Path, file.DraftHash);
                 return (await new SaveCoordinator(Path.Combine(root, "backups")).SaveAsync(documents, registry.GetLockedPaths(), ct)).Success;
             }
-            model.ResolveBeforeOperation = Save; Assert.True(await Save(deadline.Token));
+            model.ResolveBeforeOperation = Save; model.SaveAfterSuccess = Save; Assert.True(await Save(deadline.Token));
             Assert.True(await model.BuildAsync(deadline.Token), model.Error);
-            Assert.True(model.ImageReady); Assert.False(model.EnvironmentApplied); Assert.Equal("unchanged:tag", environment.ReadValue("CI_IMAGE"));
+            Assert.True(model.ImageReady); Assert.True(model.EnvironmentApplied); Assert.Equal(model.Reference, environment.ReadValue("CI_IMAGE"));
             Assert.Empty(registry.Active); Assert.Empty(model.PreparedContexts);
             var image = Assert.IsType<DockerImage>(model.SelectedImage);
             Assert.Equal(context, image.Context);

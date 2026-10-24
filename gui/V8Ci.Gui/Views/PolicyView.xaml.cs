@@ -86,6 +86,16 @@ public partial class PolicyView : UserControl
     private void ReviewAccess(object sender, RoutedEventArgs e)
     { Workspace?.RequestReview(); ReviewRequested?.Invoke(this, EventArgs.Empty); }
 
+    private async void PrepareEnvironment(object sender, RoutedEventArgs e)
+    {
+        if (busy || Workspace is not { } workspace) return;
+        busy = true; Root.IsEnabled = false;
+        try { Error.Text = workspace.PrepareLocalAllureLockRoot(); await RefreshAsync(); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException)
+        { Error.Text = error.Message; }
+        finally { busy = false; Root.IsEnabled = true; }
+    }
+
     private async void EditOptions(object sender, RoutedEventArgs e)
         => await EditOptionsAsync();
 

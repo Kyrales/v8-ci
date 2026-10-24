@@ -609,6 +609,11 @@ fn resolve_ci_context(
                 .map_err(|error| AppError::Config(error.to_string()))?;
             Ok((context, source))
         }
+        (None, Some(CiContextSource::Gitlab)) => {
+            let context = ci_context::CiContext::from_gitlab(|name| std::env::var(name).ok())
+                .map_err(|error| AppError::Config(error.to_string()))?;
+            Ok((context, source))
+        }
         (None, None) => Err(AppError::Config(
             "one of --context or --ci-context is required".to_owned(),
         )),
@@ -656,7 +661,12 @@ impl ManagedCiEnv {
 
 impl EnvSource for ManagedCiEnv {
     fn get(&self, name: &str) -> Result<Option<String>, EnvError> {
-        if name == "ALLURE_PROJECT_ID" && self.context.provider == ci_context::CiProvider::Gitflic {
+        if name == "ALLURE_PROJECT_ID"
+            && matches!(
+                self.context.provider,
+                ci_context::CiProvider::Gitflic | ci_context::CiProvider::Gitlab
+            )
+        {
             return Ok(Some(self.context.ref_slug()));
         }
         ProcessEnv.get(name)
@@ -1378,8 +1388,10 @@ fn adapt_segment_exit(
     through: &str,
     exit: AppExitCode,
 ) -> AppExitCode {
-    if context_source == Some(CiContextSource::Gitflic)
-        && through == config::StepKind::Cleanup.identity()
+    if matches!(
+        context_source,
+        Some(CiContextSource::Gitflic | CiContextSource::Gitlab)
+    ) && through == config::StepKind::Cleanup.identity()
         && exit == AppExitCode::Test
     {
         AppExitCode::Success
@@ -2191,6 +2203,26 @@ mod tests {
             loaded.continuation().managed_state_roots["primary"],
             temp.path().join("state")
         );
+    }
+
+    #[test]
+    fn gitlab_cleanup_matches_gitflic_exit_mapping() {
+        for exit in [
+            AppExitCode::Success,
+            AppExitCode::Test,
+            AppExitCode::Config,
+            AppExitCode::Infra,
+            AppExitCode::Cancelled,
+        ] {
+            assert_eq!(
+                adapt_segment_exit(Some(CiContextSource::Gitlab), "v8.cleanup", exit),
+                adapt_segment_exit(Some(CiContextSource::Gitflic), "v8.cleanup", exit),
+            );
+            assert_eq!(
+                adapt_segment_exit(Some(CiContextSource::Gitlab), "report.publish", exit),
+                exit,
+            );
+        }
     }
 
     #[test]

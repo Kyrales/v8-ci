@@ -7,6 +7,22 @@ namespace V8Ci.Gui.Tests;
 
 public sealed class PolicyTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GitLabReleasePermissionsFollowUsedSteps(bool publish)
+    {
+        await WithProject(async (project, documents, root) =>
+        {
+            var yaml = documents.Get(documents.ConfigurationPath).Draft.Replace("pipelines: {}", publish ? "pipelines: {ci: [release.publish]}" : "pipelines: {}");
+            documents.SetDraft(documents.ConfigurationPath, yaml + "\nrelease:\n  publish:\n    gitlab:\n      api_url: ${GITLAB_API_URL}\n      project: ${GITLAB_PROJECT}\n      token: ${GITLAB_API_TOKEN}\n");
+            var policy = new PolicyBuilder(Path.Combine(root, "policies")).Build(project, documents, false);
+            Assert.Equal(publish, policy.AllowedEnv.Contains("GITLAB_API_TOKEN"));
+            Assert.Equal(publish, policy.AllowedEnv.Contains("GITLAB_PROJECT"));
+            Assert.Equal(publish, policy.AllowedEnv.Contains("GITLAB_API_URL"));
+        });
+    }
+
     [Fact]
     public async Task AutoPolicyIncludesOnlyUsedReferences()
     {

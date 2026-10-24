@@ -22,6 +22,16 @@ public sealed class ImageSettings
     public string Variable => Text("envVariable") ?? "CI_IMAGE";
     public string? Profile => Text("profile");
     public bool ApplyAfterPull => Read()["applyAfterPull"]?.GetValue<bool>() ?? false;
+    internal void ConfirmBuildTarget(string? profile, string reference) => SetValue("pendingBuildTarget", new JsonObject
+    { ["configuration"] = documents.ConfigurationPath, ["profile"] = profile, ["reference"] = reference });
+    internal string? PendingBuildTarget(string? profile)
+    {
+        var target = Read()["pendingBuildTarget"];
+        return target is not null && string.Equals(target["configuration"]?.GetValue<string>(), documents.ConfigurationPath, StringComparison.OrdinalIgnoreCase)
+            && target["profile"]?.GetValue<string>() == profile ? target["reference"]?.GetValue<string>() : null;
+    }
+    internal void ClearPendingBuildTarget() => SetValue("pendingBuildTarget", null);
+
     public void RecordAppliedImage(string? profile, DockerImage image)
     {
         var entries = Read()["appliedImages"] as JsonArray ?? new JsonArray();
@@ -60,9 +70,10 @@ public sealed class ImageSettings
     public void Set(string key, bool value) => SetValue(key, JsonValue.Create(value));
     internal void SetContextInputs(IEnumerable<JsonObject> inputs) => SetValue("contextInputs", new JsonArray(inputs.Select(node => (JsonNode?)node.DeepClone()).ToArray()));
     internal void SetScriptArguments(IEnumerable<string> arguments)=>SetValue("script.arguments",new JsonArray(arguments.Select(value=>(JsonNode?)JsonValue.Create(value)).ToArray()));
+    internal void SetPostPushArguments(IEnumerable<string> arguments) => SetValue("postPush.arguments", new JsonArray(arguments.Select(value => (JsonNode?)JsonValue.Create(value)).ToArray()));
     private void SetValue(string key, JsonNode? value)
     {
-        if (key is not ("appliedImages" or "dockerContext" or "imageReference" or "envVariable" or "profile" or "applyAfterPull" or "mode" or "buildMethod" or "contextInputs" or "dockerignorePath" or "registry" or "repository" or "tag" or "baseImage" or "onecVersion" or "edtVersion" or "runnerVersion" or "seed" or "noCache" or "pullBase" or "applyAfterBuild" or "dockerfilePath" or "contextPath" or "buildEnvPath" or "packages") && !key.StartsWith("distributions.", StringComparison.Ordinal) && !key.StartsWith("script.",StringComparison.Ordinal) && key is not ("components.platformImage" or "components.edtImage" or "components.onecVersion" or "components.edtVersion" or "components.designerPath")) throw new ArgumentException("Неизвестное поле Docker.");
+        if (key is not ("pendingBuildTarget" or "appliedImages" or "dockerContext" or "imageReference" or "envVariable" or "profile" or "applyAfterPull" or "mode" or "buildMethod" or "contextInputs" or "dockerignorePath" or "registry" or "repository" or "tag" or "baseImage" or "onecVersion" or "edtVersion" or "runnerVersion" or "seed" or "noCache" or "pullBase" or "applyAfterBuild" or "dockerfilePath" or "contextPath" or "buildEnvPath" or "packages") && !key.StartsWith("postPush.", StringComparison.Ordinal) && !key.StartsWith("distributions.", StringComparison.Ordinal) && !key.StartsWith("script.",StringComparison.Ordinal) && key is not ("components.platformImage" or "components.edtImage" or "components.onecVersion" or "components.edtVersion" or "components.designerPath")) throw new ArgumentException("Неизвестное поле Docker.");
         var root = Read();
         var keys = key.Split('.');
         JsonNode? current = root;

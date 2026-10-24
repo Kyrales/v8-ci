@@ -138,6 +138,69 @@ impl CiContext {
         Ok(context)
     }
 
+    pub fn from_gitlab(
+        mut get: impl FnMut(&str) -> Option<String>,
+    ) -> Result<Self, CiContextError> {
+        let required = |get: &mut dyn FnMut(&str) -> Option<String>, name: &'static str| {
+            get(name)
+                .filter(|value| !value.is_empty())
+                .ok_or(CiContextError::MissingVariable(name))
+        };
+        let origin = required(&mut get, "CI_SERVER_URL")?;
+        let namespace = required(&mut get, "CI_PROJECT_NAMESPACE")?;
+        let project = required(&mut get, "CI_PROJECT_NAME")?;
+        let ref_name = required(&mut get, "CI_COMMIT_REF_NAME")?;
+        let tag = get("CI_COMMIT_TAG").filter(|value| !value.is_empty());
+        if tag.as_deref().is_some_and(|tag| tag != ref_name) {
+            return Err(CiContextError::InvalidRefKind);
+        }
+        let project_identity = ProjectIdentity::new(&origin, &namespace, &project)?;
+        if let Some(project_url) = get("CI_PROJECT_URL").filter(|value| !value.is_empty()) {
+            let declared =
+                Url::parse(&project_url).map_err(|_| CiContextError::InvalidProjectIdentity)?;
+            if declared.origin().ascii_serialization()
+                != Url::parse(&origin)
+                    .map_err(|_| CiContextError::InvalidProjectIdentity)?
+                    .origin()
+                    .ascii_serialization()
+                || declared.path().trim_matches('/')
+                    != project_identity
+                        .as_str()
+                        .split_once("//")
+                        .and_then(|(_, value)| value.split_once('/'))
+                        .map(|(_, path)| path)
+                        .unwrap_or_default()
+            {
+                return Err(CiContextError::InvalidProjectIdentity);
+            }
+        }
+        let pipeline_url = get("CI_PIPELINE_URL")
+            .filter(|value| !value.is_empty())
+            .map(|value| Url::parse(&value).map_err(|_| CiContextError::InvalidPipelineUrl))
+            .transpose()?;
+        let context = Self {
+            provider: CiProvider::Gitlab,
+            project: project_identity,
+            pipeline_id: required(&mut get, "CI_PIPELINE_ID")?,
+            pipeline_number: get("CI_PIPELINE_IID").filter(|value| !value.is_empty()),
+            // GitLab jobs are separate invocations of one managed pipeline.
+            // CI_JOB_NAME changes at every handoff and is not pipeline identity.
+            logical_job_name: None,
+            commit_sha: required(&mut get, "CI_COMMIT_SHA")?,
+            ref_name,
+            ref_kind: if tag.is_some() {
+                RefKind::Tag
+            } else {
+                RefKind::Branch
+            },
+            source: get("CI_PIPELINE_SOURCE").filter(|value| !value.is_empty()),
+            actor: get("GITLAB_USER_LOGIN").filter(|value| !value.is_empty()),
+            pipeline_url,
+        };
+        context.validate()?;
+        Ok(context)
+    }
+
     pub fn ref_slug(&self) -> String {
         let mut slug = String::new();
         let mut separator = false;
@@ -210,7 +273,7 @@ fn validate_text(value: &str, max: usize) -> Result<(), CiContextError> {
 
 #[derive(Clone, Debug, Error, Eq, PartialEq)]
 pub enum CiContextError {
-    #[error("required GitFlic variable {0} is missing")]
+    #[error("required CI variable {0} is missing")]
     MissingVariable(&'static str),
     #[error("GitFlic tag does not match the commit ref")]
     InvalidRefKind,

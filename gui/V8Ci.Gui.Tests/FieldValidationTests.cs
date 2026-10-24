@@ -30,6 +30,7 @@ public sealed class FieldValidationTests
     [InlineData("version: 2\npipelines: {}\nprofiles: null\n", "/profiles")]
     [InlineData("version: 2\npipelines: {}\nprepare: {after: [{}]}\n", "/prepare/after/0/command")]
     [InlineData("version: 2\npipelines: {}\nnotify: {send: {telegram: {}}}\n", "/notify/send/telegram/token")]
+    [InlineData("version: 2\npipelines: {}\nrelease: {publish: {gitlab: {}}}\n", "/release/publish/gitlab/token")]
     public async Task MissingRequiredAndForbiddenNullFieldsAreDiagnosed(string yaml, string pointer)
     {
         var root = Path.Combine(Path.GetTempPath(), "v8-ci-required-fields-" + Guid.NewGuid()); Directory.CreateDirectory(root);
