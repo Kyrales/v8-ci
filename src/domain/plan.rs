@@ -734,13 +734,12 @@ fn validate_group_metadata(nodes: &[PlanNode]) -> Result<(), PlannerError> {
         {
             return Err(PlannerError::InvalidVaGroup);
         }
-        if let Some(name) = &group.database {
-            if name.trim().is_empty()
+        if let Some(name) = &group.database
+            && (name.trim().is_empty()
                 || name.contains(',')
-                || !databases.insert(name.to_lowercase())
-            {
-                return Err(PlannerError::InvalidVaGroup);
-            }
+                || !databases.insert(name.to_lowercase()))
+        {
+            return Err(PlannerError::InvalidVaGroup);
         }
     }
     if barriers[0].ordinal.get() != first + groups.len() as u32
@@ -894,10 +893,10 @@ fn validate_semantics(nodes: &[PlanNode], mode: PipelineExecutionMode) -> Result
         if let Some(barrier) = nodes
             .iter()
             .find(|candidate| matches!(candidate.payload, StepPayload::VaBarrier))
+            && mode == PipelineExecutionMode::Legacy
+            && node.ordinal > barrier.ordinal
         {
-            if mode == PipelineExecutionMode::Legacy && node.ordinal > barrier.ordinal {
-                expected_dependencies.push(Dependency::pipeline_terminal(vec![barrier.id.clone()]));
-            }
+            expected_dependencies.push(Dependency::pipeline_terminal(vec![barrier.id.clone()]));
         }
         if mode == PipelineExecutionMode::Graph {
             if matches!(node.payload, StepPayload::Exec(_)) {

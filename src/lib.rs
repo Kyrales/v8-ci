@@ -955,18 +955,27 @@ async fn execute_managed_prefix(
         composition::PipelineStepExecutor::new_continuation(
             config,
             &executor_context,
-            run_id,
+            run_id.clone(),
             store,
         )
     } else {
-        composition::PipelineStepExecutor::new(config, &executor_context, run_id)
+        composition::PipelineStepExecutor::new(config, &executor_context, run_id.clone())
     }
     .map_err(|error| AppError::Unavailable(error.to_string()))?;
     let progress = ProgressReporter::stderr(config.redactions.clone());
-    Scheduler::new_with_progress(store, cancellation, progress)
-        .run_serial_prefix(plan, prefix, &mut executor)
-        .await
-        .map_err(|error| AppError::Unavailable(error.to_string()))
+    let mut scheduler = Scheduler::new_with_progress(store, cancellation, progress);
+    let result = if plan.execution().mode == config::PipelineExecutionMode::Graph {
+        executor.enable_graph();
+        let checks = composition::GraphPipelineExecutor::new(config, &executor_context, run_id);
+        scheduler
+            .run_graph(plan, Some(prefix), &checks, &mut executor)
+            .await
+    } else {
+        scheduler
+            .run_serial_prefix(plan, prefix, &mut executor)
+            .await
+    };
+    result.map_err(|error| AppError::Unavailable(error.to_string()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2006,10 +2015,18 @@ async fn run_pipeline(
                     return Err(AppError::Unavailable(message));
                 }
             };
-        let summary = match Scheduler::new_with_progress(&mut store, cancellation, progress.clone())
-            .run_serial(&plan, &mut executor)
-            .await
-        {
+        let mut scheduler =
+            Scheduler::new_with_progress(&mut store, cancellation, progress.clone());
+        let result = if plan.execution().mode == config::PipelineExecutionMode::Graph {
+            executor.enable_graph();
+            let checks = composition::GraphPipelineExecutor::new(config, &context, run_id.clone());
+            scheduler
+                .run_graph(&plan, None, &checks, &mut executor)
+                .await
+        } else {
+            scheduler.run_serial(&plan, &mut executor).await
+        };
+        let summary = match result {
             Ok(summary) => summary,
             Err(error) => {
                 let message = error.to_string();

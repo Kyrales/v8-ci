@@ -48,6 +48,7 @@ impl EnvSource for EmptyEnv {
 }
 
 #[derive(Clone)]
+#[allow(clippy::large_enum_variant)] // Parsed once; retain the public V1/V2 constructor shapes.
 pub enum RawConfig {
     V1(RawConfigV1),
     V2(RawConfigV2),
