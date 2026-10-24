@@ -74,35 +74,90 @@ public sealed class InterfaceCoherenceTests
     }
 
     [Fact]
-    public void DockerSettingsDoNotOfferExecutionButtons()
+    public void DockerPageOffersBuildPullAndPushWithoutNavigatingAway()
     {
         Sta.Run(() =>
         {
             var view = new DockerView(); view.Measure(new Size(1000, 2000)); view.Arrange(new Rect(0, 0, 1000, 2000)); view.UpdateLayout();
-            Assert.DoesNotContain(All(view).OfType<DockerOperationView>(), _ => true);
+            Assert.Single(All(view).OfType<DockerOperationView>());
+            var buttons = All(view).OfType<Button>().Select(button => button.Content?.ToString()).ToArray();
+            Assert.Contains("Собрать / пересобрать", buttons);
+            Assert.Contains("Скачать из registry", buttons);
+            Assert.Contains("Отправить в registry", buttons);
+            Assert.DoesNotContain("Готовый образ", buttons);
+            Assert.DoesNotContain("Настроить сборку образа…", buttons);
+            Assert.Contains(All(view).OfType<Expander>(), item => Equals(item.Header, "Настройки сборки"));
+            Assert.Contains(All(view).OfType<Expander>(), item => Equals(item.Header, "Выбрать другой образ"));
         });
     }
 
-    [Fact]
-    public void LocalRunHidesPreparationButSelectedDockerOperationRemainsVisible()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OpeningDockerSectionsDoesNotChangeImageOrProject(bool hasRecipe)
     {
         Sta.Run(() =>
         {
-            var view = new RunView { DataContext = new { IsDocker = false, IsHistoryMode = false, IsActive = false } };
-            var window = new Window { Content = view, DataContext = new { IsDockerOperationSelected = false } };
-            view.Measure(new Size(1000, 2000)); view.Arrange(new Rect(0, 0, 1000, 2000)); view.UpdateLayout();
-            var preparation = (Expander)view.FindName("DockerPreparation");
-            Assert.Equal(Visibility.Collapsed, preparation.Visibility);
-            view.DataContext = new { IsDocker = false, IsHistoryMode = false, IsActive = true };
-            window.DataContext = new { IsDockerOperationSelected = true };
-            view.UpdateLayout();
-            Assert.Equal(Visibility.Visible, preparation.Visibility);
-            window.DataContext = new { IsDockerOperationSelected = true, IsRecoveredDockerSelected = true, RecoveredDockerMessage = "Операция запущена другим экземпляром приложения." };
-            view.UpdateLayout();
-            Assert.Equal(Visibility.Collapsed, All(preparation).OfType<DockerOperationView>().Single().Visibility);
+            var root = System.IO.Directory.CreateTempSubdirectory("v8-ci-docker-navigation-").FullName;
+            try
+            {
+                System.IO.File.WriteAllText(System.IO.Path.Combine(root, "v8ci.yaml"), "version: 2\nexecutor: {type: docker, image: '${CI_IMAGE}'}\n");
+                var documents = V8Ci.Gui.Configuration.DocumentSet.LoadAsync(V8Ci.Gui.Projects.ProjectCatalog.Resolve(root), CancellationToken.None).GetAwaiter().GetResult();
+                var environment = V8Ci.Gui.Security.EnvironmentWorkspace.LoadAsync(documents, System.IO.Path.Combine(root, "protected"), CancellationToken.None).GetAwaiter().GetResult();
+                var settings = V8Ci.Gui.Docker.ImageSettings.LoadAsync(documents, CancellationToken.None).GetAwaiter().GetResult();
+                environment.Set("CI_IMAGE", V8Ci.Gui.Security.EnvValueKind.Value, "registry.example/ci:one");
+                settings.Set("mode", "ready"); if (hasRecipe) settings.Set("buildMethod", "components");
+                settings.Set("registry", "registry.example"); settings.Set("repository", hasRecipe ? "ci" : "new"); settings.Set("tag", "one");
+                settings.Set("dockerContext", "desktop-linux");
+                using var registry = new V8Ci.Gui.Execution.OperationRegistry(System.IO.Path.Combine(root, "operations"));
+                using var model = new DockerViewModel(documents, environment, settings, registry);
+                var before = documents.Documents.ToDictionary(file => file.Path, file => file.DraftHash);
+                var view = new DockerView { DataContext = model };
+                foreach (var name in new[] { "BuildSettings", "ImageSelection" })
+                {
+                    var section = Assert.IsType<Expander>(view.FindName(name));
+                    section.IsExpanded = true;
+                    view.Measure(new Size(1000, 2000)); view.Arrange(new Rect(0, 0, 1000, 2000)); view.UpdateLayout();
+                    section.IsExpanded = false;
+                }
+                Assert.Equal("registry.example/ci:one", model.Reference);
+                Assert.Equal(hasRecipe, model.CanBuild);
+                Assert.Equal(hasRecipe, model.HasBuildRecipe);
+                Assert.All(documents.Documents, file => Assert.Equal(before[file.Path], file.DraftHash));
+                if (!hasRecipe)
+                {
+                    Assert.IsType<Button>(view.FindName("ConfirmBuildParameters")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    Assert.True(model.HasBuildRecipe); Assert.True(model.CanBuild);
+                    Assert.Equal("registry.example/new:one", model.Reference);
+                    Assert.Equal("registry.example/ci:one", model.CurrentReference);
+                    Assert.Contains(model.CurrentReference, model.PendingImageMessage);
+                }
+            }
+            finally { System.IO.Directory.Delete(root, true); }
         });
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RunOnlyShowsImageAndNavigationWithoutDockerControls(bool isDocker)
+    {
+        Sta.Run(() =>
+        {
+            var view = new RunView { DataContext = new { IsDocker = isDocker, IsHistoryMode = false, IsActive = false } };
+            var window = new Window { Content = view, DataContext = new { DockerSettings = new { RunTargetSummary = "Образ запуска CI: server · registry.example/runtime:one" } } };
+            try
+            {
+                window.Show(); window.UpdateLayout();
+                Assert.Empty(All(view).OfType<DockerOperationView>());
+                Assert.DoesNotContain(All(view).OfType<TextBox>(), field => System.Windows.Automation.AutomationProperties.GetName(field) == "Docker context для запуска");
+                var button = Assert.Single(All(view).OfType<Button>(), item => Equals(item.Content, "Открыть настройки Docker"));
+                Assert.Equal(isDocker, button.IsVisible);
+                if (isDocker) Assert.Contains(All(view).OfType<TextBlock>(), item => item.Text.Contains("registry.example/runtime:one"));
+            }
+            finally { window.Close(); }
+        });
+    }
     private sealed class HistoryLayoutModel
     {
         public string[] Sections { get; } = ["Запуск", "Проект", "Базы и профили", "Конвейер", "Тесты", "Docker", "Интеграции", "История"];

@@ -398,7 +398,8 @@ public sealed class DockerAdapterTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task ContextPropagatesToEveryNestedDockerCallAndEarlyTagIsNotSuccess(bool missingIid)
+    [InlineData(false, true)]
+    public async Task ContextPropagatesToEveryNestedDockerCallAndEarlyTagIsNotSuccess(bool missingIid, bool failedBuild = false)
     {
         var root = Directory.CreateTempSubdirectory("v8-ci-controlled-script-").FullName;
         try
@@ -408,7 +409,7 @@ public sealed class DockerAdapterTests
             var state = Path.Combine(root, "docker.json"); var calls = Path.Combine(root, "calls.jsonl");
             var id = "sha256:" + new string('a', 64); const string reference = "registry.example/project-ci:next";
             await File.WriteAllTextAsync(state, JsonSerializer.Serialize(new { context = "desktop-linux", endpoint = "npipe:////./pipe/dockerDesktopLinuxEngine", imageId = id,
-                buildMissingIid = missingIid, images = new[] { new { reference, id, size = 123L } } }));
+                buildMissingIid = missingIid, buildExit = failedBuild ? 1 : 0, buildError = failedBuild ? "ERROR: failed to solve: process exited with code 1" : null, images = new[] { new { reference, id, size = 123L } } }));
             var docker = Path.Combine(AppContext.BaseDirectory, "TestProcess", "V8Ci.Gui.TestProcess.exe");
             var project = ProjectCatalog.Resolve(root);
             using var launch = await new ScriptAdapter().PrepareControlledLaunchAsync(project, CancellationToken.None);
@@ -418,7 +419,7 @@ public sealed class DockerAdapterTests
             using var operation = new DockerOperation(docker, registry, new Dictionary<string, string> { ["V8CI_TEST_DOCKER_STATE"] = state, ["V8CI_TEST_DOCKER_CALLS"] = calls });
             var output = new List<string>(); operation.Output += line => output.Add(line.Text);
             var result = await operation.BuildAsync(owner, "desktop-linux", new(reference, context, file, Adapter: launch.Launch), CancellationToken.None);
-            Assert.True(result.Succeeded == !missingIid, JsonSerializer.Serialize(result) + "\n" + string.Join('\n', output) + "\n" + await File.ReadAllTextAsync(calls)); Assert.Equal(!missingIid ? id : null, result.Image?.Id);
+            Assert.True(result.Succeeded == (!missingIid && !failedBuild), JsonSerializer.Serialize(result) + "\n" + string.Join('\n', output) + "\n" + await File.ReadAllTextAsync(calls)); Assert.Equal(!missingIid && !failedBuild ? id : null, result.Image?.Id);
             var observed = (await File.ReadAllLinesAsync(calls)).Select(line => JsonDocument.Parse(line)).ToArray();
             try
             {
@@ -432,7 +433,7 @@ public sealed class DockerAdapterTests
                 Assert.DoesNotContain(observed, line => line.RootElement.GetProperty("args").EnumerateArray().Any(arg => arg.GetString() is "push" or "prune"));
             }
             finally { foreach (var item in observed) item.Dispose(); }
-            Assert.Equal(missingIid ? OperationState.Unknown : OperationState.Succeeded, Assert.Single(registry.Records).State);
+            Assert.Equal(missingIid || failedBuild ? OperationState.Unknown : OperationState.Succeeded, Assert.Single(registry.Records).State);
         }
         finally { Directory.Delete(root, true); }
     }

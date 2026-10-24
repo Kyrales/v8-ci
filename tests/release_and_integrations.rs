@@ -21,6 +21,7 @@ use v8_ci::integrations::allure::{AllurePublisher, collect_result_files};
 use v8_ci::integrations::gitflic::{
     GitFlicPublisher, automatic_snapshot_tag, validate_release_artifact,
 };
+use v8_ci::integrations::gitlab::GitLabPublisher;
 use v8_ci::integrations::telegram::TelegramNotifier;
 use v8_ci::integrations::telegram::{bounded_diagnostics_archive, build_diagnostics_archive};
 use v8_ci::integrations::telegram::{
@@ -147,6 +148,195 @@ fn direct_release_request(kind: RefKind, ref_name: &str, title: &str) -> Release
         context,
         title: title.into(),
     }
+}
+
+#[tokio::test]
+async fn gitlab_release_dry_run_contains_immutable_pair_evidence() {
+    let mut request = direct_release_request(RefKind::Branch, "develop", "develop");
+    request.context.provider = CiProvider::Gitlab;
+    request.context.project =
+        ProjectIdentity::new("https://gitlab.kpkrs.ru", "otus", "v8_ci_gitlab").unwrap();
+    let publisher = GitLabPublisher::for_local_test(
+        Url::parse("http://127.0.0.1:9/api/v4/").unwrap(),
+        "otus/v8_ci_gitlab".into(),
+        "api-token".into(),
+        "registry-token".into(),
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    let result = publisher
+        .publish(
+            request,
+            PublishMode::DryRun,
+            CancellationToken::new(),
+            Instant::now() + Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+    let ReleasePublication::DryRun { evidence } = result else {
+        panic!("expected dry-run evidence");
+    };
+    let text = String::from_utf8(evidence.bytes).unwrap();
+    assert!(text.contains("gitlab"));
+    assert!(text.contains("sha256"));
+    assert!(text.contains("snapshot-0123456789ab"));
+}
+
+#[tokio::test]
+async fn gitlab_release_live_uses_job_token_and_cleans_snapshot_resources() {
+    gitlab_release_live_contract(false).await;
+    gitlab_release_live_contract(true).await;
+}
+
+async fn gitlab_release_live_contract(reconcile: bool) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint =
+        Url::parse(&format!("http://{}/api/v4", listener.local_addr().unwrap())).unwrap();
+    let server = std::thread::spawn(move || {
+        let mut replies = vec![
+            ("PUT ", "201 Created", "{}"),
+            ("PUT ", "201 Created", "{}"),
+            (
+                "POST /api/v4/projects/otus%2Fv8_ci_gitlab/repository/tags ",
+                "400 Bad Request",
+                "{}",
+            ),
+            (
+                "GET /api/v4/projects/otus%2Fv8_ci_gitlab/repository/tags/snapshot-0123456789ab ",
+                "200 OK",
+                r#"{"commit":{"id":"0123456789abcdef"}}"#,
+            ),
+            (
+                "POST /api/v4/projects/otus%2Fv8_ci_gitlab/releases ",
+                if reconcile {
+                    "409 Conflict"
+                } else {
+                    "201 Created"
+                },
+                "{}",
+            ),
+            (
+                "POST ",
+                if reconcile {
+                    "400 Bad Request"
+                } else {
+                    "201 Created"
+                },
+                "{}",
+            ),
+            (
+                "POST ",
+                if reconcile {
+                    "409 Conflict"
+                } else {
+                    "201 Created"
+                },
+                "{}",
+            ),
+            (
+                "GET /api/v4/projects/otus%2Fv8_ci_gitlab/releases?per_page=100&page=1 ",
+                "200 OK",
+                r#"[{"tag_name":"snapshot-old","created_at":"2026-01-01"}]"#,
+            ),
+            (
+                "DELETE /api/v4/projects/otus%2Fv8_ci_gitlab/releases/snapshot-old ",
+                if reconcile {
+                    "404 Not Found"
+                } else {
+                    "204 No Content"
+                },
+                "",
+            ),
+            (
+                "DELETE /api/v4/projects/otus%2Fv8_ci_gitlab/repository/tags/snapshot-old ",
+                "204 No Content",
+                "",
+            ),
+            (
+                "GET /api/v4/projects/otus%2Fv8_ci_gitlab/packages?",
+                "200 OK",
+                r#"[{"id":42,"name":"v8_ci_gitlab","version":"snapshot-old"},{"id":43,"name":"other","version":"snapshot-old"}]"#,
+            ),
+            (
+                "DELETE /api/v4/projects/otus%2Fv8_ci_gitlab/packages/42 ",
+                "204 No Content",
+                "",
+            ),
+        ];
+        if reconcile {
+            replies.insert(
+                5,
+                (
+                    "GET /api/v4/projects/otus%2Fv8_ci_gitlab/releases/snapshot-0123456789ab ",
+                    "200 OK",
+                    r#"{"tag_name":"snapshot-0123456789ab"}"#,
+                ),
+            );
+            replies.insert(7, ("GET /api/v4/projects/otus%2Fv8_ci_gitlab/releases/snapshot-0123456789ab/assets/links?", "200 OK", "[]"));
+            replies.insert(9, ("GET /api/v4/projects/otus%2Fv8_ci_gitlab/releases/snapshot-0123456789ab/assets/links?", "200 OK", "[]"));
+        }
+        let mut last_link = serde_json::Value::Null;
+        for (prefix, status, body) in replies {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let bytes = read_http_request(&mut stream);
+            let request = String::from_utf8_lossy(&bytes);
+            assert!(request.starts_with(prefix), "{request}");
+            if request.starts_with("POST ")
+                && request.lines().next().unwrap().contains("/assets/links")
+            {
+                last_link =
+                    serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+            }
+            let body = if prefix.contains("/assets/links?") {
+                serde_json::to_string(&vec![last_link.clone()]).unwrap()
+            } else {
+                body.to_owned()
+            };
+            let headers = request.split("\r\n\r\n").next().unwrap().to_lowercase();
+            if prefix == "PUT " {
+                assert!(headers.contains("job-token: job-secret"));
+                assert!(!headers.contains("private-token:"));
+            } else {
+                assert!(headers.contains("private-token: api-secret"));
+            }
+            write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+    });
+    let mut request = direct_release_request(RefKind::Branch, "develop", "develop");
+    request.files[0].bytes = vec![0x42; 9 * 1024 * 1024];
+    request.context.provider = CiProvider::Gitlab;
+    request.context.project =
+        ProjectIdentity::new("https://gitlab.kpkrs.ru", "otus", "v8_ci_gitlab").unwrap();
+    let publisher = GitLabPublisher::for_local_test(
+        endpoint,
+        "otus/v8_ci_gitlab".into(),
+        "api-secret".into(),
+        "job-secret".into(),
+        Duration::from_secs(1),
+    )
+    .unwrap()
+    .with_snapshot_retention(1);
+    let outcome = publisher
+        .publish(
+            request,
+            PublishMode::Live,
+            CancellationToken::new(),
+            Instant::now() + Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+    server.join().unwrap();
+    let ReleasePublication::Published { retention, .. } = outcome else {
+        panic!("expected publication");
+    };
+    assert_eq!(
+        retention.deleted_release_objects,
+        if reconcile { 0 } else { 1 }
+    );
+    assert_eq!(retention.deleted_git_tags, vec!["snapshot-old"]);
 }
 
 fn generic_description(title: &str, version: &str, cf_name: &str) -> String {
@@ -393,13 +583,13 @@ fn grouped_va_notification_has_aggregate_and_group_details() {
         NotificationStep {
             id: "v8.test.va.barrier".into(),
             state: StepState::Succeeded,
-            duration_ms: 0,
+            duration_ms: 20 * 60 * 1000,
             statistics: None,
             va_group: None,
         },
     ];
     let rendered = render_notification(&state);
-    assert!(rendered.contains("Vanessa Automation — ошибки: 207 из 208, ошибок 1, 23 мин 15 сек"));
+    assert!(rendered.contains("Vanessa Automation — ошибки: 207 из 208, ошибок 1, 12 мин 15 сек"));
     assert!(
         rendered.contains(
             "\t- Группа 1 теги: SmokeTest — успешно: 100 из 100, ошибок 0, 11 мин 0 сек\n"
@@ -408,13 +598,23 @@ fn grouped_va_notification_has_aggregate_and_group_details() {
     assert!(rendered.contains(
         "\t- Группа 2 исключая теги: SmokeTest, Тег1 — ошибки: 107 из 108, ошибок 1, 12 мин 15 сек"
     ));
-    assert!(rendered.contains("\t- Сборка результатов VA — успешно, 0 сек"));
+    assert!(rendered.contains("\t- Сборка результатов VA — успешно, 20 мин"));
     state.steps[1].state = StepState::InfraFailed;
     let rendered = render_notification(&state);
-    assert!(rendered.contains("Vanessa Automation — инфраструктурная ошибка, 23 мин 15 сек"));
+    assert!(rendered.contains("Vanessa Automation — инфраструктурная ошибка, 12 мин 15 сек"));
     assert!(rendered.contains(
         "Группа 2 исключая теги: SmokeTest, Тег1 — инфраструктурная ошибка, 12 мин 15 сек"
     ));
+    state.steps[0].duration_ms = 13 * 60 * 1000;
+    assert!(
+        render_notification(&state)
+            .contains("Vanessa Automation — инфраструктурная ошибка, 13 мин 0 сек")
+    );
+    state.steps.remove(0);
+    assert!(
+        render_notification(&state)
+            .contains("Vanessa Automation — инфраструктурная ошибка, 12 мин 15 сек")
+    );
 }
 
 #[test]

@@ -171,6 +171,7 @@ pub(crate) struct NormalizedRawConfig {
     pub pipelines: BTreeMap<String, Vec<RawStepSpec>>,
     pub allure: Option<RawAllureConfig>,
     pub gitflic: Option<RawGitFlicConfig>,
+    pub gitlab: Option<RawGitLabConfig>,
     pub telegram: Option<RawTelegramConfig>,
     pub notification: RawNotificationSettings,
     pub cleanup: RawCleanupConfig,
@@ -213,6 +214,7 @@ impl RawConfig {
                 pipelines: config.pipelines,
                 allure: config.allure,
                 gitflic: config.gitflic,
+                gitlab: None,
                 telegram: config.telegram,
                 notification: RawNotificationSettings::default(),
                 cleanup: RawCleanupConfig::default(),
@@ -231,6 +233,7 @@ impl RawConfig {
                 pipelines: config.pipelines,
                 allure: config.report.publish.allure,
                 gitflic: config.release.publish.gitflic,
+                gitlab: config.release.publish.gitlab,
                 telegram: config.notify.send.telegram,
                 notification: RawNotificationSettings {
                     title: config.notify.send.title,
@@ -662,7 +665,11 @@ pub struct RawReleaseConfig {
 pub struct RawReleasePublishConfig {
     #[serde(default)]
     pub gitflic: Option<RawGitFlicConfig>,
+    #[serde(default)]
+    pub gitlab: Option<RawGitLabConfig>,
 }
+
+pub type RawGitLabConfig = RawGitFlicConfig;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1025,6 +1032,7 @@ pub struct ResolvedConfig {
     pub pipelines: BTreeMap<String, PipelineConfig>,
     pub allure: Option<AllureConfig>,
     pub gitflic: Option<GitFlicConfig>,
+    pub gitlab: Option<GitLabConfig>,
     pub telegram: Option<TelegramConfig>,
     pub providers: ResolvedProviders,
     pub notification: NotificationSettings,
@@ -1043,6 +1051,7 @@ pub struct ResolvedProviders {
 #[derive(Clone, Debug, Default)]
 pub struct ReleasePublishProviders {
     pub gitflic: Option<GitFlicConfig>,
+    pub gitlab: Option<GitLabConfig>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1316,6 +1325,8 @@ pub struct GitFlicConfig {
     pub publish_mode: PublishMode,
     pub snapshot_retention: usize,
 }
+
+pub type GitLabConfig = GitFlicConfig;
 
 #[derive(Clone, Debug)]
 pub struct TelegramConfig {

@@ -1,4 +1,5 @@
 using System.IO;
+using V8Ci.Gui.Docker;
 using V8Ci.Gui.Configuration;
 using V8Ci.Gui.Execution;
 using V8Ci.Gui.Projects;
@@ -1011,7 +1012,7 @@ public sealed class RunViewModelTests
                         await shell.DockerSettings.LoadExistingRecipeAsync(CancellationToken.None);
                     }
                     Assert.Null(shell.DockerSettings.Error);
-                    if (mode != "script") Assert.Contains(mode == "generated" ? "FROM ubuntu:22.04" : "FROM fixture", shell.DockerSettings.DockerfilePreview);
+                    if (mode != "script") Assert.Contains(mode == "generated" ? "FROM " + DockerBuildSettings.DefaultBaseImage : "FROM fixture", shell.DockerSettings.DockerfilePreview);
                     Assert.Contains("registry.gitflic.ru/project/rt-vt/onec-images/otus-jenkinsexample-edt-ci", shell.DockerSettings.BuildReference);
                 }
                 Assert.True(shell.Documents!.IsDirty);
@@ -1024,7 +1025,11 @@ public sealed class RunViewModelTests
                     {
                         shell.SelectedSection = 5; window.Show(); window.Dispatcher.Invoke(() => { }, DispatcherPriority.ContextIdle); window.UpdateLayout();
                         var view = Assert.Single(Descendants(window).OfType<DockerView>());
-                        Assert.Equal(custom, Assert.Single(Descendants(view).OfType<DockerBuildView>()).IsVisible);
+                        var buildSection = Assert.IsType<Expander>(view.FindName("BuildSettings"));
+                        var imageSection = Assert.IsType<Expander>(view.FindName("ImageSelection"));
+                        Assert.False(buildSection.IsExpanded); Assert.False(imageSection.IsExpanded);
+                        buildSection.IsExpanded = true; imageSection.IsExpanded = true; Assert.IsType<Expander>(view.FindName("AdditionalSettings")).IsExpanded = true; Assert.IsType<Expander>(view.FindName("DockerConnection")).IsExpanded = true; window.UpdateLayout();
+                        Assert.True(Assert.Single(Descendants(view).OfType<DockerBuildView>()).IsVisible);
                         Assert.True(view.IsVisible); Assert.Same(shell.DockerSettings, view.DataContext);
                         Assert.Equal("another-context", Assert.Single(Descendants(view).OfType<ComboBox>(), combo => System.Windows.Automation.AutomationProperties.GetName(combo) == "Docker context образа").SelectedItem);
                         Assert.Contains(Descendants(view).OfType<Button>(), button => Equals(button.Content, "Обновить список"));
@@ -1043,13 +1048,66 @@ public sealed class RunViewModelTests
                             }
                         }
                         shell.SelectedSection = 0; window.Dispatcher.Invoke(() => { }, DispatcherPriority.ContextIdle); window.UpdateLayout();
-                        var preparationExpander = Assert.Single(Descendants(window).OfType<Expander>(), expander => Equals(expander.Header, "Подготовка образа Docker"));
-                        Assert.True(preparationExpander.IsVisible); preparationExpander.IsExpanded = true; window.UpdateLayout();
-                        var preparation = Descendants(window).OfType<DockerOperationView>().Where(control => control.IsVisible).ToArray();
-                        Assert.Single(preparation);
-                        Assert.All(preparation, control => Assert.Same(shell.DockerSettings, control.DataContext));
+                        var runView = Assert.Single(Descendants(window).OfType<RunView>());
+                        Assert.Empty(Descendants(runView).OfType<DockerOperationView>());
+                        Assert.DoesNotContain(Descendants(runView).OfType<TextBox>(), field => System.Windows.Automation.AutomationProperties.GetName(field) == "Docker context для запуска");
+                        var openDocker = Assert.Single(Descendants(runView).OfType<Button>(), button => Equals(button.Content, "Открыть настройки Docker"));
+                        Assert.True(openDocker.IsVisible);
+                        openDocker.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); window.UpdateLayout();
+                        Assert.Equal(5, shell.SelectedSection);
+                        Assert.Equal("another-context", shell.DockerSettings.Context);
+                        Assert.Equal("another-context", shell.Run.DockerContext);
                     }
-                    finally { window.Close(); }
+                    finally { foreach (var file in shell.Documents!.Documents) file.Draft = file.OriginalText; window.Close(); }
+                });
+            }
+            finally { shell.DisposeOperations(); }
+        });
+    }
+    [Fact]
+    public async Task RunDockerLinkOpensSelectedRunProfileAndPreservesConnection()
+    {
+        await WithRun(async (_, documents, root) =>
+        {
+            var yaml = await File.ReadAllTextAsync(documents.ConfigurationPath);
+            yaml = yaml.Replace("executor: {type: local}", "executor: {type: docker, image: 'registry.example/runtime:one'}");
+            yaml = yaml.Replace("profiles:\n", "profiles:\n  server:\n    executor: {type: docker, image: 'registry.example/other:two'}\n");
+            await File.WriteAllTextAsync(documents.ConfigurationPath, yaml);
+            var shell = new ShellViewModel(environmentRoot: Path.Combine(root, "environment"), operations: new OperationRegistry(Path.Combine(root, "operations")));
+            try
+            {
+                Assert.True(await shell.SelectProjectAsync(documents.Project, CancellationToken.None));
+                shell.DockerSettings!.Context = "desktop-linux";
+                shell.DockerSettings.SelectedProfile = shell.DockerSettings.Profiles.Single(profile => profile.Name == "server");
+                Sta.Run(() =>
+                {
+                    var window = new MainWindow(shell, new ProjectCatalog(Path.Combine(root, "projects.json")));
+                    try
+                    {
+                        window.Show(); window.Dispatcher.Invoke(() => { }, DispatcherPriority.ContextIdle); window.UpdateLayout();
+                        var runView = Descendants(window).OfType<RunView>().Single();
+                        Assert.Contains(Descendants(runView).OfType<TextBlock>(), block => block.Text.Contains("registry.example/runtime:one"));
+                        var button = Descendants(runView).OfType<Button>().Single(item => Equals(item.Content, "Открыть настройки Docker"));
+                        if (Environment.GetEnvironmentVariable("V8_CI_GUI_RENDER_DIR") is { } output)
+                        {
+                            Directory.CreateDirectory(output);
+                            foreach (var size in new[] { new Size(1024, 720), new Size(1366, 900) })
+                            {
+                                window.Width = size.Width; window.Height = size.Height;
+                                var content = (FrameworkElement)window.Content;
+                                content.Measure(size); content.Arrange(new Rect(new Point(), size)); content.UpdateLayout();
+                                var bitmap = new RenderTargetBitmap((int)size.Width, (int)size.Height, 96, 96, PixelFormats.Pbgra32); bitmap.Render(content);
+                                var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(bitmap));
+                                using var stream = File.Create(Path.Combine(output, $"run-clean-{size.Width}.png")); encoder.Save(stream);
+                            }
+                        }
+                        button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); window.UpdateLayout();
+                        Assert.Equal(5, shell.SelectedSection);
+                        Assert.Equal("local", shell.DockerSettings.SelectedProfile?.Name);
+                        Assert.Equal("registry.example/runtime:one", shell.DockerSettings.Reference);
+                        Assert.Equal("desktop-linux", shell.Run!.DockerContext);
+                    }
+                    finally { foreach (var file in shell.Documents!.Documents) file.Draft = file.OriginalText; window.Close(); }
                 });
             }
             finally { shell.DisposeOperations(); }

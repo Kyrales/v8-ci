@@ -15,6 +15,7 @@ use crate::infobase::server::{
 use crate::infobase::{InfobaseProvider, PreparedInfobase, StagedInfobase};
 use crate::integrations::allure::AllurePublisher;
 use crate::integrations::gitflic::GitFlicPublisher;
+use crate::integrations::gitlab::GitLabPublisher;
 use crate::integrations::telegram::TelegramNotifier;
 use crate::integrations::{
     NotificationOutcome, NotificationState, NotificationStep, ReleasePublication, ReportPublication,
@@ -857,7 +858,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         store: &mut RunStore,
         cancellation: CancellationToken,
     ) -> StepExecutionOutcome {
-        let Some(config) = &self.config.gitflic else {
+        let Some(config) = self.config.gitflic.as_ref().or(self.config.gitlab.as_ref()) else {
             return persist_disabled_publication(
                 store,
                 "release.publish",
@@ -889,23 +890,39 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             }
             Err(error) => return infra(&self.config.redactions, "release.context", error),
         };
-        let publisher = match GitFlicPublisher::new(
-            config.api_url.clone(),
-            config.project.clone(),
-            config.token.expose_secret().to_owned(),
-            config.connect_timeout,
-        ) {
-            Ok(publisher) => publisher
-                .with_registry_token(config.registry_token.expose_secret().to_owned())
-                .with_snapshot_retention(config.snapshot_retention)
-                .with_log(
-                    self.operation_log
-                        .lock()
-                        .expect("stage log lock")
-                        .clone()
-                        .expect("active stage log"),
+        let publisher: Box<dyn crate::integrations::ReleasePublisher> = match context.provider {
+            crate::ci_context::CiProvider::Gitflic => match GitFlicPublisher::new(
+                config.api_url.clone(),
+                config.project.clone(),
+                config.token.expose_secret().to_owned(),
+                config.connect_timeout,
+            ) {
+                Ok(publisher) => Box::new(
+                    publisher
+                        .with_registry_token(config.registry_token.expose_secret().to_owned())
+                        .with_snapshot_retention(config.snapshot_retention)
+                        .with_log(
+                            self.operation_log
+                                .lock()
+                                .expect("stage log lock")
+                                .clone()
+                                .expect("active stage log"),
+                        ),
                 ),
-            Err(error) => return infra(&self.config.redactions, "release.configure", error),
+                Err(error) => return infra(&self.config.redactions, "release.configure", error),
+            },
+            crate::ci_context::CiProvider::Gitlab => match GitLabPublisher::new(
+                config.api_url.clone(),
+                config.project.clone(),
+                config.token.expose_secret().to_owned(),
+                config.registry_token.expose_secret().to_owned(),
+                config.connect_timeout,
+            ) {
+                Ok(publisher) => {
+                    Box::new(publisher.with_snapshot_retention(config.snapshot_retention))
+                }
+                Err(error) => return infra(&self.config.redactions, "release.configure", error),
+            },
         };
         let mut files = Vec::with_capacity(2);
         for metadata in [&artifact.metadata, &artifact.checksum] {
@@ -953,7 +970,11 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                 )
             );
             if let Err(error) = store.begin_external_publication(ExternalPublicationIntent {
-                provider: "gitflic".into(),
+                provider: match context.provider {
+                    crate::ci_context::CiProvider::Gitflic => "gitflic",
+                    crate::ci_context::CiProvider::Gitlab => "gitlab",
+                }
+                .into(),
                 operation_id,
                 request_sha256,
             }) {
@@ -962,9 +983,9 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         }
         let operation_started = std::time::Instant::now();
         if let Some(log) = self.active_stage_log() {
-            let _ = log.message("ОПЕРАЦИЯ", "Публикация GitFlic начата").await;
+            let _ = log.message("ОПЕРАЦИЯ", "Публикация релиза начата").await;
         }
-        let execution = PublishStep::Release(Box::new(publisher))
+        let execution = PublishStep::Release(publisher)
             .execute(
                 PublishInput::Release {
                     request: Box::new(request),
@@ -980,7 +1001,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                 .message(
                     "ОПЕРАЦИЯ",
                     format!(
-                        "Публикация GitFlic завершена; длительность={:.3} сек",
+                        "Публикация релиза завершена; длительность={:.3} сек",
                         operation_started.elapsed().as_secs_f64()
                     ),
                 )

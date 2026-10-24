@@ -66,6 +66,8 @@ internal static class ComponentDockerFixture
         }
         if (args[2] == "build")
         {
+            if (scenario == "build-failure")
+            { Console.Error.WriteLine("ERROR: failed to build: failed to solve: rust:1.98: failed to fetch oauth token: auth.docker.io"); return 1; }
             if (state["buildWait"] is { } marker)
             { await File.WriteAllTextAsync(marker.GetValue<string>(), "started"); await Task.Delay(Timeout.Infinite); }
             var reference = args[Array.IndexOf(args, "--tag") + 1];

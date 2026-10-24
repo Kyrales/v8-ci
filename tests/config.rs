@@ -148,6 +148,76 @@ fn repository_example_is_valid_schema_v2() {
 }
 
 #[test]
+fn gitlab_context_maps_pipeline_url_and_optional_actor() {
+    let mut values = BTreeMap::from([
+        ("CI_SERVER_URL", "https://gitlab.kpkrs.ru"),
+        ("CI_PROJECT_NAMESPACE", "otus"),
+        ("CI_PROJECT_NAME", "v8_ci_gitlab"),
+        (
+            "CI_PROJECT_URL",
+            "https://gitlab.kpkrs.ru/otus/v8_ci_gitlab",
+        ),
+        ("CI_PIPELINE_ID", "42"),
+        ("CI_PIPELINE_IID", "7"),
+        ("CI_JOB_NAME", "v8_ci"),
+        ("CI_COMMIT_SHA", "0123456789abcdef"),
+        ("CI_COMMIT_REF_NAME", "develop"),
+        ("CI_PIPELINE_SOURCE", "push"),
+        (
+            "CI_PIPELINE_URL",
+            "https://gitlab.kpkrs.ru/otus/v8_ci_gitlab/-/pipelines/42",
+        ),
+    ]);
+    let context = CiContext::from_gitlab(|name| values.get(name).map(|value| (*value).to_owned()))
+        .expect("GitLab context");
+    values.insert("CI_JOB_NAME", "report_publish");
+    let continuation =
+        CiContext::from_gitlab(|name| values.get(name).map(|value| (*value).to_owned()))
+            .expect("continuation context");
+    assert_eq!(
+        context, continuation,
+        "job changes must preserve pipeline identity"
+    );
+    assert_eq!(context.provider, CiProvider::Gitlab);
+    assert_eq!(
+        context.project.as_str(),
+        "https://gitlab.kpkrs.ru/otus/v8_ci_gitlab"
+    );
+    assert_eq!(
+        context.pipeline_url.unwrap().as_str(),
+        "https://gitlab.kpkrs.ru/otus/v8_ci_gitlab/-/pipelines/42"
+    );
+    assert_eq!(context.actor, None);
+}
+
+#[test]
+fn gitlab_context_rejects_mismatched_tag_and_foreign_project_url() {
+    let mut values = BTreeMap::from([
+        ("CI_SERVER_URL", "https://gitlab.kpkrs.ru"),
+        ("CI_PROJECT_NAMESPACE", "otus"),
+        ("CI_PROJECT_NAME", "v8_ci_gitlab"),
+        (
+            "CI_PROJECT_URL",
+            "https://gitlab.kpkrs.ru/otus/v8_ci_gitlab",
+        ),
+        ("CI_PIPELINE_ID", "42"),
+        ("CI_COMMIT_SHA", "0123456789abcdef"),
+        ("CI_COMMIT_REF_NAME", "release"),
+    ]);
+    values.insert("CI_COMMIT_TAG", "other");
+    assert!(matches!(
+        CiContext::from_gitlab(|name| values.get(name).map(|value| (*value).to_owned())),
+        Err(v8_ci::ci_context::CiContextError::InvalidRefKind)
+    ));
+    values.insert("CI_COMMIT_TAG", "release");
+    values.insert("CI_PROJECT_URL", "https://gitlab.kpkrs.ru/other/project");
+    assert!(matches!(
+        CiContext::from_gitlab(|name| values.get(name).map(|value| (*value).to_owned())),
+        Err(v8_ci::ci_context::CiContextError::InvalidProjectIdentity)
+    ));
+}
+
+#[test]
 fn selected_pipeline_does_not_resolve_unused_telegram_secrets() {
     let env = TestEnv::new(&[("TELEGRAM_TOKEN", "telegram-secret")]);
     let temp = tempfile::tempdir().expect("config directory");
@@ -1844,4 +1914,27 @@ async fn runtime_probes_each_va_database_in_csv_order() {
             ProbeCall::ServerRef("va_third".to_owned()),
         ]
     );
+}
+
+#[test]
+fn combined_release_providers_are_rejected_before_reading_credentials() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("v8ci.yaml");
+    fs::write(&path, "version: 2\ninfobase: { type: file }\nrelease:\n  publish:\n    gitflic: { api_url: https://gitflic.example/api, project: group/project, token: '${GITFLIC_TOKEN}', connect_timeout: 5s, request_timeout: 30s }\n    gitlab: { api_url: https://gitlab.example/api/v4, project: group/project, token: '${GITLAB_TOKEN}', connect_timeout: 5s, request_timeout: 30s }\npipelines:\n  release: [v8.prepare, v8.make.cf, release.publish, v8.cleanup]\n").unwrap();
+    let env = TestEnv::default();
+    let raw = load_config(&path, &env).unwrap();
+    let error = resolve_config(
+        raw,
+        Selection {
+            profile: None,
+            pipeline: Some("release".into()),
+        },
+        &HostPolicy::deny_all(),
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("only one release provider"),
+        "{error}"
+    );
+    assert!(env.reads().is_empty());
 }

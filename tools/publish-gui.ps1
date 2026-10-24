@@ -1,9 +1,12 @@
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$OutputDirectory)
+param([Parameter(Mandatory)][string]$OutputDirectory, [string]$CiImageRuntimePath)
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+if (-not $CiImageRuntimePath) { $CiImageRuntimePath = Join-Path $repo 'build/release/linux/musl/v8-ci' }
+$CiImageRuntimePath = [IO.Path]::GetFullPath($CiImageRuntimePath)
+if (-not (Test-Path -LiteralPath $CiImageRuntimePath -PathType Leaf)) { throw 'Build Linux musl v8-ci first with build-release.ps1.' }
 $output = [IO.Path]::GetFullPath($OutputDirectory)
 if (Test-Path -LiteralPath $output) {
     if (-not (Test-Path -LiteralPath $output -PathType Container)) { throw 'OutputDirectory must be a directory.' }
@@ -21,7 +24,7 @@ $stage = Join-Path $tempRoot ('v8-ci-gui-publish-' + [guid]::NewGuid().ToString(
 Push-Location $repo
 try {
     Invoke-Checked 'dotnet' @('restore', 'gui/V8Ci.Gui/V8Ci.Gui.csproj', '--locked-mode')
-    Invoke-Checked 'dotnet' @('publish', 'gui/V8Ci.Gui/V8Ci.Gui.csproj', '-c', 'Release', '--no-restore', '-o', $stage, '-p:DebugType=None', '-p:DebugSymbols=false')
+    Invoke-Checked 'dotnet' @('publish', 'gui/V8Ci.Gui/V8Ci.Gui.csproj', '-c', 'Release', '--no-restore', '-o', $stage, '-p:DebugType=None', '-p:DebugSymbols=false', "-p:CiImageRuntimePath=$CiImageRuntimePath")
     Invoke-Checked 'cargo' @('+1.98.0', 'build', '--locked', '--release', '--target', 'x86_64-pc-windows-msvc')
     $gui = Join-Path $stage 'v8-ci_gui.exe'
     $cli = Join-Path $repo 'target/x86_64-pc-windows-msvc/release/v8-ci.exe'

@@ -84,14 +84,14 @@ public sealed class SeedPreparation(OperationRegistry registry, Action<CliOutput
         var id = reservationId ?? Guid.NewGuid();
         var snapshot = new OperationSnapshot(id, owner.Project, OperationKind.SeedPreparation, designer, args, root,
             DockerRuntime.CreateHostEnvironment(owner.Environment), [source], secrets, hashes, cancelProcessTree: true);
-        CliInvocation? child = null; int? exit = null; var finished = false; var succeeded = false;
+        CliInvocation? child = null; int? exit = null; var finished = false; var succeeded = false; var componentAttached = false;
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct); deadline.CancelAfter(timeout ?? TimeSpan.FromMinutes(30));
         try
         {
             if (reservationId is null) await registry.ReserveAsync(snapshot, deadline.Token);
             child = await new CliClient().StartAsync(snapshot, deadline.Token);
             if (reservationId is null) registry.AttachProcess(id, child.Identity);
-            else registry.AttachComponentProcess(id, snapshot, child.Identity);
+            else { registry.AttachComponentProcess(id, snapshot, child.Identity); componentAttached = true; }
             output?.Invoke(new(CliOutputStream.StandardOutput, "Выгрузка исходной базы в .dt"));
             await foreach (var line in child.Output.ReadAllAsync(deadline.Token)) output?.Invoke(line);
             exit = await child.Completion.WaitAsync(deadline.Token); finished = true;
@@ -119,6 +119,7 @@ public sealed class SeedPreparation(OperationRegistry registry, Action<CliOutput
             {
                 if (child is not null && !child.Completion.IsCompleted)
                 { await child.SendCancelAsync(); exit = await child.Completion.WaitAsync(TimeSpan.FromSeconds(10)); finished = true; }
+                if (componentAttached && child?.Completion.IsCompletedSuccessfully == true) registry.ObserveComponentProcessExit(id, child);
                 if (reservationId is null && registry.Records.FirstOrDefault(record => record.Id == id) is { } record)
                 {
                     if (child is null || finished) registry.Release(id, succeeded ? 0 : exit == 0 ? 1 : exit);

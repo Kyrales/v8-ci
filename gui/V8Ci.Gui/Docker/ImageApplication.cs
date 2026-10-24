@@ -1,4 +1,4 @@
-﻿using System.IO;
+using System.IO;
 using System.Text.RegularExpressions;
 using System.Text.Json.Nodes;
 using V8Ci.Gui.Configuration;
@@ -29,12 +29,25 @@ public sealed class ImageApplication(EnvironmentWorkspace environment, string? p
             throw new ArgumentException("Выберите проверенный образ Docker и имя переменной окружения.");
         if (SensitiveValuesCollector.IsSecretVariable(documents, environment, variableName) || SensitiveValuesCollector.ContainsSecret(documents, environment, image.Reference))
             throw new InvalidOperationException("Переменная образа занята защищённым значением. Выберите другую переменную или исправьте ссылку профиля.");
-        settings.RecordAppliedImage(selectedProfile, image);
+        // The explicit image action authorizes these generated changes, not earlier user drafts.
+        var cleanDocuments = new[] { document, settings.Document }.Where(file => !file.IsDirty).Distinct().ToArray();
+        settings.ClearPendingBuildTarget();
+        settings.Set("imageReference", image.Reference);
+        settings.Set("envVariable", variableName);
+        var profiles = new ConfigurationForm(documents, document.Path, "orchestrator").ReadValue(["profiles"]) as JsonObject;
+        foreach (var name in (profiles?.Select(pair => pair.Key) ?? []).Append(selectedProfile).Distinct().ToArray())
+        {
+            var profileImage = name is null ? null : documents.ReadYamlScalar(document.Path, ["profiles", name, "executor", "image"]);
+            profileImage ??= documents.ReadYamlScalar(document.Path, ["executor", "image"]);
+            if (name == selectedProfile || profileImage == "${" + variableName + "}") settings.RecordAppliedImage(name, image);
+        }
         environment.Set(variableName, EnvValueKind.Value, image.Reference);
         if (previous != "${" + variableName + "}")
         {
             documents.SetYamlValue(document.Path, [.. keys, "image"], "${" + variableName + "}");
             documents.ProposeRewrite(document.Path, document.Draft);
         }
+        foreach (var file in cleanDocuments.Where(file => file.NeedsDiffApproval))
+            documents.ApproveRewrite(file.Path, file.DraftHash);
     }
 }

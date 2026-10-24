@@ -15,7 +15,7 @@ public sealed class DockerBuildField(string key, string label, string defaultVal
     public bool IsPath => key.StartsWith("distributions.", StringComparison.Ordinal) || key is "components.designerPath" or "dockerfilePath" or "dockerignorePath" or "contextPath" or "buildEnvPath" or "script.path" or "script.cwd" or "script.executable" or "script.repository";
     public string Value
     {
-        get { JsonNode? node = settings.Read(); foreach (var part in key.Split('.')) node = node?[part]; var value = node?.GetValue<string>() ?? defaultValue; return safeValue(value) == value ? value : "[скрыто]"; }
+        get { JsonNode? node = settings.Read(); foreach (var part in key.Split('.')) node = node?[part]; var value = node?.GetValue<string>() ?? defaultValue; if (key == "baseImage" && value == "ubuntu:22.04") value = DockerBuildSettings.DefaultBaseImage; return safeValue(value) == value ? value : "[скрыто]"; }
         set { if (!canEdit() || safeValue(value) != value) return; settings.Set(key, value); PropertyChanged?.Invoke(this, new(nameof(Value))); changed(); }
     }
     public event PropertyChangedEventHandler? PropertyChanged;
@@ -39,7 +39,7 @@ public sealed class DockerBuildForm(ImageSettings settings, Func<bool> canEdit, 
     private ObservableCollection<DockerContextInputRow>? customInputs;
     private DockerBuildField? contextPath;
     public DockerBuildField ContextPath => contextPath ??= Field("contextPath", "Каталог контекста", ".v8-ci/docker/context", "Для каждой сборки создаётся отдельный подкаталог. Исходные файлы сохраняются.");
-    public IReadOnlyList<DockerBuildField> Identity => identity ??= [Field("registry", "Registry / namespace", "", "Например registry.gitflic.ru/project/rt-vt/onec-images"), Field("repository", "Repository", "", "Имя итогового CI-образа."), Field("tag", "Tag", "latest", "Тег образа, до 128 символов."), Field("baseImage", "Базовый Linux-образ", "ubuntu:22.04", "Шаблон: Ubuntu 22.04. Для другой базы выберите собственный Dockerfile." )];
+    public IReadOnlyList<DockerBuildField> Identity => identity ??= [Field("registry", "Registry / namespace", "", "Например registry.gitflic.ru/project/rt-vt/onec-images"), Field("repository", "Repository", "", "Имя итогового CI-образа."), Field("tag", "Tag", "latest", "Тег образа, до 128 символов."), Field("baseImage", "Базовый Linux-образ", DockerBuildSettings.DefaultBaseImage, "Шаблон: Astra Linux UBI18, версия закреплена digest. Для другой базы выберите собственный Dockerfile." )];
     public IReadOnlyList<DockerBuildField> Versions => versions ??= [Field("onecVersion", "Версия 1С", "8.5.1.1522", "Версия выбранного дистрибутива Linux x64, например 8.3.27.1859."), Field("edtVersion", "Версия EDT", "2026.1.2", "Offline Linux x64, ветка 2026.1."), Field("runnerVersion", "Версия v8-runner", "0.11.2", "Готовый Linux x64 binary, ветка 0.11."), Field("seed", "Seed: file / server", "file", "file — 1Cv8.1CD; server — готовый .dt."), Field("packages", "Дополнительные пакеты", "", "Через пробел: curl, git, postgresql-client, unzip.")];
     public IEnumerable<DockerBuildField> PrimaryVersions => Versions.Where(item => item.Key != "packages");
     public IEnumerable<DockerBuildField> Extras => Identity.Concat(Versions.Where(item => item.Key == "packages"));

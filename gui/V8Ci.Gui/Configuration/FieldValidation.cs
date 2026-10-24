@@ -230,7 +230,8 @@ public static class FieldValidation
         At("pipelines.*.*", "step");
         At("report.publish.allure", "service_url", "project_id", "request_timeout", "locks");
         At("report.publish.allure.locks", "root");
-        At("release.publish.gitflic", "api_url", "project", "token", "connect_timeout", "request_timeout");
+        foreach (var provider in new[] { "gitflic", "gitlab" })
+            At("release.publish." + provider, "api_url", "project", "token", "connect_timeout", "request_timeout");
         At("notify.send.telegram", "api_url", "chat_id", "token", "request_timeout");
     }
 

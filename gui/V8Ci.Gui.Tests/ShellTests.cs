@@ -1,4 +1,4 @@
-using System.IO;
+﻿using System.IO;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
@@ -13,6 +13,58 @@ namespace V8Ci.Gui.Tests;
 
 public sealed class ShellTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ClosingWithUnownedOperationsRequiresConfirmationAndPreservesReservations(bool unknown)
+    {
+        await Sta.RunAsync(() =>
+        {
+            var root = Path.Combine(Path.GetTempPath(), "v8-ci-close-test-" + Guid.NewGuid());
+            Directory.CreateDirectory(root);
+            var registryPath = Path.Combine(root, "operations");
+            var snapshot = new OperationSnapshot(Guid.NewGuid(), ProjectCatalog.Resolve(root), OperationKind.DockerBuild,
+                Path.Combine(root, "docker.exe"), [], root, new Dictionary<string, string>(), [], [],
+                resourceKeys: ["docker-resource"]);
+            MainWindow? window = null;
+            var allowClose = false;
+            try
+            {
+                using var registry = new OperationRegistry(registryPath);
+                registry.Reserve(snapshot);
+                if (unknown) registry.Release(snapshot.Id, 1);
+                var original = Assert.Single(registry.Active);
+                var model = new ShellViewModel(operations: registry);
+                var prompts = 0;
+                window = new MainWindow(model, new ProjectCatalog(Path.Combine(root, "projects.json")), () => { prompts++; return allowClose; });
+                var closed = false;
+                window.Closed += (_, _) => closed = true;
+
+                window.Close();
+                Assert.False(closed);
+                Assert.Equal(1, prompts);
+                Assert.Equal(original, Assert.Single(registry.Active));
+
+                allowClose = true;
+                window.Close();
+                Assert.True(closed);
+                Assert.Equal(2, prompts);
+                using var reopened = new OperationRegistry(registryPath);
+                var retained = Assert.Single(reopened.Active);
+                Assert.Equal(snapshot.Id, retained.Id);
+                Assert.Equal(original.State, retained.State);
+                Assert.Equal(original.ResourceKeys, retained.ResourceKeys);
+            }
+            finally
+            {
+                allowClose = true;
+                window?.Close();
+                Directory.Delete(root, true);
+            }
+            return Task.CompletedTask;
+        });
+    }
+
     [Fact]
     public void BuildCardDisplaysRunIdentityInsteadOfOperationIdentity()
     {
@@ -58,7 +110,7 @@ public sealed class ShellTests
     }
 
     [Fact]
-    public void DockerCardRevealsPreparationPanelWithoutDockerCiProfile()
+    public void DockerCardOpensDockerPageWithoutDockerCiProfile()
     {
         Sta.Run(() =>
         {
@@ -79,9 +131,13 @@ public sealed class ShellTests
                 window = new MainWindow(shell, new ProjectCatalog(Path.Combine(root, "projects.json")));
                 var content = (FrameworkElement)window.Content;
                 content.Measure(new Size(1024, 720)); content.Arrange(new Rect(0, 0, 1024, 720)); Pump(); content.UpdateLayout();
-                var panel = Assert.Single(VisualChildren(content).OfType<Expander>(), control => control.Name == "DockerPreparation");
-                Assert.Equal(Visibility.Visible, panel.Visibility);
-                Assert.True(panel.IsExpanded);
+                Assert.Equal(5, shell.SelectedSection);
+                Assert.Null(shell.Run.RecoveredOperationId);
+                var page = Assert.Single(VisualChildren(content).OfType<V8Ci.Gui.Views.DockerView>());
+                Assert.Equal(Visibility.Collapsed, page.Visibility);
+                Assert.True(shell.RecoveredDockerBlocksControls);
+                Assert.Contains(VisualChildren(content).OfType<TextBlock>(), control => control.Text == shell.RecoveredDockerMessage);
+                Assert.DoesNotContain(VisualChildren(content).OfType<Expander>(), control => control.Name == "DockerPreparation");
             }
             finally
             {
@@ -142,7 +198,9 @@ public sealed class ShellTests
     [Theory]
     [InlineData(OperationKind.DockerBuild)]
     [InlineData(OperationKind.DockerPull)]
-    public async Task SelectingDockerCardOpensOperationInUnifiedRunTab(OperationKind kind)
+    [InlineData(OperationKind.DockerPush)]
+    [InlineData(OperationKind.DockerUpdate)]
+    public async Task SelectingDockerCardOpensDockerPageWithoutChangingCiObservation(OperationKind kind)
     {
         var root = Path.Combine(Path.GetTempPath(), "v8-ci-docker-card-" + Guid.NewGuid());
         Directory.CreateDirectory(root);
@@ -153,15 +211,56 @@ public sealed class ShellTests
             var id = Guid.NewGuid();
             registry.Reserve(new(id, project, kind, Path.Combine(root, "docker.exe"), ["build"], root, new Dictionary<string, string>(), [], []));
             var shell = new ShellViewModel(environmentRoot: Path.Combine(root, "environment"), operations: registry);
-            await shell.SelectBuildAsync(Assert.Single(shell.ActiveBuilds), CancellationToken.None);
-            Assert.Equal(0, shell.SelectedSection);
+            var dockerCard = Assert.Single(shell.ActiveBuilds);
+            await shell.SelectBuildAsync(dockerCard, CancellationToken.None);
+            Assert.Equal(5, shell.SelectedSection);
             Assert.True(shell.IsDockerOperationSelected);
             Assert.Equal(id, shell.SelectedOperationId);
+            Assert.Null(shell.Run!.RecoveredOperationId);
+            registry.Release(id, 0);
+            var ciId = Guid.NewGuid();
+            registry.Reserve(new(ciId, project, OperationKind.Run, Path.Combine(root, "v8-ci.exe"), ["run", "ci"], root, new Dictionary<string, string>(), [], []));
+            await shell.SelectBuildAsync(shell.ActiveBuilds.Single(card => card.OperationId == ciId), CancellationToken.None);
+            Assert.Equal(ciId, shell.Run.RecoveredOperationId);
+            var previousStatus = shell.Run.Status;
+            await shell.SelectBuildAsync(dockerCard, CancellationToken.None);
+            Assert.Equal(5, shell.SelectedSection);
+            Assert.Equal(ciId, shell.Run.RecoveredOperationId);
+            Assert.Equal(previousStatus, shell.Run.Status);
+            shell.DisposeOperations();
         }
         finally
         {
             foreach (var record in registry.Active) registry.Release(record.Id);
             registry.Dispose(); Directory.Delete(root, true);
+        }
+    }
+
+    [Theory]
+    [InlineData(OperationKind.DockerBuild)]
+    [InlineData(OperationKind.DockerPull)]
+    [InlineData(OperationKind.DockerPush)]
+    [InlineData(OperationKind.DockerUpdate)]
+    public async Task ReopeningProjectDoesNotBindRecoveredDockerToCiRun(OperationKind kind)
+    {
+        var root = Directory.CreateTempSubdirectory("v8-ci-docker-recovery-").FullName;
+        using var registry = new OperationRegistry(Path.Combine(root, "operations"));
+        var project = ProjectCatalog.Resolve(root);
+        var id = Guid.NewGuid();
+        registry.Reserve(new(id, project, kind, Path.Combine(root, "docker.exe"), [], root, new Dictionary<string, string>(), [], []));
+        var shell = new ShellViewModel(environmentRoot: Path.Combine(root, "environment"), operations: registry);
+        try
+        {
+            await shell.RefreshOperationsAsync(CancellationToken.None);
+            Assert.True(await shell.SelectProjectAsync(project, CancellationToken.None));
+            Assert.Null(shell.Run!.RecoveredOperationId);
+            Assert.Equal(0, shell.SelectedSection);
+        }
+        finally
+        {
+            registry.Release(id, 0);
+            shell.DisposeOperations();
+            Directory.Delete(root, true);
         }
     }
 
@@ -180,6 +279,21 @@ public sealed class ShellTests
             await shell.SelectBuildAsync(Assert.Single(shell.ActiveBuilds), CancellationToken.None);
             registry.Release(id, exitCode);
             Assert.Contains(expected, shell.RecoveredDockerMessage);
+            Sta.Run(() =>
+            {
+                var window = new MainWindow(shell, new ProjectCatalog(Path.Combine(root, "projects.json")), () => true);
+                try
+                {
+                    window.Show(); Pump(); window.UpdateLayout();
+                    var page = Assert.Single(VisualChildren(window).OfType<V8Ci.Gui.Views.DockerView>());
+                    // Release(nonzero) preserves Unknown until independent failure evidence is available.
+                    Assert.Equal(exitCode == 0 ? Visibility.Visible : Visibility.Collapsed, page.Visibility);
+                    Assert.Contains(VisualChildren(window).OfType<TextBlock>(), control => control.IsVisible && control.Text == shell.RecoveredDockerMessage);
+                    if (exitCode == 0)
+                        Assert.Contains(VisualChildren(page).OfType<Button>(), button => button.IsVisible && Equals(button.Content, "Отправить в registry"));
+                }
+                finally { window.Close(); }
+            });
             if (exitCode == 0) Assert.DoesNotContain("отвяжите неизвестную", shell.RecoveredDockerMessage);
             else Assert.Contains("Проверьте состояние", shell.RecoveredDockerMessage);
             shell.DisposeOperations();
@@ -346,4 +460,13 @@ public sealed class ShellTests
     }
 
     private static void Pump() => Dispatcher.CurrentDispatcher.Invoke(() => { }, DispatcherPriority.ContextIdle);
+    private static IEnumerable<Button> FindButtons(DependencyObject parent)
+    {
+        foreach (var item in LogicalTreeHelper.GetChildren(parent))
+        {
+            if (item is not DependencyObject child) continue;
+            if (child is Button button) yield return button;
+            foreach (var descendant in FindButtons(child)) yield return descendant;
+        }
+    }
 }

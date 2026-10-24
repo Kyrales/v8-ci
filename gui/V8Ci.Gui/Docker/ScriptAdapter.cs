@@ -119,7 +119,7 @@ public sealed partial class ScriptAdapter
         catch { foreach (var file in Directory.EnumerateFiles(root)) File.Delete(file); Directory.Delete(root); throw; }
     }
 
-    private static string FindPowerShell()
+    internal static string FindPowerShell()
     {
         var file = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "PowerShell", "7", "pwsh.exe");
         RequirePowerShellSeven(file);

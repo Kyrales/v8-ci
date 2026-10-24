@@ -4,7 +4,10 @@ using V8Ci.Gui.Execution;
 
 namespace V8Ci.Gui.Docker;
 
-public sealed record DockerOperationResult(Guid? OperationId, bool Succeeded, bool Uncertain, int? ExitCode, DockerImage? Image);
+public sealed record DockerOperationResult(Guid? OperationId, bool Succeeded, bool Uncertain, int? ExitCode, DockerImage? Image)
+{
+    public string? FailureMessage { get; init; }
+}
 
 public sealed class DockerOperation(string executable, OperationRegistry registry, IReadOnlyDictionary<string, string>? probeEnvironment = null) : IDisposable
 {
@@ -20,6 +23,15 @@ public sealed class DockerOperation(string executable, OperationRegistry registr
         if (IsBusy) throw new InvalidOperationException("Дождитесь завершения операции Docker.");
         IsBusy = true; Changed?.Invoke();
         Observation = ExecuteAsync(owner, context, reference, null, ct); return Observation;
+    }
+    public static bool IsPushReference(string reference) =>
+        System.Text.RegularExpressions.Regex.IsMatch(reference,
+            @"\A(?:localhost|[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+|[a-zA-Z0-9-]+:[0-9]+)(?::[0-9]+)?/[a-z0-9][a-z0-9._/-]*:[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}\z");
+    public Task<DockerOperationResult> PushAsync(OperationSnapshot owner, string context, string reference, CancellationToken ct)
+    {
+        if (IsBusy) throw new InvalidOperationException("Дождитесь завершения операции Docker.");
+        IsBusy = true; Changed?.Invoke();
+        Observation = ExecuteAsync(owner, context, reference, null, ct, push: true); return Observation;
     }
     public Task<DockerOperationResult> BuildAsync(OperationSnapshot owner, string context, DockerBuildRequest request, CancellationToken ct)
     {
@@ -39,19 +51,21 @@ public sealed class DockerOperation(string executable, OperationRegistry registr
         Observation = ExecuteAsync(owner, context, frozen.Reference, frozen, ct, true, finalize); return Observation;
     }
     private async Task<DockerOperationResult> ExecuteAsync(OperationSnapshot owner, string context, string reference, DockerBuildRequest? build, CancellationToken ct,
-        bool reserved = false, Func<DockerImage, CancellationToken, Task<DockerImage>>? finalize = null)
+        bool reserved = false, Func<DockerImage, CancellationToken, Task<DockerImage>>? finalize = null, bool push = false)
     {
         cancellation = CancellationTokenSource.CreateLinkedTokenSource(ct); int? exit = null; int? releaseExit = null;
-        string? iidDirectory = null;
+        string? iidDirectory = null; var confirmedFailure = false; var terminalBuildError = false; var registryRejected = false; var registryQuotaExceeded = false; var transportFailure = false; var componentAttached = false;
         try
         {
             var client = new DockerClient(executable, owner, probeEnvironment); client.ValidateReference(reference);
+            if (push && !IsPushReference(reference)) throw new ArgumentException("Укажите registry/repository:tag для отправки образа.");
             if (build?.BuildArguments?.Values.Any(value=>owner.SensitiveValues.Any(secret=>secret.Length!=0 && value.Contains(secret,StringComparison.Ordinal)))==true)
                 throw new InvalidOperationException("Закрытые значения нельзя передавать в Docker build args.");
             var expected = await client.InspectContextAsync(context, cancellation.Token);
             if (reserved && expected.Endpoint != owner.DockerEndpoint) throw new IOException("Docker context отличается от зарезервированной операции.");
             if (reserved && registry.Active.Single(record => record.Id == owner.Id).ComponentBuild?.ContextFingerprint is { } fingerprint && fingerprint != expected.Fingerprint)
                 throw new IOException("Docker context изменился после проверки компонентов.");
+            var sourceImage = push ? await client.InspectAsync(context, reference, cancellation.Token) : null;
             var environment = DockerRuntime.CreateHostEnvironment(owner.Environment);
             if (probeEnvironment is not null) foreach (var pair in probeEnvironment) environment[pair.Key] = pair.Value;
             var arguments = new List<string> { "--context", context };
@@ -70,7 +84,7 @@ public sealed class DockerOperation(string executable, OperationRegistry registr
                 foreach (var pair in build.BuildArguments ?? new Dictionary<string,string>()) arguments.AddRange(["--build-arg", pair.Key + "=" + pair.Value]);
                 arguments.Add(Path.GetFullPath(build.ContextDirectory));
             }
-            else arguments.AddRange(["image", "pull", reference]);
+            else arguments.AddRange(["image", push ? "push" : "pull", reference]);
             var launchExecutable = executable;
             if (build?.Adapter is { } adapter)
             {
@@ -89,21 +103,65 @@ public sealed class DockerOperation(string executable, OperationRegistry registr
                     arguments.AddRange(["-BuildParameters", parameters]);
                 }
             }
-            var snapshot = new OperationSnapshot(reserved ? owner.Id : Guid.NewGuid(), owner.Project, build is null ? OperationKind.DockerPull : OperationKind.DockerBuild, launchExecutable,
+            var snapshot = new OperationSnapshot(reserved ? owner.Id : Guid.NewGuid(), owner.Project, push ? OperationKind.DockerPush : build is null ? OperationKind.DockerPull : OperationKind.DockerBuild, launchExecutable,
                 arguments, owner.WorkingDirectory, environment, lockedPaths, owner.SensitiveValues,
                 hashes, dockerImageReference: reference, resourceKeys: [V8Ci.Gui.Docker.DockerResourceIdentity.Key(expected.Endpoint, reference)], dockerEndpoint: expected.Endpoint, cancelProcessTree: build?.Adapter is not null, dockerContext: context);
             if (!reserved) await registry.ReserveAsync(snapshot, cancellation.Token);
             ActiveOperationId = snapshot.Id; Changed?.Invoke();
             if (expected != await client.InspectContextAsync(context, cancellation.Token)) throw new IOException("Docker context изменился перед обновлением.");
+            if (push && sourceImage != await client.InspectAsync(context, reference, cancellation.Token))
+                throw new IOException("Тег образа изменился перед отправкой.");
             invocation = await new CliClient().StartAsync(snapshot, cancellation.Token);
-            if (reserved) registry.AttachComponentProcess(snapshot.Id, snapshot, invocation.Identity);
+            if (reserved) { registry.AttachComponentProcess(snapshot.Id, snapshot, invocation.Identity); componentAttached = true; }
             else registry.AttachProcess(snapshot.Id, invocation.Identity);
             cancellation.Token.ThrowIfCancellationRequested();
-            await foreach (var line in invocation.Output.ReadAllAsync(cancellation.Token)) Output?.Invoke(line);
+            await foreach (var line in invocation.Output.ReadAllAsync(cancellation.Token))
+            {
+                if (push && line.Stream == CliOutputStream.StandardError && line.Text.StartsWith("error from registry:", StringComparison.OrdinalIgnoreCase) &&
+                    line.Text.Contains("Превышены лимиты занимаемого места", StringComparison.OrdinalIgnoreCase)) registryQuotaExceeded = true;
+                if (push && line.Stream == CliOutputStream.StandardError &&
+                    (line.Text.StartsWith("unauthorized:", StringComparison.OrdinalIgnoreCase) ||
+                     line.Text.StartsWith("denied:", StringComparison.OrdinalIgnoreCase) ||
+                     line.Text.Contains("no basic auth credentials", StringComparison.OrdinalIgnoreCase) ||
+                     System.Text.RegularExpressions.Regex.IsMatch(line.Text, @"unexpected status from (?:POST|PUT|HEAD|GET) request to https?://\S+: (?:401|403)(?:\s|$)", System.Text.RegularExpressions.RegexOptions.IgnoreCase)))
+                    registryRejected = true;
+                if (line.Stream == CliOutputStream.StandardError &&
+                    (line.Text.StartsWith("ERROR: failed to build: failed to solve:", StringComparison.Ordinal) ||
+                     line.Text.StartsWith("ERROR: failed to solve:", StringComparison.Ordinal))) terminalBuildError = true;
+                if (line.Stream == CliOutputStream.StandardError &&
+                    (line.Text.Contains("rpc error: code = Unavailable", StringComparison.OrdinalIgnoreCase) ||
+                     line.Text.Contains("error reading from server: EOF", StringComparison.OrdinalIgnoreCase) ||
+                     line.Text.Contains("unexpected EOF", StringComparison.OrdinalIgnoreCase) ||
+                     line.Text.Contains("connection reset", StringComparison.OrdinalIgnoreCase) ||
+                     line.Text.Contains("i/o timeout", StringComparison.OrdinalIgnoreCase) ||
+                     line.Text.Contains("failed to receive status:", StringComparison.OrdinalIgnoreCase) ||
+                     line.Text.Contains("context canceled", StringComparison.OrdinalIgnoreCase) ||
+                     line.Text.Contains("context cancelled", StringComparison.OrdinalIgnoreCase) ||
+                     line.Text.Contains("deadline exceeded", StringComparison.OrdinalIgnoreCase))) transportFailure = true;
+                Output?.Invoke(line);
+            }
             exit = await invocation.Completion;
+            if (componentAttached) { registry.ObserveComponentProcessExit(snapshot.Id, invocation); componentAttached = false; }
+            // Only the direct client's terminal solver error proves failure; wrappers and lost transport need recovery.
+            if (exit != 0 && build is { Adapter: null } && terminalBuildError && !transportFailure && invocation.DroppedOutputLines == 0 && !invocation.DockerOutcomeUncertain && !cancellation.IsCancellationRequested)
+            {
+                var remaining = await client.FindTagAsync(context, reference, cancellation.Token);
+                if ((reserved && remaining is not null) || expected != await client.InspectContextAsync(context, cancellation.Token))
+                    throw new IOException("Состояние Docker после ошибки сборки не подтверждено.");
+                confirmedFailure = true; releaseExit = exit;
+                return new(snapshot.Id, false, false, exit, null);
+            }
+            if (push && exit != 0 && (registryRejected || registryQuotaExceeded) && !transportFailure && invocation.DroppedOutputLines == 0 &&
+                !invocation.DockerOutcomeUncertain && !cancellation.IsCancellationRequested)
+            {
+                confirmedFailure = true; releaseExit = exit;
+                return new(snapshot.Id, false, false, exit, null) { FailureMessage = registryQuotaExceeded
+                    ? "В registry превышен лимит занимаемого места. Освободите место или увеличьте квоту, затем повторите отправку. Пересборка образа не нужна." : null };
+            }
             if (exit != 0 || invocation.DockerOutcomeUncertain) { releaseExit = exit; return new(snapshot.Id, false, true, exit, null); }
             var image = await client.InspectAsync(context, reference, cancellation.Token);
             if (image.Endpoint != expected.Endpoint || image.ContextFingerprint != expected.Fingerprint) throw new IOException("Docker context изменился во время обновления.");
+            if (sourceImage is not null && image.Id != sourceImage.Id) throw new IOException("Тег образа изменился во время отправки.");
             if (iidFile is not null)
             {
                 if (!File.Exists(iidFile) || new FileInfo(iidFile).Length > 256 || (File.GetAttributes(iidFile) & FileAttributes.ReparsePoint) != 0)
@@ -142,7 +200,16 @@ public sealed class DockerOperation(string executable, OperationRegistry registr
         }
         finally
         {
-            try { if (!reserved && ActiveOperationId is { } id) registry.Release(id, releaseExit); }
+            try
+            {
+                if (componentAttached && invocation?.Completion.IsCompletedSuccessfully == true && ActiveOperationId is { } componentId)
+                    registry.ObserveComponentProcessExit(componentId, invocation);
+                if (!reserved && ActiveOperationId is { } id)
+                {
+                    if (confirmedFailure) registry.FinishFailedDockerOperation(id, invocation!);
+                    else registry.Release(id, releaseExit);
+                }
+            }
             finally
             {
                 try { if (iidDirectory is not null && Directory.Exists(iidDirectory)) { foreach (var file in Directory.GetFiles(iidDirectory)) File.Delete(file); Directory.Delete(iidDirectory); } }

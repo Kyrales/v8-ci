@@ -13,6 +13,7 @@ public sealed class ReadinessResult
     private readonly DockerExecutionIdentity? dockerIdentity;
     public OperationSnapshot PreparedSnapshot { get; }
     public bool CanRun { get; }
+    public DockerExecutionIdentity? UpdatedDockerImage { get; init; }
     public IReadOnlyList<string> Diagnostics { get; }
     public IReadOnlyDictionary<string, string?> FileHashes => PreparedSnapshot.FileHashes;
     public string? ExecutableHash { get; }
@@ -35,6 +36,8 @@ public sealed class ReadinessResult
 
 public sealed class ReadinessService(DockerRuntime? dockerRuntime = null)
 {
+    internal Task<bool> IsDockerImageCurrentAsync(OperationSnapshot snapshot, DockerExecutionIdentity image, CancellationToken ct)
+        => (dockerRuntime ?? new DockerRuntime(DockerRuntime.LocateExecutable(snapshot.Environment))).IsCurrentAsync(snapshot, image, ct);
     public async Task<ReadinessResult> CheckAsync(OperationSnapshot snapshot, CancellationToken ct, Func<CliInvocation, Task>? invocationStarted = null)
     {
         string? executableHash = null;
@@ -51,9 +54,11 @@ public sealed class ReadinessService(DockerRuntime? dockerRuntime = null)
             {
                 docker = dockerRuntime ?? new DockerRuntime(DockerRuntime.LocateExecutable(snapshot.Environment));
                 identity = await docker.InspectAsync(snapshot, Argument(snapshot.Arguments, "--docker-context"), image, ct).ConfigureAwait(false);
-                if (Argument(snapshot.Arguments, "--expected-docker-endpoint") is { } expectedEndpoint && identity.Endpoint != expectedEndpoint ||
-                    Argument(snapshot.Arguments, "--expected-docker-image-id") is { } expectedImage && identity.ImageId != expectedImage)
-                    return Failed("Docker context или образ отличается от выбранного. Повторите проверку.");
+                if (Argument(snapshot.Arguments, "--expected-docker-endpoint") is { } expectedEndpoint && identity.Endpoint != expectedEndpoint)
+                    return Failed("Изменилось подключение Docker. Откройте настройки Docker и выберите образ в нужном подключении.");
+                if (Argument(snapshot.Arguments, "--expected-docker-image-id") is { } expectedImage && identity.ImageId != expectedImage)
+                    return new(snapshot, false, ["Образ под этим именем пересобран или обновлён вне GUI. Подтвердите использование новой сборки при проверке запуска."], executableHash)
+                    { UpdatedDockerImage = identity };
                 var args = snapshot.Arguments.ToList();
                 void Set(string flag, string value) { var index = args.IndexOf(flag); if (index < 0) args.AddRange([flag, value]); else args[index + 1] = value; }
                 Set("--docker-context", identity.Context); Set("--expected-docker-endpoint", identity.Endpoint); Set("--expected-docker-image-id", identity.ImageId);

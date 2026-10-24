@@ -21,7 +21,7 @@ public sealed class OperationRecovery(OperationRegistry registry, Func<Operation
             var observation = await (inspect?.Invoke(record) ?? InspectAsync(record));
             var recovered = record with { State = observation switch {
                 ProcessObservation.Alive => OperationState.Running,
-                ProcessObservation.Exited when record.Kind is OperationKind.DockerBuild or OperationKind.DockerPull => OperationState.Unknown,
+                ProcessObservation.Exited when record.Kind is OperationKind.DockerBuild or OperationKind.DockerPull or OperationKind.DockerPush or OperationKind.DockerUpdate => OperationState.Unknown,
                 ProcessObservation.Exited => OperationState.Interrupted, _ => OperationState.Unknown } };
             registry.SetRecovered(recovered); observations.Add(recovered);
         }
