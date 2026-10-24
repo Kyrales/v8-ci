@@ -1055,6 +1055,64 @@ fn server_ref(value: &PreparedInfobase) -> &str {
 }
 
 #[tokio::test]
+async fn shared_yaxunit_syntax_and_va_consumers_restore_distinct_databases() {
+    let temp = tempfile::tempdir().unwrap();
+    let lock_root = temp.path().join("locks");
+    fs::create_dir(&lock_root).unwrap();
+    let seed = temp.path().join("seed.dt");
+    fs::write(&seed, b"seed").unwrap();
+    let operations = Arc::new(FakeServer::default());
+    let mut settings = config(&lock_root);
+    settings.assignments.syntax = Some("ci_syntax".into());
+    let provider = ServerProvider::new(settings, operations.clone()).unwrap();
+    let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+    let staged = provider
+        .restore_prepare(
+            &mut store,
+            &InfobaseSource::DumpDt(SeedLocator::Host(seed)),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let prepared = provider
+        .snapshot_prepared(&mut store, staged, CancellationToken::new())
+        .await
+        .unwrap();
+    *operations.restore_barrier.lock().unwrap() = Some(Arc::new(tokio::sync::Barrier::new(3)));
+    let shared = v8_ci::run_store::SharedRunStore::new(&mut store);
+    let mut a = shared.access();
+    let mut b = shared.access();
+    let mut c = shared.access();
+    let results = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(
+            provider.materialize_for_test_shared(
+                &mut a,
+                &prepared,
+                "syntax/attempt-1",
+                CancellationToken::new()
+            ),
+            provider.materialize_for_test_shared(
+                &mut b,
+                &prepared,
+                "yaxunit/attempt-1",
+                CancellationToken::new()
+            ),
+            provider.materialize_for_test_shared(
+                &mut c,
+                &prepared,
+                "va/attempt-1",
+                CancellationToken::new()
+            ),
+        )
+    })
+    .await
+    .expect("shared consumers restore outside store transaction");
+    assert!(server_ref(&results.0.unwrap()).ends_with("Ref=ci_syntax"));
+    assert!(server_ref(&results.1.unwrap()).ends_with("Ref=ci_yaxunit"));
+    assert!(server_ref(&results.2.unwrap()).ends_with("Ref=ci_va"));
+}
+
+#[tokio::test]
 async fn shared_server_workers_restore_distinct_bases_and_isolate_failure() {
     shared_restore_failure(false).await;
 }

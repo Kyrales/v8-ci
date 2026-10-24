@@ -24,6 +24,12 @@ use std::time::Instant;
 use uuid::Uuid;
 
 const RUN_FILE: &str = "run.json";
+
+fn valid_consumer_stage(stage: &str) -> bool {
+    !stage.contains('/')
+        && crate::infobase::ConsumerIdentity::parse(stage)
+            .is_some_and(|identity| identity.stage == stage)
+}
 const PLAN_FILE: &str = "plan.json";
 const LEASES_DIR: &str = ".leases";
 const CI_CONTEXT_FILE: &str = "ci-context.json";
@@ -961,6 +967,31 @@ impl RunStore {
         Ok(Some((path, payload)))
     }
 
+    pub fn prepared_dump_payload(&self) -> Result<Option<PathBuf>, RunStoreError> {
+        let Some(payload) = self
+            .record
+            .database_payloads
+            .iter()
+            .find(|payload| payload.kind == DatabasePayloadKind::PreparedDump)
+        else {
+            return Ok(None);
+        };
+        if payload.relative != Path::new("prepared/prepared.dt") {
+            return Err(RunStoreError::InvalidManagedIdentity);
+        }
+        let expected = self
+            .record
+            .artifacts
+            .get("prepared/prepared.dt")
+            .ok_or(RunStoreError::InvalidManagedIdentity)?;
+        reject_reparse_chain(&self.dir, &payload.relative)?;
+        let (metadata, hash) = sync_and_hash(&self.dir, &payload.relative)?;
+        if metadata.len() != expected.size || hash != expected.sha256 {
+            return Err(RunStoreError::InvalidManagedIdentity);
+        }
+        Ok(Some(self.root.join(&payload.relative)))
+    }
+
     pub fn reservation_resource(&self) -> Option<&ReservationResource> {
         self.record
             .reservation
@@ -1038,6 +1069,27 @@ impl RunStore {
         self.persist()
     }
 
+    pub fn begin_consumer_server_barrier(
+        &mut self,
+        stage: &str,
+        reference: &str,
+        destination: &Path,
+    ) -> Result<(), RunStoreError> {
+        self.begin_group_server_barrier(stage, reference, destination)
+    }
+
+    pub fn advance_consumer_server_barrier(
+        &mut self,
+        stage: &str,
+        phase: ServerBarrierPhase,
+    ) -> Result<(), RunStoreError> {
+        self.advance_group_server_barrier(stage, phase)
+    }
+
+    pub fn clear_consumer_server_barrier(&mut self, stage: &str) -> Result<(), RunStoreError> {
+        self.clear_group_server_barrier(stage)
+    }
+
     pub fn begin_group_server_barrier(
         &mut self,
         group: &str,
@@ -1045,10 +1097,7 @@ impl RunStore {
         destination: &Path,
     ) -> Result<(), RunStoreError> {
         self.ensure_running("begin VA group server barrier")?;
-        if group
-            .strip_prefix("v8.test.va.")
-            .and_then(|ordinal| ordinal.parse::<u32>().ok())
-            .is_none()
+        if !valid_consumer_stage(group)
             || reference.is_empty()
             || reference.len() > 1024
             || self.record.server_barrier.is_some()
@@ -2623,11 +2672,15 @@ impl RunStore {
 
     /// Checks durable evidence before allowing VA report collection.
     pub fn va_resources_quiescent(&self) -> bool {
+        self.consumer_resources_quiescent()
+    }
+
+    pub fn consumer_resources_quiescent(&self) -> bool {
         self.record.server_barrier.is_none()
             && self.record.server_group_barriers.is_empty()
             && self.record.va_unsafe_groups.is_empty()
             && !self.record.attempt_history.iter().any(|(id, attempts)| {
-                id.starts_with("v8.test.va.")
+                valid_consumer_stage(id)
                     && attempts.iter().any(|attempt| {
                         attempt.reason.as_ref().is_some_and(|reason| {
                             matches!(
@@ -2641,34 +2694,50 @@ impl RunStore {
 
     /// Removes only registered private infobases for one VA group after its
     /// processes have stopped; sibling workers and prepared artifacts stay owned.
+    pub fn mark_consumer_unsafe(&mut self, stage: &str) -> Result<(), RunStoreError> {
+        self.mark_va_group_unsafe(stage)
+    }
+
     pub fn mark_va_group_unsafe(&mut self, group: &str) -> Result<(), RunStoreError> {
         self.ensure_running("record unsafe VA group")?;
-        if !group.strip_prefix("v8.test.va.").is_some_and(|ordinal| {
-            !ordinal.is_empty() && ordinal.bytes().all(|b| b.is_ascii_digit())
-        }) {
+        if !valid_consumer_stage(group) {
             return Err(RunStoreError::InvalidServerBarrier);
         }
         self.record.va_unsafe_groups.insert(group.to_owned());
         self.persist()
     }
 
+    pub fn cleanup_consumer_infobases(&mut self, stage: &str) -> Result<(), RunStoreError> {
+        self.cleanup_va_group_infobases(stage)
+    }
+
     pub fn cleanup_va_group_infobases(&mut self, group: &str) -> Result<(), RunStoreError> {
         self.ensure_running("cleanup VA group infobases")?;
-        if !group.strip_prefix("v8.test.va.").is_some_and(|ordinal| {
-            !ordinal.is_empty() && ordinal.bytes().all(|b| b.is_ascii_digit())
-        }) || self.record.server_barrier.is_some()
+        if !valid_consumer_stage(group)
+            || self.record.server_barrier.is_some()
             || self.record.server_group_barriers.contains_key(group)
+            || self.record.va_unsafe_groups.contains(group)
         {
             return Err(RunStoreError::InvalidServerBarrier);
         }
         let prefix = Path::new("steps").join(group);
+        let alias = match group {
+            "v8.syntax" => Some("syntax"),
+            "v8.test.yaxunit" => Some("yaxunit"),
+            "v8.test.va" => Some("va"),
+            _ => None,
+        }
+        .map(|alias| Path::new("steps").join(alias));
         let payloads = self
             .record
             .database_payloads
             .iter()
             .filter(|payload| {
                 payload.kind == DatabasePayloadKind::StepInfobase
-                    && payload.relative.starts_with(&prefix)
+                    && (payload.relative.starts_with(&prefix)
+                        || alias
+                            .as_ref()
+                            .is_some_and(|alias| payload.relative.starts_with(alias)))
             })
             .cloned()
             .collect::<Vec<_>>();
