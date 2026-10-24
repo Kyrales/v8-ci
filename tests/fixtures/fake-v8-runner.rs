@@ -78,6 +78,10 @@ fn main() {
         return;
     }
     if args.iter().any(|arg| arg == "syntax") {
+        if SCENARIO == "syntax-hang" {
+            std::fs::write(format!("{SENTINEL}.syntax-started"), b"started").unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
         let first_attempt = format!("{SENTINEL}.syntax-first");
         if SCENARIO == "syntax-retry" && !std::path::Path::new(&first_attempt).exists() {
             std::fs::write(first_attempt, b"failed").unwrap();

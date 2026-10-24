@@ -153,6 +153,124 @@ fn write_pipeline(config: &std::path::Path, include_default: bool, steps: &[&str
     .expect("configuration fixture");
 }
 
+#[cfg(windows)]
+#[test]
+fn cli_graph_cancel_resume_keeps_barriers() {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Console::GenerateConsoleCtrlEvent;
+    let (temp, config) = minimal_config();
+    for directory in ["state", "exports", "locks", "tools"] {
+        fs::create_dir_all(temp.path().join(directory)).unwrap();
+    }
+    let binary = temp.path().join("tools/v8-ci.exe");
+    fs::copy(Command::cargo_bin("v8-ci").unwrap().get_program(), &binary).unwrap();
+    let runner = fake_runner(&temp, "syntax-hang");
+    let slash = |path: &std::path::Path| path.to_string_lossy().replace('\\', "/");
+    let policy = temp.path().join("policy.yaml");
+    fs::write(&policy, format!("continuation:\n  managed_state_roots: {{ default: '{}' }}\n  ci_export_roots: ['{}']\n  durable_lock_root: '{}'\n  runner_instance_id: graph-cancel-test\n  process_lease: 30s\n  max_handoff_bytes: 1048576\n  max_handoff_files: 64\n  max_handoff_file_bytes: 524288\n  trusted_tool_roots: ['{}']\n", slash(&temp.path().join("state")), slash(&temp.path().join("exports")), slash(&temp.path().join("locks")), slash(binary.parent().unwrap()))).unwrap();
+    fs::write(&config, "version: 2\ndefault_pipeline: ci\ninfobase: { type: file, seed: seed.1CD }\npipelines:\n  ci:\n    - v8.prepare\n    - step: v8.syntax\n      needs: [v8.prepare]\n    - step: v8.test.yaxunit\n      needs: [v8.syntax]\n    - v8.cleanup\n").unwrap();
+    let context = temp.path().join("context.json");
+    fs::write(&context, r#"{"provider":"gitflic","project":"https://gitflic.ru/company/graph-cancel-test","pipeline_id":"42","commit_sha":"0123456789abcdef","ref_name":"main","ref_kind":"branch"}"#).unwrap();
+    let second = temp.path().join("exports/second");
+    let mut child = StdCommand::new(&binary)
+        .creation_flags(0x0000_0200)
+        .env("V8_CI_RUNNER", &runner)
+        .stdout(fs::File::create(temp.path().join("cancel.stdout")).unwrap())
+        .stderr(fs::File::create(temp.path().join("cancel.stderr")).unwrap())
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "--policy",
+            policy.to_str().unwrap(),
+            "run",
+            "ci",
+            "--context",
+            context.to_str().unwrap(),
+            "--through",
+            "v8.test.yaxunit",
+            "--handoff-out",
+            second.to_str().unwrap(),
+        ])
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let marker = temp.path().join("runner-calls.log.syntax-started");
+    while !marker.exists() && std::time::Instant::now() < deadline {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "continue exited before syntax started"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    if !marker.exists() {
+        child.kill().unwrap();
+        panic!("syntax did not start");
+    }
+    assert_ne!(unsafe { GenerateConsoleCtrlEvent(1, child.id()) }, 0);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            child.kill().unwrap();
+            panic!("cancellation did not drain syntax");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert_eq!(
+        status.code(),
+        Some(130),
+        "{}",
+        fs::read_to_string(temp.path().join("cancel.stderr")).unwrap()
+    );
+    let run = find_file_option(&temp.path().join("state"), "run.json").unwrap();
+    let before: serde_json::Value = serde_json::from_slice(&fs::read(&run).unwrap()).unwrap();
+    assert_eq!(before["states"]["v8.syntax"]["state"], "cancelled");
+    assert!(
+        second.join("handoff.json").is_file(),
+        "cancelled segment must export its terminal state"
+    );
+    let resumed = Command::new(&binary)
+        .env("V8_CI_RUNNER", &runner)
+        .args([
+            "--policy",
+            policy.to_str().unwrap(),
+            "continue",
+            "--handoff",
+            second.to_str().unwrap(),
+            "--context",
+            context.to_str().unwrap(),
+            "--through",
+            "v8.cleanup",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        resumed.status.code(),
+        Some(130),
+        "continuation must preserve cancellation: {}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    let calls = fs::read_to_string(temp.path().join("runner-calls.log")).unwrap();
+    assert_eq!(
+        calls
+            .lines()
+            .filter(|line| line.split_whitespace().any(|token| token == "syntax"))
+            .count(),
+        1,
+        "cancelled syntax must not restart"
+    );
+    assert!(
+        !calls
+            .lines()
+            .any(|line| line.split_whitespace().any(|token| token == "yaxunit")),
+        "cancelled producer must block its consumer"
+    );
+    let after: serde_json::Value = serde_json::from_slice(&fs::read(&run).unwrap()).unwrap();
+    assert_eq!(after["states"]["v8.syntax"]["state"], "cancelled");
+    assert_eq!(after["states"]["v8.cleanup"]["state"], "succeeded");
+}
+
 fn fake_runner(temp: &tempfile::TempDir, scenario: &str) -> std::path::PathBuf {
     let source = temp.path().join("fake-v8-runner.rs");
     fs::write(
