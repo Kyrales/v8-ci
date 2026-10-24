@@ -500,6 +500,107 @@ fn effective_config_creates_step_root_before_executor_mapping() {
 }
 
 #[test]
+fn syntax_effective_config_forces_designer_only_for_attempt() {
+    let temp = tempdir().unwrap();
+    let primary = temp.path().join("v8project.yaml");
+    let overlay = temp.path().join("v8project.local.yaml");
+    let original = b"format: EDT\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: absent-edt-project\nproviders: { syntax: edt }\ntests: { va: { params_path: absent-params.json } }\ntools:\n  edt_cli: { path: absent-edt }\n  platform: { version: 8.5.1.1522 }\n";
+    let local = b"providers: { syntax: edt }\ntools: { va: { epf_path: absent-va.epf } }\n";
+    fs::write(&primary, original).unwrap();
+    fs::write(&overlay, local).unwrap();
+    let step_root = temp.path().join("steps/syntax/attempt-1");
+    let database = step_root.join("infobase/1Cv8.1CD");
+    let guard =
+        EffectiveConfigBuilder::for_step(&primary, &step_root, AssignedInfobase::File { database })
+            .for_syntax()
+            .without_credentials()
+            .build_with_mapper(|path| Utf8PathBuf::from_path_buf(path.to_owned()).ok())
+            .unwrap();
+    let yaml: serde_yaml::Value = serde_yaml::from_slice(&fs::read(guard.path()).unwrap()).unwrap();
+    let local_yaml: serde_yaml::Value = serde_yaml::from_slice(
+        &fs::read(guard.path().with_file_name("v8project.local.yaml")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(yaml["format"], "DESIGNER");
+    let provider = local_yaml["providers"]["syntax"]
+        .as_str()
+        .or_else(|| yaml["providers"]["syntax"].as_str());
+    assert_eq!(
+        provider, None,
+        "runner rejects an override for this single-provider operation"
+    );
+    assert!(yaml.get("tests").is_none());
+    assert!(local_yaml.get("tests").is_none());
+    assert!(yaml["tools"].get("edt_cli").is_none());
+    assert!(local_yaml["tools"].get("va").is_none());
+    assert!(
+        local_yaml["infobases"]["origin"]["connection"]
+            .as_str()
+            .unwrap()
+            .contains("infobase")
+    );
+    assert_eq!(fs::read(primary).unwrap(), original);
+    assert_eq!(fs::read(overlay).unwrap(), local);
+}
+
+#[test]
+fn syntax_effective_config_real_runner_checks_prepared_copy_without_edt_sources() {
+    let (Some(runner), Some(database), Some(platform)) = (
+        std::env::var_os("V8_RUNNER_REAL"),
+        std::env::var_os("V8_CI_SYNTAX_PROBE_DATABASE"),
+        std::env::var_os("V8_CI_SYNTAX_PROBE_PLATFORM"),
+    ) else {
+        return;
+    };
+    let temp = tempdir().unwrap();
+    let primary = temp.path().join("v8project.yaml");
+    fs::write(
+        &primary,
+        serde_yaml::to_string(&serde_json::json!({
+            "format": "EDT",
+            "source-set": [{"name": "main", "type": "CONFIGURATION", "path": "missing-edt"}],
+            "tools": {"platform": {"path": platform.to_string_lossy()}},
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let attempt = temp.path().join("attempt-1");
+    let copied = attempt.join("infobase/1Cv8.1CD");
+    fs::create_dir_all(copied.parent().unwrap()).unwrap();
+    fs::copy(database, &copied).unwrap();
+    let guard = EffectiveConfigBuilder::for_step(
+        &primary,
+        &attempt,
+        AssignedInfobase::File { database: copied },
+    )
+    .for_syntax()
+    .without_credentials()
+    .build_with_mapper(|path| Utf8PathBuf::from_path_buf(path.to_owned()).ok())
+    .unwrap();
+    let output = std::process::Command::new(runner)
+        .args([
+            "--config",
+            guard.path().to_str().unwrap(),
+            "--json-message",
+            "syntax",
+            "--thin-client",
+        ])
+        .output()
+        .unwrap();
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["command"], "check", "{response}");
+    assert!(
+        matches!(
+            response["data"]["status"].as_str(),
+            Some("clean" | "issues_found")
+        ),
+        "{response}"
+    );
+    assert_eq!(response["data"]["check_name"], "designer-config");
+    assert!(!temp.path().join("missing-edt").exists());
+}
+
+#[test]
 fn effective_config_0112_writes_private_primary_and_local_pair() {
     let temp = tempdir().unwrap();
     let project = temp.path().join("project");

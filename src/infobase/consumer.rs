@@ -54,8 +54,8 @@ impl ConsumerIdentity {
         }
         let (kind, va_index) = match stage {
             "syntax" | "v8.syntax" => (StepKind::Syntax, None),
-            "yaxunit" | "v8.test.yaxunit" => (StepKind::Yaxunit, None),
-            "va" | "v8.test.va" => (StepKind::Va, None),
+            "yaxunit" | "v8.test.yaxunit" | "v8-test-yaxunit" => (StepKind::Yaxunit, None),
+            "va" | "v8.test.va" | "v8-test-va" => (StepKind::Va, None),
             _ => {
                 let ordinal = stage
                     .strip_prefix("v8.test.va.")?

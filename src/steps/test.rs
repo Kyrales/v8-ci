@@ -461,7 +461,7 @@ fn attempt_root(store: &RunStoreAccess<'_>, id: &str, attempt: u32) -> Option<Pa
     )
 }
 
-fn assignment(
+pub(crate) fn assignment(
     infobase: &PreparedInfobase,
     dbms: Option<AssignedDbms>,
 ) -> Result<AssignedInfobase, &'static str> {
@@ -506,6 +506,10 @@ fn publish_junit(
 }
 
 fn read_nofollow(path: &Path) -> std::io::Result<Vec<u8>> {
+    read_nofollow_bounded(path, u64::MAX - 1)
+}
+
+pub(crate) fn read_nofollow_bounded(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
     let parent = path
         .parent()
         .ok_or_else(|| std::io::Error::other("missing parent"))?;
@@ -541,13 +545,16 @@ fn read_nofollow(path: &Path) -> std::io::Result<Vec<u8>> {
     let dir = scratch_dir.open_dir_nofollow(parent_name)?;
     let mut options = CapOpenOptions::new();
     options.read(true).follow(FollowSymlinks::No);
-    let mut file = dir.open_with(name, &options)?.into_std();
+    let file = dir.open_with(name, &options)?.into_std();
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(std::io::Error::other("not regular"));
     }
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(std::io::Error::other("file exceeds size limit"));
+    }
     Ok(bytes)
 }
 

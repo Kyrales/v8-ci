@@ -791,6 +791,40 @@ async fn legacy_va_with_retry_does_not_repeat_infrastructure_failure() {
     assert_eq!(executor.fake.starts(), ["v8.prepare", "v8.test.va"]);
 }
 
+#[tokio::test]
+async fn syntax_retries_infrastructure_but_never_confirmed_syntax_errors() {
+    let plan = plan(vec![
+        built_in(StepKind::Prepare),
+        built_in_with_retry(StepKind::Syntax, 1),
+    ]);
+    for (first, count, exit) in [
+        (StepExecutionOutcome::InfraFailed, 3, AppExitCode::Success),
+        (StepExecutionOutcome::TestFailed, 2, AppExitCode::Test),
+    ] {
+        let fake = FakeExecutor::scripted([
+            ("v8.syntax", first.clone()),
+            ("v8.syntax", StepExecutionOutcome::Succeeded),
+        ]);
+        let (summary, _) = run(&plan, &fake, 1, CancellationToken::new()).await;
+        assert_eq!(fake.starts().len(), count);
+        assert_eq!(summary.exit_code(), exit);
+        let mut serial = BlockExecutor {
+            fake: FakeExecutor::scripted([
+                ("v8.syntax", first),
+                ("v8.syntax", StepExecutionOutcome::Succeeded),
+            ]),
+        };
+        let temp = tempdir().unwrap();
+        let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+        let summary = Scheduler::new(&mut store, CancellationToken::new())
+            .run_serial(&plan, &mut serial)
+            .await
+            .unwrap();
+        assert_eq!(serial.fake.starts().len(), count);
+        assert_eq!(summary.exit_code(), exit);
+    }
+}
+
 struct CancellingBlockExecutor {
     trigger: CancellationToken,
 }

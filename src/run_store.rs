@@ -1504,7 +1504,7 @@ impl RunStore {
         statistics: TestStatistics,
     ) -> Result<(), RunStoreError> {
         self.ensure_running("record test statistics")?;
-        let is_test = if matches!(step, "v8.test.yaxunit" | "v8.test.va") {
+        let is_test = if matches!(step, "v8.syntax" | "v8.test.yaxunit" | "v8.test.va") {
             true
         } else if step.starts_with("v8.test.va.") {
             let plan: NotificationPlan = read_json(&self.dir, Path::new(PLAN_FILE))?;

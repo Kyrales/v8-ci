@@ -1,0 +1,18 @@
+version: 2
+syntax:
+  modes:
+    - thin-client
+    - server
+    - unreference-procedures
+    - handlers-existence
+    - empty-handlers
+    - extended-modules-check
+infobase:
+  type: file
+pipelines:
+  ci:
+    - v8.prepare
+    - step: v8.syntax
+      timeout: 20m
+      retry: 1
+    - v8.cleanup
