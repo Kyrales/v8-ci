@@ -152,7 +152,7 @@ public sealed class RealComponentBuildAcceptanceTests
             var edtVersion = input["components"]!["edtVersion"]!.GetValue<string>();
             var check = "set -eu; test -S /tmp/.X11-unix/X99; grep -Fx 'DisableUnsafeActionProtection=.*' /opt/1cv8/conf/conf.cfg; " +
                 "test -x /opt/1cv8/x86_64/" + version + "/1cv8; grep -Fx 'product.version=" + edtVersion + "' /opt/1C/1CE/components/1cedt/configuration/config.ini; " +
-                "test \"$(stat -c '%a:%u:%g' /opt/onec-ci/base-ib/" + seedFile + ")\" = '600:999:999'; sha256sum /opt/onec-ci/base-ib/" + seedFile + "; v8-ci --version; v8-ci --help >/dev/null; v8-runner --version; scrot -z /tmp/runtime-proof.png; test -s /tmp/runtime-proof.png";
+                "test \"$(stat -c '%a:%u:%g' /opt/onec-ci/base-ib/" + seedFile + ")\" = '600:999:999'; sha256sum /opt/onec-ci/base-ib/" + seedFile + "; v8-ci --version; v8-ci --help >/dev/null; v8-runner --version; test -s /usr/share/fonts/truetype/msttcorefonts/Arial.ttf; test -s /usr/share/fonts/truetype/msttcorefonts/Times_New_Roman.ttf; test -s /usr/share/fonts/truetype/msttcorefonts/Courier_New.ttf; scrot -z /tmp/runtime-proof.png; test -s /tmp/runtime-proof.png";
             var start = new ProcessStartInfo(docker) { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
             foreach (var arg in new[] { "--context", context, "run", "--rm", "--network", "none", image.Id, "bash", "-c", check }) start.ArgumentList.Add(arg);
             using var process = Process.Start(start)!;
