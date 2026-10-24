@@ -4,7 +4,10 @@ using V8Ci.Gui.Execution;
 
 namespace V8Ci.Gui.Docker;
 
-public sealed record DockerOperationResult(Guid? OperationId, bool Succeeded, bool Uncertain, int? ExitCode, DockerImage? Image);
+public sealed record DockerOperationResult(Guid? OperationId, bool Succeeded, bool Uncertain, int? ExitCode, DockerImage? Image)
+{
+    public string? FailureMessage { get; init; }
+}
 
 public sealed class DockerOperation(string executable, OperationRegistry registry, IReadOnlyDictionary<string, string>? probeEnvironment = null) : IDisposable
 {
@@ -51,7 +54,7 @@ public sealed class DockerOperation(string executable, OperationRegistry registr
         bool reserved = false, Func<DockerImage, CancellationToken, Task<DockerImage>>? finalize = null, bool push = false)
     {
         cancellation = CancellationTokenSource.CreateLinkedTokenSource(ct); int? exit = null; int? releaseExit = null;
-        string? iidDirectory = null; var confirmedBuildFailure = false; var terminalBuildError = false; var transportFailure = false; var componentAttached = false;
+        string? iidDirectory = null; var confirmedFailure = false; var terminalBuildError = false; var registryRejected = false; var registryQuotaExceeded = false; var transportFailure = false; var componentAttached = false;
         try
         {
             var client = new DockerClient(executable, owner, probeEnvironment); client.ValidateReference(reference);
@@ -114,12 +117,23 @@ public sealed class DockerOperation(string executable, OperationRegistry registr
             cancellation.Token.ThrowIfCancellationRequested();
             await foreach (var line in invocation.Output.ReadAllAsync(cancellation.Token))
             {
+                if (push && line.Stream == CliOutputStream.StandardError && line.Text.StartsWith("error from registry:", StringComparison.OrdinalIgnoreCase) &&
+                    line.Text.Contains("Превышены лимиты занимаемого места", StringComparison.OrdinalIgnoreCase)) registryQuotaExceeded = true;
+                if (push && line.Stream == CliOutputStream.StandardError &&
+                    (line.Text.StartsWith("unauthorized:", StringComparison.OrdinalIgnoreCase) ||
+                     line.Text.StartsWith("denied:", StringComparison.OrdinalIgnoreCase) ||
+                     line.Text.Contains("no basic auth credentials", StringComparison.OrdinalIgnoreCase) ||
+                     System.Text.RegularExpressions.Regex.IsMatch(line.Text, @"unexpected status from (?:POST|PUT|HEAD|GET) request to https?://\S+: (?:401|403)(?:\s|$)", System.Text.RegularExpressions.RegexOptions.IgnoreCase)))
+                    registryRejected = true;
                 if (line.Stream == CliOutputStream.StandardError &&
                     (line.Text.StartsWith("ERROR: failed to build: failed to solve:", StringComparison.Ordinal) ||
                      line.Text.StartsWith("ERROR: failed to solve:", StringComparison.Ordinal))) terminalBuildError = true;
                 if (line.Stream == CliOutputStream.StandardError &&
                     (line.Text.Contains("rpc error: code = Unavailable", StringComparison.OrdinalIgnoreCase) ||
                      line.Text.Contains("error reading from server: EOF", StringComparison.OrdinalIgnoreCase) ||
+                     line.Text.Contains("unexpected EOF", StringComparison.OrdinalIgnoreCase) ||
+                     line.Text.Contains("connection reset", StringComparison.OrdinalIgnoreCase) ||
+                     line.Text.Contains("i/o timeout", StringComparison.OrdinalIgnoreCase) ||
                      line.Text.Contains("failed to receive status:", StringComparison.OrdinalIgnoreCase) ||
                      line.Text.Contains("context canceled", StringComparison.OrdinalIgnoreCase) ||
                      line.Text.Contains("context cancelled", StringComparison.OrdinalIgnoreCase) ||
@@ -134,8 +148,15 @@ public sealed class DockerOperation(string executable, OperationRegistry registr
                 var remaining = await client.FindTagAsync(context, reference, cancellation.Token);
                 if ((reserved && remaining is not null) || expected != await client.InspectContextAsync(context, cancellation.Token))
                     throw new IOException("Состояние Docker после ошибки сборки не подтверждено.");
-                confirmedBuildFailure = true; releaseExit = exit;
+                confirmedFailure = true; releaseExit = exit;
                 return new(snapshot.Id, false, false, exit, null);
+            }
+            if (push && exit != 0 && (registryRejected || registryQuotaExceeded) && !transportFailure && invocation.DroppedOutputLines == 0 &&
+                !invocation.DockerOutcomeUncertain && !cancellation.IsCancellationRequested)
+            {
+                confirmedFailure = true; releaseExit = exit;
+                return new(snapshot.Id, false, false, exit, null) { FailureMessage = registryQuotaExceeded
+                    ? "В registry превышен лимит занимаемого места. Освободите место или увеличьте квоту, затем повторите отправку. Пересборка образа не нужна." : null };
             }
             if (exit != 0 || invocation.DockerOutcomeUncertain) { releaseExit = exit; return new(snapshot.Id, false, true, exit, null); }
             var image = await client.InspectAsync(context, reference, cancellation.Token);
@@ -185,7 +206,7 @@ public sealed class DockerOperation(string executable, OperationRegistry registr
                     registry.ObserveComponentProcessExit(componentId, invocation);
                 if (!reserved && ActiveOperationId is { } id)
                 {
-                    if (confirmedBuildFailure) registry.FinishFailedDockerBuild(id, invocation!);
+                    if (confirmedFailure) registry.FinishFailedDockerOperation(id, invocation!);
                     else registry.Release(id, releaseExit);
                 }
             }

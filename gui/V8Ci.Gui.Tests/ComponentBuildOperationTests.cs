@@ -52,6 +52,7 @@ public sealed class ComponentBuildOperationTests
             using var model = new DockerViewModel(documents, environment, settings, registry, Fixture, inheritedEnvironment: () => new Dictionary<string, string>(),
                 probeEnvironment: new Dictionary<string, string> { ["V8CI_TEST_DOCKER_STATE"] = state }, buildEnvironmentRoot: Path.Combine(root, "build-protected"));
             model.ResolveBeforeOperation = Save; model.SaveAfterSuccess = Save; model.ConfirmImageApplication = _ => Task.FromResult(true);
+            model.Reference = model.BuildReference; // Explicit confirmation of the recipe target.
             Assert.True(model.CanBuild);
             var succeeded = await model.BuildAsync(CancellationToken.None);
             Assert.True((scenario == "success") == succeeded, model.Error);

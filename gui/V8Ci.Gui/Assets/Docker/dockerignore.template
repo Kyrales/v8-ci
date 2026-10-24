@@ -1,5 +1,6 @@
 **
 !Dockerfile
+!v8-ci
 !scripts/
 !scripts/install.sh
 !scripts/entrypoint.sh

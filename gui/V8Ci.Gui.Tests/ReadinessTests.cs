@@ -224,7 +224,16 @@ public sealed class ReadinessTests
             var result = await new ReadinessService(new DockerRuntime(TestExecutable,
                 new Dictionary<string, string> { ["V8CI_TEST_DOCKER_STATE"] = state })).CheckAsync(snapshot, CancellationToken.None);
             Assert.False(result.CanRun);
-            Assert.Contains(result.Diagnostics, message => message.Contains("отличается от выбранного", StringComparison.Ordinal));
+            if (changedEndpoint)
+            {
+                Assert.Null(result.UpdatedDockerImage);
+                Assert.Contains(result.Diagnostics, message => message.Contains("подключение Docker", StringComparison.Ordinal));
+            }
+            else
+            {
+                Assert.Equal("sha256:" + new string('b', 64), result.UpdatedDockerImage?.ImageId);
+                Assert.Contains(result.Diagnostics, message => message.Contains("новой сборки", StringComparison.Ordinal));
+            }
         });
     }
 
@@ -238,6 +247,61 @@ public sealed class ReadinessTests
                 new Dictionary<string, string> { ["V8CI_TEST_MUTATE_PATH"] = documents.ConfigurationPath });
             var result = await new ReadinessService().CheckAsync(snapshot, CancellationToken.None);
             Assert.False(result.CanRun);
+        });
+    }
+
+    [Theory]
+    [InlineData("accept")]
+    [InlineData("decline")]
+    [InlineData("retag")]
+    [InlineData("endpoint")]
+    [InlineData("save-failed")]
+    public async Task ExternalRebuildCanBeConfirmedDuringNormalCheck(string scenario)
+    {
+        await WithReadyProject(async (project, documents, root) =>
+        {
+            const string reference = "registry.example/ci:latest";
+            const string endpoint = "npipe:////./pipe/dockerDesktopLinuxEngine";
+            var oldId = "sha256:" + new string('a', 64); var newId = "sha256:" + new string('b', 64);
+            documents.SetYamlValue(documents.ConfigurationPath, ["profiles", "local", "executor", "type"], "docker");
+            documents.SetYamlValue(documents.ConfigurationPath, ["profiles", "local", "executor", "image"], reference);
+            var settings = await V8Ci.Gui.Docker.ImageSettings.LoadAsync(documents, CancellationToken.None);
+            settings.RecordAppliedImage("local", new(reference, oldId, 1, "desktop-linux", endpoint, "fingerprint"));
+            foreach (var file in documents.Documents.Where(file => file.NeedsDiffApproval)) documents.ApproveRewrite(file.Path, file.DraftHash);
+            var saver = new SaveCoordinator(Path.Combine(root, "backups"));
+            Assert.True((await saver.SaveAsync(documents, new HashSet<string>(), CancellationToken.None)).Success);
+            var reloaded = await DocumentSet.LoadAsync(project, CancellationToken.None);
+            await V8Ci.Gui.Docker.ImageSettings.LoadAsync(reloaded, CancellationToken.None);
+            var env = await EnvironmentWorkspace.LoadAsync(reloaded, Path.Combine(root, "environment"), CancellationToken.None);
+            await PolicyWorkspace.LoadAsync(reloaded, env, Path.Combine(root, "policies"), CancellationToken.None);
+            var state = Path.Combine(root, "rebuilt-docker.json");
+            Task SetState(string id, string host) => File.WriteAllTextAsync(state, JsonSerializer.Serialize(new { context = "desktop-linux", endpoint = host, imageId = id }));
+            await SetState(newId, endpoint);
+            var calls = Path.Combine(root, "calls.jsonl");
+            using var model = new V8Ci.Gui.Views.RunViewModel(reloaded, env, TestExecutable,
+                new ReadinessService(new DockerRuntime(TestExecutable, new Dictionary<string, string> { ["V8CI_TEST_DOCKER_STATE"] = state })),
+                () => new Dictionary<string, string> { ["V8CI_TEST_CALLS"] = calls });
+            model.SelectedProfile = model.Profiles.Single(profile => profile.Name == "local"); model.SelectedPipeline = "ci";
+            var prompts = 0;
+            model.ConfirmUpdatedDockerImage = async message =>
+            {
+                prompts++; Assert.Contains(reference, message); Assert.False(model.CanCheck);
+                if (scenario == "retag") await SetState("sha256:" + new string('c', 64), endpoint);
+                if (scenario == "endpoint") await SetState(newId, "tcp://changed.example:2376");
+                return scenario != "decline";
+            };
+            model.SaveUpdatedDockerImage = async ct => scenario != "save-failed" && (await saver.SaveAsync(reloaded, new HashSet<string>(), ct)).Success;
+            Assert.Equal(scenario == "accept", await model.CheckAsync(CancellationToken.None));
+            Assert.Equal(1, prompts);
+            Assert.Equal(scenario == "accept", model.CanRun);
+            using var saved = JsonDocument.Parse(await File.ReadAllTextAsync(settings.Document.Path));
+            Assert.Equal(scenario == "accept" ? newId : oldId, saved.RootElement.GetProperty("appliedImages")[0].GetProperty("imageId").GetString());
+            if (scenario == "accept")
+            {
+                Assert.True(await model.CheckAsync(CancellationToken.None)); Assert.Equal(1, prompts);
+                var validation = (await File.ReadAllLinesAsync(calls)).Select(line => JsonSerializer.Deserialize<string[]>(line)!).First(args => args.Contains("validate") && !args.Contains("--help"));
+                Assert.Equal(newId, validation[Array.IndexOf(validation, "--expected-docker-image-id") + 1]);
+            }
         });
     }
 

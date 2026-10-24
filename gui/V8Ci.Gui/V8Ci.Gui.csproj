@@ -16,6 +16,15 @@
   </PropertyGroup>
 
   <ItemGroup><Resource Include="Assets/v8_logo_sharp.png" /><Resource Include="Assets/v8-ci_gui.ico" /></ItemGroup>
+  <PropertyGroup>
+    <CiImageRuntimePath Condition="'$(CiImageRuntimePath)' == ''">$(MSBuildThisFileDirectory)../../build/release/linux/musl/v8-ci</CiImageRuntimePath>
+  </PropertyGroup>
+  <ItemGroup Condition="Exists('$(CiImageRuntimePath)')">
+    <EmbeddedResource Include="$(CiImageRuntimePath)" LogicalName="V8Ci.Gui.CiImageRuntime.linux-musl" />
+  </ItemGroup>
+  <Target Name="RequireCiImageRuntime" BeforeTargets="Publish">
+    <Error Condition="!Exists('$(CiImageRuntimePath)')" Text="Build Linux musl v8-ci first with build-release.ps1; missing CiImageRuntimePath." />
+  </Target>
   <ItemGroup><EmbeddedResource Include="Assets/Schemas/*.json" /><EmbeddedResource Include="Assets/Docker/*.template" WithCulture="false" /><EmbeddedResource Include="Assets/Docker/*.ps1" WithCulture="false" /></ItemGroup>
 
   <ItemGroup>

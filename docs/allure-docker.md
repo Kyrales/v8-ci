@@ -1,8 +1,7 @@
 # Allure Docker Service для v8-ci
 
 Готовый [Compose-пример](../examples/allure/compose.yaml) поднимает два сервиса:
-Allure API на порту `5050` и веб-интерфейс на `5252`. Он повторяет рабочую
-схему SPPR: API `frankescobar/allure-docker-service:2.44.0`, UI
+Allure API на порту `5050` и веб-интерфейс на `5252`. В примере используются API `frankescobar/allure-docker-service:2.44.0`, UI
 `frankescobar/allure-docker-service-ui:7.0.0`, healthchecks, постоянное
 хранилище проектов и история последних 25 отчётов. Пример подходит для GitLab,
 GitFlic и локального запуска: публикацию выполняет шаг `report.publish`.
@@ -13,14 +12,14 @@ GitFlic и локального запуска: публикацию выпол�
 в отдельный каталог развёртывания и создайте `.env` из `.env.example`.
 Значения по умолчанию рассчитаны на доступ с самого узла через loopback.
 
-Для отдельного контура `v8_ci_gitlab` на dockerhost задайте:
+Пример локальных настроек (для удалённого доступа укажите адрес своего сервера):
 
 ```dotenv
 COMPOSE_PROJECT_NAME=v8-ci-gitlab-allure
-ALLURE_BIND_ADDRESS=192.0.2.59
+ALLURE_BIND_ADDRESS=127.0.0.1
 ALLURE_API_PORT=5050
 ALLURE_UI_PORT=5252
-ALLURE_PUBLIC_API_URL=http://192.0.2.59:5050
+ALLURE_PUBLIC_API_URL=http://127.0.0.1:5050
 ALLURE_PROJECTS_PATH=allure-projects
 ```
 
@@ -32,13 +31,13 @@ runner к выбранному адресу. В каталоге развёрт�
 docker compose --env-file .env config --quiet
 docker compose --env-file .env up -d
 docker compose --env-file .env ps
-curl --fail http://192.0.2.59:5050/allure-docker-service/version
-curl --fail --output /dev/null http://192.0.2.59:5252/
+curl --fail http://127.0.0.1:5050/allure-docker-service/version
+curl --fail --output /dev/null http://127.0.0.1:5252/
 ```
 
 Оба контейнера должны перейти в состояние `healthy`. При ошибке смотрите
 `docker compose --env-file .env logs --tail 100 allure allure-ui`.
-Для локального примера замените адрес в проверках на `127.0.0.1`.
+Для удалённого сервиса замените loopback на выбранный адрес API и UI.
 
 `ALLURE_PUBLIC_API_URL` — адрес API, доступный **браузеру пользователя**:
 UI обращается к нему из браузера. Имя Compose-сервиса `allure` здесь обычно
@@ -64,7 +63,7 @@ report:
         timeout: 2m
 ```
 
-Для узла выше `ALLURE_SERVICE_URL=http://192.0.2.59:5050/`.
+Для узла выше `ALLURE_SERVICE_URL=http://127.0.0.1:5050/`.
 Это корень API, без суффикса `/allure-docker-service`: адаптер добавляет его
 сам. Адрес должен быть доступен процессу `v8-ci`; он может отличаться от
 публичного адреса, используемого браузером.
@@ -92,7 +91,7 @@ report:
 Named volume `allure-projects` хранит проекты, отчёты и историю. Compose
 добавляет к нему имя проекта, поэтому разные `COMPOSE_PROJECT_NAME` получают
 разные volumes. Для GitLab используйте своё имя проекта и не монтируйте
-хранилище SPPR. Также можно задать абсолютный путь каталога вместо имени
+хранилище другого проекта. Также можно задать абсолютный путь каталога вместо имени
 volume через `ALLURE_PROJECTS_PATH`.
 
 `docker compose --env-file .env down` останавливает сервисы с сохранением

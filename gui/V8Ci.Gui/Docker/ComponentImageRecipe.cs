@@ -33,7 +33,7 @@ public sealed class ComponentImageRecipe
             return text;
         }
         return new Dictionary<string, string> { ["Dockerfile"] = Template("components.Dockerfile"), ["entrypoint.sh"] = Template("components.entrypoint.sh"),
-            [".dockerignore"] = "*\n!Dockerfile\n!entrypoint.sh\n!base-ib.tar.gz\n" };
+            [".dockerignore"] = "*\n!Dockerfile\n!entrypoint.sh\n!base-ib.tar.gz\n!v8-ci\n" };
     }
 
     public static string CreateWorkspace(string? storageRoot = null)
@@ -81,6 +81,7 @@ public sealed class ComponentImageRecipe
         var context = Path.Combine(root, "context");
         if (Directory.Exists(context) || File.Exists(context)) throw new IOException("Контекст этой операции уже подготовлен.");
         Directory.CreateDirectory(context); SeedPreparation.RequireRegular(context);
+        await CiImageRuntime.StageAsync(context, ct);
         foreach (var pair in recipe) await File.WriteAllTextAsync(Path.Combine(context, pair.Key), pair.Value, new System.Text.UTF8Encoding(false), ct);
         await using (var source = new FileStream(payload, FileMode.Open, FileAccess.Read, FileShare.Read, 128 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan))
         {

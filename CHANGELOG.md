@@ -47,7 +47,7 @@
 
 ### GitLab CI
 
-- Для dockerhost добавлен таймер `v8-ci clean --older-than 24h` дважды в сутки,
+- Добавлен таймер `v8-ci clean --older-than 24h` дважды в сутки,
   удаляющий историю завершённых запусков без затрагивания активных pipeline.
 
 - CI image и registry reference задаются настройками контура; обновление image
@@ -67,16 +67,16 @@
 - Подготовлена независимая копия EDT-проекта `v8_ci_gitlab` с основной веткой
   `develop`, feature/develop/tag pipeline routes, Linux policy и operator docs.
 - Добавлены Compose-схемы Registry, GitLab Runner и отдельного Allure Docker
-  Service на `dockerhost`, а также скрипт сборки/публикации CI image с digest и
+  Service, а также скрипт сборки/публикации CI image с digest и
   rollback metadata.
-- Добавлены `deploy-v8-ci-dockerhost.cmd/.ps1`: стандартная сборка, ожидание
+- Добавлены скрипты развёртывания CI: стандартная сборка, ожидание
   завершения pipeline, пауза runner, атомарная установка musl-бинарника,
   проверка версии/SHA-256 и backup с откатом при ошибке.
 - `build-release.ps1` переиспользует локальный Cargo registry cache в Linux
   контейнерах. Релиз 0.1.16 собран: Windows EXE, Linux GNU/musl, SHA-256 и архив.
-- Registry и отдельный Allure API/UI развёрнуты на `dockerhost`. В живом
-  develop pipeline проверены YAxUnit 99/99, две VA-группы по 2/2, Allure,
-  CF/checksum, Generic Package, Release и освобождение ресурсов.
+- Проверена интеграция GitLab CI с Registry и Allure API/UI: YAxUnit,
+  параллельные группы Vanessa Automation, отчёты Allure, CF/checksum,
+  Generic Package, Release и освобождение ресурсов.
 - Нормализация GitLab API URL сохраняет `/api/v4`, когда `CI_API_V4_URL`
   задан без завершающего слеша; смена `CI_JOB_NAME` между заданиями
   не нарушает продолжение запуска.

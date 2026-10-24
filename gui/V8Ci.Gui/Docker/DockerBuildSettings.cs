@@ -4,6 +4,7 @@ public sealed record DockerContextInput(string SourcePath, string TargetPath);
 
 public sealed record DockerBuildSettings
 {
+    public const string DefaultBaseImage = "registry.astralinux.ru/library/astra/ubi18@sha256:b62fb94cf64384778d8c0c0da04a06a30f4ad0abbe18de969caf102e34faf065";
     public string Method { get; init; } = "generated";
     public string ComponentPlatformImage { get; init; } = "";
     public string ComponentEdtImage { get; init; } = "";
@@ -15,7 +16,7 @@ public sealed record DockerBuildSettings
     public string Registry { get; init; } = "";
     public string Repository { get; init; } = "";
     public string Tag { get; init; } = "latest";
-    public string BaseImage { get; init; } = "ubuntu:22.04";
+    public string BaseImage { get; init; } = DefaultBaseImage;
     public string OnecVersion { get; init; } = "8.5.1.1522";
     public string EdtVersion { get; init; } = "2026.1.2";
     public IReadOnlyList<string> Packages { get; init; } = [];

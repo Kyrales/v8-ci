@@ -26,6 +26,8 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
     private bool refreshingChoices;
     private bool refreshingReadiness;
     private ReadinessResult? readiness;
+    public Func<string, Task<bool>> ConfirmUpdatedDockerImage { get; set; } = _ => Task.FromResult(false);
+    public Func<CancellationToken, Task<bool>> SaveUpdatedDockerImage { get; set; } = _ => Task.FromResult(false);
     private CancellationTokenSource? checking;
     private CliInvocation? invocation;
     private OperationSnapshot? activeSnapshot;
@@ -195,6 +197,41 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
     }
 
     public async Task<bool> CheckAsync(CancellationToken ct)
+    {
+        if (await CheckOnceAsync(ct)) return true;
+        if (!CanCheck || readiness is not { UpdatedDockerImage: { } updated } result) return false;
+        var source = documents; var startedRevision = revision;
+        Busy(true);
+        try
+        {
+            if (!await ConfirmUpdatedDockerImage("Образ обновлён вне GUI\n\n" + updated.ImageReference +
+                "\n\nИспользовать новую сборку для CI? Имя образа останется прежним. Выбор будет сохранён, затем проверка продолжится."))
+            { Error = null; Status = "Новая сборка не подтверждена · запуск отменён"; return false; }
+            ct.ThrowIfCancellationRequested();
+            if (!ReferenceEquals(source, documents) || startedRevision != revision ||
+                !await ReadinessService.FilesMatchAsync(result.PreparedSnapshot, ct) ||
+                !await checker.IsDockerImageCurrentAsync(result.PreparedSnapshot, updated, ct))
+            { Invalidate(); Error = "Образ или настройки изменились во время подтверждения. Повторите проверку."; return false; }
+            var settings = await V8Ci.Gui.Docker.ImageSettings.LoadAsync(documents, ct);
+            var image = new V8Ci.Gui.Docker.DockerImage(updated.ImageReference, updated.ImageId, 0, updated.Context, updated.Endpoint, updated.ContextFingerprint);
+            foreach (var name in Profiles.Select(choice => choice.Name).Append(EffectiveProfileName).Distinct().ToArray())
+            {
+                var previous = V8Ci.Gui.Docker.ImageSettings.AppliedImage(documents, name, updated.ImageReference);
+                if (previous is not null && previous.Context == updated.Context && previous.Endpoint == updated.Endpoint)
+                    settings.RecordAppliedImage(name, image);
+            }
+            if (settings.Document.NeedsDiffApproval) documents.ApproveRewrite(settings.Document.Path, settings.Document.DraftHash);
+            if (!await SaveUpdatedDockerImage(ct) || documents.IsDirty)
+            { Error = "Не удалось сохранить выбор новой сборки. Сохраните настройки и повторите проверку."; return false; }
+        }
+        catch (OperationCanceledException) { Status = "Проверка отменена"; return false; }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidOperationException or JsonException or ArgumentException)
+        { Error = "Не удалось подтвердить обновлённый образ. Проверьте Docker и сохранение настроек."; return false; }
+        finally { Busy(false); }
+        return await CheckOnceAsync(ct);
+    }
+
+    private async Task<bool> CheckOnceAsync(CancellationToken ct)
     {
         if (!CanCheck) return false;
         ClearDisplayedRun();

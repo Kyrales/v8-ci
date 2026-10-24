@@ -12,13 +12,30 @@ permissions:
   contents: read
 
 jobs:
+  image-runtime:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: rustup toolchain install 1.98.0 --profile minimal --target x86_64-unknown-linux-musl
+      - run: cargo +1.98.0 build --locked --release --target x86_64-unknown-linux-musl
+      - uses: actions/upload-artifact@v7
+        with:
+          name: gui-image-runtime
+          path: target/x86_64-unknown-linux-musl/release/v8-ci
+          if-no-files-found: error
   verify:
+    needs: image-runtime
     runs-on: windows-latest
     defaults:
       run:
         shell: pwsh
     steps:
       - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v8
+        with:
+          name: gui-image-runtime
+          path: build/release/linux/musl
       - uses: actions/setup-dotnet@v5
         with:
           dotnet-version: '10.0.x'

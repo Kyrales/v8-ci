@@ -127,7 +127,7 @@ public sealed class DockerComponentTests
             Directory.CreateDirectory(Path.Combine(workspace, "payload"));
             var ownedPayload = Path.Combine(workspace, "payload", name); File.Copy(payload, ownedPayload);
             var context = await new ComponentImageRecipe().PrepareContextAsync(settings, "local-platform:owned", "local-edt:owned", new PreparedSeed(ownedPayload, new Dictionary<string, string?>()), workspace, CancellationToken.None);
-            Assert.Equal(new[] { ".dockerignore", "Dockerfile", "base-ib.tar.gz", "entrypoint.sh" }, Directory.GetFiles(context).Select(Path.GetFileName).Order(StringComparer.Ordinal).ToArray());
+            Assert.Equal(new[] { ".dockerignore", "Dockerfile", "base-ib.tar.gz", "entrypoint.sh", "v8-ci" }, Directory.GetFiles(context).Select(Path.GetFileName).Order(StringComparer.Ordinal).ToArray());
             await using (var archive = File.OpenRead(Path.Combine(context, "base-ib.tar.gz")))
             await using (var gzip = new GZipStream(archive, CompressionMode.Decompress))
             await using (var tar = new TarReader(gzip))
@@ -139,7 +139,7 @@ public sealed class DockerComponentTests
                 Assert.Null(await tar.GetNextEntryAsync());
             }
             var request = new DockerBuildRequest("fixture-ci:candidate", context, Path.Combine(context, "Dockerfile"), BuildArguments: ComponentImageRecipe.BuildArguments(settings));
-            Assert.Equal(4, (await request.FreezeFilesAsync(CancellationToken.None)).Count);
+            Assert.Equal(5, (await request.FreezeFilesAsync(CancellationToken.None)).Count);
             await Assert.ThrowsAsync<IOException>(() => BuildContext.ClearPreparedAsync(workspace, new HashSet<string> { Path.Combine(context, "Dockerfile") }, CancellationToken.None));
             Assert.True(Directory.Exists(workspace));
             await BuildContext.ClearPreparedAsync(workspace, new HashSet<string>(), CancellationToken.None);
@@ -197,7 +197,18 @@ public sealed class DockerComponentTests
                     Directory.CreateDirectory(output); scroll.ScrollToTop(); scroll.UpdateLayout();
                     var bitmap = new RenderTargetBitmap(width - 220, height - 150, 96, 96, PixelFormats.Pbgra32); bitmap.Render(scroll);
                     var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(bitmap));
-                    using var image = File.Create(Path.Combine(output, $"components-form-{width}.png")); encoder.Save(image);
+                    using (var image = File.Create(Path.Combine(output, $"components-form-{width}.png"))) encoder.Save(image);
+                    documents.SetYamlValue(documents.ConfigurationPath, ["executor", "type"], "docker");
+                    documents.SetYamlValue(documents.ConfigurationPath, ["executor", "image"], "${CI_IMAGE}");
+                    environment.Set("CI_IMAGE", EnvValueKind.Value, "registry2.kpkrs.ru/v8_ci_gitlab-ci:0.1.16");
+                    settings.Set("registry", "registry2.kpkrs.ru"); settings.Set("repository", "v8_ci_gitlab-ci"); settings.Set("tag", "0.1.16");
+                    model.Context = "desktop-linux";
+                    scroll.Content = new DockerView { DataContext = model };
+                    scroll.Measure(new Size(width - 220, height - 150)); scroll.Arrange(new Rect(0, 0, width - 220, height - 150)); scroll.UpdateLayout();
+                    scroll.ScrollToTop(); scroll.UpdateLayout();
+                    var page = new RenderTargetBitmap(width - 220, height - 150, 96, 96, PixelFormats.Pbgra32); page.Render(scroll);
+                    var pageEncoder = new PngBitmapEncoder(); pageEncoder.Frames.Add(BitmapFrame.Create(page));
+                    using var pageImage = File.Create(Path.Combine(output, $"docker-page-{width}.png")); pageEncoder.Save(pageImage);
                 }
             }
             finally { Directory.Delete(root, true); }

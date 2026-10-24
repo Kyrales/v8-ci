@@ -88,6 +88,14 @@ public sealed class DockerPushTests
     [Theory]
     [InlineData("success")]
     [InlineData("failure")]
+    [InlineData("unauthorized")]
+    [InlineData("forbidden")]
+    [InlineData("denied")]
+    [InlineData("quota")]
+    [InlineData("auth-transport")]
+    [InlineData("auth-reset")]
+    [InlineData("auth-eof")]
+    [InlineData("auth-timeout")]
     [InlineData("tag")]
     [InlineData("context")]
     [InlineData("cancel")]
@@ -107,7 +115,17 @@ public sealed class DockerPushTests
                 context = "desktop-linux", endpoint = changed && scenario == "context" ? "tcp://changed:2376" : "npipe:////./pipe/dockerDesktopLinuxEngine",
                 imageId = changed && scenario is "tag" or "before-launch" ? "sha256:" + new string('b', 64) : id,
                 images = new[] { new { reference = Reference, id, size = 123L } },
-                imageMissing = scenario == "missing", pushExit = scenario == "failure" ? 1 : 0, pushWait = scenario == "cancel" ? marker : null }));
+                imageMissing = scenario == "missing", pushExit = scenario is "failure" or "unauthorized" or "forbidden" or "denied" or "quota" || scenario.StartsWith("auth-") ? 1 : 0,
+                pushError = scenario switch {
+                    "unauthorized" => "unknown: unexpected status from POST request to https://registry.example/v2/project/blobs/uploads/: 401",
+                    "forbidden" => "unexpected status from PUT request to https://registry.example/v2/project/manifests/latest: 403 Forbidden",
+                    "denied" => "denied: requested access to the resource is denied",
+                    "quota" => "error from registry: Превышены лимиты занимаемого места - Превышены лимиты занимаемого места",
+                    "auth-transport" => "unauthorized: authentication required\nrpc error: code = Unavailable",
+                    "auth-reset" => "unauthorized: authentication required\nconnection reset by peer",
+                    "auth-eof" => "unauthorized: authentication required\nunexpected EOF",
+                    "auth-timeout" => "unauthorized: authentication required\ni/o timeout",
+                    _ => "" }, pushWait = scenario == "cancel" ? marker : null }));
             Write();
             var executable = Path.Combine(AppContext.BaseDirectory, "TestProcess", "V8Ci.Gui.TestProcess.exe");
             var owner = new OperationSnapshot(Guid.NewGuid(), ProjectCatalog.Resolve(root), OperationKind.Plan,
@@ -135,7 +153,17 @@ public sealed class DockerPushTests
                 return; }
             var record = Assert.Single(registry.Records);
             Assert.Equal(OperationKind.DockerPush, record.Kind);
-            Assert.Equal(scenario == "success" ? OperationState.Succeeded : OperationState.Unknown, record.State);
+            var rejected = scenario is "unauthorized" or "forbidden" or "denied" or "quota";
+            Assert.Equal(scenario == "success" ? OperationState.Succeeded : rejected ? OperationState.Failed : OperationState.Unknown, record.State);
+            if (rejected)
+            {
+                Assert.False(result.Uncertain);
+                Assert.Equal(1, result.ExitCode);
+                Assert.Empty(registry.Active);
+                Assert.True(registry.CanUseProject(owner.Project));
+                using var reopened = new OperationRegistry(Path.Combine(root, "operations"));
+                Assert.Empty(reopened.Active);
+            }
             Assert.Equal(scenario == "success" ? id : null, record.DockerImageId);
             var entries = File.ReadAllLines(calls).Select(line => JsonDocument.Parse(line)).ToArray();
             try
