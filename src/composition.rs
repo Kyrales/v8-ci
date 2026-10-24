@@ -651,6 +651,83 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         }
     }
 
+    async fn syntax(
+        &mut self,
+        store: &mut RunStore,
+        timeout: Duration,
+        log: ProcessLogContext,
+        cancellation: CancellationToken,
+    ) -> StepExecutionOutcome {
+        if let Err(error) = store.verify_reservation() {
+            return infra(&self.config.redactions, "syntax.reservation", error);
+        }
+        let Some(prepared) = self.prepared.as_ref() else {
+            return StepExecutionOutcome::infra(
+                "syntax.precondition",
+                "prepared infobase is unavailable",
+            );
+        };
+        let attempt = self.attempts.entry("syntax".into()).or_default();
+        *attempt += 1;
+        let result = crate::steps::syntax::SyntaxStepExecutor::new(
+            &*self.provider,
+            self.executor,
+            self.config.redactions.clone(),
+        )
+        .with_timeout(timeout)
+        .with_log(log.clone())
+        .execute_with_store_access(
+            &mut RunStoreAccess::new(store),
+            crate::steps::syntax::SyntaxRequest {
+                id: "syntax",
+                attempt: *attempt,
+                prepared,
+                primary_config: self.config.project.clone(),
+                credentials: Some(credentials(self.config)),
+                dbms: assigned_dbms(self.config),
+                options: &self.config.syntax,
+            },
+            cancellation,
+        )
+        .await;
+        // Retain ownership even when publishing statistics or logs fails.
+        if let Some(materialized) = result.materialized {
+            self.materialized.push(materialized);
+        }
+        self.test_artifacts
+            .extend(restored_test_artifacts(result.artifacts));
+        if let Some(summary) = result.summary {
+            if let Err(error) = store.record_test_statistics(
+                "v8.syntax",
+                crate::run_store::TestStatistics {
+                    total: summary.total,
+                    passed: summary.passed,
+                    failed: summary.failed,
+                    skipped: summary.skipped,
+                    errors: summary.errors,
+                },
+            ) {
+                return infra(&self.config.redactions, "syntax.statistics", error);
+            }
+            self.progress_message = Some(format!("Test summary: v8.syntax; {summary}"));
+            if log
+                .stage
+                .message("ТЕСТЫ", format!("Синтаксическая проверка: {summary}"))
+                .await
+                .is_err()
+            {
+                return StepExecutionOutcome::infra(
+                    "syntax.stage-log",
+                    "failed to write syntax summary",
+                );
+            }
+        }
+        match result.failure {
+            Some(reason) => StepExecutionOutcome::InfraFailedWithReason { reason },
+            None => result.outcome,
+        }
+    }
+
     async fn make_cf(
         &mut self,
         store: &mut RunStore,
@@ -1392,7 +1469,10 @@ fn restored_test_artifacts(artifacts: Vec<ArtifactMetadata>) -> Vec<ArtifactMeta
                 .map(|component| component.as_os_str())
                 .collect::<Vec<_>>();
             let legacy = components.len() == 5
-                && matches!(components[2].to_string_lossy().as_ref(), "yaxunit" | "va")
+                && matches!(
+                    components[2].to_string_lossy().as_ref(),
+                    "syntax" | "yaxunit" | "va"
+                )
                 && components[3].to_string_lossy().starts_with("attempt-");
             let grouped = components.len() == 6
                 && components[2] == "va"
@@ -1480,7 +1560,15 @@ impl StoreStepExecutor for PipelineStepExecutor<'_, '_, '_> {
                 map_command(result, &self.config.redactions, "exec.failed")
             }
             StepPayload::BuiltIn { kind, timeout, .. } => match kind {
-                StepKind::Syntax => StepExecutionOutcome::InfraFailed,
+                StepKind::Syntax => {
+                    self.syntax(
+                        store,
+                        timeout.unwrap_or(Duration::from_secs(1200)),
+                        process_log.clone(),
+                        cancellation,
+                    )
+                    .await
+                }
                 StepKind::Prepare => {
                     self.prepare(
                         store,

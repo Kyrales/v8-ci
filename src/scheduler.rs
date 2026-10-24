@@ -1115,7 +1115,7 @@ fn execute_with_retry<'a>(
                     _ => None,
                 },
             });
-            if outcome != StepExecutionOutcome::TestFailed || retries_left == 0 {
+            if !retryable_outcome(node, &outcome) || retries_left == 0 {
                 return ExecutionResult { outcome, attempts };
             }
             retries_left -= 1;
@@ -1123,10 +1123,11 @@ fn execute_with_retry<'a>(
                 progress.emit(
                     ProgressLevel::Info,
                     format!(
-                        "Retry scheduled: {}; next-attempt={}/{}; reason=test-failed",
+                        "Retry scheduled: {}; next-attempt={}/{}; reason={}",
                         node.id().as_str(),
                         attempt + 1,
-                        retries + 1
+                        retries + 1,
+                        outcome_name(&outcome)
                     ),
                 );
             }
@@ -1264,18 +1265,25 @@ async fn execute_with_retry_store(
         {
             return StepExecutionOutcome::InfraFailed;
         }
-        if outcome != StepExecutionOutcome::TestFailed || retries_left == 0 {
+        if !retryable_outcome(node, &outcome) || retries_left == 0 {
             return outcome;
+        }
+        if node.id().as_str() == "v8.syntax" && !store.consumer_resources_quiescent() {
+            return StepExecutionOutcome::infra(
+                "retry.quiescence",
+                "syntax resources are not confirmed quiescent",
+            );
         }
         retries_left -= 1;
         if let Some(progress) = &progress {
             progress.emit(
                 ProgressLevel::Info,
                 format!(
-                    "Retry scheduled: {}; next-attempt={}/{}; reason=test-failed",
+                    "Retry scheduled: {}; next-attempt={}/{}; reason={}",
                     node.id().as_str(),
                     attempt + 1,
-                    retries + 1
+                    retries + 1,
+                    outcome_name(&outcome)
                 ),
             );
         }
@@ -1294,6 +1302,23 @@ async fn execute_with_retry_store(
                 return StepExecutionOutcome::infra("retry.quiescence", cause.message);
             }
         }
+    }
+}
+
+fn retryable_outcome(node: &PlanNode, outcome: &StepExecutionOutcome) -> bool {
+    if matches!(
+        node.payload(),
+        StepPayload::BuiltIn {
+            kind: crate::config::StepKind::Syntax,
+            ..
+        }
+    ) {
+        matches!(
+            outcome,
+            StepExecutionOutcome::InfraFailed | StepExecutionOutcome::InfraFailedWithReason { .. }
+        )
+    } else {
+        *outcome == StepExecutionOutcome::TestFailed
     }
 }
 

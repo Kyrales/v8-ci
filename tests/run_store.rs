@@ -1866,6 +1866,28 @@ fn unsafe_consumer_cannot_be_cleaned_while_its_process_may_be_running() {
 }
 
 #[test]
+fn syntax_statistics_are_saved_as_test_statistics() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+    store
+        .record_test_statistics(
+            "v8.syntax",
+            v8_ci::run_store::TestStatistics {
+                total: 1,
+                passed: 0,
+                failed: 1,
+                skipped: 0,
+                errors: 0,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        run_json(&store)["test_statistics"]["v8.syntax"]["failed"],
+        1
+    );
+}
+
+#[test]
 fn legacy_attempt_diagnostic_aliases_keep_the_public_step_reason() {
     let temp = tempfile::tempdir().unwrap();
     let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();

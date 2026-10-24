@@ -175,6 +175,7 @@ pub struct EffectiveConfigBuilder {
     prepare_va_params: bool,
     disable_server_va_licenses: bool,
     va_selection: Option<VaStepSelection>,
+    syntax: bool,
 }
 
 impl EffectiveConfigBuilder {
@@ -193,6 +194,7 @@ impl EffectiveConfigBuilder {
             prepare_va_params: false,
             disable_server_va_licenses: false,
             va_selection: None,
+            syntax: false,
         }
     }
 
@@ -211,6 +213,13 @@ impl EffectiveConfigBuilder {
     pub fn without_credentials(mut self) -> Self {
         self.credentials = None;
         self.clear_credentials = true;
+        self
+    }
+
+    /// Check the assigned prepared infobase with Configurator, independent of
+    /// the project's EDT build and test tool configuration.
+    pub fn for_syntax(mut self) -> Self {
+        self.syntax = true;
         self
     }
 
@@ -263,6 +272,30 @@ impl EffectiveConfigBuilder {
         normalize_layer(&mut local_layer)?;
         let mut config = project_layer;
         merge(&mut config, local_layer.clone());
+
+        if self.syntax {
+            let platform = config
+                .get("tools")
+                .and_then(|tools| tools.get("platform"))
+                .cloned();
+            let infobases = config.get("infobases").cloned();
+            config =
+                serde_yaml::from_str("format: DESIGNER\n").map_err(EffectiveConfigError::Yaml)?;
+            // The runner requires one source declaration even for /CheckConfig.
+            // This private placeholder is never loaded or converted.
+            set(&mut config, &["source-set"], serde_yaml::to_value([serde_json::json!({
+                "name": "main", "type": "CONFIGURATION", "path": self.step_root.join("syntax-source")
+            })]).map_err(EffectiveConfigError::Yaml)?)?;
+            if let Some(platform) = platform {
+                set(&mut config, &["tools", "platform"], platform)?;
+            }
+            if let Some(infobases) = infobases {
+                set(&mut config, &["infobases"], infobases)?;
+            }
+            // Discard the original overlay shape too: it must not restore EDT
+            // providers or test paths when the private pair is serialized.
+            local_layer = Value::Mapping(Mapping::new());
+        }
 
         let private = self.step_root.join("private");
         let va_params = self
