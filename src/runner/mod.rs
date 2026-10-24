@@ -353,7 +353,7 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
         ) {
             self.resources_quiescent = false;
             let _ = self.store.with(|store| {
-                store.mark_va_group_unsafe(
+                store.mark_consumer_unsafe(
                     &diagnostic_step
                         .split("/attempt-")
                         .next()

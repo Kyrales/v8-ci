@@ -47,8 +47,15 @@ fn graph_managed_run_restores_execution_and_forward_dependency_prefix() {
     .unwrap();
     let identity = store.bind_plan(&snapshot, &executable, &plan).unwrap();
     let locator = store.locator().unwrap().clone();
+    let marker = store.root().join("staging/cf/v8.syntax/session-barrier.cf");
+    store
+        .begin_consumer_server_barrier("v8.syntax", "Srvr=test;Ref=syntax", &marker)
+        .unwrap();
+    store
+        .advance_consumer_server_barrier("v8.syntax", v8_ci::run_store::ServerBarrierPhase::Denied)
+        .unwrap();
     drop(store);
-    let (_store, restored, _) = RunStore::open_managed(
+    let (mut reopened, restored, _) = RunStore::open_managed(
         &policy,
         &locator,
         &identity,
@@ -56,6 +63,14 @@ fn graph_managed_run_restores_execution_and_forward_dependency_prefix() {
         RedactionSet::default(),
     )
     .unwrap();
+    assert!(!reopened.consumer_resources_quiescent());
+    assert!(reopened.cleanup_consumer_infobases("v8.syntax").is_err());
+    assert_eq!(
+        reopened.group_server_barriers()["v8.syntax"].phase,
+        v8_ci::run_store::ServerBarrierPhase::Denied
+    );
+    reopened.clear_consumer_server_barrier("v8.syntax").unwrap();
+    assert!(reopened.consumer_resources_quiescent());
     assert_eq!(restored.execution().max_parallel, 2);
     assert_eq!(
         restored.execution().mode,

@@ -9,6 +9,32 @@ use std::process::Command;
 use tempfile::tempdir;
 
 #[test]
+fn prepared_dump_locator_requires_registration_and_matching_artifact_hash() {
+    let temp = tempdir().unwrap();
+    let mut store =
+        v8_ci::run_store::RunStore::create(temp.path(), v8_ci::config::RedactionSet::default())
+            .unwrap();
+    assert!(store.prepared_dump_payload().unwrap().is_none());
+    let staged = store.root().join("staging/dump.dt");
+    fs::create_dir_all(staged.parent().unwrap()).unwrap();
+    fs::write(&staged, b"prepared dump").unwrap();
+    store
+        .publish_artifact(
+            &staged,
+            &v8_ci::run_store::ArtifactDestination::new("prepared/prepared.dt").unwrap(),
+        )
+        .unwrap();
+    assert!(store.prepared_dump_payload().unwrap().is_none());
+    let path = store.root().join("prepared/prepared.dt");
+    store
+        .register_infobase(v8_ci::run_store::DatabasePayloadKind::PreparedDump, &path)
+        .unwrap();
+    assert_eq!(store.prepared_dump_payload().unwrap().unwrap(), path);
+    fs::write(path, b"tampered dump").unwrap();
+    assert!(store.prepared_dump_payload().is_err());
+}
+
+#[test]
 fn syntax_exception_input_is_private_frozen_and_rechecked() {
     let temp = tempdir().unwrap();
     let mut store =
@@ -1826,6 +1852,17 @@ fn parallel_server_barriers_are_persisted_and_released_independently() {
     );
     store.clear_group_server_barrier("v8.test.va.2").unwrap();
     assert!(store.cleanup_infobases().is_ok());
+}
+
+#[test]
+fn unsafe_consumer_cannot_be_cleaned_while_its_process_may_be_running() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+    for stage in ["v8.syntax", "v8.test.yaxunit", "v8.test.va.1"] {
+        store.mark_consumer_unsafe(stage).unwrap();
+        assert!(!store.consumer_resources_quiescent());
+        assert!(store.cleanup_consumer_infobases(stage).is_err());
+    }
 }
 
 #[test]
