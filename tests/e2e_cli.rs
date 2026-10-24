@@ -204,7 +204,7 @@ fn main() {{
         println!("cluster : 11111111-1111-1111-1111-111111111111\nhost : cluster.example\nport : 1541");
     }}
     if args.starts_with(&["infobase".into(), "summary".into(), "list".into()]) {{
-        println!("infobase : aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa\nname : ci_prepare\n\ninfobase : bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb\nname : ci_yaxunit\n\ninfobase : cccccccc-cccc-cccc-cccc-cccccccccccc\nname : ci_va");
+        println!("infobase : aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa\nname : ci_prepare\n\ninfobase : bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb\nname : ci_yaxunit\n\ninfobase : cccccccc-cccc-cccc-cccc-cccccccccccc\nname : ci_va\n\ninfobase : eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee\nname : ci_syntax");
     }}
     if args.starts_with(&["session".into(), "list".into()]) && !std::path::Path::new({terminated:?}).exists() {{
         println!("session : dddddddd-dddd-dddd-dddd-dddddddddddd\ninfobase : aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
@@ -1521,6 +1521,80 @@ fn standalone_release_rejects_successful_initialize_without_database_payload() {
     assert_eq!(
         record["attempt_history"]["v8.make.cf"][0]["reason"]["code"],
         "make-cf.verify"
+    );
+}
+
+#[test]
+fn legacy_server_syntax_retry_releases_previous_consumer_lease() {
+    let (temp, config) = minimal_config();
+    write_server_config(&temp, &config);
+    let yaml = fs::read_to_string(&config)
+        .unwrap()
+        .replace(
+            "  server: cluster.example:1545",
+            "  server: cluster.example\n  cluster_host: cluster.example",
+        )
+        .replace(
+            "    prepare: ci_prepare",
+            "    syntax: ci_syntax\n    prepare: ci_prepare",
+        )
+        .replace(
+            "    - v8.prepare\n",
+            "    - v8.prepare\n    - step: v8.syntax\n      retry: 1\n",
+        );
+    fs::write(&config, yaml).unwrap();
+    let runner = fake_runner(&temp, "syntax-retry");
+    let server = fake_server_tool(&temp);
+    let policy = temp.path().join("policy.yaml");
+    fs::write(&policy, "allowed_env: [PG_PASSWORD]\n").unwrap();
+    Command::cargo_bin("v8-ci")
+        .unwrap()
+        .env("V8_CI_RUNNER", runner)
+        .env("V8_CI_RAC", &server)
+        .env("V8_CI_DESIGNER", &server)
+        .env("PG_PASSWORD", "test-password")
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "--policy",
+            policy.to_str().unwrap(),
+            "run",
+        ])
+        .assert()
+        .success();
+    let calls = fs::read_to_string(temp.path().join("runner-calls.log")).unwrap();
+    assert_eq!(
+        calls
+            .lines()
+            .filter(|line| line.split_whitespace().any(|token| token == "syntax"))
+            .count(),
+        2,
+        "{calls}"
+    );
+    let server_calls = fs::read_to_string(temp.path().join("server-calls.log")).unwrap();
+    assert_eq!(
+        server_calls
+            .lines()
+            .filter(|line| line.contains("/RestoreIB")
+                && line.contains("ci_syntax")
+                && !line.contains(" /N "))
+            .count(),
+        2,
+        "{server_calls}"
+    );
+    let run = single_run_root(&temp);
+    let state: serde_json::Value =
+        serde_json::from_slice(&fs::read(run.join("run.json")).unwrap()).unwrap();
+    assert_eq!(
+        state["attempt_history"]["v8.syntax"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(
+        run.join("results/tests/syntax/attempt-2/junit.xml")
+            .is_file()
     );
 }
 

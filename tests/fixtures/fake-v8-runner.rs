@@ -78,6 +78,12 @@ fn main() {
         return;
     }
     if args.iter().any(|arg| arg == "syntax") {
+        let first_attempt = format!("{SENTINEL}.syntax-first");
+        if SCENARIO == "syntax-retry" && !std::path::Path::new(&first_attempt).exists() {
+            std::fs::write(first_attempt, b"failed").unwrap();
+            println!("{}", r#"{"ok":false,"command":"check","duration_ms":20,"data":{"provider":{"selected":"designer","origin":{"kind":"default"}},"provider_dispatched":true,"status":"tool_failed","exit_code":1,"check_name":"designer-config","issues":[{"kind":"object","object":"Designer","message":"Designer exited with code 1; no parseable issues found in /Out log","severity":"ERROR"}],"summary":{"errors":1,"warnings":0,"info":0},"duration_ms":20,"platform_log_path":"work/check.log"},"warnings":[],"steps":[],"error":{"code":"runtime_failure","kind":"runtime","message":"syntax check failed"}}"#);
+            std::process::exit(3);
+        }
         println!("{}", r#"{"ok":true,"command":"check","duration_ms":20,"data":{"provider":{"selected":"designer","origin":{"kind":"default"}},"provider_dispatched":true,"status":"clean","exit_code":0,"check_name":"designer-config","issues":[],"summary":{"errors":0,"warnings":0,"info":0},"duration_ms":20,"platform_log_path":"work/check.log"},"warnings":[],"steps":[]}"#);
         return;
     }

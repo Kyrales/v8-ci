@@ -179,6 +179,72 @@ async fn scenario(all_parallel: bool, cancel: bool, fault: StepExecutionOutcome)
 }
 
 #[tokio::test]
+async fn va_barrier_releases_syntax_while_independent_yaxunit_is_running() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("v8ci.yaml");
+    fs::write(&path, "version: 2\nscheduling: { max_parallel: 3 }\ninfobase: { type: file }\npipelines:\n  ci:\n    - v8.prepare\n    - step: v8.test.yaxunit\n      needs: [v8.prepare]\n    - step: v8.test.va\n      needs: [v8.prepare]\n      tag: smoke\n    - step: v8.test.va\n      needs: [v8.prepare]\n      untag: smoke\n    - step: v8.syntax\n      needs: [v8.test.va]\n    - v8.cleanup\n").unwrap();
+    let config = v8_ci::config::resolve_config(
+        v8_ci::config::load_config(&path, &NoEnv).unwrap(),
+        Selection::default(),
+        &HostPolicy::deny_all(),
+    )
+    .unwrap();
+    let plan = v8_ci::planner::Planner::build(&config, "ci").unwrap();
+    let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+    let mut serial = Serial {
+        prepared: PreparedInfobase::File(FileInfobase::new(
+            temp.path().join("prepared/1Cv8.1CD"),
+            ResourceLease::new(vec![]),
+        )),
+    };
+    let gates: BTreeMap<_, _> = [
+        "v8.test.yaxunit",
+        "v8.test.va.1",
+        "v8.test.va.2",
+        "v8.syntax",
+    ]
+    .map(|id| (id.to_owned(), Arc::new(Semaphore::new(0))))
+    .into();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let checks = Checks {
+        started: tx,
+        gates: gates.clone(),
+        outcomes: Mutex::default(),
+        active: Default::default(),
+        peak: Default::default(),
+    };
+    let mut scheduler = Scheduler::new(&mut store, CancellationToken::new());
+    let execution = scheduler.run_graph(&plan, None, &checks, &mut serial);
+    let control = async {
+        let mut first = vec![
+            rx.recv().await.unwrap(),
+            rx.recv().await.unwrap(),
+            rx.recv().await.unwrap(),
+        ];
+        first.sort();
+        assert_eq!(first, ["v8.test.va.1", "v8.test.va.2", "v8.test.yaxunit"]);
+        gates["v8.test.va.1"].add_permits(1);
+        gates["v8.test.va.2"].add_permits(1);
+        assert_eq!(
+            rx.recv().await.unwrap(),
+            "v8.syntax",
+            "VA barrier must not wait for YAxUnit"
+        );
+        gates["v8.syntax"].add_permits(1);
+        gates["v8.test.yaxunit"].add_permits(1);
+    };
+    let (summary, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(execution, control)
+    })
+    .await
+    .expect("VA barrier must not drain independent workers");
+    assert_eq!(
+        summary.unwrap().outcome(&StepId::new("v8.syntax")),
+        Some(&StepExecutionOutcome::Succeeded)
+    );
+}
+
+#[tokio::test]
 async fn graph_syntax_overlaps_yaxunit_then_va() {
     scenario(false, false, StepExecutionOutcome::TestFailed).await;
 }

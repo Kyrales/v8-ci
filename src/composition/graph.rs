@@ -121,6 +121,9 @@ impl GraphStepExecutor for GraphPipelineExecutor<'_, '_, '_> {
         let resources_quiescent = store
             .with(|store| store.consumer_stage_resources_quiescent(id.as_str()))
             && !matches!(&outcome, StepExecutionOutcome::InfraFailedWithReason { reason } if matches!(reason.code.as_str(), "test.cleanup-uncertain" | "runner.cleanup-uncertain"));
+        if let Some(materialized) = pipeline.syntax_materialized.take() {
+            pipeline.materialized.push(materialized);
+        }
         GraphWorkerResult {
             id,
             outcome,
@@ -226,7 +229,16 @@ mod tests {
         runtime_lifecycle(false, true).await;
     }
 
+    #[tokio::test]
+    async fn legacy_syntax_infra_still_produces_aggregate_report() {
+        runtime_lifecycle_mode(false, true, true).await;
+    }
+
     async fn runtime_lifecycle(resume: bool, syntax_infra: bool) {
+        runtime_lifecycle_mode(resume, syntax_infra, false).await;
+    }
+
+    async fn runtime_lifecycle_mode(resume: bool, syntax_infra: bool, legacy: bool) {
         let temp = tempfile::tempdir().unwrap();
         let project = temp.path().join("project");
         fs::create_dir_all(&project).unwrap();
@@ -243,6 +255,14 @@ mod tests {
             yaml.replace(
                 "    - report.publish",
                 "    - v8.make.cf\n    - report.publish",
+            )
+        } else {
+            yaml
+        };
+        let yaml = if legacy {
+            format!(
+                "version: 2\ninfobase: {{ type: file, seed: '{}' }}\npipelines:\n  ci:\n    - v8.prepare\n    - v8.test.yaxunit\n    - v8.test.va\n    - v8.syntax\n    - v8.make.cf\n    - report.publish\n    - v8.cleanup\n",
+                seed.display()
             )
         } else {
             yaml
@@ -334,7 +354,7 @@ mod tests {
             RunStore::create(temp.path(), RedactionSet::default()).unwrap()
         };
         let port = Runtime {
-            checks: tokio::sync::Barrier::new(3),
+            checks: tokio::sync::Barrier::new(if legacy { 1 } else { 3 }),
             pushed: Default::default(),
             syntax_infra,
         };
@@ -359,7 +379,9 @@ mod tests {
         );
         let checks = GraphPipelineExecutor::new(&config, &context, "graph".into());
         let mut serial = PipelineStepExecutor::new(&config, &context, "graph".into()).unwrap();
-        serial.enable_graph();
+        if !legacy {
+            serial.enable_graph();
+        }
         let resumed_plan;
         let plan = if resume {
             let prefix = plan.prefix_through(&StepId::new("v8.prepare")).unwrap();
@@ -393,15 +415,17 @@ mod tests {
             &plan
         };
         let all = plan.prefix_through(&StepId::new("v8.cleanup")).unwrap();
-        let result = tokio::time::timeout(
-            Duration::from_secs(5),
-            crate::scheduler::Scheduler::new(&mut store, CancellationToken::new()).run_graph(
-                plan,
-                resume.then_some(&all),
-                &checks,
-                &mut serial,
-            ),
-        )
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut scheduler =
+                crate::scheduler::Scheduler::new(&mut store, CancellationToken::new());
+            if legacy {
+                scheduler.run_serial(plan, &mut serial).await
+            } else {
+                scheduler
+                    .run_graph(plan, resume.then_some(&all), &checks, &mut serial)
+                    .await
+            }
+        })
         .await
         .expect("borrowed runtime must overlap checks")
         .unwrap();

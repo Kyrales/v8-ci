@@ -65,6 +65,7 @@ pub(crate) struct PipelineStepExecutor<'config, 'executor, 'context> {
     seed_operations: Arc<dyn SeedOperations + 'executor>,
     prepared: Option<PreparedInfobase>,
     materialized: Vec<PreparedInfobase>,
+    syntax_materialized: Option<PreparedInfobase>,
     attempts: BTreeMap<String, u32>,
     test_artifacts: Vec<ArtifactMetadata>,
     cf_artifact: Option<CfArtifact>,
@@ -139,6 +140,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             seed_operations,
             prepared: None,
             materialized: Vec::new(),
+            syntax_materialized: None,
             attempts: BTreeMap::new(),
             test_artifacts: Vec::new(),
             cf_artifact: None,
@@ -678,6 +680,21 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         if let Err(error) = store.with(|store| store.verify_reservation()) {
             return infra(&self.config.redactions, "syntax.reservation", error);
         }
+        if self.syntax_materialized.is_some() {
+            if !store.with(|store| store.consumer_stage_resources_quiescent("v8.syntax")) {
+                return StepExecutionOutcome::infra(
+                    "retry.quiescence",
+                    "syntax resources are not confirmed quiescent",
+                );
+            }
+            // Release the previous attempt's server lease before reacquiring
+            // the same syntax database. Other consumers keep their leases.
+            self.syntax_materialized = None;
+            if let Err(error) = store.with(|store| store.cleanup_consumer_infobases("v8.syntax")) {
+                let _ = store.with(|store| store.mark_consumer_unsafe("v8.syntax"));
+                return infra(&self.config.redactions, "retry.quiescence", error);
+            }
+        }
         let Some(prepared) = self.prepared.as_ref() else {
             return StepExecutionOutcome::infra(
                 "syntax.precondition",
@@ -708,9 +725,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         )
         .await;
         // Retain ownership even when publishing statistics or logs fails.
-        if let Some(materialized) = result.materialized {
-            self.materialized.push(materialized);
-        }
+        self.syntax_materialized = result.materialized;
         self.test_artifacts
             .extend(restored_test_artifacts(result.artifacts));
         if let Some(summary) = result.summary {
@@ -1554,14 +1569,25 @@ impl StoreStepExecutor for PipelineStepExecutor<'_, '_, '_> {
             return StepExecutionOutcome::Cancelled;
         }
         let states = store.state_snapshot();
-        let diagnostic_va_collection = matches!(
-            node.payload(),
-            StepPayload::VaBarrier
-                | StepPayload::BuiltIn {
-                    kind: StepKind::ReportPublish,
-                    ..
-                }
-        ) && safe_va_collection(store, &states);
+        let diagnostic_va_collection = match node.payload() {
+            StepPayload::VaBarrier => safe_va_collection(store, &states),
+            StepPayload::BuiltIn {
+                kind: StepKind::ReportPublish,
+                ..
+            } => {
+                store.consumer_resources_quiescent()
+                    && states.iter().all(|(id, state)| match state {
+                        crate::domain::StepState::Cancelled { .. } => false,
+                        crate::domain::StepState::InfraFailed => {
+                            id.as_str() == "v8.syntax"
+                                || id.as_str() == "v8.test.va.barrier"
+                                || is_va_group_id(id.as_str())
+                        }
+                        _ => true,
+                    })
+            }
+            _ => false,
+        };
         if !self.graph_mode
             && !diagnostic_va_collection
             && !crate::domain::continuation_allows(node.id().as_str(), states.into_values())
