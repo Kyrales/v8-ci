@@ -21,6 +21,203 @@ fn built_in(step: StepKind) -> StepSpec {
     }
 }
 
+fn needs_step(step: StepKind, needs: &[&str]) -> StepSpec {
+    let mut spec = built_in(step);
+    if let StepSpec::BuiltIn { needs: field, .. } = &mut spec {
+        *field = Some(needs.iter().map(|id| StepId::new(*id)).collect());
+    }
+    spec
+}
+
+fn graph_config(steps: Vec<StepSpec>) -> v8_ci::config::ResolvedConfig {
+    let mut config = pipeline(steps);
+    config.pipelines.get_mut("ci").unwrap().execution_mode =
+        v8_ci::config::PipelineExecutionMode::Graph;
+    config
+}
+
+#[test]
+fn needs_graph_keeps_mandatory_prepare() {
+    let config = graph_config(vec![
+        built_in(StepKind::Prepare),
+        needs_step(StepKind::Syntax, &[]),
+        built_in(StepKind::Yaxunit),
+        built_in(StepKind::ReportPublish),
+    ]);
+    let plan = Planner::build(&config, "ci").unwrap();
+    assert!(
+        plan.dependencies(&StepId::new("v8.syntax"))
+            .unwrap()
+            .contains(&Dependency::artifact(
+                StepId::new("v8.prepare"),
+                ArtifactKind::PreparedInfobase
+            ))
+    );
+    assert!(
+        plan.dependencies(&StepId::new("report.publish"))
+            .unwrap()
+            .contains(&Dependency::all_selected_tests_terminal(vec![
+                StepId::new("v8.syntax"),
+                StepId::new("v8.test.yaxunit")
+            ]))
+    );
+    assert_eq!(plan.execution().max_parallel, 4);
+}
+
+#[test]
+fn graph_prefix_is_dependency_closure() {
+    let config = graph_config(vec![
+        built_in(StepKind::Prepare),
+        needs_step(StepKind::Syntax, &["v8.prepare"]),
+        built_in(StepKind::Yaxunit),
+        needs_step(StepKind::Va, &["v8.test.yaxunit"]),
+    ]);
+    let plan = Planner::build(&config, "ci").unwrap();
+    let prefix = plan.prefix_through(&StepId::new("v8.test.va")).unwrap();
+    assert_eq!(
+        prefix
+            .nodes
+            .iter()
+            .map(|n| n.id().as_str())
+            .collect::<Vec<_>>(),
+        ["v8.prepare", "v8.test.yaxunit", "v8.test.va"]
+    );
+}
+
+#[test]
+fn needs_forward_constructor_snapshot_prefix() {
+    let config = graph_config(vec![
+        built_in(StepKind::Prepare),
+        needs_step(StepKind::Syntax, &["v8.test.va"]),
+        built_in(StepKind::Yaxunit),
+        needs_step(StepKind::Va, &["v8.test.yaxunit"]),
+    ]);
+    let plan = Planner::build(&config, "ci").unwrap();
+    let snapshot = v8_ci::domain::ExecutablePlanSnapshot::from_plan(&plan);
+    let bytes = serde_json::to_vec(&snapshot).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["schema_version"],
+        2
+    );
+    let restored = v8_ci::domain::ExecutablePlanSnapshot::decode_strict(&bytes)
+        .unwrap()
+        .into_plan()
+        .unwrap();
+    assert_eq!(
+        restored.execution().mode,
+        v8_ci::config::PipelineExecutionMode::Graph
+    );
+    assert_eq!(
+        restored
+            .prefix_through(&StepId::new("v8.syntax"))
+            .unwrap()
+            .nodes
+            .len(),
+        4
+    );
+}
+
+#[test]
+fn needs_rejects_cycles_and_missing_references() {
+    for needs in [
+        &["v8.syntax"][..],
+        &["v8.test.va"][..],
+        &["v8.test.va.1"][..],
+    ] {
+        let config = graph_config(vec![
+            built_in(StepKind::Prepare),
+            needs_step(StepKind::Syntax, needs),
+        ]);
+        assert!(Planner::build(&config, "ci").is_err());
+    }
+    let config = graph_config(vec![
+        built_in(StepKind::Prepare),
+        needs_step(StepKind::Syntax, &["v8.test.yaxunit"]),
+        needs_step(StepKind::Yaxunit, &["v8.syntax"]),
+    ]);
+    assert!(Planner::build(&config, "ci").is_err());
+}
+
+#[test]
+fn needs_va_alias_targets_whole_block_and_rejects_mismatch() {
+    let mut config = graph_config(vec![
+        built_in(StepKind::Prepare),
+        needs_step(StepKind::Syntax, &["v8.test.va"]),
+        needs_step(StepKind::Va, &["v8.prepare"]),
+        needs_step(StepKind::Va, &["v8.prepare"]),
+        built_in(StepKind::ReportPublish),
+    ]);
+    let plan = Planner::build(&config, "ci").unwrap();
+    assert!(
+        plan.dependencies(&StepId::new("v8.syntax"))
+            .unwrap()
+            .contains(&Dependency::pipeline_terminal(vec![StepId::new(
+                "v8.test.va.barrier"
+            )]))
+    );
+    assert_eq!(
+        plan.prefix_through(&StepId::new("v8.test.va"))
+            .unwrap()
+            .nodes
+            .len(),
+        4
+    );
+    if let StepSpec::BuiltIn { needs, .. } = &mut config.pipelines.get_mut("ci").unwrap().steps[3] {
+        *needs = Some(vec![]);
+    }
+    assert!(matches!(
+        Planner::build(&config, "ci"),
+        Err(PlannerError::VaNeedsMismatch)
+    ));
+}
+
+#[test]
+fn graph_snapshot_requires_gates_and_rejects_unknown_fields() {
+    let config = graph_config(vec![
+        built_in(StepKind::Prepare),
+        needs_step(StepKind::Syntax, &[]),
+        built_in(StepKind::MakeCf),
+    ]);
+    let plan = Planner::build(&config, "ci").unwrap();
+    assert!(
+        plan.dependencies(&StepId::new("v8.make.cf"))
+            .unwrap()
+            .contains(&Dependency::all_selected_tests_succeeded(vec![
+                StepId::new("v8.syntax")
+            ]))
+    );
+    let base =
+        serde_json::to_value(v8_ci::domain::ExecutablePlanSnapshot::from_plan(&plan)).unwrap();
+    let mut modified = base.clone();
+    modified["nodes"][1]["dependencies"] = serde_json::json!([]);
+    assert!(
+        v8_ci::domain::ExecutablePlanSnapshot::decode_strict(
+            &serde_json::to_vec(&modified).unwrap()
+        )
+        .unwrap()
+        .into_plan()
+        .is_err()
+    );
+    let mut modified = base.clone();
+    modified["execution"]["mode"] = "legacy".into();
+    assert!(
+        v8_ci::domain::ExecutablePlanSnapshot::decode_strict(
+            &serde_json::to_vec(&modified).unwrap()
+        )
+        .unwrap()
+        .into_plan()
+        .is_err()
+    );
+    let mut modified = base;
+    modified["execution"]["unknown"] = true.into();
+    assert!(
+        v8_ci::domain::ExecutablePlanSnapshot::decode_strict(
+            &serde_json::to_vec(&modified).unwrap()
+        )
+        .is_err()
+    );
+}
+
 fn pipeline(steps: Vec<StepSpec>) -> v8_ci::config::ResolvedConfig {
     config_with_steps(steps)
 }

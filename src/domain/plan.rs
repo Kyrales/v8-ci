@@ -1,5 +1,8 @@
 use super::{ArtifactKind, StepId, StepOrdinal, StepPayload};
-use crate::config::{ExecSpec, PublishMode, SecretRef, SecretString, StepKind, VaStepSelection};
+use crate::config::{
+    ExecSpec, PipelineExecutionMode, PublishMode, SecretRef, SecretString, StepKind,
+    VaStepSelection,
+};
 use serde::ser::{Serialize, SerializeStruct, Serializer};
 use serde::{Deserialize, Serialize as DeriveSerialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -41,7 +44,7 @@ impl Dependency {
         Self::PipelineTerminal { nodes }
     }
 
-    fn referenced_ids(&self) -> &[StepId] {
+    pub(crate) fn referenced_ids(&self) -> &[StepId] {
         match self {
             Self::Artifact { producer, .. } => std::slice::from_ref(producer),
             Self::AllSelectedTestsTerminal { tests }
@@ -143,6 +146,10 @@ impl PlanNode {
     pub fn dependencies(&self) -> &[Dependency] {
         &self.dependencies
     }
+
+    pub(crate) fn add_dependency(&mut self, dependency: Dependency) {
+        self.dependencies.push(dependency);
+    }
 }
 
 impl Serialize for PlanNode {
@@ -212,7 +219,29 @@ impl<'a> From<(&'a StepPayload, Option<PublishMode>)> for StablePayload<'a> {
 
 #[derive(Clone, Debug, DeriveSerialize)]
 pub struct Plan {
+    #[serde(skip_serializing_if = "PlanExecution::is_legacy")]
+    execution: PlanExecution,
     nodes: Vec<PlanNode>,
+}
+
+#[derive(Clone, Debug, Deserialize, DeriveSerialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanExecution {
+    pub mode: PipelineExecutionMode,
+    pub max_parallel: usize,
+}
+impl Default for PlanExecution {
+    fn default() -> Self {
+        Self {
+            mode: PipelineExecutionMode::Legacy,
+            max_parallel: 1,
+        }
+    }
+}
+impl PlanExecution {
+    fn is_legacy(&self) -> bool {
+        self.mode == PipelineExecutionMode::Legacy
+    }
 }
 
 pub struct PlanPrefix<'a> {
@@ -319,6 +348,10 @@ impl ExecutablePlanSnapshotV1 {
     }
 
     pub fn into_plan(self) -> Result<Plan, ExecutablePlanSnapshotError> {
+        Plan::try_new(self.into_nodes()?).map_err(ExecutablePlanSnapshotError::InvalidPlan)
+    }
+
+    fn into_nodes(self) -> Result<Vec<PlanNode>, ExecutablePlanSnapshotError> {
         if self.schema_version != 1 {
             return Err(ExecutablePlanSnapshotError::UnsupportedVersion);
         }
@@ -368,12 +401,77 @@ impl ExecutablePlanSnapshotV1 {
                 )
             })
             .collect::<Result<Vec<_>, ExecutablePlanSnapshotError>>()?;
-        Plan::try_new(nodes).map_err(ExecutablePlanSnapshotError::InvalidPlan)
+        Ok(nodes)
     }
 }
 
 fn duration_millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+#[derive(Clone, Debug, DeriveSerialize)]
+#[serde(untagged)]
+pub enum ExecutablePlanSnapshot {
+    V1(ExecutablePlanSnapshotV1),
+    V2(ExecutablePlanSnapshotV2),
+}
+
+#[derive(Clone, Debug, DeriveSerialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutablePlanSnapshotV2 {
+    schema_version: u8,
+    nodes: Vec<ExecutableNodeSnapshot>,
+    execution: PlanExecution,
+}
+
+impl ExecutablePlanSnapshot {
+    pub(crate) const MAX_BYTES_FOR_STORE: u64 = ExecutablePlanSnapshotV1::MAX_BYTES_FOR_STORE;
+
+    pub fn from_plan(plan: &Plan) -> Self {
+        let v1 = ExecutablePlanSnapshotV1::from_plan(plan);
+        if plan.execution.mode == PipelineExecutionMode::Legacy {
+            Self::V1(v1)
+        } else {
+            Self::V2(ExecutablePlanSnapshotV2 {
+                schema_version: 2,
+                nodes: v1.nodes,
+                execution: plan.execution.clone(),
+            })
+        }
+    }
+
+    pub fn decode_strict(bytes: &[u8]) -> Result<Self, ExecutablePlanSnapshotError> {
+        if bytes.len() > ExecutablePlanSnapshotV1::MAX_BYTES {
+            return Err(ExecutablePlanSnapshotError::TooLarge);
+        }
+        let header: serde_json::Value =
+            serde_json::from_slice(bytes).map_err(|_| ExecutablePlanSnapshotError::InvalidJson)?;
+        match header.get("schema_version").and_then(|v| v.as_u64()) {
+            Some(1) => ExecutablePlanSnapshotV1::decode_strict(bytes).map(Self::V1),
+            Some(2) => serde_json::from_slice(bytes)
+                .map(Self::V2)
+                .map_err(|_| ExecutablePlanSnapshotError::InvalidJson),
+            _ => Err(ExecutablePlanSnapshotError::UnsupportedVersion),
+        }
+    }
+
+    pub fn into_plan(self) -> Result<Plan, ExecutablePlanSnapshotError> {
+        match self {
+            Self::V1(v1) => v1.into_plan(),
+            Self::V2(v2) => {
+                if v2.schema_version != 2 || v2.execution.mode != PipelineExecutionMode::Graph {
+                    return Err(ExecutablePlanSnapshotError::UnsupportedVersion);
+                }
+                let nodes = ExecutablePlanSnapshotV1 {
+                    schema_version: 1,
+                    nodes: v2.nodes,
+                }
+                .into_nodes()?;
+                Plan::try_new_with_execution(nodes, v2.execution)
+                    .map_err(ExecutablePlanSnapshotError::InvalidPlan)
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
@@ -391,7 +489,17 @@ pub enum ExecutablePlanSnapshotError {
 }
 
 impl Plan {
-    pub(crate) fn try_new(mut nodes: Vec<PlanNode>) -> Result<Self, PlannerError> {
+    pub(crate) fn try_new(nodes: Vec<PlanNode>) -> Result<Self, PlannerError> {
+        Self::try_new_with_execution(nodes, PlanExecution::default())
+    }
+
+    pub(crate) fn try_new_with_execution(
+        mut nodes: Vec<PlanNode>,
+        execution: PlanExecution,
+    ) -> Result<Self, PlannerError> {
+        if execution.max_parallel == 0 {
+            return Err(PlannerError::InvalidExecution);
+        }
         nodes.sort_by_key(|node| (node.ordinal, node.id.clone()));
         let mut positions = BTreeMap::new();
         let mut ordinals = BTreeSet::new();
@@ -422,8 +530,12 @@ impl Plan {
         if contains_cycle(&nodes, &positions) {
             return Err(PlannerError::Cycle);
         }
-        validate_semantics(&nodes)?;
-        Ok(Self { nodes })
+        validate_semantics(&nodes, execution.mode)?;
+        Ok(Self { nodes, execution })
+    }
+
+    pub fn execution(&self) -> &PlanExecution {
+        &self.execution
     }
 
     pub fn nodes(&self) -> &[PlanNode] {
@@ -461,10 +573,32 @@ impl Plan {
                 target: target.clone(),
             });
         }
+        let mut closure = BTreeSet::from([target_node.id.clone()]);
+        if self.execution.mode == PipelineExecutionMode::Graph {
+            loop {
+                let before = closure.len();
+                for node in &self.nodes {
+                    if closure.contains(&node.id) {
+                        for dependency in &node.dependencies {
+                            closure.extend(dependency.referenced_ids().iter().cloned());
+                        }
+                    }
+                }
+                if before == closure.len() {
+                    break;
+                }
+            }
+        }
         let nodes = self
             .nodes
             .iter()
-            .filter(|node| node.ordinal <= target_node.ordinal)
+            .filter(|node| {
+                if self.execution.mode == PipelineExecutionMode::Graph {
+                    closure.contains(&node.id)
+                } else {
+                    node.ordinal <= target_node.ordinal
+                }
+            })
             .collect::<Vec<_>>();
         let prefix_ids = nodes.iter().map(|node| &node.id).collect::<BTreeSet<_>>();
         for node in &nodes {
@@ -628,7 +762,7 @@ fn validate_group_metadata(nodes: &[PlanNode]) -> Result<(), PlannerError> {
     Ok(())
 }
 
-fn validate_semantics(nodes: &[PlanNode]) -> Result<(), PlannerError> {
+fn validate_semantics(nodes: &[PlanNode], mode: PipelineExecutionMode) -> Result<(), PlannerError> {
     validate_group_metadata(nodes)?;
     // Saved plans before VA-relative numbering used the pipeline position.
     let legacy_va_ids = nodes
@@ -740,7 +874,7 @@ fn validate_semantics(nodes: &[PlanNode]) -> Result<(), PlannerError> {
             StepPayload::BuiltIn {
                 kind: StepKind::MakeCf,
                 ..
-            } if segmented => vec![
+            } if segmented || mode == PipelineExecutionMode::Graph => vec![
                 Dependency::artifact(
                     StepId::new(StepKind::Prepare.identity()),
                     ArtifactKind::PreparedInfobase,
@@ -761,11 +895,40 @@ fn validate_semantics(nodes: &[PlanNode]) -> Result<(), PlannerError> {
             .iter()
             .find(|candidate| matches!(candidate.payload, StepPayload::VaBarrier))
         {
-            if node.ordinal > barrier.ordinal {
+            if mode == PipelineExecutionMode::Legacy && node.ordinal > barrier.ordinal {
                 expected_dependencies.push(Dependency::pipeline_terminal(vec![barrier.id.clone()]));
             }
         }
-        if node.dependencies != expected_dependencies {
+        if mode == PipelineExecutionMode::Graph {
+            if matches!(node.payload, StepPayload::Exec(_)) {
+                expected_dependencies.push(Dependency::pipeline_terminal(
+                    nodes[..position]
+                        .iter()
+                        .map(|node| node.id.clone())
+                        .collect(),
+                ));
+            } else {
+                for exec in nodes[..position]
+                    .iter()
+                    .filter(|node| matches!(node.payload, StepPayload::Exec(_)))
+                {
+                    expected_dependencies
+                        .push(Dependency::pipeline_terminal(vec![exec.id.clone()]));
+                }
+            }
+        }
+        let valid = if mode == PipelineExecutionMode::Legacy {
+            node.dependencies == expected_dependencies
+        } else {
+            expected_dependencies
+                .iter()
+                .all(|dep| node.dependencies.contains(dep))
+                && node.dependencies.iter().all(|dep| {
+                    expected_dependencies.contains(dep)
+                        || matches!(dep, Dependency::PipelineTerminal { .. })
+                })
+        };
+        if !valid {
             return Err(PlannerError::InvalidDependencies {
                 id: node.id.clone(),
             });
@@ -810,6 +973,10 @@ fn visit(
 
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum PlannerError {
+    #[error("pipeline execution limit must be positive")]
+    InvalidExecution,
+    #[error("all VA groups must declare the same needs")]
+    VaNeedsMismatch,
     #[error("invalid VA group metadata or block barrier")]
     InvalidVaGroup,
     #[error("all VA steps must form one contiguous block")]

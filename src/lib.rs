@@ -809,7 +809,7 @@ async fn run_initial_segment_from_cli(
         .prefix_through(&target)
         .map_err(|error| AppError::Config(error.to_string()))?;
     let target = prefix.target.clone();
-    let executable_plan = domain::ExecutablePlanSnapshotV1::from_plan(&plan);
+    let executable_plan = domain::ExecutablePlanSnapshot::from_plan(&plan);
     let identity = store
         .bind_plan(&snapshot, &executable_plan, &plan)
         .map_err(|error| AppError::Unavailable(error.to_string()))?;
