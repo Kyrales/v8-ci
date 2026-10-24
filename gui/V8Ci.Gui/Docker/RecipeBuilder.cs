@@ -31,7 +31,7 @@ public sealed class RecipeBuilder
         var gtk = "libgtk-3-0";
         var glib = "libglib2.0-0";
         var webkit = "libwebkit2gtk-4.0-37";
-        var packages = "locales ca-certificates " + gtk + " " + glib + " " + webkit + " fonts-liberation libfontconfig1 libodbc2 libgsf-1-114 libsm6 libglu1-mesa libxtst6 dbus-x11 iproute2 xvfb xkb-data libimlib2 libxcomposite1 libxfixes3 libxinerama1";
+        var packages = "locales ca-certificates " + gtk + " " + glib + " " + webkit + " fonts-liberation fontconfig libfontconfig1 libodbc2 libgsf-1-114 libsm6 libglu1-mesa libxtst6 dbus-x11 iproute2 xvfb xkb-data libimlib2 libxcomposite1 libxfixes3 libxinerama1";
         if (settings.Packages.Count != 0) packages += " " + string.Join(' ', settings.Packages.Distinct(StringComparer.Ordinal));
         var replacements = new Dictionary<string, string> { ["BASE_IMAGE"] = DockerBuildSettings.DefaultBaseImage, ["PACKAGES"] = packages,
             ["ONEC_VERSION"] = settings.OnecVersion, ["ONEC_BRANCH"] = string.Join('.', settings.OnecVersion.Split('.').Take(3)),

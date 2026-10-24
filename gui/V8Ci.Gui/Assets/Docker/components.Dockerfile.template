@@ -23,13 +23,24 @@ RUN apt-get update \
   && ./autogen.sh && ./configure --prefix=/usr/local && make -j2 \
   && make install DESTDIR=/scrot-install
 
+FROM debian:bookworm-slim@sha256:7ff6ba31527b9e336162fa061746c366c4b2032f4d2cff2078bea43f78efe3f8 AS microsoft-fonts
+RUN sed -i 's/Components: main/Components: main contrib/' /etc/apt/sources.list.d/debian.sources \
+  && apt-get update \
+  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates ttf-mscorefonts-installer=3.8.1 \
+  && test -s /usr/share/fonts/truetype/msttcorefonts/Arial.ttf \
+  && test -s /usr/share/fonts/truetype/msttcorefonts/Times_New_Roman.ttf \
+  && test -s /usr/share/fonts/truetype/msttcorefonts/Courier_New.ttf
+
 FROM platform
 USER root
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
-RUN apt-get -o Acquire::Retries=5 update && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 install -y --no-install-recommends libglu1-mesa libsm6 libxtst6 fonts-liberation libfontconfig1 iproute2 dbus-x11 xvfb libimlib2 libxcomposite1 libxfixes3 libxinerama1 xkb-data && rm -rf /var/lib/apt/lists/* /var/cache/debconf /var/cache/apt/* /tmp/* && install -d -m 1777 -o root -g root /tmp/.X11-unix && (getent group 999 >/dev/null || groupadd --system --gid 999 grp1cv8) && (getent passwd 999 >/dev/null || useradd --system --uid 999 --gid 999 --home-dir /home/usr1cv8 --shell /bin/bash usr1cv8) && install -d -m 0700 -o 999 -g 999 /home/usr1cv8 /opt/onec-ci/base-ib
+RUN apt-get -o Acquire::Retries=5 update && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 install -y --no-install-recommends libglu1-mesa libsm6 libxtst6 fonts-liberation fontconfig libfontconfig1 iproute2 dbus-x11 xvfb libimlib2 libxcomposite1 libxfixes3 libxinerama1 xkb-data && rm -rf /var/lib/apt/lists/* /var/cache/debconf /var/cache/apt/* /tmp/* && install -d -m 1777 -o root -g root /tmp/.X11-unix && (getent group 999 >/dev/null || groupadd --system --gid 999 grp1cv8) && (getent passwd 999 >/dev/null || useradd --system --uid 999 --gid 999 --home-dir /home/usr1cv8 --shell /bin/bash usr1cv8) && install -d -m 0700 -o 999 -g 999 /home/usr1cv8 /opt/onec-ci/base-ib
 COPY --from=edt /opt/1C /opt/1C
 COPY --from=v8runner-builder /usr/local/bin/v8-runner /usr/local/bin/v8-runner
 COPY --from=scrot-builder /scrot-install/usr/local/ /usr/local/
+COPY --from=microsoft-fonts /usr/share/fonts/truetype/msttcorefonts/ /usr/share/fonts/truetype/msttcorefonts/
+COPY --from=microsoft-fonts /usr/share/doc/ttf-mscorefonts-installer/ /usr/share/doc/ttf-mscorefonts-installer/
+RUN fc-cache -f && test "$(fc-match -f '%{family}' Arial)" = Arial && test "$(fc-match -f '%{family}' 'Times New Roman')" = 'Times New Roman' && test "$(fc-match -f '%{family}' 'Courier New')" = 'Courier New'
 COPY entrypoint.sh /usr/local/bin/ci-entrypoint
 RUN chmod 0755 /usr/local/bin/ci-entrypoint
 ADD base-ib.tar.gz /opt/onec-ci/base-ib/
