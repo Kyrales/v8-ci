@@ -707,6 +707,7 @@ fn notification_step_status(step: &crate::integrations::NotificationStep) -> Str
 fn step_label(id: &str) -> &str {
     match id {
         "v8.prepare" => "Подготовка базы",
+        "v8.syntax" => "Синтаксическая проверка",
         "v8.test.yaxunit" => "YAxUnit",
         "v8.test.va" => "Vanessa Automation",
         "v8.test.va.barrier" => "Сборка результатов VA",

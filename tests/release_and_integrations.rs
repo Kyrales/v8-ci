@@ -1033,6 +1033,80 @@ fn report_rejects_result_traversal_before_publication() {
 }
 
 #[tokio::test]
+async fn allure_combines_syntax_yaxunit_va_once() {
+    let workspace = tempdir().unwrap();
+    let paths = [
+        "results/tests/syntax/attempt-2/junit.xml",
+        "results/tests/yaxunit/attempt-1/junit.xml",
+        "results/tests/va/v8.test.va.1/attempt-1/va-result.json",
+        "results/tests/va/v8.test.va.2/attempt-1/other-result.json",
+    ];
+    let mut files = Vec::new();
+    for (i, path) in paths.iter().enumerate() {
+        let file = workspace.path().join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(
+            &file,
+            if i < 2 {
+                format!("<testsuite name=\"suite-{i}\"/>")
+            } else {
+                format!("{{\"name\":\"group-{i}\"}}")
+            },
+        )
+        .unwrap();
+        files.push(file);
+    }
+    let (endpoint, trace, server) = recording_server(6);
+    let publisher = AllurePublisher::for_local_test(
+        endpoint,
+        "syntax-project".into(),
+        workspace.path().join("locks"),
+        Duration::from_secs(1),
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    let publication = publisher
+        .publish(
+            ReportRequest {
+                results_root: workspace.path().into(),
+                results: files,
+            },
+            PublishMode::Live,
+            CancellationToken::new(),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    server.join().unwrap();
+    let ReportPublication::Published { files, .. } = publication else {
+        panic!("published");
+    };
+    assert_eq!(files.len(), 4);
+    let requests = trace.lock().unwrap();
+    let uploads = requests
+        .iter()
+        .filter(|r| r.starts_with("POST /allure-docker-service/send-results"))
+        .collect::<Vec<_>>();
+    assert_eq!(uploads.len(), 1);
+    for name in files {
+        assert!(uploads[0].contains(&format!("filename=\"{name}\"")));
+    }
+    assert!(
+        uploads[0].contains("suite-0")
+            && uploads[0].contains("suite-1")
+            && uploads[0].contains("group-2")
+            && uploads[0].contains("group-3")
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.starts_with("GET /allure-docker-service/generate-report"))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn allure_publishes_junit_retries_with_distinct_names_and_unchanged_contents() {
     let workspace = tempdir().expect("workspace");
     let first = workspace.path().join("tests/yaxunit/attempt-1/junit.xml");

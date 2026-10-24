@@ -155,8 +155,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         store: &mut RunStore,
     ) -> Result<Self, CompositionError> {
         let mut value = Self::new(config, executor, run_id)?;
-        value.test_artifacts =
-            restored_test_artifacts(store.artifact_metadata_with_prefix("results/tests/"));
+        value.test_artifacts = restored_store_test_artifacts(store);
         let naming = resolve_cf_naming_context(
             store,
             &config.project,
@@ -886,6 +885,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         store: &mut RunStore,
         cancellation: CancellationToken,
     ) -> StepExecutionOutcome {
+        self.test_artifacts = restored_store_test_artifacts(store);
         let Some(config) = &self.config.allure else {
             return persist_disabled_publication(
                 store,
@@ -1481,29 +1481,54 @@ fn notification_manifest_entry(path: &Path) -> Result<String, std::io::Error> {
 }
 
 fn restored_test_artifacts(artifacts: Vec<ArtifactMetadata>) -> Vec<ArtifactMetadata> {
+    let mut latest = BTreeMap::new();
+    for artifact in &artifacts {
+        if let Some((step, attempt)) = test_artifact_attempt(artifact) {
+            let current = latest.entry(step).or_insert(0);
+            *current = (*current).max(attempt);
+        }
+    }
     artifacts
         .into_iter()
         .filter(|artifact| {
-            let components = Path::new(&artifact.relative_path)
-                .components()
-                .map(|component| component.as_os_str())
-                .collect::<Vec<_>>();
-            let legacy = components.len() == 5
-                && matches!(
-                    components[2].to_string_lossy().as_ref(),
-                    "syntax" | "yaxunit" | "va"
-                )
-                && components[3].to_string_lossy().starts_with("attempt-");
-            let grouped = components.len() == 6
-                && components[2] == "va"
-                && components[3]
-                    .to_string_lossy()
-                    .strip_prefix("v8.test.va.")
-                    .is_some_and(|ordinal| {
-                        !ordinal.is_empty() && ordinal.bytes().all(|b| b.is_ascii_digit())
-                    })
-                && components[4].to_string_lossy().starts_with("attempt-");
-            (legacy || grouped) && components[0] == "results" && components[1] == "tests"
+            test_artifact_attempt(artifact)
+                .is_some_and(|(step, attempt)| latest.get(&step) == Some(&attempt))
+        })
+        .collect()
+}
+
+fn test_artifact_attempt(artifact: &ArtifactMetadata) -> Option<(String, u32)> {
+    let parts = artifact.relative_path.split('/').collect::<Vec<_>>();
+    if parts.first() != Some(&"results") || parts.get(1) != Some(&"tests") {
+        return None;
+    }
+    let (step, index) = match parts.as_slice() {
+        [_, _, "syntax", _, "junit.xml"] => ("v8.syntax".to_owned(), 3),
+        [_, _, "yaxunit", _, "junit.xml"] => ("v8.test.yaxunit".to_owned(), 3),
+        [_, _, "va", _, _] => ("v8.test.va".to_owned(), 3),
+        [_, _, "va", group, _, _]
+            if group
+                .strip_prefix("v8.test.va.")
+                .is_some_and(|ordinal| ordinal.parse::<u32>().is_ok_and(|n| n > 0)) =>
+        {
+            ((*group).to_owned(), 4)
+        }
+        _ => return None,
+    };
+    let attempt = parts[index].strip_prefix("attempt-")?.parse::<u32>().ok()?;
+    (attempt > 0).then_some((step, attempt))
+}
+
+fn restored_store_test_artifacts(store: &RunStore) -> Vec<ArtifactMetadata> {
+    restored_test_artifacts(store.artifact_metadata_with_prefix("results/tests/"))
+        .into_iter()
+        .filter(|artifact| {
+            test_artifact_attempt(artifact).is_some_and(|(step, attempt)| {
+                // A later failed attempt may have no artifacts; do not resurrect an earlier success.
+                store
+                    .latest_completed_attempt(&step)
+                    .is_none_or(|latest| attempt == latest)
+            })
         })
         .collect()
 }
@@ -1523,8 +1548,7 @@ impl StoreStepExecutor for PipelineStepExecutor<'_, '_, '_> {
     ) -> StepExecutionOutcome {
         self.progress_message = None;
         if self.graph_mode {
-            self.test_artifacts =
-                restored_test_artifacts(store.artifact_metadata_with_prefix("results/tests/"));
+            self.test_artifacts = restored_store_test_artifacts(store);
         }
         if cancellation.is_cancelled() {
             return StepExecutionOutcome::Cancelled;
@@ -3099,6 +3123,58 @@ mod tests {
             .unwrap();
 
         assert_eq!(server_cf_staging_path(&store), persisted);
+    }
+
+    #[test]
+    fn report_does_not_resurrect_old_success_when_latest_attempt_has_no_artifact() {
+        use std::fs;
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+        let source = store.root().join("staging/junit.xml");
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::write(&source, "<testsuite/>").unwrap();
+        store
+            .publish_artifact(
+                &source,
+                &ArtifactDestination::new("results/tests/syntax/attempt-1/junit.xml").unwrap(),
+            )
+            .unwrap();
+        store
+            .record_attempt(&StepId::new("v8.syntax"), 1, "succeeded", 1)
+            .unwrap();
+        assert_eq!(restored_store_test_artifacts(&store).len(), 1);
+        store
+            .record_attempt(&StepId::new("v8.syntax"), 2, "infra-failed", 1)
+            .unwrap();
+        assert!(restored_store_test_artifacts(&store).is_empty());
+    }
+
+    #[test]
+    fn allure_excludes_old_attempts_and_diagnostic_files() {
+        let paths = [
+            "results/tests/syntax/attempt-1/junit.xml",
+            "results/tests/syntax/attempt-2/junit.xml",
+            "results/tests/yaxunit/attempt-1/junit.xml",
+            "results/tests/va/v8.test.va.1/attempt-1/old-result.json",
+            "results/tests/va/v8.test.va.1/attempt-3/new-result.json",
+            "results/tests/va/v8.test.va.1/attempt-3/attachment.txt",
+            "results/tests/va/v8.test.va.2/attempt-1/result.json",
+            "results/tests/syntax/attempt-invalid/junit.xml",
+            "results/diagnostics/syntax/attempt-2/summary.json",
+        ];
+        let artifacts = paths
+            .iter()
+            .map(|path| ArtifactMetadata {
+                relative_path: (*path).into(),
+                size: 1,
+                sha256: "a".repeat(64),
+            })
+            .collect();
+        let selected = restored_test_artifacts(artifacts)
+            .into_iter()
+            .map(|a| a.relative_path)
+            .collect::<Vec<_>>();
+        assert_eq!(selected, [paths[1], paths[2], paths[4], paths[5], paths[6]]);
     }
 
     #[test]
