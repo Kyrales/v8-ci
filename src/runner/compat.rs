@@ -16,6 +16,7 @@ pub enum RunnerCommand {
     TestYaxunit,
     TestVa,
     Make,
+    Syntax,
 }
 
 pub(crate) fn test_summary(
@@ -89,6 +90,7 @@ impl RunnerCommand {
             Self::Launch => "launch",
             Self::TestYaxunit | Self::TestVa => "test",
             Self::Make => "make",
+            Self::Syntax => "check",
         }
     }
 }
@@ -142,6 +144,7 @@ pub fn classify(
         RunnerCommand::Launch => classify_launch(process_status, bytes),
         RunnerCommand::Push => classify_push(process_status, bytes),
         RunnerCommand::Make => classify_make(process_status, bytes),
+        RunnerCommand::Syntax => super::syntax::classify_syntax(process_status, bytes),
         RunnerCommand::TestYaxunit | RunnerCommand::TestVa => {
             classify_test(command, process_status, bytes)
         }
