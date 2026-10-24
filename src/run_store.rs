@@ -9,7 +9,7 @@ use crate::continuation::{
     RecoveryAction, ReservationIdentity, ReservationResource, ReservationStore, RunIdentity,
     TrustedBinaryIdentity, context_sha256, verify_trusted_binary,
 };
-use crate::domain::{AppExitCode, ExecutablePlanSnapshotV1, Plan, StepId, StepState};
+use crate::domain::{AppExitCode, ExecutablePlanSnapshot, Plan, StepId, StepState};
 use crate::executor::RunnerIdentity;
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::ambient_authority;
@@ -489,7 +489,7 @@ impl RunStore {
     pub fn bind_plan(
         &mut self,
         config: &CanonicalConfigSnapshot,
-        executable: &ExecutablePlanSnapshotV1,
+        executable: &impl Serialize,
         plan: &Plan,
     ) -> Result<RunIdentity, RunStoreError> {
         if self.identity().is_some() || self.record.plan_written {
@@ -911,18 +911,24 @@ impl RunStore {
     }
 
     pub fn portable_artifact_paths(&self) -> Vec<PathBuf> {
-        self.record
+        let mut paths = self
+            .record
             .artifacts
             .keys()
             .filter(|path| {
                 path.starts_with("results/tests/yaxunit/")
+                    || path.starts_with("results/tests/syntax/")
                     || path.starts_with("results/tests/va/")
                     || path.starts_with("results/publications/report.publish/")
                     || (path.starts_with("results/publications/release.publish/")
                         && path.ends_with(".json"))
             })
             .map(PathBuf::from)
-            .collect()
+            .collect::<Vec<_>>();
+        if self.dir.exists("inputs/syntax-exceptions.txt") {
+            paths.push(PathBuf::from("inputs/syntax-exceptions.txt"));
+        }
+        paths
     }
 
     pub fn artifact_metadata_with_prefix(&self, prefix: &str) -> Vec<ArtifactMetadata> {
@@ -4327,10 +4333,10 @@ fn read_managed_contents(
         .map_err(|source| io_error("open executable plan", EXECUTABLE_PLAN_FILE, source))?;
     let mut executable_bytes = Vec::new();
     executable_file
-        .take(ExecutablePlanSnapshotV1::MAX_BYTES_FOR_STORE + 1)
+        .take(ExecutablePlanSnapshot::MAX_BYTES_FOR_STORE + 1)
         .read_to_end(&mut executable_bytes)
         .map_err(|source| io_error("read executable plan", EXECUTABLE_PLAN_FILE, source))?;
-    let executable = ExecutablePlanSnapshotV1::decode_strict(&executable_bytes)
+    let executable = ExecutablePlanSnapshot::decode_strict(&executable_bytes)
         .map_err(|_| RunStoreError::InvalidManagedIdentity)?;
     let semantic_bytes = serde_json::to_vec(&executable)?;
     if format!("{:x}", Sha256::digest(semantic_bytes)) != identity.plan_sha256 {
