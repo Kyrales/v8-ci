@@ -1,6 +1,11 @@
 mod compat;
 pub(crate) mod effective;
 pub(crate) mod envelope;
+mod syntax;
+
+pub use syntax::{
+    SyntaxInvocation, SyntaxIssue, SyntaxReport, SyntaxSeverity, parse_syntax_report,
+};
 
 pub(crate) use compat::validate_common;
 
@@ -71,6 +76,7 @@ pub struct RunnerClient<'executor, 'context, 'store> {
     test_summary: Option<TestSummary>,
     resources_quiescent: bool,
     confirmed_empty_selection: bool,
+    syntax_report: Option<SyntaxReport>,
     log: Option<crate::process::ProcessLogContext>,
 }
 
@@ -96,6 +102,7 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
             test_summary: None,
             resources_quiescent: true,
             confirmed_empty_selection: false,
+            syntax_report: None,
             log: None,
         }
     }
@@ -142,6 +149,35 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
             cancellation,
         )
         .await
+    }
+
+    pub async fn syntax(
+        &mut self,
+        step: &str,
+        config: EffectiveConfigGuard,
+        modes: &[String],
+        cancellation: CancellationToken,
+    ) -> Result<SyntaxInvocation, RunnerClientError> {
+        self.syntax_report = None;
+        let args = modes
+            .iter()
+            .map(|mode| OsString::from(format!("--{mode}")))
+            .collect::<Vec<_>>();
+        let outcome = self
+            .invoke(
+                step,
+                config,
+                RunnerCommand::Syntax,
+                &args,
+                None,
+                cancellation,
+            )
+            .await?;
+        Ok(SyntaxInvocation {
+            outcome,
+            report: self.syntax_report.take(),
+            resources_quiescent: self.resources_quiescent,
+        })
     }
 
     pub async fn push(
@@ -349,6 +385,10 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
                     );
                     match classified {
                         Ok(outcome) => {
+                            if command == RunnerCommand::Syntax {
+                                self.syntax_report =
+                                    Some(parse_syntax_report(output.stdout.text.as_bytes())?);
+                            }
                             if matches!(command, RunnerCommand::TestYaxunit | RunnerCommand::TestVa)
                                 && matches!(
                                     outcome,
@@ -831,6 +871,7 @@ impl RunnerCommand {
             Self::TestYaxunit => &["test", "--no-push", "yaxunit", "--junit-output"],
             Self::TestVa => &["test", "--no-push", "va"],
             Self::Make => &["make"],
+            Self::Syntax => &["syntax"],
         }
     }
 }

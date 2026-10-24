@@ -1,0 +1,27 @@
+{
+  "ok": true,
+  "command": "check",
+  "duration_ms": 20,
+  "data": {
+    "provider": {
+      "selected": "designer",
+      "origin": {
+        "kind": "default"
+      }
+    },
+    "provider_dispatched": true,
+    "status": "clean",
+    "exit_code": 0,
+    "check_name": "designer-config",
+    "issues": [],
+    "summary": {
+      "errors": 0,
+      "warnings": 0,
+      "info": 0
+    },
+    "duration_ms": 20,
+    "platform_log_path": "work/check.log"
+  },
+  "warnings": [],
+  "steps": []
+}
