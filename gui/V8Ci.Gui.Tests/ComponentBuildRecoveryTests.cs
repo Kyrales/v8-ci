@@ -46,7 +46,13 @@ public sealed class ComponentBuildRecoveryTests
     [InlineData("old", true)]
     [InlineData("external", true)]
     [InlineData("candidate-absent", true)]
-    public async Task RecoveryRestoresOnlyOwnCandidateAndKeepsLeaseUntilExplicitDetach(string targetState, bool approve)
+    [InlineData("candidate", true, true)]
+    [InlineData("old", true, true)]
+    [InlineData("building", true, true)]
+    [InlineData("external-building", true, true)]
+    [InlineData("old", true, false, true)]
+    [InlineData("building", true, true, false, true)]
+    public async Task RecoveryRestoresOnlyOwnCandidateAndKeepsLeaseUntilExplicitDetach(string targetState, bool approve, bool observedExit = false, bool requireHostProfile = false, bool seedStage = false)
     {
         var root = Directory.CreateTempSubdirectory("v8-ci-recover-target-").FullName;
         try
@@ -56,7 +62,7 @@ public sealed class ComponentBuildRecoveryTests
             string Id(char value) => "sha256:" + new string(value, 64);
             const string endpoint = "npipe:////./pipe/fixture";
             const string target = "fixture-ci:target";
-            var originalId = Id(targetState == "old" ? 'c' : targetState == "external" ? 'e' : 'd');
+            var originalId = Id(targetState is "old" or "building" ? 'c' : targetState.StartsWith("external", StringComparison.Ordinal) ? 'e' : 'd');
             JsonObject Image(string reference, string id) => new() { ["reference"] = reference, ["id"] = id, ["size"] = 123L, ["labels"] = new JsonObject() };
             await File.WriteAllTextAsync(state, new JsonObject { ["components"] = true, ["context"] = "fixture-context", ["endpoint"] = endpoint,
                 ["targetReference"] = target, ["candidateId"] = Id('d'), ["scenario"] = "success",
@@ -69,19 +75,25 @@ public sealed class ComponentBuildRecoveryTests
             using var registry = new OperationRegistry(Path.Combine(root, "operations"));
             registry.Reserve(owner);
             var workspace = ComponentImageRecipe.CreateWorkspace(root);
-            var client = new DockerClient(fixture, owner, environment);
+            var host = Environment.GetEnvironmentVariables().Cast<System.Collections.DictionaryEntry>().ToDictionary(e => (string)e.Key, e => (string)e.Value!);
+            var client = new DockerClient(fixture, new OperationSnapshot(owner.Id, project, owner.Kind, fixture, [], root, host, [], []), environment);
             var identity = await client.InspectContextAsync("fixture-context", CancellationToken.None);
-            registry.RecordComponentCheckpoint(owner.Id, new(workspace, "fixture-ci:candidate", target, targetState == "candidate-absent" ? null : Id('c'), Id('d'), ComponentBuildPhase.Promoting, [])
+            registry.RecordComponentCheckpoint(owner.Id, new(workspace, "fixture-ci:candidate", target, targetState == "candidate-absent" ? null : Id('c'), targetState.Contains("building") ? null : Id('d'), targetState.Contains("building") ? ComponentBuildPhase.Building : ComponentBuildPhase.Promoting, [])
                 { ContextFingerprint = identity.Fingerprint });
-            var child = await new CliClient().StartAsync(owner, CancellationToken.None);
-            registry.AttachComponentProcess(owner.Id, owner, child.Identity);
+            var stage = seedStage ? new OperationSnapshot(owner.Id, project, OperationKind.SeedPreparation,
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "cmd.exe"), ["/d", "/c", "exit", "0"], root, environment, [], []) : owner;
+            var child = await new CliClient().StartAsync(stage, CancellationToken.None);
+            registry.AttachComponentProcess(owner.Id, stage, child.Identity);
             await foreach (var _ in child.Output.ReadAllAsync()) { }
             Assert.Equal(0, await child.Completion);
+            if (requireHostProfile) environment["V8CI_TEST_REQUIRE_PROFILE"] = "1";
+            if (observedExit) registry.ObserveComponentProcessExit(owner.Id, child);
+            if (seedStage) Assert.Equal(fixture, Assert.Single(registry.Active).DockerExecutable);
             await new OperationRecovery(registry).ReconcileAsync(CancellationToken.None);
             var recovery = new ComponentBuildRecovery(registry, environment);
             var asked = false;
             Task<bool> Confirm(ComponentBuildCheckpoint _) { asked = true; return Task.FromResult(approve); }
-            if (targetState == "external")
+            if (targetState.StartsWith("external", StringComparison.Ordinal))
                 await Assert.ThrowsAsync<IOException>(() => recovery.RestorePreviousTargetAsync(owner.Id, Confirm, CancellationToken.None));
             else
                 Assert.Equal(targetState == "old" || approve, await recovery.RestorePreviousTargetAsync(owner.Id, Confirm, CancellationToken.None));

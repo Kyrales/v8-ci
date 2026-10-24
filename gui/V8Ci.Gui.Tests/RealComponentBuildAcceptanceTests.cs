@@ -39,11 +39,11 @@ public sealed class RealComponentBuildAcceptanceTests
     }
 
     [Fact]
-    public async Task PushExistingBaseThroughGui()
+    public async Task PushExistingCompleteImageThroughGui()
     {
         if (Environment.GetEnvironmentVariable("V8CI_GUI_COMPONENT_PUSH") != "1") return;
         var target = Environment.GetEnvironmentVariable("V8CI_GUI_COMPONENT_TARGET")!;
-        Assert.Contains("-base:", target);
+        Assert.Contains("-ci:", target);
         var docker = Environment.GetEnvironmentVariable("V8CI_GUI_DOCKER_ACCEPTANCE")!;
         var root = Directory.CreateTempSubdirectory("v8-ci-real-push-").FullName;
         try
@@ -71,7 +71,7 @@ public sealed class RealComponentBuildAcceptanceTests
     // Opt in with source docker.json, an explicit distinct target, Docker executable,
     // and reports directory. No runtime project environment or credentials are imported.
     [Fact]
-    public async Task ReadyDtBuildThroughGuiSurvivesReopenAndRunsEntrypoint()
+    public async Task ReadySeedBuildThroughGuiSurvivesReopenAndRunsEntrypoint()
     {
         var source = Environment.GetEnvironmentVariable("V8CI_GUI_COMPONENT_SETTINGS");
         if (source is null) return;
@@ -81,9 +81,10 @@ public sealed class RealComponentBuildAcceptanceTests
         var reports = Required("V8CI_COMPONENT_ACCEPTANCE_REPORTS");
         var originalSettings = await File.ReadAllBytesAsync(source);
         var input = JsonNode.Parse(originalSettings)!.AsObject();
-        Assert.Contains("-base:", target, StringComparison.Ordinal);
+        Assert.Contains("-ci:", target, StringComparison.Ordinal);
         var seed = input["distributions"]!["seed"]!.GetValue<string>();
-        Assert.Equal(".dt", Path.GetExtension(seed), ignoreCase: true);
+        Assert.Contains(Path.GetExtension(seed).ToLowerInvariant(), new[] { ".dt", ".1cd" });
+        var seedFile = Path.GetExtension(seed).Equals(".dt", StringComparison.OrdinalIgnoreCase) ? "base.dt" : "1Cv8.1CD";
         var seedHash = await HashAsync(seed, CancellationToken.None);
         Assert.NotNull(seedHash);
         var context = input["dockerContext"]!.GetValue<string>();
@@ -109,6 +110,7 @@ public sealed class RealComponentBuildAcceptanceTests
         settings.Set("applyAfterBuild", false);
         using var registry = new OperationRegistry(Path.Combine(root, "operations"));
         using var model = new DockerViewModel(documents, environment, settings, registry, docker, buildEnvironmentRoot: Path.Combine(root, "build-protected"));
+        model.Reference = target; // Confirm the new recipe target explicitly, as the GUI setup action does.
         using var log = new StreamWriter(logPath) { AutoFlush = true };
         model.Log.CollectionChanged += (_, args) => { if (args.NewItems is not null) foreach (var line in args.NewItems.OfType<RunLogLine>()) log.WriteLine($"{line.Timestamp:O} {line.Source} {line.Text}"); };
         async Task<bool> Save(CancellationToken ct)
@@ -116,7 +118,7 @@ public sealed class RealComponentBuildAcceptanceTests
             foreach (var file in documents.Documents.Where(file => file.NeedsDiffApproval)) documents.ApproveRewrite(file.Path, file.DraftHash);
             return (await new SaveCoordinator(Path.Combine(root, "backups")).SaveAsync(documents, registry.GetLockedPaths(), ct)).Success;
         }
-        model.ResolveBeforeOperation = Save;
+        model.ResolveBeforeOperation = Save; model.SaveAfterSuccess = Save;
         using var deadline = new CancellationTokenSource(TimeSpan.FromHours(2));
         var watch = Stopwatch.StartNew(); var succeeded = false; string? runtimeCheck = null;
         try
@@ -124,8 +126,8 @@ public sealed class RealComponentBuildAcceptanceTests
             Assert.True(await Save(deadline.Token));
             Assert.True(model.CanBuild);
             Assert.True(await model.BuildAsync(deadline.Token), model.Error);
-            Assert.True(model.ImageReady); Assert.False(model.EnvironmentApplied);
-            Assert.Equal("unchanged:tag", environment.ReadValue("V8_CI_IMAGE"));
+            Assert.True(model.ImageReady); Assert.True(model.EnvironmentApplied, model.Status);
+            Assert.Equal(target, environment.ReadValue("V8_CI_IMAGE"));
             var image = Assert.IsType<DockerImage>(model.SelectedImage);
             Assert.Equal(target, image.Reference); Assert.Equal(context, image.Context);
             Assert.Empty(registry.Active); Assert.Empty(model.PreparedContexts);
@@ -135,8 +137,11 @@ public sealed class RealComponentBuildAcceptanceTests
             var reopenedSettings = await ImageSettings.LoadAsync(reopened, deadline.Token);
             using var reopenedModel = new DockerViewModel(reopened, reopenedEnvironment, reopenedSettings, registry, docker);
             await reopenedModel.RefreshAsync(deadline.Token);
-            Assert.Null(reopenedModel.Error); Assert.Equal(image, reopenedModel.SelectedImage);
-            Assert.Equal("unchanged:tag", reopenedEnvironment.ReadValue("V8_CI_IMAGE"));
+            Assert.Null(reopenedModel.Error); Assert.Contains(image, reopenedModel.Images);
+            Assert.Null(reopenedModel.SelectedImage); // Browsing candidates is independent of the current CI image.
+            Assert.True(reopenedModel.ImageReady);
+            Assert.Equal(target, reopenedModel.Reference); Assert.Equal(target, reopenedModel.CurrentReference);
+            Assert.Equal(target, reopenedEnvironment.ReadValue("V8_CI_IMAGE"));
             var hostEnvironment = Environment.GetEnvironmentVariables().Cast<System.Collections.DictionaryEntry>()
                 .ToDictionary(entry => (string)entry.Key, entry => (string)entry.Value!, StringComparer.OrdinalIgnoreCase);
             var owner = new OperationSnapshot(Guid.NewGuid(), project, OperationKind.Plan, docker, [], root, hostEnvironment, [], []);
@@ -147,7 +152,7 @@ public sealed class RealComponentBuildAcceptanceTests
             var edtVersion = input["components"]!["edtVersion"]!.GetValue<string>();
             var check = "set -eu; test -S /tmp/.X11-unix/X99; grep -Fx 'DisableUnsafeActionProtection=.*' /opt/1cv8/conf/conf.cfg; " +
                 "test -x /opt/1cv8/x86_64/" + version + "/1cv8; grep -Fx 'product.version=" + edtVersion + "' /opt/1C/1CE/components/1cedt/configuration/config.ini; " +
-                "test \"$(stat -c '%a:%u:%g' /opt/onec-ci/base-ib/base.dt)\" = '600:999:999'; sha256sum /opt/onec-ci/base-ib/base.dt; v8-runner --version";
+                "test \"$(stat -c '%a:%u:%g' /opt/onec-ci/base-ib/" + seedFile + ")\" = '600:999:999'; sha256sum /opt/onec-ci/base-ib/" + seedFile + "; v8-ci --version; v8-ci --help >/dev/null; v8-runner --version; scrot -z /tmp/runtime-proof.png; test -s /tmp/runtime-proof.png";
             var start = new ProcessStartInfo(docker) { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
             foreach (var arg in new[] { "--context", context, "run", "--rm", "--network", "none", image.Id, "bash", "-c", check }) start.ArgumentList.Add(arg);
             using var process = Process.Start(start)!;

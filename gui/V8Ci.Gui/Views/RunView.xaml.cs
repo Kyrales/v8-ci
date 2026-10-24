@@ -12,6 +12,8 @@ namespace V8Ci.Gui.Views;
 
 public partial class RunView : UserControl
 {
+    public event EventHandler? DockerRequested;
+    private void OpenDocker(object sender, RoutedEventArgs args) => DockerRequested?.Invoke(this, EventArgs.Empty);
     public event EventHandler? DetachRequested;
     public event EventHandler? HistoryBackRequested;
     public event EventHandler? HistoryRepeatRequested;

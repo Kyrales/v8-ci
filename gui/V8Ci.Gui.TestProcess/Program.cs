@@ -85,6 +85,7 @@ if (args.Length == 4 && args[0] == "--owner-gui")
 }
 if (Environment.GetEnvironmentVariable("V8CI_TEST_DOCKER_STATE") is { } dockerState)
 {
+    if (Environment.GetEnvironmentVariable("V8CI_TEST_REQUIRE_PROFILE") == "1" && Environment.GetEnvironmentVariable("USERPROFILE") is null) return 41;
     if (Environment.GetEnvironmentVariable("V8CI_TEST_DOCKER_CALLS") is { } dockerCalls)
         await File.AppendAllTextAsync(dockerCalls, JsonSerializer.Serialize(new { args, hasProjectPassword = Environment.GetEnvironmentVariable("IB_PASSWORD") is not null }) + "\n");
     using var state = JsonDocument.Parse(await File.ReadAllTextAsync(dockerState));
@@ -161,6 +162,8 @@ if (Environment.GetEnvironmentVariable("V8CI_TEST_DOCKER_STATE") is { } dockerSt
     else if (args.Length == 5 && args[0] == "--context" && args[1] == context && args[2] == "image" && args[3] is "pull" or "push")
     {
         Console.Error.WriteLine(args[3] + " output private-project-canary");
+        if (state.RootElement.TryGetProperty(args[3] + "Error", out var operationError) && operationError.ValueKind == JsonValueKind.String)
+            Console.Error.WriteLine(operationError.GetString());
         if (state.RootElement.TryGetProperty(args[3] + "Wait", out var marker) && marker.ValueKind == JsonValueKind.String)
         {
             await File.WriteAllTextAsync(marker.GetString()!, "started");

@@ -1,7 +1,19 @@
+FROM {{BASE_IMAGE}} AS scrot-builder
+RUN apt-get update \
+  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      build-essential autoconf autoconf-archive automake pkg-config git \
+      libimlib2-dev libx11-dev libxcomposite-dev libxfixes-dev libxinerama-dev \
+  && git clone --depth 1 --branch 1.12.1 https://github.com/resurrecting-open-source-projects/scrot.git /tmp/scrot \
+  && cd /tmp/scrot \
+  && test "$(git rev-parse HEAD)" = 7a169bc19d5a63707ea73d88210e7e8b72a1cd08 \
+  && ./autogen.sh && ./configure --prefix=/usr/local && make -j2 \
+  && make install DESTDIR=/scrot-install
+
 FROM {{BASE_IMAGE}}
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get update && apt-get install -y --no-install-recommends {{PACKAGES}} && rm -rf /var/lib/apt/lists/* && locale-gen ru_RU.UTF-8
+RUN apt-get update && apt-get install -y --no-install-recommends {{PACKAGES}} && rm -rf /var/lib/apt/lists/* && localedef -i ru_RU -c -f UTF-8 ru_RU.UTF-8
+COPY --from=scrot-builder /scrot-install/usr/local/ /usr/local/
 COPY scripts/install.sh /tmp/install.sh
 COPY scripts/prune-edt-natives.sh /tmp/prune-edt-natives.sh
 RUN --mount=type=bind,source=inputs,target=/distr,readonly cp /distr/platform.run /tmp/platform.run && cp /distr/edt.tar.gz /tmp/edt.tar.gz && bash /tmp/install.sh && rm -rf /tmp/*
@@ -15,5 +27,8 @@ ENV LANG=ru_RU.UTF-8 LC_ALL=ru_RU.UTF-8 LANGUAGE=ru_RU:ru BASE_IB_DIR=/opt/onec-
 ENV PATH="/opt/1cv8/x86_64/{{ONEC_VERSION}}:/opt/1C/1CE/components/1cedt:$PATH"
 LABEL onec.version="{{ONEC_VERSION}}" edt.version="{{EDT_VERSION}}" v8-runner.version="{{RUNNER_VERSION}}"
 WORKDIR /workspace
+COPY v8-ci /usr/local/bin/v8-ci
+RUN chmod 0755 /usr/local/bin/v8-ci && /usr/local/bin/v8-ci --version && /usr/local/bin/v8-ci --help >/dev/null
+LABEL v8-ci.runtime="embedded-musl"
 ENTRYPOINT ["/usr/local/bin/ci-entrypoint"]
 CMD ["bash"]

@@ -12,7 +12,7 @@ public sealed partial class DockerViewModel
     public string? ScriptReviewHash {get;private set;}
     public string ScriptPreview {get;private set;}="";
     public bool CanTrustScript=>InputsEditable && ScriptReviewHash is not null;
-    public bool ScriptTrusted {get=>scriptTrusted;set {if(!InputsEditable || value && ScriptReviewHash is null)return;scriptTrusted=value;Changed();Changed(nameof(CanBuild));}}
+    public bool ScriptTrusted {get=>scriptTrusted;set {if(!InputsEditable || value && ScriptReviewHash is null)return;scriptTrusted=value;Changed();Changed(nameof(CanBuild));Changed(nameof(BuildUnavailableReason));}}
     private void ResetScriptReview()
     {
         scriptTrusted=false;ScriptReviewHash=null;ScriptPreview="";

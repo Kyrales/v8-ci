@@ -20,20 +20,20 @@ public sealed class RecipeBuilder
     public IReadOnlyDictionary<string, string> Generate(ProjectIdentity project, DockerBuildSettings settings)
     {
         var reference = Reference(settings);
-        if (settings.BaseImage != "ubuntu:22.04" ||
+        if (settings.BaseImage != DockerBuildSettings.DefaultBaseImage && settings.BaseImage != "ubuntu:22.04" ||
             !Regex.IsMatch(settings.OnecVersion, @"\A8\.[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}\z") ||
             !Regex.IsMatch(settings.EdtVersion, @"\A2026\.1\.[0-9]+\z") ||
             !Regex.IsMatch(settings.RunnerVersion, @"\A0\.11\.[0-9]+\z") || settings.SeedMode is not ("file" or "server"))
-            throw new InvalidOperationException("Для шаблона нужны Ubuntu 22.04, версия платформы 1С в формате 8.x.x.x, EDT 2026.1 и v8-runner 0.11 для Linux x64. Для другого сочетания выберите собственный Dockerfile.");
+            throw new InvalidOperationException("Для шаблона нужны закреплённый образ Astra UBI18, версия платформы 1С в формате 8.x.x.x, EDT 2026.1 и v8-runner 0.11 для Linux x64. Для другой базы выберите собственный Dockerfile.");
         var extra = new HashSet<string>(["curl", "git", "postgresql-client", "unzip"], StringComparer.Ordinal);
         if (settings.Packages.Count > 16 || settings.Packages.Any(package => !extra.Contains(package)))
             throw new InvalidOperationException("Выберите пакеты из поддерживаемого списка.");
         var gtk = "libgtk-3-0";
         var glib = "libglib2.0-0";
         var webkit = "libwebkit2gtk-4.0-37";
-        var packages = "locales ca-certificates " + gtk + " " + glib + " " + webkit + " libfontconfig1 libodbc2 libgsf-1-114 libsm6 libglu1-mesa libxtst6 dbus-x11 iproute2 xvfb xkb-data scrot";
+        var packages = "locales ca-certificates " + gtk + " " + glib + " " + webkit + " fonts-liberation libfontconfig1 libodbc2 libgsf-1-114 libsm6 libglu1-mesa libxtst6 dbus-x11 iproute2 xvfb xkb-data libimlib2 libxcomposite1 libxfixes3 libxinerama1";
         if (settings.Packages.Count != 0) packages += " " + string.Join(' ', settings.Packages.Distinct(StringComparer.Ordinal));
-        var replacements = new Dictionary<string, string> { ["BASE_IMAGE"] = settings.BaseImage, ["PACKAGES"] = packages,
+        var replacements = new Dictionary<string, string> { ["BASE_IMAGE"] = DockerBuildSettings.DefaultBaseImage, ["PACKAGES"] = packages,
             ["ONEC_VERSION"] = settings.OnecVersion, ["ONEC_BRANCH"] = string.Join('.', settings.OnecVersion.Split('.').Take(3)),
             ["EDT_VERSION"] = settings.EdtVersion, ["RUNNER_VERSION"] = settings.RunnerVersion,
             ["SEED_FILE"] = settings.SeedMode == "server" ? "base.dt" : "1Cv8.1CD" };

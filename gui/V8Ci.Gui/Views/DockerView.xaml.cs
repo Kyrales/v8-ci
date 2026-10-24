@@ -21,10 +21,30 @@ public partial class DockerView : UserControl
             });
         }
     }
-    private void ReadyMode(object sender, RoutedEventArgs args) { if (DataContext is DockerViewModel model) model.Mode = "ready"; }
-    private void GeneratedMode(object sender, RoutedEventArgs args) { if (DataContext is DockerViewModel model) model.Mode = model.BuildMethod; }
+    private void ConfigureBuild(object? sender, EventArgs args)
+    {
+        BuildSettings.IsExpanded = true;
+        BuildSettings.BringIntoView();
+        BuildSettings.Focus();
+    }
+    private void UseSavedBuild(object sender, RoutedEventArgs args)
+    {
+        if (DataContext is not DockerViewModel model) return;
+        if (MessageBox.Show(Window.GetWindow(this),
+            $"Сохранённые параметры сборки будут использоваться для другого имени.\n\nБыло: {model.BuildReference}\nБудет: {model.Reference}\n\nИзменения нужно сохранить.",
+            "Изменить имя в рецепте", MessageBoxButton.YesNo, MessageBoxImage.Question) == MessageBoxResult.Yes)
+            model.UseSavedBuildForCurrentImage();
+    }
+    private void ConfirmBuildSettings(object sender, RoutedEventArgs args)
+    {
+        if (DataContext is DockerViewModel model)
+        {
+            model.ConfirmBuildTarget();
+        }
+    }
     private async void Refresh(object sender, RoutedEventArgs args) { if (DataContext is DockerViewModel model) await model.RefreshAsync(CancellationToken.None); }
     private async void Apply(object sender, RoutedEventArgs args) { if (DataContext is DockerViewModel model) await model.ApplySelectedAsync(CancellationToken.None); }
+    private async void DownloadCandidate(object sender, RoutedEventArgs args) { if (DataContext is DockerViewModel model) await model.DownloadCandidateAsync(CancellationToken.None); }
     private void OpenEnvironment(object sender, RoutedEventArgs args) => EnvironmentRequested?.Invoke(this, EventArgs.Empty);
     private void CopyImageId(object sender, RoutedEventArgs args)
     {

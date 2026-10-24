@@ -84,7 +84,8 @@ public sealed partial class OperationRegistry : IDisposable
                 paths, null, null, null, null, null, ReadinessService.Argument(snapshot.Arguments, "--docker-context") ??
                     (snapshot.Kind is OperationKind.DockerPull or OperationKind.DockerBuild or OperationKind.DockerPush or OperationKind.DockerUpdate ? snapshot.DockerContext ?? ReadinessService.Argument(snapshot.Arguments, "--context") : null),
                 snapshot.DockerEndpoint ?? ReadinessService.Argument(snapshot.Arguments, "--expected-docker-endpoint"), OperationState.Starting, DateTimeOffset.UtcNow)
-                { GitBranchName = snapshot.GitBranchName, ResourceKeys = keys, Pipeline = pipeline.Length > 256 ? pipeline[..256] : pipeline,
+                { DockerExecutable = snapshot.Kind == OperationKind.DockerBuild ? Path.GetFullPath(snapshot.Executable) : null,
+                    GitBranchName = snapshot.GitBranchName, ResourceKeys = keys, Pipeline = pipeline.Length > 256 ? pipeline[..256] : pipeline,
                     ConfigurationPath = ReadinessService.Argument(snapshot.Arguments, "--config") is { } config ? DocumentPaths.Canonical(config) : null };
             var leases = new List<FileStream>();
             try
@@ -141,13 +142,13 @@ public sealed partial class OperationRegistry : IDisposable
         Update(id, record => record with { State = exitCode == 0 ? OperationState.Succeeded :
             record.Kind is OperationKind.DockerBuild or OperationKind.DockerPull or OperationKind.DockerPush or OperationKind.DockerUpdate ? OperationState.Unknown : OperationState.Failed, ExitCode = exitCode });
     }
-    internal void FinishFailedDockerBuild(Guid id, CliInvocation invocation) => Update(id, record =>
-        record.Kind == OperationKind.DockerBuild && record.ComponentBuild is null && invocation.Completion.IsCompletedSuccessfully && invocation.Completion.Result != 0 &&
+    internal void FinishFailedDockerOperation(Guid id, CliInvocation invocation) => Update(id, record =>
+        record.Kind is OperationKind.DockerBuild or OperationKind.DockerPush && record.ComponentBuild is null && IsBlocking(record) && invocation.Completion.IsCompletedSuccessfully && invocation.Completion.Result != 0 &&
         record.ProcessId == invocation.Identity.ProcessId && record.ProcessCreationTime == invocation.Identity.CreationTime &&
         record.ExecutableIdentity == invocation.Identity.ExecutableHash &&
         record.Executable.Equals(Path.GetFullPath(invocation.Identity.Executable), StringComparison.OrdinalIgnoreCase)
             ? record with { State = OperationState.Failed, ExitCode = invocation.Completion.Result }
-            : throw new IOException("Не подтверждено завершение неудачной сборки Docker."));
+            : throw new IOException("Не подтверждено завершение неудачной операции Docker."));
 
     internal void FinishServerImageUpdate(Guid id, CliInvocation invocation, bool uncertain) => Update(id, record =>
     {
@@ -270,6 +271,7 @@ public sealed partial class OperationRegistry : IDisposable
                     record.ResourceKeys.Count > 4096 || record.ResourceKeys.Any(key => key is null || key.Length is 0 or > 4096 || key.Any(char.IsControl)) ||
                     record.Pipeline is null || record.Pipeline.Length > 256 || record.DockerImageId is { } imageId && !System.Text.RegularExpressions.Regex.IsMatch(imageId, @"\Asha256:[a-f0-9]{64}\z") ||
                     record.DockerImageReference is { } imageRef && (imageRef.Length is 0 or > 1024 || imageRef.Any(char.IsControl)) ||
+                    record.DockerExecutable is { } docker && !Path.IsPathFullyQualified(docker) ||
                     record.ConfigurationPath is { } config && !Path.IsPathFullyQualified(config) || record.ComponentBuild is { } checkpoint && !ValidComponentCheckpoint(record, checkpoint) ||
                     record.AllureUrl is { } url && new V8Ci.Gui.Runs.ResultLinks().ResolveAllure(url) is null || !Enum.IsDefined(record.State) || !Enum.IsDefined(record.Kind) || record.Arguments is null || record.Arguments.Count != 0)
                     throw new JsonException();

@@ -44,14 +44,14 @@ public sealed partial class DockerViewModel
         }
         return plan;
     }
-    private async Task<bool> UpdateServerAfterPushAsync(OperationSnapshot owner, PostPushPlan plan, CancellationToken ct)
+    private async Task<bool> UpdateServerAfterPushAsync(OperationSnapshot owner, PostPushPlan plan, string imageId, CancellationToken ct)
     {
         var actual = await new ScriptAdapter().ReviewAsync(owner.Project, plan.ScriptPath, ct);
         if (actual.Hash != plan.Hash) throw new IOException("Скрипт обновления изменился после проверки; обновление сервера не запущено.");
         var hashes = owner.FileHashes.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase);
         hashes[plan.ScriptPath] = plan.Hash;
         var snapshot = new OperationSnapshot(Guid.NewGuid(), owner.Project, OperationKind.DockerUpdate, plan.Executable,
-            new[] { "-NoProfile", "-NonInteractive", "-File", plan.ScriptPath }.Concat(plan.Arguments).ToArray(), owner.WorkingDirectory,
+            new[] { "-NoProfile", "-NonInteractive", "-File", plan.ScriptPath }.Concat(plan.Arguments.Select(value => value.Replace("{imageId}", imageId, StringComparison.Ordinal))).ToArray(), owner.WorkingDirectory,
             DockerRuntime.CreateHostEnvironment(owner.Environment), owner.LockedPaths.Append(plan.ScriptPath).Distinct(StringComparer.OrdinalIgnoreCase).ToArray(),
             owner.SensitiveValues, hashes, cancelProcessTree: true);
         serverUpdate ??= new(registry);
@@ -60,7 +60,7 @@ public sealed partial class DockerViewModel
         Status = "Образ отправлен · обновление сервера: " + SafeReference(PostPushLabel); StateChanged();
         var result = await serverUpdate.ExecuteAsync(snapshot, ct);
         Status = result.Succeeded ? "Образ отправлен в registry · сервер обновлён" : result.Uncertain ? "Образ отправлен · результат обновления сервера неизвестен" : "Образ отправлен · обновление сервера не выполнено";
-        if (!result.Succeeded) Error = "Публикация выполнена. Проверьте журнал обновления сервера; повторная сборка базы не требуется.";
+        if (!result.Succeeded) Error = "Публикация выполнена. Проверьте журнал обновления сервера; повторная сборка образа не требуется.";
         return result.Succeeded;
     }
 }

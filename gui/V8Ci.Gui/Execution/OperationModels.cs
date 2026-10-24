@@ -74,4 +74,5 @@ public sealed record OperationRecord(Guid Id, ProjectIdentity Project, Operation
     public string? DockerImageId { get; init; }
     public string? DockerImageReference { get; init; }
     public ComponentBuildCheckpoint? ComponentBuild { get; init; }
+    public string? DockerExecutable { get; init; }
 }

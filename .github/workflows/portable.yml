@@ -48,9 +48,23 @@ jobs:
           if-no-files-found: error
 
   windows:
+    needs: linux
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v8
+        with:
+          name: v8-ci-x86_64-unknown-linux-musl
+          path: image-runtime
+      - name: Prepare image runtime
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force build/release/linux/musl | Out-Null
+          $archive = 'image-runtime/v8-ci-x86_64-unknown-linux-musl.tar.gz'
+          $expected = (Get-Content "$archive.sha256").Split(' ')[0]
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) { throw 'Image runtime checksum mismatch.' }
+          tar -xzf $archive -C build/release/linux/musl
+          if ($LASTEXITCODE -ne 0) { throw 'Image runtime extraction failed.' }
       - uses: actions/setup-dotnet@v5
         with:
           dotnet-version: '10.0.x'

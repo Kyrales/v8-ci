@@ -1,4 +1,4 @@
-﻿using System.IO;
+using System.IO;
 using System.Formats.Tar;
 using System.IO.Compression;
 using V8Ci.Gui.Docker;
@@ -14,6 +14,28 @@ namespace V8Ci.Gui.Tests;
 
 public sealed class DockerRecipeTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GeneratedRecipeUsesAstraForNewAndSavedUbuntuSettings(bool legacy)
+    {
+        var root = Directory.CreateTempSubdirectory("v8-ci-astra-settings-").FullName;
+        try
+        {
+            var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None);
+            var settings = await ImageSettings.LoadAsync(documents, CancellationToken.None);
+            settings.Set("repository", "project-ci"); settings.Set("tag", "8.5.1.1522_2026.1.2_dt");
+            if (legacy) settings.Set("baseImage", "ubuntu:22.04");
+            var form = new DockerBuildForm(settings, () => true, value => value, () => { });
+            var snapshot = form.Snapshot("desktop-linux", "generated");
+            var files = new RecipeBuilder().Generate(documents.Project, snapshot);
+            Assert.StartsWith("FROM registry.astralinux.ru/library/astra/ubi18@sha256:", files[".v8-ci/docker/Dockerfile"]);
+            Assert.Contains("CI_IMAGE=project-ci:8.5.1.1522_2026.1.2_dt\n", files[".v8-ci/docker/build.env"]);
+            Assert.DoesNotContain("ubuntu", files[".v8-ci/docker/Dockerfile"]);
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
     [Theory]
     [Trait("Category", "Workstation")]
     [InlineData("file", "1Cv8.1CD")]
@@ -35,7 +57,8 @@ public sealed class DockerRecipeTests
             foreach (var input in new[] { "platform.run", "edt.tar.gz", "v8-runner", seedFile })
                 await File.WriteAllTextAsync(Path.Combine(context, "inputs", input), "fixture");
             await File.WriteAllTextAsync(Path.Combine(context, ".env"), "secret-canary");
-            var copies = recipe[prefix + "Dockerfile"].Split('\n').Where(line => line.StartsWith("COPY ", StringComparison.Ordinal));
+            await CiImageRuntime.StageAsync(context, CancellationToken.None);
+            var copies = recipe[prefix + "Dockerfile"].Split('\n').Where(line => line.StartsWith("COPY ", StringComparison.Ordinal) && !line.StartsWith("COPY --from=", StringComparison.Ordinal));
             await File.WriteAllTextAsync(Path.Combine(context, "Dockerfile"), "FROM scratch\n" + string.Join('\n', copies) + "\nCOPY inputs /inputs\nCOPY . /context\n");
             var docker = Environment.GetEnvironmentVariable("V8CI_GUI_DOCKER_ACCEPTANCE") ?? throw new InvalidOperationException("Set Docker acceptance executable.");
             var dockerContext = Environment.GetEnvironmentVariable("V8CI_GUI_DOCKER_CONTEXT") ?? throw new InvalidOperationException("Set Docker context.");
@@ -91,7 +114,7 @@ public sealed class DockerRecipeTests
             var docker=Environment.GetEnvironmentVariable("V8CI_GUI_DOCKER_ACCEPTANCE")??throw new InvalidOperationException("Set Docker acceptance executable.");
             var context=Environment.GetEnvironmentVariable("V8CI_GUI_DOCKER_CONTEXT")??throw new InvalidOperationException("Set Docker context.");
             using var process=new System.Diagnostics.Process {StartInfo=new(docker){UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true}};
-            foreach(var argument in new[]{"--context",context,"run","--rm","--network","none","--entrypoint","/bin/bash","--mount","type=bind,source="+root+",target=/probe,readonly","ubuntu:22.04","-c",
+            foreach(var argument in new[]{"--context",context,"run","--rm","--network","none","--entrypoint","/bin/bash","--mount","type=bind,source="+root+",target=/probe,readonly",DockerBuildSettings.DefaultBaseImage,"-c",
                 "set -euo pipefail; mkdir -p /tmp/plugins/{com._1c.g5.v8.dt.natives.library.v8.3.27.linux_fixture,com._1c.g5.v8.dt.natives.library.v8.5.1.linux_fixture,unrelated}; printf keep >/tmp/plugins/unrelated/payload; bash /probe/cleanup.sh /tmp/plugins 8.5.1; test ! -e /tmp/plugins/com._1c.g5.v8.dt.natives.library.v8.3.27.linux_fixture; test -d /tmp/plugins/com._1c.g5.v8.dt.natives.library.v8.5.1.linux_fixture; test \"$(cat /tmp/plugins/unrelated/payload)\" = keep; test \"$(find /tmp/plugins -mindepth 1 -maxdepth 1 | wc -l)\" -eq 2"})process.StartInfo.ArgumentList.Add(argument);
             Assert.True(process.Start());var output=process.StandardOutput.ReadToEndAsync();var error=process.StandardError.ReadToEndAsync();
             using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(30));await process.WaitForExitAsync(deadline.Token);
@@ -115,7 +138,7 @@ public sealed class DockerRecipeTests
         var settings = await ImageSettings.LoadAsync(documents, CancellationToken.None);
         var tag = "generated-" + Guid.NewGuid().ToString("N");
         settings.Set("mode", "generated"); settings.Set("dockerContext", context); settings.Set("repository", "v8-ci-gui-acceptance"); settings.Set("tag", tag);
-        settings.Set("baseImage", "ubuntu:22.04"); settings.Set("onecVersion", "8.5.1.1522"); settings.Set("edtVersion", "2026.1.2"); settings.Set("runnerVersion", "0.11.2"); settings.Set("seed", "server");
+        settings.Set("baseImage", DockerBuildSettings.DefaultBaseImage); settings.Set("onecVersion", "8.5.1.1522"); settings.Set("edtVersion", "2026.1.2"); settings.Set("runnerVersion", "0.11.2"); settings.Set("seed", "server");
         foreach (var input in inputs) settings.Set("distributions." + input.Key, input.Value);
         using var model = new DockerViewModel(documents, environment, settings, registry, executable);
         await File.WriteAllTextAsync(report + ".live.log", "Workspace: " + root + "\n");
@@ -128,7 +151,7 @@ public sealed class DockerRecipeTests
         var succeeded = await model.BuildAsync(deadline.Token);
         await File.WriteAllTextAsync(report, JsonSerializer.Serialize(new { utc = DateTimeOffset.UtcNow, root, inputs, succeeded, model.Status, model.Error,
             model.PreparedContextPath, image = model.SelectedImage, records = registry.Records, output = model.Log,
-            limits = "Actual generated Ubuntu22.04 recipe from existing local licensed platform ZIP and offline EDT archive; runner and DT copied from installed immutable legal CI image. Source files unchanged; acceptance image/workspace retained. No push/prune, no Otus configuration update or CI execution; Ubuntu24.04 full platform installation not proven." }, new JsonSerializerOptions { WriteIndented = true }));
+            limits = "Actual generated Astra UBI18 recipe from existing local licensed platform ZIP and offline EDT archive; runner and DT copied from installed immutable legal CI image. Source files unchanged; acceptance image/workspace retained. No push/prune, no Otus configuration update or CI execution." }, new JsonSerializerOptions { WriteIndented = true }));
         Assert.True(succeeded, string.Join('\n', model.Log.TakeLast(32).Select(line => line.Text)) + "\n" + model.Error);
         Assert.True(model.ImageReady); Assert.False(model.EnvironmentApplied); Assert.Equal(OperationState.Succeeded, Assert.Single(registry.Records).State);
         using(var smoke=new System.Diagnostics.Process {StartInfo=new(executable){UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true}})
@@ -177,7 +200,7 @@ public sealed class DockerRecipeTests
     }
     [Theory]
     [Trait("Category", "Workstation")]
-    [InlineData("ubuntu:22.04", "libwebkit2gtk-4.0-37", "libglib2.0-0")]
+    [InlineData("registry.astralinux.ru/library/astra/ubi18@sha256:b62fb94cf64384778d8c0c0da04a06a30f4ad0abbe18de969caf102e34faf065", "libwebkit2gtk-4.0-37", "libglib2.0-0")]
     public async Task GeneratedPackageMatrixInstallsOnRealBase(string baseImage, string webkit, string glib)
     {
         var executable = Environment.GetEnvironmentVariable("V8CI_GUI_DOCKER_ACCEPTANCE") ?? throw new InvalidOperationException("Set V8CI_GUI_DOCKER_ACCEPTANCE.");
@@ -187,23 +210,24 @@ public sealed class DockerRecipeTests
         try
         {
             var project = ProjectCatalog.Resolve(root); var recipe = new RecipeBuilder().Generate(project, new DockerBuildSettings { Repository = "fixture", RunnerVersion = "0.11.2", BaseImage = baseImage });
-            var lines = recipe[".v8-ci/docker/Dockerfile"].Split('\n');
-            var dockerfile = string.Join('\n', lines.Where(line => line.StartsWith("FROM ") || line.StartsWith("SHELL ") || line.StartsWith("ENV DEBIAN_") || line.StartsWith("RUN apt-get "))) +
-                "\nRUN dpkg-query -W -f='${Status}\\n' " + webkit + " " + glib + " | grep -Fx 'install ok installed'\n";
+            var generated = recipe[".v8-ci/docker/Dockerfile"];
+            var dockerfile = generated[..generated.IndexOf("COPY scripts/install.sh", StringComparison.Ordinal)] +
+                "\nRUN . /etc/os-release && test \"$ID\" = astra && locale -a | grep -qi ru_RU.utf8 && xvfb-run -a scrot -z /tmp/screenshot.png && test -s /tmp/screenshot.png\n" +
+                "RUN dpkg-query -W -f='${Status}\\n' " + webkit + " " + glib + " | grep -Fx 'install ok installed'\n";
             var prepared = await BuildContext.PrepareExistingAsync(project, new DockerBuildSettings { Method = "dockerfile" },
                 new Dictionary<string, string> { ["Dockerfile"] = dockerfile }, CancellationToken.None);
-            var reference = "v8-ci-gui-acceptance:packages-" + baseImage.Replace(':', '-').Replace('.', '-') + "-" + Guid.NewGuid().ToString("N");
+            var reference = "v8-ci-gui-acceptance:packages-" + Guid.NewGuid().ToString("N");
             var inherited = Environment.GetEnvironmentVariables().Cast<System.Collections.DictionaryEntry>().ToDictionary(entry => (string)entry.Key, entry => (string)entry.Value!, StringComparer.OrdinalIgnoreCase);
             var owner = new OperationSnapshot(Guid.NewGuid(), project, OperationKind.Plan, executable, [], root, inherited, [], []);
             using var registry = new OperationRegistry(Path.Combine(root, "operations")); operations = registry; using var operation = new DockerOperation(executable, registry);
             var reportPrefix = Environment.GetEnvironmentVariable("V8CI_GUI_PACKAGES_REPORT");
-            var liveLog = reportPrefix is null ? null : reportPrefix + "-" + baseImage.Replace(':', '-').Replace('.', '-') + ".live.log";
+            var liveLog = reportPrefix is null ? null : reportPrefix + "-astra.live.log";
             if (liveLog is not null) await File.WriteAllTextAsync(liveLog, "");
             var output = new List<CliOutput>(); operation.Output += line => { output.Add(line); if (liveLog is not null) File.AppendAllText(liveLog, line.Text + "\n"); };
             using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(8));
             var result = await operation.BuildAsync(owner, context, new(reference, prepared, Path.Combine(prepared, "Dockerfile")), deadline.Token);
             if (Environment.GetEnvironmentVariable("V8CI_GUI_PACKAGES_REPORT") is { } report)
-                await File.WriteAllTextAsync(report + "-" + baseImage.Replace(':', '-').Replace('.', '-') + ".json", JsonSerializer.Serialize(new { root, prepared, baseImage, dockerfile, result, output,
+                await File.WriteAllTextAsync(report + "-astra.json", JsonSerializer.Serialize(new { root, prepared, baseImage, dockerfile, result, output,
                     limits = "Actual base/package installation and iid/tag/context verification only; local licensed distribution installation and full CI compatibility not proven. Acceptance image retained; no push/prune." }, new JsonSerializerOptions { WriteIndented = true }));
             Assert.True(result.Succeeded, string.Join('\n', output.TakeLast(32).Select(line => line.Text)));
             Assert.NotNull(result.Image);
@@ -239,6 +263,7 @@ public sealed class DockerRecipeTests
             using var registry = new OperationRegistry(Path.Combine(root, "operations"));
             using var model = new DockerViewModel(documents, environment, settings, registry, executable, inheritedEnvironment: () => new Dictionary<string, string>(),
                 probeEnvironment: new Dictionary<string, string> { ["V8CI_TEST_DOCKER_STATE"] = state });
+            model.Reference = reference; // Explicitly confirm the intended new target before starting an operation.
             if (build) await model.LoadExistingRecipeAsync(CancellationToken.None);
             foreach (var file in documents.Documents.Where(file => file.NeedsDiffApproval)) documents.ApproveRewrite(file.Path, file.DraftHash);
             Assert.True((await new SaveCoordinator(Path.Combine(root, "backups")).SaveAsync(documents, registry.GetLockedPaths(), CancellationToken.None)).Success);
@@ -623,6 +648,7 @@ public sealed class DockerRecipeTests
             using var registry = new OperationRegistry(Path.Combine(root, "operations"));
             using var model = new DockerViewModel(documents, environment, settings, registry, executable,
                 inheritedEnvironment: () => new Dictionary<string, string>(), probeEnvironment: new Dictionary<string, string> { ["V8CI_TEST_DOCKER_STATE"] = state });
+            model.Reference = reference;
             await model.GenerateAsync(CancellationToken.None); Assert.Null(model.Error);
             async Task<bool> Save(CancellationToken token)
             {
@@ -785,7 +811,7 @@ public sealed class DockerRecipeTests
             {
                 Assert.NotEqual(root, prepared);
                 var files = Directory.GetFiles(prepared, "*", SearchOption.AllDirectories).Select(path => Path.GetRelativePath(prepared, path).Replace('\\', '/')).Order(StringComparer.Ordinal).ToArray();
-                Assert.Equal(new[] { ".gitignore", "inputs/base.dt", "inputs/edt.tar.gz", "inputs/platform.run", "inputs/v8-runner" }, files);
+                Assert.Equal(new[] { ".gitignore", "inputs/base.dt", "inputs/edt.tar.gz", "inputs/platform.run", "inputs/v8-runner", "v8-ci" }, files);
                 Assert.DoesNotContain(files, path => path.Contains(".env") || path.EndsWith(".lic"));
                 Assert.DoesNotContain("canary", File.ReadAllText(Path.Combine(prepared, "inputs/platform.run")));
             }

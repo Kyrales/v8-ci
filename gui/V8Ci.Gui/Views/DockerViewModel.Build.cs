@@ -10,21 +10,52 @@ public sealed partial class DockerViewModel
 {
     public DockerBuildForm Build { get; private set; } = null!;
     public string Mode { get { try { return settings.Read()["mode"]?.GetValue<string>() ?? "ready"; } catch (Exception error) when (error is IOException or JsonException or InvalidOperationException) { return "ready"; } }
-        set { if (!InputsEditable || value is not ("ready" or "generated" or "dockerfile" or "script" or "components")) return; SetSetting(() => { settings.Set("mode", value); if (value != "ready") settings.Set("buildMethod", value); }); Changed(); Changed(nameof(BuildMethod)); Changed(nameof(IsReadyMode)); Changed(nameof(IsGeneratedMode)); Changed(nameof(IsComponentsMode)); Changed(nameof(IsExistingMode)); Changed(nameof(IsOwnMode)); Changed(nameof(IsScriptMode)); Changed(nameof(IsControlledScript)); Changed(nameof(IsLegacyScript)); BuildSettingsChanged(); } }
+        set { if (!InputsEditable || value is not ("ready" or "generated" or "dockerfile" or "script" or "components")) return; SetSetting(() => { settings.Set("mode", value); if (value != "ready") settings.Set("buildMethod", value); }); Changed(); Changed(nameof(BuildMethod)); Changed(nameof(IsReadyMode)); Changed(nameof(IsGeneratedMode)); Changed(nameof(IsComponentsMode)); Changed(nameof(IsExistingMode)); Changed(nameof(IsOwnMode)); Changed(nameof(IsScriptMode)); Changed(nameof(IsControlledScript)); Changed(nameof(IsLegacyScript)); Changed(nameof(IsCustomScript)); Changed(nameof(IsOnecLegacyScript)); BuildSettingsChanged(); } }
     public IReadOnlyList<DockerBuildMethodChoice> BuildMethods { get; } = [new("components", "Из образов 1С и EDT"), new("generated", "Шаблон GUI"), new("dockerfile", "Существующий Dockerfile"), new("script","Скрипт сборки")];
     public string BuildMethod { get => Mode != "ready" ? Mode : settings.Read()["buildMethod"]?.GetValue<string>() ?? "generated"; set => Mode = value; }
-    public bool IsOwnMode => Mode is "generated" or "dockerfile" or "script" or "components";
-    public bool IsComponentsMode => Mode == "components";
-    public bool IsScriptMode => Mode == "script";
+    public bool HasBuildRecipe => Mode != "ready" || settings.Read()["buildMethod"] is not null;
+    public bool IsOwnMode => HasBuildRecipe;
+    public bool CanConfigureBuild => InputsEditable;
+    public bool NeedsBuildSetup => !HasBuildRecipe || !BuildTargetMatches;
+    public bool BuildTargetMatches => !HasBuildRecipe || reference.Length == 0 || string.Equals(BuildReference, Reference, StringComparison.Ordinal);
+    public string BuildUnavailableReason => !HasBuildRecipe ? "Для этого образа ещё нет параметров сборки." : !BuildTargetMatches ? "Параметры сборки сохранены для другого образа: " + BuildReference : IsLegacyScript && !scriptTrusted ? "Просмотрите скрипт и подтвердите доверие." : "";
+    public void ConfirmBuildTarget()
+    {
+        if (!CanConfigureBuild) return;
+        try
+        {
+            var target = new RecipeBuilder().Reference(Build.Snapshot(context, BuildMethod));
+            if (SafeReference(target) != target) throw new InvalidOperationException("Имя образа содержит закрытое значение.");
+            Mode = BuildMethod;
+            settings.ConfirmBuildTarget(profile?.Name ?? documents.ReadYamlScalar(documents.ConfigurationPath, ["default_profile"]), target);
+            Error = null;
+            reference = target; Changed(nameof(Reference)); StateChanged();
+        }
+        catch (Exception error) when (error is ArgumentException or InvalidOperationException or IOException or JsonException)
+        { Error = "Проверьте имя образа в параметрах сборки."; Changed(nameof(Error)); }
+    }
+    public void UseSavedBuildForCurrentImage()
+    {
+        if (!CanConfigureBuild || !HasBuildRecipe || reference.Length == 0) return;
+        var target = Reference; var slash = target.LastIndexOf('/'); var colon = target.LastIndexOf(':');
+        if (target.Contains('@') || colon <= slash) { Error = "Для сборки укажите имя образа с тегом."; Changed(nameof(Error)); return; }
+        foreach (var field in Build.Identity)
+            if (field.Key == "registry") field.Value = slash >= 0 ? target[..slash] : "";
+            else if (field.Key == "repository") field.Value = target[(slash + 1)..colon];
+            else if (field.Key == "tag") field.Value = target[(colon + 1)..];
+        BuildSettingsChanged();
+    }
+    public bool IsComponentsMode => BuildMethod == "components";
+    public bool IsScriptMode => BuildMethod == "script";
     public bool IsControlledScript => IsScriptMode && ScriptAdapterMethod == "controlled";
     public bool IsLegacyScript => IsScriptMode && ScriptAdapterMethod is "legacy" or "custom";
     public bool IsCustomScript => IsScriptMode && ScriptAdapterMethod == "custom";
     public bool IsOnecLegacyScript => IsScriptMode && ScriptAdapterMethod == "legacy";
     public IReadOnlyList<DockerBuildMethodChoice> ScriptAdapters { get; } = [new("controlled","Рецепт onec-images"),new("legacy","Внешний onec-images"),new("custom","Произвольный скрипт")];
     public string ScriptAdapterMethod { get => settings.Read()["script"]?["adapter"]?.GetValue<string>() ?? "controlled"; set { if (!InputsEditable || value is not ("controlled" or "legacy" or "custom")) return; SetSetting(()=>settings.Set("script.adapter",value)); Changed(); Changed(nameof(IsControlledScript)); Changed(nameof(IsLegacyScript)); Changed(nameof(IsCustomScript)); Changed(nameof(IsOnecLegacyScript)); BuildSettingsChanged(); StateChanged(); } }
-    public bool IsExistingMode => Mode == "dockerfile";
+    public bool IsExistingMode => BuildMethod == "dockerfile";
     public bool IsReadyMode => Mode == "ready";
-    public bool IsGeneratedMode => Mode == "generated";
+    public bool IsGeneratedMode => BuildMethod == "generated";
     public string BuildReference { get { try { var value = new RecipeBuilder().Reference(Build.Snapshot(context, BuildMethod)); return SafeReference(value).Length == 0 ? "[скрыто]" : value; } catch (Exception error) when (error is ArgumentException or InvalidOperationException or IOException or JsonException) { return "Проверьте имя образа"; } } }
     public string RecipePath => Path.Combine(documents.Project.RepositoryPath, ".v8-ci", "docker");
     public string RecipeFileLabel => IsLegacyScript ? "Скрипт" : "Dockerfile";
@@ -80,15 +111,15 @@ public sealed partial class DockerViewModel
         get { try { if (IsComponentsMode) { var build = Build.Snapshot(context, BuildMethod); var recipe = new ComponentImageRecipe().Generate(build, build.ComponentPlatformImage, build.ComponentEdtImage)["Dockerfile"]; return SafeReference(recipe) == recipe ? recipe : "[скрыто]"; } var path = IsExistingMode ? Path.GetFullPath(Build.RecipePaths[0].Value, documents.Project.RepositoryPath) : Path.Combine(RecipePath, "Dockerfile"); var text = documents.Get(path).Draft; return SafeReference(text) == text ? text : "[скрыто]"; } catch (Exception error) when (error is KeyNotFoundException or IOException or ArgumentException or InvalidOperationException or JsonException) { return ""; } }
     }
     public bool CanGenerate => InputsEditable && IsGeneratedMode;
-    public bool CanBuild => InputsEditable && IsOwnMode && context.Length != 0 && !IsSecretVariable(variable) && (!IsLegacyScript || scriptTrusted);
-    private void BuildSettingsChanged() { ResetScriptReview(); Changed(nameof(BuildReference)); Changed(nameof(CanBuild)); Changed(nameof(CanGenerate)); Changed(nameof(DockerfilePreview)); Changed(nameof(DockerfileDisplayPath)); Changed(nameof(BuildParametersPath)); Changed(nameof(RecipeFileLabel)); }
+    public bool CanBuild => InputsEditable && HasBuildRecipe && BuildTargetMatches && context.Length != 0 && !IsSecretVariable(variable) && (!IsLegacyScript || scriptTrusted);
+    private void BuildSettingsChanged() { ResetScriptReview(); StateChanged(); Changed(nameof(Reference)); Changed(nameof(BuildReference)); Changed(nameof(CanPull)); Changed(nameof(CanPush)); Changed(nameof(CanBuild)); Changed(nameof(CanGenerate)); Changed(nameof(DockerfilePreview)); Changed(nameof(DockerfileDisplayPath)); Changed(nameof(BuildParametersPath)); Changed(nameof(RecipeFileLabel)); }
     public async Task LoadExistingRecipeAsync(CancellationToken ct)
     {
         if (!InputsEditable || !IsExistingMode) return;
         busy = true; checking = CancellationTokenSource.CreateLinkedTokenSource(ct); Error = null; StateChanged();
         try
         {
-            var source = documents; var build = Build.Snapshot(context, Mode);
+            var source = documents; var build = Build.Snapshot(context, BuildMethod);
             foreach (var pair in new[] { (build.DockerfilePath, Configuration.DocumentRole.Dockerfile), (build.DockerignorePath, Configuration.DocumentRole.DockerBuildFile) })
             {
                 if (pair.Item1.Length == 0 && pair.Item2 == Configuration.DocumentRole.DockerBuildFile) continue;
@@ -140,7 +171,7 @@ public sealed partial class DockerViewModel
             if(IsLegacyScript || IsComponentsMode)await LoadBuildEnvironmentAsync(checking.Token);
             if (!await ResolveBeforeOperation(checking.Token)) { Status = "Сборка отменена"; return false; }
             checking.Token.ThrowIfCancellationRequested();
-            var build = WithBuildParameters(Build.Snapshot(context, Mode)); var builder = new RecipeBuilder();
+            var build = WithBuildParameters(Build.Snapshot(context, BuildMethod)); var builder = new RecipeBuilder();
             if(IsLegacyScript)
             {
                 if(documents.IsDirty || documents.HasUnresolvedWrites || documents.ImportGuard?.IsBlocked==true || !environment.Current.IsValid || !settings.Document.IsSyntaxValid)
@@ -187,16 +218,17 @@ public sealed partial class DockerViewModel
             try { result = await operation.BuildAsync(owner, build.Context, new(targetReference, prepared, Path.Combine(prepared, "Dockerfile"), build.NoCache, build.PullBase,adapter?.Launch,onec?.BuildArguments), checking.Token); }
             finally { adapter?.Dispose(); }
             if (!result.Succeeded || result.Image is null) { Status = result.Uncertain ? "Статус сборки неизвестен · проверьте Docker" : result.ExitCode is { } code && code != 0 ? "Сборка не выполнена · код выхода " + code : "Сборка отменена"; return false; }
-            selectedImage = result.Image; reference = result.Image.Reference; ImageReady = true; Status = "Образ собран"; Changed(nameof(SelectedImage)); Changed(nameof(Reference));
-            if (build.ApplyAfterBuild)
+            selectedImage = result.Image; candidateReference = result.Image.Reference; Changed(nameof(CandidateReference)); ImageReady = true; Status = "Образ собран"; Changed(nameof(SelectedImage)); Changed(nameof(Reference));
+            // A successful build is the image for the selected CI profile.
             {
-                if (!await ConfirmApplyAsync()) { Status = "Образ собран, настройки не применены"; return true; }
+                if (!await ConfirmApplyAsync(result.Image.Reference)) { Status = "Образ собран, настройки не применены"; return true; }
                 if (!ReferenceEquals(source, documents) || !ReferenceEquals(sourceEnvironment, environment) || source.Documents.Any(file => !sourceDrafts.TryGetValue(file.Path, out var hash) || hash != file.DraftHash) ||
                     !await ReadinessService.FilesMatchAsync(owner, checking.Token))
                 { Status = "Образ собран, настройки не применены"; return true; }
                 new ImageApplication(environment, targetProfile, settings).PrepareApply(documents, targetVariable, result.Image);
+                reference = result.Image.Reference; Changed(nameof(Reference));
                 EnvironmentApplied = await SaveAfterSuccess(checking.Token);
-                Status = EnvironmentApplied ? "Образ собран, настройки сохранены" : "Образ собран, настройки не применены";
+                Status = EnvironmentApplied ? "Образ собран, настройки сохранены" : "Образ собран · настройки не сохранены; нажмите «Сохранить»";
             }
             return true;
         }

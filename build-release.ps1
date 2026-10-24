@@ -47,9 +47,6 @@ foreach ($currentDir in @($windowsDir, $linuxDir)) {
 }
 New-Item -ItemType Directory -Force -Path $windowsDir, (Join-Path $linuxDir 'gnu'), (Join-Path $linuxDir 'musl') | Out-Null
 
-Write-Host 'Building Windows...'
-& (Join-Path $repo 'tools/publish-gui.ps1') -OutputDirectory $windowsDir
-
 if (-not (Get-Command docker -ErrorAction SilentlyContinue)) { throw 'Docker is required for Linux builds.' }
 $mount = "type=bind,source=$repo,target=/workspace"
 $cargoRegistry = Join-Path ([Environment]::GetFolderPath('UserProfile')) '.cargo/registry'
@@ -73,6 +70,9 @@ foreach ($item in @(
     Invoke-Native 'docker' (@('run', '--rm', '--mount', $mount) + $cargoCacheArguments + @('--workdir', '/workspace', 'rust:1.98', 'bash', '-c', ($commands -join '; ')))
     Copy-Item (Join-Path $repo "target/$($item.Target)/release/v8-ci") (Join-Path $linuxDir "$($item.Name)/v8-ci")
 }
+
+Write-Host 'Building Windows...'
+& (Join-Path $repo 'tools/publish-gui.ps1') -OutputDirectory $windowsDir -CiImageRuntimePath (Join-Path $linuxDir 'musl/v8-ci')
 
 foreach ($binary in Get-ChildItem -LiteralPath $releaseRoot -Recurse -File -Filter 'v8-ci*') {
     $hash = (Get-FileHash -LiteralPath $binary.FullName -Algorithm SHA256).Hash.ToLowerInvariant()

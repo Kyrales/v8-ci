@@ -13,14 +13,20 @@ public sealed class ComponentBuildRecovery(OperationRegistry registry, IReadOnly
         var record = registry.Active.SingleOrDefault(value => value.Id == id && value.State == OperationState.Unknown)
             ?? throw new IOException("Операция больше не требует восстановления.");
         var checkpoint = record.ComponentBuild ?? throw new IOException("Нет контрольной точки сборки.");
-        if (await OperationRecovery.InspectAsync(record) != ProcessObservation.Exited)
+        // Between stages the owner clears all three fields after observing the process handle.
+        // Older records also have this shape; manual recovery still verifies context and target below.
+        var betweenStages = record.ProcessId is null && record.ProcessCreationTime is null && record.ExecutableIdentity is null;
+        if (!betweenStages && await OperationRecovery.InspectAsync(record) != ProcessObservation.Exited)
             throw new IOException("Процесс операции ещё работает либо его завершение не подтверждено.");
-        if (checkpoint.Phase is not (ComponentBuildPhase.Promoting or ComponentBuildPhase.Promoted or ComponentBuildPhase.RollingBack)) return true;
-        var environment = DockerRuntime.CreateHostEnvironment(new Dictionary<string, string>());
+        var environment = DockerRuntime.CreateHostEnvironment(Environment.GetEnvironmentVariables()
+            .Cast<System.Collections.DictionaryEntry>().ToDictionary(entry => (string)entry.Key, entry => (string)entry.Value!, StringComparer.OrdinalIgnoreCase));
         if (probeEnvironment is not null) foreach (var pair in probeEnvironment) environment[pair.Key] = pair.Value;
-        var owner = new OperationSnapshot(id, record.Project, OperationKind.DockerBuild, record.Executable, [], record.WorkingDirectory,
+        // Older records only retain the last child's executable, which may be Designer.
+        var executable = record.DockerExecutable ?? (Path.GetFileName(record.Executable).Equals("1cv8.exe", StringComparison.OrdinalIgnoreCase)
+            ? DockerRuntime.LocateExecutable(environment) : record.Executable);
+        var owner = new OperationSnapshot(id, record.Project, OperationKind.DockerBuild, executable, [], record.WorkingDirectory,
             environment, [], registry.ReadSensitiveValues(id), dockerContext: record.DockerContext, dockerEndpoint: record.DockerEndpoint);
-        var client = new DockerClient(record.Executable, owner, probeEnvironment);
+        var client = new DockerClient(executable, owner, probeEnvironment);
         async Task VerifyContext()
         {
             var context = await client.InspectContextAsync(record.DockerContext!, ct);
@@ -30,6 +36,8 @@ public sealed class ComponentBuildRecovery(OperationRegistry registry, IReadOnly
         await VerifyContext();
         var current = await client.FindTagAsync(record.DockerContext!, checkpoint.TargetReference, ct);
         if (current?.Id == checkpoint.OldTargetId) return true;
+        if (checkpoint.Phase is not (ComponentBuildPhase.Promoting or ComponentBuildPhase.Promoted or ComponentBuildPhase.RollingBack))
+            throw new IOException("Итоговый тег изменён другим клиентом. Блокировка сохранена.");
         if (current?.Id != checkpoint.CandidateId || checkpoint.CandidateId is null)
             throw new IOException("Итоговый тег изменён другим клиентом. Блокировка сохранена.");
         if (checkpoint.OldTargetId is { } previous && (await client.InspectAsync(record.DockerContext!, previous, ct)).Id != previous)
@@ -42,7 +50,7 @@ public sealed class ComponentBuildRecovery(OperationRegistry registry, IReadOnly
         var args = checkpoint.OldTargetId is { } old
             ? new[] { "--context", record.DockerContext!, "image", "tag", old, checkpoint.TargetReference }
             : new[] { "--context", record.DockerContext!, "image", "rm", checkpoint.TargetReference };
-        var stage = new OperationSnapshot(id, record.Project, OperationKind.DockerBuild, record.Executable, args, record.WorkingDirectory,
+        var stage = new OperationSnapshot(id, record.Project, OperationKind.DockerBuild, executable, args, record.WorkingDirectory,
             environment, [], owner.SensitiveValues, dockerContext: record.DockerContext, dockerEndpoint: record.DockerEndpoint);
         CliInvocation? child = null;
         try

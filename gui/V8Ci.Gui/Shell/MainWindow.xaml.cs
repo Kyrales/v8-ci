@@ -195,6 +195,21 @@ public partial class MainWindow : Window
             return await Model.SaveDocumentsAsync(CancellationToken.None);
         }) { Owner = this }.ShowDialog();
     }
+    private void OpenRunDocker(object? sender, EventArgs args)
+    {
+        if (Model.DockerSettings is { } docker && Model.RunDisplay is { } run)
+        {
+            var target = docker.Profiles.FirstOrDefault(profile => profile.Name == run.EffectiveProfileName);
+            if (target is not null && docker.SelectedProfile != target)
+            {
+                if (docker.InputsEditable) docker.SelectedProfile = target;
+                else Model.Error = "Дождитесь завершения операции Docker, чтобы открыть настройки другого профиля.";
+            }
+        }
+        Model.SelectedSection = 5;
+    }
+    private void DetachRecoveredDocker(object sender, RoutedEventArgs args)
+    { if (Model.CanDetachRecoveredDocker && Model.SelectedOperationId is { } id) ConfirmDetach(id); }
     private void ProfileDocker(object? sender, EventArgs args)
     {
         if (Model.DockerSettings is not { } docker) return;
