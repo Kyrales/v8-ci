@@ -14,7 +14,7 @@ public sealed partial class RunViewModel
     public bool HasAllureReport => AllureReport is not null;
     private string? allurePublicationStatus;
     public string AllureStatus => HasAllureReport ? "Allure: открыть отчёт ↗" : allurePublicationStatus ?? "Allure: нет данных";
-    public string ResultTestCounts => CurrentRun is { } run && run.Stages.Any(stage => stage.Id.StartsWith("v8.test.", StringComparison.Ordinal) || stage.Counters is not null) ? MaskResult(ResultSummary.TestResults(run)) : "";
+    public string ResultTestCounts => CurrentRun is { } run && run.Stages.Any(stage => stage.Id == "v8.syntax" || stage.Id.StartsWith("v8.test.", StringComparison.Ordinal) || stage.Counters is not null) ? MaskResult(ResultSummary.TestResults(run)) : "";
     public string ResultExecutionStatus => RunStatus + (Stages.Where(stage => stage.State == "running").Select(stage => stage.Name).ToArray() is { Length: > 0 } names ? " · " + string.Join(", ", names) : "");
     public string ResultCleanup => CurrentRun is { Cleanup: not null } run && run.Cleanup != new ObservedCleanup(0, 0, false) ? ResultSummary.CleanupStatus(run) : "";
     public bool ShowAllureControl => HasAllureReport || allurePublicationStatus is not null;
@@ -44,6 +44,7 @@ public sealed partial class RunViewModel
             var available = group.Any(artifact => new ResultLinks().ResolveArtifact(run.Root, artifact.RelativePath) is not null);
             var name = group.Key switch
             {
+                "results/tests/syntax" => "Синтаксическая проверка · результаты", "results/diagnostics/syntax" => "Синтаксическая проверка · диагностика",
                 "results/tests/yaxunit" => "YAxUnit · результаты", "results/tests/va" => "Vanessa Automation · результаты",
                 "results/diagnostics/va" => "Vanessa Automation · диагностика", "results/diagnostics/yaxunit" => "YAxUnit · диагностика",
                 "results/publications/report.publish" => "Отчёты", "results/publications/release.publish" => "Публикация релиза",

@@ -20,6 +20,7 @@ public sealed partial class RunViewModel
     public bool RunParametersExpanded { get => parametersExpanded; set { if (parametersExpanded == value) return; parametersExpanded = value; Changed(); } }
     public RunObservation? CurrentRun { get; private set; }
     public bool HasCurrentRun => CurrentRun is not null;
+    public IReadOnlyList<V8Ci.Gui.Execution.PlannedStage> GraphPlan => CurrentRun?.Plan ?? Plan;
     public int? InvocationExitCode { get; private set; }
     public ObservableCollection<StageNode> Stages { get; } = [];
     public RunLogViewModel RunLog { get; private set; } = new();
@@ -174,5 +175,5 @@ public sealed partial class RunViewModel
     }
     private void StopTracking() { trackingGeneration++; polling?.Cancel(); polling?.Dispose(); polling = null; pollingTask = null; }
     private void TrackingChanged()
-    { Changed(nameof(CurrentRun)); Changed(nameof(HasCurrentRun)); Changed(nameof(RunStatus)); Changed(nameof(InvocationExitCode)); Changed(nameof(InvocationStatus)); ResultChanged(); }
+    { Changed(nameof(CurrentRun)); Changed(nameof(GraphPlan)); Changed(nameof(HasCurrentRun)); Changed(nameof(RunStatus)); Changed(nameof(InvocationExitCode)); Changed(nameof(InvocationStatus)); ResultChanged(); }
 }

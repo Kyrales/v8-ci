@@ -116,6 +116,53 @@ fn resolved(name: &str) -> v8_ci::config::ResolvedConfig {
 }
 
 #[test]
+fn syntax_needs_examples_have_both_profiles_and_expected_graphs() {
+    let env = TestEnv::new(&[
+        ("V8_CI_FILE_SEED", fixture("base.1CD").to_str().unwrap()),
+        ("V8_CI_SERVER_SEED", fixture("base.dt").to_str().unwrap()),
+        ("V8_CI_DB_PASSWORD", "test-password"),
+        ("V8_CI_TELEGRAM_TOKEN", "test-token"),
+    ]);
+    let mut host = HostPolicy::deny_all();
+    host.allowed_env.extend(env.values.keys().cloned());
+    for (name, sequential) in [("sequential", true), ("parallel", false)] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("examples/syntax-needs/v8ci-{name}.yaml"));
+        for profile in ["file", "server"] {
+            let raw = load_config(&path, &env).expect("example loads");
+            let config = resolve_config(
+                raw,
+                Selection {
+                    profile: Some(profile.into()),
+                    pipeline: Some("ci".into()),
+                },
+                &host,
+            )
+            .expect("example resolves");
+            validate_static(&config).unwrap();
+            let plan = v8_ci::planner::Planner::build(&config, "ci").unwrap();
+            let prefix = plan
+                .prefix_through(&v8_ci::domain::StepId::new("v8.test.va"))
+                .unwrap();
+            assert_eq!(
+                prefix
+                    .nodes
+                    .iter()
+                    .any(|node| node.id().as_str() == "v8.test.yaxunit"),
+                sequential
+            );
+            assert!(
+                !prefix
+                    .nodes
+                    .iter()
+                    .any(|node| node.id().as_str() == "v8.syntax")
+            );
+            assert_eq!(plan.execution().max_parallel, 4);
+        }
+    }
+}
+
+#[test]
 fn repository_example_is_valid_schema_v2() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("v8ci.example.yaml");
     let seed = fixture("base.1CD");
