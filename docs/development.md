@@ -97,6 +97,18 @@ cargo test --locked --features live-1c --test live_file_acceptance -- --nocaptur
 
 Контракт реального runner и ограничения Designer: [syntax-runner-contract.md](development/syntax-runner-contract.md). Примеры двух графов и file/server назначений: [examples/syntax-needs](../examples/syntax-needs/README.md).
 
-`cargo test --locked --test config --test graph_scheduler --test syntax_steps --test e2e_cli --test continuation --test handoff` проверяет конфигурацию, лимиты и пересечение workers, независимые базы, исключения/JUnit, сегментированный запуск и продолжение. Тест `cli_graph_through_va_then_continue_syntax_and_report` меняет исходный файл исключений и удаляет runner-конфигурацию после первого сегмента, затем проверяет отсутствие повторного push/тестов и общий dry-run отчёт.
+`cargo test --locked --test config --test graph_pipeline --test syntax_steps --test e2e_cli --test continuation --test handoff` проверяет конфигурацию, лимиты и пересечение workers, независимые базы, исключения/JUnit, сегментированный запуск и продолжение. Тест `cli_graph_through_va_then_continue_syntax_and_report` меняет исходный файл исключений и удаляет runner-конфигурацию после первого сегмента, затем проверяет отсутствие повторного push/тестов и общий dry-run отчёт.
+
+В live harness добавлен `edt_syntax_clean_error_and_exception_on_host_and_docker`.
+Помимо четырёх переменных `V8_CI_ACCEPTANCE_*` существующего контура, ему нужен
+`V8_CI_ACCEPTANCE_SYNTAX_MODULE`: относительный путь к `Module.bsl` серверного
+общего модуля в EDT-проекте. Исходный проект и seed не изменяются: тест работает
+с отдельными копиями, добавляет вызов несуществующей процедуры и затем исключает
+его буквальным фрагментом имени. Исходная конфигурация должна проходить режим
+`server` без диагностик. Проверяются host/file и docker/file, exit code, JUnit,
+счётчики до/после исключения и единственная попытка prepare/syntax. Каталоги
+с фактическими результатами сохраняются и печатаются в выводе теста. При
+отсутствии переменных тест сообщает о пропуске; зелёный итог harness в таком
+окружении не подтверждает реальную проверку 1С.
 
 GUI: `dotnet test gui/V8Ci.Gui.Tests/V8Ci.Gui.Tests.csproj -c Release --filter "Category!=Packaging&Category!=Workstation"`. Для полного сценария формы → сохранение → настоящий CLI plan задайте V8CI_GUI_PUBLISH_DIR на каталог актуального локального релиза и запустите Packaging tests. Не считайте fake-runner, HTTP stub или dry-run подтверждением реальной 1С/Allure-публикации.
