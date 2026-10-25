@@ -15,6 +15,7 @@ public sealed class ReadinessTests
     [InlineData("registered server database Ref is missing: syntax_ci", "syntax_ci")]
     [InlineData("invalid YAML configuration: unexpected token", "YAML")]
     [InlineData("unknown pipeline step v8.unknown", "v8.unknown")]
+    [InlineData("all VA groups must declare the same needs", "needs")]
     [InlineData("unexpected internal validation error", "журнал")]
     public async Task FailedValidationExplainsProblemInRussianAndKeepsTechnicalDetails(string diagnostic, string expected)
     {

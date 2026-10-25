@@ -322,6 +322,11 @@ async fn run_cli_inner(
             Ok(AppExitCode::Success)
         }
         Command::Validate { pipeline, .. } => {
+            if pipeline.is_some() || config.default_pipeline.is_some() {
+                let pipeline = resolve_pipeline(&config, pipeline)?;
+                Planner::build(&config, &pipeline)
+                    .map_err(|error| AppError::Config(error.to_string()))?;
+            }
             eprintln!("[v8-ci] [INFO] Validation: static configuration passed");
             if !policy.continuation().trusted_tool_roots.is_empty() {
                 let executable = std::env::current_exe().map_err(|error| {
@@ -329,9 +334,6 @@ async fn run_cli_inner(
                 })?;
                 continuation::verify_trusted_binary(&executable, policy.continuation())
                     .map_err(|error| AppError::Unavailable(error.to_string()))?;
-            }
-            if pipeline.is_some() {
-                resolve_pipeline(&config, pipeline)?;
             }
             let process = SystemProcessPort::new();
             let mut validation_root = ValidationRoot::create()?;
