@@ -49,6 +49,19 @@ impl SyntaxExceptionSet {
 }
 
 impl FilteredSyntaxReport {
+    pub fn remarks_text(&self) -> String {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut text = String::new();
+        for issue in &self.kept {
+            let line = normalize(&issue.full_text);
+            if !line.is_empty() && seen.insert(line.clone()) {
+                text.push_str(&line);
+                text.push('\n');
+            }
+        }
+        text
+    }
+
     pub fn errors(&self) -> usize {
         self.kept
             .iter()

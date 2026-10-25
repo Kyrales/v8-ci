@@ -11,6 +11,47 @@ fn issue(object: &str, text: &str, severity: SyntaxSeverity) -> SyntaxIssue {
 }
 
 #[test]
+fn syntax_remarks_text_is_unique_remaining_lines_and_roundtrips_as_exceptions() {
+    let issues = [
+        issue(
+            "Модуль",
+            "{Модуль(2,5)}: Ошибка\r\n    <<?>>Вызов();",
+            SyntaxSeverity::Error,
+        ),
+        issue(
+            "Модуль",
+            "{Модуль(2,5)}: Ошибка  <<?>>Вызов();",
+            SyntaxSeverity::Error,
+        ),
+        issue(
+            "Объект",
+            "Объект Известное замечание",
+            SyntaxSeverity::Error,
+        ),
+        issue("Объект", "Объект Предупреждение", SyntaxSeverity::Warning),
+    ];
+    let report = SyntaxExceptionSet::parse("Известное замечание").filter(&issues);
+    let text = report.remarks_text();
+    assert_eq!(
+        text,
+        "{Модуль(2,5)}: Ошибка <<?>>Вызов();\nОбъект Предупреждение\n"
+    );
+    assert!(
+        SyntaxExceptionSet::parse(&text)
+            .filter(&report.kept)
+            .kept
+            .is_empty()
+    );
+    assert_eq!(SyntaxExceptionSet::parse("").filter(&[]).remarks_text(), "");
+    assert_eq!(
+        SyntaxExceptionSet::parse("Известное замечание")
+            .filter(&issues[2..3])
+            .remarks_text(),
+        ""
+    );
+}
+
+#[test]
 fn syntax_exceptions_match_multiline_literal() {
     let issues = [issue(
         "Модуль",
