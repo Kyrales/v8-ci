@@ -88,18 +88,33 @@ fn stage_logs_are_registered_collision_safe_and_selected_in_plan_order() {
     store
         .activate_stage_log(&StepId::new("v8.prepare"))
         .unwrap();
+    assert!(run_json(&store)["stage_logs"]["v8.prepare"]["started_unix_ms"].is_null());
+    store
+        .activate_stage_log(&StepId::new("v8.prepare"))
+        .unwrap();
     store
         .transition(&StepId::new("v8.prepare"), StepState::Ready)
         .unwrap();
     store
         .transition(&StepId::new("v8.prepare"), StepState::Running)
         .unwrap();
+    let started = run_json(&store)["stage_logs"]["v8.prepare"]["started_unix_ms"]
+        .as_u64()
+        .expect("stage start persisted");
+    assert!(started > 0);
+    assert!(run_json(&store)["stage_logs"]["v8.test.yaxunit"]["started_unix_ms"].is_null());
     store
         .prepare_stage_log_terminal(&StepId::new("v8.prepare"), StepState::Succeeded)
         .unwrap();
     store
         .complete_stage_log(&StepId::new("v8.prepare"))
         .unwrap();
+    assert!(
+        run_json(&store)["stage_logs"]["v8.prepare"]["finished_unix_ms"]
+            .as_u64()
+            .unwrap()
+            >= started
+    );
     store
         .transition(&StepId::new("v8.prepare"), StepState::Succeeded)
         .unwrap();

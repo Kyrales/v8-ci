@@ -9,6 +9,7 @@ pub struct SyntaxExceptionSet {
 pub struct FilteredSyntaxReport {
     pub kept: Vec<SyntaxIssue>,
     pub excluded: usize,
+    pub excluded_issues: Vec<SyntaxIssue>,
     pub original: usize,
 }
 
@@ -32,21 +33,17 @@ impl SyntaxExceptionSet {
     }
 
     pub fn filter(&self, issues: &[SyntaxIssue]) -> FilteredSyntaxReport {
-        let kept = issues
-            .iter()
-            .filter(|issue| {
-                let text = normalize(&issue.full_text);
-                !self
-                    .fragments
-                    .iter()
-                    .any(|fragment| text.contains(fragment))
-            })
-            .cloned()
-            .collect::<Vec<_>>();
+        let (excluded_issues, kept): (Vec<_>, Vec<_>) = issues.iter().cloned().partition(|issue| {
+            let text = normalize(&issue.full_text);
+            self.fragments
+                .iter()
+                .any(|fragment| text.contains(fragment))
+        });
         FilteredSyntaxReport {
             excluded: issues.len() - kept.len(),
             original: issues.len(),
             kept,
+            excluded_issues,
         }
     }
 }

@@ -1,6 +1,7 @@
 ﻿using System.IO;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using V8Ci.Gui.Configuration;
 using V8Ci.Gui.Projects;
 
@@ -15,6 +16,7 @@ public sealed class ReadinessResult
     public bool CanRun { get; }
     public DockerExecutionIdentity? UpdatedDockerImage { get; init; }
     public IReadOnlyList<string> Diagnostics { get; }
+    public IReadOnlyList<string> TechnicalDiagnostics { get; init; } = [];
     public IReadOnlyDictionary<string, string?> FileHashes => PreparedSnapshot.FileHashes;
     public string? ExecutableHash { get; }
     public string? DockerContext => ReadinessService.Argument(PreparedSnapshot.Arguments, "--docker-context");
@@ -101,11 +103,9 @@ public sealed class ReadinessService(DockerRuntime? dockerRuntime = null)
                 if (exit != 0)
                 {
                     var details = diagnostics.Count == 0 ? [$"Проверка CLI завершилась с кодом {exit}."] : diagnostics.ToArray();
-                    if (details.Any(text => text.Contains("unsupported v8-runner version", StringComparison.Ordinal)))
-                        details = ["Установите v8-runner 0.11.2 или новее и проверьте выбранный V8_CI_RUNNER либо PATH.", .. details];
-                    if (details.Any(text => text.Contains("trusted file owner, mode or ACL is unsafe", StringComparison.Ordinal)))
-                        details = ["Проверьте владельца и права доступа к инструментам staged CI. EXE должен находиться в каталоге, где другие пользователи не могут его изменять.", .. details];
-                    return new(snapshot, false, details, executableHash);
+                    var errors = details.Where(text => !text.Contains("[INFO]", StringComparison.Ordinal)).ToArray();
+                    return new(snapshot, false, (errors.Length == 0 ? details : errors).Select(LocalizeDiagnostic).Distinct().ToArray(), executableHash)
+                    { TechnicalDiagnostics = details };
                 }
             }
             catch (OperationCanceledException)
@@ -132,6 +132,39 @@ public sealed class ReadinessService(DockerRuntime? dockerRuntime = null)
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or JsonException or KeyNotFoundException or TimeoutException)
         { return Failed("Не удалось проверить проект. Проверьте файлы, CLI и выбранную политику хоста."); }
+    }
+
+    private static string LocalizeDiagnostic(string text)
+    {
+        foreach (var (pattern, translation) in new (string, string)[] {
+            (@"unsupported v8-runner version (\S+); expected at least (\S+)", "Установите v8-runner $2 или новее: обнаружена версия $1. Проверьте V8_CI_RUNNER и PATH."),
+            (@"required environment variable (\S+) is missing", "Не задана переменная окружения $1. Заполните её в настройках проекта."),
+            (@"environment variable (\S+) is not administratively allowed", "Переменная окружения $1 не разрешена политикой хоста."),
+            (@"pipeline (\S+) has (\d+) VA groups but databases.va has (\d+) names", "В конвейере $1 групп VA: $2, а баз в databases.va: $3. Укажите отдельную базу для каждой группы."),
+            (@"registered server database Ref is missing: (.+)", "На сервере 1С не найдена назначенная база: $1. Проверьте имя базы и подключение."),
+            (@"(?:default pipeline|pipeline) (\S+) does not exist", "Конвейер $1 не найден. Проверьте pipelines и default_pipeline в YAML."),
+            (@"unknown pipeline (?!step\b)(\S+)", "Конвейер $1 не найден. Выберите существующий конвейер."),
+            (@"profile (\S+) does not exist", "Профиль $1 не найден. Выберите существующий профиль."),
+            (@"unknown pipeline step (\S+)", "Неизвестный этап конвейера: $1. Проверьте имя этапа в YAML."),
+            (@"runtime path is missing: (.+)", "В Docker-образе отсутствует необходимый файл: $1."),
+            (@"invalid duration (\S+)", "Неверная длительность: $1. Используйте формат 30s, 5m или 1h."),
+            (@"unsupported configuration version (\S+)", "Версия формата конфигурации $1 не поддерживается."),
+        })
+        {
+            var match = Regex.Match(text, pattern, RegexOptions.CultureInvariant);
+            if (match.Success) return match.Result(translation);
+        }
+        if (text.Contains("trusted file owner, mode or ACL is unsafe", StringComparison.Ordinal))
+            return "Проверьте владельца и права доступа к инструментам staged CI. EXE должен находиться в каталоге, где другие пользователи не могут его изменять.";
+        if (text.Contains("invalid YAML configuration", StringComparison.Ordinal))
+            return "Ошибка в YAML: проверьте отступы, имена полей и типы значений. Подробности — в журнале команды CLI.";
+        if (text.Contains("scheduling.max_parallel", StringComparison.Ordinal))
+            return "scheduling.max_parallel должен быть целым числом больше нуля.";
+        if (text.Contains("server database names must be nonempty and unique", StringComparison.Ordinal))
+            return "Имена баз подготовки и проверок должны быть заполнены и различаться.";
+        if (text.Contains("all v8.test.va steps must form one contiguous block", StringComparison.Ordinal))
+            return "Расположите этапы Vanessa Automation подряд в YAML.";
+        return "Проверка не пройдена. Подробности ошибки — в журнале команды CLI.";
     }
 
     private static OperationSnapshot ValidationSnapshot(OperationSnapshot snapshot)

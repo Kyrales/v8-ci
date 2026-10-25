@@ -47,7 +47,9 @@ public static class PipelineGraphLayout
             var occupied = new HashSet<int>();
             foreach (var node in column)
             {
-                var row = incoming[node.Id].Select(id => nodes.FirstOrDefault(n => n.Id == id)?.Row ?? 0).DefaultIfEmpty(0).Min();
+                // Keep a branch aligned with its visible parent, not a redundant prepare edge.
+                var row = visibleEdges.Where(e => e.TargetId == node.Id)
+                    .Select(e => nodes.FirstOrDefault(n => n.Id == e.SourceId)?.Row ?? 0).DefaultIfEmpty(0).Min();
                 while (!occupied.Add(row)) row++;
                 nodes.Add(new(node.Id, node.Name, node.Sources, column.Key, row));
             }

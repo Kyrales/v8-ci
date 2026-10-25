@@ -120,6 +120,20 @@ async fn syntax_uses_assigned_prepared_base_and_publishes_junit() {
         0,
         include_str!("fixtures/runner/syntax-clean.json"),
     ))]);
+    let log = harness
+        .store
+        .root()
+        .join("steps/syntax/attempt-1/check.log");
+    fs::create_dir_all(log.parent().unwrap()).unwrap();
+    fs::write(&log, "Ошибок не обнаружено\n").unwrap();
+    let mut data: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/runner/syntax-clean.json")).unwrap();
+    data["data"]["platform_log_path"] = serde_json::json!(log);
+    harness.port.results.lock().unwrap()[1]
+        .as_mut()
+        .unwrap()
+        .stdout
+        .text = data.to_string();
     let context = ExecutorContext::Local(
         LocalExecutor::prepare(
             LocalExecutorConfig {
@@ -237,6 +251,105 @@ impl v8_ci::config::EnvSource for SyntaxEnv {
 }
 
 #[tokio::test]
+async fn syntax_full_platform_log_and_exclusions_reach_published_junit() {
+    for fixture in [
+        include_str!("fixtures/runner/syntax-object-issues.json"),
+        include_str!("fixtures/runner/syntax-clean.json"),
+    ] {
+        let mut harness = Harness::new([Ok(scripted(
+            if fixture.contains("issues_found") {
+                3
+            } else {
+                0
+            },
+            fixture,
+        ))]);
+        let log = harness
+            .store
+            .root()
+            .join("steps/syntax/attempt-1/check.log");
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        fs::write(
+            &log,
+            include_str!("fixtures/runner/syntax-object-platform.txt"),
+        )
+        .unwrap();
+        let mut data: serde_json::Value = serde_json::from_str(fixture).unwrap();
+        data["data"]["platform_log_path"] = serde_json::json!(log);
+        harness.port.results.lock().unwrap()[1]
+            .as_mut()
+            .unwrap()
+            .stdout
+            .text = data.to_string();
+        fs::write(
+            harness.project.join("exceptions.txt"),
+            "ВидеоконференцииДоступны",
+        )
+        .unwrap();
+        let config_path = harness.project.join("v8ci.yaml");
+        fs::write(&config_path, "version: 2\nsyntax: {exception_file: exceptions.txt}\ninfobase: {type: file}\npipelines: {ci: [v8.prepare, v8.syntax, v8.cleanup]}\n").unwrap();
+        let config = v8_ci::config::resolve_config(
+            v8_ci::config::load_config(&config_path, &SyntaxEnv).unwrap(),
+            v8_ci::config::Selection::default(),
+            &HostPolicy::deny_all(),
+        )
+        .unwrap();
+        let result = harness.execute_syntax(&config.syntax).await;
+        assert_eq!(
+            result.outcome,
+            StepExecutionOutcome::TestFailed,
+            "{:?}",
+            result.failure
+        );
+        let counts = result.summary.unwrap();
+        assert_eq!(
+            (counts.total, counts.failed, counts.skipped, counts.passed),
+            (15, 14, 1, 0)
+        );
+        let xml = fs::read_to_string(
+            harness
+                .store
+                .root()
+                .join("results/tests/syntax/attempt-1/junit.xml"),
+        )
+        .unwrap();
+        assert_eq!(xml.matches("<testcase ").count(), 15);
+        assert_eq!(xml.matches("<failure ").count(), 14);
+        assert_eq!(xml.matches("<skipped ").count(), 1);
+        let summary: serde_json::Value = serde_json::from_slice(
+            &fs::read(
+                harness
+                    .store
+                    .root()
+                    .join("results/diagnostics/syntax/attempt-1/summary.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(summary["original"], 15);
+        assert_eq!(summary["excluded_issues"].as_array().unwrap().len(), 1);
+        assert!(
+            summary["excluded_issues"][0]["full_text"]
+                .as_str()
+                .unwrap()
+                .contains("ВидеоконференцииДоступны")
+        );
+        assert_eq!(
+            v8_ci::integrations::allure::collect_result_files(
+                harness.store.root(),
+                &[harness
+                    .store
+                    .root()
+                    .join("results/tests/syntax/attempt-1/junit.xml")]
+            )
+            .unwrap()
+            .len(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
 async fn syntax_filter_requires_completed_check_and_confined_full_log() {
     for (exceptions, tool_failed, log_available, expected) in [
         ("unrelated", false, true, StepExecutionOutcome::TestFailed),
@@ -278,7 +391,7 @@ async fn syntax_filter_requires_completed_check_and_confined_full_log() {
             .text = data.to_string();
         if log_available {
             fs::create_dir_all(log.parent().unwrap()).unwrap();
-            fs::write(&log, "{МодульУправляемогоПриложения(2,5)}: Процедура или функция с указанным именем не определена (UnknownProcedure)\n    <<?>>UnknownProcedure(); (Проверка: Тонкий клиент)\nprovider-secret\n").unwrap();
+            fs::write(&log, "{МодульУправляемогоПриложения(2,5)}: Процедура или функция с указанным именем не определена (UnknownProcedure)\n    <<?>>UnknownProcedure(); (Проверка: Тонкий клиент)\n    provider-secret\n").unwrap();
         }
         fs::write(harness.project.join("exceptions.txt"), exceptions).unwrap();
         let config_path = harness.project.join("v8ci.yaml");

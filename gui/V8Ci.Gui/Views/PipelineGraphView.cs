@@ -4,6 +4,7 @@ using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Media;
+using System.Windows.Threading;
 using V8Ci.Gui.Execution;
 using V8Ci.Gui.Runs;
 
@@ -30,6 +31,7 @@ public sealed class PipelineGraphView : UserControl
     private string signature = "";
     private readonly List<INotifyCollectionChanged> collections = [];
     private readonly List<StageNode> watched = [];
+    private readonly DispatcherTimer clock = new() { Interval = TimeSpan.FromSeconds(1) };
     public PipelineGraphView()
     {
         scroll = new() { Content = canvas, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, MaxHeight = 520 };
@@ -37,8 +39,9 @@ public sealed class PipelineGraphView : UserControl
         ((Border)Content).SetResourceReference(Border.BackgroundProperty, "RaisedBrush");
         ((Border)Content).SetResourceReference(Border.BorderBrushProperty, "BorderBrush");
         AutomationProperties.SetName(this, "Граф этапов конвейера");
-        Unloaded += (_, _) => Unsubscribe();
-        Loaded += (_, _) => Refresh();
+        clock.Tick += (_, _) => UpdateStates();
+        Unloaded += (_, _) => { clock.Stop(); Unsubscribe(); };
+        Loaded += (_, _) => { Refresh(); clock.Start(); };
     }
     private static void InputsChanged(DependencyObject source, DependencyPropertyChangedEventArgs args) => ((PipelineGraphView)source).Refresh();
     private void Unsubscribe()
@@ -79,7 +82,7 @@ public sealed class PipelineGraphView : UserControl
     {
         var focused = IsKeyboardFocusWithin;
         canvas.Children.Clear(); buttons.Clear();
-        const double width = 184, height = 90, dx = 230, dy = 118;
+        const double width = 184, height = 112, dx = 230, dy = 140;
         canvas.Width = model.Nodes.Select(n => n.Layer * dx + width + 32).DefaultIfEmpty(0).Max();
         canvas.Height = model.Nodes.Select(n => n.Row * dy + height + 32).DefaultIfEmpty(0).Max();
         foreach (var edge in model.Edges)
@@ -128,7 +131,7 @@ public sealed class PipelineGraphView : UserControl
             if (!buttons.TryGetValue(node.Id, out var button)) continue;
             var observed = stages.Where(s => node.SourceIds.Contains(s.Id)).ToArray();
             var state = PipelineGraphLayout.AggregateState(node, observed);
-            var status = new StageNode(node.Id, null, node.Name, state, observed.Select(s => s.Attempt).DefaultIfEmpty(0).Max(), observed.Length == 0 || observed.All(s => s.DurationMs is null) ? null : observed.Max(s => s.DurationMs));
+            var status = new StageNode(node.Id, null, node.Name, state, observed.Select(s => s.Attempt).DefaultIfEmpty(0).Max(), StageGraph.ElapsedMilliseconds(observed, DateTimeOffset.UtcNow));
             var panel = new StackPanel();
             panel.Children.Add(new TextBlock { Text = status.Symbol + "  " + node.Name, FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap });
             var details = new TextBlock { Text = string.Join(" · ", new[] { status.StatusText, status.TimingText, status.AttemptText }.Where(value => value.Length > 0)), FontSize = 11, Margin = new(0, 5, 0, node.SourceIds.Count > 1 ? 12 : 0), TextWrapping = TextWrapping.Wrap };

@@ -7,7 +7,11 @@ namespace V8Ci.Gui.Runs;
 
 public sealed record StageAttempt(int Number, string Outcome, long? DurationMs);
 public sealed record TestCounters(long Total, long Passed, long Failed, long Skipped, long Errors);
-public sealed record ObservedStageLog(string StepId, string RelativePath, string Lifecycle);
+public sealed record ObservedStageLog(string StepId, string RelativePath, string Lifecycle)
+{
+    public DateTimeOffset? StartedAt { get; init; }
+    public DateTimeOffset? FinishedAt { get; init; }
+}
 public sealed record ObservedArtifact(string Name, string RelativePath, long Size, string Sha256);
 public sealed record VaGroupExecution(int Attempt, string Database, string? Container, bool EmptySelection);
 public sealed record SyntaxDiagnostics(long Original, long Excluded, long Remaining);
@@ -137,7 +141,12 @@ public sealed class RunReader
                         var lifecycle = entry.Value.GetProperty("lifecycle").GetString();
                         if (logs.Count >= 4096 || id != entry.Name || !plan.Any(stage => stage.Id == id && stage.Order == position + 1) ||
                             !SafeRelative(path) || lifecycle is not ("opening" or "active" or "completed") || logs.Any(log => log.StepId == id || log.RelativePath.Equals(path, StringComparison.OrdinalIgnoreCase))) throw new JsonException();
-                        logs.Add(new(id!, path!, lifecycle));
+                        DateTimeOffset? Clock(string key) => entry.Value.TryGetProperty(key, out var stamp)
+                            ? DateTimeOffset.FromUnixTimeMilliseconds(stamp.GetInt64()) : null;
+                        var startedAt = Clock("started_unix_ms");
+                        var finishedAt = Clock("finished_unix_ms");
+                        if (finishedAt < startedAt) throw new JsonException();
+                        logs.Add(new(id!, path!, lifecycle) { StartedAt = startedAt, FinishedAt = finishedAt });
                     }
                 var artifacts = new List<ObservedArtifact>();
                 if (run.TryGetProperty("artifacts", out var artifactMetadata))

@@ -1,0 +1,39 @@
+{
+  "ok": false,
+  "command": "check",
+  "duration_ms": 12818,
+  "data": {
+    "provider": {
+      "selected": "designer",
+      "origin": {
+        "kind": "default"
+      }
+    },
+    "provider_dispatched": true,
+    "status": "issues_found",
+    "exit_code": 101,
+    "check_name": "designer-config",
+    "issues": [
+      {
+        "kind": "object",
+        "object": "Справочник.Пользователи.Форма.ФормаЭлемента.Форма",
+        "message": "Возможно ошибочный метод: \"ВидеоконференцииДоступны\"",
+        "severity": "ERROR"
+      }
+    ],
+    "summary": {
+      "errors": 1,
+      "warnings": 0,
+      "info": 0
+    },
+    "duration_ms": 12818,
+    "platform_log_path": "/v8-ci-run/steps/syntax/attempt-1/logs/platform/syntax_designer-config_1792916561036_1_0.log"
+  },
+  "warnings": [],
+  "steps": [],
+  "error": {
+    "code": "runtime_failure",
+    "kind": "runtime",
+    "message": "syntax check 'designer-config' finished with status IssuesFound (exit code 101)"
+  }
+}

@@ -79,6 +79,76 @@ fn syntax_junit_escapes_xml_and_reports_infra() {
 }
 
 #[test]
+fn syntax_junit_names_are_readable_and_distinguish_matching_headings() {
+    let mut first = issue(
+        "ОбщийМодуль.Тест.Модуль",
+        "Неизвестный метод",
+        SyntaxSeverity::Error,
+    );
+    first.full_text = "{ОбщийМодуль.Тест.Модуль(2,5)}: Неизвестный метод".into();
+    let mut second = first.clone();
+    second.full_text = "{ОбщийМодуль.Тест.Модуль(8,5)}: Неизвестный метод".into();
+    let excluded = issue(
+        "Документ.Тест.Модуль",
+        "Известное замечание",
+        SyntaxSeverity::Error,
+    );
+    let filtered =
+        SyntaxExceptionSet::parse("Известное замечание").filter(&[first, second, excluded]);
+    let xml = String::from_utf8(render_junit(
+        Some(&filtered),
+        SyntaxVerdict::IssuesFound,
+        None,
+    ))
+    .unwrap();
+    assert!(xml.contains("name=\"{ОбщийМодуль.Тест.Модуль(2,5)}: Неизвестный метод\""));
+    assert!(xml.contains("name=\"{ОбщийМодуль.Тест.Модуль(8,5)}: Неизвестный метод\""));
+    assert!(xml.contains("name=\"Документ.Тест.Модуль: Известное замечание\""));
+    assert!(xml.contains("(2,5)"));
+    assert!(xml.contains("(8,5)"));
+    assert!(xml.contains(
+        "<skipped message=\"Исключено файлом исключений\">Известное замечание</skipped>"
+    ));
+    assert!(xml.contains("tests=\"3\" failures=\"2\" errors=\"0\" skipped=\"1\""));
+}
+
+#[test]
+fn syntax_junit_location_survives_disappearance_of_another_matching_message() {
+    let mut first = issue("Модуль", "Ошибка", SyntaxSeverity::Error);
+    first.full_text = "{Модуль(2,5)}: Ошибка".into();
+    let mut second = first.clone();
+    second.full_text = "{Модуль(8,5)}: Ошибка".into();
+    for issues in [vec![first, second.clone()], vec![second]] {
+        let filtered = SyntaxExceptionSet::parse("").filter(&issues);
+        let xml = String::from_utf8(render_junit(
+            Some(&filtered),
+            SyntaxVerdict::IssuesFound,
+            None,
+        ))
+        .unwrap();
+        assert!(xml.contains("name=\"{Модуль(8,5)}: Ошибка\""));
+    }
+}
+
+#[test]
+fn syntax_junit_duplicate_suffix_cannot_collide_with_an_original_heading() {
+    let issues = [
+        issue("Объект", "Ошибка", SyntaxSeverity::Error),
+        issue("Объект", "Ошибка", SyntaxSeverity::Error),
+        issue("Объект", "Ошибка-2", SyntaxSeverity::Error),
+    ];
+    let filtered = SyntaxExceptionSet::parse("").filter(&issues);
+    let xml = String::from_utf8(render_junit(
+        Some(&filtered),
+        SyntaxVerdict::IssuesFound,
+        None,
+    ))
+    .unwrap();
+    assert_eq!(xml.matches("name=\"Объект: Ошибка-2\"").count(), 1);
+    assert!(xml.contains("name=\"Объект: Ошибка-3\""));
+}
+
+#[test]
 fn syntax_all_excluded_is_visible_success() {
     let filtered = SyntaxExceptionSet::parse("known").filter(&[issue(
         "Object",
@@ -88,6 +158,8 @@ fn syntax_all_excluded_is_visible_success() {
     let xml = String::from_utf8(render_junit(Some(&filtered), SyntaxVerdict::Clean, None)).unwrap();
     assert!(xml.contains("tests=\"1\" failures=\"0\" errors=\"0\""));
     assert!(xml.contains("original=1; excluded=1; errors=0"));
+    assert!(xml.contains("<skipped message=\"Исключено файлом исключений\""));
+    assert!(xml.contains("known"));
     let infra = String::from_utf8(render_junit(
         Some(&filtered),
         SyntaxVerdict::ToolFailed,
@@ -121,4 +193,112 @@ fn syntax_platform_log_restores_continuations_and_rejects_incomplete_evidence() 
     ))
     .unwrap();
     assert!(v8_ci::runner::enrich_syntax_report(&mut incomplete, &log).is_err());
+}
+
+#[test]
+fn syntax_designer_object_log_matches_real_runner_and_project_exception() {
+    let mut report = v8_ci::runner::parse_syntax_report(include_bytes!(
+        "fixtures/runner/syntax-object-issues.json"
+    ))
+    .unwrap();
+    v8_ci::runner::enrich_syntax_report(
+        &mut report,
+        include_str!("fixtures/runner/syntax-object-platform.txt"),
+    )
+    .unwrap();
+    let filtered = SyntaxExceptionSet::parse(
+        "Справочник.Пользователи.Форма.ФормаЭлемента.Форма Возможно ошибочный метод: \"ВидеоконференцииДоступны\""
+    ).filter(&report.issues);
+    assert_eq!(
+        (filtered.original, filtered.excluded, filtered.errors()),
+        (15, 1, 14)
+    );
+    let junit = String::from_utf8(render_junit(
+        Some(&filtered),
+        SyntaxVerdict::IssuesFound,
+        None,
+    ))
+    .unwrap();
+    assert!(junit.contains("tests=\"15\" failures=\"14\" errors=\"0\""));
+    assert_eq!(junit.matches("<testcase ").count(), 15);
+    assert_eq!(junit.matches("<skipped ").count(), 1);
+    assert!(junit.contains("ВидеоконференцииДоступны"));
+    assert!(junit.contains("ПолучитьДанныеКартинкиНаСервере"));
+}
+
+#[test]
+fn syntax_clean_json_cannot_hide_platform_diagnostics() {
+    let mut report =
+        v8_ci::runner::parse_syntax_report(include_bytes!("fixtures/runner/syntax-clean.json"))
+            .unwrap();
+    v8_ci::runner::enrich_syntax_report(
+        &mut report,
+        "Справочник.Товары.Форма.ФормаЭлемента.Форма Пустой обработчик: \"ПриОткрытии\"\n",
+    )
+    .unwrap();
+    let filtered = SyntaxExceptionSet::parse("").filter(&report.issues);
+    assert_eq!((filtered.original, filtered.errors()), (1, 1));
+}
+
+#[test]
+fn syntax_unrecognized_platform_output_cannot_become_success() {
+    let mut report =
+        v8_ci::runner::parse_syntax_report(include_bytes!("fixtures/runner/syntax-clean.json"))
+            .unwrap();
+    for text in [
+        "unexpected platform output\n",
+        "2026.10.25 12:00 process terminated\n",
+        "Fake.Object process terminated\n",
+    ] {
+        assert!(v8_ci::runner::enrich_syntax_report(&mut report, text).is_err());
+    }
+}
+
+#[test]
+fn syntax_real_designer_success_message_is_clean() {
+    let mut report =
+        v8_ci::runner::parse_syntax_report(include_bytes!("fixtures/runner/syntax-clean.json"))
+            .unwrap();
+    v8_ci::runner::enrich_syntax_report(
+        &mut report,
+        "\u{feff}Синтаксических ошибок не обнаружено!\r\n",
+    )
+    .unwrap();
+    assert!(report.issues.is_empty());
+}
+
+#[test]
+fn syntax_designer_license_notice_does_not_hide_diagnostics_or_fail_contract() {
+    let mut report = v8_ci::runner::parse_syntax_report(include_bytes!(
+        "fixtures/runner/syntax-object-issues.json"
+    ))
+    .unwrap();
+    v8_ci::runner::enrich_syntax_report(
+        &mut report,
+        include_str!("fixtures/runner/syntax-object-license-platform.txt"),
+    )
+    .unwrap();
+    assert_eq!(report.issues.len(), 15);
+    assert_eq!(
+        SyntaxExceptionSet::parse("ВидеоконференцииДоступны")
+            .filter(&report.issues)
+            .errors(),
+        14
+    );
+    let notice = include_str!("fixtures/runner/syntax-object-license-platform.txt")
+        .lines()
+        .take(3)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut clean =
+        v8_ci::runner::parse_syntax_report(include_bytes!("fixtures/runner/syntax-clean.json"))
+            .unwrap();
+    v8_ci::runner::enrich_syntax_report(&mut clean, &notice).unwrap();
+    assert!(clean.issues.is_empty());
+    for text in [
+        notice.lines().take(2).collect::<Vec<_>>().join("\n"),
+        notice.replace("3 секунд", "unexpected"),
+    ] {
+        assert!(v8_ci::runner::enrich_syntax_report(&mut clean, &text).is_err());
+    }
 }

@@ -129,7 +129,7 @@ fn parse(bytes: &[u8]) -> Result<(Envelope<CheckData>, SyntaxReport), Unsupporte
             full_text: if issue.kind == "module" {
                 format!("{{{object}{location}}}: {}", issue.message)
             } else {
-                format!("{object}: {}", issue.message)
+                format!("{object} {}", issue.message)
             },
             severity: issue.severity,
         });
@@ -161,7 +161,7 @@ pub fn parse_syntax_report(bytes: &[u8]) -> Result<SyntaxReport, UnsupportedCont
     parse(bytes).map(|(_, report)| report)
 }
 
-/// Restore only diagnostics confirmed by JSON; never filter arbitrary process stdout.
+/// Reconcile structured diagnostics with the complete Designer platform log.
 /// The caller must read a complete, bounded platform log from the private attempt.
 pub fn enrich_syntax_report(
     report: &mut SyntaxReport,
@@ -181,6 +181,7 @@ pub fn enrich_syntax_report(
         .lines()
         .collect::<Vec<_>>();
     let mut enriched = Vec::with_capacity(report.issues.len());
+    let mut consumed = vec![false; lines.len()];
     let mut offset = 0;
     for issue in &report.issues {
         let expected = normalize(&issue.full_text);
@@ -208,10 +209,91 @@ pub fn enrich_syntax_report(
         }
         let mut complete = issue.clone();
         complete.full_text = lines[start..end].join("\n");
-        enriched.push(complete);
+        consumed[start..end].fill(true);
+        enriched.push((start, complete));
         offset = end;
     }
-    report.issues = enriched;
+    let mut index = 0;
+    while index < lines.len() {
+        let line = lines[index].trim().trim_start_matches('\u{feff}');
+        // Designer can prepend this startup notice to /Out. It is not a
+        // CheckConfig diagnostic; the complete notice stays in platform.log.
+        const LICENSE_NOTICE: [&str; 3] = [
+            "Запуск системы выполнен без использования аппаратной лицензии (ключа защиты).",
+            "При этом поиск аппаратной лицензии выполнялся более 3 секунд. Использование аппаратной лицензии (ключа защиты) отключено.",
+            "Использование аппаратной лицензии может быть в дальнейшем включено в диалоге запуска: Настройка - Использовать аппаратную лицензию (ключ защиты).",
+        ];
+        if lines[index..]
+            .iter()
+            .take(LICENSE_NOTICE.len())
+            .map(|line| line.trim().trim_start_matches('\u{feff}'))
+            .eq(LICENSE_NOTICE)
+        {
+            index += LICENSE_NOTICE.len();
+            continue;
+        }
+        if consumed[index]
+            || line.is_empty()
+            || matches!(
+                line.trim_end_matches(['!', '.']),
+                "Ошибок не обнаружено" | "Синтаксических ошибок не обнаружено"
+            )
+        {
+            index += 1;
+            continue;
+        }
+        // Runner 0.11.2 recognizes only some Designer message markers. Keep
+        // every other object diagnostic rather than silently reporting green.
+        let (first, tail) = line
+            .split_once(char::is_whitespace)
+            .ok_or_else(|| invalid("unrecognized syntax platform log line"))?;
+        let (object, message) = if first.contains('.') {
+            (first.to_owned(), tail.trim())
+        } else if let Some((second, message)) = tail.trim().split_once(char::is_whitespace)
+            && second.contains('.')
+        {
+            (format!("{first} {second}"), message.trim())
+        } else {
+            return Err(invalid("unrecognized syntax platform log line"));
+        };
+        if message.is_empty() {
+            return Err(invalid("empty syntax platform diagnostic"));
+        }
+        if ![
+            "Не обнаружено ссылок на ",
+            "Отсутствует обработчик:",
+            "Пустой обработчик:",
+            "Возможно ошибоч",
+        ]
+        .iter()
+        .any(|marker| message.starts_with(marker))
+        {
+            return Err(invalid("unrecognized syntax platform diagnostic"));
+        }
+        let mut end = index + 1;
+        while end < lines.len()
+            && !consumed[end]
+            && lines[end].starts_with(char::is_whitespace)
+            && !lines[end].trim().is_empty()
+        {
+            end += 1;
+        }
+        enriched.push((
+            index,
+            SyntaxIssue {
+                object,
+                message: message.to_owned(),
+                full_text: lines[index..end]
+                    .join("\n")
+                    .trim_start_matches('\u{feff}')
+                    .to_owned(),
+                severity: SyntaxSeverity::Error,
+            },
+        ));
+        index = end;
+    }
+    enriched.sort_by_key(|(index, _)| *index);
+    report.issues = enriched.into_iter().map(|(_, issue)| issue).collect();
     Ok(())
 }
 
