@@ -9,9 +9,10 @@ public static class ResultSummary
             {
                 var planned = run.Plan.FirstOrDefault(item => item.Id == stage.Id);
                 var name = planned?.Name ?? (stage.Id == "v8.syntax" ? "Синтаксическая проверка" : stage.Id);
+                if (stage.Syntax is { } syntax)
+                    return $"{name} · Ошибок: {syntax.Remaining} · пропущено: {syntax.Excluded}";
                 var status = new StageNode(stage.Id, null, name, stage.State, 0, null).StatusText;
                 var counts = stage.Counters is null ? "результатов пока нет" : TestCounts(run with { Stages = [stage] });
-                if (stage.Syntax is { } syntax) counts = $"диагностик: {syntax.Original} · исключено: {syntax.Excluded} · осталось: {syntax.Remaining}";
                 var execution = stage.Executions.LastOrDefault();
                 if (execution?.EmptySelection == true) counts = "Отбор пуст: 0 сценариев";
                 var details = planned?.GroupDetails;

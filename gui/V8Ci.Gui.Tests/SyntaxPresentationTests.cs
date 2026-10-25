@@ -36,9 +36,7 @@ public sealed class SyntaxPresentationTests
             if (infra) Assert.Contains("Ошибка инфраструктуры", text);
             else
             {
-                Assert.Contains("диагностик: 5", text);
-                Assert.Contains("исключено: 3", text);
-                Assert.Contains("осталось: 2", text);
+                Assert.Equal("Синтаксическая проверка · Ошибок: 2 · пропущено: 3", text);
                 await File.WriteAllTextAsync(Path.Combine(root, relative), "{}");
                 Assert.True((await new RunReader().ReadAsync(root, CancellationToken.None)).IsStale);
             }

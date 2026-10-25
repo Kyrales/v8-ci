@@ -164,6 +164,8 @@ public sealed class ReadinessService(DockerRuntime? dockerRuntime = null)
             return "Имена баз подготовки и проверок должны быть заполнены и различаться.";
         if (text.Contains("all v8.test.va steps must form one contiguous block", StringComparison.Ordinal))
             return "Расположите этапы Vanessa Automation подряд в YAML.";
+        if (text.Contains("all VA groups must declare the same needs", StringComparison.Ordinal))
+            return "У всех групп Vanessa Automation должны быть одинаковые зависимости needs. Проверьте этапы v8.test.va в YAML.";
         return "Проверка не пройдена. Подробности ошибки — в журнале команды CLI.";
     }
 

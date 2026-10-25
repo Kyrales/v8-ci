@@ -688,6 +688,41 @@ fn missing_explicit_config_is_a_configuration_error() {
 }
 
 #[test]
+fn validate_rejects_inconsistent_va_dependencies_before_runtime_checks() {
+    for explicit_pipeline in [false, true] {
+        let (temp, config) = minimal_config();
+        fs::write(&config, "version: 2\ndefault_pipeline: ci\ninfobase: { type: file, seed: seed.1CD }\npipelines:\n  ci:\n    - v8.prepare\n    - v8.test.yaxunit\n    - step: v8.test.va\n      needs: [v8.prepare]\n    - step: v8.test.va\n      needs: [v8.test.yaxunit]\n    - v8.cleanup\n").unwrap();
+        let runner = fake_runner(&temp, "success");
+        let mut command = Command::cargo_bin("v8-ci").unwrap();
+        command.env("V8_CI_RUNNER", runner).args([
+            "--config",
+            config.to_str().unwrap(),
+            "validate",
+        ]);
+        if explicit_pipeline {
+            command.args(["--pipeline", "ci"]);
+        }
+        let output = command.output().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            diagnostic.contains("all VA groups must declare the same needs"),
+            "{diagnostic}"
+        );
+        assert!(
+            !diagnostic.contains("runtime checks started"),
+            "{diagnostic}"
+        );
+        assert!(!temp.path().join("build/v8-ci").exists());
+    }
+}
+
+#[test]
 fn validate_runs_real_runner_preflight_without_mutating_the_project() {
     let (temp, config) = minimal_config();
     let runner = fake_runner(&temp, "success");
