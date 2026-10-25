@@ -177,6 +177,9 @@ mod tests {
                             include_str!("../../tests/fixtures/runner/syntax-tool-failed.json"),
                         )
                     } else {
+                        let log = request.cwd.parent().unwrap().join("work/check.log");
+                        fs::create_dir_all(log.parent().unwrap()).unwrap();
+                        fs::write(log, "Синтаксических ошибок не обнаружено!\n").unwrap();
                         (
                             0,
                             include_str!("../../tests/fixtures/runner/syntax-clean.json"),

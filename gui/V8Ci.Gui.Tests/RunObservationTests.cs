@@ -153,6 +153,13 @@ public sealed class RunObservationTests
             Assert.False(valid.IsStale);
             Assert.Equal("v8_test_yaxunit.log", Assert.Single(valid.StageLogs).RelativePath);
             Assert.Equal("results/report.xml", Assert.Single(valid.Artifacts).RelativePath);
+            run["stage_logs"]!["v8.test.yaxunit"]!["started_unix_ms"] = 1792920000000L;
+            run["stage_logs"]!["v8.test.yaxunit"]!["finished_unix_ms"] = 1792920060000L;
+            await File.WriteAllTextAsync(file, run.ToJsonString());
+            valid = await reader.ReadAsync(root, CancellationToken.None);
+            Assert.False(valid.IsStale);
+            Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(1792920000000L), Assert.Single(valid.StageLogs).StartedAt);
+            Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(1792920060000L), Assert.Single(valid.StageLogs).FinishedAt);
             run["stage_logs"]!["v8.test.yaxunit"]!["relative_path"] = "../foreign.log";
             await File.WriteAllTextAsync(file, run.ToJsonString());
             var stale = await reader.ReadAsync(root, CancellationToken.None);

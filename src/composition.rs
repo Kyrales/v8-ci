@@ -2403,7 +2403,18 @@ pub(crate) async fn validate_runtime(
         config,
         &CompositionProbe {
             executor,
-            cwd: project_root(config),
+            server_operations: match &config.infobase {
+                InfobaseConfig::Server(server) => Some(RuntimeServerOperations::new(
+                    executor,
+                    project_root(config),
+                    crate::config::RedactionSet::default(),
+                    RuntimeServerConnection::from(server),
+                    server.cluster_auth.clone(),
+                    None,
+                    Arc::new(Mutex::new(None)),
+                )),
+                InfobaseConfig::File(_) => None,
+            },
         },
         cancellation,
     )
@@ -2412,7 +2423,7 @@ pub(crate) async fn validate_runtime(
 
 struct CompositionProbe<'executor, 'context> {
     executor: &'executor ExecutorContext<'context>,
-    cwd: PathBuf,
+    server_operations: Option<RuntimeServerOperations<'executor, 'context>>,
 }
 
 #[async_trait]
@@ -2427,19 +2438,16 @@ impl RuntimeProbe for CompositionProbe<'_, '_> {
 
     async fn server_ref_exists(
         &self,
-        config: &ServerInfobaseConfig,
+        _config: &ServerInfobaseConfig,
         reference: &str,
         cancellation: CancellationToken,
     ) -> Result<bool, ConfigError> {
-        let operations = RuntimeServerOperations::new(
-            self.executor,
-            self.cwd.clone(),
-            crate::config::RedactionSet::default(),
-            RuntimeServerConnection::from(config),
-            config.cluster_auth.clone(),
-            None,
-            Arc::new(Mutex::new(None)),
-        );
+        let operations =
+            self.server_operations
+                .as_ref()
+                .ok_or_else(|| ConfigError::RuntimeProbe {
+                    message: "server runtime probe requires a server configuration".into(),
+                })?;
         operations
             .probe_ref(reference, cancellation)
             .await
@@ -3116,6 +3124,109 @@ mod tests {
         NotificationOutcome, PublicationEvidence, ReleasePublication, ReportPublication,
     };
     use sha2::{Digest, Sha256};
+
+    #[tokio::test]
+    async fn validation_reuses_server_catalog_for_all_assignments() {
+        use crate::executor::ExecutorLayout;
+        use crate::process::{ProcessPort, ProcessRequest};
+        struct CatalogPort(Mutex<Vec<String>>);
+        #[async_trait]
+        impl ProcessPort for CatalogPort {
+            async fn run(
+                &self,
+                request: ProcessRequest,
+                _: CancellationToken,
+            ) -> Result<crate::process::ProcessOutput, ProcessError> {
+                let args = request
+                    .args
+                    .iter()
+                    .map(|a| a.to_string_lossy())
+                    .collect::<Vec<_>>();
+                let text = if args.iter().any(|a| a == "version") {
+                    include_str!("../tests/fixtures/runner/version-ok.json").to_owned()
+                } else if args.iter().any(|a| a == "cluster") {
+                    self.0.lock().unwrap().push("clusters".into());
+                    "cluster : 11111111-1111-4111-8111-111111111111\nhost : host\nport : 1541\n"
+                        .into()
+                } else if args.iter().any(|a| a == "infobase") {
+                    self.0.lock().unwrap().push("infobases".into());
+                    ["prepare", "yaxunit", "va1", "va2"]
+                        .iter()
+                        .enumerate()
+                        .map(|(i, name)| {
+                            format!("infobase : 22222222-2222-4222-8222-{i:012}\nname : {name}\n\n")
+                        })
+                        .collect()
+                } else if args.iter().any(|a| a == "image") {
+                    "sha256:test-catalog-image".into()
+                } else if args.iter().any(|a| a == "ps") {
+                    String::new()
+                } else {
+                    panic!("Unexpected probe: {args:?}")
+                };
+                Ok(crate::process::ProcessOutput {
+                    status: ProcessStatus::Exited(0),
+                    stdout: crate::process::CapturedOutput {
+                        text,
+                        truncated: false,
+                    },
+                    stderr: Default::default(),
+                    duration: Duration::from_millis(1),
+                })
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let seed = temp.path().join("seed.dt");
+        std::fs::write(&seed, b"seed").unwrap();
+        let mut config = crate::config::resolve_config(serde_yaml::from_str(&
+            "version: 1\ninfobase:\n  type: server\n  seed: seed.dt\n  server: host\n  user: test\n  password: test\n  dbms: {kind: postgresql, server: pg, user: test, password: test}\n  databases: {prepare: prepare, yaxunit: yaxunit, va: 'va1,va2'}\n  locks: {mode: local, root: locks, timeout: 30s}\npipelines:\n  ci: [v8.prepare, v8.test.yaxunit, v8.test.va, v8.test.va]\n".replace("seed.dt", &format!("'{}'", seed.display()))
+        ).unwrap(), crate::config::Selection::default(), &crate::config::HostPolicy::deny_all()).unwrap();
+        config.project = temp.path().join("v8project.yaml");
+        let port = CatalogPort(Mutex::new(vec![]));
+        config.executor = ExecutorConfig::Docker(crate::config::DockerExecutorConfig {
+            image: "catalog-test".into(),
+            env: BTreeMap::new(),
+            extra_hosts: BTreeMap::new(),
+            mounts: vec![],
+        });
+        config.policy.mount_roots.push(temp.path().into());
+        let ExecutorConfig::Docker(docker) = &config.executor else {
+            panic!("docker")
+        };
+        let context = ExecutorContext::Docker(
+            crate::executor::DockerExecutor::prepare(
+                docker.clone(),
+                config.policy.clone(),
+                ExecutorLayout {
+                    project_root: temp.path().into(),
+                    run_root: temp.path().into(),
+                    docker_executable: temp.path().join("docker.exe"),
+                    runner_executable: temp.path().join("runner.exe"),
+                    run_id: "validate".into(),
+                },
+                &port,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap(),
+        );
+        validate_runtime(&config, &context, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(*port.0.lock().unwrap(), ["clusters", "infobases"]);
+        if let InfobaseConfig::Server(server) = &mut config.infobase {
+            server.databases.va = "va1,missing".into();
+        }
+        assert!(
+            validate_runtime(&config, &context, CancellationToken::new())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            *port.0.lock().unwrap(),
+            ["clusters", "infobases", "clusters", "infobases"]
+        );
+    }
 
     #[test]
     fn prepare_workspace_and_snapshot_cancellation_keep_cancelled_outcome() {
@@ -3864,7 +3975,7 @@ mod va_block_tests {
         fs::write(&primary, "basePath: .\nworkPath: build\ninfobase: {connection: old}\ntests:\n  va:\n    params_path: VAParams.json\n").unwrap();
         fs::write(project.join("VAParams.json"), "{}").unwrap();
         let seed = project.join("seed.1CD");
-        fs::write(&seed, b"seed").unwrap();
+        std::fs::write(&seed, b"seed").unwrap();
         let yaml = format!(
             "version: 1\ninfobase: {{ type: file, seed: '{}' }}\npipelines:\n  ci:\n    - v8.prepare\n    - {{ step: v8.test.va, tag: first }}\n    - {{ step: v8.test.va, tag: second }}\n    - report.publish\n",
             seed.display()

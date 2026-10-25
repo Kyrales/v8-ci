@@ -179,9 +179,7 @@ impl<'p, 'e, 'c> SyntaxStepExecutor<'p, 'e, 'c> {
         match invocation {
             Ok(mut invocation) => {
                 if let Some(raw) = invocation.report.as_mut().filter(|raw| raw.completed) {
-                    let enriched = if raw.issues.is_empty() {
-                        Ok(())
-                    } else {
+                    let enriched = {
                         let log = raw
                             .platform_log_path
                             .as_ref()
@@ -218,7 +216,11 @@ impl<'p, 'e, 'c> SyntaxStepExecutor<'p, 'e, 'c> {
                             )
                             .map_err(|e| e.to_string())?;
                             let mut filtered = SyntaxExceptionSet::parse(text).filter(&raw.issues);
-                            for issue in &mut filtered.kept {
+                            for issue in filtered
+                                .kept
+                                .iter_mut()
+                                .chain(&mut filtered.excluded_issues)
+                            {
                                 issue.object = self.redactions.redact(&issue.object);
                                 issue.message = self.redactions.redact(&issue.message);
                                 issue.full_text = self.redactions.redact(&issue.full_text);
@@ -243,12 +245,21 @@ impl<'p, 'e, 'c> SyntaxStepExecutor<'p, 'e, 'c> {
         }
         let errors = report.as_ref().map_or(0, |report| report.errors()) as u32;
         let infra = verdict == SyntaxVerdict::ToolFailed;
-        let total = if infra { 1 } else { errors.max(1) };
+        let total = if infra {
+            1
+        } else {
+            report.as_ref().map_or(1, |r| r.original.max(1)) as u32
+        };
+        let skipped = if infra {
+            0
+        } else {
+            report.as_ref().map_or(0, |r| r.excluded) as u32
+        };
         let summary = TestSummary {
             total,
-            passed: if !infra && errors == 0 { 1 } else { 0 },
+            passed: if infra { 0 } else { total - errors - skipped },
             failed: if infra { 0 } else { errors },
-            skipped: 0,
+            skipped,
             errors: u32::from(infra),
         };
         let junit = render_junit(report.as_ref(), verdict, failure.as_deref());
@@ -262,6 +273,7 @@ impl<'p, 'e, 'c> SyntaxStepExecutor<'p, 'e, 'c> {
             "excluded": report.as_ref().map(|report| report.excluded),
             "remaining": report.as_ref().map(|report| report.kept.len()),
             "issues": report.as_ref().map(|report| &report.kept),
+            "excluded_issues": report.as_ref().map(|report| &report.excluded_issues),
             "completed": !infra, "resources_quiescent": quiescent,
         });
         result.artifacts.push(self.publish(
@@ -287,20 +299,7 @@ impl<'p, 'e, 'c> SyntaxStepExecutor<'p, 'e, 'c> {
             .executor
             .map_path(attempt_root)
             .map_err(|e| e.to_string())?;
-        let relative = if reported.is_absolute() {
-            reported
-                .strip_prefix(Path::new(mapped.as_str()))
-                .map_err(|_| "syntax log is outside private attempt")?
-        } else {
-            reported
-        };
-        if relative.as_os_str().is_empty()
-            || relative
-                .components()
-                .any(|part| !matches!(part, Component::Normal(_)))
-        {
-            return Err("invalid syntax log path".into());
-        }
+        let relative = confined_log_relative(Path::new(mapped.as_str()), reported)?;
         let bytes = crate::steps::test::read_nofollow_bounded(
             &attempt_root.join(relative),
             16 * 1024 * 1024,
@@ -329,5 +328,55 @@ impl<'p, 'e, 'c> SyntaxStepExecutor<'p, 'e, 'c> {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir(path.parent().unwrap());
         result
+    }
+}
+
+fn confined_log_relative<'a>(mapped: &Path, reported: &'a Path) -> Result<&'a Path, String> {
+    // A Linux container path has a root but no Windows drive prefix.
+    let relative = if reported.has_root() {
+        reported
+            .strip_prefix(mapped)
+            .map_err(|_| "syntax log is outside private attempt")?
+    } else {
+        reported
+    };
+    if relative.as_os_str().is_empty()
+        || relative
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_)))
+    {
+        return Err("invalid syntax log path".into());
+    }
+    Ok(relative)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn container_syntax_log_is_confined_on_windows_and_linux() {
+        let root = Path::new("/v8-ci-run/steps/syntax/attempt-1");
+        let reported = Path::new("/v8-ci-run/steps/syntax/attempt-1/logs/platform/check.log");
+        assert_eq!(
+            confined_log_relative(root, reported).unwrap(),
+            Path::new("logs/platform/check.log")
+        );
+        for invalid in [
+            "/v8-ci-run/steps/syntax/attempt-2/logs/check.log",
+            "/v8-ci-run/steps/syntax/attempt-10/logs/check.log",
+            "/v8-ci-run/steps/syntax/attempt-1/../check.log",
+            "../check.log",
+            "/v8-ci-run/steps/syntax/attempt-1",
+        ] {
+            assert!(
+                confined_log_relative(root, Path::new(invalid)).is_err(),
+                "{invalid}"
+            );
+        }
+        assert_eq!(
+            confined_log_relative(root, Path::new("logs/check.log")).unwrap(),
+            Path::new("logs/check.log")
+        );
     }
 }

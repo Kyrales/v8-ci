@@ -2,7 +2,7 @@ using System.ComponentModel;
 
 namespace V8Ci.Gui.Runs;
 
-public sealed class StageNode(string id, string? parent, string name, string state, int attempt, long? durationMs, string dependencies = "") : INotifyPropertyChanged
+public sealed class StageNode(string id, string? parent, string name, string state, int attempt, long? durationMs, string dependencies = "", DateTimeOffset? startedAt = null, DateTimeOffset? finishedAt = null) : INotifyPropertyChanged
 {
     public string GroupDetails { get; private set; } = "";
     internal void SetGroupDetails(string value) => GroupDetails = value;
@@ -12,6 +12,8 @@ public sealed class StageNode(string id, string? parent, string name, string sta
     public string State { get; private set; } = state;
     public int Attempt { get; private set; } = attempt;
     public long? DurationMs { get; private set; } = durationMs;
+    public DateTimeOffset? StartedAt { get; private set; } = startedAt;
+    public DateTimeOffset? FinishedAt { get; private set; } = finishedAt;
     public string Dependencies { get; private set; } = dependencies;
     internal string SourceId { get; init; } = id;
     public event PropertyChangedEventHandler? PropertyChanged;
@@ -20,9 +22,11 @@ public sealed class StageNode(string id, string? parent, string name, string sta
     {
         if (SourceId != current.SourceId) throw new ArgumentException("Этап изменился.");
         if (Id == current.Id && Parent == current.Parent && Name == current.Name && State == current.State &&
-            Attempt == current.Attempt && DurationMs == current.DurationMs && Dependencies == current.Dependencies && GroupDetails == current.GroupDetails) return;
+            Attempt == current.Attempt && DurationMs == current.DurationMs && Dependencies == current.Dependencies && GroupDetails == current.GroupDetails &&
+            StartedAt == current.StartedAt && FinishedAt == current.FinishedAt) return;
         Id = current.Id; Parent = current.Parent; Name = current.Name; State = current.State;
         Attempt = current.Attempt; DurationMs = current.DurationMs; Dependencies = current.Dependencies; GroupDetails = current.GroupDetails;
+        StartedAt = current.StartedAt; FinishedAt = current.FinishedAt;
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(null));
     }
     public string GroupHeading => Parent == "tests" ? "Параллельная тестовая группа" : "";
@@ -37,6 +41,17 @@ public sealed class StageNode(string id, string? parent, string name, string sta
 
 public static class StageGraph
 {
+    public static long? ElapsedMilliseconds(IEnumerable<StageNode> stages, DateTimeOffset now)
+    {
+        var nodes = stages.ToArray();
+        var timed = nodes.Where(s => s.StartedAt is not null).ToArray();
+        if (timed.Length == 0) return nodes.Select(s => s.DurationMs).DefaultIfEmpty(null).Max();
+        var start = timed.Min(s => s.StartedAt!.Value);
+        var end = nodes.Any(s => s.State is "running" or "ready" or "waiting") ? now :
+            timed.Max(s => s.FinishedAt ?? s.StartedAt!.Value.AddMilliseconds(s.DurationMs ?? 0));
+        return Math.Max(0, (long)(end - start).TotalMilliseconds);
+    }
+
     public static IReadOnlyList<StageNode> Build(RunObservation observation, bool parallelCapability)
         => observation.Plan.Select(stage =>
         {
@@ -56,9 +71,10 @@ public static class StageGraph
                     _ => "infra-failed"
                 };
             var grouped = !stage.IsVaBarrier && (stage.VaGroupIndex is not null && observation.VaGroupsParallel || parallelCapability && stage.Id.StartsWith("v8.test.", StringComparison.Ordinal));
+            var clock = observation.StageLogs.FirstOrDefault(log => log.StepId == stage.Id);
             var node = new StageNode(stage.Id, grouped ? "tests" : null, stage.Name,
                 observedState is { } value ? value is "pending" ? "waiting" : value : "waiting",
-                attempt?.Number ?? 0, attempt?.DurationMs, stage.Dependencies);
+                attempt?.Number ?? 0, attempt?.DurationMs, stage.Dependencies, clock?.StartedAt, clock?.FinishedAt);
             var execution = observed?.Executions.LastOrDefault();
             node.SetGroupDetails(stage.GroupDetails + (execution?.Container is { } container ? " · Контейнер: " + container : ""));
             return node;

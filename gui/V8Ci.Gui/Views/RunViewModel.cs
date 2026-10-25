@@ -251,6 +251,8 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
             }));
             if (startedRevision != revision) { Error = "Настройки изменились во время проверки."; return false; }
             readiness = result;
+            foreach (var diagnostic in result.TechnicalDiagnostics)
+                Append(new(CliOutputStream.StandardError, diagnostic));
             Error = result.CanRun ? null : string.Join("\n", result.Diagnostics);
             Status = result.CanRun ? "Готово к запуску" : "Проверка не пройдена";
             return result.CanRun;

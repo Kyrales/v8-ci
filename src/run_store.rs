@@ -23,6 +23,15 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 use uuid::Uuid;
 
+fn stage_clock_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .try_into()
+        .unwrap_or(u64::MAX)
+}
+
 const RUN_FILE: &str = "run.json";
 
 fn valid_consumer_stage(stage: &str) -> bool {
@@ -75,6 +84,10 @@ pub struct StageLogMetadata {
     pub plan_position: u32,
     pub relative_path: String,
     pub lifecycle: StageLogLifecycle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_unix_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_unix_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_terminal_state: Option<StepState>,
 }
@@ -1748,6 +1761,8 @@ impl RunStore {
             plan_position,
             relative_path,
             lifecycle: StageLogLifecycle::Opening,
+            started_unix_ms: None,
+            finished_unix_ms: None,
             pending_terminal_state: None,
         };
         self.record
@@ -1831,11 +1846,14 @@ impl RunStore {
             Path::new(&entry.relative_path),
             false,
         )?;
-        self.record
+        let entry = self
+            .record
             .stage_logs
             .get_mut(step.as_str())
-            .expect("stage log was checked")
-            .lifecycle = StageLogLifecycle::Completed;
+            .expect("stage log was checked");
+        entry.lifecycle = StageLogLifecycle::Completed;
+        entry.finished_unix_ms =
+            Some(stage_clock_unix_ms().max(entry.started_unix_ms.unwrap_or(0)));
         self.persist()
     }
 
@@ -2433,6 +2451,7 @@ impl RunStore {
             });
         }
         redact_reason(&mut state, &self.redactions);
+        self.start_stage_clock(step, &state);
         self.record_message(step, &state);
         self.record.states.insert(step.as_str().to_owned(), state);
         self.persist()
@@ -2460,10 +2479,19 @@ impl RunStore {
         for (step, state) in transitions {
             let mut state = state.clone();
             redact_reason(&mut state, &self.redactions);
+            self.start_stage_clock(step, &state);
             self.record_message(step, &state);
             self.record.states.insert(step.as_str().to_owned(), state);
         }
         self.persist()
+    }
+
+    fn start_stage_clock(&mut self, step: &StepId, state: &StepState) {
+        if *state == StepState::Running
+            && let Some(log) = self.record.stage_logs.get_mut(step.as_str())
+        {
+            log.started_unix_ms.get_or_insert_with(stage_clock_unix_ms);
+        }
     }
 
     pub fn publish_artifact(
