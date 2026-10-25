@@ -10,7 +10,7 @@ pub struct StagedPreflightRequest {
     pub pipeline: Option<String>,
     pub context: Option<PathBuf>,
     pub ci_context: Option<crate::ci_context::CiContext>,
-    pub through: String,
+    pub boundary: crate::cli::SegmentBoundary,
     pub handoff_in: Option<PathBuf>,
     pub handoff_out: Option<PathBuf>,
     pub docker_context: Option<String>,
@@ -69,7 +69,7 @@ pub async fn validate_staged(
         return validate_continuation(&request, &policy, &context, port, cancellation).await;
     }
     validate_new_output(&request, continuation)?;
-    if request.handoff_out.is_none() && request.through == config::StepKind::Cleanup.identity() {
+    if request.handoff_out.is_none() && request.boundary.is_cleanup() {
         return validate_indexed_cleanup(&request, &policy, &context, port, cancellation).await;
     }
     let raw = config::load_config(&request.config_path, &crate::ManagedCiEnv::new(context))
@@ -86,15 +86,11 @@ pub async fn validate_staged(
     let snapshot = raw
         .canonical_snapshot(&selection)
         .map_err(|error| AppError::Config(error.to_string()))?;
-    let through = config::StepKind::from_identity(&request.through)
-        .ok_or_else(|| AppError::Config("unknown segment frontier".into()))?;
-    let config = config::resolve_config_for_segment(
-        raw,
-        selection,
-        &crate::resolution_scope_through(through),
-        &policy,
-    )
-    .map_err(crate::config_error)?;
+    crate::emit_selection_banner(
+        snapshot.selected_profile.as_deref(),
+        Some(&snapshot.selected_pipeline),
+    );
+    let config = crate::resolve_segment_config(raw, selection, &policy, &request.boundary)?;
     config::validate_static(&config).map_err(crate::config_error)?;
     crate::runner::effective::validate_project_inputs(&config.project, &snapshot.project_root)
         .map_err(|error| AppError::Config(format!("ProjectBound inputs: {error}")))?;
@@ -114,7 +110,9 @@ pub async fn validate_staged(
     }
     let plan =
         Planner::build(&config, &pipeline).map_err(|error| AppError::Config(error.to_string()))?;
-    plan.prefix_through(&crate::domain::StepId::new(&request.through))
+    request
+        .boundary
+        .prefix(&plan)
         .map_err(|error| AppError::Config(error.to_string()))?;
     validate_executor(
         &request,
@@ -133,7 +131,7 @@ fn validate_new_output(
     if let Some(output) = request.handoff_out.as_deref() {
         continuation::validate_handoff_output(policy, output)
             .map_err(|error| AppError::Config(format!("handoff output: {error}")))?;
-    } else if request.through != config::StepKind::Cleanup.identity() {
+    } else if !request.boundary.is_cleanup() {
         return Err(AppError::Config(
             "handoff output is required for a non-final segment".into(),
         ));
@@ -253,6 +251,10 @@ async fn validate_indexed_cleanup(
     let inspected =
         crate::RunStore::inspect_managed(policy.continuation(), &locator, &identity, context)
             .map_err(|error| AppError::Unavailable(format!("cleanup preflight: {error}")))?;
+    crate::emit_selection_banner(
+        inspected.snapshot.selected_profile.as_deref(),
+        Some(&inspected.snapshot.selected_pipeline),
+    );
     let raw = inspected
         .snapshot
         .rehydrate(Box::new(crate::ManagedCiEnv::new(context.clone())))
@@ -334,6 +336,10 @@ async fn validate_continuation(
     let inspected =
         crate::RunStore::inspect_managed(policy.continuation(), &locator, &identity, context)
             .map_err(|error| unavailable(&error))?;
+    crate::emit_selection_banner(
+        inspected.snapshot.selected_profile.as_deref(),
+        Some(&inspected.snapshot.selected_pipeline),
+    );
     let imported = continuation::HandoffImporter::import(
         policy.continuation(),
         input,
@@ -367,9 +373,9 @@ async fn validate_continuation(
             "continuation selection differs from saved snapshot".into(),
         ));
     }
-    let prefix = inspected
-        .plan
-        .prefix_through(&crate::domain::StepId::new(&request.through))
+    let prefix = request
+        .boundary
+        .prefix(&inspected.plan)
         .map_err(|error| AppError::Config(error.to_string()))?;
     if let continuation::RecoveryAction::ExportOnly {
         pending_export_sha256,
