@@ -158,6 +158,146 @@ struct AcceptanceFixture {
     policy: PathBuf,
 }
 
+// The supplied module is modified only inside a disposable project copy.
+// It must be a server CommonModule included by the project's source set.
+#[test]
+fn edt_syntax_clean_error_and_exception_on_host_and_docker() {
+    let Some(inputs) = inputs() else { return };
+    let Some(module) = std::env::var_os("V8_CI_ACCEPTANCE_SYNTAX_MODULE") else {
+        eprintln!("syntax matrix skipped: V8_CI_ACCEPTANCE_SYNTAX_MODULE is not set");
+        return;
+    };
+    assert_acceptance_inputs(&inputs);
+    let relative = PathBuf::from(module);
+    assert!(
+        relative
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_))),
+        "syntax module must be a relative path without traversal"
+    );
+    let source = inputs.edt.join(&relative);
+    assert!(source.is_file(), "syntax module must exist");
+    let original_hash = sha256(&source);
+    let seed_hash = sha256(&inputs.seed);
+    for docker in [false, true] {
+        for scenario in ["clean", "error", "excluded"] {
+            let temp = tempfile::Builder::new()
+                .prefix("v8-ci-syntax-live-")
+                .tempdir()
+                .unwrap();
+            let project = temp.path().join("project");
+            copy_project_tree(&inputs.edt, &project);
+            if scenario != "clean" {
+                use std::io::Write;
+                let mut module = fs::OpenOptions::new()
+                    .append(true)
+                    .open(project.join(&relative))
+                    .unwrap();
+                writeln!(module, "\nПроцедура V8CiSyntaxAcceptanceProbe()\n    V8CiSyntaxAcceptanceMissingProcedure();\nКонецПроцедуры").unwrap();
+            }
+            let fixture = acceptance_fixture_in(temp, &inputs, &project, true);
+            let mut config: serde_yaml::Value =
+                serde_yaml::from_slice(&fs::read(&fixture.config).unwrap()).unwrap();
+            config["version"] = 2.into();
+            if !docker {
+                config["executor"] = serde_yaml::from_str("type: local").unwrap();
+            }
+            let exception = fixture.temp.path().join("exceptions.txt");
+            fs::write(
+                &exception,
+                if scenario == "excluded" {
+                    "V8CiSyntaxAcceptanceMissingProcedure\n"
+                } else {
+                    ""
+                },
+            )
+            .unwrap();
+            config["syntax"] = serde_yaml::from_str(&format!(
+                "modes: [server]\nexception_file: '{}'\n",
+                slash(&exception)
+            ))
+            .unwrap();
+            config["pipelines"]["ci"] = serde_yaml::from_str("- step: v8.prepare\n  timeout: 1h\n- step: v8.syntax\n  needs: [v8.prepare]\n  timeout: 20m\n- v8.cleanup\n").unwrap();
+            fs::write(&fixture.config, serde_yaml::to_string(&config).unwrap()).unwrap();
+            let evidence = fixture.temp.path().to_owned();
+            eprintln!(
+                "LIVE syntax docker={docker}, scenario={scenario}, evidence={}",
+                evidence.display()
+            );
+            let result = std::panic::catch_unwind(|| {
+                let output = Command::new(env!("CARGO_BIN_EXE_v8-ci"))
+                    .args([
+                        "--config",
+                        fixture.config.to_str().unwrap(),
+                        "--policy",
+                        fixture.policy.to_str().unwrap(),
+                        "run",
+                    ])
+                    .output()
+                    .unwrap();
+                assert_eq!(
+                    output.status.code(),
+                    Some(if scenario == "error" { 1 } else { 0 }),
+                    "unexpected syntax exit: {}\n{}",
+                    String::from_utf8_lossy(&output.stderr),
+                    failure_evidence(&fixture.temp)
+                );
+                let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                let run = fixture
+                    .temp
+                    .path()
+                    .join("build/v8-ci")
+                    .join(json["run_id"].as_str().unwrap());
+                let summary: serde_json::Value = serde_json::from_slice(
+                    &fs::read(run.join("results/diagnostics/syntax/attempt-1/summary.json"))
+                        .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(summary["completed"], true);
+                if scenario == "clean" {
+                    assert_eq!(
+                        summary["original"], 0,
+                        "baseline must have no syntax diagnostics"
+                    );
+                } else if scenario == "error" {
+                    assert!(summary["remaining"].as_u64().unwrap() > 0);
+                } else {
+                    assert!(summary["excluded"].as_u64().unwrap() > 0);
+                    assert_eq!(summary["remaining"], 0);
+                }
+                let junit =
+                    fs::read_to_string(run.join("results/tests/syntax/attempt-1/junit.xml"))
+                        .unwrap();
+                assert_eq!(junit.contains("<failure"), scenario == "error");
+                let state: serde_json::Value =
+                    serde_json::from_slice(&fs::read(run.join("run.json")).unwrap()).unwrap();
+                assert_eq!(
+                    state["attempt_history"]["v8.prepare"]
+                        .as_array()
+                        .unwrap()
+                        .len(),
+                    1
+                );
+                assert_eq!(
+                    state["attempt_history"]["v8.syntax"]
+                        .as_array()
+                        .unwrap()
+                        .len(),
+                    1
+                );
+                assert_no_database_payloads(&fixture.temp);
+            });
+            // Preserve actual evidence even for a passing opt-in run.
+            let _ = fixture.temp.keep();
+            if let Err(error) = result {
+                std::panic::resume_unwind(error);
+            }
+        }
+    }
+    assert_eq!(sha256(&source), original_hash, "source project changed");
+    assert_eq!(sha256(&inputs.seed), seed_hash, "seed changed");
+}
+
 fn acceptance_fixture_in(
     temp: TempDir,
     inputs: &AcceptanceInputs,

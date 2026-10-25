@@ -367,6 +367,31 @@ impl<'operations> ServerProvider<'operations> {
         )))
     }
 
+    fn consumer_database(&self, identity: &str) -> Result<(String, String), ServerProviderError> {
+        let consumer = super::ConsumerIdentity::parse(identity)
+            .ok_or_else(|| ServerProviderError::InvalidConsumer(identity.into()))?;
+        let database = match consumer.kind {
+            crate::config::StepKind::Syntax => self.config.assignments.syntax.as_deref(),
+            crate::config::StepKind::Yaxunit => Some(self.config.assignments.yaxunit.as_str()),
+            crate::config::StepKind::Va => {
+                let names = self.config.assignments.va_names();
+                names
+                    .get(if names.len() == 1 {
+                        0
+                    } else {
+                        consumer
+                            .va_index
+                            .ok_or_else(|| ServerProviderError::InvalidConsumer(identity.into()))?
+                    })
+                    .copied()
+            }
+            _ => None,
+        }
+        .filter(|name| !name.trim().is_empty())
+        .ok_or_else(|| ServerProviderError::InvalidConsumer(identity.into()))?;
+        Ok((consumer.stage, database.to_owned()))
+    }
+
     pub async fn restore_consumer(
         &self,
         store: &mut RunStore,
@@ -377,23 +402,19 @@ impl<'operations> ServerProvider<'operations> {
         let PreparedInfobase::Server(prepared) = prepared else {
             return Err(ServerProviderError::WrongProvider);
         };
-        let database = match identity.split('/').next() {
-            Some("yaxunit") => &self.config.assignments.yaxunit,
-            Some("va") => &self.config.assignments.va,
-            _ => return Err(ServerProviderError::InvalidConsumer(identity.to_owned())),
-        };
+        let (_, database) = self.consumer_database(identity)?;
         let dump = prepared
             .snapshot()
             .ok_or(ServerProviderError::MissingSnapshot)?;
-        let lease = self.acquire(store, database, &cancellation)?;
+        let lease = self.acquire(store, &database, &cancellation)?;
         lease.lock.mark_dirty("consumer restore incomplete")?;
-        let reference = self.reference(database);
+        let reference = self.reference(&database);
         self.restore_locked(store, &lease, &reference, dump, cancellation)
             .await?;
         lease.lock.clear_dirty()?;
         Ok(PreparedInfobase::Server(ServerInfobase::new(
             reference,
-            database.clone(),
+            database,
             None,
             ResourceLease::holding(lease),
         )))
@@ -406,24 +427,9 @@ impl<'operations> ServerProvider<'operations> {
         identity: &str,
         cancellation: CancellationToken,
     ) -> Result<PreparedInfobase, ServerProviderError> {
-        let group = identity
-            .split('/')
-            .next()
-            .ok_or_else(|| ServerProviderError::InvalidConsumer(identity.to_owned()))?;
-        let ordinal = group
-            .strip_prefix("v8.test.va.")
-            .and_then(|value| value.parse::<u32>().ok())
-            .filter(|value| *value > 0)
-            .ok_or_else(|| ServerProviderError::InvalidConsumer(identity.to_owned()))?;
-        let databases = self.config.assignments.va_names();
-        let database = if databases.len() == 1 {
-            databases[0]
-        } else {
-            databases
-                .get(ordinal.saturating_sub(1) as usize)
-                .copied()
-                .ok_or_else(|| ServerProviderError::InvalidConsumer(identity.to_owned()))?
-        };
+        let (group, database) = self.consumer_database(identity)?;
+        let group = group.as_str();
+        let database = database.as_str();
         let PreparedInfobase::Server(prepared) = prepared else {
             return Err(ServerProviderError::WrongProvider);
         };
@@ -433,7 +439,7 @@ impl<'operations> ServerProvider<'operations> {
         let lease = self
             .acquire_consumer_lock(store.root(), database, cancellation.clone())
             .await?;
-        lease.lock.mark_dirty("VA group restore incomplete")?;
+        lease.lock.mark_dirty("consumer restore incomplete")?;
         let reference = self.reference(database);
         self.probe(&reference, cancellation.clone()).await?;
         let marker = store
@@ -441,18 +447,18 @@ impl<'operations> ServerProvider<'operations> {
             .join("staging/cf")
             .join(group)
             .join("session-barrier.cf");
-        store.with(|store| store.begin_group_server_barrier(group, &reference, &marker))?;
+        store.with(|store| store.begin_consumer_server_barrier(group, &reference, &marker))?;
         let result = async {
             ensure_active(&cancellation)?;
             self.operations
                 .deny_sessions(&reference, cancellation.clone())
                 .await?;
             store.with(|store| {
-                store.advance_group_server_barrier(group, ServerBarrierPhase::Denied)
+                store.advance_consumer_server_barrier(group, ServerBarrierPhase::Denied)
             })?;
             self.quiesce(&reference, cancellation.clone()).await?;
             store.with(|store| {
-                store.advance_group_server_barrier(group, ServerBarrierPhase::Quiesced)
+                store.advance_consumer_server_barrier(group, ServerBarrierPhase::Quiesced)
             })?;
             self.operations
                 .restore(&reference, dump, cancellation.clone())
@@ -468,7 +474,7 @@ impl<'operations> ServerProvider<'operations> {
             ))
         );
         if cleanup.is_ok() && !uncertain {
-            store.with(|store| store.clear_group_server_barrier(group))?;
+            store.with(|store| store.clear_consumer_server_barrier(group))?;
         }
         combine_session_barrier(result, cleanup)?;
         lease.lock.clear_dirty()?;
@@ -578,7 +584,7 @@ impl<'operations> ServerProvider<'operations> {
         for (group, pending) in groups {
             validated_barrier_destination(store.root(), &pending.destination)?;
             self.operations.allow_sessions(&pending.reference).await?;
-            store.clear_group_server_barrier(&group)?;
+            store.clear_consumer_server_barrier(&group)?;
         }
         Ok(())
     }
@@ -819,6 +825,16 @@ impl InfobaseProvider for ServerProvider<'_> {
         if reference != &self.config.assignments.prepare {
             return Err(infobase_error(ServerProviderError::AmbiguousBarrier));
         }
+        if store
+            .state_snapshot()
+            .get(&crate::domain::StepId::new("v8.prepare"))
+            != Some(&crate::domain::StepState::Succeeded)
+        {
+            return Ok(None);
+        }
+        let snapshot = store
+            .prepared_dump_payload()?
+            .ok_or_else(|| infobase_error(ServerProviderError::MissingSnapshot))?;
         let cancellation = CancellationToken::new();
         let lease = self
             .acquire(store, reference, &cancellation)
@@ -826,7 +842,7 @@ impl InfobaseProvider for ServerProvider<'_> {
         Ok(Some(PreparedInfobase::Server(ServerInfobase::new(
             self.reference(reference),
             reference.clone(),
-            None,
+            Some(SeedLocator::Host(snapshot)),
             ResourceLease::holding(lease),
         ))))
     }
@@ -872,7 +888,7 @@ impl InfobaseProvider for ServerProvider<'_> {
         identity: &str,
         cancellation: CancellationToken,
     ) -> Result<PreparedInfobase, InfobaseError> {
-        if identity.starts_with("v8.test.va.") {
+        if store.borrowed_store().is_none() || identity.starts_with("v8.test.va.") {
             self.restore_consumer_shared(store, prepared, identity, cancellation)
                 .await
                 .map_err(infobase_error)

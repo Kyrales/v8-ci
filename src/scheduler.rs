@@ -15,6 +15,9 @@ use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use tokio_util::sync::CancellationToken;
 
+mod graph;
+pub use graph::{GraphStage, GraphStepExecutor, GraphWorkerResult};
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum StepExecutionOutcome {
     Succeeded,
@@ -89,9 +92,11 @@ pub struct VaBlockStage {
 /// Carries the stage journal into its worker without borrowing the scheduler.
 #[derive(Clone)]
 pub struct VaStageCompletion(Arc<Mutex<VaCompletionState>>);
+type VaCompletionResult = (StepExecutionOutcome, Result<(), SchedulerError>);
+
 struct VaCompletionState {
     writer: Option<StageLogWriter>,
-    finished: Option<(StepExecutionOutcome, Result<(), SchedulerError>)>,
+    finished: Option<VaCompletionResult>,
 }
 impl VaStageCompletion {
     fn new(writer: StageLogWriter) -> Self {
@@ -113,12 +118,7 @@ impl VaStageCompletion {
             self.0.lock().expect("VA completion lock").finished = Some((outcome, result));
         }
     }
-    fn take(
-        &self,
-    ) -> (
-        Option<StageLogWriter>,
-        Option<(StepExecutionOutcome, Result<(), SchedulerError>)>,
-    ) {
+    fn take(&self) -> (Option<StageLogWriter>, Option<VaCompletionResult>) {
         let mut state = self.0.lock().expect("VA completion lock");
         (state.writer.take(), state.finished.take())
     }
@@ -286,6 +286,10 @@ pub trait StoreStepExecutor: Send {
         context: StageExecutionContext,
         cancellation: CancellationToken,
     ) -> StepExecutionOutcome;
+
+    fn prepared_for_workers(&self) -> Option<crate::infobase::PreparedInfobase> {
+        None
+    }
 
     fn supports_va_block(&self) -> bool {
         false
@@ -717,13 +721,12 @@ impl<'store> Scheduler<'store> {
             } else {
                 returned.remove(&id).expect("validated VA block outcome")
             };
-            if let Some(writer) = writer {
-                if let Err(error) = self
+            if let Some(writer) = writer
+                && let Err(error) = self
                     .terminalize_with_writer(&id, outcome, writer, statuses, outcomes)
                     .await
-                {
-                    first_error.get_or_insert(error);
-                }
+            {
+                first_error.get_or_insert(error);
             }
         }
         if let Some(error) = first_error {
@@ -1115,7 +1118,7 @@ fn execute_with_retry<'a>(
                     _ => None,
                 },
             });
-            if outcome != StepExecutionOutcome::TestFailed || retries_left == 0 {
+            if !retryable_outcome(node, &outcome) || retries_left == 0 {
                 return ExecutionResult { outcome, attempts };
             }
             retries_left -= 1;
@@ -1123,10 +1126,11 @@ fn execute_with_retry<'a>(
                 progress.emit(
                     ProgressLevel::Info,
                     format!(
-                        "Retry scheduled: {}; next-attempt={}/{}; reason=test-failed",
+                        "Retry scheduled: {}; next-attempt={}/{}; reason={}",
                         node.id().as_str(),
                         attempt + 1,
-                        retries + 1
+                        retries + 1,
+                        outcome_name(&outcome)
                     ),
                 );
             }
@@ -1264,18 +1268,25 @@ async fn execute_with_retry_store(
         {
             return StepExecutionOutcome::InfraFailed;
         }
-        if outcome != StepExecutionOutcome::TestFailed || retries_left == 0 {
+        if !retryable_outcome(node, &outcome) || retries_left == 0 {
             return outcome;
+        }
+        if node.id().as_str() == "v8.syntax" && !store.consumer_resources_quiescent() {
+            return StepExecutionOutcome::infra(
+                "retry.quiescence",
+                "syntax resources are not confirmed quiescent",
+            );
         }
         retries_left -= 1;
         if let Some(progress) = &progress {
             progress.emit(
                 ProgressLevel::Info,
                 format!(
-                    "Retry scheduled: {}; next-attempt={}/{}; reason=test-failed",
+                    "Retry scheduled: {}; next-attempt={}/{}; reason={}",
                     node.id().as_str(),
                     attempt + 1,
-                    retries + 1
+                    retries + 1,
+                    outcome_name(&outcome)
                 ),
             );
         }
@@ -1294,6 +1305,23 @@ async fn execute_with_retry_store(
                 return StepExecutionOutcome::infra("retry.quiescence", cause.message);
             }
         }
+    }
+}
+
+fn retryable_outcome(node: &PlanNode, outcome: &StepExecutionOutcome) -> bool {
+    if matches!(
+        node.payload(),
+        StepPayload::BuiltIn {
+            kind: crate::config::StepKind::Syntax,
+            ..
+        }
+    ) {
+        matches!(
+            outcome,
+            StepExecutionOutcome::InfraFailed | StepExecutionOutcome::InfraFailedWithReason { .. }
+        )
+    } else {
+        *outcome == StepExecutionOutcome::TestFailed
     }
 }
 
@@ -1355,7 +1383,7 @@ async fn finish_stage(
     writer: StageLogWriter,
     progress: Option<&ProgressReporter>,
 ) -> Result<(), SchedulerError> {
-    let name = outcome_name(&outcome);
+    let name = outcome_name(outcome);
     if let StepExecutionOutcome::InfraFailedWithReason { reason } = &outcome {
         store.with(|store| store.record_error(Some(id.as_str()), &reason.code, &reason.message))?;
         writer
@@ -1373,7 +1401,7 @@ async fn finish_stage(
             .message("ЭТАП", "Отменён до завершения")
             .await?;
     }
-    let terminal_state = outcome_state(&outcome);
+    let terminal_state = outcome_state(outcome);
     store.with(|store| store.prepare_stage_log_terminal(id, terminal_state.clone()))?;
     writer.finish(name).await?;
     store.with(|store| store.complete_stage_log(id))?;

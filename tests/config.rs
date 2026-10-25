@@ -116,6 +116,53 @@ fn resolved(name: &str) -> v8_ci::config::ResolvedConfig {
 }
 
 #[test]
+fn syntax_needs_examples_have_both_profiles_and_expected_graphs() {
+    let env = TestEnv::new(&[
+        ("V8_CI_FILE_SEED", fixture("base.1CD").to_str().unwrap()),
+        ("V8_CI_SERVER_SEED", fixture("base.dt").to_str().unwrap()),
+        ("V8_CI_DB_PASSWORD", "test-password"),
+        ("V8_CI_TELEGRAM_TOKEN", "test-token"),
+    ]);
+    let mut host = HostPolicy::deny_all();
+    host.allowed_env.extend(env.values.keys().cloned());
+    for (name, sequential) in [("sequential", true), ("parallel", false)] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("examples/syntax-needs/v8ci-{name}.yaml"));
+        for profile in ["file", "server"] {
+            let raw = load_config(&path, &env).expect("example loads");
+            let config = resolve_config(
+                raw,
+                Selection {
+                    profile: Some(profile.into()),
+                    pipeline: Some("ci".into()),
+                },
+                &host,
+            )
+            .expect("example resolves");
+            validate_static(&config).unwrap();
+            let plan = v8_ci::planner::Planner::build(&config, "ci").unwrap();
+            let prefix = plan
+                .prefix_through(&v8_ci::domain::StepId::new("v8.test.va"))
+                .unwrap();
+            assert_eq!(
+                prefix
+                    .nodes
+                    .iter()
+                    .any(|node| node.id().as_str() == "v8.test.yaxunit"),
+                sequential
+            );
+            assert!(
+                !prefix
+                    .nodes
+                    .iter()
+                    .any(|node| node.id().as_str() == "v8.syntax")
+            );
+            assert_eq!(plan.execution().max_parallel, 4);
+        }
+    }
+}
+
+#[test]
 fn repository_example_is_valid_schema_v2() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("v8ci.example.yaml");
     let seed = fixture("base.1CD");
@@ -1804,6 +1851,201 @@ fn resolve_va_yaml(steps: &str) -> Result<v8_ci::config::ResolvedConfig, ConfigE
     let cfg = resolve_config(raw, Selection::default(), &HostPolicy::deny_all())?;
     validate_static(&cfg)?;
     Ok(cfg)
+}
+
+#[test]
+fn syntax_defaults_and_explicit_modes() {
+    let cfg = resolve_va_yaml("    - v8.prepare\n    - v8.syntax\n").unwrap();
+    assert_eq!(
+        cfg.syntax.modes,
+        [
+            "thin-client",
+            "server",
+            "unreference-procedures",
+            "handlers-existence",
+            "empty-handlers",
+            "extended-modules-check"
+        ]
+    );
+    assert_eq!(cfg.scheduling.max_parallel, 4);
+    assert_eq!(
+        cfg.pipeline("ci").unwrap().execution_mode,
+        v8_ci::config::PipelineExecutionMode::Legacy
+    );
+}
+
+#[test]
+fn syntax_database_required_only_for_selected_pipeline() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("v8ci.yaml");
+    let text = fs::read_to_string(fixture("server.yaml")).unwrap();
+    let mut yaml: serde_yaml::Value = serde_yaml::from_str(&text).unwrap();
+    yaml["pipelines"]["syntax-ci"] = serde_yaml::from_str("[v8.prepare, v8.syntax]").unwrap();
+    for (pipeline, database, succeeds) in [
+        ("ci", None, true),
+        ("syntax-ci", None, false),
+        ("syntax-ci", Some(""), false),
+        (
+            "syntax-ci",
+            Some("example-project_CI_PREPARE"),
+            false,
+        ),
+        ("syntax-ci", Some("ci_syntax"), true),
+    ] {
+        if let Some(database) = database {
+            yaml["profiles"]["server"]["infobase"]["databases"]["syntax"] = database.into();
+        }
+        fs::write(&path, serde_yaml::to_string(&yaml).unwrap()).unwrap();
+        let raw = load_config(&path, &env_for_fixtures()).unwrap();
+        let result = resolve_config(
+            raw,
+            Selection {
+                profile: None,
+                pipeline: Some(pipeline.into()),
+            },
+            &policy(),
+        );
+        assert_eq!(
+            result.is_ok(),
+            succeeds,
+            "pipeline={pipeline}, database={database:?}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn needs_presence_selects_graph_mode() {
+    let cfg =
+        resolve_va_yaml("    - v8.prepare\n    - step: v8.syntax\n      needs: []\n").unwrap();
+    assert_eq!(
+        cfg.pipeline("ci").unwrap().execution_mode,
+        v8_ci::config::PipelineExecutionMode::Graph
+    );
+    assert!(
+        matches!(&cfg.pipeline("ci").unwrap().steps[1], StepSpec::BuiltIn { needs: Some(needs), .. } if needs.is_empty())
+    );
+    assert!(
+        resolve_va_yaml("    - v8.prepare\n    - step: v8.syntax\n      needs: null\n").is_err()
+    );
+    assert!(resolve_va_yaml("    - step: exec\n      command: echo\n      needs: []\n").is_err());
+}
+
+fn syntax_yaml(root: &Path, settings: &str) -> Result<v8_ci::config::ResolvedConfig, ConfigError> {
+    let path = root.join("v8ci.yaml");
+    fs::write(&path, format!("version: 2\ninfobase:\n  type: file\n  seed: '{}'\n{settings}\npipelines:\n  ci:\n    - v8.prepare\n    - step: v8.syntax\n      needs: [v8.prepare]\n    - v8.cleanup\n", fixture("base.1CD").display())).unwrap();
+    let raw = load_config(&path, &TestEnv::default())?;
+    let cfg = resolve_config(raw, Selection::default(), &HostPolicy::deny_all())?;
+    validate_static(&cfg)?;
+    Ok(cfg)
+}
+
+#[test]
+fn syntax_rejects_empty_unknown_modes_and_invalid_limits() {
+    let root = tempfile::tempdir().unwrap();
+    for settings in [
+        "syntax:\n  modes: []",
+        "syntax:\n  modes: [arbitrary-command]",
+        "scheduling:\n  max_parallel: 0",
+        "syntax:\n  modes: [check-use-modality]",
+    ] {
+        assert!(
+            syntax_yaml(root.path(), settings).is_err(),
+            "accepted {settings}"
+        );
+    }
+    let cfg = syntax_yaml(root.path(), "syntax:\n  modes: [server]").unwrap();
+    assert_eq!(cfg.syntax.modes, ["server"]);
+}
+
+#[test]
+fn syntax_exception_file_must_be_readable_bounded_and_project_local() {
+    let root = tempfile::tempdir().unwrap();
+    assert!(syntax_yaml(root.path(), "syntax:\n  exception_file: missing.txt").is_err());
+    fs::write(
+        root.path().join("exceptions.txt"),
+        "\u{feff}known message\r\n",
+    )
+    .unwrap();
+    let cfg = syntax_yaml(root.path(), "syntax:\n  exception_file: exceptions.txt").unwrap();
+    assert_eq!(
+        cfg.syntax.exception_file.unwrap().file_name().unwrap(),
+        "exceptions.txt"
+    );
+    fs::write(
+        root.path().join("large.txt"),
+        vec![b'a'; 4 * 1024 * 1024 + 1],
+    )
+    .unwrap();
+    assert!(syntax_yaml(root.path(), "syntax:\n  exception_file: large.txt").is_err());
+    let outside = tempfile::NamedTempFile::new().unwrap();
+    assert!(
+        syntax_yaml(
+            root.path(),
+            &format!("syntax:\n  exception_file: '{}'", outside.path().display())
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn syntax_snapshot_keeps_platform_overlay_without_sources_or_credentials() {
+    let root = tempfile::tempdir().unwrap();
+    syntax_yaml(root.path(), "").unwrap();
+    fs::write(root.path().join("v8project.yaml"), "format: EDT\nworkPath: build\ntools:\n  platform:\n    path: tools/onec\n    version: 8.3.27\ninfobase:\n  password: private-password\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: src\n").unwrap();
+    fs::write(root.path().join("v8project.local.yaml"), "tools:\n  platform:\n    version: 8.5.1\ntests:\n  va:\n    params_path: private-va.json\n").unwrap();
+    let selection = Selection {
+        profile: None,
+        pipeline: Some("ci".into()),
+    };
+    let snapshot = load_config(&root.path().join("v8ci.yaml"), &TestEnv::default())
+        .unwrap()
+        .canonical_snapshot(&selection)
+        .unwrap();
+    assert_eq!(
+        snapshot.syntax_platform,
+        Some(serde_json::json!({"tools":{"platform":{"path":"tools/onec","version":"8.5.1"}}}))
+    );
+    fs::write(
+        root.path().join("v8project.local.yaml"),
+        "tools:\n  platform:\n    version: 8.5.2\n",
+    )
+    .unwrap();
+    let changed = load_config(&root.path().join("v8ci.yaml"), &TestEnv::default())
+        .unwrap()
+        .canonical_snapshot(&selection)
+        .unwrap();
+    assert_ne!(snapshot.fingerprint(), changed.fingerprint());
+    fs::remove_file(root.path().join("v8project.yaml")).unwrap();
+    fs::remove_file(root.path().join("v8project.local.yaml")).unwrap();
+    let restored = snapshot.rehydrate(Box::new(TestEnv::default())).unwrap();
+    resolve_config(restored, selection, &HostPolicy::deny_all()).unwrap();
+}
+
+#[test]
+fn syntax_exception_snapshot_is_frozen() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("exceptions.txt"), "known message\n").unwrap();
+    syntax_yaml(root.path(), "syntax:\n  exception_file: exceptions.txt").unwrap();
+    let raw = load_config(&root.path().join("v8ci.yaml"), &TestEnv::default()).unwrap();
+    let selection = Selection {
+        profile: None,
+        pipeline: Some("ci".into()),
+    };
+    let before = raw.canonical_snapshot(&selection).unwrap();
+    fs::write(root.path().join("exceptions.txt"), "different message\n").unwrap();
+    let changed = load_config(&root.path().join("v8ci.yaml"), &TestEnv::default())
+        .unwrap()
+        .canonical_snapshot(&selection)
+        .unwrap();
+    assert_ne!(
+        before.fingerprint(),
+        changed.fingerprint(),
+        "exception bytes participate in identity"
+    );
+    fs::remove_file(root.path().join("exceptions.txt")).unwrap();
+    let restored = before.rehydrate(Box::new(TestEnv::default())).unwrap();
+    let cfg = resolve_config(restored, selection, &HostPolicy::deny_all()).unwrap();
+    assert_eq!(cfg.syntax.exception_bytes().unwrap(), b"known message\n");
 }
 
 #[test]

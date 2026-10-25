@@ -115,6 +115,104 @@ async fn yaxunit_uses_isolated_copy_exact_argv_and_publishes_partial_junit() {
 }
 
 #[tokio::test]
+async fn syntax_uses_assigned_prepared_base_and_publishes_junit() {
+    let mut harness = Harness::new([Ok(scripted(
+        0,
+        include_str!("fixtures/runner/syntax-clean.json"),
+    ))]);
+    let log = harness
+        .store
+        .root()
+        .join("steps/syntax/attempt-1/check.log");
+    fs::create_dir_all(log.parent().unwrap()).unwrap();
+    fs::write(&log, "Ошибок не обнаружено\n").unwrap();
+    let mut data: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/runner/syntax-clean.json")).unwrap();
+    data["data"]["platform_log_path"] = serde_json::json!(log);
+    harness.port.results.lock().unwrap()[1]
+        .as_mut()
+        .unwrap()
+        .stdout
+        .text = data.to_string();
+    let context = ExecutorContext::Local(
+        LocalExecutor::prepare(
+            LocalExecutorConfig {
+                env: BTreeMap::new(),
+            },
+            HostPolicy::deny_all(),
+            ExecutorLayout {
+                project_root: harness.project.clone(),
+                run_root: harness.store.root().to_path_buf(),
+                docker_executable: harness.runner.clone(),
+                runner_executable: harness.runner.clone(),
+                run_id: "syntax-test".into(),
+            },
+            &harness.port,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap(),
+    );
+    let prepared = PreparedInfobase::File(FileInfobase::new(
+        harness.prepared_path.clone(),
+        ResourceLease::new(Vec::new()),
+    ));
+    let result = v8_ci::steps::syntax::SyntaxStepExecutor::new(
+        &harness.provider,
+        &context,
+        RedactionSet::default(),
+    )
+    .execute_with_store_access(
+        &mut v8_ci::run_store::RunStoreAccess::new(&mut harness.store),
+        v8_ci::steps::syntax::SyntaxRequest {
+            id: "syntax",
+            attempt: 1,
+            prepared: &prepared,
+            primary_config: harness.project.join("v8project.yaml"),
+            credentials: None,
+            dbms: None,
+            options: &Default::default(),
+        },
+        CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(
+        result.outcome,
+        StepExecutionOutcome::Succeeded,
+        "{:?}",
+        result.failure
+    );
+    assert!(result.resources_quiescent);
+    assert_eq!(result.summary.unwrap().total, 1);
+    assert_ne!(
+        materialized_path(result.materialized.as_ref().unwrap()),
+        harness.prepared_path
+    );
+    assert!(
+        harness
+            .store
+            .root()
+            .join("results/tests/syntax/attempt-1/junit.xml")
+            .is_file()
+    );
+    let requests = harness.port.requests();
+    let args = strings(&requests[1].args);
+    assert!(args.iter().any(|arg| arg == "syntax"));
+    assert!(
+        !args
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "push" | "build" | "test"))
+    );
+    assert_eq!(
+        args.iter()
+            .filter(|arg| arg.starts_with("--")
+                && !matches!(arg.as_str(), "--config" | "--json-message" | "--no-color"))
+            .count(),
+        6
+    );
+}
+
+#[tokio::test]
 async fn retry_gets_fresh_attempt_and_can_succeed_after_confirmed_failure() {
     let mut harness = Harness::new([
         Ok(scripted(1, fixture("test-failed.json"))),
@@ -139,6 +237,214 @@ async fn retry_gets_fresh_attempt_and_can_succeed_after_confirmed_failure() {
     let first_db = materialized_path(first.materialized.as_ref().expect("first"));
     let second_db = materialized_path(second.materialized.as_ref().expect("second"));
     assert_ne!(first_db, second_db);
+}
+
+#[derive(Clone)]
+struct SyntaxEnv;
+impl v8_ci::config::EnvSource for SyntaxEnv {
+    fn get(&self, _: &str) -> Result<Option<String>, v8_ci::config::EnvError> {
+        Ok(None)
+    }
+    fn clone_box(&self) -> Box<dyn v8_ci::config::EnvSource> {
+        Box::new(self.clone())
+    }
+}
+
+#[tokio::test]
+async fn syntax_full_platform_log_and_exclusions_reach_published_junit() {
+    for fixture in [
+        include_str!("fixtures/runner/syntax-object-issues.json"),
+        include_str!("fixtures/runner/syntax-clean.json"),
+    ] {
+        let mut harness = Harness::new([Ok(scripted(
+            if fixture.contains("issues_found") {
+                3
+            } else {
+                0
+            },
+            fixture,
+        ))]);
+        let log = harness
+            .store
+            .root()
+            .join("steps/syntax/attempt-1/check.log");
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        fs::write(
+            &log,
+            include_str!("fixtures/runner/syntax-object-platform.txt"),
+        )
+        .unwrap();
+        let mut data: serde_json::Value = serde_json::from_str(fixture).unwrap();
+        data["data"]["platform_log_path"] = serde_json::json!(log);
+        harness.port.results.lock().unwrap()[1]
+            .as_mut()
+            .unwrap()
+            .stdout
+            .text = data.to_string();
+        fs::write(
+            harness.project.join("exceptions.txt"),
+            "ВидеоконференцииДоступны",
+        )
+        .unwrap();
+        let config_path = harness.project.join("v8ci.yaml");
+        fs::write(&config_path, "version: 2\nsyntax: {exception_file: exceptions.txt}\ninfobase: {type: file}\npipelines: {ci: [v8.prepare, v8.syntax, v8.cleanup]}\n").unwrap();
+        let config = v8_ci::config::resolve_config(
+            v8_ci::config::load_config(&config_path, &SyntaxEnv).unwrap(),
+            v8_ci::config::Selection::default(),
+            &HostPolicy::deny_all(),
+        )
+        .unwrap();
+        let result = harness.execute_syntax(&config.syntax).await;
+        assert_eq!(
+            result.outcome,
+            StepExecutionOutcome::TestFailed,
+            "{:?}",
+            result.failure
+        );
+        let counts = result.summary.unwrap();
+        assert_eq!(
+            (counts.total, counts.failed, counts.skipped, counts.passed),
+            (15, 14, 1, 0)
+        );
+        let xml = fs::read_to_string(
+            harness
+                .store
+                .root()
+                .join("results/tests/syntax/attempt-1/junit.xml"),
+        )
+        .unwrap();
+        assert_eq!(xml.matches("<testcase ").count(), 15);
+        assert_eq!(xml.matches("<failure ").count(), 14);
+        assert_eq!(xml.matches("<skipped ").count(), 1);
+        let remarks = fs::read_to_string(
+            harness
+                .store
+                .root()
+                .join("results/tests/syntax/attempt-1/syntax-check.txt"),
+        )
+        .unwrap();
+        assert_eq!(remarks.lines().count(), 14);
+        assert!(!remarks.contains("ВидеоконференцииДоступны"));
+        assert!(remarks.contains("ПолучитьДанныеКартинкиНаСервере"));
+        let summary: serde_json::Value = serde_json::from_slice(
+            &fs::read(
+                harness
+                    .store
+                    .root()
+                    .join("results/diagnostics/syntax/attempt-1/summary.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(summary["original"], 15);
+        assert_eq!(summary["excluded_issues"].as_array().unwrap().len(), 1);
+        assert!(
+            summary["excluded_issues"][0]["full_text"]
+                .as_str()
+                .unwrap()
+                .contains("ВидеоконференцииДоступны")
+        );
+        assert_eq!(
+            v8_ci::integrations::allure::collect_result_files(
+                harness.store.root(),
+                &[harness
+                    .store
+                    .root()
+                    .join("results/tests/syntax/attempt-1/junit.xml")]
+            )
+            .unwrap()
+            .len(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn syntax_filter_requires_completed_check_and_confined_full_log() {
+    for (exceptions, tool_failed, log_available, expected) in [
+        ("unrelated", false, true, StepExecutionOutcome::TestFailed),
+        (
+            "<<?>>UnknownProcedure(); (Проверка: Тонкий клиент)",
+            false,
+            true,
+            StepExecutionOutcome::Succeeded,
+        ),
+        (
+            "UnknownProcedure",
+            true,
+            true,
+            StepExecutionOutcome::InfraFailed,
+        ),
+        (
+            "UnknownProcedure",
+            false,
+            false,
+            StepExecutionOutcome::InfraFailed,
+        ),
+    ] {
+        let fixture = if tool_failed {
+            include_str!("fixtures/runner/syntax-tool-failed.json")
+        } else {
+            include_str!("fixtures/runner/syntax-issues.json")
+        };
+        let mut harness = Harness::new([Ok(scripted(3, fixture))]);
+        let log = harness
+            .store
+            .root()
+            .join("steps/syntax/attempt-1/check.log");
+        let mut data: serde_json::Value = serde_json::from_str(fixture).unwrap();
+        data["data"]["platform_log_path"] = serde_json::json!(log);
+        harness.port.results.lock().unwrap()[1]
+            .as_mut()
+            .unwrap()
+            .stdout
+            .text = data.to_string();
+        if log_available {
+            fs::create_dir_all(log.parent().unwrap()).unwrap();
+            fs::write(&log, "{МодульУправляемогоПриложения(2,5)}: Процедура или функция с указанным именем не определена (UnknownProcedure)\n    <<?>>UnknownProcedure(); (Проверка: Тонкий клиент)\n    provider-secret\n").unwrap();
+        }
+        fs::write(harness.project.join("exceptions.txt"), exceptions).unwrap();
+        let config_path = harness.project.join("v8ci.yaml");
+        fs::write(&config_path, "version: 2\nsyntax: { exception_file: exceptions.txt }\ninfobase: { type: file }\npipelines:\n  ci: [v8.prepare, v8.syntax, v8.cleanup]\n").unwrap();
+        let raw = v8_ci::config::load_config(&config_path, &SyntaxEnv).unwrap();
+        let config = v8_ci::config::resolve_config(
+            raw,
+            v8_ci::config::Selection {
+                profile: None,
+                pipeline: Some("ci".into()),
+            },
+            &HostPolicy::deny_all(),
+        )
+        .unwrap();
+        // Changing the project file after validation must not change filtering.
+        fs::write(harness.project.join("exceptions.txt"), "replacement").unwrap();
+        let result = harness.execute_syntax(&config.syntax).await;
+        assert_eq!(result.outcome, expected, "{:?}", result.failure);
+        let txt_path = harness
+            .store
+            .root()
+            .join("results/tests/syntax/attempt-1/syntax-check.txt");
+        if expected == StepExecutionOutcome::InfraFailed {
+            assert!(!txt_path.exists());
+        } else {
+            let text = fs::read_to_string(&txt_path).expect("published syntax remarks text");
+            assert!(!text.contains("provider-secret"));
+            assert_eq!(
+                text.lines().count(),
+                usize::from(expected == StepExecutionOutcome::TestFailed)
+            );
+            assert!(
+                result
+                    .artifacts
+                    .iter()
+                    .any(|artifact| artifact.relative_path.ends_with("syntax-check.txt"))
+            );
+        }
+        for artifact in result.artifacts {
+            let bytes = fs::read(harness.store.root().join(artifact.relative_path)).unwrap();
+            assert!(!String::from_utf8_lossy(&bytes).contains("provider-secret"));
+        }
+    }
 }
 
 #[tokio::test]
@@ -603,6 +909,54 @@ struct Harness {
 }
 
 impl Harness {
+    async fn execute_syntax(
+        &mut self,
+        options: &v8_ci::config::SyntaxConfig,
+    ) -> v8_ci::steps::syntax::SyntaxResult {
+        let context = ExecutorContext::Local(
+            LocalExecutor::prepare(
+                LocalExecutorConfig {
+                    env: BTreeMap::new(),
+                },
+                HostPolicy::deny_all(),
+                ExecutorLayout {
+                    project_root: self.project.clone(),
+                    run_root: self.store.root().to_path_buf(),
+                    docker_executable: self.runner.clone(),
+                    runner_executable: self.runner.clone(),
+                    run_id: "syntax-test".into(),
+                },
+                &self.port,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap(),
+        );
+        let prepared = PreparedInfobase::File(FileInfobase::new(
+            self.prepared_path.clone(),
+            ResourceLease::new(Vec::new()),
+        ));
+        v8_ci::steps::syntax::SyntaxStepExecutor::new(
+            &self.provider,
+            &context,
+            RedactionSet::from_secrets([v8_ci::config::SecretString::new("provider-secret")]),
+        )
+        .execute_with_store_access(
+            &mut v8_ci::run_store::RunStoreAccess::new(&mut self.store),
+            v8_ci::steps::syntax::SyntaxRequest {
+                id: "syntax",
+                attempt: 1,
+                prepared: &prepared,
+                primary_config: self.project.join("v8project.yaml"),
+                credentials: None,
+                dbms: None,
+                options,
+            },
+            CancellationToken::new(),
+        )
+        .await
+    }
+
     fn new<const N: usize>(scripts: [Result<ProcessOutput, ProcessError>; N]) -> Self {
         let temp = tempfile::tempdir().expect("temp");
         let project = temp.path().join("project");
@@ -883,7 +1237,7 @@ async fn tagged_groups_publish_separate_attempts_and_rewrite_attachment_sources(
 
 #[tokio::test]
 async fn confirmed_empty_va_requires_absent_or_empty_allure_and_is_saved() {
-    let mut record: serde_json::Value = serde_json::from_str(&fixture("test-ok.json")).unwrap();
+    let mut record: serde_json::Value = serde_json::from_str(fixture("test-ok.json")).unwrap();
     record["data"]["report"] = serde_json::json!({"summary":{"total":0,"passed":0,"failed":0,"skipped":0,"errors":0},"selection":{"version":1,"source":"vanessa","completed":true,"selected_scenarios":0}});
     for populated in [false, true] {
         let mut harness = Harness::new([Ok(scripted(0, &record.to_string()))]);
@@ -927,4 +1281,32 @@ async fn local_va_unconfirmed_shutdown_stays_unsafe() {
     assert_eq!(result.outcome, TestOutcome::InfraFailed);
     assert_eq!(result.failure.unwrap().code, "test.cleanup-uncertain");
     assert!(!harness.store.va_resources_quiescent());
+}
+
+#[tokio::test]
+async fn syntax_timeout_retains_materialized_base_and_uncertain_shutdown_blocks_cleanup() {
+    for (error, quiescent) in [
+        (ProcessError::Timeout, true),
+        (
+            ProcessError::Shutdown {
+                kind: std::io::ErrorKind::Other,
+            },
+            false,
+        ),
+    ] {
+        let mut harness = Harness::new([Err(error)]);
+        let result = harness.execute_syntax(&Default::default()).await;
+        assert_eq!(result.outcome, StepExecutionOutcome::InfraFailed);
+        assert_eq!(result.resources_quiescent, quiescent);
+        assert!(materialized_path(result.materialized.as_ref().unwrap()).is_file());
+        assert_eq!(harness.store.consumer_resources_quiescent(), quiescent);
+        if !quiescent {
+            assert!(
+                harness
+                    .store
+                    .cleanup_consumer_infobases("v8.syntax")
+                    .is_err()
+            );
+        }
+    }
 }

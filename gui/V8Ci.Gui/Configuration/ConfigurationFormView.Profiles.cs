@@ -143,7 +143,7 @@ public sealed partial class ConfigurationFormView
         if (ib?["type"]?.ToString() == "server")
         {
             var bases = new UniformGrid { Columns = 2 };
-            foreach (var (key, label) in new[] { ("prepare", "База подготовки"), ("yaxunit", "База YAxUnit"), ("va", "База Vanessa") }) bases.Children.Add(CompactField(form, [.. effectiveBase, "databases", key], label));
+            foreach (var (key, label) in new[] { ("prepare", "База подготовки"), ("syntax", "База синтаксической проверки"), ("yaxunit", "База YAxUnit"), ("va", "База Vanessa") }) bases.Children.Add(CompactField(form, [.. effectiveBase, "databases", key], label));
             bases.IsEnabled = !inheritedBase; advanced.Children.Add(bases);
             var options = new StackPanel { IsEnabled = !inheritedBase };
             foreach (var key in new[] { "cluster_host", "ras_port", "cluster_auth", "locks" }) options.Children.Add(Row(form, [.. effectiveBase, key], 1)); advanced.Children.Add(options);

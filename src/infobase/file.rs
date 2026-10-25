@@ -205,6 +205,7 @@ impl InfobaseProvider for FileInfobaseProvider<'_> {
 }
 
 fn safe_test_identity(identity: &str) -> Option<PathBuf> {
+    super::ConsumerIdentity::parse(identity)?;
     use std::path::Component;
 
     let components = Path::new(identity).components().collect::<Vec<_>>();

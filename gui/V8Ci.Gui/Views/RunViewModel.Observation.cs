@@ -20,6 +20,7 @@ public sealed partial class RunViewModel
     public bool RunParametersExpanded { get => parametersExpanded; set { if (parametersExpanded == value) return; parametersExpanded = value; Changed(); } }
     public RunObservation? CurrentRun { get; private set; }
     public bool HasCurrentRun => CurrentRun is not null;
+    public IReadOnlyList<V8Ci.Gui.Execution.PlannedStage> GraphPlan => CurrentRun?.Plan ?? Plan;
     public int? InvocationExitCode { get; private set; }
     public ObservableCollection<StageNode> Stages { get; } = [];
     public RunLogViewModel RunLog { get; private set; } = new();
@@ -145,7 +146,7 @@ public sealed partial class RunViewModel
                 var attempt = original.Attempt; var duration = original.DurationMs;
                 if (original.State == "running" && RunLog.AttemptFor(original.SourceId) is { } timing)
                 { attempt = timing.Number; duration = Math.Max(0, (long)((timing.EndedAt ?? DateTimeOffset.UtcNow) - timing.StartedAt).TotalMilliseconds); }
-                var stage = new StageNode(Mask(original.Id), original.Parent, Mask(original.Name), original.State, attempt, duration, Mask(original.Dependencies)) { SourceId = original.SourceId };
+                var stage = new StageNode(Mask(original.Id), original.Parent, Mask(original.Name), original.State, attempt, duration, Mask(original.Dependencies), original.StartedAt, original.FinishedAt) { SourceId = original.SourceId };
                 stage.SetGroupDetails(Mask(original.GroupDetails));
                 var existing = Stages.FirstOrDefault(card => card.SourceId == stage.SourceId);
                 if (existing is null) Stages.Insert(index, stage);
@@ -174,5 +175,5 @@ public sealed partial class RunViewModel
     }
     private void StopTracking() { trackingGeneration++; polling?.Cancel(); polling?.Dispose(); polling = null; pollingTask = null; }
     private void TrackingChanged()
-    { Changed(nameof(CurrentRun)); Changed(nameof(HasCurrentRun)); Changed(nameof(RunStatus)); Changed(nameof(InvocationExitCode)); Changed(nameof(InvocationStatus)); ResultChanged(); }
+    { Changed(nameof(CurrentRun)); Changed(nameof(GraphPlan)); Changed(nameof(HasCurrentRun)); Changed(nameof(RunStatus)); Changed(nameof(InvocationExitCode)); Changed(nameof(InvocationStatus)); ResultChanged(); }
 }

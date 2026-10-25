@@ -9,7 +9,7 @@ use crate::continuation::{
     RecoveryAction, ReservationIdentity, ReservationResource, ReservationStore, RunIdentity,
     TrustedBinaryIdentity, context_sha256, verify_trusted_binary,
 };
-use crate::domain::{AppExitCode, ExecutablePlanSnapshotV1, Plan, StepId, StepState};
+use crate::domain::{AppExitCode, ExecutablePlanSnapshot, Plan, StepId, StepState};
 use crate::executor::RunnerIdentity;
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::ambient_authority;
@@ -23,7 +23,22 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 use uuid::Uuid;
 
+fn stage_clock_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .try_into()
+        .unwrap_or(u64::MAX)
+}
+
 const RUN_FILE: &str = "run.json";
+
+fn valid_consumer_stage(stage: &str) -> bool {
+    !stage.contains('/')
+        && crate::infobase::ConsumerIdentity::parse(stage)
+            .is_some_and(|identity| identity.stage == stage)
+}
 const PLAN_FILE: &str = "plan.json";
 const LEASES_DIR: &str = ".leases";
 const CI_CONTEXT_FILE: &str = "ci-context.json";
@@ -69,6 +84,10 @@ pub struct StageLogMetadata {
     pub plan_position: u32,
     pub relative_path: String,
     pub lifecycle: StageLogLifecycle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_unix_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_unix_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_terminal_state: Option<StepState>,
 }
@@ -446,14 +465,60 @@ impl RunStore {
         self.persist()
     }
 
+    /// Private immutable input; deliberately excluded from public artifact metadata.
+    pub fn freeze_syntax_exceptions(&mut self, bytes: &[u8]) -> Result<PathBuf, RunStoreError> {
+        let relative = Path::new("inputs/syntax-exceptions.txt");
+        if bytes.len() > 4 * 1024 * 1024 {
+            return Err(RunStoreError::InvalidSyntaxInput);
+        }
+        ensure_parent_dirs(&self.dir, &self.root, relative)?;
+        reject_reparse_chain(&self.dir, Path::new("inputs"))?;
+        let mut options = CapOpenOptions::new();
+        options
+            .write(true)
+            .create_new(true)
+            .follow(FollowSymlinks::No);
+        match self.dir.open_with(relative, &options) {
+            Ok(mut file) => {
+                file.write_all(bytes)
+                    .map_err(|source| io_error("freeze syntax input", relative, source))?;
+                file.sync_all()
+                    .map_err(|source| io_error("sync syntax input", relative, source))?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                let mut read_options = CapOpenOptions::new();
+                read_options.read(true).follow(FollowSymlinks::No);
+                let file = self
+                    .dir
+                    .open_with(relative, &read_options)
+                    .map_err(|source| io_error("read syntax input", relative, source))?;
+                let mut existing = Vec::new();
+                file.take(4 * 1024 * 1024 + 1)
+                    .read_to_end(&mut existing)
+                    .map_err(|source| io_error("check syntax input", relative, source))?;
+                if Sha256::digest(&existing) != Sha256::digest(bytes) {
+                    return Err(RunStoreError::InvalidSyntaxInput);
+                }
+            }
+            Err(source) => return Err(io_error("create syntax input", relative, source)),
+        }
+        Ok(self.root.join(relative))
+    }
+
     pub fn bind_plan(
         &mut self,
         config: &CanonicalConfigSnapshot,
-        executable: &ExecutablePlanSnapshotV1,
+        executable: &impl Serialize,
         plan: &Plan,
     ) -> Result<RunIdentity, RunStoreError> {
         if self.identity().is_some() || self.record.plan_written {
             return Err(RunStoreError::PlanAlreadyWritten);
+        }
+        if let Some(frozen) = &config.syntax_exceptions {
+            if format!("{:x}", Sha256::digest(frozen.content.as_bytes())) != frozen.sha256 {
+                return Err(RunStoreError::InvalidSyntaxInput);
+            }
+            self.freeze_syntax_exceptions(frozen.content.as_bytes())?;
         }
         let executable_bytes = serde_json::to_vec(executable)?;
         let plan_sha256 = format!("{:x}", Sha256::digest(&executable_bytes));
@@ -865,18 +930,24 @@ impl RunStore {
     }
 
     pub fn portable_artifact_paths(&self) -> Vec<PathBuf> {
-        self.record
+        let mut paths = self
+            .record
             .artifacts
             .keys()
             .filter(|path| {
                 path.starts_with("results/tests/yaxunit/")
+                    || path.starts_with("results/tests/syntax/")
                     || path.starts_with("results/tests/va/")
                     || path.starts_with("results/publications/report.publish/")
                     || (path.starts_with("results/publications/release.publish/")
                         && path.ends_with(".json"))
             })
             .map(PathBuf::from)
-            .collect()
+            .collect::<Vec<_>>();
+        if self.dir.exists("inputs/syntax-exceptions.txt") {
+            paths.push(PathBuf::from("inputs/syntax-exceptions.txt"));
+        }
+        paths
     }
 
     pub fn artifact_metadata_with_prefix(&self, prefix: &str) -> Vec<ArtifactMetadata> {
@@ -890,6 +961,15 @@ impl RunStore {
 
     pub fn artifact_metadata(&self, relative: &str) -> Option<ArtifactMetadata> {
         self.record.artifacts.get(relative).cloned()
+    }
+
+    pub(crate) fn latest_completed_attempt(&self, step: &str) -> Option<u32> {
+        self.record
+            .attempt_history
+            .get(step)?
+            .iter()
+            .map(|record| record.attempt)
+            .max()
     }
 
     pub fn prepared_file_payload(
@@ -907,6 +987,31 @@ impl RunStore {
         let path = self.root.join(&payload.relative);
         self.verify_file_infobase(&path)?;
         Ok(Some((path, payload)))
+    }
+
+    pub fn prepared_dump_payload(&self) -> Result<Option<PathBuf>, RunStoreError> {
+        let Some(payload) = self
+            .record
+            .database_payloads
+            .iter()
+            .find(|payload| payload.kind == DatabasePayloadKind::PreparedDump)
+        else {
+            return Ok(None);
+        };
+        if payload.relative != Path::new("prepared/prepared.dt") {
+            return Err(RunStoreError::InvalidManagedIdentity);
+        }
+        let expected = self
+            .record
+            .artifacts
+            .get("prepared/prepared.dt")
+            .ok_or(RunStoreError::InvalidManagedIdentity)?;
+        reject_reparse_chain(&self.dir, &payload.relative)?;
+        let (metadata, hash) = sync_and_hash(&self.dir, &payload.relative)?;
+        if metadata.len() != expected.size || hash != expected.sha256 {
+            return Err(RunStoreError::InvalidManagedIdentity);
+        }
+        Ok(Some(self.root.join(&payload.relative)))
     }
 
     pub fn reservation_resource(&self) -> Option<&ReservationResource> {
@@ -986,6 +1091,27 @@ impl RunStore {
         self.persist()
     }
 
+    pub fn begin_consumer_server_barrier(
+        &mut self,
+        stage: &str,
+        reference: &str,
+        destination: &Path,
+    ) -> Result<(), RunStoreError> {
+        self.begin_group_server_barrier(stage, reference, destination)
+    }
+
+    pub fn advance_consumer_server_barrier(
+        &mut self,
+        stage: &str,
+        phase: ServerBarrierPhase,
+    ) -> Result<(), RunStoreError> {
+        self.advance_group_server_barrier(stage, phase)
+    }
+
+    pub fn clear_consumer_server_barrier(&mut self, stage: &str) -> Result<(), RunStoreError> {
+        self.clear_group_server_barrier(stage)
+    }
+
     pub fn begin_group_server_barrier(
         &mut self,
         group: &str,
@@ -993,10 +1119,7 @@ impl RunStore {
         destination: &Path,
     ) -> Result<(), RunStoreError> {
         self.ensure_running("begin VA group server barrier")?;
-        if group
-            .strip_prefix("v8.test.va.")
-            .and_then(|ordinal| ordinal.parse::<u32>().ok())
-            .is_none()
+        if !valid_consumer_stage(group)
             || reference.is_empty()
             || reference.len() > 1024
             || self.record.server_barrier.is_some()
@@ -1403,7 +1526,7 @@ impl RunStore {
         statistics: TestStatistics,
     ) -> Result<(), RunStoreError> {
         self.ensure_running("record test statistics")?;
-        let is_test = if matches!(step, "v8.test.yaxunit" | "v8.test.va") {
+        let is_test = if matches!(step, "v8.syntax" | "v8.test.yaxunit" | "v8.test.va") {
             true
         } else if step.starts_with("v8.test.va.") {
             let plan: NotificationPlan = read_json(&self.dir, Path::new(PLAN_FILE))?;
@@ -1638,6 +1761,8 @@ impl RunStore {
             plan_position,
             relative_path,
             lifecycle: StageLogLifecycle::Opening,
+            started_unix_ms: None,
+            finished_unix_ms: None,
             pending_terminal_state: None,
         };
         self.record
@@ -1721,11 +1846,14 @@ impl RunStore {
             Path::new(&entry.relative_path),
             false,
         )?;
-        self.record
+        let entry = self
+            .record
             .stage_logs
             .get_mut(step.as_str())
-            .expect("stage log was checked")
-            .lifecycle = StageLogLifecycle::Completed;
+            .expect("stage log was checked");
+        entry.lifecycle = StageLogLifecycle::Completed;
+        entry.finished_unix_ms =
+            Some(stage_clock_unix_ms().max(entry.started_unix_ms.unwrap_or(0)));
         self.persist()
     }
 
@@ -2323,6 +2451,7 @@ impl RunStore {
             });
         }
         redact_reason(&mut state, &self.redactions);
+        self.start_stage_clock(step, &state);
         self.record_message(step, &state);
         self.record.states.insert(step.as_str().to_owned(), state);
         self.persist()
@@ -2350,10 +2479,19 @@ impl RunStore {
         for (step, state) in transitions {
             let mut state = state.clone();
             redact_reason(&mut state, &self.redactions);
+            self.start_stage_clock(step, &state);
             self.record_message(step, &state);
             self.record.states.insert(step.as_str().to_owned(), state);
         }
         self.persist()
+    }
+
+    fn start_stage_clock(&mut self, step: &StepId, state: &StepState) {
+        if *state == StepState::Running
+            && let Some(log) = self.record.stage_logs.get_mut(step.as_str())
+        {
+            log.started_unix_ms.get_or_insert_with(stage_clock_unix_ms);
+        }
     }
 
     pub fn publish_artifact(
@@ -2571,11 +2709,15 @@ impl RunStore {
 
     /// Checks durable evidence before allowing VA report collection.
     pub fn va_resources_quiescent(&self) -> bool {
+        self.consumer_resources_quiescent()
+    }
+
+    pub fn consumer_resources_quiescent(&self) -> bool {
         self.record.server_barrier.is_none()
             && self.record.server_group_barriers.is_empty()
             && self.record.va_unsafe_groups.is_empty()
             && !self.record.attempt_history.iter().any(|(id, attempts)| {
-                id.starts_with("v8.test.va.")
+                valid_consumer_stage(id)
                     && attempts.iter().any(|attempt| {
                         attempt.reason.as_ref().is_some_and(|reason| {
                             matches!(
@@ -2587,36 +2729,54 @@ impl RunStore {
             })
     }
 
+    pub fn consumer_stage_resources_quiescent(&self, stage: &str) -> bool {
+        valid_consumer_stage(stage)
+            && self.record.server_barrier.is_none()
+            && !self.record.server_group_barriers.contains_key(stage)
+            && !self.record.va_unsafe_groups.contains(stage)
+    }
+
     /// Removes only registered private infobases for one VA group after its
     /// processes have stopped; sibling workers and prepared artifacts stay owned.
+    pub fn mark_consumer_unsafe(&mut self, stage: &str) -> Result<(), RunStoreError> {
+        self.mark_va_group_unsafe(stage)
+    }
+
     pub fn mark_va_group_unsafe(&mut self, group: &str) -> Result<(), RunStoreError> {
         self.ensure_running("record unsafe VA group")?;
-        if !group.strip_prefix("v8.test.va.").is_some_and(|ordinal| {
-            !ordinal.is_empty() && ordinal.bytes().all(|b| b.is_ascii_digit())
-        }) {
+        if !valid_consumer_stage(group) {
             return Err(RunStoreError::InvalidServerBarrier);
         }
         self.record.va_unsafe_groups.insert(group.to_owned());
         self.persist()
     }
 
+    pub fn cleanup_consumer_infobases(&mut self, stage: &str) -> Result<(), RunStoreError> {
+        self.cleanup_va_group_infobases(stage)
+    }
+
     pub fn cleanup_va_group_infobases(&mut self, group: &str) -> Result<(), RunStoreError> {
         self.ensure_running("cleanup VA group infobases")?;
-        if !group.strip_prefix("v8.test.va.").is_some_and(|ordinal| {
-            !ordinal.is_empty() && ordinal.bytes().all(|b| b.is_ascii_digit())
-        }) || self.record.server_barrier.is_some()
+        if !valid_consumer_stage(group)
+            || self.record.server_barrier.is_some()
             || self.record.server_group_barriers.contains_key(group)
+            || self.record.va_unsafe_groups.contains(group)
         {
             return Err(RunStoreError::InvalidServerBarrier);
         }
-        let prefix = Path::new("steps").join(group);
         let payloads = self
             .record
             .database_payloads
             .iter()
             .filter(|payload| {
                 payload.kind == DatabasePayloadKind::StepInfobase
-                    && payload.relative.starts_with(&prefix)
+                    && payload
+                        .relative
+                        .components()
+                        .nth(1)
+                        .and_then(|part| part.as_os_str().to_str())
+                        .and_then(crate::infobase::ConsumerIdentity::parse)
+                        .is_some_and(|consumer| consumer.stage == group)
             })
             .cloned()
             .collect::<Vec<_>>();
@@ -4111,6 +4271,8 @@ struct PersistedRunnerIdentity {
 
 #[derive(Debug, thiserror::Error)]
 pub enum RunStoreError {
+    #[error("frozen syntax input is too large or its SHA-256 does not match")]
+    InvalidSyntaxInput,
     #[error("Docker prepare workspace still requires export/cleanup")]
     PendingPrepareWorkspace,
     #[error("run store {operation} failed for {path}: {source}")]
@@ -4279,10 +4441,10 @@ fn read_managed_contents(
         .map_err(|source| io_error("open executable plan", EXECUTABLE_PLAN_FILE, source))?;
     let mut executable_bytes = Vec::new();
     executable_file
-        .take(ExecutablePlanSnapshotV1::MAX_BYTES_FOR_STORE + 1)
+        .take(ExecutablePlanSnapshot::MAX_BYTES_FOR_STORE + 1)
         .read_to_end(&mut executable_bytes)
         .map_err(|source| io_error("read executable plan", EXECUTABLE_PLAN_FILE, source))?;
-    let executable = ExecutablePlanSnapshotV1::decode_strict(&executable_bytes)
+    let executable = ExecutablePlanSnapshot::decode_strict(&executable_bytes)
         .map_err(|_| RunStoreError::InvalidManagedIdentity)?;
     let semantic_bytes = serde_json::to_vec(&executable)?;
     if format!("{:x}", Sha256::digest(semantic_bytes)) != identity.plan_sha256 {

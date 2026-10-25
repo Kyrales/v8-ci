@@ -3,8 +3,8 @@ mod state;
 mod step;
 
 pub use plan::{
-    Completion, Dependency, ExecutablePlanSnapshotError, ExecutablePlanSnapshotV1, Plan, PlanNode,
-    PlanPrefix, PlannerError, VaGroup,
+    Completion, Dependency, ExecutablePlanSnapshot, ExecutablePlanSnapshotError,
+    ExecutablePlanSnapshotV1, Plan, PlanExecution, PlanNode, PlanPrefix, PlannerError, VaGroup,
 };
 pub use state::{ReasonCode, StateReason, StepState, aggregate_exit, continuation_allows};
 pub use step::{ArtifactKind, StepId, StepOrdinal, StepPayload};

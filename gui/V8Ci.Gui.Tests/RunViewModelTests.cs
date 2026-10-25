@@ -2,6 +2,7 @@ using System.IO;
 using V8Ci.Gui.Docker;
 using V8Ci.Gui.Configuration;
 using V8Ci.Gui.Execution;
+using V8Ci.Gui.Runs;
 using V8Ci.Gui.Projects;
 using V8Ci.Gui.Security;
 using V8Ci.Gui.Views;
@@ -244,6 +245,85 @@ public sealed class RunViewModelTests
     }
 
     [Fact]
+    public async Task ObservedSyntaxAndVaClocksReachCollapsedAndExpandedGraph()
+    {
+        await WithRun(async (model, documents, _) =>
+        {
+            var runRoot = Path.Combine(documents.Project.RepositoryPath, "build", "v8-ci", Guid.NewGuid().ToString());
+            Directory.CreateDirectory(runRoot);
+            var started = DateTimeOffset.UtcNow.AddSeconds(-80).ToUnixTimeMilliseconds();
+            var ids = new[] { "v8.syntax", "v8.test.va.1", "v8.test.va.2", "v8.test.va.barrier" };
+            var run = new {
+                version = 1, lifecycle = new { phase = "running" }, artifacts = new { },
+                states = ids.ToDictionary(id => id, id => new { state = id.EndsWith("barrier") ? "pending" : "running" }),
+                stage_logs = ids.Select((id, index) => new { id, index }).ToDictionary(x => x.id, x => new {
+                    step_id = x.id, plan_position = x.index, relative_path = $"stage-{x.index}.log", lifecycle = "active",
+                    started_unix_ms = (long?)(x.index == 3 ? null : started + x.index * 20000)
+                })
+            };
+            var json = System.Text.Json.Nodes.JsonNode.Parse(System.Text.Json.JsonSerializer.Serialize(run))!;
+            json["stage_logs"]![ids[3]]!.AsObject().Remove("started_unix_ms");
+            await File.WriteAllTextAsync(Path.Combine(runRoot, "run.json"), json.ToJsonString());
+            await File.WriteAllTextAsync(Path.Combine(runRoot, "plan.json"), """
+                {"nodes":[
+                  {"id":"v8.syntax","ordinal":0,"step":{"type":"built-in","kind":"v8.syntax"},"dependencies":[]},
+                  {"id":"v8.test.va.1","ordinal":1,"step":{"type":"built-in","kind":"v8.test.va"},"va_group":{"index":0,"selection":{"tag":["one"],"untag":[]}},"dependencies":[]},
+                  {"id":"v8.test.va.2","ordinal":2,"step":{"type":"built-in","kind":"v8.test.va"},"va_group":{"index":1,"selection":{"tag":["two"],"untag":[]}},"dependencies":[]},
+                  {"id":"v8.test.va.barrier","ordinal":3,"step":{"type":"va-barrier"},"dependencies":[{"all-selected-tests-terminal":{"tests":["v8.test.va.1","v8.test.va.2"]}}]}
+                ]}
+                """);
+            var entry = Assert.Single(await new V8Ci.Gui.Runs.HistoryIndex().LoadAsync(documents.Project, CancellationToken.None));
+            await model.ObserveHistoryAsync(entry, [], CancellationToken.None);
+            Assert.Equal(4, model.Stages.Count);
+            Assert.Equal(started, model.Stages.Single(s => s.Id == ids[0]).StartedAt?.ToUnixTimeMilliseconds());
+            Assert.Equal(started + 20000, model.Stages.Single(s => s.Id == ids[1]).StartedAt?.ToUnixTimeMilliseconds());
+            await model.RefreshRunAsync(CancellationToken.None);
+            Sta.Run(() => {
+                var graph = new PipelineGraphView { Plan = model.GraphPlan, Stages = model.Stages, Width = 1000, Height = 450 };
+                graph.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("/v8-ci_gui;component/Theme/Colors.xaml", UriKind.Relative) });
+                graph.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("/v8-ci_gui;component/Theme/Controls.xaml", UriKind.Relative) });
+                var window = new Window { Content = graph, Width = 1024, Height = 500, ShowInTaskbar = false, ShowActivated = false, Left = -10000, Top = -10000 };
+                window.Show(); window.UpdateLayout();
+                string Label(string id) => System.Windows.Automation.AutomationProperties.GetName(
+                    Descendants(graph).OfType<Button>().Single(b => Equals(b.Tag, id)));
+                void Tick()
+                {
+                    var frame = new DispatcherFrame();
+                    var stop = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1600) };
+                    stop.Tick += (_, _) => { stop.Stop(); frame.Continue = false; };
+                    try { stop.Start(); Dispatcher.PushFrame(frame); } finally { stop.Stop(); }
+                }
+                void Capture(string name)
+                {
+                    if (Environment.GetEnvironmentVariable("V8_CI_GUI_RENDER_DIR") is not { } output) return;
+                    Directory.CreateDirectory(output); graph.UpdateLayout();
+                    var bitmap = new RenderTargetBitmap(1000, 450, 96, 96, PixelFormats.Pbgra32); bitmap.Render(graph);
+                    var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(bitmap));
+                    using var file = File.Create(Path.Combine(output, name)); encoder.Save(file);
+                }
+                try {
+                    Assert.DoesNotContain("—", Label("v8.syntax"));
+                    Assert.DoesNotContain("—", Label("v8.test.va"));
+                    var syntax = Label("v8.syntax"); var va = Label("v8.test.va");
+                    Tick();
+                    Assert.NotEqual(syntax, Label("v8.syntax"));
+                    Assert.NotEqual(va, Label("v8.test.va"));
+                    Capture("clock-observation-collapsed.png");
+                    Descendants(graph).OfType<Button>().Single(b => Equals(b.Tag, "toggle-va")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    Assert.DoesNotContain("—", Label("v8.test.va.1"));
+                    Assert.DoesNotContain("—", Label("v8.test.va.2"));
+                    var first = Label("v8.test.va.1"); var second = Label("v8.test.va.2");
+                    Tick();
+                    Assert.NotEqual(first, Label("v8.test.va.1"));
+                    Assert.NotEqual(second, Label("v8.test.va.2"));
+                    Capture("clock-observation-expanded.png");
+                }
+                finally { window.Close(); }
+            });
+        });
+    }
+
+    [Fact]
     public async Task StageCardsAndJournalBindToObservedRun()
     {
         await WithRun(async (model, documents, root) =>
@@ -258,9 +338,15 @@ public sealed class RunViewModelTests
             var planText = await File.ReadAllTextAsync(planPath);
             await File.WriteAllTextAsync(planPath, planText.Replace("\"dependencies\":[]", "\"dependencies\":[{\"artifact\":{\"producer\":\"source-fixture\"}}]", StringComparison.Ordinal));
             var retainedCard = Assert.Single(model.Stages);
+            var journalPath = Path.Combine(runRoot, "run.json");
+            var journal = System.Text.Json.Nodes.JsonNode.Parse(await File.ReadAllTextAsync(journalPath))!;
+            var startedAt = DateTimeOffset.UtcNow.AddSeconds(-30);
+            journal["stage_logs"]!["v8.prepare"]!["started_unix_ms"] = startedAt.ToUnixTimeMilliseconds();
+            await File.WriteAllTextAsync(journalPath, journal.ToJsonString());
             await model.RunLog.ReadNextPageAsync(CancellationToken.None);
             await model.RefreshRunAsync(CancellationToken.None);
             Assert.Same(retainedCard, Assert.Single(model.Stages));
+            Assert.Equal(startedAt.ToUnixTimeMilliseconds(), Assert.Single(model.Stages).StartedAt?.ToUnixTimeMilliseconds());
             Assert.Equal(1, Assert.Single(model.Stages).Attempt);
             Assert.InRange(Assert.Single(model.Stages).DurationMs!.Value, 4000, 20000);
             Assert.False(model.RunParametersExpanded);
@@ -274,13 +360,11 @@ public sealed class RunViewModelTests
                     window.Show(); window.Dispatcher.Invoke(() => { }, DispatcherPriority.ContextIdle);
                     var view = Descendants(window).OfType<RunView>().Single(); view.DataContext = model;
                     window.Dispatcher.Invoke(() => { }, DispatcherPriority.ContextIdle);
-                    var cards = (ListBox)view.FindName("StageCards");
-                    Assert.Single(cards.Items.Cast<object>());
-                    cards.SelectedIndex = 0;
+                    var graph = Descendants(view).OfType<PipelineGraphView>().Single();
+                    var item = Assert.Single(Descendants(graph).OfType<Button>(), button => Equals(button.Tag, "v8.prepare"));
+                    graph.SelectStage("v8.prepare");
                     Assert.Equal("v8.prepare", model.RunLog.SelectedStageId);
-                    var item = (ListBoxItem)cards.ItemContainerGenerator.ContainerFromIndex(0);
-                    var stageName = Descendants(item).OfType<TextBlock>().Single(block => block.Text == retainedCard.Name);
-                    Assert.Contains("source-fixture", Assert.IsType<string>(stageName.ToolTip));
+                    Assert.Contains("source-fixture", Assert.IsType<string>(item.ToolTip));
                     Assert.DoesNotContain(Descendants(item).OfType<TextBlock>(), block => block.Text == retainedCard.Id);
                     var refresh = model.RefreshRunAsync(CancellationToken.None);
                     if (!refresh.IsCompleted)
@@ -291,15 +375,30 @@ public sealed class RunViewModelTests
                     }
                     refresh.GetAwaiter().GetResult();
                     window.Dispatcher.Invoke(() => { }, DispatcherPriority.ContextIdle);
-                    Assert.Equal(0, cards.SelectedIndex);
-                    Assert.Same(item, cards.ItemContainerGenerator.ContainerFromIndex(0));
-                    Assert.Contains("source-fixture", Assert.IsType<string>(stageName.ToolTip));
+                    Assert.Equal("v8.prepare", graph.SelectedStageId);
+                    Assert.Same(item, Assert.Single(Descendants(graph).OfType<Button>(), button => Equals(button.Tag, "v8.prepare")));
+                    Assert.Contains("source-fixture", Assert.IsType<string>(item.ToolTip));
                     var log = (ListBox)view.FindName("StageLogList");
                     Assert.Equal(2, log.Items.Count);
                     if (Environment.GetEnvironmentVariable("V8_CI_GUI_RENDER_DIR") is { } output)
                     {
                         Directory.CreateDirectory(output);
-                        foreach (var size in new[] { new Size(1280, 900), new Size(1024, 720) })
+                        PlannedStage Node(string id, int order, string name, params string[] predecessors) => new(id, order, name, "") { PredecessorIds = predecessors };
+                        graph.Plan = new[] {
+                            Node("v8.prepare", 0, "Подготовка"),
+                            Node("v8.syntax", 1, "Синтаксическая проверка", "v8.prepare"),
+                            Node("v8.test.yaxunit", 2, "YAxUnit", "v8.prepare"),
+                            Node("v8.test.va.1", 3, "VA · SmokeTest", "v8.test.yaxunit") with { VaGroupIndex = 1 },
+                            Node("v8.test.va.2", 4, "VA · остальные теги", "v8.test.yaxunit") with { VaGroupIndex = 2 },
+                            Node("v8.test.va.barrier", 5, "Завершение VA", "v8.test.va.1", "v8.test.va.2") with { IsVaBarrier = true },
+                            Node("report.publish", 6, "Отчёт", "v8.syntax", "v8.test.yaxunit", "v8.test.va.barrier"),
+                            Node("notify.send", 7, "Уведомление", "report.publish"),
+                            Node("v8.cleanup", 8, "Очистка", "notify.send") };
+                        graph.Stages = new[] {
+                            new V8Ci.Gui.Runs.StageNode("v8.prepare", null, "Подготовка", "succeeded", 1, 30000),
+                            new V8Ci.Gui.Runs.StageNode("v8.syntax", null, "Синтаксическая проверка", "running", 1, 12000),
+                            new V8Ci.Gui.Runs.StageNode("v8.test.yaxunit", null, "YAxUnit", "running", 1, 12000) };
+                        foreach (var size in new[] { new Size(1366, 900), new Size(1024, 720) })
                         {
                             window.Width = size.Width; window.Height = size.Height;
                             var content = (FrameworkElement)window.Content;
@@ -315,16 +414,27 @@ public sealed class RunViewModelTests
                             var logEncoder = new PngBitmapEncoder(); logEncoder.Frames.Add(BitmapFrame.Create(logBitmap));
                             using var logStream = File.Create(Path.Combine(output, $"g8-log-{size.Width}.png")); logEncoder.Save(logStream);
                             scroll.ScrollToTop(); content.UpdateLayout();
+                            var toggle = Assert.Single(Descendants(graph).OfType<Button>(), button => Equals(button.Tag, "toggle-va"));
+                            toggle.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                            content.UpdateLayout();
+                            Assert.True(graph.ExpandedVa);
+                            var expandedBitmap = new RenderTargetBitmap((int)size.Width, (int)size.Height, 96, 96, PixelFormats.Pbgra32); expandedBitmap.Render(content);
+                            var expandedEncoder = new PngBitmapEncoder(); expandedEncoder.Frames.Add(BitmapFrame.Create(expandedBitmap));
+                            using var expandedStream = File.Create(Path.Combine(output, $"g8-expanded-{size.Width}.png")); expandedEncoder.Save(expandedStream);
+                            Assert.Single(Descendants(graph).OfType<Button>(), button => Equals(button.Tag, "toggle-va")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                         }
                     }
-                    cards.Width = 760;
-                    cards.ItemsSource = new[] {
+                    graph.Width = 760;
+                    graph.Plan = new[] {
+                        new PlannedStage("v8.test.yaxunit", 0, "YAxUnit", ""),
+                        new PlannedStage("v8.test.va", 1, "Vanessa Automation", "") };
+                    graph.Stages = new[] {
                         new V8Ci.Gui.Runs.StageNode("v8.test.yaxunit", "tests", "YAxUnit", "infra-failed", 1, 3000),
                         new V8Ci.Gui.Runs.StageNode("v8.test.va", "tests", "Vanessa Automation", "running", 1, 3000) };
-                    cards.UpdateLayout();
+                    graph.UpdateLayout();
                     foreach (var name in new[] { "YAxUnit", "Vanessa Automation" })
                     {
-                        var title = Descendants(cards).OfType<TextBlock>().Single(block => block.Text == name);
+                        var title = Descendants(graph).OfType<TextBlock>().Single(block => block.Text.EndsWith(name, StringComparison.Ordinal));
                         Assert.True(title.ActualWidth >= 120, $"Название {name} зажато до {title.ActualWidth} px.");
                     }
                 }
@@ -658,6 +768,178 @@ public sealed class RunViewModelTests
             await File.AppendAllTextAsync(documents.ConfigurationPath, "# outside change\n");
             Assert.Null(await model.StartAsync(CancellationToken.None));
             Assert.False(model.CanRun);
+        });
+    }
+
+    [Fact]
+    public async Task RecheckReloadsExternalYamlAndRefreshesPipelineChoices()
+    {
+        await WithRun(async (model, documents, _) =>
+        {
+            Assert.True(await model.CheckAsync(CancellationToken.None), model.Error);
+            var yaml = await File.ReadAllTextAsync(documents.ConfigurationPath);
+            await File.WriteAllTextAsync(documents.ConfigurationPath,
+                yaml.Replace("ci:", "updated:", StringComparison.Ordinal).Replace("default_pipeline: ci", "default_pipeline: updated", StringComparison.Ordinal));
+            Assert.True(await model.CheckAsync(CancellationToken.None), model.Error);
+            Assert.Contains("updated", model.Pipelines);
+            Assert.DoesNotContain("ci", model.Pipelines);
+            Assert.Equal("updated", model.SelectedPipeline);
+            Assert.False(documents.IsDirty);
+            Assert.True(model.CanRun);
+        });
+    }
+
+    [Fact]
+    public async Task PlanReloadsExternalYamlAndRetainsExistingSelection()
+    {
+        await WithRun(async (model, documents, _) =>
+        {
+            model.SelectedPipeline = "unit";
+            var yaml = await File.ReadAllTextAsync(documents.ConfigurationPath);
+            await File.WriteAllTextAsync(documents.ConfigurationPath, yaml.Replace("ci:", "updated:", StringComparison.Ordinal));
+            Assert.True(await model.ShowPlanAsync(CancellationToken.None), model.Error);
+            Assert.Contains("updated", model.Pipelines);
+            Assert.Equal("unit", model.SelectedPipeline);
+            Assert.False(documents.IsDirty);
+        });
+    }
+
+    [Fact]
+    public async Task RecheckFollowsChangedDefaultPipeline()
+    {
+        await WithRun(async (model, documents, _) =>
+        {
+            var yaml = await File.ReadAllTextAsync(documents.ConfigurationPath);
+            await File.WriteAllTextAsync(documents.ConfigurationPath, yaml.Replace("default_pipeline: ci", "default_pipeline: unit", StringComparison.Ordinal));
+            Assert.True(await model.CheckAsync(CancellationToken.None), model.Error);
+            Assert.Equal("unit", model.SelectedPipeline);
+        });
+    }
+
+    [Fact]
+    public async Task RecheckPreservesExplicitChoiceMatchingPreviousDefault()
+    {
+        await WithRun(async (model, documents, _) =>
+        {
+            model.SelectedPipeline = "unit";
+            model.SelectedPipeline = "ci";
+            var yaml = await File.ReadAllTextAsync(documents.ConfigurationPath);
+            await File.WriteAllTextAsync(documents.ConfigurationPath, yaml.Replace("default_pipeline: ci", "default_pipeline: unit", StringComparison.Ordinal));
+            Assert.True(await model.CheckAsync(CancellationToken.None), model.Error);
+            Assert.Equal("ci", model.SelectedPipeline);
+        });
+    }
+
+    [Fact]
+    public async Task RecheckDiscoversNewRunnerLocalFile()
+    {
+        await WithRun(async (model, documents, _) =>
+        {
+            var runner = documents.SourceDocuments.First(document => document.Role == DocumentRole.Runner);
+            var path = Path.Combine(Path.GetDirectoryName(runner.Path)!, "v8project.local.yaml");
+            await File.WriteAllTextAsync(path, "# new local settings\n");
+            Assert.True(await model.CheckAsync(CancellationToken.None), model.Error);
+            Assert.Contains(documents.SourceDocuments, document => document.Path == path && document.Role == DocumentRole.RunnerLocal);
+        });
+    }
+
+    [Fact]
+    public async Task RecheckRequiresPolicyReviewForNewExternalPermissions()
+    {
+        await WithRun(async (model, documents, _) =>
+        {
+            var yaml = await File.ReadAllTextAsync(documents.ConfigurationPath);
+            await File.WriteAllTextAsync(documents.ConfigurationPath, yaml.Replace("type: file", "type: file, password: '${NEW_PERMISSION}'", StringComparison.Ordinal));
+            Assert.False(await model.CheckAsync(CancellationToken.None));
+            Assert.True(model.NeedsPolicyReview);
+            Assert.False(model.CanRun);
+            Assert.Contains("политик", model.Error);
+        });
+    }
+
+    [Fact]
+    public async Task InvalidExternalEncodingDoesNotChangeEncodingUsedByLaterSave()
+    {
+        await WithRun(async (model, documents, root) =>
+        {
+            var original = await File.ReadAllBytesAsync(documents.ConfigurationPath);
+            await File.WriteAllBytesAsync(documents.ConfigurationPath, [0xff, 0xfe, 0x00, 0xd8]);
+            Assert.False(await model.CheckAsync(CancellationToken.None));
+            await File.WriteAllBytesAsync(documents.ConfigurationPath, original);
+            Assert.True(await model.CheckAsync(CancellationToken.None), model.Error);
+            documents.SetYamlValue(documents.ConfigurationPath, ["cleanup", "enabled"], false);
+            foreach (var document in documents.Documents.Where(document => document.NeedsDiffApproval))
+                documents.ApproveRewrite(document.Path, document.DraftHash);
+            Assert.True((await new SaveCoordinator(Path.Combine(root, "backups")).SaveAsync(documents, new HashSet<string>(), CancellationToken.None)).Success);
+            var saved = await File.ReadAllBytesAsync(documents.ConfigurationPath);
+            Assert.False(saved.AsSpan().StartsWith(new byte[] { 0xff, 0xfe }));
+            Assert.Contains("version", new System.Text.UTF8Encoding(false, true).GetString(saved));
+        });
+    }
+
+    [Fact]
+    public async Task StartWithCheckRecoversFromExternallyCorrectedYaml()
+    {
+        await WithRun(async (model, documents, _) =>
+        {
+            var yaml = await File.ReadAllTextAsync(documents.ConfigurationPath);
+            await File.WriteAllTextAsync(documents.ConfigurationPath, "version: [\n");
+            Assert.False(await model.CheckAsync(CancellationToken.None));
+            await File.WriteAllTextAsync(documents.ConfigurationPath, yaml);
+            Assert.True(model.CanStart);
+            Assert.NotNull(await model.StartWithCheckAsync(CancellationToken.None));
+            await model.Observation!.WaitAsync(TimeSpan.FromSeconds(10));
+        });
+    }
+
+    [Fact]
+    public async Task RecheckFollowsChangedDefaultProfileAndRefreshesFields()
+    {
+        await WithRun(async (model, documents, _) =>
+        {
+            var yaml = await File.ReadAllTextAsync(documents.ConfigurationPath);
+            await File.WriteAllTextAsync(documents.ConfigurationPath, yaml
+                .Replace("default_profile: local", "default_profile: updated", StringComparison.Ordinal)
+                .Replace("profiles:\n", "profiles:\n  updated:\n    executor: {type: local}\n", StringComparison.Ordinal)
+                .Replace("type: file", "type: file, path: updated-base", StringComparison.Ordinal));
+            Assert.True(await model.CheckAsync(CancellationToken.None), model.Error);
+            Assert.Equal("updated", model.SelectedProfile?.Name);
+            var form = new ConfigurationForm(documents, documents.ConfigurationPath, "orchestrator");
+            Assert.Equal("updated-base", form.ReadValue(["infobase", "path"])!.GetValue<string>());
+        });
+    }
+
+    [Fact]
+    public async Task RecheckReloadsRunnerFileAndRecoversAfterInvalidExternalYaml()
+    {
+        await WithRun(async (model, documents, _) =>
+        {
+            var yaml = await File.ReadAllTextAsync(documents.ConfigurationPath);
+            await File.WriteAllTextAsync(documents.ConfigurationPath, "version: [\n");
+            Assert.False(await model.CheckAsync(CancellationToken.None));
+            Assert.NotEmpty(model.Error!);
+            Assert.True(model.CanPrepare);
+            await File.WriteAllTextAsync(documents.ConfigurationPath, yaml);
+            var runner = documents.SourceDocuments.First(document => document.Role == DocumentRole.Runner);
+            await File.AppendAllTextAsync(runner.Path, "# updated externally\n");
+            Assert.True(await model.CheckAsync(CancellationToken.None), model.Error);
+            Assert.Contains("# updated externally", runner.Draft);
+            Assert.False(documents.IsDirty);
+        });
+    }
+
+    [Fact]
+    public async Task RecheckDoesNotOverwriteUnsavedDraftWhenSameFileChangedExternally()
+    {
+        await WithRun(async (model, documents, _) =>
+        {
+            documents.SetYamlValue(documents.ConfigurationPath, ["cleanup", "enabled"], false);
+            var draft = documents.Get(documents.ConfigurationPath).Draft;
+            await File.AppendAllTextAsync(documents.ConfigurationPath, "# outside change\n");
+            Assert.False(await model.CheckAsync(CancellationToken.None));
+            Assert.Equal(draft, documents.Get(documents.ConfigurationPath).Draft);
+            Assert.True(documents.Get(documents.ConfigurationPath).HasExternalChange);
+            Assert.Contains("несохранён", model.Error);
         });
     }
 
@@ -1234,6 +1516,31 @@ public sealed class RunViewModelTests
             environment["BASE_PREPARE"] = "second_database";
             var second = new CommandBuilder(fixture.ExecutablePath).Create(documents.Project, documents, new RunRequest(new("server", "ci", false)), environment);
             Assert.Equal(first.ResourceKeys, second.ResourceKeys);
+        });
+    }
+
+    [Fact]
+    public async Task ArtifactFoldersFollowSelectedPipelineOrderWithStageResultsTogether()
+    {
+        await WithRun((model, _, _) =>
+        {
+            var paths = new[] { "results/diagnostics/syntax/attempt-1/summary.json", "results/publications/report.publish/result.json",
+                "results/tests/syntax/attempt-1/junit.xml", "results/tests/va/attempt-1/a.json", "results/tests/yaxunit/attempt-1/junit.xml",
+                "prepared/prepared.dt", "steps/one/log.txt", "results/diagnostics/va/attempt-1/log.txt" };
+            foreach (var reversed in new[] { false, true })
+            {
+                var ids = reversed ? new[] { "v8.prepare", "v8.test.va.1", "v8.test.yaxunit", "v8.syntax", "report.publish" }
+                    : new[] { "v8.prepare", "v8.syntax", "v8.test.yaxunit", "v8.test.va.1", "report.publish" };
+                var observation = new RunObservation("run", Path.GetTempPath(), "terminal", false, [],
+                    ids.Select((id, index) => new PlannedStage(id, index, id, "")).ToArray())
+                    { Artifacts = paths.Select(path => new ObservedArtifact(path, path, 0, "")).ToArray() };
+                typeof(RunViewModel).GetProperty(nameof(RunViewModel.CurrentRun))!.SetValue(model, observation);
+                var expected = reversed
+                    ? new[] { "prepared", "results/tests/va", "results/diagnostics/va", "results/tests/yaxunit", "results/tests/syntax", "results/diagnostics/syntax", "results/publications/report.publish", "steps" }
+                    : new[] { "prepared", "results/tests/syntax", "results/diagnostics/syntax", "results/tests/yaxunit", "results/tests/va", "results/diagnostics/va", "results/publications/report.publish", "steps" };
+                Assert.Equal(expected, model.ResultArtifacts.Select(artifact => artifact.RelativePath));
+            }
+            return Task.CompletedTask;
         });
     }
 

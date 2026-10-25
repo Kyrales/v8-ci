@@ -81,6 +81,25 @@ public sealed class DocumentSet
         return set;
     }
 
+    public async Task ReloadSourceDocumentsAsync(CancellationToken ct)
+    {
+        var changes = new List<(ConfigurationDocument Document, byte[]? Bytes)>();
+        foreach (var document in SourceDocuments)
+        {
+            var bytes = await ReadBytesAsync(document.Path, ct);
+            if (RecoveryJournal.Hash(bytes) != RecoveryJournal.Hash(document.OriginalBytes)) changes.Add((document, bytes));
+        }
+        var conflicts = changes.Where(change => change.Document.IsDirty).ToArray();
+        if (conflicts.Length > 0)
+        {
+            foreach (var change in conflicts) change.Document.MarkConflict();
+            throw new InvalidOperationException("Файл изменён вне GUI и содержит несохранённые правки. Сохраните или сравните изменения перед повторной проверкой.");
+        }
+        foreach (var change in changes) change.Document.Reload(change.Bytes);
+        if (Get(ConfigurationPath).IsSyntaxValid)
+            await RefreshRunnerReferencesAsync(ct);
+    }
+
     public async Task<ConfigurationDocument> AddDocumentAsync(string path, DocumentRole role, CancellationToken ct)
     {
         var canonical = Resolve(path);
@@ -151,6 +170,8 @@ public sealed class DocumentSet
 
     private async Task<bool> RefreshRunnerReferencesCoreAsync(CancellationToken ct, bool retainDetachedDrafts)
     {
+        var previousReferences = documents.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var previousDiagnostics = ReferenceDiagnostics.ToArray();
         var main = Get(ConfigurationPath);
         if (!main.IsSyntaxValid) return false;
         var reference = ReadYamlScalar(ConfigurationPath, ["project"]) ?? "v8project.yaml";
@@ -205,7 +226,8 @@ public sealed class DocumentSet
         referencedTestSettings.Clear();
         foreach (var entry in required.Where(e => e.Value == DocumentRole.TestSettings)) referencedTestSettings.Add(entry.Key);
         foreach (var document in retained.Where(d => d.Role == DocumentRole.TestSettings)) referencedTestSettings.Add(document.Path);
-        Notify(); return true;
+        if (!previousReferences.SetEquals(documents.Keys) || !previousDiagnostics.SequenceEqual(ReferenceDiagnostics)) Notify();
+        return true;
     }
 
     public ConfigurationDocument Get(string documentPath)

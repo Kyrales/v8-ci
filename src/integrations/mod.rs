@@ -320,6 +320,7 @@ impl BoundedHttpClient {
         self.send(builder, cancellation, deadline).await
     }
 
+    #[allow(clippy::too_many_arguments)] // HTTP request fields remain explicit at this boundary.
     pub(crate) async fn request_raw_with_header(
         &self,
         method: Method,
@@ -338,6 +339,7 @@ impl BoundedHttpClient {
         self.send(builder, cancellation, deadline).await
     }
 
+    #[allow(clippy::too_many_arguments)] // HTTP request fields remain explicit at this boundary.
     pub(crate) async fn request_json_with_header(
         &self,
         method: Method,

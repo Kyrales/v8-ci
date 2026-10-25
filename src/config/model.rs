@@ -48,6 +48,7 @@ impl EnvSource for EmptyEnv {
 }
 
 #[derive(Clone)]
+#[allow(clippy::large_enum_variant)] // Parsed once; retain the public V1/V2 constructor shapes.
 pub enum RawConfig {
     V1(RawConfigV1),
     V2(RawConfigV2),
@@ -56,6 +57,10 @@ pub enum RawConfig {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawConfigV1 {
+    #[serde(default, skip_serializing_if = "SyntaxConfig::is_default")]
+    pub syntax: SyntaxConfig,
+    #[serde(default, skip_serializing_if = "SchedulingConfig::is_default")]
+    pub scheduling: SchedulingConfig,
     pub version: u8,
     #[serde(default)]
     pub project: Option<String>,
@@ -87,6 +92,10 @@ pub struct RawConfigV1 {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawConfigV2 {
+    #[serde(default, skip_serializing_if = "SyntaxConfig::is_default")]
+    pub syntax: SyntaxConfig,
+    #[serde(default, skip_serializing_if = "SchedulingConfig::is_default")]
+    pub scheduling: SchedulingConfig,
     pub version: u8,
     #[serde(default)]
     pub project: Option<String>,
@@ -160,6 +169,8 @@ impl Serialize for RawConfig {
 }
 
 pub(crate) struct NormalizedRawConfig {
+    pub syntax: SyntaxConfig,
+    pub scheduling: SchedulingConfig,
     pub version: u8,
     pub project: Option<String>,
     pub default_profile: Option<String>,
@@ -203,6 +214,8 @@ impl RawConfig {
     pub(crate) fn into_normalized(self) -> NormalizedRawConfig {
         match self {
             Self::V1(config) => NormalizedRawConfig {
+                syntax: config.syntax,
+                scheduling: config.scheduling,
                 version: config.version,
                 project: config.project,
                 default_profile: config.default_profile,
@@ -222,6 +235,8 @@ impl RawConfig {
                 env: config.env,
             },
             Self::V2(config) => NormalizedRawConfig {
+                syntax: config.syntax,
+                scheduling: config.scheduling,
                 version: config.version,
                 project: config.project,
                 default_profile: config.default_profile,
@@ -408,6 +423,8 @@ impl Debug for RawCredentials {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DatabaseAssignments {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub syntax: Option<String>,
     pub prepare: String,
     pub yaxunit: String,
     pub va: String,
@@ -527,6 +544,8 @@ impl<T: Serialize> Serialize for Presence<T> {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawExtendedStep {
+    #[serde(default, skip_serializing_if = "Presence::is_missing")]
+    pub needs: Presence<Vec<String>>,
     pub step: String,
     #[serde(default, skip_serializing_if = "Presence::is_missing")]
     pub tag: Presence<String>,
@@ -1022,6 +1041,8 @@ impl Debug for RedactionSet {
 
 #[derive(Clone, Debug)]
 pub struct ResolvedConfig {
+    pub syntax: SyntaxConfig,
+    pub scheduling: SchedulingConfig,
     pub version: u8,
     pub project: PathBuf,
     pub selected_profile: Option<String>,
@@ -1201,12 +1222,91 @@ pub struct MigrationConfig {
 
 #[derive(Clone, Debug)]
 pub struct PipelineConfig {
+    pub execution_mode: PipelineExecutionMode,
     pub steps: Vec<StepSpec>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PipelineExecutionMode {
+    #[default]
+    Legacy,
+    Graph,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyntaxConfig {
+    #[serde(skip)]
+    pub(crate) frozen_platform: Option<serde_json::Value>,
+    #[serde(skip)]
+    pub(crate) frozen_exceptions: Option<Vec<u8>>,
+    #[serde(default)]
+    pub exception_file: Option<PathBuf>,
+    #[serde(default = "default_syntax_modes")]
+    pub modes: Vec<String>,
+}
+
+fn default_syntax_modes() -> Vec<String> {
+    [
+        "thin-client",
+        "server",
+        "unreference-procedures",
+        "handlers-existence",
+        "empty-handlers",
+        "extended-modules-check",
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
+impl Default for SyntaxConfig {
+    fn default() -> Self {
+        Self {
+            frozen_platform: None,
+            frozen_exceptions: None,
+            exception_file: None,
+            modes: default_syntax_modes(),
+        }
+    }
+}
+
+impl SyntaxConfig {
+    fn is_default(&self) -> bool {
+        self.exception_file.is_none() && self.modes == default_syntax_modes()
+    }
+    pub fn exception_bytes(&self) -> Option<&[u8]> {
+        self.frozen_exceptions.as_deref()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SchedulingConfig {
+    #[serde(default = "default_max_parallel")]
+    pub max_parallel: usize,
+}
+fn default_max_parallel() -> usize {
+    4
+}
+impl Default for SchedulingConfig {
+    fn default() -> Self {
+        Self {
+            max_parallel: default_max_parallel(),
+        }
+    }
+}
+
+impl SchedulingConfig {
+    fn is_default(&self) -> bool {
+        self.max_parallel == default_max_parallel()
+    }
 }
 
 #[derive(Clone, Debug)]
 pub enum StepSpec {
     BuiltIn {
+        needs: Option<Vec<crate::domain::StepId>>,
         step: StepKind,
         va_selection: Option<VaStepSelection>,
         timeout: Option<Duration>,
@@ -1244,6 +1344,8 @@ impl DatabaseAssignments {
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub enum StepKind {
+    #[serde(rename = "v8.syntax")]
+    Syntax,
     #[serde(rename = "v8.prepare")]
     Prepare,
     #[serde(rename = "v8.test.yaxunit")]
@@ -1264,11 +1366,12 @@ pub enum StepKind {
 
 impl StepKind {
     pub fn is_test(self) -> bool {
-        matches!(self, Self::Yaxunit | Self::Va)
+        matches!(self, Self::Syntax | Self::Yaxunit | Self::Va)
     }
 
     pub const fn identity(self) -> &'static str {
         match self {
+            Self::Syntax => "v8.syntax",
             Self::Prepare => "v8.prepare",
             Self::Yaxunit => "v8.test.yaxunit",
             Self::Va => "v8.test.va",
@@ -1282,6 +1385,7 @@ impl StepKind {
 
     pub fn from_identity(value: &str) -> Option<Self> {
         [
+            Self::Syntax,
             Self::Prepare,
             Self::Yaxunit,
             Self::Va,
@@ -1368,6 +1472,10 @@ pub trait RuntimeProbe: Send + Sync {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
+    #[error("invalid syntax configuration: {reason}")]
+    InvalidSyntaxConfig { reason: String },
+    #[error("scheduling.max_parallel must be greater than zero")]
+    InvalidScheduling,
     #[error("all v8.test.va steps must form one contiguous block")]
     SplitVaBlock,
     #[error("invalid VA tag list in {field}: {value}")]

@@ -4,11 +4,13 @@ public static class ResultSummary
 {
     public static string TestResults(RunObservation run)
     {
-        var results = run.Stages.Where(stage => stage.Id != "v8.test.va.barrier").Where(stage => stage.Id.StartsWith("v8.test.", StringComparison.Ordinal) || stage.Counters is not null)
+        var results = run.Stages.Where(stage => stage.Id != "v8.test.va.barrier").Where(stage => stage.Id == "v8.syntax" || stage.Id.StartsWith("v8.test.", StringComparison.Ordinal) || stage.Counters is not null)
             .Select(stage =>
             {
                 var planned = run.Plan.FirstOrDefault(item => item.Id == stage.Id);
-                var name = planned?.Name ?? stage.Id;
+                var name = planned?.Name ?? (stage.Id == "v8.syntax" ? "Синтаксическая проверка" : stage.Id);
+                if (stage.Syntax is { } syntax)
+                    return $"{name} · Ошибок: {syntax.Remaining} · пропущено: {syntax.Excluded}";
                 var status = new StageNode(stage.Id, null, name, stage.State, 0, null).StatusText;
                 var counts = stage.Counters is null ? "результатов пока нет" : TestCounts(run with { Stages = [stage] });
                 var execution = stage.Executions.LastOrDefault();

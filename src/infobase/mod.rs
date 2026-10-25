@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
+mod consumer;
+pub(crate) use consumer::ConsumerIdentity;
 
 trait HeldResource: Any + Send + Sync {
     fn as_any(&self) -> &dyn Any;
