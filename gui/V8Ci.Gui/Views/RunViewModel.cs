@@ -56,13 +56,14 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
     public Guid? DisplayOperationId => displayedOperationId ?? recoveredOperationId;
     public bool IsActive => active || recoveredAlive;
     public bool InputsEditable => !IsHistoryMode && !busy && !IsActive;
+    public bool CanPrepare => InputsEditable && !WorkspaceBlocked && !documents.IsDirty && documents.HostPolicy?.IsTrusted == true && File.Exists(executable);
     public bool CanCheck => InputsEditable && !WorkspaceBlocked && SelectionValid && documents.CanExecute && documents.HostPolicy?.IsTrusted == true && File.Exists(executable);
     private bool WorkspaceBlocked => operations?.Diagnostic is not null || operations?.Active.Any(record => record.Id != activeOperationId &&
         (record.Project.Id == documents.Project.Id || record.LockedPaths.Intersect(documents.Documents.Select(document => document.Path), StringComparer.OrdinalIgnoreCase).Any()) &&
         !(record.Project.Id == documents.Project.Id && record.ConfigurationPath == documents.ConfigurationPath && record.Kind is OperationKind.Run or OperationKind.Validate or OperationKind.Plan && record.State is not (OperationState.Unknown or OperationState.Interrupted))) == true;
     public bool CanRun => CanCheck && readiness?.CanRun == true;
     private bool startingWithCheck;
-    public bool CanStart => CanCheck && !startingWithCheck;
+    public bool CanStart => CanPrepare && !startingWithCheck;
     public bool CanCancel => checking is not null || active && invocation?.CanCancel == true;
     public string? Error { get => error; private set { error = value; Changed(); } }
     public string Status { get => status; private set { status = value; Changed(); } }
@@ -71,8 +72,8 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
         !File.Exists(executable) ? "Не найден v8-ci.exe — укажите файл CLI" : !SelectionValid ? "Выберите pipeline и параметры запуска" : "";
     public string ExecutablePath { get => executable; set { if (!InputsEditable || executable == value) return; executable = value; Invalidate(); Changed(); } }
     public bool NeedsPolicyReview => documents.HostPolicy is { IsTrusted: false } && InputsEditable;
-    public string? SelectedPipeline { get => pipeline; set { if (refreshingChoices || !InputsEditable || pipeline == value) return; pipeline = value; Invalidate(); Changed(); SegmentChoicesChanged(); } }
-    public RunProfileChoice? SelectedProfile { get => profile; set { if (refreshingChoices || !InputsEditable || profile == value) return; profile = value; Invalidate(); Changed(); Changed(nameof(IsDocker)); Changed(nameof(EffectiveProfileName)); } }
+    public string? SelectedPipeline { get => pipeline; set { if (refreshingChoices || !InputsEditable || pipeline == value) return; pipelineSelectedExplicitly = true; pipeline = value; Invalidate(); Changed(); SegmentChoicesChanged(); } }
+    public RunProfileChoice? SelectedProfile { get => profile; set { if (refreshingChoices || !InputsEditable || profile == value) return; profileSelectedExplicitly = true; profile = value; Invalidate(); Changed(); Changed(nameof(IsDocker)); Changed(nameof(EffectiveProfileName)); } }
     public bool IsStaged { get => staged; set { if (!InputsEditable || staged == value) return; staged = value; Invalidate(); Changed(); SegmentChoicesChanged(); } }
     public bool IsContinuation { get => continuing; set { if (!InputsEditable || continuing == value) return; continuing = value; if (!value) handoffIn = ""; Invalidate(); Changed(); Changed(nameof(HandoffIn)); SegmentChoicesChanged(); } }
     public bool KeepFailed { get => keepFailed; set { if (!InputsEditable || keepFailed == value) return; keepFailed = value; Invalidate(); Changed(); } }
@@ -128,6 +129,8 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
         else AvailabilityChanged();
     }
     private void ConfigurationChanged(object? sender, EventArgs e) { if (!active) RefreshChoices(false); Invalidate(); }
+    private string? configuredDefaultProfile, configuredDefaultPipeline;
+    private bool pipelineSelectedExplicitly, profileSelectedExplicitly;
     private void RefreshChoices(bool initial)
     {
         refreshingChoices = true;
@@ -138,10 +141,13 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
             var selectedName = profile?.Name;
             Profiles.Clear(); Profiles.Add(new(null, defaultProfile is null ? "Основной" : "По умолчанию · " + defaultProfile));
             if (form.ReadValue(["profiles"]) is JsonObject profiles) foreach (var pair in profiles) Profiles.Add(new(pair.Key, pair.Key));
-            profile = initial && defaultProfile is not null ? Profiles.FirstOrDefault(item => item.Name == defaultProfile) : Profiles.FirstOrDefault(item => item.Name == selectedName);
+            profile = (initial || !profileSelectedExplicitly && selectedName == configuredDefaultProfile) && defaultProfile is not null ? Profiles.FirstOrDefault(item => item.Name == defaultProfile) : Profiles.FirstOrDefault(item => item.Name == selectedName);
+            profile ??= Profiles.FirstOrDefault(item => item.Name == defaultProfile) ?? Profiles.FirstOrDefault();
             Pipelines.Clear(); if (form.ReadValue(["pipelines"]) is JsonObject pipelines) foreach (var pair in pipelines) Pipelines.Add(pair.Key);
-            if (initial || pipeline is null) pipeline = form.ReadValue(["default_pipeline"])?.GetValue<string>();
+            var defaultPipeline = form.ReadValue(["default_pipeline"])?.GetValue<string>();
+            if (initial || pipeline is null || !pipelineSelectedExplicitly && pipeline == configuredDefaultPipeline || !Pipelines.Contains(pipeline)) pipeline = defaultPipeline;
             if (pipeline is not null && !Pipelines.Contains(pipeline)) pipeline = null;
+            configuredDefaultProfile = defaultProfile; configuredDefaultPipeline = defaultPipeline;
         }
         catch (Exception exception) when (exception is InvalidOperationException or JsonException) { Profiles.Clear(); Pipelines.Clear(); profile = null; pipeline = null; }
         Changed(nameof(SelectedProfile)); Changed(nameof(SelectedPipeline)); Changed(nameof(IsDocker)); Changed(nameof(EffectiveProfileName)); SegmentChoicesChanged(); AvailabilityChanged();
@@ -150,7 +156,7 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
     private void Input(ref string field, string value, [CallerMemberName] string? name = null)
     { if (!InputsEditable || field == value) return; field = value; Invalidate(); Changed(name); }
     private void Invalidate() { revision++; readiness = null; if (!active) { Status = "Не проверено"; Plan.Clear(); } AvailabilityChanged(); }
-    private void AvailabilityChanged() { foreach (var name in new[] { nameof(CanCheck), nameof(CanRun), nameof(CanStart), nameof(CanCancel), nameof(InputsEditable), nameof(IsBusy), nameof(IsActive), nameof(Prerequisite), nameof(NeedsPolicyReview), nameof(ActiveLockedPaths), nameof(ActiveOperationId) }) Changed(name); }
+    private void AvailabilityChanged() { foreach (var name in new[] { nameof(CanPrepare), nameof(CanCheck), nameof(CanRun), nameof(CanStart), nameof(CanCancel), nameof(InputsEditable), nameof(IsBusy), nameof(IsActive), nameof(Prerequisite), nameof(NeedsPolicyReview), nameof(ActiveLockedPaths), nameof(ActiveOperationId) }) Changed(name); }
     private void Busy(bool value) { busy = value; AvailabilityChanged(); }
 
     private async Task<OperationSnapshot> BuildAsync(bool plan)
@@ -198,6 +204,7 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
 
     public async Task<bool> CheckAsync(CancellationToken ct)
     {
+        if (!await ReloadSettingsAsync(ct)) return false;
         if (await CheckOnceAsync(ct)) return true;
         if (!CanCheck || readiness is not { UpdatedDockerImage: { } updated } result) return false;
         var source = documents; var startedRevision = revision;
@@ -229,6 +236,29 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
         { Error = "Не удалось подтвердить обновлённый образ. Проверьте Docker и сохранение настроек."; return false; }
         finally { Busy(false); }
         return await CheckOnceAsync(ct);
+    }
+
+    private async Task<bool> ReloadSettingsAsync(CancellationToken ct)
+    {
+        if (!InputsEditable || WorkspaceBlocked) return false;
+        ClearDisplayedRun();
+        Busy(true); Error = null;
+        try
+        {
+            await documents.ReloadSourceDocumentsAsync(ct);
+            if (documents.CanExecute && documents.HostPolicy is { } policy) await policy.RefreshAsync(ct);
+            if (documents.CanExecute && SelectionValid && documents.HostPolicy?.IsTrusted == true) return true;
+            Invalidate();
+            Error = documents.SourceDocuments.SelectMany(document => document.Diagnostics)
+                .Select(diagnostic => diagnostic.DisplayMessage).FirstOrDefault() ?? Prerequisite;
+            Status = "Проверка не пройдена";
+            return false;
+        }
+        catch (OperationCanceledException) { Invalidate(); Status = "Проверка отменена"; return false; }
+        catch (InvalidOperationException exception) { Invalidate(); Error = exception.Message; Status = "Проверка не пройдена"; return false; }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException or System.Text.DecoderFallbackException)
+        { Invalidate(); Error = "Не удалось перечитать файлы настроек. Проверьте доступность файлов и их кодировку."; Status = "Проверка не пройдена"; return false; }
+        finally { Busy(false); }
     }
 
     private async Task<bool> CheckOnceAsync(CancellationToken ct)
@@ -265,6 +295,7 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
 
     public async Task<bool> ShowPlanAsync(CancellationToken ct)
     {
+        if (!await ReloadSettingsAsync(ct)) return false;
         if (!CanCheck) return false;
         if (IsContinuing)
         {
