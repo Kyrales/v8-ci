@@ -316,6 +316,16 @@ async fn syntax_full_platform_log_and_exclusions_reach_published_junit() {
         assert_eq!(xml.matches("<testcase ").count(), 15);
         assert_eq!(xml.matches("<failure ").count(), 14);
         assert_eq!(xml.matches("<skipped ").count(), 1);
+        let remarks = fs::read_to_string(
+            harness
+                .store
+                .root()
+                .join("results/tests/syntax/attempt-1/syntax-check.txt"),
+        )
+        .unwrap();
+        assert_eq!(remarks.lines().count(), 14);
+        assert!(!remarks.contains("ВидеоконференцииДоступны"));
+        assert!(remarks.contains("ПолучитьДанныеКартинкиНаСервере"));
         let summary: serde_json::Value = serde_json::from_slice(
             &fs::read(
                 harness
@@ -410,6 +420,26 @@ async fn syntax_filter_requires_completed_check_and_confined_full_log() {
         fs::write(harness.project.join("exceptions.txt"), "replacement").unwrap();
         let result = harness.execute_syntax(&config.syntax).await;
         assert_eq!(result.outcome, expected, "{:?}", result.failure);
+        let txt_path = harness
+            .store
+            .root()
+            .join("results/tests/syntax/attempt-1/syntax-check.txt");
+        if expected == StepExecutionOutcome::InfraFailed {
+            assert!(!txt_path.exists());
+        } else {
+            let text = fs::read_to_string(&txt_path).expect("published syntax remarks text");
+            assert!(!text.contains("provider-secret"));
+            assert_eq!(
+                text.lines().count(),
+                usize::from(expected == StepExecutionOutcome::TestFailed)
+            );
+            assert!(
+                result
+                    .artifacts
+                    .iter()
+                    .any(|artifact| artifact.relative_path.ends_with("syntax-check.txt"))
+            );
+        }
         for artifact in result.artifacts {
             let bytes = fs::read(harness.store.root().join(artifact.relative_path)).unwrap();
             assert!(!String::from_utf8_lossy(&bytes).contains("provider-secret"));

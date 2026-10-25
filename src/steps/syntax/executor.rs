@@ -268,6 +268,16 @@ impl<'p, 'e, 'c> SyntaxStepExecutor<'p, 'e, 'c> {
             &format!("results/tests/syntax/attempt-{}/junit.xml", request.attempt),
             &junit,
         )?);
+        if let Some(report) = &report {
+            result.artifacts.push(self.publish(
+                store,
+                &format!(
+                    "results/tests/syntax/attempt-{}/syntax-check.txt",
+                    request.attempt
+                ),
+                report.remarks_text().as_bytes(),
+            )?);
+        }
         let json = serde_json::json!({
             "original": report.as_ref().map(|report| report.original),
             "excluded": report.as_ref().map(|report| report.excluded),
