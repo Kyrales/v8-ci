@@ -772,6 +772,178 @@ public sealed class RunViewModelTests
     }
 
     [Fact]
+    public async Task RecheckReloadsExternalYamlAndRefreshesPipelineChoices()
+    {
+        await WithRun(async (model, documents, _) =>
+        {
+            Assert.True(await model.CheckAsync(CancellationToken.None), model.Error);
+            var yaml = await File.ReadAllTextAsync(documents.ConfigurationPath);
+            await File.WriteAllTextAsync(documents.ConfigurationPath,
+                yaml.Replace("ci:", "updated:", StringComparison.Ordinal).Replace("default_pipeline: ci", "default_pipeline: updated", StringComparison.Ordinal));
+            Assert.True(await model.CheckAsync(CancellationToken.None), model.Error);
+            Assert.Contains("updated", model.Pipelines);
+            Assert.DoesNotContain("ci", model.Pipelines);
+            Assert.Equal("updated", model.SelectedPipeline);
+            Assert.False(documents.IsDirty);
+            Assert.True(model.CanRun);
+        });
+    }
+
+    [Fact]
+    public async Task PlanReloadsExternalYamlAndRetainsExistingSelection()
+    {
+        await WithRun(async (model, documents, _) =>
+        {
+            model.SelectedPipeline = "unit";
+            var yaml = await File.ReadAllTextAsync(documents.ConfigurationPath);
+            await File.WriteAllTextAsync(documents.ConfigurationPath, yaml.Replace("ci:", "updated:", StringComparison.Ordinal));
+            Assert.True(await model.ShowPlanAsync(CancellationToken.None), model.Error);
+            Assert.Contains("updated", model.Pipelines);
+            Assert.Equal("unit", model.SelectedPipeline);
+            Assert.False(documents.IsDirty);
+        });
+    }
+
+    [Fact]
+    public async Task RecheckFollowsChangedDefaultPipeline()
+    {
+        await WithRun(async (model, documents, _) =>
+        {
+            var yaml = await File.ReadAllTextAsync(documents.ConfigurationPath);
+            await File.WriteAllTextAsync(documents.ConfigurationPath, yaml.Replace("default_pipeline: ci", "default_pipeline: unit", StringComparison.Ordinal));
+            Assert.True(await model.CheckAsync(CancellationToken.None), model.Error);
+            Assert.Equal("unit", model.SelectedPipeline);
+        });
+    }
+
+    [Fact]
+    public async Task RecheckPreservesExplicitChoiceMatchingPreviousDefault()
+    {
+        await WithRun(async (model, documents, _) =>
+        {
+            model.SelectedPipeline = "unit";
+            model.SelectedPipeline = "ci";
+            var yaml = await File.ReadAllTextAsync(documents.ConfigurationPath);
+            await File.WriteAllTextAsync(documents.ConfigurationPath, yaml.Replace("default_pipeline: ci", "default_pipeline: unit", StringComparison.Ordinal));
+            Assert.True(await model.CheckAsync(CancellationToken.None), model.Error);
+            Assert.Equal("ci", model.SelectedPipeline);
+        });
+    }
+
+    [Fact]
+    public async Task RecheckDiscoversNewRunnerLocalFile()
+    {
+        await WithRun(async (model, documents, _) =>
+        {
+            var runner = documents.SourceDocuments.First(document => document.Role == DocumentRole.Runner);
+            var path = Path.Combine(Path.GetDirectoryName(runner.Path)!, "v8project.local.yaml");
+            await File.WriteAllTextAsync(path, "# new local settings\n");
+            Assert.True(await model.CheckAsync(CancellationToken.None), model.Error);
+            Assert.Contains(documents.SourceDocuments, document => document.Path == path && document.Role == DocumentRole.RunnerLocal);
+        });
+    }
+
+    [Fact]
+    public async Task RecheckRequiresPolicyReviewForNewExternalPermissions()
+    {
+        await WithRun(async (model, documents, _) =>
+        {
+            var yaml = await File.ReadAllTextAsync(documents.ConfigurationPath);
+            await File.WriteAllTextAsync(documents.ConfigurationPath, yaml.Replace("type: file", "type: file, password: '${NEW_PERMISSION}'", StringComparison.Ordinal));
+            Assert.False(await model.CheckAsync(CancellationToken.None));
+            Assert.True(model.NeedsPolicyReview);
+            Assert.False(model.CanRun);
+            Assert.Contains("политик", model.Error);
+        });
+    }
+
+    [Fact]
+    public async Task InvalidExternalEncodingDoesNotChangeEncodingUsedByLaterSave()
+    {
+        await WithRun(async (model, documents, root) =>
+        {
+            var original = await File.ReadAllBytesAsync(documents.ConfigurationPath);
+            await File.WriteAllBytesAsync(documents.ConfigurationPath, [0xff, 0xfe, 0x00, 0xd8]);
+            Assert.False(await model.CheckAsync(CancellationToken.None));
+            await File.WriteAllBytesAsync(documents.ConfigurationPath, original);
+            Assert.True(await model.CheckAsync(CancellationToken.None), model.Error);
+            documents.SetYamlValue(documents.ConfigurationPath, ["cleanup", "enabled"], false);
+            foreach (var document in documents.Documents.Where(document => document.NeedsDiffApproval))
+                documents.ApproveRewrite(document.Path, document.DraftHash);
+            Assert.True((await new SaveCoordinator(Path.Combine(root, "backups")).SaveAsync(documents, new HashSet<string>(), CancellationToken.None)).Success);
+            var saved = await File.ReadAllBytesAsync(documents.ConfigurationPath);
+            Assert.False(saved.AsSpan().StartsWith(new byte[] { 0xff, 0xfe }));
+            Assert.Contains("version", new System.Text.UTF8Encoding(false, true).GetString(saved));
+        });
+    }
+
+    [Fact]
+    public async Task StartWithCheckRecoversFromExternallyCorrectedYaml()
+    {
+        await WithRun(async (model, documents, _) =>
+        {
+            var yaml = await File.ReadAllTextAsync(documents.ConfigurationPath);
+            await File.WriteAllTextAsync(documents.ConfigurationPath, "version: [\n");
+            Assert.False(await model.CheckAsync(CancellationToken.None));
+            await File.WriteAllTextAsync(documents.ConfigurationPath, yaml);
+            Assert.True(model.CanStart);
+            Assert.NotNull(await model.StartWithCheckAsync(CancellationToken.None));
+            await model.Observation!.WaitAsync(TimeSpan.FromSeconds(10));
+        });
+    }
+
+    [Fact]
+    public async Task RecheckFollowsChangedDefaultProfileAndRefreshesFields()
+    {
+        await WithRun(async (model, documents, _) =>
+        {
+            var yaml = await File.ReadAllTextAsync(documents.ConfigurationPath);
+            await File.WriteAllTextAsync(documents.ConfigurationPath, yaml
+                .Replace("default_profile: local", "default_profile: updated", StringComparison.Ordinal)
+                .Replace("profiles:\n", "profiles:\n  updated:\n    executor: {type: local}\n", StringComparison.Ordinal)
+                .Replace("type: file", "type: file, path: updated-base", StringComparison.Ordinal));
+            Assert.True(await model.CheckAsync(CancellationToken.None), model.Error);
+            Assert.Equal("updated", model.SelectedProfile?.Name);
+            var form = new ConfigurationForm(documents, documents.ConfigurationPath, "orchestrator");
+            Assert.Equal("updated-base", form.ReadValue(["infobase", "path"])!.GetValue<string>());
+        });
+    }
+
+    [Fact]
+    public async Task RecheckReloadsRunnerFileAndRecoversAfterInvalidExternalYaml()
+    {
+        await WithRun(async (model, documents, _) =>
+        {
+            var yaml = await File.ReadAllTextAsync(documents.ConfigurationPath);
+            await File.WriteAllTextAsync(documents.ConfigurationPath, "version: [\n");
+            Assert.False(await model.CheckAsync(CancellationToken.None));
+            Assert.NotEmpty(model.Error!);
+            Assert.True(model.CanPrepare);
+            await File.WriteAllTextAsync(documents.ConfigurationPath, yaml);
+            var runner = documents.SourceDocuments.First(document => document.Role == DocumentRole.Runner);
+            await File.AppendAllTextAsync(runner.Path, "# updated externally\n");
+            Assert.True(await model.CheckAsync(CancellationToken.None), model.Error);
+            Assert.Contains("# updated externally", runner.Draft);
+            Assert.False(documents.IsDirty);
+        });
+    }
+
+    [Fact]
+    public async Task RecheckDoesNotOverwriteUnsavedDraftWhenSameFileChangedExternally()
+    {
+        await WithRun(async (model, documents, _) =>
+        {
+            documents.SetYamlValue(documents.ConfigurationPath, ["cleanup", "enabled"], false);
+            var draft = documents.Get(documents.ConfigurationPath).Draft;
+            await File.AppendAllTextAsync(documents.ConfigurationPath, "# outside change\n");
+            Assert.False(await model.CheckAsync(CancellationToken.None));
+            Assert.Equal(draft, documents.Get(documents.ConfigurationPath).Draft);
+            Assert.True(documents.Get(documents.ConfigurationPath).HasExternalChange);
+            Assert.Contains("несохранён", model.Error);
+        });
+    }
+
+    [Fact]
     public async Task NoPipelineIsGuessedWithoutConfiguredDefault()
     {
         await WithRun((model, documents, _) =>
