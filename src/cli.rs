@@ -59,8 +59,46 @@ pub enum CiContextSource {
     Gitlab,
 }
 
+#[derive(Clone, Debug)]
+pub enum SegmentBoundary {
+    Through(String),
+    Before(String),
+}
+
+impl SegmentBoundary {
+    pub fn from_options(through: Option<&str>, before: Option<&str>) -> Option<Self> {
+        match (through, before) {
+            (Some(target), None) => Some(Self::Through(target.to_owned())),
+            (None, Some(target)) => Some(Self::Before(target.to_owned())),
+            _ => None,
+        }
+    }
+
+    pub fn target(&self) -> &str {
+        match self {
+            Self::Through(target) | Self::Before(target) => target,
+        }
+    }
+
+    pub fn is_cleanup(&self) -> bool {
+        matches!(self, Self::Through(target) if target == "v8.cleanup")
+    }
+
+    pub fn prefix<'a>(
+        &self,
+        plan: &'a crate::domain::Plan,
+    ) -> Result<crate::domain::PlanPrefix<'a>, crate::planner::PlannerError> {
+        let target = crate::domain::StepId::new(self.target());
+        match self {
+            Self::Through(_) => plan.prefix_through(&target),
+            Self::Before(_) => plan.prefix_before(&target),
+        }
+    }
+}
+
 #[derive(Subcommand)]
 pub enum Command {
+    #[command(group(clap::ArgGroup::new("frontier").args(["through", "before"])))]
     Validate {
         #[command(flatten)]
         docker: DockerArgs,
@@ -68,10 +106,13 @@ pub enum Command {
         profile: Option<String>,
         #[arg(long)]
         pipeline: Option<String>,
-        #[arg(long, requires = "through")]
+        #[arg(long, requires = "frontier")]
         staged: bool,
         #[arg(long, requires = "staged")]
         through: Option<String>,
+        /// Stop before this step, preserving the configured order and dependencies.
+        #[arg(long, requires = "staged")]
+        before: Option<String>,
         #[arg(long, requires = "staged", conflicts_with = "ci_context")]
         context: Option<PathBuf>,
         #[arg(long, requires = "staged")]
@@ -86,6 +127,7 @@ pub enum Command {
         #[arg(long)]
         profile: Option<String>,
     },
+    #[command(group(clap::ArgGroup::new("frontier").args(["through", "before"])))]
     Run {
         #[command(flatten)]
         docker: DockerArgs,
@@ -96,11 +138,14 @@ pub enum Command {
         keep_failed_infobase: bool,
         #[arg(long, requires = "handoff_out")]
         through: Option<String>,
-        #[arg(long, requires = "through", conflicts_with = "ci_context")]
+        /// Stop before this step, preserving the configured order and dependencies.
+        #[arg(long, requires = "handoff_out")]
+        before: Option<String>,
+        #[arg(long, requires = "frontier", conflicts_with = "ci_context")]
         context: Option<PathBuf>,
-        #[arg(long, requires = "through")]
+        #[arg(long, requires = "frontier")]
         ci_context: Option<CiContextSource>,
-        #[arg(long, requires = "through")]
+        #[arg(long, requires = "frontier")]
         handoff_out: Option<PathBuf>,
     },
     Continue {

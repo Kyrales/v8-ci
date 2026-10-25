@@ -1,5 +1,6 @@
 use crate::config::{
-    InfobaseConfig, PipelineConfig, PublishMode, ResolvedConfig, StepKind, StepSpec,
+    InfobaseConfig, PipelineConfig, PipelineExecutionMode, PublishMode, ResolvedConfig, StepKind,
+    StepSpec,
 };
 use crate::domain::{
     ArtifactKind, Dependency, Plan, PlanNode, StepId, StepOrdinal, StepPayload, VaGroup,
@@ -52,10 +53,10 @@ impl Planner {
                 .then_some(position)
             })
             .collect::<Vec<_>>();
-        if let (Some(first), Some(last)) = (va_positions.first(), va_positions.last()) {
-            if last - first + 1 != va_positions.len() {
-                return Err(PlannerError::SplitVaBlock);
-            }
+        if let (Some(first), Some(last)) = (va_positions.first(), va_positions.last())
+            && last - first + 1 != va_positions.len()
+        {
+            return Err(PlannerError::SplitVaBlock);
         }
         let grouped = va_positions.len() > 1
             || pipeline.steps.iter().any(|step| {
@@ -114,6 +115,7 @@ impl Planner {
                     let id = instance_id(position, *step);
                     let dependencies = dependencies_for(
                         resolved.version,
+                        pipeline.execution_mode == PipelineExecutionMode::Graph,
                         *step,
                         &id,
                         has_prepare,
@@ -140,7 +142,10 @@ impl Planner {
             let publish_mode = payload
                 .built_in_kind()
                 .and_then(|kind| publication_mode(resolved, kind));
-            if grouped && va_positions.last().is_some_and(|last| position > *last) {
+            if pipeline.execution_mode == PipelineExecutionMode::Legacy
+                && grouped
+                && va_positions.last().is_some_and(|last| position > *last)
+            {
                 dependencies.push(Dependency::pipeline_terminal(vec![barrier_id.clone()]));
             }
             let group = if grouped {
@@ -194,7 +199,76 @@ impl Planner {
                 ));
             }
         }
-        Plan::try_new(nodes)
+        if pipeline.execution_mode == PipelineExecutionMode::Legacy {
+            return Plan::try_new(nodes);
+        }
+        let mut va_needs = None;
+        for (position, spec) in pipeline.steps.iter().enumerate() {
+            if let StepSpec::BuiltIn { step, needs, .. } = spec {
+                if *step == StepKind::Va {
+                    if let Some(previous) = va_needs {
+                        if previous != needs {
+                            return Err(PlannerError::VaNeedsMismatch);
+                        }
+                    } else {
+                        va_needs = Some(needs);
+                    }
+                }
+                let id = instance_id(position, *step);
+                let mut resolved_needs = Vec::new();
+                for reference in needs.iter().flatten() {
+                    let target = if reference.as_str() == "v8.test.va" && grouped {
+                        barrier_id.clone()
+                    } else {
+                        reference.clone()
+                    };
+                    if !StepKind::from_identity(reference.as_str())
+                        .is_some_and(|kind| built_ins.contains(&kind))
+                    {
+                        return Err(PlannerError::MissingNodeReference {
+                            consumer: id.clone(),
+                            missing: reference.clone(),
+                        });
+                    }
+                    resolved_needs.push(target);
+                }
+                if !resolved_needs.is_empty() {
+                    nodes
+                        .iter_mut()
+                        .find(|node| node.id() == &id)
+                        .expect("created built-in node")
+                        .add_dependency(Dependency::pipeline_terminal(resolved_needs));
+                }
+            }
+        }
+        let execs = nodes
+            .iter()
+            .filter(|node| matches!(node.payload(), StepPayload::Exec(_)))
+            .map(|node| (node.ordinal(), node.id().clone()))
+            .collect::<Vec<_>>();
+        for index in 0..nodes.len() {
+            if matches!(nodes[index].payload(), StepPayload::Exec(_)) {
+                let preceding = nodes[..index]
+                    .iter()
+                    .map(|node| node.id().clone())
+                    .collect();
+                nodes[index].add_dependency(Dependency::pipeline_terminal(preceding));
+            } else {
+                for (ordinal, id) in &execs {
+                    if *ordinal < nodes[index].ordinal() {
+                        nodes[index]
+                            .add_dependency(Dependency::pipeline_terminal(vec![id.clone()]));
+                    }
+                }
+            }
+        }
+        Plan::try_new_with_execution(
+            nodes,
+            crate::domain::PlanExecution {
+                mode: pipeline.execution_mode,
+                max_parallel: resolved.scheduling.max_parallel,
+            },
+        )
     }
 }
 
@@ -221,6 +295,7 @@ fn publication_mode(config: &ResolvedConfig, kind: StepKind) -> Option<PublishMo
                 .map_or(PublishMode::Disabled, |telegram| telegram.publish_mode),
         ),
         StepKind::Prepare
+        | StepKind::Syntax
         | StepKind::Yaxunit
         | StepKind::Va
         | StepKind::MakeCf
@@ -298,8 +373,10 @@ fn reject_duplicate_built_ins(config: &PipelineConfig) -> Result<(), PlannerErro
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)] // Dependency inputs are resolved together in one planner pass.
 fn dependencies_for(
     version: u8,
+    graph: bool,
     kind: StepKind,
     id: &StepId,
     has_prepare: bool,
@@ -313,7 +390,7 @@ fn dependencies_for(
             .any(|node| node.payload().built_in_kind() == Some(kind))
     };
     match kind {
-        StepKind::Yaxunit | StepKind::Va
+        StepKind::Syntax | StepKind::Yaxunit | StepKind::Va
             if !(if version == 2 {
                 preceding_has(StepKind::Prepare)
             } else {
@@ -325,7 +402,7 @@ fn dependencies_for(
                 artifact: ArtifactKind::PreparedInfobase,
             })
         }
-        StepKind::Yaxunit | StepKind::Va => Ok(vec![Dependency::artifact(
+        StepKind::Syntax | StepKind::Yaxunit | StepKind::Va => Ok(vec![Dependency::artifact(
             StepId::new(StepKind::Prepare.identity()),
             ArtifactKind::PreparedInfobase,
         )]),
@@ -333,7 +410,7 @@ fn dependencies_for(
         StepKind::ReportPublish => Ok(vec![Dependency::all_selected_tests_terminal(
             tests.to_vec(),
         )]),
-        StepKind::MakeCf if version == 2 => Ok(vec![
+        StepKind::MakeCf if version == 2 || graph => Ok(vec![
             Dependency::artifact(
                 StepId::new(StepKind::Prepare.identity()),
                 ArtifactKind::PreparedInfobase,

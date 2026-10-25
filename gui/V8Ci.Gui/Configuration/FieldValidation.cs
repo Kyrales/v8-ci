@@ -115,6 +115,8 @@ public static class FieldValidation
                     "array" or "steps" or "strings" or "env-names" => value.ValueKind == JsonValueKind.Array,
                     "port" => value.TryGetInt32Safe(out var port) && port is >= 1 and <= 65535,
                     "nonnegative-integer" => value.TryGetInt64Safe(out var integer) && integer >= 0,
+                    "positive-integer" => value.TryGetInt64Safe(out var positive) && positive > 0,
+                    "nonempty-array" => value.ValueKind == JsonValueKind.Array && value.GetArrayLength() > 0,
                     "va-database-csv" => value.ValueKind == JsonValueKind.String && value.GetString()!.Split(',').All(name => !string.IsNullOrWhiteSpace(name)),
                     "va-tag-csv" => value.ValueKind == JsonValueKind.String && ValidVaTags(value.GetString()!),
                     "test-retry" => value.TryGetInt32Safe(out var retry) && retry is >= 0 and <= 255,
@@ -161,13 +163,14 @@ public static class FieldValidation
                         var kindName = step.TryGetProperty("step", out var stepKind) && stepKind.ValueKind == JsonValueKind.String ? stepKind.GetString() : null;
                         string StepPointer(string field) => Pointer(["pipelines", pipeline.Name, index.ToString(CultureInfo.InvariantCulture), field]);
                         foreach (var property in step.EnumerateObject())
-                            if (property.Name is not ("step" or "timeout" or "retry" or "tag" or "untag" or "command" or "args" or "cwd" or "env"))
+                            if (property.Name is not ("step" or "timeout" or "retry" or "tag" or "untag" or "needs" or "command" or "args" or "cwd" or "env"))
                                 errors.Add(new(file, StepPointer(property.Name), "неизвестное поле этапа."));
                         if (kindName != "v8.test.va")
                             foreach (var field in new[] {"tag", "untag"})
                                 if (step.TryGetProperty(field, out _)) errors.Add(new(file, StepPointer(field), "поле поддерживается только для Vanessa Automation."));
                         if (kindName == "exec")
                         {
+                            if (step.TryGetProperty("needs", out _)) errors.Add(new(file, StepPointer("needs"), "поле не поддерживается для exec."));
                             if (step.TryGetProperty("retry", out _)) errors.Add(new(file, StepPointer("retry"), "поле не поддерживается для exec."));
                             if (!step.TryGetProperty("command", out var command) || command.ValueKind == JsonValueKind.Null)
                                 errors.Add(new(file, StepPointer("command"), "укажите команду."));
@@ -178,7 +181,7 @@ public static class FieldValidation
                     }
                     if (step.ValueKind == JsonValueKind.Object && step.TryGetProperty("retry", out var retry) && retry.ValueKind != JsonValueKind.Null &&
                         retry.TryGetInt32Safe(out var count) && count > 0 &&
-                        (!step.TryGetProperty("step", out var kind) || kind.ValueKind != JsonValueKind.String || kind.GetString() is not ("v8.test.yaxunit" or "v8.test.va")))
+                        (!step.TryGetProperty("step", out var kind) || kind.ValueKind != JsonValueKind.String || kind.GetString() is not ("v8.syntax" or "v8.test.yaxunit" or "v8.test.va")))
                         errors.Add(new(file, Pointer(["pipelines", pipeline.Name, index.ToString(CultureInfo.InvariantCulture), "retry"]), "повтор разрешён только для тестов."));
                     index++;
                 }

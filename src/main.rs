@@ -5,7 +5,12 @@ use v8_ci::{cli::Cli, domain::AppExitCode};
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
-    eprintln!("{}", version_banner());
+    if matches!(
+        cli.command,
+        v8_ci::cli::Command::Clean { .. } | v8_ci::cli::Command::Cleanup { .. }
+    ) {
+        eprintln!("{}", version_banner());
+    }
     let cancellation = tokio_util::sync::CancellationToken::new();
     let signal_cancellation = cancellation.clone();
     let shutdown = listen_for_shutdown(signal_cancellation);
@@ -15,6 +20,7 @@ async fn main() -> ExitCode {
     match v8_ci::run_cli_with_cancellation(cli, cancellation).await {
         Ok(code) => exit_code(code),
         Err(error) => {
+            eprintln!("{}", version_banner());
             eprintln!("v8-ci: {error}");
             exit_code(error.exit_code())
         }

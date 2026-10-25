@@ -54,20 +54,15 @@ $cargoCacheArguments = @()
 if (Test-Path -LiteralPath $cargoRegistry -PathType Container) {
     $cargoCacheArguments = @('--mount', "type=bind,source=$cargoRegistry,target=/usr/local/cargo/registry")
 }
+$muslBuilderImage = 'v8-ci-build-musl:rust-1.98'
+Write-Host 'Checking cached Linux musl build tools...'
+Invoke-Native 'docker' @('build', '--pull', '--tag', $muslBuilderImage, (Join-Path $repo 'tools/release-linux'))
 foreach ($item in @(
-    @{ Name = 'gnu'; Target = 'x86_64-unknown-linux-gnu'; Extra = @() },
-    @{ Name = 'musl'; Target = 'x86_64-unknown-linux-musl'; Extra = @(
-        'apt-get update; apt-get install -y musl-tools curl',
-        'curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y',
-        '. /usr/local/cargo/env',
-        'rustup target add x86_64-unknown-linux-musl'
-    ) }
+    @{ Name = 'gnu'; Target = 'x86_64-unknown-linux-gnu'; Image = $muslBuilderImage },
+    @{ Name = 'musl'; Target = 'x86_64-unknown-linux-musl'; Image = $muslBuilderImage }
 )) {
     Write-Host "Building Linux $($item.Name)..."
-    $commands = @('set -eu') + $item.Extra + @(
-        "cargo build --locked --release --target $($item.Target)"
-    )
-    Invoke-Native 'docker' (@('run', '--rm', '--mount', $mount) + $cargoCacheArguments + @('--workdir', '/workspace', 'rust:1.98', 'bash', '-c', ($commands -join '; ')))
+    Invoke-Native 'docker' (@('run', '--rm', '--mount', $mount) + $cargoCacheArguments + @('--workdir', '/workspace', $item.Image, 'bash', '-c', "set -eu; cargo build --locked --release --target $($item.Target)"))
     Copy-Item (Join-Path $repo "target/$($item.Target)/release/v8-ci") (Join-Path $linuxDir "$($item.Name)/v8-ci")
 }
 

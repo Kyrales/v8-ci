@@ -44,8 +44,11 @@ use crate::steps::make_cf::{
 use crate::steps::prepare::{PrepareError, PrepareOperations, PrepareRequest, PrepareStep};
 use crate::steps::publish::{PublishExecution, PublishInput, PublishStep};
 use crate::steps::test::{TestRequest, TestStep, TestStepExecutor};
+
+mod graph;
 use async_trait::async_trait;
 use camino::Utf8PathBuf;
+pub(crate) use graph::GraphPipelineExecutor;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -62,11 +65,13 @@ pub(crate) struct PipelineStepExecutor<'config, 'executor, 'context> {
     seed_operations: Arc<dyn SeedOperations + 'executor>,
     prepared: Option<PreparedInfobase>,
     materialized: Vec<PreparedInfobase>,
+    syntax_materialized: Option<PreparedInfobase>,
     attempts: BTreeMap<String, u32>,
     test_artifacts: Vec<ArtifactMetadata>,
     cf_artifact: Option<CfArtifact>,
     progress_message: Option<String>,
     operation_log: Arc<Mutex<Option<ProcessLogContext>>>,
+    graph_mode: bool,
 }
 
 impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'context> {
@@ -135,11 +140,13 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             seed_operations,
             prepared: None,
             materialized: Vec::new(),
+            syntax_materialized: None,
             attempts: BTreeMap::new(),
             test_artifacts: Vec::new(),
             cf_artifact: None,
             progress_message: None,
             operation_log,
+            graph_mode: false,
         })
     }
 
@@ -150,8 +157,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         store: &mut RunStore,
     ) -> Result<Self, CompositionError> {
         let mut value = Self::new(config, executor, run_id)?;
-        value.test_artifacts =
-            restored_test_artifacts(store.artifact_metadata_with_prefix("results/tests/"));
+        value.test_artifacts = restored_store_test_artifacts(store);
         let naming = resolve_cf_naming_context(
             store,
             &config.project,
@@ -237,6 +243,9 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             match &self.config.infobase {
                 crate::config::InfobaseConfig::File(file) => add_host_seed(&file.seed),
                 crate::config::InfobaseConfig::Server(server) => add_host_seed(&server.seed),
+            }
+            if self.config.syntax.exception_bytes().is_some() {
+                prepare_inputs.push(store.root().join("inputs/syntax-exceptions.txt"));
             }
             if let Some(crate::config::SeedLocator::Host(path)) =
                 &self.config.prepare.migration.close_epf
@@ -417,6 +426,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         }
     }
 
+    #[allow(clippy::too_many_arguments)] // Stage runtime inputs match the shared worker adapter.
     async fn test(
         &mut self,
         store: &mut RunStore,
@@ -457,7 +467,8 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             _ => 0,
         };
         let mut attempt = 1;
-        let outcome = loop {
+
+        loop {
             let started = std::time::Instant::now();
             let attempt_cancellation = cancellation.child_token();
             let outcome = crate::scheduler::observe_va_attempt(&id, attempt, u32::from(retries) + 1, &log.stage, progress.as_ref(), async {
@@ -538,10 +549,10 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                 break StepExecutionOutcome::infra("va.stage-log", "failed to log VA retry");
             }
             attempt += 1;
-        };
-        outcome
+        }
     }
 
+    #[allow(clippy::too_many_arguments)] // Preserve the serial/shared execution contract.
     async fn test_access(
         &mut self,
         store: &mut RunStoreAccess<'_>,
@@ -645,6 +656,109 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         match result.failure {
             Some(reason) => StepExecutionOutcome::InfraFailedWithReason { reason },
             None => result.outcome.into(),
+        }
+    }
+
+    async fn syntax(
+        &mut self,
+        store: &mut RunStore,
+        timeout: Duration,
+        log: ProcessLogContext,
+        cancellation: CancellationToken,
+    ) -> StepExecutionOutcome {
+        self.syntax_access(&mut RunStoreAccess::new(store), timeout, log, cancellation)
+            .await
+    }
+
+    async fn syntax_access(
+        &mut self,
+        store: &mut RunStoreAccess<'_>,
+        timeout: Duration,
+        log: ProcessLogContext,
+        cancellation: CancellationToken,
+    ) -> StepExecutionOutcome {
+        if let Err(error) = store.with(|store| store.verify_reservation()) {
+            return infra(&self.config.redactions, "syntax.reservation", error);
+        }
+        if self.syntax_materialized.is_some() {
+            if !store.with(|store| store.consumer_stage_resources_quiescent("v8.syntax")) {
+                return StepExecutionOutcome::infra(
+                    "retry.quiescence",
+                    "syntax resources are not confirmed quiescent",
+                );
+            }
+            // Release the previous attempt's server lease before reacquiring
+            // the same syntax database. Other consumers keep their leases.
+            self.syntax_materialized = None;
+            if let Err(error) = store.with(|store| store.cleanup_consumer_infobases("v8.syntax")) {
+                let _ = store.with(|store| store.mark_consumer_unsafe("v8.syntax"));
+                return infra(&self.config.redactions, "retry.quiescence", error);
+            }
+        }
+        let Some(prepared) = self.prepared.as_ref() else {
+            return StepExecutionOutcome::infra(
+                "syntax.precondition",
+                "prepared infobase is unavailable",
+            );
+        };
+        let attempt = self.attempts.entry("syntax".into()).or_default();
+        *attempt += 1;
+        let result = crate::steps::syntax::SyntaxStepExecutor::new(
+            &*self.provider,
+            self.executor,
+            self.config.redactions.clone(),
+        )
+        .with_timeout(timeout)
+        .with_log(log.clone())
+        .execute_with_store_access(
+            store,
+            crate::steps::syntax::SyntaxRequest {
+                id: "syntax",
+                attempt: *attempt,
+                prepared,
+                primary_config: self.config.project.clone(),
+                credentials: Some(credentials(self.config)),
+                dbms: assigned_dbms(self.config),
+                options: &self.config.syntax,
+            },
+            cancellation,
+        )
+        .await;
+        // Retain ownership even when publishing statistics or logs fails.
+        self.syntax_materialized = result.materialized;
+        self.test_artifacts
+            .extend(restored_test_artifacts(result.artifacts));
+        if let Some(summary) = result.summary {
+            if let Err(error) = store.with(|store| {
+                store.record_test_statistics(
+                    "v8.syntax",
+                    crate::run_store::TestStatistics {
+                        total: summary.total,
+                        passed: summary.passed,
+                        failed: summary.failed,
+                        skipped: summary.skipped,
+                        errors: summary.errors,
+                    },
+                )
+            }) {
+                return infra(&self.config.redactions, "syntax.statistics", error);
+            }
+            self.progress_message = Some(format!("Test summary: v8.syntax; {summary}"));
+            if log
+                .stage
+                .message("ТЕСТЫ", format!("Синтаксическая проверка: {summary}"))
+                .await
+                .is_err()
+            {
+                return StepExecutionOutcome::infra(
+                    "syntax.stage-log",
+                    "failed to write syntax summary",
+                );
+            }
+        }
+        match result.failure {
+            Some(reason) => StepExecutionOutcome::InfraFailedWithReason { reason },
+            None => result.outcome,
         }
     }
 
@@ -786,6 +900,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         store: &mut RunStore,
         cancellation: CancellationToken,
     ) -> StepExecutionOutcome {
+        self.test_artifacts = restored_store_test_artifacts(store);
         let Some(config) = &self.config.allure else {
             return persist_disabled_publication(
                 store,
@@ -1381,32 +1496,64 @@ fn notification_manifest_entry(path: &Path) -> Result<String, std::io::Error> {
 }
 
 fn restored_test_artifacts(artifacts: Vec<ArtifactMetadata>) -> Vec<ArtifactMetadata> {
+    let mut latest = BTreeMap::new();
+    for artifact in &artifacts {
+        if let Some((step, attempt)) = test_artifact_attempt(artifact) {
+            let current = latest.entry(step).or_insert(0);
+            *current = (*current).max(attempt);
+        }
+    }
     artifacts
         .into_iter()
         .filter(|artifact| {
-            let components = Path::new(&artifact.relative_path)
-                .components()
-                .map(|component| component.as_os_str())
-                .collect::<Vec<_>>();
-            let legacy = components.len() == 5
-                && matches!(components[2].to_string_lossy().as_ref(), "yaxunit" | "va")
-                && components[3].to_string_lossy().starts_with("attempt-");
-            let grouped = components.len() == 6
-                && components[2] == "va"
-                && components[3]
-                    .to_string_lossy()
-                    .strip_prefix("v8.test.va.")
-                    .is_some_and(|ordinal| {
-                        !ordinal.is_empty() && ordinal.bytes().all(|b| b.is_ascii_digit())
-                    })
-                && components[4].to_string_lossy().starts_with("attempt-");
-            (legacy || grouped) && components[0] == "results" && components[1] == "tests"
+            test_artifact_attempt(artifact)
+                .is_some_and(|(step, attempt)| latest.get(&step) == Some(&attempt))
+        })
+        .collect()
+}
+
+fn test_artifact_attempt(artifact: &ArtifactMetadata) -> Option<(String, u32)> {
+    let parts = artifact.relative_path.split('/').collect::<Vec<_>>();
+    if parts.first() != Some(&"results") || parts.get(1) != Some(&"tests") {
+        return None;
+    }
+    let (step, index) = match parts.as_slice() {
+        [_, _, "syntax", _, "junit.xml"] => ("v8.syntax".to_owned(), 3),
+        [_, _, "yaxunit", _, "junit.xml"] => ("v8.test.yaxunit".to_owned(), 3),
+        [_, _, "va", _, _] => ("v8.test.va".to_owned(), 3),
+        [_, _, "va", group, _, _]
+            if group
+                .strip_prefix("v8.test.va.")
+                .is_some_and(|ordinal| ordinal.parse::<u32>().is_ok_and(|n| n > 0)) =>
+        {
+            ((*group).to_owned(), 4)
+        }
+        _ => return None,
+    };
+    let attempt = parts[index].strip_prefix("attempt-")?.parse::<u32>().ok()?;
+    (attempt > 0).then_some((step, attempt))
+}
+
+fn restored_store_test_artifacts(store: &RunStore) -> Vec<ArtifactMetadata> {
+    restored_test_artifacts(store.artifact_metadata_with_prefix("results/tests/"))
+        .into_iter()
+        .filter(|artifact| {
+            test_artifact_attempt(artifact).is_some_and(|(step, attempt)| {
+                // A later failed attempt may have no artifacts; do not resurrect an earlier success.
+                store
+                    .latest_completed_attempt(&step)
+                    .is_none_or(|latest| attempt == latest)
+            })
         })
         .collect()
 }
 
 #[async_trait]
 impl StoreStepExecutor for PipelineStepExecutor<'_, '_, '_> {
+    fn prepared_for_workers(&self) -> Option<PreparedInfobase> {
+        self.prepared.clone()
+    }
+
     async fn execute(
         &mut self,
         store: &mut RunStore,
@@ -1415,19 +1562,34 @@ impl StoreStepExecutor for PipelineStepExecutor<'_, '_, '_> {
         cancellation: CancellationToken,
     ) -> StepExecutionOutcome {
         self.progress_message = None;
+        if self.graph_mode {
+            self.test_artifacts = restored_store_test_artifacts(store);
+        }
         if cancellation.is_cancelled() {
             return StepExecutionOutcome::Cancelled;
         }
         let states = store.state_snapshot();
-        let diagnostic_va_collection = matches!(
-            node.payload(),
-            StepPayload::VaBarrier
-                | StepPayload::BuiltIn {
-                    kind: StepKind::ReportPublish,
-                    ..
-                }
-        ) && safe_va_collection(store, &states);
-        if !diagnostic_va_collection
+        let diagnostic_va_collection = match node.payload() {
+            StepPayload::VaBarrier => safe_va_collection(store, &states),
+            StepPayload::BuiltIn {
+                kind: StepKind::ReportPublish,
+                ..
+            } => {
+                store.consumer_resources_quiescent()
+                    && states.iter().all(|(id, state)| match state {
+                        crate::domain::StepState::Cancelled { .. } => false,
+                        crate::domain::StepState::InfraFailed => {
+                            id.as_str() == "v8.syntax"
+                                || id.as_str() == "v8.test.va.barrier"
+                                || is_va_group_id(id.as_str())
+                        }
+                        _ => true,
+                    })
+            }
+            _ => false,
+        };
+        if !self.graph_mode
+            && !diagnostic_va_collection
             && !crate::domain::continuation_allows(node.id().as_str(), states.into_values())
         {
             return StepExecutionOutcome::Skipped {
@@ -1477,6 +1639,15 @@ impl StoreStepExecutor for PipelineStepExecutor<'_, '_, '_> {
                 map_command(result, &self.config.redactions, "exec.failed")
             }
             StepPayload::BuiltIn { kind, timeout, .. } => match kind {
+                StepKind::Syntax => {
+                    self.syntax(
+                        store,
+                        timeout.unwrap_or(Duration::from_secs(1200)),
+                        process_log.clone(),
+                        cancellation,
+                    )
+                    .await
+                }
                 StepKind::Prepare => {
                     self.prepare(
                         store,
@@ -2232,7 +2403,18 @@ pub(crate) async fn validate_runtime(
         config,
         &CompositionProbe {
             executor,
-            cwd: project_root(config),
+            server_operations: match &config.infobase {
+                InfobaseConfig::Server(server) => Some(RuntimeServerOperations::new(
+                    executor,
+                    project_root(config),
+                    crate::config::RedactionSet::default(),
+                    RuntimeServerConnection::from(server),
+                    server.cluster_auth.clone(),
+                    None,
+                    Arc::new(Mutex::new(None)),
+                )),
+                InfobaseConfig::File(_) => None,
+            },
         },
         cancellation,
     )
@@ -2241,7 +2423,7 @@ pub(crate) async fn validate_runtime(
 
 struct CompositionProbe<'executor, 'context> {
     executor: &'executor ExecutorContext<'context>,
-    cwd: PathBuf,
+    server_operations: Option<RuntimeServerOperations<'executor, 'context>>,
 }
 
 #[async_trait]
@@ -2256,19 +2438,16 @@ impl RuntimeProbe for CompositionProbe<'_, '_> {
 
     async fn server_ref_exists(
         &self,
-        config: &ServerInfobaseConfig,
+        _config: &ServerInfobaseConfig,
         reference: &str,
         cancellation: CancellationToken,
     ) -> Result<bool, ConfigError> {
-        let operations = RuntimeServerOperations::new(
-            self.executor,
-            self.cwd.clone(),
-            crate::config::RedactionSet::default(),
-            RuntimeServerConnection::from(config),
-            config.cluster_auth.clone(),
-            None,
-            Arc::new(Mutex::new(None)),
-        );
+        let operations =
+            self.server_operations
+                .as_ref()
+                .ok_or_else(|| ConfigError::RuntimeProbe {
+                    message: "server runtime probe requires a server configuration".into(),
+                })?;
         operations
             .probe_ref(reference, cancellation)
             .await
@@ -2946,6 +3125,109 @@ mod tests {
     };
     use sha2::{Digest, Sha256};
 
+    #[tokio::test]
+    async fn validation_reuses_server_catalog_for_all_assignments() {
+        use crate::executor::ExecutorLayout;
+        use crate::process::{ProcessPort, ProcessRequest};
+        struct CatalogPort(Mutex<Vec<String>>);
+        #[async_trait]
+        impl ProcessPort for CatalogPort {
+            async fn run(
+                &self,
+                request: ProcessRequest,
+                _: CancellationToken,
+            ) -> Result<crate::process::ProcessOutput, ProcessError> {
+                let args = request
+                    .args
+                    .iter()
+                    .map(|a| a.to_string_lossy())
+                    .collect::<Vec<_>>();
+                let text = if args.iter().any(|a| a == "version") {
+                    include_str!("../tests/fixtures/runner/version-ok.json").to_owned()
+                } else if args.iter().any(|a| a == "cluster") {
+                    self.0.lock().unwrap().push("clusters".into());
+                    "cluster : 11111111-1111-4111-8111-111111111111\nhost : host\nport : 1541\n"
+                        .into()
+                } else if args.iter().any(|a| a == "infobase") {
+                    self.0.lock().unwrap().push("infobases".into());
+                    ["prepare", "yaxunit", "va1", "va2"]
+                        .iter()
+                        .enumerate()
+                        .map(|(i, name)| {
+                            format!("infobase : 22222222-2222-4222-8222-{i:012}\nname : {name}\n\n")
+                        })
+                        .collect()
+                } else if args.iter().any(|a| a == "image") {
+                    "sha256:test-catalog-image".into()
+                } else if args.iter().any(|a| a == "ps") {
+                    String::new()
+                } else {
+                    panic!("Unexpected probe: {args:?}")
+                };
+                Ok(crate::process::ProcessOutput {
+                    status: ProcessStatus::Exited(0),
+                    stdout: crate::process::CapturedOutput {
+                        text,
+                        truncated: false,
+                    },
+                    stderr: Default::default(),
+                    duration: Duration::from_millis(1),
+                })
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let seed = temp.path().join("seed.dt");
+        std::fs::write(&seed, b"seed").unwrap();
+        let mut config = crate::config::resolve_config(serde_yaml::from_str(&
+            "version: 1\ninfobase:\n  type: server\n  seed: seed.dt\n  server: host\n  user: test\n  password: test\n  dbms: {kind: postgresql, server: pg, user: test, password: test}\n  databases: {prepare: prepare, yaxunit: yaxunit, va: 'va1,va2'}\n  locks: {mode: local, root: locks, timeout: 30s}\npipelines:\n  ci: [v8.prepare, v8.test.yaxunit, v8.test.va, v8.test.va]\n".replace("seed.dt", &format!("'{}'", seed.display()))
+        ).unwrap(), crate::config::Selection::default(), &crate::config::HostPolicy::deny_all()).unwrap();
+        config.project = temp.path().join("v8project.yaml");
+        let port = CatalogPort(Mutex::new(vec![]));
+        config.executor = ExecutorConfig::Docker(crate::config::DockerExecutorConfig {
+            image: "catalog-test".into(),
+            env: BTreeMap::new(),
+            extra_hosts: BTreeMap::new(),
+            mounts: vec![],
+        });
+        config.policy.mount_roots.push(temp.path().into());
+        let ExecutorConfig::Docker(docker) = &config.executor else {
+            panic!("docker")
+        };
+        let context = ExecutorContext::Docker(
+            crate::executor::DockerExecutor::prepare(
+                docker.clone(),
+                config.policy.clone(),
+                ExecutorLayout {
+                    project_root: temp.path().into(),
+                    run_root: temp.path().into(),
+                    docker_executable: temp.path().join("docker.exe"),
+                    runner_executable: temp.path().join("runner.exe"),
+                    run_id: "validate".into(),
+                },
+                &port,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap(),
+        );
+        validate_runtime(&config, &context, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(*port.0.lock().unwrap(), ["clusters", "infobases"]);
+        if let InfobaseConfig::Server(server) = &mut config.infobase {
+            server.databases.va = "va1,missing".into();
+        }
+        assert!(
+            validate_runtime(&config, &context, CancellationToken::new())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            *port.0.lock().unwrap(),
+            ["clusters", "infobases", "clusters", "infobases"]
+        );
+    }
+
     #[test]
     fn prepare_workspace_and_snapshot_cancellation_keep_cancelled_outcome() {
         for code in ["prepare.workspace", "prepare.snapshot-config"] {
@@ -2978,6 +3260,58 @@ mod tests {
             .unwrap();
 
         assert_eq!(server_cf_staging_path(&store), persisted);
+    }
+
+    #[test]
+    fn report_does_not_resurrect_old_success_when_latest_attempt_has_no_artifact() {
+        use std::fs;
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+        let source = store.root().join("staging/junit.xml");
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::write(&source, "<testsuite/>").unwrap();
+        store
+            .publish_artifact(
+                &source,
+                &ArtifactDestination::new("results/tests/syntax/attempt-1/junit.xml").unwrap(),
+            )
+            .unwrap();
+        store
+            .record_attempt(&StepId::new("v8.syntax"), 1, "succeeded", 1)
+            .unwrap();
+        assert_eq!(restored_store_test_artifacts(&store).len(), 1);
+        store
+            .record_attempt(&StepId::new("v8.syntax"), 2, "infra-failed", 1)
+            .unwrap();
+        assert!(restored_store_test_artifacts(&store).is_empty());
+    }
+
+    #[test]
+    fn allure_excludes_old_attempts_and_diagnostic_files() {
+        let paths = [
+            "results/tests/syntax/attempt-1/junit.xml",
+            "results/tests/syntax/attempt-2/junit.xml",
+            "results/tests/yaxunit/attempt-1/junit.xml",
+            "results/tests/va/v8.test.va.1/attempt-1/old-result.json",
+            "results/tests/va/v8.test.va.1/attempt-3/new-result.json",
+            "results/tests/va/v8.test.va.1/attempt-3/attachment.txt",
+            "results/tests/va/v8.test.va.2/attempt-1/result.json",
+            "results/tests/syntax/attempt-invalid/junit.xml",
+            "results/diagnostics/syntax/attempt-2/summary.json",
+        ];
+        let artifacts = paths
+            .iter()
+            .map(|path| ArtifactMetadata {
+                relative_path: (*path).into(),
+                size: 1,
+                sha256: "a".repeat(64),
+            })
+            .collect();
+        let selected = restored_test_artifacts(artifacts)
+            .into_iter()
+            .map(|a| a.relative_path)
+            .collect::<Vec<_>>();
+        assert_eq!(selected, [paths[1], paths[2], paths[4], paths[5], paths[6]]);
     }
 
     #[test]
@@ -3641,7 +3975,7 @@ mod va_block_tests {
         fs::write(&primary, "basePath: .\nworkPath: build\ninfobase: {connection: old}\ntests:\n  va:\n    params_path: VAParams.json\n").unwrap();
         fs::write(project.join("VAParams.json"), "{}").unwrap();
         let seed = project.join("seed.1CD");
-        fs::write(&seed, b"seed").unwrap();
+        std::fs::write(&seed, b"seed").unwrap();
         let yaml = format!(
             "version: 1\ninfobase: {{ type: file, seed: '{}' }}\npipelines:\n  ci:\n    - v8.prepare\n    - {{ step: v8.test.va, tag: first }}\n    - {{ step: v8.test.va, tag: second }}\n    - report.publish\n",
             seed.display()
@@ -3661,19 +3995,17 @@ mod va_block_tests {
                 mounts: vec![],
             });
         }
-        if matches!(mode, 2 | 5 | 8) {
-            if let crate::config::StepSpec::BuiltIn { timeout, .. } =
+        if matches!(mode, 2 | 5 | 8)
+            && let crate::config::StepSpec::BuiltIn { timeout, .. } =
                 &mut config.pipelines.get_mut("ci").unwrap().steps[1]
-            {
-                *timeout = Some(Duration::from_millis(150));
-            }
+        {
+            *timeout = Some(Duration::from_millis(150));
         }
-        if matches!(mode, 4 | 5 | 6 | 8) {
-            if let crate::config::StepSpec::BuiltIn { retry, .. } =
+        if matches!(mode, 4 | 5 | 6 | 8)
+            && let crate::config::StepSpec::BuiltIn { retry, .. } =
                 &mut config.pipelines.get_mut("ci").unwrap().steps[1]
-            {
-                *retry = 1;
-            }
+        {
+            *retry = 1;
         }
         let plan = crate::planner::Planner::build(&config, "ci").unwrap();
         let mut store = RunStore::create(temp.path(), config.redactions.clone()).unwrap();
@@ -4017,15 +4349,16 @@ mod va_block_tests {
             );
         }
         report_writer.finish("finished").await.unwrap();
-        let invocations = port.invocations.lock().unwrap();
-        assert_eq!(invocations.len(), if matches!(mode, 4 | 5) { 3 } else { 2 });
-        if mode == 7 {
-            assert!(invocations[0].0.contains("v8.test.va.1"));
-            assert!(invocations[1].0.contains("v8.test.va.2"));
+        {
+            let invocations = port.invocations.lock().unwrap();
+            assert_eq!(invocations.len(), if matches!(mode, 4 | 5) { 3 } else { 2 });
+            if mode == 7 {
+                assert!(invocations[0].0.contains("v8.test.va.1"));
+                assert!(invocations[1].0.contains("v8.test.va.2"));
+            }
+            assert_ne!(invocations[0].0, invocations[1].0);
+            assert_ne!(invocations[0].1, invocations[1].1);
         }
-        assert_ne!(invocations[0].0, invocations[1].0);
-        assert_ne!(invocations[0].1, invocations[1].1);
-        drop(invocations);
         for writer in writers {
             writer.finish("succeeded").await.unwrap();
         }

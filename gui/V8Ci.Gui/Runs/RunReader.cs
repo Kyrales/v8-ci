@@ -7,16 +7,26 @@ namespace V8Ci.Gui.Runs;
 
 public sealed record StageAttempt(int Number, string Outcome, long? DurationMs);
 public sealed record TestCounters(long Total, long Passed, long Failed, long Skipped, long Errors);
-public sealed record ObservedStageLog(string StepId, string RelativePath, string Lifecycle);
+public sealed record ObservedStageLog(string StepId, string RelativePath, string Lifecycle)
+{
+    public DateTimeOffset? StartedAt { get; init; }
+    public DateTimeOffset? FinishedAt { get; init; }
+}
 public sealed record ObservedArtifact(string Name, string RelativePath, long Size, string Sha256);
 public sealed record VaGroupExecution(int Attempt, string Database, string? Container, bool EmptySelection);
+public sealed record SyntaxDiagnostics(long Original, long Excluded, long Remaining);
 public sealed record ObservedStage(string Id, string State, IReadOnlyList<StageAttempt> Attempts, TestCounters? Counters)
-{ public IReadOnlyList<VaGroupExecution> Executions { get; init; } = []; }
+{
+    public IReadOnlyList<VaGroupExecution> Executions { get; init; } = [];
+    public SyntaxDiagnostics? Syntax { get; init; }
+}
 public sealed record ObservedIssue(string? Step, string Code, string Message, bool Warning);
 public sealed record ObservedCleanup(int Removed, int Remaining, bool Retained);
 public sealed record RunObservation(string RunId, string Root, string State, bool IsStale,
     IReadOnlyList<ObservedStage> Stages, IReadOnlyList<PlannedStage> Plan)
 {
+    public string ExecutionMode { get; init; } = "legacy";
+    public ulong MaxParallel { get; init; } = 1;
     public bool VaGroupsParallel { get; init; }
     public int? InvocationExit { get; init; }
     public DateTimeOffset UpdatedAt { get; init; } = DateTimeOffset.UtcNow;
@@ -111,6 +121,15 @@ public sealed class RunReader
                 var planText = preflightFailure || preparing ? "{\"nodes\":[]}" : await ReadBoundedAsync(root, "plan.json", ct).ConfigureAwait(false);
                 if (runText != await ReadBoundedAsync(root, "run.json", ct).ConfigureAwait(false)) throw new IOException("Состояние изменилось во время чтения.");
                 var plan = CliPlan.Parse(planText);
+                using var parsedPlan = JsonDocument.Parse(planText);
+                var executionMode = "legacy";
+                ulong maxParallel = 1;
+                if (parsedPlan.RootElement.TryGetProperty("execution", out var planExecution))
+                {
+                    executionMode = planExecution.GetProperty("mode").GetString() ?? "";
+                    maxParallel = planExecution.GetProperty("max_parallel").GetUInt64();
+                    if (executionMode is not ("legacy" or "graph") || maxParallel == 0) throw new JsonException();
+                }
                 if (stages.Any(stage => !plan.Any(node => node.Id == stage.Id))) throw new JsonException();
                 var logs = new List<ObservedStageLog>();
                 if (run.TryGetProperty("stage_logs", out var logMetadata))
@@ -122,7 +141,12 @@ public sealed class RunReader
                         var lifecycle = entry.Value.GetProperty("lifecycle").GetString();
                         if (logs.Count >= 4096 || id != entry.Name || !plan.Any(stage => stage.Id == id && stage.Order == position + 1) ||
                             !SafeRelative(path) || lifecycle is not ("opening" or "active" or "completed") || logs.Any(log => log.StepId == id || log.RelativePath.Equals(path, StringComparison.OrdinalIgnoreCase))) throw new JsonException();
-                        logs.Add(new(id!, path!, lifecycle));
+                        DateTimeOffset? Clock(string key) => entry.Value.TryGetProperty(key, out var stamp)
+                            ? DateTimeOffset.FromUnixTimeMilliseconds(stamp.GetInt64()) : null;
+                        var startedAt = Clock("started_unix_ms");
+                        var finishedAt = Clock("finished_unix_ms");
+                        if (finishedAt < startedAt) throw new JsonException();
+                        logs.Add(new(id!, path!, lifecycle) { StartedAt = startedAt, FinishedAt = finishedAt });
                     }
                 var artifacts = new List<ObservedArtifact>();
                 if (run.TryGetProperty("artifacts", out var artifactMetadata))
@@ -135,6 +159,27 @@ public sealed class RunReader
                             hash.Length != 0 && (hash.Length != 64 || !hash.All(char.IsAsciiHexDigit)) || artifacts.Any(artifact => artifact.Name == entry.Name)) throw new JsonException();
                         artifacts.Add(new(entry.Name, path!, size, hash));
                     }
+                var syntaxIndex = stages.FindIndex(stage => stage.Id == "v8.syntax");
+                if (syntaxIndex >= 0 && stages[syntaxIndex].Attempts.LastOrDefault() is { } syntaxAttempt)
+                {
+                    var relative = $"results/diagnostics/syntax/attempt-{syntaxAttempt.Number}/summary.json";
+                    var artifact = artifacts.SingleOrDefault(item => item.RelativePath == relative);
+                    if (artifact is not null)
+                    {
+                        var text = await ReadBoundedAsync(root, relative, ct).ConfigureAwait(false);
+                        var bytes = System.Text.Encoding.UTF8.GetBytes(text);
+                        if (artifact.Size != bytes.LongLength || !Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)).Equals(artifact.Sha256, StringComparison.OrdinalIgnoreCase)) throw new JsonException();
+                        using var summary = JsonDocument.Parse(text);
+                        StrictJson.RequireUniqueKeys(summary.RootElement);
+                        if (summary.RootElement.GetProperty("completed").GetBoolean())
+                        {
+                            long Count(string name) { var value = summary.RootElement.GetProperty(name).GetInt64(); if (value is < 0 or > uint.MaxValue) throw new JsonException(); return value; }
+                            var diagnostics = new SyntaxDiagnostics(Count("original"), Count("excluded"), Count("remaining"));
+                            if (diagnostics.Excluded + diagnostics.Remaining != diagnostics.Original) throw new JsonException();
+                            stages[syntaxIndex] = stages[syntaxIndex] with { Syntax = diagnostics };
+                        }
+                    }
+                }
                 var terminal = run.TryGetProperty("terminal_exit", out var exit) && exit.ValueKind != JsonValueKind.Null ? exit.GetString() : null;
                 if (terminal is not (null or "success" or "test" or "config" or "infra" or "cancelled")) throw new JsonException();
                 var issues = new List<ObservedIssue>();
@@ -161,9 +206,11 @@ public sealed class RunReader
                 long? runDuration = run.TryGetProperty("duration_ms", out var elapsed) && elapsed.TryGetInt64(out var value) && value >= 0 ? value : null;
                 var profile = run.TryGetProperty("profile", out var selected) && selected.ValueKind == JsonValueKind.String ? selected.GetString() : null;
                 if (profile?.Length > 256 || profile?.Any(char.IsControl) == true) profile = null;
+                var vaGroups = plan.Where(stage => stage.VaGroupIndex is not null).ToArray();
+                var parallelGroups = vaGroups.Length > 1 && vaGroups.All(stage => !stage.PredecessorIds.Any(id => vaGroups.Any(other => other.Id == id)));
                 var observation = new RunObservation(Path.GetFileName(root), root, phase, false, stages.AsReadOnly(), plan)
-                    { VaGroupsParallel = run.TryGetProperty("runner_identity", out var runner) && runner.ValueKind == JsonValueKind.Object && runner.TryGetProperty("image_id", out var image) && image.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(image.GetString()), StageLogs = logs.AsReadOnly(), Artifacts = artifacts.AsReadOnly(), TerminalExit = terminal, Generation = generation, Issues = issues.AsReadOnly(), Cleanup = cleanup,
-                        StartedAt = started, DurationMs = runDuration, Profile = profile };
+                    { VaGroupsParallel = executionMode == "graph" || parallelGroups, StageLogs = logs.AsReadOnly(), Artifacts = artifacts.AsReadOnly(), TerminalExit = terminal, Generation = generation, Issues = issues.AsReadOnly(), Cleanup = cleanup,
+                        StartedAt = started, DurationMs = runDuration, Profile = profile, ExecutionMode = executionMode, MaxParallel = maxParallel };
                 if (lastGood.Count >= 64 && !lastGood.ContainsKey(root)) lastGood.Remove(lastGood.Keys.First());
                 lastGood[root] = observation;
                 return observation;
@@ -183,7 +230,7 @@ public sealed class RunReader
 
     private static async Task<string> ReadBoundedAsync(string root, string name, CancellationToken ct)
     {
-        var path = Path.Combine(root, name);
+        var path = Path.GetFullPath(Path.Combine(root, name));
         if (!ProjectCatalog.FinalPath(path).Equals(path, StringComparison.OrdinalIgnoreCase)) throw new IOException("Путь журнала изменился.");
         await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 4096, FileOptions.Asynchronous);
         const int limit = 4 * 1024 * 1024;

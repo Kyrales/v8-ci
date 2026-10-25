@@ -92,8 +92,8 @@ public partial class RunView : UserControl
                 StageLogList.ScrollIntoView(StageLogList.Items[^1]);
         }, DispatcherPriority.Background);
     }
-    private void StageSelected(object sender, SelectionChangedEventArgs args)
-    { if (args.AddedItems.OfType<StageNode>().FirstOrDefault() is { } stage && Model is { } model) model.RunLog.SelectedStageId = stage.SourceId; }
+    private void StageSelected(object? sender, PipelineStageSelectedEventArgs args)
+    { if (Model is { } model) model.RunLog.SelectedStageId = args.StageId; }
     private void LogWheel(object sender, MouseWheelEventArgs args) { if (args.Delta > 0) Model?.RunLog.UserScrolledUp(); }
     private void LogKey(object sender, KeyEventArgs args) { if (args.Key is Key.Up or Key.PageUp or Key.Home) Model?.RunLog.UserScrolledUp(); }
     private void LogScrolled(object sender, ScrollChangedEventArgs args)

@@ -4,6 +4,8 @@ public static class FieldLabels
 {
     public static string Get(string key) => key switch
     {
+        "syntax" => "Синтаксическая проверка", "exception_file" => "Файл исключений", "modes" => "Режимы проверки",
+        "scheduling" => "Выполнение этапов", "max_parallel" => "Одновременных проверок", "needs" => "После завершения этапов",
         "version" => "Версия", "Version" => "Версия Vanessa", "Lang" => "Язык", "DebugLog" => "Отладочный журнал",
         "project" => "Файл проекта runner", "tools" => "Инструменты", "workPath" => "Рабочий каталог",
         "executor" => "Среда выполнения", "infobase" => "Информационная база", "infobases" => "Именованные базы", "profiles" => "Профили",

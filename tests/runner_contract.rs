@@ -23,6 +23,125 @@ use v8_ci::runner::{
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/runner");
 
 #[test]
+fn syntax_contract_clean() {
+    let bytes = load("syntax-clean.json");
+    assert_eq!(
+        classify(
+            RunnerCommand::Syntax,
+            ProcessStatus::Exited(0),
+            &bytes,
+            &identity("0.11.2")
+        )
+        .unwrap(),
+        CommandOutcome::Succeeded
+    );
+    let report = v8_ci::runner::parse_syntax_report(&bytes).unwrap();
+    assert!(report.completed);
+    assert!(report.issues.is_empty());
+}
+
+#[test]
+fn syntax_contract_issues() {
+    let bytes = load("syntax-issues.json");
+    assert_eq!(
+        classify(
+            RunnerCommand::Syntax,
+            ProcessStatus::Exited(3),
+            &bytes,
+            &identity("0.11.2")
+        )
+        .unwrap(),
+        CommandOutcome::TestFailed
+    );
+    let report = v8_ci::runner::parse_syntax_report(&bytes).unwrap();
+    assert!(report.completed);
+    assert_eq!(report.issues[0].object, "МодульУправляемогоПриложения");
+    assert!(report.issues[0].full_text.contains("UnknownProcedure"));
+}
+
+#[test]
+fn syntax_contract_rejects_unknown_or_contradictory_result() {
+    let clean: serde_json::Value = serde_json::from_slice(&load("syntax-clean.json")).unwrap();
+    let mut cases = Vec::new();
+    for (key, value) in [
+        ("status", serde_json::json!("planned")),
+        ("status", serde_json::json!("unknown")),
+        ("provider_dispatched", serde_json::json!(false)),
+        ("check_name", serde_json::json!("edt")),
+        ("log_read_warning", serde_json::json!("truncated log")),
+        (
+            "summary",
+            serde_json::json!({"errors":1,"warnings":0,"info":0}),
+        ),
+    ] {
+        let mut value_case = clean.clone();
+        value_case["data"][key] = value;
+        cases.push(value_case);
+    }
+    let mut missing = clean.clone();
+    missing["data"].as_object_mut().unwrap().remove("status");
+    cases.push(missing);
+    for case in cases {
+        assert!(
+            !matches!(
+                classify(
+                    RunnerCommand::Syntax,
+                    ProcessStatus::Exited(0),
+                    &serde_json::to_vec(&case).unwrap(),
+                    &identity("0.11.2")
+                ),
+                Ok(CommandOutcome::Succeeded | CommandOutcome::TestFailed)
+            ),
+            "accepted {case}"
+        );
+    }
+    assert!(
+        classify(
+            RunnerCommand::Syntax,
+            ProcessStatus::Exited(3),
+            &serde_json::to_vec(&clean).unwrap(),
+            &identity("0.11.2")
+        )
+        .is_err()
+    );
+    let mut old = clean;
+    old["data"]
+        .as_object_mut()
+        .unwrap()
+        .remove("provider_dispatched");
+    assert_eq!(
+        classify(
+            RunnerCommand::Syntax,
+            ProcessStatus::Exited(0),
+            &serde_json::to_vec(&old).unwrap(),
+            &identity("0.11.2")
+        )
+        .unwrap(),
+        CommandOutcome::Succeeded
+    );
+}
+
+#[test]
+fn syntax_contract_tool_failure_is_never_a_diagnostic() {
+    let bytes = load("syntax-tool-failed.json");
+    assert_eq!(
+        classify(
+            RunnerCommand::Syntax,
+            ProcessStatus::Exited(3),
+            &bytes,
+            &identity("0.11.2")
+        )
+        .unwrap(),
+        CommandOutcome::InfraFailed
+    );
+    assert!(
+        !v8_ci::runner::parse_syntax_report(&bytes)
+            .unwrap()
+            .completed
+    );
+}
+
+#[test]
 fn successful_0112_test_allows_omitted_empty_execution_diagnostics() {
     let bytes = br#"{"ok":true,"command":"test","duration_ms":20,"data":{"ok":true,"target":"all","mode":"compact","error_kind":null,"diagnostics":[],"retained_paths":null,"report":{"summary":{"total":17,"passed":17,"failed":0,"skipped":0,"errors":0}},"execution":{"status":"succeeded","metrics":{"total":17,"passed":17,"failed":0,"skipped":0,"errors":0},"payload":{"summary":{"total":17,"passed":17,"failed":0,"skipped":0,"errors":0},"suites":[],"extracted_errors":[]}}},"warnings":[],"steps":[]}"#;
     assert_eq!(
@@ -378,6 +497,107 @@ fn effective_config_creates_step_root_before_executor_mapping() {
 
     assert!(step_root.is_dir());
     assert!(guard.path().is_file());
+}
+
+#[test]
+fn syntax_effective_config_forces_designer_only_for_attempt() {
+    let temp = tempdir().unwrap();
+    let primary = temp.path().join("v8project.yaml");
+    let overlay = temp.path().join("v8project.local.yaml");
+    let original = b"format: EDT\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: absent-edt-project\nproviders: { syntax: edt }\ntests: { va: { params_path: absent-params.json } }\ntools:\n  edt_cli: { path: absent-edt }\n  platform: { version: 8.5.1.1522 }\n";
+    let local = b"providers: { syntax: edt }\ntools: { va: { epf_path: absent-va.epf } }\n";
+    fs::write(&primary, original).unwrap();
+    fs::write(&overlay, local).unwrap();
+    let step_root = temp.path().join("steps/syntax/attempt-1");
+    let database = step_root.join("infobase/1Cv8.1CD");
+    let guard =
+        EffectiveConfigBuilder::for_step(&primary, &step_root, AssignedInfobase::File { database })
+            .for_syntax()
+            .without_credentials()
+            .build_with_mapper(|path| Utf8PathBuf::from_path_buf(path.to_owned()).ok())
+            .unwrap();
+    let yaml: serde_yaml::Value = serde_yaml::from_slice(&fs::read(guard.path()).unwrap()).unwrap();
+    let local_yaml: serde_yaml::Value = serde_yaml::from_slice(
+        &fs::read(guard.path().with_file_name("v8project.local.yaml")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(yaml["format"], "DESIGNER");
+    let provider = local_yaml["providers"]["syntax"]
+        .as_str()
+        .or_else(|| yaml["providers"]["syntax"].as_str());
+    assert_eq!(
+        provider, None,
+        "runner rejects an override for this single-provider operation"
+    );
+    assert!(yaml.get("tests").is_none());
+    assert!(local_yaml.get("tests").is_none());
+    assert!(yaml["tools"].get("edt_cli").is_none());
+    assert!(local_yaml["tools"].get("va").is_none());
+    assert!(
+        local_yaml["infobases"]["origin"]["connection"]
+            .as_str()
+            .unwrap()
+            .contains("infobase")
+    );
+    assert_eq!(fs::read(primary).unwrap(), original);
+    assert_eq!(fs::read(overlay).unwrap(), local);
+}
+
+#[test]
+fn syntax_effective_config_real_runner_checks_prepared_copy_without_edt_sources() {
+    let (Some(runner), Some(database), Some(platform)) = (
+        std::env::var_os("V8_RUNNER_REAL"),
+        std::env::var_os("V8_CI_SYNTAX_PROBE_DATABASE"),
+        std::env::var_os("V8_CI_SYNTAX_PROBE_PLATFORM"),
+    ) else {
+        return;
+    };
+    let temp = tempdir().unwrap();
+    let primary = temp.path().join("v8project.yaml");
+    fs::write(
+        &primary,
+        serde_yaml::to_string(&serde_json::json!({
+            "format": "EDT",
+            "source-set": [{"name": "main", "type": "CONFIGURATION", "path": "missing-edt"}],
+            "tools": {"platform": {"path": platform.to_string_lossy()}},
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let attempt = temp.path().join("attempt-1");
+    let copied = attempt.join("infobase/1Cv8.1CD");
+    fs::create_dir_all(copied.parent().unwrap()).unwrap();
+    fs::copy(database, &copied).unwrap();
+    let guard = EffectiveConfigBuilder::for_step(
+        &primary,
+        &attempt,
+        AssignedInfobase::File { database: copied },
+    )
+    .for_syntax()
+    .without_credentials()
+    .build_with_mapper(|path| Utf8PathBuf::from_path_buf(path.to_owned()).ok())
+    .unwrap();
+    let output = std::process::Command::new(runner)
+        .args([
+            "--config",
+            guard.path().to_str().unwrap(),
+            "--json-message",
+            "syntax",
+            "--thin-client",
+        ])
+        .output()
+        .unwrap();
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["command"], "check", "{response}");
+    assert!(
+        matches!(
+            response["data"]["status"].as_str(),
+            Some("clean" | "issues_found")
+        ),
+        "{response}"
+    );
+    assert_eq!(response["data"]["check_name"], "designer-config");
+    assert!(!temp.path().join("missing-edt").exists());
 }
 
 #[test]
@@ -900,6 +1120,64 @@ fn empty_file_assignment_can_remove_inherited_credentials() {
 
     assert!(yaml["infobases"]["origin"]["user"].is_null());
     assert!(yaml["infobases"]["origin"]["password"].is_null());
+}
+
+#[tokio::test]
+async fn syntax_client_uses_existing_alias_and_retains_structured_diagnostics() {
+    let temp = tempdir().unwrap();
+    let project = temp.path().join("project");
+    fs::create_dir_all(&project).unwrap();
+    fs::write(project.join("v8project.yaml"), "basePath: .\n").unwrap();
+    let runner = temp.path().join("v8-runner.exe");
+    fs::write(&runner, []).unwrap();
+    let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+    let port = RecordingPort::new([
+        Ok(process_output(
+            0,
+            String::from_utf8(load("version-ok.json")).unwrap(),
+            "",
+        )),
+        Ok(process_output(
+            3,
+            String::from_utf8(load("syntax-issues.json")).unwrap(),
+            "",
+        )),
+    ]);
+    let context = local_context(&port, &project, store.root(), &runner).await;
+    let config = effective(&project, store.root().join("steps/syntax/attempt-1"));
+    let result = RunnerClient::new(&context, &mut store, RedactionSet::default())
+        .syntax(
+            "syntax/attempt-1",
+            config,
+            &["thin-client".into(), "server".into()],
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.outcome, CommandOutcome::TestFailed);
+    assert!(result.resources_quiescent);
+    assert!(result.report.unwrap().completed);
+    let argv = port.requests()[1]
+        .args
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        &argv[2..],
+        [
+            "--json-message",
+            "--no-color",
+            "syntax",
+            "--thin-client",
+            "--server"
+        ]
+    );
+    assert!(
+        store
+            .root()
+            .join("steps/syntax/attempt-1/v8-runner.json")
+            .is_file()
+    );
 }
 
 #[tokio::test]

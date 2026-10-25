@@ -96,6 +96,61 @@ fn setup() -> (tempfile::TempDir, ContinuationPolicy, PathBuf, RunIdentity) {
 }
 
 #[test]
+fn syntax_handoff_transfers_only_frozen_input_and_results_with_hash_checks() {
+    let (temp, policy, source, identity) = setup();
+    fs::create_dir_all(source.join("inputs")).unwrap();
+    fs::create_dir_all(source.join("results/tests/syntax/attempt-1")).unwrap();
+    fs::write(source.join("inputs/syntax-exceptions.txt"), "known\n").unwrap();
+    fs::write(source.join("inputs/other.txt"), "private").unwrap();
+    fs::write(
+        source.join("results/tests/syntax/attempt-1/junit.xml"),
+        "<testsuite/>",
+    )
+    .unwrap();
+    let output = temp.path().join("exports/syntax-handoff");
+    let paths = [
+        PathBuf::from("inputs/syntax-exceptions.txt"),
+        PathBuf::from("results/tests/syntax/attempt-1/junit.xml"),
+    ];
+    HandoffExporter::export(
+        &policy,
+        &source,
+        &output,
+        &identity,
+        1,
+        uuid::Uuid::new_v4().to_string(),
+        StepId::new("report.publish"),
+        BTreeMap::new(),
+        &paths,
+        &RedactionSet::default(),
+    )
+    .unwrap();
+    let imported =
+        HandoffImporter::import(&policy, &output, &identity, &plan(temp.path())).unwrap();
+    assert_eq!(
+        imported.bytes("inputs/syntax-exceptions.txt").unwrap(),
+        b"known\n"
+    );
+    fs::write(output.join("inputs/syntax-exceptions.txt"), "changed").unwrap();
+    assert!(HandoffImporter::import(&policy, &output, &identity, &plan(temp.path())).is_err());
+    assert!(
+        HandoffExporter::export(
+            &policy,
+            &source,
+            &temp.path().join("exports/forbidden"),
+            &identity,
+            1,
+            uuid::Uuid::new_v4().to_string(),
+            StepId::new("report.publish"),
+            BTreeMap::new(),
+            &[PathBuf::from("inputs/other.txt")],
+            &RedactionSet::default()
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn handoff_preserves_original_docker_image_id() {
     let (temp, policy, source, identity) = setup();
     fs::write(source.join("run.json"), r#"{"docker_identity":{"context":"receiver","endpoint":"tcp://receiver:2376","image_id":"sha256:original"}}"#).unwrap();

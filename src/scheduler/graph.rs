@@ -1,0 +1,529 @@
+use super::*;
+use crate::infobase::PreparedInfobase;
+use crate::run_store::SharedRunStore;
+use std::time::Instant;
+
+pub struct GraphStage {
+    pub node: PlanNode,
+    pub context: StageExecutionContext,
+    pub prepared: PreparedInfobase,
+}
+
+pub struct GraphWorkerResult {
+    pub id: StepId,
+    pub outcome: StepExecutionOutcome,
+    pub resources_quiescent: bool,
+    pub materialized: Vec<PreparedInfobase>,
+}
+
+#[async_trait]
+pub trait GraphStepExecutor: Send + Sync {
+    async fn execute(
+        &self,
+        store: &mut RunStoreAccess<'_>,
+        stage: GraphStage,
+        cancellation: CancellationToken,
+    ) -> GraphWorkerResult;
+}
+
+impl Scheduler<'_> {
+    pub async fn run_graph(
+        &mut self,
+        plan: &Plan,
+        prefix: Option<&PlanPrefix<'_>>,
+        checks: &dyn GraphStepExecutor,
+        serial: &mut dyn StoreStepExecutor,
+    ) -> Result<RunSummary, SchedulerError> {
+        if prefix.is_none() {
+            self.store.write_plan(plan)?;
+        } else {
+            self.store.reconcile_stage_logs()?;
+        }
+        self.prepare_stage_logs(plan)?;
+        let selected = prefix.map(|p| {
+            p.nodes
+                .iter()
+                .map(|node| node.id().clone())
+                .collect::<BTreeSet<_>>()
+        });
+        let persisted = self.store.state_snapshot();
+        let mut statuses = BTreeMap::new();
+        let mut outcomes = BTreeMap::new();
+        let mut ready = BTreeSet::new();
+        for node in plan
+            .nodes()
+            .iter()
+            .filter(|node| selected.as_ref().is_none_or(|ids| ids.contains(node.id())))
+        {
+            match persisted
+                .get(node.id())
+                .cloned()
+                .unwrap_or(StepState::Pending)
+            {
+                StepState::Pending => {
+                    statuses.insert(node.id().clone(), NodeStatus::Pending);
+                }
+                StepState::Ready => {
+                    statuses.insert(node.id().clone(), NodeStatus::Ready);
+                    ready.insert((node.ordinal(), node.id().clone()));
+                }
+                StepState::Running => {
+                    return Err(SchedulerError::AmbiguousPersistedStep {
+                        step: node.id().clone(),
+                    });
+                }
+                terminal => {
+                    statuses.insert(node.id().clone(), NodeStatus::Terminal);
+                    outcomes.insert(node.id().clone(), persisted_outcome(terminal));
+                }
+            }
+        }
+        let mut start_order = Vec::new();
+        // Own every completed consumer until all scoped workers have drained.
+        let mut retained = Vec::new();
+        let mut unsafe_resources = !self.store.consumer_resources_quiescent();
+        while !statuses.values().all(NodeStatus::is_terminal) {
+            if self.cancellation.is_cancelled() {
+                self.cancel_pending(&mut statuses, &mut outcomes).await?;
+                break;
+            }
+            self.update_readiness(plan, &mut statuses, &mut outcomes, &mut ready)
+                .await?;
+            if statuses.values().all(NodeStatus::is_terminal) {
+                break;
+            }
+            let (_, id) = ready.first().cloned().ok_or(SchedulerError::Stalled)?;
+            let node = plan
+                .node(&id)
+                .ok_or_else(|| SchedulerError::MissingNode { step: id.clone() })?;
+            if unsafe_resources && !matches!(id.as_str(), "notify.send" | "v8.cleanup") {
+                ready.pop_first();
+                self.terminalize_without_execution(
+                    &id,
+                    StepExecutionOutcome::Skipped {
+                        cause: StateReason::new(
+                            ReasonCode::Policy,
+                            "consumer resources are not confirmed quiescent",
+                        ),
+                    },
+                    &mut statuses,
+                    &mut outcomes,
+                )
+                .await?;
+                continue;
+            }
+            if is_check(node) {
+                if let Some(prepared) = serial.prepared_for_workers() {
+                    let shared = SharedRunStore::new(self.store);
+                    unsafe_resources |= run_epoch(
+                        &shared,
+                        plan,
+                        checks,
+                        &prepared,
+                        &self.cancellation,
+                        self.progress.as_ref(),
+                        &mut statuses,
+                        &mut outcomes,
+                        &mut ready,
+                        &mut start_order,
+                        &mut retained,
+                    )
+                    .await?;
+                    continue;
+                }
+                ready.pop_first();
+                self.terminalize_without_execution(
+                    &id,
+                    StepExecutionOutcome::infra(
+                        "graph.prepared",
+                        "prepared infobase is unavailable",
+                    ),
+                    &mut statuses,
+                    &mut outcomes,
+                )
+                .await?;
+                continue;
+            }
+            ready.pop_first();
+            let writer = self.open_stage_writer(&id).await?;
+            let log = writer.handle();
+            self.store.transition(&id, StepState::Running)?;
+            statuses.insert(id.clone(), NodeStatus::Running);
+            start_order.push(id.clone());
+            if id.as_str() == "v8.cleanup" && !unsafe_resources {
+                retained.clear();
+            }
+            let outcome = execute_with_retry_store(
+                serial,
+                self.store,
+                node,
+                log,
+                self.cancellation.child_token(),
+                self.progress.clone(),
+            )
+            .await;
+            self.terminalize_with_writer(&id, outcome, writer, &mut statuses, &mut outcomes)
+                .await?;
+        }
+        let states = outcomes.values().map(outcome_state).collect::<Vec<_>>();
+        Ok(RunSummary {
+            exit_code: aggregate_exit(self.cancellation.is_cancelled(), &states),
+            outcomes,
+            start_order,
+        })
+    }
+}
+
+fn is_check(node: &PlanNode) -> bool {
+    matches!(node.payload(), StepPayload::BuiltIn { kind, .. } if kind.is_test())
+}
+
+type WorkerFuture<'a> = Pin<Box<dyn Future<Output = GraphWorkerResult> + Send + 'a>>;
+struct Active<'a> {
+    id: StepId,
+    attempt: u32,
+    writer: StageLogWriter,
+    started: Instant,
+    future: WorkerFuture<'a>,
+}
+
+async fn open_writer(
+    store: &mut RunStoreAccess<'_>,
+    id: &StepId,
+) -> Result<StageLogWriter, SchedulerError> {
+    let metadata = store.with(|store| store.activate_stage_log(id))?;
+    let path = store.root().join(metadata.relative_path);
+    let file = store.with(|store| store.open_stage_log_append(id))?;
+    let empty = file.metadata().is_ok_and(|metadata| metadata.len() == 0);
+    let redactions = store.with(|store| store.redactions());
+    let writer = StageLogWriter::from_std_file(path, file, redactions)?;
+    if empty {
+        let run_id = store
+            .root()
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("unknown");
+        writer
+            .handle()
+            .message(
+                "ЗАПУСК",
+                format!(
+                    "id={run_id}; этап={}; часовой пояс=Europe/Moscow",
+                    id.as_str()
+                ),
+            )
+            .await?;
+    }
+    writer
+        .handle()
+        .message("ЭТАП", format!("Начало: {}", id.as_str()))
+        .await?;
+    Ok(writer)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_epoch(
+    shared: &SharedRunStore<'_>,
+    plan: &Plan,
+    checks: &dyn GraphStepExecutor,
+    prepared: &PreparedInfobase,
+    cancellation: &CancellationToken,
+    progress: Option<&ProgressReporter>,
+    statuses: &mut BTreeMap<StepId, NodeStatus>,
+    outcomes: &mut BTreeMap<StepId, StepExecutionOutcome>,
+    ready: &mut BTreeSet<(StepOrdinal, StepId)>,
+    start_order: &mut Vec<StepId>,
+    retained: &mut Vec<PreparedInfobase>,
+) -> Result<bool, SchedulerError> {
+    let mut store = shared.access();
+    let mut active: Vec<Active<'_>> = Vec::new();
+    let stop = cancellation.child_token();
+    let mut unsafe_resources = false;
+    let mut error = None;
+    loop {
+        let mut advanced_barrier = false;
+        if error.is_none() && !stop.is_cancelled() && !unsafe_resources {
+            let refresh: Result<(), SchedulerError> = async {
+                for node in plan.nodes() {
+                    if statuses.get(node.id()) != Some(&NodeStatus::Pending) {
+                        continue;
+                    }
+                    match dependency_status(node, statuses, outcomes) {
+                        DependencyStatus::Waiting => {}
+                        DependencyStatus::Ready => {
+                            store.with(|store| store.transition(node.id(), StepState::Ready))?;
+                            statuses.insert(node.id().clone(), NodeStatus::Ready);
+                            ready.insert((node.ordinal(), node.id().clone()));
+                        }
+                        DependencyStatus::Blocked(producer) => {
+                            let outcome = StepExecutionOutcome::Skipped {
+                                cause: StateReason::new(
+                                    ReasonCode::Dependency,
+                                    format!("required artifact from {producer} is unavailable"),
+                                ),
+                            };
+                            let writer = open_writer(&mut store, node.id()).await?;
+                            finish_stage(&mut store, node.id(), &outcome, writer, progress).await?;
+                            statuses.insert(node.id().clone(), NodeStatus::Terminal);
+                            outcomes.insert(node.id().clone(), outcome);
+                        }
+                    }
+                }
+                while active.len() < plan.execution().max_parallel {
+                    if stop.is_cancelled() {
+                        break;
+                    }
+                    let Some((_, id)) = ready.first().cloned() else {
+                        break;
+                    };
+                    let node = plan
+                        .node(&id)
+                        .ok_or_else(|| SchedulerError::MissingNode { step: id.clone() })?;
+                    if matches!(node.payload(), StepPayload::VaBarrier) {
+                        ready.pop_first();
+                        let writer = open_writer(&mut store, &id).await?;
+                        store.with(|store| store.transition(&id, StepState::Running))?;
+                        start_order.push(id.clone());
+                        let group_outcomes = outcomes
+                            .iter()
+                            .filter(|(id, _)| {
+                                id.as_str()
+                                    .strip_prefix("v8.test.va.")
+                                    .is_some_and(|ordinal| {
+                                        !ordinal.is_empty()
+                                            && ordinal.bytes().all(|byte| byte.is_ascii_digit())
+                                    })
+                            })
+                            .map(|(_, outcome)| outcome_state(outcome))
+                            .collect::<Vec<_>>();
+                        let outcome = if group_outcomes
+                            .iter()
+                            .any(|state| matches!(state, StepState::InfraFailed))
+                        {
+                            StepExecutionOutcome::infra(
+                                "va.block",
+                                "one or more VA groups failed with an infrastructure error",
+                            )
+                        } else if group_outcomes
+                            .iter()
+                            .any(|state| matches!(state, StepState::TestFailed))
+                        {
+                            StepExecutionOutcome::TestFailed
+                        } else {
+                            StepExecutionOutcome::Succeeded
+                        };
+                        store.with(|store| {
+                            store.record_attempt(&id, 1, outcome_name(&outcome), 0)
+                        })?;
+                        finish_stage(&mut store, &id, &outcome, writer, progress).await?;
+                        statuses.insert(id.clone(), NodeStatus::Terminal);
+                        outcomes.insert(id, outcome);
+                        advanced_barrier = true;
+                        break;
+                    }
+                    if !is_check(node) {
+                        break;
+                    }
+                    ready.pop_first();
+                    let writer = open_writer(&mut store, &id).await?;
+                    let context = StageExecutionContext {
+                        attempt: 1,
+                        log: writer.handle(),
+                    };
+                    store.with(|store| store.transition(&id, StepState::Running))?;
+                    statuses.insert(id.clone(), NodeStatus::Running);
+                    start_order.push(id.clone());
+                    if let Some(progress) = progress {
+                        progress.emit(
+                            ProgressLevel::Info,
+                            format!("Step started: {}; attempt=1", id.as_str()),
+                        );
+                    }
+                    let mut access = shared.access();
+                    let stage = GraphStage {
+                        node: node.clone(),
+                        context,
+                        prepared: prepared.clone(),
+                    };
+                    let token = stop.child_token();
+                    active.push(Active {
+                        id,
+                        attempt: 1,
+                        writer,
+                        started: Instant::now(),
+                        future: Box::pin(
+                            async move { checks.execute(&mut access, stage, token).await },
+                        ),
+                    });
+                }
+                Ok(())
+            }
+            .await;
+            if let Err(failure) = refresh {
+                error = Some(failure);
+                stop.cancel();
+            }
+        }
+        if advanced_barrier && error.is_none() {
+            continue;
+        }
+        if active.is_empty() {
+            break;
+        }
+        let (index, result) = poll_fn(|cx| {
+            for (index, active) in active.iter_mut().enumerate() {
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    active.future.as_mut().poll(cx)
+                })) {
+                    Ok(Poll::Ready(result)) => return Poll::Ready((index, result)),
+                    Ok(Poll::Pending) => {}
+                    Err(_) => {
+                        return Poll::Ready((
+                            index,
+                            GraphWorkerResult {
+                                id: active.id.clone(),
+                                outcome: StepExecutionOutcome::infra(
+                                    "graph.worker-panic",
+                                    "check worker panicked",
+                                ),
+                                resources_quiescent: false,
+                                materialized: Vec::new(),
+                            },
+                        ));
+                    }
+                }
+            }
+            Poll::Pending
+        })
+        .await;
+        let finished = active.remove(index);
+        if !result.resources_quiescent {
+            unsafe_resources = true;
+            stop.cancel();
+        }
+        let outcome = if !result.resources_quiescent {
+            if let Err(failure) =
+                store.with(|store| store.mark_consumer_unsafe(finished.id.as_str()))
+                && error.is_none()
+            {
+                error = Some(failure.into());
+            }
+            StepExecutionOutcome::infra(
+                "graph.cleanup-uncertain",
+                "check resources are not confirmed quiescent",
+            )
+        } else if cancellation.is_cancelled() {
+            StepExecutionOutcome::Cancelled
+        } else {
+            result.outcome
+        };
+        let finish: Result<(), SchedulerError> = async {
+            if let StepExecutionOutcome::InfraFailedWithReason { reason } = &outcome {
+                store.with(|store| {
+                    store.record_attempt_reason(finished.id.as_str(), &reason.code, &reason.message)
+                })?;
+            }
+            store.with(|store| {
+                store.record_attempt(
+                    &finished.id,
+                    finished.attempt,
+                    outcome_name(&outcome),
+                    finished.started.elapsed().as_millis(),
+                )
+            })?;
+            Ok(())
+        }
+        .await;
+        if let Err(failure) = finish {
+            if error.is_none() {
+                error = Some(failure);
+            }
+            stop.cancel();
+        }
+        let node = plan
+            .node(&finished.id)
+            .expect("active node belongs to plan");
+        let retry = match node.payload() {
+            StepPayload::BuiltIn { retry, .. } => *retry,
+            _ => 0,
+        };
+        let retryable = retryable_outcome(node, &outcome)
+            || matches!(
+                node.payload(),
+                StepPayload::BuiltIn {
+                    kind: crate::config::StepKind::Va,
+                    ..
+                }
+            ) && matches!(
+                outcome,
+                StepExecutionOutcome::InfraFailed
+                    | StepExecutionOutcome::InfraFailedWithReason { .. }
+            );
+        if error.is_none()
+            && !stop.is_cancelled()
+            && result.resources_quiescent
+            && retryable
+            && finished.attempt <= u32::from(retry)
+        {
+            // Release this completed attempt's locks before restoring a fresh
+            // consumer. Other active workers and the prepared lease stay owned.
+            drop(result.materialized);
+            match store.with(|store| store.cleanup_consumer_infobases(finished.id.as_str())) {
+                Ok(()) => {
+                    let attempt = finished.attempt + 1;
+                    let stage = GraphStage {
+                        node: node.clone(),
+                        context: StageExecutionContext {
+                            attempt,
+                            log: finished.writer.handle(),
+                        },
+                        prepared: prepared.clone(),
+                    };
+                    let mut access = shared.access();
+                    let token = stop.child_token();
+                    active.push(Active {
+                        id: finished.id,
+                        attempt,
+                        writer: finished.writer,
+                        started: Instant::now(),
+                        future: Box::pin(
+                            async move { checks.execute(&mut access, stage, token).await },
+                        ),
+                    });
+                    continue;
+                }
+                Err(failure) => {
+                    error = Some(failure.into());
+                    stop.cancel();
+                }
+            }
+        } else {
+            retained.extend(result.materialized);
+        }
+        let finish: Result<(), SchedulerError> = async {
+            finish_stage(
+                &mut store,
+                &finished.id,
+                &outcome,
+                finished.writer,
+                progress,
+            )
+            .await?;
+            statuses.insert(finished.id.clone(), NodeStatus::Terminal);
+            outcomes.insert(finished.id, outcome);
+            Ok(())
+        }
+        .await;
+        if let Err(failure) = finish {
+            if error.is_none() {
+                error = Some(failure);
+            }
+            stop.cancel();
+        }
+    }
+    if let Some(error) = error {
+        Err(error)
+    } else {
+        Ok(unsafe_resources)
+    }
+}

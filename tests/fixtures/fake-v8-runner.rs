@@ -77,6 +77,23 @@ fn main() {
         println!("{{\"ok\":true,\"command\":\"push\",\"duration_ms\":1,\"data\":{{\"ok\":true,\"provider_dispatched\":true,\"provider\":null,\"steps\":[{{\"source_set\":\"main\",\"mode\":\"full\",\"ok\":true,\"message\":null,\"duration_ms\":1}}],\"duration_ms\":1}},\"warnings\":[],\"steps\":[]}}");
         return;
     }
+    if args.iter().any(|arg| arg == "syntax") {
+        if SCENARIO == "syntax-hang" {
+            std::fs::write(format!("{SENTINEL}.syntax-started"), b"started").unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
+        let first_attempt = format!("{SENTINEL}.syntax-first");
+        if SCENARIO == "syntax-retry" && !std::path::Path::new(&first_attempt).exists() {
+            std::fs::write(first_attempt, b"failed").unwrap();
+            println!("{}", r#"{"ok":false,"command":"check","duration_ms":20,"data":{"provider":{"selected":"designer","origin":{"kind":"default"}},"provider_dispatched":true,"status":"tool_failed","exit_code":1,"check_name":"designer-config","issues":[{"kind":"object","object":"Designer","message":"Designer exited with code 1; no parseable issues found in /Out log","severity":"ERROR"}],"summary":{"errors":1,"warnings":0,"info":0},"duration_ms":20,"platform_log_path":"work/check.log"},"warnings":[],"steps":[],"error":{"code":"runtime_failure","kind":"runtime","message":"syntax check failed"}}"#);
+            std::process::exit(3);
+        }
+        let log = std::env::current_dir().unwrap().parent().unwrap().join("work/check.log");
+        std::fs::create_dir_all(log.parent().unwrap()).expect("syntax log directory");
+        std::fs::write(log, "Синтаксических ошибок не обнаружено!\n").expect("syntax log");
+        println!("{}", r#"{"ok":true,"command":"check","duration_ms":20,"data":{"provider":{"selected":"designer","origin":{"kind":"default"}},"provider_dispatched":true,"status":"clean","exit_code":0,"check_name":"designer-config","issues":[],"summary":{"errors":0,"warnings":0,"info":0},"duration_ms":20,"platform_log_path":"work/check.log"},"warnings":[],"steps":[]}"#);
+        return;
+    }
     if args.iter().any(|arg| arg == "test") {
         if let Some(position) = args.iter().position(|arg| arg == "--junit-output") {
             std::fs::write(&args[position + 1], "<testsuites/>").expect("write junit");

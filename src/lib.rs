@@ -21,7 +21,7 @@ pub mod scheduler;
 pub mod stage_log;
 pub mod steps;
 
-use cli::{CiContextSource, Cli, Command};
+use cli::{CiContextSource, Cli, Command, SegmentBoundary};
 use config::{
     EnvError, EnvSource, HostPolicy, Selection, load_config, resolve_config, validate_static,
 };
@@ -36,6 +36,15 @@ use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 
 const ABANDONED_RUN_RETENTION: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+pub(crate) fn emit_selection_banner(profile: Option<&str>, pipeline: Option<&str>) {
+    eprintln!(
+        "v8-ci version {}, profile {}, pipeline {}",
+        env!("CARGO_PKG_VERSION"),
+        profile.unwrap_or("default"),
+        pipeline.unwrap_or("none")
+    );
+}
 
 #[derive(Debug)]
 pub enum AppError {
@@ -125,7 +134,8 @@ async fn run_cli_inner(
     let policy = load_policy(cli.policy.as_deref())?;
     if let Command::Validate {
         staged: true,
-        through: Some(through),
+        through,
+        before,
         profile,
         pipeline,
         context,
@@ -135,6 +145,10 @@ async fn run_cli_inner(
         ..
     } = &cli.command
     {
+        let boundary = SegmentBoundary::from_options(through.as_deref(), before.as_deref())
+            .ok_or_else(|| {
+                AppError::Config("staged validation requires a segment boundary".into())
+            })?;
         let (context, _) = resolve_ci_context(context.as_deref(), *ci_context)?;
         gui_preflight::validate_staged(
             gui_preflight::StagedPreflightRequest {
@@ -144,7 +158,7 @@ async fn run_cli_inner(
                 pipeline: pipeline.clone(),
                 context: None,
                 ci_context: Some(context),
-                through: through.clone(),
+                boundary,
                 handoff_in: handoff_in.clone(),
                 handoff_out: handoff_out.clone(),
                 docker_context: docker_options.context,
@@ -232,13 +246,16 @@ async fn run_cli_inner(
         pipeline,
         profile,
         keep_failed_infobase: _,
-        through: Some(through),
+        through,
+        before,
         context,
         ci_context,
         handoff_out: Some(handoff_out),
         ..
     } = &cli.command
     {
+        let boundary = SegmentBoundary::from_options(through.as_deref(), before.as_deref())
+            .ok_or_else(|| AppError::Config("segmented run requires a segment boundary".into()))?;
         let (context, context_source) = resolve_ci_context(context.as_deref(), *ci_context)?;
         return run_initial_segment_from_cli(
             &cli.config,
@@ -247,7 +264,7 @@ async fn run_cli_inner(
             profile.clone(),
             context,
             context_source,
-            through,
+            &boundary,
             handoff_out,
             &docker_options,
             cancellation,
@@ -277,11 +294,17 @@ async fn run_cli_inner(
         raw,
         Selection {
             profile,
-            pipeline: selected_pipeline,
+            pipeline: selected_pipeline.clone(),
         },
         &policy,
     )
     .map_err(config_error)?;
+    emit_selection_banner(
+        config.selected_profile.as_deref(),
+        selected_pipeline
+            .as_deref()
+            .or(config.default_pipeline.as_deref()),
+    );
     validate_static(&config).map_err(config_error)?;
 
     match cli.command {
@@ -299,6 +322,11 @@ async fn run_cli_inner(
             Ok(AppExitCode::Success)
         }
         Command::Validate { pipeline, .. } => {
+            if pipeline.is_some() || config.default_pipeline.is_some() {
+                let pipeline = resolve_pipeline(&config, pipeline)?;
+                Planner::build(&config, &pipeline)
+                    .map_err(|error| AppError::Config(error.to_string()))?;
+            }
             eprintln!("[v8-ci] [INFO] Validation: static configuration passed");
             if !policy.continuation().trusted_tool_roots.is_empty() {
                 let executable = std::env::current_exe().map_err(|error| {
@@ -306,9 +334,6 @@ async fn run_cli_inner(
                 })?;
                 continuation::verify_trusted_binary(&executable, policy.continuation())
                     .map_err(|error| AppError::Unavailable(error.to_string()))?;
-            }
-            if pipeline.is_some() {
-                resolve_pipeline(&config, pipeline)?;
             }
             let process = SystemProcessPort::new();
             let mut validation_root = ValidationRoot::create()?;
@@ -680,13 +705,55 @@ impl EnvSource for ManagedCiEnv {
 fn resolution_scope_through(kind: config::StepKind) -> Vec<config::StepKind> {
     use config::StepKind::{NotifySend, Prepare, ReleasePublish, ReportPublish};
     match kind {
-        Prepare | config::StepKind::Yaxunit | config::StepKind::Va => vec![Prepare],
+        Prepare | config::StepKind::Syntax | config::StepKind::Yaxunit | config::StepKind::Va => {
+            vec![Prepare]
+        }
         ReportPublish | config::StepKind::MakeCf => vec![Prepare, ReportPublish],
         ReleasePublish => vec![Prepare, ReportPublish, ReleasePublish],
         NotifySend | config::StepKind::Cleanup => {
             vec![Prepare, ReportPublish, ReleasePublish, NotifySend]
         }
     }
+}
+
+pub(crate) fn resolve_segment_config(
+    raw: config::RawConfig,
+    selection: Selection,
+    policy: &HostPolicy,
+    boundary: &SegmentBoundary,
+) -> Result<config::ResolvedConfig, AppError> {
+    let scope = match boundary {
+        SegmentBoundary::Through(target) => {
+            let kind = config::StepKind::from_identity(target)
+                .ok_or_else(|| AppError::Config(format!("unknown segment frontier {target}")))?;
+            resolution_scope_through(kind)
+        }
+        SegmentBoundary::Before(_) => {
+            // Select the prefix without resolving credentials for later publications.
+            let structural = config::resolve_config_for_segment(
+                raw.clone(),
+                selection.clone(),
+                &[config::StepKind::Prepare],
+                policy,
+            )
+            .map_err(config_error)?;
+            let pipeline = resolve_pipeline(&structural, selection.pipeline.clone())?;
+            let plan = Planner::build(&structural, &pipeline)
+                .map_err(|error| AppError::Config(error.to_string()))?;
+            let prefix = boundary
+                .prefix(&plan)
+                .map_err(|error| AppError::Config(error.to_string()))?;
+            prefix
+                .nodes
+                .iter()
+                .filter_map(|node| match node.payload() {
+                    domain::StepPayload::BuiltIn { kind, .. } => Some(*kind),
+                    _ => None,
+                })
+                .collect()
+        }
+    };
+    config::resolve_config_for_segment(raw, selection, &scope, policy).map_err(config_error)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -697,7 +764,7 @@ async fn run_initial_segment_from_cli(
     profile: Option<String>,
     ci_context: ci_context::CiContext,
     context_source: Option<CiContextSource>,
-    through: &str,
+    boundary: &SegmentBoundary,
     handoff_out: &std::path::Path,
     docker_options: &executor::DockerExecutionOptions,
     cancellation: tokio_util::sync::CancellationToken,
@@ -746,26 +813,15 @@ async fn run_initial_segment_from_cli(
             return Err(AppError::Config(error.to_string()));
         }
     };
-    let through_kind = match config::StepKind::from_identity(through) {
-        Some(kind) => kind,
-        None => {
-            let message = format!("unknown segment frontier {through}");
-            let _ = store.mark_cleanup_pending("segment.frontier", &message);
-            return Err(AppError::Config(message));
-        }
-    };
-    let config = match config::resolve_config_for_segment(
-        raw,
-        selection,
-        &resolution_scope_through(through_kind),
-        policy,
-    ) {
+    let mut config = match resolve_segment_config(raw, selection, policy, boundary) {
         Ok(config) => config,
         Err(error) => {
             let _ = store.mark_cleanup_pending("config.resolve", &error.to_string());
-            return Err(config_error(error));
+            return Err(error);
         }
     };
+    emit_selection_banner(config.selected_profile.as_deref(), Some(&pipeline));
+    config.syntax.frozen_platform = snapshot.syntax_platform.clone();
     store.set_redactions(config.redactions.clone());
     if let Err(error) = validate_static(&config) {
         let _ = store.mark_cleanup_pending("config.validate", &error.to_string());
@@ -802,12 +858,11 @@ async fn run_initial_segment_from_cli(
             return Err(AppError::Config(error.to_string()));
         }
     };
-    let target = domain::StepId::new(through);
-    let prefix = plan
-        .prefix_through(&target)
+    let prefix = boundary
+        .prefix(&plan)
         .map_err(|error| AppError::Config(error.to_string()))?;
     let target = prefix.target.clone();
-    let executable_plan = domain::ExecutablePlanSnapshotV1::from_plan(&plan);
+    let executable_plan = domain::ExecutablePlanSnapshot::from_plan(&plan);
     let identity = store
         .bind_plan(&snapshot, &executable_plan, &plan)
         .map_err(|error| AppError::Unavailable(error.to_string()))?;
@@ -859,7 +914,11 @@ async fn run_initial_segment_from_cli(
         &config.redactions,
     )
     .map_err(|error| AppError::Unavailable(error.to_string()))?;
-    Ok(adapt_segment_exit(context_source, through, cumulative))
+    Ok(adapt_segment_exit(
+        context_source,
+        boundary.target(),
+        cumulative,
+    ))
 }
 
 fn managed_root_id(policy: &config::ContinuationPolicy) -> &str {
@@ -900,6 +959,11 @@ async fn execute_managed_prefix(
     docker_options: Option<executor::DockerExecutionOptions>,
     cancellation: tokio_util::sync::CancellationToken,
 ) -> Result<scheduler::RunSummary, AppError> {
+    if let Some(bytes) = config.syntax.exception_bytes() {
+        store
+            .freeze_syntax_exceptions(bytes)
+            .map_err(|error| AppError::Unavailable(error.to_string()))?;
+    }
     let process = SystemProcessPort::new();
     let project_root = config
         .project
@@ -948,18 +1012,27 @@ async fn execute_managed_prefix(
         composition::PipelineStepExecutor::new_continuation(
             config,
             &executor_context,
-            run_id,
+            run_id.clone(),
             store,
         )
     } else {
-        composition::PipelineStepExecutor::new(config, &executor_context, run_id)
+        composition::PipelineStepExecutor::new(config, &executor_context, run_id.clone())
     }
     .map_err(|error| AppError::Unavailable(error.to_string()))?;
     let progress = ProgressReporter::stderr(config.redactions.clone());
-    Scheduler::new_with_progress(store, cancellation, progress)
-        .run_serial_prefix(plan, prefix, &mut executor)
-        .await
-        .map_err(|error| AppError::Unavailable(error.to_string()))
+    let mut scheduler = Scheduler::new_with_progress(store, cancellation, progress);
+    let result = if plan.execution().mode == config::PipelineExecutionMode::Graph {
+        executor.enable_graph();
+        let checks = composition::GraphPipelineExecutor::new(config, &executor_context, run_id);
+        scheduler
+            .run_graph(plan, Some(prefix), &checks, &mut executor)
+            .await
+    } else {
+        scheduler
+            .run_serial_prefix(plan, prefix, &mut executor)
+            .await
+    };
+    result.map_err(|error| AppError::Unavailable(error.to_string()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1031,6 +1104,10 @@ async fn continue_pipeline(
             config::RedactionSet::default(),
         )
         .map_err(|error| AppError::Unavailable(error.to_string()))?;
+        emit_selection_banner(
+            snapshot.selected_profile.as_deref(),
+            Some(&snapshot.selected_pipeline),
+        );
         gui_protocol::notify_run_started(store.root())
             .map_err(|error| AppError::Unavailable(error.to_string()))?;
         reconcile_cleanup_external_state(
@@ -1115,6 +1192,10 @@ async fn continue_pipeline(
         config::RedactionSet::default(),
     )
     .map_err(|error| AppError::Unavailable(error.to_string()))?;
+    emit_selection_banner(
+        snapshot.selected_profile.as_deref(),
+        Some(&snapshot.selected_pipeline),
+    );
     gui_protocol::notify_run_started(store.root())
         .map_err(|error| AppError::Unavailable(error.to_string()))?;
     let generations = continuation::GenerationStore::open(store.root())
@@ -1461,7 +1542,19 @@ fn validate_handoff_state(
         if matches!(relative, "run.json" | "plan.json" | "ci-context.json") {
             continue;
         }
-        let expected = artifact_lookup(relative).ok_or_else(|| {
+        let expected = if relative == "inputs/syntax-exceptions.txt" {
+            snapshot
+                .syntax_exceptions
+                .as_ref()
+                .map(|frozen| run_store::ArtifactMetadata {
+                    relative_path: relative.to_owned(),
+                    size: frozen.content.len() as u64,
+                    sha256: frozen.sha256.clone(),
+                })
+        } else {
+            artifact_lookup(relative)
+        }
+        .ok_or_else(|| {
             AppError::Unavailable("handoff artifact is not registered in managed state".to_owned())
         })?;
         if expected.size != artifact.size || expected.sha256 != artifact.sha256 {
@@ -1878,6 +1971,11 @@ async fn run_pipeline(
         .join("build");
     let mut store = RunStore::create(&build_root, config.redactions.clone())
         .map_err(|error| AppError::Unavailable(error.to_string()))?;
+    if let Some(bytes) = config.syntax.exception_bytes() {
+        store
+            .freeze_syntax_exceptions(bytes)
+            .map_err(|error| AppError::Unavailable(error.to_string()))?;
+    }
     gui_protocol::notify_run_started(store.root())
         .map_err(|error| AppError::Unavailable(error.to_string()))?;
     let run_id = store
@@ -1994,10 +2092,18 @@ async fn run_pipeline(
                     return Err(AppError::Unavailable(message));
                 }
             };
-        let summary = match Scheduler::new_with_progress(&mut store, cancellation, progress.clone())
-            .run_serial(&plan, &mut executor)
-            .await
-        {
+        let mut scheduler =
+            Scheduler::new_with_progress(&mut store, cancellation, progress.clone());
+        let result = if plan.execution().mode == config::PipelineExecutionMode::Graph {
+            executor.enable_graph();
+            let checks = composition::GraphPipelineExecutor::new(config, &context, run_id.clone());
+            scheduler
+                .run_graph(&plan, None, &checks, &mut executor)
+                .await
+        } else {
+            scheduler.run_serial(&plan, &mut executor).await
+        };
+        let summary = match result {
             Ok(summary) => summary,
             Err(error) => {
                 let message = error.to_string();

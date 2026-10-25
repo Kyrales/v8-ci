@@ -1,0 +1,288 @@
+using V8Ci.Gui.Execution;
+using V8Ci.Gui.Runs;
+using V8Ci.Gui.Views;
+using System.Collections.ObjectModel;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.IO;
+
+namespace V8Ci.Gui.Tests;
+
+public sealed class PipelineGraphTests
+{
+    [Fact]
+    public void VaClocksUseIndividualStartsAndWholeGroupWallTime()
+    {
+        var start = DateTimeOffset.FromUnixTimeMilliseconds(1000000);
+        var first = new StageNode("v8.test.va.1", null, "VA 1", "succeeded", 1, 20000,
+            startedAt: start, finishedAt: start.AddSeconds(20));
+        var second = new StageNode("v8.test.va.2", null, "VA 2", "running", 1, null,
+            startedAt: start.AddSeconds(10));
+        var barrier = new StageNode("v8.test.va.barrier", null, "VA", "waiting", 0, null);
+        Assert.Equal(20000L, StageGraph.ElapsedMilliseconds([first], start.AddSeconds(40)));
+        Assert.Equal(30000L, StageGraph.ElapsedMilliseconds([second], start.AddSeconds(40)));
+        Assert.Equal(40000L, StageGraph.ElapsedMilliseconds([first, second, barrier], start.AddSeconds(40)));
+        var finished = new StageNode(second.Id, null, second.Name, "succeeded", 1, 40000,
+            startedAt: second.StartedAt, finishedAt: start.AddSeconds(50));
+        var completedBarrier = new StageNode(barrier.Id, null, barrier.Name, "succeeded", 1, 0);
+        Assert.Equal(50000L, StageGraph.ElapsedMilliseconds([first, finished, completedBarrier], start.AddHours(1)));
+        Assert.Equal(60000L, StageGraph.ElapsedMilliseconds([first, finished, barrier], start.AddSeconds(60)));
+        Assert.Null(StageGraph.ElapsedMilliseconds([barrier], start));
+    }
+
+    [Fact]
+    public void StageGraphCarriesPersistedClockAcrossRefreshes()
+    {
+        var start = DateTimeOffset.FromUnixTimeMilliseconds(1000000);
+        var observation = new RunObservation("run", "root", "running", false,
+            [new ObservedStage("va", "running", [], null)], [Stage("va", 0)])
+            { StageLogs = [new ObservedStageLog("va", "va.log", "active") { StartedAt = start }] };
+        var node = Assert.Single(StageGraph.Build(observation, false));
+        Assert.Equal(30000L, StageGraph.ElapsedMilliseconds([node], start.AddSeconds(30)));
+        Assert.Equal(45000L, StageGraph.ElapsedMilliseconds(StageGraph.Build(observation, false), start.AddSeconds(45)));
+    }
+
+    [Fact]
+    public void VaCardsShowGroupClocksAndCollapsedWallTime()
+    {
+        Sta.Run(() => {
+            var now = DateTimeOffset.UtcNow;
+            var view = new PipelineGraphView {
+                Plan = SyntaxAlongsideSequentialVaPlan(),
+                Stages = [
+                    new("v8.test.va.1", null, "VA 1", "running", 1, null, startedAt: now.AddSeconds(-70)),
+                    new("v8.test.va.2", null, "VA 2", "running", 1, null, startedAt: now.AddSeconds(-20)),
+                    new("v8.test.va.barrier", null, "VA", "waiting", 0, null)
+                ], Width = 1000, Height = 450
+            };
+            view.Measure(new(1000, 450)); view.Arrange(new(0, 0, 1000, 450)); view.UpdateLayout();
+            string Label(string id) => System.Windows.Automation.AutomationProperties.GetName(
+                Descendants(view).OfType<Button>().Single(b => Equals(b.Tag, id)));
+            Assert.Contains("00:01:10", Label("v8.test.va"));
+            Descendants(view).OfType<Button>().Single(b => Equals(b.Tag, "toggle-va")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.Contains("00:01:10", Label("v8.test.va.1"));
+            Assert.Contains("00:00:20", Label("v8.test.va.2"));
+        });
+    }
+
+    [Fact]
+    public void RunningCardClockTicksWithoutNewObservation()
+    {
+        Sta.Run(() => {
+            var view = new PipelineGraphView {
+                Plan = [Stage("va", 0)],
+                Stages = [new StageNode("va", null, "VA", "running", 1, null,
+                    startedAt: DateTimeOffset.UtcNow.AddSeconds(-10))], Width = 420, Height = 240
+            };
+            var window = new Window { Content = view, Width = 420, Height = 240,
+                ShowInTaskbar = false, ShowActivated = false, Left = -10000, Top = -10000 };
+            window.Show(); window.UpdateLayout();
+            var button = Descendants(view).OfType<Button>().Single();
+            var before = System.Windows.Automation.AutomationProperties.GetName(button);
+            var frame = new System.Windows.Threading.DispatcherFrame();
+            var stop = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1500) };
+            stop.Tick += (_, _) => { stop.Stop(); frame.Continue = false; };
+            try {
+                stop.Start(); System.Windows.Threading.Dispatcher.PushFrame(frame);
+                Assert.NotEqual(before, System.Windows.Automation.AutomationProperties.GetName(button));
+            }
+            finally { stop.Stop(); window.Close(); }
+        });
+    }
+
+    private static PlannedStage Stage(string id, int order, params string[] predecessors) =>
+        new(id, order, id, "") { PredecessorIds = predecessors };
+
+    private static PlannedStage[] SyntaxAlongsideSequentialVaPlan() => [
+        Stage("v8.prepare", 0),
+        Stage("v8.syntax", 1, "v8.prepare"),
+        Stage("v8.test.yaxunit", 2, "v8.prepare"),
+        Stage("v8.test.va.1", 3, "v8.prepare", "v8.test.yaxunit") with { VaGroupIndex = 0 },
+        Stage("v8.test.va.2", 4, "v8.prepare", "v8.test.yaxunit") with { VaGroupIndex = 1 },
+        Stage("v8.test.va.barrier", 5, "v8.test.va.1", "v8.test.va.2") with { IsVaBarrier = true },
+        Stage("v8.cleanup", 6, "v8.prepare", "v8.syntax", "v8.test.yaxunit", "v8.test.va.1", "v8.test.va.2", "v8.test.va.barrier")
+    ];
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SyntaxBranchDoesNotPassThroughSequentialVaCards(bool expandedVa)
+    {
+        // Production CLI includes mandatory prepare edges and the full terminal cleanup gate.
+        var graph = PipelineGraphLayout.Build(SyntaxAlongsideSequentialVaPlan(), expandedVa);
+        var syntax = graph.Nodes.Single(n => n.Id == "v8.syntax");
+        var yaxunit = graph.Nodes.Single(n => n.Id == "v8.test.yaxunit");
+        var firstVa = graph.Nodes.Single(n => n.Id == (expandedVa ? "v8.test.va.1" : "v8.test.va"));
+        var cleanup = graph.Nodes.Single(n => n.Id == "v8.cleanup");
+        Assert.Equal(yaxunit.Row, firstVa.Row);
+        Assert.NotEqual(syntax.Row, firstVa.Row);
+        Assert.Contains(new PipelineGraphEdge("v8.syntax", "v8.cleanup"), graph.Edges);
+        Assert.DoesNotContain(graph.Edges, e => e.SourceId == "v8.syntax" && e.TargetId.StartsWith("v8.test.va", StringComparison.Ordinal));
+        Assert.DoesNotContain(graph.Nodes, n => n.Layer > syntax.Layer && n.Layer < cleanup.Layer && n.Row == syntax.Row);
+        if (Environment.GetEnvironmentVariable("V8_CI_GUI_RENDER_DIR") is { } output)
+        {
+            Sta.Run(() => {
+                Directory.CreateDirectory(output);
+                foreach (var width in new[] { 1024, 1366 })
+                {
+                    var view = new PipelineGraphView {
+                        Plan = SyntaxAlongsideSequentialVaPlan().Select(s => s with { Name = s.Id switch {
+                            "v8.prepare" => "Подготовка", "v8.syntax" => "Синтаксическая проверка",
+                            "v8.test.yaxunit" => "YAxUnit", "v8.test.va.1" => "VA · группа 1",
+                            "v8.test.va.2" => "VA · группа 2", "v8.test.va.barrier" => "Завершение VA",
+                            _ => "Очистка" } }).ToArray(),
+                        Width = width, Height = 400
+                    };
+                    view.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("/v8-ci_gui;component/Theme/Colors.xaml", UriKind.Relative) });
+                    view.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("/v8-ci_gui;component/Theme/Controls.xaml", UriKind.Relative) });
+                    view.Measure(new(width, 400)); view.Arrange(new(0, 0, width, 400)); view.UpdateLayout();
+                    if (expandedVa)
+                    {
+                        Descendants(view).OfType<Button>().Single(b => Equals(b.Tag, "toggle-va")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                        view.UpdateLayout();
+                    }
+                    var bitmap = new RenderTargetBitmap(width, 400, 96, 96, PixelFormats.Pbgra32); bitmap.Render(view);
+                    var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(bitmap));
+                    using var stream = File.Create(Path.Combine(output, $"syntax-alongside-va-{expandedVa}-{width}.png")); encoder.Save(stream);
+                }
+            });
+        }
+    }
+
+    [Fact]
+    public void GraphLayersFollowNeedsNotYamlOrder()
+    {
+        var graph = PipelineGraphLayout.Build([
+            Stage("report.publish", 1, "v8.syntax", "v8.test.va"),
+            Stage("v8.prepare", 2), Stage("v8.syntax", 3, "v8.prepare"),
+            Stage("v8.test.yaxunit", 4, "v8.prepare"), Stage("v8.test.va", 5, "v8.test.yaxunit")], false);
+        Assert.Equal(0, graph.Nodes.Single(n => n.Id == "v8.prepare").Layer);
+        Assert.Equal(1, graph.Nodes.Single(n => n.Id == "v8.syntax").Layer);
+        Assert.Equal(2, graph.Nodes.Single(n => n.Id == "v8.test.va").Layer);
+        Assert.Equal(3, graph.Nodes.Single(n => n.Id == "report.publish").Layer);
+    }
+
+    [Fact]
+    public void CollapsedVaPreservesExternalEdgesAndFailure()
+    {
+        var stages = new[] { Stage("v8.prepare", 1),
+            Stage("v8.test.va.1", 2, "v8.prepare") with { VaGroupIndex = 0 },
+            Stage("v8.test.va.2", 3, "v8.prepare") with { VaGroupIndex = 1 },
+            Stage("v8.test.va.barrier", 4, "v8.test.va.1", "v8.test.va.2") with { IsVaBarrier = true },
+            Stage("report.publish", 5, "v8.test.va.barrier"), Stage("notify.send", 6, "report.publish"),
+            Stage("v8.cleanup", 7, "report.publish", "notify.send", "v8.prepare") };
+        var graph = PipelineGraphLayout.Build(stages, false);
+        Assert.Contains(new PipelineGraphEdge("v8.prepare", "v8.test.va"), graph.Edges);
+        Assert.Contains(new PipelineGraphEdge("v8.test.va", "report.publish"), graph.Edges);
+        Assert.Contains(new PipelineGraphEdge("report.publish", "notify.send"), graph.Edges);
+        Assert.Contains(new PipelineGraphEdge("notify.send", "v8.cleanup"), graph.Edges);
+        Assert.DoesNotContain(new PipelineGraphEdge("v8.prepare", "v8.cleanup"), graph.Edges);
+        var va = graph.Nodes.Single(n => n.Id == "v8.test.va");
+        Assert.Equal(3, va.SourceIds.Count);
+        Assert.Equal("test-failed", PipelineGraphLayout.AggregateState(va, [new("v8.test.va.1", null, "VA 1", "succeeded", 1, 1), new("v8.test.va.2", null, "VA 2", "test-failed", 1, 1)]));
+        Assert.Contains(PipelineGraphLayout.Build(stages, true).Nodes, n => n.Id == "v8.test.va.2");
+    }
+
+    [Fact]
+    public void CliPlanPreservesStructuredPredecessors()
+    {
+        var stage = Assert.Single(CliPlan.Parse("""{"nodes":[{"id":"v8.syntax","ordinal":0,"step":{"type":"built-in","kind":"v8.syntax"},"dependencies":[{"artifact":{"producer":"v8.prepare"}},{"pipeline-terminal":{"nodes":["exec.1"]}}]}]}"""));
+        Assert.Equal(new[] { "v8.prepare", "exec.1" }, stage.PredecessorIds);
+        Assert.Equal("Синтаксическая проверка", stage.Name);
+    }
+
+    [Fact]
+    public void GraphRendersAt1024And1366WithoutListTabsOrParallelHint()
+    {
+        Sta.Run(() => {
+            foreach (var width in new[] { 1024, 1366 })
+            {
+                var view = new PipelineGraphView {
+                    Plan = [Stage("v8.prepare", 1), Stage("v8.syntax", 2, "v8.prepare"), Stage("v8.test.yaxunit", 3, "v8.prepare"), Stage("v8.test.va", 4, "v8.test.yaxunit"), Stage("report.publish", 5, "v8.syntax", "v8.test.va"), Stage("notify.send", 6, "report.publish"), Stage("v8.cleanup", 7, "notify.send", "report.publish")],
+                    Stages = [new("v8.prepare", null, "Подготовка", "succeeded", 1, 30000), new("v8.syntax", null, "Syntax", "running", 1, 12000), new("v8.test.yaxunit", null, "YAxUnit", "running", 1, 12000)],
+                    Width = width - 220, Height = 300
+                };
+                view.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("/v8-ci_gui;component/Theme/Colors.xaml", UriKind.Relative) });
+                view.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("/v8-ci_gui;component/Theme/Controls.xaml", UriKind.Relative) });
+                view.Measure(new(width - 220, 300)); view.Arrange(new(0, 0, width - 220, 300)); view.UpdateLayout();
+                Assert.Empty(Descendants(view).OfType<TabControl>());
+                Assert.DoesNotContain(Descendants(view).OfType<TextBlock>(), t => t.Text.Contains("Параллельно: до", StringComparison.Ordinal));
+                Assert.Equal(7, Descendants(view).OfType<Button>().Count(b => b.Tag is string));
+                Assert.Contains(Descendants(view).OfType<ScrollViewer>(), s => s.ScrollableWidth > 0);
+                if (Environment.GetEnvironmentVariable("V8_CI_GUI_RENDER_DIR") is { } output)
+                {
+                    Directory.CreateDirectory(output);
+                    var bitmap = new RenderTargetBitmap(width - 220, 300, 96, 96, PixelFormats.Pbgra32); bitmap.Render(view);
+                    var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(bitmap));
+                    using var stream = File.Create(Path.Combine(output, $"pipeline-graph-{width}.png")); encoder.Save(stream);
+                }
+            }
+        });
+    }
+
+    [Fact]
+    public void GraphLiveUpdateKeepsSelectionScrollAndKeyboardTargets()
+    {
+        Sta.Run(() => {
+            var plan = new[] { Stage("v8.prepare", 1), Stage("v8.syntax", 2, "v8.prepare"), Stage("v8.test.yaxunit", 3, "v8.prepare"), Stage("report.publish", 4, "v8.syntax", "v8.test.yaxunit") };
+            var states = new ObservableCollection<StageNode> { new("v8.syntax", null, "Syntax", "running", 1, null), new("v8.test.yaxunit", null, "YAxUnit", "running", 1, null) };
+            var view = new PipelineGraphView { Plan = plan, Stages = states, Width = 420, Height = 260 };
+            view.Measure(new(420, 260)); view.Arrange(new(0, 0, 420, 260)); view.UpdateLayout();
+            string? selected = null; view.StageSelected += (_, args) => selected = args.StageId;
+            view.SelectStage("v8.syntax");
+            var buttons = Descendants(view).OfType<Button>().ToArray();
+            Assert.All(buttons, button => Assert.True(button.Focusable && button.IsTabStop));
+            var syntax = buttons.Single(b => Equals(b.Tag, "v8.syntax"));
+            var scroll = Descendants(view).OfType<ScrollViewer>().First();
+            scroll.ScrollToHorizontalOffset(80); view.UpdateLayout(); var offset = scroll.HorizontalOffset;
+            states[0] = new("v8.syntax", null, "Syntax", "succeeded", 1, 150);
+            Assert.Equal("v8.syntax", selected);
+            Assert.Equal("v8.syntax", view.SelectedStageId);
+            Assert.Same(syntax, Descendants(view).OfType<Button>().Single(b => Equals(b.Tag, "v8.syntax")));
+            Assert.Equal(offset, scroll.HorizontalOffset);
+            Assert.Contains("Успешно", System.Windows.Automation.AutomationProperties.GetName(syntax));
+        });
+    }
+
+    [Theory]
+    [InlineData("infra-failed", 1)]
+    [InlineData("infra-failed", 2)]
+    [InlineData("test-failed", 2)]
+    public void SyntaxErrorTextFitsInsideCard(string state, int attempt)
+    {
+        Sta.Run(() => {
+            var view = new PipelineGraphView {
+                Plan = [Stage("v8.syntax", 0) with { Name = "Синтаксическая проверка" }],
+                Stages = [new("v8.syntax", null, "Синтаксическая проверка", state, attempt, 35000)],
+                Width = 420, Height = 260, FontFamily = new FontFamily("Segoe UI"), FontSize = 14
+            };
+            view.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("/v8-ci_gui;component/Theme/Colors.xaml", UriKind.Relative) });
+            view.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("/v8-ci_gui;component/Theme/Controls.xaml", UriKind.Relative) });
+            view.Measure(new(420, 260)); view.Arrange(new(0, 0, 420, 260)); view.UpdateLayout();
+            var button = Descendants(view).OfType<Button>().Single(b => Equals(b.Tag, "v8.syntax"));
+            foreach (var text in Descendants(button).OfType<TextBlock>())
+            {
+                var bounds = text.TransformToAncestor(button).TransformBounds(new Rect(text.RenderSize));
+                Assert.True(bounds.Top >= button.Padding.Top && bounds.Bottom <= button.ActualHeight - button.Padding.Bottom,
+                    $"{text.Text}: {bounds} outside card height {button.ActualHeight}");
+            }
+            if (Environment.GetEnvironmentVariable("V8_CI_GUI_RENDER_DIR") is { } output)
+            {
+                Directory.CreateDirectory(output);
+                var bitmap = new RenderTargetBitmap(420, 260, 96, 96, PixelFormats.Pbgra32); bitmap.Render(view);
+                var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(bitmap));
+                using var stream = File.Create(Path.Combine(output, $"syntax-{state}-attempt-{attempt}.png")); encoder.Save(stream);
+            }
+        });
+    }
+    private static IEnumerable<DependencyObject> Descendants(DependencyObject root)
+    {
+        for (var index = 0; index < VisualTreeHelper.GetChildrenCount(root); index++)
+        {
+            var child = VisualTreeHelper.GetChild(root, index); yield return child;
+            foreach (var descendant in Descendants(child)) yield return descendant;
+        }
+    }
+}

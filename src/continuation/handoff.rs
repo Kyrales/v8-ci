@@ -340,6 +340,8 @@ fn validate_whitelisted_path(path: &Path) -> Result<(), HandoffError> {
     let text = path.to_string_lossy().replace('\\', "/");
     let fixed = FIXED_FILES.contains(&text.as_str());
     let portable = text.starts_with("results/tests/yaxunit/")
+        || text.starts_with("results/tests/syntax/")
+        || text == "inputs/syntax-exceptions.txt"
         || text.starts_with("results/tests/va/")
         || text.starts_with("results/publications/report.publish/")
         || (text.starts_with("results/publications/release.publish/") && text.ends_with(".json"));

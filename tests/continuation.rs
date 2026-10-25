@@ -21,6 +21,72 @@ use v8_ci::run_store::{CleanActionOutcome, CleanOptions, RunStore};
 use v8_ci::scheduler::StepExecutionOutcome;
 
 #[test]
+fn graph_managed_run_restores_execution_and_forward_dependency_prefix() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::create_dir_all(temp.path().join("state")).unwrap();
+    fs::create_dir_all(temp.path().join("locks")).unwrap();
+    let config_path = temp.path().join("v8ci.yaml");
+    fs::write(&config_path, "version: 2\nscheduling: { max_parallel: 2 }\ninfobase: { type: file }\npipelines:\n  ci:\n    - v8.prepare\n    - step: v8.syntax\n      needs: [v8.test.yaxunit]\n    - step: v8.test.yaxunit\n      needs: [v8.prepare]\n    - v8.cleanup\n").unwrap();
+    let raw = load_config(&config_path, &NoEnv).unwrap();
+    let selection = Selection {
+        profile: None,
+        pipeline: Some("ci".into()),
+    };
+    let snapshot = raw.canonical_snapshot(&selection).unwrap();
+    let config = resolve_config(raw, selection, &HostPolicy::deny_all()).unwrap();
+    let plan = Planner::build(&config, "ci").unwrap();
+    let executable = v8_ci::domain::ExecutablePlanSnapshot::from_plan(&plan);
+    let policy = policy(temp.path());
+    let mut store = RunStore::create_invocation(
+        &policy,
+        "default",
+        &context(),
+        executable_identity(),
+        RedactionSet::default(),
+    )
+    .unwrap();
+    let identity = store.bind_plan(&snapshot, &executable, &plan).unwrap();
+    let locator = store.locator().unwrap().clone();
+    let marker = store.root().join("staging/cf/v8.syntax/session-barrier.cf");
+    store
+        .begin_consumer_server_barrier("v8.syntax", "Srvr=test;Ref=syntax", &marker)
+        .unwrap();
+    store
+        .advance_consumer_server_barrier("v8.syntax", v8_ci::run_store::ServerBarrierPhase::Denied)
+        .unwrap();
+    drop(store);
+    let (mut reopened, restored, _) = RunStore::open_managed(
+        &policy,
+        &locator,
+        &identity,
+        &context(),
+        RedactionSet::default(),
+    )
+    .unwrap();
+    assert!(!reopened.consumer_resources_quiescent());
+    assert!(reopened.cleanup_consumer_infobases("v8.syntax").is_err());
+    assert_eq!(
+        reopened.group_server_barriers()["v8.syntax"].phase,
+        v8_ci::run_store::ServerBarrierPhase::Denied
+    );
+    reopened.clear_consumer_server_barrier("v8.syntax").unwrap();
+    assert!(reopened.consumer_resources_quiescent());
+    assert_eq!(restored.execution().max_parallel, 2);
+    assert_eq!(
+        restored.execution().mode,
+        v8_ci::config::PipelineExecutionMode::Graph
+    );
+    assert_eq!(
+        restored
+            .prefix_through(&StepId::new("v8.syntax"))
+            .unwrap()
+            .nodes
+            .len(),
+        3
+    );
+}
+
+#[test]
 fn legacy_release_plan_continues_with_current_cf_artifact_contract() {
     let bytes = include_bytes!("fixtures/legacy-release-archive-executable-plan.json");
     let bytes = bytes.strip_suffix(b"\n").unwrap_or(bytes);

@@ -30,6 +30,183 @@ fn minimal_config() -> (tempfile::TempDir, std::path::PathBuf) {
     (temp, config)
 }
 
+#[test]
+fn cli_graph_through_va_then_continue_syntax_and_report() {
+    graph_segment_then_report("--through", "v8.test.va", "success");
+}
+
+#[test]
+fn cli_before_report_finishes_all_checks_then_publishes_without_checkout() {
+    graph_segment_then_report("--before", "report.publish", "success");
+}
+
+#[test]
+fn cli_before_report_preserves_test_failure_and_still_publishes() {
+    graph_segment_then_report("--before", "report.publish", "partial");
+}
+
+fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str) {
+    let temp = tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    for directory in ["workspace", "state", "exports", "locks", "tools"] {
+        fs::create_dir_all(temp.path().join(directory)).unwrap();
+    }
+    fs::create_dir_all(workspace.join("missing-edt")).unwrap();
+    let binary = temp
+        .path()
+        .join("tools")
+        .join(if cfg!(windows) { "v8-ci.exe" } else { "v8-ci" });
+    fs::copy(Command::cargo_bin("v8-ci").unwrap().get_program(), &binary).unwrap();
+    let runner = fake_runner(&temp, scenario);
+    fs::write(workspace.join("seed.1CD"), b"seed").unwrap();
+    fs::write(workspace.join("exceptions.txt"), "original-known-message\n").unwrap();
+    fs::write(workspace.join("VAParams.json"), "{}").unwrap();
+    fs::write(workspace.join("v8project.yaml"), "format: EDT\nworkPath: build\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: missing-edt\ntests:\n  va:\n    params_path: VAParams.json\n").unwrap();
+    let slash = |path: &std::path::Path| path.to_string_lossy().replace('\\', "/");
+    let config = workspace.join("v8ci.yaml");
+    fs::write(&config, format!("version: 2\ndefault_pipeline: ci\nsyntax:\n  exception_file: exceptions.txt\ninfobase: {{ type: file, seed: seed.1CD }}\nreport:\n  publish:\n    allure:\n      service_url: https://reports.example.org\n      project_id: syntax-tests\n      request_timeout: 5s\n      locks: {{ mode: local, root: '{}' }}\n      publish_mode: dry-run\npipelines:\n  ci:\n    - v8.prepare\n    - step: v8.syntax\n      needs: [v8.prepare]\n    - step: v8.test.yaxunit\n      needs: [v8.prepare]\n    - step: v8.test.va\n      needs: [v8.test.yaxunit]\n    - report.publish\n    - v8.cleanup\n", slash(&temp.path().join("locks/report")))).unwrap();
+    if boundary_option == "--before" {
+        let yaml = fs::read_to_string(&config)
+            .unwrap()
+            .replace("https://reports.example.org", "${LATER_REPORT_URL}")
+            .replace(
+                "    - report.publish",
+                "    - step: v8.test.va\n      needs: [v8.test.yaxunit]\n    - report.publish",
+            );
+        fs::write(&config, yaml).unwrap();
+    }
+    let policy = temp.path().join("policy.yaml");
+    fs::write(&policy, format!("continuation:\n  managed_state_roots: {{ default: '{}' }}\n  ci_export_roots: ['{}']\n  durable_lock_root: '{}'\n  runner_instance_id: graph-test\n  process_lease: 30s\n  max_handoff_bytes: 1048576\n  max_handoff_files: 64\n  max_handoff_file_bytes: 524288\n  trusted_tool_roots: ['{}']\n", slash(&temp.path().join("state")), slash(&temp.path().join("exports")), slash(&temp.path().join("locks")), slash(binary.parent().unwrap()))).unwrap();
+    let policy_yaml = fs::read_to_string(&policy).unwrap();
+    fs::write(
+        &policy,
+        format!("allowed_env: [LATER_REPORT_URL]\n{policy_yaml}"),
+    )
+    .unwrap();
+    let context = temp.path().join("context.json");
+    fs::write(&context, r#"{"provider":"gitflic","project":"https://gitflic.ru/company/graph-test","pipeline_id":"42","commit_sha":"0123456789abcdef","ref_name":"main","ref_kind":"branch"}"#).unwrap();
+    let first = temp.path().join("exports/first");
+    if boundary_option == "--before" {
+        Command::new(&binary)
+            .env("V8_CI_RUNNER", &runner)
+            .env_remove("LATER_REPORT_URL")
+            .args([
+                "--config",
+                config.to_str().unwrap(),
+                "--policy",
+                policy.to_str().unwrap(),
+                "validate",
+                "--staged",
+                "--pipeline",
+                "ci",
+                "--before",
+                target,
+                "--context",
+                context.to_str().unwrap(),
+                "--handoff-out",
+                first.to_str().unwrap(),
+            ])
+            .assert()
+            .success();
+        assert!(find_file_option(&temp.path().join("state"), "run.json").is_none());
+    }
+    Command::new(&binary)
+        .env("V8_CI_RUNNER", &runner)
+        .env_remove("LATER_REPORT_URL")
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "--policy",
+            policy.to_str().unwrap(),
+            "run",
+            "ci",
+            boundary_option,
+            target,
+            "--context",
+            context.to_str().unwrap(),
+            "--handoff-out",
+            first.to_str().unwrap(),
+        ])
+        .assert()
+        .code(if scenario == "partial" { 1 } else { 0 });
+    let calls = fs::read_to_string(temp.path().join("runner-calls.log")).unwrap();
+    assert!(
+        calls
+            .lines()
+            .any(|line| line.split_whitespace().any(|token| token == "syntax"))
+            == (boundary_option == "--before"),
+        "syntax must follow the selected boundary: {calls}"
+    );
+    let first_run = find_file_option(&temp.path().join("state"), "run.json").unwrap();
+    let first_state: serde_json::Value =
+        serde_json::from_slice(&fs::read(first_run).unwrap()).unwrap();
+    assert_eq!(first_state["states"]["report.publish"]["state"], "pending");
+    if boundary_option == "--before" {
+        assert_eq!(
+            first_state["states"]["v8.test.va.barrier"]["state"],
+            "succeeded"
+        );
+    }
+    fs::write(workspace.join("exceptions.txt"), "modified-known-message\n").unwrap();
+    fs::remove_file(workspace.join("v8project.yaml")).unwrap();
+    let second = temp.path().join("exports/second");
+    Command::new(&binary)
+        .env("V8_CI_RUNNER", &runner)
+        .env("LATER_REPORT_URL", "https://reports.example.org")
+        .args([
+            "--policy",
+            policy.to_str().unwrap(),
+            "continue",
+            "--handoff",
+            first.to_str().unwrap(),
+            "--context",
+            context.to_str().unwrap(),
+            "--through",
+            "report.publish",
+            "--handoff-out",
+            second.to_str().unwrap(),
+        ])
+        .assert()
+        .code(if scenario == "partial" { 1 } else { 0 });
+    let calls = fs::read_to_string(temp.path().join("runner-calls.log")).unwrap();
+    for command in ["push", "syntax", "yaxunit", "va"] {
+        assert_eq!(
+            calls
+                .lines()
+                .filter(|line| line.split_whitespace().any(|token| token == command))
+                .count(),
+            if command == "va" && boundary_option == "--before" {
+                2
+            } else {
+                1
+            },
+            "{command}: {calls}"
+        );
+    }
+    let run = find_file_option(&temp.path().join("state"), "run.json").unwrap();
+    let root = run.parent().unwrap();
+    assert_eq!(
+        fs::read_to_string(root.join("inputs/syntax-exceptions.txt")).unwrap(),
+        "original-known-message\n"
+    );
+    let evidence: serde_json::Value = serde_json::from_slice(
+        &fs::read(root.join("results/evidence/allure-dry-run.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        evidence["files"].as_array().unwrap().len(),
+        if boundary_option == "--before" { 4 } else { 3 }
+    );
+    let state: serde_json::Value = serde_json::from_slice(&fs::read(&run).unwrap()).unwrap();
+    assert_eq!(
+        state["attempt_history"]["report.publish"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
 fn write_pipeline(config: &std::path::Path, include_default: bool, steps: &[&str]) {
     let seed = config.parent().expect("config parent").join("seed.1CD");
     let default = if include_default {
@@ -49,6 +226,124 @@ fn write_pipeline(config: &std::path::Path, include_default: bool, steps: &[&str
         ),
     )
     .expect("configuration fixture");
+}
+
+#[cfg(windows)]
+#[test]
+fn cli_graph_cancel_resume_keeps_barriers() {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Console::GenerateConsoleCtrlEvent;
+    let (temp, config) = minimal_config();
+    for directory in ["state", "exports", "locks", "tools"] {
+        fs::create_dir_all(temp.path().join(directory)).unwrap();
+    }
+    let binary = temp.path().join("tools/v8-ci.exe");
+    fs::copy(Command::cargo_bin("v8-ci").unwrap().get_program(), &binary).unwrap();
+    let runner = fake_runner(&temp, "syntax-hang");
+    let slash = |path: &std::path::Path| path.to_string_lossy().replace('\\', "/");
+    let policy = temp.path().join("policy.yaml");
+    fs::write(&policy, format!("continuation:\n  managed_state_roots: {{ default: '{}' }}\n  ci_export_roots: ['{}']\n  durable_lock_root: '{}'\n  runner_instance_id: graph-cancel-test\n  process_lease: 30s\n  max_handoff_bytes: 1048576\n  max_handoff_files: 64\n  max_handoff_file_bytes: 524288\n  trusted_tool_roots: ['{}']\n", slash(&temp.path().join("state")), slash(&temp.path().join("exports")), slash(&temp.path().join("locks")), slash(binary.parent().unwrap()))).unwrap();
+    fs::write(&config, "version: 2\ndefault_pipeline: ci\ninfobase: { type: file, seed: seed.1CD }\npipelines:\n  ci:\n    - v8.prepare\n    - step: v8.syntax\n      needs: [v8.prepare]\n    - step: v8.test.yaxunit\n      needs: [v8.syntax]\n    - v8.cleanup\n").unwrap();
+    let context = temp.path().join("context.json");
+    fs::write(&context, r#"{"provider":"gitflic","project":"https://gitflic.ru/company/graph-cancel-test","pipeline_id":"42","commit_sha":"0123456789abcdef","ref_name":"main","ref_kind":"branch"}"#).unwrap();
+    let second = temp.path().join("exports/second");
+    let mut child = StdCommand::new(&binary)
+        .creation_flags(0x0000_0200)
+        .env("V8_CI_RUNNER", &runner)
+        .stdout(fs::File::create(temp.path().join("cancel.stdout")).unwrap())
+        .stderr(fs::File::create(temp.path().join("cancel.stderr")).unwrap())
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "--policy",
+            policy.to_str().unwrap(),
+            "run",
+            "ci",
+            "--context",
+            context.to_str().unwrap(),
+            "--through",
+            "v8.test.yaxunit",
+            "--handoff-out",
+            second.to_str().unwrap(),
+        ])
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let marker = temp.path().join("runner-calls.log.syntax-started");
+    while !marker.exists() && std::time::Instant::now() < deadline {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "continue exited before syntax started"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    if !marker.exists() {
+        child.kill().unwrap();
+        panic!("syntax did not start");
+    }
+    assert_ne!(unsafe { GenerateConsoleCtrlEvent(1, child.id()) }, 0);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            child.kill().unwrap();
+            panic!("cancellation did not drain syntax");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert_eq!(
+        status.code(),
+        Some(130),
+        "{}",
+        fs::read_to_string(temp.path().join("cancel.stderr")).unwrap()
+    );
+    let run = find_file_option(&temp.path().join("state"), "run.json").unwrap();
+    let before: serde_json::Value = serde_json::from_slice(&fs::read(&run).unwrap()).unwrap();
+    assert_eq!(before["states"]["v8.syntax"]["state"], "cancelled");
+    assert!(
+        second.join("handoff.json").is_file(),
+        "cancelled segment must export its terminal state"
+    );
+    let resumed = Command::new(&binary)
+        .env("V8_CI_RUNNER", &runner)
+        .args([
+            "--policy",
+            policy.to_str().unwrap(),
+            "continue",
+            "--handoff",
+            second.to_str().unwrap(),
+            "--context",
+            context.to_str().unwrap(),
+            "--through",
+            "v8.cleanup",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        resumed.status.code(),
+        Some(130),
+        "continuation must preserve cancellation: {}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    let calls = fs::read_to_string(temp.path().join("runner-calls.log")).unwrap();
+    assert_eq!(
+        calls
+            .lines()
+            .filter(|line| line.split_whitespace().any(|token| token == "syntax"))
+            .count(),
+        1,
+        "cancelled syntax must not restart"
+    );
+    assert!(
+        !calls
+            .lines()
+            .any(|line| line.split_whitespace().any(|token| token == "yaxunit")),
+        "cancelled producer must block its consumer"
+    );
+    let after: serde_json::Value = serde_json::from_slice(&fs::read(&run).unwrap()).unwrap();
+    assert_eq!(after["states"]["v8.syntax"]["state"], "cancelled");
+    assert_eq!(after["states"]["v8.cleanup"]["state"], "succeeded");
 }
 
 fn fake_runner(temp: &tempfile::TempDir, scenario: &str) -> std::path::PathBuf {
@@ -102,7 +397,7 @@ fn main() {{
         println!("cluster : 11111111-1111-1111-1111-111111111111\nhost : cluster.example\nport : 1541");
     }}
     if args.starts_with(&["infobase".into(), "summary".into(), "list".into()]) {{
-        println!("infobase : aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa\nname : ci_prepare\n\ninfobase : bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb\nname : ci_yaxunit\n\ninfobase : cccccccc-cccc-cccc-cccc-cccccccccccc\nname : ci_va");
+        println!("infobase : aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa\nname : ci_prepare\n\ninfobase : bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb\nname : ci_yaxunit\n\ninfobase : cccccccc-cccc-cccc-cccc-cccccccccccc\nname : ci_va\n\ninfobase : eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee\nname : ci_syntax");
     }}
     if args.starts_with(&["session".into(), "list".into()]) && !std::path::Path::new({terminated:?}).exists() {{
         println!("session : dddddddd-dddd-dddd-dddd-dddddddddddd\ninfobase : aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
@@ -336,6 +631,46 @@ fn plan_is_static_and_prints_the_stable_dag() {
 }
 
 #[test]
+fn banner_shows_resolved_default_and_explicit_profiles() {
+    let (_temp, config) = minimal_config();
+    let yaml = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        format!("{yaml}\ndefault_profile: file\nprofiles:\n  file: {{}}\n  alternate: {{}}\n"),
+    )
+    .unwrap();
+    for (args, profile) in [
+        (vec![], "file"),
+        (vec!["--profile", "alternate"], "alternate"),
+    ] {
+        let output = Command::cargo_bin("v8-ci")
+            .unwrap()
+            .args(["--config", config.to_str().unwrap(), "plan", "ci"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let expected = format!(
+            "v8-ci version {}, profile {profile}, pipeline ci",
+            env!("CARGO_PKG_VERSION")
+        );
+        assert_eq!(
+            stderr
+                .lines()
+                .filter(|line| line.starts_with("v8-ci version "))
+                .collect::<Vec<_>>(),
+            [expected]
+        );
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap();
+    }
+}
+
+#[test]
 fn missing_explicit_config_is_a_configuration_error() {
     let temp = tempdir().expect("temporary fixture");
     let missing = temp.path().join("missing.yaml");
@@ -350,6 +685,41 @@ fn missing_explicit_config_is_a_configuration_error() {
         ])
         .assert()
         .code(2);
+}
+
+#[test]
+fn validate_rejects_inconsistent_va_dependencies_before_runtime_checks() {
+    for explicit_pipeline in [false, true] {
+        let (temp, config) = minimal_config();
+        fs::write(&config, "version: 2\ndefault_pipeline: ci\ninfobase: { type: file, seed: seed.1CD }\npipelines:\n  ci:\n    - v8.prepare\n    - v8.test.yaxunit\n    - step: v8.test.va\n      needs: [v8.prepare]\n    - step: v8.test.va\n      needs: [v8.test.yaxunit]\n    - v8.cleanup\n").unwrap();
+        let runner = fake_runner(&temp, "success");
+        let mut command = Command::cargo_bin("v8-ci").unwrap();
+        command.env("V8_CI_RUNNER", runner).args([
+            "--config",
+            config.to_str().unwrap(),
+            "validate",
+        ]);
+        if explicit_pipeline {
+            command.args(["--pipeline", "ci"]);
+        }
+        let output = command.output().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            diagnostic.contains("all VA groups must declare the same needs"),
+            "{diagnostic}"
+        );
+        assert!(
+            !diagnostic.contains("runtime checks started"),
+            "{diagnostic}"
+        );
+        assert!(!temp.path().join("build/v8-ci").exists());
+    }
 }
 
 #[test]
@@ -1419,6 +1789,80 @@ fn standalone_release_rejects_successful_initialize_without_database_payload() {
     assert_eq!(
         record["attempt_history"]["v8.make.cf"][0]["reason"]["code"],
         "make-cf.verify"
+    );
+}
+
+#[test]
+fn legacy_server_syntax_retry_releases_previous_consumer_lease() {
+    let (temp, config) = minimal_config();
+    write_server_config(&temp, &config);
+    let yaml = fs::read_to_string(&config)
+        .unwrap()
+        .replace(
+            "  server: cluster.example:1545",
+            "  server: cluster.example\n  cluster_host: cluster.example",
+        )
+        .replace(
+            "    prepare: ci_prepare",
+            "    syntax: ci_syntax\n    prepare: ci_prepare",
+        )
+        .replace(
+            "    - v8.prepare\n",
+            "    - v8.prepare\n    - step: v8.syntax\n      retry: 1\n",
+        );
+    fs::write(&config, yaml).unwrap();
+    let runner = fake_runner(&temp, "syntax-retry");
+    let server = fake_server_tool(&temp);
+    let policy = temp.path().join("policy.yaml");
+    fs::write(&policy, "allowed_env: [PG_PASSWORD]\n").unwrap();
+    Command::cargo_bin("v8-ci")
+        .unwrap()
+        .env("V8_CI_RUNNER", runner)
+        .env("V8_CI_RAC", &server)
+        .env("V8_CI_DESIGNER", &server)
+        .env("PG_PASSWORD", "test-password")
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "--policy",
+            policy.to_str().unwrap(),
+            "run",
+        ])
+        .assert()
+        .success();
+    let calls = fs::read_to_string(temp.path().join("runner-calls.log")).unwrap();
+    assert_eq!(
+        calls
+            .lines()
+            .filter(|line| line.split_whitespace().any(|token| token == "syntax"))
+            .count(),
+        2,
+        "{calls}"
+    );
+    let server_calls = fs::read_to_string(temp.path().join("server-calls.log")).unwrap();
+    assert_eq!(
+        server_calls
+            .lines()
+            .filter(|line| line.contains("/RestoreIB")
+                && line.contains("ci_syntax")
+                && !line.contains(" /N "))
+            .count(),
+        2,
+        "{server_calls}"
+    );
+    let run = single_run_root(&temp);
+    let state: serde_json::Value =
+        serde_json::from_slice(&fs::read(run.join("run.json")).unwrap()).unwrap();
+    assert_eq!(
+        state["attempt_history"]["v8.syntax"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(
+        run.join("results/tests/syntax/attempt-2/junit.xml")
+            .is_file()
     );
 }
 

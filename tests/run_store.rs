@@ -7,6 +7,50 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use tempfile::tempdir;
+
+#[test]
+fn prepared_dump_locator_requires_registration_and_matching_artifact_hash() {
+    let temp = tempdir().unwrap();
+    let mut store =
+        v8_ci::run_store::RunStore::create(temp.path(), v8_ci::config::RedactionSet::default())
+            .unwrap();
+    assert!(store.prepared_dump_payload().unwrap().is_none());
+    let staged = store.root().join("staging/dump.dt");
+    fs::create_dir_all(staged.parent().unwrap()).unwrap();
+    fs::write(&staged, b"prepared dump").unwrap();
+    store
+        .publish_artifact(
+            &staged,
+            &v8_ci::run_store::ArtifactDestination::new("prepared/prepared.dt").unwrap(),
+        )
+        .unwrap();
+    assert!(store.prepared_dump_payload().unwrap().is_none());
+    let path = store.root().join("prepared/prepared.dt");
+    store
+        .register_infobase(v8_ci::run_store::DatabasePayloadKind::PreparedDump, &path)
+        .unwrap();
+    assert_eq!(store.prepared_dump_payload().unwrap().unwrap(), path);
+    fs::write(path, b"tampered dump").unwrap();
+    assert!(store.prepared_dump_payload().is_err());
+}
+
+#[test]
+fn syntax_exception_input_is_private_frozen_and_rechecked() {
+    let temp = tempdir().unwrap();
+    let mut store =
+        v8_ci::run_store::RunStore::create(temp.path(), v8_ci::config::RedactionSet::default())
+            .unwrap();
+    let path = store.freeze_syntax_exceptions(b"known message\n").unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"known message\n");
+    assert_eq!(
+        store.freeze_syntax_exceptions(b"known message\n").unwrap(),
+        path
+    );
+    assert!(store.freeze_syntax_exceptions(b"different\n").is_err());
+    fs::write(&path, b"tampered\n").unwrap();
+    assert!(store.freeze_syntax_exceptions(b"known message\n").is_err());
+    assert!(store.artifact_metadata_with_prefix("inputs/").is_empty());
+}
 use v8_ci::domain::{
     AppExitCode, ExecutablePlanSnapshotV1, ReasonCode, StateReason, StepId, StepState,
     aggregate_exit,
@@ -44,18 +88,33 @@ fn stage_logs_are_registered_collision_safe_and_selected_in_plan_order() {
     store
         .activate_stage_log(&StepId::new("v8.prepare"))
         .unwrap();
+    assert!(run_json(&store)["stage_logs"]["v8.prepare"]["started_unix_ms"].is_null());
+    store
+        .activate_stage_log(&StepId::new("v8.prepare"))
+        .unwrap();
     store
         .transition(&StepId::new("v8.prepare"), StepState::Ready)
         .unwrap();
     store
         .transition(&StepId::new("v8.prepare"), StepState::Running)
         .unwrap();
+    let started = run_json(&store)["stage_logs"]["v8.prepare"]["started_unix_ms"]
+        .as_u64()
+        .expect("stage start persisted");
+    assert!(started > 0);
+    assert!(run_json(&store)["stage_logs"]["v8.test.yaxunit"]["started_unix_ms"].is_null());
     store
         .prepare_stage_log_terminal(&StepId::new("v8.prepare"), StepState::Succeeded)
         .unwrap();
     store
         .complete_stage_log(&StepId::new("v8.prepare"))
         .unwrap();
+    assert!(
+        run_json(&store)["stage_logs"]["v8.prepare"]["finished_unix_ms"]
+            .as_u64()
+            .unwrap()
+            >= started
+    );
     store
         .transition(&StepId::new("v8.prepare"), StepState::Succeeded)
         .unwrap();
@@ -525,9 +584,11 @@ fn notification_steps_follow_pipeline_ordinals_instead_of_step_ids() {
     config.pipelines.insert(
         "ci".to_owned(),
         PipelineConfig {
+            execution_mode: Default::default(),
             steps: ordered
                 .into_iter()
                 .map(|step| StepSpec::BuiltIn {
+                    needs: None,
                     va_selection: None,
                     step,
                     timeout: None,
@@ -1068,6 +1129,7 @@ fn run_json_never_contains_secret_bearing_exec_details() {
     config.pipelines.insert(
         "ci".to_owned(),
         PipelineConfig {
+            execution_mode: Default::default(),
             steps: vec![StepSpec::Exec(ExecSpec {
                 command: PathBuf::from("command-secret"),
                 args: vec!["argument-secret".to_owned()],
@@ -1808,6 +1870,39 @@ fn parallel_server_barriers_are_persisted_and_released_independently() {
 }
 
 #[test]
+fn unsafe_consumer_cannot_be_cleaned_while_its_process_may_be_running() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+    for stage in ["v8.syntax", "v8.test.yaxunit", "v8.test.va.1"] {
+        store.mark_consumer_unsafe(stage).unwrap();
+        assert!(!store.consumer_resources_quiescent());
+        assert!(store.cleanup_consumer_infobases(stage).is_err());
+    }
+}
+
+#[test]
+fn syntax_statistics_are_saved_as_test_statistics() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+    store
+        .record_test_statistics(
+            "v8.syntax",
+            v8_ci::run_store::TestStatistics {
+                total: 1,
+                passed: 0,
+                failed: 1,
+                skipped: 0,
+                errors: 0,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        run_json(&store)["test_statistics"]["v8.syntax"]["failed"],
+        1
+    );
+}
+
+#[test]
 fn legacy_attempt_diagnostic_aliases_keep_the_public_step_reason() {
     let temp = tempfile::tempdir().unwrap();
     let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
@@ -1831,6 +1926,7 @@ fn test_statistics_accept_real_va_group_ids_and_reject_foreign_groups() {
     let mut config = resolved_config();
     let pipeline = config.pipelines.get_mut("ci").unwrap();
     pipeline.steps.push(v8_ci::config::StepSpec::BuiltIn {
+        needs: None,
         step: v8_ci::config::StepKind::Va,
         timeout: None,
         retry: 0,

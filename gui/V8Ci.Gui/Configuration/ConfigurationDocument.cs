@@ -164,6 +164,22 @@ public sealed class ConfigurationDocument : INotifyPropertyChanged
         Notify();
     }
     internal void MarkConflict() { HasExternalChange = true; Notify(); }
+
+    internal void Reload(byte[]? bytes)
+    {
+        if (IsDirty) throw new InvalidOperationException("Сначала сохраните или отбросьте несохранённые изменения.");
+        var previousEncoding = encoding; var previousPreamble = preamble;
+        string text;
+        try { text = Decode(bytes ?? []); }
+        catch { encoding = previousEncoding; preamble = previousPreamble; throw; }
+        OriginalBytes = bytes;
+        draft = OriginalText = text;
+        HasExternalChange = false;
+        rewriteNeedsApproval = false; approvedHash = null;
+        Validate();
+        IsReadOnly = Role == DocumentRole.Orchestrator && SchemaVersion is not null and not 2;
+        Notify();
+    }
     internal void SetRecoveredDraft(byte[] desired)
     {
         var originalEncoding = encoding;

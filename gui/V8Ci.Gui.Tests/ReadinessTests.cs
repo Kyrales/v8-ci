@@ -9,6 +9,28 @@ namespace V8Ci.Gui.Tests;
 
 public sealed class ReadinessTests
 {
+    [Theory]
+    [InlineData("required environment variable ALLURE_LOCK_ROOT is missing", "ALLURE_LOCK_ROOT")]
+    [InlineData("pipeline ci-local has 2 VA groups but databases.va has 1 names", "2")]
+    [InlineData("registered server database Ref is missing: syntax_ci", "syntax_ci")]
+    [InlineData("invalid YAML configuration: unexpected token", "YAML")]
+    [InlineData("unknown pipeline step v8.unknown", "v8.unknown")]
+    [InlineData("all VA groups must declare the same needs", "needs")]
+    [InlineData("unexpected internal validation error", "журнал")]
+    public async Task FailedValidationExplainsProblemInRussianAndKeepsTechnicalDetails(string diagnostic, string expected)
+    {
+        await WithReadyProject(async (project, documents, _) => {
+            var snapshot = new CommandBuilder(TestExecutable).Create(project, documents,
+                new RunRequest(new RunSelection("local", "ci", false)), new Dictionary<string, string> {
+                    ["V8CI_TEST_VALIDATE_EXIT"] = "2", ["V8CI_TEST_VALIDATE_DIAGNOSTIC"] = diagnostic }, sensitiveValues: []);
+            var result = await new ReadinessService().CheckAsync(snapshot, CancellationToken.None);
+            Assert.False(result.CanRun);
+            Assert.All(result.Diagnostics, text => Assert.Matches("[А-Яа-яЁё]", text));
+            Assert.Contains(result.Diagnostics, text => text.Contains(expected, StringComparison.Ordinal));
+            Assert.DoesNotContain(diagnostic, result.Diagnostics);
+            Assert.Contains(diagnostic, result.TechnicalDiagnostics);
+        });
+    }
     [Fact]
     public async Task CancelledValidationWaitsForCliCleanup()
     {
