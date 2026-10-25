@@ -2,6 +2,7 @@ using System.IO;
 using V8Ci.Gui.Docker;
 using V8Ci.Gui.Configuration;
 using V8Ci.Gui.Execution;
+using V8Ci.Gui.Runs;
 using V8Ci.Gui.Projects;
 using V8Ci.Gui.Security;
 using V8Ci.Gui.Views;
@@ -1343,6 +1344,31 @@ public sealed class RunViewModelTests
             environment["BASE_PREPARE"] = "second_database";
             var second = new CommandBuilder(fixture.ExecutablePath).Create(documents.Project, documents, new RunRequest(new("server", "ci", false)), environment);
             Assert.Equal(first.ResourceKeys, second.ResourceKeys);
+        });
+    }
+
+    [Fact]
+    public async Task ArtifactFoldersFollowSelectedPipelineOrderWithStageResultsTogether()
+    {
+        await WithRun((model, _, _) =>
+        {
+            var paths = new[] { "results/diagnostics/syntax/attempt-1/summary.json", "results/publications/report.publish/result.json",
+                "results/tests/syntax/attempt-1/junit.xml", "results/tests/va/attempt-1/a.json", "results/tests/yaxunit/attempt-1/junit.xml",
+                "prepared/prepared.dt", "steps/one/log.txt", "results/diagnostics/va/attempt-1/log.txt" };
+            foreach (var reversed in new[] { false, true })
+            {
+                var ids = reversed ? new[] { "v8.prepare", "v8.test.va.1", "v8.test.yaxunit", "v8.syntax", "report.publish" }
+                    : new[] { "v8.prepare", "v8.syntax", "v8.test.yaxunit", "v8.test.va.1", "report.publish" };
+                var observation = new RunObservation("run", Path.GetTempPath(), "terminal", false, [],
+                    ids.Select((id, index) => new PlannedStage(id, index, id, "")).ToArray())
+                    { Artifacts = paths.Select(path => new ObservedArtifact(path, path, 0, "")).ToArray() };
+                typeof(RunViewModel).GetProperty(nameof(RunViewModel.CurrentRun))!.SetValue(model, observation);
+                var expected = reversed
+                    ? new[] { "prepared", "results/tests/va", "results/diagnostics/va", "results/tests/yaxunit", "results/tests/syntax", "results/diagnostics/syntax", "results/publications/report.publish", "steps" }
+                    : new[] { "prepared", "results/tests/syntax", "results/diagnostics/syntax", "results/tests/yaxunit", "results/tests/va", "results/diagnostics/va", "results/publications/report.publish", "steps" };
+                Assert.Equal(expected, model.ResultArtifacts.Select(artifact => artifact.RelativePath));
+            }
+            return Task.CompletedTask;
         });
     }
 

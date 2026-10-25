@@ -39,7 +39,9 @@ public sealed partial class RunViewModel
         { Step = issue.Step is { } step ? MaskResult(step) : null, Code = MaskResult(issue.Code), Message = MaskResult(issue.Message) }).ToArray() ?? [];
     public IReadOnlyList<ResultArtifact> ResultArtifacts => CurrentRun is not { } run ? [] : run.Artifacts
         .GroupBy(artifact => ArtifactFolder(artifact.RelativePath), StringComparer.OrdinalIgnoreCase)
-        .OrderBy(group => group.Key, StringComparer.OrdinalIgnoreCase).Select(group =>
+        .OrderBy(group => ArtifactStageOrder(run, group.Key))
+        .ThenBy(group => group.Key.StartsWith("results/tests/", StringComparison.OrdinalIgnoreCase) ? 0 : 1)
+        .ThenBy(group => group.Key, StringComparer.OrdinalIgnoreCase).Select(group =>
         {
             var available = group.Any(artifact => new ResultLinks().ResolveArtifact(run.Root, artifact.RelativePath) is not null);
             var name = group.Key switch
@@ -52,6 +54,22 @@ public sealed partial class RunViewModel
             };
             return new ResultArtifact(MaskResult(name), group.Key, group.Count(), available, available ? "Открыть папку" : "Папка или файлы недоступны");
         }).ToArray();
+    private static int ArtifactStageOrder(RunObservation run, string folder)
+    {
+        var step = folder.ToLowerInvariant() switch
+        {
+            "prepared" => "v8.prepare",
+            "results/tests/syntax" or "results/diagnostics/syntax" => "v8.syntax",
+            "results/tests/yaxunit" or "results/diagnostics/yaxunit" => "v8.test.yaxunit",
+            "results/tests/va" or "results/diagnostics/va" => "v8.test.va",
+            "results/publications/report.publish" => "report.publish",
+            "results/publications/release.publish" => "release.publish",
+            _ => null
+        };
+        return run.Plan.Where(stage => stage.Id == step || step == "v8.test.va" &&
+                (stage.VaGroupIndex is not null || stage.Id.StartsWith("v8.test.va.", StringComparison.Ordinal) && !stage.IsVaBarrier))
+            .Select(stage => stage.Order).DefaultIfEmpty(int.MaxValue).Min();
+    }
     private static string ArtifactFolder(string path)
     {
         var parts = path.Replace('\\', '/').Split('/');
