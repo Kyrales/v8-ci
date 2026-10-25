@@ -244,6 +244,85 @@ public sealed class RunViewModelTests
     }
 
     [Fact]
+    public async Task ObservedSyntaxAndVaClocksReachCollapsedAndExpandedGraph()
+    {
+        await WithRun(async (model, documents, _) =>
+        {
+            var runRoot = Path.Combine(documents.Project.RepositoryPath, "build", "v8-ci", Guid.NewGuid().ToString());
+            Directory.CreateDirectory(runRoot);
+            var started = DateTimeOffset.UtcNow.AddSeconds(-80).ToUnixTimeMilliseconds();
+            var ids = new[] { "v8.syntax", "v8.test.va.1", "v8.test.va.2", "v8.test.va.barrier" };
+            var run = new {
+                version = 1, lifecycle = new { phase = "running" }, artifacts = new { },
+                states = ids.ToDictionary(id => id, id => new { state = id.EndsWith("barrier") ? "pending" : "running" }),
+                stage_logs = ids.Select((id, index) => new { id, index }).ToDictionary(x => x.id, x => new {
+                    step_id = x.id, plan_position = x.index, relative_path = $"stage-{x.index}.log", lifecycle = "active",
+                    started_unix_ms = (long?)(x.index == 3 ? null : started + x.index * 20000)
+                })
+            };
+            var json = System.Text.Json.Nodes.JsonNode.Parse(System.Text.Json.JsonSerializer.Serialize(run))!;
+            json["stage_logs"]![ids[3]]!.AsObject().Remove("started_unix_ms");
+            await File.WriteAllTextAsync(Path.Combine(runRoot, "run.json"), json.ToJsonString());
+            await File.WriteAllTextAsync(Path.Combine(runRoot, "plan.json"), """
+                {"nodes":[
+                  {"id":"v8.syntax","ordinal":0,"step":{"type":"built-in","kind":"v8.syntax"},"dependencies":[]},
+                  {"id":"v8.test.va.1","ordinal":1,"step":{"type":"built-in","kind":"v8.test.va"},"va_group":{"index":0,"selection":{"tag":["one"],"untag":[]}},"dependencies":[]},
+                  {"id":"v8.test.va.2","ordinal":2,"step":{"type":"built-in","kind":"v8.test.va"},"va_group":{"index":1,"selection":{"tag":["two"],"untag":[]}},"dependencies":[]},
+                  {"id":"v8.test.va.barrier","ordinal":3,"step":{"type":"va-barrier"},"dependencies":[{"all-selected-tests-terminal":{"tests":["v8.test.va.1","v8.test.va.2"]}}]}
+                ]}
+                """);
+            var entry = Assert.Single(await new V8Ci.Gui.Runs.HistoryIndex().LoadAsync(documents.Project, CancellationToken.None));
+            await model.ObserveHistoryAsync(entry, [], CancellationToken.None);
+            Assert.Equal(4, model.Stages.Count);
+            Assert.Equal(started, model.Stages.Single(s => s.Id == ids[0]).StartedAt?.ToUnixTimeMilliseconds());
+            Assert.Equal(started + 20000, model.Stages.Single(s => s.Id == ids[1]).StartedAt?.ToUnixTimeMilliseconds());
+            await model.RefreshRunAsync(CancellationToken.None);
+            Sta.Run(() => {
+                var graph = new PipelineGraphView { Plan = model.GraphPlan, Stages = model.Stages, Width = 1000, Height = 450 };
+                graph.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("/v8-ci_gui;component/Theme/Colors.xaml", UriKind.Relative) });
+                graph.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("/v8-ci_gui;component/Theme/Controls.xaml", UriKind.Relative) });
+                var window = new Window { Content = graph, Width = 1024, Height = 500, ShowInTaskbar = false, ShowActivated = false, Left = -10000, Top = -10000 };
+                window.Show(); window.UpdateLayout();
+                string Label(string id) => System.Windows.Automation.AutomationProperties.GetName(
+                    Descendants(graph).OfType<Button>().Single(b => Equals(b.Tag, id)));
+                void Tick()
+                {
+                    var frame = new DispatcherFrame();
+                    var stop = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1600) };
+                    stop.Tick += (_, _) => { stop.Stop(); frame.Continue = false; };
+                    try { stop.Start(); Dispatcher.PushFrame(frame); } finally { stop.Stop(); }
+                }
+                void Capture(string name)
+                {
+                    if (Environment.GetEnvironmentVariable("V8_CI_GUI_RENDER_DIR") is not { } output) return;
+                    Directory.CreateDirectory(output); graph.UpdateLayout();
+                    var bitmap = new RenderTargetBitmap(1000, 450, 96, 96, PixelFormats.Pbgra32); bitmap.Render(graph);
+                    var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(bitmap));
+                    using var file = File.Create(Path.Combine(output, name)); encoder.Save(file);
+                }
+                try {
+                    Assert.DoesNotContain("—", Label("v8.syntax"));
+                    Assert.DoesNotContain("—", Label("v8.test.va"));
+                    var syntax = Label("v8.syntax"); var va = Label("v8.test.va");
+                    Tick();
+                    Assert.NotEqual(syntax, Label("v8.syntax"));
+                    Assert.NotEqual(va, Label("v8.test.va"));
+                    Capture("clock-observation-collapsed.png");
+                    Descendants(graph).OfType<Button>().Single(b => Equals(b.Tag, "toggle-va")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    Assert.DoesNotContain("—", Label("v8.test.va.1"));
+                    Assert.DoesNotContain("—", Label("v8.test.va.2"));
+                    var first = Label("v8.test.va.1"); var second = Label("v8.test.va.2");
+                    Tick();
+                    Assert.NotEqual(first, Label("v8.test.va.1"));
+                    Assert.NotEqual(second, Label("v8.test.va.2"));
+                    Capture("clock-observation-expanded.png");
+                }
+                finally { window.Close(); }
+            });
+        });
+    }
+
+    [Fact]
     public async Task StageCardsAndJournalBindToObservedRun()
     {
         await WithRun(async (model, documents, root) =>
@@ -258,9 +337,15 @@ public sealed class RunViewModelTests
             var planText = await File.ReadAllTextAsync(planPath);
             await File.WriteAllTextAsync(planPath, planText.Replace("\"dependencies\":[]", "\"dependencies\":[{\"artifact\":{\"producer\":\"source-fixture\"}}]", StringComparison.Ordinal));
             var retainedCard = Assert.Single(model.Stages);
+            var journalPath = Path.Combine(runRoot, "run.json");
+            var journal = System.Text.Json.Nodes.JsonNode.Parse(await File.ReadAllTextAsync(journalPath))!;
+            var startedAt = DateTimeOffset.UtcNow.AddSeconds(-30);
+            journal["stage_logs"]!["v8.prepare"]!["started_unix_ms"] = startedAt.ToUnixTimeMilliseconds();
+            await File.WriteAllTextAsync(journalPath, journal.ToJsonString());
             await model.RunLog.ReadNextPageAsync(CancellationToken.None);
             await model.RefreshRunAsync(CancellationToken.None);
             Assert.Same(retainedCard, Assert.Single(model.Stages));
+            Assert.Equal(startedAt.ToUnixTimeMilliseconds(), Assert.Single(model.Stages).StartedAt?.ToUnixTimeMilliseconds());
             Assert.Equal(1, Assert.Single(model.Stages).Attempt);
             Assert.InRange(Assert.Single(model.Stages).DurationMs!.Value, 4000, 20000);
             Assert.False(model.RunParametersExpanded);

@@ -146,7 +146,7 @@ public sealed partial class RunViewModel
                 var attempt = original.Attempt; var duration = original.DurationMs;
                 if (original.State == "running" && RunLog.AttemptFor(original.SourceId) is { } timing)
                 { attempt = timing.Number; duration = Math.Max(0, (long)((timing.EndedAt ?? DateTimeOffset.UtcNow) - timing.StartedAt).TotalMilliseconds); }
-                var stage = new StageNode(Mask(original.Id), original.Parent, Mask(original.Name), original.State, attempt, duration, Mask(original.Dependencies)) { SourceId = original.SourceId };
+                var stage = new StageNode(Mask(original.Id), original.Parent, Mask(original.Name), original.State, attempt, duration, Mask(original.Dependencies), original.StartedAt, original.FinishedAt) { SourceId = original.SourceId };
                 stage.SetGroupDetails(Mask(original.GroupDetails));
                 var existing = Stages.FirstOrDefault(card => card.SourceId == stage.SourceId);
                 if (existing is null) Stages.Insert(index, stage);
