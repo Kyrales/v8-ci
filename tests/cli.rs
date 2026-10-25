@@ -78,6 +78,47 @@ fn segmented_run_requires_context_through_and_handoff_out_as_a_group() {
 }
 
 #[test]
+fn before_requires_staged_handoff_and_conflicts_with_through() {
+    for args in [
+        vec!["run", "ci", "--before", "report.publish"],
+        vec![
+            "run",
+            "ci",
+            "--before",
+            "report.publish",
+            "--through",
+            "v8.prepare",
+            "--handoff-out",
+            "handoff",
+        ],
+        vec!["validate", "--before", "report.publish"],
+        vec![
+            "validate",
+            "--staged",
+            "--before",
+            "report.publish",
+            "--through",
+            "v8.prepare",
+        ],
+    ] {
+        Command::cargo_bin("v8-ci")
+            .unwrap()
+            .args(args)
+            .assert()
+            .code(2);
+    }
+    for command in ["run", "validate"] {
+        let output = Command::cargo_bin("v8-ci")
+            .unwrap()
+            .args([command, "--help"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains("--before"));
+    }
+}
+
+#[test]
 fn continue_requires_handoff_except_for_cleanup_contract() {
     Command::cargo_bin("v8-ci")
         .unwrap()

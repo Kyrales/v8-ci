@@ -557,6 +557,40 @@ impl Plan {
         }
     }
 
+    pub fn prefix_before(&self, target: &StepId) -> Result<PlanPrefix<'_>, PlannerError> {
+        let boundary = self
+            .node(target)
+            .filter(|node| node.va_group.is_none())
+            .ok_or_else(|| PlannerError::UnknownTarget {
+                target: target.clone(),
+            })?;
+        let nodes = self
+            .nodes
+            .iter()
+            .filter(|node| node.ordinal < boundary.ordinal)
+            .collect::<Vec<_>>();
+        let frontier = *nodes.last().ok_or_else(|| PlannerError::UnknownTarget {
+            target: target.clone(),
+        })?;
+        let ids = nodes.iter().map(|node| node.id()).collect::<BTreeSet<_>>();
+        for node in nodes.iter().copied().chain(std::iter::once(boundary)) {
+            if node.dependencies.iter().any(|dependency| {
+                dependency
+                    .referenced_ids()
+                    .iter()
+                    .any(|id| !ids.contains(id))
+            }) {
+                return Err(PlannerError::ForwardDependency {
+                    id: node.id.clone(),
+                });
+            }
+        }
+        Ok(PlanPrefix {
+            target: frontier.id(),
+            nodes,
+        })
+    }
+
     pub fn prefix_through(&self, target: &StepId) -> Result<PlanPrefix<'_>, PlannerError> {
         let target_node = self
             .node(target)

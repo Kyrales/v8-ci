@@ -38,10 +38,15 @@ Schema v2 также поддерживает staged-запуск без при�
 физическом runner по одноразовому bounded handoff:
 
 ```text
-v8-ci run ci-develop --through v8.test.va --context context.json --handoff-out /srv/gitflic-runner/exports/v8-ci/412-v8-ci
+v8-ci run ci-develop --before report.publish --context context.json --handoff-out /srv/gitflic-runner/exports/v8-ci/412-v8-ci
 v8-ci continue --handoff handoff-v8-ci --context context.json --through report.publish --handoff-out /srv/gitflic-runner/exports/v8-ci/412-report
 v8-ci continue --context context.json --through v8.cleanup
 ```
+
+`--before report.publish` выполняет этапы до отчёта с зависимостями из YAML,
+включая все группы VA. Публикация остаётся следующей job. Этапы до границы
+не должны зависеть от этапов за ней. `--through` по-прежнему выбирает указанный
+этап и его зависимости; `--before` и `--through` взаимоисключаются.
 
 Обычный локальный запуск остаётся одним процессом: `v8-ci run ci-develop --profile file`.
 

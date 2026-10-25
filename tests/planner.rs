@@ -85,6 +85,71 @@ fn graph_prefix_is_dependency_closure() {
 }
 
 #[test]
+fn before_report_selects_both_branches_and_va_barrier() {
+    let config = graph_config(vec![
+        built_in(StepKind::Prepare),
+        needs_step(StepKind::Syntax, &["v8.prepare"]),
+        needs_step(StepKind::Yaxunit, &["v8.prepare"]),
+        needs_step(StepKind::Va, &["v8.test.yaxunit"]),
+        needs_step(StepKind::Va, &["v8.test.yaxunit"]),
+        built_in(StepKind::ReportPublish),
+    ]);
+    let plan = Planner::build(&config, "ci").unwrap();
+    let prefix = plan.prefix_before(&id("report.publish")).unwrap();
+    assert_eq!(
+        prefix
+            .nodes
+            .iter()
+            .map(|node| node.id().as_str())
+            .collect::<Vec<_>>(),
+        [
+            "v8.prepare",
+            "v8.syntax",
+            "v8.test.yaxunit",
+            "v8.test.va.1",
+            "v8.test.va.2",
+            "v8.test.va.barrier"
+        ]
+    );
+    assert_eq!(prefix.target, &id("v8.test.va.barrier"));
+    assert!(plan.prefix_before(&id("v8.prepare")).is_err());
+    assert!(plan.prefix_before(&id("missing")).is_err());
+    assert!(plan.prefix_before(&id("v8.test.va.1")).is_err());
+    let legacy = v2_plan();
+    assert_eq!(
+        legacy
+            .prefix_before(&id("report.publish"))
+            .unwrap()
+            .nodes
+            .len()
+            + 1,
+        legacy
+            .prefix_through(&id("report.publish"))
+            .unwrap()
+            .nodes
+            .len()
+    );
+}
+
+#[test]
+fn before_boundary_rejects_dependency_outside_segment() {
+    let config = graph_config(vec![
+        built_in(StepKind::Prepare),
+        needs_step(StepKind::Syntax, &["v8.test.yaxunit"]),
+        needs_step(StepKind::Yaxunit, &["v8.prepare"]),
+    ]);
+    let plan = Planner::build(&config, "ci").unwrap();
+    assert!(plan.prefix_before(&id("v8.test.yaxunit")).is_err());
+    let misplaced_report = graph_config(vec![
+        built_in(StepKind::Prepare),
+        built_in(StepKind::ReportPublish),
+        needs_step(StepKind::Syntax, &["v8.prepare"]),
+    ]);
+    let plan = Planner::build(&misplaced_report, "ci").unwrap();
+    assert!(plan.prefix_before(&id("report.publish")).is_err());
+}
+
+#[test]
 fn needs_forward_constructor_snapshot_prefix() {
     let config = graph_config(vec![
         built_in(StepKind::Prepare),
