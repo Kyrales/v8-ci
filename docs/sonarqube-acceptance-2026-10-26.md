@@ -1,5 +1,9 @@
 # SonarQube: фактическая приёмка 2026-10-26
 
+Итог: развёртывание, Docker-пробы, выпуск 0.1.19 и реальный GitLab Sonar job
+проверены. Runner сохранён с лимитом 1 по явному решению пользователя;
+одновременное выполнение анализов и MR/new-code context не проверены.
+
 ## Развёртывание — проверено
 
 Цель: dockerman, 192.168.1.59, `/srv/sonarqube`.
@@ -163,11 +167,12 @@ Policy `/srv/v8-ci-gitlab/tools/v8-ci-policy.yaml`, SHA256
 `dc56d68aad8d3927bc09f9a6af4cec09f70972d8bb0101d1313ab6ef62346169`
 (root:root,0644), имеет block list allowed_env без SONAR_TOKEN.
 
-До реального pipeline нужны отдельные операции: обновить установленный CLI
+На момент этого discovery до реального pipeline требовались операции: обновить установленный CLI
 на проверенный musl-релиз с backup/rollback, точечно добавить SONAR_TOKEN в
 allowlist, задать masked GitLab variable и разрешить push/запуск. Существующий
 deploy-v8-ci-dockerman.ps1 использует PuTTY; для исполнения по текущему docker
-skill потребуется OpenSSH-вариант. Сейчас CLI/policy/variables не изменялись.
+skill требовался OpenSSH-вариант. На момент discovery CLI/policy/variables не изменялись;
+дальнейшее фактическое развёртывание описано ниже.
 Evidence: gitlab-tools-discovery.log в workspace плана. Эта проверка
 готовности не является доказательством работы annotations в GitLab.
 
@@ -198,6 +203,63 @@ Windows-проверка сначала остановилась после ус
 windows-dockerman/auto.log, runner-acceptance-execute.log, remote-final-api.log.
 Настоящий GitLab pipeline, annotations, retry и параллельные pipeline
 по-прежнему не проверены; эта проба runner выполнялась через docker exec.
+
+## Развёртывание CLI и настоящая GitLab-приёмка
+
+По запросу пользователя продолжить самостоятельно установлен CLI 0.1.19:
+musl SHA256 `aa62803c0aae29da9ec81d74afe15b103b6278f6e814f3cab30b3d881aa51263`.
+Установщик использовал OpenSSH, паузу/drain GitLab runner, activation lock,
+резервирование трёх файлов и атомарную замену с rollback при ошибке.
+Backup: `/srv/v8-ci-gitlab/tools/sonar-backup-0.1.19-20261026`.
+В policy добавлены SONAR_TOKEN и разрешённый корень `/srv/v8-ci-gitlab/work`;
+итоговый SHA256 policy `386435690c3ac17fc7668c127eccf3596378cddd5d0127938ca749a7f2ac2192`.
+Первый настоящий staged scan выявил пустые allowed roots; до исправления
+сканер не запускался. Исходная policy и промежуточная версия сохранены.
+
+GitLab project 2: создана masked, unprotected, scope `*` переменная SONAR_TOKEN
+с существующим project analysis token (значение не сохранялось в evidence).
+Runner online, paused=false; контейнер не перезапускался.
+В develop опубликованы локальные 4ab1473 и c67d978 с ci.skip. Основная
+.gitlab-ci.yml теперь содержит Sonar annotations/dotenv и GIT_DEPTH=0.
+Полный 1C/release/notify pipeline не запускался в рамках этой приёмки.
+
+Отдельная GitLab-ветка `codex/sonar-acceptance-0.1.19`, commit
+`91d1d4cedc9d08780e04e03ff6ca988266204230`: один sonar_acceptance job,
+staged pipeline из sonar.scan, штатный --ci-context gitlab и handoff.
+Первоначальная команда приёмки несовместимо сочетала --only-stage и
+--ci-context; это исправлено в CI fixture, приложение не менялось.
+
+| Проба | Pipeline | Job | Результат | Annotations |
+|---|---|---|---|---|
+| Успешный анализ | [34](https://gitlab.kpkrs.ru/otus/v8_ci_gitlab/-/pipelines/34) | [162](https://gitlab.kpkrs.ru/otus/v8_ci_gitlab/-/jobs/162) | success, CE SUCCESS | есть |
+| Неверный токен после успеха | [35](https://gitlab.kpkrs.ru/otus/v8_ci_gitlab/-/pipelines/35) | [163](https://gitlab.kpkrs.ru/otus/v8_ci_gitlab/-/jobs/163) | failed | нет, artifact HTTP404 |
+| Retry неудачного job | 35 | [164](https://gitlab.kpkrs.ru/otus/v8_ci_gitlab/-/jobs/164) | failed | нет, artifact HTTP404 |
+| Первый из двух одновременно созданных pipeline | [36](https://gitlab.kpkrs.ru/otus/v8_ci_gitlab/-/pipelines/36) | [165](https://gitlab.kpkrs.ru/otus/v8_ci_gitlab/-/jobs/165) | success, CE SUCCESS | есть |
+| Второй | [37](https://gitlab.kpkrs.ru/otus/v8_ci_gitlab/-/pipelines/37) | [166](https://gitlab.kpkrs.ru/otus/v8_ci_gitlab/-/jobs/166) | success, CE SUCCESS | есть |
+
+В настоящем UI job162 подтверждён External links → SonarQube; screenshot
+`gitlab-acceptance/job-162-link.png` в приватном workspace плана.
+Sonar API подтвердил revision всех трёх анализов равным SHA GitLab commit.
+Для всех пяти запусков cleanup=clean, owned контейнеров/томов нет,
+токена в логах нет. SonarQube UP, обе службы healthy.
+
+Ограничение: jobs165/166 фактически выполнялись последовательно
+(12:57:04.872–12:57:40.817Z и 12:57:40.925–12:58:16.554Z).
+У runner concurrent=1 и limit=1. Пользователь явно выбрал сохранить лимит 1
+и отметить одновременное выполнение непроверенным. Конфигурация runner
+не изменялась; этот критерий исключён пользователем из текущей приёмки.
+MR/new-code context остаётся непроверенным: MR не создавался.
+
+Приватные evidence: gitlab-acceptance/summary.json, job-times.json,
+verified-*.json, annotations-*.json, installation.json, server-verification.log.
+В рамках этого этапа изменялись operator assets/docs, приложение и локальный
+релиз не менялись; повторная сборка не требовалась.
+
+Решения при исполнении: для приёмки использована отдельная ветка с одним
+Sonar job, чтобы не запускать release/notify; policy расширена только на
+рабочий каталог runner; существующий project analysis token передан в masked
+GitLab variable. Runtime отправляет отчёт и ссылку без ожидания Quality Gate.
+MR/new-code context и полный 1C pipeline не входили в выполненные пробы.
 
 ## Регрессия и локальный релиз 0.1.19
 
