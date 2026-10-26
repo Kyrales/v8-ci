@@ -44,6 +44,33 @@ fn load(
 const SONAR: &str = "sonar:\n  server_url: http://192.0.2.59:9000\n  scanner:\n    image: sonarsource/sonar-scanner-cli@sha256:47956b669bf486bdad919e1cbd0533223515aa0b6d1d31763e5a3754942df6d7";
 
 #[test]
+fn sonar_only_pipeline_requires_neither_infobase_nor_runner_even_with_another_pipeline() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(
+        root.path().join("sonar-project.properties"),
+        "sonar.projectKey=test\n",
+    )
+    .unwrap();
+    fs::write(root.path().join("v8ci.yaml"),format!("version: 2\ndefault_pipeline: scan\npipelines:\n  scan: [sonar.scan]\n  build: [v8.prepare]\n{SONAR}\n")).unwrap();
+    let env = Environment(BTreeMap::from([(
+        "SONAR_TOKEN".into(),
+        "private-token".into(),
+    )]));
+    let mut policy = HostPolicy::deny_all();
+    policy.allowed_env.insert("SONAR_TOKEN".into());
+    let config = resolve_config(
+        load_config(&root.path().join("v8ci.yaml"), &env).unwrap(),
+        Selection::default(),
+        &policy,
+    )
+    .unwrap();
+    assert!(!config.requires_runner());
+    let plan = v8_ci::planner::Planner::build(&config, "scan").unwrap();
+    assert_eq!(plan.nodes().len(), 1);
+    assert_eq!(plan.nodes()[0].id().as_str(), "sonar.scan");
+}
+
+#[test]
 fn sonar_defaults_keep_project_settings_in_properties_and_redact_token() {
     let temp = tempfile::tempdir().unwrap();
     let config = load(temp.path(), SONAR, true).unwrap();

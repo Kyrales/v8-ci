@@ -204,6 +204,9 @@ impl RunStore {
     }
 
     pub(crate) fn cleaned_exit(&self) -> Option<AppExitCode> {
+        if self.workspace_pending() {
+            return None;
+        }
         match self.record.lifecycle {
             RunLifecycle::Terminal {
                 exit,
@@ -971,6 +974,7 @@ impl RunStore {
             .keys()
             .filter(|path| {
                 path.starts_with("results/tests/yaxunit/")
+                    || crate::steps::sonar::portable_result_path(path)
                     || path.starts_with("results/tests/syntax/")
                     || path.starts_with("results/tests/va/")
                     || path.starts_with("results/publications/report.publish/")
@@ -1727,7 +1731,28 @@ impl RunStore {
             "attempt_history": self.record.attempt_history,
             "errors": self.record.errors,
             "warnings": self.record.warnings,
+            "sonarqube": self.sonar_result().ok().flatten(),
         })
+    }
+
+    pub fn sonar_result(&self) -> Result<Option<crate::steps::sonar::SonarResult>, RunStoreError> {
+        let relative = "results/sonar/sonar.scan/result.json";
+        let Some(metadata) = self.artifact_metadata(relative) else {
+            return Ok(None);
+        };
+        if metadata.size > 256 * 1024 {
+            return Err(RunStoreError::InvalidArtifactSource {
+                path: relative.into(),
+            });
+        }
+        self.registered_artifact_path(relative)?;
+        let result: crate::steps::sonar::SonarResult = read_json(&self.dir, Path::new(relative))?;
+        if result.submission().is_some()
+            && self.record.states.get("sonar.scan") != Some(&StepState::Succeeded)
+        {
+            return Ok(None);
+        }
+        Ok(Some(result))
     }
 
     pub fn write_plan(&mut self, plan: &Plan) -> Result<(), RunStoreError> {
@@ -2978,10 +3003,16 @@ impl RunStore {
     }
 
     fn workspace_pending(&self) -> bool {
-        self.record
-            .prepare_workspace
-            .as_ref()
-            .is_some_and(|workspace| workspace.is_pending())
+        sonar_resources_pending(&self.dir)
+            || self
+                .record
+                .prepare_workspace
+                .as_ref()
+                .is_some_and(|workspace| workspace.is_pending())
+    }
+
+    pub(crate) fn sonar_cleanup_pending(&self) -> bool {
+        sonar_resources_pending(&self.dir)
     }
 
     fn workspace_exit(&self, requested: AppExitCode) -> AppExitCode {
@@ -4901,6 +4932,11 @@ fn clean_record_is_eligible(
     run: &Path,
     completed_before_unix_ms: Option<u128>,
 ) -> Result<bool, RunStoreError> {
+    let dir = Dir::open_ambient_dir(run, ambient_authority())
+        .map_err(|source| io_error("open Sonar cleanup record directory", run, source))?;
+    if sonar_resources_pending(&dir) {
+        return Ok(false);
+    }
     let record: RunRecord = serde_json::from_slice(
         &fs::read(run.join(RUN_FILE))
             .map_err(|source| io_error("read clean run record", run, source))?,
@@ -4936,6 +4972,11 @@ fn managed_clean_record_is_eligible(
     run: &Path,
     completed_before_unix_ms: u128,
 ) -> Result<bool, RunStoreError> {
+    let dir = Dir::open_ambient_dir(run, ambient_authority())
+        .map_err(|source| io_error("open Sonar cleanup record directory", run, source))?;
+    if sonar_resources_pending(&dir) {
+        return Ok(false);
+    }
     let record: RunRecord = serde_json::from_slice(
         &fs::read(run.join(RUN_FILE))
             .map_err(|source| io_error("read clean run record", run, source))?,
@@ -5448,6 +5489,21 @@ fn hash_reader(reader: &mut File) -> io::Result<String> {
         .collect())
 }
 
+fn sonar_resources_pending(dir: &Dir) -> bool {
+    let path = Path::new("sonar-resources.json");
+    let metadata = match dir.symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+    if !metadata.is_file() || metadata.len() > 65536 {
+        return true;
+    }
+    read_json::<crate::executor::sonar::SonarResourceRecord>(dir, path).map_or(true, |record| {
+        record.validate().is_err() || record.cleanup != "clean" || record.phase != "finished"
+    })
+}
+
 fn read_json<T: DeserializeOwned>(dir: &Dir, path: &Path) -> Result<T, RunStoreError> {
     let mut options = CapOpenOptions::new();
     options.read(true).follow(FollowSymlinks::No);
@@ -5854,6 +5910,73 @@ fn windows_mark_delete(file: &File) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sonar_link_requires_success_and_intact_registered_result() {
+        use crate::steps::sonar::{SonarResult, publish_sonar_artifacts};
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+        let result: SonarResult = serde_json::from_value(serde_json::json!({
+            "status": "submitted", "submission": {
+                "dashboard_url": "http://sonar:9000/dashboard?id=test",
+                "ce_task_id": "task", "ce_task_url": "http://sonar:9000/api/ce/task?id=task"
+            }, "input_manifest_sha256": "a".repeat(64), "attempt": 1
+        }))
+        .unwrap();
+        publish_sonar_artifacts(&mut store, &result, None, "", &RedactionSet::default()).unwrap();
+        store
+            .record
+            .states
+            .insert("sonar.scan".into(), StepState::Ready);
+        assert!(store.sonar_result().unwrap().is_none());
+        store
+            .record
+            .states
+            .insert("sonar.scan".into(), StepState::Succeeded);
+        assert!(
+            store
+                .sonar_result()
+                .unwrap()
+                .unwrap()
+                .submission()
+                .is_some()
+        );
+        fs::write(
+            store.root().join("results/sonar/sonar.scan/result.json"),
+            "{}",
+        )
+        .unwrap();
+        assert!(store.sonar_result().is_err());
+    }
+
+    #[test]
+    fn sonar_uncertain_resources_block_finish_and_history_removal() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+        let path = store.root().join("sonar-resources.json");
+        let nonce = uuid::Uuid::new_v4().to_string();
+        let record = serde_json::json!({
+            "schema": 1, "context": "scanner", "endpoint": "unix:///var/run/docker.sock",
+            "image_id": "sha256:test", "nonce": nonce, "containers": [], "volumes": [],
+            "phase": "scan", "cleanup": "uncertain"
+        });
+        fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+        assert_eq!(
+            store
+                .finish_with_retention(AppExitCode::Success, false)
+                .unwrap(),
+            AppExitCode::Infra
+        );
+        assert_eq!(store.lifecycle_name(), "cleanup-pending");
+        assert!(!clean_record_is_eligible(store.root(), None).unwrap());
+        assert!(!managed_clean_record_is_eligible(store.root(), u128::MAX).unwrap());
+        let mut clean = record;
+        clean["cleanup"] = "clean".into();
+        clean["phase"] = "finished".into();
+        fs::write(&path, serde_json::to_vec(&clean).unwrap()).unwrap();
+        store.cleanup_abandoned_run().unwrap();
+        assert!(clean_record_is_eligible(store.root(), None).unwrap());
+    }
+
     #[test]
     fn clean_preview_preserves_empty_managed_directories() {
         let temp = tempfile::tempdir().unwrap();

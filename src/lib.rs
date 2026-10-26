@@ -131,6 +131,9 @@ async fn run_cli_inner(
         ));
     }
     let docker_options = cli.docker_options();
+    if matches!(cli.command, Command::Run { .. }) {
+        clear_gitlab_sonar_reports_before_run(&cli.config)?;
+    }
     let policy = load_policy(cli.policy.as_deref())?;
     if let Command::Validate {
         staged: true,
@@ -412,7 +415,8 @@ async fn run_cli_inner(
                 cancellation.clone(),
                 docker_options
                     .is_requested()
-                    .then(|| docker_options.clone()),
+                    .then(|| docker_options.clone())
+                    .filter(|_| config.sonar.is_none() || matches!(config.executor, config::ExecutorConfig::Docker(_))),
                 runner_requirement(&config),
             )
             .await
@@ -1063,7 +1067,8 @@ async fn execute_managed_prefix(
     } else {
         config.executor.clone()
     };
-    let executor_context = ExecutorContext::prepare_with_options(
+    let scanner_options = sonar_options_from_docker(docker_options.as_ref());
+    let executor_context = ExecutorContext::prepare_scoped(
         executor_config,
         config.policy.clone(),
         ExecutorLayout {
@@ -1075,13 +1080,20 @@ async fn execute_managed_prefix(
         },
         &process,
         cancellation.clone(),
-        docker_options,
+        if config.sonar.is_some() && matches!(config.executor, config::ExecutorConfig::Local(_)) {
+            None
+        } else {
+            docker_options
+        },
+        runner_requirement(config),
     )
     .await
     .map_err(executor_bootstrap_error)?;
-    store
-        .write_runner_identity(executor_context.identity())
-        .map_err(|error| AppError::Unavailable(error.to_string()))?;
+    if config.requires_runner() {
+        store
+            .write_runner_identity(executor_context.identity())
+            .map_err(|error| AppError::Unavailable(error.to_string()))?;
+    }
     if let Some(identity) = executor_context.docker_identity() {
         store
             .write_docker_identity(identity)
@@ -1102,7 +1114,8 @@ async fn execute_managed_prefix(
     } else {
         composition::PipelineStepExecutor::new(config, &executor_context, run_id.clone())
     }
-    .map_err(|error| AppError::Unavailable(error.to_string()))?;
+    .map_err(|error| AppError::Unavailable(error.to_string()))?
+    .with_sonar_options(scanner_options);
     let progress = ProgressReporter::stderr(config.redactions.clone());
     let mut scheduler = Scheduler::new_with_progress(store, cancellation, progress);
     let result = if plan.execution().mode == config::PipelineExecutionMode::Graph {
@@ -1288,6 +1301,12 @@ async fn continue_pipeline(
         continuation::HandoffImporter::import(policy.continuation(), handoff, &identity, &plan)
             .map_err(|error| AppError::Unavailable(error.to_string()))?;
     validate_imported_handoff(&store, &imported, &snapshot)?;
+    let sonar_target = domain::StepId::new(through);
+    let sonar_prefix = plan
+        .prefix_through(&sonar_target)
+        .map_err(|error| AppError::Config(error.to_string()))?;
+    steps::sonar::validate_continuation_checkout(&sonar_prefix, &store.state_snapshot())
+        .map_err(|error| AppError::Config(error.to_string()))?;
     // Reject a conflicting immutable image expectation before claiming the
     // generation, including export-only recovery. A rejected request must not
     // consume the handoff lease or delay a corrected invocation.
@@ -1683,6 +1702,7 @@ async fn cleanup_local_workspace(
     .map_err(|error| AppError::Unavailable(error.to_string()))?;
     let mut store = RunStore::open_local_workspace(&build_root, run_id)
         .map_err(|error| AppError::Unavailable(error.to_string()))?;
+    reconcile_sonar_cleanup(&store).await?;
     if let Some(exit) = store.cleaned_exit() {
         return Ok(exit);
     }
@@ -1836,6 +1856,31 @@ async fn cleanup_local_workspace(
         .map_err(|error| AppError::Unavailable(error.to_string()))
 }
 
+async fn reconcile_sonar_cleanup(store: &RunStore) -> Result<(), AppError> {
+    if !store.sonar_cleanup_pending() {
+        return Ok(());
+    }
+    let docker_executable =
+        process::resolve_executable(&executable_from_env("V8_CI_DOCKER", "docker"))
+            .map_err(|error| AppError::Unavailable(error.to_string()))?;
+    let layout = executor::ExecutorLayout {
+        project_root: store.root().to_owned(),
+        run_root: store.root().to_owned(),
+        run_id: store
+            .root()
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+        docker_executable,
+        runner_executable: std::path::PathBuf::new(),
+    };
+    executor::sonar::SonarDockerExecutor::new(&SystemProcessPort::new())
+        .reconcile_sonar_resources(&layout, &store.root().join("sonar-resources.json"))
+        .await
+        .map_err(|error| AppError::Unavailable(error.to_string()))
+}
+
 async fn cleanup_managed_run(
     policy: &HostPolicy,
     run_id: &str,
@@ -1861,6 +1906,7 @@ async fn cleanup_managed_run(
     .map_err(|error| AppError::Unavailable(error.to_string()))?;
     gui_protocol::notify_run_started(store.root())
         .map_err(|error| AppError::Unavailable(error.to_string()))?;
+    reconcile_sonar_cleanup(&store).await?;
     reconcile_cleanup_external_state(
         &mut store,
         &snapshot,
@@ -2052,6 +2098,7 @@ async fn reconcile_cleanup_external_state(
     docker_options: &executor::DockerExecutionOptions,
     cancellation: tokio_util::sync::CancellationToken,
 ) -> Result<(), AppError> {
+    reconcile_sonar_cleanup(store).await?;
     let raw = snapshot
         .rehydrate(Box::new(ManagedCiEnv::new(context.clone())))
         .map_err(|error| AppError::Config(error.to_string()))?;
@@ -2225,7 +2272,11 @@ async fn run_pipeline(
                     matches!(config.executor, config::ExecutorConfig::Docker(_)),
                     matches!(config.infobase, config::InfobaseConfig::File(_)),
                 ))
-            .then(|| docker_options.clone()),
+            .then(|| docker_options.clone())
+            .filter(|_| {
+                config.sonar.is_none()
+                    || matches!(config.executor, config::ExecutorConfig::Docker(_))
+            }),
             runner_requirement(config),
         )
         .await
@@ -2279,7 +2330,9 @@ async fn run_pipeline(
         }
         let mut executor =
             match composition::PipelineStepExecutor::new(config, &context, run_id.clone()) {
-                Ok(executor) => executor,
+                Ok(executor) => {
+                    executor.with_sonar_options(sonar_options_from_docker(Some(docker_options)))
+                }
                 Err(error) => {
                     let message = error.to_string();
                     store
@@ -2358,7 +2411,12 @@ async fn run_pipeline(
     if let Ok(exit) = &completed
         && !gui_protocol::events_enabled()
     {
-        println!("{}", serde_json::json!({ "run_id": run_id, "exit": exit }));
+        let mut result = serde_json::json!({ "run_id": run_id, "exit": exit });
+        if let Ok(Some(sonar)) = store.sonar_result() {
+            result["sonarqube"] =
+                serde_json::to_value(sonar).map_err(|e| AppError::Unavailable(e.to_string()))?;
+        }
+        println!("{result}");
     }
     completed
 }
@@ -2369,6 +2427,43 @@ fn runner_requirement(config: &config::ResolvedConfig) -> executor::RunnerRequir
     } else {
         executor::RunnerRequirement::NotRequired
     }
+}
+
+fn sonar_options_from_docker(
+    options: Option<&executor::DockerExecutionOptions>,
+) -> executor::DockerExecutionOptions {
+    executor::DockerExecutionOptions {
+        context: options.and_then(|o| o.context.clone()),
+        expected_endpoint: options.and_then(|o| o.expected_endpoint.clone()),
+        expected_image_id: None,
+    }
+}
+
+fn clear_gitlab_sonar_reports_before_run(config_path: &std::path::Path) -> Result<(), AppError> {
+    if std::env::var("GITLAB_CI").as_deref() != Ok("true") {
+        return Ok(());
+    }
+    let Some(root) = std::env::var_os("CI_PROJECT_DIR").map(std::path::PathBuf::from) else {
+        return Ok(());
+    };
+    let canonical_root = root
+        .canonicalize()
+        .map_err(|e| AppError::Config(e.to_string()))?;
+    let config = config_path
+        .canonicalize()
+        .map_err(|e| AppError::Config(e.to_string()))?;
+    if !config.starts_with(&canonical_root) {
+        return Err(AppError::Config(
+            "GitLab config is outside CI_PROJECT_DIR".into(),
+        ));
+    }
+    let export = root.join("build/sonar");
+    if export.exists() {
+        steps::sonar::GitLabSonarExport::new(&root, &export)
+            .and_then(|export| export.clear())
+            .map_err(|e| AppError::Unavailable(e.to_string()))?;
+    }
+    Ok(())
 }
 
 fn finish_pipeline(

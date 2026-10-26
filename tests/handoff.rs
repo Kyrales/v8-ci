@@ -96,6 +96,54 @@ fn setup() -> (tempfile::TempDir, ContinuationPolicy, PathBuf, RunIdentity) {
 }
 
 #[test]
+fn sonar_handoff_carries_verified_result_without_sources_or_work_volumes() {
+    let (temp, policy, source, identity) = setup();
+    let path = "results/sonar/sonar.scan/result.json";
+    fs::create_dir_all(source.join("results/sonar/sonar.scan")).unwrap();
+    let bytes = br#"{"status":"submitted","dashboard_url":"http://sonar/dashboard?id=project"}"#;
+    fs::write(source.join(path), bytes).unwrap();
+    let output = temp.path().join("exports/sonar");
+    HandoffExporter::export(
+        &policy,
+        &source,
+        &output,
+        &identity,
+        1,
+        uuid::Uuid::new_v4().to_string(),
+        StepId::new("report.publish"),
+        BTreeMap::new(),
+        &[PathBuf::from(path)],
+        &RedactionSet::default(),
+    )
+    .unwrap();
+    let imported =
+        HandoffImporter::import(&policy, &output, &identity, &plan(temp.path())).unwrap();
+    assert_eq!(imported.bytes(path).unwrap(), bytes);
+    fs::write(output.join(path), b"tampered").unwrap();
+    assert!(HandoffImporter::import(&policy, &output, &identity, &plan(temp.path())).is_err());
+    fs::write(
+        source.join("results/sonar/sonar.scan/SONAR_TOKEN"),
+        b"secret",
+    )
+    .unwrap();
+    assert!(
+        HandoffExporter::export(
+            &policy,
+            &source,
+            &temp.path().join("exports/forbidden-sonar"),
+            &identity,
+            1,
+            uuid::Uuid::new_v4().to_string(),
+            StepId::new("report.publish"),
+            BTreeMap::new(),
+            &[PathBuf::from("results/sonar/sonar.scan/SONAR_TOKEN")],
+            &RedactionSet::default()
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn syntax_handoff_transfers_only_frozen_input_and_results_with_hash_checks() {
     let (temp, policy, source, identity) = setup();
     fs::create_dir_all(source.join("inputs")).unwrap();

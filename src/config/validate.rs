@@ -132,7 +132,39 @@ fn resolve_config_with_scope(
         .and_then(|value| value.infobase.as_ref())
         .or(raw.infobase.as_ref());
 
-    let uses_infobase = scope.as_ref().is_none_or(|scope| {
+    let selected_pipeline = request
+        .pipeline
+        .as_deref()
+        .or(raw.default_pipeline.as_deref());
+    let selected_kinds = if let Some(kinds) = segment_steps {
+        kinds.to_vec()
+    } else {
+        raw.pipelines
+            .iter()
+            .filter(|(name, _)| selected_pipeline.is_none_or(|selected| selected == name.as_str()))
+            .flat_map(|(_, steps)| steps.iter())
+            .filter_map(|step| {
+                let identity = match step {
+                    RawStepSpec::Short(name) => name.as_str(),
+                    RawStepSpec::Extended(step) => step.step.as_str(),
+                };
+                StepKind::from_identity(identity)
+            })
+            .collect::<Vec<_>>()
+    };
+    // Preserve legacy validation outside the new standalone analysis scenario.
+    let standalone_sonar = selected_kinds.contains(&StepKind::SonarScan)
+        && !selected_kinds.iter().any(|kind| {
+            matches!(
+                kind,
+                StepKind::Prepare
+                    | StepKind::Syntax
+                    | StepKind::Yaxunit
+                    | StepKind::Va
+                    | StepKind::MakeCf
+            )
+        });
+    let uses_infobase = scope.as_ref().map_or(!standalone_sonar, |scope| {
         scope.kinds.iter().any(|kind| {
             matches!(
                 kind,
@@ -376,6 +408,7 @@ fn resolve_config_with_scope(
         None
     };
     Ok(ResolvedConfig {
+        runtime_requires_runner: uses_infobase,
         sonar,
         execution_scope: scope,
         syntax: raw.syntax,

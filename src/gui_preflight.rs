@@ -92,8 +92,10 @@ pub async fn validate_staged(
     );
     let config = crate::resolve_segment_config(raw, selection, &policy, &request.boundary)?;
     config::validate_static(&config).map_err(crate::config_error)?;
-    crate::runner::effective::validate_project_inputs(&config.project, &snapshot.project_root)
-        .map_err(|error| AppError::Config(format!("ProjectBound inputs: {error}")))?;
+    if config.requires_runner() {
+        crate::runner::effective::validate_project_inputs(&config.project, &snapshot.project_root)
+            .map_err(|error| AppError::Config(format!("ProjectBound inputs: {error}")))?;
+    }
     let canonical_project_root = snapshot
         .project_root
         .canonicalize()
@@ -174,6 +176,43 @@ async fn validate_executor(
     port: &dyn ProcessPort,
     cancellation: CancellationToken,
 ) -> Result<(), AppError> {
+    if let Some(sonar) = &config.sonar {
+        let executable = crate::process::resolve_executable(&crate::executable_from_env(
+            "V8_CI_DOCKER",
+            "docker",
+        ))
+        .map_err(|error| AppError::Unavailable(error.to_string()))?;
+        let context = sonar
+            .scanner
+            .context
+            .as_deref()
+            .or(request.docker_context.as_deref());
+        let expected_endpoint = if sonar
+            .scanner
+            .context
+            .as_deref()
+            .is_some_and(|selected| Some(selected) != request.docker_context.as_deref())
+        {
+            None
+        } else {
+            request.expected_endpoint.as_deref()
+        };
+        executor::resolve_docker_identity(
+            port,
+            &executable,
+            project_root,
+            context,
+            &sonar.scanner.image,
+            None,
+            expected_endpoint,
+            cancellation.clone(),
+        )
+        .await
+        .map_err(crate::executor_bootstrap_error)?;
+        if !config.requires_runner() {
+            return Ok(());
+        }
+    }
     match &config.executor {
         config::ExecutorConfig::Docker(docker) => {
             let executable = crate::process::resolve_executable(&crate::executable_from_env(
@@ -195,9 +234,10 @@ async fn validate_executor(
             .map_err(crate::executor_bootstrap_error)?;
         }
         config::ExecutorConfig::Local(local) => {
-            if request.docker_context.is_some()
-                || request.expected_image_id.is_some()
-                || request.expected_endpoint.is_some()
+            if config.sonar.is_none()
+                && (request.docker_context.is_some()
+                    || request.expected_image_id.is_some()
+                    || request.expected_endpoint.is_some())
             {
                 return Err(AppError::Config(
                     "Docker execution options require a Docker executor".into(),
@@ -377,6 +417,8 @@ async fn validate_continuation(
         .boundary
         .prefix(&inspected.plan)
         .map_err(|error| AppError::Config(error.to_string()))?;
+    crate::steps::sonar::validate_continuation_checkout(&prefix, &inspected.states)
+        .map_err(|error| AppError::Config(error.to_string()))?;
     if let continuation::RecoveryAction::ExportOnly {
         pending_export_sha256,
         ..
@@ -503,4 +545,119 @@ async fn validate_continuation(
             .expect("original image required");
     }
     validate_executor(&request, &config, &inspected.root, port, cancellation).await
+}
+
+#[cfg(test)]
+mod sonar_tests {
+    use super::*;
+    use crate::{
+        config::{EnvError, EnvSource, HostPolicy, Selection},
+        process::{ProcessError, ProcessOutput, ProcessRequest},
+    };
+    use std::sync::Mutex;
+    #[derive(Clone)]
+    struct Environment;
+    impl EnvSource for Environment {
+        fn get(&self, name: &str) -> Result<Option<String>, EnvError> {
+            Ok((name == "SONAR_TOKEN").then(|| "private-token".into()))
+        }
+        fn clone_box(&self) -> Box<dyn EnvSource> {
+            Box::new(self.clone())
+        }
+    }
+    #[derive(Default)]
+    struct ScannerProbe(Mutex<Vec<ProcessRequest>>);
+    #[async_trait::async_trait]
+    impl ProcessPort for ScannerProbe {
+        async fn run(
+            &self,
+            request: ProcessRequest,
+            _: CancellationToken,
+        ) -> Result<ProcessOutput, ProcessError> {
+            let image = request.args.iter().any(|arg| arg == "image");
+            assert!(
+                request
+                    .args
+                    .iter()
+                    .any(|arg| arg == "context" || arg == "image"),
+                "unexpected 1C probe"
+            );
+            self.0.lock().unwrap().push(request);
+            let mut output = ProcessOutput::exited(0);
+            output.stdout.text = if image {
+                "sha256:scanner"
+            } else {
+                "ssh://scanner"
+            }
+            .into();
+            Ok(output)
+        }
+    }
+    #[tokio::test]
+    async fn sonar_only_preflight_uses_scanner_context_without_1c_probe() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        for explicit in [false, true] {
+            std::fs::write(
+                root.join("sonar-project.properties"),
+                "sonar.projectKey=test\n",
+            )
+            .unwrap();
+            let context = if explicit {
+                "    context: scanner-C\n"
+            } else {
+                ""
+            };
+            std::fs::write(root.join("v8ci.yaml"), format!("version: 2\ndefault_pipeline: scan\npipelines: {{scan: [sonar.scan]}}\nsonar:\n  server_url: http://sonar:9000\n  scanner:\n{context}    image: scanner@sha256:{}\n", "a".repeat(64))).unwrap();
+            let mut policy = HostPolicy::deny_all();
+            policy.mount_roots.push(root.to_owned());
+            policy.allowed_env.insert("SONAR_TOKEN".into());
+            let config = config::resolve_config(
+                config::load_config(&root.join("v8ci.yaml"), &Environment).unwrap(),
+                Selection::default(),
+                &policy,
+            )
+            .unwrap();
+            let request = StagedPreflightRequest {
+                config_path: root.join("v8ci.yaml"),
+                policy_path: None,
+                profile: None,
+                pipeline: Some("scan".into()),
+                context: None,
+                ci_context: None,
+                boundary: crate::cli::SegmentBoundary::Through("sonar.scan".into()),
+                handoff_in: None,
+                handoff_out: None,
+                docker_context: Some("scanner-A".into()),
+                expected_image_id: Some("sha256:1c-image".into()),
+                expected_endpoint: Some(
+                    if explicit {
+                        "ssh://1c"
+                    } else {
+                        "ssh://scanner"
+                    }
+                    .into(),
+                ),
+            };
+            let probe = ScannerProbe::default();
+            validate_executor(&request, &config, root, &probe, CancellationToken::new())
+                .await
+                .unwrap();
+            let calls = probe.0.lock().unwrap();
+            assert_eq!(calls.len(), 2);
+            assert!(calls.iter().all(|r| {
+                r.args
+                    .iter()
+                    .any(|arg| arg == if explicit { "scanner-C" } else { "scanner-A" })
+            }));
+            assert!(
+                calls[1]
+                    .args
+                    .last()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("scanner@sha256:")
+            );
+        }
+    }
 }

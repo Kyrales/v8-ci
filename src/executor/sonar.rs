@@ -70,6 +70,13 @@ impl<'a> SonarDockerExecutor<'a> {
         request: SonarRunRequest<'_>,
         cancellation: CancellationToken,
     ) -> Result<SonarContainerOutput, SonarError> {
+        let mut layout = request.layout.clone();
+        layout.docker_executable =
+            crate::process::resolve_executable(&layout.docker_executable).map_err(error)?;
+        let request = SonarRunRequest {
+            layout: &layout,
+            ..request
+        };
         if cancellation.is_cancelled() {
             return Err(SonarError("scanner cancelled".into()));
         }
@@ -119,8 +126,7 @@ impl<'a> SonarDockerExecutor<'a> {
         let path = request.layout.run_root.join("sonar-resources.json");
         // An uncertain previous attempt must be reconciled before replacing its record.
         if path.exists() {
-            let old: SonarResourceRecord = serde_json::from_slice(&fs::read(&path)?)
-                .map_err(|_| SonarError("invalid scanner resource record".into()))?;
+            let old = SonarResourceRecord::load(&path)?;
             if old.cleanup != "clean" {
                 return Err(SonarError(
                     "previous scanner cleanup requires reconciliation".into(),
@@ -135,6 +141,7 @@ impl<'a> SonarDockerExecutor<'a> {
             nonce: uuid::Uuid::new_v4().to_string(),
             containers: vec![],
             container_ids: BTreeMap::new(),
+            unconfirmed_creates: vec![],
             volumes: vec![],
             cache: None,
             phase: format!("attempt-{}", request.attempt),
@@ -497,8 +504,7 @@ impl<'a> SonarDockerExecutor<'a> {
         layout: &ExecutorLayout,
         path: &Path,
     ) -> Result<(), SonarError> {
-        let mut record: SonarResourceRecord = serde_json::from_slice(&fs::read(path)?)
-            .map_err(|_| SonarError("invalid scanner resource record".into()))?;
+        let mut record = SonarResourceRecord::load(path)?;
         record.validate()?;
         let identity = DockerIdentity {
             context: record.context.clone(),
@@ -509,7 +515,7 @@ impl<'a> SonarDockerExecutor<'a> {
             &identity,
             self.port,
             &layout.docker_executable,
-            &layout.project_root,
+            &layout.run_root,
             CancellationToken::new(),
         )
         .await
@@ -517,7 +523,7 @@ impl<'a> SonarDockerExecutor<'a> {
         let session = DockerSession {
             port: self.port,
             executable: &layout.docker_executable,
-            cwd: &layout.project_root,
+            cwd: &layout.run_root,
             identity: &identity,
             frozen: &frozen,
             timeout: Duration::from_secs(30),
@@ -671,6 +677,8 @@ async fn volume(
     {
         return Err(SonarError("scanner volume name collision".into()));
     }
+    record.unconfirmed_creates.push(name.clone());
+    record.save(path)?;
     session
         .checked(
             &[
@@ -690,6 +698,10 @@ async fn volume(
         .await?
         .ok_or_else(|| SonarError("scanner volume creation unconfirmed".into()))?;
     resources::owned(&value["Labels"], &record.nonce)?;
+    record
+        .unconfirmed_creates
+        .retain(|pending| pending != &name);
+    record.save(path)?;
     Ok(name)
 }
 
@@ -763,6 +775,7 @@ async fn create(
 ) -> Result<String, SonarError> {
     let name = format!("v8-ci-sonar-{}-c{}", record.nonce, record.containers.len());
     record.containers.push(name.clone());
+    record.unconfirmed_creates.push(name.clone());
     record.save(path)?;
     let mut args = vec![
         "create".to_owned(),
@@ -811,6 +824,9 @@ async fn create(
         .filter(|id| !id.is_empty())
         .ok_or_else(|| SonarError("scanner container ID is missing".into()))?;
     record.container_ids.insert(name.clone(), id.to_owned());
+    record
+        .unconfirmed_creates
+        .retain(|pending| pending != &name);
     record.save(path)?;
     Ok(name)
 }
