@@ -112,6 +112,8 @@ struct FakeDocker {
     fail_remove: bool,
     foreign_cache: bool,
     bad_manifest: bool,
+    bad_bind: bool,
+    reject_bind: bool,
     changed_endpoint: bool,
     delayed_create: bool,
 }
@@ -125,6 +127,8 @@ impl FakeDocker {
             fail_remove: false,
             foreign_cache: false,
             bad_manifest: false,
+            bad_bind: false,
+            reject_bind: false,
             changed_endpoint: false,
             delayed_create: false,
         }
@@ -228,12 +232,16 @@ impl ProcessPort for FakeDocker {
                 .map(|v| output(&v.to_string()))
                 .unwrap_or_else(|| absent("container"))),
             "create" => {
+                let bind = a.iter().any(|arg| arg.starts_with("type=bind,"));
+                if bind && self.reject_bind {
+                    return Ok(ProcessOutput::exited(1));
+                }
                 let name = a[a.iter().position(|v| *v == "--name").unwrap() + 1];
                 let scanner = a.contains(&"/opt/sonar-scanner/bin/sonar-scanner");
                 if scanner && self.delayed_create {
                     return Err(ProcessError::Timeout);
                 }
-                s.containers.insert(name.into(), serde_json::json!({"Id":name,"Config":{"Labels":labels(a)},"State":{"Running":false,"ExitCode":0},"Scanner":scanner}));
+                s.containers.insert(name.into(), serde_json::json!({"Id":name,"Config":{"Labels":labels(a)},"State":{"Running":false,"ExitCode":0},"Scanner":scanner,"Bind":bind}));
                 if self.fail_create && scanner {
                     return Err(ProcessError::Timeout);
                 }
@@ -246,6 +254,9 @@ impl ProcessPort for FakeDocker {
                     return Err(ProcessError::Cancelled);
                 }
                 if self.bad_manifest && !scanner {
+                    return Ok(ProcessOutput::exited(1));
+                }
+                if self.bad_bind && s.containers.get(last).unwrap()["Bind"] == true {
                     return Ok(ProcessOutput::exited(1));
                 }
                 Ok(output(if scanner { TOKEN } else { "" }))
@@ -469,6 +480,73 @@ async fn daemon_manifest_mismatch_never_starts_scanner() {
             .iter()
             .any(|a| a.contains(&"/opt/sonar-scanner/bin/sonar-scanner".into()))
     );
+}
+
+#[tokio::test]
+async fn auto_retries_copy_when_daemon_checkout_is_missing_or_different() {
+    for missing in [false, true] {
+        let h = Harness::new();
+        let mut port = FakeDocker::new("unix:///var/run/docker.sock");
+        port.bad_bind = !missing;
+        port.reject_bind = missing;
+        let result = h.execute(&port, CancellationToken::new()).await.unwrap();
+        assert_eq!(result.transport, SonarTransport::Copy);
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("copy"))
+        );
+        assert_eq!(
+            port.calls()
+                .iter()
+                .filter(|args| args.contains(&"/opt/sonar-scanner/bin/sonar-scanner".into()))
+                .count(),
+            1
+        );
+        assert!(port.state.lock().unwrap().containers.is_empty());
+        assert!(port.state.lock().unwrap().volumes.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn forced_mount_still_fails_when_daemon_view_is_different() {
+    let mut h = Harness::new();
+    h.config.scanner.transport = SonarTransport::Mount;
+    let mut port = FakeDocker::new("unix:///var/run/docker.sock");
+    port.bad_bind = true;
+    assert!(h.execute(&port, CancellationToken::new()).await.is_err());
+    assert!(
+        !port
+            .calls()
+            .iter()
+            .any(|args| args.contains(&"/opt/sonar-scanner/bin/sonar-scanner".into()))
+    );
+}
+
+#[tokio::test]
+async fn real_run_store_is_hidden_without_copying_sources_in_mount() {
+    let h = Harness::new();
+    let store =
+        v8_ci::run_store::RunStore::create(&h.root.path().join("build"), RedactionSet::default())
+            .unwrap();
+    assert!(store.root().join("run.json").is_file());
+    let port = FakeDocker::new("unix:///var/run/docker.sock");
+    let result = h.execute(&port, CancellationToken::new()).await.unwrap();
+    assert_eq!(result.transport, SonarTransport::Mount);
+    let calls = port.calls();
+    assert!(calls.iter().any(|args| args.iter().any(|arg| {
+        arg.contains("target=/usr/src/build/v8-ci,")
+            && arg.contains("readonly")
+            && arg.contains("volume-nocopy")
+    })));
+    assert!(
+        !calls
+            .iter()
+            .any(|args| args.iter().any(|arg| arg.contains(":/v8-ci-sonar-source/")))
+    );
+    assert!(port.state.lock().unwrap().containers.is_empty());
+    assert!(port.state.lock().unwrap().volumes.is_empty());
 }
 
 #[tokio::test]

@@ -63,6 +63,15 @@ impl SonarInputs {
                 "credentials in properties are forbidden; use SONAR_TOKEN".into(),
             ));
         }
+        if properties
+            .keys()
+            .any(|key| key.starts_with("sonar.branch.") || key.starts_with("sonar.pullrequest."))
+        {
+            return Err(SonarError(
+                "branch and pull request properties are controlled by the runtime CI context"
+                    .into(),
+            ));
+        }
         if properties.contains_key("sonar.projectBaseDir")
             || properties.contains_key("sonar.modules")
         {
@@ -147,11 +156,31 @@ impl SonarInputs {
     /// A bind exposes the whole checkout. Refuse it if any non-SCM file would
     /// escape the snapshot allowlist. SCM is always overlaid with sanitized data.
     pub fn mount_eligible(&self) -> Result<bool, SonarError> {
-        let exposed = snapshot_inventory_filtered(&self.root, &|_| true)
-            .map_err(|error| SonarError(error.to_string()))?;
+        let masked = self.masks_run_store()?;
+        let exposed = snapshot_inventory_filtered(&self.root, &|path| {
+            !masked || !path.starts_with(self.root.join("build/v8-ci"))
+        })
+        .map_err(|error| SonarError(error.to_string()))?;
         Ok(exposed
             .iter()
             .all(|(path, hash)| self.files.get(path) == Some(hash)))
+    }
+
+    /// The ordinary run store exists before analysis. A separate empty read-only
+    /// volume hides this one internal tree; other generated outputs still deny mount.
+    pub fn masks_run_store(&self) -> Result<bool, SonarError> {
+        let path = self.root.join("build/v8-ci");
+        if !path.exists() {
+            return Ok(false);
+        }
+        reject_link(&self.root.join("build"))?;
+        reject_link(&path)?;
+        if !path.is_dir() {
+            return Err(SonarError(
+                "run store mount mask requires a directory".into(),
+            ));
+        }
+        Ok(true)
     }
 
     pub fn stage_scm(&self, destination: &Path) -> Result<(), SonarError> {
@@ -244,21 +273,37 @@ impl SonarInputs {
 }
 
 fn secret_path(path: &Path, root: &Path) -> bool {
-    path.strip_prefix(root)
-        .unwrap_or(path)
-        .components()
-        .any(|part| {
-            let part = part.as_os_str().to_string_lossy().to_ascii_lowercase();
-            part == ".env"
-                || part.starts_with(".env.")
-                || matches!(part.as_str(), ".ssh" | ".aws" | ".azure")
-                || part.ends_with(".pem")
-                || part.ends_with(".pfx")
-                || part.ends_with(".ppk")
-                || part.ends_with(".key")
-                || part.ends_with(".1cd")
-                || part.ends_with(".dt")
-        })
+    let relative = path.strip_prefix(root).unwrap_or(path);
+    if relative.starts_with("build/v8-ci") {
+        return true;
+    }
+    relative.components().any(|part| {
+        let part = part.as_os_str().to_string_lossy().to_ascii_lowercase();
+        part == ".env"
+            || part.starts_with(".env.")
+            || matches!(
+                part.as_str(),
+                ".ssh"
+                    | ".aws"
+                    | ".azure"
+                    | ".docker"
+                    | "gcloud"
+                    | ".npmrc"
+                    | ".netrc"
+                    | "_netrc"
+                    | ".git-credentials"
+                    | ".pypirc"
+                    | "credentials.json"
+                    | "service-account.json"
+                    | "application_default_credentials.json"
+            )
+            || part.ends_with(".pem")
+            || part.ends_with(".pfx")
+            || part.ends_with(".ppk")
+            || part.ends_with(".key")
+            || part.ends_with(".1cd")
+            || part.ends_with(".dt")
+    })
 }
 
 fn output_path(path: &Path, root: &Path) -> bool {
