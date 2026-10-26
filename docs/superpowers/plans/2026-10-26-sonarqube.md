@@ -153,6 +153,7 @@ Daemon-side `host_project_root` — строка абсолютного Linux pa
 - [ ] Прочитать целиком docker servers.md перед каждой серверной операцией и openssh.md до первого подключения, сверить pinned fingerprint/identity. Объявить target dockerman/192.168.1.59; точными read-only OpenSSH командами проверить Docker/Compose, limits, ports, ресурсы, существование /srv/sonarqube и его томов, runner executor и host checkout mapping (только нужные поля, без token из config.toml).
 - [ ] На основании фактического discovery подготовить окончательные Compose/assets локально, точные полные PowerShell/OpenSSH команды копирования/установки JAR, pull/up, settings/backup при необходимости и rollback. Показать последствия/риски и получить подтверждение именно этого плана на dockerman до первой мутации; несовпадение hostkey/существующий deployment не обходить.
 - [ ] Выполнить подтверждённый план, при первой ошибке остановить мутации и диагностировать чтением. Проверить database health, Sonar API UP, LAN HTTP, installed plugins API, свежие логи, сетевую доступность из scanner. Создать project analysis token/сменить admin password через согласованный безопасный способ; передать секрет только в env хранилище без вывода.
+- [ ] До первого анализа с настоящим токеном закрыть замечание эксплуатации о HTTP: согласовать HTTPS с проверенным сертификатом/зашифрованный канал либо явно согласованное использование HTTP в доверенной LAN. При выборе TLS обновить design, адрес подключения, trust scanner и точные команды развёртывания до их согласования. Не считать защиту argv/logs шифрованием сетевого канала и не считать принятие HTTP риска подразумеваемым.
 - [ ] Выполнить один реальный BSL-анализ v8_ci_gitlab в Linux mount режиме на dockerman с проверенным runner mapping; сохранить report-task/result URL, проверить server task в read-only API для приёмки (runtime stage по-прежнему не ждёт task). Проверить actual BSL rules/issues и branch plugin по выбранной ветке, а не только HTTP UP. Для mount/copy подтвердить наличие SCM blame; для PR — target ref/common ancestor и корректный new-code context, при отсутствии авторизованного MR сценария отметить его непроверенным.
 - [ ] Проверить Windows Desktop mount при доступном checkout; forced copy на том же проекте; remote copy Windows → dockerman. Для каждого сравнить manifest/commit, наличие ссылки, отсутствие копирования исходников в mount и отсутствие остатков owned контейнеров/work volumes. Проверить timeout/отмену на контролируемой пробе и повторный запуск. Это серверные мутации: включить их точные команды в подтверждаемый план или получить отдельное подтверждение перед дополнительными пробами.
 - [ ] Реальный GitLab pipeline запускать только после разрешённого push/запуска: проверить annotations на job, сохранить job/pipeline URL и совпадение analyzed SHA. Проверить последовательность success → failure, failed retry и два параллельных pipeline одной ветки: failed job не получает прежние annotations. Если разрешения нет — записать как непроверенный критерий, не выдавать локальную валидацию за GitLab acceptance. Не заявлять полное end-to-end завершение при непроверенных обязательных критериях.
@@ -163,9 +164,10 @@ Daemon-side `host_project_root` — строка абсолютного Linux pa
 **Files:** Тесты и assets предыдущих tasks; release outputs только в `build/release`.
 **Interfaces:** Финальная сборка текущей версии Cargo.toml; не менять версию, не tag/push/publish без запроса.
 
-- [ ] Run `cargo fmt --check`, `cargo test`, `cargo clippy --all-targets -- -D warnings`, `dotnet test gui/V8Ci.Gui.Tests/V8Ci.Gui.Tests.csproj`. Ожидается PASS; existing integration tests с инфраструктурой запускать адресно и отражать skipped/недоступные сценарии. Не править посторонние regressions без объяснения.
+- [ ] Run `cargo fmt --check`, `cargo test`, `cargo clippy --all-targets -- -D warnings`. Ожидается PASS; existing integration tests с инфраструктурой запускать адресно и отражать skipped/недоступные сценарии. Не править посторонние regressions без объяснения. Полный GUI suite ниже запускать после сборки candidate: NativePublish/Packaging требуют реального publish output.
 - [ ] Передать полный diff реализации свежему Sol high reviewer с design/plan/evidence; исправить подтверждённые существенные замечания и повторить затронутые проверки. Отдельно проверить policy/secret boundary, cancellation, no-copy mount, metadata/handoff и внешний GitLab checkout. Это ревью реализации, не подмена ревью данного плана.
 - [ ] Проверить `docker info --format '{{.OSType}}'` == linux для локальной release сборки. Run из корня `./build-release.ps1`; стандартный каталог, без OutputDirectory. При locked EXE сообщить пользователю, не закрывать приложение автоматически.
+- [ ] После сборки задать `$env:V8CI_GUI_PUBLISH_DIR = (Resolve-Path 'build/release/windows').Path`, `$env:V8CI_GUI_NATIVE_REPORT = Join-Path $env:TEMP ('v8-ci-sonar-native-' + [Guid]::NewGuid().ToString('N'))` (каталог ещё не создавать). Run `dotnet test gui/V8Ci.Gui.Tests/V8Ci.Gui.Tests.csproj`; ожидается PASS. Нужные workstation prerequisites проверить по соответствующим tests; недоступные инфраструктурные сценарии перечислить отдельно и не выдавать частичный suite за полный. Если исправления меняют приложение, повторить стандартную сборку и затронутые проверки на новом candidate.
 - [ ] Проверить `build/release/windows/v8-ci.exe`, `v8-ci_gui.exe`, `linux/gnu/v8-ci`, `linux/musl/v8-ci`, SHA256 и `v8_ci_v<package.version>.zip`; сравнить checksum и содержимое ZIP, smoke CLI и GUI актуальных EXE. В evidence указать SHA исходников, проверки и пути артефактов, реальные ограничения.
 - [ ] `git diff --check`, `git status --short` в обоих checkout; commit оставшейся документации, передать пути EXE/ZIP и ссылки Sonar/GitLab. Не объявлять deployment успешным только по exit code сборки.
 
@@ -184,46 +186,45 @@ checkout во время scanner запрещено и диагностируе�
 не изменяются. До реализации пользователь рассматривает результат ревью и
 выбирает native либо subagent-driven исполнение.
 
-## Итог текущего ревью — 2026-10-26
+## Обязательные уточнения реализации и приёмки
 
-Два независимых GPT-6.1 Sol/high проверили архитектуру и эксплуатацию:
-подтверждённых блокирующих P1/P2 не нашли. Проверяли план и design, а не
-готовность реализации. Уточнено: mount не копирует исходники, но разрешает
-копирование sanitized SCM metadata. Самопроверкой добавлены явные regression
-критерии late create и сохранения uncertain resource record при clean/retention.
-Реальные версии, healthcheck-инструмент, анализ BSL и GitLab UI подтверждаются
-только приёмкой Task 9; результаты ревью её не заменяют.
-
-## Дополнения повторного ревью — 2026-10-26
-
-Эти требования уточняют Tasks 3/4/9 и имеют приоритет над общей формулировкой
-«read-only checkout» выше. Ревью выполнено двумя свежими GPT-6.1 Sol/high:
-архитектура и эксплуатация. Найдены P1 (token в argv штатного entrypoint) и P2
-(разные доступные входы при mount/copy); исправления включены в план ниже.
+Эти требования входят в Tasks 3/4/9 и имеют приоритет над общей
+формулировкой «read-only checkout» выше. Они закрывают ранее найденные
+проблемы token в argv штатного entrypoint и разных доступных входов
+в mount/copy. Закрытие замечания в плане не означает проверку реализации.
 
 - [ ] **Tasks 3/4 — единый набор входов.** До mount проверить всё открываемое scanner дерево, а не только hashes разрешённых файлов. В первой версии mount допускается для чистого checkout: вне `.git` нет файлов, исключённых из manifest. `.git` перекрывается read-only отдельным owned volume с разрешёнными SCM metadata из Task 3, без config/hooks. Копируются только SCM metadata, исходники не копируются. SCM volume подчиняется тем же intent/ownership/cleanup правилам Task 4. Если безопасный view не получается, `auto` до scanner выбирает copy с диагностикой, явный `mount` отклоняется. Универсальную систему mounts для каждого файла не добавлять.
 - [ ] **Tasks 3/4 — regression.** Тест с `sonar.sources=.`, `build/generated.bsl`, `.env` и credential origin: auto выбирает copy, forced mount отказывает; чистый checkout с sanitized SCM допускает mount. После отправки drift отменяет локальный успешный результат и публикацию ссылки, однако уже отправленный серверный task эта проверка не отменяет. Это явно документируемый предел mount; неизменяемый набор обеспечивает copy.
 - [ ] **Task 4 — token env only.** Запускать с `--entrypoint /opt/sonar-scanner/bin/sonar-scanner`: штатный entrypoint закреплённого образа превращает SONAR_TOKEN в `-Dsonar.token=...`, прямой CLI читает переменную нативно. Явно задать writable SONAR_USER_HOME на owned cache либо work volume, не полагаясь на пропущенный entrypoint. Fake test проверяет entrypoint override. Не передавать token helper контейнерам, которым он не нужен.
 - [ ] **Task 9 — реальные проверки исправлений.** Mount проба использует чистый checkout и sanitized SCM overlay; отдельная проба проверяет auto→copy и отказ forced mount при `.env`/generated outputs. Во время реального анализа проверить отсутствие значения тестового token в argv scanner/JVM и логах, выводя только boolean результат без process dump или секрета. Проверить, что обход entrypoint сохраняет работоспособность scanner и права work/cache. Включить эти пробы в согласуемые точные серверные команды.
 
-Источник P1: [entrypoint закреплённого scanner image](https://github.com/SonarSource/sonar-scanner-cli-docker/blob/12.3.0.4285_8.1.0/bin/entrypoint.sh), строки 36–41.
-Архитектурный reviewer подтвердил clean-view/fallback как минимальное исправление;
-эксплуатационный reviewer подтвердил прямой CLI как исправление P1.
-Полная реализация и реальная приёмка этих требований ещё предстоят.
-
-## Предыдущее ревью плана — 2026-10-26
-
-Два независимых reviewer, GPT-6.1 Sol/high: архитектура Rust/GUI и эксплуатация
-Docker/Sonar/GitLab. После исправлений оба вынесли вердикт «план можно исполнять»;
-открытых P1/P2 нет. Это проверка плана, не доказательство готового deployment.
-
-Закрыты замечания: endpoint-specific policy для daemon paths; независимая
-scanner Docker identity в GUI/CLI; ownership persistent cache до root helper;
-полная Git-история и PR merge-base; stale Environment URL заменён per-job
-annotations. Самопроверкой исключено сочетание project.settings/projectBaseDir.
-
-Первичные источники для этих решений:
+Источники для технических решений:
+- [Entrypoint закреплённого scanner image](https://github.com/SonarSource/sonar-scanner-cli-docker/blob/12.3.0.4285_8.1.0/bin/entrypoint.sh).
 - [SonarScanner CLI](https://docs.sonarsource.com/sonarqube-server/analyzing-source-code/scanners/sonarscanner).
 - [Git checkout для анализа](https://docs.sonarsource.com/sonarqube-server/analyzing-source-code/scanners/scanner-environment/verifying-code-checkout-step).
 - [GitLab annotations](https://docs.gitlab.com/ci/yaml/artifacts_reports/#artifactsreportsannotations).
-- [GitLab dynamic environment URL](https://docs.gitlab.com/ci/environments/#set-a-dynamic-environment-url).
+
+## Ревью плана — 2026-10-26
+
+Два независимых reviewer GPT-6 Sol/high проверили план по design,
+текущим контрактам приложения и Compose/example файлам. Код и сервер
+в рамках этого ревью не изменялись; фактическая приёмка остаётся Task 9.
+
+- **Архитектура:** открытых P1/P2 не найдено. Проверены отдельная Docker
+  identity scanner, mount/copy по видимости файлов daemon, SCM, свойства
+  проекта, результат/CLI/GUI/handoff, per-job GitLab annotations и cleanup.
+- **Эксплуатация:** одно открытое замечание P2 — передача analysis token по
+  выбранному HTTP LAN URL. Env-only, redactions и entrypoint override
+  защищают другие границы и не шифруют сетевой запрос. До первого реального
+  анализа Task 9 должен зафиксировать решение: HTTPS с проверенным
+  сертификатом/зашифрованный канал либо явно согласованное использование
+  HTTP в доверенной LAN. Нельзя автоматически считать этот риск принятым.
+  TLS не включать в реализацию молча: это изменение текущей границы design.
+  Других подтверждённых P1/P2 по эксплуатации reviewer не нашёл.
+- **Редакционное P3:** прежние разрозненные итоги ревью сведены в этот
+  раздел; обязательные исправления сохранены выше.
+
+**Вердикт:** план технически проработан для реализации. Перед анализом с
+настоящим токеном требуется закрыть решение о транспортной защите.
+Это отдельный открытый вопрос приёмки, а не подтверждение готовности
+текущего кода, deployment или GitLab pipeline.
