@@ -51,7 +51,7 @@ fn sonar_only_pipeline_requires_neither_infobase_nor_runner_even_with_another_pi
         "sonar.projectKey=test\n",
     )
     .unwrap();
-    fs::write(root.path().join("v8ci.yaml"),format!("version: 2\ndefault_pipeline: scan\npipelines:\n  scan: [sonar.scan]\n  build: [v8.prepare]\n{SONAR}\n")).unwrap();
+    fs::write(root.path().join("v8ci.yaml"),format!("version: 2\ndefault_pipeline: scan\npipelines:\n  scan: [sonar.scan]\n  build: [v8.prepare, v8.cleanup]\n{SONAR}\n")).unwrap();
     let env = Environment(BTreeMap::from([(
         "SONAR_TOKEN".into(),
         "private-token".into(),
@@ -65,6 +65,7 @@ fn sonar_only_pipeline_requires_neither_infobase_nor_runner_even_with_another_pi
     )
     .unwrap();
     assert!(!config.requires_runner());
+    v8_ci::config::validate_static(&config).unwrap();
     let plan = v8_ci::planner::Planner::build(&config, "scan").unwrap();
     assert_eq!(plan.nodes().len(), 1);
     assert_eq!(plan.nodes()[0].id().as_str(), "sonar.scan");

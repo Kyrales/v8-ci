@@ -16,6 +16,7 @@ pub struct StagedPreflightRequest {
     pub docker_context: Option<String>,
     pub expected_image_id: Option<String>,
     pub expected_endpoint: Option<String>,
+    pub sonar_options: Option<executor::DockerExecutionOptions>,
 }
 
 pub async fn validate_staged(
@@ -169,9 +170,9 @@ fn checked_directory(path: &Path) -> Result<(), AppError> {
     Ok(())
 }
 
-async fn validate_executor(
-    request: &StagedPreflightRequest,
+pub(crate) async fn validate_sonar(
     config: &config::ResolvedConfig,
+    options: &executor::DockerExecutionOptions,
     project_root: &Path,
     port: &dyn ProcessPort,
     cancellation: CancellationToken,
@@ -186,16 +187,26 @@ async fn validate_executor(
             .scanner
             .context
             .as_deref()
-            .or(request.docker_context.as_deref());
+            .or(options.context.as_deref());
         let expected_endpoint = if sonar
             .scanner
             .context
             .as_deref()
-            .is_some_and(|selected| Some(selected) != request.docker_context.as_deref())
+            .is_some_and(|selected| Some(selected) != options.context.as_deref())
         {
             None
         } else {
-            request.expected_endpoint.as_deref()
+            options.expected_endpoint.as_deref()
+        };
+        let expected_image_id = if sonar
+            .scanner
+            .context
+            .as_deref()
+            .is_some_and(|selected| Some(selected) != options.context.as_deref())
+        {
+            None
+        } else {
+            options.expected_image_id.as_deref()
         };
         executor::resolve_docker_identity(
             port,
@@ -203,15 +214,38 @@ async fn validate_executor(
             project_root,
             context,
             &sonar.scanner.image,
-            None,
+            expected_image_id,
             expected_endpoint,
             cancellation.clone(),
         )
         .await
         .map_err(crate::executor_bootstrap_error)?;
-        if !config.requires_runner() {
-            return Ok(());
-        }
+    }
+    Ok(())
+}
+
+async fn validate_executor(
+    request: &StagedPreflightRequest,
+    config: &config::ResolvedConfig,
+    project_root: &Path,
+    port: &dyn ProcessPort,
+    cancellation: CancellationToken,
+) -> Result<(), AppError> {
+    let fallback = crate::sonar_options_from_docker(Some(&executor::DockerExecutionOptions {
+        context: request.docker_context.clone(),
+        expected_endpoint: request.expected_endpoint.clone(),
+        expected_image_id: None,
+    }));
+    validate_sonar(
+        config,
+        request.sonar_options.as_ref().unwrap_or(&fallback),
+        project_root,
+        port,
+        cancellation.clone(),
+    )
+    .await?;
+    if config.sonar.is_some() && !config.requires_runner() {
+        return Ok(());
     }
     match &config.executor {
         config::ExecutorConfig::Docker(docker) => {
@@ -630,6 +664,7 @@ mod sonar_tests {
                 handoff_out: None,
                 docker_context: Some("scanner-A".into()),
                 expected_image_id: Some("sha256:1c-image".into()),
+                sonar_options: None,
                 expected_endpoint: Some(
                     if explicit {
                         "ssh://1c"
@@ -658,6 +693,29 @@ mod sonar_tests {
                     .to_string_lossy()
                     .starts_with("scanner@sha256:")
             );
+            drop(calls);
+            for (endpoint, image_id) in [
+                ("ssh://scanner", "sha256:changed-scanner"),
+                ("ssh://changed", "sha256:scanner"),
+            ] {
+                let mut changed = request.clone();
+                changed.sonar_options = Some(executor::DockerExecutionOptions {
+                    context: Some(if explicit { "scanner-C" } else { "scanner-A" }.into()),
+                    expected_endpoint: Some(endpoint.into()),
+                    expected_image_id: Some(image_id.into()),
+                });
+                assert!(
+                    validate_executor(
+                        &changed,
+                        &config,
+                        root,
+                        &ScannerProbe::default(),
+                        CancellationToken::new()
+                    )
+                    .await
+                    .is_err()
+                );
+            }
         }
     }
 }

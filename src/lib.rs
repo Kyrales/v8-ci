@@ -131,6 +131,7 @@ async fn run_cli_inner(
         ));
     }
     let docker_options = cli.docker_options();
+    let sonar_options = cli.sonar_options();
     if matches!(cli.command, Command::Run { .. }) {
         clear_gitlab_sonar_reports_before_run(&cli.config)?;
     }
@@ -167,6 +168,7 @@ async fn run_cli_inner(
                 docker_context: docker_options.context,
                 expected_image_id: docker_options.expected_image_id,
                 expected_endpoint: docker_options.expected_endpoint,
+                sonar_options: Some(sonar_options),
             },
             &SystemProcessPort::new(),
             cancellation,
@@ -270,6 +272,7 @@ async fn run_cli_inner(
             &boundary,
             handoff_out,
             &docker_options,
+            &sonar_options,
             cancellation,
         )
         .await;
@@ -401,6 +404,14 @@ async fn run_cli_inner(
                 .parent()
                 .unwrap_or_else(|| std::path::Path::new("."))
                 .to_path_buf();
+            gui_preflight::validate_sonar(
+                &config,
+                &sonar_options,
+                &project_root,
+                &process,
+                cancellation.clone(),
+            )
+            .await?;
             let context = ExecutorContext::prepare_scoped(
                 config.executor.clone(),
                 config.policy.clone(),
@@ -468,6 +479,7 @@ async fn run_cli_inner(
                 cleanup_access,
                 keep_failed_infobase,
                 &docker_options,
+                &sonar_options,
                 cancellation,
             )
             .await
@@ -849,6 +861,7 @@ async fn run_initial_segment_from_cli(
     boundary: &SegmentBoundary,
     handoff_out: &std::path::Path,
     docker_options: &executor::DockerExecutionOptions,
+    sonar_options: &executor::DockerExecutionOptions,
     cancellation: tokio_util::sync::CancellationToken,
 ) -> Result<AppExitCode, AppError> {
     if cancellation.is_cancelled() {
@@ -967,6 +980,7 @@ async fn run_initial_segment_from_cli(
         &prefix,
         false,
         pinned_options,
+        Some(sonar_options.clone()),
         cancellation,
     )
     .await?;
@@ -1039,6 +1053,7 @@ async fn execute_managed_prefix(
     prefix: &domain::PlanPrefix<'_>,
     continuation: bool,
     docker_options: Option<executor::DockerExecutionOptions>,
+    sonar_options: Option<executor::DockerExecutionOptions>,
     cancellation: tokio_util::sync::CancellationToken,
 ) -> Result<scheduler::RunSummary, AppError> {
     if let Some(bytes) = config.syntax.exception_bytes() {
@@ -1067,7 +1082,8 @@ async fn execute_managed_prefix(
     } else {
         config.executor.clone()
     };
-    let scanner_options = sonar_options_from_docker(docker_options.as_ref());
+    let scanner_options =
+        sonar_options.unwrap_or_else(|| sonar_options_from_docker(docker_options.as_ref()));
     let executor_context = ExecutorContext::prepare_scoped(
         executor_config,
         config.policy.clone(),
@@ -1487,6 +1503,7 @@ async fn continue_pipeline(
             &prefix,
             true,
             pinned_options,
+            None,
             execution_cancellation.clone(),
         );
         tokio::pin!(execution);
@@ -2193,6 +2210,7 @@ async fn run_pipeline(
     cleanup_access: Option<config::CanonicalConfigSnapshot>,
     keep_failed_infobase: bool,
     docker_options: &executor::DockerExecutionOptions,
+    sonar_options: &executor::DockerExecutionOptions,
     cancellation: tokio_util::sync::CancellationToken,
 ) -> Result<AppExitCode, AppError> {
     if cancellation.is_cancelled() {
@@ -2330,9 +2348,7 @@ async fn run_pipeline(
         }
         let mut executor =
             match composition::PipelineStepExecutor::new(config, &context, run_id.clone()) {
-                Ok(executor) => {
-                    executor.with_sonar_options(sonar_options_from_docker(Some(docker_options)))
-                }
+                Ok(executor) => executor.with_sonar_options(sonar_options.clone()),
                 Err(error) => {
                     let message = error.to_string();
                     store
