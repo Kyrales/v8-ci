@@ -1591,6 +1591,26 @@ fn validate_v2_pipeline(pipeline: &PipelineConfig) -> Result<(), ConfigError> {
             StepSpec::Exec(_) => None,
         })
         .collect::<Vec<_>>();
+    if positions
+        .iter()
+        .any(|(_, kind)| *kind == StepKind::SonarScan)
+        && positions.iter().all(|(_, kind)| {
+            matches!(
+                kind,
+                StepKind::SonarScan | StepKind::NotifySend | StepKind::Cleanup
+            )
+        })
+    {
+        if positions.iter().any(|(position, kind)| {
+            *kind == StepKind::Cleanup && *position != pipeline.steps.len().saturating_sub(1)
+        }) {
+            return Err(ConfigError::InvalidGraphInput {
+                step: "v8.cleanup".into(),
+                required: "last step".into(),
+            });
+        }
+        return Ok(());
+    }
     let prepare = positions
         .iter()
         .find_map(|(position, kind)| (*kind == StepKind::Prepare).then_some(*position))

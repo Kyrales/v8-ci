@@ -3,6 +3,11 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using V8Ci.Gui.Runs;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 
 namespace V8Ci.Gui.Tests;
 
@@ -32,10 +37,70 @@ public sealed class SonarPresentationTests
             Assert.NotNull(entry.SonarUrl);
             Assert.Equal("SonarQube", Assert.Single(entry.Observation.Plan).Name);
             Assert.Equal("Отчёт отправлен, обработка в SonarQube", entry.SonarStatus);
+            await Sta.RunAsync(async () =>
+            {
+                await File.WriteAllTextAsync(Path.Combine(root, "v8ci.yaml"), "version: 2\npipelines: {scan: [sonar.scan]}\nsonar:\n  server_url: http://sonar:9000\n  token_env: SONAR_TOKEN\n  scanner:\n    image: scanner@sha256:" + new string('a', 64) + "\n    context: desktop-linux\n    transport: auto\n");
+                await File.WriteAllTextAsync(Path.Combine(root, "v8project.yaml"), "workPath: build\n");
+                var documents = await V8Ci.Gui.Configuration.DocumentSet.LoadAsync(project, CancellationToken.None);
+                var environment = await V8Ci.Gui.Security.EnvironmentWorkspace.LoadAsync(documents, Path.Combine(root, "environment"), CancellationToken.None);
+                using var model = new V8Ci.Gui.Views.RunViewModel(documents, environment);
+                await model.ObserveHistoryAsync(entry, [], CancellationToken.None);
+                Assert.True(model.HasSonarReport);
+                var view = new V8Ci.Gui.Views.RunView { DataContext = model };
+                var window = new Window { Content = view, Width = 1024, Height = 780, Left = -10000, Top = -10000, ShowInTaskbar = false, ShowActivated = false };
+                window.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("/v8-ci_gui;component/Theme/Colors.xaml", UriKind.Relative) });
+                window.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("/v8-ci_gui;component/Theme/Controls.xaml", UriKind.Relative) });
+                try
+                {
+                    window.Show();
+                    foreach (var width in new[] { 1024, 1366 })
+                    {
+                        window.Width = width; window.UpdateLayout();
+                        await window.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ContextIdle);
+                        var open = Assert.Single(Visuals(view).OfType<Button>(), button => button.Content?.ToString() == "Открыть SonarQube ↗");
+                        Assert.True(open.IsVisible); Assert.True(open.IsEnabled);
+                        Capture(view, $"sonar-result-{width}");
+                    }
+                    await File.WriteAllTextAsync(file, "{}");
+                    await model.RefreshRunAsync(CancellationToken.None);
+                    await window.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ContextIdle);
+                    Assert.False(model.HasSonarReport);
+                    Assert.False(Assert.Single(Visuals(view).OfType<Button>(), button => button.Content?.ToString() == "Открыть SonarQube ↗").IsEnabled);
+                    Capture(view, "sonar-result-unavailable");
+                    var form = new V8Ci.Gui.Configuration.ConfigurationFormView { Documents = documents, Section = "Интеграции" };
+                    window.Content = form;
+                    foreach (var width in new[] { 1024, 1366 })
+                    {
+                        window.Width = width; window.UpdateLayout();
+                        foreach (var expander in Visuals(form).OfType<Expander>()) expander.IsExpanded = true;
+                        await window.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ContextIdle);
+                        form.UpdateLayout(); Capture(form, $"sonar-settings-{width}");
+                    }
+                }
+                finally { window.Content = null; window.Close(); }
+            });
             await File.WriteAllTextAsync(file, "{}");
             Assert.Null(Assert.Single(await index.LoadAsync(project, CancellationToken.None)).SonarUrl);
         }
         finally { Directory.Delete(root, true); }
+    }
+
+    private static IEnumerable<DependencyObject> Visuals(DependencyObject root)
+    {
+        for (var index = 0; index < VisualTreeHelper.GetChildrenCount(root); index++)
+        {
+            var child = VisualTreeHelper.GetChild(root, index); yield return child;
+            foreach (var descendant in Visuals(child)) yield return descendant;
+        }
+    }
+
+    private static void Capture(FrameworkElement view, string name)
+    {
+        if (Environment.GetEnvironmentVariable("V8_CI_GUI_RENDER_DIR") is not { } output) return;
+        Directory.CreateDirectory(output);
+        var bitmap = new RenderTargetBitmap((int)Math.Ceiling(view.ActualWidth), (int)Math.Ceiling(view.ActualHeight), 96, 96, PixelFormats.Pbgra32);
+        bitmap.Render(view); var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(bitmap));
+        using var image = File.Create(Path.Combine(output, name + ".png")); encoder.Save(image);
     }
 
     [Fact]
