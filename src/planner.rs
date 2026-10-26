@@ -375,7 +375,8 @@ fn publication_mode(config: &ResolvedConfig, kind: StepKind) -> Option<PublishMo
         | StepKind::Yaxunit
         | StepKind::Va
         | StepKind::MakeCf
-        | StepKind::Cleanup => None,
+        | StepKind::Cleanup
+        | StepKind::SonarScan => None,
     }
 }
 
@@ -512,6 +513,6 @@ fn dependencies_for(
         StepKind::Cleanup => Ok(vec![Dependency::pipeline_terminal(
             preceding.iter().map(|node| node.id().clone()).collect(),
         )]),
-        StepKind::Prepare | StepKind::MakeCf => Ok(Vec::new()),
+        StepKind::Prepare | StepKind::MakeCf | StepKind::SonarScan => Ok(Vec::new()),
     }
 }

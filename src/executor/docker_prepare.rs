@@ -1448,6 +1448,7 @@ mod tests {
                 mounts: vec![],
             },
             policy: HostPolicy {
+                sonar_mounts: Vec::new(),
                 allowed_env: Default::default(),
                 mount_roots: vec![project.into()],
                 approved_shared_lock_roots: Default::default(),

@@ -346,7 +346,37 @@ fn resolve_config_with_scope(
             telegram: telegram.clone(),
         },
     };
+    let sonar_required = pipelines.values().any(|pipeline| {
+        pipeline.steps.iter().any(|step| {
+            matches!(
+                step,
+                StepSpec::BuiltIn {
+                    step: StepKind::SonarScan,
+                    ..
+                }
+            )
+        })
+    }) && provider_is_required(
+        segment_steps,
+        &pipelines,
+        request.pipeline.as_deref(),
+        StepKind::SonarScan,
+    );
+    let sonar = if sonar_required {
+        Some(
+            raw.sonar
+                .as_ref()
+                .ok_or_else(|| ConfigError::InvalidIntegrationEndpoint {
+                    integration: "sonar.scan".into(),
+                    reason: "sonar configuration is required".into(),
+                })?
+                .resolve(&raw.source_dir, raw.env.as_ref(), policy, &mut redactions)?,
+        )
+    } else {
+        None
+    };
     Ok(ResolvedConfig {
+        sonar,
         execution_scope: scope,
         syntax: raw.syntax,
         scheduling: raw.scheduling,
@@ -1180,6 +1210,7 @@ fn parse_step(value: &str) -> Result<StepKind, ConfigError> {
         "release.publish" => Ok(StepKind::ReleasePublish),
         "notify.send" => Ok(StepKind::NotifySend),
         "v8.cleanup" => Ok(StepKind::Cleanup),
+        "sonar.scan" => Ok(StepKind::SonarScan),
         _ => Err(ConfigError::UnknownStep {
             step: value.to_owned(),
         }),
@@ -1194,7 +1225,7 @@ fn interpolate(
     interpolate_field(value, "configuration value", env, policy)
 }
 
-fn interpolate_field(
+pub(super) fn interpolate_field(
     value: &str,
     field: &str,
     env: &dyn EnvSource,
@@ -1504,7 +1535,7 @@ pub fn validate_static(config: &ResolvedConfig) -> Result<(), ConfigError> {
                 | StepKind::MakeCf
                 | StepKind::ReleasePublish
                 | StepKind::NotifySend => None,
-                StepKind::Cleanup => None,
+                StepKind::Cleanup | StepKind::SonarScan => None,
             };
             if let Some(required) = requirement {
                 return Err(ConfigError::InvalidGraphInput {

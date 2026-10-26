@@ -1744,6 +1744,10 @@ impl StoreStepExecutor for PipelineStepExecutor<'_, '_, '_> {
                 map_command(result, &self.config.redactions, "exec.failed")
             }
             StepPayload::BuiltIn { kind, timeout, .. } => match kind {
+                StepKind::SonarScan => StepExecutionOutcome::infra(
+                    "sonar.unavailable",
+                    "Sonar scanner execution is not initialized",
+                ),
                 StepKind::Syntax => {
                     self.syntax(
                         store,

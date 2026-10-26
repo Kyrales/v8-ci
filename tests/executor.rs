@@ -521,6 +521,7 @@ impl Harness {
 
     fn policy(&self) -> HostPolicy {
         HostPolicy {
+            sonar_mounts: Vec::new(),
             allowed_env: BTreeSet::from(["ALLOWED".to_owned()]),
             mount_roots: vec![self.project.clone()],
             approved_shared_lock_roots: BTreeSet::new(),
