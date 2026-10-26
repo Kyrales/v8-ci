@@ -123,6 +123,10 @@ def main():
     template = config.parent / 'tools/ci/.env.example'
     template_backup = template.read_bytes()
     template.unlink()
+    build = config.parent / 'build'
+    build.mkdir(exist_ok=True)
+    build_mode = build.stat().st_mode & 0o777
+    build.chmod(0o755)
     try:
         result = execute('linux-mount', original)
         from urllib.parse import urlencode
@@ -148,6 +152,7 @@ def main():
         execute('linux-cancel', original, expect_success=False, delayed=True, cancel=True)
         execute('linux-retry', original, 'copy')
     finally:
+        build.chmod(build_mode)
         template.write_bytes(template_backup)
         config.write_text(original)
         (config.parent / '.env').unlink(missing_ok=True)
