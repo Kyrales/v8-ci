@@ -1,7 +1,7 @@
 use crate::config::{ExecSpec, InfobaseSource};
 use crate::infobase::bsp::{BspMode, SourceSet, detect_bsp};
 use crate::infobase::{InfobaseError, InfobaseProvider, PreparedInfobase, StagedInfobase};
-use crate::run_store::RunStore;
+use crate::run_store::{RunStore, RunStoreAccess};
 use crate::runner::CommandOutcome;
 use async_trait::async_trait;
 use camino::Utf8PathBuf;
@@ -33,6 +33,22 @@ pub trait PrepareOperations: Send + Sync {
         staged: &StagedInfobase,
         cancellation: CancellationToken,
     ) -> Result<CommandOutcome, PrepareError>;
+
+    async fn build_shared(
+        &self,
+        store: &mut RunStoreAccess<'_>,
+        staged: &StagedInfobase,
+        cancellation: CancellationToken,
+    ) -> Result<CommandOutcome, PrepareError> {
+        self.build(
+            store
+                .borrowed_store()
+                .ok_or(crate::infobase::InfobaseError::WrongProvider)?,
+            staged,
+            cancellation,
+        )
+        .await
+    }
 
     async fn migrate(
         &self,
@@ -69,6 +85,16 @@ impl<'provider, 'operations> PrepareStep<'provider, 'operations> {
         request: &PrepareRequest,
         cancellation: CancellationToken,
     ) -> Result<PreparedInfobase, PrepareError> {
+        self.execute_shared(&mut RunStoreAccess::new(store), request, cancellation)
+            .await
+    }
+
+    pub async fn execute_shared(
+        &self,
+        store: &mut RunStoreAccess<'_>,
+        request: &PrepareRequest,
+        cancellation: CancellationToken,
+    ) -> Result<PreparedInfobase, PrepareError> {
         ensure_active(&cancellation)?;
         let bsp = match request.bsp_mode {
             Some(mode) => mode,
@@ -76,12 +102,12 @@ impl<'provider, 'operations> PrepareStep<'provider, 'operations> {
         };
         let staged = self
             .provider
-            .stage(store, &request.source, cancellation.clone())
+            .stage_shared(store, &request.source, cancellation.clone())
             .await?;
         require_success(
             "build",
             self.operations
-                .build(store, &staged, cancellation.clone())
+                .build_shared(store, &staged, cancellation.clone())
                 .await?,
         )?;
         ensure_active(&cancellation)?;
@@ -117,7 +143,7 @@ impl<'provider, 'operations> PrepareStep<'provider, 'operations> {
         }
         ensure_active(&cancellation)?;
         self.provider
-            .publish_prepared(store, staged, cancellation)
+            .publish_prepared_shared(store, staged, cancellation)
             .await
             .map_err(PrepareError::from)
     }

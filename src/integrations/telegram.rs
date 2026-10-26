@@ -683,7 +683,11 @@ fn notification_step_status(step: &crate::integrations::NotificationStep) -> Str
         } else {
             "ошибки"
         };
-        let mut value = format!("{label}: {} из {}", summary.passed, summary.total);
+        let mut value = if step.id == "v8.syntax" {
+            label.to_owned()
+        } else {
+            format!("{label}: {} из {}", summary.passed, summary.total)
+        };
         let errors = summary.failed.saturating_add(summary.errors);
         if errors > 0 {
             value.push_str(&format!(", ошибок {errors}"));

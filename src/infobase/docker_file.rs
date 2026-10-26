@@ -7,7 +7,7 @@ use crate::config::{InfobaseSource, RedactionSet, SeedLocator};
 use crate::executor::docker_prepare::DockerPrepareWorkspace;
 use crate::executor::{ExecutionId, ExecutorCommand, ExecutorContext};
 use crate::process::{ProcessSensitivity, ProcessStatus};
-use crate::run_store::{DatabasePayloadKind, RunStore};
+use crate::run_store::{DatabasePayloadKind, RunStore, RunStoreAccess};
 use async_trait::async_trait;
 use std::{collections::BTreeMap, ffi::OsString, path::Path, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
@@ -67,6 +67,16 @@ impl InfobaseProvider for DockerFileInfobaseProvider<'_, '_> {
         source: &InfobaseSource,
         cancellation: CancellationToken,
     ) -> Result<StagedInfobase, InfobaseError> {
+        self.stage_shared(&mut RunStoreAccess::new(store), source, cancellation)
+            .await
+    }
+
+    async fn stage_shared(
+        &self,
+        store: &mut RunStoreAccess<'_>,
+        source: &InfobaseSource,
+        cancellation: CancellationToken,
+    ) -> Result<StagedInfobase, InfobaseError> {
         if cancellation.is_cancelled() {
             return Err(InfobaseError::Cancelled);
         }
@@ -75,7 +85,9 @@ impl InfobaseProvider for DockerFileInfobaseProvider<'_, '_> {
             .join("staging/prepare")
             .join(uuid::Uuid::new_v4().to_string())
             .join("1Cv8.1CD");
-        let payload = store.allocate_file_infobase(DatabasePayloadKind::StagingOneCd, &database)?;
+        let payload = store.with(|store| {
+            store.allocate_file_infobase(DatabasePayloadKind::StagingOneCd, &database)
+        })?;
         let mapped =
             self.executor
                 .map_path(&database)
@@ -142,6 +154,16 @@ impl InfobaseProvider for DockerFileInfobaseProvider<'_, '_> {
         staged: StagedInfobase,
         cancellation: CancellationToken,
     ) -> Result<PreparedInfobase, InfobaseError> {
+        self.publish_prepared_shared(&mut RunStoreAccess::new(store), staged, cancellation)
+            .await
+    }
+
+    async fn publish_prepared_shared(
+        &self,
+        store: &mut RunStoreAccess<'_>,
+        staged: StagedInfobase,
+        cancellation: CancellationToken,
+    ) -> Result<PreparedInfobase, InfobaseError> {
         let StagedInfobase::File(file) = &staged else {
             return Err(InfobaseError::WrongProvider);
         };
@@ -157,9 +179,9 @@ impl InfobaseProvider for DockerFileInfobaseProvider<'_, '_> {
         if cancellation.is_cancelled() {
             return Err(InfobaseError::Cancelled);
         }
-        store.verify_file_infobase(file.database())?;
+        store.with(|store| store.verify_file_infobase(file.database()))?;
         FileInfobaseProvider::new(FileExecutionScope::Docker, self.operations.clone())
-            .publish_prepared(store, staged, cancellation)
+            .publish_prepared_shared(store, staged, cancellation)
             .await
     }
 

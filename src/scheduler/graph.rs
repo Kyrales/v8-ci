@@ -3,10 +3,13 @@ use crate::infobase::PreparedInfobase;
 use crate::run_store::SharedRunStore;
 use std::time::Instant;
 
+#[cfg(test)]
+mod progress_tests;
+
 pub struct GraphStage {
     pub node: PlanNode,
     pub context: StageExecutionContext,
-    pub prepared: PreparedInfobase,
+    pub prepared: Option<PreparedInfobase>,
 }
 
 pub struct GraphWorkerResult {
@@ -14,6 +17,8 @@ pub struct GraphWorkerResult {
     pub outcome: StepExecutionOutcome,
     pub resources_quiescent: bool,
     pub materialized: Vec<PreparedInfobase>,
+    pub prepared: Option<PreparedInfobase>,
+    pub progress_message: Option<String>,
 }
 
 #[async_trait]
@@ -112,36 +117,27 @@ impl Scheduler<'_> {
                 .await?;
                 continue;
             }
-            if is_check(node) {
-                if let Some(prepared) = serial.prepared_for_workers() {
-                    let shared = SharedRunStore::new(self.store);
-                    unsafe_resources |= run_epoch(
-                        &shared,
-                        plan,
-                        checks,
-                        &prepared,
-                        &self.cancellation,
-                        self.progress.as_ref(),
-                        &mut statuses,
-                        &mut outcomes,
-                        &mut ready,
-                        &mut start_order,
-                        &mut retained,
-                    )
-                    .await?;
-                    continue;
-                }
-                ready.pop_first();
-                self.terminalize_without_execution(
-                    &id,
-                    StepExecutionOutcome::infra(
-                        "graph.prepared",
-                        "prepared infobase is unavailable",
-                    ),
+            if is_worker(node) {
+                let mut prepared = serial.prepared_for_workers();
+                let shared = SharedRunStore::new(self.store);
+                unsafe_resources |= run_epoch(
+                    &shared,
+                    plan,
+                    checks,
+                    &mut prepared,
+                    &self.cancellation,
+                    self.progress.as_ref(),
                     &mut statuses,
                     &mut outcomes,
+                    &mut ready,
+                    &mut start_order,
+                    &mut retained,
                 )
                 .await?;
+                drop(shared);
+                if let Some(prepared) = prepared {
+                    serial.accept_prepared(prepared);
+                }
                 continue;
             }
             ready.pop_first();
@@ -174,8 +170,8 @@ impl Scheduler<'_> {
     }
 }
 
-fn is_check(node: &PlanNode) -> bool {
-    matches!(node.payload(), StepPayload::BuiltIn { kind, .. } if kind.is_test())
+fn is_worker(node: &PlanNode) -> bool {
+    matches!(node.payload(), StepPayload::BuiltIn { kind, .. } if kind.is_test() || matches!(kind, crate::config::StepKind::Prepare | crate::config::StepKind::SonarScan))
 }
 
 type WorkerFuture<'a> = Pin<Box<dyn Future<Output = GraphWorkerResult> + Send + 'a>>;
@@ -185,6 +181,36 @@ struct Active<'a> {
     writer: StageLogWriter,
     started: Instant,
     future: WorkerFuture<'a>,
+}
+
+async fn observe_worker(
+    store: &mut RunStoreAccess<'_>,
+    stage: GraphStage,
+    cancellation: CancellationToken,
+    executor: &dyn GraphStepExecutor,
+    progress: Option<&ProgressReporter>,
+) -> GraphWorkerResult {
+    let Some(progress) = progress else {
+        return executor.execute(store, stage, cancellation).await;
+    };
+    let id = stage.node.id().clone();
+    let attempt = stage.context.attempt;
+    let started = tokio::time::Instant::now();
+    let execution = executor.execute(store, stage, cancellation);
+    tokio::pin!(execution);
+    let period = std::time::Duration::from_secs(60);
+    let mut heartbeat = tokio::time::interval_at(started + period, period);
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut execution => return result,
+            _ = heartbeat.tick() => progress.emit(
+                ProgressLevel::Info,
+                format!("Step running: {}; attempt={attempt}; elapsed={}", id.as_str(), format_duration(started.elapsed())),
+            ),
+        }
+    }
 }
 
 async fn open_writer(
@@ -226,7 +252,7 @@ async fn run_epoch(
     shared: &SharedRunStore<'_>,
     plan: &Plan,
     checks: &dyn GraphStepExecutor,
-    prepared: &PreparedInfobase,
+    prepared: &mut Option<PreparedInfobase>,
     cancellation: &CancellationToken,
     progress: Option<&ProgressReporter>,
     statuses: &mut BTreeMap<StepId, NodeStatus>,
@@ -321,7 +347,7 @@ async fn run_epoch(
                         advanced_barrier = true;
                         break;
                     }
-                    if !is_check(node) {
+                    if !is_worker(node) {
                         break;
                     }
                     ready.pop_first();
@@ -351,9 +377,9 @@ async fn run_epoch(
                         attempt: 1,
                         writer,
                         started: Instant::now(),
-                        future: Box::pin(
-                            async move { checks.execute(&mut access, stage, token).await },
-                        ),
+                        future: Box::pin(async move {
+                            observe_worker(&mut access, stage, token, checks, progress).await
+                        }),
                     });
                 }
                 Ok(())
@@ -388,6 +414,8 @@ async fn run_epoch(
                                 ),
                                 resources_quiescent: false,
                                 materialized: Vec::new(),
+                                prepared: None,
+                                progress_message: None,
                             },
                         ));
                     }
@@ -397,13 +425,22 @@ async fn run_epoch(
         })
         .await;
         let finished = active.remove(index);
+        if let Some(value) = result.prepared {
+            *prepared = Some(value);
+        }
         if !result.resources_quiescent {
             unsafe_resources = true;
             stop.cancel();
         }
         let outcome = if !result.resources_quiescent {
             if let Err(failure) =
-                store.with(|store| store.mark_consumer_unsafe(finished.id.as_str()))
+                store.with(|store| {
+                    if matches!(plan.node(&finished.id).map(PlanNode::payload), Some(StepPayload::BuiltIn { kind, .. }) if kind.is_test()) {
+                        store.mark_consumer_unsafe(finished.id.as_str())
+                    } else {
+                        store.mark_cleanup_pending("graph.cleanup-uncertain", finished.id.as_str())
+                    }
+                })
                 && error.is_none()
             {
                 error = Some(failure.into());
@@ -417,6 +454,9 @@ async fn run_epoch(
         } else {
             result.outcome
         };
+        if let (Some(progress), Some(message)) = (progress, result.progress_message) {
+            progress.emit(ProgressLevel::Info, message);
+        }
         let finish: Result<(), SchedulerError> = async {
             if let StepExecutionOutcome::InfraFailedWithReason { reason } = &outcome {
                 store.with(|store| {
@@ -486,9 +526,9 @@ async fn run_epoch(
                         attempt,
                         writer: finished.writer,
                         started: Instant::now(),
-                        future: Box::pin(
-                            async move { checks.execute(&mut access, stage, token).await },
-                        ),
+                        future: Box::pin(async move {
+                            observe_worker(&mut access, stage, token, checks, progress).await
+                        }),
                     });
                     continue;
                 }

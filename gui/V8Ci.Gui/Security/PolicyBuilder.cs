@@ -152,6 +152,8 @@ public sealed partial class PolicyBuilder(string? policiesRoot = null)
         if (usedSteps.Contains("notify.send")) Fields(root["notify"]?["send"]?["telegram"] as JsonObject, "notify.send.telegram", "api_url", "chat_id", "token");
         if (usedSteps.Contains("sonar.scan") && root["sonar"] is JsonObject sonar)
         {
+            var runnerPath = System.IO.Path.GetFullPath(Text(root["project"]) ?? "v8project.yaml", documents.ConfigurationRoot);
+            mounts.Add(RequestedRoot(JsonValue.Create(System.IO.Path.GetDirectoryName(runnerPath)!), "sonar.project_root", interpolate: false));
             var tokenName = Text(sonar["token_env"]) ?? "SONAR_TOKEN";
             if (!NamePattern().IsMatch(tokenName)) throw new InvalidOperationException("Проверьте имя переменной токена SonarQube.");
             env.Add(tokenName); provenance.Add("sonar.token_env → " + tokenName);

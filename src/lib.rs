@@ -1133,12 +1133,13 @@ async fn execute_managed_prefix(
         composition::PipelineStepExecutor::new(config, &executor_context, run_id.clone())
     }
     .map_err(|error| AppError::Unavailable(error.to_string()))?
-    .with_sonar_options(scanner_options);
+    .with_sonar_options(scanner_options.clone());
     let progress = ProgressReporter::stderr(config.redactions.clone());
     let mut scheduler = Scheduler::new_with_progress(store, cancellation, progress);
     let result = if plan.execution().mode == config::PipelineExecutionMode::Graph {
         executor.enable_graph();
-        let checks = composition::GraphPipelineExecutor::new(config, &executor_context, run_id);
+        let checks = composition::GraphPipelineExecutor::new(config, &executor_context, run_id)
+            .with_sonar_options(scanner_options);
         scheduler
             .run_graph(plan, Some(prefix), &checks, &mut executor)
             .await
@@ -2365,7 +2366,8 @@ async fn run_pipeline(
             Scheduler::new_with_progress(&mut store, cancellation, progress.clone());
         let result = if plan.execution().mode == config::PipelineExecutionMode::Graph {
             executor.enable_graph();
-            let checks = composition::GraphPipelineExecutor::new(config, &context, run_id.clone());
+            let checks = composition::GraphPipelineExecutor::new(config, &context, run_id.clone())
+                .with_sonar_options(sonar_options.clone());
             scheduler
                 .run_graph(&plan, None, &checks, &mut executor)
                 .await

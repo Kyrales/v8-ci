@@ -288,3 +288,103 @@ GUI-запуск имел 34 ошибки: отсутствующие prerequisi
 - Linux GNU: `e1d491560aeb8a201eb927601159a11e4daee67456a619e28ea18e753d1b77d5`.
 - Linux musl: `aa62803c0aae29da9ec81d74afe15b103b6278f6e814f3cab30b3d881aa51263`.
 - `build/release/v8_ci_v0_1_19.zip`: `990ce1c239501cff4bcd061399e4c25de8d330c74aba1b82caac2222e0d77689`.
+
+## Исправление локального запуска Sonar после проверки через GUI
+
+Запуск `50e7640a-a946-48a3-a711-128afe9a92b0` подтвердил два дефекта:
+Sonar ожидал завершения проверок 1С вопреки отсутствию `needs`, а политика
+GUI не запрашивала корень исходников (`project root is outside allowed policy roots`).
+Подготовка и Sonar переведены в существующую очередь graph workers с короткими
+транзакциями RunStoreAccess. Сохраняются max_parallel, явные needs, отмена,
+передача подготовленной базы и последовательный режим legacy.
+GUI запрашивает каталог файла `project` в политике только при использовании
+sonar.scan; обновлённую политику по-прежнему нужно принять в GUI.
+
+Итоговый полный `cargo test -- --test-threads=1`: 730 passed, 0 failed,
+4 прежних ignored; отдельно в этом же прогоне 16 process integration scenarios — PASS.
+Один промежуточный параллельный прогон при сборке имел сбой проверки маркера
+100-миллисекундной отмены процесса; отдельный и итоговый прогоны прошли.
+Проверки: 14 сценариев graph scheduler, 13 проверок политики, интеграционный
+тест публикации ошибки Sonar во время выполнения реального адаптера подготовки,
+проверки сохранённого graph resume. Clippy all-targets `-D warnings` — PASS.
+GUI: 747/749 в полном доступном прогоне; два сбоя удаления временных каталогов
+прошли отдельный повтор. Повтор этих двух тестов и пяти Packaging — 7/7 PASS;
+native smoke опубликованного GUI — 1/1 PASS.
+
+Первый отдельный анализ (`9eb42e6f-b3dc-4843-86b6-8ee722784257`) прошёл проверку
+корня, но получил HTTP 401: токен в локальном игнорируемом `.env` был неверным.
+Он заменён ранее созданным project analysis token после проверки его валидности.
+Повтор новым Windows CLI: `2fc17918-f720-4722-9a45-8006c552f6e0`, exit 0,
+48 секунд; CE task `f6935d1d-6334-410f-b97a-1f70a802d91d` — SUCCESS;
+cleanup=clean, токен отсутствует в логах и результате. Ссылка:
+`http://192.168.1.59:9000/dashboard?id=v8_ci_gitlab&branch=develop`.
+Полный pipeline 1С после исправления повторно не запускался.
+
+Стандартный релиз 0.1.19 пересобран; SHA256 sidecars и 16 записей ZIP проверены:
+
+- Windows CLI: `df15cf504faf24a726758064d866b4b35be070c650176d0972e5ebf7106c1847`.
+- Windows GUI: `acf63544a3b7cd483db90cb7af2b58fc51d64988a6abf01d77b2ebbe74e06b42`.
+- Linux GNU: `221a7272926d79d647741ad44d649f0de927a3511e2877339dbfeb92e2003733`.
+- Linux musl: `1e78fd9754f89756a9bcfb1a5fe52fd76f16be24e9d79be1702c843a3ad7e827`.
+- ZIP: `402b232c96596a10ac52b6848277ae63a76c1d5197e6df86ea9f8e79feff7aa4`.
+
+Журналы: `build/sonar-scheduler-tests-final.log`, `build/sonar-scheduler-gui-tests.log`,
+`build/sonar-scheduler-gui-recheck.log`, `build/sonar-scheduler-native.log`,
+`build/sonar-scheduler-release.log`, `build/sonar-scheduler-probe/run-verified.log`.
+### Регрессия резервирования из GitLab job 168
+
+Job 168 (pipeline 38) подтвердил параллельный старт Prepare и Sonar: Sonar
+завершился успешно, Prepare остановился с `prepare.reservation` до операций с базой.
+Обход shared lock root ошибочно десериализовал `<hash>.owner.json` как
+`DurableReservation`. Исправлен общий обход `ReservationStore::with_record`:
+читаются только `<64 lowercase hex>.json`, включая legacy-записи.
+Повреждённая настоящая запись по-прежнему блокирует резервирование.
+
+Перед исправлением воспроизведены два падения: прямое резервирование после
+реального `lock::acquire` и managed RunStore с таким же служебным файлом.
+Регрессии проверяют mutation/verify/release, отказ чужому владельцу, повторное
+резервирование и неизменность sidecar. Два ревьювера одобрили итоговую правку.
+Полный Windows Rust-прогон: 732 passed, 0 failed, 4 ignored; Clippy,
+`cargo fmt --check` и `git diff --check` прошли.
+
+Дополнительно Linux GNU release tests: continuation 34/34, reservation 7/7.
+Стандартный `build-release.ps1` завершился успешно; проверены четыре бинарника,
+SHA-256 sidecars и ZIP (16 файлов). Исправленный musl CLI установлен на dockerman:
+`3d0bf145f6411fa89f9b3dc2bd176c33794a4d6b496e90bc8c452cff755394f0`.
+Хеш проверен на host и через `/proc/<runner-pid>/root` по пути, видимому runner.
+Runner online, paused=false, StartedAt не изменился; activation lock удалён.
+Backup: `/srv/v8-ci-gitlab/tools/v8-ci.backup-0.1.19-20261026-173111`.
+Первый перенос shell-части установщика остановился до замены из-за CRLF;
+после проверки старого хеша строки нормализованы в LF, повторная установка успешна.
+Полный GitLab/1C pipeline после этой установки ещё не запускался.
+Журналы: `build/reservation-{regression-red,integration-red,full-tests,linux-tests,clippy,release,deploy-retry}.log`;
+фактическое состояние: `build/reservation-deploy-verified.json`.
+
+### Восстановление progress параллельного исполнителя
+
+После переноса Prepare и Sonar в graph workers обнаружена потеря поминутного
+`Step running`. Добавлен общий observer для первой и повторных попыток:
+первое сообщение через 60 секунд, elapsed отсчитывается отдельно для каждой
+попытки, завершение имеет приоритет над таймером. Ожидание не удерживает RunStore
+mutex, отмена продолжает штатное освобождение ресурсов исполнителем.
+
+Регрессия полного graph scheduler с управляемым временем проверяет два активных
+этапа, две минуты Prepare, завершение Sonar через минуту и отсутствие сообщений
+после завершения. До правки она падала из-за отсутствия `Step running`.
+
+Дополнительно исправлен перенос `progress_message` из PipelineStepExecutor
+worker в общий ProgressReporter: ссылка Sonar и Test summary теперь выводятся
+один раз перед `Step completed`. Реальный composition lifecycle test воспроизвёл
+потерю summary до исправления; после исправления 4/4 lifecycle tests прошли.
+Два ревьювера одобрили изменения. Полный Rust-прогон: 733 passed, 0 failed,
+4 ignored; Clippy, fmt и diff checks прошли.
+
+Аудит не выявил новых потерь timeout/cancel/cleanup в перенесённых Prepare/Sonar.
+Известные прежние отличия graph, не исправлявшиеся здесь: отсутствует часть
+сообщений отдельных попыток; таймаут VA на уровне runner не ограничивает всё
+восстановление базы. Это не подтверждение полного отсутствия прочих дефектов.
+Логи: `build/heartbeat-{red,green,full-tests,clippy,release}.log`.
+Linux GNU release regression heartbeat: 1/1 passed (`build/heartbeat-linux.log`).
+Стандартная release-сборка завершилась успешно; четыре бинарника и их SHA-256,
+а также ZIP (16 entries) проверены. Установка этой сборки на dockerman/homelander
+в рамках задачи восстановления progress не выполнялась.

@@ -171,6 +171,42 @@ pub trait InfobaseProvider: Send + Sync {
         cancellation: CancellationToken,
     ) -> Result<PreparedInfobase, InfobaseError>;
 
+    async fn stage_shared(
+        &self,
+        store: &mut crate::run_store::RunStoreAccess<'_>,
+        source: &InfobaseSource,
+        cancellation: CancellationToken,
+    ) -> Result<StagedInfobase, InfobaseError> {
+        self.stage(
+            store.borrowed_store().ok_or(InfobaseError::WrongProvider)?,
+            source,
+            cancellation,
+        )
+        .await
+    }
+
+    async fn publish_prepared_shared(
+        &self,
+        store: &mut crate::run_store::RunStoreAccess<'_>,
+        staged: StagedInfobase,
+        cancellation: CancellationToken,
+    ) -> Result<PreparedInfobase, InfobaseError> {
+        self.publish_prepared(
+            store.borrowed_store().ok_or(InfobaseError::WrongProvider)?,
+            staged,
+            cancellation,
+        )
+        .await
+    }
+
+    async fn reconcile_external_state_shared(
+        &self,
+        store: &mut crate::run_store::RunStoreAccess<'_>,
+    ) -> Result<(), InfobaseError> {
+        self.reconcile_external_state(store.borrowed_store().ok_or(InfobaseError::WrongProvider)?)
+            .await
+    }
+
     async fn materialize_for_test(
         &self,
         store: &mut RunStore,
