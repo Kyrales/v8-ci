@@ -551,7 +551,16 @@ impl<'a> DockerExecutor<'a> {
         port: &'a dyn ProcessPort,
         cancellation: CancellationToken,
     ) -> Result<Self, ExecutorError> {
-        Self::prepare_internal(config, policy, layout, port, cancellation, None).await
+        Self::prepare_internal(
+            config,
+            policy,
+            layout,
+            port,
+            cancellation,
+            None,
+            RunnerRequirement::Required,
+        )
+        .await
     }
 
     pub async fn prepare_with_options(
@@ -562,9 +571,39 @@ impl<'a> DockerExecutor<'a> {
         cancellation: CancellationToken,
         options: DockerExecutionOptions,
     ) -> Result<Self, ExecutorError> {
-        Self::prepare_internal(config, policy, layout, port, cancellation, Some(options)).await
+        Self::prepare_internal(
+            config,
+            policy,
+            layout,
+            port,
+            cancellation,
+            Some(options),
+            RunnerRequirement::Required,
+        )
+        .await
     }
 
+    pub(crate) async fn prepare_without_runner(
+        config: DockerExecutorConfig,
+        policy: HostPolicy,
+        layout: ExecutorLayout,
+        port: &'a dyn ProcessPort,
+        cancellation: CancellationToken,
+        options: Option<DockerExecutionOptions>,
+    ) -> Result<Self, ExecutorError> {
+        Self::prepare_internal(
+            config,
+            policy,
+            layout,
+            port,
+            cancellation,
+            options,
+            RunnerRequirement::NotRequired,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn prepare_internal(
         config: DockerExecutorConfig,
         policy: HostPolicy,
@@ -572,6 +611,7 @@ impl<'a> DockerExecutor<'a> {
         port: &'a dyn ProcessPort,
         cancellation: CancellationToken,
         options: Option<DockerExecutionOptions>,
+        runner: RunnerRequirement,
     ) -> Result<Self, ExecutorError> {
         let mounts = validate_mounts(&config.mounts, &policy, &layout)?;
         reject_docker_control_environment(&filtered_env(&config.env, &policy))?;
@@ -637,6 +677,23 @@ impl<'a> DockerExecutor<'a> {
             image_id
         };
 
+        if runner == RunnerRequirement::NotRequired {
+            return Ok(Self {
+                config,
+                policy,
+                layout,
+                port,
+                identity: RunnerIdentity {
+                    executable: None,
+                    image_id: Some(image_id),
+                    version: Version::new(0, 0, 0),
+                },
+                docker_identity,
+                frozen_context: frozen_context.map(std::sync::Arc::new),
+                mounts,
+                prepare_workspace: None,
+            });
+        }
         let probe_name = container_name(&layout.run_id, "runner-probe", 0);
         let environment = docker_run_environment(
             &filtered_env(&config.env, &policy),

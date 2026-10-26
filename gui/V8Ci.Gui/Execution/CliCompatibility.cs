@@ -39,6 +39,9 @@ public sealed class CliCompatibility
                 var flags = Regex.Matches(help.Text, @"(?m)^\s+(?:-[A-Za-z],\s+)?--([a-z][a-z-]*)(?=\s|=|$)", RegexOptions.CultureInvariant)
                     .Select(item => item.Groups[1].Value).ToHashSet(StringComparer.Ordinal);
                 var missing = command.Value.Where(flag => !flags.Contains(flag)).ToArray();
+                var selectedFlags = snapshot.Arguments.Where(flag => flag is "--only-stage" or "--catalog-only").Select(flag => flag[2..]).Distinct();
+                if (command.Key == "plan" && selectedFlags.Any(flag => !flags.Contains(flag)))
+                    return new(false, version, hash, ["Для выбора этапов обновите v8-ci до версии 0.1.18 или новее."]);
                 if (missing.Length != 0) return new(false, version, hash,
                     [$"CLI не поддерживает параметры {command.Key}: " + string.Join(", ", missing.Select(flag => "--" + flag))]);
             }

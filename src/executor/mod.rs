@@ -105,6 +105,12 @@ pub enum ExecutorContext<'a> {
     Docker(DockerExecutor<'a>),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RunnerRequirement {
+    Required,
+    NotRequired,
+}
+
 impl<'a> ExecutorContext<'a> {
     pub async fn prepare(
         config: ExecutorConfig,
@@ -119,10 +125,32 @@ impl<'a> ExecutorContext<'a> {
     pub async fn prepare_with_options(
         config: ExecutorConfig,
         policy: HostPolicy,
+        layout: ExecutorLayout,
+        port: &'a dyn ProcessPort,
+        cancellation: CancellationToken,
+        options: Option<DockerExecutionOptions>,
+    ) -> Result<Self, ExecutorError> {
+        Self::prepare_scoped(
+            config,
+            policy,
+            layout,
+            port,
+            cancellation,
+            options,
+            RunnerRequirement::Required,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn prepare_scoped(
+        config: ExecutorConfig,
+        policy: HostPolicy,
         mut layout: ExecutorLayout,
         port: &'a dyn ProcessPort,
         cancellation: CancellationToken,
         options: Option<DockerExecutionOptions>,
+        runner: RunnerRequirement,
     ) -> Result<Self, ExecutorError> {
         match config {
             ExecutorConfig::Local(config) => {
@@ -132,6 +160,11 @@ impl<'a> ExecutorContext<'a> {
                 {
                     return Err(ExecutorError::DockerOptionsOnLocal);
                 }
+                if runner == RunnerRequirement::NotRequired {
+                    return Ok(Self::Local(LocalExecutor::without_runner(
+                        config, policy, layout, port,
+                    )));
+                }
                 layout.runner_executable = resolve_executable(&layout.runner_executable)?;
                 LocalExecutor::prepare(config, policy, layout, port, cancellation)
                     .await
@@ -139,6 +172,18 @@ impl<'a> ExecutorContext<'a> {
             }
             ExecutorConfig::Docker(config) => {
                 layout.docker_executable = resolve_executable(&layout.docker_executable)?;
+                if runner == RunnerRequirement::NotRequired {
+                    return DockerExecutor::prepare_without_runner(
+                        config,
+                        policy,
+                        layout,
+                        port,
+                        cancellation,
+                        options,
+                    )
+                    .await
+                    .map(Self::Docker);
+                }
                 match options {
                     Some(options) => DockerExecutor::prepare_with_options(
                         config,

@@ -9,6 +9,154 @@ use std::process::Command;
 use tempfile::tempdir;
 
 #[test]
+fn unselected_cleanup_retains_payload_for_every_exit_and_recovery() {
+    use v8_ci::domain::StageSelection;
+    for exit in [
+        AppExitCode::Success,
+        AppExitCode::Test,
+        AppExitCode::Infra,
+        AppExitCode::Cancelled,
+    ] {
+        let temp = tempdir().unwrap();
+        let full = Planner::build(&resolved_config(), "ci").unwrap();
+        let plan = Planner::select(
+            &full,
+            &StageSelection {
+                ids: [StepId::new("v8.prepare")].into_iter().collect(),
+            },
+        )
+        .unwrap();
+        let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+        store.write_plan(&plan).unwrap();
+        let payload = store.root().join("prepared/prepared.dt");
+        write_file(&payload, b"retain me");
+        store
+            .register_infobase(DatabasePayloadKind::PreparedDump, &payload)
+            .unwrap();
+        store.finish_with_retention(exit, false).unwrap();
+        assert_eq!(fs::read(&payload).unwrap(), b"retain me");
+        let record = run_json(&store);
+        assert_eq!(record["cleanup_intent"], "not-selected");
+        assert_eq!(
+            record["selection"]["ids"],
+            serde_json::json!(["v8.prepare"])
+        );
+        drop(store);
+        RunStore::reconcile(temp.path()).unwrap();
+        assert_eq!(fs::read(&payload).unwrap(), b"retain me");
+    }
+    let temp = tempdir().unwrap();
+    let full = Planner::build(&resolved_config(), "ci").unwrap();
+    let plan = Planner::select(
+        &full,
+        &StageSelection {
+            ids: [StepId::new("v8.prepare")].into_iter().collect(),
+        },
+    )
+    .unwrap();
+    let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+    store.write_plan(&plan).unwrap();
+    let payload = store.root().join("prepared/prepared.dt");
+    write_file(&payload, b"abandoned");
+    store
+        .register_infobase(DatabasePayloadKind::PreparedDump, &payload)
+        .unwrap();
+    let run = store.root().to_owned();
+    drop(store);
+    RunStore::reconcile(temp.path()).unwrap();
+    let record: serde_json::Value =
+        serde_json::from_slice(&fs::read(run.join("run.json")).unwrap()).unwrap();
+    assert_eq!(record["lifecycle"]["phase"], "terminal");
+    assert_eq!(record["lifecycle"]["retained"], true);
+    assert_eq!(fs::read(payload).unwrap(), b"abandoned");
+}
+
+#[test]
+fn recovery_of_terminalizing_server_run_keeps_manual_cleanup_available() {
+    let temp = tempdir().unwrap();
+    let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+    store
+        .record_server_resources(&[v8_ci::continuation::ReservationResource::Server {
+            cluster_id: "cluster".into(),
+            reference: "va".into(),
+        }])
+        .unwrap();
+    let root = store.root().to_path_buf();
+    let mut record = run_json(&store);
+    drop(store);
+    record["lifecycle"] =
+        serde_json::json!({ "phase": "terminalizing", "requested": "success", "retain": false });
+    fs::write(root.join("run.json"), serde_json::to_vec(&record).unwrap()).unwrap();
+    RunStore::reconcile(temp.path()).unwrap();
+    let record: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("run.json")).unwrap()).unwrap();
+    assert_eq!(record["lifecycle"]["retained"], true);
+    let store =
+        RunStore::open_local_workspace(temp.path(), root.file_name().unwrap().to_str().unwrap())
+            .unwrap();
+    store.verify_server_resources().unwrap();
+}
+
+#[test]
+fn server_ownership_is_not_released_while_a_consumer_is_uncertain() {
+    let temp = tempdir().unwrap();
+    let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+    store
+        .record_server_resources(&[v8_ci::continuation::ReservationResource::Server {
+            cluster_id: "cluster".into(),
+            reference: "va".into(),
+        }])
+        .unwrap();
+    let marker = store.root().join("staging/cf/v8.test.va.1/barrier.cf");
+    store
+        .begin_group_server_barrier("v8.test.va.1", "Srvr=host;Ref=va", &marker)
+        .unwrap();
+    assert!(store.release_server_resources().is_err());
+    store.verify_server_resources().unwrap();
+}
+
+#[test]
+fn server_resources_without_registry_survive_retention_and_cleanup() {
+    use v8_ci::{
+        config::RedactionSet, continuation::ReservationResource, domain::AppExitCode,
+        run_store::RunStore,
+    };
+    let temp = tempdir().unwrap();
+    let resources = [
+        ReservationResource::Server {
+            cluster_id: "cluster-a".into(),
+            reference: "prepare".into(),
+        },
+        ReservationResource::Server {
+            cluster_id: "cluster-a".into(),
+            reference: "va_second".into(),
+        },
+    ];
+    let build = temp.path().join("project-a");
+    let mut first = RunStore::create(&build, RedactionSet::default()).unwrap();
+    first.record_server_resources(&resources).unwrap();
+    assert_eq!(run_json(&first)["server_resources"]["version"], 2);
+    first
+        .finish_with_retention(AppExitCode::Success, true)
+        .unwrap();
+    let id = first
+        .root()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    drop(first);
+    let mut second =
+        RunStore::create(&temp.path().join("project-b"), RedactionSet::default()).unwrap();
+    assert!(second.record_server_resources(&resources[1..]).is_ok());
+    let mut first = RunStore::open_local_workspace(&build, &id).unwrap();
+    first.verify_server_resources().unwrap();
+    first.cleanup_retained_run().unwrap();
+    second.record_server_resources(&resources).unwrap();
+}
+
+#[test]
 fn prepared_dump_locator_requires_registration_and_matching_artifact_hash() {
     let temp = tempdir().unwrap();
     let mut store =
@@ -478,8 +626,8 @@ fn cleanup_refuses_to_bypass_a_pending_server_session_barrier() {
 }
 use v8_ci::{
     config::{
-        EnvError, EnvSource, ExecSpec, HostPolicy, PipelineConfig, RedactionSet, SecretString,
-        Selection, StepKind, StepSpec, load_config, resolve_config,
+        EnvError, EnvSource, ExecSpec, PipelineConfig, RedactionSet, SecretString, Selection,
+        StepKind, StepSpec, load_config, resolve_config,
     },
     planner::Planner,
 };
@@ -1689,7 +1837,7 @@ fn resolved_config() -> v8_ci::config::ResolvedConfig {
         ),
         ("FILE_PASSWORD".to_owned(), "config-secret".to_owned()),
     ]));
-    let mut policy = HostPolicy::deny_all();
+    let mut policy = v8_ci::config::HostPolicy::deny_all();
     policy.allowed_env = BTreeSet::from(["FILE_SEED".to_owned(), "FILE_PASSWORD".to_owned()]);
     let raw = load_config(&fixtures.join("minimal-file.yaml"), &env).expect("load config");
     resolve_config(raw, Selection::default(), &policy).expect("resolve config")
@@ -2049,6 +2197,55 @@ fn va_execution_history_preserves_each_database_and_exact_container() {
     assert!(
         store
             .begin_va_execution("v8.test.va.1", 2, "duplicate")
+            .is_err()
+    );
+}
+
+#[test]
+fn recording_legacy_server_resources_preserves_registry_cleanup_identity() {
+    use v8_ci::continuation::{ReservationIdentity, ReservationResource, ReservationStore};
+    let temp = tempdir().unwrap();
+    let registry_root = temp.path().join("legacy-locks");
+    fs::create_dir(&registry_root).unwrap();
+    let resource = ReservationResource::Server {
+        cluster_id: "cluster".into(),
+        reference: "prepare".into(),
+    };
+    let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+    store
+        .record_server_resources(std::slice::from_ref(&resource))
+        .unwrap();
+    store
+        .finish_with_retention(AppExitCode::Success, true)
+        .unwrap();
+    let root = store.root().to_owned();
+    let id = root.file_name().unwrap().to_str().unwrap().to_owned();
+    let mut record = run_json(&store);
+    drop(store);
+    record["server_resources"]["version"] = 1.into();
+    record["server_resources"]["registry_root"] =
+        serde_json::to_value(registry_root.canonicalize().unwrap()).unwrap();
+    record["server_resources"]["identity"]["local_run"]["registry_root"] =
+        record["server_resources"]["registry_root"].clone();
+    let identity: ReservationIdentity =
+        serde_json::from_value(record["server_resources"]["identity"].clone()).unwrap();
+    let registry = ReservationStore::open(&registry_root).unwrap();
+    registry
+        .claim(identity.clone(), "server".into(), resource.clone())
+        .unwrap();
+    fs::write(root.join("run.json"), serde_json::to_vec(&record).unwrap()).unwrap();
+    let mut store = RunStore::open_local_workspace(temp.path(), &id).unwrap();
+    store
+        .record_server_resources(std::slice::from_ref(&resource))
+        .unwrap();
+    assert_eq!(
+        run_json(&store)["server_resources"],
+        record["server_resources"]
+    );
+    store.release_server_resources().unwrap();
+    assert!(
+        registry
+            .continue_owner(&resource, &identity, "server")
             .is_err()
     );
 }

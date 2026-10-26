@@ -66,7 +66,7 @@ public sealed class ReadinessService(DockerRuntime? dockerRuntime = null)
                 Set("--docker-context", identity.Context); Set("--expected-docker-endpoint", identity.Endpoint); Set("--expected-docker-image-id", identity.ImageId);
                 prepared = new(snapshot.Id, snapshot.Project, snapshot.Kind, snapshot.Executable, args, snapshot.WorkingDirectory, snapshot.Environment,
                     snapshot.LockedPaths, snapshot.SensitiveValues, snapshot.FileHashes, snapshot.ConfigurationReady, snapshot.DockerImageReference,
-                    snapshot.ResourceKeys.Append(V8Ci.Gui.Docker.DockerResourceIdentity.Key(identity.Endpoint, image)).Distinct(StringComparer.Ordinal).ToArray(), identity.Endpoint);
+                    snapshot.ResourceKeys.Append(V8Ci.Gui.Docker.DockerResourceIdentity.Key(identity.Endpoint, image)).Distinct(StringComparer.Ordinal).ToArray(), identity.Endpoint, snapshot.CancelProcessTree, snapshot.DockerContext, snapshot.StageSelection) { GitBranchName = snapshot.GitBranchName };
             }
             var validation = ValidationSnapshot(prepared);
             var invocation = await new CliClient().StartAsync(validation, ct).ConfigureAwait(false);
@@ -192,7 +192,7 @@ public sealed class ReadinessService(DockerRuntime? dockerRuntime = null)
         if (args.Contains("--through") && !args.Contains("--staged")) args.Add("--staged");
         return new(Guid.NewGuid(), snapshot.Project, OperationKind.Validate, snapshot.Executable, args, snapshot.WorkingDirectory,
             snapshot.Environment, snapshot.LockedPaths, snapshot.SensitiveValues, snapshot.FileHashes, snapshot.ConfigurationReady, snapshot.DockerImageReference,
-            snapshot.ResourceKeys, snapshot.DockerEndpoint);
+            snapshot.ResourceKeys, snapshot.DockerEndpoint, snapshot.CancelProcessTree, snapshot.DockerContext, snapshot.StageSelection) { GitBranchName = snapshot.GitBranchName };
     }
 
     internal static string? Argument(IReadOnlyList<string> args, string flag)

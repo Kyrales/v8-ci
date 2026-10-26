@@ -18,6 +18,6 @@ pub use identity::{
     TrustedBinaryError, TrustedBinaryIdentity, verify_trusted_binary,
 };
 pub use reservation::{
-    DurableReservation, ReservationError, ReservationIdentity, ReservationLifecycle,
-    ReservationResource, ReservationStore,
+    DurableReservation, OrdinaryRunIdentity, ReservationError, ReservationIdentity,
+    ReservationLifecycle, ReservationResource, ReservationStore,
 };

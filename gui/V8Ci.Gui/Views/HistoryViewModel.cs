@@ -74,7 +74,7 @@ public sealed class HistoryViewModel(ProjectIdentity project, Func<Task<HistoryI
     public string SelectedStatus { get => selectedStatus; set { selectedStatus = value; Changed(); Changed(nameof(FilteredEntries)); } }
     public HistoryEntry? Selected { get => selected; set { selected = value; Changed(); Changed(nameof(HasSelection)); Changed(nameof(HasManagedSelection)); Changed(nameof(CanDeleteSelected)); } }
     public bool HasSelection => selected is not null;
-    public bool HasManagedSelection => selected?.ManagedBinding is not null;
+    public bool HasManagedSelection => selected?.ManagedBinding is not null || selected?.Observation is { State: "terminal", IsStale: false, Cleanup.Retained: true };
     public bool CanDeleteSelected => !busy && selected is { Observation: { State: "terminal", IsStale: false, Cleanup: { Remaining: 0, Retained: false } } };
     public string? GetSelectedFolder()
     {

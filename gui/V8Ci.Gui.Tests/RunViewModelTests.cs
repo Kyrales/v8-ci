@@ -18,6 +18,73 @@ namespace V8Ci.Gui.Tests;
 public sealed class RunViewModelTests
 {
     [Fact]
+    public async Task FirstStructuralCatalogDoesNotRequireSavedOperationalPolicy()
+    {
+        await WithRun(async (fixture, documents, root) => {
+            var policy = await PolicyWorkspace.LoadAsync(documents, fixture.EnvironmentSettings, Path.Combine(root, "new-policy"), CancellationToken.None);
+            Assert.False(File.Exists(policy.EffectivePath));
+            var id = "v8.prepare"; var step = new { type = "built-in", kind = id };
+            var catalogFile = Path.Combine(root, "structural.json");
+            await File.WriteAllTextAsync(catalogFile, System.Text.Json.JsonSerializer.Serialize(new {
+                nodes = new[] { new { id, ordinal = 0, step, dependencies = Array.Empty<object>() } },
+                selection_catalog = new { fingerprint = new string('a', 64), nodes = new[] { new { id, ordinal = 0, step, va_group = (object?)null, edges = Array.Empty<object>(), required_ids = Array.Empty<string>() } } }
+            }));
+            using var model = new RunViewModel(documents, fixture.EnvironmentSettings, fixture.ExecutablePath,
+                inheritedEnvironment: () => new Dictionary<string, string> { ["V8CI_TEST_PLAN_FILE"] = catalogFile });
+            model.IsPartialPipeline = true;
+            var changes = new List<string?>();
+            model.PropertyChanged += (_, args) => { if (model.StageSelection is not null) changes.Add(args.PropertyName); };
+            Assert.True(await model.ShowPlanAsync(CancellationToken.None, true), model.Error);
+            Assert.NotNull(model.StageSelection); Assert.False(policy.IsTrusted); Assert.False(model.CanRun);
+            Assert.Contains(nameof(model.GraphSelectedIds), changes);
+            Assert.Equal(new[] { id }, model.GraphSelectedIds);
+            Assert.False(File.Exists(policy.EffectivePath));
+        });
+    }
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RepeatRestoresSubsetOnlyForMatchingCatalogEvenWhilePlanIsBusy(bool matches)
+    {
+        await WithRun(async (fixture, documents, root) => {
+            var fingerprint = new string('a', 64);
+            var nodes = new[] { "v8.prepare", "v8.cleanup" }.Select((id, ordinal) => new { id, ordinal, step = new { type = "built-in", kind = id }, va_group = (object?)null, dependencies = Array.Empty<object>() }).ToArray();
+            var catalog = new { fingerprint, nodes = nodes.Select(node => new { node.id, node.ordinal, node.step, node.va_group, edges = Array.Empty<object>(), required_ids = Array.Empty<string>() }) };
+            var catalogFile = Path.Combine(root, "catalog.json");
+            await File.WriteAllTextAsync(catalogFile, System.Text.Json.JsonSerializer.Serialize(new { nodes, selection_catalog = catalog }));
+            var id = Guid.NewGuid(); var runRoot = Path.Combine(root, id.ToString()); Directory.CreateDirectory(runRoot);
+            var originalFingerprint = matches ? fingerprint : new string('b', 64);
+            var originalCatalog = new { fingerprint = originalFingerprint, catalog.nodes };
+            await File.WriteAllTextAsync(Path.Combine(runRoot, "plan.json"), System.Text.Json.JsonSerializer.Serialize(new { nodes = nodes.Take(1), selection_catalog = originalCatalog }));
+            await File.WriteAllTextAsync(Path.Combine(runRoot, "run.json"), System.Text.Json.JsonSerializer.Serialize(new { version = 1, lifecycle = new { phase = "terminal", retained = true }, terminal_exit = "success", states = new Dictionary<string, object> { ["v8.prepare"] = new { state = "succeeded" } }, selection = new { mode = "subset", ids = new[] { "v8.prepare" }, catalog_fingerprint = originalFingerprint } }));
+            using var model = new RunViewModel(documents, fixture.EnvironmentSettings, fixture.ExecutablePath,
+                inheritedEnvironment: () => new Dictionary<string, string> { ["V8CI_TEST_PLAN_FILE"] = catalogFile });
+            var entry = new HistoryEntry(id, runRoot, documents.Project, documents.ConfigurationPath, "ci", "local", null, null,
+                new(id.ToString(), runRoot, "terminal", false, [], []), null);
+            Assert.True(await model.PrepareRepeatAsync(entry, CancellationToken.None), model.Error);
+            Assert.Equal(matches, model.IsPartialPipeline);
+            Assert.Equal(matches ? 1 : 2, model.StageSelection!.SelectedIds.Count);
+            Assert.False(model.CanRun);
+            if (!matches) Assert.Contains("изменилась", model.Error);
+        });
+    }
+    [Fact]
+    public async Task PartialSelectionSurvivesReadinessAndModeChangesButNotYamlChanges()
+    {
+        await WithRun((model, documents, _) =>
+        {
+            model.ApplySelectionCatalog(new StageSelectionCatalog(new string('a', 64), [new("v8.prepare", 1, "Подготовка", ""), new("v8.cleanup", 2, "Очистка", "")]));
+            model.IsPartialPipeline = true; model.StageSelection!.SetChecked("v8.cleanup", false);
+            model.KeepFailed = true;
+            Assert.Single(model.StageSelection.SelectedIds); Assert.Equal(2, model.Plan.Count);
+            model.IsPartialPipeline = false; model.IsPartialPipeline = true;
+            Assert.Equal(new[] { "v8.prepare" }, model.StageSelection.SelectedIds);
+            documents.SetYamlValue(documents.ConfigurationPath, ["project"], "changed.yaml");
+            Assert.Null(model.StageSelection); Assert.False(model.CanRun);
+            return Task.CompletedTask;
+        });
+    }
+    [Fact]
     public async Task SegmentContextSourcesCannotConflict()
     {
         await WithRun((model, _, _) =>
@@ -1515,7 +1582,7 @@ public sealed class RunViewModelTests
             var first = new CommandBuilder(fixture.ExecutablePath).Create(documents.Project, documents, new RunRequest(new("server", "ci", false)), environment);
             environment["BASE_PREPARE"] = "second_database";
             var second = new CommandBuilder(fixture.ExecutablePath).Create(documents.Project, documents, new RunRequest(new("server", "ci", false)), environment);
-            Assert.Equal(first.ResourceKeys, second.ResourceKeys);
+            Assert.NotEqual(first.ResourceKeys, second.ResourceKeys);
         });
     }
 
@@ -1742,6 +1809,107 @@ public sealed class RunViewModelTests
             var history = await new V8Ci.Gui.Runs.HistoryIndex(registry).LoadAsync(documents.Project, CancellationToken.None);
             Assert.Equal(2, history.Count); Assert.Equal(2, history.Select(item => item.RunId).Distinct().Count());
             Assert.Equal(originalJournal, await File.ReadAllBytesAsync(Path.Combine(entry.RunRoot, "run.json")));
+        });
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [Trait("Category", "Workstation")]
+    public async Task RealSubsetSurvivesRegistryRestartRepeatCheckAndOrdinaryCleanup(bool docker, bool realDockerFile)
+    {
+        var cli = Environment.GetEnvironmentVariable("V8CI_GUI_COMPANION_ACCEPTANCE") ?? throw new InvalidOperationException("Set real CLI.");
+        var runnerSource = Environment.GetEnvironmentVariable("V8CI_GUI_RUNNER_FIXTURE") ?? throw new InvalidOperationException("Set fixture runner.");
+        var dockerSource = Environment.GetEnvironmentVariable("V8CI_GUI_DOCKER_FIXTURE") ?? throw new InvalidOperationException("Set fixture Docker.");
+        await WithRun(async (original, documents, root) =>
+        {
+            var runner = Path.Combine(root, "fixture-runner.exe"); File.Copy(runnerSource, runner);
+            var dockerPath = realDockerFile
+                ? Environment.GetEnvironmentVariable("V8CI_GUI_REAL_DOCKER") ?? throw new InvalidOperationException("Set real Docker CLI.")
+                : Path.Combine(root, "docker.exe");
+            if (!realDockerFile) File.Copy(dockerSource, dockerPath);
+            var registryRoot = Path.Combine(root, "resources"); Directory.CreateDirectory(registryRoot);
+            var project = documents.Project.RepositoryPath;
+            await File.WriteAllTextAsync(Path.Combine(project, "seed.1CD"), "isolated payload");
+            var yaml = docker && !realDockerFile ? """
+                version: 2
+                default_profile: local
+                default_pipeline: ci
+                project: v8project.yaml
+                infobase:
+                  type: server
+                  seed: image:/seed/base.dt
+                  server: cluster.example
+                  user: Admin
+                  dbms: {kind: postgresql, server: db.example, user: postgres, password: '${PG_PASSWORD}'}
+                  databases: {prepare: ci_prepare, yaxunit: ci_yaxunit, va: ci_va}
+                profiles:
+                  local:
+                    executor: {type: docker, image: fake-image}
+                pipelines: {ci: [v8.prepare, v8.cleanup]}
+                """ : "version: 2\ndefault_profile: local\ndefault_pipeline: ci\nproject: v8project.yaml\ninfobase: {type: file, seed: seed.1CD}\nprofiles: {local: {executor: {type: local}}}\npipelines: {ci: [v8.prepare, v8.cleanup]}\n";
+            if (docker && !realDockerFile) yaml = yaml.Replace("databases: {prepare: ci_prepare, yaxunit: ci_yaxunit, va: ci_va}",
+                "databases: {prepare: ci_prepare, yaxunit: ci_yaxunit, va: ci_va}\n  locks: {mode: local, root: '" + registryRoot.Replace('\\', '/') + "', timeout: 1s}");
+            if (realDockerFile)
+            {
+                var image = Environment.GetEnvironmentVariable("V8CI_GUI_REAL_DOCKER_IMAGE") ?? throw new InvalidOperationException("Set pinned test image.");
+                var linuxRunner = Environment.GetEnvironmentVariable("V8CI_GUI_LINUX_RUNNER_FIXTURE") ?? throw new InvalidOperationException("Set Linux fixture runner.");
+                yaml = yaml.Replace("executor: {type: local}", "executor: {type: docker, image: '" + image + "', mounts: [{source: '" + linuxRunner.Replace('\\', '/') + "', target: /usr/local/bin/v8-runner, read_only: true}]}");
+            }
+            documents.SetDraft(documents.ConfigurationPath, yaml);
+            var policy = documents.HostPolicy!;
+            policy.Review = _ => Task.FromResult(PolicyReviewChoice.Accept);
+            foreach (var file in documents.Documents.Where(file => file.NeedsDiffApproval)) documents.ApproveRewrite(file.Path, file.DraftHash);
+            Assert.True((await new SaveCoordinator(Path.Combine(root, "backups")).SaveAsync(documents, new HashSet<string>(), CancellationToken.None)).Success);
+            var values = Environment.GetEnvironmentVariables().Cast<System.Collections.DictionaryEntry>().ToDictionary(pair => (string)pair.Key, pair => (string)pair.Value!, StringComparer.OrdinalIgnoreCase);
+            values["V8_CI_RUNNER"] = runner; values["V8_CI_DOCKER"] = dockerPath;
+            values["V8_CI_RAC"] = "rac"; values["V8_CI_DESIGNER"] = "1cv8"; values["PG_PASSWORD"] = "isolated-fixture-password";
+            ReadinessService Checker() => new(docker ? new DockerRuntime(dockerPath) : null);
+            var operationsPath = Path.Combine(root, "restart-operations");
+            HistoryEntry originalEntry;
+            using (var registry = new OperationRegistry(operationsPath))
+            using (var first = new RunViewModel(documents, original.EnvironmentSettings, cli, Checker(), inheritedEnvironment: () => values, operations: registry))
+            {
+                first.IsPartialPipeline = true;
+                Assert.True(await first.ShowPlanAsync(CancellationToken.None, true), first.Error + "\n" + string.Join("\n", first.Log.Select(line => line.Text)));
+                first.StageSelection!.SetChecked("v8.cleanup", false);
+                Assert.True(await first.CheckAsync(CancellationToken.None), first.Error);
+                var invocation = await first.StartAsync(CancellationToken.None); Assert.NotNull(invocation);
+                try { await first.Observation!.WaitAsync(TimeSpan.FromSeconds(realDockerFile ? 180 : 40)); }
+                catch { await first.CancelAsync(); await invocation.Completion.WaitAsync(TimeSpan.FromSeconds(60)); throw; }
+                Assert.True(await invocation.Completion == 0, string.Join("\n", first.Log.Select(line => line.Text)) + "\n" + string.Join("\n", Directory.EnumerateFiles(project, "*.log", SearchOption.AllDirectories).Select(path => File.ReadAllText(path)).Select(text => text.Length > 8000 ? text[^8000..] : text)));
+                originalEntry = Assert.Single(await new HistoryIndex(registry).LoadAsync(documents.Project, CancellationToken.None));
+                Assert.Equal(new[] { "v8.prepare" }, originalEntry.Observation.Selection!.Ids);
+            }
+            // New registry/model and on-disk history: no state from the original UI survives.
+            using var restartedRegistry = new OperationRegistry(operationsPath);
+            var history = Assert.Single(await new HistoryIndex(restartedRegistry).LoadAsync(documents.Project, CancellationToken.None));
+            Assert.Equal(originalEntry.RunId, history.RunId);
+            var planBytes = await File.ReadAllBytesAsync(Path.Combine(history.RunRoot, "plan.json"));
+            using var repeated = new RunViewModel(documents, original.EnvironmentSettings, cli, Checker(), inheritedEnvironment: () => values, operations: restartedRegistry);
+            Assert.True(await repeated.PrepareRepeatAsync(history, CancellationToken.None), repeated.Error);
+            Assert.True(repeated.IsPartialPipeline);
+            Assert.Equal(new[] { "v8.prepare" }, repeated.StageSelection!.SelectedIds);
+            Assert.False(repeated.CanRun);
+            Assert.True(await repeated.CheckAsync(CancellationToken.None), repeated.Error);
+            var info = await ManagedCleanupInfo.LoadAsync(history.RunId, "local", history.RunRoot, CancellationToken.None, true);
+            Assert.NotEmpty(info.Resources);
+            Assert.Equal(docker, info.Request.Docker is not null);
+            var payloadPath = Path.Combine(history.RunRoot, docker && !realDockerFile ? "prepared/prepared.dt" : "prepared/1Cv8.1CD");
+            Assert.True(File.Exists(payloadPath));
+            var service = new ManagedCleanupService(restartedRegistry);
+            var cleanup = new ManagedCleanupViewModel(info, service, (request, _) => Task.FromResult(new CommandBuilder(cli).Create(documents.Project, documents, request, values, [])));
+            await cleanup.ExecuteAsync(CancellationToken.None);
+            Assert.Null(cleanup.Error);
+            Assert.Equal("Очистка завершена", cleanup.Status);
+            Assert.Equal(0, cleanup.Result!.Remaining);
+            Assert.Equal(planBytes, await File.ReadAllBytesAsync(Path.Combine(history.RunRoot, "plan.json")));
+            using var cleaned = System.Text.Json.JsonDocument.Parse(await File.ReadAllTextAsync(Path.Combine(history.RunRoot, "run.json")));
+            Assert.False(File.Exists(payloadPath));
+            if (docker && !realDockerFile) Assert.True(cleaned.RootElement.GetProperty("server_resources").GetProperty("released").GetBoolean());
+            await cleanup.ExecuteAsync(CancellationToken.None);
+            Assert.Null(cleanup.Error);
         });
     }
 

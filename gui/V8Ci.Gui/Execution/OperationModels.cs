@@ -17,6 +17,7 @@ public sealed record ComponentBuildCheckpoint(string WorkspaceDirectory, string 
 
 public sealed record OperationSnapshot
 {
+    public Runs.StageSelectionSnapshot? StageSelection { get; }
     public string? GitBranchName { get; init; }
     public Guid Id { get; }
     public ProjectIdentity Project { get; }
@@ -39,11 +40,12 @@ public sealed record OperationSnapshot
         IReadOnlyList<string> arguments, string workingDirectory,
         IReadOnlyDictionary<string, string> environment, IReadOnlyList<string> lockedPaths, IReadOnlyList<string>? sensitiveValues = null,
         IReadOnlyDictionary<string, string?>? fileHashes = null, bool configurationReady = false, string? dockerImageReference = null,
-        IReadOnlyList<string>? resourceKeys = null, string? dockerEndpoint = null, bool cancelProcessTree = false, string? dockerContext = null)
+        IReadOnlyList<string>? resourceKeys = null, string? dockerEndpoint = null, bool cancelProcessTree = false, string? dockerContext = null, Runs.StageSelectionSnapshot? stageSelection = null)
     {
         Id = id; Project = project; Kind = kind; Executable = executable;
         CancelProcessTree = cancelProcessTree;
         DockerContext = dockerContext;
+        StageSelection = stageSelection is null ? null : new(stageSelection.Mode, stageSelection.Ids, stageSelection.CatalogFingerprint);
         Arguments = Array.AsReadOnly(arguments.ToArray());
         WorkingDirectory = workingDirectory;
         Environment = new ReadOnlyDictionary<string, string>(new Dictionary<string, string>(environment, StringComparer.OrdinalIgnoreCase));
@@ -56,7 +58,7 @@ public sealed record OperationSnapshot
         DockerEndpoint = dockerEndpoint;
     }
     public OperationSnapshot WithOperation(Guid id, OperationKind? kind = null) => new(id, Project, kind ?? Kind, Executable, Arguments,
-        WorkingDirectory, Environment, LockedPaths, SensitiveValues, FileHashes, ConfigurationReady, DockerImageReference, ResourceKeys, DockerEndpoint, CancelProcessTree, DockerContext) { GitBranchName = GitBranchName };
+        WorkingDirectory, Environment, LockedPaths, SensitiveValues, FileHashes, ConfigurationReady, DockerImageReference, ResourceKeys, DockerEndpoint, CancelProcessTree, DockerContext, StageSelection) { GitBranchName = GitBranchName };
 }
 
 public sealed record OperationRecord(Guid Id, ProjectIdentity Project, OperationKind Kind,

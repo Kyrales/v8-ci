@@ -173,16 +173,16 @@ public sealed class EnvironmentWorkspace
         documents.SetDraft(stored.PlainPath!, env.WithoutLine(line));
     }
 
-    public async Task<IReadOnlyDictionary<string, string>> CreateSnapshotAsync(IReadOnlyDictionary<string, string> inherited)
+    public async Task<IReadOnlyDictionary<string, string>> CreateSnapshotAsync(IReadOnlyDictionary<string, string> inherited, IReadOnlyList<string>? onlyStageIds = null)
     {
         var stored = ReadStored();
         var secrets = stored.Source == EnvironmentSource.Protected ? stored.Entries.Where(entry => entry.Kind == EnvValueKind.SecretReference)
             .ToDictionary(entry => entry.Name, entry => entry.Value!, StringComparer.OrdinalIgnoreCase) : null;
-        var snapshot = await EnvironmentSnapshot.CreateAsync(documents.Project.Id, Current, inherited, protectedValues: secrets);
+        var snapshot = await EnvironmentSnapshot.CreateAsync(documents.Project.Id, Current, inherited, protectedValues: secrets, allowMissingSecrets: onlyStageIds is not null);
         if (!string.IsNullOrWhiteSpace(preparedAllureLockRoot) && string.IsNullOrWhiteSpace(snapshot.GetValueOrDefault("ALLURE_LOCK_ROOT")))
             snapshot = new System.Collections.ObjectModel.ReadOnlyDictionary<string, string>(
                 new Dictionary<string, string>(snapshot, StringComparer.OrdinalIgnoreCase) { ["ALLURE_LOCK_ROOT"] = preparedAllureLockRoot });
-        if (!RequiresAllureProjectId || !string.IsNullOrWhiteSpace(snapshot.GetValueOrDefault("ALLURE_PROJECT_ID"))) return snapshot;
+        if (!RequiresAllureFor(onlyStageIds) || !string.IsNullOrWhiteSpace(snapshot.GetValueOrDefault("ALLURE_PROJECT_ID"))) return snapshot;
         var gitPath = Path.Combine(documents.Project.RepositoryPath, ".git");
         // Linked worktrees and submodules store a pointer instead of a .git directory.
         if (File.Exists(gitPath))
@@ -202,6 +202,7 @@ public sealed class EnvironmentWorkspace
     }
 
     public bool RequiresAllureProjectId => documents.Get(documents.ConfigurationPath).Draft.Contains("${ALLURE_PROJECT_ID}", StringComparison.Ordinal);
+    public bool RequiresAllureFor(IReadOnlyList<string>? onlyStageIds) => RequiresAllureProjectId && (onlyStageIds is null || onlyStageIds.Contains("report.publish", StringComparer.Ordinal));
     public bool RequiresAllureLockRoot => documents.Get(documents.ConfigurationPath).Draft.Contains("${ALLURE_LOCK_ROOT}", StringComparison.Ordinal);
 
     public string PrepareLocalAllureLockRoot()

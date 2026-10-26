@@ -290,14 +290,63 @@ async fn run_cli_inner(
             unreachable!("managed command returned before config loading")
         }
     };
-    let config = resolve_config(
-        raw,
-        Selection {
-            profile,
-            pipeline: selected_pipeline.clone(),
-        },
-        &policy,
-    )
+    let request = Selection {
+        profile,
+        pipeline: selected_pipeline.clone(),
+    };
+    let only_stage = match &cli.command {
+        Command::Plan { only_stage, .. }
+        | Command::Validate { only_stage, .. }
+        | Command::Run { only_stage, .. } => only_stage,
+        _ => unreachable!("managed commands returned before loading config"),
+    };
+    let selected = (!only_stage.is_empty()).then(|| domain::StageSelection {
+        ids: only_stage.iter().map(domain::StepId::new).collect(),
+    });
+    let catalog_only = matches!(
+        &cli.command,
+        Command::Plan {
+            catalog_only: true,
+            ..
+        }
+    );
+    let structure = if matches!(&cli.command, Command::Plan { .. }) || selected.is_some() {
+        Some(config::validate_structure(&raw, &request).map_err(config_error)?)
+    } else {
+        None
+    };
+    let catalog = structure
+        .as_ref()
+        .map(Planner::catalog)
+        .transpose()
+        .map_err(|error| AppError::Config(error.to_string()))?;
+    if catalog_only {
+        let catalog = catalog.as_ref().expect("catalog request builds structure");
+        let nodes = catalog.nodes.iter().map(|node| serde_json::json!({
+            "id": node.id, "ordinal": node.ordinal, "pipeline_ordinal": node.pipeline_ordinal,
+            "step": node.step, "va_group": node.va_group,
+            "dependencies": node.edges.iter().map(|edge| &edge.dependency).collect::<Vec<_>>()
+        })).collect::<Vec<_>>();
+        let json = serde_json::json!({ "catalog_only": true, "selection_catalog": catalog, "nodes": nodes });
+        emit_plan_json(&json)?;
+        return Ok(AppExitCode::Success);
+    }
+    let cleanup_access = if matches!(&cli.command, Command::Run { .. }) {
+        raw.cleanup_snapshot(&request).ok()
+    } else {
+        None
+    };
+    let config = if let Some(selected) = &selected {
+        config::resolve_config_for_selection(
+            raw,
+            request,
+            catalog.as_ref().expect("selector builds catalog"),
+            selected,
+            &policy,
+        )
+    } else {
+        resolve_config(raw, request, &policy)
+    }
     .map_err(config_error)?;
     emit_selection_banner(
         config.selected_profile.as_deref(),
@@ -312,13 +361,20 @@ async fn run_cli_inner(
             let pipeline = resolve_pipeline(&config, Some(pipeline))?;
             let plan = Planner::build(&config, &pipeline)
                 .map_err(|error| AppError::Config(error.to_string()))?;
-            let json = serde_json::to_string_pretty(&plan)
+            let mut json = serde_json::to_value(&plan)
                 .map_err(|error| AppError::Unavailable(error.to_string()))?;
-            if gui_protocol::events_enabled() {
-                eprintln!("{json}");
-            } else {
-                println!("{json}");
-            }
+            let fallback_catalog;
+            let catalog = match catalog.as_ref() {
+                Some(catalog) => catalog,
+                None => {
+                    fallback_catalog = Planner::catalog_for_plan(&plan);
+                    &fallback_catalog
+                }
+            };
+            json["selection_catalog"] = serde_json::to_value(catalog)
+                .map_err(|error| AppError::Unavailable(error.to_string()))?;
+            json["selection"] = serde_json::json!({ "mode": if selected.is_some() { "subset" } else { "full" }, "ids": selected.as_ref().map(|selection| selection.ids.clone()).unwrap_or_else(|| catalog.nodes.iter().filter(|node| node.selectable).map(|node| node.id.clone()).collect()), "catalog_fingerprint": catalog.fingerprint });
+            emit_plan_json(&json)?;
             Ok(AppExitCode::Success)
         }
         Command::Validate { pipeline, .. } => {
@@ -342,7 +398,7 @@ async fn run_cli_inner(
                 .parent()
                 .unwrap_or_else(|| std::path::Path::new("."))
                 .to_path_buf();
-            let context = ExecutorContext::prepare_with_options(
+            let context = ExecutorContext::prepare_scoped(
                 config.executor.clone(),
                 config.policy.clone(),
                 ExecutorLayout {
@@ -357,6 +413,7 @@ async fn run_cli_inner(
                 docker_options
                     .is_requested()
                     .then(|| docker_options.clone()),
+                runner_requirement(&config),
             )
             .await
             .map_err(|error| {
@@ -366,10 +423,12 @@ async fn run_cli_inner(
                 }
                 executor_bootstrap_error(error)
             })?;
-            eprintln!(
-                "[v8-ci] [INFO] Validation: runtime checks started; v8-runner version {}",
-                context.identity().version
-            );
+            if config.requires_runner() {
+                eprintln!(
+                    "[v8-ci] [INFO] Validation: runtime checks started; v8-runner version {}",
+                    context.identity().version
+                );
+            }
             composition::validate_runtime(&config, &context, cancellation)
                 .await
                 .map_err(|error| {
@@ -402,6 +461,7 @@ async fn run_cli_inner(
                 &cli.config,
                 &config,
                 &pipeline,
+                cleanup_access,
                 keep_failed_infobase,
                 &docker_options,
                 cancellation,
@@ -412,6 +472,17 @@ async fn run_cli_inner(
             unreachable!("managed command returned before config loading")
         }
     }
+}
+
+fn emit_plan_json(value: &serde_json::Value) -> Result<(), AppError> {
+    let json = serde_json::to_string_pretty(value)
+        .map_err(|error| AppError::Unavailable(error.to_string()))?;
+    if gui_protocol::events_enabled() {
+        eprintln!("{json}");
+    } else {
+        println!("{json}");
+    }
+    Ok(())
 }
 
 fn config_error_needs_retention(error: &config::ConfigError) -> bool {
@@ -557,6 +628,9 @@ fn load_policy(path: Option<&std::path::Path>) -> Result<HostPolicy, AppError> {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawHostPolicy {
+    #[serde(default)]
+    #[serde(rename = "resource_registry_root")]
+    _removed_resource_registry: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     allowed_env: std::collections::BTreeSet<String>,
     #[serde(default)]
@@ -962,6 +1036,12 @@ async fn execute_managed_prefix(
     if let Some(bytes) = config.syntax.exception_bytes() {
         store
             .freeze_syntax_exceptions(bytes)
+            .map_err(|error| AppError::Unavailable(error.to_string()))?;
+    }
+    let resources = composition::server_resources(config, plan);
+    if !resources.is_empty() {
+        store
+            .record_server_resources(&resources)
             .map_err(|error| AppError::Unavailable(error.to_string()))?;
     }
     let process = SystemProcessPort::new();
@@ -1599,18 +1679,121 @@ async fn cleanup_local_workspace(
     .map_err(|error| AppError::Unavailable(error.to_string()))?;
     let mut store = RunStore::open_local_workspace(&build_root, run_id)
         .map_err(|error| AppError::Unavailable(error.to_string()))?;
+    if let Some(exit) = store.cleaned_exit() {
+        return Ok(exit);
+    }
+    if store.prepare_workspace().is_none() {
+        let resources = store.server_resource_references();
+        if !resources.is_empty() {
+            store
+                .verify_server_resources()
+                .map_err(|error| AppError::Unavailable(error.to_string()))?;
+            let raw = if let Some(access) = store.cleanup_access() {
+                access.rehydrate(Box::new(ProcessEnv))
+            } else {
+                // Older/literal-credential runs use current access settings.
+                // The saved cluster is verified before any session probe, and
+                // only saved database references are inspected below.
+                load_config(config_path, &ProcessEnv)
+                    .map_err(config_error)?
+                    .cleanup_config(&Selection {
+                        profile: store.selected_profile(),
+                        pipeline: None,
+                    })
+            }
+            .map_err(|error| AppError::Config(error.to_string()))?;
+            let mut config =
+                config::resolve_config_for_segment(raw, Selection::default(), &[], policy)
+                    .map_err(config_error)?;
+            if store.cleanup_access().is_none() {
+                store.restore_cleanup_server_target(&mut config)
+                    .map_err(|_| AppError::Unavailable(
+                        "Не подтверждены исходные настройки подключения или способ выполнения. Ресурсы сохранены".into()
+                    ))?;
+            }
+            config.project = store.root().join("v8project.yaml");
+            store.set_redactions(config.redactions.clone());
+            let pinned = if matches!(&config.executor, config::ExecutorConfig::Docker(_)) {
+                Some(
+                    docker_options
+                        .pin_cleanup(store.docker_identity())
+                        .map_err(executor_bootstrap_error)?,
+                )
+            } else {
+                None
+            };
+            let process = SystemProcessPort::new();
+            let executor = ExecutorContext::prepare_scoped(
+                resumed_executor_config(&config.executor, pinned.as_ref()),
+                config.policy.clone(),
+                ExecutorLayout {
+                    project_root: store.root().to_owned(),
+                    run_root: store.root().to_owned(),
+                    docker_executable: executable_from_env("V8_CI_DOCKER", "docker"),
+                    runner_executable: executable_from_env("V8_CI_RUNNER", "v8-runner"),
+                    run_id: run_id.into(),
+                },
+                &process,
+                cancellation.clone(),
+                pinned,
+                executor::RunnerRequirement::NotRequired,
+            )
+            .await
+            .map_err(executor_bootstrap_error)?;
+            composition::verify_retained_server_consumers(
+                &config,
+                &executor,
+                &resources,
+                cancellation.clone(),
+            )
+            .await
+            .map_err(|error| AppError::Unavailable(error.to_string()))?;
+        }
+        if let Some(identity) = store.docker_identity() {
+            docker_options
+                .pin_cleanup(Some(identity))
+                .map_err(executor_bootstrap_error)?;
+            let executable =
+                process::resolve_executable(&executable_from_env("V8_CI_DOCKER", "docker"))
+                    .map_err(|error| AppError::Unavailable(error.to_string()))?;
+            executor::verify_docker_endpoint(
+                identity,
+                &SystemProcessPort::new(),
+                &executable,
+                store.root(),
+                cancellation.clone(),
+            )
+            .await
+            .map_err(executor_bootstrap_error)?;
+        }
+        if cancellation.is_cancelled() {
+            return Err(AppError::Cancelled("Очистка отменена".into()));
+        }
+        gui_protocol::notify_run_started(store.root())
+            .map_err(|error| AppError::Unavailable(error.to_string()))?;
+        return store
+            .cleanup_retained_run()
+            .map_err(|error| AppError::Unavailable(error.to_string()));
+    }
     // Resolve the original profile's secrets before exporting diagnostic content.
     // If configuration or credentials are unavailable, leave the volume pending.
-    let raw = load_config(config_path, &ProcessEnv).map_err(config_error)?;
-    let config = config::resolve_config(
-        raw,
-        Selection {
-            profile: store.selected_profile(),
-            pipeline: None,
-        },
-        policy,
-    )
-    .map_err(config_error)?;
+    let (raw, request) = if let Some(access) = store.cleanup_access() {
+        (
+            access
+                .rehydrate(Box::new(ProcessEnv))
+                .map_err(|error| AppError::Config(error.to_string()))?,
+            Selection::default(),
+        )
+    } else {
+        (
+            load_config(config_path, &ProcessEnv).map_err(config_error)?,
+            Selection {
+                profile: store.selected_profile(),
+                pipeline: None,
+            },
+        )
+    };
+    let config = config::resolve_config(raw, request, policy).map_err(config_error)?;
     store.set_redactions(config.redactions);
     let saved = &store
         .prepare_workspace()
@@ -1956,6 +2139,7 @@ async fn run_pipeline(
     config_path: &std::path::Path,
     config: &config::ResolvedConfig,
     pipeline: &str,
+    cleanup_access: Option<config::CanonicalConfigSnapshot>,
     keep_failed_infobase: bool,
     docker_options: &executor::DockerExecutionOptions,
     cancellation: tokio_util::sync::CancellationToken,
@@ -1965,11 +2149,19 @@ async fn run_pipeline(
             "invocation cancellation requested".into(),
         ));
     }
+    let plan =
+        Planner::build(config, pipeline).map_err(|error| AppError::Config(error.to_string()))?;
     let build_root = config_path
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."))
         .join("build");
     let mut store = RunStore::create(&build_root, config.redactions.clone())
+        .map_err(|error| AppError::Unavailable(error.to_string()))?;
+    store
+        .set_execution_intent(&plan)
+        .map_err(|error| AppError::Unavailable(error.to_string()))?;
+    store
+        .set_cleanup_access(cleanup_access, config)
         .map_err(|error| AppError::Unavailable(error.to_string()))?;
     if let Some(bytes) = config.syntax.exception_bytes() {
         store
@@ -1998,13 +2190,20 @@ async fn run_pipeline(
         .write_profile(config.selected_profile.as_deref())
         .map_err(|error| AppError::Unavailable(error.to_string()))?;
     let result = async {
+        let resources = composition::server_resources(config, &plan);
+        if !resources.is_empty() {
+            store
+                .record_server_resources(&resources)
+                .map_err(|error| AppError::Unavailable(error.to_string()))?;
+        }
+
         let process = SystemProcessPort::new();
         let project_root = config
             .project
             .parent()
             .unwrap_or_else(|| std::path::Path::new("."))
             .to_path_buf();
-        let context = match ExecutorContext::prepare_with_options(
+        let context = match ExecutorContext::prepare_scoped(
             config.executor.clone(),
             config.policy.clone(),
             ExecutorLayout {
@@ -2023,6 +2222,7 @@ async fn run_pipeline(
                     matches!(config.infobase, config::InfobaseConfig::File(_)),
                 ))
             .then(|| docker_options.clone()),
+            runner_requirement(config),
         )
         .await
         {
@@ -2053,9 +2253,11 @@ async fn run_pipeline(
                 return Err(AppError::Unavailable(message));
             }
         };
-        store
-            .write_runner_identity(context.identity())
-            .map_err(|error| AppError::Unavailable(error.to_string()))?;
+        if config.requires_runner() {
+            store
+                .write_runner_identity(context.identity())
+                .map_err(|error| AppError::Unavailable(error.to_string()))?;
+        }
         if let Some(identity) = context.docker_identity() {
             store
                 .write_docker_identity(identity)
@@ -2071,16 +2273,6 @@ async fn run_pipeline(
                 .map_err(|audit| AppError::Unavailable(audit.to_string()))?;
             return Err(config_error(error));
         }
-        let plan = match Planner::build(config, pipeline) {
-            Ok(plan) => plan,
-            Err(error) => {
-                let message = error.to_string();
-                store
-                    .record_error(None, "planner.build", &message)
-                    .map_err(|audit| AppError::Unavailable(audit.to_string()))?;
-                return Err(AppError::Config(message));
-            }
-        };
         let mut executor =
             match composition::PipelineStepExecutor::new(config, &context, run_id.clone()) {
                 Ok(executor) => executor,
@@ -2131,7 +2323,11 @@ async fn run_pipeline(
         &mut store,
         result,
         keep_failed_infobase,
-        !config.cleanup.enabled,
+        !config.cleanup.enabled
+            || config
+                .execution_scope
+                .as_ref()
+                .is_some_and(|scope| !scope.kinds.contains(&config::StepKind::Cleanup)),
     );
     if completed.is_ok() {
         progress.emit(ProgressLevel::Info, "Finalization completed");
@@ -2161,6 +2357,14 @@ async fn run_pipeline(
         println!("{}", serde_json::json!({ "run_id": run_id, "exit": exit }));
     }
     completed
+}
+
+fn runner_requirement(config: &config::ResolvedConfig) -> executor::RunnerRequirement {
+    if config.requires_runner() {
+        executor::RunnerRequirement::Required
+    } else {
+        executor::RunnerRequirement::NotRequired
+    }
 }
 
 fn finish_pipeline(
