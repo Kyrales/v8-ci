@@ -51,6 +51,62 @@ fn pending_sonar_cleanup_can_reopen_but_running_sonar_run_cannot() {
 }
 
 #[test]
+fn cleaned_sonar_resources_allow_cli_to_finish_pending_local_cleanup() {
+    let temp = tempdir().unwrap();
+    let build = temp.path().join("build");
+    let mut store = RunStore::create(&build, RedactionSet::default()).unwrap();
+    let run = store.root().to_owned();
+    let id = run.file_name().unwrap().to_str().unwrap().to_owned();
+    let mut resources = serde_json::json!({
+        "schema":1,"context":"desktop-linux","endpoint":"npipe:////./pipe/dockerDesktopLinuxEngine",
+        "image_id":"sha256:scanner","nonce":"7d3ee3c6-fe48-4929-bf86-3841927d2d3d",
+        "containers":[],"volumes":[],"cache":null,"phase":"attempt-1","cleanup":"uncertain"
+    });
+    fs::write(
+        run.join("sonar-resources.json"),
+        serde_json::to_vec(&resources).unwrap(),
+    )
+    .unwrap();
+    store
+        .finish_with_retention(AppExitCode::Infra, false)
+        .unwrap();
+    drop(store);
+    // Simulate the real boundary: Docker cleanup succeeded, but run finalization did not.
+    resources["cleanup"] = "clean".into();
+    resources["phase"] = "finished".into();
+    fs::write(
+        run.join("sonar-resources.json"),
+        serde_json::to_vec(&resources).unwrap(),
+    )
+    .unwrap();
+    let policy = temp.path().join("policy.json");
+    fs::write(&policy, "{}").unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_v8-ci"))
+        .arg("--config")
+        .arg(temp.path().join("v8ci.yaml"))
+        .arg("--policy")
+        .arg(policy)
+        .args(["cleanup", "--local", "--run-id", &id])
+        .output()
+        .unwrap();
+    let record: serde_json::Value =
+        serde_json::from_slice(&fs::read(run.join("run.json")).unwrap()).unwrap();
+    assert_eq!(
+        record["lifecycle"]["phase"],
+        "terminal",
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(record["lifecycle"]["retained"], false);
+    assert_eq!(record["lifecycle"]["exit"], "infra");
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "cleanup preserves the original run result"
+    );
+}
+
+#[test]
 fn unselected_cleanup_retains_payload_for_every_exit_and_recovery() {
     use v8_ci::domain::StageSelection;
     for exit in [
