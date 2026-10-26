@@ -12,6 +12,38 @@ namespace V8Ci.Gui.Tests;
 public sealed class CliClientTests
 {
     [Fact]
+    public async Task SelectedServerScopeDoesNotLockUnselectedTestBases()
+    {
+        await WithProject((project, documents) => {
+            documents.SetYamlValue(documents.ConfigurationPath, ["infobase", "type"], "server");
+            documents.SetYamlValue(documents.ConfigurationPath, ["infobase", "server"], "host");
+            foreach (var name in new[] { "prepare", "syntax", "yaxunit", "va" }) documents.SetYamlValue(documents.ConfigurationPath, ["infobase", "databases", name], "ci_" + name);
+            var snapshot = new CommandBuilder(TestExecutable).Create(project, documents,
+                new RunRequest(new(null, "ci", false), OnlyStageIds: ["v8.prepare", "v8.syntax"]), new Dictionary<string, string>(),
+                stageSelection: new("subset", ["v8.prepare", "v8.syntax"], new string('a', 64)));
+            Assert.Equal(2, snapshot.ResourceKeys.Count(key => key.StartsWith("server-db|", StringComparison.Ordinal)));
+            return Task.CompletedTask;
+        });
+    }
+    [Fact]
+    public async Task ExactSelectorIsCanonicalAndCatalogDoesNotResolveDockerImage()
+    {
+        await WithProject((project, documents) =>
+        {
+            var builder = new CommandBuilder(TestExecutable);
+            var run = builder.Create(project, documents, new RunRequest(new(null, "ci", false), OnlyStageIds: ["v8.syntax", "v8.prepare", "v8.syntax"]), new Dictionary<string, string>());
+            Assert.Equal(2, run.Arguments.Count(value => value == "--only-stage"));
+            Assert.DoesNotContain("--staged", run.Arguments); Assert.DoesNotContain("--through", run.Arguments);
+            Assert.Throws<ArgumentException>(() => builder.Create(project, documents, new RunRequest(new(null, "ci", false), OnlyStageIds: []), new Dictionary<string, string>()));
+            documents.SetYamlValue(documents.ConfigurationPath, ["executor", "type"], "docker");
+            documents.SetYamlValue(documents.ConfigurationPath, ["executor", "image"], "${MISSING_IMAGE}");
+            var catalog = builder.Create(project, documents, new PlanRequest("ci", null, CatalogOnly: true), new Dictionary<string, string>());
+            Assert.Null(catalog.DockerImageReference); Assert.Contains("--catalog-only", catalog.Arguments);
+            Assert.DoesNotContain("--expected-docker-image-id", catalog.Arguments);
+            return Task.CompletedTask;
+        });
+    }
+    [Fact]
     public async Task SelectedCleanDistinguishesLocalHistoryFromCiRootNamedLocal()
     {
         await WithProject((project, documents) =>

@@ -31,6 +31,116 @@ fn minimal_config() -> (tempfile::TempDir, std::path::PathBuf) {
 }
 
 #[test]
+fn cli_structural_catalog_and_exact_plan_work_without_unselected_inputs() {
+    let (temp, config) = minimal_config();
+    fs::write(&config, "version: 2\ndefault_pipeline: ci\ninfobase: {type: file}\npipelines:\n  ci:\n    - v8.prepare\n    - {step: v8.syntax, needs: []}\n    - {step: exec, command: '${MISSING_COMMAND}', env: [MISSING_SECRET]}\n    - report.publish\n    - v8.cleanup\n").unwrap();
+    let catalog = Command::cargo_bin("v8-ci")
+        .unwrap()
+        .arg("--config")
+        .arg(&config)
+        .args(["plan", "ci", "--catalog-only"])
+        .output()
+        .unwrap();
+    assert!(
+        catalog.status.success(),
+        "{}",
+        String::from_utf8_lossy(&catalog.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&catalog.stdout).unwrap();
+    assert_eq!(json["catalog_only"], true);
+    assert_eq!(json["nodes"].as_array().unwrap().len(), 5);
+    assert_eq!(
+        json["selection_catalog"]["nodes"][1]["required_ids"],
+        serde_json::json!(["v8.prepare"])
+    );
+    let text = String::from_utf8_lossy(&catalog.stdout);
+    assert!(!text.contains("MISSING_COMMAND") && !text.contains("MISSING_SECRET"));
+    let plan = Command::cargo_bin("v8-ci")
+        .unwrap()
+        .arg("--config")
+        .arg(&config)
+        .args([
+            "plan",
+            "ci",
+            "--only-stage",
+            "v8.syntax",
+            "--only-stage",
+            "v8.prepare",
+            "--only-stage",
+            "v8.syntax",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        plan.status.success(),
+        "{}",
+        String::from_utf8_lossy(&plan.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&plan.stdout).unwrap();
+    assert_eq!(
+        json["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["v8.prepare", "v8.syntax"]
+    );
+    assert_eq!(json["selection"]["mode"], "subset");
+    assert_eq!(
+        json["selection"]["ids"],
+        serde_json::json!(["v8.prepare", "v8.syntax"])
+    );
+    assert!(!temp.path().join("build/v8-ci").exists());
+    for command in ["plan", "validate", "run"] {
+        let mut process = Command::cargo_bin("v8-ci").unwrap();
+        process.arg("--config").arg(&config).arg(command);
+        if command == "validate" {
+            process.args(["--pipeline", "ci"]);
+        } else {
+            process.arg("ci");
+        }
+        let result = process
+            .args(["--only-stage", "v8.syntax"])
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(2));
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            error.contains("v8.prepare") && error.contains("v8.syntax"),
+            "{error}"
+        );
+    }
+    assert!(!temp.path().join("build/v8-ci").exists());
+}
+
+#[test]
+fn cli_cleanup_only_does_not_probe_runner_or_configured_docker_image() {
+    let (temp, config) = minimal_config();
+    fs::write(&config, "version: 2\ndefault_pipeline: ci\nexecutor: {type: docker, image: '${UNAVAILABLE_IMAGE}'}\npipelines:\n  ci: [v8.prepare, v8.syntax, v8.cleanup]\n").unwrap();
+    for command in ["validate", "run"] {
+        let mut process = Command::cargo_bin("v8-ci").unwrap();
+        process.arg("--config").arg(&config).arg(command);
+        if command == "validate" {
+            process.args(["--pipeline", "ci"]);
+        } else {
+            process.arg("ci");
+        }
+        let result = process
+            .args(["--only-stage", "v8.cleanup"])
+            .env("V8_CI_RUNNER", temp.path().join("missing-runner.exe"))
+            .env("V8_CI_DOCKER", temp.path().join("missing-docker.exe"))
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{command}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+}
+
+#[test]
 fn cli_graph_through_va_then_continue_syntax_and_report() {
     graph_segment_then_report("--through", "v8.test.va", "success");
 }
@@ -894,6 +1004,18 @@ fn validate_rejects_successful_rac_with_malformed_probe_stdout() {
     let policy = temp.path().join("policy.yaml");
     fs::write(&policy, "allowed_env: [PG_PASSWORD]\n").expect("policy");
 
+    let registry = temp.path().join("registry");
+    fs::create_dir(&registry).unwrap();
+    let text = fs::read_to_string(&policy).unwrap();
+    fs::write(
+        &policy,
+        format!(
+            "{}resource_registry_root: {}\n",
+            text,
+            serde_json::to_string(&registry).unwrap()
+        ),
+    )
+    .unwrap();
     Command::cargo_bin("v8-ci")
         .expect("v8-ci binary")
         .env("V8_CI_RUNNER", runner)
@@ -922,6 +1044,18 @@ fn run_rejects_rac_output_without_matching_cluster() {
     let policy = temp.path().join("policy.yaml");
     fs::write(&policy, "allowed_env: [PG_PASSWORD]\n").expect("policy");
 
+    let registry = temp.path().join("registry");
+    fs::create_dir(&registry).unwrap();
+    let text = fs::read_to_string(&policy).unwrap();
+    fs::write(
+        &policy,
+        format!(
+            "{}resource_registry_root: {}\n",
+            text,
+            serde_json::to_string(&registry).unwrap()
+        ),
+    )
+    .unwrap();
     Command::cargo_bin("v8-ci")
         .expect("v8-ci binary")
         .env("V8_CI_RUNNER", runner)
@@ -1813,8 +1947,20 @@ fn legacy_server_syntax_retry_releases_previous_consumer_lease() {
     fs::write(&config, yaml).unwrap();
     let runner = fake_runner(&temp, "syntax-retry");
     let server = fake_server_tool(&temp);
+    let registry = temp.path().join("registry");
+    fs::create_dir(&registry).unwrap();
     let policy = temp.path().join("policy.yaml");
     fs::write(&policy, "allowed_env: [PG_PASSWORD]\n").unwrap();
+    let text = fs::read_to_string(&policy).unwrap();
+    fs::write(
+        &policy,
+        format!(
+            "{}resource_registry_root: {}\n",
+            text,
+            serde_json::to_string(&registry).unwrap()
+        ),
+    )
+    .unwrap();
     Command::cargo_bin("v8-ci")
         .unwrap()
         .env("V8_CI_RUNNER", runner)
@@ -1880,6 +2026,8 @@ fn public_run_composes_server_provider_with_rac_and_designer_ports() {
         ),
     )
     .unwrap();
+    let registry = temp.path().join("registry");
+    fs::create_dir(&registry).unwrap();
     let policy = temp.path().join("policy.yaml");
     fs::write(
         &policy,
@@ -1887,6 +2035,16 @@ fn public_run_composes_server_provider_with_rac_and_designer_ports() {
     )
     .unwrap();
 
+    let text = fs::read_to_string(&policy).unwrap();
+    fs::write(
+        &policy,
+        format!(
+            "{}resource_registry_root: {}\n",
+            text,
+            serde_json::to_string(&registry).unwrap()
+        ),
+    )
+    .unwrap();
     Command::cargo_bin("v8-ci")
         .unwrap()
         .env("V8_CI_RUNNER", runner)
@@ -2044,9 +2202,21 @@ fn docker_server_validation_and_restore_use_executor_paths_and_authenticated_rac
         ),
     )
     .unwrap();
+    let registry = temp.path().join("registry");
+    fs::create_dir(&registry).unwrap();
     let policy = temp.path().join("policy.yaml");
     fs::write(&policy, "allowed_env: [PG_PASSWORD, CLUSTER_PASSWORD]\n").unwrap();
 
+    let text = fs::read_to_string(&policy).unwrap();
+    fs::write(
+        &policy,
+        format!(
+            "{}resource_registry_root: {}\n",
+            text,
+            serde_json::to_string(&registry).unwrap()
+        ),
+    )
+    .unwrap();
     Command::cargo_bin("v8-ci")
         .unwrap()
         .env("V8_CI_DOCKER", docker)
@@ -2539,4 +2709,312 @@ fn sigterm_cancels_preflight_and_terminalizes_an_existing_run() {
         serde_json::from_slice(&fs::read(run.join("run.json")).expect("run JSON"))
             .expect("valid run JSON");
     assert_eq!(record["terminal_exit"], "cancelled");
+}
+#[test]
+fn retained_server_cleanup_uses_original_refs_and_does_not_require_runner() {
+    let (temp, config) = minimal_config();
+    write_server_config(&temp, &config);
+    fs::write(
+        &config,
+        fs::read_to_string(&config).unwrap().replace(
+            "  server: cluster.example:1545",
+            "  server: cluster.example\n  cluster_host: cluster.example",
+        ),
+    )
+    .unwrap();
+    let runner = fake_runner(&temp, "success");
+    let server = fake_server_tool(&temp);
+    let registry = temp.path().join("registry");
+    fs::create_dir(&registry).unwrap();
+    let policy = temp.path().join("policy.yaml");
+    fs::write(&policy, format!("allowed_env: [PG_PASSWORD]\n{}", "")).unwrap();
+    let output = Command::cargo_bin("v8-ci")
+        .unwrap()
+        .env("V8_CI_RUNNER", runner)
+        .env("V8_CI_RAC", &server)
+        .env("V8_CI_DESIGNER", &server)
+        .env("PG_PASSWORD", "test-password")
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "--policy",
+            policy.to_str().unwrap(),
+            "run",
+            "--only-stage",
+            "v8.prepare",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let id = result["run_id"].as_str().unwrap();
+    let original_yaml = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        original_yaml
+            .replace(
+                "server: cluster.example\n",
+                "server: cluster.example:1541\n",
+            )
+            .replace("ci_prepare", "CI_PREPARE"),
+    )
+    .unwrap();
+    Command::cargo_bin("v8-ci")
+        .unwrap()
+        .env("V8_CI_RUNNER", fake_runner(&temp, "success"))
+        .env("V8_CI_RAC", &server)
+        .env("V8_CI_DESIGNER", &server)
+        .env("PG_PASSWORD", "test-password")
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "--policy",
+            policy.to_str().unwrap(),
+            "run",
+            "--only-stage",
+            "v8.prepare",
+        ])
+        .assert()
+        .success();
+    fs::write(&config, original_yaml).unwrap();
+    let yaml = fs::read_to_string(&config)
+        .unwrap()
+        .replace("ci_prepare", "foreign_new_prepare");
+    fs::write(&config, yaml).unwrap();
+    fs::write(temp.path().join("server-calls.log"), "").unwrap();
+    Command::cargo_bin("v8-ci")
+        .unwrap()
+        .env("V8_CI_RAC", &server)
+        .env_remove("PG_PASSWORD")
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "--policy",
+            policy.to_str().unwrap(),
+            "cleanup",
+            "--local",
+            "--run-id",
+            id,
+        ])
+        .assert()
+        .failure();
+    fs::remove_file(temp.path().join("server-session-terminated")).unwrap();
+    Command::cargo_bin("v8-ci")
+        .unwrap()
+        .env("V8_CI_RAC", &server)
+        .env("PG_PASSWORD", "test-password")
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "--policy",
+            policy.to_str().unwrap(),
+            "cleanup",
+            "--local",
+            "--run-id",
+            id,
+        ])
+        .assert()
+        .failure();
+    let pending: serde_json::Value = serde_json::from_slice(
+        &fs::read(temp.path().join("build/v8-ci").join(id).join("run.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pending["server_resources"]["released"], false);
+    assert!(
+        !fs::read_to_string(temp.path().join("server-calls.log"))
+            .unwrap()
+            .contains("session terminate")
+    );
+    fs::write(temp.path().join("server-session-terminated"), "").unwrap();
+    Command::cargo_bin("v8-ci")
+        .unwrap()
+        .env("V8_CI_RUNNER", "missing-runner")
+        .env("V8_CI_RAC", &server)
+        .env("PG_PASSWORD", "test-password")
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "--policy",
+            policy.to_str().unwrap(),
+            "cleanup",
+            "--local",
+            "--run-id",
+            id,
+        ])
+        .assert()
+        .success();
+    let trace = fs::read_to_string(temp.path().join("server-calls.log")).unwrap();
+    assert!(
+        trace.contains("session list")
+            && trace.contains("--infobase=aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"),
+        "{trace}"
+    );
+    assert!(!trace.contains("foreign_new_prepare"));
+    assert!(!trace.contains("infobase drop"));
+    let state =
+        fs::read_to_string(temp.path().join("build/v8-ci").join(id).join("run.json")).unwrap();
+    assert!(!state.contains("test-password"));
+}
+
+#[test]
+fn retained_local_cleanup_uses_original_payload_after_yaml_changes() {
+    use v8_ci::{
+        config::RedactionSet,
+        domain::AppExitCode,
+        run_store::{DatabasePayloadKind, RunStore},
+    };
+    let (temp, config) = minimal_config();
+    let build = temp.path().join("build");
+    let mut store = RunStore::create(&build, RedactionSet::default()).unwrap();
+    let id = store
+        .root()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let payload = store.root().join("prepared/prepared.dt");
+    fs::create_dir_all(payload.parent().unwrap()).unwrap();
+    fs::write(&payload, b"original").unwrap();
+    store
+        .register_infobase(DatabasePayloadKind::PreparedDump, &payload)
+        .unwrap();
+    store
+        .finish_with_retention(AppExitCode::Success, true)
+        .unwrap();
+    drop(store);
+    let foreign = temp.path().join("new-base.1CD");
+    fs::write(&foreign, b"new config target").unwrap();
+    fs::write(&config, "this is no longer the original YAML").unwrap();
+    Command::cargo_bin("v8-ci")
+        .unwrap()
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "cleanup",
+            "--local",
+            "--run-id",
+            &id,
+        ])
+        .assert()
+        .success();
+    assert!(!payload.exists());
+    assert_eq!(fs::read(foreign).unwrap(), b"new config target");
+    Command::cargo_bin("v8-ci")
+        .unwrap()
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "cleanup",
+            "--local",
+            "--run-id",
+            &id,
+        ])
+        .assert()
+        .success();
+}
+
+#[test]
+fn ordinary_server_run_accepts_existing_policy_and_literal_password_without_registry() {
+    let (temp, config) = minimal_config();
+    write_server_config(&temp, &config);
+    fs::write(
+        &config,
+        fs::read_to_string(&config)
+            .unwrap()
+            .replace("${PG_PASSWORD}", "literal-fixture-only")
+            .replace(
+                "server: cluster.example:1545",
+                "server: cluster.example\n  cluster_host: cluster.example",
+            ),
+    )
+    .unwrap();
+    let server = fake_server_tool(&temp);
+    for partial in [false, true] {
+        let mut command = Command::cargo_bin("v8-ci").unwrap();
+        command.args(["--config", config.to_str().unwrap(), "run"]);
+        if partial {
+            command.args(["--only-stage", "v8.prepare"]);
+        }
+        let output = command
+            .env("V8_CI_RUNNER", fake_runner(&temp, "success"))
+            .env("V8_CI_RAC", &server)
+            .env("V8_CI_DESIGNER", &server)
+            .env_remove("PG_PASSWORD")
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("resource_registry_root"));
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let run = temp
+            .path()
+            .join("build/v8-ci")
+            .join(result["run_id"].as_str().unwrap());
+        let journal = fs::read_to_string(run.join("run.json")).unwrap();
+        assert!(!journal.contains("literal-fixture-only"));
+        let record: serde_json::Value = serde_json::from_str(&journal).unwrap();
+        assert_eq!(record["server_resources"]["version"], 2);
+        if !partial {
+            continue;
+        }
+        let original = fs::read_to_string(&config).unwrap();
+        fs::write(
+            &config,
+            original.replace("server: cluster.example\n", "server: foreign.example\n"),
+        )
+        .unwrap();
+        Command::cargo_bin("v8-ci")
+            .unwrap()
+            .env("V8_CI_RAC", &server)
+            .args([
+                "--config",
+                config.to_str().unwrap(),
+                "cleanup",
+                "--local",
+                "--run-id",
+                result["run_id"].as_str().unwrap(),
+            ])
+            .assert()
+            .failure();
+        fs::write(
+            &config,
+            original
+                .replace("ci_prepare", "foreign_new_prepare")
+                .replace(
+                    "cluster_host: cluster.example",
+                    "cluster_host: foreign-cluster.example\n  ras_port: 2999",
+                ),
+        )
+        .unwrap();
+        fs::write(temp.path().join("server-session-terminated"), "").unwrap();
+        fs::write(temp.path().join("server-calls.log"), "").unwrap();
+        Command::cargo_bin("v8-ci")
+            .unwrap()
+            .env("V8_CI_RUNNER", "missing-runner")
+            .env("V8_CI_RAC", &server)
+            .env_remove("PG_PASSWORD")
+            .args([
+                "--config",
+                config.to_str().unwrap(),
+                "cleanup",
+                "--local",
+                "--run-id",
+                result["run_id"].as_str().unwrap(),
+            ])
+            .assert()
+            .success();
+        let trace = fs::read_to_string(temp.path().join("server-calls.log")).unwrap();
+        assert!(trace.contains("session list"), "{trace}");
+        assert!(!trace.contains("foreign_new_prepare"));
+        assert!(!trace.contains("infobase drop"));
+        assert!(!trace.contains(":2999"), "{trace}");
+        assert!(
+            !fs::read_to_string(run.join("run.json"))
+                .unwrap()
+                .contains("literal-fixture-only")
+        );
+        fs::write(&config, original).unwrap();
+    }
 }

@@ -13,11 +13,13 @@ public sealed partial class ShellViewModel
     private RunViewModel? historicalDisplay;
     public async Task<ManagedCleanupViewModel> CreateManagedCleanupAsync(HistoryEntry entry, CancellationToken ct)
     {
+        bool MatchesRun(RunViewModel run) => entry.ManagedBinding is { } binding
+            ? HistoryMappings.GetBindings(run.HistoryMapping, run.ManagedHistoryRoots).Contains(binding) && ManagedHistoryIdentity.Matches(binding, entry.RunRoot)
+            : Path.GetFullPath(entry.RunRoot).Equals(Path.Combine(Path.GetDirectoryName(run.HistoryMapping.ConfigurationPath)!, "build", "v8-ci", entry.RunId.ToString()), StringComparison.OrdinalIgnoreCase)
+                && ResultLinks.UnchangedPhysicalPath(entry.RunRoot);
         if (Documents is not { } documents || EnvironmentSettings is not { } environment || Run is not { } run ||
-            entry.Project.Id != SelectedProject?.Id || entry.ManagedBinding is not { } binding ||
-            !HistoryMappings.GetBindings(run.HistoryMapping, run.ManagedHistoryRoots).Contains(binding) ||
-            !ManagedHistoryIdentity.Matches(binding, entry.RunRoot)) throw new IOException("Не подтверждена связь managed запуска с проектом.");
-        var info = await ManagedCleanupInfo.LoadAsync(entry.RunId, binding.RootId, entry.RunRoot, ct);
+            entry.Project.Id != SelectedProject?.Id || !MatchesRun(run)) throw new IOException("Не подтверждена связь запуска с проектом.");
+        var info = await ManagedCleanupInfo.LoadAsync(entry.RunId, entry.ManagedBinding?.RootId ?? "local", entry.RunRoot, ct, entry.ManagedBinding is null);
         var secrets = await run.GetHistorySecretsAsync();
         if (secrets.Any(secret => secret.Length != 0 && (info.Resources.Any(resource => resource.Path.Contains(secret, StringComparison.Ordinal)) ||
             info.Request.Docker?.Context.Contains(secret, StringComparison.Ordinal) == true || info.Request.Docker?.Endpoint.Contains(secret, StringComparison.Ordinal) == true)))
@@ -25,11 +27,11 @@ public sealed partial class ShellViewModel
         return new(info, new ManagedCleanupService(Operations), async (request, token) =>
         {
             if (Documents != documents || EnvironmentSettings != environment || !documents.CanExecute || documents.HostPolicy?.IsTrusted != true ||
-                !HistoryMappings.GetBindings(run.HistoryMapping, run.ManagedHistoryRoots).Contains(binding) || !ManagedHistoryIdentity.Matches(binding, entry.RunRoot))
-                throw new IOException("Настройки или связь managed запуска изменились.");
+                !MatchesRun(run))
+                throw new IOException("Настройки или связь запуска изменились.");
             var inherited = System.Environment.GetEnvironmentVariables().Cast<System.Collections.DictionaryEntry>()
                 .ToDictionary(pair => (string)pair.Key, pair => (string)pair.Value!, StringComparer.OrdinalIgnoreCase);
-            var values = await environment.CreateSnapshotAsync(inherited);
+            var values = await environment.CreateSnapshotAsync(inherited, ["v8.cleanup"]);
             var snapshot = new CommandBuilder(run.ExecutablePath).Create(documents.Project, documents, request, values,
                 SensitiveValuesCollector.Collect(documents, environment, values).Concat(secrets).Distinct(StringComparer.Ordinal).ToArray());
             return new(snapshot.Id, snapshot.Project, snapshot.Kind, snapshot.Executable, snapshot.Arguments, snapshot.WorkingDirectory,
@@ -143,7 +145,7 @@ public sealed partial class ShellViewModel
             if (choice == DirtySwitchChoice.Save) { if (!await SaveDocumentsAsync(ct)) return false; }
             else if (!await ReloadDocumentsAsync(ct)) return false;
         }
-        if (Run?.PrepareRepeat(entry) != true) { Error = Run?.Error; return false; }
+        if (Run is null || !await Run.PrepareRepeatAsync(entry, ct)) { Error = Run?.Error; return false; }
         historicalDisplay?.Dispose(); historicalDisplay = null; SelectedOperationId = null;
         UpdateBuildSelection(); Changed(nameof(SelectedOperationId)); Changed(nameof(RunDisplay)); SelectedSection = 0;
         return true;

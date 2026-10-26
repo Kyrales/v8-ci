@@ -114,6 +114,14 @@ public sealed class PolicyWorkspace
         Updated?.Invoke(this, EventArgs.Empty);
     }
 
+    public async Task RefreshSavedAsync(CancellationToken ct)
+    {
+        try { Preview = ParseExternal(EffectivePath, await DocumentSet.ReadBytesAsync(EffectivePath, ct) ?? throw new IOException("Политика отсутствует.")); Diagnostic = null; }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or JsonException)
+        { Preview = null; Diagnostic = error.Message; }
+        Updated?.Invoke(this, EventArgs.Empty);
+    }
+
     internal async Task<bool> PrepareSaveAsync(CancellationToken ct)
     {
         await RefreshAsync(ct);
@@ -175,7 +183,7 @@ public sealed class PolicyWorkspace
         var document = new ConfigurationDocument(path, DocumentRole.HostPolicy, bytes);
         if (!document.IsSyntaxValid) throw new InvalidOperationException("Некорректный файл политики.");
         var root = FieldValidation.ToJson(document.YamlRoot) as System.Text.Json.Nodes.JsonObject ?? throw new InvalidOperationException("Ожидается объект политики.");
-        var allowed = new[] { "allowed_env", "mount_roots", "approved_shared_lock_roots", "continuation" };
+        var allowed = new[] { "allowed_env", "mount_roots", "approved_shared_lock_roots", "continuation", "resource_registry_root" };
         if (root.Any(entry => !allowed.Contains(entry.Key, StringComparer.Ordinal))) throw new InvalidOperationException("Неизвестное поле политики.");
         var permissions = ParsePermissions(document.Draft);
         return new(path, document.Draft, permissions, permissions) { StagedEnabled = root["continuation"] is not null, FileHash = ConfigurationDocument.Hash(bytes) };

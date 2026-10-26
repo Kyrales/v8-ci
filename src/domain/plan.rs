@@ -1,4 +1,4 @@
-use super::{ArtifactKind, StepId, StepOrdinal, StepPayload};
+use super::{ArtifactKind, DependencyOrigin, StepId, StepOrdinal, StepPayload};
 use crate::config::{
     ExecSpec, PipelineExecutionMode, PublishMode, SecretRef, SecretString, StepKind,
     VaStepSelection,
@@ -92,6 +92,7 @@ pub struct PlanNode {
     pipeline_ordinal: Option<StepOrdinal>,
     va_group: Option<VaGroup>,
     dependencies: Vec<Dependency>,
+    dependency_origins: Vec<DependencyOrigin>,
 }
 
 impl PlanNode {
@@ -101,6 +102,13 @@ impl PlanNode {
         payload: StepPayload,
         dependencies: Vec<Dependency>,
     ) -> Self {
+        let dependency_origins = dependencies
+            .iter()
+            .map(|dependency| match dependency {
+                Dependency::Artifact { .. } => DependencyOrigin::Artifact,
+                _ => DependencyOrigin::AggregateWait,
+            })
+            .collect();
         Self {
             id,
             ordinal,
@@ -109,6 +117,7 @@ impl PlanNode {
             pipeline_ordinal: None,
             va_group: None,
             dependencies,
+            dependency_origins,
         }
     }
 
@@ -131,6 +140,10 @@ impl PlanNode {
         self.va_group.as_ref()
     }
 
+    pub(crate) fn pipeline_ordinal(&self) -> Option<StepOrdinal> {
+        self.pipeline_ordinal
+    }
+
     pub fn id(&self) -> &StepId {
         &self.id
     }
@@ -147,8 +160,13 @@ impl PlanNode {
         &self.dependencies
     }
 
-    pub(crate) fn add_dependency(&mut self, dependency: Dependency) {
-        self.dependencies.push(dependency);
+    pub(crate) fn with_dependency_origins(mut self, origins: Vec<DependencyOrigin>) -> Self {
+        self.dependency_origins = origins;
+        self
+    }
+
+    pub(crate) fn dependency_origins(&self) -> &[DependencyOrigin] {
+        &self.dependency_origins
     }
 }
 
@@ -222,6 +240,10 @@ pub struct Plan {
     #[serde(skip_serializing_if = "PlanExecution::is_legacy")]
     execution: PlanExecution,
     nodes: Vec<PlanNode>,
+    #[serde(rename = "selection_catalog", skip_serializing_if = "Option::is_none")]
+    selection_source: Option<Box<super::SelectionCatalog>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    selection: Option<super::SelectionMetadata>,
 }
 
 #[derive(Clone, Debug, Deserialize, DeriveSerialize)]
@@ -414,6 +436,16 @@ fn duration_millis(duration: Duration) -> u64 {
 pub enum ExecutablePlanSnapshot {
     V1(ExecutablePlanSnapshotV1),
     V2(ExecutablePlanSnapshotV2),
+    V3(ExecutablePlanSnapshotV3),
+}
+
+#[derive(Clone, Debug, DeriveSerialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutablePlanSnapshotV3 {
+    schema_version: u8,
+    nodes: Vec<ExecutableNodeSnapshot>,
+    execution: PlanExecution,
+    selection_catalog: super::SelectionCatalog,
 }
 
 #[derive(Clone, Debug, DeriveSerialize, Deserialize)]
@@ -429,6 +461,14 @@ impl ExecutablePlanSnapshot {
 
     pub fn from_plan(plan: &Plan) -> Self {
         let v1 = ExecutablePlanSnapshotV1::from_plan(plan);
+        if let Some(catalog) = &plan.selection_source {
+            return Self::V3(ExecutablePlanSnapshotV3 {
+                schema_version: 3,
+                nodes: v1.nodes,
+                execution: plan.execution.clone(),
+                selection_catalog: (**catalog).clone(),
+            });
+        }
         if plan.execution.mode == PipelineExecutionMode::Legacy {
             Self::V1(v1)
         } else {
@@ -451,6 +491,9 @@ impl ExecutablePlanSnapshot {
             Some(2) => serde_json::from_slice(bytes)
                 .map(Self::V2)
                 .map_err(|_| ExecutablePlanSnapshotError::InvalidJson),
+            Some(3) => serde_json::from_slice(bytes)
+                .map(Self::V3)
+                .map_err(|_| ExecutablePlanSnapshotError::InvalidJson),
             _ => Err(ExecutablePlanSnapshotError::UnsupportedVersion),
         }
     }
@@ -468,6 +511,46 @@ impl ExecutablePlanSnapshot {
                 }
                 .into_nodes()?;
                 Plan::try_new_with_execution(nodes, v2.execution)
+                    .map_err(ExecutablePlanSnapshotError::InvalidPlan)
+            }
+            Self::V3(v3) => {
+                if v3.schema_version != 3 {
+                    return Err(ExecutablePlanSnapshotError::UnsupportedVersion);
+                }
+                crate::planner::Planner::validate_catalog(&v3.selection_catalog, &v3.execution)
+                    .map_err(ExecutablePlanSnapshotError::InvalidPlan)?;
+                let mut nodes = ExecutablePlanSnapshotV1 {
+                    schema_version: 1,
+                    nodes: v3.nodes,
+                }
+                .into_nodes()?;
+                let included = nodes
+                    .iter()
+                    .map(|node| node.id.clone())
+                    .collect::<BTreeSet<_>>();
+                for node in &mut nodes {
+                    let original = v3
+                        .selection_catalog
+                        .nodes
+                        .iter()
+                        .find(|original| original.id == node.id)
+                        .ok_or(ExecutablePlanSnapshotError::InvalidJson)?;
+                    let expected = original
+                        .edges
+                        .iter()
+                        .map(|edge| project_dependency(&edge.dependency, &included))
+                        .collect::<Vec<_>>();
+                    if expected != node.dependencies {
+                        return Err(ExecutablePlanSnapshotError::InvalidPlan(
+                            PlannerError::InvalidDependencies {
+                                id: node.id.clone(),
+                            },
+                        ));
+                    }
+                    node.dependency_origins =
+                        original.edges.iter().map(|edge| edge.origin).collect();
+                }
+                Plan::from_selection(nodes, v3.execution, v3.selection_catalog)
                     .map_err(ExecutablePlanSnapshotError::InvalidPlan)
             }
         }
@@ -489,13 +572,28 @@ pub enum ExecutablePlanSnapshotError {
 }
 
 impl Plan {
+    pub(crate) fn from_selection(
+        nodes: Vec<PlanNode>,
+        execution: PlanExecution,
+        catalog: super::SelectionCatalog,
+    ) -> Result<Self, PlannerError> {
+        Self::validate_nodes(nodes, execution, Some(Box::new(catalog)))
+    }
     pub(crate) fn try_new(nodes: Vec<PlanNode>) -> Result<Self, PlannerError> {
         Self::try_new_with_execution(nodes, PlanExecution::default())
     }
 
     pub(crate) fn try_new_with_execution(
+        nodes: Vec<PlanNode>,
+        execution: PlanExecution,
+    ) -> Result<Self, PlannerError> {
+        Self::validate_nodes(nodes, execution, None)
+    }
+
+    fn validate_nodes(
         mut nodes: Vec<PlanNode>,
         execution: PlanExecution,
+        source: Option<Box<super::SelectionCatalog>>,
     ) -> Result<Self, PlannerError> {
         if execution.max_parallel == 0 {
             return Err(PlannerError::InvalidExecution);
@@ -530,12 +628,81 @@ impl Plan {
         if contains_cycle(&nodes, &positions) {
             return Err(PlannerError::Cycle);
         }
-        validate_semantics(&nodes, execution.mode)?;
-        Ok(Self { nodes, execution })
+        validate_semantics(&nodes, execution.mode, source.as_deref())?;
+        let selection = source.as_ref().map(|catalog| super::SelectionMetadata {
+            mode: super::SelectionMode::Subset,
+            ids: nodes
+                .iter()
+                .filter(|node| !matches!(node.payload, StepPayload::VaBarrier))
+                .map(|node| node.id.clone())
+                .collect(),
+            catalog_fingerprint: catalog.fingerprint.clone(),
+        });
+        Ok(Self {
+            nodes,
+            execution,
+            selection_source: source,
+            selection,
+        })
+    }
+
+    /// Projects only a previously validated full plan. Strict snapshot constructors
+    /// still reject sparse identities unless accompanied by this original context.
+    pub(crate) fn select(
+        &self,
+        selected: &super::StageSelection,
+    ) -> Result<Self, super::SelectionError> {
+        let catalog = self
+            .selection_source
+            .as_deref()
+            .cloned()
+            .unwrap_or_else(|| crate::planner::Planner::catalog_for_plan(self));
+        catalog.validate(selected)?;
+        let mut included = selected.ids.clone();
+        if catalog
+            .nodes
+            .iter()
+            .any(|node| node.va_group.is_some() && included.contains(&node.id))
+        {
+            included.insert(StepId::new("v8.test.va.barrier"));
+        }
+        let mut nodes = Vec::new();
+        for node in &self.nodes {
+            if !included.contains(&node.id) {
+                continue;
+            }
+            let mut projected = node.clone();
+            projected.dependencies = node
+                .dependencies
+                .iter()
+                .map(|dependency| project_dependency(dependency, &included))
+                .collect();
+            nodes.push(projected);
+        }
+        if nodes
+            .iter()
+            .map(|node| node.id.clone())
+            .collect::<BTreeSet<_>>()
+            != included
+        {
+            return Err(super::SelectionError::InvalidPlan(
+                PlannerError::InvalidExecution,
+            ));
+        }
+        Self::validate_nodes(nodes, self.execution.clone(), Some(Box::new(catalog)))
+            .map_err(super::SelectionError::InvalidPlan)
     }
 
     pub fn execution(&self) -> &PlanExecution {
         &self.execution
+    }
+
+    pub fn selection(&self) -> Option<&super::SelectionMetadata> {
+        self.selection.as_ref()
+    }
+
+    pub fn selection_catalog(&self) -> Option<&super::SelectionCatalog> {
+        self.selection_source.as_deref()
     }
 
     pub fn nodes(&self) -> &[PlanNode] {
@@ -792,8 +959,62 @@ fn validate_group_metadata(nodes: &[PlanNode]) -> Result<(), PlannerError> {
     Ok(())
 }
 
-fn validate_semantics(nodes: &[PlanNode], mode: PipelineExecutionMode) -> Result<(), PlannerError> {
-    validate_group_metadata(nodes)?;
+fn validate_semantics(
+    nodes: &[PlanNode],
+    mode: PipelineExecutionMode,
+    source: Option<&super::SelectionCatalog>,
+) -> Result<(), PlannerError> {
+    if let Some(source) = source {
+        let selected = super::StageSelection {
+            ids: nodes
+                .iter()
+                .filter(|node| !matches!(node.payload, StepPayload::VaBarrier))
+                .map(|node| node.id.clone())
+                .collect(),
+        };
+        source
+            .validate(&selected)
+            .map_err(|_| PlannerError::InvalidExecution)?;
+        let has_groups = nodes.iter().any(|node| node.va_group.is_some());
+        let has_barrier = nodes
+            .iter()
+            .any(|node| matches!(node.payload, StepPayload::VaBarrier));
+        if has_groups != has_barrier {
+            return Err(PlannerError::InvalidExecution);
+        }
+        for node in nodes {
+            let original = source
+                .nodes
+                .iter()
+                .find(|original| original.id == node.id)
+                .ok_or_else(|| PlannerError::InvalidNodeIdentity {
+                    id: node.id.clone(),
+                })?;
+            if original.ordinal != node.ordinal
+                || original.pipeline_ordinal != node.pipeline_ordinal
+                || serde_json::to_value(&original.va_group).ok()
+                    != serde_json::to_value(&node.va_group).ok()
+            {
+                return Err(PlannerError::InvalidVaGroup);
+            }
+            let payload_matches = match (&original.step, &node.payload) {
+                (
+                    super::StageDescriptor::BuiltIn { kind },
+                    StepPayload::BuiltIn { kind: actual, .. },
+                ) => kind == actual,
+                (super::StageDescriptor::Exec, StepPayload::Exec(_))
+                | (super::StageDescriptor::VaBarrier, StepPayload::VaBarrier) => true,
+                _ => false,
+            };
+            if !payload_matches {
+                return Err(PlannerError::InvalidNodeIdentity {
+                    id: node.id.clone(),
+                });
+            }
+        }
+    } else {
+        validate_group_metadata(nodes)?;
+    }
     // Saved plans before VA-relative numbering used the pipeline position.
     let legacy_va_ids = nodes
         .iter()
@@ -806,9 +1027,23 @@ fn validate_semantics(nodes: &[PlanNode], mode: PipelineExecutionMode) -> Result
                         node.pipeline_ordinal.unwrap_or(node.ordinal).get()
                     ))
         });
-    let segmented = nodes
-        .iter()
-        .any(|node| node.payload.built_in_kind() == Some(StepKind::Cleanup));
+    let segmented = source.map_or_else(
+        || {
+            nodes
+                .iter()
+                .any(|node| node.payload.built_in_kind() == Some(StepKind::Cleanup))
+        },
+        |catalog| {
+            catalog.nodes.iter().any(|node| {
+                matches!(
+                    node.step,
+                    super::StageDescriptor::BuiltIn {
+                        kind: StepKind::Cleanup
+                    }
+                )
+            })
+        },
+    );
     let selected_tests = nodes
         .iter()
         .filter_map(|node| match &node.payload {
@@ -965,6 +1200,38 @@ fn validate_semantics(nodes: &[PlanNode], mode: PipelineExecutionMode) -> Result
         }
     }
     Ok(())
+}
+
+pub(crate) fn project_dependency(
+    dependency: &Dependency,
+    included: &BTreeSet<StepId>,
+) -> Dependency {
+    match dependency {
+        Dependency::Artifact { .. } => dependency.clone(),
+        Dependency::AllSelectedTestsTerminal { tests } => Dependency::all_selected_tests_terminal(
+            tests
+                .iter()
+                .filter(|id| included.contains(*id))
+                .cloned()
+                .collect(),
+        ),
+        Dependency::AllSelectedTestsSucceeded { tests } => {
+            Dependency::all_selected_tests_succeeded(
+                tests
+                    .iter()
+                    .filter(|id| included.contains(*id))
+                    .cloned()
+                    .collect(),
+            )
+        }
+        Dependency::PipelineTerminal { nodes } => Dependency::pipeline_terminal(
+            nodes
+                .iter()
+                .filter(|id| included.contains(*id))
+                .cloned()
+                .collect(),
+        ),
+    }
 }
 
 fn contains_cycle(nodes: &[PlanNode], positions: &BTreeMap<StepId, usize>) -> bool {

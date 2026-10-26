@@ -13,6 +13,75 @@ namespace V8Ci.Gui.Tests;
 public sealed class PipelineGraphTests
 {
     [Fact]
+    public void PartialGraphRendersFourSelectionsAtTwoScales()
+    {
+        Sta.Run(() => {
+            var plan = SyntaxAlongsideSequentialVaPlan().Select(stage => stage with {
+                Name = stage.Id switch { "v8.prepare" => "Подготовка", "v8.syntax" => "Синтаксическая проверка", "v8.test.yaxunit" => "YAxUnit", "v8.test.va.1" => "VA · группа 1", "v8.test.va.2" => "VA · группа 2", _ => "Очистка" },
+                RequiredIds = stage.Id switch { "v8.syntax" or "v8.test.yaxunit" => ["v8.prepare"], "v8.test.va.1" or "v8.test.va.2" => ["v8.prepare", "v8.test.yaxunit"], _ => [] }
+            }).ToArray();
+            foreach (var scenario in new[] { "syntax", "missing-prepare", "va-group2", "full" })
+            {
+                var selection = new StageSelectionState(new(new string('a', 64), plan)); selection.Clear();
+                if (scenario == "full") selection.SelectAll();
+                else if (scenario == "va-group2") selection.SetChecked("v8.test.va.2", true);
+                else { selection.SetChecked("v8.syntax", true); if (scenario == "missing-prepare") selection.SetChecked("v8.prepare", false); }
+                var view = new PipelineGraphView { Plan = plan, Selection = scenario == "full" ? null : selection, Width = 1130, Height = 420, FontFamily = new FontFamily("Segoe UI"), FontSize = 14 };
+                view.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("/v8-ci_gui;component/Theme/Colors.xaml", UriKind.Relative) });
+                view.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("/v8-ci_gui;component/Theme/Controls.xaml", UriKind.Relative) });
+                view.Measure(new(1130, 420)); view.Arrange(new(0, 0, 1130, 420)); view.UpdateLayout();
+                Assert.Equal(scenario == "full" ? 0 : 5, Descendants(view).OfType<CheckBox>().Count());
+                if (scenario == "missing-prepare") Assert.NotNull(selection.ValidationError);
+                if (Environment.GetEnvironmentVariable("V8_CI_GUI_RENDER_DIR") is { } output)
+                {
+                    Directory.CreateDirectory(output);
+                    foreach (var scale in new[] { 1d, 1.5d })
+                    {
+                        var bitmap = new RenderTargetBitmap((int)(1130 * scale), (int)(420 * scale), 96 * scale, 96 * scale, PixelFormats.Pbgra32); bitmap.Render(view);
+                        var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(bitmap));
+                        using var stream = File.Create(Path.Combine(output, $"selection-{scenario}-{scale * 100:0}.png")); encoder.Save(stream);
+                    }
+                }
+            }
+        });
+    }
+    [Fact]
+    public void SingleVaCheckboxControlsTheRealStage()
+    {
+        Sta.Run(() => {
+            PlannedStage[] plan = [new("v8.test.va", 1, "Vanessa", "")];
+            var selection = new StageSelectionState(new(new string('a', 64), plan));
+            var view = new PipelineGraphView { Plan = plan, Selection = selection };
+            view.Measure(new(800, 400)); view.Arrange(new(0, 0, 800, 400)); view.UpdateLayout();
+            var check = Descendants(view).OfType<CheckBox>().Single();
+            Assert.True(check.IsChecked); Assert.False(check.IsThreeState);
+            check.IsChecked = false; check.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.False(selection.IsChecked("v8.test.va"));
+        });
+    }
+    [Fact]
+    public void PartialGraphHasNativeCheckboxesAndUnselectedVaDoesNotKeepClockRunning()
+    {
+        Sta.Run(() => {
+            var plan = SyntaxAlongsideSequentialVaPlan();
+            var selection = new StageSelectionState(new(new string('a', 64), plan)); selection.Clear(); selection.SetChecked("v8.test.va.2", true);
+            var start = DateTimeOffset.UtcNow.AddSeconds(-60);
+            var view = new PipelineGraphView { Plan = plan, Selection = selection, Stages = [
+                new("v8.test.va.1", null, "VA 1", "waiting", 0, null),
+                new("v8.test.va.2", null, "VA 2", "succeeded", 1, 20000, startedAt: start, finishedAt: start.AddSeconds(20)),
+                new("v8.test.va.barrier", null, "VA", "succeeded", 1, 0)
+            ]};
+            view.Measure(new(1000, 450)); view.Arrange(new(0, 0, 1000, 450)); view.UpdateLayout();
+            var check = Descendants(view).OfType<CheckBox>().Single(box => Equals(box.Tag, "v8.test.va"));
+            Assert.True(check.IsThreeState); Assert.Null(check.IsChecked);
+            Assert.DoesNotContain(Descendants(view).OfType<CheckBox>(), box => Equals(box.Tag, "v8.test.va.barrier"));
+            var button = Descendants(view).OfType<Button>().Single(box => Equals(box.Tag, "v8.test.va"));
+            var label = System.Windows.Automation.AutomationProperties.GetName(button);
+            Assert.Contains("Успешно", label); Assert.Contains("00:00:20", label);
+            Assert.Null(view.SelectedStageId);
+        });
+    }
+    [Fact]
     public void VaClocksUseIndividualStartsAndWholeGroupWallTime()
     {
         var start = DateTimeOffset.FromUnixTimeMilliseconds(1000000);

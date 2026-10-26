@@ -9,9 +9,18 @@ use thiserror::Error;
 use uuid::Uuid;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum ReservationIdentity {
+    Managed { run: RunIdentity },
+    Ordinary { local_run: OrdinaryRunIdentity },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ReservationIdentity {
-    pub run: RunIdentity,
+pub struct OrdinaryRunIdentity {
+    pub run_id: String,
+    pub run_root: PathBuf,
+    pub registry_root: PathBuf,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -43,7 +52,17 @@ impl ReservationResource {
     }
 
     fn key(&self) -> Result<String, ReservationError> {
-        let bytes = serde_json::to_vec(self)?;
+        let canonical = match self {
+            Self::Server {
+                cluster_id,
+                reference,
+            } => Self::Server {
+                cluster_id: cluster_id.clone(),
+                reference: reference.trim().to_ascii_lowercase(),
+            },
+            other => other.clone(),
+        };
+        let bytes = serde_json::to_vec(&canonical)?;
         Ok(format!("{:x}", Sha256::digest(bytes)))
     }
 }
@@ -85,8 +104,21 @@ impl ReservationStore {
         profile: String,
         resource: ReservationResource,
     ) -> Result<DurableReservation, ReservationError> {
-        if !safe_id(&profile) || !resource.validate() {
+        if profile.trim().is_empty()
+            || profile.len() > 256
+            || profile.chars().any(char::is_control)
+            || !resource.validate()
+        {
             return Err(ReservationError::Invalid);
+        }
+        if let ReservationIdentity::Ordinary { local_run } = &identity {
+            if Uuid::parse_str(&local_run.run_id).is_err() || local_run.registry_root != self.root {
+                return Err(ReservationError::Invalid);
+            }
+            reject_reparse_chain(&local_run.run_root)?;
+            if local_run.run_root.canonicalize()? != local_run.run_root {
+                return Err(ReservationError::Invalid);
+            }
         }
         let key_resource = resource.clone();
         self.with_record(&key_resource, |existing| match existing {
@@ -207,6 +239,32 @@ impl ReservationStore {
         })
     }
 
+    /// Recovery of a persisted release intention, after the caller has verified
+    /// and quiesced its own consumers. A subsequent owner must never be touched.
+    pub fn finish_release(
+        &self,
+        resource: &ReservationResource,
+        identity: &ReservationIdentity,
+    ) -> Result<DurableReservation, ReservationError> {
+        self.with_record(resource, |existing| {
+            let mut record = existing.cloned().ok_or(ReservationError::Missing)?;
+            if &record.identity != identity
+                || matches!(record.lifecycle, ReservationLifecycle::Released)
+            {
+                return Ok((record, false));
+            }
+            if matches!(
+                record.lifecycle,
+                ReservationLifecycle::MutationPending { .. }
+            ) {
+                return Err(ReservationError::AmbiguousMutation);
+            }
+            record.generation = record.generation.saturating_add(1);
+            record.lifecycle = ReservationLifecycle::Released;
+            Ok((record, true))
+        })
+    }
+
     fn with_record(
         &self,
         resource: &ReservationResource,
@@ -219,7 +277,49 @@ impl ReservationStore {
         let lock = open_nofollow(&lock_path, true)?;
         lock.lock_exclusive().map_err(ReservationError::Io)?;
         let result = (|| {
-            let record_path = self.root.join(format!("{key}.json"));
+            let mut record_path = self.root.join(format!("{key}.json"));
+            // Keep older case-sensitive records addressable without rewriting ownership.
+            if let ReservationResource::Server {
+                cluster_id,
+                reference,
+            } = resource
+            {
+                let mut matches = Vec::new();
+                for entry in fs::read_dir(&self.root)? {
+                    let path = entry?.path();
+                    if path
+                        .extension()
+                        .is_some_and(|extension| extension == "json")
+                    {
+                        if let Some(record) = read_optional(&path)? {
+                            if let ReservationResource::Server {
+                                cluster_id: old_cluster,
+                                reference: old_ref,
+                            } = &record.resource
+                            {
+                                if old_cluster == cluster_id
+                                    && old_ref.trim().eq_ignore_ascii_case(reference.trim())
+                                    && !matches!(record.lifecycle, ReservationLifecycle::Released)
+                                {
+                                    matches.push(path);
+                                }
+                            }
+                        }
+                    }
+                }
+                if matches.len() > 1 {
+                    return Err(ReservationError::IdentityMismatch);
+                }
+                if let Some(path) = matches.pop() {
+                    record_path = path;
+                } else if !record_path.exists() {
+                    let legacy_key = format!("{:x}", Sha256::digest(serde_json::to_vec(resource)?));
+                    let legacy_path = self.root.join(format!("{legacy_key}.json"));
+                    if legacy_path.exists() {
+                        record_path = legacy_path;
+                    }
+                }
+            }
             let existing = read_optional(&record_path)?;
             let (next, changed) = transition(existing.as_ref())?;
             if changed {

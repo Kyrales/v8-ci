@@ -549,7 +549,7 @@ fn clean_removes_stale_unlocked_runs_created_by_an_older_binary() {
         ReservationStore::open(&policy.durable_lock_root)
             .unwrap()
             .claim(
-                ReservationIdentity { run: foreign },
+                ReservationIdentity::Managed { run: foreign },
                 "file".to_owned(),
                 pending_resource,
             )
@@ -1029,7 +1029,7 @@ fn public_cleanup_releases_matching_managed_reservation() {
         ReservationStore::open(&policy.durable_lock_root)
             .unwrap()
             .claim(
-                ReservationIdentity {
+                ReservationIdentity::Managed {
                     run: {
                         let mut foreign = owner;
                         foreign.run_id = "foreign-run".to_owned();
@@ -1372,4 +1372,62 @@ fn exact_clean_root_named_local_selects_managed_history() {
     assert_eq!(report["actions"][0]["run_id"], id);
     assert!(!run_path.exists());
     assert!(local_path.exists());
+}
+
+#[test]
+fn local_server_resource_record_preserves_managed_mutation_lock() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::create_dir_all(temp.path().join("state")).unwrap();
+    fs::create_dir_all(temp.path().join("locks")).unwrap();
+    let policy = policy(temp.path());
+    let context = context();
+    let plan = simple_plan(temp.path());
+    let executable = ExecutablePlanSnapshotV1::from_plan(&plan);
+    let snapshot = CanonicalConfigSnapshot::new(
+        2,
+        temp.path().to_path_buf(),
+        None,
+        "ci".to_owned(),
+        serde_json::json!({}),
+        [],
+        [],
+    )
+    .unwrap();
+    let mut store = RunStore::create_invocation(
+        &policy,
+        "default",
+        &context,
+        executable_identity(),
+        RedactionSet::default(),
+    )
+    .unwrap();
+    let owner = store.bind_plan(&snapshot, &executable, &plan).unwrap();
+    let resource = ReservationResource::Server {
+        cluster_id: "cluster".into(),
+        reference: "prepare".into(),
+    };
+    store.claim_reservation("server", resource.clone()).unwrap();
+
+    store
+        .record_server_resources(std::slice::from_ref(&resource))
+        .unwrap();
+    let registry = ReservationStore::open(&policy.durable_lock_root).unwrap();
+    let identity = ReservationIdentity::Managed { run: owner };
+    assert!(
+        registry
+            .continue_owner(&resource, &identity, "server")
+            .is_ok()
+    );
+    store.begin_reservation_mutation("prepare").unwrap();
+    assert!(
+        registry
+            .continue_owner(&resource, &identity, "server")
+            .is_err()
+    );
+    store.complete_reservation_mutation().unwrap();
+    assert!(
+        registry
+            .continue_owner(&resource, &identity, "server")
+            .is_ok()
+    );
 }

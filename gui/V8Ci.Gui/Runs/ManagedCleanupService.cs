@@ -13,6 +13,7 @@ public sealed class ManagedCleanupService(OperationRegistry registry)
         if (invocation is not null || snapshot.Kind != OperationKind.Cleanup || !snapshot.ConfigurationReady ||
             snapshot.Arguments.Contains("--dry-run") || ReadinessService.Argument(snapshot.Arguments, "--run-id") != info.Request.RunId.ToString() ||
             ReadinessService.Argument(snapshot.Arguments, "--root-id") != info.Request.RootId ||
+            snapshot.Arguments.Contains("--local") != info.Request.LocalRun ||
             info.Request.Docker is { } docker && (ReadinessService.Argument(snapshot.Arguments, "--docker-context") != docker.Context ||
                 ReadinessService.Argument(snapshot.Arguments, "--expected-docker-endpoint") != docker.Endpoint))
             throw new InvalidOperationException("Проверьте выбранный managed запуск и настройки очистки.");

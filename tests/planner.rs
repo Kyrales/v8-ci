@@ -21,6 +21,523 @@ fn built_in(step: StepKind) -> StepSpec {
     }
 }
 
+fn selection_structure(
+    yaml: &str,
+) -> Result<v8_ci::config::PipelineStructure, v8_ci::config::ConfigError> {
+    let raw = serde_yaml::from_str(yaml).unwrap();
+    v8_ci::config::validate_structure(&raw, &Selection::default())
+}
+
+#[test]
+fn catalog_without_runtime_inputs() {
+    // Resolving any runtime input, or serializing executable bodies, breaks bootstrap.
+    let structure = selection_structure(r#"
+version: 2
+default_pipeline: ci
+executor: { type: docker, image: '${NO_IMAGE}' }
+infobase: { type: file, seed: '${NO_SEED}', password: '${NO_PASSWORD}' }
+report:
+  publish:
+    allure: { service_url: '${NO_URL}', project_id: '${NO_PROJECT}', request_timeout: 30s, locks: {root: '${NO_LOCK}'} }
+pipelines:
+  ci:
+    - v8.prepare
+    - { step: v8.syntax, needs: [] }
+    - { step: exec, command: '${NO_COMMAND}', args: ['private-body'], env: [NO_EXEC_ENV] }
+    - report.publish
+    - v8.cleanup
+"#).unwrap();
+    let catalog = Planner::catalog(&structure).unwrap();
+    assert_eq!(
+        catalog
+            .nodes
+            .iter()
+            .map(|n| n.id.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "v8.prepare",
+            "v8.syntax",
+            "exec.2",
+            "report.publish",
+            "v8.cleanup"
+        ]
+    );
+    assert_eq!(catalog.nodes[1].required_ids, [id("v8.prepare")]);
+    assert!(catalog.nodes[4].required_ids.is_empty());
+    let json = serde_json::to_string(&catalog).unwrap();
+    for forbidden in [
+        "NO_IMAGE",
+        "NO_PASSWORD",
+        "NO_EXEC_ENV",
+        "private-body",
+        "NO_COMMAND",
+    ] {
+        assert!(!json.contains(forbidden), "leaked {forbidden}");
+    }
+}
+
+#[test]
+fn catalog_rejects_invalid_unselected_structure() {
+    for steps in [
+        "[{step: v8.prepare, needs: [v8.syntax]}, {step: v8.syntax, needs: [v8.prepare]}, v8.cleanup]",
+        "[v8.prepare, {step: v8.syntax, needs: [v8.test.yaxunit]}, v8.cleanup]",
+        "[v8.prepare, v8.syntax, v8.syntax, v8.cleanup]",
+        "[v8.prepare, v8.test.va, v8.syntax, v8.test.va, v8.cleanup]",
+        "[v8.prepare, {step: v8.syntax, command: forbidden}, v8.cleanup]",
+        "[v8.prepare, {step: exec, command: cmd, needs: []}, v8.cleanup]",
+        "[v8.prepare, {step: exec, command: cmd, timeout: nonsense}, v8.cleanup]",
+    ] {
+        let yaml = format!("version: 2\ndefault_pipeline: ci\npipelines:\n  ci: {steps}\n");
+        assert!(selection_structure(&yaml).is_err(), "accepted {steps}");
+    }
+}
+
+#[test]
+fn catalog_validates_syntax_flags_without_opening_exception_file() {
+    let yaml = "version: 2\ndefault_pipeline: ci\nsyntax: {exception_file: missing.txt, modes: [server]}\npipelines:\n  ci: [v8.prepare, v8.syntax, v8.cleanup]\n";
+    assert!(selection_structure(yaml).is_ok());
+    assert!(selection_structure(&yaml.replace("[server]", "[unsupported]")).is_err());
+}
+
+fn only(ids: &[&str]) -> v8_ci::domain::StageSelection {
+    v8_ci::domain::StageSelection {
+        ids: ids.iter().map(|value| id(value)).collect(),
+    }
+}
+
+#[test]
+fn selection_is_exact_not_closure() {
+    use v8_ci::domain::SelectionError;
+    let structure = selection_structure(
+        "version: 2\ndefault_pipeline: ci\npipelines:\n  ci: [v8.prepare, v8.syntax, v8.cleanup]\n",
+    )
+    .unwrap();
+    let catalog = Planner::catalog(&structure).unwrap();
+    let selected = only(&["v8.syntax"]);
+    let before = selected.clone();
+    assert!(matches!(
+        catalog.validate(&selected),
+        Err(SelectionError::MissingRequired { .. })
+    ));
+    assert_eq!(selected, before);
+    assert!(catalog.validate(&only(&[])).is_err());
+    assert!(catalog.validate(&only(&["unknown"])).is_err());
+    assert!(
+        catalog
+            .validate(&only(&["v8.prepare", "v8.syntax"]))
+            .is_ok()
+    );
+}
+
+#[test]
+fn selected_report_waits_only_selected_tests_and_keeps_original_ids() {
+    let config = graph_config(vec![
+        built_in(StepKind::Prepare),
+        needs_step(StepKind::Syntax, &[]),
+        built_in(StepKind::Yaxunit),
+        built_in(StepKind::Va),
+        built_in(StepKind::Va),
+        StepSpec::Exec(ExecSpec {
+            command: "check".into(),
+            args: Vec::new(),
+            cwd: ".".into(),
+            env: BTreeMap::new(),
+            timeout: None,
+        }),
+        built_in(StepKind::ReportPublish),
+        built_in(StepKind::Cleanup),
+    ]);
+    let selected = only(&["v8.prepare", "v8.test.va.2", "exec.5", "report.publish"]);
+    let full = Planner::build(&config, "ci").unwrap();
+    let plan = Planner::select(&full, &selected).unwrap();
+    assert_eq!(
+        plan.nodes()
+            .iter()
+            .map(|n| n.id().as_str())
+            .collect::<Vec<_>>(),
+        [
+            "v8.prepare",
+            "v8.test.va.2",
+            "v8.test.va.barrier",
+            "exec.5",
+            "report.publish"
+        ]
+    );
+    assert_eq!(
+        plan.node(&id("v8.test.va.2"))
+            .unwrap()
+            .va_group()
+            .unwrap()
+            .index,
+        1
+    );
+    assert_eq!(
+        plan.node(&id("exec.5")).unwrap().ordinal(),
+        full.node(&id("exec.5")).unwrap().ordinal()
+    );
+    assert!(plan.dependencies(&id("report.publish")).unwrap().contains(
+        &Dependency::all_selected_tests_terminal(vec![id("v8.test.va.2")])
+    ));
+    assert_eq!(
+        plan.dependencies(&id("exec.5")).unwrap(),
+        [Dependency::pipeline_terminal(vec![
+            id("v8.prepare"),
+            id("v8.test.va.2"),
+            id("v8.test.va.barrier")
+        ])]
+    );
+}
+
+#[test]
+fn selection_preserves_explicit_needs_and_rejects_report_without_tests() {
+    let config = graph_config(vec![
+        built_in(StepKind::Prepare),
+        built_in(StepKind::Yaxunit),
+        needs_step(StepKind::Va, &["v8.test.yaxunit"]),
+        built_in(StepKind::ReportPublish),
+        built_in(StepKind::Cleanup),
+    ]);
+    let plan = Planner::build(&config, "ci").unwrap();
+    assert!(Planner::select(&plan, &only(&["v8.prepare", "v8.test.va"])).is_err());
+    assert!(Planner::select(&plan, &only(&["report.publish"])).is_err());
+    assert!(Planner::select(&plan, &only(&["v8.cleanup"])).is_ok());
+}
+
+#[test]
+fn legacy_subset_preserves_original_make_cf_requirement() {
+    let mut config = config_with_steps(vec![
+        built_in(StepKind::Prepare),
+        built_in(StepKind::Yaxunit),
+        built_in(StepKind::MakeCf),
+        built_in(StepKind::Cleanup),
+    ]);
+    config.version = 2;
+    let plan = Planner::build(&config, "ci").unwrap();
+    let selected = Planner::select(&plan, &only(&["v8.prepare", "v8.make.cf"])).unwrap();
+    assert!(
+        selected
+            .dependencies(&id("v8.make.cf"))
+            .unwrap()
+            .contains(&Dependency::artifact(
+                id("v8.prepare"),
+                ArtifactKind::PreparedInfobase
+            ))
+    );
+    let v1 = Planner::build(&config_with_steps(vec![built_in(StepKind::MakeCf)]), "ci").unwrap();
+    assert!(Planner::select(&v1, &only(&["v8.make.cf"])).is_ok());
+}
+
+#[test]
+fn scoped_resolution_does_not_read_unselected_exec_or_publication_inputs() {
+    let yaml = r#"
+version: 2
+default_pipeline: ci
+infobase: {type: file}
+pipelines:
+  ci:
+    - v8.prepare
+    - {step: v8.syntax, needs: []}
+    - {step: exec, command: '${UNAVAILABLE_COMMAND}', env: [UNAVAILABLE_SECRET]}
+    - report.publish
+    - v8.cleanup
+report:
+  publish:
+    allure: {service_url: '${UNAVAILABLE_URL}', project_id: '${UNAVAILABLE_PROJECT}', request_timeout: 30s, locks: {root: '${UNAVAILABLE_LOCK}'}}
+"#;
+    let structure = selection_structure(yaml).unwrap();
+    let catalog = Planner::catalog(&structure).unwrap();
+    let selected = only(&["v8.prepare", "v8.syntax"]);
+    let config = v8_ci::config::resolve_config_for_selection(
+        serde_yaml::from_str(yaml).unwrap(),
+        Selection::default(),
+        &catalog,
+        &selected,
+        &HostPolicy::deny_all(),
+    )
+    .unwrap();
+    let plan = Planner::build_selected(&config, &structure, &selected).unwrap();
+    assert_eq!(
+        plan.nodes()
+            .iter()
+            .map(|node| node.id().as_str())
+            .collect::<Vec<_>>(),
+        ["v8.prepare", "v8.syntax"]
+    );
+    assert!(config.allure.is_none());
+    let publication = only(&["v8.prepare", "v8.syntax", "report.publish"]);
+    assert!(
+        v8_ci::config::resolve_config_for_selection(
+            serde_yaml::from_str(yaml).unwrap(),
+            Selection::default(),
+            &catalog,
+            &publication,
+            &HostPolicy::deny_all()
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn cleanup_only_does_not_require_infobase_or_executor_credentials() {
+    let yaml = "version: 2\ndefault_pipeline: ci\nexecutor: {type: docker, image: '${UNAVAILABLE}'}\npipelines:\n  ci: [v8.prepare, v8.syntax, v8.cleanup]\n";
+    let structure = selection_structure(yaml).unwrap();
+    let catalog = Planner::catalog(&structure).unwrap();
+    let selected = only(&["v8.cleanup"]);
+    let config = v8_ci::config::resolve_config_for_selection(
+        serde_yaml::from_str(yaml).unwrap(),
+        Selection::default(),
+        &catalog,
+        &selected,
+        &HostPolicy::deny_all(),
+    )
+    .unwrap();
+    assert_eq!(
+        Planner::build_selected(&config, &structure, &selected)
+            .unwrap()
+            .nodes()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn explicit_needs_va_requires_all_original_groups() {
+    let config = graph_config(vec![
+        built_in(StepKind::Prepare),
+        built_in(StepKind::Va),
+        built_in(StepKind::Va),
+        needs_step(StepKind::ReportPublish, &["v8.test.va"]),
+        built_in(StepKind::Cleanup),
+    ]);
+    let full = Planner::build(&config, "ci").unwrap();
+    assert!(
+        Planner::select(
+            &full,
+            &only(&["v8.prepare", "v8.test.va.2", "report.publish"])
+        )
+        .is_err()
+    );
+    assert!(
+        Planner::select(
+            &full,
+            &only(&[
+                "v8.prepare",
+                "v8.test.va.1",
+                "v8.test.va.2",
+                "report.publish"
+            ])
+        )
+        .is_ok()
+    );
+    assert!(Planner::select(&full, &only(&["v8.test.va.barrier"])).is_err());
+}
+
+#[test]
+fn legacy_subset_preserves_order_not_prefix() {
+    let config = config_with_steps(vec![
+        built_in(StepKind::Prepare),
+        built_in(StepKind::Yaxunit),
+        built_in(StepKind::Va),
+        built_in(StepKind::NotifySend),
+        built_in(StepKind::Cleanup),
+    ]);
+    let full = Planner::build(&config, "ci").unwrap();
+    let selected = Planner::select(&full, &only(&["v8.prepare", "v8.test.va"])).unwrap();
+    assert_eq!(
+        selected
+            .nodes()
+            .iter()
+            .map(|node| node.id().as_str())
+            .collect::<Vec<_>>(),
+        ["v8.prepare", "v8.test.va"]
+    );
+    assert!(Planner::select(&full, &only(&["notify.send"])).is_ok());
+}
+
+#[test]
+fn selected_snapshot_round_trips_sparse_groups_and_preserves_required_gates() {
+    use v8_ci::domain::ExecutablePlanSnapshot;
+    let config = graph_config(vec![
+        built_in(StepKind::Prepare),
+        built_in(StepKind::Yaxunit),
+        built_in(StepKind::Va),
+        built_in(StepKind::Va),
+        built_in(StepKind::ReportPublish),
+        built_in(StepKind::Cleanup),
+    ]);
+    let full = Planner::build(&config, "ci").unwrap();
+    let plan = Planner::select(
+        &full,
+        &only(&["v8.prepare", "v8.test.va.2", "report.publish"]),
+    )
+    .unwrap();
+    let json = serde_json::to_value(ExecutablePlanSnapshot::from_plan(&plan)).unwrap();
+    assert_eq!(json["schema_version"], 3);
+    let bytes = serde_json::to_vec(&json).unwrap();
+    let restored = ExecutablePlanSnapshot::decode_strict(&bytes)
+        .unwrap()
+        .into_plan()
+        .unwrap();
+    assert_eq!(
+        restored
+            .nodes()
+            .iter()
+            .map(|node| node.id().as_str())
+            .collect::<Vec<_>>(),
+        [
+            "v8.prepare",
+            "v8.test.va.2",
+            "v8.test.va.barrier",
+            "report.publish"
+        ]
+    );
+    let mut corrupt = json.clone();
+    corrupt["nodes"].as_array_mut().unwrap().remove(0);
+    assert!(
+        ExecutablePlanSnapshot::decode_strict(&serde_json::to_vec(&corrupt).unwrap())
+            .unwrap()
+            .into_plan()
+            .is_err()
+    );
+    let mut corrupt = json.clone();
+    corrupt["nodes"][1]["va_group"]["index"] = serde_json::json!(0);
+    assert!(
+        ExecutablePlanSnapshot::decode_strict(&serde_json::to_vec(&corrupt).unwrap())
+            .unwrap()
+            .into_plan()
+            .is_err()
+    );
+    let mut corrupt = json.clone();
+    corrupt["nodes"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|node| node["id"] != "v8.test.va.barrier");
+    assert!(
+        ExecutablePlanSnapshot::decode_strict(&serde_json::to_vec(&corrupt).unwrap())
+            .unwrap()
+            .into_plan()
+            .is_err()
+    );
+    let mut corrupt = json;
+    corrupt["unexpected"] = serde_json::json!(true);
+    assert!(ExecutablePlanSnapshot::decode_strict(&serde_json::to_vec(&corrupt).unwrap()).is_err());
+}
+
+#[test]
+fn catalog_classifies_edges_and_closes_explicit_va_needs() {
+    use v8_ci::domain::DependencyOrigin;
+    let structure = selection_structure(
+        r#"
+version: 2
+default_pipeline: ci
+pipelines:
+  ci:
+    - v8.prepare
+    - {step: v8.syntax, needs: []}
+    - {step: v8.test.va, tag: first, needs: [v8.syntax]}
+    - {step: v8.test.va, tag: second, needs: [v8.syntax]}
+    - {step: report.publish, needs: [v8.test.va]}
+    - v8.cleanup
+"#,
+    )
+    .unwrap();
+    let catalog = Planner::catalog(&structure).unwrap();
+    let report = catalog
+        .nodes
+        .iter()
+        .find(|n| n.id == id("report.publish"))
+        .unwrap();
+    assert_eq!(
+        report.required_ids,
+        [
+            id("v8.prepare"),
+            id("v8.syntax"),
+            id("v8.test.va.1"),
+            id("v8.test.va.2")
+        ]
+    );
+    assert!(
+        report
+            .edges
+            .iter()
+            .any(|e| e.origin == DependencyOrigin::ExplicitNeeds)
+    );
+    assert!(
+        report
+            .edges
+            .iter()
+            .any(|e| e.origin == DependencyOrigin::AggregateWait)
+    );
+    let barrier = catalog
+        .nodes
+        .iter()
+        .find(|n| n.id == id("v8.test.va.barrier"))
+        .unwrap();
+    assert!(!barrier.selectable);
+    assert_eq!(barrier.edges[0].origin, DependencyOrigin::VaBarrier);
+    assert!(catalog.nodes.last().unwrap().required_ids.is_empty());
+}
+
+#[test]
+fn legacy_v1_make_cf_catalog_preserves_original_requirements() {
+    let structure =
+        selection_structure("version: 1\ndefault_pipeline: ci\npipelines:\n  ci: [v8.make.cf]\n")
+            .unwrap();
+    let catalog = Planner::catalog(&structure).unwrap();
+    assert_eq!(catalog.nodes.len(), 1);
+    assert!(catalog.nodes[0].required_ids.is_empty());
+}
+
+#[test]
+fn catalog_has_stable_group_and_exec_ids() {
+    let yaml = r#"
+version: 2
+default_pipeline: ci
+infobase: {type: file, seed: base.1CD}
+pipelines:
+  ci:
+    - v8.prepare
+    - {step: v8.syntax, needs: []}
+    - {step: v8.test.va, tag: first}
+    - {step: v8.test.va, tag: second}
+    - {step: exec, command: tools/check}
+    - report.publish
+    - v8.cleanup
+"#;
+    let structure = selection_structure(yaml).unwrap();
+    let catalog = Planner::catalog(&structure).unwrap();
+    let seed = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/config/base.1CD");
+    let runtime_yaml = yaml.replace("base.1CD", &seed.to_string_lossy().replace('\\', "/"));
+    let raw = serde_yaml::from_str(&runtime_yaml).unwrap();
+    let resolved = resolve_config(raw, Selection::default(), &HostPolicy::deny_all()).unwrap();
+    let plan = Planner::build(&resolved, "ci").unwrap();
+    assert_eq!(
+        catalog
+            .nodes
+            .iter()
+            .map(|n| (n.id.clone(), n.ordinal))
+            .collect::<Vec<_>>(),
+        plan.nodes()
+            .iter()
+            .map(|n| (n.id().clone(), n.ordinal()))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(catalog.nodes[3].id.as_str(), "v8.test.va.2");
+    assert_eq!(catalog.nodes[3].va_group.as_ref().unwrap().index, 1);
+    assert_eq!(catalog.nodes[5].id.as_str(), "exec.4");
+    let bytes = serde_json::to_vec(&catalog).unwrap();
+    assert_eq!(
+        bytes,
+        serde_json::to_vec(&Planner::catalog(&structure).unwrap()).unwrap()
+    );
+    assert_eq!(catalog.fingerprint.len(), 64);
+    let changed = selection_structure(&yaml.replace("tools/check", "tools/other")).unwrap();
+    assert_ne!(
+        catalog.fingerprint,
+        Planner::catalog(&changed).unwrap().fingerprint
+    );
+}
+
 fn needs_step(step: StepKind, needs: &[&str]) -> StepSpec {
     let mut spec = built_in(step);
     if let StepSpec::BuiltIn { needs: field, .. } = &mut spec {

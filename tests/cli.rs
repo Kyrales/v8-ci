@@ -13,6 +13,55 @@ fn exposes_public_commands() {
 }
 
 #[test]
+fn exact_selector_conflicts_with_segment_and_continuation_flags() {
+    for args in [
+        vec!["plan", "ci", "--only-stage", "v8.prepare", "--catalog-only"],
+        vec![
+            "run",
+            "ci",
+            "--only-stage",
+            "v8.prepare",
+            "--through",
+            "v8.prepare",
+            "--handoff-out",
+            "out.json",
+        ],
+        vec![
+            "run",
+            "ci",
+            "--only-stage",
+            "v8.prepare",
+            "--before",
+            "report.publish",
+            "--handoff-out",
+            "out.json",
+        ],
+        vec![
+            "validate",
+            "--only-stage",
+            "v8.prepare",
+            "--staged",
+            "--through",
+            "v8.prepare",
+        ],
+        vec![
+            "continue",
+            "--only-stage",
+            "v8.prepare",
+            "--through",
+            "report.publish",
+        ],
+    ] {
+        Command::cargo_bin("v8-ci")
+            .unwrap()
+            .args(args)
+            .assert()
+            .failure()
+            .code(2);
+    }
+}
+
+#[test]
 fn clean_exposes_safe_defaults_and_admin_options() {
     let output = Command::cargo_bin("v8-ci")
         .unwrap()
