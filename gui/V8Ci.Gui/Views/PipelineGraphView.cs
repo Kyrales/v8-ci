@@ -17,6 +17,22 @@ public sealed class PipelineStageSelectedEventArgs(string stageId) : EventArgs
 
 public sealed class PipelineGraphView : UserControl
 {
+    public static readonly DependencyProperty SelectedStageIdsProperty = DependencyProperty.Register(nameof(SelectedStageIds), typeof(IReadOnlyList<string>), typeof(PipelineGraphView), new PropertyMetadata(null, InputsChanged));
+    public IReadOnlyList<string>? SelectedStageIds { get => (IReadOnlyList<string>?)GetValue(SelectedStageIdsProperty); set => SetValue(SelectedStageIdsProperty, value); }
+    public static readonly DependencyProperty SelectionProperty = DependencyProperty.Register(nameof(Selection), typeof(StageSelectionState), typeof(PipelineGraphView), new PropertyMetadata(null, SelectionInputChanged));
+    public static readonly DependencyProperty SelectionEditableProperty = DependencyProperty.Register(nameof(SelectionEditable), typeof(bool), typeof(PipelineGraphView), new PropertyMetadata(true, InputsChanged));
+    public StageSelectionState? Selection { get => (StageSelectionState?)GetValue(SelectionProperty); set => SetValue(SelectionProperty, value); }
+    public bool SelectionEditable { get => (bool)GetValue(SelectionEditableProperty); set => SetValue(SelectionEditableProperty, value); }
+    private static void SelectionInputChanged(DependencyObject sender, DependencyPropertyChangedEventArgs args)
+    {
+        var view = (PipelineGraphView)sender;
+        if (args.OldValue is StageSelectionState old) old.Changed -= view.SelectionUpdated;
+        if (args.NewValue is StageSelectionState current) current.Changed += view.SelectionUpdated;
+        view.Refresh();
+    }
+    private void SelectionUpdated(object? sender, EventArgs args) => UpdateStates();
+    private readonly Dictionary<string, CheckBox> checks = new(StringComparer.Ordinal);
+    private bool updatingChecks;
     public static readonly DependencyProperty PlanProperty = DependencyProperty.Register(nameof(Plan), typeof(IEnumerable<PlannedStage>), typeof(PipelineGraphView), new PropertyMetadata(null, InputsChanged));
     public static readonly DependencyProperty StagesProperty = DependencyProperty.Register(nameof(Stages), typeof(IEnumerable<StageNode>), typeof(PipelineGraphView), new PropertyMetadata(null, InputsChanged));
     public IEnumerable<PlannedStage>? Plan { get => (IEnumerable<PlannedStage>?)GetValue(PlanProperty); set => SetValue(PlanProperty, value); }
@@ -68,7 +84,7 @@ public sealed class PipelineGraphView : UserControl
         foreach (var stage in Stages ?? []) { stage.PropertyChanged += StateChanged; watched.Add(stage); }
         var plan = Plan?.ToArray() ?? [];
         Visibility = plan.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
-        var next = System.Text.Json.JsonSerializer.Serialize(new { ExpandedVa, Plan = plan.Select(s => new { s.Id, s.Name, s.Order, s.PredecessorIds, s.VaGroupIndex, s.IsVaBarrier }) });
+        var next = System.Text.Json.JsonSerializer.Serialize(new { ExpandedVa, Selecting = Selection is not null, Plan = plan.Select(s => new { s.Id, s.Name, s.Order, s.PredecessorIds, s.VaGroupIndex, s.IsVaBarrier }) });
         if (signature != next)
         {
             signature = next;
@@ -81,7 +97,7 @@ public sealed class PipelineGraphView : UserControl
     private void Draw()
     {
         var focused = IsKeyboardFocusWithin;
-        canvas.Children.Clear(); buttons.Clear();
+        canvas.Children.Clear(); buttons.Clear(); checks.Clear();
         const double width = 184, height = 112, dx = 230, dy = 140;
         canvas.Width = model.Nodes.Select(n => n.Layer * dx + width + 32).DefaultIfEmpty(0).Max();
         canvas.Height = model.Nodes.Select(n => n.Row * dy + height + 32).DefaultIfEmpty(0).Max();
@@ -103,6 +119,18 @@ public sealed class PipelineGraphView : UserControl
             button.Click += (_, _) => SelectStage(node.Id);
             Canvas.SetLeft(button, node.Layer * dx + 16); Canvas.SetTop(button, node.Row * dy + 16);
             buttons[node.Id] = button; canvas.Children.Add(button);
+            if (Selection is not null && node.Id != "v8.test.va.barrier")
+            {
+                var check = new CheckBox { Tag = node.Id, IsThreeState = node.Id == "v8.test.va" && node.SourceIds.Count > 1, Width = 20, Height = 24, VerticalContentAlignment = VerticalAlignment.Top };
+                AutomationProperties.SetName(check, "Выполнить: " + node.Name);
+                check.Click += (_, args) => {
+                    args.Handled = true;
+                    if (updatingChecks || !SelectionEditable || Selection is not { } selection) return;
+                    if (node.Id == "v8.test.va" && node.SourceIds.Count > 1) selection.SetVaChecked(node.Id, selection.GetVaSelection(node.Id) != true);
+                    else selection.SetChecked(node.Id, check.IsChecked == true);
+                };
+                checks[node.Id] = check; Canvas.SetLeft(check, node.Layer * dx + 26); Canvas.SetTop(check, node.Row * dy + 28); canvas.Children.Add(check);
+            }
             if (node.SourceIds.Count > 1 || ExpandedVa && node.Id == "v8.test.va.barrier")
             {
                 var expand = new Button { Content = ExpandedVa ? "Свернуть группы" : "Показать группы", FontSize = 11, Padding = new(2), Height = 24, Width = width, Tag = "toggle-va" };
@@ -129,14 +157,22 @@ public sealed class PipelineGraphView : UserControl
         foreach (var node in model.Nodes)
         {
             if (!buttons.TryGetValue(node.Id, out var button)) continue;
-            var observed = stages.Where(s => node.SourceIds.Contains(s.Id)).ToArray();
-            var state = PipelineGraphLayout.AggregateState(node, observed);
+            var selectedIds = SelectedStageIds ?? Selection?.SelectedIds;
+            var observed = stages.Where(s => node.SourceIds.Contains(s.Id) && (selectedIds is null || selectedIds.Contains(s.Id) || s.Id == "v8.test.va.barrier" && selectedIds.Any(id => id.StartsWith("v8.test.va.", StringComparison.Ordinal)))).ToArray();
+            var state = PipelineGraphLayout.AggregateState(node, observed, selectedIds);
             var status = new StageNode(node.Id, null, node.Name, state, observed.Select(s => s.Attempt).DefaultIfEmpty(0).Max(), StageGraph.ElapsedMilliseconds(observed, DateTimeOffset.UtcNow));
             var panel = new StackPanel();
-            panel.Children.Add(new TextBlock { Text = status.Symbol + "  " + node.Name, FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap });
+            panel.Children.Add(new TextBlock { Text = (Selection is null ? status.Symbol + "  " : "") + node.Name, Margin = new(Selection is not null && node.Id != "v8.test.va.barrier" ? 22 : 0, 0, 0, 0), FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap });
             var details = new TextBlock { Text = string.Join(" · ", new[] { status.StatusText, status.TimingText, status.AttemptText }.Where(value => value.Length > 0)), FontSize = 11, Margin = new(0, 5, 0, node.SourceIds.Count > 1 ? 12 : 0), TextWrapping = TextWrapping.Wrap };
             details.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush"); panel.Children.Add(details);
             button.Content = panel;
+            button.Opacity = state == "not-selected" ? 0.45 : 1;
+            if (checks.TryGetValue(node.Id, out var check))
+            {
+                updatingChecks = true;
+                check.IsChecked = node.Id == "v8.test.va" && node.SourceIds.Count > 1 ? Selection?.GetVaSelection(node.Id) : Selection?.IsChecked(node.Id);
+                check.IsEnabled = SelectionEditable; updatingChecks = false;
+            }
             button.ToolTip = string.Join("\n", observed.Select(s => s.DetailsText + " · " + s.StatusText + " · " + s.AttemptText));
             button.SetResourceReference(BorderBrushProperty, node.SourceIds.Contains(SelectedStageId ?? "") ? "AccentBrush" : state is "infra-failed" or "test-failed" ? "ErrorBrush" : "BorderBrush");
             AutomationProperties.SetName(button, node.Name + ": " + status.StatusText + ", " + status.TimingText);

@@ -7,6 +7,17 @@ namespace V8Ci.Gui.Tests;
 
 public sealed class PolicyTests
 {
+    [Fact]
+    public async Task OrdinaryPolicyDoesNotRequireResourceRegistry()
+    {
+        await WithProject((project, documents, root) =>
+        {
+            var draft = new PolicyBuilder(Path.Combine(root, "policies")).Build(project, documents, false);
+            Assert.DoesNotContain("resource_registry_root", draft.Text);
+            Assert.DoesNotContain(draft.Permissions, value => value.StartsWith("Реестр рабочих баз:"));
+            return Task.CompletedTask;
+        });
+    }
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

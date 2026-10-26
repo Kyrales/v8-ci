@@ -1,4 +1,5 @@
 mod access;
+mod ownership;
 pub use access::{RunStoreAccess, SharedRunStore};
 
 use crate::ci_context::CiContext;
@@ -156,7 +157,8 @@ impl CleanReport {
 }
 
 impl RunStore {
-    /// Opens only an abandoned local Docker prepare workspace, retaining its lease.
+    /// Opens a retained ordinary run or abandoned local Docker prepare workspace,
+    /// retaining its lease. Managed identities use the separate trusted path.
     pub fn open_local_workspace(build_root: &Path, id: &str) -> Result<Self, RunStoreError> {
         if !Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id) {
             return Err(RunStoreError::InvalidManagedIdentity);
@@ -171,10 +173,11 @@ impl RunStore {
         let record: RunRecord = read_json(&dir, Path::new(RUN_FILE))?;
         if dir.symlink_metadata(IDENTITY_FILE).is_ok()
             || dir.symlink_metadata(CONFIG_SNAPSHOT_FILE).is_ok()
-            || !record
+            || !(record
                 .prepare_workspace
                 .as_ref()
                 .is_some_and(|workspace| workspace.is_pending() && workspace.run_id == id)
+                || matches!(record.lifecycle, RunLifecycle::Terminal { .. }))
         {
             return Err(RunStoreError::InvalidManagedIdentity);
         }
@@ -198,6 +201,18 @@ impl RunStore {
 
     pub(crate) fn selected_profile(&self) -> Option<String> {
         self.record.profile.clone()
+    }
+
+    pub(crate) fn cleaned_exit(&self) -> Option<AppExitCode> {
+        match self.record.lifecycle {
+            RunLifecycle::Terminal {
+                exit,
+                retained: false,
+            } if self.record.database_payloads.is_empty() && !self.has_server_ownership() => {
+                Some(exit)
+            }
+            _ => None,
+        }
     }
 
     pub fn create(build_root: &Path, redactions: RedactionSet) -> Result<Self, RunStoreError> {
@@ -359,7 +374,7 @@ impl RunStore {
             .map_err(|_| RunStoreError::InvalidReservation)?;
         reservations
             .claim(
-                ReservationIdentity { run: identity },
+                ReservationIdentity::Managed { run: identity },
                 profile.to_owned(),
                 resource.clone(),
             )
@@ -373,6 +388,7 @@ impl RunStore {
     }
 
     pub fn verify_reservation(&self) -> Result<(), RunStoreError> {
+        self.verify_server_resources()?;
         let (Some(managed), Some(reservation)) =
             (self.managed.as_ref(), self.record.reservation.as_ref())
         else {
@@ -389,7 +405,7 @@ impl RunStore {
             .and_then(|store| {
                 store.continue_owner(
                     &reservation.resource,
-                    &ReservationIdentity { run: identity },
+                    &ReservationIdentity::Managed { run: identity },
                     &reservation.profile,
                 )
             })
@@ -398,6 +414,15 @@ impl RunStore {
     }
 
     pub fn begin_reservation_mutation(&self, operation: &str) -> Result<(), RunStoreError> {
+        self.begin_server_resources_mutation(operation)?;
+        if self
+            .record
+            .server_resources
+            .as_ref()
+            .is_some_and(|owned| owned.version == 1)
+        {
+            return Ok(());
+        }
         let (Some(managed), Some(reservation)) =
             (self.managed.as_ref(), self.record.reservation.as_ref())
         else {
@@ -411,7 +436,7 @@ impl RunStore {
             .and_then(|store| {
                 store.begin_mutation(
                     &reservation.resource,
-                    &ReservationIdentity { run: identity },
+                    &ReservationIdentity::Managed { run: identity },
                     operation,
                 )
             })
@@ -420,6 +445,15 @@ impl RunStore {
     }
 
     pub fn complete_reservation_mutation(&self) -> Result<(), RunStoreError> {
+        self.complete_server_resources_mutation()?;
+        if self
+            .record
+            .server_resources
+            .as_ref()
+            .is_some_and(|owned| owned.version == 1)
+        {
+            return Ok(());
+        }
         let (Some(managed), Some(reservation)) =
             (self.managed.as_ref(), self.record.reservation.as_ref())
         else {
@@ -433,7 +467,7 @@ impl RunStore {
             .and_then(|store| {
                 store.complete_mutation(
                     &reservation.resource,
-                    &ReservationIdentity { run: identity },
+                    &ReservationIdentity::Managed { run: identity },
                 )
             })
             .map_err(|_| RunStoreError::InvalidReservation)?;
@@ -441,6 +475,7 @@ impl RunStore {
     }
 
     pub fn release_reservation(&mut self) -> Result<(), RunStoreError> {
+        self.release_server_resources()?;
         let (Some(managed), Some(reservation)) =
             (self.managed.as_ref(), self.record.reservation.as_mut())
         else {
@@ -457,7 +492,7 @@ impl RunStore {
             .and_then(|store| {
                 store.release(
                     &reservation.resource,
-                    &ReservationIdentity { run: identity },
+                    &ReservationIdentity::Managed { run: identity },
                 )
             })
             .map_err(|_| RunStoreError::InvalidReservation)?;
@@ -1700,6 +1735,7 @@ impl RunStore {
         if self.record.plan_written {
             return Err(RunStoreError::PlanAlreadyWritten);
         }
+        self.set_execution_intent(plan)?;
         self.record.plan_written = true;
         self.record.states = plan
             .nodes()
@@ -1708,6 +1744,26 @@ impl RunStore {
             .collect();
         self.persist()?;
         atomic_json(&self.dir, &self.root, Path::new(PLAN_FILE), plan)
+    }
+
+    pub fn set_execution_intent(&mut self, plan: &Plan) -> Result<(), RunStoreError> {
+        self.ensure_running("record execution selection")?;
+        self.record.selection = plan.selection().cloned();
+        self.record.cleanup_intent = if plan.selection().is_some()
+            && !plan.nodes().iter().any(|node| {
+                matches!(
+                    node.payload(),
+                    crate::domain::StepPayload::BuiltIn {
+                        kind: crate::config::StepKind::Cleanup,
+                        ..
+                    }
+                )
+            }) {
+            CleanupIntent::NotSelected
+        } else {
+            CleanupIntent::Selected
+        };
+        self.persist()
     }
 
     pub fn begin_stage_log(
@@ -2967,7 +3023,15 @@ impl RunStore {
         if self.preserve_pending_workspace()? {
             return Ok(AppExitCode::Infra);
         }
-        let requested = self.workspace_exit(requested);
+        let unsafe_ownership = self.has_server_ownership()
+            && (!self.consumer_resources_quiescent() || self.verify_server_resources().is_err());
+        let retain =
+            retain || self.record.cleanup_intent == CleanupIntent::NotSelected || unsafe_ownership;
+        let requested = if unsafe_ownership {
+            AppExitCode::Infra
+        } else {
+            self.workspace_exit(requested)
+        };
         self.record.lifecycle = RunLifecycle::Terminalizing { requested, retain };
         self.persist()?;
         let cleanup = if retain {
@@ -2980,6 +3044,9 @@ impl RunStore {
         } else {
             AppExitCode::Infra
         };
+        if !retain && cleanup.remaining.is_empty() {
+            self.release_reservation()?;
+        }
         self.record.cleanup = Some(cleanup);
         self.record.terminal_exit = Some(exit);
         self.record.duration_ms = std::time::SystemTime::now()
@@ -3442,11 +3509,27 @@ impl RunStore {
                 report.failed += 1;
                 continue;
             }
-            if let RunLifecycle::Terminalizing {
-                requested,
-                retain: true,
-            } = store.record.lifecycle
-            {
+            let retained_exit = match store.record.lifecycle {
+                RunLifecycle::Terminalizing { requested, retain }
+                    if retain || store.record.cleanup_intent == CleanupIntent::NotSelected =>
+                {
+                    Some(requested)
+                }
+                RunLifecycle::Running | RunLifecycle::CleanupPending
+                    if store.record.cleanup_intent == CleanupIntent::NotSelected =>
+                {
+                    Some(AppExitCode::Infra)
+                }
+                RunLifecycle::Running
+                | RunLifecycle::Terminalizing { .. }
+                | RunLifecycle::CleanupPending
+                    if store.has_server_ownership() =>
+                {
+                    Some(AppExitCode::Infra)
+                }
+                _ => None,
+            };
+            if let Some(requested) = retained_exit {
                 let requested = store.workspace_exit(requested);
                 store.record.cleanup =
                     Some(CleanupOutcome::retained(&store.record.database_payloads));
@@ -4100,8 +4183,24 @@ enum RunLifecycle {
     },
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum CleanupIntent {
+    #[default]
+    Selected,
+    NotSelected,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct RunRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cleanup_server_target: Option<ownership::CleanupServerTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cleanup_access: Option<crate::config::CanonicalConfigSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    selection: Option<crate::domain::SelectionMetadata>,
+    #[serde(default)]
+    cleanup_intent: CleanupIntent,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prepare_workspace: Option<crate::executor::docker_prepare::PrepareWorkspaceRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4164,6 +4263,8 @@ struct RunRecord {
     publication_failure: Option<PublicationFailure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reservation: Option<PersistedReservation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    server_resources: Option<ownership::OwnedServerResources>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     server_barrier: Option<ServerBarrierIntent>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -4888,7 +4989,7 @@ fn release_abandoned_reservation(
         .and_then(|store| {
             store.release(
                 &reservation.resource,
-                &ReservationIdentity { run: identity },
+                &ReservationIdentity::Managed { run: identity },
             )
         })
         .map_err(|_| RunStoreError::InvalidReservation)?;

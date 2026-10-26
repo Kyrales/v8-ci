@@ -2158,6 +2158,60 @@ async fn runtime_probes_each_va_database_in_csv_order() {
     );
 }
 
+#[tokio::test]
+async fn scoped_runtime_probes_only_original_selected_va_assignment() {
+    let mut raw = load_config(&fixture("server.yaml"), &env_for_fixtures()).unwrap();
+    let v8_ci::config::RawConfig::V1(data) = &mut raw else {
+        panic!("v1 fixture")
+    };
+    data.pipelines = serde_yaml::from_str(
+        "ci: [v8.prepare, v8.test.yaxunit, v8.test.va, v8.test.va, v8.cleanup]",
+    )
+    .unwrap();
+    if let Some(RawInfobaseConfig::Server { databases, .. }) =
+        &mut data.profiles.get_mut("server").unwrap().infobase
+    {
+        databases.va = "va_first,va_second".into();
+    }
+    let request = Selection {
+        profile: None,
+        pipeline: Some("ci".into()),
+    };
+    let structure = v8_ci::config::validate_structure(&raw, &request).unwrap();
+    let catalog = v8_ci::planner::Planner::catalog(&structure).unwrap();
+    let selected = v8_ci::domain::StageSelection {
+        ids: ["v8.prepare", "v8.test.va.2"]
+            .into_iter()
+            .map(v8_ci::domain::StepId::new)
+            .collect(),
+    };
+    let config =
+        v8_ci::config::resolve_config_for_selection(raw, request, &catalog, &selected, &policy())
+            .unwrap();
+    let plan = v8_ci::planner::Planner::build_selected(&config, &structure, &selected).unwrap();
+    assert_eq!(
+        plan.node(&v8_ci::domain::StepId::new("v8.test.va.2"))
+            .unwrap()
+            .va_group()
+            .unwrap()
+            .database
+            .as_deref(),
+        Some("va_second")
+    );
+    let probe = FakeProbe::default();
+    validate_runtime(&config, &probe, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        probe.calls(),
+        [
+            ProbeCall::Version,
+            ProbeCall::ServerRef("example-project_ci_prepare".into()),
+            ProbeCall::ServerRef("va_second".into())
+        ]
+    );
+}
+
 #[test]
 fn combined_release_providers_are_rejected_before_reading_credentials() {
     let temp = tempfile::tempdir().unwrap();

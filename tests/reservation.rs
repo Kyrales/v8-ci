@@ -7,7 +7,7 @@ use v8_ci::continuation::{
 };
 
 fn identity(run_id: &str) -> ReservationIdentity {
-    ReservationIdentity {
+    ReservationIdentity::Managed {
         run: RunIdentity {
             project: ProjectIdentity::new(
                 "https://gitflic.ru",
@@ -30,6 +30,69 @@ fn identity(run_id: &str) -> ReservationIdentity {
             },
         },
     }
+}
+
+#[test]
+fn legacy_uppercase_record_remains_addressable_after_partial_release() {
+    use sha2::{Digest, Sha256};
+    let temp = tempfile::tempdir().unwrap();
+    let resource = ReservationResource::Server {
+        cluster_id: "cluster".into(),
+        reference: "CI_PREPARE".into(),
+    };
+    let owner = identity("legacy");
+    let legacy_key = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&resource).unwrap())
+    );
+    let record = v8_ci::continuation::DurableReservation {
+        version: 1,
+        generation: 1,
+        identity: owner.clone(),
+        profile: "Сервер local".into(),
+        resource: resource.clone(),
+        lifecycle: ReservationLifecycle::Active,
+    };
+    fs::write(
+        temp.path().join(format!("{legacy_key}.json")),
+        serde_json::to_vec(&record).unwrap(),
+    )
+    .unwrap();
+    let store = ReservationStore::open(temp.path()).unwrap();
+    store.finish_release(&resource, &owner).unwrap();
+    store.finish_release(&resource, &owner).unwrap();
+    let alias = ReservationResource::Server {
+        cluster_id: "cluster".into(),
+        reference: "ci_prepare".into(),
+    };
+    let next = identity("next");
+    store
+        .claim(next.clone(), "Сервер local".into(), alias.clone())
+        .unwrap();
+    store.finish_release(&resource, &owner).unwrap();
+    store.continue_owner(&alias, &next, "Сервер local").unwrap();
+}
+
+#[test]
+fn server_reference_case_cannot_bypass_existing_owner() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = ReservationStore::open(temp.path()).unwrap();
+    let resource = ReservationResource::Server {
+        cluster_id: "cluster".into(),
+        reference: "ci_prepare".into(),
+    };
+    store
+        .claim(identity("first"), "server".into(), resource)
+        .unwrap();
+    let alias = ReservationResource::Server {
+        cluster_id: "cluster".into(),
+        reference: "CI_PREPARE".into(),
+    };
+    assert!(
+        store
+            .claim(identity("second"), "server".into(), alias)
+            .is_err()
+    );
 }
 
 #[test]
@@ -62,6 +125,49 @@ fn prepare_exit_keeps_reservation_until_exact_owner_cleanup() {
 }
 
 #[test]
+fn ordinary_and_managed_owners_conflict_in_the_same_registry() {
+    use v8_ci::continuation::OrdinaryRunIdentity;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let resource = ReservationResource::Server {
+        cluster_id: "cluster-a".into(),
+        reference: "va_shared".into(),
+    };
+    let ordinary = ReservationIdentity::Ordinary {
+        local_run: OrdinaryRunIdentity {
+            run_id: uuid::Uuid::new_v4().to_string(),
+            run_root: root.clone(),
+            registry_root: root.clone(),
+        },
+    };
+    let registry = ReservationStore::open(&root).unwrap();
+    registry
+        .claim(ordinary.clone(), "server".into(), resource.clone())
+        .unwrap();
+    assert!(
+        registry
+            .claim(
+                identity("managed-run"),
+                "other-profile".into(),
+                resource.clone()
+            )
+            .is_err()
+    );
+    registry.release(&resource, &ordinary).unwrap();
+    let managed = identity("managed-run");
+    registry
+        .claim(managed.clone(), "server".into(), resource.clone())
+        .unwrap();
+    assert!(registry.claim(ordinary, "server".into(), resource).is_err());
+    let old = serde_json::to_value(&managed).unwrap();
+    assert!(old.get("run").is_some());
+    assert_eq!(
+        serde_json::from_value::<ReservationIdentity>(old).unwrap(),
+        managed
+    );
+}
+
+#[test]
 fn reservation_binds_full_identity_profile_and_fails_closed_during_mutation() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("reservations");
@@ -77,7 +183,9 @@ fn reservation_binds_full_identity_profile_and_fails_closed_during_mutation() {
         .unwrap();
 
     let mut foreign = owner.clone();
-    foreign.run.commit_sha = "f".repeat(40);
+    if let ReservationIdentity::Managed { run } = &mut foreign {
+        run.commit_sha = "f".repeat(40);
+    }
     assert!(store.continue_owner(&resource, &foreign, "server").is_err());
     assert!(store.continue_owner(&resource, &owner, "file").is_err());
 

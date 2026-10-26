@@ -10,6 +10,24 @@ pub struct LocalExecutor<'a> {
 }
 
 impl<'a> LocalExecutor<'a> {
+    pub(super) fn without_runner(
+        config: LocalExecutorConfig,
+        policy: HostPolicy,
+        layout: ExecutorLayout,
+        port: &'a dyn ProcessPort,
+    ) -> Self {
+        Self {
+            config,
+            policy,
+            layout,
+            port,
+            identity: RunnerIdentity {
+                executable: None,
+                image_id: None,
+                version: Version::new(0, 0, 0),
+            },
+        }
+    }
     pub async fn prepare(
         config: LocalExecutorConfig,
         policy: HostPolicy,

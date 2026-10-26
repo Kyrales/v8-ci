@@ -1041,6 +1041,7 @@ impl Debug for RedactionSet {
 
 #[derive(Clone, Debug)]
 pub struct ResolvedConfig {
+    pub execution_scope: Option<ExecutionScope>,
     pub syntax: SyntaxConfig,
     pub scheduling: SchedulingConfig,
     pub version: u8,
@@ -1060,6 +1061,15 @@ pub struct ResolvedConfig {
     pub cleanup: CleanupConfig,
     pub redactions: RedactionSet,
     pub policy: HostPolicy,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExecutionScope {
+    pub selection: crate::domain::StageSelection,
+    pub catalog: crate::domain::SelectionCatalog,
+    pub positions: BTreeSet<usize>,
+    pub kinds: BTreeSet<StepKind>,
+    pub pipeline: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1094,6 +1104,20 @@ pub struct CleanupConfig {
 }
 
 impl ResolvedConfig {
+    pub fn requires_runner(&self) -> bool {
+        self.execution_scope.as_ref().is_none_or(|scope| {
+            scope.kinds.iter().any(|kind| {
+                matches!(
+                    kind,
+                    StepKind::Prepare
+                        | StepKind::Syntax
+                        | StepKind::Yaxunit
+                        | StepKind::Va
+                        | StepKind::MakeCf
+                )
+            })
+        })
+    }
     pub fn pipeline(&self, name: &str) -> Option<&PipelineConfig> {
         self.pipelines.get(name)
     }
@@ -1221,9 +1245,9 @@ pub struct MigrationConfig {
 }
 
 #[derive(Clone, Debug)]
-pub struct PipelineConfig {
+pub struct PipelineConfig<E = ExecSpec> {
     pub execution_mode: PipelineExecutionMode,
-    pub steps: Vec<StepSpec>,
+    pub steps: Vec<StepSpec<E>>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -1304,7 +1328,7 @@ impl SchedulingConfig {
 }
 
 #[derive(Clone, Debug)]
-pub enum StepSpec {
+pub enum StepSpec<E = ExecSpec> {
     BuiltIn {
         needs: Option<Vec<crate::domain::StepId>>,
         step: StepKind,
@@ -1312,7 +1336,7 @@ pub enum StepSpec {
         timeout: Option<Duration>,
         retry: u8,
     },
-    Exec(ExecSpec),
+    Exec(E),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

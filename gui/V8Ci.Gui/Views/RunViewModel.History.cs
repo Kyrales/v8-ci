@@ -137,10 +137,20 @@ public sealed partial class RunViewModel
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
         { Error = "Не удалось проверить настройки проекта этой сборки."; return false; }
-        IsContinuation = false; IsStaged = false;
+        IsContinuation = false; IsStaged = false; IsPartialPipeline = false;
         SelectedProfile = entry.Profile is null ? null : Profiles.FirstOrDefault(choice => choice.Name == entry.Profile);
         SelectedPipeline = entry.Pipeline is { } name && Pipelines.Contains(name) ? name : null;
         Invalidate(); Error = null;
         return true;
+    }
+
+    public async Task<bool> PrepareRepeatAsync(HistoryEntry entry, CancellationToken ct)
+    {
+        if (!PrepareRepeat(entry)) return false;
+        var original = await new RunReader().ReadAsync(entry.RunRoot, ct);
+        if (original.IsStale) { Error = "Не удалось прочитать сохранённый выбор этапов."; return false; }
+        repeatSelection = original.Selection; InvalidateCatalog();
+        await ShowPlanAsync(ct, repeatSelection is not null);
+        return StageSelection is not null;
     }
 }

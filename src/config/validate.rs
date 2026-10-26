@@ -12,7 +12,7 @@ pub fn resolve_config(
     request: Selection,
     policy: &HostPolicy,
 ) -> Result<ResolvedConfig, ConfigError> {
-    resolve_config_with_segment_scope(raw, request, None, policy)
+    resolve_config_with_scope(raw, request, None, None, policy)
 }
 
 /// Resolves provider credentials and prepare-only inputs consumed by the segment.
@@ -24,17 +24,82 @@ pub fn resolve_config_for_segment(
     segment_steps: &[StepKind],
     policy: &HostPolicy,
 ) -> Result<ResolvedConfig, ConfigError> {
-    resolve_config_with_segment_scope(raw, request, Some(segment_steps), policy)
+    resolve_config_with_scope(raw, request, Some(segment_steps), None, policy)
 }
 
-fn resolve_config_with_segment_scope(
+pub fn resolve_config_for_selection(
+    raw: RawConfig,
+    request: Selection,
+    catalog: &crate::domain::SelectionCatalog,
+    selected: &crate::domain::StageSelection,
+    policy: &HostPolicy,
+) -> Result<ResolvedConfig, ConfigError> {
+    let structure = validate_structure(&raw, &request)?;
+    let actual = crate::planner::Planner::catalog(&structure).map_err(|error| {
+        ConfigError::InvalidGraphInput {
+            step: structure.pipeline.clone(),
+            required: error.to_string(),
+        }
+    })?;
+    if catalog.fingerprint != actual.fingerprint {
+        return Err(ConfigError::InvalidGraphInput {
+            step: structure.pipeline,
+            required: "Каталог этапов устарел. Повторите проверку".into(),
+        });
+    }
+    catalog
+        .validate(selected)
+        .map_err(|error| ConfigError::InvalidGraphInput {
+            step: structure.pipeline.clone(),
+            required: error.to_string(),
+        })?;
+    let mut positions = BTreeSet::new();
+    let mut kinds = BTreeSet::new();
+    for (position, node) in catalog
+        .nodes
+        .iter()
+        .filter(|node| node.selectable)
+        .enumerate()
+    {
+        if selected.ids.contains(&node.id) {
+            positions.insert(position);
+            if let crate::domain::StageDescriptor::BuiltIn { kind } = node.step {
+                kinds.insert(kind);
+            }
+        }
+    }
+    let scope = ExecutionScope {
+        selection: selected.clone(),
+        catalog: catalog.clone(),
+        positions,
+        kinds: kinds.clone(),
+        pipeline: structure.pipeline,
+    };
+    resolve_config_with_scope(
+        raw,
+        request,
+        Some(&kinds.into_iter().collect::<Vec<_>>()),
+        Some(scope),
+        policy,
+    )
+}
+
+fn resolve_config_with_scope(
     raw: RawConfig,
     request: Selection,
     segment_steps: Option<&[StepKind]>,
+    scope: Option<ExecutionScope>,
     policy: &HostPolicy,
 ) -> Result<ResolvedConfig, ConfigError> {
     let mut raw = raw.into_normalized();
-    validate_syntax_settings(&mut raw.syntax, &raw.source_dir)?;
+    if scope
+        .as_ref()
+        .is_none_or(|scope| scope.kinds.contains(&StepKind::Syntax))
+    {
+        validate_syntax_settings(&mut raw.syntax, &raw.source_dir)?;
+    } else {
+        validate_syntax_modes(&raw.syntax)?;
+    }
     if raw.scheduling.max_parallel == 0 {
         return Err(ConfigError::InvalidScheduling);
     }
@@ -65,26 +130,54 @@ fn resolve_config_with_segment_scope(
         .or(raw.executor.as_ref());
     let raw_infobase = profile
         .and_then(|value| value.infobase.as_ref())
-        .or(raw.infobase.as_ref())
-        .ok_or(ConfigError::MissingInfobase)?;
+        .or(raw.infobase.as_ref());
+
+    let uses_infobase = scope.as_ref().is_none_or(|scope| {
+        scope.kinds.iter().any(|kind| {
+            matches!(
+                kind,
+                StepKind::Prepare
+                    | StepKind::Syntax
+                    | StepKind::Yaxunit
+                    | StepKind::Va
+                    | StepKind::MakeCf
+            )
+        })
+    });
+    let uses_executor = uses_infobase
+        || scope.as_ref().is_some_and(|scope| {
+            scope
+                .selection
+                .ids
+                .iter()
+                .any(|id| id.as_str().starts_with("exec."))
+        });
 
     let mut redactions = RedactionSet::default();
     let executor = resolve_executor(
-        raw_executor,
+        raw_executor.filter(|_| uses_executor),
         &raw.source_dir,
         raw.env.as_ref(),
         policy,
         &mut redactions,
     )?;
-    let infobase = resolve_infobase(
-        raw_infobase,
-        &executor,
-        prepare_in_scope,
-        &raw.source_dir,
-        raw.env.as_ref(),
-        policy,
-        &mut redactions,
-    )?;
+    let infobase = if uses_infobase {
+        resolve_infobase(
+            raw_infobase.ok_or(ConfigError::MissingInfobase)?,
+            &executor,
+            prepare_in_scope,
+            &raw.source_dir,
+            raw.env.as_ref(),
+            policy,
+            &mut redactions,
+        )?
+    } else {
+        InfobaseConfig::File(FileInfobaseConfig {
+            seed: InfobaseSource::Empty,
+            user: None,
+            password: None,
+        })
+    };
     let prepare = resolve_prepare(
         &raw.prepare,
         prepare_in_scope,
@@ -104,7 +197,17 @@ fn resolve_config_with_segment_scope(
     let pipelines: BTreeMap<String, PipelineConfig> = raw
         .pipelines
         .iter()
+        .filter(|(name, _)| scope.as_ref().is_none_or(|scope| *name == &scope.pipeline))
         .map(|(name, steps)| {
+            if let Some(scope) = &scope {
+                let mut selected_steps = Vec::new();
+                for (position, step) in steps.iter().enumerate() {
+                    if scope.positions.contains(&position) {
+                        selected_steps.extend(resolve_pipeline(std::slice::from_ref(step), &raw.source_dir, raw.env.as_ref(), policy, &mut redactions)?.steps);
+                    }
+                }
+                return Ok((name.clone(), PipelineConfig { execution_mode: if steps.iter().any(|step| matches!(step, RawStepSpec::Extended(step) if step.needs.is_present())) { PipelineExecutionMode::Graph } else { PipelineExecutionMode::Legacy }, steps: selected_steps }));
+            }
             resolve_pipeline(
                 steps,
                 &raw.source_dir,
@@ -163,7 +266,7 @@ fn resolve_config_with_segment_scope(
                 })
                 .count();
             let databases = server.databases.va_names().len();
-            if groups > 0 && groups != databases {
+            if scope.is_none() && groups > 0 && groups != databases {
                 return Err(ConfigError::VaDatabaseCount {
                     pipeline: name.clone(),
                     groups,
@@ -244,6 +347,7 @@ fn resolve_config_with_segment_scope(
         },
     };
     Ok(ResolvedConfig {
+        execution_scope: scope,
         syntax: raw.syntax,
         scheduling: raw.scheduling,
         version: raw.version,
@@ -579,6 +683,11 @@ pub(crate) fn validate_syntax_settings(
     config: &mut SyntaxConfig,
     source_dir: &Path,
 ) -> Result<(), ConfigError> {
+    validate_syntax_modes(config)?;
+    freeze_syntax_exceptions(config, source_dir)
+}
+
+pub(super) fn validate_syntax_modes(config: &SyntaxConfig) -> Result<(), ConfigError> {
     const MODES: &[&str] = &[
         "config-log-integrity",
         "incorrect-references",
@@ -630,6 +739,14 @@ pub(crate) fn validate_syntax_settings(
             "check-use-* modes require extended-modules-check".into(),
         ));
     }
+    Ok(())
+}
+
+fn freeze_syntax_exceptions(
+    config: &mut SyntaxConfig,
+    source_dir: &Path,
+) -> Result<(), ConfigError> {
+    let invalid = |reason: String| ConfigError::InvalidSyntaxConfig { reason };
     if let Some(path) = &config.exception_file {
         if config.frozen_exceptions.is_some() {
             return Ok(());
@@ -669,6 +786,15 @@ fn resolve_pipeline(
     policy: &HostPolicy,
     redactions: &mut RedactionSet,
 ) -> Result<PipelineConfig, ConfigError> {
+    parse_pipeline(raw, |spec| {
+        resolve_exec(spec, source_dir, env, policy, redactions)
+    })
+}
+
+pub(super) fn parse_pipeline<E>(
+    raw: &[RawStepSpec],
+    mut exec: impl FnMut(&RawExecSpec) -> Result<E, ConfigError>,
+) -> Result<PipelineConfig<E>, ConfigError> {
     let steps = raw
         .iter()
         .map(|spec| match spec {
@@ -705,19 +831,13 @@ fn resolve_pipeline(
                     .ok_or_else(|| ConfigError::UnknownStep {
                         step: "exec without command".to_owned(),
                     })?;
-                resolve_exec(
-                    &RawExecSpec {
-                        command: command.clone(),
-                        args: spec.args.value().cloned().unwrap_or_default(),
-                        cwd: spec.cwd.value().cloned(),
-                        env: spec.env.value().cloned().unwrap_or_default(),
-                        timeout: spec.timeout.clone(),
-                    },
-                    source_dir,
-                    env,
-                    policy,
-                    redactions,
-                )
+                exec(&RawExecSpec {
+                    command: command.clone(),
+                    args: spec.args.value().cloned().unwrap_or_default(),
+                    cwd: spec.cwd.value().cloned(),
+                    env: spec.env.value().cloned().unwrap_or_default(),
+                    timeout: spec.timeout.clone(),
+                })
                 .map(StepSpec::Exec)
             }
             RawStepSpec::Extended(spec) => {
@@ -836,7 +956,7 @@ fn resolve_va_selection(spec: &RawExtendedStep) -> Result<Option<VaStepSelection
     Ok((!tag.is_empty() || !untag.is_empty()).then_some(VaStepSelection { tag, untag }))
 }
 
-fn validate_va_block(pipeline: &PipelineConfig) -> Result<(), ConfigError> {
+fn validate_va_block<E>(pipeline: &PipelineConfig<E>) -> Result<(), ConfigError> {
     let positions = pipeline
         .steps
         .iter()
@@ -1352,7 +1472,7 @@ pub fn validate_static(config: &ResolvedConfig) -> Result<(), ConfigError> {
     }
     for pipeline in config.pipelines.values() {
         validate_va_block(pipeline)?;
-        if config.version == 2 {
+        if config.version == 2 && config.execution_scope.is_none() {
             validate_v2_pipeline(pipeline)?;
         }
         let kinds: BTreeSet<StepKind> = pipeline
@@ -1474,6 +1594,9 @@ pub async fn validate_runtime(
     cancellation: CancellationToken,
 ) -> Result<(), ConfigError> {
     check_cancelled(&cancellation)?;
+    if !config.requires_runner() {
+        return Ok(());
+    }
     let runner_version_envelope = await_probe(
         probe.runner_version(&config.executor, cancellation.clone()),
         &cancellation,
@@ -1496,13 +1619,45 @@ pub async fn validate_runtime(
 
     if let InfobaseConfig::Server(server) = &config.infobase {
         server.databases.validate_names()?;
-        for reference in [
-            server.databases.prepare.trim(),
-            server.databases.yaxunit.trim(),
-        ]
-        .into_iter()
-        .chain(server.databases.va_names())
-        {
+        let references = if let Some(scope) = &config.execution_scope {
+            let mut references = Vec::new();
+            for node in scope
+                .catalog
+                .nodes
+                .iter()
+                .filter(|node| scope.selection.ids.contains(&node.id))
+            {
+                let crate::domain::StageDescriptor::BuiltIn { kind } = node.step else {
+                    continue;
+                };
+                let reference = match kind {
+                    StepKind::Prepare => Some(server.databases.prepare.as_str()),
+                    StepKind::Syntax => server.databases.syntax.as_deref(),
+                    StepKind::Yaxunit => Some(server.databases.yaxunit.as_str()),
+                    StepKind::Va => node
+                        .va_group
+                        .as_ref()
+                        .and_then(|group| group.database.as_deref())
+                        .or(Some(server.databases.va.as_str())),
+                    _ => None,
+                };
+                if let Some(reference) = reference
+                    && !references.contains(&reference.trim())
+                {
+                    references.push(reference.trim());
+                }
+            }
+            references
+        } else {
+            [
+                server.databases.prepare.trim(),
+                server.databases.yaxunit.trim(),
+            ]
+            .into_iter()
+            .chain(server.databases.va_names())
+            .collect()
+        };
+        for reference in references {
             let exists = await_probe(
                 probe.server_ref_exists(server, reference, cancellation.clone()),
                 &cancellation,

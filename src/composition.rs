@@ -46,6 +46,113 @@ use crate::steps::publish::{PublishExecution, PublishInput, PublishStep};
 use crate::steps::test::{TestRequest, TestStep, TestStepExecutor};
 
 mod graph;
+pub(crate) async fn verify_retained_server_consumers(
+    config: &ResolvedConfig,
+    executor: &ExecutorContext<'_>,
+    resources: &[ReservationResource],
+    cancellation: CancellationToken,
+) -> Result<(), CompositionError> {
+    let InfobaseConfig::Server(server) = &config.infobase else {
+        return Err(CompositionError::Server(
+            "Не подтверждён исходный сервер баз".into(),
+        ));
+    };
+    let cluster = format!(
+        "{:x}",
+        Sha256::digest(server_cluster_identity(&server.server).as_bytes())
+    );
+    let operations = RuntimeServerOperations::new(
+        executor,
+        project_root(config),
+        config.redactions.clone(),
+        RuntimeServerConnection::from(server),
+        server.cluster_auth.clone(),
+        Some(credentials(config)),
+        Arc::new(Mutex::new(None)),
+    );
+    for resource in resources {
+        let ReservationResource::Server {
+            cluster_id,
+            reference,
+        } = resource
+        else {
+            return Err(CompositionError::Server(
+                "Некорректный ресурс сервера".into(),
+            ));
+        };
+        let legacy_cluster = format!(
+            "{:x}",
+            Sha256::digest(format!("{}:1541", server_cluster_identity(&server.server)).as_bytes())
+        );
+        if cluster_id != &cluster && cluster_id != &legacy_cluster {
+            return Err(CompositionError::Server(
+                "Сервер отличается от сохранённого владельца баз".into(),
+            ));
+        }
+        let reference = format!("Srvr={};Ref={reference}", server.server);
+        let active = operations
+            .active_sessions(&reference, cancellation.clone())
+            .await
+            .map_err(|error| CompositionError::Server(error.to_string()))?;
+        if active != 0 {
+            return Err(CompositionError::Server(format!(
+                "В базе {reference} остаются активные сеансы: {active}"
+            )));
+        }
+    }
+    Ok(())
+}
+pub(crate) fn server_resources(
+    config: &ResolvedConfig,
+    plan: &crate::domain::Plan,
+) -> Vec<ReservationResource> {
+    let InfobaseConfig::Server(server) = &config.infobase else {
+        return Vec::new();
+    };
+    let cluster_id = format!(
+        "{:x}",
+        Sha256::digest(server_cluster_identity(&server.server).as_bytes())
+    );
+    let mut resources = Vec::new();
+    for node in plan.nodes() {
+        let reference = match node.payload().built_in_kind() {
+            Some(StepKind::Prepare | StepKind::MakeCf) => Some(server.databases.prepare.as_str()),
+            Some(StepKind::Syntax) => server.databases.syntax.as_deref(),
+            Some(StepKind::Yaxunit) => Some(server.databases.yaxunit.as_str()),
+            Some(StepKind::Va) => node
+                .va_group()
+                .and_then(|group| group.database.as_deref())
+                .or(Some(server.databases.va.as_str())),
+            _ => None,
+        };
+        if let Some(reference) = reference {
+            let resource = ReservationResource::Server {
+                cluster_id: cluster_id.clone(),
+                reference: reference.trim().to_owned(),
+            };
+            if !resources.contains(&resource) {
+                resources.push(resource);
+            }
+            // Also reserve the old explicit-default-port identity so retained
+            // records made before endpoint normalization cannot be bypassed.
+            if server_host_port(&server.server).is_ok_and(|(_, port)| port == 1541) {
+                let alias = ReservationResource::Server {
+                    cluster_id: format!(
+                        "{:x}",
+                        Sha256::digest(
+                            format!("{}:1541", server_cluster_identity(&server.server)).as_bytes()
+                        )
+                    ),
+                    reference: reference.trim().to_owned(),
+                };
+                if !resources.contains(&alias) {
+                    resources.push(alias);
+                }
+            }
+        }
+    }
+    resources
+}
 use async_trait::async_trait;
 use camino::Utf8PathBuf;
 pub(crate) use graph::GraphPipelineExecutor;
@@ -201,13 +308,11 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         cancellation: CancellationToken,
     ) -> StepExecutionOutcome {
         let mut server_mutation = false;
-        if let InfobaseConfig::Server(server) = &self.config.infobase
-            && store.identity().is_some()
-        {
+        if let InfobaseConfig::Server(server) = &self.config.infobase {
             let resource = ReservationResource::Server {
                 cluster_id: format!(
                     "{:x}",
-                    Sha256::digest(server.server.to_ascii_lowercase().as_bytes())
+                    Sha256::digest(server_cluster_identity(&server.server).as_bytes())
                 ),
                 reference: server.databases.prepare.clone(),
             };
@@ -2845,6 +2950,11 @@ fn ras_endpoint(server: &str, ras_port: u16) -> String {
         .map(|(host, _)| host)
         .unwrap_or_else(|_| server.trim().to_owned());
     format!("{host}:{ras_port}")
+}
+
+fn server_cluster_identity(server: &str) -> String {
+    let value = server.trim().to_ascii_lowercase();
+    value.strip_suffix(":1541").unwrap_or(&value).to_owned()
 }
 
 fn server_host_port(server: &str) -> Result<(String, u16), ServerOperationError> {

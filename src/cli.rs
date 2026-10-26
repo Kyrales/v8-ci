@@ -106,6 +106,8 @@ pub enum Command {
         profile: Option<String>,
         #[arg(long)]
         pipeline: Option<String>,
+        #[arg(long, conflicts_with_all = ["staged", "through", "before", "context", "ci_context", "handoff_in", "handoff_out"])]
+        only_stage: Vec<String>,
         #[arg(long, requires = "frontier")]
         staged: bool,
         #[arg(long, requires = "staged")]
@@ -126,6 +128,10 @@ pub enum Command {
         pipeline: String,
         #[arg(long)]
         profile: Option<String>,
+        #[arg(long, conflicts_with = "catalog_only")]
+        only_stage: Vec<String>,
+        #[arg(long)]
+        catalog_only: bool,
     },
     #[command(group(clap::ArgGroup::new("frontier").args(["through", "before"])))]
     Run {
@@ -136,6 +142,8 @@ pub enum Command {
         profile: Option<String>,
         #[arg(long)]
         keep_failed_infobase: bool,
+        #[arg(long, conflicts_with_all = ["through", "before", "context", "ci_context", "handoff_out"])]
+        only_stage: Vec<String>,
         #[arg(long, requires = "handoff_out")]
         through: Option<String>,
         /// Stop before this step, preserving the configured order and dependencies.
