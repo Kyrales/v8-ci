@@ -3,7 +3,7 @@ use super::DockerIdentity;
 use super::{DockerExecutor, ExecutorContext, ExecutorError};
 use crate::config::RedactionSet;
 use crate::process::{ProcessOutput, ProcessSensitivity, ProcessStatus};
-use crate::run_store::RunStore;
+use crate::run_store::{RunStore, RunStoreAccess};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::Read;
@@ -556,6 +556,27 @@ cp --parents -- "$1" /exchange/database/
         primary: Option<&Path>,
         additional_inputs: &[PathBuf],
     ) -> Result<Self, ExecutorError> {
+        Self::create_logged_shared(
+            executor,
+            &mut RunStoreAccess::new(store),
+            attempt,
+            cancellation,
+            log,
+            primary,
+            additional_inputs,
+        )
+        .await
+    }
+
+    pub(crate) async fn create_logged_shared(
+        executor: &DockerExecutor<'_>,
+        store: &mut RunStoreAccess<'_>,
+        attempt: u32,
+        cancellation: CancellationToken,
+        log: Option<crate::process::ProcessLogContext>,
+        primary: Option<&Path>,
+        additional_inputs: &[PathBuf],
+    ) -> Result<Self, ExecutorError> {
         let identity = executor
             .docker_identity()
             .ok_or(ExecutorError::MissingDockerIdentity)?;
@@ -573,15 +594,18 @@ cp --parents -- "$1" /exchange/database/
             return Err(failure("requires Docker OSType=linux"));
         }
         if store
-            .prepare_workspace()
-            .is_some_and(PrepareWorkspaceRecord::is_pending)
+            .with(|store| store.prepare_workspace().cloned())
+            .is_some_and(|record| record.is_pending())
         {
             return Err(failure("previous prepare workspace still requires cleanup"));
         }
         let mut record =
             PrepareWorkspaceRecord::intent(&executor.layout.run_id, attempt, identity.clone());
-        record.redactions_fingerprint =
-            Some(store.redactions().recovery_fingerprint(&record.nonce));
+        record.redactions_fingerprint = Some(
+            store
+                .with(|store| store.redactions())
+                .recovery_fingerprint(&record.nonce),
+        );
         record.mappings.push(PreparePathMap {
             host: executor.layout.project_root.clone(),
             container: "/workspace".into(),
@@ -605,7 +629,7 @@ cp --parents -- "$1" /exchange/database/
         let mut workspace = Self {
             record,
             run_root: store.root().to_path_buf(),
-            redactions: store.redactions(),
+            redactions: store.with(|store| store.redactions()),
             frozen_layers: None,
             log,
         };
@@ -614,13 +638,13 @@ cp --parents -- "$1" /exchange/database/
         // A preflight record owns helper processes but is not a volume-create intent.
         workspace.record.state = PrepareWorkspaceState::Preflight;
         store
-            .write_prepare_workspace(workspace.record.clone())
+            .with(|store| store.write_prepare_workspace(workspace.record.clone()))
             .map_err(store_error)?;
         if let Err(primary) = workspace
             .preflight_inputs(cancellation.clone(), primary, additional_inputs)
             .await
         {
-            if let Err(cleanup) = Self::reconcile(executor, store).await {
+            if let Err(cleanup) = Self::reconcile_logged_shared(executor, store, None).await {
                 return Err(ExecutorError::CleanupAfterFailure {
                     primary: Box::new(primary),
                     cleanup: Box::new(cleanup),
@@ -637,7 +661,7 @@ cp --parents -- "$1" /exchange/database/
             .await?;
         workspace.record.state = PrepareWorkspaceState::Intent;
         store
-            .write_prepare_workspace(workspace.record.clone())
+            .with(|store| store.write_prepare_workspace(workspace.record.clone()))
             .map_err(store_error)?;
         let name = &workspace.record.name;
         let output = executor
@@ -667,7 +691,7 @@ cp --parents -- "$1" /exchange/database/
         workspace.verify_volume(executor).await?;
         workspace.record.state = PrepareWorkspaceState::Created;
         store
-            .write_prepare_workspace(workspace.record.clone())
+            .with(|store| store.write_prepare_workspace(workspace.record.clone()))
             .map_err(store_error)?;
         workspace
             .operation("Создание Docker workspace", Some(started))
@@ -805,17 +829,24 @@ cp --parents -- "$1" /exchange/database/
         store: &mut RunStore,
         log: Option<crate::process::ProcessLogContext>,
     ) -> Result<(), ExecutorError> {
+        Self::reconcile_logged_shared(executor, &mut RunStoreAccess::new(store), log).await
+    }
+
+    pub(crate) async fn reconcile_logged_shared(
+        executor: &DockerExecutor<'_>,
+        store: &mut RunStoreAccess<'_>,
+        log: Option<crate::process::ProcessLogContext>,
+    ) -> Result<(), ExecutorError> {
         let Some(record) = store
-            .prepare_workspace()
+            .with(|store| store.prepare_workspace().cloned())
             .filter(|r| r.is_pending())
-            .cloned()
         else {
             return Ok(());
         };
         if record.redactions_fingerprint.as_deref()
             != Some(
                 store
-                    .redactions()
+                    .with(|store| store.redactions())
                     .recovery_fingerprint(&record.nonce)
                     .as_str(),
             )
@@ -827,7 +858,7 @@ cp --parents -- "$1" /exchange/database/
         let mut workspace = Self {
             record,
             run_root: store.root().to_path_buf(),
-            redactions: store.redactions(),
+            redactions: store.with(|store| store.redactions()),
             frozen_layers: None,
             log,
         };
@@ -843,7 +874,7 @@ cp --parents -- "$1" /exchange/database/
         if workspace.record.state == PrepareWorkspaceState::Preflight {
             workspace.record.state = PrepareWorkspaceState::Removed;
             return store
-                .write_prepare_workspace(workspace.record)
+                .with(|store| store.write_prepare_workspace(workspace.record))
                 .map_err(store_error);
         }
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
@@ -877,17 +908,19 @@ cp --parents -- "$1" /exchange/database/
             {
                 workspace.record.state = PrepareWorkspaceState::Removed;
                 return store
-                    .write_prepare_workspace(workspace.record)
+                    .with(|store| store.write_prepare_workspace(workspace.record))
                     .map_err(store_error);
             }
             if workspace.record.state == PrepareWorkspaceState::Created {
                 let message = "created prepare volume is missing; unexported diagnostics were lost";
                 store
-                    .record_error(Some("v8.prepare"), "prepare.workspace-missing", message)
+                    .with(|store| {
+                        store.record_error(Some("v8.prepare"), "prepare.workspace-missing", message)
+                    })
                     .map_err(store_error)?;
                 workspace.record.state = PrepareWorkspaceState::Removed;
                 store
-                    .write_prepare_workspace(workspace.record)
+                    .with(|store| store.write_prepare_workspace(workspace.record))
                     .map_err(store_error)?;
                 return Err(failure(message));
             }
@@ -906,7 +939,7 @@ cp --parents -- "$1" /exchange/database/
         workspace.record.diagnostics_exported = true;
         workspace.record.state = PrepareWorkspaceState::Exported;
         store
-            .write_prepare_workspace(workspace.record.clone())
+            .with(|store| store.write_prepare_workspace(workspace.record.clone()))
             .map_err(store_error)?;
         let output = executor
             .docker_control(&["volume", "rm", &workspace.record.name], None)
@@ -935,7 +968,7 @@ cp --parents -- "$1" /exchange/database/
         }
         workspace.record.state = PrepareWorkspaceState::Removed;
         store
-            .write_prepare_workspace(workspace.record.clone())
+            .with(|store| store.write_prepare_workspace(workspace.record.clone()))
             .map_err(store_error)?;
         let exchange = workspace.exchange_root();
         ensure_safe_destination(store.root(), &exchange)?;
@@ -1099,10 +1132,36 @@ fn copy_redacted(
     output.sync_all().map_err(failure)
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct FileFingerprint {
     pub size: u64,
     pub sha256: String,
+}
+
+/// Reuse the input walker and link checks with a consumer-specific inclusion rule.
+pub(crate) fn snapshot_inventory_filtered(
+    root: &Path,
+    include: &dyn Fn(&Path) -> bool,
+) -> Result<BTreeMap<String, FileFingerprint>, ExecutorError> {
+    reject_link(root, &std::fs::symlink_metadata(root).map_err(failure)?)?;
+    let root = super::canonical(root)?;
+    let anchor = if root.is_file() {
+        root.parent()
+            .ok_or_else(|| failure("missing input parent"))?
+    } else {
+        &root
+    };
+    let mut files = BTreeMap::new();
+    collect_files(
+        &root,
+        anchor,
+        &mut files,
+        include,
+        include,
+        &CancellationToken::new(),
+        true,
+    )?;
+    Ok(files)
 }
 
 pub fn snapshot_inventory(
@@ -1448,6 +1507,7 @@ mod tests {
                 mounts: vec![],
             },
             policy: HostPolicy {
+                sonar_mounts: Vec::new(),
                 allowed_env: Default::default(),
                 mount_roots: vec![project.into()],
                 approved_shared_lock_roots: Default::default(),

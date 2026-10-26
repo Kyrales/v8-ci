@@ -1,0 +1,26 @@
+# Temporary acceptance branch only; production .gitlab-ci.yml remains intact.
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "api"'
+    - when: never
+stages: [sonar]
+variables:
+  GIT_DEPTH: "0"
+  GIT_STRATEGY: clone
+sonar_acceptance:
+  stage: sonar
+  tags: [linux-docker-dockerman]
+  script:
+    - set -eu
+    - 'if [ "${V8_CI_ACCEPTANCE_FAIL:-0}" = "1" ]; then export SONAR_TOKEN=deliberately-invalid-acceptance-token; fi'
+    - /srv/v8-ci-gitlab/tools/v8-ci --config v8ci.yaml --policy /srv/v8-ci-gitlab/tools/v8-ci-policy.yaml run sonar-acceptance --profile file --through sonar.scan --ci-context gitlab --handoff-out "$CI_PROJECT_DIR/build/handoff-sonar"
+  artifacts:
+    when: always
+    expire_in: 7 days
+    paths:
+      - build/sonar/
+      - build/v8-ci/*/results/sonar/
+      - build/v8-ci/*/sonar-resources.json
+    reports:
+      annotations: build/sonar/annotations.json
+      dotenv: build/sonar/sonar.env

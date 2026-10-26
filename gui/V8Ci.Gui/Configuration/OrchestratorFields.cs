@@ -87,6 +87,16 @@ internal static class OrchestratorFields
             Add(prefix + ".request_timeout", "Duration", "Интеграции", "duration");
         }
         Texts("report.publish.allure.", "Интеграции", "service_url", "project_id"); Locks("report.publish.allure.locks", "Интеграции");
+        Add("sonar", "Object", "Интеграции", "object");
+        Add("sonar.properties_file", "Path", "Интеграции", "path");
+        Add("sonar.server_url", "Text", "Интеграции", "string");
+        Add("sonar.token_env", "Text", "Интеграции", "env-name");
+        Add("sonar.scanner", "Object", "Интеграции", "object");
+        Texts("sonar.scanner.", "Интеграции", "image", "context", "host_project_root", "cache_volume");
+        Add("sonar.scanner.transport", "Choice", "Интеграции", "enum", "auto", "mount", "copy");
+        Add("sonar.scanner.timeout", "Duration", "Интеграции", "duration");
+        fields["sonar"] = fields["sonar"] with { Tooltip = "Отправка анализа без ожидания Quality Gate. Настройки проекта находятся в sonar-project.properties." };
+        fields["sonar.scanner.host_project_root"] = fields["sonar.scanner.host_project_root"] with { Tooltip = "Абсолютный Linux-путь checkout на Docker-хосте. Требует разрешения sonar_mounts для выбранного endpoint." };
         foreach (var provider in new[] { "gitflic", "gitlab" })
         {
             var prefix = "release.publish." + provider;

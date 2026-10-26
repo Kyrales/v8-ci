@@ -18,6 +18,8 @@ public sealed record HistoryEntry(Guid RunId, string RunRoot, ProjectIdentity Pr
     public string GitBranchLabel => GitBranchName ?? "Не зафиксирована";
     public string? AllureUrl { get; init; }
     public string? AllureStatus { get; init; }
+    public string? SonarUrl { get; init; }
+    public string? SonarStatus { get; init; }
     public ManagedHistoryBinding? ManagedBinding { get; init; }
     public string PipelineLabel => Pipeline ?? "Неизвестен";
     public string ProfileLabel => Profile ?? "Неизвестен";
@@ -96,10 +98,12 @@ public sealed class HistoryIndex(OperationRegistry? operations = null, IReadOnly
                     .Where(value => value.Length != 0).Distinct(StringComparer.Ordinal).OrderByDescending(value => value.Length))
                 { profile = profile?.Replace(secret, "[скрыто]", StringComparison.Ordinal); pipeline = pipeline?.Replace(secret, "[скрыто]", StringComparison.Ordinal); branch = branch?.Replace(secret, "[скрыто]", StringComparison.Ordinal); }
                 var publication = await new ReportPublicationReader().ReadAsync(observation, secrets, ct).ConfigureAwait(false);
+                var sonar = await new SonarPublicationReader().ReadAsync(observation, secrets, ct).ConfigureAwait(false);
                 var savedUrl = matchingRecords.LastOrDefault(item => item.AllureUrl is not null)?.AllureUrl;
                 entries.Add(new HistoryEntry(Guid.Parse(Path.GetFileName(root)), root, project, record?.ConfigurationPath ?? mapping?.ConfigurationPath, pipeline, profile, started, duration, observation, record?.Id)
                     { GitBranchName = branch, AllureUrl = publication.HasEvidence ? publication.Url?.AbsoluteUri : savedUrl is null ? null : new ResultLinks().ResolveAllure(savedUrl, secrets)?.AbsoluteUri,
                       AllureStatus = publication.HasEvidence ? publication.Status : null,
+                      SonarUrl = sonar.Url?.AbsoluteUri, SonarStatus = sonar.HasEvidence ? sonar.Status : null,
                       ManagedBinding = mapping?.ManagedBindings.FirstOrDefault(binding => ManagedHistoryIdentity.Matches(binding, root)) });
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or KeyNotFoundException or ArgumentException or DecoderFallbackException)

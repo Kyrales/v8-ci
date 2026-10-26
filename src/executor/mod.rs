@@ -1,6 +1,7 @@
 mod docker;
 pub mod docker_prepare;
 mod local;
+pub mod sonar;
 
 pub use docker::{
     DockerExecutionOptions, DockerExecutor, DockerIdentity, resolve_docker_identity,
@@ -251,6 +252,20 @@ impl<'a> ExecutorContext<'a> {
 
     pub fn runtime_probe(&self) -> &dyn RuntimeProbe {
         self
+    }
+
+    pub(crate) fn host_process_port(&self) -> &dyn ProcessPort {
+        match self {
+            Self::Local(context) => context.port,
+            Self::Docker(context) => context.port,
+        }
+    }
+
+    pub(crate) fn layout(&self) -> &ExecutorLayout {
+        match self {
+            Self::Local(context) => &context.layout,
+            Self::Docker(context) => &context.layout,
+        }
     }
 
     pub fn probe_runner(&self) -> &RunnerIdentity {

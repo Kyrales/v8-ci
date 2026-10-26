@@ -19,6 +19,7 @@ public sealed record OperationSnapshot
 {
     public Runs.StageSelectionSnapshot? StageSelection { get; }
     public string? GitBranchName { get; init; }
+    public string? SonarScannerImageReference { get; init; }
     public Guid Id { get; }
     public ProjectIdentity Project { get; }
     public OperationKind Kind { get; }
@@ -58,7 +59,7 @@ public sealed record OperationSnapshot
         DockerEndpoint = dockerEndpoint;
     }
     public OperationSnapshot WithOperation(Guid id, OperationKind? kind = null) => new(id, Project, kind ?? Kind, Executable, Arguments,
-        WorkingDirectory, Environment, LockedPaths, SensitiveValues, FileHashes, ConfigurationReady, DockerImageReference, ResourceKeys, DockerEndpoint, CancelProcessTree, DockerContext, StageSelection) { GitBranchName = GitBranchName };
+        WorkingDirectory, Environment, LockedPaths, SensitiveValues, FileHashes, ConfigurationReady, DockerImageReference, ResourceKeys, DockerEndpoint, CancelProcessTree, DockerContext, StageSelection) { GitBranchName = GitBranchName, SonarScannerImageReference = SonarScannerImageReference };
 }
 
 public sealed record OperationRecord(Guid Id, ProjectIdentity Project, OperationKind Kind,

@@ -1376,6 +1376,7 @@ fn exact_clean_root_named_local_selects_managed_history() {
 
 #[test]
 fn local_server_resource_record_preserves_managed_mutation_lock() {
+    use v8_ci::infobase::lock::{self, DatabaseLockKey, LockOwner};
     let temp = tempfile::tempdir().unwrap();
     fs::create_dir_all(temp.path().join("state")).unwrap();
     fs::create_dir_all(temp.path().join("locks")).unwrap();
@@ -1406,6 +1407,22 @@ fn local_server_resource_record_preserves_managed_mutation_lock() {
         cluster_id: "cluster".into(),
         reference: "prepare".into(),
     };
+    let database_key = DatabaseLockKey::new("host:1545", "prepare").unwrap();
+    let lease = lock::acquire(
+        &policy.durable_lock_root,
+        &database_key,
+        &LockOwner {
+            run_id: "previous".into(),
+            host: "runner".into(),
+        },
+        std::time::Duration::from_secs(1),
+    )
+    .unwrap();
+    drop(lease);
+    let metadata_path = policy
+        .durable_lock_root
+        .join(format!("{}.owner.json", database_key.file_name()));
+    let metadata = fs::read(&metadata_path).unwrap();
     store.claim_reservation("server", resource.clone()).unwrap();
 
     store
@@ -1425,9 +1442,17 @@ fn local_server_resource_record_preserves_managed_mutation_lock() {
             .is_err()
     );
     store.complete_reservation_mutation().unwrap();
+    store.verify_reservation().unwrap();
     assert!(
         registry
             .continue_owner(&resource, &identity, "server")
             .is_ok()
     );
+    store.release_reservation().unwrap();
+    assert!(
+        registry
+            .continue_owner(&resource, &identity, "server")
+            .is_err()
+    );
+    assert_eq!(fs::read(metadata_path).unwrap(), metadata);
 }

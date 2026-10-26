@@ -23,6 +23,12 @@ public partial class RunView : UserControl
     private void ReviewPolicy(object sender, RoutedEventArgs args) => PolicyReviewRequested?.Invoke(this, EventArgs.Empty);
     private void BackToHistory(object sender, RoutedEventArgs args) => HistoryBackRequested?.Invoke(this, EventArgs.Empty);
     private void RepeatHistory(object sender, RoutedEventArgs args) => HistoryRepeatRequested?.Invoke(this, EventArgs.Empty);
+    private void OpenSonar(object sender, RoutedEventArgs args)
+    {
+        if (Model?.SonarReport is not { } report || new ResultLinks().ResolveAllure(report.AbsoluteUri) is null) return;
+        try { Process.Start(new ProcessStartInfo(report.AbsoluteUri) { UseShellExecute = true }); }
+        catch (Win32Exception) { ShowLogError("Не удалось открыть браузер."); }
+    }
     private void OpenAllure(object sender, RoutedEventArgs args)
     {
         if (Model?.AllureReport is not { } report || new ResultLinks().ResolveAllure(report.AbsoluteUri) is null) return;

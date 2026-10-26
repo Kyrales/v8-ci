@@ -94,6 +94,9 @@ impl RawConfig {
         let mut canonical =
             serde_json::to_value(config).map_err(|_| SnapshotError::InvalidSnapshot)?;
         let mut refs = BTreeSet::new();
+        if let Some(sonar) = &config.sonar {
+            refs.insert(SecretRef::new(&sonar.token_env)?);
+        }
         replace_secret_interpolations(&mut canonical, &mut refs)?;
         let project_path = config
             .source_dir

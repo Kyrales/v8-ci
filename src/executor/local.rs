@@ -4,8 +4,8 @@ use crate::config::{HostPolicy, LocalExecutorConfig, SeedLocator};
 pub struct LocalExecutor<'a> {
     config: LocalExecutorConfig,
     policy: HostPolicy,
-    layout: ExecutorLayout,
-    port: &'a dyn ProcessPort,
+    pub(super) layout: ExecutorLayout,
+    pub(super) port: &'a dyn ProcessPort,
     identity: RunnerIdentity,
 }
 

@@ -1,0 +1,13 @@
+# Standalone analysis: no 1C executor or infobase required.
+version: 2
+default_pipeline: scan
+sonar:
+  properties_file: sonar-project.properties
+  server_url: http://192.168.1.59:9000
+  token_env: SONAR_TOKEN
+  scanner:
+    image: sonarsource/sonar-scanner-cli:12.3.0.4285_8.1.0@sha256:47956b669bf486bdad919e1cbd0533223515aa0b6d1d31763e5a3754942df6d7
+    transport: auto
+    timeout: 10m
+pipelines:
+  scan: [sonar.scan]
