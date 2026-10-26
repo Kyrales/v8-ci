@@ -150,6 +150,14 @@ public sealed partial class PolicyBuilder(string? policiesRoot = null)
             foreach (var provider in new[] { "gitflic", "gitlab" })
                 Fields(root["release"]?["publish"]?[provider] as JsonObject, "release.publish." + provider, "api_url", "project", "token", "registry_token");
         if (usedSteps.Contains("notify.send")) Fields(root["notify"]?["send"]?["telegram"] as JsonObject, "notify.send.telegram", "api_url", "chat_id", "token");
+        if (usedSteps.Contains("sonar.scan") && root["sonar"] is JsonObject sonar)
+        {
+            var tokenName = Text(sonar["token_env"]) ?? "SONAR_TOKEN";
+            if (!NamePattern().IsMatch(tokenName)) throw new InvalidOperationException("Проверьте имя переменной токена SonarQube.");
+            env.Add(tokenName); provenance.Add("sonar.token_env → " + tokenName);
+            Fields(sonar, "sonar", "properties_file", "server_url");
+            Fields(sonar["scanner"] as JsonObject, "sonar.scanner", "image", "context", "transport", "host_project_root", "timeout", "cache_volume");
+        }
         if (exceptions is not null)
         {
             foreach (var name in exceptions.AllowedEnv)
@@ -159,9 +167,17 @@ public sealed partial class PolicyBuilder(string? policiesRoot = null)
             }
             foreach (var value in exceptions.MountRoots) { var path = ExplicitRoot(value, "Ручное монтирование"); mounts.Add(path); manual.Add("Монтирование: " + path); }
             foreach (var value in exceptions.SharedLockRoots) { var path = ExplicitRoot(value, "Ручная блокировка"); locks.Add(path); manual.Add("Общая блокировка: " + path); }
+            foreach (var grant in exceptions.SonarMounts)
+            {
+                grant.Validate();
+                manual.Add("SonarScanner: " + grant.Endpoint + " → " + grant.Root);
+            }
         }
         static string List(string key, IEnumerable<string> values) => key + ": " + JsonSerializer.Serialize(values) + "\n";
         var text = List("allowed_env", env) + List("mount_roots", mounts) + List("approved_shared_lock_roots", locks);
+        var sonarMounts = exceptions?.SonarMounts ?? [];
+        if (sonarMounts.Length > 0)
+            text += "sonar_mounts: " + JsonSerializer.Serialize(sonarMounts.Select(grant => new { endpoint = grant.Endpoint, root = grant.Root })) + "\n";
         if (staged && continuation is { } options)
         {
             if (options.ManagedStateRoots.Count == 0 || options.CiExportRoots.Length == 0 || options.ToolPaths.Length == 0 ||
@@ -205,7 +221,7 @@ public sealed partial class PolicyBuilder(string? policiesRoot = null)
         var policyPath = DocumentPaths.Canonical(System.IO.Path.Combine(policiesRoot ?? DefaultRoot,
             Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(project.Id))), "host-policy.yaml"));
         var permissions = env.Select(name => "Переменная: " + name).Concat(mounts.Select(path => "Монтирование: " + path))
-            .Concat(locks.Select(path => "Общая блокировка: " + path)).Concat(continuationPermissions).ToArray();
+            .Concat(locks.Select(path => "Общая блокировка: " + path)).Concat(sonarMounts.Select(grant => "SonarScanner: " + grant.Endpoint + " → " + grant.Root)).Concat(continuationPermissions).ToArray();
         return new(policyPath, text, permissions, permissions)
         { AllowedEnv = env.ToArray(), MountRoots = mounts.ToArray(), SharedLockRoots = locks.ToArray(), Sources = provenance.ToArray(),
           ManualPermissions = manual.ToArray(), StagedEnabled = staged };

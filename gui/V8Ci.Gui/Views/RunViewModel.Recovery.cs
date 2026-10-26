@@ -45,6 +45,7 @@ public sealed partial class RunViewModel
         }
         recoveredState = record.State; recoveredAlive = record.State is OperationState.Running or OperationState.Cancelling;
         AllureReport = record.AllureUrl is { } report ? new V8Ci.Gui.Runs.ResultLinks().ResolveAllure(report, operationSecrets) : null;
+        SetSonarResult(null, null);
         Changed(nameof(AllureReport)); Changed(nameof(HasAllureReport)); Changed(nameof(AllureStatus));
         Status = record.State switch { OperationState.Unknown => "Статус неизвестен", OperationState.Interrupted => "Процесс завершён · итог запуска проверяется по файлам CLI",
             OperationState.Succeeded or OperationState.Failed => $"Команда завершена: код {record.ExitCode?.ToString() ?? "неизвестен"}", OperationState.Detached => "Операция отвязана", _ => "Выполняется · восстановлено наблюдение" };

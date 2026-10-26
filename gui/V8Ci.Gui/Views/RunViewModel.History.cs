@@ -12,6 +12,15 @@ public sealed partial class RunViewModel
     public bool IsHistoryMode { get; private set; }
     public Uri? AllureReport { get; private set; }
     public bool HasAllureReport => AllureReport is not null;
+    public Uri? SonarReport { get; private set; }
+    public bool HasSonarReport => SonarReport is not null;
+    public string? SonarStatus { get; private set; }
+    public bool ShowSonarControl => SonarStatus is not null;
+    private void SetSonarResult(Uri? url, string? status)
+    {
+        SonarReport = url; SonarStatus = status;
+        foreach (var name in new[] { nameof(SonarReport), nameof(HasSonarReport), nameof(SonarStatus), nameof(ShowSonarControl) }) Changed(name);
+    }
     private string? allurePublicationStatus;
     public string AllureStatus => HasAllureReport ? "Allure: открыть отчёт ↗" : allurePublicationStatus ?? "Allure: нет данных";
     public string ResultTestCounts => CurrentRun is { } run && run.Stages.Any(stage => stage.Id == "v8.syntax" || stage.Id.StartsWith("v8.test.", StringComparison.Ordinal) || stage.Counters is not null) ? MaskResult(ResultSummary.TestResults(run)) : "";
@@ -116,6 +125,7 @@ public sealed partial class RunViewModel
         resultBranch = entry.GitBranchName;
         AllureReport = entry.AllureUrl is { } url ? new ResultLinks().ResolveAllure(url, secrets) : null;
         allurePublicationStatus = entry.AllureStatus;
+        SetSonarResult(null, null);
         Changed(nameof(AllureReport)); Changed(nameof(HasAllureReport)); Changed(nameof(AllureStatus));
         trackedRoot = entry.RunRoot; trackedRunId = entry.RunId.ToString();
         operationSecrets = secrets.SelectMany(value => new[] { value }.Concat(value.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)))

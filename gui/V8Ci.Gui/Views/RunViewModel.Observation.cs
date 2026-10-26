@@ -43,6 +43,7 @@ public sealed partial class RunViewModel
         recoveredOperationId = null; recoveredAlive = false; recoveredState = null; Changed(nameof(CanDetachRecovered));
         CurrentRun = null; InvocationExitCode = null; Stages.Clear();
         AllureReport = null; allurePublicationStatus = null; Changed(nameof(AllureReport)); Changed(nameof(HasAllureReport)); Changed(nameof(AllureStatus));
+        SetSonarResult(null, null);
         RunParametersExpanded = true;
         allowedRunRoots = []; operationSecrets = [];
         RunLog = new(); Changed(nameof(RunLog));
@@ -132,7 +133,9 @@ public sealed partial class RunViewModel
             if (!observation.IsStale)
             {
                 var publication = await new ReportPublicationReader().ReadAsync(CurrentRun, operationSecrets, ct);
+                var sonar = await new SonarPublicationReader().ReadAsync(CurrentRun, operationSecrets, ct);
                 if (disposed || generation != trackingGeneration) return;
+                SetSonarResult(sonar.Url, sonar.HasEvidence ? sonar.Status : null);
                 if (publication.HasEvidence)
                 {
                     AllureReport = publication.Url; allurePublicationStatus = publication.Status;

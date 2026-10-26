@@ -144,7 +144,7 @@ public partial class PolicyView : UserControl
             try
             {
                 var stateRoots = Lines(states.Text).Select(line => line.Split('=', 2)).ToDictionary(parts => parts[0], parts => parts.Length == 2 ? parts[1] : throw new ArgumentException("Ожидается ID=путь."), StringComparer.Ordinal);
-                var proposed = settings with { Manual = new() { AllowedEnv = Lines(names.Text), MountRoots = Lines(mounts.Text), SharedLockRoots = Lines(locks.Text) },
+                var proposed = settings with { Manual = settings.Manual with { AllowedEnv = Lines(names.Text), MountRoots = Lines(mounts.Text), SharedLockRoots = Lines(locks.Text) },
                     Staged = staged.IsChecked == true, Continuation = new() { ManagedStateRoots = stateRoots, CiExportRoots = Lines(export.Text), DurableLockRoot = durable.Text,
                         RunnerInstanceId = instance.Text, ProcessLease = lease.Text, ToolPaths = Lines(tools.Text), MaxHandoffBytes = ulong.Parse(maxBytes.Text, System.Globalization.CultureInfo.InvariantCulture),
                         MaxHandoffFiles = uint.Parse(maxFiles.Text, System.Globalization.CultureInfo.InvariantCulture), MaxHandoffFileBytes = ulong.Parse(maxFileBytes.Text, System.Globalization.CultureInfo.InvariantCulture) } };
