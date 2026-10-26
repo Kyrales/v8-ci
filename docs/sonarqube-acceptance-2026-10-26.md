@@ -18,6 +18,15 @@
   `version=26.2.0.119303`, `status=UP`.
 - API installed plugins: `communitybsl=1.20.0`,
   `communityBranchPlugin=26.2.0`.
+- Дополнительно по запросу пользователя установлен `l10nru=25.7`:
+  официальный sonar-l10n-ru-plugin-25.7.jar, SHA256
+  `cd79449d20010968f7bac3002672378b70a03a7ae6fb3fb3f2935db1af195617`.
+  JAR находится в persistent extensions volume. После перезапуска только
+  SonarQube обе службы healthy, API UP; PostgreSQL и runner не перезапускались.
+  API локализации отдаёт 4873 русских строки, браузер показывает русский
+  экран входа. Часть новых текстов интерфейса остаётся английской.
+  Инвентаризация прежних JAR и копия нового пакета сохранены на сервере в
+  `/srv/sonarqube/backups/russian-pack-25.7-20261026`.
 - BSL JAR проверен SHA256 до установки; bundled branch plugin сохранён.
 - Свежие логи: Web Server operational, Compute Engine started,
   SonarQube operational.
