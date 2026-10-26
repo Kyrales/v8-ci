@@ -112,6 +112,7 @@ def main():
     assert str(ROOT) == '/srv/v8-ci-gitlab/work/sonar-acceptance-20261026'
     os.environ['SONAR_TOKEN'] = json.loads((ROOT / 'analysis-token.json').read_text())['token']
     os.environ['V8_CI_DOCKER'] = str(ROOT / 'docker-observer')
+    os.environ['CI_COMMIT_BRANCH'] = 'develop'
     config = ROOT / 'checkout/v8ci.yaml'
     original = config.read_text()
     try:
