@@ -23,15 +23,11 @@ use tokio_util::sync::CancellationToken;
 
 const ROOT: &str = "/usr/src";
 const WORK: &str = "/v8-ci-sonar-work";
-const VERIFY: &str = r#"set -eu
-cd /usr/src
-test -z "$(find . -type l -print -quit)"
-test -z "$(find . ! -type d ! -type f -print -quit)"
-find . -type f -printf '%P\n' | LC_ALL=C sort > /v8-ci-sonar-work/actual.list
-LC_ALL=C sort /v8-ci-sonar-work/expected.list > /v8-ci-sonar-work/sorted.list
-cmp /v8-ci-sonar-work/actual.list /v8-ci-sonar-work/sorted.list
-sha256sum --status -c /v8-ci-sonar-work/inputs.sha256
-"#;
+const VERIFY: &str = concat!(
+    "set -eu\npython3 - /usr/src /v8-ci-sonar-work <<'V8_CI_VERIFY'\n",
+    include_str!("sonar/verify.py"),
+    "\nV8_CI_VERIFY\n"
+);
 
 pub struct SonarRunRequest<'a> {
     pub config: &'a SonarConfig,

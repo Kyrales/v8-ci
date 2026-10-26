@@ -15,6 +15,38 @@ use v8_ci::{
 };
 
 const TOKEN: &str = "never-print-sonar-test-token";
+
+#[test]
+fn verifier_works_with_scanner_python_without_find_or_cmp() {
+    let source = fs::read_to_string("src/executor/sonar.rs").unwrap();
+    assert!(source.contains("python3 - /usr/src /v8-ci-sonar-work"));
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("source");
+    let work = temp.path().join("work");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&work).unwrap();
+    fs::write(root.join("Module.bsl"), b"abc").unwrap();
+    fs::write(work.join("expected.list"), "Module.bsl\n").unwrap();
+    fs::write(
+        work.join("inputs.sha256"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  Module.bsl\n",
+    )
+    .unwrap();
+    let verify = || {
+        std::process::Command::new("python")
+            .arg("src/executor/sonar/verify.py")
+            .arg(&root)
+            .arg(&work)
+            .output()
+            .unwrap()
+    };
+    assert!(verify().status.success());
+    fs::write(root.join("Module.bsl"), b"changed").unwrap();
+    assert!(!verify().status.success());
+    fs::write(root.join("Module.bsl"), b"abc").unwrap();
+    fs::write(root.join("extra.env"), b"excluded").unwrap();
+    assert!(!verify().status.success());
+}
 struct Harness {
     root: tempfile::TempDir,
     run: tempfile::TempDir,
