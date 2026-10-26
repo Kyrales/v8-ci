@@ -177,6 +177,8 @@ impl RunStore {
                 .prepare_workspace
                 .as_ref()
                 .is_some_and(|workspace| workspace.is_pending() && workspace.run_id == id)
+                || (matches!(record.lifecycle, RunLifecycle::CleanupPending)
+                    && sonar_resources_pending(&dir))
                 || matches!(record.lifecycle, RunLifecycle::Terminal { .. }))
         {
             return Err(RunStoreError::InvalidManagedIdentity);
