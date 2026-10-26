@@ -596,6 +596,7 @@ fn load_policy(path: Option<&std::path::Path>) -> Result<HostPolicy, AppError> {
                 }
             };
             Ok(HostPolicy {
+                sonar_mounts: raw.sonar_mounts,
                 allowed_env: raw.allowed_env,
                 mount_roots: raw
                     .mount_roots
@@ -628,6 +629,8 @@ fn load_policy(path: Option<&std::path::Path>) -> Result<HostPolicy, AppError> {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawHostPolicy {
+    #[serde(default)]
+    sonar_mounts: Vec<config::SonarMountGrant>,
     #[serde(default)]
     #[serde(rename = "resource_registry_root")]
     _removed_resource_registry: Option<serde::de::IgnoredAny>,
@@ -779,6 +782,7 @@ impl EnvSource for ManagedCiEnv {
 fn resolution_scope_through(kind: config::StepKind) -> Vec<config::StepKind> {
     use config::StepKind::{NotifySend, Prepare, ReleasePublish, ReportPublish};
     match kind {
+        config::StepKind::SonarScan => vec![config::StepKind::SonarScan],
         Prepare | config::StepKind::Syntax | config::StepKind::Yaxunit | config::StepKind::Va => {
             vec![Prepare]
         }

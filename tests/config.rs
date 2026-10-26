@@ -102,6 +102,7 @@ fn allowed_names() -> BTreeSet<String> {
 
 fn policy() -> HostPolicy {
     HostPolicy {
+        sonar_mounts: Vec::new(),
         allowed_env: allowed_names(),
         mount_roots: vec![fixture("")],
         approved_shared_lock_roots: BTreeSet::new(),

@@ -926,6 +926,7 @@ async fn common_test_executor_runs_yaxunit_on_a_prepared_server_infobase() {
                 env: BTreeMap::new(),
             },
             HostPolicy {
+                sonar_mounts: Vec::new(),
                 allowed_env: BTreeSet::new(),
                 mount_roots: vec![project.clone()],
                 approved_shared_lock_roots: BTreeSet::new(),
@@ -1035,6 +1036,7 @@ fn config(lock_root: &Path) -> ServerProviderConfig {
             timeout: Duration::from_millis(100),
         },
         policy: HostPolicy {
+            sonar_mounts: Vec::new(),
             allowed_env: BTreeSet::new(),
             mount_roots: Vec::new(),
             approved_shared_lock_roots: BTreeSet::from([lock_root.to_path_buf()]),
