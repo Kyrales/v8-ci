@@ -678,22 +678,23 @@ mod sonar_tests {
             validate_executor(&request, &config, root, &probe, CancellationToken::new())
                 .await
                 .unwrap();
-            let calls = probe.0.lock().unwrap();
-            assert_eq!(calls.len(), 2);
-            assert!(calls.iter().all(|r| {
-                r.args
-                    .iter()
-                    .any(|arg| arg == if explicit { "scanner-C" } else { "scanner-A" })
-            }));
-            assert!(
-                calls[1]
-                    .args
-                    .last()
-                    .unwrap()
-                    .to_string_lossy()
-                    .starts_with("scanner@sha256:")
-            );
-            drop(calls);
+            {
+                let calls = probe.0.lock().unwrap();
+                assert_eq!(calls.len(), 2);
+                assert!(calls.iter().all(|r| {
+                    r.args
+                        .iter()
+                        .any(|arg| arg == if explicit { "scanner-C" } else { "scanner-A" })
+                }));
+                assert!(
+                    calls[1]
+                        .args
+                        .last()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with("scanner@sha256:")
+                );
+            }
             for (endpoint, image_id) in [
                 ("ssh://scanner", "sha256:changed-scanner"),
                 ("ssh://changed", "sha256:scanner"),

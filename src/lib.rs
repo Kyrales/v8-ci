@@ -1046,6 +1046,8 @@ fn resumed_executor_config(
     configured
 }
 
+// Runner and scanner identities are deliberately independent at this boundary.
+#[allow(clippy::too_many_arguments)]
 async fn execute_managed_prefix(
     store: &mut RunStore,
     config: &config::ResolvedConfig,
@@ -2203,6 +2205,8 @@ async fn reconcile_cleanup_external_state(
         .map_err(|error| AppError::Unavailable(error.to_string()))
 }
 
+// Keep independent runner/scanner identities explicit alongside run policy.
+#[allow(clippy::too_many_arguments)]
 async fn run_pipeline(
     config_path: &std::path::Path,
     config: &config::ResolvedConfig,

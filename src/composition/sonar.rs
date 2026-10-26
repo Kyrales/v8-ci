@@ -49,46 +49,45 @@ impl PipelineStepExecutor<'_, '_, '_> {
                 && matches!(context, SonarContext::Main)
                 && inputs.root().join(".git").is_dir()
                 && std::env::var_os("CI_COMMIT_TAG").is_none()
+                && let Some(executable) = &git
             {
-                if let Some(executable) = &git {
-                    let output = self
-                        .executor
-                        .host_process_port()
-                        .run(
-                            crate::process::ProcessRequest {
-                                executable: executable.clone(),
-                                args: vec![
-                                    "symbolic-ref".into(),
-                                    "--quiet".into(),
-                                    "--short".into(),
-                                    "HEAD".into(),
-                                ],
-                                cwd: inputs.root().to_owned(),
-                                env: BTreeMap::new(),
-                                timeout: Duration::from_secs(10),
-                                sensitivity: ProcessSensitivity::normal(redactions.clone()),
-                                log: None,
-                            },
-                            cancellation.clone(),
+                let output = self
+                    .executor
+                    .host_process_port()
+                    .run(
+                        crate::process::ProcessRequest {
+                            executable: executable.clone(),
+                            args: vec![
+                                "symbolic-ref".into(),
+                                "--quiet".into(),
+                                "--short".into(),
+                                "HEAD".into(),
+                            ],
+                            cwd: inputs.root().to_owned(),
+                            env: BTreeMap::new(),
+                            timeout: Duration::from_secs(10),
+                            sensitivity: ProcessSensitivity::normal(redactions.clone()),
+                            log: None,
+                        },
+                        cancellation.clone(),
+                    )
+                    .await
+                    .map_err(|e| SonarError(e.to_string()))?;
+                let branch = output.stdout.text.trim();
+                if output.status == ProcessStatus::Exited(0)
+                    && !output.stdout.truncated
+                    && !branch.is_empty()
+                    && !branch.chars().any(char::is_control)
+                {
+                    context = SonarContext::Branch(branch.into());
+                } else {
+                    let _ = log
+                        .stage
+                        .message(
+                            "SONARQUBE",
+                            "Git branch unavailable; main project context is used",
                         )
-                        .await
-                        .map_err(|e| SonarError(e.to_string()))?;
-                    let branch = output.stdout.text.trim();
-                    if output.status == ProcessStatus::Exited(0)
-                        && !output.stdout.truncated
-                        && !branch.is_empty()
-                        && !branch.chars().any(char::is_control)
-                    {
-                        context = SonarContext::Branch(branch.into());
-                    } else {
-                        let _ = log
-                            .stage
-                            .message(
-                                "SONARQUBE",
-                                "Git branch unavailable; main project context is used",
-                            )
-                            .await;
-                    }
+                        .await;
                 }
             }
             let mut layout = self.executor.layout().clone();
