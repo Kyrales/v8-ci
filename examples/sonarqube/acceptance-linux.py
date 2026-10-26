@@ -30,15 +30,20 @@ def wrapper():
     if 'start' in args and (ROOT / 'scanner-name').exists() and args[-1] == (ROOT / 'scanner-name').read_text():
         process = subprocess.Popen([DOCKER, *args])
         observed = leaked = False
+        top_codes = set()
+        prefix = args[:args.index('start')]
         while process.poll() is None:
-            top = subprocess.run([DOCKER, 'top', args[-1], '-eo', 'args'],
-                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
+            probe = subprocess.run([DOCKER, *prefix, 'top', args[-1]],
+                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            top_codes.add(probe.returncode)
+            top = probe.stdout
             observed |= b'java' in top
             leaked |= bool(token and token.encode() in top)
             time.sleep(.2)
         with (ROOT / 'docker-observed.jsonl').open('a') as output:
             output.write(json.dumps({'scanner': False, 'token_in_args': False,
-                                     'jvm_observed': observed, 'token_in_jvm_args': leaked}) + '\n')
+                                     'jvm_observed': observed, 'token_in_jvm_args': leaked,
+                                     'top_exit_codes': sorted(top_codes)}) + '\n')
         return process.wait()
     return subprocess.call([DOCKER, *args])
 
@@ -115,6 +120,9 @@ def main():
     os.environ['CI_COMMIT_BRANCH'] = 'develop'
     config = ROOT / 'checkout/v8ci.yaml'
     original = config.read_text()
+    template = config.parent / 'tools/ci/.env.example'
+    template_backup = template.read_bytes()
+    template.unlink()
     try:
         result = execute('linux-mount', original)
         from urllib.parse import urlencode
@@ -140,6 +148,7 @@ def main():
         execute('linux-cancel', original, expect_success=False, delayed=True, cancel=True)
         execute('linux-retry', original, 'copy')
     finally:
+        template.write_bytes(template_backup)
         config.write_text(original)
         (config.parent / '.env').unlink(missing_ok=True)
         (ROOT / 'delay-scanner').unlink(missing_ok=True)
