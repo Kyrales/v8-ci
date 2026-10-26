@@ -153,6 +153,24 @@ GitLab pipeline ещё не запускался; push не выполнялся
 job, failed retry и параллельные pipeline остаются критериями приёмки.
 MR-анализ также не проверен реальным MR.
 
+### Готовность установленного GitLab runner
+
+Read-only discovery после Desktop-приёмки подтвердил: реальный CI использует
+`/srv/v8-ci-gitlab/tools/v8-ci`, SHA256
+`82feeb3fe0c5140ac340e73044d44fc2a1b10e7c043ae9f3bf3c78abc168b890`
+(root:root,0755). Это другой бинарник, чем проверенный текущий релиз.
+Policy `/srv/v8-ci-gitlab/tools/v8-ci-policy.yaml`, SHA256
+`dc56d68aad8d3927bc09f9a6af4cec09f70972d8bb0101d1313ab6ef62346169`
+(root:root,0644), имеет block list allowed_env без SONAR_TOKEN.
+
+До реального pipeline нужны отдельные операции: обновить установленный CLI
+на проверенный musl-релиз с backup/rollback, точечно добавить SONAR_TOKEN в
+allowlist, задать masked GitLab variable и разрешить push/запуск. Существующий
+deploy-v8-ci-dockerman.ps1 использует PuTTY; для исполнения по текущему docker
+skill потребуется OpenSSH-вариант. Сейчас CLI/policy/variables не изменялись.
+Evidence: gitlab-tools-discovery.log в workspace плана. Эта проверка
+готовности не является доказательством работы annotations в GitLab.
+
 ## Регрессия и локальный релиз 0.1.19
 
 После последних изменений приложения (`6083678`): cargo test — 724 passed,
