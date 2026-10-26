@@ -2,7 +2,7 @@
 
 Подготовлены 26.10.2026. До отдельного подтверждения Execute не запускать.
 Версия CLI 0.1.19, SHA256 Windows:
-`096b2a5ec79106dd1ff07b5dc90b90ea9730a48dfe3f738ed5e1fed31f0a7c73`.
+`a909b4226765b9e92cfacd88e501e6aaf3ac4da662e50087c084dff5da0a975d`.
 Проект: отдельные checkout `v8_ci_gitlab`, commit
 `c67d978e2abda1dd7b3ad6d4de8dc2e662b6c37d`, ветка develop.
 SonarQube: `http://192.168.1.59:9000`, существующий приватный проект
@@ -59,8 +59,10 @@ Discovery: running `v8-ci-runner:18.5.0`, ID
 `fea3102a5cbfe8061de86de3ed96834c78770c7b6dd8667f907b3cd6a9520e6a`.
 Bind `/srv/v8-ci-gitlab/work` → тот же путь; Docker socket подключён.
 
-Подготовленный `invoke-acceptance-runner.ps1` проверяет hash Python-пробы,
-передаёт её в base64 через следующий полный вызов (payload из файла):
+Подготовленный `invoke-acceptance-runner.ps1` упаковывает текущий release musl
+и Python-пробу, проверяет hash архива и передаёт его в base64 через следующий
+полный вызов (payload из файла). Заменяется только тестовый CLI в отдельном
+каталоге приёмки, установленный `/srv/v8-ci-gitlab/tools/v8-ci` не меняется:
 
 ```powershell
 $payload | & 'C:\WINDOWS\System32\OpenSSH\ssh.exe' -F NUL -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o IdentityAgent=none -o PreferredAuthentications=publickey -o GlobalKnownHostsFile=NUL -o 'UserKnownHostsFile=C:/Users/Oleg/.codex/skills/docker/references/known_hosts' -o UpdateHostKeys=no -o ConnectTimeout=10 -i 'C:\Users\Oleg\.ssh\docker\ssh_dockerman' 'root@192.168.1.59' 'bash -se'
@@ -68,8 +70,9 @@ $payload | & 'C:\WINDOWS\System32\OpenSSH\ssh.exe' -F NUL -T -o BatchMode=yes -o
 
 Payload: `set -euo pipefail; umask 077`, hostname/root guard,
 `cd /srv/v8-ci-gitlab/work/sonar-acceptance-20261026`, проверить существующие
-token/policy, записать `acceptance-runner.py`, проверить SHA256, выполнить
-`python3 acceptance-runner.py`. Полный проверяемый код — в examples/sonarqube.
+token/policy, записать `runner.tar.gz`, проверить SHA256, `tar -xzf runner.tar.gz`,
+`chmod 755 v8-ci`, выполнить `python3 acceptance-runner.py`.
+Полный проверяемый код — в examples/sonarqube. Evidence содержит SHA тестового CLI.
 
 Python проверяет ID running runner и commit, читает существующий token в env,
 в отдельном checkout временно убирает исключённый `.env.example` и даёт

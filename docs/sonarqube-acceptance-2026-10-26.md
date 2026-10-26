@@ -94,8 +94,60 @@ transport в `v8ci.yaml`, поскольку YAML входит в набор в�
 Исходная копия с шаблоном/закрытым родителем безопасно выбирала copy.
 
 Эти пробы запускали CLI на Linux-хосте в каталоге с известным runner bind
-mapping. Запуск самого CLI внутри runner-контейнера, Windows Desktop
-mount/copy и Windows → dockerman copy пока не выполнены.
+mapping. Запуск самого CLI внутри runner-контейнера и Windows → dockerman
+copy пока не выполнены. Desktop mount/copy проверены отдельно ниже.
+
+## Windows Desktop: mount и copy
+
+Пользователь отдельно подтвердил эти две пробы. Docker context:
+`desktop-linux`, endpoint `npipe:////./pipe/dockerDesktopLinuxEngine`;
+тот же pinned scanner digest. Отдельный checkout commit `c67d978`, develop.
+
+| Проба | Run ID | CE task | Результат |
+| --- | --- | --- | --- |
+| mount | `02fb75e4-9c68-4555-9528-2ced0ff67f81` | `4ff2178a-ac13-4ccf-bbdd-9a8842f04846` | submitted, server SUCCESS |
+| copy | `3dcaf152-6abb-4a2f-aed0-e6e6c8c50913` | `79f69d88-59ae-46c3-b404-32fd51cb3d5d` | submitted, server SUCCESS |
+
+В обоих случаях cleanup=clean, owned контейнеры/тома отсутствуют, token
+не найден в CLI-логе. Mount: source-volume и команды копирования исходников
+отсутствуют, внутренний build/v8-ci перекрыт пустым RO томом. Copy: отдельный
+source-volume присутствовал в ownership record и затем удалён. Manifest SHA:
+mount `182daa60fc9714a65ebb22a24ecc8ff8e640f8690dedd5063c11a7c5547713b9`,
+copy `e34aff8b74ee4608cb417e733aa16fa0eabc91061285611f9ea7d93737a8bcb3`.
+Различаются из-за намеренно разного scanner.transport в тестовом YAML.
+Read-only API после обеих отправок: 130 files, 11582 ncloc, 1755 violations;
+у BSL-файла подтверждён SCM blame. Scanner записал revision c67d978.
+
+Первый запуск `27190c9e-b4a7-43ec-8743-28d1c5fe07a0` выявил реальную
+ошибку: Desktop сообщает отсутствующий том как `volume NAME not found`,
+а код принимал только `no such`. До создания ресурсов проба остановилась,
+сохранив uncertain record. Исправление `e9a3aa1`: точное имя ресурса и
+проверка exit1/нет truncated stderr; регрессионный тест RED→GREEN,
+20/20 Docker-тестов PASS, включая отказ для посторонних not-found ошибок.
+Успешные Desktop-анализы выше выполнены Windows CLI из этого релиза:
+SHA256 `85398edddf3f7d133f7c103fb9fc41b5eb0200426bf87c653c8532601b7fb516`.
+
+Команда ручной очистки исходной записи выявила второй дефект:
+open_local_workspace отвергал Sonar-only lifecycle=cleanup-pending.
+Исправление `6108d50` разрешает открытие только cleanup-pending с pending
+Sonar resources; running и managed guards сохранены. Тест RED→GREEN,
+75 RunStore + 20 Docker PASS; полная Rust-регрессия 723 passed, 0 failed,
+4 ignored; Clippy all-targets -Dwarnings PASS.
+
+Полная команда очистки выявила следующий переход: после успешной очистки
+resources запуск оставался cleanup-pending, а общий путь вызывал только
+cleanup_retained_run. Исправление `6083678` проверено реальным CLI-тестом
+`cleaned_sonar_resources_allow_cli_to_finish_pending_local_cleanup` RED→GREEN:
+повторный вход разрешён с валидной clean Sonar record, команда завершает
+abandoned run, сохраняя исходный terminal_exit. Running/managed guards
+остаются. Фактическая запись `27190c9e…` очищена CLI из test build этого кода:
+resource phase=finished, cleanup=clean, lifecycle=terminal, retained=false,
+exit=infra. Код команды 3 отражает исходный результат анализа, не ошибку
+очистки. Полная Rust-регрессия: 724 passed, 0 failed, 4 ignored;
+Clippy all-targets -Dwarnings PASS. Итоговый релиз ниже включает этот код.
+
+Приватные локальные evidence: windows-desktop-scanner-retry.log,
+windows-desktop-api.log, windows-desktop/{mount,copy}.json в workspace плана.
 
 GitLab pipeline ещё не запускался; push не выполнялся. Аннотации реального
 job, failed retry и параллельные pipeline остаются критериями приёмки.
@@ -103,7 +155,7 @@ MR-анализ также не проверен реальным MR.
 
 ## Регрессия и локальный релиз 0.1.19
 
-После последних изменений приложения (`835baac`): cargo test — 720 passed,
+После последних изменений приложения (`6083678`): cargo test — 724 passed,
 0 failed, 4 existing infrastructure tests ignored; Clippy all-targets
 с `-D warnings` — PASS. Доступная GUI-регрессия — 754/754 PASS; ещё
 32 Workstation-сценария требуют отдельных настроек стенда. Первый полный
@@ -114,8 +166,8 @@ GUI-запуск имел 34 ошибки: отсутствующие prerequisi
 их SHA256 sidecars и содержимое ZIP сверены; CLI сообщает 0.1.19.
 Актуальные native GUI/companion smoke tests — 2/2 PASS.
 
-- Windows CLI SHA256: `096b2a5ec79106dd1ff07b5dc90b90ea9730a48dfe3f738ed5e1fed31f0a7c73`.
-- Windows GUI: `42d0b79258eec0c8781e5809342362b6d83abd189e6e4f94c8afdcab346e34c2`.
-- Linux GNU: `24578e8404943d5fabf4e9a08bcd3e8775e86f9072a7db89fb8972242534223a`.
-- Linux musl: `388357ddd96677acaa3968227b977cb3cf48ca207c64c0f0cdf6ee06fe74f5b5`.
-- `build/release/v8_ci_v0_1_19.zip`: `6b48ca2728128e6adbc61a04fc94bc233ed3bbb23193ab5c651735e2af03778f`.
+- Windows CLI SHA256: `a909b4226765b9e92cfacd88e501e6aaf3ac4da662e50087c084dff5da0a975d`.
+- Windows GUI: `e512ba413daa05fc7cfab93a257b74c1adb03b812942c097e55b008ebe98b651`.
+- Linux GNU: `e1d491560aeb8a201eb927601159a11e4daee67456a619e28ea18e753d1b77d5`.
+- Linux musl: `aa62803c0aae29da9ec81d74afe15b103b6278f6e814f3cab30b3d881aa51263`.
+- `build/release/v8_ci_v0_1_19.zip`: `990ce1c239501cff4bcd061399e4c25de8d330c74aba1b82caac2222e0d77689`.

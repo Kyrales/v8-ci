@@ -88,6 +88,9 @@ try {
         $fresh = @(Get-ChildItem -LiteralPath $runs -Directory | Where-Object Name -NotIn $before)
         if ($fresh.Count -ne 1) { throw 'Expected one fresh run' }
         $run = $fresh[0].FullName
+        foreach ($runLog in Get-ChildItem -LiteralPath $run -Recurse -File -Filter '*.log') {
+            if ([IO.File]::ReadAllText($runLog.FullName).Contains($env:SONAR_TOKEN)) { throw 'Token found in run log' }
+        }
         $result = Get-Content -Raw (Join-Path $run 'results/sonar/sonar.scan/result.json') | ConvertFrom-Json
         $resources = Get-Content -Raw (Join-Path $run 'sonar-resources.json') | ConvertFrom-Json
         if ($result.status -ne 'submitted' -or $resources.cleanup -ne 'clean') { throw 'Submission/cleanup failed' }
@@ -98,7 +101,7 @@ try {
         $leftVolumes = & docker --context $context volume ls -q --filter "label=io.v8-ci.sonar.owner=$($resources.nonce)"
         Check-Native 'Volume cleanup check failed'
         if ($leftContainers -or $leftVolumes) { throw 'Owned resources remain; reconcile before retry' }
-        @{case="windows-$Target-$transport";exit=$code;commit=$commit;run_root=$run;result=$result;
+        @{case="windows-$Target-$transport";exit=$code;commit=$commit;cli_sha256=$manifest.cli_sha256;run_root=$run;result=$result;
             resources=$resources;source_copy=$copied;token_in_log=$false} | ConvertTo-Json -Depth 20 |
             Set-Content -Encoding utf8 (Join-Path $root "$transport.json")
         Write-Output "PASS windows-$Target-$transport : $($result.status)"

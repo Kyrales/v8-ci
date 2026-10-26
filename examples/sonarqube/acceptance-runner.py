@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Approved operator probe: execute the existing acceptance CLI inside the runner."""
 import json
+import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -47,6 +48,7 @@ def main():
     fresh = set((build / 'v8-ci').iterdir()) - before
     assert len(fresh) == 1
     run = fresh.pop()
+    assert not any(env['SONAR_TOKEN'] in log.read_text() for log in run.rglob('*.log'))
     result = json.loads((run / 'results/sonar/sonar.scan/result.json').read_text())
     resources = json.loads((run / 'sonar-resources.json').read_text())
     assert result['status'] == 'submitted'
@@ -58,6 +60,8 @@ def main():
     evidence = {'case': 'runner-mount', 'exit': code, 'runner_id': RUNNER,
                 'commit': COMMIT, 'run_root': str(run), 'result': result,
                 'resources': resources, 'token_in_log': False}
+    with (ROOT / 'v8-ci').open('rb') as binary:
+        evidence['cli_sha256'] = hashlib.file_digest(binary, 'sha256').hexdigest()
     (ROOT / 'runner-mount.json').write_text(json.dumps(evidence, indent=2))
     print(json.dumps(evidence))
 
