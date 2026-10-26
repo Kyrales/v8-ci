@@ -89,18 +89,19 @@ public sealed class EnvironmentEditorViewModel
             var credentials = Credentials;
             var root = Root();
             var selected = SelectedProfile.Length > 0 && root?["profiles"] is JsonObject profiles ? profiles[SelectedProfile] as JsonObject : null;
+            var sonarToken = root?["sonar"] is JsonObject sonar ? sonar["token_env"]?.ToString() ?? "SONAR_TOKEN" : null;
             var effectiveExecutor = selected?["executor"] ?? root?["executor"];
             var executors = new[] { effectiveExecutor };
             var forwarded = executors.OfType<JsonObject>().SelectMany(executor => (executor["env"] as JsonArray)?.Select(value => value?.ToString() ?? "") ?? [])
                 .Where(EnvDocument.ValidName);
-            var names = entries.Keys.Concat(Workspace.DeclaredNames).Concat(forwarded).Concat(PreferredVariable is { } preferred ? new[] { preferred } : []).Concat((IncludeProjectBindings ? Documents.SourceDocuments : []).SelectMany(document =>
+            var names = entries.Keys.Concat(Workspace.DeclaredNames).Concat(forwarded).Concat(sonarToken is not null && EnvDocument.ValidName(sonarToken) ? new[] { sonarToken } : []).Concat(PreferredVariable is { } preferred ? new[] { preferred } : []).Concat((IncludeProjectBindings ? Documents.SourceDocuments : []).SelectMany(document =>
                 Regex.Matches(document.Draft, @"\$\{([A-Za-z_][A-Za-z0-9_]*)\}").Select(match => match.Groups[1].Value)))
                 .Concat(credentials.Where(credential => !credential.HasLiteral).Select(credential => credential.Variable)).Distinct(StringComparer.OrdinalIgnoreCase)
                 .OrderBy(name => name == PreferredVariable ? -1 : name == "ONEC_HASP_SERVER" ? 0 : 1)
                 .ThenBy(name => { var index = credentials.ToList().FindIndex(binding => binding.Variable.Equals(name, StringComparison.OrdinalIgnoreCase)); return index < 0 ? int.MaxValue : index; })
                 .ThenBy(name => name, StringComparer.OrdinalIgnoreCase);
             return names.Select(name => new EnvironmentRow(name, entries.GetValueOrDefault(name)?.Kind ?? EnvValueKind.Unset,
-                name == "ONEC_HASP_SERVER" ? "Сервер лицензирования 1С" : string.Join(", ", credentials.Where(credential => credential.Variable.Equals(name, StringComparison.OrdinalIgnoreCase)).Select(credential => credential.Purpose)) is { Length: > 0 } purpose ? purpose : "Переменная окружения",
+                name == sonarToken ? "Токен анализа SonarQube" : name == "ONEC_HASP_SERVER" ? "Сервер лицензирования 1С" : string.Join(", ", credentials.Where(credential => credential.Variable.Equals(name, StringComparison.OrdinalIgnoreCase)).Select(credential => credential.Purpose)) is { Length: > 0 } purpose ? purpose : "Переменная окружения",
                 entries.TryGetValue(name, out var entry) && entry.Kind != EnvValueKind.Unset && inherited.TryGetValue(name, out var inheritedValue) && Workspace.ReadValue(name) != inheritedValue)).ToArray();
         }
     }

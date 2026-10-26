@@ -183,7 +183,7 @@ public sealed class PolicyWorkspace
         var document = new ConfigurationDocument(path, DocumentRole.HostPolicy, bytes);
         if (!document.IsSyntaxValid) throw new InvalidOperationException("Некорректный файл политики.");
         var root = FieldValidation.ToJson(document.YamlRoot) as System.Text.Json.Nodes.JsonObject ?? throw new InvalidOperationException("Ожидается объект политики.");
-        var allowed = new[] { "allowed_env", "mount_roots", "approved_shared_lock_roots", "continuation", "resource_registry_root" };
+        var allowed = new[] { "allowed_env", "mount_roots", "approved_shared_lock_roots", "sonar_mounts", "continuation", "resource_registry_root" };
         if (root.Any(entry => !allowed.Contains(entry.Key, StringComparer.Ordinal))) throw new InvalidOperationException("Неизвестное поле политики.");
         var permissions = ParsePermissions(document.Draft);
         return new(path, document.Draft, permissions, permissions) { StagedEnabled = root["continuation"] is not null, FileHash = ConfigurationDocument.Hash(bytes) };
@@ -203,6 +203,19 @@ public sealed class PolicyWorkspace
                 else throw new InvalidOperationException("Ожидается строка разрешения: " + key);
         }
         if (root["continuation"] is { } continuation) permissions.Add("Продолжение CI: " + continuation.ToJsonString());
+        if (root["sonar_mounts"] is { } sonar)
+        {
+            if (sonar is not System.Text.Json.Nodes.JsonArray grants) throw new InvalidOperationException("Ожидается список разрешений sonar_mounts.");
+            foreach (var item in grants)
+            {
+                if (item is not System.Text.Json.Nodes.JsonObject grant || grant.Count != 2 ||
+                    grant["endpoint"] is not System.Text.Json.Nodes.JsonValue endpoint || !endpoint.TryGetValue<string>(out var endpointText) ||
+                    grant["root"] is not System.Text.Json.Nodes.JsonValue directory || !directory.TryGetValue<string>(out var rootText))
+                    throw new InvalidOperationException("Укажите endpoint и root разрешения SonarScanner.");
+                new SonarMountGrant(endpointText, rootText).Validate();
+                permissions.Add("SonarScanner: " + endpointText + " → " + rootText);
+            }
+        }
         return permissions.ToArray();
     }
 }
