@@ -12,6 +12,8 @@ cap-std = "4"
 cap-fs-ext = "4"
 chrono = { version = "0.4", default-features = true, features = ["clock"] }
 fs2 = "0.4"
+java-properties = "2"
+encoding_rs = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls", "stream"] }
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
