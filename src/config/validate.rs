@@ -407,6 +407,12 @@ fn resolve_config_with_scope(
     } else {
         None
     };
+    // A scoped configuration contains only its selected pipeline. Keep its
+    // default inside that view; the original default was validated above.
+    let default_pipeline = scope
+        .as_ref()
+        .map(|scope| scope.pipeline.clone())
+        .or(raw.default_pipeline);
     Ok(ResolvedConfig {
         runtime_requires_runner: uses_infobase,
         sonar,
@@ -419,7 +425,7 @@ fn resolve_config_with_scope(
             raw.project.as_deref().unwrap_or("v8project.yaml"),
         ),
         selected_profile,
-        default_pipeline: raw.default_pipeline,
+        default_pipeline,
         executor,
         infobase,
         prepare,
