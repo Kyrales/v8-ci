@@ -517,6 +517,38 @@ fn notification_fixture(state: StepState) -> NotificationState {
 }
 
 #[test]
+fn syntax_notification_omits_test_fraction_and_keeps_skips_errors_and_duration() {
+    let mut state = notification_fixture(StepState::Succeeded);
+    state.steps = vec![NotificationStep {
+        id: "v8.syntax".into(),
+        state: StepState::Succeeded,
+        duration_ms: 235_000,
+        statistics: Some(TestStatistics {
+            total: 472,
+            passed: 0,
+            failed: 0,
+            skipped: 472,
+            errors: 0,
+        }),
+        va_group: None,
+    }];
+    let rendered = render_notification(&state);
+    assert!(
+        rendered.contains("Синтаксическая проверка — успешно, пропущено 472, 3 мин 55 сек\n"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("0 из 472"));
+    state.steps[0].state = StepState::TestFailed;
+    state.steps[0].statistics.as_mut().unwrap().errors = 2;
+    let rendered = render_notification(&state);
+    assert!(
+        rendered
+            .contains("Синтаксическая проверка — ошибки, ошибок 2, пропущено 472, 3 мин 55 сек\n"),
+        "{rendered}"
+    );
+}
+
+#[test]
 fn russian_notification_matches_success_template_and_archive_name() {
     assert_eq!(
         render_notification(&notification_fixture(StepState::Succeeded)),

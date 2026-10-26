@@ -910,3 +910,14 @@ async fn run_helper(
 fn error(value: impl std::fmt::Display) -> SonarError {
     SonarError(value.to_string())
 }
+
+/// Scanner owns its Docker resources independently of database workers.
+pub(crate) fn resources_quiescent(root: &std::path::Path) -> bool {
+    let path = root.join("sonar-resources.json");
+    match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Ok(_) => resources::SonarResourceRecord::load(&path)
+            .is_ok_and(|record| record.cleanup == "clean"),
+        Err(_) => false,
+    }
+}

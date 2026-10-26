@@ -24,6 +24,24 @@ impl PipelineStepExecutor<'_, '_, '_> {
         log: ProcessLogContext,
         cancellation: CancellationToken,
     ) -> StepExecutionOutcome {
+        self.sonar_scan_access(
+            &mut RunStoreAccess::new(store),
+            attempt,
+            timeout,
+            log,
+            cancellation,
+        )
+        .await
+    }
+
+    pub(super) async fn sonar_scan_access(
+        &mut self,
+        store: &mut RunStoreAccess<'_>,
+        attempt: u32,
+        timeout: Option<Duration>,
+        log: ProcessLogContext,
+        cancellation: CancellationToken,
+    ) -> StepExecutionOutcome {
         let redactions = self.config.redactions.clone();
         let operation = async {
             if let Some(export) = gitlab_export(&project_root(self.config))? {
@@ -42,7 +60,9 @@ impl PipelineStepExecutor<'_, '_, '_> {
                 &config.properties_file,
                 &self.config.policy,
             )?;
-            let ci = store.ci_context().map_err(|e| SonarError(e.to_string()))?;
+            let ci = store
+                .with(|store| store.ci_context())
+                .map_err(|e| SonarError(e.to_string()))?;
             let mut context = resolve_sonar_context(ci.as_ref(), &crate::ProcessEnv)?;
             let git = resolve_executable(&configured_executable("V8_CI_GIT", "git")).ok();
             if ci.is_none()
@@ -136,13 +156,15 @@ impl PipelineStepExecutor<'_, '_, '_> {
                 attempt,
             )?;
             let export = gitlab_export(inputs.root())?;
-            publish_sonar_artifacts(
-                store,
-                &result,
-                Some(&output.metadata),
-                &output.log,
-                &redactions,
-            )?;
+            store.with(|store| {
+                publish_sonar_artifacts(
+                    store,
+                    &result,
+                    Some(&output.metadata),
+                    &output.log,
+                    &redactions,
+                )
+            })?;
             if let (Some(export), Some(submission)) = (export, result.submission()) {
                 export.publish(submission)?;
             }
@@ -164,7 +186,9 @@ impl PipelineStepExecutor<'_, '_, '_> {
             Err(error) => {
                 let message = redactions.redact(&error.to_string());
                 let failure = SonarResult::failed(&message, &redactions, attempt);
-                let _ = publish_sonar_artifacts(store, &failure, None, &message, &redactions);
+                let _ = store.with(|store| {
+                    publish_sonar_artifacts(store, &failure, None, &message, &redactions)
+                });
                 if let Ok(Some(export)) = gitlab_export(&project_root(self.config)) {
                     let _ = export.clear();
                 }
@@ -212,6 +236,123 @@ mod tests {
         }
     }
     struct NoProcesses;
+
+    struct PrepareWaitsForSonar {
+        result: PathBuf,
+    }
+
+    #[async_trait]
+    impl ProcessPort for PrepareWaitsForSonar {
+        async fn run(
+            &self,
+            request: ProcessRequest,
+            _: CancellationToken,
+        ) -> Result<ProcessOutput, ProcessError> {
+            let push = request.args.iter().any(|arg| arg == "push");
+            if push {
+                // Preparation cannot complete until the independently running scanner
+                // has committed its failure artifact through the same journal.
+                while !self.result.exists() {
+                    tokio::task::yield_now().await;
+                }
+            }
+            Ok(ProcessOutput {
+                status: ProcessStatus::Exited(0),
+                stdout: crate::process::CapturedOutput {
+                    text: if push {
+                        include_str!("../../tests/fixtures/runner/push-ok.json")
+                    } else {
+                        include_str!("../../tests/fixtures/runner/version-ok.json")
+                    }
+                    .into(),
+                    truncated: false,
+                },
+                stderr: Default::default(),
+                duration: Duration::from_millis(1),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn graph_sonar_failure_is_published_while_real_prepare_is_running() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::write(root.join("seed.1CD"), b"prepared contents").unwrap();
+        std::fs::write(
+            root.join("v8project.yaml"),
+            "format: EDT\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: .\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("sonar-project.properties"),
+            "sonar.projectKey=test\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("v8ci.yaml"), format!("version: 2\nscheduling: {{max_parallel: 2}}\ninfobase: {{type: file, seed: seed.1CD}}\npipelines:\n  ci:\n    - step: v8.prepare\n      needs: []\n    - sonar.scan\n    - v8.cleanup\nsonar:\n  server_url: http://sonar:9000\n  scanner:\n    image: scanner@sha256:{}\n", "a".repeat(64))).unwrap();
+        let mut policy = HostPolicy::deny_all();
+        policy.allowed_env.insert("SONAR_TOKEN".into());
+        policy.mount_roots.push(root.to_owned());
+        let config = crate::config::resolve_config(
+            crate::config::load_config(&root.join("v8ci.yaml"), &Environment).unwrap(),
+            Selection::default(),
+            &policy,
+        )
+        .unwrap();
+        let plan = crate::planner::Planner::build(&config, "ci").unwrap();
+        assert_eq!(
+            plan.execution().mode,
+            crate::config::PipelineExecutionMode::Graph
+        );
+        let mut store = RunStore::create(root, config.redactions.clone()).unwrap();
+        let port = PrepareWaitsForSonar {
+            result: store.root().join("results/sonar/sonar.scan/result.json"),
+        };
+        let executor = ExecutorContext::Local(
+            crate::executor::LocalExecutor::prepare(
+                crate::config::LocalExecutorConfig {
+                    env: BTreeMap::new(),
+                },
+                policy,
+                ExecutorLayout {
+                    project_root: root.to_owned(),
+                    run_root: store.root().to_owned(),
+                    docker_executable: "missing-docker".into(),
+                    runner_executable: "missing-runner".into(),
+                    run_id: "test".into(),
+                },
+                &port,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap(),
+        );
+        std::fs::remove_file(root.join("sonar-project.properties")).unwrap();
+        let mut serial = PipelineStepExecutor::new(&config, &executor, "test".into()).unwrap();
+        serial.enable_graph();
+        let workers =
+            crate::composition::GraphPipelineExecutor::new(&config, &executor, "test".into());
+        let mut scheduler = crate::scheduler::Scheduler::new(&mut store, CancellationToken::new());
+        let summary = tokio::time::timeout(
+            Duration::from_secs(5),
+            scheduler.run_graph(&plan, None, &workers, &mut serial),
+        )
+        .await
+        .expect("Sonar must publish while preparation is blocked")
+        .unwrap();
+        assert_eq!(
+            summary.outcome(&StepId::new("v8.prepare")),
+            Some(&StepExecutionOutcome::Succeeded)
+        );
+        assert!(matches!(
+            summary.outcome(&StepId::new("sonar.scan")),
+            Some(StepExecutionOutcome::InfraFailedWithReason { .. })
+        ));
+        assert_eq!(
+            summary.outcome(&StepId::new("v8.cleanup")),
+            Some(&StepExecutionOutcome::Succeeded)
+        );
+        assert!(serial.prepared.is_some());
+    }
     #[async_trait]
     impl ProcessPort for NoProcesses {
         async fn run(

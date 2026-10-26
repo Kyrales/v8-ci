@@ -292,6 +292,12 @@ impl ReservationStore {
                     if path
                         .extension()
                         .is_some_and(|extension| extension == "json")
+                        // Database locks share this root and write <hash>.owner.json.
+                        // Both current and legacy reservations use a SHA-256 stem.
+                        && path.file_stem().and_then(|stem| stem.to_str()).is_some_and(|stem| {
+                            stem.len() == 64
+                                && stem.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                        })
                         && let Some(record) = read_optional(&path)?
                         && let ReservationResource::Server {
                             cluster_id: old_cluster,

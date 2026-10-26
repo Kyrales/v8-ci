@@ -314,6 +314,17 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         log: ProcessLogContext,
         cancellation: CancellationToken,
     ) -> StepExecutionOutcome {
+        self.prepare_access(&mut RunStoreAccess::new(store), timeout, log, cancellation)
+            .await
+    }
+
+    async fn prepare_access(
+        &mut self,
+        store: &mut RunStoreAccess<'_>,
+        timeout: Duration,
+        log: ProcessLogContext,
+        cancellation: CancellationToken,
+    ) -> StepExecutionOutcome {
         let mut server_mutation = false;
         if let InfobaseConfig::Server(server) = &self.config.infobase {
             let resource = ReservationResource::Server {
@@ -324,10 +335,12 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                 reference: server.databases.prepare.clone(),
             };
             let profile = self.config.selected_profile.as_deref().unwrap_or("server");
-            if let Err(error) = store.claim_reservation(profile, resource) {
+            if let Err(error) = store.with(|store| store.claim_reservation(profile, resource)) {
                 return StepExecutionOutcome::infra("prepare.reservation", error.to_string());
             }
-            if let Err(error) = store.begin_reservation_mutation("server-prepare") {
+            if let Err(error) =
+                store.with(|store| store.begin_reservation_mutation("server-prepare"))
+            {
                 return StepExecutionOutcome::infra("prepare.reservation", error.to_string());
             }
             server_mutation = true;
@@ -365,7 +378,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                 prepare_inputs.push(path.clone());
             }
             match Box::pin(
-                crate::executor::docker_prepare::DockerPrepareWorkspace::create_logged(
+                crate::executor::docker_prepare::DockerPrepareWorkspace::create_logged_shared(
                     docker,
                     store,
                     1,
@@ -471,14 +484,14 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             None => &*self.provider,
         };
         let mut result = PrepareStep::new(provider, &operations)
-            .execute(store, &request, cancellation)
+            .execute_shared(store, &request, cancellation)
             .await;
         if workspace.is_some() {
             let ExecutorContext::Docker(docker) = self.executor else {
                 unreachable!()
             };
             if let Err(error) =
-                crate::executor::docker_prepare::DockerPrepareWorkspace::reconcile_logged(
+                crate::executor::docker_prepare::DockerPrepareWorkspace::reconcile_logged_shared(
                     docker,
                     store,
                     Some(log.clone()),
@@ -489,10 +502,12 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                     Ok(_) => error.to_string(),
                     Err(primary) => format!("{primary}; workspace cleanup: {error}"),
                 };
-                let _ = store.mark_cleanup_pending(
-                    "prepare.workspace",
-                    &self.config.redactions.redact(&message),
-                );
+                let _ = store.with(|store| {
+                    store.mark_cleanup_pending(
+                        "prepare.workspace",
+                        &self.config.redactions.redact(&message),
+                    )
+                });
                 result = Err(PrepareError::Configuration {
                     operation: "prepare workspace cleanup",
                     message,
@@ -501,29 +516,32 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         }
         if server_mutation {
             if result.is_err()
-                && let Err(error) = self.provider.reconcile_external_state(store).await
+                && let Err(error) = self.provider.reconcile_external_state_shared(store).await
             {
                 return StepExecutionOutcome::infra(
                     "prepare.reconcile",
                     format!("prepare failed and server mutation reconciliation failed: {error}"),
                 );
             }
-            if let Err(error) = store.complete_reservation_mutation() {
+            if let Err(error) = store.with(|store| store.complete_reservation_mutation()) {
                 return StepExecutionOutcome::infra("prepare.reservation", error.to_string());
             }
         }
         match result {
             Ok(prepared) => {
                 if matches!(prepared, PreparedInfobase::File(_))
-                    && let Some(run_id) = store.identity().map(|identity| identity.run_id.clone())
+                    && let Some(run_id) =
+                        store.with(|store| store.identity().map(|identity| identity.run_id.clone()))
                 {
                     let profile = self.config.selected_profile.as_deref().unwrap_or("file");
-                    if let Err(error) = store.claim_reservation(
-                        profile,
-                        ReservationResource::File {
-                            resource_id: format!("{run_id}-prepared"),
-                        },
-                    ) {
+                    if let Err(error) = store.with(|store| {
+                        store.claim_reservation(
+                            profile,
+                            ReservationResource::File {
+                                resource_id: format!("{run_id}-prepared"),
+                            },
+                        )
+                    }) {
                         return StepExecutionOutcome::infra(
                             "prepare.reservation",
                             error.to_string(),
@@ -1662,6 +1680,9 @@ fn restored_store_test_artifacts(store: &RunStore) -> Vec<ArtifactMetadata> {
 
 #[async_trait]
 impl StoreStepExecutor for PipelineStepExecutor<'_, '_, '_> {
+    fn accept_prepared(&mut self, prepared: PreparedInfobase) {
+        self.prepared = Some(prepared);
+    }
     fn prepared_for_workers(&self) -> Option<PreparedInfobase> {
         self.prepared.clone()
     }
@@ -2065,6 +2086,16 @@ impl PrepareOperations for RuntimePrepareOperations<'_, '_> {
         staged: &StagedInfobase,
         cancellation: CancellationToken,
     ) -> Result<CommandOutcome, PrepareError> {
+        self.build_shared(&mut RunStoreAccess::new(store), staged, cancellation)
+            .await
+    }
+
+    async fn build_shared(
+        &self,
+        store: &mut RunStoreAccess<'_>,
+        staged: &StagedInfobase,
+        cancellation: CancellationToken,
+    ) -> Result<CommandOutcome, PrepareError> {
         let assigned =
             staged_assignment(staged, self.dbms.clone()).ok_or(PrepareError::OperationFailed {
                 operation: "missing server DBMS assignment",
@@ -2082,7 +2113,7 @@ impl PrepareOperations for RuntimePrepareOperations<'_, '_> {
             operation: "effective config",
             message: error.to_string(),
         })?;
-        RunnerClient::new(self.executor, store, self.redactions.clone())
+        RunnerClient::with_store_access(self.executor, store.reborrow(), self.redactions.clone())
             .with_timeout(self.runner_timeout)
             .with_log(self.log.clone())
             .push("v8-prepare/push", config, cancellation)
