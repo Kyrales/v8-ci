@@ -31,7 +31,7 @@
 Последующая отдельная проверка завершилась exit0 и подтвердила состояние.
 Повторная установка и удаление томов не выполнялись.
 
-## Приёмка анализа — выполняется
+## Linux-анализ и жизненный цикл — проверено
 
 После отдельного явного подтверждения пакета Linux-проб создан приватный
 проект `v8_ci_gitlab` (основная ветка `develop`) и project analysis token
@@ -56,10 +56,66 @@
 Регрессионная проверка RED → GREEN, scanner suite 18/18; реальный повтор
 остаётся необходимым после новой сборки.
 
-Следуют реальные BSL/SCM пробы
-через v8-ci: mount, forced copy, Windows → dockerman copy, timeout/cancel
-и проверка очистки. Их нельзя считать проверенными по состоянию HTTP UP.
+После исправлений полный пакет из семи сценариев завершился exit0:
+
+| Сценарий | CLI exit | Результат |
+| --- | --- | --- |
+| Linux mount | 0 | submitted, исходники не копировались, run store скрыт |
+| Forced copy | 0 | submitted |
+| Auto при `.env` | 0 | submitted через copy |
+| Forced mount при `.env` | 3 | отказ до scanner |
+| Timeout | 3 | failed, очистка подтверждена |
+| Cancel | 130 | failed, очистка подтверждена |
+| Повтор после отмены | 0 | submitted |
+
+Все сценарии проверяют отсутствие owned контейнеров/временных томов по
+nonce и `cleanup=clean`. Успешные анализы наблюдали фактическую JVM;
+значение токена отсутствовало в её argv, Docker argv и журнале.
+Наблюдатель использует тот же frozen context/config, что и v8-ci.
+
+Основной mount run: `88c24c0a-2e82-451f-8538-182ad0afe1d0`,
+task `620102d2-78dd-45d8-b41f-dbf4a765fe57`, серверный статус SUCCESS.
+Copy run: `8619f891-1386-45f0-bea6-4f9078b3e579`,
+task `8c75d638-6627-4bbd-a1b3-05f2ff92e932`.
+Последний повтор: `c420513f-8332-4365-90b8-5ecfd7e2b55d`,
+task `d7da9742-6b57-44dc-b341-da1bd0733f48`.
+
+[Результат develop](http://192.168.1.59:9000/dashboard?id=v8_ci_gitlab&branch=develop):
+API показывает 130 файлов, ncloc=11582, 1755 замечаний; проверено правило
+`bsl-language-server:ScheduledJobHandler` и SCM blame BSL-файла.
+Исходный commit checkout: `c67d978e2abda1dd7b3ad6d4de8dc2e662b6c37d`.
+BSL-код между пробами не менялся; manifest отличается при явной смене
+transport в `v8ci.yaml`, поскольку YAML входит в набор входных файлов.
+
+Чистая mount-проба временно убирает исключённый шаблон
+`tools/ci/.env.example` из отдельного checkout и даёт scanner UID1000
+доступ на обход родительского `build`. Оба изменения восстанавливаются
+в `finally`; закрытые run directories остаются перекрыты пустым RO томом.
+Исходная копия с шаблоном/закрытым родителем безопасно выбирала copy.
+
+Эти пробы запускали CLI на Linux-хосте в каталоге с известным runner bind
+mapping. Запуск самого CLI внутри runner-контейнера, Windows Desktop
+mount/copy и Windows → dockerman copy пока не выполнены.
 
 GitLab pipeline ещё не запускался; push не выполнялся. Аннотации реального
 job, failed retry и параллельные pipeline остаются критериями приёмки.
 MR-анализ также не проверен реальным MR.
+
+## Регрессия и локальный релиз 0.1.19
+
+После последних изменений приложения (`835baac`): cargo test — 720 passed,
+0 failed, 4 existing infrastructure tests ignored; Clippy all-targets
+с `-D warnings` — PASS. Доступная GUI-регрессия — 754/754 PASS; ещё
+32 Workstation-сценария требуют отдельных настроек стенда. Первый полный
+GUI-запуск имел 34 ошибки: отсутствующие prerequisites и 4 fixture timeout;
+таймауты не повторились в доступном полном прогоне.
+
+Стандартный `build-release.ps1` завершился exit0. Четыре бинарника,
+их SHA256 sidecars и содержимое ZIP сверены; CLI сообщает 0.1.19.
+Актуальные native GUI/companion smoke tests — 2/2 PASS.
+
+- Windows CLI SHA256: `096b2a5ec79106dd1ff07b5dc90b90ea9730a48dfe3f738ed5e1fed31f0a7c73`.
+- Windows GUI: `42d0b79258eec0c8781e5809342362b6d83abd189e6e4f94c8afdcab346e34c2`.
+- Linux GNU: `24578e8404943d5fabf4e9a08bcd3e8775e86f9072a7db89fb8972242534223a`.
+- Linux musl: `388357ddd96677acaa3968227b977cb3cf48ca207c64c0f0cdf6ee06fe74f5b5`.
+- `build/release/v8_ci_v0_1_19.zip`: `6b48ca2728128e6adbc61a04fc94bc233ed3bbb23193ab5c651735e2af03778f`.
