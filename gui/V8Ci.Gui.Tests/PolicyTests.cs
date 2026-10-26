@@ -8,6 +8,39 @@ namespace V8Ci.Gui.Tests;
 public sealed class PolicyTests
 {
     [Fact]
+    public async Task SonarRootFollowsConfiguredRunnerProjectDirectory()
+    {
+        await WithProject((project, documents, root) =>
+        {
+            var sources = Directory.CreateDirectory(Path.Combine(root, "sources")).FullName;
+            documents.SetDraft(documents.ConfigurationPath,
+                documents.Get(documents.ConfigurationPath).Draft.Replace("pipelines: {}", "pipelines: {ci: [sonar.scan]}") +
+                "\nproject: sources/v8project.yaml\nsonar:\n  server_url: http://sonar:9000\n");
+            var policy = new PolicyBuilder(Path.Combine(root, "policies")).Build(project, documents, false);
+            Assert.Contains(sources, policy.MountRoots);
+            Assert.DoesNotContain(project.RepositoryPath, policy.MountRoots);
+            return Task.CompletedTask;
+        });
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SonarRequestsProjectRootOnlyWhenUsed(bool used)
+    {
+        await WithProject((project, documents, root) =>
+        {
+            documents.SetDraft(documents.ConfigurationPath,
+                documents.Get(documents.ConfigurationPath).Draft.Replace("pipelines: {}",
+                    used ? "pipelines: {ci: [sonar.scan]}" : "pipelines: {}") +
+                "\nsonar:\n  server_url: http://sonar:9000\n");
+            var policy = new PolicyBuilder(Path.Combine(root, "policies")).Build(project, documents, false);
+            Assert.Equal(used, policy.MountRoots.Contains(project.RepositoryPath));
+            return Task.CompletedTask;
+        });
+    }
+
+    [Fact]
     public async Task OrdinaryPolicyDoesNotRequireResourceRegistry()
     {
         await WithProject((project, documents, root) =>

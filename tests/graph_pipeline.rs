@@ -21,8 +21,8 @@ use v8_ci::{
 #[derive(Clone)]
 struct NoEnv;
 impl EnvSource for NoEnv {
-    fn get(&self, _: &str) -> Result<Option<String>, EnvError> {
-        Ok(None)
+    fn get(&self, name: &str) -> Result<Option<String>, EnvError> {
+        Ok((name == "SONAR_TOKEN").then(|| "test-token".into()))
     }
     fn clone_box(&self) -> Box<dyn EnvSource> {
         Box::new(self.clone())
@@ -55,6 +55,133 @@ struct Checks {
     active: std::sync::atomic::AtomicUsize,
     peak: std::sync::atomic::AtomicUsize,
 }
+
+#[tokio::test]
+async fn independent_sonar_starts_while_prepare_is_blocked() {
+    sonar_gates(2, false, false, false).await;
+}
+
+#[tokio::test]
+async fn sonar_respects_single_worker_limit() {
+    sonar_gates(1, false, false, false).await;
+}
+
+#[tokio::test]
+async fn sonar_respects_explicit_prepare_dependency() {
+    sonar_gates(2, true, false, false).await;
+}
+
+#[tokio::test]
+async fn cancel_drains_prepare_and_sonar_before_returning() {
+    sonar_gates(2, false, true, false).await;
+}
+
+#[tokio::test]
+async fn sonar_failure_does_not_cancel_independent_prepare() {
+    sonar_gates(2, false, false, true).await;
+}
+
+async fn sonar_gates(max_parallel: usize, needs: bool, cancel: bool, fail: bool) {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("v8ci.yaml");
+    fs::write(
+        temp.path().join("sonar-project.properties"),
+        "sonar.projectKey=test\n",
+    )
+    .unwrap();
+    let sonar = if needs {
+        "step: sonar.scan\n      needs: [v8.prepare]"
+    } else {
+        "sonar.scan"
+    };
+    fs::write(&path, format!("version: 2\nscheduling: {{max_parallel: {max_parallel}}}\ninfobase: {{type: file}}\npipelines:\n  ci:\n    - v8.prepare\n    - {sonar}\n    - v8.cleanup\nsonar:\n  server_url: http://sonar:9000\n  scanner:\n    image: scanner@sha256:{}\n", "a".repeat(64))).unwrap();
+    let mut policy = HostPolicy::deny_all();
+    policy.allowed_env.insert("SONAR_TOKEN".into());
+    policy.mount_roots.push(temp.path().to_owned());
+    let config = v8_ci::config::resolve_config(
+        v8_ci::config::load_config(&path, &NoEnv).unwrap(),
+        Selection::default(),
+        &policy,
+    )
+    .unwrap();
+    let plan = v8_ci::planner::Planner::build(&config, "ci").unwrap();
+    let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+    let mut serial = Serial {
+        prepared: PreparedInfobase::File(FileInfobase::new(
+            temp.path().join("prepared/1Cv8.1CD"),
+            ResourceLease::new(Vec::new()),
+        )),
+    };
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let gates: BTreeMap<_, _> = ["v8.prepare", "sonar.scan"]
+        .map(|id| (id.to_owned(), Arc::new(Semaphore::new(0))))
+        .into();
+    let checks = Checks {
+        started: tx,
+        gates: gates.clone(),
+        outcomes: Mutex::new(if fail {
+            BTreeMap::from([(
+                "sonar.scan".into(),
+                StepExecutionOutcome::infra("sonar.failed", "injected failure"),
+            )])
+        } else {
+            BTreeMap::new()
+        }),
+        active: Default::default(),
+        peak: Default::default(),
+    };
+    let token = CancellationToken::new();
+    let control = async {
+        if max_parallel == 1 || needs {
+            assert_eq!(rx.recv().await.unwrap(), "v8.prepare");
+            assert!(rx.try_recv().is_err());
+            gates["v8.prepare"].add_permits(1);
+            assert_eq!(rx.recv().await.unwrap(), "sonar.scan");
+        } else {
+            let mut starts = vec![rx.recv().await.unwrap(), rx.recv().await.unwrap()];
+            starts.sort();
+            assert_eq!(starts, ["sonar.scan", "v8.prepare"]);
+        }
+        if cancel {
+            token.cancel();
+        } else {
+            gates["sonar.scan"].add_permits(1);
+            gates["v8.prepare"].add_permits(1);
+        }
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        let mut scheduler = Scheduler::new(&mut store, token.clone());
+        tokio::join!(
+            scheduler.run_graph(&plan, None, &checks, &mut serial),
+            control
+        )
+    })
+    .await
+    .expect("Sonar scheduling must make progress without waiting for blocked preparation");
+    let result = result.unwrap();
+    assert_eq!(
+        result.outcome(&StepId::new("v8.prepare")),
+        Some(&if cancel {
+            StepExecutionOutcome::Cancelled
+        } else {
+            StepExecutionOutcome::Succeeded
+        })
+    );
+    let sonar = result.outcome(&StepId::new("sonar.scan")).unwrap();
+    if cancel {
+        assert_eq!(sonar, &StepExecutionOutcome::Cancelled);
+    } else if fail {
+        assert!(matches!(
+            sonar,
+            StepExecutionOutcome::InfraFailedWithReason { .. }
+        ));
+    } else {
+        assert_eq!(sonar, &StepExecutionOutcome::Succeeded);
+    }
+    assert_eq!(checks.active.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(checks.peak.load(std::sync::atomic::Ordering::SeqCst) <= max_parallel);
+}
+
 #[async_trait]
 impl GraphStepExecutor for Checks {
     async fn execute(
@@ -64,6 +191,23 @@ impl GraphStepExecutor for Checks {
         cancellation: CancellationToken,
     ) -> GraphWorkerResult {
         let id = stage.node.id().as_str().to_owned();
+        let prepared = (id == "v8.prepare").then(|| {
+            PreparedInfobase::File(FileInfobase::new(
+                std::env::temp_dir().join("fake-prepared.1CD"),
+                ResourceLease::new(Vec::new()),
+            ))
+        });
+        if id == "v8.prepare" && !self.gates.contains_key(&id) {
+            return GraphWorkerResult {
+                id: stage.node.id().clone(),
+                outcome: StepExecutionOutcome::Succeeded,
+                resources_quiescent: true,
+                materialized: Vec::new(),
+                prepared,
+                progress_message: None,
+            };
+        }
+
         use std::sync::atomic::Ordering;
         let count = self.active.fetch_add(1, Ordering::SeqCst) + 1;
         self.peak.fetch_max(count, Ordering::SeqCst);
@@ -86,6 +230,8 @@ impl GraphStepExecutor for Checks {
             outcome,
             resources_quiescent,
             materialized: Vec::new(),
+            prepared,
+            progress_message: None,
         }
     }
 }

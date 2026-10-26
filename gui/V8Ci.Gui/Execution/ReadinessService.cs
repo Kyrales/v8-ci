@@ -12,6 +12,7 @@ public sealed class ReadinessResult
     private readonly OperationSnapshot snapshot;
     private readonly DockerRuntime? docker;
     private readonly DockerExecutionIdentity? dockerIdentity;
+    private readonly DockerExecutionIdentity? sonarIdentity;
     public OperationSnapshot PreparedSnapshot { get; }
     public bool CanRun { get; }
     public DockerExecutionIdentity? UpdatedDockerImage { get; init; }
@@ -23,15 +24,16 @@ public sealed class ReadinessResult
     public string? DockerEndpoint => ReadinessService.Argument(PreparedSnapshot.Arguments, "--expected-docker-endpoint");
     public string? DockerImageId => ReadinessService.Argument(PreparedSnapshot.Arguments, "--expected-docker-image-id");
     internal ReadinessResult(OperationSnapshot snapshot, bool ready, IReadOnlyList<string> diagnostics, string? executableHash,
-        OperationSnapshot? prepared = null, DockerRuntime? docker = null, DockerExecutionIdentity? dockerIdentity = null)
-    { this.snapshot = snapshot; PreparedSnapshot = prepared ?? snapshot; this.docker = docker; this.dockerIdentity = dockerIdentity;
+        OperationSnapshot? prepared = null, DockerRuntime? docker = null, DockerExecutionIdentity? dockerIdentity = null, DockerExecutionIdentity? sonarIdentity = null)
+    { this.snapshot = snapshot; PreparedSnapshot = prepared ?? snapshot; this.docker = docker; this.dockerIdentity = dockerIdentity; this.sonarIdentity = sonarIdentity;
         CanRun = ready; Diagnostics = Array.AsReadOnly(diagnostics.ToArray()); ExecutableHash = executableHash; }
 
     public async Task<bool> IsCurrentAsync(OperationSnapshot candidate, CancellationToken ct)
     {
         if (!CanRun || !(ReferenceEquals(snapshot, candidate) || ReferenceEquals(PreparedSnapshot, candidate)) || !await ReadinessService.FilesMatchAsync(candidate, ct).ConfigureAwait(false)) return false;
         try { return await ReadinessService.HashAsync(candidate.Executable, ct).ConfigureAwait(false) == ExecutableHash &&
-            (docker is null || dockerIdentity is null || await docker.IsCurrentAsync(PreparedSnapshot, dockerIdentity, ct).ConfigureAwait(false)); }
+            (docker is null || (dockerIdentity is null || await docker.IsCurrentAsync(PreparedSnapshot, dockerIdentity, ct).ConfigureAwait(false)) &&
+                (sonarIdentity is null || await docker.IsCurrentAsync(PreparedSnapshot, sonarIdentity, ct).ConfigureAwait(false))); }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return false; }
     }
 }
@@ -51,7 +53,7 @@ public sealed class ReadinessService(DockerRuntime? dockerRuntime = null)
             var compatibility = await new CliCompatibility().CheckAsync(snapshot, ct).ConfigureAwait(false);
             executableHash = compatibility.ExecutableHash;
             if (!compatibility.CanRun) return new(snapshot, false, compatibility.Diagnostics, executableHash);
-            var prepared = snapshot; DockerExecutionIdentity? identity = null; DockerRuntime? docker = null;
+            var prepared = snapshot; DockerExecutionIdentity? identity = null; DockerExecutionIdentity? scannerIdentity = null; DockerRuntime? docker = null;
             if (snapshot.DockerImageReference is { } image)
             {
                 docker = dockerRuntime ?? new DockerRuntime(DockerRuntime.LocateExecutable(snapshot.Environment));
@@ -66,7 +68,22 @@ public sealed class ReadinessService(DockerRuntime? dockerRuntime = null)
                 Set("--docker-context", identity.Context); Set("--expected-docker-endpoint", identity.Endpoint); Set("--expected-docker-image-id", identity.ImageId);
                 prepared = new(snapshot.Id, snapshot.Project, snapshot.Kind, snapshot.Executable, args, snapshot.WorkingDirectory, snapshot.Environment,
                     snapshot.LockedPaths, snapshot.SensitiveValues, snapshot.FileHashes, snapshot.ConfigurationReady, snapshot.DockerImageReference,
-                    snapshot.ResourceKeys.Append(V8Ci.Gui.Docker.DockerResourceIdentity.Key(identity.Endpoint, image)).Distinct(StringComparer.Ordinal).ToArray(), identity.Endpoint, snapshot.CancelProcessTree, snapshot.DockerContext, snapshot.StageSelection) { GitBranchName = snapshot.GitBranchName };
+                    snapshot.ResourceKeys.Append(V8Ci.Gui.Docker.DockerResourceIdentity.Key(identity.Endpoint, image)).Distinct(StringComparer.Ordinal).ToArray(), identity.Endpoint, snapshot.CancelProcessTree, snapshot.DockerContext, snapshot.StageSelection) { GitBranchName = snapshot.GitBranchName, SonarScannerImageReference = snapshot.SonarScannerImageReference };
+            }
+            if (snapshot.SonarScannerImageReference is { } scannerImage)
+            {
+                docker ??= dockerRuntime ?? new DockerRuntime(DockerRuntime.LocateExecutable(snapshot.Environment));
+                scannerIdentity = await docker.InspectAsync(snapshot, Argument(snapshot.Arguments, "--sonar-docker-context"), scannerImage, ct).ConfigureAwait(false);
+                if (Argument(snapshot.Arguments, "--expected-sonar-docker-endpoint") is { } scannerEndpoint && scannerIdentity.Endpoint != scannerEndpoint ||
+                    Argument(snapshot.Arguments, "--expected-sonar-docker-image-id") is { } scannerId && scannerIdentity.ImageId != scannerId)
+                    return Failed("Docker context или образ SonarScanner изменился. Повторите проверку.");
+                var args = prepared.Arguments.ToList();
+                void Set(string flag, string value) { var index = args.IndexOf(flag); if (index < 0) args.AddRange([flag, value]); else args[index + 1] = value; }
+                Set("--sonar-docker-context", scannerIdentity.Context); Set("--expected-sonar-docker-endpoint", scannerIdentity.Endpoint); Set("--expected-sonar-docker-image-id", scannerIdentity.ImageId);
+                prepared = new OperationSnapshot(prepared.Id, prepared.Project, prepared.Kind, prepared.Executable, args, prepared.WorkingDirectory, prepared.Environment,
+                    prepared.LockedPaths, prepared.SensitiveValues, prepared.FileHashes, prepared.ConfigurationReady, prepared.DockerImageReference,
+                    prepared.ResourceKeys, prepared.DockerEndpoint, prepared.CancelProcessTree, prepared.DockerContext, prepared.StageSelection)
+                    { GitBranchName = prepared.GitBranchName, SonarScannerImageReference = scannerImage };
             }
             var validation = ValidationSnapshot(prepared);
             var invocation = await new CliClient().StartAsync(validation, ct).ConfigureAwait(false);
@@ -128,7 +145,9 @@ public sealed class ReadinessService(DockerRuntime? dockerRuntime = null)
                 return Failed("Настройки или CLI изменились во время проверки. Повторите проверку.");
             if (docker is not null && identity is not null && !await docker.IsCurrentAsync(prepared, identity, ct).ConfigureAwait(false))
                 return Failed("Docker context или образ изменился во время проверки.");
-            return new(snapshot, true, [], executableHash, prepared, docker, identity);
+            if (docker is not null && scannerIdentity is not null && !await docker.IsCurrentAsync(prepared, scannerIdentity, ct).ConfigureAwait(false))
+                return Failed("Docker context или образ SonarScanner изменился во время проверки.");
+            return new(snapshot, true, [], executableHash, prepared, docker, identity, scannerIdentity);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or JsonException or KeyNotFoundException or TimeoutException)
         { return Failed("Не удалось проверить проект. Проверьте файлы, CLI и выбранную политику хоста."); }
@@ -192,7 +211,7 @@ public sealed class ReadinessService(DockerRuntime? dockerRuntime = null)
         if (args.Contains("--through") && !args.Contains("--staged")) args.Add("--staged");
         return new(Guid.NewGuid(), snapshot.Project, OperationKind.Validate, snapshot.Executable, args, snapshot.WorkingDirectory,
             snapshot.Environment, snapshot.LockedPaths, snapshot.SensitiveValues, snapshot.FileHashes, snapshot.ConfigurationReady, snapshot.DockerImageReference,
-            snapshot.ResourceKeys, snapshot.DockerEndpoint, snapshot.CancelProcessTree, snapshot.DockerContext, snapshot.StageSelection) { GitBranchName = snapshot.GitBranchName };
+            snapshot.ResourceKeys, snapshot.DockerEndpoint, snapshot.CancelProcessTree, snapshot.DockerContext, snapshot.StageSelection) { GitBranchName = snapshot.GitBranchName, SonarScannerImageReference = snapshot.SonarScannerImageReference };
     }
 
     internal static string? Argument(IReadOnlyList<string> args, string flag)

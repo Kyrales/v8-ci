@@ -291,6 +291,8 @@ pub trait StoreStepExecutor: Send {
         None
     }
 
+    fn accept_prepared(&mut self, _prepared: crate::infobase::PreparedInfobase) {}
+
     fn supports_va_block(&self) -> bool {
         false
     }

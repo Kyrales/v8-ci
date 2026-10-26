@@ -3,6 +3,7 @@ using System.IO;
 using System.Security.Cryptography;
 using System.Text.RegularExpressions;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using V8Ci.Gui.Configuration;
 using V8Ci.Gui.Projects;
 
@@ -104,8 +105,25 @@ public sealed class CommandBuilder(string executable)
             ?? (request is CleanupRequest or CleanRequest ? null : documents.ReadYamlScalar(documents.ConfigurationPath, ["default_profile"]));
         string[] executorKeys = request is not (CleanupRequest or CleanRequest) && profile is not null && documents.ReadYamlScalar(documents.ConfigurationPath, ["profiles", profile, "executor", "type"]) is not null
             ? ["profiles", profile, "executor"] : ["executor"];
+        var runSelection = request switch { RunRequest run => run.Selection, ValidateRequest validate => validate.Selection, _ => null };
+        var onlyStages = request switch { RunRequest run => run.OnlyStageIds, ValidateRequest validate => validate.OnlyStageIds, _ => null };
+        var configForm = new ConfigurationForm(documents, documents.ConfigurationPath, "orchestrator");
+        var pipelineNode = runSelection is null ? null : configForm.ReadValue(["pipelines", runSelection.Pipeline]);
+        var pipelineSteps = (pipelineNode as JsonArray ?? (pipelineNode as JsonObject)?["steps"] as JsonArray)?
+            .Select(node => node is JsonObject step ? step["step"]?.ToString() : node?.ToString()).OfType<string>().ToArray() ?? [];
+        var sonarSelected = pipelineSteps.Contains("sonar.scan") && (onlyStages is null || onlyStages.Contains("sonar.scan"));
+        var sonarOnly = sonarSelected && !(onlyStages ?? pipelineSteps).Any(step => step is not null && step.StartsWith("v8.", StringComparison.Ordinal) && step != "v8.cleanup");
+        string? scannerImage = null;
+        if (sonarSelected)
+        {
+            scannerImage = documents.ReadYamlScalar(documents.ConfigurationPath, ["sonar", "scanner", "image"]) ?? "";
+            scannerImage = Regex.Replace(scannerImage, @"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", match => environment.GetValueOrDefault(match.Groups[1].Value) ?? match.Value, RegexOptions.CultureInvariant);
+            if (sensitiveValues?.Any(secret => secret.Length != 0 && scannerImage.Contains(secret, StringComparison.Ordinal)) == true)
+                throw new InvalidOperationException("Образ SonarScanner ссылается на секретное значение.");
+            Option("--sonar-docker-context", documents.ReadYamlScalar(documents.ConfigurationPath, ["sonar", "scanner", "context"]) ?? dockerContext);
+        }
         string? image = null;
-        if (request is RunRequest or ValidateRequest or PlanRequest { CatalogOnly: false } && documents.ReadYamlScalar(documents.ConfigurationPath, [.. executorKeys, "type"]) == "docker")
+        if (request is RunRequest or ValidateRequest or PlanRequest { CatalogOnly: false } && !sonarOnly && documents.ReadYamlScalar(documents.ConfigurationPath, [.. executorKeys, "type"]) == "docker")
         {
             image = documents.ReadYamlScalar(documents.ConfigurationPath, [.. executorKeys, "image"]) ?? "";
             image = Regex.Replace(image, @"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", match => environment.GetValueOrDefault(match.Groups[1].Value) ?? match.Value, RegexOptions.CultureInvariant);
@@ -189,8 +207,9 @@ public sealed class CommandBuilder(string executable)
                 else throw new InvalidOperationException("Для серверного профиля нужны явные имена баз этапов.");
             }
         }
-        return new(Guid.NewGuid(), project, kind, Path.GetFullPath(Require(executable)), args, project.RepositoryPath, environment,
-            hashes.Keys.ToArray(), sensitiveValues, hashes, documents.CanExecute && documents.HostPolicy?.IsTrusted == true, image, resourceKeys, stageSelection: stageSelection);
+        return new OperationSnapshot(Guid.NewGuid(), project, kind, Path.GetFullPath(Require(executable)), args, project.RepositoryPath, environment,
+            hashes.Keys.ToArray(), sensitiveValues, hashes, documents.CanExecute && documents.HostPolicy?.IsTrusted == true, image, resourceKeys, stageSelection: stageSelection)
+            { SonarScannerImageReference = scannerImage };
     }
 
     private static string Require(string value) => !string.IsNullOrWhiteSpace(value) && !value.Contains('\0')

@@ -10,6 +10,8 @@ use uuid::Uuid;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
+// Preserve the existing public/serialized identity shape; reservations are sparse.
+#[allow(clippy::large_enum_variant)]
 pub enum ReservationIdentity {
     Managed { run: RunIdentity },
     Ordinary { local_run: OrdinaryRunIdentity },
@@ -290,21 +292,22 @@ impl ReservationStore {
                     if path
                         .extension()
                         .is_some_and(|extension| extension == "json")
+                        // Database locks share this root and write <hash>.owner.json.
+                        // Both current and legacy reservations use a SHA-256 stem.
+                        && path.file_stem().and_then(|stem| stem.to_str()).is_some_and(|stem| {
+                            stem.len() == 64
+                                && stem.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                        })
+                        && let Some(record) = read_optional(&path)?
+                        && let ReservationResource::Server {
+                            cluster_id: old_cluster,
+                            reference: old_ref,
+                        } = &record.resource
+                        && old_cluster == cluster_id
+                        && old_ref.trim().eq_ignore_ascii_case(reference.trim())
+                        && !matches!(record.lifecycle, ReservationLifecycle::Released)
                     {
-                        if let Some(record) = read_optional(&path)? {
-                            if let ReservationResource::Server {
-                                cluster_id: old_cluster,
-                                reference: old_ref,
-                            } = &record.resource
-                            {
-                                if old_cluster == cluster_id
-                                    && old_ref.trim().eq_ignore_ascii_case(reference.trim())
-                                    && !matches!(record.lifecycle, ReservationLifecycle::Released)
-                                {
-                                    matches.push(path);
-                                }
-                            }
-                        }
+                        matches.push(path);
                     }
                 }
                 if matches.len() > 1 {

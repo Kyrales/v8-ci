@@ -1035,6 +1035,7 @@ impl Harness {
                     env: BTreeMap::new(),
                 },
                 HostPolicy {
+                    sonar_mounts: Vec::new(),
                     allowed_env: BTreeSet::new(),
                     mount_roots: vec![self.project.clone()],
                     approved_shared_lock_roots: BTreeSet::new(),

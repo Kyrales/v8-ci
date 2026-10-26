@@ -317,14 +317,24 @@ impl<'operations> ServerProvider<'operations> {
         source: &InfobaseSource,
         cancellation: CancellationToken,
     ) -> Result<StagedInfobase, ServerProviderError> {
+        self.restore_prepare_shared(&mut RunStoreAccess::new(store), source, cancellation)
+            .await
+    }
+
+    pub async fn restore_prepare_shared(
+        &self,
+        store: &mut RunStoreAccess<'_>,
+        source: &InfobaseSource,
+        cancellation: CancellationToken,
+    ) -> Result<StagedInfobase, ServerProviderError> {
         let InfobaseSource::DumpDt(dump) = source else {
             return Err(ServerProviderError::DumpRequired);
         };
         let database = &self.config.assignments.prepare;
-        let lease = self.acquire(store, database, &cancellation)?;
+        let lease = store.with(|store| self.acquire(store, database, &cancellation))?;
         lease.lock.mark_dirty("prepare restore incomplete")?;
         let reference = self.reference(database);
-        self.restore_locked(store, &lease, &reference, dump, cancellation)
+        self.restore_locked_shared(store, &lease, &reference, dump, cancellation)
             .await?;
         Ok(StagedInfobase::Server(ServerInfobase::new(
             reference,
@@ -340,6 +350,16 @@ impl<'operations> ServerProvider<'operations> {
         staged: StagedInfobase,
         cancellation: CancellationToken,
     ) -> Result<PreparedInfobase, ServerProviderError> {
+        self.snapshot_prepared_shared(&mut RunStoreAccess::new(store), staged, cancellation)
+            .await
+    }
+
+    pub async fn snapshot_prepared_shared(
+        &self,
+        store: &mut RunStoreAccess<'_>,
+        staged: StagedInfobase,
+        cancellation: CancellationToken,
+    ) -> Result<PreparedInfobase, ServerProviderError> {
         let StagedInfobase::Server(server) = staged else {
             return Err(ServerProviderError::WrongProvider);
         };
@@ -352,12 +372,13 @@ impl<'operations> ServerProvider<'operations> {
         if let Some(parent) = staging.parent() {
             fs::create_dir_all(parent)?;
         }
-        self.dump_locked(store, lease, server.reference(), &staging, cancellation)
+        self.dump_locked_shared(store, lease, server.reference(), &staging, cancellation)
             .await?;
         let destination = ArtifactDestination::new("prepared/prepared.dt")?;
-        store.publish_artifact(&staging, &destination)?;
+        store.with(|store| store.publish_artifact(&staging, &destination))?;
         let snapshot = store.root().join(destination.relative());
-        store.register_infobase(DatabasePayloadKind::PreparedDump, &snapshot)?;
+        store
+            .with(|store| store.register_infobase(DatabasePayloadKind::PreparedDump, &snapshot))?;
         lease.lock.clear_dirty()?;
         Ok(PreparedInfobase::Server(ServerInfobase::new(
             server.reference().to_owned(),
@@ -576,15 +597,23 @@ impl<'operations> ServerProvider<'operations> {
         &self,
         store: &mut RunStore,
     ) -> Result<(), ServerProviderError> {
-        if let Some(pending) = store.server_barrier().cloned() {
+        self.reconcile_server_barrier_shared(&mut RunStoreAccess::new(store))
+            .await
+    }
+
+    pub async fn reconcile_server_barrier_shared(
+        &self,
+        store: &mut RunStoreAccess<'_>,
+    ) -> Result<(), ServerProviderError> {
+        if let Some(pending) = store.with(|store| store.server_barrier().cloned()) {
             self.operations.allow_sessions(&pending.reference).await?;
-            store.clear_server_barrier()?;
+            store.with(|store| store.clear_server_barrier())?;
         }
-        let groups = store.group_server_barriers().clone();
+        let groups = store.with(|store| store.group_server_barriers().clone());
         for (group, pending) in groups {
             validated_barrier_destination(store.root(), &pending.destination)?;
             self.operations.allow_sessions(&pending.reference).await?;
-            store.clear_consumer_server_barrier(&group)?;
+            store.with(|store| store.clear_consumer_server_barrier(&group))?;
         }
         Ok(())
     }
@@ -671,18 +700,36 @@ impl<'operations> ServerProvider<'operations> {
         dump: &SeedLocator,
         cancellation: CancellationToken,
     ) -> Result<(), ServerProviderError> {
-        self.reconcile_server_barrier(store).await?;
+        self.restore_locked_shared(
+            &mut RunStoreAccess::new(store),
+            lease,
+            reference,
+            dump,
+            cancellation,
+        )
+        .await
+    }
+
+    async fn restore_locked_shared(
+        &self,
+        store: &mut RunStoreAccess<'_>,
+        lease: &ObservedLease,
+        reference: &str,
+        dump: &SeedLocator,
+        cancellation: CancellationToken,
+    ) -> Result<(), ServerProviderError> {
+        self.reconcile_server_barrier_shared(store).await?;
         self.probe(reference, cancellation.clone()).await?;
         let marker = store.root().join("staging/cf/session-barrier.cf");
-        store.begin_server_barrier(reference, &marker)?;
+        store.with(|store| store.begin_server_barrier(reference, &marker))?;
         let result = async {
             ensure_active(&cancellation)?;
             self.operations
                 .deny_sessions(reference, cancellation.clone())
                 .await?;
-            store.advance_server_barrier(ServerBarrierPhase::Denied)?;
+            store.with(|store| store.advance_server_barrier(ServerBarrierPhase::Denied))?;
             self.quiesce(reference, cancellation.clone()).await?;
-            store.advance_server_barrier(ServerBarrierPhase::Quiesced)?;
+            store.with(|store| store.advance_server_barrier(ServerBarrierPhase::Quiesced))?;
             self.operations
                 .restore(reference, dump, cancellation.clone())
                 .await?;
@@ -691,32 +738,32 @@ impl<'operations> ServerProvider<'operations> {
         .await;
         let cleanup = self.operations.allow_sessions(reference).await;
         if cleanup.is_ok() {
-            store.clear_server_barrier()?;
+            store.with(|store| store.clear_server_barrier())?;
         }
         combine_session_barrier(result, cleanup)?;
         let _ = lease;
         Ok(())
     }
 
-    async fn dump_locked(
+    async fn dump_locked_shared(
         &self,
-        store: &mut RunStore,
+        store: &mut RunStoreAccess<'_>,
         _lease: &ObservedLease,
         reference: &str,
         destination: &Path,
         cancellation: CancellationToken,
     ) -> Result<(), ServerProviderError> {
-        self.reconcile_server_barrier(store).await?;
+        self.reconcile_server_barrier_shared(store).await?;
         let marker = store.root().join("staging/cf/session-barrier.cf");
-        store.begin_server_barrier(reference, &marker)?;
+        store.with(|store| store.begin_server_barrier(reference, &marker))?;
         let result = async {
             ensure_active(&cancellation)?;
             self.operations
                 .deny_sessions(reference, cancellation.clone())
                 .await?;
-            store.advance_server_barrier(ServerBarrierPhase::Denied)?;
+            store.with(|store| store.advance_server_barrier(ServerBarrierPhase::Denied))?;
             self.quiesce(reference, cancellation.clone()).await?;
-            store.advance_server_barrier(ServerBarrierPhase::Quiesced)?;
+            store.with(|store| store.advance_server_barrier(ServerBarrierPhase::Quiesced))?;
             self.operations
                 .dump(reference, destination, cancellation.clone())
                 .await?;
@@ -725,7 +772,7 @@ impl<'operations> ServerProvider<'operations> {
         .await;
         let cleanup = self.operations.allow_sessions(reference).await;
         if cleanup.is_ok() {
-            store.clear_server_barrier()?;
+            store.with(|store| store.clear_server_barrier())?;
         }
         combine_session_barrier(result, cleanup)
     }
@@ -865,6 +912,35 @@ impl InfobaseProvider for ServerProvider<'_> {
         cancellation: CancellationToken,
     ) -> Result<PreparedInfobase, InfobaseError> {
         self.snapshot_prepared(store, staged, cancellation)
+            .await
+            .map_err(infobase_error)
+    }
+
+    async fn stage_shared(
+        &self,
+        store: &mut RunStoreAccess<'_>,
+        source: &InfobaseSource,
+        cancellation: CancellationToken,
+    ) -> Result<StagedInfobase, InfobaseError> {
+        self.restore_prepare_shared(store, source, cancellation)
+            .await
+            .map_err(infobase_error)
+    }
+    async fn publish_prepared_shared(
+        &self,
+        store: &mut RunStoreAccess<'_>,
+        staged: StagedInfobase,
+        cancellation: CancellationToken,
+    ) -> Result<PreparedInfobase, InfobaseError> {
+        self.snapshot_prepared_shared(store, staged, cancellation)
+            .await
+            .map_err(infobase_error)
+    }
+    async fn reconcile_external_state_shared(
+        &self,
+        store: &mut RunStoreAccess<'_>,
+    ) -> Result<(), InfobaseError> {
+        self.reconcile_server_barrier_shared(store)
             .await
             .map_err(infobase_error)
     }

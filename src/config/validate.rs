@@ -132,7 +132,39 @@ fn resolve_config_with_scope(
         .and_then(|value| value.infobase.as_ref())
         .or(raw.infobase.as_ref());
 
-    let uses_infobase = scope.as_ref().is_none_or(|scope| {
+    let selected_pipeline = request
+        .pipeline
+        .as_deref()
+        .or(raw.default_pipeline.as_deref());
+    let selected_kinds = if let Some(kinds) = segment_steps {
+        kinds.to_vec()
+    } else {
+        raw.pipelines
+            .iter()
+            .filter(|(name, _)| selected_pipeline.is_none_or(|selected| selected == name.as_str()))
+            .flat_map(|(_, steps)| steps.iter())
+            .filter_map(|step| {
+                let identity = match step {
+                    RawStepSpec::Short(name) => name.as_str(),
+                    RawStepSpec::Extended(step) => step.step.as_str(),
+                };
+                StepKind::from_identity(identity)
+            })
+            .collect::<Vec<_>>()
+    };
+    // Preserve legacy validation outside the new standalone analysis scenario.
+    let standalone_sonar = selected_kinds.contains(&StepKind::SonarScan)
+        && !selected_kinds.iter().any(|kind| {
+            matches!(
+                kind,
+                StepKind::Prepare
+                    | StepKind::Syntax
+                    | StepKind::Yaxunit
+                    | StepKind::Va
+                    | StepKind::MakeCf
+            )
+        });
+    let uses_infobase = scope.as_ref().map_or(!standalone_sonar, |scope| {
         scope.kinds.iter().any(|kind| {
             matches!(
                 kind,
@@ -346,7 +378,44 @@ fn resolve_config_with_scope(
             telegram: telegram.clone(),
         },
     };
+    let sonar_required = pipelines.values().any(|pipeline| {
+        pipeline.steps.iter().any(|step| {
+            matches!(
+                step,
+                StepSpec::BuiltIn {
+                    step: StepKind::SonarScan,
+                    ..
+                }
+            )
+        })
+    }) && provider_is_required(
+        segment_steps,
+        &pipelines,
+        request.pipeline.as_deref(),
+        StepKind::SonarScan,
+    );
+    let sonar = if sonar_required {
+        Some(
+            raw.sonar
+                .as_ref()
+                .ok_or_else(|| ConfigError::InvalidIntegrationEndpoint {
+                    integration: "sonar.scan".into(),
+                    reason: "sonar configuration is required".into(),
+                })?
+                .resolve(&raw.source_dir, raw.env.as_ref(), policy, &mut redactions)?,
+        )
+    } else {
+        None
+    };
+    // A scoped configuration contains only its selected pipeline. Keep its
+    // default inside that view; the original default was validated above.
+    let default_pipeline = scope
+        .as_ref()
+        .map(|scope| scope.pipeline.clone())
+        .or(raw.default_pipeline);
     Ok(ResolvedConfig {
+        runtime_requires_runner: uses_infobase,
+        sonar,
         execution_scope: scope,
         syntax: raw.syntax,
         scheduling: raw.scheduling,
@@ -356,7 +425,7 @@ fn resolve_config_with_scope(
             raw.project.as_deref().unwrap_or("v8project.yaml"),
         ),
         selected_profile,
-        default_pipeline: raw.default_pipeline,
+        default_pipeline,
         executor,
         infobase,
         prepare,
@@ -1180,6 +1249,7 @@ fn parse_step(value: &str) -> Result<StepKind, ConfigError> {
         "release.publish" => Ok(StepKind::ReleasePublish),
         "notify.send" => Ok(StepKind::NotifySend),
         "v8.cleanup" => Ok(StepKind::Cleanup),
+        "sonar.scan" => Ok(StepKind::SonarScan),
         _ => Err(ConfigError::UnknownStep {
             step: value.to_owned(),
         }),
@@ -1194,7 +1264,7 @@ fn interpolate(
     interpolate_field(value, "configuration value", env, policy)
 }
 
-fn interpolate_field(
+pub(super) fn interpolate_field(
     value: &str,
     field: &str,
     env: &dyn EnvSource,
@@ -1504,7 +1574,7 @@ pub fn validate_static(config: &ResolvedConfig) -> Result<(), ConfigError> {
                 | StepKind::MakeCf
                 | StepKind::ReleasePublish
                 | StepKind::NotifySend => None,
-                StepKind::Cleanup => None,
+                StepKind::Cleanup | StepKind::SonarScan => None,
             };
             if let Some(required) = requirement {
                 return Err(ConfigError::InvalidGraphInput {
@@ -1527,6 +1597,26 @@ fn validate_v2_pipeline(pipeline: &PipelineConfig) -> Result<(), ConfigError> {
             StepSpec::Exec(_) => None,
         })
         .collect::<Vec<_>>();
+    if positions
+        .iter()
+        .any(|(_, kind)| *kind == StepKind::SonarScan)
+        && positions.iter().all(|(_, kind)| {
+            matches!(
+                kind,
+                StepKind::SonarScan | StepKind::NotifySend | StepKind::Cleanup
+            )
+        })
+    {
+        if positions.iter().any(|(position, kind)| {
+            *kind == StepKind::Cleanup && *position != pipeline.steps.len().saturating_sub(1)
+        }) {
+            return Err(ConfigError::InvalidGraphInput {
+                step: "v8.cleanup".into(),
+                required: "last step".into(),
+            });
+        }
+        return Ok(());
+    }
     let prepare = positions
         .iter()
         .find_map(|(position, kind)| (*kind == StepKind::Prepare).then_some(*position))

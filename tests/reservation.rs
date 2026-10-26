@@ -33,6 +33,75 @@ fn identity(run_id: &str) -> ReservationIdentity {
 }
 
 #[test]
+fn server_reservation_survives_database_owner_metadata_in_shared_lock_root() {
+    use std::time::Duration;
+    use v8_ci::infobase::lock::{self, DatabaseLockKey, LockOwner};
+
+    let temp = tempfile::tempdir().unwrap();
+    let key = DatabaseLockKey::new("host:1545", "ci_prepare").unwrap();
+    let lease = lock::acquire(
+        temp.path(),
+        &key,
+        &LockOwner {
+            run_id: "previous".into(),
+            host: "runner".into(),
+        },
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    drop(lease);
+    let metadata_path = temp.path().join(format!("{}.owner.json", key.file_name()));
+    let metadata = fs::read(&metadata_path).unwrap();
+    let resource = ReservationResource::Server {
+        cluster_id: "cluster".into(),
+        reference: "ci_prepare".into(),
+    };
+    let owner = identity("next");
+    let store = ReservationStore::open(temp.path()).unwrap();
+    store
+        .claim(owner.clone(), "server".into(), resource.clone())
+        .unwrap();
+    store.continue_owner(&resource, &owner, "server").unwrap();
+    store.begin_mutation(&resource, &owner, "prepare").unwrap();
+    assert!(store.continue_owner(&resource, &owner, "server").is_err());
+    store.complete_mutation(&resource, &owner).unwrap();
+    assert!(
+        store
+            .claim(identity("foreign"), "server".into(), resource.clone())
+            .is_err()
+    );
+    store.release(&resource, &owner).unwrap();
+    let store = ReservationStore::open(temp.path()).unwrap();
+    store
+        .claim(identity("after-release"), "server".into(), resource)
+        .unwrap();
+    assert_eq!(fs::read(metadata_path).unwrap(), metadata);
+}
+
+#[test]
+fn malformed_reservation_in_shared_lock_root_still_blocks_server_claim() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::write(
+        temp.path().join(format!("{}.json", "a".repeat(64))),
+        b"{broken",
+    )
+    .unwrap();
+    let store = ReservationStore::open(temp.path()).unwrap();
+    assert!(
+        store
+            .claim(
+                identity("next"),
+                "server".into(),
+                ReservationResource::Server {
+                    cluster_id: "cluster".into(),
+                    reference: "ci_prepare".into(),
+                }
+            )
+            .is_err()
+    );
+}
+
+#[test]
 fn legacy_uppercase_record_remains_addressable_after_partial_release() {
     use sha2::{Digest, Sha256};
     let temp = tempfile::tempdir().unwrap();

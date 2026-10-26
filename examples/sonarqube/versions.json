@@ -1,0 +1,22 @@
+{
+  "sonarqube": "mc1arke/sonarqube-with-community-branch-plugin:26.2.0.119303-community@sha256:b26feb162b673c09d38ebca16e71121b4fd9b2660ce16c8baca0e9085466445e",
+  "postgres": "postgres:16-alpine@sha256:0cefaabd882e42bcb2a2f3dc56d3ce4770560ba62fd7f197f1a2e008fd5731ab",
+  "scanner": "sonarsource/sonar-scanner-cli:12.3.0.4285_8.1.0@sha256:47956b669bf486bdad919e1cbd0533223515aa0b6d1d31763e5a3754942df6d7",
+  "scanner_uid": 1000,
+  "scanner_gid": 1000,
+  "bsl": {
+    "version": "1.20.0",
+    "url": "https://github.com/1c-syntax/sonar-bsl-plugin-community/releases/download/v1.20.0/sonar-communitybsl-plugin-1.20.0.jar",
+    "sha256": "595f741afd49bc7f1869b3f82f623821d519cecb399c56f154e55ea83dc7057b",
+    "minimum_sonarqube": "25.4",
+    "java": 21
+  },
+  "linux_requirements": { "vm.max_map_count": 1048576, "nofile": 131072, "nproc": 8192 },
+  "verification": "Registry manifests and BSL published compatibility matrix checked 2026-10-26; runtime compatibility requires acceptance analysis.",
+  "sources": [
+    "https://hub.docker.com/r/sonarsource/sonar-scanner-cli/tags",
+    "https://github.com/SonarSource/sonar-scanner-cli-docker/blob/master/Dockerfile",
+    "https://github.com/1c-syntax/sonar-bsl-plugin-community/releases/tag/v1.20.0",
+    "https://github.com/1c-syntax/sonar-bsl-plugin-community/blob/v1.20.0/README.md"
+  ]
+}

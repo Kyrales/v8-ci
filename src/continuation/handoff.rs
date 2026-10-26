@@ -340,6 +340,7 @@ fn validate_whitelisted_path(path: &Path) -> Result<(), HandoffError> {
     let text = path.to_string_lossy().replace('\\', "/");
     let fixed = FIXED_FILES.contains(&text.as_str());
     let portable = text.starts_with("results/tests/yaxunit/")
+        || crate::steps::sonar::portable_result_path(&text)
         || text.starts_with("results/tests/syntax/")
         || text == "inputs/syntax-exceptions.txt"
         || text.starts_with("results/tests/va/")

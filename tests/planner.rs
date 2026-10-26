@@ -21,6 +21,99 @@ fn built_in(step: StepKind) -> StepSpec {
     }
 }
 
+#[test]
+fn sonar_graph_is_independent_of_prepare_and_make_cf() {
+    let mut config = pipeline(vec![
+        built_in(StepKind::Prepare),
+        built_in(StepKind::SonarScan),
+        built_in(StepKind::MakeCf),
+    ]);
+    config.pipelines.get_mut("ci").unwrap().execution_mode =
+        v8_ci::config::PipelineExecutionMode::Graph;
+    if let StepSpec::BuiltIn { needs, .. } = &mut config.pipelines.get_mut("ci").unwrap().steps[1] {
+        *needs = Some(vec![]);
+    }
+    let plan = Planner::build(&config, "ci").unwrap();
+    let sonar = plan
+        .nodes()
+        .iter()
+        .find(|n| n.id().as_str() == "sonar.scan")
+        .unwrap();
+    assert!(sonar.dependencies().is_empty());
+    let make = plan
+        .nodes()
+        .iter()
+        .find(|n| n.id().as_str() == "v8.make.cf")
+        .unwrap();
+    assert!(!make.dependencies().iter().any(
+        |d| matches!(d,Dependency::Artifact { producer,.. } if producer.as_str()=="sonar.scan")
+    ));
+}
+
+#[test]
+fn sonar_explicit_report_dependencies_and_terminal_cleanup_are_preserved() {
+    let config = graph_config(vec![
+        built_in(StepKind::Prepare),
+        built_in(StepKind::Yaxunit),
+        needs_step(StepKind::SonarScan, &["v8.test.yaxunit"]),
+        built_in(StepKind::NotifySend),
+        built_in(StepKind::Cleanup),
+    ]);
+    let plan = Planner::build(&config, "ci").unwrap();
+    assert!(plan.dependencies(&id("sonar.scan")).unwrap().iter().any(|d| matches!(d, Dependency::PipelineTerminal { nodes } if nodes.contains(&id("v8.test.yaxunit")))));
+    for stage in ["notify.send", "v8.cleanup"] {
+        assert!(plan.dependencies(&id(stage)).unwrap().iter().any(|d| matches!(d, Dependency::PipelineTerminal { nodes } if nodes.contains(&id("sonar.scan")))));
+    }
+}
+
+#[test]
+fn sonar_is_not_required_when_only_cleanup_is_selected() {
+    let yaml = "version: 2\ndefault_pipeline: ci\nexecutor: {type: docker, image: '${UNAVAILABLE}'}\nsonar: {server_url: '${UNAVAILABLE}', scanner: {image: '${UNAVAILABLE}'}}\npipelines:\n  ci: [v8.prepare, sonar.scan, v8.cleanup]\n";
+    let structure = selection_structure(yaml).unwrap();
+    let catalog = Planner::catalog(&structure).unwrap();
+    let selected = only(&["v8.cleanup"]);
+    let config = v8_ci::config::resolve_config_for_selection(
+        serde_yaml::from_str(yaml).unwrap(),
+        Selection::default(),
+        &catalog,
+        &selected,
+        &HostPolicy::deny_all(),
+    )
+    .unwrap();
+    assert!(config.sonar.is_none());
+    assert_eq!(
+        Planner::build_selected(&config, &structure, &selected)
+            .unwrap()
+            .nodes()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn sonar_preserves_legacy_order_and_does_not_count_as_test_for_reports() {
+    let config = pipeline(vec![
+        built_in(StepKind::Prepare),
+        built_in(StepKind::SonarScan),
+        built_in(StepKind::Syntax),
+        built_in(StepKind::Cleanup),
+    ]);
+    let plan = Planner::build(&config, "ci").unwrap();
+    let ids = plan
+        .nodes()
+        .iter()
+        .map(|n| n.id().as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(ids, ["v8.prepare", "sonar.scan", "v8.syntax", "v8.cleanup"]);
+    let config = graph_config(vec![
+        built_in(StepKind::Prepare),
+        built_in(StepKind::SonarScan),
+        built_in(StepKind::ReportPublish),
+        built_in(StepKind::Cleanup),
+    ]);
+    assert!(Planner::build(&config, "ci").is_err());
+}
+
 fn selection_structure(
     yaml: &str,
 ) -> Result<v8_ci::config::PipelineStructure, v8_ci::config::ConfigError> {

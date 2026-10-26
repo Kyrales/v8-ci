@@ -6,6 +6,8 @@ public static class FieldLabels
     {
         "syntax" => "Синтаксическая проверка", "exception_file" => "Файл исключений", "modes" => "Режимы проверки",
         "scheduling" => "Выполнение этапов", "max_parallel" => "Одновременных проверок", "needs" => "После завершения этапов",
+        "sonar" => "SonarQube", "scanner" => "SonarScanner", "properties_file" => "Файл настроек проекта", "server_url" => "Адрес SonarQube",
+        "token_env" => "Переменная токена", "context" => "Docker context", "transport" => "Доступ к исходникам", "host_project_root" => "Checkout на Docker-хосте", "cache_volume" => "Том кеша анализаторов",
         "version" => "Версия", "Version" => "Версия Vanessa", "Lang" => "Язык", "DebugLog" => "Отладочный журнал",
         "project" => "Файл проекта runner", "tools" => "Инструменты", "workPath" => "Рабочий каталог",
         "executor" => "Среда выполнения", "infobase" => "Информационная база", "infobases" => "Именованные базы", "profiles" => "Профили",

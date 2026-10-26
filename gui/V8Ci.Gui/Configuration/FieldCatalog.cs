@@ -95,7 +95,7 @@ public static class FieldCatalog
             if (node.TryGetProperty(keyword, out var alternatives)) foreach (var alternative in alternatives.EnumerateArray()) ReadSchema(document, path, alternative, root, references, fields);
     }
 
-    internal static bool IsSecret(string path) => path.Split('.').Any(p => p.Contains("password", StringComparison.OrdinalIgnoreCase) ||
+    internal static bool IsSecret(string path) => path.Split('.').Last() != "token_env" && path.Split('.').Any(p => p.Contains("password", StringComparison.OrdinalIgnoreCase) ||
         p.Contains("token", StringComparison.OrdinalIgnoreCase) || p.Contains("Пароль", StringComparison.OrdinalIgnoreCase));
     internal static string Section(string document, string path) => document.StartsWith("vanessa", StringComparison.Ordinal) || path.StartsWith("tests", StringComparison.Ordinal) ? "Тесты" :
         path.StartsWith("infobase", StringComparison.Ordinal) ? "Базы и профили" : "Проект";

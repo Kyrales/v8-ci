@@ -6,6 +6,7 @@ pub(crate) struct GraphPipelineExecutor<'config, 'executor, 'context> {
     config: &'config ResolvedConfig,
     executor: &'executor ExecutorContext<'context>,
     run_id: String,
+    sonar_options: crate::executor::DockerExecutionOptions,
 }
 
 impl<'config, 'executor, 'context> GraphPipelineExecutor<'config, 'executor, 'context> {
@@ -18,7 +19,16 @@ impl<'config, 'executor, 'context> GraphPipelineExecutor<'config, 'executor, 'co
             config,
             executor,
             run_id,
+            sonar_options: Default::default(),
         }
+    }
+
+    pub(crate) fn with_sonar_options(
+        mut self,
+        options: crate::executor::DockerExecutionOptions,
+    ) -> Self {
+        self.sonar_options = options;
+        self
     }
 }
 
@@ -49,10 +59,13 @@ impl GraphStepExecutor for GraphPipelineExecutor<'_, '_, '_> {
                         ),
                         resources_quiescent: true,
                         materialized: Vec::new(),
+                        prepared: None,
+                        progress_message: None,
                     };
                 }
             };
-        pipeline.prepared = Some(stage.prepared);
+        pipeline.prepared = stage.prepared;
+        pipeline.sonar_options = self.sonar_options.clone();
         let log = ProcessLogContext {
             stage_id: id.as_str().into(),
             process_id: format!("{}-attempt-{}", id.as_str(), stage.context.attempt),
@@ -63,6 +76,27 @@ impl GraphStepExecutor for GraphPipelineExecutor<'_, '_, '_> {
         *pipeline.operation_log.lock().expect("stage log lock") = Some(log.clone());
         let outcome = match stage.node.payload() {
             StepPayload::BuiltIn { kind, timeout, .. } => match kind {
+                StepKind::Prepare => {
+                    pipeline
+                        .prepare_access(
+                            store,
+                            timeout.unwrap_or(Duration::from_secs(300)),
+                            log,
+                            cancellation,
+                        )
+                        .await
+                }
+                StepKind::SonarScan => {
+                    pipeline
+                        .sonar_scan_access(
+                            store,
+                            stage.context.attempt,
+                            *timeout,
+                            log,
+                            cancellation,
+                        )
+                        .await
+                }
                 StepKind::Syntax => {
                     pipeline
                         .attempts
@@ -118,17 +152,31 @@ impl GraphStepExecutor for GraphPipelineExecutor<'_, '_, '_> {
                 StepExecutionOutcome::infra("graph.payload", "worker accepts only database checks")
             }
         };
-        let resources_quiescent = store
-            .with(|store| store.consumer_stage_resources_quiescent(id.as_str()))
-            && !matches!(&outcome, StepExecutionOutcome::InfraFailedWithReason { reason } if matches!(reason.code.as_str(), "test.cleanup-uncertain" | "runner.cleanup-uncertain"));
+        let resources_quiescent = store.with(|store| match id.as_str() {
+            "v8.prepare" => {
+                store.consumer_resources_quiescent()
+                    && store
+                        .prepare_workspace()
+                        .is_none_or(|workspace| !workspace.is_pending())
+            }
+            "sonar.scan" => crate::executor::sonar::resources_quiescent(store.root()),
+            _ => store.consumer_stage_resources_quiescent(id.as_str()),
+        }) && !matches!(&outcome, StepExecutionOutcome::InfraFailedWithReason { reason } if matches!(reason.code.as_str(), "test.cleanup-uncertain" | "runner.cleanup-uncertain"));
         if let Some(materialized) = pipeline.syntax_materialized.take() {
             pipeline.materialized.push(materialized);
         }
+        let progress_message = pipeline.take_progress_message();
         GraphWorkerResult {
-            id,
+            id: id.clone(),
             outcome,
             resources_quiescent,
             materialized: pipeline.materialized,
+            prepared: if id.as_str() == "v8.prepare" {
+                pipeline.prepared
+            } else {
+                None
+            },
+            progress_message,
         }
     }
 }
@@ -140,6 +188,18 @@ mod tests {
     use crate::executor::{ExecutorLayout, LocalExecutor};
     use crate::process::{CapturedOutput, ProcessOutput, ProcessRequest};
     use std::fs;
+
+    #[derive(Clone, Default)]
+    struct ProgressCapture(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for ProgressCapture {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
 
     struct Runtime {
         checks: tokio::sync::Barrier,
@@ -418,9 +478,14 @@ mod tests {
             &plan
         };
         let all = plan.prefix_through(&StepId::new("v8.cleanup")).unwrap();
+        let capture = ProgressCapture::default();
+        let progress = crate::progress::ProgressReporter::with_writer(capture.clone());
         let result = tokio::time::timeout(Duration::from_secs(5), async {
-            let mut scheduler =
-                crate::scheduler::Scheduler::new(&mut store, CancellationToken::new());
+            let mut scheduler = crate::scheduler::Scheduler::new_with_progress(
+                &mut store,
+                CancellationToken::new(),
+                progress,
+            );
             if legacy {
                 scheduler.run_serial(plan, &mut serial).await
             } else {
@@ -432,6 +497,13 @@ mod tests {
         .await
         .expect("borrowed runtime must overlap checks")
         .unwrap();
+        let progress = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        let summary = "Test summary: v8.syntax;";
+        assert_eq!(progress.matches(summary).count(), 1, "{progress}");
+        assert!(
+            progress.find(summary).unwrap() < progress.find("Step completed: v8.syntax;").unwrap(),
+            "worker summary must precede terminal progress: {progress}"
+        );
         assert_eq!(
             result.exit_code(),
             if syntax_infra {

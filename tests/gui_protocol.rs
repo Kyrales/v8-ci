@@ -1,6 +1,76 @@
 use v8_ci::gui_protocol::{GuiEvent, GuiEventWriter, parse_control};
 
 #[test]
+fn sonar_validation_checks_its_docker_identity_without_1c_executor() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    std::fs::write(
+        root.join("sonar-project.properties"),
+        "sonar.projectKey=test\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("v8ci.yaml"), format!("version: 2\nexecutor: {{type: docker, image: missing-1c-image}}\ndefault_pipeline: scan\npipelines: {{scan: [sonar.scan]}}\nsonar:\n  server_url: http://sonar:9000\n  scanner:\n    image: scanner@sha256:{}\n", "a".repeat(64))).unwrap();
+    std::fs::write(
+        root.join("policy.yaml"),
+        serde_json::json!({
+            "mount_roots": [root], "allowed_env": ["SONAR_TOKEN"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let output = assert_cmd::Command::new(assert_cmd::cargo::cargo_bin!("v8-ci"))
+        .args([
+            "--config",
+            root.join("v8ci.yaml").to_str().unwrap(),
+            "--policy",
+            root.join("policy.yaml").to_str().unwrap(),
+            "validate",
+            "--sonar-docker-context",
+            "scanner-only",
+            "--expected-sonar-docker-image-id",
+            "sha256:expected",
+        ])
+        .env("SONAR_TOKEN", "private-test-token")
+        // A real executable that cannot answer Docker probes; never contacts a daemon.
+        .env("V8_CI_DOCKER", assert_cmd::cargo::cargo_bin!("v8-ci"))
+        .env("V8_CI_RUNNER", root.join("missing-runner"))
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "scanner Docker validation was skipped"
+    );
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    assert!(diagnostic.contains("Docker"), "{diagnostic}");
+    assert!(!diagnostic.contains("private-test-token"));
+    assert!(!root.join("build").exists());
+}
+
+#[test]
+fn sonar_gitlab_early_config_failure_clears_old_job_reports() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    std::fs::create_dir_all(root.join("build/sonar")).unwrap();
+    std::fs::write(
+        root.join("build/sonar/annotations.json"),
+        "old successful link",
+    )
+    .unwrap();
+    std::fs::write(root.join("build/sonar/sonar.env"), "old successful link").unwrap();
+    std::fs::write(root.join("v8ci.yaml"), "invalid: [yaml").unwrap();
+    let output = assert_cmd::Command::new(assert_cmd::cargo::cargo_bin!("v8-ci"))
+        .args(["--config", root.join("v8ci.yaml").to_str().unwrap(), "run"])
+        .env("GITLAB_CI", "true")
+        .env("CI_PROJECT_DIR", root)
+        .env_remove("V8_CI_POLICY")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(!root.join("build/sonar/annotations.json").exists());
+    assert!(!root.join("build/sonar/sonar.env").exists());
+}
+
+#[test]
 fn protocol_one_roundtrip() {
     let event = GuiEvent::run_started("9f7c63e6-1838-42f7-8db5-cd52b040301a", "C:/runs/example");
     let mut bytes = Vec::new();

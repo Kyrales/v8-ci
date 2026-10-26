@@ -1147,7 +1147,7 @@ fn validate_semantics(
                 Dependency::all_selected_tests_succeeded(selected_tests.clone()),
             ],
             StepPayload::BuiltIn {
-                kind: StepKind::Prepare | StepKind::MakeCf,
+                kind: StepKind::Prepare | StepKind::MakeCf | StepKind::SonarScan,
                 ..
             }
             | StepPayload::Exec(_) => Vec::new(),

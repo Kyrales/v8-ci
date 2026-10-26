@@ -1,0 +1,51 @@
+name: sonarqube
+services:
+  sonarqube:
+    image: mc1arke/sonarqube-with-community-branch-plugin:26.2.0.119303-community@sha256:b26feb162b673c09d38ebca16e71121b4fd9b2660ce16c8baca0e9085466445e
+    restart: unless-stopped
+    mem_limit: 6g
+    cpus: 4
+    ports:
+      - "${SONAR_BIND_IP:-192.0.2.59}:9000:9000"
+    environment:
+      SONAR_JDBC_URL: jdbc:postgresql://db:5432/sonar
+      SONAR_JDBC_USERNAME: sonar
+      SONAR_JDBC_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      SONAR_WEB_JAVAOPTS: -Xms512m -Xmx1g
+      SONAR_CE_JAVAOPTS: -Xms512m -Xmx2g
+      SONAR_SEARCH_JAVAOPTS: -Xms1g -Xmx1g
+    ulimits:
+      nofile: { soft: 131072, hard: 131072 }
+      nproc: 8192
+    depends_on:
+      db: { condition: service_healthy }
+    healthcheck:
+      test: [CMD-SHELL, "wget -q -O - http://127.0.0.1:9000/api/system/status | grep -q '\"status\":\"UP\"'"]
+      interval: 30s
+      timeout: 10s
+      start_period: 180s
+      retries: 10
+    volumes:
+      - sonarqube_data:/opt/sonarqube/data
+      - sonarqube_logs:/opt/sonarqube/logs
+      - sonarqube_extensions:/opt/sonarqube/extensions
+  db:
+    image: postgres:16-alpine@sha256:0cefaabd882e42bcb2a2f3dc56d3ce4770560ba62fd7f197f1a2e008fd5731ab
+    restart: unless-stopped
+    mem_limit: 1g
+    environment:
+      POSTGRES_DB: sonar
+      POSTGRES_USER: sonar
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -U sonar -d sonar]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    volumes:
+      - postgresql_data:/var/lib/postgresql/data
+volumes:
+  sonarqube_data:
+  sonarqube_logs:
+  sonarqube_extensions:
+  postgresql_data:

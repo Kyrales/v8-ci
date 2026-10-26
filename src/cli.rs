@@ -1,6 +1,62 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
+#[cfg(test)]
+mod sonar_tests {
+    use super::*;
+
+    #[test]
+    fn scanner_identity_is_independent_from_runner() {
+        for command in ["run", "validate"] {
+            let cli = Cli::try_parse_from([
+                "v8-ci",
+                command,
+                "--docker-context",
+                "runner-A",
+                "--expected-docker-endpoint",
+                "ssh://runner",
+                "--expected-docker-image-id",
+                "sha256:runner",
+                "--sonar-docker-context",
+                "scanner-C",
+                "--expected-sonar-docker-endpoint",
+                "ssh://scanner",
+                "--expected-sonar-docker-image-id",
+                "sha256:scanner",
+            ])
+            .unwrap();
+            let scanner = cli.sonar_options();
+            assert_eq!(scanner.context.as_deref(), Some("scanner-C"));
+            assert_eq!(scanner.expected_endpoint.as_deref(), Some("ssh://scanner"));
+            assert_eq!(scanner.expected_image_id.as_deref(), Some("sha256:scanner"));
+            assert_eq!(cli.docker_options().context.as_deref(), Some("runner-A"));
+            assert_eq!(
+                cli.docker_options().expected_image_id.as_deref(),
+                Some("sha256:runner")
+            );
+        }
+    }
+
+    #[test]
+    fn scanner_falls_back_to_selected_context_but_never_runner_image_id() {
+        let cli = Cli::try_parse_from([
+            "v8-ci",
+            "run",
+            "--docker-context",
+            "selected-A",
+            "--expected-docker-endpoint",
+            "ssh://selected",
+            "--expected-docker-image-id",
+            "sha256:runner",
+        ])
+        .unwrap();
+        let scanner = cli.sonar_options();
+        assert_eq!(scanner.context.as_deref(), Some("selected-A"));
+        assert_eq!(scanner.expected_endpoint.as_deref(), Some("ssh://selected"));
+        assert!(scanner.expected_image_id.is_none());
+    }
+}
+
 #[derive(Parser)]
 #[command(name = "v8-ci", version)]
 pub struct Cli {
@@ -32,9 +88,37 @@ pub struct DockerArgs {
     pub context: DockerContextArgs,
     #[arg(long)]
     pub expected_docker_image_id: Option<String>,
+    #[arg(long)]
+    pub sonar_docker_context: Option<String>,
+    #[arg(long)]
+    pub expected_sonar_docker_endpoint: Option<String>,
+    #[arg(long)]
+    pub expected_sonar_docker_image_id: Option<String>,
 }
 
 impl Cli {
+    pub fn sonar_options(&self) -> crate::executor::DockerExecutionOptions {
+        let docker = self.docker_options();
+        let args = match &self.command {
+            Command::Validate { docker, .. }
+            | Command::Run { docker, .. }
+            | Command::Continue { docker, .. } => docker,
+            _ => return Default::default(),
+        };
+        let independent = args.sonar_docker_context.is_some()
+            || args.expected_sonar_docker_endpoint.is_some()
+            || args.expected_sonar_docker_image_id.is_some();
+        crate::executor::DockerExecutionOptions {
+            context: args.sonar_docker_context.clone().or(docker.context),
+            expected_endpoint: if independent {
+                args.expected_sonar_docker_endpoint.clone()
+            } else {
+                docker.expected_endpoint
+            },
+            expected_image_id: args.expected_sonar_docker_image_id.clone(),
+        }
+    }
+
     pub fn docker_options(&self) -> crate::executor::DockerExecutionOptions {
         let (context, image_id) = match &self.command {
             Command::Validate { docker, .. }

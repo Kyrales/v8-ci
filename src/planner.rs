@@ -375,7 +375,8 @@ fn publication_mode(config: &ResolvedConfig, kind: StepKind) -> Option<PublishMo
         | StepKind::Yaxunit
         | StepKind::Va
         | StepKind::MakeCf
-        | StepKind::Cleanup => None,
+        | StepKind::Cleanup
+        | StepKind::SonarScan => None,
     }
 }
 
@@ -403,6 +404,23 @@ fn validate_v2_pipeline<E>(config: &PipelineConfig<E>) -> Result<(), PlannerErro
             StepSpec::Exec(_) => None,
         })
         .collect::<Vec<_>>();
+    if built_ins
+        .iter()
+        .any(|(_, kind)| *kind == StepKind::SonarScan)
+        && built_ins.iter().all(|(_, kind)| {
+            matches!(
+                kind,
+                StepKind::SonarScan | StepKind::NotifySend | StepKind::Cleanup
+            )
+        })
+    {
+        if built_ins.iter().any(|(position, kind)| {
+            *kind == StepKind::Cleanup && *position != config.steps.len().saturating_sub(1)
+        }) {
+            return Err(PlannerError::V2CleanupNotTerminal);
+        }
+        return Ok(());
+    }
     let prepare = built_ins
         .iter()
         .find_map(|(position, kind)| (*kind == StepKind::Prepare).then_some(*position))
@@ -512,6 +530,6 @@ fn dependencies_for(
         StepKind::Cleanup => Ok(vec![Dependency::pipeline_terminal(
             preceding.iter().map(|node| node.id().clone()).collect(),
         )]),
-        StepKind::Prepare | StepKind::MakeCf => Ok(Vec::new()),
+        StepKind::Prepare | StepKind::MakeCf | StepKind::SonarScan => Ok(Vec::new()),
     }
 }

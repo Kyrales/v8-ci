@@ -83,6 +83,16 @@ impl InfobaseProvider for FileInfobaseProvider<'_> {
         source: &InfobaseSource,
         cancellation: CancellationToken,
     ) -> Result<StagedInfobase, InfobaseError> {
+        self.stage_shared(&mut RunStoreAccess::new(store), source, cancellation)
+            .await
+    }
+
+    async fn stage_shared(
+        &self,
+        store: &mut RunStoreAccess<'_>,
+        source: &InfobaseSource,
+        cancellation: CancellationToken,
+    ) -> Result<StagedInfobase, InfobaseError> {
         Self::ensure_active(&cancellation)?;
         if self.scope == FileExecutionScope::Local
             && matches!(
@@ -98,7 +108,9 @@ impl InfobaseProvider for FileInfobaseProvider<'_> {
             .join("staging/prepare")
             .join(Uuid::new_v4().to_string())
             .join("1Cv8.1CD");
-        let payload = store.allocate_file_infobase(DatabasePayloadKind::StagingOneCd, &database)?;
+        let payload = store.with(|store| {
+            store.allocate_file_infobase(DatabasePayloadKind::StagingOneCd, &database)
+        })?;
         match source {
             InfobaseSource::Empty => self
                 .operations
@@ -127,7 +139,7 @@ impl InfobaseProvider for FileInfobaseProvider<'_> {
             }
         }
         Self::ensure_active(&cancellation)?;
-        store.verify_file_infobase(&database)?;
+        store.with(|store| store.verify_file_infobase(&database))?;
         Ok(StagedInfobase::File(FileInfobase::new(
             database,
             ResourceLease::new(vec![payload]),
@@ -140,14 +152,25 @@ impl InfobaseProvider for FileInfobaseProvider<'_> {
         staged: StagedInfobase,
         cancellation: CancellationToken,
     ) -> Result<PreparedInfobase, InfobaseError> {
+        self.publish_prepared_shared(&mut RunStoreAccess::new(store), staged, cancellation)
+            .await
+    }
+
+    async fn publish_prepared_shared(
+        &self,
+        store: &mut RunStoreAccess<'_>,
+        staged: StagedInfobase,
+        cancellation: CancellationToken,
+    ) -> Result<PreparedInfobase, InfobaseError> {
         Self::ensure_active(&cancellation)?;
         let StagedInfobase::File(staged) = staged else {
             return Err(InfobaseError::WrongProvider);
         };
         let destination = ArtifactDestination::new("prepared/1Cv8.1CD")?;
-        store.publish_artifact(staged.database(), &destination)?;
+        store.with(|store| store.publish_artifact(staged.database(), &destination))?;
         let database = store.root().join(destination.relative());
-        let payload = store.register_infobase(DatabasePayloadKind::PreparedOneCd, &database)?;
+        let payload = store
+            .with(|store| store.register_infobase(DatabasePayloadKind::PreparedOneCd, &database))?;
         Ok(PreparedInfobase::File(FileInfobase::new(
             database,
             ResourceLease::new(vec![payload]),

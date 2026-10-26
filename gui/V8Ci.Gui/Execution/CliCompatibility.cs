@@ -38,7 +38,9 @@ public sealed class CliCompatibility
                 if (help.Hash != hash) return new(false, version, hash, ["CLI изменился во время проверки. Повторите проверку."]);
                 var flags = Regex.Matches(help.Text, @"(?m)^\s+(?:-[A-Za-z],\s+)?--([a-z][a-z-]*)(?=\s|=|$)", RegexOptions.CultureInvariant)
                     .Select(item => item.Groups[1].Value).ToHashSet(StringComparer.Ordinal);
-                var missing = command.Value.Where(flag => !flags.Contains(flag)).ToArray();
+                string[] scannerFlags = snapshot.SonarScannerImageReference is not null && command.Key is "run" or "validate"
+                    ? ["sonar-docker-context", "expected-sonar-docker-endpoint", "expected-sonar-docker-image-id"] : [];
+                var missing = command.Value.Concat(scannerFlags).Where(flag => !flags.Contains(flag)).ToArray();
                 var selectedFlags = snapshot.Arguments.Where(flag => flag is "--only-stage" or "--catalog-only").Select(flag => flag[2..]).Distinct();
                 if (command.Key == "plan" && selectedFlags.Any(flag => !flags.Contains(flag)))
                     return new(false, version, hash, ["Для выбора этапов обновите v8-ci до версии 0.1.18 или новее."]);
