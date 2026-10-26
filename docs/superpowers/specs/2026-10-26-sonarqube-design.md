@@ -160,12 +160,12 @@ v8-ci формирует JSON annotations с external_link из реальног
 относительно CI_PROJECT_DIR. Это ссылка SonarQube на странице job, доступной
 из pipeline; отдельная кнопка на pipeline overview не обещается.
 
-Дополнительно предлагается environment `sonarqube/<ref slug>` с action access,
-URL через dotenv report, чтобы ссылка была доступна в Environments без создания
-фиктивного deployment. Поддержку и фактическое отображение проверить на целевой
-версии GitLab. Эти значения — решение автора, пользователь просил доступную
-ссылку по результату pipeline, конкретную поверхность GitLab не выбирал.
-При неуспешной отправке не публиковать ссылку от предыдущего запуска.
+После ревью плана дополнительный GitLab Environment исключён из первого объёма:
+его URL может остаться от успешной попытки после failed retry. Авторитетный
+результат конкретного pipeline/job — annotations именно этого job. Dotenv URL
+можно использовать downstream без создания environment. При неуспешной отправке
+не публиковать ссылку от предыдущего запуска. Срок жизни GitLab annotations
+ограничен expiry артефакта; сроки хранения handoff не увеличивать молча.
 
 Внести этап в подходящие CI pipelines примера v8_ci_gitlab, подключить reports
 к job с checkout. Исправить inline-комментарий после sonar.bsl.edt.enabled=true,
@@ -195,7 +195,7 @@ scanner на хосты, миграция истории локального So
    неуспешной отправки, свежесть metadata, timeout/отмену/cleanup и маскирование
    token. Проверить чтение properties без дублирования проектных параметров.
 4. Проверить зависимости/выбор этапов, handoff результата, GUI и CLI-ссылку;
-   GitLab CI config и фактическое отображение job/environment ссылок при
+   GitLab CI config и фактическое отображение job annotations при
    разрешённом удалённом pipeline. Указать непроверенные сценарии явно.
 5. Выполнить нужные Rust/.NET проверки и стандартный `./build-release.ps1`;
    проверить Windows EXE, GNU/musl binaries, SHA256 и ZIP текущей версии в
