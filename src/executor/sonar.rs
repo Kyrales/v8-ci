@@ -150,15 +150,52 @@ impl<'a> SonarDockerExecutor<'a> {
         record.save(&path)?;
         let child = cancellation.child_token();
         let result = {
-            let operation = self.run_container(
-                &session,
-                &request,
-                transport,
-                host_root.as_deref(),
-                &mut record,
-                &path,
-                child.clone(),
-            );
+            let operation = async {
+                let mut mount_unavailable = false;
+                let result = self
+                    .run_container(
+                        &session,
+                        &request,
+                        transport,
+                        host_root.as_deref(),
+                        &mut record,
+                        &path,
+                        child.clone(),
+                        &mut mount_unavailable,
+                    )
+                    .await;
+                if result.is_err()
+                    && mount_unavailable
+                    && request.config.scanner.transport == SonarTransport::Auto
+                    && !child.is_cancelled()
+                {
+                    // No scanner was started. Retry only after every owned probe
+                    // resource is confirmed removed; uncertain creates fail closed.
+                    resources::cleanup(&session, &mut record, &path).await?;
+                    request.inputs.verify_unchanged()?;
+                    record.cleanup = "pending".into();
+                    record.phase = format!("attempt-{}-copy", request.attempt);
+                    record.save(&path)?;
+                    let mut output = self
+                        .run_container(
+                            &session,
+                            &request,
+                            SonarTransport::Copy,
+                            None,
+                            &mut record,
+                            &path,
+                            child.clone(),
+                            &mut false,
+                        )
+                        .await?;
+                    output.warnings.push(
+                        "scanner uses copy: daemon-side checkout could not be verified".into(),
+                    );
+                    Ok(output)
+                } else {
+                    result
+                }
+            };
             tokio::pin!(operation);
             tokio::select! {
                 result = &mut operation => result,
@@ -245,6 +282,7 @@ impl<'a> SonarDockerExecutor<'a> {
         record: &mut SonarResourceRecord,
         path: &Path,
         cancellation: CancellationToken,
+        mount_unavailable: &mut bool,
     ) -> Result<SonarContainerOutput, SonarError> {
         let staging = tempfile::Builder::new().prefix("v8-ci-sonar-").tempdir()?;
         let snapshot = staging.path().join("snapshot");
@@ -366,6 +404,13 @@ impl<'a> SonarDockerExecutor<'a> {
             source_mount,
             format!("type=volume,source={work},target={WORK}"),
         ];
+        if transport == SonarTransport::Mount && request.inputs.masks_run_store()? {
+            let hidden =
+                volume(session, record, path, "hidden-output", cancellation.clone()).await?;
+            analysis_mounts.push(format!(
+                "type=volume,source={hidden},target={ROOT}/build/v8-ci,readonly,volume-nocopy"
+            ));
+        }
         if let Some(scm) = &scm_volume {
             analysis_mounts.push(format!(
                 "type=volume,source={scm},target={ROOT}/.git,readonly"
@@ -387,10 +432,14 @@ impl<'a> SonarDockerExecutor<'a> {
             BTreeMap::new(),
             cancellation.clone(),
         )
-        .await?;
+        .await
+        .inspect_err(|_| {
+            *mount_unavailable = transport == SonarTransport::Mount;
+        })?;
         run_helper(session, &verify, cancellation.clone())
             .await
             .map_err(|_| {
+                *mount_unavailable = transport == SonarTransport::Mount;
                 SonarError(
                     "scanner mount/snapshot manifest verification failed; no analysis started"
                         .into(),
@@ -812,6 +861,13 @@ async fn create(
         )
         .await?;
     if out.status != ProcessStatus::Exited(0) {
+        if matches!(out.status, ProcessStatus::Exited(_)) {
+            // A completed create rejection is distinct from a lost/timeout reply.
+            record
+                .unconfirmed_creates
+                .retain(|pending| pending != &name);
+            record.save(path)?;
+        }
         return Err(SonarError("cannot create scanner container".into()));
     }
     let actual = session
