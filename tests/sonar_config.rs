@@ -44,6 +44,43 @@ fn load(
 const SONAR: &str = "sonar:\n  server_url: http://192.168.1.59:9000\n  scanner:\n    image: sonarsource/sonar-scanner-cli@sha256:47956b669bf486bdad919e1cbd0533223515aa0b6d1d31763e5a3754942df6d7";
 
 #[test]
+fn selected_sonar_stage_accepts_another_valid_default_pipeline() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(
+        root.path().join("sonar-project.properties"),
+        "sonar.projectKey=test\n",
+    )
+    .unwrap();
+    fs::write(root.path().join("v8ci.yaml"), format!("version: 2\ndefault_pipeline: ci-local\npipelines:\n  ci-local: [v8.prepare, sonar.scan, v8.cleanup]\n  ci-linux: [v8.prepare, sonar.scan, v8.cleanup]\n{SONAR}\n")).unwrap();
+    let env = Environment(BTreeMap::from([(
+        "SONAR_TOKEN".into(),
+        "private-token".into(),
+    )]));
+    let raw = load_config(&root.path().join("v8ci.yaml"), &env).unwrap();
+    let request = Selection {
+        profile: None,
+        pipeline: Some("ci-linux".into()),
+    };
+    let structure = v8_ci::config::validate_structure(&raw, &request).unwrap();
+    let catalog = v8_ci::planner::Planner::catalog(&structure).unwrap();
+    let selected = v8_ci::domain::StageSelection {
+        ids: [v8_ci::domain::StepId::new("sonar.scan")]
+            .into_iter()
+            .collect(),
+    };
+    let mut policy = HostPolicy::deny_all();
+    policy.allowed_env.insert("SONAR_TOKEN".into());
+    let config =
+        v8_ci::config::resolve_config_for_selection(raw, request, &catalog, &selected, &policy)
+            .unwrap();
+    assert!(!config.requires_runner());
+    v8_ci::config::validate_static(&config).unwrap();
+    let plan = v8_ci::planner::Planner::build(&config, "ci-linux").unwrap();
+    assert_eq!(plan.nodes().len(), 1);
+    assert_eq!(plan.nodes()[0].id().as_str(), "sonar.scan");
+}
+
+#[test]
 fn sonar_only_pipeline_requires_neither_infobase_nor_runner_even_with_another_pipeline() {
     let root = tempfile::tempdir().unwrap();
     fs::write(
