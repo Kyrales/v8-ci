@@ -12,7 +12,7 @@ DOCKER = '/usr/bin/docker'
 
 def wrapper():
     args = sys.argv[1:]
-    token = os.environ.get('SONAR_TOKEN', '')
+    token = json.loads((ROOT / 'analysis-token.json').read_text())['token']
     scanner = '/opt/sonar-scanner/bin/sonar-scanner' in args
     source = next((a for a in args if a.startswith('type=') and 'target=/usr/src,' in a), '')
     record = {'scanner': scanner, 'token_in_args': bool(token and any(token in a for a in args)),
