@@ -48,6 +48,7 @@ pub struct SonarRunRequest<'a> {
 
 #[derive(Debug)]
 pub struct SonarContainerOutput {
+    pub attempt: u32,
     pub exit_code: i32,
     pub metadata: Vec<u8>,
     pub log: String,
@@ -480,6 +481,7 @@ impl<'a> SonarDockerExecutor<'a> {
                 })?;
         }
         Ok(SonarContainerOutput {
+            attempt: request.attempt,
             exit_code,
             metadata: fs::read(metadata)?,
             log,
