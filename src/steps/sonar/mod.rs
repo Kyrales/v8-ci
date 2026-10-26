@@ -1,5 +1,7 @@
 mod context;
+mod inputs;
 pub use context::{SonarContext, resolve_sonar_context};
+pub use inputs::SonarInputs;
 
 #[derive(Debug, thiserror::Error)]
 #[error("SonarQube: {0}")]

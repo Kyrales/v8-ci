@@ -1099,10 +1099,36 @@ fn copy_redacted(
     output.sync_all().map_err(failure)
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct FileFingerprint {
     pub size: u64,
     pub sha256: String,
+}
+
+/// Reuse the input walker and link checks with a consumer-specific inclusion rule.
+pub(crate) fn snapshot_inventory_filtered(
+    root: &Path,
+    include: &dyn Fn(&Path) -> bool,
+) -> Result<BTreeMap<String, FileFingerprint>, ExecutorError> {
+    reject_link(root, &std::fs::symlink_metadata(root).map_err(failure)?)?;
+    let root = super::canonical(root)?;
+    let anchor = if root.is_file() {
+        root.parent()
+            .ok_or_else(|| failure("missing input parent"))?
+    } else {
+        &root
+    };
+    let mut files = BTreeMap::new();
+    collect_files(
+        &root,
+        anchor,
+        &mut files,
+        include,
+        include,
+        &CancellationToken::new(),
+        true,
+    )?;
+    Ok(files)
 }
 
 pub fn snapshot_inventory(
