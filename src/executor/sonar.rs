@@ -691,7 +691,15 @@ impl DockerSession<'_> {
             )
             .await?;
         if out.status != ProcessStatus::Exited(0) {
-            if out.stderr.text.to_ascii_lowercase().contains("no such") {
+            // Desktop/Engine versions also report an absent volume this way.
+            // Match its exact name; unrelated "not found" failures are uncertain.
+            let missing_volume = kind == "volume"
+                && out.stderr.text.trim()
+                    == format!("Error response from daemon: volume {name} not found");
+            if out.status == ProcessStatus::Exited(1)
+                && !out.stderr.truncated
+                && (out.stderr.text.to_ascii_lowercase().contains("no such") || missing_volume)
+            {
                 return Ok(None);
             }
             return Err(SonarError("cannot inspect scanner resources".into()));

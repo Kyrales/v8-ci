@@ -148,6 +148,7 @@ struct FakeDocker {
     reject_bind: bool,
     changed_endpoint: bool,
     delayed_create: bool,
+    missing_volume_error: Option<&'static str>,
 }
 impl FakeDocker {
     fn new(endpoint: &str) -> Self {
@@ -163,6 +164,7 @@ impl FakeDocker {
             reject_bind: false,
             changed_endpoint: false,
             delayed_create: false,
+            missing_volume_error: None,
         }
     }
     fn calls(&self) -> Vec<Vec<String>> {
@@ -239,6 +241,10 @@ impl ProcessPort for FakeDocker {
                 .unwrap_or_else(|| {
                     if self.foreign_cache && last.starts_with("v8-ci-sonar-cache-") {
                         output("{\"Labels\":{}}")
+                    } else if let Some(message) = self.missing_volume_error {
+                        let mut out = ProcessOutput::exited(1);
+                        out.stderr.text = message.replace("$name", last);
+                        out
                     } else {
                         absent("volume")
                     }
@@ -320,6 +326,41 @@ fn labels(a: &[&str]) -> BTreeMap<String, String> {
             (k.into(), v.into())
         })
         .collect()
+}
+
+#[tokio::test]
+async fn desktop_volume_not_found_allows_creation_and_confirms_cleanup() {
+    let h = Harness::new();
+    let mut port = FakeDocker::new("npipe:////./pipe/dockerDesktopLinuxEngine");
+    port.missing_volume_error = Some("Error response from daemon: volume $name not found\r\n");
+    let result = h.execute(&port, CancellationToken::new()).await.unwrap();
+    assert_eq!(result.transport, SonarTransport::Mount);
+    let record: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(h.run.path().join("sonar-resources.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(record["cleanup"], "clean");
+    assert!(port.state.lock().unwrap().volumes.is_empty());
+}
+
+#[tokio::test]
+async fn unrelated_not_found_inspect_errors_keep_cleanup_uncertain() {
+    for message in [
+        "authorization plugin denied: volume $name not found",
+        "Error response from daemon: volume another-volume not found",
+        "Docker credential helper not found",
+    ] {
+        let h = Harness::new();
+        let mut port = FakeDocker::new("npipe:////./pipe/dockerDesktopLinuxEngine");
+        port.missing_volume_error = Some(message);
+        assert!(h.execute(&port, CancellationToken::new()).await.is_err());
+        assert!(!port.calls().iter().any(|a| a.iter().any(|v| v == "create")));
+        let record: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(h.run.path().join("sonar-resources.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(record["cleanup"], "uncertain");
+    }
 }
 
 #[tokio::test]
