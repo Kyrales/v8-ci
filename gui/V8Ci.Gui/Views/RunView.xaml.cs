@@ -83,7 +83,15 @@ public partial class RunView : UserControl
         if (subscribedLog is not null) subscribedLog.RowsChanged -= ScrollLogToLatest;
         subscribedModel = null; subscribedLog = null;
     }
-    private void ModelChanged(object? sender, PropertyChangedEventArgs args) { if (args.PropertyName == nameof(RunViewModel.RunLog)) AttachLog(); }
+    private async void ModelChanged(object? sender, PropertyChangedEventArgs args)
+    {
+        if (args.PropertyName == nameof(RunViewModel.RunLog)) AttachLog();
+        if (args.PropertyName == nameof(RunViewModel.IsPartialPipeline) && Model is { IsPartialPipeline: true, StageSelection: null, CanPrepare: true } model)
+        {
+            try { await model.ShowPlanAsync(refreshLifetime?.Token ?? CancellationToken.None, true); }
+            catch (OperationCanceledException) { }
+        }
+    }
     private void ScrollLogToLatest()
     {
         Dispatcher.BeginInvoke(() =>
@@ -134,7 +142,7 @@ public partial class RunView : UserControl
             model.SelectedPipeline = pipeline;
     }
     private async void Check(object sender, RoutedEventArgs e) { if (Model is { } model) await model.CheckAsync(CancellationToken.None); }
-    private async void ShowPlan(object sender, RoutedEventArgs e) { if (Model is { } model) await model.ShowPlanAsync(CancellationToken.None); }
+    private async void ShowPlan(object sender, RoutedEventArgs e) { if (Model is { } model) await model.ShowPlanAsync(CancellationToken.None, model.IsPartialPipeline); }
     private async void Start(object sender, RoutedEventArgs e) { if (Model is { } model) await model.StartWithCheckAsync(CancellationToken.None); }
     private async void ConfigureStaged(object sender, RoutedEventArgs e)
     {

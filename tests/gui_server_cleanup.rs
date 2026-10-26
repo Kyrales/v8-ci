@@ -13,6 +13,9 @@ struct Fixture {
 }
 impl Fixture {
     fn prepared() -> Self {
+        Self::prepared_mode(false)
+    }
+    fn prepared_mode(ordinary: bool) -> Self {
         let root = tempfile::tempdir().unwrap();
         for name in ["state", "exports", "locks", "tools"] {
             std::fs::create_dir(root.path().join(name)).unwrap();
@@ -67,22 +70,32 @@ impl Fixture {
             run_id: String::new(),
             run_root: PathBuf::new(),
         };
-        let output = fixture
-            .command()
-            .args([
+        let mut command = fixture.command();
+        if ordinary {
+            command.args([
                 "run",
                 "ci",
-                "--through",
+                "--only-stage",
                 "v8.prepare",
-                "--context",
-                "context.json",
                 "--docker-context",
                 "test-context",
-            ])
-            .arg("--handoff-out")
-            .arg(fixture.root.path().join("exports/first"))
-            .output()
-            .unwrap();
+            ]);
+        } else {
+            command
+                .args([
+                    "run",
+                    "ci",
+                    "--through",
+                    "v8.prepare",
+                    "--context",
+                    "context.json",
+                    "--docker-context",
+                    "test-context",
+                ])
+                .arg("--handoff-out")
+                .arg(fixture.root.path().join("exports/first"));
+        }
+        let output = command.output().unwrap();
         assert!(
             output.status.success(),
             "{}",
@@ -95,11 +108,12 @@ impl Fixture {
             .collect();
         fixture.run_id = events[0]["run_id"].as_str().unwrap().into();
         fixture.run_root = events[0]["run_root"].as_str().unwrap().into();
-        for path in [
-            fixture.run_root.join("config.snapshot.json"),
-            fixture.run_root.join("run.json"),
-            fixture.root.path().join("exports/first/handoff.json"),
-        ] {
+        let mut paths = vec![fixture.run_root.join("run.json")];
+        if !ordinary {
+            paths.push(fixture.run_root.join("config.snapshot.json"));
+            paths.push(fixture.root.path().join("exports/first/handoff.json"));
+        }
+        for path in paths {
             assert!(
                 !std::fs::read_to_string(path)
                     .unwrap()
@@ -107,14 +121,16 @@ impl Fixture {
             );
         }
         assert!(!String::from_utf8_lossy(&output.stderr).contains("server-secret-canary"));
-        // Durable barrier models a host crash while sessions were denied.
-        let record_path = fixture.run_root.join("run.json");
-        let mut record: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
-        record["server_barrier"] = serde_json::json!({
-            "reference":"ci_prepare", "destination":fixture.run_root.join("prepared/pending.dt"), "phase":"denied"
-        });
-        std::fs::write(record_path, serde_json::to_vec(&record).unwrap()).unwrap();
+        if !ordinary {
+            // Durable barrier models a host crash while sessions were denied.
+            let record_path = fixture.run_root.join("run.json");
+            let mut record: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
+            record["server_barrier"] = serde_json::json!({
+                "reference":"ci_prepare", "destination":fixture.run_root.join("prepared/pending.dt"), "phase":"denied"
+            });
+            std::fs::write(record_path, serde_json::to_vec(&record).unwrap()).unwrap();
+        }
         std::fs::write(fixture.root.path().join("image-id.txt"), "sha256:retagged").unwrap();
         std::fs::write(fixture.root.path().join("docker-calls.log"), "").unwrap();
         fixture
@@ -130,6 +146,112 @@ impl Fixture {
             .args(["--gui-events", "--policy", "policy.yaml"]);
         command
     }
+}
+
+#[test]
+fn literal_cleanup_rejects_executor_drift_and_preserves_original_docker_target() {
+    let fixture = Fixture::prepared_mode(true);
+    let state_path = fixture.run_root.join("run.json");
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+    record["cleanup_access"] = serde_json::Value::Null;
+    std::fs::write(&state_path, serde_json::to_vec(&record).unwrap()).unwrap();
+    let config_path = fixture.root.path().join("v8ci.yaml");
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+    config["infobase"]["dbms"]["password"] = "server-secret-canary".into();
+    let original_executor = config["executor"].clone();
+    config["executor"] = serde_json::json!({"type":"local"});
+    std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+    std::fs::write(fixture.root.path().join("docker-calls.log"), "").unwrap();
+    let refused = fixture
+        .command()
+        .args(["cleanup", "--local", "--run-id", &fixture.run_id])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("Ресурсы сохранены"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert!(fixture.run_root.join("prepared/prepared.dt").exists());
+    assert!(
+        std::fs::read_to_string(fixture.root.path().join("docker-calls.log"))
+            .unwrap()
+            .is_empty()
+    );
+    config["executor"] = original_executor;
+    config["executor"]["extra_hosts"] = serde_json::json!({"cluster.example":"203.0.113.99"});
+    std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+    let cleaned = fixture
+        .command()
+        .args(["cleanup", "--local", "--run-id", &fixture.run_id])
+        .output()
+        .unwrap();
+    assert!(
+        cleaned.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cleaned.stderr)
+    );
+    assert!(!fixture.run_root.join("prepared/prepared.dt").exists());
+    assert!(
+        !std::fs::read_to_string(fixture.root.path().join("docker-calls.log"))
+            .unwrap()
+            .contains("203.0.113.99")
+    );
+    assert!(
+        !std::fs::read_to_string(state_path)
+            .unwrap()
+            .contains("server-secret-canary")
+    );
+}
+
+#[test]
+fn ordinary_docker_subset_retains_and_reopens_original_server_resources() {
+    let fixture = Fixture::prepared_mode(true);
+    let state_path = fixture.run_root.join("run.json");
+    let before: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+    assert_eq!(before["lifecycle"]["phase"], "terminal");
+    assert_eq!(before["lifecycle"]["retained"], true);
+    assert_eq!(
+        before["selection"]["ids"],
+        serde_json::json!(["v8.prepare"])
+    );
+    assert_eq!(before["server_resources"]["released"], false);
+    let payload = fixture.run_root.join("prepared/prepared.dt");
+    let original_payload = std::fs::read(&payload).unwrap();
+    assert!(!original_payload.is_empty());
+    let result_file = fixture.run_root.join("results/acceptance-marker.txt");
+    std::fs::write(&result_file, b"keep results").unwrap();
+    let config_path = fixture.root.path().join("v8ci.yaml");
+    let changed = std::fs::read_to_string(&config_path)
+        .unwrap()
+        .replace("ci_prepare", "foreign_prepare");
+    std::fs::write(config_path, changed).unwrap();
+    for _ in 0..2 {
+        let output = fixture
+            .command()
+            .args(["cleanup", "--local", "--run-id", &fixture.run_id])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    assert!(!payload.exists());
+    assert_eq!(std::fs::read(result_file).unwrap(), b"keep results");
+    let after: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(state_path).unwrap()).unwrap();
+    assert_eq!(after["server_resources"]["released"], true);
+    let trace = std::fs::read_to_string(fixture.root.path().join("docker-calls.log")).unwrap();
+    assert!(trace.contains("sha256:original"));
+    assert!(trace.contains("test-context"));
+    assert!(!trace.contains("foreign_prepare"));
+    assert!(!trace.contains("infobase drop"));
 }
 
 #[test]

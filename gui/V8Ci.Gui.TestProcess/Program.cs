@@ -180,7 +180,7 @@ if (Environment.GetEnvironmentVariable("V8CI_TEST_CALLS") is { } calls) await Fi
 if (args.Contains("--version")) { Console.WriteLine("v8-ci " + (Environment.GetEnvironmentVariable("V8CI_TEST_VERSION") ?? "0.1.14")); return 0; }
 if (args.Contains("--help"))
 {
-    var flags = new[] { "config", "policy", "gui-events", "gui-control", "profile", "pipeline", "staged", "through", "context", "ci-context", "handoff-in", "handoff-out", "handoff", "keep-failed-infobase", "docker-context", "expected-docker-endpoint", "expected-docker-image-id", "run-id", "root-id", "json", "older-than", "dry-run" };
+    var flags = new[] { "config", "policy", "gui-events", "gui-control", "profile", "pipeline", "staged", "through", "context", "ci-context", "handoff-in", "handoff-out", "handoff", "keep-failed-infobase", "docker-context", "expected-docker-endpoint", "expected-docker-image-id", "run-id", "root-id", "json", "older-than", "dry-run", "only-stage", "catalog-only" };
     foreach (var flag in flags.Where(flag => flag != Environment.GetEnvironmentVariable("V8CI_TEST_MISSING_FLAG"))) Console.WriteLine("      --" + flag + " <VALUE>");
     return 0;
 }
@@ -207,6 +207,7 @@ if (args.Contains("validate"))
 }
 if (args.Contains("plan"))
 {
+    if (Environment.GetEnvironmentVariable("V8CI_TEST_PLAN_FILE") is { } planFile) { Console.WriteLine(await File.ReadAllTextAsync(planFile)); return 0; }
     if (Environment.GetEnvironmentVariable("V8CI_TEST_PLAN_ECHO") == "1")
         Console.Error.WriteLine(Environment.GetEnvironmentVariable("V8CI_TEST_ENV"));
     if (Environment.GetEnvironmentVariable("V8CI_TEST_PLAN_WAIT") is { } marker)

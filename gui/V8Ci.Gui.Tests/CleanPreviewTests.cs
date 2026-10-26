@@ -13,6 +13,27 @@ namespace V8Ci.Gui.Tests;
 
 public sealed class CleanPreviewTests
 {
+    [Theory]
+    [InlineData("relative")]
+    [InlineData("path")]
+    public async Task LocalRetainedPreviewDistinguishesFilesAndServerOwnership(string payloadPathKey)
+    {
+        var root = Directory.CreateTempSubdirectory("v8-ci-local-cleanup-info-").FullName;
+        try
+        {
+            var id = Guid.NewGuid(); var run = Directory.CreateDirectory(Path.Combine(root, id.ToString())).FullName;
+            await File.WriteAllTextAsync(Path.Combine(run, "run.json"), JsonSerializer.Serialize(new {
+                lifecycle = new { phase = "terminal", retained = true, exit = "success" },
+                database_payloads = new[] { new Dictionary<string, string> { ["kind"] = "prepared-dump", [payloadPathKey] = "prepared/prepared.dt" } },
+                server_resources = new { released = false, resources = new[] { new { kind = "server", cluster_id = "cluster", reference = "ci_syntax" } } }
+            }));
+            var info = await ManagedCleanupInfo.LoadAsync(id, "local", run, CancellationToken.None, localRun: true);
+            Assert.True(info.Request.LocalRun); Assert.Null(info.Request.RootId);
+            Assert.Contains(info.Resources, item => item.KindLabel == "Освободить серверную базу" && item.Path == "ci_syntax");
+            Assert.Contains(info.Resources, item => item.Path == "prepared/prepared.dt");
+        }
+        finally { Directory.Delete(root, true); }
+    }
     [Fact]
     public async Task FailedCliReportShowsTheRedactedReason()
     {

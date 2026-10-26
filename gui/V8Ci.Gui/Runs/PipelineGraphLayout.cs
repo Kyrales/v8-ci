@@ -57,12 +57,16 @@ public static class PipelineGraphLayout
         return new(nodes, visibleEdges);
     }
 
-    public static string AggregateState(PipelineGraphNode node, IEnumerable<StageNode> observed)
+    public static string AggregateState(PipelineGraphNode node, IEnumerable<StageNode> observed, IReadOnlyList<string>? selectedIds = null)
     {
-        var states = observed.Where(s => node.SourceIds.Contains(s.Id)).Select(s => s.State).ToArray();
+        var expected = node.SourceIds.Where(id => selectedIds is null || selectedIds.Contains(id) || id == "v8.test.va.barrier" && selectedIds.Any(value => value.StartsWith("v8.test.va.", StringComparison.Ordinal))).ToArray();
+        if (expected.Length == 0) return "not-selected";
+        var states = observed.Where(s => expected.Contains(s.Id)).Select(s => s.State).ToArray();
+        if (states.Length > 0 && states.All(state => state == "not-selected")) return "not-selected";
+        states = states.Where(state => state != "not-selected").ToArray();
         foreach (var state in new[] { "infra-failed", "test-failed", "running", "cancelled", "ready" })
             if (states.Contains(state)) return state;
-        return states.Length == node.SourceIds.Count && states.All(s => s == "succeeded") ? "succeeded" :
+        return states.Length == expected.Length && states.All(s => s == "succeeded") ? "succeeded" :
             states.Length > 0 && states.All(s => s is "succeeded" or "skipped") ? "skipped" : "waiting";
     }
 }

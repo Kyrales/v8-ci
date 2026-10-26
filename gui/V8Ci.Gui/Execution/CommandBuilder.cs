@@ -11,11 +11,12 @@ namespace V8Ci.Gui.Execution;
 public sealed class CommandBuilder(string executable)
 {
     public OperationSnapshot Create(ProjectIdentity project, DocumentSet documents, CliRequest request,
-        IReadOnlyDictionary<string, string> environment, IReadOnlyList<string>? sensitiveValues = null, string? dockerContext = null)
+        IReadOnlyDictionary<string, string> environment, IReadOnlyList<string>? sensitiveValues = null, string? dockerContext = null, Runs.StageSelectionSnapshot? stageSelection = null)
     {
         if (project != documents.Project) throw new ArgumentException("Настройки принадлежат другому проекту.");
         var policy = documents.HostPolicy?.EffectivePath ?? throw new InvalidOperationException("Политика хоста не выбрана.");
-        var args = new List<string> { "--config", Path.GetFullPath(documents.ConfigurationPath), "--policy", Path.GetFullPath(policy) };
+        var args = new List<string> { "--config", Path.GetFullPath(documents.ConfigurationPath) };
+        if (request is not PlanRequest { CatalogOnly: true }) args.AddRange(["--policy", Path.GetFullPath(policy)]);
         var jsonPreview = request is CleanRequest;
         if (!jsonPreview) args.AddRange(["--gui-events", "--gui-control"]);
         void Option(string flag, string? value)
@@ -28,6 +29,12 @@ public sealed class CommandBuilder(string executable)
         {
             if (positional) args.Add(Require(selection.Pipeline)); else Option("--pipeline", selection.Pipeline);
             Option("--profile", selection.Profile);
+        }
+        void OnlyStages(IReadOnlyList<string>? ids, bool conflict = false)
+        {
+            if (ids is null) return;
+            if (ids.Count == 0 || conflict) throw new ArgumentException("Выберите этапы без параметров продолжения CI.");
+            foreach (var id in ids.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)) Option("--only-stage", id);
         }
         void Docker(DockerExpectation? docker, bool imageAllowed)
         {
@@ -54,19 +61,26 @@ public sealed class CommandBuilder(string executable)
             case ValidateRequest validate:
                 kind = OperationKind.Validate; args.Add("validate"); Selection(validate.Selection, false);
                 if (validate.Staged is { } validateStaged) Staged(validateStaged, kind);
+                OnlyStages(validate.OnlyStageIds, validate.Staged is not null);
                 Docker(validate.Docker, true); break;
             case PlanRequest plan:
-                kind = OperationKind.Plan; args.AddRange(["plan", Require(plan.Pipeline)]); Option("--profile", plan.Profile); break;
+                kind = OperationKind.Plan; args.AddRange(["plan", Require(plan.Pipeline)]); Option("--profile", plan.Profile);
+                OnlyStages(plan.OnlyStageIds, plan.CatalogOnly); if (plan.CatalogOnly) args.Add("--catalog-only"); break;
             case RunRequest run:
                 kind = OperationKind.Run; args.Add("run"); Selection(run.Selection, true);
                 if (run.Selection.KeepFailedInfobase) args.Add("--keep-failed-infobase");
                 if (run.Staged is { } runStaged) Staged(runStaged, kind);
+                OnlyStages(run.OnlyStageIds, run.Staged is not null);
                 Docker(run.Docker, true); break;
             case ContinueRequest continuation:
                 kind = OperationKind.Continue; args.Add("continue"); Staged(continuation.Staged, kind); Docker(continuation.Docker, true); break;
             case CleanupRequest cleanup:
                 if (cleanup.RunId == Guid.Empty) throw new ArgumentException("Укажите идентификатор запуска.");
                 kind = OperationKind.Cleanup; args.Add("cleanup"); Option("--run-id", cleanup.RunId.ToString());
+                if (cleanup.LocalRun) {
+                    if (cleanup.RootId is not null) throw new ArgumentException("Для локального запуска каталог CI не нужен.");
+                    args.Add("--local");
+                }
                 Option("--root-id", cleanup.RootId); Docker(cleanup.Docker, false); break;
             case CleanRequest clean:
                 if (clean.OlderThan <= TimeSpan.Zero) throw new ArgumentException("Срок хранения должен быть положительным.");
@@ -87,11 +101,11 @@ public sealed class CommandBuilder(string executable)
         var hashes = documents.Documents.ToDictionary(file => file.Path, file => file.OriginalHash, StringComparer.OrdinalIgnoreCase);
         hashes[policy] = documents.HostPolicy?.Preview?.FileHash;
         var profile = (request switch { RunRequest run => run.Selection.Profile, ValidateRequest validate => validate.Selection.Profile, PlanRequest plan => plan.Profile, _ => null })
-            ?? documents.ReadYamlScalar(documents.ConfigurationPath, ["default_profile"]);
-        string[] executorKeys = profile is not null && documents.ReadYamlScalar(documents.ConfigurationPath, ["profiles", profile, "executor", "type"]) is not null
+            ?? (request is CleanupRequest or CleanRequest ? null : documents.ReadYamlScalar(documents.ConfigurationPath, ["default_profile"]));
+        string[] executorKeys = request is not (CleanupRequest or CleanRequest) && profile is not null && documents.ReadYamlScalar(documents.ConfigurationPath, ["profiles", profile, "executor", "type"]) is not null
             ? ["profiles", profile, "executor"] : ["executor"];
         string? image = null;
-        if (request is not ContinueRequest && documents.ReadYamlScalar(documents.ConfigurationPath, [.. executorKeys, "type"]) == "docker")
+        if (request is RunRequest or ValidateRequest or PlanRequest { CatalogOnly: false } && documents.ReadYamlScalar(documents.ConfigurationPath, [.. executorKeys, "type"]) == "docker")
         {
             image = documents.ReadYamlScalar(documents.ConfigurationPath, [.. executorKeys, "image"]) ?? "";
             image = Regex.Replace(image, @"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", match => environment.GetValueOrDefault(match.Groups[1].Value) ?? match.Value, RegexOptions.CultureInvariant);
@@ -158,8 +172,14 @@ public sealed class CommandBuilder(string executable)
             {
                 string Expand(string value) => Regex.Replace(value, @"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", match => environment.GetValueOrDefault(match.Groups[1].Value) ?? match.Value);
                 var host = Expand(server["server"]?.ToString() ?? "").Trim().ToLowerInvariant();
+                if (host.EndsWith(":1541", StringComparison.Ordinal)) host = host[..^5];
                 if (server["databases"] is System.Text.Json.Nodes.JsonObject databases)
-                    foreach (var database in databases.Select(item => item.Value?.ToString()).OfType<string>())
+                    foreach (var database in databases.Where(item => stageSelection is not { Mode: "subset" } scope || item.Key switch {
+                        "prepare" => scope.Ids.Contains("v8.prepare") || scope.Ids.Contains("v8.make.cf"),
+                        "syntax" => scope.Ids.Contains("v8.syntax"), "yaxunit" => scope.Ids.Contains("v8.test.yaxunit"),
+                        "va" => scope.Ids.Any(id => id == "v8.test.va" || id.StartsWith("v8.test.va.", StringComparison.Ordinal)),
+                        _ => false
+                    }).SelectMany(item => Expand(item.Value?.ToString() ?? "").Split(',').Where((value, index) => item.Key != "va" || stageSelection is not { Mode: "subset" } scope || scope.Ids.Contains("v8.test.va") || scope.Ids.Contains("v8.test.va." + (index + 1))).Where(value => value.Length != 0)))
                     {
                         var identity = host + "|" + database.Trim().ToLowerInvariant();
                         resourceKeys.Add("server-db|" + Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(identity))));
@@ -170,7 +190,7 @@ public sealed class CommandBuilder(string executable)
             }
         }
         return new(Guid.NewGuid(), project, kind, Path.GetFullPath(Require(executable)), args, project.RepositoryPath, environment,
-            hashes.Keys.ToArray(), sensitiveValues, hashes, documents.CanExecute && documents.HostPolicy?.IsTrusted == true, image, resourceKeys);
+            hashes.Keys.ToArray(), sensitiveValues, hashes, documents.CanExecute && documents.HostPolicy?.IsTrusted == true, image, resourceKeys, stageSelection: stageSelection);
     }
 
     private static string Require(string value) => !string.IsNullOrWhiteSpace(value) && !value.Contains('\0')

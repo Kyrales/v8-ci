@@ -8,6 +8,31 @@ namespace V8Ci.Gui.Tests;
 public sealed class RunObservationTests
 {
     [Fact]
+    public async Task SelectedRunKeepsFullGraphAndMarksUnselectedNodes()
+    {
+        await WithFixture(async root =>
+        {
+            var planPath = Path.Combine(root, "plan.json"); var runPath = Path.Combine(root, "run.json");
+            var plan = JsonNode.Parse(await File.ReadAllTextAsync(planPath))!;
+            var full = plan["nodes"]!.AsArray().Select(node => node!.DeepClone()).ToArray();
+            var fingerprint = new string('a', 64);
+            plan["selection_catalog"] = JsonSerializer.SerializeToNode(new { fingerprint, nodes = full.Select(node => new {
+                id = node["id"]!.GetValue<string>(), ordinal = node["ordinal"]!.GetValue<int>(), step = node["step"], va_group = (object?)null,
+                edges = Array.Empty<object>(), required_ids = Array.Empty<string>() }) });
+            plan["nodes"] = new JsonArray(full[0].DeepClone());
+            var run = JsonNode.Parse(await File.ReadAllTextAsync(runPath))!;
+            run["states"] = JsonNode.Parse("{\"v8.test.yaxunit\":{\"state\":\"succeeded\"}}");
+            run["selection"] = JsonSerializer.SerializeToNode(new { mode = "subset", ids = new[] { "v8.test.yaxunit" }, catalog_fingerprint = fingerprint });
+            await File.WriteAllTextAsync(planPath, plan.ToJsonString()); await File.WriteAllTextAsync(runPath, run.ToJsonString());
+            var observation = await new RunReader().ReadAsync(root, CancellationToken.None);
+            Assert.False(observation.IsStale); Assert.Equal(3, observation.Plan.Count);
+            Assert.Equal("not-selected", StageGraph.Build(observation, false).Single(node => node.Id == "v8.test.va").State);
+            run["selection"]!["catalog_fingerprint"] = new string('b', 64);
+            await File.WriteAllTextAsync(runPath, run.ToJsonString());
+            Assert.True((await new RunReader().ReadAsync(root, CancellationToken.None)).IsStale);
+        });
+    }
+    [Fact]
     public async Task PreflightWithoutPlanIsFreshAndTransitionsToStages()
     {
         await WithFixture(async root =>

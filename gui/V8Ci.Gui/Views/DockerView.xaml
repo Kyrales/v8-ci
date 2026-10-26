@@ -30,7 +30,7 @@
   </StackPanel></Expander>
   <Expander x:Name="ServerUpdateSettings" Header="Обновление сервера после отправки" Foreground="{DynamicResource TextBrush}" Margin="0,8,0,16"><StackPanel IsEnabled="{Binding InputsEditable}" Margin="0,8,0,0">
    <CheckBox Content="Обновлять сервер после отправки в registry" IsChecked="{Binding PostPushEnabled}" Foreground="{DynamicResource TextBrush}"/>
-   <TextBlock Text="Название сервера" Margin="0,8,0,4"/><TextBox Text="{Binding PostPushLabel, UpdateSourceTrigger=PropertyChanged}"/>
+   <TextBlock Text="Название сервера" Margin="0,8,0,4"/><TextBox Text="{Binding PostPushLabel, UpdateSourceTrigger=PropertyChanged}" AutomationProperties.Name="Название сервера"/>
    <TextBlock Text="PowerShell-скрипт обновления внутри проекта" Margin="0,8,0,4"/><TextBox Text="{Binding PostPushScriptPath, UpdateSourceTrigger=PropertyChanged}" AutomationProperties.Name="Скрипт обновления сервера"/>
    <TextBlock Text="Параметры: каждый аргумент на отдельной строке; {image} — опубликованный образ; {imageId} — его проверенный ID" Margin="0,8,0,4" TextWrapping="Wrap"/><TextBox Text="{Binding PostPushArgumentsText, UpdateSourceTrigger=LostFocus}" AcceptsReturn="True" Height="100" VerticalScrollBarVisibility="Auto" AutomationProperties.Name="Аргументы обновления сервера"/>
   </StackPanel></Expander>

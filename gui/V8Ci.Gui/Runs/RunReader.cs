@@ -39,6 +39,7 @@ public sealed record RunObservation(string RunId, string Root, string State, boo
     public DateTimeOffset? StartedAt { get; init; }
     public long? DurationMs { get; init; }
     public string? Profile { get; init; }
+    public StageSelectionSnapshot? Selection { get; init; }
     public RunObservation WithInvocationExit(int exit) => this with { InvocationExit = exit };
 }
 
@@ -121,7 +122,21 @@ public sealed class RunReader
                 var planText = preflightFailure || preparing ? "{\"nodes\":[]}" : await ReadBoundedAsync(root, "plan.json", ct).ConfigureAwait(false);
                 if (runText != await ReadBoundedAsync(root, "run.json", ct).ConfigureAwait(false)) throw new IOException("Состояние изменилось во время чтения.");
                 var plan = CliPlan.Parse(planText);
+                var executablePlan = plan;
                 using var parsedPlan = JsonDocument.Parse(planText);
+                StageSelectionSnapshot? selection = null;
+                if (!preflightFailure && !preparing && run.TryGetProperty("selection", out var selectionJson) && selectionJson.ValueKind != JsonValueKind.Null)
+                {
+                    var catalog = StageSelectionCatalog.Parse(planText);
+                    var ids = selectionJson.GetProperty("ids").EnumerateArray().Select(id => id.GetString() ?? throw new JsonException()).ToArray();
+                    selection = new(selectionJson.GetProperty("mode").GetString()!, ids, selectionJson.GetProperty("catalog_fingerprint").GetString()!);
+                    if (ids.Distinct(StringComparer.Ordinal).Count() != ids.Length || ids.Length == 0 || selection.CatalogFingerprint != catalog.Fingerprint ||
+                        !ids.Order(StringComparer.Ordinal).SequenceEqual(plan.Where(node => !node.IsVaBarrier).Select(node => node.Id).Order(StringComparer.Ordinal))) throw new JsonException();
+                    var userStages = catalog.Stages.Where(node => !node.IsVaBarrier).ToDictionary(node => node.Id, StringComparer.Ordinal);
+                    if (ids.Any(id => !userStages.ContainsKey(id) || userStages[id].RequiredIds.Any(required => !ids.Contains(required))) ||
+                        selection.Mode == "full" && ids.Length != userStages.Count) throw new JsonException();
+                    plan = catalog.Stages;
+                }
                 var executionMode = "legacy";
                 ulong maxParallel = 1;
                 if (parsedPlan.RootElement.TryGetProperty("execution", out var planExecution))
@@ -130,7 +145,7 @@ public sealed class RunReader
                     maxParallel = planExecution.GetProperty("max_parallel").GetUInt64();
                     if (executionMode is not ("legacy" or "graph") || maxParallel == 0) throw new JsonException();
                 }
-                if (stages.Any(stage => !plan.Any(node => node.Id == stage.Id))) throw new JsonException();
+                if (stages.Any(stage => !executablePlan.Any(node => node.Id == stage.Id))) throw new JsonException();
                 var logs = new List<ObservedStageLog>();
                 if (run.TryGetProperty("stage_logs", out var logMetadata))
                     foreach (var entry in logMetadata.EnumerateObject())
@@ -139,7 +154,7 @@ public sealed class RunReader
                         var position = entry.Value.GetProperty("plan_position").GetInt32();
                         var path = entry.Value.GetProperty("relative_path").GetString();
                         var lifecycle = entry.Value.GetProperty("lifecycle").GetString();
-                        if (logs.Count >= 4096 || id != entry.Name || !plan.Any(stage => stage.Id == id && stage.Order == position + 1) ||
+                        if (logs.Count >= 4096 || id != entry.Name || !executablePlan.Any(stage => stage.Id == id && stage.Order == position + 1) ||
                             !SafeRelative(path) || lifecycle is not ("opening" or "active" or "completed") || logs.Any(log => log.StepId == id || log.RelativePath.Equals(path, StringComparison.OrdinalIgnoreCase))) throw new JsonException();
                         DateTimeOffset? Clock(string key) => entry.Value.TryGetProperty(key, out var stamp)
                             ? DateTimeOffset.FromUnixTimeMilliseconds(stamp.GetInt64()) : null;
@@ -204,13 +219,13 @@ public sealed class RunReader
                 }
                 DateTimeOffset? started = run.TryGetProperty("started_unix_ms", out var stamp) && stamp.TryGetInt64(out var milliseconds) && milliseconds > 0 ? DateTimeOffset.FromUnixTimeMilliseconds(milliseconds) : null;
                 long? runDuration = run.TryGetProperty("duration_ms", out var elapsed) && elapsed.TryGetInt64(out var value) && value >= 0 ? value : null;
-                var profile = run.TryGetProperty("profile", out var selected) && selected.ValueKind == JsonValueKind.String ? selected.GetString() : null;
+                var profile = run.TryGetProperty("profile", out var selectedProfile) && selectedProfile.ValueKind == JsonValueKind.String ? selectedProfile.GetString() : null;
                 if (profile?.Length > 256 || profile?.Any(char.IsControl) == true) profile = null;
                 var vaGroups = plan.Where(stage => stage.VaGroupIndex is not null).ToArray();
                 var parallelGroups = vaGroups.Length > 1 && vaGroups.All(stage => !stage.PredecessorIds.Any(id => vaGroups.Any(other => other.Id == id)));
                 var observation = new RunObservation(Path.GetFileName(root), root, phase, false, stages.AsReadOnly(), plan)
                     { VaGroupsParallel = executionMode == "graph" || parallelGroups, StageLogs = logs.AsReadOnly(), Artifacts = artifacts.AsReadOnly(), TerminalExit = terminal, Generation = generation, Issues = issues.AsReadOnly(), Cleanup = cleanup,
-                        StartedAt = started, DurationMs = runDuration, Profile = profile, ExecutionMode = executionMode, MaxParallel = maxParallel };
+                        StartedAt = started, DurationMs = runDuration, Profile = profile, ExecutionMode = executionMode, MaxParallel = maxParallel, Selection = selection };
                 if (lastGood.Count >= 64 && !lastGood.ContainsKey(root)) lastGood.Remove(lastGood.Keys.First());
                 lastGood[root] = observation;
                 return observation;

@@ -2,17 +2,47 @@ use crate::config::{
     InfobaseConfig, PipelineConfig, PipelineExecutionMode, PublishMode, ResolvedConfig, StepKind,
     StepSpec,
 };
+use crate::domain::DependencyOrigin;
 use crate::domain::{
     ArtifactKind, Dependency, Plan, PlanNode, StepId, StepOrdinal, StepPayload, VaGroup,
 };
 use std::collections::BTreeSet;
+mod layout;
+mod selection;
+use layout::{Layout, LayoutNode, ShapePayload};
 
 pub use crate::domain::PlannerError;
 
 pub struct Planner;
 
 impl Planner {
+    pub fn catalog(
+        structure: &crate::config::PipelineStructure,
+    ) -> Result<crate::domain::SelectionCatalog, PlannerError> {
+        let layout = Self::build_layout(
+            structure.version,
+            structure.max_parallel,
+            &structure.definition,
+            structure.va_databases.as_deref(),
+        )?;
+        Ok(layout.catalog(&structure.fingerprint_source))
+    }
     pub fn build(config: &ResolvedConfig, pipeline: &str) -> Result<Plan, PlannerError> {
+        if let Some(scope) = &config.execution_scope {
+            if scope.pipeline != pipeline {
+                return Err(PlannerError::UnknownPipeline {
+                    name: pipeline.to_owned(),
+                });
+            }
+            return Self::build_scoped(config, &scope.catalog, &scope.selection).map_err(|error| {
+                match error {
+                    crate::domain::SelectionError::InvalidPlan(error) => error,
+                    _ => PlannerError::InvalidDependencies {
+                        id: StepId::new(pipeline),
+                    },
+                }
+            });
+        }
         let pipeline = config
             .pipeline(pipeline)
             .ok_or_else(|| PlannerError::UnknownPipeline {
@@ -25,8 +55,69 @@ impl Planner {
         resolved: &ResolvedConfig,
         pipeline: &PipelineConfig,
     ) -> Result<Plan, PlannerError> {
+        let databases = match &resolved.infobase {
+            InfobaseConfig::Server(server) => Some(
+                server
+                    .databases
+                    .va_names()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>(),
+            ),
+            InfobaseConfig::File(_) => None,
+        };
+        let layout = Self::build_layout(
+            resolved.version,
+            resolved.scheduling.max_parallel,
+            pipeline,
+            databases.as_deref(),
+        )?;
+        let nodes = layout
+            .nodes
+            .into_iter()
+            .map(|node| {
+                let payload = match node.source_position {
+                    None => StepPayload::VaBarrier,
+                    Some(position) => match &pipeline.steps[position] {
+                        StepSpec::BuiltIn {
+                            step,
+                            timeout,
+                            retry,
+                            ..
+                        } => StepPayload::BuiltIn {
+                            kind: *step,
+                            timeout: *timeout,
+                            retry: *retry,
+                        },
+                        StepSpec::Exec(spec) => StepPayload::Exec(spec.clone()),
+                    },
+                };
+                let publish_mode = payload
+                    .built_in_kind()
+                    .and_then(|kind| publication_mode(resolved, kind));
+                let origins = node.edges.iter().map(|edge| edge.origin).collect();
+                PlanNode::new(
+                    node.id,
+                    node.ordinal,
+                    payload,
+                    node.edges.into_iter().map(|edge| edge.dependency).collect(),
+                )
+                .with_dependency_origins(origins)
+                .with_publish_mode(publish_mode)
+                .with_group_metadata(node.pipeline_ordinal, node.va_group)
+            })
+            .collect();
+        Plan::try_new_with_execution(nodes, layout.execution)
+    }
+
+    fn build_layout<E>(
+        version: u8,
+        max_parallel: usize,
+        pipeline: &PipelineConfig<E>,
+        va_databases: Option<&[String]>,
+    ) -> Result<Layout, PlannerError> {
         validate_payloads(pipeline)?;
-        if resolved.version == 2 {
+        if version == 2 {
             validate_v2_pipeline(pipeline)?;
         }
         reject_duplicate_built_ins(pipeline)?;
@@ -106,15 +197,10 @@ impl Planner {
                 u32::try_from(nodes.len()).map_err(|_| PlannerError::TooManySteps)?,
             );
             let (id, payload, mut dependencies) = match step {
-                StepSpec::BuiltIn {
-                    step,
-                    timeout,
-                    retry,
-                    ..
-                } => {
+                StepSpec::BuiltIn { step, .. } => {
                     let id = instance_id(position, *step);
                     let dependencies = dependencies_for(
-                        resolved.version,
+                        version,
                         pipeline.execution_mode == PipelineExecutionMode::Graph,
                         *step,
                         &id,
@@ -123,25 +209,14 @@ impl Planner {
                         &tests,
                         &nodes,
                     )?;
-                    (
-                        id,
-                        StepPayload::BuiltIn {
-                            kind: *step,
-                            timeout: *timeout,
-                            retry: *retry,
-                        },
-                        dependencies,
-                    )
+                    (id, ShapePayload::BuiltIn { kind: *step }, dependencies)
                 }
-                StepSpec::Exec(spec) => (
+                StepSpec::Exec(_) => (
                     StepId::new(format!("exec.{position}")),
-                    StepPayload::Exec(spec.clone()),
+                    ShapePayload::Exec,
                     Vec::new(),
                 ),
             };
-            let publish_mode = payload
-                .built_in_kind()
-                .and_then(|kind| publication_mode(resolved, kind));
             if pipeline.execution_mode == PipelineExecutionMode::Legacy
                 && grouped
                 && va_positions.last().is_some_and(|last| position > *last)
@@ -159,17 +234,14 @@ impl Planner {
                             .iter()
                             .position(|value| *value == position)
                             .ok_or(PlannerError::TooManySteps)?;
-                        let database = match &resolved.infobase {
-                            InfobaseConfig::Server(server) => Some(
-                                server
-                                    .databases
-                                    .va_names()
+                        let database = va_databases
+                            .map(|names| {
+                                names
                                     .get(index)
-                                    .ok_or(PlannerError::VaDatabaseCount)?
-                                    .to_string(),
-                            ),
-                            InfobaseConfig::File(_) => None,
-                        };
+                                    .cloned()
+                                    .ok_or(PlannerError::VaDatabaseCount)
+                            })
+                            .transpose()?;
                         Some(VaGroup {
                             index,
                             selection: va_selection.clone(),
@@ -183,24 +255,26 @@ impl Planner {
             };
             let pipeline_ordinal = grouped.then(|| StepOrdinal::new(position as u32));
             nodes.push(
-                PlanNode::new(id, ordinal, payload, dependencies)
-                    .with_publish_mode(publish_mode)
-                    .with_group_metadata(pipeline_ordinal, group),
+                LayoutNode::new(id, ordinal, payload, dependencies).with_group_metadata(
+                    pipeline_ordinal,
+                    group,
+                    Some(position),
+                ),
             );
             if grouped && va_positions.last() == Some(&position) {
                 let ordinal = StepOrdinal::new(
                     u32::try_from(nodes.len()).map_err(|_| PlannerError::TooManySteps)?,
                 );
-                nodes.push(PlanNode::new(
+                nodes.push(LayoutNode::new(
                     barrier_id.clone(),
                     ordinal,
-                    StepPayload::VaBarrier,
+                    ShapePayload::VaBarrier,
                     vec![Dependency::all_selected_tests_terminal(va_ids.clone())],
                 ));
             }
         }
         if pipeline.execution_mode == PipelineExecutionMode::Legacy {
-            return Plan::try_new(nodes);
+            return Layout::try_new(nodes, pipeline.execution_mode, max_parallel);
         }
         let mut va_needs = None;
         for (position, spec) in pipeline.steps.iter().enumerate() {
@@ -237,38 +311,40 @@ impl Planner {
                         .iter_mut()
                         .find(|node| node.id() == &id)
                         .expect("created built-in node")
-                        .add_dependency(Dependency::pipeline_terminal(resolved_needs));
+                        .add_dependency(
+                            Dependency::pipeline_terminal(resolved_needs),
+                            DependencyOrigin::ExplicitNeeds,
+                        );
                 }
             }
         }
         let execs = nodes
             .iter()
-            .filter(|node| matches!(node.payload(), StepPayload::Exec(_)))
+            .filter(|node| matches!(node.payload(), ShapePayload::Exec))
             .map(|node| (node.ordinal(), node.id().clone()))
             .collect::<Vec<_>>();
         for index in 0..nodes.len() {
-            if matches!(nodes[index].payload(), StepPayload::Exec(_)) {
+            if matches!(nodes[index].payload(), ShapePayload::Exec) {
                 let preceding = nodes[..index]
                     .iter()
                     .map(|node| node.id().clone())
                     .collect();
-                nodes[index].add_dependency(Dependency::pipeline_terminal(preceding));
+                nodes[index].add_dependency(
+                    Dependency::pipeline_terminal(preceding),
+                    DependencyOrigin::ExecBarrier,
+                );
             } else {
                 for (ordinal, id) in &execs {
                     if *ordinal < nodes[index].ordinal() {
-                        nodes[index]
-                            .add_dependency(Dependency::pipeline_terminal(vec![id.clone()]));
+                        nodes[index].add_dependency(
+                            Dependency::pipeline_terminal(vec![id.clone()]),
+                            DependencyOrigin::ExecBarrier,
+                        );
                     }
                 }
             }
         }
-        Plan::try_new_with_execution(
-            nodes,
-            crate::domain::PlanExecution {
-                mode: pipeline.execution_mode,
-                max_parallel: resolved.scheduling.max_parallel,
-            },
-        )
+        Layout::try_new(nodes, pipeline.execution_mode, max_parallel)
     }
 }
 
@@ -303,7 +379,7 @@ fn publication_mode(config: &ResolvedConfig, kind: StepKind) -> Option<PublishMo
     }
 }
 
-fn validate_payloads(config: &PipelineConfig) -> Result<(), PlannerError> {
+fn validate_payloads<E>(config: &PipelineConfig<E>) -> Result<(), PlannerError> {
     for spec in &config.steps {
         match spec {
             StepSpec::BuiltIn { step, retry, .. } if *retry > 0 && !step.is_test() => {
@@ -317,7 +393,7 @@ fn validate_payloads(config: &PipelineConfig) -> Result<(), PlannerError> {
     Ok(())
 }
 
-fn validate_v2_pipeline(config: &PipelineConfig) -> Result<(), PlannerError> {
+fn validate_v2_pipeline<E>(config: &PipelineConfig<E>) -> Result<(), PlannerError> {
     let built_ins = config
         .steps
         .iter()
@@ -356,7 +432,7 @@ fn validate_v2_pipeline(config: &PipelineConfig) -> Result<(), PlannerError> {
     Ok(())
 }
 
-fn reject_duplicate_built_ins(config: &PipelineConfig) -> Result<(), PlannerError> {
+fn reject_duplicate_built_ins<E>(config: &PipelineConfig<E>) -> Result<(), PlannerError> {
     let mut identities = BTreeSet::new();
     for kind in config.steps.iter().filter_map(|step| match step {
         StepSpec::BuiltIn { step, .. } => Some(*step),
@@ -382,7 +458,7 @@ fn dependencies_for(
     has_prepare: bool,
     has_make_cf: bool,
     tests: &[StepId],
-    preceding: &[PlanNode],
+    preceding: &[LayoutNode],
 ) -> Result<Vec<Dependency>, PlannerError> {
     let preceding_has = |kind| {
         preceding

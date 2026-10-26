@@ -10,6 +10,7 @@ public sealed record PlannedStage(string Id, int Order, string Name, string Depe
     public IReadOnlyList<string> ExcludeTags { get; init; } = [];
     public string? Database { get; init; }
     public bool IsVaBarrier { get; init; }
+    public IReadOnlyList<string> RequiredIds { get; init; } = [];
     public string GroupDetails => VaGroupIndex is null ? "" : string.Join(" · ",
         new[] { IncludeTags.Count == 0 && ExcludeTags.Count == 0 ? "Фильтры профиля" : "",
             IncludeTags.Count > 0 ? "Теги: " + string.Join(", ", IncludeTags) : "",
@@ -44,7 +45,7 @@ public static class CliPlan
             name = name switch { "v8.prepare" => "Подготовка", "v8.syntax" => "Синтаксическая проверка", "v8.test.yaxunit" => "YAxUnit", "v8.test.va" => "Vanessa", "report.publish" => "Отчёты", "v8.make.cf" => "Сборка CF", "release.publish" => "Публикация", "notify.send" => "Уведомление", "v8.cleanup" => "Очистка", _ => name };
             int? groupIndex = null; string? database = null;
             IReadOnlyList<string> tags = [], excluded = [];
-            if (node.TryGetProperty("va_group", out var group))
+            if (node.TryGetProperty("va_group", out var group) && group.ValueKind != JsonValueKind.Null)
             {
                 if (type != "built-in" || step.GetProperty("kind").GetString() != "v8.test.va" || !id.StartsWith("v8.test.va.", StringComparison.Ordinal) || id.Length <= 11 || !id[11..].All(char.IsAsciiDigit)) throw new JsonException();
                 groupIndex = group.GetProperty("index").GetInt32();

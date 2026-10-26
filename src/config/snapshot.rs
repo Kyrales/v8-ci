@@ -38,6 +38,38 @@ impl SecretRef {
 }
 
 impl RawConfig {
+    /// Minimal original cleanup access, independent of future project YAML.
+    /// Only reference-based credentials are accepted; no resolved secret is saved.
+    pub fn cleanup_snapshot(
+        &self,
+        selection: &Selection,
+    ) -> Result<CanonicalConfigSnapshot, SnapshotError> {
+        self.cleanup_config(selection)?
+            .canonical_snapshot(&Selection::default())
+    }
+
+    /// Transient access configuration; unlike a snapshot, may contain literal
+    /// credentials and must never be persisted.
+    pub(crate) fn cleanup_config(&self, selection: &Selection) -> Result<RawConfig, SnapshotError> {
+        let raw = self.clone().into_normalized();
+        let profile_name = selection.profile.as_ref().or(raw.default_profile.as_ref());
+        let profile = profile_name.and_then(|name| raw.profiles.get(name));
+        let infobase = profile
+            .and_then(|profile| profile.infobase.as_ref())
+            .or(raw.infobase.as_ref());
+        let executor = profile
+            .and_then(|profile| profile.executor.as_ref())
+            .or(raw.executor.as_ref());
+        let value = serde_json::json!({
+            "version": 2, "default_pipeline": "cleanup", "project": raw.project,
+            "executor": executor, "infobase": infobase, "pipelines": {"cleanup": ["v8.cleanup"]}
+        });
+        let mut minimal: RawConfig =
+            serde_json::from_value(value).map_err(|_| SnapshotError::InvalidSnapshot)?;
+        minimal.set_runtime(raw.source_dir, raw.env);
+        Ok(minimal)
+    }
+
     pub fn canonical_snapshot(
         &self,
         selection: &Selection,
