@@ -35,3 +35,35 @@ read-only при доступности Docker daemon; иначе передаё
 Команды выше описывают порядок работы. Перед изменениями удалённого сервера
 оператор получает точные OpenSSH-команды с проверенным target/host key и
 подтверждает конкретный план; этот README не является подтверждением.
+
+Подготовленные команды первой установки на dockerman:
+`deploy-dockerman.ps1` передаёт этот Compose и `deploy-dockerman.sh` через
+закреплённый OpenSSH. Скрипт отказывает при существующем `/srv/sonarqube`,
+контейнерах или Compose-томах sonarqube. Устанавливает BSL JAR до первого
+запуска, генерирует новый пароль БД, затем меняет начальный пароль admin.
+Секреты хранятся только в root-only файлах `/srv/sonarqube` и не печатаются.
+Analysis token этот шаг ещё не создаёт. На первой ошибке скрипт прекращает
+изменения; повторный запуск автоматически не выполняется.
+
+## Подключение v8-ci
+
+В [v8ci.fragment.yaml](v8ci.fragment.yaml) — самостоятельный pipeline анализа
+без ИБ и executor 1С. Перенесите секцию `sonar` в настройки проекта и добавьте
+`sonar.scan` в нужный pipeline. Основные настройки анализа остаются в
+`sonar-project.properties`; токен передаётся через `SONAR_TOKEN`, имя которого
+нужно разрешить в policy. HTTP для dockerman согласован пользователем только
+в доверенной LAN.
+
+`transport: auto` выбирает mount при проверенной доступности checkout daemon,
+иначе copy. Linux-клиент тоже требует copy, если удалённый daemon не видит его
+файлы. Для mount из контейнера GitLab нужны корректный путь на хосте daemon и
+его разрешение в policy. Scanner использует отдельный Docker context, если
+он указан в `sonar.scanner.context`; иначе выбранный контекст v8-ci.
+
+В GitLab публикуйте `build/sonar/annotations.json` как
+`artifacts:reports:annotations`, а `build/sonar/sonar.env` как dotenv именно
+из checkout job, где выполняется анализ. Ссылка находится на странице job,
+доступной из pipeline. Для SCM нужна полная история (`GIT_DEPTH: "0"`), для MR
+также target ref и общий предок. Quality Gate этап не ожидает: проверяйте
+обработку отчёта по выданной ссылке. Reports удаляются по сроку artifacts;
+Environment для хранения ссылки не требуется.
