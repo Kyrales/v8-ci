@@ -9,6 +9,48 @@ use std::process::Command;
 use tempfile::tempdir;
 
 #[test]
+fn pending_sonar_cleanup_can_reopen_but_running_sonar_run_cannot() {
+    for finish in [false, true] {
+        let temp = tempdir().unwrap();
+        let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+        let id = store
+            .root()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let resources = serde_json::json!({
+            "schema":1,"context":"desktop-linux","endpoint":"npipe:////./pipe/dockerDesktopLinuxEngine",
+            "image_id":"sha256:scanner","nonce":"7d3ee3c6-fe48-4929-bf86-3841927d2d3d",
+            "containers":[],"volumes":["v8-ci-sonar-7d3ee3c6-fe48-4929-bf86-3841927d2d3d-work"],
+            "cache":null,"phase":"attempt-1","cleanup":"uncertain"
+        });
+        fs::write(
+            store.root().join("sonar-resources.json"),
+            serde_json::to_vec(&resources).unwrap(),
+        )
+        .unwrap();
+        if finish {
+            store
+                .finish_with_retention(AppExitCode::Infra, false)
+                .unwrap();
+            assert_eq!(store.lifecycle_name(), "cleanup-pending");
+        }
+        drop(store);
+        let reopened = RunStore::open_local_workspace(temp.path(), &id);
+        assert_eq!(
+            reopened.is_ok(),
+            finish,
+            "cleanup must open only a non-running Sonar run"
+        );
+        if let Ok(store) = reopened {
+            assert_eq!(store.lifecycle_name(), "cleanup-pending");
+        }
+    }
+}
+
+#[test]
 fn unselected_cleanup_retains_payload_for_every_exit_and_recovery() {
     use v8_ci::domain::StageSelection;
     for exit in [
