@@ -85,7 +85,8 @@ try {
         $code = $LASTEXITCODE
         if ([IO.File]::ReadAllText($log).Contains($env:SONAR_TOKEN)) { throw 'Token found in protected log' }
         if ($code -ne 0) { throw "Analysis failed ($code); inspect $log before further mutations" }
-        $fresh = @(Get-ChildItem -LiteralPath $runs -Directory | Where-Object Name -NotIn $before)
+        $fresh = @(Get-ChildItem -LiteralPath $runs -Directory |
+            Where-Object { $_.Name -notin $before -and $_.Name -match '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' })
         if ($fresh.Count -ne 1) { throw 'Expected one fresh run' }
         $run = $fresh[0].FullName
         foreach ($runLog in Get-ChildItem -LiteralPath $run -Recurse -File -Filter '*.log') {

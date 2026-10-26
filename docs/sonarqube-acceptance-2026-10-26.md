@@ -171,6 +171,34 @@ skill потребуется OpenSSH-вариант. Сейчас CLI/policy/var
 Evidence: gitlab-tools-discovery.log в workspace плана. Эта проверка
 готовности не является доказательством работы annotations в GitLab.
 
+## Windows → dockerman и CLI внутри runner
+
+После подтверждения пользователя выполнены обе оставшиеся Docker-пробы
+текущими release-бинарниками 0.1.19 (SHA256 приведены ниже).
+
+- Windows → dockerman через временный SSH-туннель: Auto выбрал Copy.
+  Run `faa16347-1f7d-4a74-90eb-8f74cb9d8884`, CE task
+  `df1f638a-ad0c-4216-b263-efa3ba81632f` — SUCCESS.
+- CLI внутри существующего runner `fea3102a…`: Auto выбрал Mount без
+  source-volume. Run `1a114c18-b5f0-45d0-961e-99b6bc00b501`, CE task
+  `a2f87cde-1ac2-437f-943e-21d40937fc51` — SUCCESS.
+
+Оба результата submitted; ресурсы finished/clean, owned контейнеров и томов
+не осталось, токена в логах нет. Временные SSH-туннель и Docker context удалены.
+SonarQube UP, SonarQube/PostgreSQL healthy, runner running. Хеши установленного
+CLI и policy совпадают с discovery выше: тест использовал отдельный CLI.
+
+Windows-проверка сначала остановилась после успешного анализа: новый каталог
+`.leases` был ошибочно принят за второй запуск. Отбор исправлен на UUID-каталоги,
+воспроизведение и проверка отбора PASS. Уже отправленный анализ проверен без
+повторной отправки: API SUCCESS, source-volume и cleanup сверены, логи проверены
+на токен. Приложение не менялось, пересборка релиза не требовалась.
+
+Приватные evidence в workspace плана: windows-dockerman/auto.json,
+windows-dockerman/auto.log, runner-acceptance-execute.log, remote-final-api.log.
+Настоящий GitLab pipeline, annotations, retry и параллельные pipeline
+по-прежнему не проверены; эта проба runner выполнялась через docker exec.
+
 ## Регрессия и локальный релиз 0.1.19
 
 После последних изменений приложения (`6083678`): cargo test — 724 passed,
