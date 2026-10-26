@@ -1,6 +1,11 @@
 use super::{DockerSession, SonarError};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs, io::Write, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{Read, Write},
+    path::Path,
+};
 use tokio_util::sync::CancellationToken;
 
 pub(super) const OWNER: &str = "io.v8-ci.sonar.owner";
@@ -20,6 +25,8 @@ pub struct SonarResourceRecord {
     pub containers: Vec<String>,
     #[serde(default)]
     pub container_ids: BTreeMap<String, String>,
+    #[serde(default)]
+    pub unconfirmed_creates: Vec<String>,
     pub volumes: Vec<String>,
     #[serde(default)]
     pub cache: Option<String>,
@@ -28,6 +35,30 @@ pub struct SonarResourceRecord {
 }
 
 impl SonarResourceRecord {
+    pub(super) fn load(path: &Path) -> Result<Self, SonarError> {
+        use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+        let parent = path
+            .parent()
+            .ok_or_else(|| SonarError("missing resource record parent".into()))?;
+        let name = path
+            .file_name()
+            .ok_or_else(|| SonarError("missing resource record name".into()))?;
+        let dir = cap_std::fs::Dir::open_ambient_dir(parent, cap_std::ambient_authority())?;
+        let mut options = cap_std::fs::OpenOptions::new();
+        options.read(true).follow(FollowSymlinks::No);
+        let mut bytes = Vec::new();
+        dir.open_with(name, &options)?
+            .take(65537)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > 65536 {
+            return Err(SonarError("scanner ownership record is too large".into()));
+        }
+        let record: Self = serde_json::from_slice(&bytes)
+            .map_err(|_| SonarError("invalid scanner resource record".into()))?;
+        record.validate()?;
+        Ok(record)
+    }
+
     pub(super) fn save(&self, path: &Path) -> Result<(), SonarError> {
         let parent = path
             .parent()
@@ -45,15 +76,21 @@ impl SonarResourceRecord {
         Ok(())
     }
 
-    pub(super) fn validate(&self) -> Result<(), SonarError> {
+    pub(crate) fn validate(&self) -> Result<(), SonarError> {
         if self.schema != 1 || uuid::Uuid::parse_str(&self.nonce).is_err() {
             return Err(SonarError("invalid scanner ownership record".into()));
         }
         let prefix = format!("v8-ci-sonar-{}-", self.nonce);
-        if self.containers.iter().chain(&self.volumes).any(|name| {
-            !name.starts_with(&prefix)
-                || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
-        }) {
+        if self
+            .containers
+            .iter()
+            .chain(&self.volumes)
+            .chain(&self.unconfirmed_creates)
+            .any(|name| {
+                !name.starts_with(&prefix)
+                    || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+            })
+        {
             return Err(SonarError("invalid scanner resource name".into()));
         }
         Ok(())
@@ -71,6 +108,7 @@ pub(super) async fn cleanup(
     // Caller cancellation never prevents stopping an already-created container.
     let cancellation = CancellationToken::new();
     let mut failed = false;
+    let mut confirmed_absent = Vec::new();
     for name in record.containers.iter().rev() {
         let result = async {
             if let Some(value) = session
@@ -102,11 +140,31 @@ pub(super) async fn cleanup(
                 {
                     return Err(SonarError("scanner container removal unconfirmed".into()));
                 }
+                confirmed_absent.push(name.clone());
+            } else if record.unconfirmed_creates.contains(name) {
+                return Err(SonarError(
+                    "scanner create may still complete; ownership record retained".into(),
+                ));
             }
             Ok::<_, SonarError>(())
         }
         .await;
         failed |= result.is_err();
+    }
+    record
+        .unconfirmed_creates
+        .retain(|name| !confirmed_absent.contains(name));
+    record.save(path)?;
+    // A delayed container create may still attach these volumes. Keep their
+    // ownership intact rather than let Docker recreate unlabelled replacements.
+    if record
+        .unconfirmed_creates
+        .iter()
+        .any(|name| record.containers.contains(name))
+    {
+        return Err(SonarError(
+            "scanner create is unresolved; work volumes retained".into(),
+        ));
     }
     for name in record.volumes.iter().rev() {
         let result = async {
@@ -125,12 +183,21 @@ pub(super) async fn cleanup(
                 {
                     return Err(SonarError("scanner volume removal unconfirmed".into()));
                 }
+                confirmed_absent.push(name.clone());
+            } else if record.unconfirmed_creates.contains(name) {
+                return Err(SonarError(
+                    "scanner volume create may still complete; ownership record retained".into(),
+                ));
             }
             Ok::<_, SonarError>(())
         }
         .await;
         failed |= result.is_err();
     }
+    record
+        .unconfirmed_creates
+        .retain(|name| !confirmed_absent.contains(name));
+    record.save(path)?;
     if failed {
         return Err(SonarError(
             "scanner cleanup unconfirmed; ownership record retained for reconciliation".into(),

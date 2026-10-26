@@ -113,6 +113,7 @@ struct FakeDocker {
     foreign_cache: bool,
     bad_manifest: bool,
     changed_endpoint: bool,
+    delayed_create: bool,
 }
 impl FakeDocker {
     fn new(endpoint: &str) -> Self {
@@ -125,6 +126,7 @@ impl FakeDocker {
             foreign_cache: false,
             bad_manifest: false,
             changed_endpoint: false,
+            delayed_create: false,
         }
     }
     fn calls(&self) -> Vec<Vec<String>> {
@@ -228,6 +230,9 @@ impl ProcessPort for FakeDocker {
             "create" => {
                 let name = a[a.iter().position(|v| *v == "--name").unwrap() + 1];
                 let scanner = a.contains(&"/opt/sonar-scanner/bin/sonar-scanner");
+                if scanner && self.delayed_create {
+                    return Err(ProcessError::Timeout);
+                }
                 s.containers.insert(name.into(), serde_json::json!({"Id":name,"Config":{"Labels":labels(a)},"State":{"Running":false,"ExitCode":0},"Scanner":scanner}));
                 if self.fail_create && scanner {
                     return Err(ProcessError::Timeout);
@@ -272,6 +277,26 @@ fn labels(a: &[&str]) -> BTreeMap<String, String> {
             (k.into(), v.into())
         })
         .collect()
+}
+
+#[tokio::test]
+async fn missing_container_after_create_timeout_keeps_uncertain_record() {
+    let h = Harness::new();
+    let mut port = FakeDocker::new("ssh://remote");
+    port.delayed_create = true;
+    assert!(h.execute(&port, CancellationToken::new()).await.is_err());
+    let record: serde_json::Value =
+        serde_json::from_slice(&fs::read(h.run.path().join("sonar-resources.json")).unwrap())
+            .unwrap();
+    assert_eq!(record["cleanup"], "uncertain");
+    let state = port.state.lock().unwrap();
+    assert!(
+        record["volumes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|name| state.volumes.contains_key(name.as_str().unwrap()))
+    );
 }
 
 #[tokio::test]

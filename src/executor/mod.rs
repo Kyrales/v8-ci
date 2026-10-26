@@ -254,6 +254,20 @@ impl<'a> ExecutorContext<'a> {
         self
     }
 
+    pub(crate) fn host_process_port(&self) -> &dyn ProcessPort {
+        match self {
+            Self::Local(context) => context.port,
+            Self::Docker(context) => context.port,
+        }
+    }
+
+    pub(crate) fn layout(&self) -> &ExecutorLayout {
+        match self {
+            Self::Local(context) => &context.layout,
+            Self::Docker(context) => &context.layout,
+        }
+    }
+
     pub fn probe_runner(&self) -> &RunnerIdentity {
         self.identity()
     }

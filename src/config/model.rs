@@ -1050,6 +1050,7 @@ impl Debug for RedactionSet {
 
 #[derive(Clone, Debug)]
 pub struct ResolvedConfig {
+    pub(crate) runtime_requires_runner: bool,
     pub sonar: Option<super::SonarConfig>,
     pub execution_scope: Option<ExecutionScope>,
     pub syntax: SyntaxConfig,
@@ -1115,18 +1116,20 @@ pub struct CleanupConfig {
 
 impl ResolvedConfig {
     pub fn requires_runner(&self) -> bool {
-        self.execution_scope.as_ref().is_none_or(|scope| {
-            scope.kinds.iter().any(|kind| {
-                matches!(
-                    kind,
-                    StepKind::Prepare
-                        | StepKind::Syntax
-                        | StepKind::Yaxunit
-                        | StepKind::Va
-                        | StepKind::MakeCf
-                )
+        self.execution_scope
+            .as_ref()
+            .map_or(self.runtime_requires_runner, |scope| {
+                scope.kinds.iter().any(|kind| {
+                    matches!(
+                        kind,
+                        StepKind::Prepare
+                            | StepKind::Syntax
+                            | StepKind::Yaxunit
+                            | StepKind::Va
+                            | StepKind::MakeCf
+                    )
+                })
             })
-        })
     }
     pub fn pipeline(&self, name: &str) -> Option<&PipelineConfig> {
         self.pipelines.get(name)

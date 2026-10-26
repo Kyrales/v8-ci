@@ -46,6 +46,7 @@ use crate::steps::publish::{PublishExecution, PublishInput, PublishStep};
 use crate::steps::test::{TestRequest, TestStep, TestStepExecutor};
 
 mod graph;
+mod sonar;
 pub(crate) async fn verify_retained_server_consumers(
     config: &ResolvedConfig,
     executor: &ExecutorContext<'_>,
@@ -179,6 +180,7 @@ pub(crate) struct PipelineStepExecutor<'config, 'executor, 'context> {
     progress_message: Option<String>,
     operation_log: Arc<Mutex<Option<ProcessLogContext>>>,
     graph_mode: bool,
+    sonar_options: crate::executor::DockerExecutionOptions,
 }
 
 impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'context> {
@@ -254,6 +256,11 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             progress_message: None,
             operation_log,
             graph_mode: false,
+            sonar_options: crate::executor::DockerExecutionOptions {
+                context: executor.docker_identity().map(|id| id.context.clone()),
+                expected_endpoint: executor.docker_identity().map(|id| id.endpoint.clone()),
+                expected_image_id: None,
+            },
         })
     }
 
@@ -1744,10 +1751,16 @@ impl StoreStepExecutor for PipelineStepExecutor<'_, '_, '_> {
                 map_command(result, &self.config.redactions, "exec.failed")
             }
             StepPayload::BuiltIn { kind, timeout, .. } => match kind {
-                StepKind::SonarScan => StepExecutionOutcome::infra(
-                    "sonar.unavailable",
-                    "Sonar scanner execution is not initialized",
-                ),
+                StepKind::SonarScan => {
+                    self.sonar_scan(
+                        store,
+                        context.attempt,
+                        *timeout,
+                        process_log.clone(),
+                        cancellation,
+                    )
+                    .await
+                }
                 StepKind::Syntax => {
                     self.syntax(
                         store,
