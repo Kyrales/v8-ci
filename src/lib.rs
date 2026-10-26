@@ -1815,7 +1815,7 @@ async fn cleanup_local_workspace(
         gui_protocol::notify_run_started(store.root())
             .map_err(|error| AppError::Unavailable(error.to_string()))?;
         return store
-            .cleanup_retained_run()
+            .cleanup_abandoned_run()
             .map_err(|error| AppError::Unavailable(error.to_string()));
     }
     // Resolve the original profile's secrets before exporting diagnostic content.

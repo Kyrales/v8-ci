@@ -178,7 +178,11 @@ impl RunStore {
                 .as_ref()
                 .is_some_and(|workspace| workspace.is_pending() && workspace.run_id == id)
                 || (matches!(record.lifecycle, RunLifecycle::CleanupPending)
-                    && sonar_resources_pending(&dir))
+                    && read_json::<crate::executor::sonar::SonarResourceRecord>(
+                        &dir,
+                        Path::new("sonar-resources.json"),
+                    )
+                    .is_ok_and(|resources| resources.validate().is_ok()))
                 || matches!(record.lifecycle, RunLifecycle::Terminal { .. }))
         {
             return Err(RunStoreError::InvalidManagedIdentity);
@@ -3133,11 +3137,7 @@ impl RunStore {
             self.record.lifecycle,
             RunLifecycle::Running | RunLifecycle::CleanupPending
         ) {
-            let requested = if self.record.prepare_workspace.is_some() {
-                self.record.terminal_exit.unwrap_or(AppExitCode::Cancelled)
-            } else {
-                AppExitCode::Cancelled
-            };
+            let requested = self.record.terminal_exit.unwrap_or(AppExitCode::Cancelled);
             self.finish_with_retention(requested, true)?;
         }
         self.cleanup_retained_run()
