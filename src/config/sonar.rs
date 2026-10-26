@@ -152,12 +152,12 @@ impl RawSonarConfig {
             return Err(invalid("properties_file escapes project root"));
         }
         let host_project_root = self.scanner.host_project_root.clone();
-        if let Some(path) = &host_project_root {
-            if self.scanner.transport == SonarTransport::Copy || !valid_daemon_path(path) {
-                return Err(invalid(
-                    "host_project_root requires mount/auto and an absolute POSIX path",
-                ));
-            }
+        if let Some(path) = &host_project_root
+            && (self.scanner.transport == SonarTransport::Copy || !valid_daemon_path(path))
+        {
+            return Err(invalid(
+                "host_project_root requires mount/auto and an absolute POSIX path",
+            ));
         }
         if self.scanner.cache_volume.as_ref().is_some_and(|name| {
             !name.starts_with("v8-ci-sonar-cache-")

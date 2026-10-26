@@ -1,6 +1,7 @@
 mod docker;
 pub mod docker_prepare;
 mod local;
+pub mod sonar;
 
 pub use docker::{
     DockerExecutionOptions, DockerExecutor, DockerIdentity, resolve_docker_identity,
