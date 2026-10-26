@@ -361,7 +361,7 @@ pub(super) fn pin_request_config(request: &mut ProcessRequest, frozen: Option<&t
     }
 }
 
-async fn freeze_docker_context(
+pub(super) async fn freeze_docker_context(
     identity: &DockerIdentity,
     port: &dyn ProcessPort,
     executable: &Path,
@@ -1254,7 +1254,7 @@ pub(super) fn push_mount(args: &mut Vec<OsString>, source: &Path, target: &str, 
 }
 
 #[cfg(windows)]
-fn docker_mount_source(source: &Path) -> OsString {
+pub(super) fn docker_mount_source(source: &Path) -> OsString {
     let value = source.to_string_lossy();
     if let Some(path) = value.strip_prefix(r"\\?\UNC\") {
         OsString::from(format!(r"\\{path}"))
@@ -1266,7 +1266,7 @@ fn docker_mount_source(source: &Path) -> OsString {
 }
 
 #[cfg(not(windows))]
-fn docker_mount_source(source: &Path) -> OsString {
+pub(super) fn docker_mount_source(source: &Path) -> OsString {
     source.as_os_str().to_owned()
 }
 

@@ -143,6 +143,32 @@ impl SonarInputs {
     pub fn manifest(&self) -> &BTreeMap<String, FileFingerprint> {
         &self.files
     }
+
+    /// A bind exposes the whole checkout. Refuse it if any non-SCM file would
+    /// escape the snapshot allowlist. SCM is always overlaid with sanitized data.
+    pub fn mount_eligible(&self) -> Result<bool, SonarError> {
+        let exposed = snapshot_inventory_filtered(&self.root, &|_| true)
+            .map_err(|error| SonarError(error.to_string()))?;
+        Ok(exposed
+            .iter()
+            .all(|(path, hash)| self.files.get(path) == Some(hash)))
+    }
+
+    pub fn stage_scm(&self, destination: &Path) -> Result<(), SonarError> {
+        for (relative, expected) in self.files.iter().filter(|(p, _)| p.starts_with(".git/")) {
+            let target = destination.join(relative.trim_start_matches(".git/"));
+            fs::create_dir_all(
+                target
+                    .parent()
+                    .ok_or_else(|| SonarError("missing SCM parent".into()))?,
+            )?;
+            fs::copy(self.root.join(relative), &target)?;
+            if &hash_file(&target)? != expected {
+                return Err(SonarError("SCM input changed during staging".into()));
+            }
+        }
+        self.verify_unchanged()
+    }
     pub fn warnings(&self) -> &[String] {
         &self.warnings
     }

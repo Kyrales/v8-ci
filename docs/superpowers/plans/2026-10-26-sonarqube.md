@@ -181,7 +181,24 @@ checkout во время scanner запрещено и диагностируе�
 не изменяются. До реализации пользователь рассматривает результат ревью и
 выбирает native либо subagent-driven исполнение.
 
-## Ревью плана — 2026-10-26
+## Дополнения повторного ревью — 2026-10-26
+
+Эти требования уточняют Tasks 3/4/9 и имеют приоритет над общей формулировкой
+«read-only checkout» выше. Ревью выполнено двумя свежими GPT-6.1 Sol/high:
+архитектура и эксплуатация. Найдены P1 (token в argv штатного entrypoint) и P2
+(разные доступные входы при mount/copy); исправления включены в план ниже.
+
+- [ ] **Tasks 3/4 — единый набор входов.** До mount проверить всё открываемое scanner дерево, а не только hashes разрешённых файлов. В первой версии mount допускается для чистого checkout: вне `.git` нет файлов, исключённых из manifest. `.git` перекрывается read-only отдельным owned volume с разрешёнными SCM metadata из Task 3, без config/hooks. Копируются только SCM metadata, исходники не копируются. SCM volume подчиняется тем же intent/ownership/cleanup правилам Task 4. Если безопасный view не получается, `auto` до scanner выбирает copy с диагностикой, явный `mount` отклоняется. Универсальную систему mounts для каждого файла не добавлять.
+- [ ] **Tasks 3/4 — regression.** Тест с `sonar.sources=.`, `build/generated.bsl`, `.env` и credential origin: auto выбирает copy, forced mount отказывает; чистый checkout с sanitized SCM допускает mount. После отправки drift отменяет локальный успешный результат и публикацию ссылки, однако уже отправленный серверный task эта проверка не отменяет. Это явно документируемый предел mount; неизменяемый набор обеспечивает copy.
+- [ ] **Task 4 — token env only.** Запускать с `--entrypoint /opt/sonar-scanner/bin/sonar-scanner`: штатный entrypoint закреплённого образа превращает SONAR_TOKEN в `-Dsonar.token=...`, прямой CLI читает переменную нативно. Явно задать writable SONAR_USER_HOME на owned cache либо work volume, не полагаясь на пропущенный entrypoint. Fake test проверяет entrypoint override. Не передавать token helper контейнерам, которым он не нужен.
+- [ ] **Task 9 — реальные проверки исправлений.** Mount проба использует чистый checkout и sanitized SCM overlay; отдельная проба проверяет auto→copy и отказ forced mount при `.env`/generated outputs. Во время реального анализа проверить отсутствие значения тестового token в argv scanner/JVM и логах, выводя только boolean результат без process dump или секрета. Проверить, что обход entrypoint сохраняет работоспособность scanner и права work/cache. Включить эти пробы в согласуемые точные серверные команды.
+
+Источник P1: [entrypoint закреплённого scanner image](https://github.com/SonarSource/sonar-scanner-cli-docker/blob/12.3.0.4285_8.1.0/bin/entrypoint.sh), строки 36–41.
+Архитектурный reviewer подтвердил clean-view/fallback как минимальное исправление;
+эксплуатационный reviewer подтвердил прямой CLI как исправление P1.
+Полная реализация и реальная приёмка этих требований ещё предстоят.
+
+## Предыдущее ревью плана — 2026-10-26
 
 Два независимых reviewer, GPT-6.1 Sol/high: архитектура Rust/GUI и эксплуатация
 Docker/Sonar/GitLab. После исправлений оба вынесли вердикт «план можно исполнять»;
