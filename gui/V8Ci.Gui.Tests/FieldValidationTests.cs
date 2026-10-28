@@ -127,6 +127,10 @@ public sealed class FieldValidationTests
             Assert.DoesNotContain("70000", string.Join("\n", errors));
             documents.SetDraft(Path.Combine(root, "v8project.yaml"), "workPath: work\n");
             Assert.Empty(FieldValidation.Validate(documents));
+            documents.SetDraft(Path.Combine(root, "v8project.yaml"), "workPath: work\nmcp:\n  unknown: true\n");
+            var unknownField = FieldValidation.Validate(documents);
+            Assert.Contains(unknownField, error => error.Contains("поле не предусмотрено"));
+            Assert.DoesNotContain(unknownField, error => error.Contains("JSON"));
         }
         finally { Directory.Delete(root, true); }
     }

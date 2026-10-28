@@ -149,6 +149,7 @@ public sealed class PipelineGraphTests
                 ShowInTaskbar = false, ShowActivated = false, Left = -10000, Top = -10000 };
             window.Show(); window.UpdateLayout();
             var button = Descendants(view).OfType<Button>().Single();
+            var content = button.Content;
             var before = System.Windows.Automation.AutomationProperties.GetName(button);
             var frame = new System.Windows.Threading.DispatcherFrame();
             var stop = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1500) };
@@ -156,8 +157,36 @@ public sealed class PipelineGraphTests
             try {
                 stop.Start(); System.Windows.Threading.Dispatcher.PushFrame(frame);
                 Assert.NotEqual(before, System.Windows.Automation.AutomationProperties.GetName(button));
+                Assert.Same(content, button.Content);
             }
             finally { stop.Stop(); window.Close(); }
+        });
+    }
+
+    [Fact]
+    public void ObservationRefreshKeepsCardContentAndUpdatesStatusInPlace()
+    {
+        Sta.Run(() => {
+            var plan = new[] { Stage("v8.prepare", 0) };
+            var stages = new ObservableCollection<StageNode> { new("v8.prepare", null, "Prepare", "running", 1, 1000) };
+            var view = new PipelineGraphView { Plan = plan, Stages = stages, Width = 420, Height = 240 };
+            view.Measure(new(420, 240)); view.Arrange(new(0, 0, 420, 240)); view.UpdateLayout();
+            var button = Descendants(view).OfType<Button>().Single();
+            var content = Assert.IsType<StackPanel>(button.Content);
+            var title = content.Children[0];
+            var details = Assert.IsType<TextBlock>(content.Children[1]);
+            var before = details.Text;
+
+            // Model polling supplies fresh, equivalent arrays, including after completion.
+            view.Plan = plan.ToArray();
+            Assert.Same(content, button.Content);
+            stages[0] = new("v8.prepare", null, "Prepare", "succeeded", 1, 2000);
+            Assert.Same(content, button.Content);
+            Assert.Same(title, content.Children[0]);
+            Assert.Same(details, content.Children[1]);
+            Assert.NotEqual(before, details.Text);
+            view.Plan = plan.ToArray();
+            Assert.Same(content, button.Content);
         });
     }
 

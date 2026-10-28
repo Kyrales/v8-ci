@@ -161,11 +161,16 @@ public sealed class PipelineGraphView : UserControl
             var observed = stages.Where(s => node.SourceIds.Contains(s.Id) && (selectedIds is null || selectedIds.Contains(s.Id) || s.Id == "v8.test.va.barrier" && selectedIds.Any(id => id.StartsWith("v8.test.va.", StringComparison.Ordinal)))).ToArray();
             var state = PipelineGraphLayout.AggregateState(node, observed, selectedIds);
             var status = new StageNode(node.Id, null, node.Name, state, observed.Select(s => s.Attempt).DefaultIfEmpty(0).Max(), StageGraph.ElapsedMilliseconds(observed, DateTimeOffset.UtcNow));
-            var panel = new StackPanel();
-            panel.Children.Add(new TextBlock { Text = (Selection is null ? status.Symbol + "  " : "") + node.Name, Margin = new(Selection is not null && node.Id != "v8.test.va.barrier" ? 22 : 0, 0, 0, 0), FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap });
-            var details = new TextBlock { Text = string.Join(" · ", new[] { status.StatusText, status.TimingText, status.AttemptText }.Where(value => value.Length > 0)), FontSize = 11, Margin = new(0, 5, 0, node.SourceIds.Count > 1 ? 12 : 0), TextWrapping = TextWrapping.Wrap };
-            details.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush"); panel.Children.Add(details);
-            button.Content = panel;
+            if (button.Content is not StackPanel panel)
+            {
+                panel = new StackPanel();
+                panel.Children.Add(new TextBlock { Margin = new(Selection is not null && node.Id != "v8.test.va.barrier" ? 22 : 0, 0, 0, 0), FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap });
+                var details = new TextBlock { FontSize = 11, Margin = new(0, 5, 0, node.SourceIds.Count > 1 ? 12 : 0), TextWrapping = TextWrapping.Wrap };
+                details.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush"); panel.Children.Add(details);
+                button.Content = panel;
+            }
+            ((TextBlock)panel.Children[0]).Text = (Selection is null ? status.Symbol + "  " : "") + node.Name;
+            ((TextBlock)panel.Children[1]).Text = string.Join(" · ", new[] { status.StatusText, status.TimingText, status.AttemptText }.Where(value => value.Length > 0));
             button.Opacity = state == "not-selected" ? 0.45 : 1;
             if (checks.TryGetValue(node.Id, out var check))
             {
