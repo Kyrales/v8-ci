@@ -161,16 +161,6 @@ public sealed partial class ConfigurationFormView : UserControl
         text.TextChanged += (_, _) => { if (text.Text != document.Draft) Apply(() => document.Draft = text.Text, false); };
         System.Windows.Automation.AutomationProperties.SetName(text, "Редактор файла " + System.IO.Path.GetFileName(document.Path));
         var body = new StackPanel(); body.Children.Add(text);
-        if (document.Role == DocumentRole.TestSettings)
-        {
-            var formats = new ComboBox { SelectedValuePath = "Tag", Tag = "format:" + document.Path, ToolTip = "Формат файла параметров тестов", Margin = new Thickness(0, 8, 0, 8) };
-            System.Windows.Automation.AutomationProperties.SetName(formats, "Формат параметров тестов: " + System.IO.Path.GetFileName(document.Path));
-            formats.Items.Add(new ComboBoxItem { Tag = "vanessa", Content = "Vanessa Automation" });
-            formats.Items.Add(new ComboBoxItem { Tag = "vanessa-runner", Content = "vanessa-runner" });
-            formats.SelectedValue = Documents!.GetFormat(document);
-            formats.SelectionChanged += (_, _) => { if (formats.SelectedValue is string selected) Apply(() => Documents!.SetTestSettingsFormat(document.Path, selected), true); };
-            body.Children.Add(formats);
-        }
         var messages = new ItemsControl { ItemsSource = document.Diagnostics };
         messages.SetBinding(ItemsControl.ItemsSourceProperty, new System.Windows.Data.Binding(nameof(ConfigurationDocument.Diagnostics)) { Source = document });
         messages.DisplayMemberPath = nameof(DocumentDiagnostic.DisplayMessage);

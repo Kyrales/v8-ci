@@ -142,6 +142,8 @@ public sealed partial class RunViewModel
                     Changed(nameof(AllureReport)); Changed(nameof(HasAllureReport)); Changed(nameof(AllureStatus));
                 }
             }
+            else if (ShowSonarControl)
+                SetSonarResult(null, "Состояние SonarQube устарело · ссылка не подтверждена");
             RunLog.UpdateObservation(CurrentRun);
             string Mask(string text) { foreach (var secret in operationSecrets) text = text.Replace(secret, "[скрыто]", StringComparison.Ordinal); return text; }
             var index = 0;

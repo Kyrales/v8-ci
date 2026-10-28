@@ -31,7 +31,7 @@ public static class FieldValidation
             var format = formats?.GetValueOrDefault(document.Path) ?? documents.GetFormat(document);
             if (format is null)
             {
-                if (document.Role == DocumentRole.TestSettings) errors.Add(new(document.Path, "", documents.GetFormatDiagnostic(document.Path) ?? "выберите формат параметров тестов."));
+                if (document.Role == DocumentRole.TestSettings) errors.Add(new(document.Path, "", documents.GetFormatDiagnostic(document.Path) ?? "не удалось определить поддерживаемую схему параметров тестов по содержимому файла."));
                 continue;
             }
             try
@@ -40,7 +40,7 @@ public static class FieldValidation
                 ? JsonDocument.Parse(document.Draft) : JsonDocument.Parse(ToJson(document.YamlRoot)?.ToJsonString() ?? "{}");
             if (format == "orchestrator") ValidateOrchestrator(json.RootElement, document.Path, errors);
             else if (Schemas.TryGetValue(format, out var schema))
-                CollectErrors(schema.Evaluate(json.RootElement, new EvaluationOptions { OutputFormat = OutputFormat.Hierarchical }), document.Path, errors);
+                CollectErrors(schema.Evaluate(json.RootElement, new EvaluationOptions { OutputFormat = OutputFormat.Hierarchical }), document.Path, errors, document.Role == DocumentRole.TestSettings);
             else errors.Add(new(document.Path, "", "формат настроек не поддерживается."));
             }
             catch (Exception error) when (error is InvalidOperationException or InvalidCastException or ArgumentException or JsonException)
@@ -62,11 +62,14 @@ public static class FieldValidation
         return result;
     }
 
-    private static void CollectErrors(EvaluationResults result, string path, List<FieldDiagnostic> errors)
+    private static void CollectErrors(EvaluationResults result, string path, List<FieldDiagnostic> errors, bool testSettings)
     {
         if (result.IsValid) return;
-        if (result.Errors?.Count > 0) errors.Add(new(path, result.InstanceLocation.ToString(), "значение не соответствует схеме."));
-        if (result.Details is { } details) foreach (var child in details) CollectErrors(child, path, errors);
+        if (result.Errors?.Count > 0) errors.Add(new(path, result.InstanceLocation.ToString(),
+            result.Errors.ContainsKey("additionalProperties")
+                ? testSettings ? "файл содержит поля, не предусмотренные схемой параметров тестов." : "поле не предусмотрено схемой настроек."
+                : "значение не соответствует схеме."));
+        if (result.Details is { } details) foreach (var child in details) CollectErrors(child, path, errors, testSettings);
     }
 
     internal static JsonNode? ToJson(YamlNode? node) => ToJson(node, new HashSet<YamlNode>(ReferenceEqualityComparer.Instance));
