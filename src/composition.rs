@@ -1156,18 +1156,23 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                 ),
                 Err(error) => return infra(&self.config.redactions, "release.configure", error),
             },
-            crate::ci_context::CiProvider::Gitlab => match GitLabPublisher::new(
-                config.api_url.clone(),
-                config.project.clone(),
-                config.token.expose_secret().to_owned(),
-                config.registry_token.expose_secret().to_owned(),
-                config.connect_timeout,
-            ) {
-                Ok(publisher) => {
-                    Box::new(publisher.with_snapshot_retention(config.snapshot_retention))
+            crate::ci_context::CiProvider::Gitlab => {
+                match GitLabPublisher::new_with_tls_verification(
+                    config.api_url.clone(),
+                    config.project.clone(),
+                    config.token.expose_secret().to_owned(),
+                    config.registry_token.expose_secret().to_owned(),
+                    config.connect_timeout,
+                    config.insecure_skip_tls_verify,
+                ) {
+                    Ok(publisher) => {
+                        Box::new(publisher.with_snapshot_retention(config.snapshot_retention))
+                    }
+                    Err(error) => {
+                        return infra(&self.config.redactions, "release.configure", error);
+                    }
                 }
-                Err(error) => return infra(&self.config.redactions, "release.configure", error),
-            },
+            }
         };
         let mut files = Vec::with_capacity(2);
         for metadata in [&artifact.metadata, &artifact.checksum] {

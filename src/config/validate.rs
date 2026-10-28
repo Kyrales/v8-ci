@@ -1127,6 +1127,7 @@ fn resolve_gitflic(
         request_timeout: parse_duration(&raw.request_timeout)?,
         publish_mode: raw.publish_mode,
         snapshot_retention: raw.snapshot_retention,
+        insecure_skip_tls_verify: false,
     })
 }
 
@@ -1158,6 +1159,7 @@ fn resolve_gitlab(
         request_timeout: parse_duration(&raw.request_timeout)?,
         publish_mode: raw.publish_mode,
         snapshot_retention: raw.snapshot_retention,
+        insecure_skip_tls_verify: raw.insecure_skip_tls_verify,
     })
 }
 

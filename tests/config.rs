@@ -2235,3 +2235,176 @@ fn combined_release_providers_are_rejected_before_reading_credentials() {
     );
     assert!(env.reads().is_empty());
 }
+
+#[test]
+fn gitlab_tls_bypass_flag_is_accepted_without_reading_credentials() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("v8ci.yaml");
+    fs::write(
+        &path,
+        r#"version: 2
+infobase:
+  type: file
+release:
+  publish:
+    gitlab:
+      api_url: https://gitlab.example/api/v4
+      project: group/project
+      token: '${GITLAB_TOKEN}'
+      connect_timeout: 5s
+      request_timeout: 30s
+      insecure_skip_tls_verify: true
+pipelines:
+  release: [v8.prepare, v8.make.cf, release.publish, v8.cleanup]
+"#,
+    )
+    .unwrap();
+
+    let env = TestEnv::default();
+    let result = load_config(&path, &env);
+
+    assert!(
+        env.reads().is_empty(),
+        "load_config must not read credentials: {:?}",
+        env.reads()
+    );
+    result.expect("GitLab insecure_skip_tls_verify must be accepted");
+}
+#[test]
+fn gitlab_tls_flag_requires_a_yaml_boolean() {
+    use v8_ci::config::RawGitLabConfig;
+
+    let base = "api_url: https://gitlab.example/api/v4\nproject: group/project\ntoken: '${GITLAB_TOKEN}'\nconnect_timeout: 5s\nrequest_timeout: 30s\n";
+    for invalid in ["'true'", "'false'", "1", "0", "null"] {
+        let yaml = format!("{base}insecure_skip_tls_verify: {invalid}\n");
+        assert!(
+            serde_yaml::from_str::<RawGitLabConfig>(&yaml).is_err(),
+            "accepted {invalid}"
+        );
+    }
+    for (suffix, expected) in [
+        ("", false),
+        ("insecure_skip_tls_verify: false\n", false),
+        ("insecure_skip_tls_verify: true\n", true),
+    ] {
+        let raw: RawGitLabConfig = serde_yaml::from_str(&format!("{base}{suffix}")).unwrap();
+        assert_eq!(raw.insecure_skip_tls_verify, expected);
+        let value = serde_json::to_value(&raw).unwrap();
+        assert_eq!(
+            value.get("insecure_skip_tls_verify"),
+            expected.then_some(&serde_json::Value::Bool(true))
+        );
+        let restored: RawGitLabConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(restored.insecure_skip_tls_verify, expected);
+    }
+}
+
+#[test]
+fn gitflic_rejects_gitlab_tls_flag_even_when_false() {
+    for value in ["true", "false"] {
+        let yaml = format!(
+            "api_url: https://gitflic.example/api\nproject: group/project\ntoken: '${{GITFLIC_TOKEN}}'\nconnect_timeout: 5s\nrequest_timeout: 30s\ninsecure_skip_tls_verify: {value}\n"
+        );
+        assert!(
+            serde_yaml::from_str::<RawGitFlicConfig>(&yaml).is_err(),
+            "GitFlic accepted {value}"
+        );
+    }
+}
+
+#[test]
+fn gitlab_tls_canonical_snapshot_roundtrip_preserves_flag_and_credential_refs() {
+    for (flag, expected) in [
+        ("", false),
+        ("      insecure_skip_tls_verify: false\n", false),
+        ("      insecure_skip_tls_verify: true\n", true),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("v8ci.yaml");
+        fs::write(&path, format!("version: 2\ndefault_pipeline: release\ninfobase: {{ type: file }}\nrelease:\n  publish:\n    gitlab:\n      api_url: https://gitlab.example/api/v4\n      project: group/project\n      token: '${{GITLAB_TOKEN}}'\n      registry_token: '${{GITLAB_REGISTRY_TOKEN}}'\n      connect_timeout: 5s\n      request_timeout: 30s\n{flag}pipelines:\n  release: [v8.prepare, v8.make.cf, release.publish, v8.cleanup]\n")).unwrap();
+        let env = TestEnv::default();
+        let raw = load_config(&path, &env).unwrap();
+        let snapshot = raw.canonical_snapshot(&Selection::default()).unwrap();
+        let value = serde_json::to_value(&snapshot).unwrap();
+        let encoded = serde_json::to_string(&value).unwrap();
+        assert_eq!(
+            encoded.contains("\"insecure_skip_tls_verify\":true"),
+            expected
+        );
+        assert!(!encoded.contains("\"insecure_skip_tls_verify\":false"));
+        assert!(encoded.contains("GITLAB_TOKEN"));
+        assert!(encoded.contains("GITLAB_REGISTRY_TOKEN"));
+        let restored: CanonicalConfigSnapshot = serde_json::from_value(value.clone()).unwrap();
+        let v8_ci::config::RawConfig::V2(rehydrated) =
+            restored.rehydrate(Box::new(TestEnv::default())).unwrap()
+        else {
+            panic!("expected v2 snapshot")
+        };
+        assert_eq!(
+            rehydrated
+                .release
+                .publish
+                .gitlab
+                .unwrap()
+                .insecure_skip_tls_verify,
+            expected
+        );
+        assert_eq!(serde_json::to_value(restored).unwrap(), value);
+        assert!(
+            env.reads().is_empty(),
+            "snapshot must not resolve credentials"
+        );
+    }
+}
+
+#[test]
+fn raw_gitlab_debug_redacts_both_credentials() {
+    let raw: v8_ci::config::RawGitLabConfig = serde_yaml::from_str("api_url: https://gitlab.example/api/v4\nproject: group/project\ntoken: tls-test-private-token\nregistry_token: tls-test-registry-secret\nconnect_timeout: 5s\nrequest_timeout: 30s\ninsecure_skip_tls_verify: true\n").unwrap();
+    let debug = format!("{raw:?}");
+    assert!(!debug.contains("tls-test-private-token"));
+    assert!(!debug.contains("tls-test-registry-secret"));
+}
+
+#[test]
+fn gitlab_tls_flag_reaches_resolved_provider_without_affecting_gitflic() {
+    for expected in [false, true] {
+        let mut raw = load_config(&fixture("schema-v2.yaml"), &env_for_fixtures()).unwrap();
+        let v8_ci::config::RawConfig::V2(data) = &mut raw else {
+            panic!("v2 fixture")
+        };
+        let old = data.release.publish.gitflic.take().unwrap();
+        let mut value = serde_json::to_value(old).unwrap();
+        value["insecure_skip_tls_verify"] = expected.into();
+        data.release.publish.gitlab = Some(serde_json::from_value(value).unwrap());
+        let config = resolve_config(
+            raw,
+            Selection {
+                profile: None,
+                pipeline: Some("ci-develop".into()),
+            },
+            &policy(),
+        )
+        .unwrap();
+        assert_eq!(
+            config
+                .providers
+                .release_publish
+                .gitlab
+                .as_ref()
+                .unwrap()
+                .insecure_skip_tls_verify,
+            expected
+        );
+        assert!(config.providers.release_publish.gitflic.is_none());
+    }
+    let config = resolved("schema-v2.yaml");
+    assert!(
+        !config
+            .providers
+            .release_publish
+            .gitflic
+            .as_ref()
+            .unwrap()
+            .insecure_skip_tls_verify
+    );
+}
