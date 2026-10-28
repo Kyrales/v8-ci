@@ -116,6 +116,17 @@ public sealed class DocumentSet
     {
         if (document.Role != DocumentRole.TestSettings)
             return document.Role switch { DocumentRole.Orchestrator => "orchestrator", DocumentRole.Runner => "runner", DocumentRole.RunnerLocal => "runner-local", _ => null };
+        if (!document.IsSyntaxValid) return null;
+        try
+        {
+            using var json = JsonDocument.Parse(document.Draft);
+            if (json.RootElement.ValueKind != JsonValueKind.Object) return null;
+            if (json.RootElement.TryGetProperty("$schema", out var schema) && schema.ValueKind == JsonValueKind.String &&
+                schema.GetString() is "https://raw.githubusercontent.com/silverbulleters/vanessa-runner/develop/behavior-schema.json" or
+                    "https://raw.githubusercontent.com/silverbulleters/vanessa-runner/master/behavior-schema.json") return "vanessa-runner";
+            if (json.RootElement.TryGetProperty("Version", out var version) && version.ValueKind == JsonValueKind.String && version.GetString() == "1.2.041.1") return "vanessa";
+        }
+        catch (JsonException) { return null; }
         if (loadedFormatPreferences.Add(document.Path))
         {
             var preference = formatPreferences.Read(document.Path);
@@ -124,17 +135,7 @@ public sealed class DocumentSet
         }
         if (formatDiagnostics.ContainsKey(document.Path)) return null;
         if (testSettingsFormats.TryGetValue(document.Path, out var selected)) return selected;
-        if (!document.IsSyntaxValid) return null;
-        try
-        {
-            using var json = JsonDocument.Parse(document.Draft);
-            if (json.RootElement.ValueKind != JsonValueKind.Object) return null;
-            if (json.RootElement.TryGetProperty("$schema", out var schema) && schema.ValueKind == JsonValueKind.String)
-                return schema.GetString() is "https://raw.githubusercontent.com/silverbulleters/vanessa-runner/develop/behavior-schema.json" or
-                    "https://raw.githubusercontent.com/silverbulleters/vanessa-runner/master/behavior-schema.json" ? "vanessa-runner" : null;
-            return json.RootElement.TryGetProperty("Version", out var version) && version.ValueKind == JsonValueKind.String && version.GetString() == "1.2.041.1" ? "vanessa" : null;
-        }
-        catch (JsonException) { return null; }
+        return null;
     }
 
     public void SetTestSettingsFormat(string path, string? format)

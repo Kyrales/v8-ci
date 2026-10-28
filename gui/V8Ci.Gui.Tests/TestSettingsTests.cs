@@ -7,6 +7,31 @@ namespace V8Ci.Gui.Tests;
 public sealed class TestSettingsTests
 {
     [Fact]
+    public async Task RecognizedParametersIgnoreObsoleteFormatPreference()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "v8-ci-va-format-" + Guid.NewGuid());
+        Directory.CreateDirectory(root);
+        try
+        {
+            var config = Path.Combine(root, "v8ci.yaml");
+            var parameters = Path.Combine(root, "VAParams.json");
+            await File.WriteAllTextAsync(config, "version: 2\n");
+            await File.WriteAllTextAsync(parameters, "{\"Version\":\"1.2.041.1\",\"КаталогФич\":\"secret-canary\"}");
+            var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), config, CancellationToken.None, preferencesRoot: Path.Combine(root, "preferences"));
+            var document = await documents.AddDocumentAsync(parameters, DocumentRole.TestSettings, CancellationToken.None);
+            documents.SetTestSettingsFormat(parameters, "vanessa-runner");
+            Assert.Equal("vanessa", documents.GetFormat(document));
+            Assert.DoesNotContain(FieldValidation.ValidateDetailed(documents), e => e.DocumentPath == parameters);
+            var reopened = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), config, CancellationToken.None, preferencesRoot: Path.Combine(root, "preferences"));
+            var reopenedDocument = await reopened.AddDocumentAsync(parameters, DocumentRole.TestSettings, CancellationToken.None);
+            Assert.Equal("vanessa", reopened.GetFormat(reopenedDocument));
+            Assert.DoesNotContain(FieldValidation.ValidateDetailed(reopened), e => e.DocumentPath == parameters);
+            Assert.False(document.IsDirty);
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
     public async Task CleanOldParametersAreRemovedAndConfigAliasIsRejected()
     {
         var root = Path.Combine(Path.GetTempPath(), "v8-ci-test-links-" + Guid.NewGuid());

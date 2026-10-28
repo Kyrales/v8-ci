@@ -46,6 +46,55 @@ public sealed class SonarPresentationTests
                 using var model = new V8Ci.Gui.Views.RunViewModel(documents, environment);
                 await model.ObserveHistoryAsync(entry, [], CancellationToken.None);
                 Assert.True(model.HasSonarReport);
+                // Reproduce the shell's two-second refresh of a recovered operation.
+                using (var registry = new V8Ci.Gui.Execution.OperationRegistry(Path.Combine(root, "operations")))
+                {
+                    var snapshot = new V8Ci.Gui.Execution.OperationSnapshot(Guid.NewGuid(), project,
+                        V8Ci.Gui.Execution.OperationKind.Run, Environment.ProcessPath!, [], root,
+                        new Dictionary<string, string>(), []);
+                    registry.Reserve(snapshot);
+                    registry.AttachRun(snapshot.Id, entry.RunId, run);
+                    var record = registry.Records.Single() with { State = V8Ci.Gui.Execution.OperationState.Succeeded, ExitCode = 0 };
+                    using var recovered = new V8Ci.Gui.Views.RunViewModel(documents, environment, operations: registry);
+                    await recovered.ObserveRecoveredAsync(record, CancellationToken.None);
+                    Assert.True(recovered.ShowSonarControl);
+                    var recoveredView = new V8Ci.Gui.Views.RunView { DataContext = recovered };
+                    var recoveredWindow = new Window { Content = recoveredView, Width = 1366, Height = 900,
+                        Left = -10000, Top = -10000, ShowInTaskbar = false, ShowActivated = false };
+                    recoveredWindow.Show(); recoveredWindow.UpdateLayout();
+                    var graph = Visuals(recoveredView).OfType<V8Ci.Gui.Views.PipelineGraphView>().Single();
+                    var positions = new List<double> { graph.TranslatePoint(new Point(), recoveredView).Y };
+                    var visibility = new List<bool>();
+                    recovered.PropertyChanged += (_, args) => {
+                        if (args.PropertyName == nameof(recovered.ShowSonarControl))
+                        {
+                            visibility.Add(recovered.ShowSonarControl);
+                            recoveredWindow.UpdateLayout();
+                            positions.Add(graph.TranslatePoint(new Point(), recoveredView).Y);
+                        }
+                    };
+                    try { await recovered.ObserveRecoveredAsync(record, CancellationToken.None); }
+                    finally { recoveredWindow.Close(); }
+                    Assert.True(positions.All(y => y == positions[0]), "Graph Y during refresh: " + string.Join(" -> ", positions));
+                    Assert.DoesNotContain(false, visibility);
+                    await File.WriteAllTextAsync(file, "{}");
+                    await recovered.ObserveRecoveredAsync(record, CancellationToken.None);
+                    Assert.False(recovered.HasSonarReport);
+                    await File.WriteAllBytesAsync(file, bytes);
+                    await recovered.ObserveRecoveredAsync(record, CancellationToken.None);
+                    Assert.True(recovered.HasSonarReport);
+                    var runFile = Path.Combine(run, "run.json");
+                    var savedRun = await File.ReadAllBytesAsync(runFile);
+                    try
+                    {
+                        await File.WriteAllTextAsync(runFile, "{");
+                        await recovered.ObserveRecoveredAsync(record, CancellationToken.None);
+                        Assert.True(recovered.CurrentRun!.IsStale);
+                        Assert.True(recovered.ShowSonarControl);
+                        Assert.False(recovered.HasSonarReport);
+                    }
+                    finally { await File.WriteAllBytesAsync(runFile, savedRun); }
+                }
                 var view = new V8Ci.Gui.Views.RunView { DataContext = model };
                 var window = new Window { Content = view, Width = 1024, Height = 780, Left = -10000, Top = -10000, ShowInTaskbar = false, ShowActivated = false };
                 window.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("/v8-ci_gui;component/Theme/Colors.xaml", UriKind.Relative) });
