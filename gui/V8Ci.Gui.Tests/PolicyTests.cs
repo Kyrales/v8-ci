@@ -7,6 +7,50 @@ namespace V8Ci.Gui.Tests;
 
 public sealed class PolicyTests
 {
+    [Theory]
+    [InlineData("executor", "type: local", new[] { "IB_PASSWORD" }, 0, 1)]
+    [InlineData("infobase", "type: file", new[] { "CI_IMAGE", "PASSTHROUGH" }, 1, 0)]
+    public async Task ExplicitProfileReplacesOnlyItsOwnSection(string section, string value, string[] variables, int mounts, int locks)
+    {
+        await WithProject((project, documents, root) =>
+        {
+            documents.SetDraft(documents.ConfigurationPath, documents.Get(documents.ConfigurationPath).Draft +
+                $"\nprofiles:\n  selected:\n    {section}: {{{value}}}\n");
+            var builder = new PolicyBuilder(Path.Combine(root, "policies"));
+            var policy = builder.Build(project, documents, false, profileName: "selected");
+            Assert.Equal(variables, policy.AllowedEnv);
+            Assert.Equal(mounts, policy.MountRoots.Count);
+            Assert.Equal(locks, policy.SharedLockRoots.Count);
+            Assert.Throws<InvalidOperationException>(() => builder.Build(project, documents, false, profileName: "missing"));
+            return Task.CompletedTask;
+        });
+    }
+
+    [Fact]
+    public async Task DefaultProfileIgnoresUnusedLinuxPathsAndReplacesBaseSections()
+    {
+        await WithProject((project, documents, root) =>
+        {
+            documents.SetDraft(documents.ConfigurationPath, documents.Get(documents.ConfigurationPath).Draft + """
+
+                default_profile: local
+                profiles:
+                  local:
+                    executor: {type: local}
+                    infobase: {type: file}
+                  gitlab-server:
+                    infobase:
+                      type: server
+                      locks: {mode: shared, root: /srv/sppr-ci/locks/infobase}
+                """);
+            var policy = new PolicyBuilder(Path.Combine(root, "policies")).Build(project, documents, false);
+            Assert.Empty(policy.MountRoots);
+            Assert.Empty(policy.SharedLockRoots);
+            Assert.Empty(policy.AllowedEnv);
+            return Task.CompletedTask;
+        });
+    }
+
     [Fact]
     public async Task SonarRootFollowsConfiguredRunnerProjectDirectory()
     {
