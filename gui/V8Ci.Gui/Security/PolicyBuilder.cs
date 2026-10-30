@@ -29,7 +29,7 @@ public sealed partial class PolicyBuilder(string? policiesRoot = null)
 
     public PolicyDraft Build(ProjectIdentity project, DocumentSet documents, bool staged,
         IReadOnlyDictionary<string, string>? environment = null, PolicyExceptions? exceptions = null,
-        ContinuationPolicySettings? continuation = null)
+        ContinuationPolicySettings? continuation = null, string? profileName = null)
     {
         if (project != documents.Project) throw new ArgumentException("Настройки принадлежат другому проекту.");
         if (staged && continuation is null) throw new InvalidOperationException("Для продолжения CI задайте и проверьте корни состояния, инструменты и аренду процесса.");
@@ -124,11 +124,14 @@ public sealed partial class PolicyBuilder(string? policiesRoot = null)
             if (obj["args"] is JsonArray args) foreach (var arg in args) Reference(arg, prefix + ".args");
             Names(obj["env"], prefix + ".env");
         }
-        Executor(root["executor"] as JsonObject, "executor"); Infobase(root["infobase"] as JsonObject, "infobase");
-        if (root["profiles"] is JsonObject profiles)
-            foreach (var profile in profiles)
-                if (profile.Value is JsonObject value)
-                { Executor(value["executor"] as JsonObject, "profiles." + profile.Key + ".executor"); Infobase(value["infobase"] as JsonObject, "profiles." + profile.Key + ".infobase"); }
+        profileName ??= Text(root["default_profile"]);
+        var profile = profileName is null ? null : (root["profiles"] as JsonObject)?[profileName] as JsonObject
+            ?? throw new InvalidOperationException("Неизвестный профиль: " + profileName);
+        // CLI profile sections replace their base sections; they are not merged field by field.
+        var executor = profile?["executor"] as JsonObject ?? root["executor"] as JsonObject;
+        var infobase = profile?["infobase"] as JsonObject ?? root["infobase"] as JsonObject;
+        Executor(executor, profile?["executor"] is JsonObject ? "profiles." + profileName + ".executor" : "executor");
+        Infobase(infobase, profile?["infobase"] is JsonObject ? "profiles." + profileName + ".infobase" : "infobase");
         var prepare = root["prepare"] as JsonObject;
         Fields(prepare?["migration"] as JsonObject, "prepare.migration", "close_epf");
         if (prepare?["after"] is JsonArray after) foreach (var cmd in after.OfType<JsonObject>()) Command(cmd, "prepare.after");
@@ -176,7 +179,7 @@ public sealed partial class PolicyBuilder(string? policiesRoot = null)
             }
         }
         static string List(string key, IEnumerable<string> values) => key + ": " + JsonSerializer.Serialize(values) + "\n";
-        var text = List("allowed_env", env) + List("mount_roots", mounts) + List("approved_shared_lock_roots", locks);
+        var text = ProfileHeader(profileName) + List("allowed_env", env) + List("mount_roots", mounts) + List("approved_shared_lock_roots", locks);
         var sonarMounts = exceptions?.SonarMounts ?? [];
         if (sonarMounts.Length > 0)
             text += "sonar_mounts: " + JsonSerializer.Serialize(sonarMounts.Select(grant => new { endpoint = grant.Endpoint, root = grant.Root })) + "\n";
@@ -229,6 +232,7 @@ public sealed partial class PolicyBuilder(string? policiesRoot = null)
           ManualPermissions = manual.ToArray(), StagedEnabled = staged };
     }
 
+    internal static string ProfileHeader(string? name) => "# run profile: " + JsonSerializer.Serialize(name) + "\n";
     private static string? Text(JsonNode? node) => node is JsonValue value && value.TryGetValue<string>(out var text) ? text : null;
     [GeneratedRegex(@"\A\$\{([A-Za-z_][A-Za-z0-9_]*)\}\z", RegexOptions.CultureInvariant)]
     private static partial Regex ReferencePattern();

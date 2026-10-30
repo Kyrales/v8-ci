@@ -289,6 +289,7 @@ public sealed class ReadinessTests
             documents.SetYamlValue(documents.ConfigurationPath, ["profiles", "local", "executor", "image"], reference);
             var settings = await V8Ci.Gui.Docker.ImageSettings.LoadAsync(documents, CancellationToken.None);
             settings.RecordAppliedImage("local", new(reference, oldId, 1, "desktop-linux", endpoint, "fingerprint"));
+            documents.HostPolicy!.SelectProfile("local");
             foreach (var file in documents.Documents.Where(file => file.NeedsDiffApproval)) documents.ApproveRewrite(file.Path, file.DraftHash);
             var saver = new SaveCoordinator(Path.Combine(root, "backups"));
             Assert.True((await saver.SaveAsync(documents, new HashSet<string>(), CancellationToken.None)).Success);
