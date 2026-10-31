@@ -211,6 +211,7 @@ jobs:
     env:
       HOLD_SECONDS: ${{ inputs.hold_seconds }}
     steps:
+      - uses: actions/checkout@v6
       - name: Verify batch identity and toolchain
         run: |
           $ErrorActionPreference = 'Stop'
