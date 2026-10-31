@@ -64,3 +64,14 @@ try {
     Assert-Throws { Test-V8CiPackageHash $temporary 'SHA256' $hash }
 } finally { Remove-Item -LiteralPath $temporary -Force }
 'Windows installer: altered packages rejected PASS'
+
+$merilo = $valid.Clone(); $merilo.repository='Kyrales/Merilo_1C'
+$meriloRequest = Read-V8CiRequest ($merilo | ConvertTo-Json -Compress)
+Assert-Equal $meriloRequest.repository 'Kyrales/Merilo_1C'
+Assert-Equal (Get-V8CiRepositoryUrl $meriloRequest.repository) 'https://github.com/Kyrales/Merilo_1C'
+Assert-Equal (Get-V8CiRepositoryUrl $valid.repository) 'https://github.com/Kyrales/v8-ci'
+foreach ($repository in @('https://github.com/Kyrales/v8-ci','Kyrales/other','kyrales/v8-ci','Kyrales/Merilo_1C/../other')) {
+    Assert-Throws { Get-V8CiRepositoryUrl $repository }
+}
+Assert-Throws { Get-V8CiStartDecision $meriloRequest 's-existing' $true $true }
+'Shared repositories: exact allowlist, registration URL and one listener PASS'

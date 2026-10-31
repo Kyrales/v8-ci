@@ -2,6 +2,15 @@
 param([switch] $Library)
 $ErrorActionPreference = 'Stop'
 
+function Get-V8CiRepositoryUrl([string] $Repository) {
+    switch -CaseSensitive ($Repository) {
+        'Kyrales/v8-ci' { return 'https://github.com/Kyrales/v8-ci' }
+        'Kyrales/Merilo_1C' { return 'https://github.com/Kyrales/Merilo_1C' }
+        default { throw 'repository-denied' }
+    }
+}
+
+
 function Read-V8CiRequest([string] $Json) {
     if (!$Json -or $Json.Length -gt 16384) { throw 'invalid-request' }
     $document = [System.Text.Json.JsonDocument]::Parse($Json)
@@ -23,7 +32,7 @@ function Read-V8CiRequest([string] $Json) {
         if ($allowed -cnotcontains $name) { throw 'invalid-fields' }
     }
     if ($request.operation -ceq 'start-session') {
-        if ($request.repository -cne 'Kyrales/v8-ci') { throw 'repository-denied' }
+        if ($request.repository -cnotin @('Kyrales/v8-ci','Kyrales/Merilo_1C')) { throw 'repository-denied' }
         if ($request.session_id -isnot [string] -or $request.session_id -cnotmatch '^[a-zA-Z0-9-]{1,80}$') { throw 'invalid-session' }
         if ($request.runner_name -isnot [string] -or $request.runner_name -cnotmatch '^v8-ci-win-[a-zA-Z0-9-]{1,80}$') { throw 'invalid-runner-name' }
         if ($request.labels -isnot [array] -or $request.labels.Count -ne 1 -or $request.labels[0] -cne 'v8-ci-windows') { throw 'labels-denied' }

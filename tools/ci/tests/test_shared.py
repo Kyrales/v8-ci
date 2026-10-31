@@ -1,0 +1,119 @@
+import sys,unittest,json,tempfile,sqlite3
+from contextlib import closing
+from unittest.mock import Mock,patch
+from pathlib import Path
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+import controller as c
+import artifacts as a
+
+class SharedTests(unittest.TestCase):
+ def test_namespace_and_input_collision(self):
+  jobs=[dict(repository=r,workflow='release',run_id=1,run_attempt=1,producer_job_id=2,target='musl',sha='a'*40,status='completed',conclusion='success') for r in ('Kyrales/v8-ci','Kyrales/Merilo_1C')]
+  ref=a.resolve_input(1,'a'*40,'musl',1,jobs,repository='Kyrales/Merilo_1C')
+  self.assertTrue(ref['path'].startswith('data/Kyrales_Merilo_1C/'))
+ def test_repository_qualified_reconcile(self):
+  runs=[dict(repository=r,id=1,run_attempt=1,status=s,trusted=True) for r,s in [('Kyrales/v8-ci','completed'),('Kyrales/Merilo_1C','in_progress')]]
+  state=c.new_state();state['leases']={'Kyrales/Merilo_1C:1:1':dict(repository='Kyrales/Merilo_1C',run_id=1,attempt=1)}
+  c.reconcile(dict(complete=True,runs=runs,jobs=[],runners=[],vm='stopped'),state,0)
+  self.assertEqual(len(state['leases']),1)
+ def test_current_job_repository(self):
+  job=dict(repository='Kyrales/Merilo_1C',id=2,workflow='release',platform='linux',runner_name='merilo',run_id=1,run_attempt=1,yaml_job='linux',target='musl',status='in_progress',sha='a'*40)
+  with self.assertRaises(c.ControllerError):c.current_job([job],'merilo',1,1,'linux','musl')
+  self.assertEqual(c.current_job([job],'merilo',1,1,'linux','musl',repository='Kyrales/Merilo_1C')['repository'],'Kyrales/Merilo_1C')
+ def test_merilo_trust_ref(self):
+  g=c.Github(dict(repository='Kyrales/Merilo_1C',jobs={}))
+  raw=dict(repository=dict(full_name='Kyrales/Merilo_1C',id=2),head_repository=dict(full_name='Kyrales/Merilo_1C',id=2),event='push',head_branch='feature/unapproved',head_sha='a'*40)
+  self.assertFalse(g.trusted(raw))
+class SharedRuntimeTests(unittest.TestCase):
+ def runtime(self,root):
+  config=dict(mode='power',controller_uid=456,artifact_root=root,github=dict(repositories={r:{} for r in a.REPOSITORIES}),workers={'Kyrales/v8-ci':dict(uid=123,runner_name='v8-linux'),'Kyrales/Merilo_1C':dict(uid=124,runner_name='merilo-linux')})
+  return c.Runtime(config,c.StateStore(str(Path(root)/'state.sqlite')),Mock(),Mock(),Mock())
+ def test_rpc_peer_cannot_cross_repository_or_omit_merilo(self):
+  with tempfile.TemporaryDirectory() as root:
+   runtime=self.runtime(root)
+   runtime.snapshot=dict(complete=True,runs=[dict(repository=r,id=1,run_attempt=1,trusted=True,status='in_progress') for r in a.REPOSITORIES],jobs=[dict(repository=r,id=2,run_id=1,run_attempt=1,workflow='release',sha='a'*40,status='in_progress',platform='linux',yaml_job='linux',target='musl',runner_name=name) for r,name in [('Kyrales/v8-ci','v8-linux'),('Kyrales/Merilo_1C','merilo-linux')]])
+   request=dict(operation='current-job',repository='Kyrales/Merilo_1C',run_id=1,attempt=1,runner_name='merilo-linux',yaml_job='linux',target='musl')
+   with self.assertRaises(c.ControllerError):runtime.handle(request,123)
+   self.assertEqual(runtime.handle(request,124)['repository'],'Kyrales/Merilo_1C')
+   del request['repository']
+   with self.assertRaises(c.ControllerError):runtime.handle(request,124)
+   request['runner_name']='v8-linux'
+   self.assertEqual(runtime.handle(request,123)['repository'],'Kyrales/v8-ci')
+   self.assertEqual(set(runtime.state['artifact_runs']),{1,'Kyrales/Merilo_1C:1'})
+ def test_session_selects_merilo_registration(self):
+  with tempfile.TemporaryDirectory() as root:
+   runtime=self.runtime(root)
+   github=c.SharedGithub(dict(repositories={r:dict(jobs={}) for r in a.REPOSITORIES}))
+   observations={r:dict(complete=True,runs=[],jobs=[],runners=[]) for r in a.REPOSITORIES}
+   repo='Kyrales/Merilo_1C'
+   observations[repo]=dict(complete=True,runs=[dict(id=1,run_attempt=1,status='in_progress',trusted=True)],jobs=[dict(id=2,run_id=1,run_attempt=1,status='queued',platform='windows',labels=['self-hosted','windows','x64','v8-ci-windows'],workflow='windows-gui',target='gui-win-x64',sha='a'*40,inputs=[])],runners=[])
+   for r in a.REPOSITORIES:github.clients[r]=Mock(snapshot=Mock(return_value=observations[r]),registration_token=Mock(return_value='secret'))
+   runtime.github=github
+   runtime.proxmox.status.return_value='running'
+   runtime.guest.status.return_value=dict(ready=True,listener_alive=False)
+   with patch.object(c,'write_meta'):
+    runtime.tick()
+   self.assertEqual(runtime.state['session']['repository'],repo)
+   github.clients[repo].registration_token.assert_called_once()
+   github.clients['Kyrales/v8-ci'].registration_token.assert_not_called()
+   self.assertEqual(runtime.guest.start_session.call_args.args[0]['repository'],repo)
+ def test_incomplete_peer_snapshot_blocks_power_and_retention_proof(self):
+  with tempfile.TemporaryDirectory() as root:
+   runtime=self.runtime(root)
+   runtime.state['idle_since']=0
+   runtime.state['completed_jobs']=[2]
+   runtime.github.snapshot.return_value=dict(complete=False,runs=[],jobs=[],runners=[])
+   runtime.tick()
+   self.assertEqual(runtime.state['phase'],'UNKNOWN')
+   self.assertEqual(runtime.state['completed_jobs'],[2])
+   runtime.proxmox.status.assert_not_called()
+   with self.assertRaises(c.ControllerError):runtime.handle(dict(operation='cleanup',dry_run=True),0)
+ def test_legacy_migration_keeps_all_records_and_backup(self):
+  with tempfile.TemporaryDirectory() as root:
+   path=str(Path(root)/'state.sqlite');store=c.StateStore(path)
+   state=c.new_state();del state['schema_version']
+   state.update(leases={'1:1':dict(run_id=1,attempt=1)},pins={'data/old':['1:1']},artifact_runs=[1],completed_jobs=[2],session=dict(runner_name='v8-ci-win-old',started_at=0))
+   store.save(state);loaded=store.load(now=10)
+   self.assertEqual(loaded['leases']['1:1']['repository'],'Kyrales/v8-ci')
+   self.assertEqual(loaded['pins'],state['pins'])
+   self.assertEqual(loaded['completed_jobs'],[2])
+   self.assertEqual(loaded['session']['repository'],'Kyrales/v8-ci')
+   with closing(sqlite3.connect(path+'.pre-shared.sqlite')) as db:
+    self.assertEqual(json.loads(db.execute('SELECT value FROM state').fetchone()[0]),state)
+   self.assertEqual(store.load()['schema_version'],2)
+ def test_ambiguous_legacy_state_refused_without_rewrite(self):
+  with tempfile.TemporaryDirectory() as root:
+   store=c.StateStore(str(Path(root)/'state.sqlite'))
+   state=c.new_state();del state['schema_version'];state['completed_jobs']=['Kyrales/Merilo_1C:2'];store.save(state)
+   with self.assertRaises(c.ControllerError):store.load()
+   self.assertFalse(Path(store.path+'.pre-shared.sqlite').exists())
+ def test_merilo_terminal_does_not_retire_v8_lease_or_pin(self):
+  state=c.new_state();state['leases']={'1:1':dict(run_id=1,attempt=1),'Kyrales/Merilo_1C:1:1':dict(repository='Kyrales/Merilo_1C',run_id=1,attempt=1)}
+  runs=[dict(repository=r,id=1,run_attempt=1,status=status,trusted=True) for r,status in [('Kyrales/v8-ci','in_progress'),('Kyrales/Merilo_1C','completed')]]
+  c.reconcile(dict(complete=True,runs=runs,jobs=[],runners=[],vm='stopped'),state,0)
+  self.assertEqual(set(state['leases']),{'1:1'})
+
+class SharedTrustTests(unittest.TestCase):
+ def setUp(self):
+  self.g=c.Github(dict(repository='Kyrales/Merilo_1C',jobs={}))
+  self.raw=dict(repository=dict(full_name='Kyrales/Merilo_1C',id=2),head_repository=dict(full_name='Kyrales/Merilo_1C',id=2),event='workflow_dispatch',head_branch='feature/rules_code',head_sha='a'*40)
+ def test_dispatch_requires_branch_ancestry(self):
+  with patch.object(self.g.api,'request',side_effect=[dict(object=dict(type='commit',sha='b'*40)),dict(status='diverged')]):self.assertFalse(self.g.trusted(self.raw))
+  with patch.object(self.g.api,'request',side_effect=[dict(object=dict(type='commit',sha='b'*40)),dict(status='ahead')]):self.assertTrue(self.g.trusted(self.raw))
+  self.raw['head_branch']='feature/other'
+  with patch.object(self.g.api,'request') as api:
+   self.assertFalse(self.g.trusted(self.raw));api.assert_not_called()
+ def test_pr_requires_same_repo_and_main_base(self):
+  self.raw.update(event='pull_request',pull_requests=[dict(head=dict(repo=dict(id=2)),base=dict(repo=dict(id=2),ref='main'))])
+  self.assertTrue(self.g.trusted(self.raw))
+  self.raw['pull_requests'][0]['base']['ref']='feature/rules_code'
+  self.assertFalse(self.g.trusted(self.raw))
+  self.raw['pull_requests'][0]['base']['ref']='main';self.raw['pull_requests'][0]['head']['repo']['id']=3
+  self.assertFalse(self.g.trusted(self.raw))
+ def test_tag_exact_sha_and_main_ancestry(self):
+  self.raw.update(event='push',head_branch='v0.10.2')
+  with patch.object(self.g.api,'request',side_effect=[dict(object=dict(type='commit',sha='a'*40)),dict(object=dict(type='commit',sha='a'*40))]):self.assertTrue(self.g.trusted(self.raw))
+  with patch.object(self.g.api,'request',return_value=dict(object=dict(type='commit',sha='b'*40))):self.assertFalse(self.g.trusted(self.raw))
+  with patch.object(self.g.api,'request',side_effect=[dict(object=dict(type='commit',sha='a'*40)),dict(object=dict(type='commit',sha='b'*40)),dict(status='diverged')]):self.assertFalse(self.g.trusted(self.raw))
+
+if __name__=='__main__':unittest.main()

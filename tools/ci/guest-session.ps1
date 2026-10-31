@@ -66,7 +66,7 @@ try {
     $request.registration_token = $null
     $env:RUNNER_ALLOW_RUNASROOT = $null
     $configurationOutput = & .\config.cmd --unattended --ephemeral --disableupdate `
-        --url 'https://github.com/Kyrales/v8-ci' --name $request.runner_name `
+        --url (Get-V8CiRepositoryUrl $request.repository) --name $request.runner_name `
         --labels 'v8-ci-windows' --work '_work' 2>&1
     $configurationExit = $LASTEXITCODE
     $configurationOutput = $null

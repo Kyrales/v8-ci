@@ -1,0 +1,58 @@
+name: merilo-runner
+services:
+  runner:
+    image: sha256:76d3d5976486d6bbd910971f6886e55df9e49ed39ee8e685d39785fae565dd42
+    pull_policy: never
+    container_name: merilo-github-runner
+    hostname: merilo-homelander-runner
+    network_mode: host
+    user: ${MERILO_UID:-1107}:${MERILO_GID:-1107}
+    group_add: ['988', '987']
+    environment:
+      RUNNER_MANUALLY_TRAP_SIG: '1'
+      USER: merilo-worker
+      HOME: /var/lib/v8-ci-worker
+    init: true
+    restart: unless-stopped
+    stop_signal: SIGTERM
+    stop_grace_period: 2m
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,mode=1777,size=1g
+    volumes:
+      # Internal path retained for the pinned image's start script and toolchain;
+      # host registration, credentials, cache and work remain a separate tree.
+      - type: bind
+        source: /var/lib/merilo-worker
+        target: /var/lib/v8-ci-worker
+        bind: {create_host_path: false}
+      - type: bind
+        source: /opt/v8-ci-infra
+        target: /opt/v8-ci-infra
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: /etc/merilo-worker.json
+        target: /etc/merilo-worker.json
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: /run/v8-ci-controller
+        target: /run/v8-ci-controller
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: /srv/v8-ci-artifacts
+        target: /srv/v8-ci-artifacts
+        bind: {create_host_path: false}
+    healthcheck:
+      test: [CMD-SHELL, 'pgrep -x Runner.Listener >/dev/null && test -S /run/v8-ci-controller/control.sock']
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    logging:
+      driver: json-file
+      options: {max-size: 10m, max-file: '3'}

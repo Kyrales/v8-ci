@@ -31,7 +31,7 @@ def safe_parts(value):
 
 def validate_identity(identity):
     fields = {'repository', 'workflow', 'run_id', 'run_attempt', 'producer_job_id', 'target', 'sha'}
-    if set(identity) != fields or identity['repository'] != 'Kyrales/v8-ci':
+    if set(identity) != fields or identity['repository'] not in REPOSITORIES:
         raise ArtifactError('invalid-identity')
     for key in ('run_id', 'run_attempt', 'producer_job_id'):
         if type(identity[key]) is not int or identity[key] <= 0:
@@ -44,14 +44,23 @@ def validate_identity(identity):
         raise ArtifactError('invalid-sha')
 
 
+REPOSITORIES = {'Kyrales/v8-ci': 'Kyrales_v8-ci', 'Kyrales/Merilo_1C': 'Kyrales_Merilo_1C'}
+
+def metadata_map(identity):
+    prefix = '' if identity['repository'] == 'Kyrales/v8-ci' else REPOSITORIES[identity['repository']]+'/'
+    return f'meta/maps/{prefix}{identity["run_id"]}-{identity["run_attempt"]}-{identity["producer_job_id"]}.json'
+
+def qualified(repository, value):
+    return value if repository == 'Kyrales/v8-ci' else f'{repository}:{value}'
+
 def namespace(identity):
     validate_identity(identity)
-    return '/'.join(['data', 'Kyrales_v8-ci', identity['workflow'], str(identity['run_id']),
+    return '/'.join(['data', REPOSITORIES[identity['repository']], identity['workflow'], str(identity['run_id']),
                      str(identity['run_attempt']), str(identity['producer_job_id']), identity['target']])
 
 
-def resolve_input(run_id, sha, target, consumer_attempt, jobs):
-    matches = [j for j in jobs if j.get('repository') == 'Kyrales/v8-ci'
+def resolve_input(run_id, sha, target, consumer_attempt, jobs, *, repository='Kyrales/v8-ci'):
+    matches = [j for j in jobs if j.get('repository') == repository
                and j.get('run_id') == run_id and j.get('sha') == sha
                and j.get('target') == target and j.get('run_attempt', 0) <= consumer_attempt]
     current = [j for j in matches if j['run_attempt'] == consumer_attempt]
@@ -279,7 +288,7 @@ def cleanup(root, now, pinned, completed, *, dry_run=True):
     with directory(root, ('data',)) as data:
         for parent, name, child, parts in _candidates(data):
             path = '/'.join(parts)
-            if path in pinned or not parts[-2].isdigit() or int(parts[-2]) not in completed:
+            if path in pinned or not parts[-2].isdigit() or qualified(next((r for r,n in REPOSITORIES.items() if n == parts[1]), None), int(parts[-2])) not in completed:
                 continue
             try:
                 manifest = read_json(child, 'manifest.json')
@@ -307,7 +316,7 @@ def cleanup(root, now, pinned, completed, *, dry_run=True):
 def validate_session_pointer(pointer, runner_name, run_id, attempt, sha):
     identity = pointer['identity']
     validate_identity(identity)
-    expected_map = f'meta/maps/{run_id}-{attempt}-{identity["producer_job_id"]}.json'
+    expected_map = metadata_map(identity)
     if (pointer.get('runner_name') != runner_name or identity['run_id'] != run_id
             or identity['run_attempt'] != attempt or identity['sha'] != sha
             or pointer.get('map_path') != expected_map):
@@ -439,6 +448,9 @@ class Sftp:
 def job_context(config,target):
     from controller import rpc
     run_id,attempt=int(os.environ['GITHUB_RUN_ID']),int(os.environ['GITHUB_RUN_ATTEMPT'])
+    repository=os.environ.get('GITHUB_REPOSITORY','Kyrales/v8-ci')
+    if repository not in REPOSITORIES:
+        raise ArtifactError('repository-denied')
     checkout=os.environ['GITHUB_SHA']
     source=checkout
     if os.environ.get('GITHUB_EVENT_NAME')=='pull_request':
@@ -453,10 +465,12 @@ def job_context(config,target):
                                                           timeout=max(.1,min(20,deadline-time.monotonic()))))
         validate_session_pointer(pointer,runner,run_id,attempt,source)
         identity=pointer['identity']
+        if identity['repository'] != repository:
+            raise ArtifactError('repository-mismatch')
         if identity['target']!=target:
             raise ArtifactError('job-target-mismatch')
         return identity,pointer['map_path'],checkout
-    identity=rpc(config['socket'],dict(operation='current-job',run_id=run_id,attempt=attempt,
+    identity=rpc(config['socket'],dict(operation='current-job',repository=repository,run_id=run_id,attempt=attempt,
                                      runner_name=runner,yaml_job=os.environ['GITHUB_JOB'],target=target))
     if identity['sha']!=source:
         raise ArtifactError('job-source-sha-mismatch')
@@ -512,7 +526,7 @@ def main():
                     stream.write(f'- `{name}`\n')
         return
     if map_path is None:
-        mapping=rpc(config['socket'],dict(operation='resolve-inputs',run_id=identity['run_id'],
+        mapping=rpc(config['socket'],dict(operation='resolve-inputs',repository=identity['repository'],run_id=identity['run_id'],
                                         attempt=identity['run_attempt'],consumer_job_id=identity['producer_job_id']))
         map_path=mapping['map_path']
     client=Sftp(config['sftp'])

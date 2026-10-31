@@ -1,0 +1,4 @@
+{
+  "socket": "/run/v8-ci-controller/control.sock",
+  "artifact_root": "/srv/v8-ci-artifacts"
+}
