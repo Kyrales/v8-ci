@@ -12,4 +12,3 @@ ExecStart=/usr/bin/python3 -B /opt/v8-ci-infra/controller.py cleanup
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
-
