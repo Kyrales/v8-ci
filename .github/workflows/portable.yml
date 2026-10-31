@@ -2,6 +2,16 @@ name: portable
 
 on:
   workflow_dispatch:
+    inputs:
+      smoke_only:
+        description: Run only the Windows runner lifecycle smoke check
+        type: boolean
+        default: false
+      hold_seconds:
+        description: Seconds to keep the smoke job alive (0 to 120)
+        type: choice
+        default: '0'
+        options: ['0', '60', '120']
   push:
     tags:
       - "v*"
@@ -12,7 +22,7 @@ permissions:
 jobs:
   linux:
     if: >-
-      github.repository == 'Kyrales/v8-ci' &&
+      github.repository == 'Kyrales/v8-ci' && inputs.smoke_only != true &&
       (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/feature/') || startsWith(github.ref, 'refs/tags/v') ||
        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/fix/14_gitlab_prod'))
     name: linux-${{ matrix.target }}
@@ -160,8 +170,46 @@ jobs:
       always() && github.repository == 'Kyrales/v8-ci' &&
       (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/feature/') || startsWith(github.ref, 'refs/tags/v') ||
        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/fix/14_gitlab_prod'))
-    needs: [linux, prepare-windows, windows, release]
+    needs: [linux, prepare-windows, windows, release, smoke-prepare, windows-smoke]
     runs-on: [self-hosted, linux, x64, v8-ci-homelander]
     steps:
       - name: Notify controller of workflow completion
         run: python3 /opt/v8-ci-infra/controller.py release --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"
+
+  smoke-prepare:
+    if: >-
+      github.repository == 'Kyrales/v8-ci' &&
+      github.event_name == 'workflow_dispatch' && inputs.smoke_only == true &&
+      github.ref == 'refs/heads/fix/14_gitlab_prod'
+    runs-on: [self-hosted, linux, x64, v8-ci-homelander]
+    timeout-minutes: 20
+    steps:
+      - name: Acquire Windows VM
+        run: python3 /opt/v8-ci-infra/controller.py acquire --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"
+  windows-smoke:
+    needs: smoke-prepare
+    runs-on: [self-hosted, windows, x64, v8-ci-windows]
+    timeout-minutes: 5
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      HOLD_SECONDS: ${{ inputs.hold_seconds }}
+    steps:
+      - name: Verify batch identity and toolchain
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $identity = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+          $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
+          if ($identity -notmatch '\\ci-build$' -or $session -ne 0) { throw 'Unexpected build identity/session' }
+          & 'C:/Program Files/Python314/python.exe' --version
+          if ($LASTEXITCODE) { throw 'Python failed' }
+          dotnet --version
+          if ($LASTEXITCODE) { throw '.NET failed' }
+          $seconds = [int]$env:HOLD_SECONDS
+          if ($seconds -notin @(0, 60, 120)) { throw 'Invalid hold duration' }
+          @{ identity = $identity; session = $session; run = $env:GITHUB_RUN_ID; attempt = $env:GITHUB_RUN_ATTEMPT } |
+            ConvertTo-Json | Set-Content -Encoding utf8 smoke.json
+          if ($seconds) { Start-Sleep -Seconds $seconds }
+      - name: Publish smoke report to LAN
+        run: '& "C:/Program Files/Python314/python.exe" C:/ProgramData/V8CiArtifacts/artifacts.py publish --target smoke --file smoke.json=smoke.json'
