@@ -361,7 +361,7 @@ class Sftp:
     def batch(self, commands, timeout=1800):
         try:
             result = subprocess.run(self.command(), input='\n'.join(commands) + '\n',
-                                    text=True, capture_output=True, timeout=timeout)
+                                    text=True, encoding='utf-8', capture_output=True, timeout=timeout)
         except (OSError, subprocess.TimeoutExpired) as error:
             raise ArtifactError('sftp-unavailable') from error
         if result.returncode:
