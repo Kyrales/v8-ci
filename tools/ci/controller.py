@@ -23,12 +23,27 @@ import artifacts
 from artifacts import IDENTITY_FIELDS
 
 
+DEFAULT_REPOSITORY = 'Kyrales/v8-ci'
+
+def repository_of(record):
+    return record.get('repository', DEFAULT_REPOSITORY)
+
+def run_key(record):
+    return artifacts.qualified(repository_of(record), record.get('run_id', record.get('id')))
+
+def lease_key(record, attempt):
+    return f'{run_key(record)}:{attempt}'
+
+def same_repository(left, right):
+    return repository_of(left) == repository_of(right)
+
+
 class ControllerError(RuntimeError):
     pass
 
 
 def new_state():
-    return dict(phase='UNKNOWN', leases={}, pins={}, session=None, maintenance=False,
+    return dict(schema_version=2, phase='UNKNOWN', leases={}, pins={}, session=None, maintenance=False,
                 idle_since=None, boot_since=None, last_tick=None, power_task=None, diagnostic=None,
                 artifact_runs=[], completed_jobs=[])
 
@@ -48,6 +63,29 @@ class StateStore:
         with closing(sqlite3.connect(self.path)) as db, db:
             row = db.execute('SELECT value FROM state WHERE id=1').fetchone()
         state = json.loads(row[0]) if row else new_state()
+        version=state.get('schema_version',1)
+        if version not in (1,2):
+            raise ControllerError('unsupported-state-schema')
+        if version==1 and row:
+            # A pre-sharing database is v8-ci only. Never reinterpret ambiguous
+            # records or remove state to make a migration succeed.
+            records=list(state.get('leases',{}).values())+[state['session']] if state.get('session') else list(state.get('leases',{}).values())
+            if (any(repository_of(item)!=DEFAULT_REPOSITORY for item in records)
+                    or any(type(value) is not int for key in ('artifact_runs','completed_jobs') for value in state.get(key,[]))
+                    or any(not key.replace(':','').isdigit() for key in state.get('leases',{}))
+                    or any(not owner.replace(':','').isdigit() for owners in state.get('pins',{}).values() for owner in owners)):
+                raise ControllerError('ambiguous-legacy-state')
+            backup=self.path+'.pre-shared.sqlite'
+            if Path(backup).exists():
+                raise ControllerError('state-backup-already-exists')
+            with closing(sqlite3.connect(self.path)) as source, closing(sqlite3.connect(backup)) as target:
+                source.backup(target)
+            os.chmod(backup,0o600)
+            for item in records:
+                item['repository']=DEFAULT_REPOSITORY
+            state['schema_version']=2
+            self.save(state)
+        state['schema_version']=2
         state.setdefault('artifact_runs', [])
         state.setdefault('completed_jobs', [])
         state.update(idle_since=None, boot_since=None, last_tick=None)
@@ -56,15 +94,29 @@ class StateStore:
         return state
 
 
-def current_job(jobs, runner_name, run_id, attempt, yaml_job, target):
-    matches = [j for j in jobs if j.get('platform') == 'linux' and j.get('runner_name') == runner_name
+def current_job(jobs, runner_name, run_id, attempt, yaml_job, target, *, repository=DEFAULT_REPOSITORY):
+    matches = [j for j in jobs if repository_of(j) == repository and j.get('platform') == 'linux' and j.get('runner_name') == runner_name
                and j.get('run_id') == run_id and j.get('run_attempt') == attempt
                and j.get('yaml_job') == yaml_job and j.get('target') == target and j.get('status') == 'in_progress']
     if len(matches) != 1 or type(matches[0].get('id')) is not int:
         raise ControllerError('current-job-not-unique')
     job = matches[0]
-    return dict(repository='Kyrales/v8-ci', workflow=job['workflow'], run_id=run_id,
+    return dict(repository=repository, workflow=job['workflow'], run_id=run_id,
                 run_attempt=attempt, producer_job_id=job['id'], target=target, sha=job['sha'])
+
+
+def queued_windows(snapshot):
+    runs={run_key(run):run for run in snapshot['runs']}
+    result=[]
+    for job in snapshot['jobs']:
+        run=runs.get(run_key(job))
+        labels={label.lower() for label in job.get('labels',[])}
+        if (run and run['trusted'] and run['status']!='completed'
+                and job.get('platform')=='windows' and job['status']=='queued'
+                and job['run_attempt']==run['run_attempt']
+                and {'self-hosted','windows','x64','v8-ci-windows'}<=labels):
+            result.append(job)
+    return result
 
 
 def reconcile(snapshot, state, now):
@@ -76,9 +128,9 @@ def reconcile(snapshot, state, now):
     if not snapshot.get('complete'):
         state.update(phase='UNKNOWN', idle_since=None, diagnostic='github-snapshot-incomplete')
         return []
-    runs = {r['id']: r for r in snapshot['runs']}
+    runs = {run_key(r): r for r in snapshot['runs']}
     for key, lease in list(state['leases'].items()):
-        run = runs.get(lease['run_id'])
+        run = runs.get(run_key(lease))
         if not run:
             state.update(phase='UNKNOWN', idle_since=None, diagnostic='leased-run-missing')
             return []
@@ -87,15 +139,10 @@ def reconcile(snapshot, state, now):
         elif not run['trusted']:
             state.update(phase='UNKNOWN', idle_since=None, diagnostic='leased-run-untrusted')
             return []
-    queued = []
-    for job in snapshot['jobs']:
-        run = runs.get(job['run_id'])
-        labels = {label.lower() for label in job.get('labels', [])}
-        if (run and run['trusted'] and run['status'] != 'completed' and job.get('platform') == 'windows'
-                and job['run_attempt'] == run['run_attempt'] and job['status'] == 'queued'
-                and {'self-hosted','windows','x64','v8-ci-windows'} <= labels):
-            state['leases'][f'{run["id"]}:{run["run_attempt"]}'] = dict(run_id=run['id'], attempt=run['run_attempt'])
-            queued.append(job)
+    queued = queued_windows(snapshot)
+    for job in queued:
+        run=runs[run_key(job)]
+        state['leases'][lease_key(run,run['run_attempt'])] = dict(repository=repository_of(run),run_id=run['id'],attempt=run['run_attempt'])
     demand = bool(state['leases'] or queued)
     vm = snapshot.get('vm')
     if state['power_task'] in ('start', 'shutdown'):
@@ -127,7 +174,7 @@ def reconcile(snapshot, state, now):
     state['boot_since'] = None
     session = state['session']
     if session:
-        assigned = [j for j in snapshot['jobs'] if j.get('runner_name') == session['runner_name']]
+        assigned = [j for j in snapshot['jobs'] if j.get('runner_name') == session['runner_name'] and same_repository(j,session)]
         if len(assigned) > 1:
             state.update(phase='UNKNOWN', idle_since=None, diagnostic='session-job-ambiguous')
             return []
@@ -137,7 +184,7 @@ def reconcile(snapshot, state, now):
                 return []
             session['job_id'] = assigned[0]['id']
             session['run_id'] = assigned[0]['run_id']
-        actual = next((j for j in snapshot['jobs'] if j['id'] == session.get('job_id')), None)
+        actual = next((j for j in snapshot['jobs'] if j['id'] == session.get('job_id') and same_repository(j,session)), None)
         if actual and actual['status'] == 'completed' and guest.get('listener_alive') is False:
             state['session'] = None
         else:
@@ -258,7 +305,10 @@ def execution_jobs(jobs):
 class Github:
     def __init__(self, config):
         self.config = config
-        self.repo = '/repos/Kyrales/v8-ci'
+        self.repository = config.get('repository', DEFAULT_REPOSITORY)
+        if self.repository not in artifacts.REPOSITORIES:
+            raise ControllerError('repository-denied')
+        self.repo = '/repos/'+self.repository
         self.cached_token = None
         self.token_until = 0
         self.app_api = JsonApi('https://api.github.com', lambda: 'Bearer '+self.jwt())
@@ -282,7 +332,7 @@ class Github:
         if self.cached_token and time.monotonic() < self.token_until:
             return self.cached_token
         token = self.app_api.request('POST',f'/app/installations/{int(self.config["installation_id"])}/access_tokens',
-                                    dict(repositories=['v8-ci'],permissions=dict(actions='read',administration='write',metadata='read',contents='read')))
+                                    dict(repositories=[self.repository.split('/')[1]],permissions=dict(actions='read',administration='write',metadata='read',contents='read')))
         permissions = token.get('permissions',{})
         if permissions != dict(actions='read',administration='write',metadata='read',contents='read'):
             raise ControllerError('installation-permissions-mismatch')
@@ -294,10 +344,12 @@ class Github:
         return self.api.request('POST', self.repo+'/actions/runners/registration-token')['token']
 
     def trusted(self, run):
-        if run.get('repository',{}).get('full_name') != 'Kyrales/v8-ci':
+        if run.get('repository',{}).get('full_name') != self.repository:
             return False
-        if run.get('head_repository',{}).get('full_name') != 'Kyrales/v8-ci':
+        if run.get('head_repository',{}).get('full_name') != self.repository:
             return False
+        if self.repository == 'Kyrales/Sample_1C':
+            return self.trusted_sample(run)
         event, branch = run.get('event'), run.get('head_branch','')
         if event == 'pull_request':
             prs = run.get('pull_requests', [])
@@ -340,6 +392,41 @@ class Github:
                     return True
         return False
 
+    def branch_contains(self, branch, sha):
+        ref=self.api.request('GET',self.repo+'/git/ref/heads/'+urllib.parse.quote(branch,safe=''))['object']
+        if ref.get('type')!='commit':
+            return False
+        if ref.get('sha')==sha:
+            return True
+        comparison=self.api.request('GET',self.repo+'/compare/'+sha+'...'+urllib.parse.quote(branch,safe=''))
+        return comparison.get('status') in ('identical','ahead')
+
+    def trusted_sample(self, run):
+        event, branch, sha=run.get('event'),run.get('head_branch',''),run.get('head_sha')
+        if event=='pull_request':
+            repo_id=run['repository'].get('id')
+            prs=run.get('pull_requests',[])
+            return (type(repo_id) is int and run['head_repository'].get('id')==repo_id and bool(prs)
+                    and all(pr.get('head',{}).get('repo',{}).get('id')==repo_id
+                            and pr.get('base',{}).get('repo',{}).get('id')==repo_id
+                            and pr.get('base',{}).get('ref')=='main' for pr in prs))
+        if event=='workflow_dispatch':
+            return branch in ('main','feature/rules_code') and self.branch_contains(branch,sha)
+        if event!='push':
+            return False
+        if branch=='main':
+            return self.branch_contains('main',sha)
+        if not branch.startswith('v'):
+            return False
+        tag=self.api.request('GET',self.repo+'/git/ref/tags/'+urllib.parse.quote(branch,safe=''))['object']
+        for _ in range(5):
+            if tag.get('type')=='commit':
+                break
+            if tag.get('type')!='tag':
+                return False
+            tag=self.api.request('GET',self.repo+'/git/tags/'+tag['sha'])['object']
+        return tag.get('type')=='commit' and tag.get('sha')==sha and self.branch_contains('main',sha)
+
     def branch_names(self):
         result=[]
         for page in range(1,101):
@@ -365,7 +452,7 @@ class Github:
                 workflow=raw['path'].split('@',1)[0].rsplit('/',1)[-1].removesuffix('.yml')
                 if workflow not in self.config['jobs']:
                     continue
-                run=dict(id=raw['id'], run_attempt=raw['run_attempt'], status=raw['status'],
+                run=dict(repository=self.repository,id=raw['id'], run_attempt=raw['run_attempt'], status=raw['status'],
                          sha=raw['head_sha'], workflow=workflow, trusted=self.trusted(raw))
                 runs.append(run)
                 if not run['trusted']:
@@ -380,7 +467,7 @@ class Github:
                     if type(raw_job.get('run_attempt')) is not int:
                         raise ControllerError('missing-job-attempt')
                     jobs.append(dict(id=raw_job['id'],run_id=run['id'],run_attempt=raw_job['run_attempt'],
-                                     sha=run['sha'],workflow=workflow,repository='Kyrales/v8-ci',
+                                     sha=run['sha'],workflow=workflow,repository=self.repository,
                                      status=raw_job['status'],conclusion=raw_job['conclusion'],
                                      runner_name=raw_job.get('runner_name'),runner_id=raw_job.get('runner_id'),
                                      labels=raw_job['labels'],**rule))
@@ -388,6 +475,32 @@ class Github:
             return dict(complete=True,runs=runs,jobs=jobs,runners=runners)
         except (ControllerError,KeyError,TypeError,ValueError):
             return dict(complete=False,runs=[],jobs=[],runners=[])
+
+
+class SharedGithub:
+    def __init__(self, config):
+        repositories=config.get('repositories')
+        if not isinstance(repositories,dict) or set(repositories)!=set(artifacts.REPOSITORIES):
+            raise ControllerError('explicit-two-repositories-required')
+        self.clients={name:Github(dict(config,**settings,repository=name)) for name,settings in repositories.items()}
+
+    def snapshot(self, tracked=()):
+        result=dict(complete=True,runs=[],jobs=[],runners=[])
+        for repository,client in self.clients.items():
+            ids=[]
+            for value in tracked:
+                if repository==DEFAULT_REPOSITORY and type(value) is int:
+                    ids.append(value)
+                elif isinstance(value,str) and value.startswith(repository+':'):
+                    ids.append(int(value[len(repository)+1:]))
+            snapshot=client.snapshot(ids)
+            result['complete'] = result['complete'] and snapshot['complete']
+            for key in ('runs','jobs','runners'):
+                result[key].extend(dict(item,repository=repository) for item in snapshot[key])
+        return result
+
+    def registration_token(self, repository=DEFAULT_REPOSITORY):
+        return self.clients[repository].registration_token()
 
 
 class Proxmox:
@@ -473,13 +586,22 @@ def write_meta(root,path,value):
 
 
 def identity_of(job):
-    return dict(repository='Kyrales/v8-ci',workflow=job['workflow'],run_id=job['run_id'],
+    return dict(repository=repository_of(job),workflow=job['workflow'],run_id=job['run_id'],
                 run_attempt=job['run_attempt'],producer_job_id=job['id'],target=job['target'],sha=job['sha'])
 
 
 class Runtime:
     def __init__(self,config,store,github,proxmox,guest):
         self.config,self.store,self.github,self.proxmox,self.guest=config,store,github,proxmox,guest
+        if 'repositories' in config.get('github',{}):
+            workers=config.get('workers',{})
+            if set(workers)!=set(artifacts.REPOSITORIES):
+                raise ControllerError('explicit-workers-required')
+            uids=[item.get('uid') for item in workers.values()]
+            names=[item.get('runner_name') for item in workers.values()]
+            if (any(type(uid) is not int or uid<=0 or uid==config['controller_uid'] for uid in uids)
+                    or len(set(uids))!=2 or any(not isinstance(name,str) or not name for name in names) or len(set(names))!=2):
+                raise ControllerError('distinct-worker-identities-required')
         self.state=store.load()
         self.snapshot=dict(complete=False,runs=[],jobs=[],runners=[])
         self.lock=threading.RLock()
@@ -489,13 +611,13 @@ class Runtime:
     def input_map(self,consumer):
         identity=identity_of(consumer)
         root=self.config['artifact_root']
-        path=f'meta/maps/{consumer["run_id"]}-{consumer["run_attempt"]}-{consumer["id"]}.json'
+        path=artifacts.metadata_map(identity)
         normalized=[dict(identity_of(j),status=j['status'],conclusion=j.get('conclusion')) for j in self.snapshot['jobs']]
         inputs={}
-        owner=f'{consumer["run_id"]}:{consumer["run_attempt"]}'
-        self.state['leases'][owner]=dict(run_id=consumer['run_id'],attempt=consumer['run_attempt'])
+        owner=lease_key(consumer,consumer['run_attempt'])
+        self.state['leases'][owner]=dict(repository=repository_of(consumer),run_id=consumer['run_id'],attempt=consumer['run_attempt'])
         for target in consumer.get('inputs',[]):
-            ref=artifacts.resolve_input(consumer['run_id'],consumer['sha'],target,consumer['run_attempt'],normalized)
+            ref=artifacts.resolve_input(consumer['run_id'],consumer['sha'],target,consumer['run_attempt'],normalized,repository=repository_of(consumer))
             artifacts.verify(root,ref,consumer['sha'])
             inputs[target]=ref
             owners=self.state['pins'].setdefault(ref['path'],[])
@@ -508,7 +630,12 @@ class Runtime:
 
     def handle(self,request,uid):
         operation=request.get('operation')
-        worker=self.config['worker_uid']
+        repository=request.get('repository',DEFAULT_REPOSITORY)
+        if repository not in artifacts.REPOSITORIES:
+            raise ControllerError('rpc-repository-denied')
+        workers=self.config.get('workers',{DEFAULT_REPOSITORY:dict(uid=self.config.get('worker_uid'),runner_name=self.config.get('linux_runner_name'))})
+        worker=workers.get(repository,{}).get('uid')
+        runner_name=workers.get(repository,{}).get('runner_name')
         admin=uid in (0,self.config['controller_uid'])
         if uid!=worker and not admin:
             raise ControllerError('rpc-peer-denied')
@@ -518,7 +645,7 @@ class Runtime:
             'current-job':{'operation','run_id','attempt','runner_name','yaml_job','target'},
             'resolve-inputs':{'operation','run_id','attempt','consumer_job_id'},'cleanup':{'operation','dry_run'}
         }
-        if operation not in fields or set(request)!=fields[operation]:
+        if operation not in fields or set(request)-{'repository'}!=fields[operation]:
             raise ControllerError('rpc-operation-denied')
         with self.lock:
             if operation=='status':
@@ -542,29 +669,29 @@ class Runtime:
             for name in ('run_id','attempt'):
                 if type(request[name]) is not int or request[name]<=0:
                     raise ControllerError('rpc-numeric-id-required')
-            run=next((r for r in self.snapshot['runs'] if r['id']==request['run_id'] and r['run_attempt']==request['attempt']),None)
+            run=next((r for r in self.snapshot['runs'] if repository_of(r)==repository and r['id']==request['run_id'] and r['run_attempt']==request['attempt']),None)
             if not run or not run['trusted']:
                 raise ControllerError('rpc-run-denied')
             if operation=='current-job':
-                if request['runner_name']!=self.config['linux_runner_name']:
+                if request['runner_name']!=runner_name:
                     raise ControllerError('rpc-runner-denied')
-                identity=current_job(self.snapshot['jobs'],self.config['linux_runner_name'],request['run_id'],request['attempt'],request['yaml_job'],request['target'])
+                identity=current_job(self.snapshot['jobs'],runner_name,request['run_id'],request['attempt'],request['yaml_job'],request['target'],repository=repository)
                 # Tracking artifacts does not itself request Windows power.
-                self.state['artifact_runs']=sorted(set(self.state['artifact_runs'])|{run['id']})
+                self.state['artifact_runs']=sorted(set(self.state['artifact_runs'])|{run_key(run)},key=str)
                 self.store.save(self.state)
                 return identity
             if operation=='resolve-inputs':
-                matches=[j for j in self.snapshot['jobs'] if j['id']==request['consumer_job_id']
+                matches=[j for j in self.snapshot['jobs'] if repository_of(j)==repository and j['id']==request['consumer_job_id']
                          and j['run_id']==run['id'] and j['run_attempt']==run['run_attempt']
-                         and j['status']=='in_progress' and j.get('runner_name')==self.config['linux_runner_name']]
+                         and j['status']=='in_progress' and j.get('runner_name')==runner_name]
                 if len(matches)!=1:
                     raise ControllerError('rpc-consumer-denied')
                 return self.input_map(matches[0])
-            key=f'{run["id"]}:{run["run_attempt"]}'
+            key=lease_key(run,run['run_attempt'])
             if operation=='acquire':
                 if run['status']=='completed':
                     raise ControllerError('run-already-terminal')
-                self.state['leases'][key]=dict(run_id=run['id'],attempt=run['run_attempt'])
+                self.state['leases'][key]=dict(repository=repository,run_id=run['id'],attempt=run['run_attempt'])
                 self.state['idle_since']=None
                 self.store.save(self.state)
                 return dict(acquired=True,ready=(self.snapshot.get('guest') or {}).get('ready',False))
@@ -576,10 +703,10 @@ class Runtime:
             now=time.monotonic()
             if now<self.next_api:
                 return
-            tracked={v['run_id'] for v in self.state['leases'].values()}
+            tracked={run_key(v) for v in self.state['leases'].values()}
             tracked.update(self.state['artifact_runs'])
             if self.state['session'] and self.state['session'].get('run_id'):
-                tracked.add(self.state['session']['run_id'])
+                tracked.add(run_key(self.state['session']))
             snapshot=self.github.snapshot(tracked)
             self.snapshot=snapshot
             if not snapshot['complete']:
@@ -589,12 +716,12 @@ class Runtime:
                 self.store.save(self.state)
                 return
             self.failures=0
-            terminal={r['id'] for r in snapshot['runs'] if r['trusted'] and r['status']=='completed'}
-            self.state['artifact_runs']=sorted(set(self.state['artifact_runs'])-terminal)
+            terminal={run_key(r) for r in snapshot['runs'] if r['trusted'] and r['status']=='completed'}
+            self.state['artifact_runs']=sorted(set(self.state['artifact_runs'])-terminal,key=str)
             # ponytail: immutable job IDs persist; compact against manifests if this state grows large.
             self.state['completed_jobs']=sorted(set(self.state['completed_jobs'])|
-                {j['id'] for j in snapshot['jobs'] if j['run_id'] in terminal
-                 and j['status']=='completed' and type(j['id']) is int})
+                {artifacts.qualified(repository_of(j),j['id']) for j in snapshot['jobs'] if run_key(j) in terminal
+                 and j['status']=='completed' and type(j['id']) is int},key=str)
             try:
                 snapshot['vm']=self.proxmox.status()
                 upid=self.state.get('power_upid')
@@ -629,21 +756,19 @@ class Runtime:
                         self.state['pins'][path]=remaining
                     else:
                         del self.state['pins'][path]
-                for candidate in snapshot['jobs']:
-                    run=next((r for r in snapshot['runs'] if r['id']==candidate['run_id']),None)
-                    if candidate.get('platform')=='windows' and candidate['status']=='queued' and run and run['trusted']:
-                        try:
-                            self.input_map(candidate)
-                        except artifacts.ArtifactError:
-                            pass  # Assigned job receives an explicit error map below.
+                for candidate in queued_windows(snapshot):
+                    try:
+                        self.input_map(candidate)
+                    except artifacts.ArtifactError:
+                        pass  # Assigned job receives an explicit error map below.
                 session=self.state['session']
                 if session and session.get('job_id'):
-                    actual=next((j for j in snapshot['jobs'] if j['id']==session['job_id']),None)
+                    actual=next((j for j in snapshot['jobs'] if j['id']==session['job_id'] and same_repository(j,session)),None)
                     if actual and actual['status']=='in_progress':
                         try:
                             mapping=self.input_map(actual)
                         except artifacts.ArtifactError:
-                            mapping=dict(identity=identity_of(actual),map_path=f'meta/maps/{actual["run_id"]}-{actual["run_attempt"]}-{actual["id"]}.json')
+                            mapping=dict(identity=identity_of(actual),map_path=artifacts.metadata_map(identity_of(actual)))
                             write_meta(self.config['artifact_root'],mapping['map_path'],dict(identity=mapping['identity'],error='full-rerun-required'))
                         write_meta(self.config['artifact_root'],'meta/sessions/'+session['runner_name']+'.json',
                                    dict(mapping,runner_name=session['runner_name']))
@@ -654,10 +779,12 @@ class Runtime:
                     elif action=='start-session':
                         identifier=uuid.uuid4().hex
                         name='v8-ci-win-'+identifier
-                        token=self.github.registration_token()
-                        self.state['session']=dict(id=identifier,runner_name=name,started_at=now,job_id=None)
+                        candidate=queued_windows(snapshot)[0]
+                        repository=repository_of(candidate)
+                        token=self.github.registration_token(repository) if isinstance(self.github,SharedGithub) else self.github.registration_token()
+                        self.state['session']=dict(id=identifier,repository=repository,runner_name=name,started_at=now,job_id=None)
                         self.store.save(self.state)
-                        self.guest.start_session(dict(session_id=identifier,repository='Kyrales/v8-ci',runner_name=name,
+                        self.guest.start_session(dict(session_id=identifier,repository=repository,runner_name=name,
                                                       labels=['v8-ci-windows'],registration_token=token))
                         token=None
                 self.store.save(self.state)
@@ -736,6 +863,7 @@ def main():
     cleanup=commands.add_parser('cleanup');cleanup.add_argument('--dry-run',action='store_true')
     for name in ('acquire','release','current-job','resolve-inputs'):
         sub=commands.add_parser(name)
+        sub.add_argument('--repository',default=None)
         sub.add_argument('--run-id',type=int,required=True)
         sub.add_argument('--attempt',type=int,required=True)
         if name=='current-job':
@@ -751,10 +879,12 @@ def main():
             info=os.stat(key)
             if info.st_mode&0o077 or info.st_uid not in (0,os.getuid()):
                 raise ControllerError('unsafe-controller-credentials')
-        runtime=Runtime(config,StateStore(config['state_file']),Github(config['github']),Proxmox(config['proxmox']),Guest(config['guest']))
+        runtime=Runtime(config,StateStore(config['state_file']),(SharedGithub(config['github']) if 'repositories' in config['github'] else Github(config['github'])),Proxmox(config['proxmox']),Guest(config['guest']))
         serve(runtime)
         return
     request={key:value for key,value in vars(args).items() if key not in ('socket','value','config')}
+    if request.get('repository') is None:
+        request.pop('repository',None)
     if args.operation=='maintenance':
         request['enabled']=args.value=='on'
     deadline=time.monotonic()+900

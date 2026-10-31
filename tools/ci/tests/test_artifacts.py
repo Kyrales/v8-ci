@@ -153,6 +153,14 @@ class VolumeTests(unittest.TestCase):
     def publish(self):
         return a.publish(self.root, IDENTITY, {'bin/v8-ci': self.source}, now=10)
 
+    def test_shared_cleanup_terminal_ids_do_not_cross_namespaces(self):
+        v8=self.publish()
+        identity=dict(IDENTITY,repository='Kyrales/Sample_1C')
+        sample=a.publish(self.root,identity,{'bin/sample':self.source},now=10)
+        self.assertEqual(a.cleanup(self.root,700000,set(),{201},dry_run=True)['removed'],[v8['path']])
+        self.assertEqual(a.cleanup(self.root,700000,set(),{'Kyrales/Sample_1C:201'},dry_run=True)['removed'],[sample['path']])
+        self.assertEqual(a.cleanup(self.root,700000,{sample['path']},{'Kyrales/Sample_1C:201'},dry_run=True)['removed'],[])
+
     def test_publish_verify_and_corruption_detection(self):
         manifest = self.publish()
         a.verify(self.root, manifest, SHA)

@@ -64,3 +64,14 @@ try {
     Assert-Throws { Test-V8CiPackageHash $temporary 'SHA256' $hash }
 } finally { Remove-Item -LiteralPath $temporary -Force }
 'Windows installer: altered packages rejected PASS'
+
+$sample = $valid.Clone(); $sample.repository='Kyrales/Sample_1C'
+$sampleRequest = Read-V8CiRequest ($sample | ConvertTo-Json -Compress)
+Assert-Equal $sampleRequest.repository 'Kyrales/Sample_1C'
+Assert-Equal (Get-V8CiRepositoryUrl $sampleRequest.repository) 'https://github.com/Kyrales/Sample_1C'
+Assert-Equal (Get-V8CiRepositoryUrl $valid.repository) 'https://github.com/Kyrales/v8-ci'
+foreach ($repository in @('https://github.com/Kyrales/v8-ci','Kyrales/other','kyrales/v8-ci','Kyrales/Sample_1C/../other')) {
+    Assert-Throws { Get-V8CiRepositoryUrl $repository }
+}
+Assert-Throws { Get-V8CiStartDecision $sampleRequest 's-existing' $true $true }
+'Shared repositories: exact allowlist, registration URL and one listener PASS'
