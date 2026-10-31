@@ -505,6 +505,11 @@ def main():
         if summary:
             with open(summary,'a',encoding='utf-8') as stream:
                 stream.write(f'\nArtifacts: `{manifest["path"]}` on linux (LAN/SFTP).\n')
+                stream.write(f'Repository: `{identity["repository"]}`, workflow: `{identity["workflow"]}`.\n')
+                stream.write(f'Run: `{identity["run_id"]}`, attempt: `{identity["run_attempt"]}`, job: `{identity["producer_job_id"]}`.\n')
+                stream.write(f'Source SHA: `{identity["sha"]}`; checkout SHA: `{checkout}`.\n\nVerified files:\n\n')
+                for name in sorted(manifest['files']):
+                    stream.write(f'- `{name}`\n')
         return
     if map_path is None:
         mapping=rpc(config['socket'],dict(operation='resolve-inputs',run_id=identity['run_id'],
