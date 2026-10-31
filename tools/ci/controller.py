@@ -237,6 +237,25 @@ def base64url(data):
     return base64.urlsafe_b64encode(data).decode().rstrip('=')
 
 
+def execution_jobs(jobs):
+    # Failed-only reruns clone inherited successes with new REST IDs/attempts
+    # but the original runner and execution timestamps. Artifacts belong to
+    # that original execution, not to its later API copies.
+    seen=set()
+    result=[]
+    for job in sorted(jobs,key=lambda j:(j['run_attempt'],j['id'])):
+        key=None
+        if (job.get('status')=='completed' and type(job.get('runner_id')) is int and job['runner_id']>0
+                and job.get('runner_name') and job.get('started_at') and job.get('completed_at')):
+            key=tuple(job.get(k) for k in ('name','runner_id','runner_name','started_at','completed_at','conclusion'))
+        if key is not None:
+            if key in seen:
+                continue
+            seen.add(key)
+        result.append(job)
+    return result
+
+
 class Github:
     def __init__(self, config):
         self.config = config
@@ -354,7 +373,7 @@ class Github:
                     continue
                 all_jobs=paginated(lambda p:self.api.request('GET',p),self.repo+f'/actions/runs/{run["id"]}/jobs?filter=all','jobs')
                 mapping=self.config['jobs'][workflow]
-                for raw_job in all_jobs:
+                for raw_job in execution_jobs(all_jobs):
                     rule=next((dict(value,yaml_job=key) for key,values in mapping.items() for value in values
                                if value['name']==raw_job['name']),None)
                     if rule is None:

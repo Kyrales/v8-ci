@@ -201,6 +201,17 @@ class JobIdentityTests(unittest.TestCase):
 
 
 class ApiTests(unittest.TestCase):
+    def test_inherited_success_keeps_original_rest_id_but_real_rerun_remains(self):
+        original=dict(id=11,run_attempt=1,name='image-runtime',status='completed',conclusion='success',
+                      runner_id=21,runner_name='linux145',started_at='2026-10-31T08:55:09Z',completed_at='2026-10-31T08:57:39Z')
+        copied=dict(original,id=22,run_attempt=2)
+        rerun=dict(original,id=33,run_attempt=3,started_at='2026-10-31T09:00:00Z',
+                   completed_at='2026-10-31T09:02:00Z',conclusion='failure')
+        self.assertEqual([j['id'] for j in c.execution_jobs([copied,rerun,original])],[11,33])
+        # Missing execution evidence must never silently erase a newer producer.
+        uncertain=dict(copied,completed_at=None)
+        self.assertEqual([j['id'] for j in c.execution_jobs([uncertain,original])],[11,22])
+
     def test_manual_dispatch_requires_explicit_branch_and_matching_branch_head(self):
         github=c.Github(dict(client_id='app',private_key='unused',installation_id=1,jobs={}))
         own=dict(id=1,full_name='Kyrales/v8-ci')
