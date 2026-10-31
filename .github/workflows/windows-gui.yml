@@ -39,7 +39,12 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Acquire Windows VM and wait for supervisor
-        run: python3 /opt/v8-ci-infra/controller.py acquire --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"
+        run: |
+          for attempt in {1..60}; do
+            if python3 /opt/v8-ci-infra/controller.py acquire --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"; then exit 0; fi
+            sleep 3
+          done
+          exit 1
   verify:
     needs: prepare-windows
     runs-on: [self-hosted, windows, x64, v8-ci-windows]
@@ -79,4 +84,9 @@ jobs:
     runs-on: [self-hosted, linux, x64, v8-ci-linux]
     steps:
       - name: Notify controller of workflow completion
-        run: python3 /opt/v8-ci-infra/controller.py release --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"
+        run: |
+          for attempt in {1..60}; do
+            if python3 /opt/v8-ci-infra/controller.py release --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"; then exit 0; fi
+            sleep 3
+          done
+          exit 1
