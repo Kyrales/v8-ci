@@ -1,0 +1,48 @@
+{
+  "mode": "observe",
+  "artifact_root": "/srv/v8-ci-artifacts",
+  "state_file": "/var/lib/v8-ci-controller/state.sqlite",
+  "socket": "/run/v8-ci-controller/control.sock",
+  "linux_runner_name": "v8-ci-linux",
+  "worker_uid": null,
+  "controller_uid": null,
+  "github": {
+    "app_id": 123456,
+    "client_id": "example-client-id",
+    "installation_id": 12345678,
+    "private_key": "/etc/v8-ci-controller/github-app.pem",
+    "jobs": {
+      "windows-gui": {
+        "image-runtime": [{"name":"image-runtime","platform":"linux","target":"musl","inputs":[]}],
+        "verify": [{"name":"verify","platform":"windows","target":"gui-win-x64","inputs":["musl"]}]
+      },
+      "portable": {
+        "linux": [
+          {"name":"linux-x86_64-unknown-linux-gnu","platform":"linux","target":"gnu","inputs":[]},
+          {"name":"linux-x86_64-unknown-linux-musl","platform":"linux","target":"musl","inputs":[]}
+        ],
+        "windows": [{"name":"windows","platform":"windows","target":"windows-msvc","inputs":["musl"]}],
+        "release": [{"name":"release","platform":"linux","target":"release","inputs":["gnu","musl","windows-msvc"]}]
+      }
+    }
+  },
+  "proxmox": {
+    "url": "https://192.0.2.97:8006",
+    "node": "pve-node",
+    "vmid": 207,
+    "token_file": "/etc/v8-ci-controller/proxmox-token",
+    "ca_file": "/etc/v8-ci-controller/proxmox-ca.pem"
+  },
+  "guest": {
+    "host": "192.0.2.101",
+    "identity_file": "/etc/v8-ci-controller/windows-control",
+    "known_hosts": "/etc/v8-ci-controller/known_hosts"
+  },
+  "linux_tools": {
+    "runner_url": "https://github.com/actions/runner/releases/download/v2.338.2/actions-runner-linux-x64-2.338.2.tar.gz",
+    "runner_sha256": "baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40",
+    "rustup_url": "https://static.rust-lang.org/rustup/dist/x86_64-unknown-linux-gnu/rustup-init",
+    "rustup_sha256": "5be191e8c70a5007074254cb74d78dbfdd25cd5a61c27de7b8e5410122ec24f4",
+    "toolchain": "1.98.0"
+  }
+}

@@ -1,0 +1,80 @@
+param([switch] $Library)
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+
+function Clear-V8CiSessionRunner([string] $Root, [string] $SessionId, [scriptblock] $QueryAlive = {
+    $processes = [Diagnostics.Process]::GetProcesses()
+    try { return @($processes | Where-Object ProcessName -in @('Runner.Listener','Runner.Worker')).Count -gt 0 }
+    finally { foreach ($process in $processes) { $process.Dispose() } }
+}) {
+    # Called only by the build account after run.cmd returns. Never follow links,
+    # use recursive deletion, or infer process exit from build-owned status files.
+    try {
+        if ($SessionId -cnotmatch '^[a-zA-Z0-9-]{1,80}$') { throw 'invalid-session' }
+        $alive = & $QueryAlive
+        if ($alive -isnot [bool] -or $alive) { throw 'runner-active-or-unknown' }
+        $path = [IO.Path]::GetFullPath($Root)
+        foreach ($part in @('', 'sessions', $SessionId, 'runner')) {
+            if ($part) { $path = Join-Path $path $part }
+            if ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'linked-path' }
+        }
+        $entries = [Collections.Generic.List[IO.FileSystemInfo]]::new()
+        $pending = [Collections.Generic.Stack[string]]::new()
+        $pending.Push($path)
+        while ($pending.Count) {
+            $directory = $pending.Pop()
+            foreach ($entry in Get-ChildItem -LiteralPath $directory -Force) {
+                if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'linked-entry' }
+                $entries.Add($entry)
+                if ($entry -is [IO.DirectoryInfo]) { $pending.Push($entry.FullName) }
+            }
+        }
+        for ($i = $entries.Count - 1; $i -ge 0; $i--) {
+            $entry = $entries[$i]
+            $entry.Refresh()
+            if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'linked-entry' }
+            if ($entry -is [IO.DirectoryInfo]) { [IO.Directory]::Delete($entry.FullName, $false) }
+            else { [IO.File]::Delete($entry.FullName) }
+        }
+        [IO.Directory]::Delete($path, $false)
+        return 'removed'
+    } catch {
+        Write-Warning ('Runner cleanup preserved leftovers: ' + $_.Exception.Message)
+        return 'preserved'
+    }
+}
+
+if ($Library) { return }
+$root = 'C:\ProgramData\V8CiRunner'
+. (Join-Path $root 'guest-control.ps1') -Library
+$request = Read-V8CiRequest (Get-Content -Raw (Join-Path $root 'requests/current.json'))
+$session = Join-Path $root "sessions/$($request.session_id)"
+# No reuse or autonomous restart of a previous listener's workdir.
+New-Item -ItemType Directory -Path $session -ErrorAction Stop | Out-Null
+$runner = Join-Path $session 'runner'
+Copy-Item -LiteralPath (Join-Path $root 'runner-template') -Destination $runner -Recurse
+Set-Location $runner
+try {
+    $env:ACTIONS_RUNNER_INPUT_TOKEN = $request.registration_token
+    $request.registration_token = $null
+    $env:RUNNER_ALLOW_RUNASROOT = $null
+    $configurationOutput = & .\config.cmd --unattended --ephemeral --disableupdate `
+        --url 'https://github.com/Kyrales/v8-ci' --name $request.runner_name `
+        --labels 'v8-ci-windows' --work '_work' 2>&1
+    $configurationExit = $LASTEXITCODE
+    $configurationOutput = $null
+    $env:ACTIONS_RUNNER_INPUT_TOKEN = $null
+    New-Item -ItemType File -Path (Join-Path $root "runtime/$($request.session_id).consumed") | Out-Null
+    if ($configurationExit -ne 0) { exit $configurationExit }
+    & .\run.cmd *> (Join-Path $session 'listener.log')
+    exit $LASTEXITCODE
+} finally {
+    $env:ACTIONS_RUNNER_INPUT_TOKEN = $null
+    try {
+        Set-Location $root
+        Clear-V8CiSessionRunner $root $request.session_id *>> (Join-Path $session 'listener.log')
+    } catch {
+        # Logging/cleanup must never replace the listener's actual exit result.
+        Write-Warning 'Runner cleanup/logging failed; inspect the session directory'
+    }
+}

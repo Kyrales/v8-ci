@@ -1,0 +1,734 @@
+"""Single-VM controller. Unknown observations prohibit shutdown and new sessions."""
+from contextlib import closing
+import argparse
+import base64
+import json
+import os
+from pathlib import Path
+import sqlite3
+import socket
+import socketserver
+import ssl
+import struct
+import subprocess
+import threading
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+import artifacts
+from artifacts import IDENTITY_FIELDS
+
+
+class ControllerError(RuntimeError):
+    pass
+
+
+def new_state():
+    return dict(phase='UNKNOWN', leases={}, pins={}, session=None, maintenance=False,
+                idle_since=None, boot_since=None, last_tick=None, power_task=None, diagnostic=None,
+                artifact_runs=[], completed_jobs=[])
+
+
+class StateStore:
+    def __init__(self, path):
+        self.path = path
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute('CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL)')
+
+    def save(self, state):
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute('INSERT INTO state VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET value=excluded.value',
+                       (json.dumps(state),))
+
+    def load(self, now=None):
+        with closing(sqlite3.connect(self.path)) as db, db:
+            row = db.execute('SELECT value FROM state WHERE id=1').fetchone()
+        state = json.loads(row[0]) if row else new_state()
+        state.setdefault('artifact_runs', [])
+        state.setdefault('completed_jobs', [])
+        state.update(idle_since=None, boot_since=None, last_tick=None)
+        if state['session']:
+            state['session']['started_at'] = time.monotonic() if now is None else now
+        return state
+
+
+def current_job(jobs, runner_name, run_id, attempt, yaml_job, target):
+    matches = [j for j in jobs if j.get('platform') == 'linux' and j.get('runner_name') == runner_name
+               and j.get('run_id') == run_id and j.get('run_attempt') == attempt
+               and j.get('yaml_job') == yaml_job and j.get('target') == target and j.get('status') == 'in_progress']
+    if len(matches) != 1 or type(matches[0].get('id')) is not int:
+        raise ControllerError('current-job-not-unique')
+    job = matches[0]
+    return dict(repository='Kyrales/v8-ci', workflow=job['workflow'], run_id=run_id,
+                run_attempt=attempt, producer_job_id=job['id'], target=target, sha=job['sha'])
+
+
+def reconcile(snapshot, state, now):
+    state['diagnostic'] = None
+    if state.get('last_tick') is not None and now < state['last_tick']:
+        state['idle_since'] = None
+        state['boot_since'] = None
+    state['last_tick'] = now
+    if not snapshot.get('complete'):
+        state.update(phase='UNKNOWN', idle_since=None, diagnostic='github-snapshot-incomplete')
+        return []
+    runs = {r['id']: r for r in snapshot['runs']}
+    for key, lease in list(state['leases'].items()):
+        run = runs.get(lease['run_id'])
+        if not run:
+            state.update(phase='UNKNOWN', idle_since=None, diagnostic='leased-run-missing')
+            return []
+        if run['status'] == 'completed' or run['run_attempt'] > lease['attempt']:
+            del state['leases'][key]
+        elif not run['trusted']:
+            state.update(phase='UNKNOWN', idle_since=None, diagnostic='leased-run-untrusted')
+            return []
+    queued = []
+    for job in snapshot['jobs']:
+        run = runs.get(job['run_id'])
+        labels = {label.lower() for label in job.get('labels', [])}
+        if (run and run['trusted'] and run['status'] != 'completed' and job.get('platform') == 'windows'
+                and job['run_attempt'] == run['run_attempt'] and job['status'] == 'queued'
+                and {'self-hosted','windows','x64','v8-ci-windows'} <= labels):
+            state['leases'][f'{run["id"]}:{run["run_attempt"]}'] = dict(run_id=run['id'], attempt=run['run_attempt'])
+            queued.append(job)
+    demand = bool(state['leases'] or queued)
+    vm = snapshot.get('vm')
+    if state['power_task'] == 'shutdown':
+        if not snapshot.get('power_task_done') or vm != 'stopped':
+            state.update(phase='SHUTTING_DOWN', idle_since=None)
+            return []
+        state['power_task'] = None
+    elif state['power_task'] == 'start':
+        if not snapshot.get('power_task_done'):
+            state.update(phase='BOOTING', idle_since=None)
+            return []
+        state['power_task'] = None
+    if vm == 'stopped':
+        state.update(phase='OFF', idle_since=None)
+        if demand:
+            state.update(phase='BOOTING', power_task='start', boot_since=now)
+            return ['start']
+        return []
+    if vm != 'running':
+        state.update(phase='UNKNOWN', idle_since=None, diagnostic='vm-state-unknown')
+        return []
+    guest = snapshot.get('guest')
+    if not guest or not guest.get('ready'):
+        state.update(phase='BOOTING' if demand else 'UNKNOWN', idle_since=None)
+        if state['boot_since'] is None:
+            state['boot_since'] = now
+        if demand and now - state['boot_since'] >= 900:
+            state['diagnostic'] = 'guest-startup-timeout'
+        return []
+    state['boot_since'] = None
+    session = state['session']
+    if session:
+        assigned = [j for j in snapshot['jobs'] if j.get('runner_name') == session['runner_name']]
+        if len(assigned) > 1:
+            state.update(phase='UNKNOWN', idle_since=None, diagnostic='session-job-ambiguous')
+            return []
+        if assigned:
+            if session.get('job_id') not in (None, assigned[0]['id']):
+                state.update(phase='UNKNOWN', idle_since=None, diagnostic='session-job-changed')
+                return []
+            session['job_id'] = assigned[0]['id']
+            session['run_id'] = assigned[0]['run_id']
+        actual = next((j for j in snapshot['jobs'] if j['id'] == session.get('job_id')), None)
+        if actual and actual['status'] == 'completed' and guest.get('listener_alive') is False:
+            state['session'] = None
+        else:
+            state.update(phase='SESSION', idle_since=None)
+            online = any(r.get('name') == session['runner_name'] and r.get('status') == 'online' for r in snapshot['runners'])
+            if not actual and guest.get('listener_alive') is False:
+                state['diagnostic'] = 'unassigned-session-requires-recovery'
+            elif not online and not actual and now - session['started_at'] >= 300:
+                state['diagnostic'] = 'runner-online-timeout'
+            return []
+    if guest.get('listener_alive') is not False:
+        state.update(phase='UNKNOWN', idle_since=None, diagnostic='listener-alive-or-unknown')
+        return []
+    if queued:
+        state.update(phase='READY', idle_since=None)
+        return ['start-session']
+    busy = any(r.get('busy') for r in snapshot['runners'] if 'v8-ci-windows' in {l['name'].lower() for l in r.get('labels', [])})
+    if demand or busy:
+        state.update(phase='READY', idle_since=None)
+        return []
+    if state['maintenance']:
+        state.update(phase='MAINTENANCE', idle_since=None)
+        return []
+    state['phase'] = 'IDLE'
+    if state['idle_since'] is None:
+        state['idle_since'] = now
+    if now - state['idle_since'] >= 900:
+        state.update(phase='SHUTTING_DOWN', power_task='shutdown', idle_since=None)
+        return ['shutdown']
+    return []
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise ControllerError('api-redirect-denied')
+
+
+class JsonApi:
+    def __init__(self, base, authorization, *, cafile=None, github=True):
+        parsed = urllib.parse.urlsplit(base)
+        if parsed.scheme != 'https' or parsed.username or parsed.password or parsed.query or parsed.fragment:
+            raise ControllerError('https-api-required')
+        self.base = base.rstrip('/')
+        self.authorization = authorization
+        self.github = github
+        self.context = ssl.create_default_context(cafile=cafile)
+        self.opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=self.context), NoRedirect())
+
+    def request(self, method, path, body=None):
+        if not path.startswith('/') or path.startswith('//'):
+            raise ControllerError('invalid-api-path')
+        headers = {'Authorization': self.authorization(), 'User-Agent': 'v8-ci-linux-controller'}
+        if self.github:
+            headers.update(Accept='application/vnd.github+json', **{'X-GitHub-Api-Version':'2022-11-28'})
+        data = json.dumps(body).encode() if body is not None else None
+        if data is not None:
+            headers['Content-Type'] = 'application/json'
+        request = urllib.request.Request(self.base+path, data=data, headers=headers, method=method)
+        try:
+            with self.opener.open(request, timeout=20) as response:
+                data = response.read(16 * 1024**2 + 1)
+                if len(data) > 16 * 1024**2:
+                    raise ControllerError('api-response-too-large')
+                return json.loads(data) if data else None
+        except (OSError, ValueError, urllib.error.URLError) as error:
+            code = getattr(error, 'code', 'transport')
+            if isinstance(error, urllib.error.HTTPError):
+                error.close()
+            raise ControllerError(f'api-request-failed:{code}') from None
+
+
+def paginated(read, path, key):
+    items, seen, expected = [], set(), None
+    separator = '&' if '?' in path else '?'
+    for page in range(1, 101):
+        response = read(f'{path}{separator}per_page=100&page={page}')
+        if not isinstance(response, dict) or not isinstance(response.get(key), list):
+            raise ControllerError('invalid-api-page')
+        total = response.get('total_count')
+        if type(total) is not int or total < 0 or (expected is not None and total != expected):
+            raise ControllerError('unstable-api-pagination')
+        expected = total
+        for item in response[key]:
+            if type(item.get('id')) is not int or item['id'] in seen:
+                raise ControllerError('duplicate-api-item')
+            seen.add(item['id'])
+            items.append(item)
+        if len(response[key]) < 100:
+            if len(items) != expected:
+                raise ControllerError('incomplete-api-pagination')
+            return items
+    raise ControllerError('api-pagination-limit')
+
+
+def base64url(data):
+    return base64.urlsafe_b64encode(data).decode().rstrip('=')
+
+
+class Github:
+    def __init__(self, config):
+        self.config = config
+        self.repo = '/repos/Kyrales/v8-ci'
+        self.cached_token = None
+        self.token_until = 0
+        self.app_api = JsonApi('https://api.github.com', lambda: 'Bearer '+self.jwt())
+        self.api = JsonApi('https://api.github.com', lambda: 'Bearer '+self.token())
+
+    def jwt(self):
+        now = int(time.time())
+        header = base64url(b'{"alg":"RS256","typ":"JWT"}')
+        payload = base64url(json.dumps(dict(iat=now-60, exp=now+540, iss=self.config['client_id'])).encode())
+        message = f'{header}.{payload}'.encode()
+        try:
+            result = subprocess.run(['openssl','dgst','-sha256','-sign',self.config['private_key']],
+                                    input=message,capture_output=True,timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            raise ControllerError('app-jwt-signing-failed') from None
+        if result.returncode:
+            raise ControllerError('app-jwt-signing-failed')
+        return message.decode()+'.'+base64url(result.stdout)
+
+    def token(self):
+        if self.cached_token and time.monotonic() < self.token_until:
+            return self.cached_token
+        token = self.app_api.request('POST',f'/app/installations/{int(self.config["installation_id"])}/access_tokens',
+                                    dict(repositories=['v8-ci'],permissions=dict(actions='read',administration='write',metadata='read',contents='read')))
+        permissions = token.get('permissions',{})
+        if permissions != dict(actions='read',administration='write',metadata='read',contents='read'):
+            raise ControllerError('installation-permissions-mismatch')
+        self.cached_token = token['token']
+        self.token_until = time.monotonic()+3000
+        return self.cached_token
+
+    def registration_token(self):
+        return self.api.request('POST', self.repo+'/actions/runners/registration-token')['token']
+
+    def trusted(self, run):
+        if run.get('repository',{}).get('full_name') != 'Kyrales/v8-ci':
+            return False
+        if run.get('head_repository',{}).get('full_name') != 'Kyrales/v8-ci':
+            return False
+        event, branch = run.get('event'), run.get('head_branch','')
+        if event == 'pull_request':
+            prs = run.get('pull_requests', [])
+            if not prs:
+                return False
+            repo_id=run['repository'].get('id')
+            return (type(repo_id) is int and run['head_repository'].get('id')==repo_id
+                    and all(pr.get('head',{}).get('repo',{}).get('id')==repo_id for pr in prs))
+        if event not in ('push','workflow_dispatch'):
+            return False
+        if branch == 'main' or branch.startswith('feature/'):
+            return True
+        if not branch.startswith('v'):
+            return False
+        tag = self.api.request('GET',self.repo+'/git/ref/tags/'+urllib.parse.quote(branch,safe=''))['object']
+        for _ in range(5):
+            if tag['type']=='commit':
+                break
+            if tag['type']!='tag':
+                return False
+            tag=self.api.request('GET',self.repo+'/git/tags/'+tag['sha'])['object']
+        if tag['type']!='commit' or tag['sha']!=run['head_sha']:
+            return False
+        branches = self.branch_names()
+        for name in branches:
+            if name=='main' or name.startswith('feature/'):
+                comparison=self.api.request('GET',self.repo+'/compare/'+run['head_sha']+'...'+urllib.parse.quote(name,safe=''))
+                if comparison['status'] in ('identical','ahead'):
+                    return True
+        return False
+
+    def branch_names(self):
+        result=[]
+        for page in range(1,101):
+            batch=self.api.request('GET',self.repo+f'/branches?per_page=100&page={page}')
+            if not isinstance(batch,list):
+                raise ControllerError('invalid-branch-page')
+            result.extend(b['name'] for b in batch)
+            if len(batch)<100:
+                return result
+        raise ControllerError('branch-pagination-limit')
+
+    def snapshot(self, tracked_run_ids=()):
+        try:
+            raw_runs={}
+            for status in ('queued','in_progress','waiting','requested','pending'):
+                runs=paginated(lambda p:self.api.request('GET',p),self.repo+'/actions/runs?status='+status,'workflow_runs')
+                raw_runs.update((r['id'],r) for r in runs)
+            for run_id in tracked_run_ids:
+                if run_id not in raw_runs:
+                    raw_runs[run_id]=self.api.request('GET',self.repo+f'/actions/runs/{int(run_id)}')
+            jobs, runs=[],[]
+            for raw in raw_runs.values():
+                workflow=raw['path'].split('@',1)[0].rsplit('/',1)[-1].removesuffix('.yml')
+                if workflow not in self.config['jobs']:
+                    continue
+                run=dict(id=raw['id'], run_attempt=raw['run_attempt'], status=raw['status'],
+                         sha=raw['head_sha'], workflow=workflow, trusted=self.trusted(raw))
+                runs.append(run)
+                if not run['trusted']:
+                    continue
+                all_jobs=paginated(lambda p:self.api.request('GET',p),self.repo+f'/actions/runs/{run["id"]}/jobs?filter=all','jobs')
+                mapping=self.config['jobs'][workflow]
+                for raw_job in all_jobs:
+                    rule=next((dict(value,yaml_job=key) for key,values in mapping.items() for value in values
+                               if value['name']==raw_job['name']),None)
+                    if rule is None:
+                        continue
+                    if type(raw_job.get('run_attempt')) is not int:
+                        raise ControllerError('missing-job-attempt')
+                    jobs.append(dict(id=raw_job['id'],run_id=run['id'],run_attempt=raw_job['run_attempt'],
+                                     sha=run['sha'],workflow=workflow,repository='Kyrales/v8-ci',
+                                     status=raw_job['status'],conclusion=raw_job['conclusion'],
+                                     runner_name=raw_job.get('runner_name'),runner_id=raw_job.get('runner_id'),
+                                     labels=raw_job['labels'],**rule))
+            runners=paginated(lambda p:self.api.request('GET',p),self.repo+'/actions/runners','runners')
+            return dict(complete=True,runs=runs,jobs=jobs,runners=runners)
+        except (ControllerError,KeyError,TypeError,ValueError):
+            return dict(complete=False,runs=[],jobs=[],runners=[])
+
+
+class Proxmox:
+    def __init__(self, config):
+        self.config=config
+        self.vmid=int(config['vmid'])
+        if self.vmid!=207 or config['node']!='pve-node':
+            raise ControllerError('vm-scope-denied')
+        self.api=JsonApi(config['url'].rstrip('/')+'/api2/json',
+                         lambda:'PVEAPIToken='+Path(config['token_file']).read_text().strip(),
+                         cafile=config['ca_file'],github=False)
+        self.path='/nodes/pve-node/qemu/207'
+
+    def status(self):
+        return self.api.request('GET',self.path+'/status/current')['data']['status']
+
+    def start(self, vmid=207):
+        if vmid!=207:
+            raise ControllerError('vm-scope-denied')
+        return self.api.request('POST',self.path+'/status/start',{})['data']
+
+    def shutdown(self, vmid=207):
+        if vmid!=207:
+            raise ControllerError('vm-scope-denied')
+        return self.api.request('POST',self.path+'/status/shutdown',dict(timeout=120,forceStop=0))['data']
+
+    def task_done(self, upid):
+        result=self.api.request('GET','/nodes/pve-node/tasks/'+urllib.parse.quote(upid,safe='')+'/status')['data']
+        if result['status']=='running':
+            return False
+        if result['status']!='stopped' or result.get('exitstatus')!='OK':
+            raise ControllerError('proxmox-task-failed')
+        return True
+
+
+class Guest:
+    def __init__(self, config):
+        self.config=config
+
+    def request(self, value):
+        c=self.config
+        command=['ssh','-F','/dev/null','-T','-i',c['identity_file'],
+                 '-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','IdentitiesOnly=yes',
+                 '-o','IdentityAgent=none','-o','PreferredAuthentications=publickey',
+                 '-o','GlobalKnownHostsFile=/dev/null','-o','UserKnownHostsFile='+c['known_hosts'],
+                 '-o','UpdateHostKeys=no','-o','ConnectTimeout=10','ci-control@'+c['host']]
+        try:
+            result=subprocess.run(command,input=json.dumps(value),text=True,capture_output=True,timeout=30)
+            status=json.loads(result.stdout)
+        except (OSError,ValueError,subprocess.TimeoutExpired):
+            raise ControllerError('guest-unavailable') from None
+        if result.returncode or status.get('error') or type(status.get('ready')) is not bool:
+            raise ControllerError('guest-control-failed')
+        if status.get('listener_alive') is not None and type(status['listener_alive']) is not bool:
+            raise ControllerError('guest-state-invalid')
+        return status
+
+    def status(self):
+        return self.request(dict(operation='status'))
+
+    def start_session(self, request):
+        return self.request(dict(request,operation='start-session'))
+
+
+def write_meta(root,path,value):
+    parts=artifacts.safe_parts(path)
+    if parts[0]!='meta':
+        raise ControllerError('metadata-path-denied')
+    with artifacts.directory(root,parts[:-1],create=True,mode=0o750) as fd:
+        temporary=parts[-1]+'.tmp-'+uuid.uuid4().hex
+        artifacts.write_json(fd,temporary,value,mode=0o640)
+        os.rename(temporary,parts[-1],src_dir_fd=fd,dst_dir_fd=fd)
+        os.fsync(fd)
+
+
+def identity_of(job):
+    return dict(repository='Kyrales/v8-ci',workflow=job['workflow'],run_id=job['run_id'],
+                run_attempt=job['run_attempt'],producer_job_id=job['id'],target=job['target'],sha=job['sha'])
+
+
+class Runtime:
+    def __init__(self,config,store,github,proxmox,guest):
+        self.config,self.store,self.github,self.proxmox,self.guest=config,store,github,proxmox,guest
+        self.state=store.load()
+        self.snapshot=dict(complete=False,runs=[],jobs=[],runners=[])
+        self.lock=threading.RLock()
+        self.next_api=0
+        self.failures=0
+
+    def input_map(self,consumer):
+        identity=identity_of(consumer)
+        root=self.config['artifact_root']
+        path=f'meta/maps/{consumer["run_id"]}-{consumer["run_attempt"]}-{consumer["id"]}.json'
+        normalized=[dict(identity_of(j),status=j['status'],conclusion=j.get('conclusion')) for j in self.snapshot['jobs']]
+        inputs={}
+        owner=f'{consumer["run_id"]}:{consumer["run_attempt"]}'
+        self.state['leases'][owner]=dict(run_id=consumer['run_id'],attempt=consumer['run_attempt'])
+        for target in consumer.get('inputs',[]):
+            ref=artifacts.resolve_input(consumer['run_id'],consumer['sha'],target,consumer['run_attempt'],normalized)
+            artifacts.verify(root,ref,consumer['sha'])
+            inputs[target]=ref
+            owners=self.state['pins'].setdefault(ref['path'],[])
+            if owner not in owners:
+                owners.append(owner)
+        # Persist pins before making a readable map visible to any consumer.
+        self.store.save(self.state)
+        write_meta(root,path,dict(identity=identity,inputs=inputs))
+        return dict(map_path=path,pins=[r['path'] for r in inputs.values()],identity=identity)
+
+    def handle(self,request,uid):
+        operation=request.get('operation')
+        worker=self.config['worker_uid']
+        admin=uid in (0,self.config['controller_uid'])
+        if uid!=worker and not admin:
+            raise ControllerError('rpc-peer-denied')
+        fields={
+            'status':{'operation'},'maintenance':{'operation','enabled'},
+            'acquire':{'operation','run_id','attempt'},'release':{'operation','run_id','attempt'},
+            'current-job':{'operation','run_id','attempt','runner_name','yaml_job','target'},
+            'resolve-inputs':{'operation','run_id','attempt','consumer_job_id'},'cleanup':{'operation','dry_run'}
+        }
+        if operation not in fields or set(request)!=fields[operation]:
+            raise ControllerError('rpc-operation-denied')
+        with self.lock:
+            if operation=='status':
+                return dict(phase=self.state['phase'],diagnostic=self.state['diagnostic'],
+                            maintenance=self.state['maintenance'],leases=list(self.state['leases']),
+                            session=self.state['session'],complete=self.snapshot['complete'],mode=self.config['mode'])
+            if operation=='maintenance':
+                if not admin or type(request['enabled']) is not bool:
+                    raise ControllerError('rpc-admin-required')
+                self.state['maintenance']=request['enabled']
+                self.state['idle_since']=None
+                self.store.save(self.state)
+                return dict(maintenance=request['enabled'])
+            if not self.snapshot['complete']:
+                raise ControllerError('github-snapshot-unavailable')
+            if operation=='cleanup':
+                if not admin or type(request['dry_run']) is not bool:
+                    raise ControllerError('rpc-admin-required')
+                completed=set(self.state['completed_jobs'])
+                return artifacts.cleanup(self.config['artifact_root'],time.time(),set(self.state['pins']),completed,dry_run=request['dry_run'])
+            for name in ('run_id','attempt'):
+                if type(request[name]) is not int or request[name]<=0:
+                    raise ControllerError('rpc-numeric-id-required')
+            run=next((r for r in self.snapshot['runs'] if r['id']==request['run_id'] and r['run_attempt']==request['attempt']),None)
+            if not run or not run['trusted']:
+                raise ControllerError('rpc-run-denied')
+            if operation=='current-job':
+                if request['runner_name']!=self.config['linux_runner_name']:
+                    raise ControllerError('rpc-runner-denied')
+                identity=current_job(self.snapshot['jobs'],self.config['linux_runner_name'],request['run_id'],request['attempt'],request['yaml_job'],request['target'])
+                # Tracking artifacts does not itself request Windows power.
+                self.state['artifact_runs']=sorted(set(self.state['artifact_runs'])|{run['id']})
+                self.store.save(self.state)
+                return identity
+            if operation=='resolve-inputs':
+                matches=[j for j in self.snapshot['jobs'] if j['id']==request['consumer_job_id']
+                         and j['run_id']==run['id'] and j['run_attempt']==run['run_attempt']
+                         and j['status']=='in_progress' and j.get('runner_name')==self.config['linux_runner_name']]
+                if len(matches)!=1:
+                    raise ControllerError('rpc-consumer-denied')
+                return self.input_map(matches[0])
+            key=f'{run["id"]}:{run["run_attempt"]}'
+            if operation=='acquire':
+                if run['status']=='completed':
+                    raise ControllerError('run-already-terminal')
+                self.state['leases'][key]=dict(run_id=run['id'],attempt=run['run_attempt'])
+                self.state['idle_since']=None
+                self.store.save(self.state)
+                return dict(acquired=True,ready=(self.snapshot.get('guest') or {}).get('ready',False))
+            # Release is a hint: only a full API observation proves workflow completion.
+            return dict(released=key not in self.state['leases'])
+
+    def tick(self):
+        with self.lock:
+            now=time.monotonic()
+            if now<self.next_api:
+                return
+            tracked={v['run_id'] for v in self.state['leases'].values()}
+            tracked.update(self.state['artifact_runs'])
+            if self.state['session'] and self.state['session'].get('run_id'):
+                tracked.add(self.state['session']['run_id'])
+            snapshot=self.github.snapshot(tracked)
+            self.snapshot=snapshot
+            if not snapshot['complete']:
+                self.failures+=1
+                self.next_api=now+min(300,60*2**min(self.failures-1,3))
+                reconcile(snapshot,self.state,now)
+                self.store.save(self.state)
+                return
+            self.failures=0
+            terminal={r['id'] for r in snapshot['runs'] if r['trusted'] and r['status']=='completed'}
+            self.state['artifact_runs']=sorted(set(self.state['artifact_runs'])-terminal)
+            # ponytail: immutable job IDs persist; compact against manifests if this state grows large.
+            self.state['completed_jobs']=sorted(set(self.state['completed_jobs'])|
+                {j['id'] for j in snapshot['jobs'] if j['run_id'] in terminal
+                 and j['status']=='completed' and type(j['id']) is int})
+            try:
+                snapshot['vm']=self.proxmox.status()
+                upid=self.state.get('power_upid')
+                snapshot['power_task_done']=self.proxmox.task_done(upid) if upid else self.state['power_task'] is None
+                if snapshot['vm']=='running':
+                    try:
+                        snapshot['guest']=self.guest.status()
+                    except ControllerError:
+                        snapshot['guest']=None
+                else:
+                    snapshot['guest']=None
+                before=json.loads(json.dumps(self.state))
+                actions=reconcile(snapshot,self.state,now)
+                if self.state['power_task'] is None:
+                    self.state.pop('power_upid',None)
+                if self.config['mode']=='observe':
+                    self.state=before
+                    self.state['observed_actions']=actions
+                    self.state['diagnostic']='observe-only'
+                    self.store.save(self.state)
+                    return
+                if self.config['mode']!='power':
+                    raise ControllerError('invalid-controller-mode')
+                # Workflow-owned pins survive uncertain state and are released only on terminal runs.
+                for path,owners in list(self.state['pins'].items()):
+                    remaining=[owner for owner in owners if owner in self.state['leases']]
+                    if remaining:
+                        self.state['pins'][path]=remaining
+                    else:
+                        del self.state['pins'][path]
+                for candidate in snapshot['jobs']:
+                    run=next((r for r in snapshot['runs'] if r['id']==candidate['run_id']),None)
+                    if candidate.get('platform')=='windows' and candidate['status']=='queued' and run and run['trusted']:
+                        try:
+                            self.input_map(candidate)
+                        except artifacts.ArtifactError:
+                            pass  # Assigned job receives an explicit error map below.
+                session=self.state['session']
+                if session and session.get('job_id'):
+                    actual=next((j for j in snapshot['jobs'] if j['id']==session['job_id']),None)
+                    if actual and actual['status']=='in_progress':
+                        try:
+                            mapping=self.input_map(actual)
+                        except artifacts.ArtifactError:
+                            mapping=dict(identity=identity_of(actual),map_path=f'meta/maps/{actual["run_id"]}-{actual["run_attempt"]}-{actual["id"]}.json')
+                            write_meta(self.config['artifact_root'],mapping['map_path'],dict(identity=mapping['identity'],error='full-rerun-required'))
+                        write_meta(self.config['artifact_root'],'meta/sessions/'+session['runner_name']+'.json',
+                                   dict(mapping,runner_name=session['runner_name']))
+                for action in actions:
+                    if action in ('start','shutdown'):
+                        self.store.save(self.state)
+                        self.state['power_upid']=getattr(self.proxmox,action)(207)
+                    elif action=='start-session':
+                        identifier=uuid.uuid4().hex
+                        name='v8-ci-win-'+identifier
+                        token=self.github.registration_token()
+                        self.state['session']=dict(id=identifier,runner_name=name,started_at=now,job_id=None)
+                        self.store.save(self.state)
+                        self.guest.start_session(dict(session_id=identifier,repository='Kyrales/v8-ci',runner_name=name,
+                                                      labels=['v8-ci-windows'],registration_token=token))
+                        token=None
+                self.store.save(self.state)
+            except (ControllerError,artifacts.ArtifactError,OSError,ValueError,KeyError):
+                self.state.update(phase='UNKNOWN',idle_since=None,diagnostic='controller-operation-failed')
+                self.store.save(self.state)
+
+
+def rpc(socket_path,request):
+    with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as connection:
+        connection.settimeout(45)
+        try:
+            connection.connect(socket_path)
+            connection.sendall(json.dumps(request).encode()+b'\n')
+            with connection.makefile('rb') as stream:
+                data=stream.readline(1024*1024+1)
+            if len(data)>1024*1024:
+                raise ControllerError('rpc-response-too-large')
+            response=json.loads(data)
+        except (OSError,ValueError):
+            raise ControllerError('controller-unavailable') from None
+    if response.get('error'):
+        raise ControllerError(response['error'])
+    return response
+
+
+def serve(runtime):
+    class Handler(socketserver.StreamRequestHandler):
+        def handle(self):
+            self.connection.settimeout(15)
+            try:
+                _,uid,_=struct.unpack('3i',self.connection.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
+                data=self.rfile.readline(16385)
+                if len(data)>16384:
+                    raise ControllerError('rpc-request-too-large')
+                result=runtime.handle(json.loads(data),uid)
+            except (ControllerError,artifacts.ArtifactError):
+                result=dict(error='request-rejected')
+            except (OSError,ValueError,KeyError,TypeError):
+                result=dict(error='invalid-request')
+            self.wfile.write(json.dumps(result).encode()+b'\n')
+    path=Path(runtime.config['socket'])
+    if path.exists():
+        if not path.is_socket() or path.stat().st_uid!=os.getuid():
+            raise ControllerError('unsafe-controller-socket')
+        path.unlink()
+    server=socketserver.ThreadingUnixStreamServer(str(path),Handler)
+    server.daemon_threads=True
+    import grp
+    group=grp.getgrnam('v8-ci-workers').gr_gid
+    os.chown(path.parent,-1,group)
+    os.chmod(path.parent,0o750)
+    os.chown(path,-1,group)
+    os.chmod(path,0o660)
+    thread=threading.Thread(target=server.serve_forever,daemon=True)
+    thread.start()
+    try:
+        while True:
+            runtime.tick()
+            print(json.dumps(dict(phase=runtime.state['phase'],diagnostic=runtime.state['diagnostic'])),flush=True)
+            time.sleep(60)
+    finally:
+        server.shutdown()
+        server.server_close()
+        path.unlink(missing_ok=True)
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--socket',default='/run/v8-ci-controller/control.sock')
+    commands=parser.add_subparsers(dest='operation',required=True)
+    daemon=commands.add_parser('daemon')
+    daemon.add_argument('--config',default='/etc/v8-ci-controller/config.json')
+    commands.add_parser('status')
+    maintenance=commands.add_parser('maintenance');maintenance.add_argument('value',choices=['on','off'])
+    cleanup=commands.add_parser('cleanup');cleanup.add_argument('--dry-run',action='store_true')
+    for name in ('acquire','release','current-job','resolve-inputs'):
+        sub=commands.add_parser(name)
+        sub.add_argument('--run-id',type=int,required=True)
+        sub.add_argument('--attempt',type=int,required=True)
+        if name=='current-job':
+            sub.add_argument('--runner-name',required=True)
+            sub.add_argument('--yaml-job',required=True)
+            sub.add_argument('--target',required=True)
+        if name=='resolve-inputs':
+            sub.add_argument('--consumer-job-id',type=int,required=True)
+    args=parser.parse_args()
+    if args.operation=='daemon':
+        config=json.loads(Path(args.config).read_text())
+        for key in (args.config,config['github']['private_key'],config['proxmox']['token_file'],config['guest']['identity_file']):
+            info=os.stat(key)
+            if info.st_mode&0o077 or info.st_uid not in (0,os.getuid()):
+                raise ControllerError('unsafe-controller-credentials')
+        runtime=Runtime(config,StateStore(config['state_file']),Github(config['github']),Proxmox(config['proxmox']),Guest(config['guest']))
+        serve(runtime)
+        return
+    request={key:value for key,value in vars(args).items() if key not in ('socket','value','config')}
+    if args.operation=='maintenance':
+        request['enabled']=args.value=='on'
+    deadline=time.monotonic()+900
+    while True:
+        result=rpc(args.socket,request)
+        if args.operation!='acquire' or result.get('ready'):
+            print(json.dumps(result))
+            return
+        if time.monotonic()>=deadline:
+            raise ControllerError('guest-warmup-timeout')
+        time.sleep(3)
+
+
+if __name__=='__main__':
+    try:
+        main()
+    except (ControllerError,artifacts.ArtifactError,OSError,ValueError):
+        print('{"error":"controller-command-failed"}',file=sys.stderr)
+        sys.exit(1)

@@ -21,7 +21,7 @@ public sealed class ServerImageUpdateTests
             var executable = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "PowerShell", "7", "pwsh.exe");
             var snapshot = new OperationSnapshot(Guid.NewGuid(), ProjectCatalog.Resolve(root), OperationKind.DockerUpdate,
                 executable, ["-NoProfile", "-NonInteractive", "-File", script], root,
-                new Dictionary<string, string>(), [script], ["secret-canary"], cancelProcessTree: true);
+                new Dictionary<string, string> { ["SystemRoot"] = Environment.GetFolderPath(Environment.SpecialFolder.Windows) }, [script], ["secret-canary"], cancelProcessTree: true);
             using var registry = new OperationRegistry(Path.Combine(root, "operations"));
             using var operation = new ServerImageUpdateOperation(registry);
             var lines = new List<string>();
@@ -90,7 +90,7 @@ public sealed class ServerImageUpdateTests
             var executable = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "PowerShell", "7", "pwsh.exe");
             var snapshot = new OperationSnapshot(Guid.NewGuid(), ProjectCatalog.Resolve(root), OperationKind.DockerUpdate,
                 executable, ["-NoProfile", "-NonInteractive", "-Command", "Write-Output ready; exit 0"], root,
-                new Dictionary<string, string>(), [], []);
+                new Dictionary<string, string> { ["SystemRoot"] = Environment.GetFolderPath(Environment.SpecialFolder.Windows) }, [], []);
             using var registry = new OperationRegistry(Path.Combine(root, "operations"));
             using var operation = new ServerImageUpdateOperation(registry);
             operation.Output += line => { if (line.Text == "ready") throw new IOException("Output transport disconnected"); };
