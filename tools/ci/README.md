@@ -7,9 +7,11 @@ homelander. Linux worker собирает GNU/musl без Docker. Windows listen
 ci-build в Session 0 проверен. Автологин ci-admin пока включён по решению
 пользователя; проверка после cold boot без входа пользователя отложена.
 
-Спецификация и план находятся в `docs/superpowers/`. До окончания приёмки
-controller работает в режиме `observe`; контролируемая приёмка может включать
-`power` с `maintenance=true`, что запрещает автоотключение. Workflow опубликованы
+Спецификация и план находятся в `docs/superpowers/`. При первичном развёртывании
+controller оставляют в режиме `observe`; прогоны проверяют в `power` с
+`maintenance=true`, что запрещает автоотключение. После успешных jobs отдельно
+проверяют полный idle900s с maintenance выключенным и следующий запуск VM из
+очереди GitHub. Workflow опубликованы
 в рабочей ветке для проверки self-hosted runners и LAN-хранилища.
 Установленные бинарники сами по себе не означают готовность CI.
 
@@ -100,6 +102,20 @@ shutdown; при его неудаче принудительная остано
 не должна создавать второй listener. Online timeout сообщает проблему, но сам
 controller не отменяет GitHub run.
 
+Восстановление такой сессии выполняет администратор:
+
+1. Оставьте maintenance включённым. Подтвердите terminal status run и всех его
+   jobs через GitHub API; проверьте точное имя сохранённого runner и `busy=false`.
+2. Удалите только эту регистрацию через GitHub API. Дождитесь штатного выхода
+   listener: в журнале появятся удаление credentials/config и код выхода.
+   Если он не выходит, оставьте VM включённой для диагностики.
+3. Независимо проверьте отсутствие Runner.Listener/Runner.Worker и состояние
+   Ready задачи V8CiRunnerSession. Файл consumed не доказывает выход процесса.
+4. При полном GitHub snapshot без активных Windows jobs остановите только
+   v8-ci-controller, сохраните backup SQLite и сбросьте только проверенную
+   terminal unassigned session. Не удаляйте базу: leases, pins и terminal IDs
+   должны сохраниться. Запустите controller и проверьте status перед новым job.
+
 ## Артефакты
 
 Корень: `/srv/v8-ci-artifacts`; SFTP видит `/data` и доступный только для чтения
@@ -108,7 +124,10 @@ target, source SHA, checkout SHA и hashes файлов. Для PR исходн�
 checkout merge-коммита проверяются отдельно.
 
 Windows читает карту фактически назначенного job через уникальное имя runner.
-Bootstrap ждёт карту максимум 180 секунд. Failed-only rerun может использовать
+Bootstrap ждёт карту максимум 180 секунд. Acquire/release в workflow повторяются
+до трёх минут: новый job может появиться раньше очередного API snapshot.
+Повтор не расширяет доверие controller; постоянный отказ завершает job ошибкой.
+Failed-only rerun может использовать
 предыдущий успешный producer того же run/SHA; неоднозначность, текущий failed
 producer или отсутствие проверенного manifest требуют полного rerun.
 
@@ -118,8 +137,9 @@ Controller сравнивает runner и время начала/заверше
 старым успехом; при неполных метаданных копия не удаляется из рассмотрения.
 
 Linux helper публикует локально; Windows helper использует SFTP и читает файлы
-обратно для проверки hashes перед публикацией manifest. В summary выводится LAN
-path. Удаление старше семи дней разрешено только для terminal producers без pins;
+обратно для проверки hashes перед публикацией manifest. В summary выводятся LAN
+path, repository/workflow, run/attempt/job, source/checkout SHA и проверенные имена
+файлов. Удаление старше семи дней разрешено только для terminal producers без pins;
 retention выполняется под общим lock controller. Сначала проверяйте dry-run.
 
 Controller отслеживает завершение runs, использовавших artifact helper, отдельно

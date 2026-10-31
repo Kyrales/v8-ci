@@ -27,6 +27,26 @@ def producer(attempt=1, **changes):
 
 
 class LineageTests(unittest.TestCase):
+    def test_publish_summary_identifies_verified_files_and_source_checkout(self):
+        with tempfile.TemporaryDirectory() as temp:
+            summary = Path(temp) / 'summary.md'
+            config = Path(temp) / 'config.json'
+            config.write_text(json.dumps(dict(sftp={}, artifact_root=temp)))
+            manifest = dict(identity=IDENTITY, path=a.namespace(IDENTITY),
+                            files={'bin/v8-ci.exe': {}, 'reports/gui.trx': {}})
+            with patch.dict(os.environ, GITHUB_STEP_SUMMARY=str(summary)), \
+                 patch.object(sys, 'argv', ['artifacts.py', '--config', str(config), 'publish', '--target', 'musl', '--file', 'binary=unused']), \
+                 patch.object(a, 'job_context', return_value=(IDENTITY, None, 'b' * 40)), \
+                 patch.object(a.subprocess, 'run') as git, \
+                 patch.object(a, 'publish', return_value=manifest), \
+                 patch.object(a, 'Sftp') as sftp:
+                git.return_value.stdout = 'b' * 40
+                sftp.return_value.publish.return_value = manifest
+                a.main()
+            text = summary.read_text(encoding='utf-8')
+            for value in ['bin/v8-ci.exe', 'reports/gui.trx', SHA, 'b' * 40, 'Kyrales/v8-ci', 'windows-gui', '201']:
+                self.assertIn(value, text)
+
     def test_pr_event_utf8_with_legacy_windows_locale_preserves_source_and_merge_sha(self):
         with tempfile.TemporaryDirectory() as temp:
             event=Path(temp)/'event.json'
