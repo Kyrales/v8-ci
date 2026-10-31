@@ -28,6 +28,17 @@ services:
         source: /var/lib/sample-worker
         target: /var/lib/v8-ci-worker
         bind: {create_host_path: false}
+      # Preserve image NSS entries and append only the selected Sample UID/GID.
+      - type: bind
+        source: /opt/sample-runner-docker/passwd
+        target: /etc/passwd
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: /opt/sample-runner-docker/group
+        target: /etc/group
+        read_only: true
+        bind: {create_host_path: false}
       - type: bind
         source: /opt/v8-ci-infra
         target: /opt/v8-ci-infra
