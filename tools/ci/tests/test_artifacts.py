@@ -27,6 +27,20 @@ def producer(attempt=1, **changes):
 
 
 class LineageTests(unittest.TestCase):
+    def test_sftp_batch_preserves_utf8_filenames_under_legacy_windows_locale(self):
+        with tempfile.TemporaryDirectory() as temp:
+            transcript = Path(temp) / 'batch.bin'
+            client = a.Sftp(dict(host='192.0.2.145', user='v8-ci-artifacts'))
+            # A real subprocess receives the batch bytes, like OpenSSH. Force
+            # the cp1251 default observed on VM207 without requiring that OS.
+            client.command = lambda: [sys.executable, '-c',
+                'import pathlib,sys; pathlib.Path(sys.argv[1]).write_bytes(sys.stdin.buffer.read())',
+                str(transcript)]
+            command = 'put "C:/build/1024x640-Анализ.png" "/data/1024x640-Анализ.png"'
+            with patch('subprocess._text_encoding', return_value='cp1251'):
+                client.batch([command])
+            self.assertEqual(transcript.read_bytes().replace(b'\r\n', b'\n'), (command + '\n').encode('utf-8'))
+
     def test_publish_summary_identifies_verified_files_and_source_checkout(self):
         with tempfile.TemporaryDirectory() as temp:
             summary = Path(temp) / 'summary.md'
