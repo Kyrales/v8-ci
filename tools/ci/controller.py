@@ -1,5 +1,6 @@
 """Single-VM controller. Unknown observations prohibit shutdown and new sessions."""
 from contextlib import closing
+from datetime import datetime
 import argparse
 import base64
 import json
@@ -105,6 +106,24 @@ def current_job(jobs, runner_name, run_id, attempt, yaml_job, target, *, reposit
                 run_attempt=attempt, producer_job_id=job['id'], target=target, sha=job['sha'])
 
 
+def queue_timestamp(value):
+    if not isinstance(value,str):
+        return None
+    try:
+        parsed=datetime.fromisoformat(value.replace('Z','+00:00'))
+        return parsed.timestamp() if parsed.utcoffset() is not None else None
+    except (ValueError,OverflowError):
+        return None
+
+
+def queue_order(job):
+    timestamp=queue_timestamp(job.get('created_at'))
+    # Timestamp-free observations support existing single-repository callers.
+    # Shared API snapshots reject queued jobs lacking both job/run timestamps.
+    return (timestamp if timestamp is not None else float('inf'),
+            repository_of(job),job['run_id'],job['run_attempt'],job['id'])
+
+
 def queued_windows(snapshot):
     runs={run_key(run):run for run in snapshot['runs']}
     result=[]
@@ -116,7 +135,7 @@ def queued_windows(snapshot):
                 and job['run_attempt']==run['run_attempt']
                 and {'self-hosted','windows','x64','v8-ci-windows'}<=labels):
             result.append(job)
-    return result
+    return sorted(result,key=queue_order)
 
 
 def reconcile(snapshot, state, now):
@@ -466,7 +485,13 @@ class Github:
                         continue
                     if type(raw_job.get('run_attempt')) is not int:
                         raise ControllerError('missing-job-attempt')
-                    jobs.append(dict(id=raw_job['id'],run_id=run['id'],run_attempt=raw_job['run_attempt'],
+                    created_at=raw_job.get('created_at')
+                    if queue_timestamp(created_at) is None:
+                        created_at=raw.get('created_at')
+                    if (self.config.get('require_queue_timestamps') and rule.get('platform')=='windows'
+                            and raw_job['status']=='queued' and queue_timestamp(created_at) is None):
+                        raise ControllerError('queued-job-creation-time-unavailable')
+                    jobs.append(dict(id=raw_job['id'],created_at=created_at,run_id=run['id'],run_attempt=raw_job['run_attempt'],
                                      sha=run['sha'],workflow=workflow,repository=self.repository,
                                      status=raw_job['status'],conclusion=raw_job['conclusion'],
                                      runner_name=raw_job.get('runner_name'),runner_id=raw_job.get('runner_id'),
@@ -482,7 +507,7 @@ class SharedGithub:
         repositories=config.get('repositories')
         if not isinstance(repositories,dict) or set(repositories)!=set(artifacts.REPOSITORIES):
             raise ControllerError('explicit-two-repositories-required')
-        self.clients={name:Github(dict(config,**settings,repository=name)) for name,settings in repositories.items()}
+        self.clients={name:Github(dict(config,**settings,repository=name,require_queue_timestamps=True)) for name,settings in repositories.items()}
 
     def snapshot(self, tracked=()):
         result=dict(complete=True,runs=[],jobs=[],runners=[])

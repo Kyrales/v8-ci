@@ -116,4 +116,41 @@ class SharedTrustTests(unittest.TestCase):
   with patch.object(self.g.api,'request',return_value=dict(object=dict(type='commit',sha='b'*40))):self.assertFalse(self.g.trusted(self.raw))
   with patch.object(self.g.api,'request',side_effect=[dict(object=dict(type='commit',sha='a'*40)),dict(object=dict(type='commit',sha='b'*40)),dict(status='diverged')]):self.assertFalse(self.g.trusted(self.raw))
 
+class QueueOrderingTests(unittest.TestCase):
+ def observation(self):
+  runs=[dict(repository=r,id=1,run_attempt=1,status='in_progress',trusted=True) for r in a.REPOSITORIES]
+  jobs=[dict(repository=r,id=2,run_id=1,run_attempt=1,status='queued',platform='windows',labels=['self-hosted','windows','x64','v8-ci-windows'],created_at=timestamp) for r,timestamp in [('Kyrales/v8-ci','2026-10-31T10:01:00Z'),('Kyrales/Merilo_1C','2026-10-31T10:00:00Z')]]
+  return dict(runs=runs,jobs=jobs)
+ def test_oldest_job_wins_across_repository_and_array_order(self):
+  snapshot=self.observation()
+  for jobs in (snapshot['jobs'],list(reversed(snapshot['jobs']))):
+   ordered=c.queued_windows(dict(snapshot,jobs=jobs))
+   self.assertEqual(ordered[0]['repository'],'Kyrales/Merilo_1C')
+ def test_equal_instants_have_stable_repository_and_job_tie_break(self):
+  snapshot=self.observation();snapshot['jobs'][1]['created_at']='2026-10-31T11:01:00+01:00'
+  first=c.queued_windows(snapshot)
+  second=c.queued_windows(dict(snapshot,jobs=list(reversed(snapshot['jobs']))))
+  self.assertEqual(first,second)
+  self.assertEqual(first[0]['repository'],'Kyrales/Merilo_1C')
+ def test_shared_snapshot_preserves_job_time_then_run_fallback_and_fails_without_both(self):
+  config=dict(repository='Kyrales/Merilo_1C',require_queue_timestamps=True,jobs={'windows-gui':{'verify':[dict(name='verify',platform='windows',target='gui-win-x64',inputs=[])]}})
+  github=c.Github(config)
+  raw=dict(id=1,path='.github/workflows/windows-gui.yml',run_attempt=1,status='in_progress',head_sha='a'*40,created_at='2026-10-31T10:00:00Z')
+  raw_job=dict(id=2,name='verify',run_attempt=1,status='queued',conclusion=None,labels=['self-hosted','windows','x64','v8-ci-windows'])
+  def observe():
+   pages=[[raw],[],[],[],[],[raw_job],[]]
+   with patch.object(c,'paginated',side_effect=pages),patch.object(github,'trusted',return_value=True):return github.snapshot()
+  fallback=observe()
+  self.assertTrue(fallback['complete'])
+  self.assertEqual(fallback['jobs'][0]['created_at'],raw['created_at'])
+  raw_job['created_at']='2026-10-31T10:02:00Z'
+  self.assertEqual(observe()['jobs'][0]['created_at'],raw_job['created_at'])
+  del raw['created_at'];del raw_job['created_at']
+  self.assertFalse(observe()['complete'])
+ def test_active_session_is_never_preempted_by_older_queued_job(self):
+  snapshot=self.observation();snapshot.update(complete=True,vm='running',guest=dict(ready=True,listener_alive=True),runners=[])
+  state=c.new_state();state['session']=dict(repository='Kyrales/v8-ci',runner_name='v8-ci-win-live',job_id=None,started_at=0)
+  self.assertEqual(c.reconcile(snapshot,state,10),[])
+  self.assertEqual(state['session']['repository'],'Kyrales/v8-ci')
+
 if __name__=='__main__':unittest.main()
