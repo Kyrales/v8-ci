@@ -98,16 +98,15 @@ def reconcile(snapshot, state, now):
             queued.append(job)
     demand = bool(state['leases'] or queued)
     vm = snapshot.get('vm')
-    if state['power_task'] == 'shutdown':
-        if not snapshot.get('power_task_done') or vm != 'stopped':
-            state.update(phase='SHUTTING_DOWN', idle_since=None)
-            return []
-        state['power_task'] = None
-    elif state['power_task'] == 'start':
+    if state['power_task'] in ('start', 'shutdown'):
         if not snapshot.get('power_task_done'):
-            state.update(phase='BOOTING', idle_since=None)
+            state.update(phase='BOOTING' if state['power_task']=='start' else 'SHUTTING_DOWN', idle_since=None)
             return []
+        # A terminal task may have failed. Re-evaluate demand and all shutdown
+        # guards from the observed VM state, including a fresh idle interval.
         state['power_task'] = None
+        state.pop('power_upid',None)
+        state['idle_since'] = None
     if vm == 'stopped':
         state.update(phase='OFF', idle_since=None)
         if demand:
@@ -419,9 +418,18 @@ class Proxmox:
         result=self.api.request('GET','/nodes/longer/tasks/'+urllib.parse.quote(upid,safe='')+'/status')['data']
         if result['status']=='running':
             return False
-        if result['status']!='stopped' or result.get('exitstatus')!='OK':
-            raise ControllerError('proxmox-task-failed')
+        if result['status']!='stopped':
+            raise ControllerError('proxmox-task-state-unknown')
         return True
+
+    def power_idle(self):
+        # A lost POST response (or a crash before saving its UPID) does not
+        # prove rejection. The token can list its own tasks without Sys.Audit.
+        tasks=self.api.request('GET','/nodes/longer/tasks?vmid=207&source=active&limit=100')['data']
+        if (not isinstance(tasks,list) or len(tasks)>=100
+                or any(not isinstance(task,dict) or not isinstance(task.get('status'),str) for task in tasks)):
+            raise ControllerError('proxmox-task-list-incomplete')
+        return not any(task['status']=='RUNNING' for task in tasks)
 
 
 class Guest:
@@ -590,7 +598,11 @@ class Runtime:
             try:
                 snapshot['vm']=self.proxmox.status()
                 upid=self.state.get('power_upid')
-                snapshot['power_task_done']=self.proxmox.task_done(upid) if upid else self.state['power_task'] is None
+                snapshot['power_task_done']=True
+                if self.state['power_task'] is not None:
+                    snapshot['power_task_done']=self.proxmox.task_done(upid) if upid else self.proxmox.power_idle()
+                    if snapshot['power_task_done']:
+                        snapshot['vm']=self.proxmox.status()
                 if snapshot['vm']=='running':
                     try:
                         snapshot['guest']=self.guest.status()

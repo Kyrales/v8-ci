@@ -4,7 +4,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import ssl
 import urllib.error
 import subprocess
@@ -173,6 +173,141 @@ class PowerTests(unittest.TestCase):
         c.reconcile(snapshot(),state,10000)
         c.reconcile(snapshot(),state,1)
         self.assertEqual(c.reconcile(snapshot(),state,900),[])
+
+
+class PowerRecoveryTests(unittest.TestCase):
+    def test_lost_power_response_recovers_after_restart_and_rechecks_demand(self):
+        for action in ('start', 'shutdown'):
+            for accepted in (False, True):
+                with self.subTest(action=action, accepted=accepted), tempfile.TemporaryDirectory() as temp:
+                    store=c.StateStore(Path(temp)/'state.db')
+                    github=Mock()
+                    github.snapshot.return_value=snapshot(runs=[run()] if action=='start' else [])
+                    proxmox=Mock()
+                    proxmox.status.return_value='stopped' if action=='start' else 'running'
+                    getattr(proxmox,action).side_effect=[c.ControllerError('lost-response'),'retry-upid']
+                    proxmox.power_idle.return_value=not accepted
+                    guest=Mock()
+                    guest.status.return_value=snapshot()['guest']
+                    runtime=c.Runtime(dict(mode='power'),store,github,proxmox,guest)
+                    if action=='start':
+                        runtime.state['leases']={'100:1':dict(run_id=100,attempt=1)}
+                    else:
+                        runtime.state['idle_since']=0
+                    with patch.object(c.time,'monotonic',return_value=1000):
+                        runtime.tick()
+                    self.assertEqual(getattr(proxmox,action).call_count,1)
+                    self.assertEqual(store.load()['power_task'],action)
+                    # Restart with the exact durable state left by the failed request.
+                    runtime=c.Runtime(dict(mode='power'),store,github,proxmox,guest)
+                    if accepted:
+                        # A submitted operation must not be duplicated, even if the
+                        # target VM state is already visible before its task exits.
+                        proxmox.status.return_value='running' if action=='start' else 'stopped'
+                        with patch.object(c.time,'monotonic',return_value=1060):
+                            runtime.tick()
+                        self.assertEqual(getattr(proxmox,action).call_count,1)
+                        self.assertEqual(runtime.state['power_task'],action)
+                    proxmox.power_idle.return_value=True
+                    with patch.object(c.time,'monotonic',return_value=1120):
+                        runtime.tick()
+                    if action=='start' and not accepted:
+                        self.assertEqual(proxmox.start.call_count,2)
+                        self.assertEqual(runtime.state['power_upid'],'retry-upid')
+                    else:
+                        self.assertIsNone(runtime.state['power_task'])
+                        self.assertEqual(getattr(proxmox,action).call_count,1)
+                    if action=='shutdown' and not accepted:
+                        self.assertEqual(runtime.state['idle_since'],1120)
+                        with patch.object(c.time,'monotonic',return_value=2019):
+                            runtime.tick()
+                        self.assertEqual(proxmox.shutdown.call_count,1)
+                        with patch.object(c.time,'monotonic',return_value=2020):
+                            runtime.tick()
+                        self.assertEqual(proxmox.shutdown.call_count,2)
+
+    def test_unknown_tasks_keep_pending_operation_and_prohibit_actions(self):
+        with tempfile.TemporaryDirectory() as temp:
+            proxmox=Mock()
+            proxmox.status.return_value='running'
+            proxmox.power_idle.side_effect=c.ControllerError('api-unavailable')
+            github=Mock()
+            github.snapshot.return_value=snapshot()
+            guest=Mock()
+            runtime=c.Runtime(dict(mode='power'),c.StateStore(Path(temp)/'state.db'),github,proxmox,guest)
+            runtime.state.update(power_task='shutdown',idle_since=0)
+            runtime.tick()
+            self.assertEqual(runtime.state['phase'],'UNKNOWN')
+            self.assertEqual(runtime.state['power_task'],'shutdown')
+            proxmox.start.assert_not_called()
+            proxmox.shutdown.assert_not_called()
+            guest.start_session.assert_not_called()
+
+    def test_terminal_shutdown_rechecks_new_demand_instead_of_waiting_forever(self):
+        state=c.new_state()
+        state.update(power_task='shutdown',power_upid='finished-upid')
+        self.assertEqual(c.reconcile(snapshot(runs=[run()],jobs=[job()]),state,1000),['start-session'])
+        self.assertIsNone(state['power_task'])
+
+    def test_completed_shutdown_does_not_leave_its_upid_on_a_failed_start(self):
+        with tempfile.TemporaryDirectory() as temp:
+            proxmox=Mock()
+            proxmox.status.return_value='stopped'
+            proxmox.task_done.return_value=True
+            proxmox.power_idle.return_value=False
+            proxmox.start.side_effect=c.ControllerError('lost-response')
+            github=Mock()
+            github.snapshot.return_value=snapshot(runs=[run()])
+            runtime=c.Runtime(dict(mode='power'),c.StateStore(Path(temp)/'state.db'),github,proxmox,Mock())
+            runtime.state.update(power_task='shutdown',power_upid='old-shutdown-upid')
+            runtime.state['leases']={'100:1':dict(run_id=100,attempt=1)}
+            runtime.tick()
+            self.assertNotIn('power_upid',runtime.state)
+            runtime.tick()
+            self.assertEqual(proxmox.start.call_count,1)
+            proxmox.power_idle.assert_called_once()
+
+    def test_vm_is_observed_after_pending_task_finishes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            proxmox=Mock()
+            # Shutdown finishes between the first status read and task polling.
+            proxmox.status.side_effect=['running','stopped']
+            proxmox.task_done.return_value=True
+            github=Mock()
+            github.snapshot.return_value=snapshot()
+            guest=Mock()
+            guest.status.return_value=snapshot()['guest']
+            runtime=c.Runtime(dict(mode='power'),c.StateStore(Path(temp)/'state.db'),github,proxmox,guest)
+            runtime.state.update(power_task='shutdown',power_upid='old-shutdown-upid')
+            runtime.tick()
+            self.assertEqual(runtime.state['phase'],'OFF')
+            guest.status.assert_not_called()
+
+    def test_task_completion_includes_failed_terminal_tasks(self):
+        proxmox=c.Proxmox.__new__(c.Proxmox)
+        proxmox.api=Mock()
+        for status,exitstatus,expected in [('running',None,False),('stopped','OK',True),('stopped','timeout',True)]:
+            with self.subTest(status=status,exitstatus=exitstatus):
+                proxmox.api.request.return_value=dict(data=dict(status=status,exitstatus=exitstatus))
+                self.assertEqual(proxmox.task_done('upid'),expected)
+        proxmox.api.request.return_value=dict(data=dict(status='unknown'))
+        with self.assertRaises(c.ControllerError):
+            proxmox.task_done('upid')
+
+    def test_missing_upid_checks_all_visible_active_vm_tasks_and_fails_closed(self):
+        proxmox=c.Proxmox.__new__(c.Proxmox)
+        proxmox.api=Mock()
+        for tasks,expected in [([],True),([dict(status='RUNNING')],False),
+                               ([dict(status='OK'),dict(status='RUNNING')],False),
+                               ([dict(status='timeout')],True)]:
+            with self.subTest(tasks=tasks):
+                proxmox.api.request.return_value=dict(data=tasks)
+                self.assertEqual(proxmox.power_idle(),expected)
+        proxmox.api.request.assert_called_with('GET','/nodes/longer/tasks?vmid=207&source=active&limit=100')
+        for data in ([dict(status='OK')]*100, [{}], None):
+            proxmox.api.request.return_value=dict(data=data)
+            with self.assertRaises(c.ControllerError):
+                proxmox.power_idle()
 
 
 class JobIdentityTests(unittest.TestCase):
