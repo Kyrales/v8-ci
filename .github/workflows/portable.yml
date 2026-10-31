@@ -13,7 +13,8 @@ jobs:
   linux:
     if: >-
       github.repository == 'Kyrales/v8-ci' &&
-      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/feature/') || startsWith(github.ref, 'refs/tags/v'))
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/feature/') || startsWith(github.ref, 'refs/tags/v') ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/fix/14_gitlab_prod'))
     name: linux-${{ matrix.target }}
     strategy:
       matrix:
@@ -157,7 +158,8 @@ jobs:
   release-windows:
     if: >-
       always() && github.repository == 'Kyrales/v8-ci' &&
-      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/feature/') || startsWith(github.ref, 'refs/tags/v'))
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/feature/') || startsWith(github.ref, 'refs/tags/v') ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/fix/14_gitlab_prod'))
     needs: [linux, prepare-windows, windows, release]
     runs-on: [self-hosted, linux, x64, v8-ci-homelander]
     steps:

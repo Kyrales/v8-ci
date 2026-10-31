@@ -22,6 +22,7 @@ try {
     try {
         if ((Clear-V8CiSessionRunner $root 's-123' { $false }) -ne 'preserved') { throw 'Locked file was not preserved' }
     } finally { $locked.Dispose() }
+    (Get-Item -LiteralPath (Join-Path $runner 'payload')).IsReadOnly = $true
     if ((Clear-V8CiSessionRunner $root 's-123' { $false }) -ne 'removed') { throw 'Completed runner not removed' }
     if (Test-Path $runner) { throw 'Runner remains' }
     if (!(Test-Path (Join-Path $root 'sessions/s-123/listener.log'))) { throw 'Listener log lost' }

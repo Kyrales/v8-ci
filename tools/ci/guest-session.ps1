@@ -34,7 +34,14 @@ function Clear-V8CiSessionRunner([string] $Root, [string] $SessionId, [scriptblo
             $entry.Refresh()
             if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'linked-entry' }
             if ($entry -is [IO.DirectoryInfo]) { [IO.Directory]::Delete($entry.FullName, $false) }
-            else { [IO.File]::Delete($entry.FullName) }
+            else {
+                # Git marks pack files read-only. This is our own build account's
+                # tree; clear only that attribute, without changing ACLs.
+                if ($entry.Attributes -band [IO.FileAttributes]::ReadOnly) {
+                    [IO.File]::SetAttributes($entry.FullName, ($entry.Attributes -band (-bnot [IO.FileAttributes]::ReadOnly)))
+                }
+                [IO.File]::Delete($entry.FullName)
+            }
         }
         [IO.Directory]::Delete($path, $false)
         return 'removed'

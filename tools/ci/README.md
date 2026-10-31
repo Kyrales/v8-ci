@@ -8,8 +8,9 @@ ci-build в Session 0 проверен. Автологин ci-admin пока в�
 пользователя; проверка после cold boot без входа пользователя отложена.
 
 Спецификация и план находятся в `docs/superpowers/`. До окончания приёмки
-controller работает в режиме `observe`. Локальные workflow подготовлены для
-self-hosted runners и LAN-хранилища, но ещё не опубликованы в GitHub.
+controller работает в режиме `observe`; контролируемая приёмка может включать
+`power` с `maintenance=true`, что запрещает автоотключение. Workflow опубликованы
+в рабочей ветке для проверки self-hosted runners и LAN-хранилища.
 Установленные бинарники сами по себе не означают готовность CI.
 
 ## Учётные записи и секреты
@@ -58,9 +59,15 @@ Toolchain manifest проверяет SHA-256/SHA-512 и, где предусм�
 из интерактивного административного терминала.
 
 Успешные batch-тесты подтверждают toolchain, но не завершают приёмку runner.
-До закрытия cold-boot и настоящих GitHub integration gates readiness marker
-не установлен, controller остаётся в observe. AutoAdminLogon автоматически
-не меняется.
+Readiness marker не означает завершённую приёмку. Для пробных GitHub jobs он установлен по
+batch evidence, controller работает с maintenance=true. AutoAdminLogon
+автоматически не меняется.
+
+Ручной dispatch из `fix/14_gitlab_prod` требует явного включения этой ветки в
+root-controlled `github.trusted_dispatch_branches`. Controller проверяет,
+что SHA запуска принадлежит истории разрешённой ветки; это сохраняет rerun
+после её продвижения. Посторонний SHA и чужой repository не получают доверие.
+Пустой список сохраняет прежнюю политику.
 
 ## Управление
 
