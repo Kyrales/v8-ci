@@ -1,0 +1,15 @@
+[Unit]
+Description=v8-ci artifact retention through controller storage lock
+After=v8-ci-controller.service
+Requires=v8-ci-controller.service
+
+[Service]
+Type=oneshot
+User=v8-ci-controller
+Group=v8-ci-controller
+SupplementaryGroups=v8-ci-workers
+ExecStart=/usr/bin/python3 -B /opt/v8-ci-infra/controller.py cleanup
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+

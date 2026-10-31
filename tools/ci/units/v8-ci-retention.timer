@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily v8-ci artifact retention
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=10m
+
+[Install]
+WantedBy=timers.target

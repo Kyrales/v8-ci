@@ -1071,7 +1071,7 @@ public sealed class RunViewModelTests
             Assert.True(await shell.Run.CheckAsync(CancellationToken.None), shell.Run.Error);
             Sta.Run(() =>
             {
-                var window = new MainWindow(shell, new ProjectCatalog(Path.Combine(root, "projects.json")));
+                var window = new MainWindow(shell, new ProjectCatalog(Path.Combine(root, "projects.json"))) { ShowActivated = false };
                 window.Width = 1024; window.Height = 720;
                 try
                 {
@@ -1251,7 +1251,7 @@ public sealed class RunViewModelTests
                 Assert.Same(shell.Run, shell.RunDisplay);
                 Sta.Run(() =>
                 {
-                    var window = new MainWindow(shell, new ProjectCatalog(Path.Combine(root, "projects.json")));
+                    var window = new MainWindow(shell, new ProjectCatalog(Path.Combine(root, "projects.json"))) { ShowActivated = false };
                     try
                     {
                         window.Width = 1024; window.Height = 720; window.Show();

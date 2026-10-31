@@ -1,0 +1,4 @@
+self-hosted-runner:
+  labels:
+    - v8-ci-homelander
+    - v8-ci-windows

@@ -3,44 +3,56 @@ name: windows-gui
 on:
   workflow_dispatch:
   pull_request:
-    paths: ['gui/**', 'tools/publish-gui.ps1', 'Cargo.toml', 'Cargo.lock', 'src/**', '.github/workflows/windows-gui.yml']
+    paths: ['gui/**', 'tools/publish-gui.ps1', 'tools/ci/**', 'Cargo.toml', 'Cargo.lock', 'src/**', '.github/workflows/windows-gui.yml']
   push:
     branches: [main, 'feature/**']
-    paths: ['gui/**', 'tools/publish-gui.ps1', 'Cargo.toml', 'Cargo.lock', 'src/**', '.github/workflows/windows-gui.yml']
+    paths: ['gui/**', 'tools/publish-gui.ps1', 'tools/ci/**', 'Cargo.toml', 'Cargo.lock', 'src/**', '.github/workflows/windows-gui.yml']
 
 permissions:
   contents: read
 
 jobs:
   image-runtime:
-    runs-on: ubuntu-latest
+    if: >-
+      github.repository == 'Kyrales/v8-ci' &&
+      ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
+       github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/feature/'))
+    runs-on: [self-hosted, linux, x64, v8-ci-homelander]
     steps:
+      - name: Verify controller job identity before checkout
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for attempt in {1..60}; do
+            if python3 /opt/v8-ci-infra/controller.py current-job --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --runner-name "$RUNNER_NAME" --yaml-job "$GITHUB_JOB" --target musl; then exit 0; fi
+            sleep 3
+          done
+          exit 1
       - uses: actions/checkout@v6
-      - run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - run: rustup toolchain install 1.98.0 --profile minimal --target x86_64-unknown-linux-musl
       - run: cargo +1.98.0 build --locked --release --target x86_64-unknown-linux-musl
-      - uses: actions/upload-artifact@v7
-        with:
-          name: gui-image-runtime
-          path: target/x86_64-unknown-linux-musl/release/v8-ci
-          if-no-files-found: error
-  verify:
+      - name: Publish image runtime to LAN
+        run: python3 /opt/v8-ci-infra/artifacts.py publish --target musl --file v8-ci=target/x86_64-unknown-linux-musl/release/v8-ci
+  prepare-windows:
     needs: image-runtime
-    runs-on: windows-latest
+    runs-on: [self-hosted, linux, x64, v8-ci-homelander]
+    timeout-minutes: 20
+    steps:
+      - name: Acquire Windows VM and wait for supervisor
+        run: python3 /opt/v8-ci-infra/controller.py acquire --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"
+  verify:
+    needs: prepare-windows
+    runs-on: [self-hosted, windows, x64, v8-ci-windows]
+    env:
+      DOTNET_CLI_HOME: C:/ProgramData/V8CiRunner/runtime/dotnet-home
+      CARGO_HOME: C:/ProgramData/V8CiRunner/runtime/cargo-home
+      RUSTUP_HOME: C:/ProgramData/V8CiToolchain/rustup
     defaults:
       run:
         shell: pwsh
     steps:
       - uses: actions/checkout@v6
-      - uses: actions/download-artifact@v8
-        with:
-          name: gui-image-runtime
-          path: build/release/linux/musl
-      - uses: actions/setup-dotnet@v5
-        with:
-          dotnet-version: '10.0.x'
-      - name: Install Rust
-        run: rustup toolchain install 1.98.0 --profile minimal --target x86_64-pc-windows-msvc
+      - name: Fetch verified image runtime from LAN
+        run: '& "C:/Program Files/Python314/python.exe" C:/ProgramData/V8CiArtifacts/artifacts.py fetch --job-target gui-win-x64 --target musl --destination build/release/linux/musl'
       - name: Restore locked dependencies
         run: dotnet restore gui/V8Ci.Gui.sln --locked-mode
       - name: Build
@@ -53,11 +65,16 @@ jobs:
         run: |
           $env:V8CI_GUI_PUBLISH_DIR = (Resolve-Path artifacts/gui-win-x64).Path
           dotnet test gui/V8Ci.Gui.sln -c Release --no-build --filter 'Category=Packaging' --logger 'trx;LogFileName=packaging.trx'
-      - uses: actions/upload-artifact@v7
+      - name: Publish release files and test reports to LAN
         if: always()
-        with:
-          name: windows-gui-verification
-          path: |
-            artifacts/gui-win-x64/**
-            gui/**/TestResults/*.trx
-          if-no-files-found: error
+        run: '& "C:/Program Files/Python314/python.exe" C:/ProgramData/V8CiArtifacts/artifacts.py publish --target gui-win-x64 --include "artifacts/gui-win-x64/**" --include "gui/**/TestResults/*.trx"'
+  release-windows:
+    if: >-
+      always() && github.repository == 'Kyrales/v8-ci' &&
+      ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
+       github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/feature/'))
+    needs: [image-runtime, prepare-windows, verify]
+    runs-on: [self-hosted, linux, x64, v8-ci-homelander]
+    steps:
+      - name: Notify controller of workflow completion
+        run: python3 /opt/v8-ci-infra/controller.py release --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"
