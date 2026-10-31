@@ -201,6 +201,25 @@ class JobIdentityTests(unittest.TestCase):
 
 
 class ApiTests(unittest.TestCase):
+    def test_manual_dispatch_requires_explicit_branch_and_matching_branch_head(self):
+        github=c.Github(dict(client_id='app',private_key='unused',installation_id=1,jobs={}))
+        own=dict(id=1,full_name='Kyrales/v8-ci')
+        raw=dict(repository=own,head_repository=own,event='workflow_dispatch',
+                 head_branch='fix/14_gitlab_prod',head_sha=SHA)
+        self.assertFalse(github.trusted(raw))
+        github.config['trusted_dispatch_branches']=['fix/14_gitlab_prod']
+        with patch.object(github.api,'request',return_value=dict(object=dict(type='commit',sha=SHA))) as request:
+            self.assertTrue(github.trusted(raw))
+            request.assert_called_once_with('GET',github.repo+'/git/ref/heads/fix%2F14_gitlab_prod')
+        with patch.object(github.api,'request',return_value=dict(object=dict(type='commit',sha='b'*40))):
+            self.assertFalse(github.trusted(raw))
+        with patch.object(github.api,'request',side_effect=[dict(object=dict(type='commit',sha='b'*40)),dict(status='ahead')]):
+            self.assertTrue(github.trusted(raw))  # Rerun after the approved branch advances.
+        for changes in [dict(event='push'),dict(head_branch='fix/other'),
+                        dict(head_repository=dict(id=2,full_name='fork/v8-ci'))]:
+            with patch.object(github.api,'request',side_effect=AssertionError('Unexpected trust lookup')):
+                self.assertFalse(github.trusted(dict(raw,**changes)))
+
     def test_cli_rejects_unknown_operation(self):
         result=subprocess.run([sys.executable,str(Path(c.__file__)),'definitely-invalid'],capture_output=True,text=True)
         self.assertNotEqual(result.returncode,0)

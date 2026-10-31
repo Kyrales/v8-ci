@@ -27,6 +27,23 @@ def producer(attempt=1, **changes):
 
 
 class LineageTests(unittest.TestCase):
+    def test_pr_event_utf8_with_legacy_windows_locale_preserves_source_and_merge_sha(self):
+        with tempfile.TemporaryDirectory() as temp:
+            event=Path(temp)/'event.json'
+            event.write_text(json.dumps(dict(pull_request=dict(head=dict(sha=SHA)),body='Проверка 😀'),ensure_ascii=False),encoding='utf-8')
+            # Model Windows' real cp1251 default while reading an actual UTF-8 file.
+            class LegacyLocaleFile:
+                def read_text(self, encoding=None):
+                    return event.read_text(encoding=encoding or 'cp1251')
+            env=dict(GITHUB_RUN_ID='100',GITHUB_RUN_ATTEMPT='1',GITHUB_SHA='b'*40,
+                     GITHUB_EVENT_NAME='pull_request',GITHUB_EVENT_PATH=str(event),
+                     RUNNER_NAME='linux145',GITHUB_JOB='image-runtime')
+            with patch.dict(os.environ,env), patch('artifacts.Path',return_value=LegacyLocaleFile()), \
+                 patch('controller.rpc',return_value=IDENTITY), patch('artifacts.os.name','posix'):
+                identity,map_path,checkout=a.job_context(dict(socket='unused'),'musl')
+            self.assertEqual(identity['sha'],SHA)
+            self.assertEqual(checkout,'b'*40)
+
     def test_pr_source_and_merge_checkout_sha_are_distinct_and_both_checked(self):
         manifest=dict(identity=IDENTITY,path='data/Kyrales_v8-ci/windows-gui/100/1/201/musl',
                       checkout_sha='b'*40,files={'v8-ci':dict(size=1,sha256='c'*64)})

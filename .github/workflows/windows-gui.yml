@@ -16,7 +16,8 @@ jobs:
     if: >-
       github.repository == 'Kyrales/v8-ci' &&
       ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
-       github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/feature/'))
+       github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/feature/') ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/fix/14_gitlab_prod'))
     runs-on: [self-hosted, linux, x64, v8-ci-linux]
     steps:
       - name: Verify controller job identity before checkout
@@ -72,7 +73,8 @@ jobs:
     if: >-
       always() && github.repository == 'Kyrales/v8-ci' &&
       ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
-       github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/feature/'))
+       github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/feature/') ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/fix/14_gitlab_prod'))
     needs: [image-runtime, prepare-windows, verify]
     runs-on: [self-hosted, linux, x64, v8-ci-linux]
     steps:

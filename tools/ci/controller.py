@@ -292,6 +292,17 @@ class Github:
             return False
         if branch == 'main' or branch.startswith('feature/'):
             return True
+        allowed=self.config.get('trusted_dispatch_branches',[])
+        if event=='workflow_dispatch' and isinstance(allowed,list) and branch in allowed:
+            # A dispatch ref may name a tag too. Prove it is the administrator's
+            # explicitly approved branch history before letting any checkout run.
+            ref=self.api.request('GET',self.repo+'/git/ref/heads/'+urllib.parse.quote(branch,safe=''))['object']
+            if ref.get('type')!='commit':
+                return False
+            if ref.get('sha')==run['head_sha']:
+                return True
+            comparison=self.api.request('GET',self.repo+'/compare/'+run['head_sha']+'...'+urllib.parse.quote(branch,safe=''))
+            return comparison.get('status') in ('identical','ahead')
         if not branch.startswith('v'):
             return False
         tag = self.api.request('GET',self.repo+'/git/ref/tags/'+urllib.parse.quote(branch,safe=''))['object']

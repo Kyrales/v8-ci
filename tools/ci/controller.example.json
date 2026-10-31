@@ -7,6 +7,7 @@
   "worker_uid": null,
   "controller_uid": null,
   "github": {
+    "trusted_dispatch_branches": [],
     "app_id": 123456,
     "client_id": "example-client-id",
     "installation_id": 12345678,

@@ -442,7 +442,7 @@ def job_context(config,target):
     checkout=os.environ['GITHUB_SHA']
     source=checkout
     if os.environ.get('GITHUB_EVENT_NAME')=='pull_request':
-        source=json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())['pull_request']['head']['sha']
+        source=json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text(encoding='utf-8'))['pull_request']['head']['sha']
     runner=os.environ['RUNNER_NAME']
     if os.name=='nt':
         if not re.fullmatch(r'v8-ci-win-[a-zA-Z0-9-]{1,80}',runner):
