@@ -69,6 +69,12 @@ root-controlled `github.trusted_dispatch_branches`. Controller проверяе�
 после её продвижения. Посторонний SHA и чужой repository не получают доверие.
 Пустой список сохраняет прежнюю политику.
 
+Для проверки питания и однозаданных сессий служит ручной `runner-smoke.yml`
+на согласованной ветке `fix/14_gitlab_prod`. Он проверяет ci-build/Session 0,
+Python/.NET и публикует небольшой отчёт в LAN. `hold_seconds` позволяет
+проверить отмену назначенного задания, не повторяя сборку GUI. Workflow должен
+быть явно добавлен в root-controlled jobs mapping; сам YAML доверия не выдаёт.
+
 ## Управление
 
 Локально на linux:

@@ -13,6 +13,9 @@
     "installation_id": 12345678,
     "private_key": "/etc/v8-ci-controller/github-app.pem",
     "jobs": {
+      "runner-smoke": {
+        "windows-smoke": [{"name":"windows-smoke","platform":"windows","target":"smoke","inputs":[]}]
+      },
       "windows-gui": {
         "image-runtime": [{"name":"image-runtime","platform":"linux","target":"musl","inputs":[]}],
         "verify": [{"name":"verify","platform":"windows","target":"gui-win-x64","inputs":["musl"]}]
