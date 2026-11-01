@@ -217,7 +217,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $identity = [Security.Principal.WindowsIdentity]::GetCurrent().Name
           $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
-          if ($identity -notmatch '\\ci-build$' -or $session -ne 0) { throw 'Unexpected build identity/session' }
+          if ($identity -notmatch '\\ci-v8-ci-build$' -or $session -ne 0) { throw 'Unexpected build identity/session' }
           & 'C:/Program Files/Python314/python.exe' --version
           if ($LASTEXITCODE) { throw 'Python failed' }
           dotnet --version
