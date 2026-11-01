@@ -67,6 +67,11 @@ $env:CARGO_HOME = Join-Path $root 'cache/cargo'
 $env:RUSTUP_HOME = Join-Path $root 'cache/rustup'
 $env:NUGET_PACKAGES = Join-Path $root 'cache/nuget'
 $env:GIT_CONFIG_GLOBAL = Join-Path $env:HOME '.gitconfig'
+# Project isolation adds a directory level. Local Git remotes used by GUI smoke
+# tests need long-path support in every child Git process, including receive-pack.
+$env:GIT_CONFIG_COUNT = '1'
+$env:GIT_CONFIG_KEY_0 = 'core.longpaths'
+$env:GIT_CONFIG_VALUE_0 = 'true'
 $env:PATH = 'C:\ProgramData\V8CiToolchain\gh;C:\ProgramData\V8CiToolchain\cargo\bin;' + $env:PATH
 $session = Join-Path $root "sessions/$($request.session_id)"
 # No reuse or autonomous restart of a previous listener's workdir.
