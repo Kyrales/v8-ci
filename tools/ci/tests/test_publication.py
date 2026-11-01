@@ -7,6 +7,7 @@ from pathlib import Path
 import stat
 import sys
 import tempfile
+import signal
 import unittest
 from unittest.mock import Mock, patch
 
@@ -84,6 +85,17 @@ class PublicationTests(unittest.TestCase):
         for names in [['fifo'], ['manifest.json'], ['request.json'], ['request.partial'], ['binary', 'binary'], ['../binary']]:
             with self.subTest(names=names), self.assertRaises(a.ArtifactError):
                 a.commit_staged(self.root, IDENTITY, UPLOAD, names, checkout_sha='a'*40)
+
+    def test_fifo_request_is_rejected_without_waiting_for_a_writer(self):
+        os.mkfifo(self.stage/'request.json')
+        def timed_out(*_): raise TimeoutError('controller blocked on producer FIFO')
+        previous=signal.signal(signal.SIGALRM,timed_out)
+        signal.alarm(1)
+        try:
+            with a.directory(self.root,['staging','Kyrales_v8-ci',UPLOAD]) as fd:
+                with self.assertRaises(a.ArtifactError): a.read_json(fd,'request.json')
+        finally:
+            signal.alarm(0);signal.signal(signal.SIGALRM,previous)
 
     def test_repository_has_no_fallback_to_another_staging(self):
         with self.assertRaises(a.ArtifactError):
