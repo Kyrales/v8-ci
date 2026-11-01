@@ -6,6 +6,7 @@ import base64
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import socket
 import socketserver
@@ -629,6 +630,7 @@ class Runtime:
                 raise ControllerError('distinct-worker-identities-required')
         self.state=store.load()
         self.snapshot=dict(complete=False,runs=[],jobs=[],runners=[])
+        self.snapshot_time=0
         self.lock=threading.RLock()
         self.next_api=0
         self.failures=0
@@ -668,7 +670,8 @@ class Runtime:
             'status':{'operation'},'maintenance':{'operation','enabled'},
             'acquire':{'operation','run_id','attempt'},'release':{'operation','run_id','attempt'},
             'current-job':{'operation','run_id','attempt','runner_name','yaml_job','target'},
-            'resolve-inputs':{'operation','run_id','attempt','consumer_job_id'},'cleanup':{'operation','dry_run'}
+            'resolve-inputs':{'operation','run_id','attempt','consumer_job_id'},'cleanup':{'operation','dry_run'},
+            'commit-artifacts':{'operation','run_id','attempt','producer_job_id','target','upload','files','checkout_sha'}
         }
         if operation not in fields or set(request)-{'repository'}!=fields[operation]:
             raise ControllerError('rpc-operation-denied')
@@ -690,13 +693,18 @@ class Runtime:
                 if not admin or type(request['dry_run']) is not bool:
                     raise ControllerError('rpc-admin-required')
                 completed=set(self.state['completed_jobs'])
-                return artifacts.cleanup(self.config['artifact_root'],time.time(),set(self.state['pins']),completed,dry_run=request['dry_run'])
+                result=artifacts.cleanup(self.config['artifact_root'],time.time(),set(self.state['pins']),completed,dry_run=request['dry_run'])
+                active={repository_of(j) for j in self.snapshot['jobs'] if j['status']!='completed'}
+                result['staging_removed']=artifacts.cleanup_staging(self.config['artifact_root'],time.time(),active,dry_run=request['dry_run'])
+                return result
             for name in ('run_id','attempt'):
                 if type(request[name]) is not int or request[name]<=0:
                     raise ControllerError('rpc-numeric-id-required')
             run=next((r for r in self.snapshot['runs'] if repository_of(r)==repository and r['id']==request['run_id'] and r['run_attempt']==request['attempt']),None)
             if not run or not run['trusted']:
                 raise ControllerError('rpc-run-denied')
+            if operation=='commit-artifacts':
+                return self.commit_artifacts(request, repository, runner_name, platform='linux')
             if operation=='current-job':
                 if request['runner_name']!=runner_name:
                     raise ControllerError('rpc-runner-denied')
@@ -723,6 +731,82 @@ class Runtime:
             # Release is a hint: only a full API observation proves workflow completion.
             return dict(released=key not in self.state['leases'])
 
+    def commit_artifacts(self,request,repository,runner_name,*,platform):
+        if not self.snapshot['complete'] or time.monotonic()-self.snapshot_time>90:
+            raise ControllerError('publication-snapshot-stale')
+        if any(type(request.get(key)) is not int or request[key]<=0 for key in ('run_id','attempt','producer_job_id')):
+            raise ControllerError('publication-numeric-identity-required')
+        artifacts.validate_upload(request.get('upload'),request.get('files'))
+        matches=[j for j in self.snapshot['jobs'] if repository_of(j)==repository
+                 and j['run_id']==request['run_id'] and j['run_attempt']==request['attempt']
+                 and j['id']==request['producer_job_id'] and j['status']=='in_progress'
+                 and j.get('runner_name')==runner_name and j['target']==request['target']
+                 and j['platform']==platform]
+        if len(matches)!=1:
+            raise ControllerError('publication-job-denied')
+        actual=matches[0]
+        run=next((r for r in self.snapshot['runs'] if repository_of(r)==repository
+                  and r['id']==actual['run_id'] and r['run_attempt']==actual['run_attempt']),None)
+        checkout=request['checkout_sha']
+        # A PR's merge checkout differs from Actions head_sha. This field is
+        # producer metadata only; authorization uses the API job/source identity.
+        if not run or not run['trusted'] or not isinstance(checkout,str) or not re.fullmatch('[0-9a-f]{40}|[0-9a-f]{64}',checkout):
+            raise ControllerError('publication-checkout-denied')
+        return artifacts.commit_staged(self.config['artifact_root'],identity_of(actual),
+                                       request['upload'],request['files'],checkout_sha=request['checkout_sha'])
+
+    def process_publications(self):
+        """SFTP has no shell/RPC privilege; authenticated project inbox supplies requests."""
+        if not self.snapshot['complete'] or self.state['maintenance'] or not self.config.get('artifact_root'):
+            return
+        root=self.config['artifact_root']
+        for repository, slug in artifacts.REPOSITORIES.items():
+            try:
+                with artifacts.directory(root,['staging',slug]) as parent:
+                    uploads=sorted(os.listdir(parent))
+                processed=0
+                for upload in uploads:
+                    if not re.fullmatch('[0-9a-f]{32}',upload):
+                        continue
+                    if processed>=32:
+                        break
+                    try:
+                        with artifacts.directory(root,['responses',slug]) as responses:
+                            try:
+                                os.stat(upload+'.json',dir_fd=responses,follow_symlinks=False)
+                                continue
+                            except FileNotFoundError:
+                                pass
+                        with artifacts.directory(root,['staging',slug,upload]) as inbox:
+                            request=artifacts.read_json(inbox,'request.json')
+                        if (not isinstance(request,dict) or request.get('repository')!=repository
+                                or request.get('upload')!=upload or request.get('operation')!='commit-artifacts'
+                                or set(request)!={'operation','repository','run_id','attempt','producer_job_id',
+                                                  'target','upload','files','checkout_sha'}):
+                            raise ControllerError('publication-request-denied')
+                        session=self.state['session']
+                        if (not session or repository_of(session)!=repository
+                                or session.get('job_id')!=request['producer_job_id']):
+                            raise ControllerError('publication-session-denied')
+                        result=self.commit_artifacts(request,repository,session['runner_name'],platform='windows')
+                    except (ControllerError,artifacts.ArtifactError,OSError,ValueError,KeyError,TypeError):
+                        # An upload without its final request is still transferring.
+                        try:
+                            with artifacts.directory(root,['staging',slug,upload]) as inbox:
+                                os.stat('request.json',dir_fd=inbox,follow_symlinks=False)
+                        except (OSError,artifacts.ArtifactError):
+                            continue
+                        result=dict(error='publication-rejected')
+                    processed+=1
+                    with artifacts.directory(root,['responses',slug]) as responses:
+                        try:
+                            artifacts.write_json(responses,upload+'.json',result)
+                            os.fsync(responses)
+                        except FileExistsError:
+                            pass
+            except (OSError,artifacts.ArtifactError):
+                continue
+
     def tick(self):
         with self.lock:
             now=time.monotonic()
@@ -734,6 +818,7 @@ class Runtime:
                 tracked.add(run_key(self.state['session']))
             snapshot=self.github.snapshot(tracked)
             self.snapshot=snapshot
+            self.snapshot_time=time.monotonic() if snapshot['complete'] else 0
             if not snapshot['complete']:
                 self.failures+=1
                 self.next_api=now+min(300,60*2**min(self.failures-1,3))
@@ -816,6 +901,8 @@ class Runtime:
             except (ControllerError,artifacts.ArtifactError,OSError,ValueError,KeyError):
                 self.state.update(phase='UNKNOWN',idle_since=None,diagnostic='controller-operation-failed')
                 self.store.save(self.state)
+
+            self.process_publications()
 
 
 def rpc(socket_path,request):

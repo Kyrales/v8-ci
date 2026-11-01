@@ -85,9 +85,9 @@ jobs:
     needs: prepare-windows
     runs-on: [self-hosted, windows, x64, v8-ci-windows]
     env:
-      DOTNET_CLI_HOME: C:/ProgramData/V8CiRunner/runtime/dotnet-home
-      CARGO_HOME: C:/ProgramData/V8CiRunner/runtime/cargo-home
-      RUSTUP_HOME: C:/ProgramData/V8CiToolchain/rustup
+      DOTNET_CLI_HOME: C:/ProgramData/V8CiProjects/v8-ci/cache/dotnet
+      CARGO_HOME: C:/ProgramData/V8CiProjects/v8-ci/cache/cargo
+      RUSTUP_HOME: C:/ProgramData/V8CiProjects/v8-ci/cache/rustup
     steps:
       - uses: actions/checkout@v6
       - name: Fetch verified image runtime from LAN

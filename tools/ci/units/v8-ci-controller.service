@@ -8,7 +8,7 @@ RequiresMountsFor=/srv/v8-ci-artifacts
 Type=simple
 User=v8-ci-controller
 Group=v8-ci-controller
-SupplementaryGroups=v8-ci-workers v8-ci-artifacts
+SupplementaryGroups=v8-ci-workers v8-ci-artifacts v8-ci-worker merilo-worker
 ExecStart=/usr/bin/python3 -B /opt/v8-ci-infra/controller.py daemon --config /etc/v8-ci-controller/config.json
 Restart=on-failure
 RestartSec=15
@@ -21,7 +21,7 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
-ReadWritePaths=/srv/v8-ci-artifacts/meta /srv/v8-ci-artifacts/data
+ReadWritePaths=/srv/v8-ci-artifacts/meta /srv/v8-ci-artifacts/data /srv/v8-ci-artifacts/staging /srv/v8-ci-artifacts/responses
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 
 [Install]
