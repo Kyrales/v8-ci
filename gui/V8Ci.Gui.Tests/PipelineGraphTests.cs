@@ -148,12 +148,21 @@ public sealed class PipelineGraphTests
             var window = new Window { Content = view, Width = 420, Height = 240,
                 ShowInTaskbar = false, ShowActivated = false, Left = -10000, Top = -10000 };
             window.Show(); window.UpdateLayout();
+            view.Dispatcher.Invoke(() => { }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+            Assert.True(view.IsLoaded);
             var button = Descendants(view).OfType<Button>().Single();
             var content = button.Content;
             var before = System.Windows.Automation.AutomationProperties.GetName(button);
             var frame = new System.Windows.Threading.DispatcherFrame();
-            var stop = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1500) };
-            stop.Tick += (_, _) => { stop.Stop(); frame.Continue = false; };
+            var elapsed = System.Diagnostics.Stopwatch.StartNew();
+            var stop = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
+            // Loaded starts the view's one-second clock. On a busy runner it
+            // can arrive late; wait for the observable tick, within a deadline.
+            stop.Tick += (_, _) => {
+                if (System.Windows.Automation.AutomationProperties.GetName(button) != before || elapsed.Elapsed >= TimeSpan.FromSeconds(5)) {
+                    stop.Stop(); frame.Continue = false;
+                }
+            };
             try {
                 stop.Start(); System.Windows.Threading.Dispatcher.PushFrame(frame);
                 Assert.NotEqual(before, System.Windows.Automation.AutomationProperties.GetName(button));
