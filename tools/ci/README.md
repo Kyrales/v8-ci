@@ -2,9 +2,10 @@
 
 Пример self-hosted CI использует два runner, параметры которых задаются при установке:
 
-- Linux runner собирает GNU и musl без Docker.
+- Linux runner собирает GNU и musl в контейнере
+  `github-runner` под непривилегированным пользователем.
 - Windows runner в Windows VM, выбранной в настройках Proxmox, собирает приложение и GUI.
-  Он работает под `ci-build` через Task Scheduler и регистрируется на одно задание
+  В этой схеме он работает под `ci-v8-ci-build` через Task Scheduler и регистрируется на одно задание
   с параметрами `--ephemeral --disableupdate`.
 
 Controller на `linux` включает Windows VM по запросу workflow и штатно
@@ -21,6 +22,7 @@ GitHub хранит журналы, статусы заданий и опубл�
 | `install-linux.sh`, `install-windows.ps1` | Установка служб и инструментов сборки |
 | `controller.example.json`, `windows-tools.example.json` | Примеры настроек и версий инструментов |
 | `units/` | Службы systemd и таймер очистки |
+| `runner-docker/` | Образ Linux runner, Compose, обновление и автозапуск |
 
 ## Установка
 
@@ -33,6 +35,52 @@ GitHub хранит журналы, статусы заданий и опубл�
 зарегистрировать отдельно; установщик не включает новые службы.
 Копии `controller.py` и `artifacts.py` устанавливаются в `/opt/v8-ci-infra`.
 Настройки controller находятся в `/etc/v8-ci-controller/config.json`.
+
+Linux runner можно запустить через Docker Compose:
+`/opt/v8-ci-runner-docker/compose.yaml`, образ
+`local/github-runner:latest`. Прежняя служба
+`v8-ci-linux-runner.service` отключена. `v8-ci-runner-docker.service`
+запускает Compose после Docker, controller и подключения тома артефактов.
+Controller и retention продолжают работать на хосте.
+Подключение Sample описано в shared-vm207-deployment.md (local deployment notes),
+разделение доступа и миграция артефактов — в [publication-isolation.md](publication-isolation.md).
+Эти инструкции применяются поверх исходных установщиков ниже.
+
+Dockerfile использует официальный `ghcr.io/actions/actions-runner:latest`
+и добавляет зависимости сборки. Отдельного загрузчика runner нет.
+Регистрация, Rust и рабочие
+каталоги сохраняются в `/var/lib/v8-ci-worker`. Переменные UID/GID записаны
+в `.env` deployment, значения берутся из учётной записи хоста.
+Регистрацию runner нужно подготовить до первого запуска контейнера.
+
+Обновление выполняйте после завершения workflows; во время переключения
+не запускайте новые. Скрипт `runner-docker/update.sh`, установленный в
+`/opt/v8-ci-runner-docker/update.sh`, проверяет отсутствие активной работы,
+пересобирает образ с `--pull --no-cache` и пересоздаёт контейнер. Предыдущий
+образ сохраняется с тегом `previous`; при неудачном запуске он возвращается.
+Системные пакеты образа и версия runner обновляются вместе, Rust остаётся
+зафиксированным требованиями workflow.
+
+Для обновления с текущего административного Windows-компьютера:
+
+```powershell
+& 'C:\Windows\System32\OpenSSH\ssh.exe' -F NUL -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o IdentityAgent=none -o PreferredAuthentications=publickey -o GlobalKnownHostsFile=NUL -o 'UserKnownHostsFile=C:/Users/example-user/.codex/skills/docker/references/known_hosts' -o UpdateHostKeys=no -o ConnectTimeout=10 -i 'C:\Users\example-user\.ssh\docker\ssh_private' 'root@192.0.2.145' 'bash /opt/v8-ci-runner-docker/update.sh'
+```
+
+Перед запуском замените примерные SSH-пути и адрес параметрами своего компьютера и сервера.
+Контейнер использует сеть хоста, чтобы сохранить ограничение SFTP-ключа по
+исходному IP `192.0.2.145`; дополнительных портов runner не слушает.
+`RUNNER_MANUALLY_TRAP_SIG=1` обеспечивает передачу SIGTERM в listener.
+Drop-in `runner-docker.conf` службы controller задаёт
+`RuntimeDirectoryPreserve=yes`, сохраняя каталог bind mount при её перезапуске.
+В контейнере нет Docker socket и ключей controller; root filesystem read-only.
+Общий том артефактов подключён только для чтения; запись разрешена только
+в `/srv/v8-ci-artifacts/staging/Kyrales_v8-ci`.
+
+Для отката к службе сначала остановите Compose и отключите его unit автозапуска,
+затем включите `v8-ci-linux-runner.service`. Одновременный запуск двух listener
+с одной регистрацией недопустим. Закрытая резервная копия регистрации и старого
+unit хранится на linux в `/var/backups/v8-ci-runner/pre-docker-20261031/`.
 
 `install-windows.ps1` запускается от администратора в PowerShell 7.
 Он устанавливает инструменты, создаёт `ci-build` и `ci-control`, задачу
