@@ -30,7 +30,7 @@ class LineageTests(unittest.TestCase):
     def test_sftp_batch_preserves_utf8_filenames_under_legacy_windows_locale(self):
         with tempfile.TemporaryDirectory() as temp:
             transcript = Path(temp) / 'batch.bin'
-            client = a.Sftp(dict(host='192.0.2.145', user='v8-ci-artifacts'))
+            client = a.Sftp(dict(host='192.0.2.145', user='v8-ci-sftp'))
             # A real subprocess receives the batch bytes, like OpenSSH. Force
             # the cp1251 default observed on VM207 without requiring that OS.
             client.command = lambda: [sys.executable, '-c',
@@ -52,7 +52,7 @@ class LineageTests(unittest.TestCase):
                  patch.object(sys, 'argv', ['artifacts.py', '--config', str(config), 'publish', '--target', 'musl', '--file', 'binary=unused']), \
                  patch.object(a, 'job_context', return_value=(IDENTITY, None, 'b' * 40)), \
                  patch.object(a.subprocess, 'run') as git, \
-                 patch.object(a, 'publish', return_value=manifest), \
+                 patch.object(a, 'publish_local', return_value=manifest), \
                  patch.object(a, 'Sftp') as sftp:
                 git.return_value.stdout = 'b' * 40
                 sftp.return_value.publish.return_value = manifest
@@ -107,7 +107,7 @@ class LineageTests(unittest.TestCase):
         self.assertEqual(now[0], 180)
 
     def test_sftp_uses_only_pinned_key_auth_and_rejects_batch_injection(self):
-        client = a.Sftp(dict(host='192.0.2.145', user='v8-ci-artifacts',
+        client = a.Sftp(dict(host='192.0.2.145', user='v8-ci-sftp',
                              identity_file='key', known_hosts='hosts'))
         command = client.command()
         self.assertIn('StrictHostKeyChecking=yes', command)
@@ -204,9 +204,9 @@ class VolumeTests(unittest.TestCase):
             os.umask(previous)
         base = self.root / manifest['path']
         for path in [base, base.parent, base / 'bin']:
-            self.assertEqual(path.stat().st_mode & 0o777, 0o770)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o750)
         for path in [base / 'manifest.json', base / 'bin/v8-ci']:
-            self.assertEqual(path.stat().st_mode & 0o777, 0o660)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o640)
 
     def test_symlink_source_is_not_uploaded(self):
         link = Path(self.temp.name) / 'link'

@@ -1,6 +1,7 @@
 """LAN artifact publication and retention. Local storage operations require Linux."""
 from contextlib import contextmanager
 import argparse
+import ctypes
 import glob
 import hashlib
 import json
@@ -53,6 +54,39 @@ def metadata_map(identity):
 def qualified(repository, value):
     return value if repository == 'Kyrales/v8-ci' else f'{repository}:{value}'
 
+
+def receipt_path(identity):
+    validate_identity(identity)
+    return f'meta/commits/{REPOSITORIES[identity["repository"]]}/{identity["run_id"]}-{identity["run_attempt"]}-{identity["producer_job_id"]}-{identity["target"]}.json'
+
+
+def manifest_digest(manifest):
+    return hashlib.sha256(json.dumps(manifest, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def validate_receipt(receipt, manifest):
+    if receipt != dict(path=namespace(manifest['identity']), manifest_sha256=manifest_digest(manifest)):
+        raise ArtifactError('publication-receipt-mismatch')
+
+
+def require_receipt(root, manifest):
+    try:
+        parts = safe_parts(receipt_path(manifest['identity']))
+        with directory(root, parts[:-1]) as parent:
+            validate_receipt(read_json(parent, parts[-1]), manifest)
+    except (OSError, ArtifactError) as error:
+        raise ArtifactError('untrusted-legacy-or-missing-publication-receipt') from error
+
+
+def rename_noreplace(source, destination, parent):
+    # Linux/ext4 is an explicit prerequisite; never fall back to overwriting rename.
+    rename = ctypes.CDLL(None, use_errno=True).renameat2
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    if rename(parent, source.encode(), parent, destination.encode(), 1):
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+
 def namespace(identity):
     validate_identity(identity)
     return '/'.join(['data', REPOSITORIES[identity['repository']], identity['workflow'], str(identity['run_id']),
@@ -99,7 +133,7 @@ def require_volume(root):
 
 
 @contextmanager
-def directory(root, parts=(), create=False, mode=0o770):
+def directory(root, parts=(), create=False, mode=0o750):
     fd = None
     try:
         fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -127,13 +161,16 @@ def directory(root, parts=(), create=False, mode=0o770):
             os.close(fd)
 
 
-def write_json(fd, name, value, mode=0o660):
-    output = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, dir_fd=fd)
+def write_json(fd, name, value, mode=0o640):
+    temporary = name + '.partial-' + uuid.uuid4().hex
+    output = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, dir_fd=fd)
     os.fchmod(output, mode)
     with os.fdopen(output, 'w', encoding='utf-8') as stream:
         json.dump(value, stream, sort_keys=True)
         stream.flush()
         os.fsync(stream.fileno())
+    rename_noreplace(temporary, name, fd)
+    os.fsync(fd)
 
 
 def read_json(fd, name):
@@ -148,25 +185,31 @@ def read_json(fd, name):
 
 
 def copy_file(source, directory_fd, name):
-    input_fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW)
+    input_fd = os.dup(source) if isinstance(source, int) else os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(input_fd, 'rb') as src:
-        if not stat.S_ISREG(os.fstat(src.fileno()).st_mode):
+        info = os.fstat(src.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise ArtifactError('source-not-a-regular-file')
-        output_fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o660, dir_fd=directory_fd)
-        os.fchmod(output_fd, 0o660)
+        output_fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640, dir_fd=directory_fd)
+        os.fchmod(output_fd, 0o640)
         with os.fdopen(output_fd, 'wb') as dst:
             digest = hashlib.sha256()
             size = 0
             while chunk := src.read(1024 * 1024):
+                if size + len(chunk) > min(info.st_size, 2 * 1024**3):
+                    raise ArtifactError('artifact-file-too-large')
                 dst.write(chunk)
                 digest.update(chunk)
                 size += len(chunk)
             dst.flush()
             os.fsync(dst.fileno())
+        after = os.fstat(src.fileno())
+        if (after.st_size, after.st_mtime_ns, after.st_ctime_ns, after.st_nlink) != (info.st_size, info.st_mtime_ns, info.st_ctime_ns, 1):
+            raise ArtifactError('staging-changed-during-copy')
         return {'size': size, 'sha256': digest.hexdigest()}
 
 
-def publish(root, identity, files, *, now=None, checkout_sha=None):
+def publish(root, identity, files, *, now=None, checkout_sha=None, publication_id=None):
     path = namespace(identity)
     if not files or 'manifest.json' in files:
         raise ArtifactError('invalid-artifact-files')
@@ -176,10 +219,10 @@ def publish(root, identity, files, *, now=None, checkout_sha=None):
     temporary = parts[-1] + '.partial-' + uuid.uuid4().hex
     manifest = dict(identity=identity, path=path, created=time.time() if now is None else now,
                     checkout_sha=checkout_sha or identity['sha'],files={})
+    manifest['publication_id'] = publication_id or uuid.uuid4().hex
     with directory(root, parts[:-1], create=True) as parent:
-        os.mkdir(temporary, mode=0o770, dir_fd=parent)
+        os.mkdir(temporary, mode=0o700, dir_fd=parent)
         fd = os.open(temporary, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
-        os.fchmod(fd, 0o770 | (os.fstat(fd).st_mode & stat.S_ISGID))
         try:
             for relative, source in files.items():
                 segments = safe_parts(relative)
@@ -188,27 +231,116 @@ def publish(root, identity, files, *, now=None, checkout_sha=None):
                     for segment in segments[:-1]:
                         created = False
                         try:
-                            os.mkdir(segment, mode=0o770, dir_fd=target)
+                            os.mkdir(segment, mode=0o750, dir_fd=target)
                             created = True
                         except FileExistsError:
                             pass
                         child = os.open(segment, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=target)
                         if created:
-                            os.fchmod(child, 0o770 | (os.fstat(child).st_mode & stat.S_ISGID))
+                            os.fchmod(child, 0o750 | (os.fstat(child).st_mode & stat.S_ISGID))
                         os.close(target)
                         target = child
                     manifest['files'][relative] = copy_file(source, target, segments[-1])
                 finally:
                     os.close(target)
             write_json(fd, 'manifest.json', manifest)
+            os.fchmod(fd, 0o750 | (os.fstat(fd).st_mode & stat.S_ISGID))
             os.fsync(fd)
-            os.rename(temporary, parts[-1], src_dir_fd=parent, dst_dir_fd=parent)
+            rename_noreplace(temporary, parts[-1], parent)
             os.fsync(parent)
         except OSError as error:
             raise ArtifactError('artifact-publication-incomplete') from error
         finally:
             os.close(fd)
+    receipt = safe_parts(receipt_path(identity))
+    with directory(root, receipt[:-1], create=True) as parent:
+        write_json(parent, receipt[-1], dict(path=path, manifest_sha256=manifest_digest(manifest)))
+        os.fsync(parent)
     return manifest
+
+
+def validate_upload(upload, files):
+    if not isinstance(upload, str) or not re.fullmatch('[0-9a-f]{32}', upload):
+        raise ArtifactError('invalid-upload')
+    if (not isinstance(files, list) or not 1 <= len(files) <= 512
+            or any(not isinstance(name, str) or len(name) > 1024 for name in files)
+            or len(set(files)) != len(files) or {'manifest.json','request.json','request.partial'} & set(files)):
+        raise ArtifactError('invalid-artifact-files')
+    for name in files:
+        if len(safe_parts(name)) > 24:
+            raise ArtifactError('artifact-path-too-deep')
+
+
+def commit_staged(root, identity, upload, files, *, checkout_sha):
+    """Only the controller calls this: copy pinned staging fds into new final inodes."""
+    validate_identity(identity)
+    validate_upload(upload, files)
+    try:
+        with directory(root, safe_parts(namespace(identity))) as final:
+            existing = read_json(final, 'manifest.json')
+        if (existing.get('legacy_unverified') or existing.get('publication_id') != upload or existing.get('identity') != identity
+                or existing.get('checkout_sha') != checkout_sha or sorted(existing['files']) != sorted(files)):
+            raise ArtifactError('artifact-already-published')
+        # Recover a lost response (or crash before writing the commit receipt) without
+        # reading producer bytes again. Only controller-created final files qualify.
+        receipt = safe_parts(receipt_path(identity))
+        with directory(root, receipt[:-1], create=True) as parent:
+            try:
+                write_json(parent, receipt[-1], dict(path=existing['path'], manifest_sha256=manifest_digest(existing)))
+                os.fsync(parent)
+            except FileExistsError:
+                validate_receipt(read_json(parent, receipt[-1]), existing)
+        return existing
+    except ArtifactError as error:
+        if not isinstance(error.__cause__, FileNotFoundError):
+            raise
+    except FileNotFoundError:
+        pass
+    sources = {}
+    total = 0
+    try:
+        for name in files:
+            parts = safe_parts(name)
+            with directory(root, ['staging', REPOSITORIES[identity['repository']], upload, *parts[:-1]]) as parent:
+                fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            sources[name] = fd
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or info.st_dev != os.stat(root).st_dev or info.st_size > 2 * 1024**3):
+                raise ArtifactError('unsafe-staged-file')
+            total += info.st_size
+            if total > 4 * 1024**3:
+                raise ArtifactError('artifact-upload-too-large')
+        return publish(root, identity, sources, checkout_sha=checkout_sha, publication_id=upload)
+    except OSError as error:
+        raise ArtifactError('artifact-staging-error') from error
+    finally:
+        for fd in sources.values():
+            os.close(fd)
+
+
+def publication_request(identity, upload, files, checkout_sha):
+    validate_upload(upload, list(files))
+    request = dict(operation='commit-artifacts', repository=identity['repository'],
+                   run_id=identity['run_id'], attempt=identity['run_attempt'],
+                   producer_job_id=identity['producer_job_id'], target=identity['target'],
+                   upload=upload, files=list(files), checkout_sha=checkout_sha)
+    if len(json.dumps(request).encode()) > 16000:
+        raise ArtifactError('publication-request-too-large')
+    return request
+
+
+def publish_local(config, identity, files, checkout_sha):
+    from controller import rpc
+    upload = uuid.uuid4().hex
+    request = publication_request(identity, upload, files, checkout_sha)
+    root = config['artifact_root']
+    with directory(root, ['staging', REPOSITORIES[identity['repository']], upload], create=True, mode=0o770):
+        for relative, source in files.items():
+            parts = safe_parts(relative)
+            with directory(root, ['staging', REPOSITORIES[identity['repository']], upload, *parts[:-1]], create=True, mode=0o770) as parent:
+                copy_file(source, parent, parts[-1])
+    return rpc(config['socket'], request)
 
 
 def validate_manifest(manifest, identity, expected_checkout_sha=None):
@@ -230,6 +362,7 @@ def verify(root, manifest, expected_sha, expected_checkout_sha=None):
         with directory(root, safe_parts(expected_path)) as fd:
             stored = read_json(fd, 'manifest.json')
             validate_manifest(stored,identity,expected_checkout_sha)
+            require_receipt(root, stored)
             for relative, expected in stored['files'].items():
                 parts = safe_parts(relative)
                 source = os.dup(fd)
@@ -313,6 +446,39 @@ def cleanup(root, now, pinned, completed, *, dry_run=True):
     return {'removed': sorted(removed), 'dry_run': dry_run}
 
 
+def cleanup_staging(root, now, active_repositories, *, dry_run=True):
+    removed=[]
+    for repository,slug in REPOSITORIES.items():
+        if repository in active_repositories:
+            continue
+        try:
+            with directory(root,['staging',slug]) as parent:
+                for upload in os.listdir(parent):
+                    if not re.fullmatch('[0-9a-f]{32}',upload):
+                        continue
+                    child=os.open(upload,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=parent)
+                    try:
+                        modified=os.fstat(child).st_mtime
+                        with directory(root,['responses',slug]) as responses:
+                            try:
+                                modified=max(modified,os.stat(upload+'.json',dir_fd=responses,follow_symlinks=False).st_mtime)
+                            except FileNotFoundError:
+                                pass
+                            if now-modified<7*86400:
+                                continue
+                            removed.append('staging/'+slug+'/'+upload)
+                            if not dry_run:
+                                _remove_contents(child)
+                                os.rmdir(upload,dir_fd=parent)
+                                try: os.unlink(upload+'.json',dir_fd=responses)
+                                except FileNotFoundError: pass
+                    finally:
+                        os.close(child)
+        except (OSError,ArtifactError):
+            continue
+    return sorted(removed)
+
+
 def validate_session_pointer(pointer, runner_name, run_id, attempt, sha):
     identity = pointer['identity']
     validate_identity(identity)
@@ -339,7 +505,7 @@ def wait_session_pointer(read, *, clock=time.monotonic, sleep=time.sleep):
 class Sftp:
     def __init__(self, config):
         self.config = config
-        if config['host'] != '192.0.2.145' or config['user'] != 'v8-ci-artifacts':
+        if config['host'] != '192.0.2.145' or config['user'] not in ('v8-ci-sftp', 'sample-sftp'):
             raise ArtifactError('storage-endpoint-denied')
 
     def command(self):
@@ -380,7 +546,12 @@ class Sftp:
         path = namespace(identity)
         if not files or 'manifest.json' in files:
             raise ArtifactError('invalid-artifact-files')
-        staged = path + '.partial-' + uuid.uuid4().hex
+        upload = uuid.uuid4().hex
+        request = publication_request(identity, upload, files, checkout_sha or identity['sha'])
+        expected_user = {'Kyrales/v8-ci': 'v8-ci-sftp', 'Kyrales/Sample_1C': 'sample-sftp'}[identity['repository']]
+        if self.config['user'] != expected_user:
+            raise ArtifactError('project-sftp-principal-mismatch')
+        staged = 'staging/' + REPOSITORIES[identity['repository']] + '/' + upload
         directories = set()
         manifest = dict(identity=identity, path=path, created=time.time(),checkout_sha=checkout_sha or identity['sha'],files={})
         commands = []
@@ -413,11 +584,25 @@ class Sftp:
                     if output.stat().st_size != expected['size'] or hashlib.file_digest(stream, 'sha256').hexdigest() != expected['sha256']:
                         raise ArtifactError('sftp-upload-verification-failed')
                 output.unlink()
-            local_manifest = Path(temp) / 'manifest.json'
-            local_manifest.write_text(json.dumps(manifest, sort_keys=True), encoding='utf-8')
-            self.batch([f'put {self.quote(local_manifest)} {self.quote("/"+staged+"/manifest.json")}',
-                        f'rename {self.quote("/"+staged)} {self.quote("/"+path)}'])
-        return manifest
+            local_request = Path(temp) / 'request.json'
+            local_request.write_text(json.dumps(request), encoding='utf-8')
+            self.batch([f'put {self.quote(local_request)} {self.quote("/"+staged+"/request.partial")}',
+                        f'rename {self.quote("/"+staged+"/request.partial")} {self.quote("/"+staged+"/request.json")}'])
+        deadline = time.monotonic() + 300
+        while time.monotonic() < deadline:
+            try:
+                response = self.get_json(f'responses/{REPOSITORIES[identity["repository"]]}/{upload}.json')
+            except ArtifactError:
+                time.sleep(2)
+                continue
+            if 'error' in response:
+                raise ArtifactError('controller-publication-rejected')
+            validate_manifest(response, identity, checkout_sha or identity['sha'])
+            if response['files'] != manifest['files']:
+                raise ArtifactError('controller-upload-hash-mismatch')
+            validate_receipt(self.get_json(receipt_path(identity)), response)
+            return response
+        raise ArtifactError('controller-publication-timeout')
 
     def fetch(self, ref, expected_sha, destination, checkout_sha=None):
         identity = {key: ref[key] for key in IDENTITY_FIELDS}
@@ -426,6 +611,7 @@ class Sftp:
             raise ArtifactError('artifact-identity-mismatch')
         manifest = self.get_json(path+'/manifest.json')
         validate_manifest(manifest,identity,checkout_sha)
+        validate_receipt(self.get_json(receipt_path(identity)), manifest)
         destination = Path(destination).absolute()
         with tempfile.TemporaryDirectory() as temp:
             for index, (relative, expected) in enumerate(manifest['files'].items()):
@@ -477,6 +663,18 @@ def job_context(config,target):
     return identity,None,checkout
 
 
+def load_config(path):
+    config=json.loads(Path(path).read_text(encoding='utf-8-sig'))
+    if os.name=='nt' and 'principals' in config:
+        result=subprocess.run(['C:/Windows/System32/whoami.exe','/user','/fo','csv','/nh'],
+                              capture_output=True,text=True,check=True,timeout=10)
+        sids=re.findall(r'S-1-5-[0-9-]+',result.stdout)
+        if len(sids)!=1 or sids[0] not in config['principals']:
+            raise ArtifactError('windows-project-principal-denied')
+        config=json.loads(Path(config['principals'][sids[0]]).read_text(encoding='utf-8-sig'))
+    return config
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config',default='C:/ProgramData/V8CiArtifacts/config.json' if os.name=='nt' else '/etc/v8-ci-worker.json')
@@ -488,7 +686,7 @@ def main():
     fetch_parser.add_argument('--target',required=True);fetch_parser.add_argument('--destination',required=True)
     cleanup_parser=sub.add_parser('cleanup');cleanup_parser.add_argument('--dry-run',action='store_true')
     args=parser.parse_args()
-    config=json.loads(Path(args.config).read_text())
+    config=load_config(args.config)
     from controller import rpc
     if args.operation=='cleanup':
         print(json.dumps(rpc(config['socket'],dict(operation='cleanup',dry_run=args.dry_run))))
@@ -513,7 +711,7 @@ def main():
         if os.name=='nt':
             manifest=Sftp(config['sftp']).publish(identity,files,checkout_sha=checkout)
         else:
-            manifest=publish(config['artifact_root'],identity,files,checkout_sha=checkout)
+            manifest=publish_local(config,identity,files,checkout)
         print(json.dumps(dict(identity=identity,path=manifest['path'],files=list(manifest['files']))))
         summary=os.environ.get('GITHUB_STEP_SUMMARY')
         if summary:

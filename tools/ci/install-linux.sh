@@ -4,6 +4,10 @@ set -euo pipefail
 test "$(id -u)" = 0
 test "$(hostname)" = linux
 artifact_root=/srv/v8-ci-artifacts
+if test -e "$artifact_root/.publication-isolation-v2.json"; then
+    echo 'Project publication isolation is installed; use isolate-linux.py instead of legacy bootstrap' >&2
+    exit 1
+fi
 expected_uuid=3e0700a3-49c3-4271-991b-d58472283838
 expected_fsid=27d51ca7497aeb3b
 mountpoint -q "$artifact_root"
@@ -31,7 +35,9 @@ install -d -o v8-ci-controller -g v8-ci-controller -m 0700 /etc/v8-ci-controller
 chown root:root "$artifact_root"
 chmod 0755 "$artifact_root"
 install -d -o v8-ci-controller -g v8-ci-artifacts -m 2750 "$artifact_root/meta" "$artifact_root/meta/maps" "$artifact_root/meta/sessions"
-install -d -o root -g v8-ci-artifacts -m 2770 "$artifact_root/data"
+install -d -o v8-ci-controller -g v8-ci-artifacts -m 2750 "$artifact_root/data"
+# Project staging/SFTP identities are provisioned by isolate-linux.py.
+# Never restore producer group-write permissions on committed data.
 printf '{"uuid":"%s","fsid":"%s","source":"/dev/mapper/pve-vm--200--disk--1"}\n' "$expected_uuid" "$expected_fsid" > "$artifact_root/.v8ci-volume.json"
 chown root:v8-ci-artifacts "$artifact_root/.v8ci-volume.json"
 chmod 0640 "$artifact_root/.v8ci-volume.json"

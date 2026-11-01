@@ -1,7 +1,7 @@
 name: sample-runner
 services:
   runner:
-    image: sha256:76d3d5976486d6bbd910971f6886e55df9e49ed39ee8e685d39785fae565dd42
+    image: local/github-runner:latest
     pull_policy: never
     container_name: sample-github-runner
     hostname: sample-linux-runner
@@ -57,6 +57,11 @@ services:
       - type: bind
         source: /srv/v8-ci-artifacts
         target: /srv/v8-ci-artifacts
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: /srv/v8-ci-artifacts/staging/Kyrales_Sample_1C
+        target: /srv/v8-ci-artifacts/staging/Kyrales_Sample_1C
         bind: {create_host_path: false}
     healthcheck:
       test: [CMD-SHELL, 'pgrep -x Runner.Listener >/dev/null && test -S /run/v8-ci-controller/control.sock']

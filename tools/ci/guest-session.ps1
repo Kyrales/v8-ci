@@ -1,4 +1,4 @@
-param([switch] $Library)
+param([switch] $Library, [string] $Repository)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
@@ -52,14 +52,27 @@ function Clear-V8CiSessionRunner([string] $Root, [string] $SessionId, [scriptblo
 }
 
 if ($Library) { return }
-$root = 'C:\ProgramData\V8CiRunner'
-. (Join-Path $root 'guest-control.ps1') -Library
+. 'C:\ProgramData\V8CiRunner\guest-control.ps1' -Library
+$profile = Get-V8CiProjectProfile $Repository
+$expectedSid = (Get-LocalUser -Name $profile.Account).SID.Value
+if ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value -cne $expectedSid) { throw 'project-principal-mismatch' }
+$root = $profile.Root
 $request = Read-V8CiRequest (Get-Content -Raw (Join-Path $root 'requests/current.json'))
+if ($request.repository -cne $Repository) { throw 'project-request-mismatch' }
+$env:HOME = Join-Path $root 'home'
+$env:TEMP = Join-Path $root 'temp'
+$env:TMP = $env:TEMP
+$env:DOTNET_CLI_HOME = Join-Path $root 'cache/dotnet'
+$env:CARGO_HOME = Join-Path $root 'cache/cargo'
+$env:RUSTUP_HOME = Join-Path $root 'cache/rustup'
+$env:NUGET_PACKAGES = Join-Path $root 'cache/nuget'
+$env:GIT_CONFIG_GLOBAL = Join-Path $env:HOME '.gitconfig'
+$env:PATH = 'C:\ProgramData\V8CiToolchain\gh;C:\ProgramData\V8CiToolchain\cargo\bin;' + $env:PATH
 $session = Join-Path $root "sessions/$($request.session_id)"
 # No reuse or autonomous restart of a previous listener's workdir.
 New-Item -ItemType Directory -Path $session -ErrorAction Stop | Out-Null
 $runner = Join-Path $session 'runner'
-Copy-Item -LiteralPath (Join-Path $root 'runner-template') -Destination $runner -Recurse
+Copy-Item -LiteralPath 'C:\ProgramData\V8CiRunner\runner-template' -Destination $runner -Recurse
 Set-Location $runner
 try {
     $env:ACTIONS_RUNNER_INPUT_TOKEN = $request.registration_token

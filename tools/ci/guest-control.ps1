@@ -2,6 +2,20 @@
 param([switch] $Library)
 $ErrorActionPreference = 'Stop'
 
+function Get-V8CiProjectProfile([string] $Repository) {
+    $slug = switch -CaseSensitive ($Repository) {
+        'Kyrales/v8-ci' { 'v8-ci' }
+        'Kyrales/Sample_1C' { 'sample' }
+        default { throw 'repository-denied' }
+    }
+    return @{
+        Root = "C:\ProgramData\V8CiProjects\$slug"
+        Account = "ci-$slug-build"
+        Task = "V8CiRunnerSession-$slug"
+        Repository = $Repository
+    }
+}
+
 function Get-V8CiRepositoryUrl([string] $Repository) {
     switch -CaseSensitive ($Repository) {
         'Kyrales/v8-ci' { return 'https://github.com/Kyrales/v8-ci' }
@@ -61,7 +75,16 @@ function Get-V8CiListenerState([string] $TaskState, [int] $ProcessCount, [bool] 
 function Get-V8CiGuestStatus {
     $scheduler = New-Object -ComObject 'Schedule.Service'
     $scheduler.Connect()
-    $task = $scheduler.GetFolder('\').GetTask('V8CiRunnerSession')
+    $current = $null
+    if (Test-Path $script:RequestPath) { $current = Get-Content -Raw $script:RequestPath | ConvertFrom-Json -AsHashtable }
+    $repository = if ($current) { $current.repository } else { 'Kyrales/v8-ci' }
+    $profile = Get-V8CiProjectProfile $repository
+    $task = $scheduler.GetFolder('\').GetTask($profile.Task)
+    foreach ($otherRepository in @('Kyrales/v8-ci','Kyrales/Sample_1C')) {
+        $other = Get-V8CiProjectProfile $otherRepository
+        $otherTask = $scheduler.GetFolder('\').GetTask($other.Task)
+        if ($other.Task -ne $profile.Task -and [int]$otherTask.State -ne 3) { throw 'other-project-task-not-idle' }
+    }
     $taskState = switch ([int]$task.State) { 3 { 'Ready' } 4 { 'Running' } default { 'Unknown' } }
     $queryOk = $true
     $processCount = 0
@@ -69,11 +92,9 @@ function Get-V8CiGuestStatus {
         $processCount = @([Diagnostics.Process]::GetProcesses() | Where-Object ProcessName -in @('Runner.Listener','Runner.Worker')).Count
     } catch { $queryOk = $false }
     $alive = Get-V8CiListenerState $taskState $processCount $queryOk
-    $current = $null
-    if (Test-Path $script:RequestPath) { $current = Get-Content -Raw $script:RequestPath | ConvertFrom-Json -AsHashtable }
     # A build-owned file may request secret removal, never prove listener exit.
     if ($current -and $current.registration_token -and
-        (Test-Path (Join-Path $script:Root "runtime/$($current.session_id).consumed"))) {
+        (Test-Path (Join-Path $profile.Root "runtime/$($current.session_id).consumed"))) {
         $current.registration_token = $null
         Write-V8CiCurrentRequest $current
     }
@@ -92,6 +113,10 @@ function Write-V8CiCurrentRequest($Request) {
     $temporary = $script:RequestPath + '.tmp'
     $Request | ConvertTo-Json -Compress | Set-Content -LiteralPath $temporary -Encoding utf8NoBOM
     Move-Item -LiteralPath $temporary -Destination $script:RequestPath -Force
+    $profile = Get-V8CiProjectProfile $Request.repository
+    $projectRequest = Join-Path $profile.Root 'requests/current.json'
+    $Request | ConvertTo-Json -Compress | Set-Content -LiteralPath ($projectRequest+'.tmp') -Encoding utf8NoBOM
+    Move-Item -LiteralPath ($projectRequest+'.tmp') -Destination $projectRequest -Force
 }
 
 if (!$Library) {
@@ -108,7 +133,8 @@ if (!$Library) {
                 Write-V8CiCurrentRequest $request
                 $scheduler = New-Object -ComObject 'Schedule.Service'
                 $scheduler.Connect()
-                $scheduler.GetFolder('\').GetTask('V8CiRunnerSession').Run($null) | Out-Null
+                $profile = Get-V8CiProjectProfile $request.repository
+                $scheduler.GetFolder('\').GetTask($profile.Task).Run($null) | Out-Null
             }
             $status['result']=$decision
             $status['session_id']=$request.session_id

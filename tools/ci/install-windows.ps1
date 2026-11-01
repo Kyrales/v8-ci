@@ -92,6 +92,9 @@ function Grant-V8CiBatchLogonRight([string] $Sid) {
 }
 
 if (!$Library) {
+    if (!$ToolchainOnly -and (Test-Path 'C:/ProgramData/V8CiProjects')) {
+        throw 'Project isolation already provisioned; use isolate-windows.ps1 instead of legacy bootstrap'
+    }
     $principal=[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
     if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'administrator-required' }
     if (!$ToolchainOnly -and $ControlPublicKey -notmatch '^ssh-ed25519 [A-Za-z0-9+/]{68}( [^\r\n]*)?$') { throw 'ed25519-control-key-required' }
@@ -177,5 +180,5 @@ Match User ci-admin
     }
     Set-Service sshd -StartupType Automatic
     Restart-Service sshd
-    'Windows supervisor installed; readiness remains false until batch toolchain verification.'
+    'Bootstrap installed. Provision pinned known_hosts, then run isolate-windows.ps1; readiness remains false until both project tasks/toolchains are verified.'
 }
