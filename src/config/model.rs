@@ -695,7 +695,49 @@ pub struct RawReleasePublishConfig {
     pub gitlab: Option<RawGitLabConfig>,
 }
 
-pub type RawGitLabConfig = RawGitFlicConfig;
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawGitLabConfig {
+    pub api_url: String,
+    pub project: String,
+    pub token: String,
+    #[serde(default)]
+    pub registry_token: Option<String>,
+    pub connect_timeout: String,
+    pub request_timeout: String,
+    #[serde(default)]
+    pub publish_mode: PublishMode,
+    #[serde(default = "default_snapshot_retention")]
+    pub snapshot_retention: usize,
+    #[serde(
+        default,
+        skip_serializing_if = "RawGitLabConfig::tls_verification_enabled"
+    )]
+    pub insecure_skip_tls_verify: bool,
+}
+
+impl RawGitLabConfig {
+    fn tls_verification_enabled(insecure_skip_tls_verify: &bool) -> bool {
+        !*insecure_skip_tls_verify
+    }
+}
+
+impl Debug for RawGitLabConfig {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RawGitLabConfig")
+            .field("api_url", &self.api_url)
+            .field("project", &self.project)
+            .field("token", &"[REDACTED]")
+            .field("registry_token", &"[REDACTED]")
+            .field("connect_timeout", &self.connect_timeout)
+            .field("request_timeout", &self.request_timeout)
+            .field("publish_mode", &self.publish_mode)
+            .field("snapshot_retention", &self.snapshot_retention)
+            .field("insecure_skip_tls_verify", &self.insecure_skip_tls_verify)
+            .finish()
+    }
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1469,6 +1511,7 @@ pub struct GitFlicConfig {
     pub request_timeout: Duration,
     pub publish_mode: PublishMode,
     pub snapshot_retention: usize,
+    pub insecure_skip_tls_verify: bool,
 }
 
 pub type GitLabConfig = GitFlicConfig;

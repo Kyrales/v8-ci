@@ -104,6 +104,7 @@ internal static class OrchestratorFields
             Add(prefix + ".connect_timeout", "Duration", "Интеграции", "duration");
             Add(prefix + ".snapshot_retention", "Number", "Интеграции", "nonnegative-integer");
         }
+        Add("release.publish.gitlab.insecure_skip_tls_verify", "Boolean", "Интеграции", "boolean");
         Texts("notify.send.", "Интеграции", "title", "locale", "timezone");
         Texts("notify.send.telegram.", "Интеграции", "api_url", "chat_id", "token");
         Add("cleanup", "Object", "Проект", "object"); Add("cleanup.enabled", "Boolean", "Проект", "boolean"); Add("cleanup.timeout", "Duration", "Проект", "duration");

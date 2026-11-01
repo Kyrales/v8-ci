@@ -1,6 +1,6 @@
 [package]
 name = "v8-ci"
-version = "0.1.19"
+version = "0.1.20"
 edition = "2024"
 rust-version = "1.98"
 
@@ -37,6 +37,7 @@ libc = "0.2"
 process-wrap = { version = "8", default-features = false, features = ["kill-on-drop", "process-group", "tokio1"] }
 
 [dev-dependencies]
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 assert_cmd = "2"
 tokio = { version = "1", features = ["test-util"] }
 

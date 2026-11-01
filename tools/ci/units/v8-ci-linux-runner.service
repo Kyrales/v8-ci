@@ -1,0 +1,22 @@
+[Unit]
+Description=v8-ci Linux GitHub Actions runner
+After=network-online.target v8-ci-controller.service
+Wants=network-online.target
+RequiresMountsFor=/srv/v8-ci-artifacts
+
+[Service]
+Type=simple
+User=v8-ci-worker
+Group=v8-ci-worker
+SupplementaryGroups=v8-ci-workers v8-ci-artifacts
+WorkingDirectory=/var/lib/v8-ci-worker/runner
+ExecStart=/var/lib/v8-ci-worker/runner/run.sh
+Environment=PATH=/var/lib/v8-ci-worker/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+Restart=on-failure
+RestartSec=15
+UMask=0007
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

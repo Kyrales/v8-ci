@@ -2,6 +2,16 @@ name: portable
 
 on:
   workflow_dispatch:
+    inputs:
+      smoke_only:
+        description: Run only the Windows runner lifecycle smoke check
+        type: boolean
+        default: false
+      hold_seconds:
+        description: Seconds to keep the smoke job alive (0 to 120)
+        type: choice
+        default: '0'
+        options: ['0', '60', '120']
   push:
     tags:
       - "v*"
@@ -11,21 +21,32 @@ permissions:
 
 jobs:
   linux:
+    if: >-
+      github.repository == 'Kyrales/v8-ci' && inputs.smoke_only != true &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/feature/') || startsWith(github.ref, 'refs/tags/v') ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/fix/14_gitlab_prod'))
+    name: linux-${{ matrix.target }}
     strategy:
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
-            packages: ""
+            artifact-target: gnu
           - target: x86_64-unknown-linux-musl
-            packages: musl-tools
-    runs-on: ubuntu-latest
+            artifact-target: musl
+    runs-on: [self-hosted, linux, x64, v8-ci-homelander]
     steps:
+      - name: Verify controller job identity before checkout
+        shell: bash
+        env:
+          ARTIFACT_TARGET: ${{ matrix.artifact-target }}
+        run: |
+          set -Eeuo pipefail
+          for attempt in {1..60}; do
+            if python3 /opt/v8-ci-infra/controller.py current-job --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --runner-name "$RUNNER_NAME" --yaml-job "$GITHUB_JOB" --target "$ARTIFACT_TARGET"; then exit 0; fi
+            sleep 3
+          done
+          exit 1
       - uses: actions/checkout@v6
-      - name: Install native packages
-        if: matrix.packages != ''
-        run: sudo apt-get update && sudo apt-get install -y ${{ matrix.packages }}
-      - name: Install Rust 1.98
-        run: rustup toolchain install 1.98.0 --profile minimal --target ${{ matrix.target }}
       - name: Build archive
         shell: bash
         run: |
@@ -39,23 +60,39 @@ jobs:
           sha256sum "${archive}" > "${archive}.sha256"
           tar -xzf "${archive}" -C smoke
           smoke/v8-ci --help
-      - uses: actions/upload-artifact@v7
-        with:
-          name: v8-ci-${{ matrix.target }}
-          path: |
-            v8-ci-${{ matrix.target }}.tar.gz
-            v8-ci-${{ matrix.target }}.tar.gz.sha256
-          if-no-files-found: error
+      - name: Publish archive to LAN
+        env:
+          ARTIFACT_TARGET: ${{ matrix.artifact-target }}
+          BUILD_TARGET: ${{ matrix.target }}
+        run: |
+          archive="v8-ci-${BUILD_TARGET}.tar.gz"
+          python3 /opt/v8-ci-infra/artifacts.py publish --target "$ARTIFACT_TARGET" --file "$archive=$archive" --file "$archive.sha256=$archive.sha256"
+
+  prepare-windows:
+    needs: linux
+    runs-on: [self-hosted, linux, x64, v8-ci-homelander]
+    timeout-minutes: 20
+    steps:
+      - name: Acquire Windows VM and wait for supervisor
+        run: |
+          for attempt in {1..60}; do
+            if python3 /opt/v8-ci-infra/controller.py acquire --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"; then exit 0; fi
+            sleep 3
+          done
+          exit 1
 
   windows:
-    needs: linux
-    runs-on: windows-latest
+    needs: prepare-windows
+    runs-on: [self-hosted, windows, x64, v8-ci-windows]
+    env:
+      DOTNET_CLI_HOME: C:/ProgramData/V8CiProjects/v8-ci/cache/dotnet
+      CARGO_HOME: C:/ProgramData/V8CiProjects/v8-ci/cache/cargo
+      RUSTUP_HOME: C:/ProgramData/V8CiProjects/v8-ci/cache/rustup
     steps:
       - uses: actions/checkout@v6
-      - uses: actions/download-artifact@v8
-        with:
-          name: v8-ci-x86_64-unknown-linux-musl
-          path: image-runtime
+      - name: Fetch verified image runtime from LAN
+        shell: pwsh
+        run: '& "C:/Program Files/Python314/python.exe" C:/ProgramData/V8CiArtifacts/artifacts.py fetch --job-target windows-msvc --target musl --destination image-runtime'
       - name: Prepare image runtime
         shell: pwsh
         run: |
@@ -65,12 +102,6 @@ jobs:
           if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) { throw 'Image runtime checksum mismatch.' }
           tar -xzf $archive -C build/release/linux/musl
           if ($LASTEXITCODE -ne 0) { throw 'Image runtime extraction failed.' }
-      - uses: actions/setup-dotnet@v5
-        with:
-          dotnet-version: '10.0.x'
-      - name: Install Rust 1.98
-        shell: pwsh
-        run: rustup toolchain install 1.98.0 --profile minimal --target x86_64-pc-windows-msvc
       - name: Build archive
         shell: pwsh
         run: |
@@ -85,26 +116,34 @@ jobs:
           Expand-Archive $archive smoke
           & smoke/v8-ci.exe --help
           if ($LASTEXITCODE -ne 0) { throw 'CLI smoke failed.' }
-      - uses: actions/upload-artifact@v7
-        with:
-          name: v8-ci-x86_64-pc-windows-msvc
-          path: |
-            v8-ci-x86_64-pc-windows-msvc.zip
-            v8-ci-x86_64-pc-windows-msvc.zip.sha256
-          if-no-files-found: error
+      - name: Publish Windows archive to LAN
+        shell: pwsh
+        run: '& "C:/Program Files/Python314/python.exe" C:/ProgramData/V8CiArtifacts/artifacts.py publish --target windows-msvc --file v8-ci-x86_64-pc-windows-msvc.zip=v8-ci-x86_64-pc-windows-msvc.zip --file v8-ci-x86_64-pc-windows-msvc.zip.sha256=v8-ci-x86_64-pc-windows-msvc.zip.sha256'
 
   release:
     if: github.ref_type == 'tag'
     needs: [linux, windows]
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, v8-ci-homelander]
     permissions:
       contents: write
     steps:
+      - name: Verify controller job identity before checkout
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for attempt in {1..60}; do
+            if python3 /opt/v8-ci-infra/controller.py current-job --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --runner-name "$RUNNER_NAME" --yaml-job "$GITHUB_JOB" --target release; then exit 0; fi
+            sleep 3
+          done
+          exit 1
       - uses: actions/checkout@v6
-      - uses: actions/download-artifact@v8
-        with:
-          path: release-assets
-          merge-multiple: true
+      - name: Fetch verified release assets from LAN
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for target in gnu musl windows-msvc; do
+            python3 /opt/v8-ci-infra/artifacts.py fetch --job-target release --target "$target" --destination release-assets
+          done
       - name: Extract release notes
         shell: bash
         run: |
@@ -130,3 +169,63 @@ jobs:
           else
             gh release create "${tag}" --title "${tag}" --notes-file release-notes.md release-assets/*
           fi
+
+  release-windows:
+    if: >-
+      always() && github.repository == 'Kyrales/v8-ci' &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/feature/') || startsWith(github.ref, 'refs/tags/v') ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/fix/14_gitlab_prod'))
+    needs: [linux, prepare-windows, windows, release, smoke-prepare, windows-smoke]
+    runs-on: [self-hosted, linux, x64, v8-ci-homelander]
+    steps:
+      - name: Notify controller of workflow completion
+        run: |
+          for attempt in {1..60}; do
+            if python3 /opt/v8-ci-infra/controller.py release --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"; then exit 0; fi
+            sleep 3
+          done
+          exit 1
+
+  smoke-prepare:
+    if: >-
+      github.repository == 'Kyrales/v8-ci' &&
+      github.event_name == 'workflow_dispatch' && inputs.smoke_only == true &&
+      github.ref == 'refs/heads/fix/14_gitlab_prod'
+    runs-on: [self-hosted, linux, x64, v8-ci-homelander]
+    timeout-minutes: 20
+    steps:
+      - name: Acquire Windows VM
+        run: |
+          for attempt in {1..60}; do
+            if python3 /opt/v8-ci-infra/controller.py acquire --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"; then exit 0; fi
+            sleep 3
+          done
+          exit 1
+  windows-smoke:
+    needs: smoke-prepare
+    runs-on: [self-hosted, windows, x64, v8-ci-windows]
+    timeout-minutes: 5
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      HOLD_SECONDS: ${{ inputs.hold_seconds }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Verify batch identity and toolchain
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $identity = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+          $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
+          if ($identity -notmatch '\\ci-v8-ci-build$' -or $session -ne 0) { throw 'Unexpected build identity/session' }
+          & 'C:/Program Files/Python314/python.exe' --version
+          if ($LASTEXITCODE) { throw 'Python failed' }
+          dotnet --version
+          if ($LASTEXITCODE) { throw '.NET failed' }
+          $seconds = [int]$env:HOLD_SECONDS
+          if ($seconds -notin @(0, 60, 120)) { throw 'Invalid hold duration' }
+          @{ identity = $identity; session = $session; run = $env:GITHUB_RUN_ID; attempt = $env:GITHUB_RUN_ATTEMPT } |
+            ConvertTo-Json | Set-Content -Encoding utf8 smoke.json
+          if ($seconds) { Start-Sleep -Seconds $seconds }
+      - name: Publish smoke report to LAN
+        run: '& "C:/Program Files/Python314/python.exe" C:/ProgramData/V8CiArtifacts/artifacts.py publish --target smoke --file smoke.json=smoke.json'

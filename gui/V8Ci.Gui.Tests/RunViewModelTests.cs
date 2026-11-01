@@ -962,15 +962,18 @@ public sealed class RunViewModelTests
     [Fact]
     public async Task RecheckFollowsChangedDefaultProfileAndRefreshesFields()
     {
-        await WithRun(async (model, documents, _) =>
+        await WithRun(async (model, documents, root) =>
         {
             var yaml = await File.ReadAllTextAsync(documents.ConfigurationPath);
             await File.WriteAllTextAsync(documents.ConfigurationPath, yaml
                 .Replace("default_profile: local", "default_profile: updated", StringComparison.Ordinal)
                 .Replace("profiles:\n", "profiles:\n  updated:\n    executor: {type: local}\n", StringComparison.Ordinal)
                 .Replace("type: file", "type: file, path: updated-base", StringComparison.Ordinal));
-            Assert.True(await model.CheckAsync(CancellationToken.None), model.Error);
+            Assert.False(await model.CheckAsync(CancellationToken.None));
             Assert.Equal("updated", model.SelectedProfile?.Name);
+            Assert.True(model.NeedsPolicyReview);
+            Assert.True((await new SaveCoordinator(Path.Combine(root, "backups")).SaveAsync(documents, new HashSet<string>(), CancellationToken.None)).Success);
+            Assert.True(await model.CheckAsync(CancellationToken.None), model.Error);
             var form = new ConfigurationForm(documents, documents.ConfigurationPath, "orchestrator");
             Assert.Equal("updated-base", form.ReadValue(["infobase", "path"])!.GetValue<string>());
         });
@@ -1068,7 +1071,7 @@ public sealed class RunViewModelTests
             Assert.True(await shell.Run.CheckAsync(CancellationToken.None), shell.Run.Error);
             Sta.Run(() =>
             {
-                var window = new MainWindow(shell, new ProjectCatalog(Path.Combine(root, "projects.json")));
+                var window = new MainWindow(shell, new ProjectCatalog(Path.Combine(root, "projects.json"))) { ShowActivated = false };
                 window.Width = 1024; window.Height = 720;
                 try
                 {
@@ -1248,7 +1251,7 @@ public sealed class RunViewModelTests
                 Assert.Same(shell.Run, shell.RunDisplay);
                 Sta.Run(() =>
                 {
-                    var window = new MainWindow(shell, new ProjectCatalog(Path.Combine(root, "projects.json")));
+                    var window = new MainWindow(shell, new ProjectCatalog(Path.Combine(root, "projects.json"))) { ShowActivated = false };
                     try
                     {
                         window.Width = 1024; window.Height = 720; window.Show();
@@ -1920,6 +1923,43 @@ public sealed class RunViewModelTests
             var child = VisualTreeHelper.GetChild(parent, index); yield return child;
             foreach (var descendant in Descendants(child)) yield return descendant;
         }
+    }
+
+    [Fact]
+    public async Task SwitchingProfileRequiresItsOwnPolicyAndRejectsMissingLockRoot()
+    {
+        await WithRun(async (model, documents, root) =>
+        {
+            documents.SetYamlValue(documents.ConfigurationPath, ["profiles", "remote", "executor", "type"], "local");
+            documents.SetYamlValue(documents.ConfigurationPath, ["profiles", "remote", "infobase", "type"], "server");
+            documents.SetYamlValue(documents.ConfigurationPath, ["profiles", "remote", "infobase", "locks", "mode"], "shared");
+            documents.SetYamlValue(documents.ConfigurationPath, ["profiles", "remote", "infobase", "locks", "root"], "missing-locks");
+            foreach (var document in documents.Documents.Where(document => document.NeedsDiffApproval))
+                documents.ApproveRewrite(document.Path, document.DraftHash);
+            var saver = new SaveCoordinator(Path.Combine(root, "backups"));
+            var saved = await saver.SaveAsync(documents, new HashSet<string>(), CancellationToken.None);
+            Assert.True(saved.Success, string.Join("\n", saved.Diagnostics));
+            Assert.True(documents.HostPolicy!.IsTrusted);
+            model.SelectedProfile = model.Profiles.Single(choice => choice.Name == "remote");
+            Assert.True(model.NeedsPolicyReview);
+            Assert.False(model.CanCheck);
+            await documents.HostPolicy.RefreshSavedAsync(CancellationToken.None);
+            Assert.False(documents.HostPolicy.IsTrusted);
+            await documents.HostPolicy.RefreshAsync(CancellationToken.None);
+            Assert.Null(documents.HostPolicy.Preview);
+            Assert.Contains("profiles.remote.infobase.locks.root", documents.HostPolicy.Diagnostic);
+            model.SelectedProfile = model.Profiles.Single(choice => choice.Name == "local");
+            await documents.HostPolicy.RefreshAsync(CancellationToken.None);
+            Assert.True(documents.HostPolicy.IsTrusted);
+            Directory.CreateDirectory(Path.Combine(documents.Project.RepositoryPath, "missing-locks"));
+            model.SelectedProfile = model.Profiles.Single(choice => choice.Name == "remote");
+            Assert.True((await saver.SaveAsync(documents, new HashSet<string>(), CancellationToken.None)).Success);
+            Assert.True(documents.HostPolicy.IsTrusted);
+            Assert.Contains(Path.Combine(documents.Project.RepositoryPath, "missing-locks"), documents.HostPolicy.Preview!.SharedLockRoots);
+            model.SelectedProfile = model.Profiles.Single(choice => choice.Name == "local");
+            await documents.HostPolicy.RefreshAsync(CancellationToken.None);
+            Assert.False(documents.HostPolicy.IsTrusted);
+        });
     }
 
     private static async Task WithRun(Func<RunViewModel, DocumentSet, string, Task> action)
