@@ -184,11 +184,11 @@ def read_json(fd, name):
         return json.loads(data)
 
 
-def copy_file(source, directory_fd, name):
+def copy_file(source, directory_fd, name, *, allow_source_hardlinks=False):
     input_fd = os.dup(source) if isinstance(source, int) else os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(input_fd, 'rb') as src:
         info = os.fstat(src.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        if not stat.S_ISREG(info.st_mode) or (info.st_nlink != 1 and not allow_source_hardlinks):
             raise ArtifactError('source-not-a-regular-file')
         output_fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640, dir_fd=directory_fd)
         os.fchmod(output_fd, 0o640)
@@ -204,7 +204,7 @@ def copy_file(source, directory_fd, name):
             dst.flush()
             os.fsync(dst.fileno())
         after = os.fstat(src.fileno())
-        if (after.st_size, after.st_mtime_ns, after.st_ctime_ns, after.st_nlink) != (info.st_size, info.st_mtime_ns, info.st_ctime_ns, 1):
+        if (after.st_size, after.st_mtime_ns, after.st_ctime_ns, after.st_nlink) != (info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_nlink):
             raise ArtifactError('staging-changed-during-copy')
         return {'size': size, 'sha256': digest.hexdigest()}
 
@@ -339,7 +339,10 @@ def publish_local(config, identity, files, checkout_sha):
         for relative, source in files.items():
             parts = safe_parts(relative)
             with directory(root, ['staging', REPOSITORIES[identity['repository']], upload, *parts[:-1]], create=True, mode=0o770) as parent:
-                copy_file(source, parent, parts[-1])
+                # Cargo links its release executable to deps/. This producer-side
+                # copy creates a new single-link staging inode; controller-side
+                # copies keep the strict no-hardlinks default.
+                copy_file(source, parent, parts[-1], allow_source_hardlinks=True)
     return rpc(config['socket'], request)
 
 

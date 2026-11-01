@@ -225,6 +225,17 @@ class AuthorizationTests(unittest.TestCase):
             self.assertFalse((Path(root)/'data').exists())
             self.assertEqual(rpc.call_args.args[1]['operation'],'commit-artifacts')
 
+    def test_cargo_hardlinked_output_is_copied_to_a_single_link_staging_inode(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(a,'require_volume'), patch('controller.rpc') as rpc:
+            stage=Path(root)/'staging/Kyrales_v8-ci';stage.mkdir(parents=True)
+            source=Path(root)/'binary';source.write_bytes(b'cargo output')
+            os.link(source,Path(root)/'deps-binary')
+            a.publish_local(dict(artifact_root=root,socket='test'),IDENTITY,{'binary':source},'a'*40)
+            staged=next(stage.glob('*/binary'))
+            self.assertEqual(staged.read_bytes(),b'cargo output')
+            self.assertEqual(staged.stat().st_nlink,1)
+            self.assertNotEqual(staged.stat().st_ino,source.stat().st_ino)
+
     def test_windows_fetch_rejects_legacy_even_with_old_valid_map(self):
         manifest=dict(identity=IDENTITY,path=a.namespace(IDENTITY),checkout_sha='a'*40,
                       files={'binary':dict(size=1,sha256='b'*64)})
