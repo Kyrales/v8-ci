@@ -174,7 +174,7 @@ def write_json(fd, name, value, mode=0o640):
 
 
 def read_json(fd, name):
-    source = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
+    source = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
     with os.fdopen(source, 'r', encoding='utf-8') as stream:
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
             raise ArtifactError('not-a-regular-file')
