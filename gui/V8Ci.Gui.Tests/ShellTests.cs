@@ -281,7 +281,7 @@ public sealed class ShellTests
             Assert.Contains(expected, shell.RecoveredDockerMessage);
             Sta.Run(() =>
             {
-                var window = new MainWindow(shell, new ProjectCatalog(Path.Combine(root, "projects.json")), () => true);
+                var window = new MainWindow(shell, new ProjectCatalog(Path.Combine(root, "projects.json")), () => true) { ShowActivated = false };
                 try
                 {
                     window.Show(); Pump(); window.UpdateLayout();

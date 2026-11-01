@@ -1,0 +1,74 @@
+name: sample-runner
+services:
+  runner:
+    image: local/github-runner:latest
+    pull_policy: never
+    container_name: sample-github-runner
+    hostname: sample-linux-runner
+    network_mode: host
+    user: ${SAMPLE_UID:-1107}:${SAMPLE_GID:-1107}
+    group_add: ['988', '987']
+    environment:
+      RUNNER_MANUALLY_TRAP_SIG: '1'
+      USER: sample-worker
+      HOME: /var/lib/v8-ci-worker
+    init: true
+    restart: unless-stopped
+    stop_signal: SIGTERM
+    stop_grace_period: 2m
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,mode=1777,size=1g
+    volumes:
+      # Internal path retained for the pinned image's start script and toolchain;
+      # host registration, credentials, cache and work remain a separate tree.
+      - type: bind
+        source: /var/lib/sample-worker
+        target: /var/lib/v8-ci-worker
+        bind: {create_host_path: false}
+      # Preserve image NSS entries and append only the selected Sample UID/GID.
+      - type: bind
+        source: /opt/sample-runner-docker/passwd
+        target: /etc/passwd
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: /opt/sample-runner-docker/group
+        target: /etc/group
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: /opt/v8-ci-infra
+        target: /opt/v8-ci-infra
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: /etc/sample-worker.json
+        target: /etc/sample-worker.json
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: /run/v8-ci-controller
+        target: /run/v8-ci-controller
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: /srv/v8-ci-artifacts
+        target: /srv/v8-ci-artifacts
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: /srv/v8-ci-artifacts/staging/Kyrales_Sample_1C
+        target: /srv/v8-ci-artifacts/staging/Kyrales_Sample_1C
+        bind: {create_host_path: false}
+    healthcheck:
+      test: [CMD-SHELL, 'pgrep -x Runner.Listener >/dev/null && test -S /run/v8-ci-controller/control.sock']
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    logging:
+      driver: json-file
+      options: {max-size: 10m, max-file: '3'}

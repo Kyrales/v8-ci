@@ -1,0 +1,11 @@
+{
+  "packages": [
+    {"id":"powershell","version":"7.6.9","file":"PowerShell-7.6.9-win-x64.msi","url":"https://github.com/PowerShell/PowerShell/releases/download/v7.6.9/PowerShell-7.6.9-win-x64.msi","algorithm":"SHA256","hash":"50d33c7494aaf82b987cfd4de3f232d04f91fdd4c0deeca8a669cced3e7cf8f9","authenticode":true},
+    {"id":"git","version":"2.56.0.4","file":"Git-2.56.0.4-64-bit.exe","url":"https://github.com/git-for-windows/git/releases/download/v2.56.0.windows.4/Git-2.56.0.4-64-bit.exe","algorithm":"SHA256","hash":"4961a4a8cc778d8b6e00a5819e5fe4d078b754555aff7aedc2d77a5d74c2de80","authenticode":true},
+    {"id":"python","version":"3.14.10","file":"python-3.14.10-amd64.exe","url":"https://www.python.org/ftp/python/3.14.10/python-3.14.10-amd64.exe","algorithm":"SHA256","hash":"92480239264744fe0386a1bd8275786fefa126e3129e56a68e22b52c73329965","authenticode":true},
+    {"id":"dotnet","version":"10.0.403","file":"dotnet-sdk-10.0.403-win-x64.exe","url":"https://builds.dotnet.microsoft.com/dotnet/Sdk/10.0.403/dotnet-sdk-10.0.403-win-x64.exe","algorithm":"SHA512","hash":"cca8d82788252a8d13e778150a5e8393e204af274a12d19de7da10a0d98370a4edd5361ce5da73d0db13997fe5191e5db3a69c9665c6ddd6fba0d77845046f3c","authenticode":true},
+    {"id":"buildtools","version":"17.14.44","file":"vs_BuildTools.exe","url":"https://download.visualstudio.microsoft.com/download/pr/6bd63d7f-1818-4e03-a552-9feb11496c19/972d771c33c2887b13900c2052e5d2e88208531f6d5ee3c4405d7648e853009b/vs_BuildTools.exe","algorithm":"SHA256","hash":"972d771c33c2887b13900c2052e5d2e88208531f6d5ee3c4405d7648e853009b","authenticode":true},
+    {"id":"rustup","version":"1.98.0","file":"rustup-init.exe","url":"https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-msvc/rustup-init.exe","algorithm":"SHA256","hash":"00f139da614dced87d3c3d4121c43eebdac3c1bf8a5ee86b9d80dfd71c8d70fd","authenticode":false},
+    {"id":"runner","version":"2.338.2","file":"actions-runner-win-x64-2.338.2.zip","url":"https://github.com/actions/runner/releases/download/v2.338.2/actions-runner-win-x64-2.338.2.zip","algorithm":"SHA256","hash":"a1f17aa987fc8158bc7521d284912267a0d01b7c2c4684b33c86783b5e8221cc","authenticode":false}
+  ]
+}

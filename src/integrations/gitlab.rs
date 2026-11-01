@@ -22,11 +22,29 @@ pub struct GitLabPublisher {
 
 impl GitLabPublisher {
     pub fn new(
+        api_url: Url,
+        project: String,
+        token: String,
+        registry_token: String,
+        connect_timeout: Duration,
+    ) -> Result<Self, IntegrationError> {
+        Self::new_with_tls_verification(
+            api_url,
+            project,
+            token,
+            registry_token,
+            connect_timeout,
+            false,
+        )
+    }
+
+    pub fn new_with_tls_verification(
         mut api_url: Url,
         project: String,
         token: String,
         registry_token: String,
         connect_timeout: Duration,
+        insecure_skip_tls_verify: bool,
     ) -> Result<Self, IntegrationError> {
         if project.is_empty()
             || project.split('/').any(|part| {
@@ -45,7 +63,11 @@ impl GitLabPublisher {
             api_url.set_path(&format!("{}/", api_url.path()));
         }
         Ok(Self {
-            client: BoundedHttpClient::new(api_url, connect_timeout)?,
+            client: BoundedHttpClient::new_for_gitlab(
+                api_url,
+                connect_timeout,
+                insecure_skip_tls_verify,
+            )?,
             project,
             token,
             registry_token,
@@ -494,3 +516,7 @@ impl GitLabPublisher {
 fn checksum(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
+
+#[cfg(test)]
+#[path = "gitlab_tls_tests.rs"]
+mod tls_tests;

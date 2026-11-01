@@ -73,7 +73,7 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
     public string ExecutablePath { get => executable; set { if (!InputsEditable || executable == value) return; executable = value; Invalidate(); Changed(); } }
     public bool NeedsPolicyReview => documents.HostPolicy is { IsTrusted: false } && InputsEditable;
     public string? SelectedPipeline { get => pipeline; set { if (refreshingChoices || !InputsEditable || pipeline == value) return; pipelineSelectedExplicitly = true; pipeline = value; InvalidateCatalog(); Changed(); SegmentChoicesChanged(); } }
-    public RunProfileChoice? SelectedProfile { get => profile; set { if (refreshingChoices || !InputsEditable || profile == value) return; profileSelectedExplicitly = true; profile = value; InvalidateCatalog(); Changed(); Changed(nameof(IsDocker)); Changed(nameof(EffectiveProfileName)); } }
+    public RunProfileChoice? SelectedProfile { get => profile; set { if (refreshingChoices || !InputsEditable || profile == value) return; profileSelectedExplicitly = true; profile = value; documents.HostPolicy?.SelectProfile(profile?.Name); InvalidateCatalog(); Changed(); Changed(nameof(IsDocker)); Changed(nameof(EffectiveProfileName)); } }
     public bool IsStaged { get => staged; set { if (!InputsEditable || staged == value) return; staged = value; Invalidate(); Changed(); SegmentChoicesChanged(); } }
     public bool IsContinuation { get => continuing; set { if (!InputsEditable || continuing == value) return; continuing = value; if (!value) handoffIn = ""; Invalidate(); Changed(); Changed(nameof(HandoffIn)); SegmentChoicesChanged(); } }
     public bool KeepFailed { get => keepFailed; set { if (!InputsEditable || keepFailed == value) return; keepFailed = value; Invalidate(); Changed(); } }
@@ -150,6 +150,7 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
             configuredDefaultProfile = defaultProfile; configuredDefaultPipeline = defaultPipeline;
         }
         catch (Exception exception) when (exception is InvalidOperationException or JsonException) { Profiles.Clear(); Pipelines.Clear(); profile = null; pipeline = null; }
+        documents.HostPolicy?.SelectProfile(profile?.Name);
         Changed(nameof(SelectedProfile)); Changed(nameof(SelectedPipeline)); Changed(nameof(IsDocker)); Changed(nameof(EffectiveProfileName)); SegmentChoicesChanged(); AvailabilityChanged();
         refreshingChoices = false;
     }

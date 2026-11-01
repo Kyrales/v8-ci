@@ -191,7 +191,16 @@ pub(crate) struct BoundedHttpClient {
 impl BoundedHttpClient {
     pub(crate) fn new(origin: Url, connect_timeout: Duration) -> Result<Self, IntegrationError> {
         validate_origin(&origin)?;
-        Self::build(origin, connect_timeout)
+        Self::build(origin, connect_timeout, false)
+    }
+
+    pub(crate) fn new_for_gitlab(
+        origin: Url,
+        connect_timeout: Duration,
+        insecure_skip_tls_verify: bool,
+    ) -> Result<Self, IntegrationError> {
+        validate_origin(&origin)?;
+        Self::build(origin, connect_timeout, insecure_skip_tls_verify)
     }
 
     #[doc(hidden)]
@@ -200,13 +209,18 @@ impl BoundedHttpClient {
         connect_timeout: Duration,
     ) -> Result<Self, IntegrationError> {
         validate_origin(&origin)?;
-        Self::build(origin, connect_timeout)
+        Self::build(origin, connect_timeout, false)
     }
 
-    fn build(origin: Url, connect_timeout: Duration) -> Result<Self, IntegrationError> {
+    fn build(
+        origin: Url,
+        connect_timeout: Duration,
+        insecure_skip_tls_verify: bool,
+    ) -> Result<Self, IntegrationError> {
         let client = reqwest::Client::builder()
             .connect_timeout(connect_timeout)
             .redirect(reqwest::redirect::Policy::none())
+            .danger_accept_invalid_certs(insecure_skip_tls_verify)
             .build()
             .map_err(|_| IntegrationError::Http)?;
         Ok(Self {

@@ -27,6 +27,19 @@ public sealed class PolicyWorkspace
     private string? approvedHash;
     private string? approvedPath;
     private string? reviewedHash;
+    private string? selectedProfile;
+    private long selectionRevision;
+    private string? EffectiveProfile => selectedProfile ?? documents.ReadYamlScalar(documents.ConfigurationPath, ["default_profile"]);
+    public void SelectProfile(string? name)
+    {
+        var previous = EffectiveProfile;
+        selectedProfile = name;
+        if (previous == EffectiveProfile) return;
+        selectionRevision++;
+        Preview = null; approvedHash = null; reviewedHash = null;
+        Diagnostic = null;
+        Updated?.Invoke(this, EventArgs.Empty);
+    }
     private PolicyWorkspace(DocumentSet documents, ConfigurationDocument preferences, ConfigurationDocument generated,
         PolicyBuilder builder, PolicyTrust trust, EnvironmentWorkspace environment, Func<IReadOnlyDictionary<string, string>> inheritedEnvironment)
     { this.documents = documents; this.preferences = preferences; this.generated = generated; this.builder = builder; this.trust = trust; this.environment = environment; this.inheritedEnvironment = inheritedEnvironment; }
@@ -96,6 +109,7 @@ public sealed class PolicyWorkspace
 
     public async Task RefreshAsync(CancellationToken ct)
     {
+        var revision = selectionRevision;
         try
         {
             var settings = Settings;
@@ -103,8 +117,11 @@ public sealed class PolicyWorkspace
                 Preview = ParseExternal(path, await DocumentSet.ReadBytesAsync(path, ct) ?? throw new IOException("Внешняя политика отсутствует."));
             else
             {
+                var profile = selectedProfile;
+                var snapshot = await environment.CreateSnapshotAsync(inheritedEnvironment());
+                if (revision != selectionRevision) return;
                 var draft = builder.Build(documents.Project, documents, settings.Staged,
-                    await environment.CreateSnapshotAsync(inheritedEnvironment()), settings.Manual, settings.Continuation);
+                    snapshot, settings.Manual, settings.Continuation, profile);
                 Preview = draft with { FileHash = ConfigurationDocument.Hash(generated.EncodeText(draft.Text)) };
             }
             Diagnostic = null;
@@ -116,7 +133,15 @@ public sealed class PolicyWorkspace
 
     public async Task RefreshSavedAsync(CancellationToken ct)
     {
-        try { Preview = ParseExternal(EffectivePath, await DocumentSet.ReadBytesAsync(EffectivePath, ct) ?? throw new IOException("Политика отсутствует.")); Diagnostic = null; }
+        var revision = selectionRevision;
+        try
+        {
+            var draft = ParseExternal(EffectivePath, await DocumentSet.ReadBytesAsync(EffectivePath, ct) ?? throw new IOException("Политика отсутствует."));
+            if (revision != selectionRevision) return;
+            if (!IsExternal && !draft.Text.StartsWith(PolicyBuilder.ProfileHeader(EffectiveProfile), StringComparison.Ordinal))
+                throw new InvalidOperationException("Подтвердите доступы выбранного профиля при сохранении.");
+            Preview = draft; Diagnostic = null;
+        }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or JsonException)
         { Preview = null; Diagnostic = error.Message; }
         Updated?.Invoke(this, EventArgs.Empty);
