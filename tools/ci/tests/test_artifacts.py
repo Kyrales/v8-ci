@@ -27,6 +27,28 @@ def producer(attempt=1, **changes):
 
 
 class LineageTests(unittest.TestCase):
+    def test_linux_reader_can_download_metadata(self):
+        client = a.Sftp(dict(host='192.168.1.145', user='v8-ci-artifacts'))
+        with patch.object(client, 'batch') as transfer:
+            def download(commands, **kwargs):
+                output = commands[0].rsplit('"', 2)[1]
+                Path(output).write_text('{"inputs": {}}', encoding='utf-8')
+            transfer.side_effect = download
+            self.assertEqual(client.get_json('meta/maps/100-1-201.json'), {'inputs': {}})
+
+    def test_linux_reader_cannot_publish_to_either_project(self):
+        client = a.Sftp(dict(host='192.168.1.145', user='v8-ci-artifacts'))
+        for repository in a.REPOSITORIES:
+            with self.subTest(repository=repository), patch.object(client, 'batch') as transfer:
+                with self.assertRaisesRegex(a.ArtifactError, 'project-sftp-principal-mismatch'):
+                    client.publish(dict(IDENTITY, repository=repository), {'binary': Path('unused')})
+                transfer.assert_not_called()
+
+    def test_sftp_rejects_unknown_principals_and_other_hosts(self):
+        for host, user in [('192.168.1.145', 'root'), ('192.168.1.146', 'v8-ci-artifacts')]:
+            with self.subTest(host=host, user=user), self.assertRaisesRegex(a.ArtifactError, 'storage-endpoint-denied'):
+                a.Sftp(dict(host=host, user=user))
+
     def test_sftp_batch_preserves_utf8_filenames_under_legacy_windows_locale(self):
         with tempfile.TemporaryDirectory() as temp:
             transcript = Path(temp) / 'batch.bin'
