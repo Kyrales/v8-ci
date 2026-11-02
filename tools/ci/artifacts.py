@@ -508,7 +508,7 @@ def wait_session_pointer(read, *, clock=time.monotonic, sleep=time.sleep):
 class Sftp:
     def __init__(self, config):
         self.config = config
-        if config['host'] != '192.0.2.145' or config['user'] not in ('v8-ci-sftp', 'sample-sftp'):
+        if config['host'] != '192.0.2.145' or config['user'] not in ('v8-ci-artifacts', 'v8-ci-sftp', 'sample-sftp'):
             raise ArtifactError('storage-endpoint-denied')
 
     def command(self):

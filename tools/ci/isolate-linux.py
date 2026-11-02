@@ -157,13 +157,16 @@ def main():
             raise SystemExit('compose changed outside the intended artifact mounts')
     run('usermod','-aG','v8-ci-worker,sample-worker','v8-ci-controller')
     command=Path('/usr/local/libexec/v8-ci-artifacts-keys')
-    command.write_text('#!/bin/sh\nset -eu\ncase "$1" in v8-ci-sftp|sample-sftp) ;; *) exit 1;; esac\n'
+    command.write_text('#!/bin/sh\nset -eu\ncase "$1" in\n'
+                       'v8-ci-artifacts) key_file=/etc/v8-ci-controller/artifacts_authorized_keys ;;\n'
+                       'v8-ci-sftp|sample-sftp) key_file="/etc/v8-ci-controller/project-sftp-keys/$1" ;;\n'
+                       '*) exit 1;;\nesac\n'
                        'mountpoint -q /srv/v8-ci-artifacts\n'
                        'test "$(findmnt -rn -o SOURCE,FSTYPE -T /srv/v8-ci-artifacts)" = "/dev/mapper/pve-vm--200--disk--1 ext4"\n'
                        'test "$(stat -f -c %i /srv/v8-ci-artifacts)" = "27d51ca7497aeb3b"\n'
-                       'cat "/etc/v8-ci-controller/project-sftp-keys/$1"\n')
+                       'cat "$key_file"\n')
     command.chmod(0o755)
-    # Old principal's keys are rejected by the command above. No shell for either new principal.
+    # Retain the Linux reader; it has no write access to protected data or project staging.
     ssh_config.write_text('Match User v8-ci-artifacts,v8-ci-sftp,sample-sftp\n'
         '    ChrootDirectory /srv/v8-ci-artifacts\n    ForceCommand internal-sftp -d / -u 0007\n'
         '    AuthorizedKeysFile none\n    AuthorizedKeysCommand /usr/local/libexec/v8-ci-artifacts-keys %u\n'
