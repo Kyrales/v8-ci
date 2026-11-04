@@ -238,6 +238,7 @@ public sealed class DockerComponentTests
         try
         {
             await File.WriteAllTextAsync(Path.Combine(root, "v8ci.yaml"), "version: 2\npipelines: {ci: [v8.prepare]}\n");
+            await File.WriteAllTextAsync(Path.Combine(root, "v8project.yaml"), "format: EDT\nsource-set: [{name: main, type: CONFIGURATION, path: src}]\n");
             var project = ProjectCatalog.Resolve(root);
             var documents = await DocumentSet.LoadAsync(project, CancellationToken.None);
             var settings = await ImageSettings.LoadAsync(documents, CancellationToken.None);

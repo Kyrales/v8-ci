@@ -52,7 +52,9 @@ public sealed class ComponentBuildRecoveryTests
     [InlineData("external-building", true, true)]
     [InlineData("old", true, false, true)]
     [InlineData("building", true, true, false, true)]
-    public async Task RecoveryRestoresOnlyOwnCandidateAndKeepsLeaseUntilExplicitDetach(string targetState, bool approve, bool observedExit = false, bool requireHostProfile = false, bool seedStage = false)
+    [InlineData("candidate", true, true, false, false, 1)]
+    [InlineData("candidate", true, true, false, false, 2)]
+    public async Task RecoveryRestoresOnlyOwnCandidateAndKeepsLeaseUntilExplicitDetach(string targetState, bool approve, bool observedExit = false, bool requireHostProfile = false, bool seedStage = false, int componentCount = 0)
     {
         var root = Directory.CreateTempSubdirectory("v8-ci-recover-target-").FullName;
         try
@@ -69,17 +71,19 @@ public sealed class ComponentBuildRecoveryTests
                 ["images"] = new JsonArray(Image(target, originalId), Image("fixture-ci:old", Id('c')), Image("fixture-ci:candidate", Id('d'))) }.ToJsonString());
             var environment = new Dictionary<string, string> { ["V8CI_TEST_DOCKER_STATE"] = state };
             var project = ProjectCatalog.Resolve(root);
+            var aliases = Enumerable.Range(0, componentCount).Select(index => "fixture-ci:component-" + index).ToArray();
             var owner = new OperationSnapshot(Guid.NewGuid(), project, OperationKind.DockerBuild, fixture, ["context", "show"], root,
                 environment, [], [], dockerContext: "fixture-context", dockerEndpoint: endpoint,
-                resourceKeys: new[] { target, "fixture-ci:candidate" }.Select(reference => "docker-tag|" + endpoint + "|" + reference).ToArray());
-            using var registry = new OperationRegistry(Path.Combine(root, "operations"));
+                resourceKeys: new[] { target, "fixture-ci:candidate" }.Concat(aliases).Select(reference => "docker-tag|" + endpoint + "|" + reference).ToArray());
+            using var initialRegistry = new OperationRegistry(Path.Combine(root, "operations"));
+            var registry = initialRegistry;
             registry.Reserve(owner);
             var workspace = ComponentImageRecipe.CreateWorkspace(root);
             var host = Environment.GetEnvironmentVariables().Cast<System.Collections.DictionaryEntry>().ToDictionary(e => (string)e.Key, e => (string)e.Value!);
             var client = new DockerClient(fixture, new OperationSnapshot(owner.Id, project, owner.Kind, fixture, [], root, host, [], []), environment);
             var identity = await client.InspectContextAsync("fixture-context", CancellationToken.None);
-            registry.RecordComponentCheckpoint(owner.Id, new(workspace, "fixture-ci:candidate", target, targetState == "candidate-absent" ? null : Id('c'), targetState.Contains("building") ? null : Id('d'), targetState.Contains("building") ? ComponentBuildPhase.Building : ComponentBuildPhase.Promoting, [])
-                { ContextFingerprint = identity.Fingerprint });
+            registry.RecordComponentCheckpoint(owner.Id, new(workspace, "fixture-ci:candidate", target, targetState == "candidate-absent" ? null : Id('c'), targetState.Contains("building") ? null : Id('d'), targetState.Contains("building") ? ComponentBuildPhase.Building : ComponentBuildPhase.Promoting, aliases)
+                { ContextFingerprint = identity.Fingerprint, ComponentImageIds = aliases.ToDictionary(alias => alias, _ => Id('a')) });
             var stage = seedStage ? new OperationSnapshot(owner.Id, project, OperationKind.SeedPreparation,
                 Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "cmd.exe"), ["/d", "/c", "exit", "0"], root, environment, [], []) : owner;
             var child = await new CliClient().StartAsync(stage, CancellationToken.None);
@@ -89,6 +93,10 @@ public sealed class ComponentBuildRecoveryTests
             if (requireHostProfile) environment["V8CI_TEST_REQUIRE_PROFILE"] = "1";
             if (observedExit) registry.ObserveComponentProcessExit(owner.Id, child);
             if (seedStage) Assert.Equal(fixture, Assert.Single(registry.Active).DockerExecutable);
+            initialRegistry.Dispose();
+            using var reopenedRegistry = new OperationRegistry(Path.Combine(root, "operations"));
+            registry = reopenedRegistry;
+            Assert.Equal(componentCount, Assert.Single(registry.Active).ComponentBuild!.ComponentImageIds.Count);
             await new OperationRecovery(registry).ReconcileAsync(CancellationToken.None);
             var recovery = new ComponentBuildRecovery(registry, environment);
             var asked = false;

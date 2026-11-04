@@ -20,17 +20,19 @@ public sealed class ComponentBuildOperationTests
         finally { await BuildContext.ClearPreparedAsync(workspace, new HashSet<string>(), CancellationToken.None); }
     }
     [Theory]
-    [InlineData("success")]
-    [InlineData("layout")]
-    public async Task GuiComponentBuildAppliesOnlyVerifiedImageToSelectedProfile(string scenario)
+    [InlineData("success", true)]
+    [InlineData("layout", true)]
+    [InlineData("success", false)]
+    public async Task GuiComponentBuildAppliesOnlyVerifiedImageToSelectedProfile(string scenario, bool edt)
     {
         var root = Directory.CreateTempSubdirectory("v8-ci-component-gui-").FullName;
         try
         {
             var seed = Path.Combine(root, "1Cv8.1CD"); await File.WriteAllTextAsync(seed, "source unchanged");
             await File.WriteAllTextAsync(Path.Combine(root, "v8ci.yaml"), "version: 2\nprofiles:\n  file:\n    executor: {type: docker, image: '${CI_IMAGE}'}\npipelines: {ci: [v8.prepare]}\n");
+            await File.WriteAllTextAsync(Path.Combine(root, "v8project.yaml"), "format: " + (edt ? "EDT" : "DESIGNER") + "\nsource-set: [{name: main, type: CONFIGURATION, path: src/cf}]\n");
             var env = Path.Combine(root, ".env"); await File.WriteAllTextAsync(env, "CI_IMAGE=old:tag\n");
-            var state = Path.Combine(root, "docker.json");
+            var state = Path.Combine(root, "docker.json"); var calls = Path.Combine(root, "calls.jsonl");
             await File.WriteAllTextAsync(state, new JsonObject { ["components"] = true, ["context"] = "fixture-context", ["endpoint"] = Endpoint,
                 ["targetReference"] = "fixture-ci:target", ["candidateId"] = Id('d'), ["scenario"] = scenario,
                 ["images"] = new JsonArray(Image("platform:fixture", Id('a'), "onec.version", "8.3.27.1859"), Image("edt:fixture", Id('b'), "edt.version", "2026.1.2"), Image("fixture-ci:target", Id('c'))) }.ToJsonString());
@@ -50,7 +52,7 @@ public sealed class ComponentBuildOperationTests
             }
             Assert.True(await Save(CancellationToken.None));
             using var model = new DockerViewModel(documents, environment, settings, registry, Fixture, inheritedEnvironment: () => new Dictionary<string, string>(),
-                probeEnvironment: new Dictionary<string, string> { ["V8CI_TEST_DOCKER_STATE"] = state }, buildEnvironmentRoot: Path.Combine(root, "build-protected"));
+                probeEnvironment: new Dictionary<string, string> { ["V8CI_TEST_DOCKER_STATE"] = state, ["V8CI_TEST_DOCKER_CALLS"] = calls }, buildEnvironmentRoot: Path.Combine(root, "build-protected"));
             model.ResolveBeforeOperation = Save; model.SaveAfterSuccess = Save; model.ConfirmImageApplication = _ => Task.FromResult(true);
             model.Reference = model.BuildReference; // Explicit confirmation of the recipe target.
             Assert.True(model.CanBuild);
@@ -72,11 +74,15 @@ public sealed class ComponentBuildOperationTests
             Assert.Equal(Id('d'), Assert.Single(registry.Records).DockerImageId);
             Assert.Contains(model.Log, line => line.Text.Contains("Итог: Образ собран") && line.Text.Contains("fixture-ci:target") && line.Text.Contains(Id('d')));
             Assert.Contains("FROM platform:fixture", model.DockerfilePreview);
+            Assert.Equal(edt ? 2 : 1, Assert.Single(registry.Records).ComponentBuild!.ComponentImageIds.Count);
+            if (!edt) Assert.DoesNotContain("edt", await File.ReadAllTextAsync(calls), StringComparison.OrdinalIgnoreCase);
         }
         finally { Directory.Delete(root, true); }
     }
-    [Fact]
-    public async Task CancelledBuildRetainsCandidateAliasesContextAndTargetReservation()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CancelledBuildRetainsCandidateAliasesContextAndTargetReservation(bool edt)
     {
         var root = Directory.CreateTempSubdirectory("v8-ci-component-cancel-").FullName;
         try
@@ -90,7 +96,7 @@ public sealed class ComponentBuildOperationTests
             var owner = new OperationSnapshot(Guid.NewGuid(), ProjectCatalog.Resolve(root), OperationKind.Plan, Fixture, [], root, new Dictionary<string, string>(), [], []);
             using var registry = new OperationRegistry(Path.Combine(root, "operations"));
             using var operation = new ComponentBuildOperation(Fixture, registry, new Dictionary<string, string> { ["V8CI_TEST_DOCKER_STATE"] = state }, storageRoot: root);
-            var running = operation.BuildAsync(owner, new DockerBuildSettings { Method = "components", Context = "fixture-context",
+            var running = operation.BuildAsync(owner, new DockerBuildSettings { RequiresEdt = edt, Method = "components", Context = "fixture-context",
                 ComponentPlatformImage = "platform:fixture", ComponentEdtImage = "edt:fixture", OnecVersion = "8.3.27.1859", EdtVersion = "2026.1.2", Repository = "fixture-ci", Tag = "target", SeedPath = seed }, CancellationToken.None);
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(45));
             while (!File.Exists(marker)) await Task.Delay(20, deadline.Token);
@@ -98,7 +104,7 @@ public sealed class ComponentBuildOperationTests
             var result = await running.WaitAsync(TimeSpan.FromSeconds(15));
             Assert.False(result.Succeeded); Assert.True(result.Uncertain);
             var record = Assert.Single(registry.Active); Assert.Equal(OperationState.Unknown, record.State);
-            Assert.Equal(Id('c'), record.ComponentBuild!.OldTargetId); Assert.Equal(2, record.ComponentBuild.ComponentImageIds.Count);
+            Assert.Equal(Id('c'), record.ComponentBuild!.OldTargetId); Assert.Equal(edt ? 2 : 1, record.ComponentBuild.ComponentImageIds.Count);
             Assert.True(Directory.Exists(operation.WorkspaceDirectory));
             await Assert.ThrowsAsync<IOException>(() => BuildContext.ClearPreparedAsync(operation.WorkspaceDirectory!, registry.GetLockedPaths(), CancellationToken.None));
             Assert.Equal("source unchanged", await File.ReadAllTextAsync(seed));

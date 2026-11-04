@@ -23,7 +23,7 @@ fn real_staged_continue_keeps_image_after_retag_and_cleanup_rejects_endpoint_cha
     }
     std::fs::write(
         root.path().join("v8project.yaml"),
-        "basePath: .\nworkPath: build\ninfobase:\n  connection: File=placeholder\n",
+        "basePath: .\nformat: DESIGNER\nsource-set: [{name: main, type: CONFIGURATION, path: .}]\nworkPath: build\ninfobase:\n  connection: File=placeholder\n",
     )
     .unwrap();
     std::fs::write(root.path().join("v8ci.yaml"), "version: 2\ndefault_pipeline: ci\nexecutor:\n  type: docker\n  image: fake-image\ninfobase:\n  type: file\n  seed: image:/seed/base.1cd\ncleanup:\n  enabled: true\npipelines:\n  ci:\n    - v8.prepare\n    - v8.test.yaxunit\n    - report.publish\n    - v8.cleanup\n").unwrap();
@@ -681,7 +681,7 @@ fn real_validate_checks_endpoint_before_probe_and_uses_context() {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(
         root.path().join("v8project.yaml"),
-        "basePath: .\nworkPath: build\ninfobase:\n  connection: File=placeholder\n",
+        "basePath: .\nformat: DESIGNER\nsource-set: [{name: main, type: CONFIGURATION, path: .}]\nworkPath: build\ninfobase:\n  connection: File=placeholder\n",
     )
     .unwrap();
     std::fs::write(root.path().join("v8ci.yaml"), "version: 1\nexecutor:\n  type: docker\n  image: fake-image\ninfobase:\n  type: file\n  seed: image:/seed/base.1cd\npipelines: {}\n").unwrap();

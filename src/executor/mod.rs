@@ -113,6 +113,12 @@ pub(crate) enum RunnerRequirement {
 }
 
 impl<'a> ExecutorContext<'a> {
+    pub(crate) fn run_root(&self) -> &Path {
+        match self {
+            Self::Local(executor) => &executor.layout.run_root,
+            Self::Docker(executor) => &executor.layout.run_root,
+        }
+    }
     pub async fn prepare(
         config: ExecutorConfig,
         policy: HostPolicy,

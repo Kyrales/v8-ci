@@ -235,18 +235,10 @@ impl DockerPrepareWorkspace {
 rm -f /exchange/frozen-local
 local="/volume/m0/$(dirname -- "$1")/v8project.local.yaml"
 if [ -f "$local" ]; then cp -- "$local" /exchange/frozen-local; fi
-if [ -f /volume/m0/Configuration.xml ] || [ -d /volume/m0/CommonModules ]; then
- printf designer > /exchange/source-format
- module=CommonModules/ОбновлениеИнформационнойБазыБСП/Ext/Module.bsl
-else
- printf edt > /exchange/source-format
- module=src/CommonModules/ОбновлениеИнформационнойБазыБСП/Module.bsl
-fi
-if [ -f "/volume/m0/$module" ]; then printf bsp > /exchange/bsp; else printf plain > /exchange/bsp; fi
 "#,
             &[relative.into()],
             true,
-            cancellation,
+            cancellation.clone(),
         )
         .await?;
         let root = self.exchange_root();
@@ -259,17 +251,41 @@ if [ -f "/volume/m0/$module" ]; then printf bsp > /exchange/bsp; else printf pla
                 Err(e) => return Err(failure(e)),
             },
         }));
+        let layers = self
+            .frozen_layers
+            .as_ref()
+            .ok_or_else(|| failure("frozen project unavailable"))?;
+        let layout = crate::runner::ProjectSourceLayout::from_layers(
+            &layers.primary,
+            &layers.primary_yaml,
+            layers.local_yaml.as_deref(),
+        )
+        .map_err(failure)?;
+        let module = match layout.format {
+            crate::infobase::bsp::SourceFormat::Designer => {
+                "CommonModules/ОбновлениеИнформационнойБазыБСП/Ext/Module.bsl"
+            }
+            crate::infobase::bsp::SourceFormat::Edt => {
+                "src/CommonModules/ОбновлениеИнформационнойБазыБСП/Module.bsl"
+            }
+        };
+        let module = layout.configuration_path.join(module);
+        let relative_module = module
+            .strip_prefix(&self.record.mappings[0].host)
+            .map_err(failure)?
+            .to_str()
+            .ok_or_else(|| failure("non UTF-8 configuration source"))?
+            .replace('\\', "/");
+        safe_relative(&relative_module)?;
+        self.helper(executor,
+            r#"if [ -f "/volume/m0/$1" ]; then printf bsp > /exchange/bsp; else printf plain > /exchange/bsp; fi"#,
+            &[relative_module.into()], true, cancellation).await?;
         let bsp = std::fs::read(root.join("bsp")).map_err(failure)? == b"bsp";
         for name in ["frozen-primary", "frozen-local"] {
             let _ = std::fs::remove_file(root.join(name));
         }
-        let format = if std::fs::read(root.join("source-format")).map_err(failure)? == b"designer" {
-            crate::infobase::bsp::SourceFormat::Designer
-        } else {
-            crate::infobase::bsp::SourceFormat::Edt
-        };
         Ok((
-            format,
+            layout.format,
             if bsp {
                 crate::infobase::bsp::BspMode::Bsp
             } else {

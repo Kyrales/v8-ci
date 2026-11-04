@@ -40,6 +40,17 @@ impl Drop for DockerFixtureTemp {
 #[cfg(windows)]
 #[tokio::test]
 async fn docker_prepare_volume_preserves_database_and_complete_logs() {
+    check_prepare_volume(false).await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn docker_prepare_volume_resolves_nested_xml_bsp_from_frozen_sources() {
+    check_prepare_volume(true).await;
+}
+
+#[cfg(windows)]
+async fn check_prepare_volume(xml: bool) {
     use async_trait::async_trait;
     use std::sync::Arc;
     use v8_ci::config::{InfobaseSource, SeedLocator};
@@ -78,7 +89,21 @@ async fn docker_prepare_volume_preserves_database_and_complete_logs() {
     let temp = DockerFixtureTemp(Some(TempDir::new().unwrap()));
     let project = temp.path().join("project");
     std::fs::create_dir_all(&project).unwrap();
-    std::fs::write(project.join("v8project.yaml"), "name: snapshot\n").unwrap();
+    std::fs::write(
+        project.join("v8project.yaml"),
+        if xml {
+            "format: DESIGNER\nsource-set: [{name: main, type: CONFIGURATION, path: src/cf}]\n"
+        } else {
+            "format: EDT\nsource-set: [{name: main, type: CONFIGURATION, path: .}]\n"
+        },
+    )
+    .unwrap();
+    if xml {
+        let module =
+            project.join("src/cf/CommonModules/ОбновлениеИнформационнойБазыБСП/Ext/Module.bsl");
+        std::fs::create_dir_all(module.parent().unwrap()).unwrap();
+        std::fs::write(module, "fixture").unwrap();
+    }
     std::fs::write(project.join("seed.1CD"), "seed bytes").unwrap();
     std::fs::write(project.join("Новый файл.bsl"), "dirty-untracked").unwrap();
     let writable = temp.path().join("external writable");
@@ -109,6 +134,7 @@ async fn docker_prepare_volume_preserves_database_and_complete_logs() {
             mount_roots: vec![temp.path().to_path_buf()],
             allowed_env: BTreeSet::new(),
             approved_shared_lock_roots: BTreeSet::new(),
+            sonar_mounts: Default::default(),
             continuation: Default::default(),
         },
         ExecutorLayout {
@@ -132,7 +158,7 @@ async fn docker_prepare_volume_preserves_database_and_complete_logs() {
             .await
             .unwrap();
     std::fs::write(project.join("Configuration.xml"), "late host change").unwrap();
-    let (frozen_format, _) = workspace
+    let (frozen_format, frozen_bsp) = workspace
         .freeze_project(
             &docker,
             &project.join("v8project.yaml"),
@@ -140,11 +166,41 @@ async fn docker_prepare_volume_preserves_database_and_complete_logs() {
         )
         .await
         .unwrap();
-    assert!(matches!(
+    use v8_ci::infobase::bsp::{BspMode, SourceFormat};
+    assert_eq!(
         frozen_format,
-        v8_ci::infobase::bsp::SourceFormat::Edt
-    ));
+        if xml {
+            SourceFormat::Designer
+        } else {
+            SourceFormat::Edt
+        }
+    );
+    assert_eq!(frozen_bsp, if xml { BspMode::Bsp } else { BspMode::Plain });
     let executor = workspace.scoped_executor(&docker);
+    if xml {
+        use v8_ci::runner::{AssignedInfobase, EffectiveConfigBuilder};
+        let guard = EffectiveConfigBuilder::for_step(
+            project.join("v8project.yaml"),
+            store.root().join("steps/v8-prepare/build"),
+            AssignedInfobase::File {
+                database: store.root().join("assigned/1Cv8.1CD"),
+            },
+        )
+        .build_for_loading(&executor, CancellationToken::new())
+        .await
+        .unwrap();
+        let yaml: serde_yaml::Value =
+            serde_yaml::from_slice(&std::fs::read(guard.path()).unwrap()).unwrap();
+        let source = yaml["source-set"][0]["path"].as_str().unwrap();
+        assert!(source.starts_with("/v8-ci-run/"), "{source}");
+        let output = executor.run(ExecutorCommand {
+            executable: "sh".into(), args: vec!["-c".into(), "set -eu; test -s \"$1/CommonModules/ОбновлениеИнформационнойБазыБСП/Ext/Module.bsl\"; printf '<info/>' > \"$1/ConfigDumpInfo.xml\"".into(), "source-write-proof".into(), source.into()],
+            cwd: project.clone(), env: BTreeMap::new(), timeout: Duration::from_secs(30),
+            sensitivity: ProcessSensitivity::normal(RedactionSet::default()), id: ExecutionId::new("source-write-proof", 1), log: None,
+        }, CancellationToken::new()).await.unwrap();
+        assert_eq!(output.status, ProcessStatus::Exited(0));
+        assert!(!project.join("src/cf/ConfigDumpInfo.xml").exists());
+    }
     let provider = DockerFileInfobaseProvider {
         executor: &executor,
         workspace: &workspace,

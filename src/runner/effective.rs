@@ -165,6 +165,104 @@ pub struct FrozenProjectLayers {
     pub local_yaml: Option<Vec<u8>>,
 }
 
+/// Main configuration layout, independent of tool-extension build requirements.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProjectSourceLayout {
+    pub format: crate::infobase::bsp::SourceFormat,
+    pub configuration_path: PathBuf,
+}
+
+impl ProjectSourceLayout {
+    pub fn from_layers(
+        primary: &Path,
+        primary_yaml: &[u8],
+        local_yaml: Option<&[u8]>,
+    ) -> Result<Self, EffectiveConfigError> {
+        let invalid = |path: &str| EffectiveConfigError::InvalidShape {
+            path: path.to_owned(),
+        };
+        let mut config: Value = serde_yaml::from_slice(primary_yaml)?;
+        normalize_layer(&mut config)?;
+        if let Some(bytes) = local_yaml {
+            let mut local = serde_yaml::from_slice(bytes)?;
+            normalize_layer(&mut local)?;
+            merge(&mut config, local);
+        }
+        let format = match config.get("format") {
+            None => crate::infobase::bsp::SourceFormat::Designer,
+            Some(Value::String(value)) if value == "DESIGNER" => {
+                crate::infobase::bsp::SourceFormat::Designer
+            }
+            Some(Value::String(value)) if value == "EDT" => crate::infobase::bsp::SourceFormat::Edt,
+            _ => return Err(invalid("format (DESIGNER or EDT)")),
+        };
+        let sources = config
+            .get("source-set")
+            .and_then(Value::as_sequence)
+            .ok_or_else(|| invalid("source-set"))?;
+        let configurations: Vec<_> = sources
+            .iter()
+            .filter(|source| source.get("type").and_then(Value::as_str) == Some("CONFIGURATION"))
+            .collect();
+        let [configuration] = configurations.as_slice() else {
+            return Err(invalid("source-set (exactly one CONFIGURATION required)"));
+        };
+        let path = configuration
+            .get("path")
+            .and_then(Value::as_str)
+            .filter(|path| !path.trim().is_empty() && !path.contains("${"))
+            .ok_or_else(|| invalid("source-set.CONFIGURATION.path"))?;
+        let joined = primary
+            .parent()
+            .ok_or(EffectiveConfigError::MissingParent)?
+            .join(path);
+        let mut configuration_path = PathBuf::new();
+        for component in joined.components() {
+            match component {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    configuration_path.pop();
+                }
+                component => configuration_path.push(component.as_os_str()),
+            }
+        }
+        Ok(Self {
+            format,
+            configuration_path,
+        })
+    }
+
+    pub fn read(primary: &Path) -> Result<Self, EffectiveConfigError> {
+        let bytes = fs::read(primary).map_err(|error| io(primary, error))?;
+        let local = primary.with_file_name("v8project.local.yaml");
+        let local_bytes = match fs::read(&local) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(io(&local, error)),
+        };
+        Self::from_layers(primary, &bytes, local_bytes.as_deref())
+    }
+
+    pub fn for_executor(
+        primary: &Path,
+        executor: &ExecutorContext<'_>,
+    ) -> Result<Self, EffectiveConfigError> {
+        if let ExecutorContext::Docker(docker) = executor
+            && let Some(layers) = docker
+                .prepare_workspace
+                .as_ref()
+                .and_then(|workspace| workspace.frozen_layers.as_ref())
+        {
+            return Self::from_layers(
+                &layers.primary,
+                &layers.primary_yaml,
+                layers.local_yaml.as_deref(),
+            );
+        }
+        Self::read(primary)
+    }
+}
+
 /// Only platform discovery is needed to check an already prepared database.
 /// Never snapshot test paths, sources, or connection credentials for this purpose.
 pub(crate) fn syntax_platform_snapshot(
@@ -199,6 +297,7 @@ pub struct EffectiveConfigBuilder {
     disable_server_va_licenses: bool,
     va_selection: Option<VaStepSelection>,
     syntax: bool,
+    writable_sources: Option<PathBuf>,
 }
 
 impl EffectiveConfigBuilder {
@@ -218,6 +317,7 @@ impl EffectiveConfigBuilder {
             disable_server_va_licenses: false,
             va_selection: None,
             syntax: false,
+            writable_sources: None,
         }
     }
 
@@ -321,6 +421,21 @@ impl EffectiveConfigBuilder {
         }
 
         let private = self.step_root.join("private");
+        let mut source_copies = Vec::new();
+        let source_root = self
+            .writable_sources
+            .as_ref()
+            .map(|_| private.join(format!("designer-sources-{}", uuid::Uuid::new_v4())));
+        if let Some(run_root) = &self.writable_sources {
+            stage_source_paths(
+                &mut config,
+                primary_dir,
+                source_root.as_ref().unwrap(),
+                run_root,
+                &mut mapper,
+                &mut source_copies,
+            )?;
+        }
         let va_params = self
             .prepare_va_params
             .then(|| {
@@ -541,7 +656,85 @@ impl EffectiveConfigBuilder {
             return Err(error);
         }
         files.push(local_path);
-        Ok(EffectiveConfigGuard { path, files })
+        Ok(EffectiveConfigGuard {
+            path,
+            files,
+            source_root,
+            source_copies,
+        })
+    }
+
+    /// Configurator updates ConfigDumpInfo.xml during a load. Docker inputs stay
+    /// read-only; only run-owned copies may receive that metadata.
+    pub async fn build_for_loading(
+        mut self,
+        executor: &ExecutorContext<'_>,
+        cancellation: tokio_util::sync::CancellationToken,
+    ) -> Result<EffectiveConfigGuard, EffectiveConfigError> {
+        let cwd = self.step_root.clone();
+        if cancellation.is_cancelled() {
+            return Err(EffectiveConfigError::Cancelled);
+        }
+        if matches!(executor, ExecutorContext::Docker(_)) {
+            self.writable_sources = Some(executor.run_root().to_path_buf());
+        }
+        let guard = self.build(executor)?;
+        for (index, copy) in guard.source_copies.iter().enumerate() {
+            let output = executor
+                .run(
+                    crate::executor::ExecutorCommand {
+                        executable: "sh".into(),
+                        args: vec![
+                            "-c".into(),
+                            r#"set -eu
+src=$1; dest=$2; exclude=$3
+mkdir -p -- "$(dirname -- "$dest")"
+archive="$dest.tar"
+trap 'rm -f -- "$archive"' EXIT
+if [ -n "$exclude" ]; then set -- --exclude="./$exclude"; else set --; fi
+tar -C "$src" "$@" -cf "$archive" .
+mkdir -- "$dest"
+tar -C "$dest" -xf "$archive"
+chmod -R u+rwX -- "$dest"
+"#
+                            .into(),
+                            "designer-source-copy".into(),
+                            copy.source.as_str().into(),
+                            copy.destination.as_str().into(),
+                            copy.exclude.as_str().into(),
+                        ],
+                        cwd: cwd.clone(),
+                        env: Default::default(),
+                        timeout: std::time::Duration::from_secs(600),
+                        sensitivity: crate::process::ProcessSensitivity::normal(Default::default()),
+                        id: crate::executor::ExecutionId::new(
+                            format!("designer-source-copy-{index}"),
+                            1,
+                        ),
+                        log: None,
+                    },
+                    cancellation.clone(),
+                )
+                .await
+                .map_err(|error| {
+                    if cancellation.is_cancelled() {
+                        EffectiveConfigError::Cancelled
+                    } else {
+                        EffectiveConfigError::Io {
+                            message: error.to_string(),
+                        }
+                    }
+                })?;
+            if cancellation.is_cancelled() {
+                return Err(EffectiveConfigError::Cancelled);
+            }
+            if !matches!(output.status, crate::process::ProcessStatus::Exited(0)) {
+                return Err(EffectiveConfigError::Io {
+                    message: format!("Designer source copy failed: {:?}", output.status),
+                });
+            }
+        }
+        Ok(guard)
     }
 
     pub fn build(
@@ -566,6 +759,197 @@ impl EffectiveConfigBuilder {
 pub struct EffectiveConfigGuard {
     path: PathBuf,
     files: Vec<PathBuf>,
+    source_root: Option<PathBuf>,
+    source_copies: Vec<SourceCopy>,
+}
+
+struct SourceCopy {
+    source: Utf8PathBuf,
+    destination: Utf8PathBuf,
+    exclude: String,
+}
+
+#[cfg(test)]
+mod writable_source_tests {
+    use super::*;
+
+    #[test]
+    fn parent_relative_source_excludes_run_and_cannot_alias_it() {
+        let root = tempfile::tempdir().unwrap();
+        let primary = root.path().join("config");
+        let run = root.path().join("build/run");
+        fs::create_dir_all(&primary).unwrap();
+        fs::create_dir_all(&run).unwrap();
+        let mut config: Value = serde_yaml::from_str("source-set: [{path: ..}]\n").unwrap();
+        let mut copies = Vec::new();
+        stage_source_paths(
+            &mut config,
+            &primary,
+            &run.join("private/sources"),
+            &run,
+            &mut |path| Utf8PathBuf::from_path_buf(path.to_path_buf()).ok(),
+            &mut copies,
+        )
+        .unwrap();
+        assert_eq!(copies[0].exclude, "build/run");
+        let mut config: Value =
+            serde_yaml::from_str("source-set: [{path: ../build/run}]\n").unwrap();
+        assert!(
+            stage_source_paths(
+                &mut config,
+                &primary,
+                &run.join("private/sources"),
+                &run,
+                &mut |path| Utf8PathBuf::from_path_buf(path.to_path_buf()).ok(),
+                &mut Vec::new()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn xml_sources_have_distinct_run_owned_paths_and_exclude_the_whole_run() {
+        let root = tempfile::tempdir().unwrap();
+        let run = root.path().join("build/run");
+        let destination = run.join("steps/prepare/private/sources");
+        let mut config: Value = serde_yaml::from_str("format: DESIGNER\nsource-set: [{type: CONFIGURATION, path: .}, {type: EXTENSION, path: src/cfe}]\n").unwrap();
+        let mut copies = Vec::new();
+        stage_source_paths(
+            &mut config,
+            root.path(),
+            &destination,
+            &run,
+            &mut |path| Utf8PathBuf::from_path_buf(path.to_path_buf()).ok(),
+            &mut copies,
+        )
+        .unwrap();
+        assert_eq!(copies.len(), 2);
+        assert_eq!(copies[0].exclude, "build/run");
+        assert_eq!(copies[1].exclude, "");
+        assert_ne!(copies[0].destination, copies[1].destination);
+        assert!(Path::new(config["source-set"][0]["path"].as_str().unwrap()).starts_with(&run));
+    }
+
+    #[test]
+    fn merged_xml_tool_source_is_staged_independently_of_edt_main() {
+        let root = tempfile::tempdir().unwrap();
+        let run = root.path().join("run");
+        let mut config: Value = serde_yaml::from_str("format: EDT\nsource-set: [{type: CONFIGURATION, path: edt}]\ntools: {client_mcp: {extension: {source: {path: old, format: DESIGNER}}}}\n").unwrap();
+        let overlay: Value =
+            serde_yaml::from_str("tools: {client_mcp: {extension: {source: {path: new}}}}\n")
+                .unwrap();
+        merge(&mut config, overlay);
+        let mut copies = Vec::new();
+        stage_source_paths(
+            &mut config,
+            root.path(),
+            &run.join("private/sources"),
+            &run,
+            &mut |path| Utf8PathBuf::from_path_buf(path.to_path_buf()).ok(),
+            &mut copies,
+        )
+        .unwrap();
+        assert_eq!(copies.len(), 1);
+        assert_eq!(
+            copies[0].source.as_std_path(),
+            crate::executor::canonical(&root.path().join("new")).unwrap()
+        );
+        assert_eq!(config["source-set"][0]["path"].as_str(), Some("edt"));
+        assert!(
+            config["tools"]["client_mcp"]["extension"]["source"]["path"]
+                .as_str()
+                .unwrap()
+                .contains("private")
+        );
+    }
+}
+
+fn stage_source_paths(
+    config: &mut Value,
+    primary_dir: &Path,
+    destination_root: &Path,
+    run_root: &Path,
+    mapper: &mut impl FnMut(&Path) -> Option<Utf8PathBuf>,
+    copies: &mut Vec<SourceCopy>,
+) -> Result<(), EffectiveConfigError> {
+    let main_format = config
+        .get("format")
+        .and_then(Value::as_str)
+        .unwrap_or("DESIGNER")
+        .to_owned();
+    let mut stage = |path: &mut Value| -> Result<(), EffectiveConfigError> {
+        let raw = path
+            .as_str()
+            .ok_or_else(|| EffectiveConfigError::InvalidShape {
+                path: "source.path".into(),
+            })?;
+        let source = crate::executor::canonical(&primary_dir.join(raw)).map_err(|error| {
+            EffectiveConfigError::Io {
+                message: error.to_string(),
+            }
+        })?;
+        let run_root =
+            crate::executor::canonical(run_root).map_err(|error| EffectiveConfigError::Io {
+                message: error.to_string(),
+            })?;
+        let destination = destination_root.join(copies.len().to_string());
+        let mapped_source = mapper(&source).ok_or_else(|| EffectiveConfigError::Unmappable {
+            path: source.clone(),
+        })?;
+        let mapped_destination =
+            mapper(&destination).ok_or_else(|| EffectiveConfigError::Unmappable {
+                path: destination.clone(),
+            })?;
+        let exclude = run_root
+            .strip_prefix(&source)
+            .ok()
+            .map(|path| path.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        // A source equal to the run root cannot be snapshotted without including
+        // this operation's own outputs.
+        if source == run_root {
+            return Err(EffectiveConfigError::InvalidShape {
+                path: "source.path must differ from run root".into(),
+            });
+        }
+        copies.push(SourceCopy {
+            source: mapped_source,
+            destination: mapped_destination,
+            exclude,
+        });
+        *path = Value::String(destination.to_string_lossy().into_owned());
+        Ok(())
+    };
+    if main_format == "DESIGNER" {
+        if let Some(sources) = config
+            .get_mut("source-set")
+            .and_then(Value::as_sequence_mut)
+        {
+            for source in sources {
+                if let Some(path) = source.get_mut("path") {
+                    stage(path)?;
+                }
+            }
+        }
+    }
+    if let Some(tool) = config
+        .get_mut("tools")
+        .and_then(|tools| tools.get_mut("client_mcp"))
+        .and_then(|tool| tool.get_mut("extension"))
+        .and_then(|extension| extension.get_mut("source"))
+    {
+        if tool
+            .get("format")
+            .and_then(Value::as_str)
+            .unwrap_or(&main_format)
+            == "DESIGNER"
+        {
+            if let Some(path) = tool.get_mut("path") {
+                stage(path)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 impl EffectiveConfigGuard {
@@ -576,6 +960,9 @@ impl EffectiveConfigGuard {
 
 impl Drop for EffectiveConfigGuard {
     fn drop(&mut self) {
+        if let Some(root) = &self.source_root {
+            let _ = fs::remove_dir_all(root);
+        }
         for file in &self.files {
             let _ = fs::remove_file(file);
         }
@@ -587,6 +974,8 @@ impl Drop for EffectiveConfigGuard {
 
 #[derive(Debug, Error)]
 pub enum EffectiveConfigError {
+    #[error("source staging was cancelled")]
+    Cancelled,
     #[error("primary config has no parent directory")]
     MissingParent,
     #[error("effective config path cannot be mapped: {path}")]

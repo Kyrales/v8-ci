@@ -11,7 +11,7 @@ public sealed partial class DockerViewModel
     public DockerBuildForm Build { get; private set; } = null!;
     public string Mode { get { try { return settings.Read()["mode"]?.GetValue<string>() ?? "ready"; } catch (Exception error) when (error is IOException or JsonException or InvalidOperationException) { return "ready"; } }
         set { if (!InputsEditable || value is not ("ready" or "generated" or "dockerfile" or "script" or "components")) return; SetSetting(() => { settings.Set("mode", value); if (value != "ready") settings.Set("buildMethod", value); }); Changed(); Changed(nameof(BuildMethod)); Changed(nameof(IsReadyMode)); Changed(nameof(IsGeneratedMode)); Changed(nameof(IsComponentsMode)); Changed(nameof(IsExistingMode)); Changed(nameof(IsOwnMode)); Changed(nameof(IsScriptMode)); Changed(nameof(IsControlledScript)); Changed(nameof(IsLegacyScript)); Changed(nameof(IsCustomScript)); Changed(nameof(IsOnecLegacyScript)); BuildSettingsChanged(); } }
-    public IReadOnlyList<DockerBuildMethodChoice> BuildMethods { get; } = [new("components", "Из образов 1С и EDT"), new("generated", "Шаблон GUI"), new("dockerfile", "Существующий Dockerfile"), new("script","Скрипт сборки")];
+    public IReadOnlyList<DockerBuildMethodChoice> BuildMethods { get; } = [new("components", "Из образов компонентов"), new("generated", "Шаблон GUI"), new("dockerfile", "Существующий Dockerfile"), new("script","Скрипт сборки")];
     public string BuildMethod { get => Mode != "ready" ? Mode : settings.Read()["buildMethod"]?.GetValue<string>() ?? "generated"; set => Mode = value; }
     public bool HasBuildRecipe => Mode != "ready" || settings.Read()["buildMethod"] is not null;
     public bool IsOwnMode => HasBuildRecipe;
@@ -24,7 +24,7 @@ public sealed partial class DockerViewModel
         if (!CanConfigureBuild) return;
         try
         {
-            var target = new RecipeBuilder().Reference(Build.Snapshot(context, BuildMethod));
+            var target = new RecipeBuilder().Reference(Build.Snapshot(context, BuildMethod, resolveSources: false));
             if (SafeReference(target) != target) throw new InvalidOperationException("Имя образа содержит закрытое значение.");
             Mode = BuildMethod;
             settings.ConfirmBuildTarget(profile?.Name ?? documents.ReadYamlScalar(documents.ConfigurationPath, ["default_profile"]), target);
@@ -56,7 +56,7 @@ public sealed partial class DockerViewModel
     public bool IsExistingMode => BuildMethod == "dockerfile";
     public bool IsReadyMode => Mode == "ready";
     public bool IsGeneratedMode => BuildMethod == "generated";
-    public string BuildReference { get { try { var value = new RecipeBuilder().Reference(Build.Snapshot(context, BuildMethod)); return SafeReference(value).Length == 0 ? "[скрыто]" : value; } catch (Exception error) when (error is ArgumentException or InvalidOperationException or IOException or JsonException) { return "Проверьте имя образа"; } } }
+    public string BuildReference { get { try { var value = new RecipeBuilder().Reference(Build.Snapshot(context, BuildMethod, resolveSources: false)); return SafeReference(value).Length == 0 ? "[скрыто]" : value; } catch (Exception error) when (error is ArgumentException or InvalidOperationException or IOException or JsonException) { return "Проверьте имя образа"; } } }
     public string RecipePath => Path.Combine(documents.Project.RepositoryPath, ".v8-ci", "docker");
     public string RecipeFileLabel => IsLegacyScript ? "Скрипт" : "Dockerfile";
     public string DockerfileDisplayPath => IsLegacyScript ? Build.ScriptFields.Single(item=>item.Key=="script.path").Value :
@@ -185,7 +185,16 @@ public sealed partial class DockerViewModel
             if (build.Method == "generated")
             {
                 var generated = builder.Generate(documents.Project, build);
+                foreach (var path in generated.Keys)
+                    await documents.AddDocumentAsync(Path.Combine(documents.Project.RepositoryPath, path),
+                        path.EndsWith("/Dockerfile", StringComparison.Ordinal) ? Configuration.DocumentRole.Dockerfile : Configuration.DocumentRole.DockerBuildFile, checking.Token);
                 recipe = generated.Keys.ToDictionary(path => path[".v8-ci/docker/".Length..], path => documents.Get(Path.Combine(documents.Project.RepositoryPath, path)).Draft);
+                if (!RecipeBuilder.MatchesSourceRequirements(recipe["Dockerfile"], build.RequiresEdt))
+                {
+                    Error = "Формат исходников изменился. Создайте / обновите файлы сборки и сохраните рецепт.";
+                    Status = "Рецепт сборки устарел";
+                    return false;
+                }
                 if (generated.Keys.Any(path => documents.Get(Path.Combine(documents.Project.RepositoryPath, path)).OriginalHash is null)) throw new IOException("Сначала создайте и сохраните рецепт.");
             }
             else recipe = build.Method == "script" ? [] : ExistingRecipe(build);

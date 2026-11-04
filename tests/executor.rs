@@ -1017,18 +1017,23 @@ async fn local_runs_direct_argv_and_maps_host_paths() {
             version: Version::new(0, 11, 2),
         }
     );
+    std::fs::create_dir_all(harness.project.join("src")).unwrap();
+    std::fs::write(harness.project.join("src/module.bsl"), "// source").unwrap();
+    let mapped = context
+        .map_path(&harness.project.join("src/module.bsl"))
+        .expect("host path");
     assert_eq!(
-        context
-            .map_path(&harness.project.join("src/module.bsl"))
-            .expect("host path"),
-        Utf8PathBuf::from_path_buf(
-            harness
-                .project
-                .canonicalize()
-                .expect("canonical project")
-                .join("src/module.bsl"),
-        )
-        .expect("utf-8 test path")
+        mapped.canonicalize().unwrap(),
+        harness
+            .project
+            .join("src/module.bsl")
+            .canonicalize()
+            .unwrap()
+    );
+    #[cfg(windows)]
+    assert!(
+        !mapped.as_str().starts_with(r"\\?\"),
+        "1C paths must not contain a Windows verbatim prefix: {mapped}"
     );
 
     let stage_path = harness.run_root.join("local.log");

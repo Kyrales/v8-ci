@@ -30,7 +30,11 @@ public sealed class ComponentBuildOperation(string executable, OperationRegistry
     private async Task<DockerOperationResult> ExecuteAsync(OperationSnapshot owner, DockerBuildSettings settings, CancellationToken ct)
     {
         var id = Guid.NewGuid(); var candidate = "v8-ci-component-build:" + id.ToString("N");
-        var aliases = new[] { "v8-ci-component-platform:" + id.ToString("N"), "v8-ci-component-edt:" + id.ToString("N") };
+        var aliases = settings.RequiresEdt
+            ? new[] { "v8-ci-component-platform:" + id.ToString("N"), "v8-ci-component-edt:" + id.ToString("N") }
+            : new[] { "v8-ci-component-platform:" + id.ToString("N") };
+        var references = settings.RequiresEdt ? new[] { settings.ComponentPlatformImage, settings.ComponentEdtImage } : new[] { settings.ComponentPlatformImage };
+        var versions = settings.RequiresEdt ? new[] { settings.OnecVersion, settings.EdtVersion } : new[] { settings.OnecVersion };
         var secrets = owner.SensitiveValues.Concat(settings.BuildSensitiveValues).Where(value => value.Length != 0).Distinct(StringComparer.Ordinal).ToArray();
         OperationSnapshot? reservation = null; ComponentBuildCheckpoint? checkpoint = null; DockerClient? client = null;
         DockerContextIdentity? expected = null; var reserved = false; var uncertain = false; DockerImage? resultImage = null;
@@ -128,12 +132,10 @@ public sealed class ComponentBuildOperation(string executable, OperationRegistry
                 hashes[source] = Convert.ToHexString(await System.Security.Cryptography.SHA256.HashDataAsync(input, ct));
             reservation = new(id, owner.Project, OperationKind.DockerBuild, executable, [], owner.WorkingDirectory, owner.Environment,
                 owner.LockedPaths.Append(source).Distinct(StringComparer.OrdinalIgnoreCase).ToArray(), secrets, hashes,
-                dockerImageReference: candidate, resourceKeys: aliases.Concat([candidate, target, settings.ComponentPlatformImage, settings.ComponentEdtImage])
+                dockerImageReference: candidate, resourceKeys: aliases.Concat([candidate, target]).Concat(references)
                     .Select(reference => DockerResourceIdentity.Key(expected.Endpoint, reference)).ToArray(), dockerEndpoint: expected.Endpoint, dockerContext: settings.Context);
             await registry.ReserveAsync(reservation, ct); reserved = true; ActiveOperationId = id; Changed?.Invoke();
             Save(new(WorkspaceDirectory, candidate, target, oldTarget?.Id, null, ComponentBuildPhase.Preparing, aliases) { ContextFingerprint = expected.Fingerprint });
-            var references = new[] { settings.ComponentPlatformImage, settings.ComponentEdtImage };
-            var versions = new[] { settings.OnecVersion, settings.EdtVersion };
             for (var index = 0; index < references.Length; index++)
             {
                 var reference = references[index];
@@ -147,12 +149,13 @@ public sealed class ComponentBuildOperation(string executable, OperationRegistry
                 await AssertAlias(aliases[index], image.Id, ct);
                 var script = index == 0 ? "test -x /opt/1cv8/x86_64/" + versions[index] + "/1cv8" :
                     "test -x /opt/1C/1CE/components/1cedt/1cedt && grep -Fx 'product.version=" + versions[index] + "' /opt/1C/1CE/components/1cedt/configuration/config.ini";
+                if (!settings.RequiresEdt) script += " && test ! -d /opt/1C/1CE";
                 await Runtime(image.Id, script, "Проверка содержимого компонента", false, ct);
             }
             Stage("Подготовка исходной базы");
             var seed = await new SeedPreparation(registry, line => Output?.Invoke(line), designerLocator).PrepareAsync(reservation, settings, WorkspaceDirectory, ct, id);
             await registry.AddComponentInputLeasesAsync(id, seed.SourceHashes, ct);
-            var context = await new ComponentImageRecipe().PrepareContextAsync(settings, aliases[0], aliases[1], seed, WorkspaceDirectory, ct);
+            var context = await new ComponentImageRecipe().PrepareContextAsync(settings, aliases[0], settings.RequiresEdt ? aliases[1] : "", seed, WorkspaceDirectory, ct);
             Save(checkpoint! with { Phase = ComponentBuildPhase.Building });
             buildOperation = new(executable, registry, probeEnvironment); buildOperation.Output += line => Output?.Invoke(line);
             var finalized = false;
