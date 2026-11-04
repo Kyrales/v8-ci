@@ -221,7 +221,14 @@ impl ProjectSourceLayout {
             match component {
                 std::path::Component::CurDir => {}
                 std::path::Component::ParentDir => {
-                    configuration_path.pop();
+                    if matches!(
+                        configuration_path.components().next_back(),
+                        Some(std::path::Component::Normal(_))
+                    ) {
+                        configuration_path.pop();
+                    } else if !configuration_path.has_root() {
+                        configuration_path.push("..");
+                    }
                 }
                 component => configuration_path.push(component.as_os_str()),
             }

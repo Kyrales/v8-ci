@@ -177,7 +177,12 @@ if (Environment.GetEnvironmentVariable("V8CI_TEST_DOCKER_STATE") is { } dockerSt
     return 0;
 }
 if (Environment.GetEnvironmentVariable("V8CI_TEST_CALLS") is { } calls) await File.AppendAllTextAsync(calls, JsonSerializer.Serialize(args) + "\n");
-if (args.Contains("--version")) { Console.WriteLine("v8-ci " + (Environment.GetEnvironmentVariable("V8CI_TEST_VERSION") ?? "0.1.14")); return 0; }
+if (args.Contains("--version"))
+{
+    if (Environment.GetEnvironmentVariable("V8CI_TEST_VERSION_DELAY_MS") is { } delay)
+        await Task.Delay(int.Parse(delay));
+    Console.WriteLine("v8-ci " + (Environment.GetEnvironmentVariable("V8CI_TEST_VERSION") ?? "0.1.14")); return 0;
+}
 if (args.Contains("--help"))
 {
     var flags = new[] { "config", "policy", "gui-events", "gui-control", "profile", "pipeline", "staged", "through", "context", "ci-context", "handoff-in", "handoff-out", "handoff", "keep-failed-infobase", "docker-context", "expected-docker-endpoint", "expected-docker-image-id", "sonar-docker-context", "expected-sonar-docker-endpoint", "expected-sonar-docker-image-id", "run-id", "root-id", "json", "older-than", "dry-run", "only-stage", "catalog-only" };
