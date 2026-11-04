@@ -3,6 +3,25 @@ use v8_ci::infobase::bsp::{BspMode, SourceFormat, SourceSet, detect_bsp};
 use v8_ci::runner::ProjectSourceLayout;
 
 #[test]
+fn relative_configuration_preserves_unresolved_parent_directories() {
+    for (primary, source, expected) in [
+        ("v8project.yaml", "../src/cf", "../src/cf"),
+        ("v8project.yaml", "../../src/cf", "../../src/cf"),
+        ("config/project.yaml", "../../shared/cf", "../shared/cf"),
+        ("config/project.yaml", "../src/../cf", "cf"),
+    ] {
+        let yaml = format!("source-set: [{{type: CONFIGURATION, path: '{source}'}}]");
+        let layout =
+            ProjectSourceLayout::from_layers(Path::new(primary), yaml.as_bytes(), None).unwrap();
+        assert_eq!(
+            layout.configuration_path,
+            Path::new(expected),
+            "{primary}: {source}"
+        );
+    }
+}
+
+#[test]
 fn nested_xml_source_and_local_replacement_use_effective_configuration() {
     let root = tempfile::tempdir().unwrap();
     let primary = root.path().join("config/project.yaml");

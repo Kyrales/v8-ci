@@ -25,6 +25,10 @@ Workflow `windows-gui` запускается при push в `main`, `feature/**
 не отменяется новым push. Этапы связаны через `needs`, а Linux-матрица
 `portable` ограничена `max-parallel: 1`, поэтому GNU и musl собираются по очереди.
 
+Windows-задания используют `actions/checkout@v5` с `persist-credentials: false`.
+В v6 очистка credentials передаёт Windows-путь как регулярное выражение в Git,
+что приводит к `invalid pattern`; v5 удаляет настройку по ключу без этого пути.
+
 ## Файлы
 
 | Файл | Назначение |

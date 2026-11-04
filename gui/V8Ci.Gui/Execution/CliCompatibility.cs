@@ -49,7 +49,9 @@ public sealed class CliCompatibility
             }
             return new(true, version, hash, []);
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or TimeoutException)
+        catch (TimeoutException)
+        { return new(false, version, hash, ["CLI не ответил на проверку за 15 секунд. Повторите проверку после снижения нагрузки на компьютер."]); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         { return new(false, version, hash, ["Не удалось проверить CLI. Проверьте путь к приложению и повторите проверку."]); }
     }
 
@@ -59,7 +61,8 @@ public sealed class CliCompatibility
             args, snapshot.WorkingDirectory, snapshot.Environment, [], sensitiveValues: []);
         var invocation = await new CliClient().StartAsync(probe, ct).ConfigureAwait(false);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        deadline.CancelAfter(TimeSpan.FromSeconds(5));
+        // Cold process startup on a busy Windows host can exceed five seconds.
+        deadline.CancelAfter(TimeSpan.FromSeconds(15));
         var text = new StringBuilder(); var oversized = false;
         try
         {
