@@ -5,7 +5,7 @@ on:
   pull_request:
     paths: ['gui/**', 'tools/publish-gui.ps1', 'tools/ci/**', 'Cargo.toml', 'Cargo.lock', 'src/**', '.github/workflows/windows-gui.yml']
   push:
-    branches: [main, 'feature/**']
+    branches: [main, 'feature/**', 'fix/**']
     paths: ['gui/**', 'tools/publish-gui.ps1', 'tools/ci/**', 'Cargo.toml', 'Cargo.lock', 'src/**', '.github/workflows/windows-gui.yml']
 
 permissions:
@@ -17,6 +17,7 @@ jobs:
       github.repository == 'Kyrales/v8-ci' &&
       ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
        github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/feature/') ||
+       (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/fix/')) ||
        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/fix/14_gitlab_prod'))
     runs-on: [self-hosted, linux, x64, v8-ci-linux]
     steps:
@@ -79,6 +80,7 @@ jobs:
       always() && github.repository == 'Kyrales/v8-ci' &&
       ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
        github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/feature/') ||
+       (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/fix/')) ||
        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/fix/14_gitlab_prod'))
     needs: [image-runtime, prepare-windows, verify]
     runs-on: [self-hosted, linux, x64, v8-ci-linux]

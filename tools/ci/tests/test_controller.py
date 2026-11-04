@@ -347,6 +347,17 @@ class ApiTests(unittest.TestCase):
         uncertain=dict(copied,completed_at=None)
         self.assertEqual([j['id'] for j in c.execution_jobs([uncertain,original])],[11,22])
 
+    def test_fix_push_is_trusted_only_for_same_repository_v8_ci(self):
+        github=c.Github(dict(repository='Kyrales/v8-ci',client_id='app',private_key='unused',installation_id=1,jobs={}))
+        own=dict(id=1,full_name='Kyrales/v8-ci')
+        raw=dict(repository=own,head_repository=own,event='push',head_branch='fix/15_adaptiv_Conf_XML',head_sha=SHA)
+        self.assertTrue(github.trusted(raw))
+        self.assertFalse(github.trusted(dict(raw,event='workflow_dispatch')))
+        self.assertFalse(github.trusted(dict(raw,head_repository=dict(id=2,full_name='someone/v8-ci'))))
+        other=dict(id=3,full_name='Kyrales/other')
+        github.repository='Kyrales/other'
+        self.assertFalse(github.trusted(dict(raw,repository=other,head_repository=other)))
+
     def test_manual_dispatch_requires_explicit_branch_and_matching_branch_head(self):
         github=c.Github(dict(client_id='app',private_key='unused',installation_id=1,jobs={}))
         own=dict(id=1,full_name='Kyrales/v8-ci')
@@ -361,7 +372,7 @@ class ApiTests(unittest.TestCase):
             self.assertFalse(github.trusted(raw))
         with patch.object(github.api,'request',side_effect=[dict(object=dict(type='commit',sha='b'*40)),dict(status='ahead')]):
             self.assertTrue(github.trusted(raw))  # Rerun after the approved branch advances.
-        for changes in [dict(event='push'),dict(head_branch='fix/other'),
+        for changes in [dict(event='schedule'),dict(head_branch='fix/other'),
                         dict(head_repository=dict(id=2,full_name='fork/v8-ci'))]:
             with patch.object(github.api,'request',side_effect=AssertionError('Unexpected trust lookup')):
                 self.assertFalse(github.trusted(dict(raw,**changes)))
