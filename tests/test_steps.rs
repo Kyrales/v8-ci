@@ -128,7 +128,8 @@ async fn syntax_uses_assigned_prepared_base_and_publishes_junit() {
     fs::write(&log, "Ошибок не обнаружено\n").unwrap();
     let mut data: serde_json::Value =
         serde_json::from_str(include_str!("fixtures/runner/syntax-clean.json")).unwrap();
-    data["data"]["platform_log_path"] = serde_json::json!(log);
+    data["data"]["platform_log_path"] =
+        serde_json::json!(log.to_string_lossy().trim_start_matches(r"\\?\"));
     harness.port.results.lock().unwrap()[1]
         .as_mut()
         .unwrap()
@@ -275,7 +276,8 @@ async fn syntax_full_platform_log_and_exclusions_reach_published_junit() {
         )
         .unwrap();
         let mut data: serde_json::Value = serde_json::from_str(fixture).unwrap();
-        data["data"]["platform_log_path"] = serde_json::json!(log);
+        data["data"]["platform_log_path"] =
+            serde_json::json!(log.to_string_lossy().trim_start_matches(r"\\?\"));
         harness.port.results.lock().unwrap()[1]
             .as_mut()
             .unwrap()
@@ -393,7 +395,8 @@ async fn syntax_filter_requires_completed_check_and_confined_full_log() {
             .root()
             .join("steps/syntax/attempt-1/check.log");
         let mut data: serde_json::Value = serde_json::from_str(fixture).unwrap();
-        data["data"]["platform_log_path"] = serde_json::json!(log);
+        data["data"]["platform_log_path"] =
+            serde_json::json!(log.to_string_lossy().trim_start_matches(r"\\?\"));
         harness.port.results.lock().unwrap()[1]
             .as_mut()
             .unwrap()

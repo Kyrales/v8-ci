@@ -4,6 +4,8 @@ public sealed record DockerContextInput(string SourcePath, string TargetPath);
 
 public sealed record DockerBuildSettings
 {
+    // Computed from the runner sources by GUI; never a persisted user switch.
+    public bool RequiresEdt { get; init; } = true;
     public const string DefaultBaseImage = "registry.astralinux.ru/library/astra/ubi18@sha256:b62fb94cf64384778d8c0c0da04a06a30f4ad0abbe18de969caf102e34faf065";
     public string Method { get; init; } = "generated";
     public string ComponentPlatformImage { get; init; } = "";

@@ -83,11 +83,11 @@ public static class BuildContext
     {
         if (ProjectCatalog.Resolve(project.RepositoryPath).Id != project.Id) throw new IOException("Каталог проекта изменился.");
         if (settings.SeedMode is not ("file" or "server")) throw new InvalidOperationException("Выберите файловую или серверную seed-базу.");
-        var inputs = new[] {
+        var inputs = new List<(string Path, string Name, string Suffix)> {
             (settings.PlatformDistribution, "platform.run", settings.PlatformDistribution.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) ? ".zip" : ".run"),
-            (settings.EdtDistribution, "edt.tar.gz", ".tar.gz"),
             (settings.RunnerDistribution, "v8-runner", "v8-runner"),
             (settings.SeedPath, settings.SeedMode == "server" ? "base.dt" : "1Cv8.1CD", settings.SeedMode == "server" ? ".dt" : "1Cv8.1CD") };
+        if (settings.RequiresEdt) inputs.Add((settings.EdtDistribution, "edt.tar.gz", ".tar.gz"));
         // Validate every input before creating the operation directory. Never copy a source directory.
         var checkedInputs = inputs.Select(input => (Path: ValidateInput(project, input.Item1, input.Item3), Name: input.Item2)).ToArray();
         ct.ThrowIfCancellationRequested();

@@ -1333,6 +1333,7 @@ public sealed class RunViewModelTests
         var custom = mode != "ready";
         await WithRun(async (_, documents, root) =>
         {
+            await File.WriteAllTextAsync(Path.Combine(documents.Project.RepositoryPath, "v8project.yaml"), "format: EDT\nsource-set: [{name: main, type: CONFIGURATION, path: src}]\n");
             await File.WriteAllTextAsync(documents.ConfigurationPath, (await File.ReadAllTextAsync(documents.ConfigurationPath)).Replace("executor: {type: local}", "executor: {type: docker, image: '${CI_IMAGE}'}", StringComparison.Ordinal));
             var shell = new ShellViewModel(environmentRoot: Path.Combine(root, "environment"), operations: new OperationRegistry(Path.Combine(root, "operations")));
             try

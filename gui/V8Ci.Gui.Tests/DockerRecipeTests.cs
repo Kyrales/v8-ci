@@ -628,7 +628,8 @@ public sealed class DockerRecipeTests
         try
         {
             if (configured) await File.WriteAllTextAsync(Path.Combine(root, "v8ci.yaml"), "version: 2\nexecutor: {type: docker, image: '${CI_IMAGE}'}\ninfobase: {type: file}\npipelines: {ci: [v8.prepare]}\n");
-            // The unconfigured case has no v8ci.yaml or runner configuration.
+            // Building does not need a CI pipeline, but source format must be known.
+            await File.WriteAllTextAsync(Path.Combine(root, "v8project.yaml"), "format: EDT\nsource-set: [{name: main, type: CONFIGURATION, path: src}]\n");
             var project = ProjectCatalog.Resolve(root); var documents = await DocumentSet.LoadAsync(project, CancellationToken.None);
             var environment = await EnvironmentWorkspace.LoadAsync(documents, Path.Combine(root, "protected"), CancellationToken.None);
             environment.Set("CI_IMAGE", EnvValueKind.Value, "previous:tag"); environment.Set("IB_PASSWORD", EnvValueKind.SecretReference, "build-private-canary");

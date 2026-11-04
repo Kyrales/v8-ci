@@ -42,7 +42,7 @@ impl Fixture {
         std::fs::write(root.path().join("seed.1CD"), b"seed").unwrap();
         std::fs::write(
             root.path().join("v8project.yaml"),
-            "basePath: .\nworkPath: build\ninfobase:\n  connection: File=unused\n",
+            "basePath: .\nformat: DESIGNER\nsource-set: [{name: main, type: CONFIGURATION, path: .}]\nworkPath: build\ninfobase:\n  connection: File=unused\n",
         )
         .unwrap();
         std::fs::write(root.path().join("v8ci.yaml"), "version: 2\ndefault_pipeline: ci\ninfobase:\n  type: file\n  seed: seed.1CD\ncleanup:\n  enabled: true\npipelines:\n  ci:\n    - v8.prepare\n    - v8.cleanup\n").unwrap();

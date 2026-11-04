@@ -4,7 +4,7 @@ chmod +x /tmp/platform.run
 /tmp/platform.run --mode unattended --enable-components server,client_full,ru
 test -x /opt/1cv8/x86_64/{{ONEC_VERSION}}/1cv8
 find /opt/1cv8 -type f -name 'libstdc++.so.6*' -exec mv '{}' '{}.bak' \;
-mkdir -p /tmp/edt
+{{#EDT}}mkdir -p /tmp/edt
 tar -xzf /tmp/edt.tar.gz -C /tmp/edt
 cd /tmp/edt
 installer="$(find . -type f -name 1ce-installer-cli -print -quit)"
@@ -19,3 +19,4 @@ bash /tmp/prune-edt-natives.sh "$(dirname "$edt")/plugins" {{ONEC_BRANCH}}
 java="$(find /opt/1C/1CE/components -path '*/bin/java' -not -path '*/1c-edt-*/bin/java' -type f -print -quit)"
 test -n "$java"
 ln -sfn "$(dirname "$(dirname "$java")")" "$(dirname "$edt")/jre"
+{{/EDT}}

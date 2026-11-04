@@ -15,7 +15,7 @@ fn minimal_config() -> (tempfile::TempDir, std::path::PathBuf) {
     fs::write(&seed, b"immutable-seed").expect("seed fixture");
     fs::write(
         temp.path().join("v8project.yaml"),
-        "basePath: .\nworkPath: build\ninfobase:\n  connection: File=placeholder\n",
+        "basePath: .\nformat: DESIGNER\nsource-set: [{name: main, type: CONFIGURATION, path: .}]\nworkPath: build\ninfobase:\n  connection: File=placeholder\n",
     )
     .expect("v8project fixture");
     let config = temp.path().join("v8ci.yaml");
@@ -610,6 +610,11 @@ fn main() {{
     }};
     let image = args.iter().position(|value| value == "sha256:fake").unwrap();
     let command = &args[image + 1..];
+    if command.get(3).map(String::as_str) == Some("designer-source-copy") {{
+        if std::path::Path::new({trace:?}).with_file_name("source-copy-fail").exists() {{ std::process::exit(1); }}
+        std::fs::create_dir_all(map(&command[5])).unwrap();
+        return;
+    }}
     if command.iter().any(|value| value == "version") {{ println!("{{{{\"ok\":true,\"command\":\"version\",\"duration_ms\":1,\"data\":{{{{\"name\":\"v8-runner\",\"version\":\"0.11.2\"}}}},\"warnings\":[],\"steps\":[],\"error\":null}}}}"); return; }}
     if command.first().map(String::as_str) == Some("/usr/bin/test") {{
         if !{seed_exists} {{ std::process::exit(1); }}
@@ -1157,7 +1162,7 @@ fn partial_test_failure_continues_to_va_and_exits_one() {
     .expect("VA params fixture");
     fs::write(
         temp.path().join("v8project.yaml"),
-        "basePath: .\nworkPath: build\ninfobase:\n  connection: File=placeholder\ntests:\n  va:\n    params_path: VAParams.json\n",
+        "basePath: .\nformat: DESIGNER\nsource-set: [{name: main, type: CONFIGURATION, path: .}]\nworkPath: build\ninfobase:\n  connection: File=placeholder\ntests:\n  va:\n    params_path: VAParams.json\n",
     )
     .expect("v8project fixture");
     write_pipeline(
@@ -1234,7 +1239,7 @@ fn public_pipeline_publishes_va_allure_and_removes_private_output() {
     .expect("VA params fixture");
     fs::write(
         temp.path().join("v8project.yaml"),
-        "basePath: .\nworkPath: build\ninfobase:\n  connection: File=placeholder\ntests:\n  va:\n    params_path: VAParams.json\n",
+        "basePath: .\nformat: DESIGNER\nsource-set: [{name: main, type: CONFIGURATION, path: .}]\nworkPath: build\ninfobase:\n  connection: File=placeholder\ntests:\n  va:\n    params_path: VAParams.json\n",
     )
     .expect("v8project fixture");
     fs::write(
@@ -1381,7 +1386,7 @@ fn windows_ci_runtime_does_not_resolve_or_send_telegram() {
     .expect("VA params fixture");
     fs::write(
         temp.path().join("v8project.yaml"),
-        "basePath: .\nworkPath: build\ninfobase:\n  connection: File=placeholder\ntests:\n  va:\n    params_path: VAParams.json\n",
+        "basePath: .\nformat: DESIGNER\nsource-set: [{name: main, type: CONFIGURATION, path: .}]\nworkPath: build\ninfobase:\n  connection: File=placeholder\ntests:\n  va:\n    params_path: VAParams.json\n",
     )
     .expect("v8project fixture");
     let listener = TcpListener::bind("127.0.0.1:0").expect("Telegram sentinel");
@@ -1630,6 +1635,7 @@ fn absent_publication_adapters_persist_typed_disabled_results() {
     Command::cargo_bin("v8-ci")
         .unwrap()
         .env("V8_CI_RUNNER", &runner)
+        .env("V8_CI_IBCMD", &runner)
         .env("V8_CI_DESIGNER", &runner)
         .args(["--config", config.to_str().unwrap(), "run"])
         .assert()
@@ -1670,6 +1676,14 @@ fn public_run_dispatches_exec_cf_and_all_publication_adapters_in_dry_run() {
     let (temp, config) = minimal_config();
     fs::write(temp.path().join("Configuration.xml"), "<Configuration/>").unwrap();
     let runner = fake_runner(&temp, "success");
+    let ibcmd = temp
+        .path()
+        .join(if cfg!(windows) { "ibcmd.exe" } else { "ibcmd" });
+    fs::copy(&runner, &ibcmd).unwrap();
+    let tool_path = std::env::join_paths(std::iter::once(temp.path().to_path_buf()).chain(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+    ))
+    .unwrap();
     let root = temp.path().to_string_lossy().replace('\\', "/");
     let seed = format!("{root}/seed.1CD");
     let executable = runner.to_string_lossy().replace('\\', "/");
@@ -1686,6 +1700,8 @@ fn public_run_dispatches_exec_cf_and_all_publication_adapters_in_dry_run() {
     Command::cargo_bin("v8-ci")
         .unwrap()
         .env("V8_CI_RUNNER", &runner)
+        .env_remove("V8_CI_IBCMD")
+        .env("PATH", tool_path)
         .env("V8_CI_DESIGNER", &runner)
         .env("V8_CI_RELEASE_TAG", "v1")
         .args([
@@ -1706,6 +1722,11 @@ fn public_run_dispatches_exec_cf_and_all_publication_adapters_in_dry_run() {
         .collect::<Vec<_>>();
     assert!(results.iter().any(|name| name.ends_with(".cf")));
     assert!(results.iter().any(|name| name.ends_with(".cf.sha256")));
+    let cf_log = fs::read_to_string(find_file(&run, "v8_make_cf.log")).unwrap();
+    assert!(
+        cf_log.contains(&ibcmd.display().to_string()),
+        "CF must invoke ibcmd independently of V8_CI_RUNNER: {cf_log}"
+    );
     let calls = fs::read_to_string(temp.path().join("runner-calls.log")).unwrap();
     assert!(calls.contains("infobase config save"));
     assert!(calls.contains("--user Admin"));
@@ -1804,7 +1825,12 @@ fn standalone_release_builds_cf_with_a_run_confined_file_assignment() {
         .expect("file assignment");
     let confined_root = run.canonicalize().expect("canonical run root");
     assert!(
-        std::path::Path::new(assigned).starts_with(&confined_root),
+        std::path::Path::new(assigned)
+            .parent()
+            .expect("assignment stage")
+            .canonicalize()
+            .expect("canonical assignment stage")
+            .starts_with(&confined_root),
         "assignment {assigned} escaped {}",
         confined_root.display()
     );
@@ -2249,6 +2275,34 @@ fn docker_server_validation_and_restore_use_executor_paths_and_authenticated_rac
             .unwrap()
             .contains("cluster-secret")
     );
+    // A failed source snapshot must stop before runner push, even after a
+    // successful previous run with the same server assignment.
+    fs::write(temp.path().join("source-copy-fail"), b"fail").unwrap();
+    fs::write(temp.path().join("docker-calls.log"), b"").unwrap();
+    let docker = temp.path().join(if cfg!(windows) {
+        "docker.exe"
+    } else {
+        "docker"
+    });
+    Command::cargo_bin("v8-ci")
+        .unwrap()
+        .env("V8_CI_DOCKER", docker)
+        .env("V8_CI_RAC", "rac")
+        .env("V8_CI_DESIGNER", "1cv8")
+        .env("PG_PASSWORD", "db-secret")
+        .env("CLUSTER_PASSWORD", "cluster-secret")
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "--policy",
+            policy.to_str().unwrap(),
+            "run",
+        ])
+        .assert()
+        .code(3);
+    let trace = fs::read_to_string(temp.path().join("docker-calls.log")).unwrap();
+    assert!(trace.contains("designer-source-copy"));
+    assert!(!trace.contains("--no-color push"));
 }
 
 #[test]
@@ -2368,7 +2422,7 @@ fn five_processes_continue_one_managed_run_without_checkout_or_repeating_steps()
     let config = workspace.join("v8ci.yaml");
     fs::write(
         workspace.join("v8project.yaml"),
-        "basePath: .\nworkPath: build\ninfobase:\n  connection: File=placeholder\n",
+        "basePath: .\nformat: DESIGNER\nsource-set: [{name: main, type: CONFIGURATION, path: .}]\nworkPath: build\ninfobase:\n  connection: File=placeholder\n",
     )
     .unwrap();
     fs::write(

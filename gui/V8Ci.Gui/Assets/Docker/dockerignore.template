@@ -3,9 +3,12 @@
 !v8-ci
 !scripts/
 !scripts/install.sh
+{{#EDT}}!scripts/prune-edt-natives.sh
+{{/EDT}}
 !scripts/entrypoint.sh
 !inputs/
 !inputs/platform.run
-!inputs/edt.tar.gz
+{{#EDT}}!inputs/edt.tar.gz
+{{/EDT}}
 !inputs/v8-runner
 !inputs/{{SEED_FILE}}

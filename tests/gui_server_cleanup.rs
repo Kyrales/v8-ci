@@ -43,7 +43,7 @@ impl Fixture {
         );
         std::fs::write(
             root.path().join("v8project.yaml"),
-            "basePath: .\nworkPath: build\ninfobase:\n  connection: File=placeholder\n",
+            "basePath: .\nformat: DESIGNER\nsource-set: [{name: main, type: CONFIGURATION, path: .}]\nworkPath: build\ninfobase:\n  connection: File=placeholder\n",
         )
         .unwrap();
         let slash = |path: &std::path::Path| path.to_string_lossy().replace('\\', "/");
