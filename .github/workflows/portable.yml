@@ -16,6 +16,12 @@ on:
     tags:
       - "v*"
 
+# Shared across both workflows and all refs: one complete run at a time.
+concurrency:
+  group: v8-ci-self-hosted-build
+  cancel-in-progress: false
+  queue: max
+
 permissions:
   contents: read
 
@@ -27,6 +33,7 @@ jobs:
        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/fix/14_gitlab_prod'))
     name: linux-${{ matrix.target }}
     strategy:
+      max-parallel: 1
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu

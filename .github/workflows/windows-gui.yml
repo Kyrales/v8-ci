@@ -6,6 +6,12 @@ on:
     branches: [main, 'feature/**', 'fix/**']
     paths: ['gui/**', 'tools/publish-gui.ps1', 'tools/ci/**', 'Cargo.toml', 'Cargo.lock', 'src/**', '.github/workflows/windows-gui.yml']
 
+# Shared across both workflows and all refs: one complete run at a time.
+concurrency:
+  group: v8-ci-self-hosted-build
+  cancel-in-progress: false
+  queue: max
+
 permissions:
   contents: read
 
