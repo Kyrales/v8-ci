@@ -640,12 +640,11 @@ fn publish_allure(
         .collect::<std::collections::BTreeMap<_, _>>();
     for (path, name) in entries {
         let destination_name = &names[&name];
-        if namespace.is_some()
-            && (name.ends_with("-result.json") || name.ends_with("-container.json"))
-        {
+        if name.ends_with("-result.json") || name.ends_with("-container.json") {
             let bytes = read_nofollow(&path).map_err(|_| "failed to read allure JSON")?;
+            let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
             let mut json: serde_json::Value =
-                serde_json::from_slice(&bytes).map_err(|_| "allure JSON is invalid")?;
+                serde_json::from_slice(bytes).map_err(|_| "allure JSON is invalid")?;
             rewrite_allure_sources(&mut json, &names);
             let staged = store
                 .root()
@@ -822,9 +821,12 @@ fn allure_has_confirmed_failure(attempt_root: &Path) -> bool {
             .to_string_lossy()
             .ends_with("-result.json")
             && regular_nofollow(&path)
-            && fs::read_to_string(path)
+            && fs::read(path)
                 .ok()
-                .and_then(|contents| serde_json::from_str::<serde_json::Value>(&contents).ok())
+                .and_then(|contents| {
+                    let bytes = contents.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&contents);
+                    serde_json::from_slice::<serde_json::Value>(bytes).ok()
+                })
                 .and_then(|result| result.get("status")?.as_str().map(str::to_owned))
                 .is_some_and(|status| status == "failed")
     })

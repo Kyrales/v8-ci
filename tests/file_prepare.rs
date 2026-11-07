@@ -385,6 +385,60 @@ async fn migration_uses_exact_argv_and_bsp_marker_before_publication() {
 }
 
 #[tokio::test]
+async fn bsp_marker_accepts_only_zero_with_optional_single_utf8_bom() {
+    let cases: &[(&[u8], bool)] = &[
+        (b"0", true),
+        (b"\xEF\xBB\xBF0", true),
+        (b"", false),
+        (b"\xEF\xBB\xBF", false),
+        (b"1", false),
+        (b"\xEF\xBB\xBF1", false),
+        (b"00", false),
+        (b"-0", false),
+        (b"+0", false),
+        (b" 0", false),
+        (b"0 ", false),
+        (b"0\n", false),
+        (b"0\r\n", false),
+        (b"\xEF\xBB\xBF\xEF\xBB\xBF0", false),
+        (b"0\xEF\xBB\xBF", false),
+        (b"\xFF\xFE0\0", false),
+        (b"\xFE\xFF\0\x30", false),
+        (b"0\0", false),
+        (b"\xEF\xBB0", false),
+    ];
+    for &(contents, accepted) in cases {
+        let (_root, mut store) = store();
+        let mut request = prepare_request(
+            store.root(),
+            SourceSet::configuration(store.root(), SourceFormat::Edt),
+        );
+        request.bsp_mode = Some(BspMode::Bsp);
+        fs::create_dir_all(&request.host_step_root).unwrap();
+        fs::write(request.host_step_root.join("result.exit"), contents).unwrap();
+        let provider =
+            FileInfobaseProvider::new(FileExecutionScope::Local, Arc::new(FakeSeeds::default()));
+        let prepare = FakePrepare::default();
+        let result = PrepareStep::new(&provider, &prepare)
+            .execute(&mut store, &request, CancellationToken::new())
+            .await;
+        if accepted {
+            assert!(result.is_ok(), "marker {contents:?}: {result:?}");
+        } else {
+            assert!(
+                matches!(result, Err(PrepareError::MigrationMarker { .. })),
+                "marker {contents:?}: {result:?}"
+            );
+        }
+        assert_eq!(
+            store.root().join("prepared/1Cv8.1CD").exists(),
+            accepted,
+            "marker {contents:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn failed_wait_missing_or_bad_bsp_marker_and_failed_after_never_publish() {
     for failure in ["wait", "missing-marker", "bad-marker", "after"] {
         let (_root, mut store) = store();

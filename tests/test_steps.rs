@@ -686,22 +686,56 @@ async fn vanessa_timeout_preserves_diagnostics_without_allure_results() {
 
 #[tokio::test]
 async fn vanessa_timeout_with_confirmed_failed_allure_result_is_test_failed() {
-    let mut harness = Harness::new([Err(ProcessError::Timeout)]);
-    let allure = harness
-        .store
-        .root()
-        .join("steps/va/attempt-1/private/build/out/allure/bdd");
-    fs::create_dir_all(&allure).expect("allure");
-    fs::write(
-        allure.join("scenario-result.json"),
-        br#"{"status":"failed"}"#,
-    )
-    .expect("failed result");
+    for prefix in [b"".as_slice(), b"\xEF\xBB\xBF".as_slice()] {
+        let mut harness = Harness::new([Err(ProcessError::Timeout)]);
+        let allure = harness
+            .store
+            .root()
+            .join("steps/va/attempt-1/private/build/out/allure/bdd");
+        fs::create_dir_all(&allure).expect("allure");
+        fs::write(
+            allure.join("scenario-result.json"),
+            [prefix, br#"{"status":"failed"}"#].concat(),
+        )
+        .expect("failed result");
 
-    let result = harness.execute(TestStep::Vanessa, 1).await;
+        let result = harness.execute(TestStep::Vanessa, 1).await;
 
-    assert_eq!(result.outcome, TestOutcome::TestFailed);
-    assert_eq!(result.artifacts.len(), 1);
+        assert_eq!(result.outcome, TestOutcome::TestFailed);
+        assert_eq!(result.artifacts.len(), 1);
+        let published = harness
+            .store
+            .root()
+            .join("results/tests/va/attempt-1/scenario-result.json");
+        let json: serde_json::Value =
+            serde_json::from_slice(&fs::read(published).unwrap()).unwrap();
+        assert_eq!(json["status"], "failed");
+    }
+}
+
+#[tokio::test]
+async fn vanessa_rejects_malformed_allure_with_or_without_bom() {
+    for contents in [
+        b"".as_slice(),
+        b"\xEF\xBB\xBF",
+        b"not-json",
+        b"\xEF\xBB\xBFnot-json",
+        b"\xEF\xBB\xBF\xEF\xBB\xBF{}",
+        b"\xFF\xFE{\0}\0",
+    ] {
+        let mut harness = Harness::new([Ok(scripted(0, fixture("test-ok.json")))]);
+        let allure = harness
+            .store
+            .root()
+            .join("steps/v8.test.va.1/attempt-1/private/build/out/allure/bdd");
+        fs::create_dir_all(&allure).unwrap();
+        fs::write(allure.join("scenario-result.json"), contents).unwrap();
+        let result = harness
+            .execute_id_with_log(TestStep::Vanessa, 1, "v8.test.va.1", None)
+            .await;
+        assert_eq!(result.outcome, TestOutcome::InfraFailed, "{contents:?}");
+        assert!(result.artifacts.is_empty());
+    }
 }
 
 #[tokio::test]
@@ -1173,7 +1207,20 @@ async fn tagged_groups_publish_separate_attempts_and_rewrite_attachment_sources(
         fs::create_dir_all(&allure).unwrap();
         fs::write(
             allure.join("same-result.json"),
-            br#"{"steps":[{"attachments":[{"source":"same-attachment.txt"}]}]}"#,
+            [
+                if group == "v8.test.va.2" {
+                    b"\xEF\xBB\xBF".as_slice()
+                } else {
+                    b"".as_slice()
+                },
+                br#"{"steps":[{"attachments":[{"source":"same-attachment.txt"}]}]}"#,
+            ]
+            .concat(),
+        )
+        .unwrap();
+        fs::write(
+            allure.join("same-container.json"),
+            b"\xEF\xBB\xBF{\"children\":[]}",
         )
         .unwrap();
         fs::write(

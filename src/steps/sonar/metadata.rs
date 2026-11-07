@@ -15,6 +15,7 @@ pub fn parse_metadata(bytes: &[u8], expected_server: &Url) -> Result<SonarSubmis
     if bytes.is_empty() || bytes.len() > 64 * 1024 {
         return Err(SonarError("missing or oversized scanner metadata".into()));
     }
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
     let text = std::str::from_utf8(bytes)
         .map_err(|_| SonarError("scanner metadata is not UTF-8".into()))?;
     let mut fields = BTreeMap::new();
