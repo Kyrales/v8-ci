@@ -2,11 +2,15 @@ name: windows-gui
 
 on:
   workflow_dispatch:
-  pull_request:
-    paths: ['gui/**', 'tools/publish-gui.ps1', 'tools/ci/**', 'Cargo.toml', 'Cargo.lock', 'src/**', '.github/workflows/windows-gui.yml']
   push:
-    branches: [main, 'feature/**']
+    branches: [main, 'feature/**', 'fix/**']
     paths: ['gui/**', 'tools/publish-gui.ps1', 'tools/ci/**', 'Cargo.toml', 'Cargo.lock', 'src/**', '.github/workflows/windows-gui.yml']
+
+# Shared across both workflows and all refs: one complete run at a time.
+concurrency:
+  group: v8-ci-self-hosted-build
+  cancel-in-progress: false
+  queue: max
 
 permissions:
   contents: read
@@ -15,8 +19,8 @@ jobs:
   image-runtime:
     if: >-
       github.repository == 'Kyrales/v8-ci' &&
-      ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
-       github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/feature/') ||
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/feature/') ||
+       (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/fix/')) ||
        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/fix/14_gitlab_prod'))
     runs-on: [self-hosted, linux, x64, v8-ci-linux]
     steps:
@@ -56,7 +60,10 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@v6
+      # v6 passes Windows credential paths as regex patterns during cleanup.
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - name: Fetch verified image runtime from LAN
         run: '& "C:/Program Files/Python314/python.exe" C:/ProgramData/V8CiArtifacts/artifacts.py fetch --job-target gui-win-x64 --target musl --destination build/release/linux/musl'
       - name: Restore locked dependencies
@@ -77,8 +84,8 @@ jobs:
   release-windows:
     if: >-
       always() && github.repository == 'Kyrales/v8-ci' &&
-      ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
-       github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/feature/') ||
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/feature/') ||
+       (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/fix/')) ||
        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/fix/14_gitlab_prod'))
     needs: [image-runtime, prepare-windows, verify]
     runs-on: [self-hosted, linux, x64, v8-ci-linux]

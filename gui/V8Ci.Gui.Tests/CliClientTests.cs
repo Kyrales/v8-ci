@@ -190,6 +190,20 @@ public sealed class CliClientTests
     }
 
     [Fact]
+    public async Task CompatibilityAllowsSlowProcessStartup()
+    {
+        await WithProject(async (project, _) =>
+        {
+            var snapshot = new OperationSnapshot(Guid.NewGuid(), project, OperationKind.Run, TestExecutable,
+                ["run", "ci"], project.RepositoryPath,
+                new Dictionary<string, string> { ["V8CI_TEST_VERSION_DELAY_MS"] = "6000" }, []);
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            var result = await new CliCompatibility().CheckAsync(snapshot, deadline.Token);
+            Assert.True(result.CanRun, string.Join("\n", result.Diagnostics));
+        });
+    }
+
+    [Fact]
     public async Task ArgumentListPreservesSpacesAndUnicode()
     {
         await WithProject(async (project, _) =>

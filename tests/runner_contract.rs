@@ -1227,7 +1227,13 @@ async fn client_uses_direct_argv_and_publishes_redacted_hashed_diagnostics() {
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect::<Vec<_>>();
     assert_eq!(argv[0], "--config");
-    assert_eq!(PathBuf::from(&argv[1]), config_path);
+    let expected_config = config_path.display().to_string();
+    #[cfg(windows)]
+    let expected_config = expected_config
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&expected_config)
+        .to_owned();
+    assert_eq!(argv[1], expected_config);
     assert_eq!(&argv[2..], ["--json-message", "--no-color", "push"]);
     for name in [
         "effective-connection.json",

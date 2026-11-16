@@ -74,8 +74,13 @@ public sealed class DockerClient(string executable, OperationSnapshot owner, IRe
             throw new ArgumentException("Укажите полную версию компонента.");
         var image = await InspectAsync(context, reference, ct).ConfigureAwait(false);
         using var metadata = Parse(await runtime.ProbeAsync(owner, ["--context", context, "image", "inspect", image.Id, "--format", ComponentFormat], ct).ConfigureAwait(false));
-        var row = metadata.RootElement;
-        if (row.GetProperty("Id").GetString() != image.Id || row.GetProperty("Os").GetString() != "linux" || row.GetProperty("Architecture").GetString() != "amd64")
+        ValidateComponentMetadata(metadata.RootElement, image.Id, expectedVersion, edt);
+        if (image != await InspectAsync(context, reference, ct).ConfigureAwait(false)) throw new IOException("Компонент или Docker context изменился во время проверки.");
+        return image;
+    }
+    internal static void ValidateComponentMetadata(JsonElement row, string imageId, string expectedVersion, bool edt)
+    {
+        if (row.GetProperty("Id").GetString() != imageId || row.GetProperty("Os").GetString() != "linux" || row.GetProperty("Architecture").GetString() != "amd64")
             throw new IOException("Компонент должен быть подтверждённым Linux-образом amd64.");
         string? version = null;
         if (row.TryGetProperty("Labels", out var labels) && labels.ValueKind == JsonValueKind.Object)
@@ -84,8 +89,6 @@ public sealed class DockerClient(string executable, OperationSnapshot owner, IRe
             else if (!edt && labels.TryGetProperty("org.opencontainers.image.version", out var platform)) version = platform.GetString();
         }
         if (version != expectedVersion) throw new IOException((edt ? "Образ EDT" : "Образ платформы 1С") + ": версия не подтверждена или отличается от указанной.");
-        if (image != await InspectAsync(context, reference, ct).ConfigureAwait(false)) throw new IOException("Компонент или Docker context изменился во время проверки.");
-        return image;
     }
     public async Task<DockerImage?> FindTagAsync(string context, string reference, CancellationToken ct)
     {

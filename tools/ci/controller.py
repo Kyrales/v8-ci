@@ -382,6 +382,8 @@ class Github:
             return False
         if branch == 'main' or branch.startswith('feature/'):
             return True
+        if self.repository == 'Kyrales/v8-ci' and event == 'push' and branch.startswith('fix/'):
+            return True
         allowed=self.config.get('trusted_dispatch_branches',[])
         if event=='workflow_dispatch' and isinstance(allowed,list) and branch in allowed:
             # A dispatch ref may name a tag too. Prove it is the administrator's

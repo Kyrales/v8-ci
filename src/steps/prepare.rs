@@ -124,6 +124,7 @@ impl<'provider, 'operations> PrepareStep<'provider, 'operations> {
                         path: marker.clone(),
                         message: source.to_string(),
                     })?;
+                let contents = contents.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&contents);
                 if contents != b"0" {
                     return Err(PrepareError::MigrationMarker {
                         path: marker,

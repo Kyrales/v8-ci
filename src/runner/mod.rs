@@ -14,7 +14,7 @@ pub use compat::{CommandOutcome, RunnerCommand, UnsupportedContract, classify};
 pub(crate) use effective::syntax_platform_snapshot;
 pub use effective::{
     AssignedCredentials, AssignedDbms, AssignedInfobase, EffectiveConfigBuilder,
-    EffectiveConfigError, EffectiveConfigGuard, FrozenProjectLayers,
+    EffectiveConfigError, EffectiveConfigGuard, FrozenProjectLayers, ProjectSourceLayout,
 };
 
 use crate::config::RedactionSet;
