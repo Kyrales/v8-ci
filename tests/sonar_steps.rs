@@ -34,6 +34,28 @@ fn metadata_preserves_encoded_branch_url_and_rejects_untrusted_urls_and_duplicat
 }
 
 #[test]
+fn metadata_accepts_optional_utf8_bom_without_bypassing_validation() {
+    use v8_ci::steps::sonar::parse_metadata;
+    let server = "http://sonar:9000".parse().unwrap();
+    let valid = b"dashboardUrl=http://sonar:9000/dashboard?id=test\nceTaskId=task-12\nceTaskUrl=http://sonar:9000/api/ce/task?id=task-12\n";
+    let expected = parse_metadata(valid, &server).unwrap();
+    for prefix in [b"".as_slice(), b"\xEF\xBB\xBF".as_slice()] {
+        assert_eq!(
+            parse_metadata(&[prefix, valid].concat(), &server).unwrap(),
+            expected
+        );
+        for invalid in [
+            b"".as_slice(),
+            b"\xFF",
+            b"dashboardUrl=https://evil/dashboard\nceTaskId=task-12\nceTaskUrl=http://sonar:9000/api/ce/task?id=task-12\n",
+            b"dashboardUrl=http://sonar:9000/dashboard\nceTaskId=task-12\nceTaskId=task-12\nceTaskUrl=http://sonar:9000/api/ce/task?id=task-12\n",
+        ] {
+            assert!(parse_metadata(&[prefix, invalid].concat(), &server).is_err());
+        }
+    }
+}
+
+#[test]
 fn metadata_submission_requires_current_successful_attempt() {
     use v8_ci::{
         config::SonarTransport, executor::sonar::SonarContainerOutput, steps::sonar::SonarResult,

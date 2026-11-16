@@ -9,9 +9,9 @@ FROM {{PLATFORM_IMAGE}} AS platform
 USER root
 RUN . /etc/os-release && test "$ID" = astra && case "$VERSION_ID" in 1.8*) true ;; *) false ;; esac
 RUN rm -rf /opt/1cv8/x86_64/{{ONEC_VERSION}}/ExtDst /opt/1cv8/x86_64/{{ONEC_VERSION}}/docs /opt/1cv8/x86_64/{{ONEC_VERSION}}/readme
-FROM {{EDT_IMAGE}} AS edt
+{{#EDT}}FROM {{EDT_IMAGE}} AS edt
 RUN . /etc/os-release && test "$ID" = astra && case "$VERSION_ID" in 1.8*) true ;; *) false ;; esac
-FROM platform AS scrot-builder
+{{/EDT}}FROM platform AS scrot-builder
 USER root
 RUN apt-get update \
   && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
@@ -35,8 +35,8 @@ FROM platform
 USER root
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 RUN apt-get -o Acquire::Retries=5 update && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 install -y --no-install-recommends libglu1-mesa libsm6 libxtst6 fonts-liberation fontconfig libfontconfig1 iproute2 dbus-x11 xvfb libimlib2 libxcomposite1 libxfixes3 libxinerama1 xkb-data && rm -rf /var/lib/apt/lists/* /var/cache/debconf /var/cache/apt/* /tmp/* && install -d -m 1777 -o root -g root /tmp/.X11-unix && (getent group 999 >/dev/null || groupadd --system --gid 999 grp1cv8) && (getent passwd 999 >/dev/null || useradd --system --uid 999 --gid 999 --home-dir /home/usr1cv8 --shell /bin/bash usr1cv8) && install -d -m 0700 -o 999 -g 999 /home/usr1cv8 /opt/onec-ci/base-ib
-COPY --from=edt /opt/1C /opt/1C
-COPY --from=v8runner-builder /usr/local/bin/v8-runner /usr/local/bin/v8-runner
+{{#EDT}}COPY --from=edt /opt/1C /opt/1C
+{{/EDT}}COPY --from=v8runner-builder /usr/local/bin/v8-runner /usr/local/bin/v8-runner
 COPY --from=scrot-builder /scrot-install/usr/local/ /usr/local/
 COPY --from=microsoft-fonts /usr/share/fonts/truetype/msttcorefonts/ /usr/share/fonts/truetype/msttcorefonts/
 COPY --from=microsoft-fonts /usr/share/doc/ttf-mscorefonts-installer/ /usr/share/doc/ttf-mscorefonts-installer/
@@ -44,10 +44,11 @@ RUN fc-cache -f && test "$(fc-match -f '%{family}' Arial)" = Arial && test "$(fc
 COPY entrypoint.sh /usr/local/bin/ci-entrypoint
 RUN chmod 0755 /usr/local/bin/ci-entrypoint
 ADD base-ib.tar.gz /opt/onec-ci/base-ib/
-RUN payload=/opt/onec-ci/base-ib/{{SEED_FILE}} && test -s "$payload" && test "$(find /opt/onec-ci/base-ib -mindepth 1 -maxdepth 1 -type f | wc -l)" -eq 1 && test "$(stat -c '%a:%u:%g' "$payload")" = "600:999:999" && test -x /opt/1cv8/x86_64/{{ONEC_VERSION}}/1cv8 && test -x /opt/1C/1CE/components/1cedt/1cedt && grep -Fx 'product.version={{EDT_VERSION}}' /opt/1C/1CE/components/1cedt/configuration/config.ini && /usr/local/bin/v8-runner --version
-ENV LANG=ru_RU.UTF-8 LC_ALL=ru_RU.UTF-8 LANGUAGE=ru_RU:ru JAVA_HOME=/opt/1C/1CE/components EDT_JAVA_XMX=12g XKB_CONFIG_ROOT=/usr/share/X11/xkb NO_AT_BRIDGE=1 BASE_IB_DIR=/opt/onec-ci/base-ib
-ENV PATH="/opt/1cv8/x86_64/{{ONEC_VERSION}}:/opt/1C/1CE/components/1cedt:$PATH"
-LABEL onec.version="{{ONEC_VERSION}}" edt.version="{{EDT_VERSION}}"
+RUN payload=/opt/onec-ci/base-ib/{{SEED_FILE}} && test -s "$payload" && test "$(find /opt/onec-ci/base-ib -mindepth 1 -maxdepth 1 -type f | wc -l)" -eq 1 && test "$(stat -c '%a:%u:%g' "$payload")" = "600:999:999" && test -x /opt/1cv8/x86_64/{{ONEC_VERSION}}/1cv8{{#EDT}} && test -x /opt/1C/1CE/components/1cedt/1cedt && grep -Fx 'product.version={{EDT_VERSION}}' /opt/1C/1CE/components/1cedt/configuration/config.ini{{/EDT}} && /usr/local/bin/v8-runner --version
+ENV LANG=ru_RU.UTF-8 LC_ALL=ru_RU.UTF-8 LANGUAGE=ru_RU:ru {{#EDT}}JAVA_HOME=/opt/1C/1CE/components EDT_JAVA_XMX=12g {{/EDT}}XKB_CONFIG_ROOT=/usr/share/X11/xkb NO_AT_BRIDGE=1 BASE_IB_DIR=/opt/onec-ci/base-ib
+ENV PATH="/opt/1cv8/x86_64/{{ONEC_VERSION}}{{#EDT}}:/opt/1C/1CE/components/1cedt{{/EDT}}:$PATH"
+LABEL onec.version="{{ONEC_VERSION}}"{{#EDT}} edt.version="{{EDT_VERSION}}"{{/EDT}}
+LABEL v8-ci.requires-edt="{{REQUIRES_EDT}}"
 WORKDIR /workspace
 COPY v8-ci /usr/local/bin/v8-ci
 RUN chmod 0755 /usr/local/bin/v8-ci && /usr/local/bin/v8-ci --version && /usr/local/bin/v8-ci --help >/dev/null

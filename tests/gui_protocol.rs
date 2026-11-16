@@ -181,7 +181,7 @@ fn slow_fixture(root: &std::path::Path) -> std::path::PathBuf {
     std::fs::write(root.join("seed.1CD"), b"seed").unwrap();
     std::fs::write(
         root.join("v8project.yaml"),
-        "basePath: .\nworkPath: build\ninfobase:\n  connection: File=placeholder\n",
+        "basePath: .\nformat: DESIGNER\nsource-set: [{name: main, type: CONFIGURATION, path: .}]\nworkPath: build\ninfobase:\n  connection: File=placeholder\n",
     )
     .unwrap();
     std::fs::write(root.join("v8ci.yaml"), "version: 1\ndefault_pipeline: ci\ninfobase:\n  type: file\n  seed: seed.1CD\n  user: Admin\npipelines:\n  ci:\n    - v8.prepare\n").unwrap();

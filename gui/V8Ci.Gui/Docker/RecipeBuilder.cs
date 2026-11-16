@@ -7,6 +7,14 @@ namespace V8Ci.Gui.Docker;
 
 public sealed class RecipeBuilder
 {
+    internal static bool MatchesSourceRequirements(string dockerfile, bool requiresEdt)
+    {
+        var marker = Regex.Match(dockerfile, "(?m)^LABEL v8-ci\\.requires-edt=\"(true|false)\"\\s*$");
+        if (marker.Success) return marker.Groups[1].Value == (requiresEdt ? "true" : "false");
+        // Older built-in recipes always included EDT. Unknown/custom recipes need regeneration.
+        return requiresEdt && dockerfile.Contains("COPY scripts/prune-edt-natives.sh /tmp/prune-edt-natives.sh", StringComparison.Ordinal)
+            && dockerfile.Contains("/opt/1C/1CE/components/1cedt", StringComparison.Ordinal);
+    }
     public string Reference(DockerBuildSettings settings)
     {
         if (!Regex.IsMatch(settings.Registry, @"\A(?:[a-z0-9][a-z0-9.-]*(?::[0-9]{1,5})?(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)*)?\z") ||
@@ -22,7 +30,7 @@ public sealed class RecipeBuilder
         var reference = Reference(settings);
         if (settings.BaseImage != DockerBuildSettings.DefaultBaseImage && settings.BaseImage != "ubuntu:22.04" ||
             !Regex.IsMatch(settings.OnecVersion, @"\A8\.[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}\z") ||
-            !Regex.IsMatch(settings.EdtVersion, @"\A2026\.1\.[0-9]+\z") ||
+            settings.RequiresEdt && !Regex.IsMatch(settings.EdtVersion, @"\A2026\.1\.[0-9]+\z") ||
             !Regex.IsMatch(settings.RunnerVersion, @"\A0\.11\.[0-9]+\z") || settings.SeedMode is not ("file" or "server"))
             throw new InvalidOperationException("Для шаблона нужны закреплённый образ Astra UBI18, версия платформы 1С в формате 8.x.x.x, EDT 2026.1 и v8-runner 0.11 для Linux x64. Для другой базы выберите собственный Dockerfile.");
         var extra = new HashSet<string>(["curl", "git", "postgresql-client", "unzip"], StringComparer.Ordinal);
@@ -37,19 +45,14 @@ public sealed class RecipeBuilder
             ["ONEC_VERSION"] = settings.OnecVersion, ["ONEC_BRANCH"] = string.Join('.', settings.OnecVersion.Split('.').Take(3)),
             ["EDT_VERSION"] = settings.EdtVersion, ["RUNNER_VERSION"] = settings.RunnerVersion,
             ["SEED_FILE"] = settings.SeedMode == "server" ? "base.dt" : "1Cv8.1CD" };
-        string Template(string name)
-        {
-            using var stream = typeof(RecipeBuilder).Assembly.GetManifestResourceStream("V8Ci.Gui.Assets.Docker." + name + ".template")
-                ?? throw new IOException("Не найден шаблон сборки.");
-            using var reader = new StreamReader(stream); var text = reader.ReadToEnd().Replace("\r\n", "\n", StringComparison.Ordinal);
-            foreach (var pair in replacements) text = text.Replace("{{" + pair.Key + "}}", pair.Value, StringComparison.Ordinal);
-            return text;
-        }
-        return new Dictionary<string, string> {
+        string Template(string name) => DockerRecipeTemplate.Render(name, replacements, settings.RequiresEdt);
+        var result = new Dictionary<string, string> {
             [".v8-ci/docker/Dockerfile"] = Template("Dockerfile"), [".v8-ci/docker/.dockerignore"] = Template("dockerignore"),
             [".v8-ci/docker/scripts/install.sh"] = Template("install.sh"), [".v8-ci/docker/scripts/entrypoint.sh"] = Template("entrypoint.sh"),
-            [".v8-ci/docker/scripts/prune-edt-natives.sh"] = Template("prune-edt-natives.sh"),
-            [".v8-ci/docker/build.env"] = $"CI_IMAGE={reference}\nONEC_VERSION={settings.OnecVersion}\nEDT_VERSION={settings.EdtVersion}\nV8_RUNNER_VERSION={settings.RunnerVersion}\nSEED_MODE={settings.SeedMode}\nPUSH_IMAGE=false\nDOCKER_SYSTEM_PRUNE=false\n" };
+            [".v8-ci/docker/build.env"] = $"CI_IMAGE={reference}\nONEC_VERSION={settings.OnecVersion}\n" +
+                (settings.RequiresEdt ? $"EDT_VERSION={settings.EdtVersion}\n" : "") + $"V8_RUNNER_VERSION={settings.RunnerVersion}\nSEED_MODE={settings.SeedMode}\nPUSH_IMAGE=false\nDOCKER_SYSTEM_PRUNE=false\n" };
+        if (settings.RequiresEdt) result[".v8-ci/docker/scripts/prune-edt-natives.sh"] = Template("prune-edt-natives.sh");
+        return result;
     }
     public async Task PrepareDraftsAsync(DocumentSet documents, DockerBuildSettings settings, CancellationToken ct)
     {

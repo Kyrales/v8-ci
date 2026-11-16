@@ -235,18 +235,10 @@ impl DockerPrepareWorkspace {
 rm -f /exchange/frozen-local
 local="/volume/m0/$(dirname -- "$1")/v8project.local.yaml"
 if [ -f "$local" ]; then cp -- "$local" /exchange/frozen-local; fi
-if [ -f /volume/m0/Configuration.xml ] || [ -d /volume/m0/CommonModules ]; then
- printf designer > /exchange/source-format
- module=CommonModules/ОбновлениеИнформационнойБазыБСП/Ext/Module.bsl
-else
- printf edt > /exchange/source-format
- module=src/CommonModules/ОбновлениеИнформационнойБазыБСП/Module.bsl
-fi
-if [ -f "/volume/m0/$module" ]; then printf bsp > /exchange/bsp; else printf plain > /exchange/bsp; fi
 "#,
             &[relative.into()],
             true,
-            cancellation,
+            cancellation.clone(),
         )
         .await?;
         let root = self.exchange_root();
@@ -259,17 +251,51 @@ if [ -f "/volume/m0/$module" ]; then printf bsp > /exchange/bsp; else printf pla
                 Err(e) => return Err(failure(e)),
             },
         }));
+        let layers = self
+            .frozen_layers
+            .as_ref()
+            .ok_or_else(|| failure("frozen project unavailable"))?;
+        let layout = crate::runner::ProjectSourceLayout::from_layers(
+            &layers.primary,
+            &layers.primary_yaml,
+            layers.local_yaml.as_deref(),
+        )
+        .map_err(failure)?;
+        let module = match layout.format {
+            crate::infobase::bsp::SourceFormat::Designer => {
+                "CommonModules/ОбновлениеИнформационнойБазыБСП/Ext/Module.bsl"
+            }
+            crate::infobase::bsp::SourceFormat::Edt => {
+                "src/CommonModules/ОбновлениеИнформационнойБазыБСП/Module.bsl"
+            }
+        };
+        let module = layout.configuration_path.join(module);
+        let (index, mapping) = self
+            .record
+            .mappings
+            .iter()
+            .enumerate()
+            .filter(|(_, mapping)| {
+                mapping.read_only && !mapping.file && module.starts_with(&mapping.host)
+            })
+            .max_by_key(|(_, mapping)| mapping.host.components().count())
+            .ok_or_else(|| failure("configuration source outside snapshot mappings"))?;
+        let relative_module = module
+            .strip_prefix(&mapping.host)
+            .map_err(failure)?
+            .to_str()
+            .ok_or_else(|| failure("non UTF-8 configuration source"))?
+            .replace('\\', "/");
+        safe_relative(&relative_module)?;
+        self.helper(executor,
+            r#"if [ -f "$1" ]; then printf bsp > /exchange/bsp; else printf plain > /exchange/bsp; fi"#,
+            &[format!("/volume/m{index}/{relative_module}").into()], true, cancellation).await?;
         let bsp = std::fs::read(root.join("bsp")).map_err(failure)? == b"bsp";
         for name in ["frozen-primary", "frozen-local"] {
             let _ = std::fs::remove_file(root.join(name));
         }
-        let format = if std::fs::read(root.join("source-format")).map_err(failure)? == b"designer" {
-            crate::infobase::bsp::SourceFormat::Designer
-        } else {
-            crate::infobase::bsp::SourceFormat::Edt
-        };
         Ok((
-            format,
+            layout.format,
             if bsp {
                 crate::infobase::bsp::BspMode::Bsp
             } else {
@@ -1401,6 +1427,8 @@ mod tests {
         wrong_endpoint: bool,
         bad_input: bool,
         bad_export: bool,
+        frozen_yaml: Option<Vec<u8>>,
+        bsp_source: Option<String>,
     }
     struct Port {
         state: Mutex<State>,
@@ -1482,7 +1510,25 @@ mod tests {
                 return output("");
             }
             if args.iter().any(|arg| arg == "run") {
-                if args.iter().any(|arg| arg.contains("diagnostics.sha256")) {
+                if args
+                    .iter()
+                    .any(|arg| arg.contains("cp -- \"/volume/m0/$1\""))
+                {
+                    let exchange = self.root.join(".docker-prepare");
+                    std::fs::create_dir_all(&exchange).unwrap();
+                    std::fs::write(
+                        exchange.join("frozen-primary"),
+                        state.frozen_yaml.as_ref().unwrap(),
+                    )
+                    .unwrap();
+                } else if args.iter().any(|arg| arg.contains("printf bsp")) {
+                    let bsp = args.last() == state.bsp_source.as_ref();
+                    std::fs::write(
+                        self.root.join(".docker-prepare/bsp"),
+                        if bsp { "bsp" } else { "plain" },
+                    )
+                    .unwrap();
+                } else if args.iter().any(|arg| arg.contains("diagnostics.sha256")) {
                     if state.bad_export {
                         return Ok(ProcessOutput::exited(9));
                     }
@@ -1534,6 +1580,87 @@ mod tests {
             frozen_context: None,
             mounts: vec![],
             prepare_workspace: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn freeze_project_detects_bsp_in_external_source_mount() {
+        for (format_name, module, expected_format) in [
+            (
+                "DESIGNER",
+                "CommonModules/ОбновлениеИнформационнойБазыБСП/Ext/Module.bsl",
+                crate::infobase::bsp::SourceFormat::Designer,
+            ),
+            (
+                "EDT",
+                "src/CommonModules/ОбновлениеИнформационнойБазыБСП/Module.bsl",
+                crate::infobase::bsp::SourceFormat::Edt,
+            ),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let project = temp.path().join("project");
+            std::fs::create_dir(&project).unwrap();
+            let store = RunStore::create(&project, RedactionSet::default()).unwrap();
+            let port = Port {
+                root: store.root().into(),
+                state: Mutex::new(State {
+                    labels: Some("run-test|v8.prepare|fixture".into()),
+                    frozen_yaml: Some(
+                        format!("format: {format_name}\nsource-set: [{{type: CONFIGURATION, path: ../shared/cf}}]\n").into_bytes(),
+                    ),
+                    bsp_source: Some(
+                        format!("/volume/m2/cf/{module}"),
+                    ),
+                    ..State::default()
+                }),
+            };
+            let docker = executor(&port, &project);
+            let mut record = PrepareWorkspaceRecord::intent(
+                "run-test",
+                1,
+                docker.docker_identity().unwrap().clone(),
+            );
+            record.nonce = "fixture".into();
+            for (host, container, read_only) in [
+                (project.clone(), "/workspace", true),
+                (store.root().to_path_buf(), "/v8-ci-run", false),
+                (temp.path().join("shared"), "/external", true),
+            ] {
+                record.mappings.push(PreparePathMap {
+                    host,
+                    container: container.into(),
+                    read_only,
+                    file: false,
+                });
+            }
+            let mut workspace = DockerPrepareWorkspace {
+                record,
+                run_root: store.root().into(),
+                redactions: RedactionSet::default(),
+                frozen_layers: None,
+                log: None,
+            };
+            let (format, bsp) = workspace
+                .freeze_project(
+                    &docker,
+                    &project.join("v8project.yaml"),
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(format, expected_format);
+            assert_eq!(bsp, crate::infobase::bsp::BspMode::Bsp);
+            workspace.record.mappings.truncate(2);
+            assert!(
+                workspace
+                    .freeze_project(
+                        &docker,
+                        &project.join("v8project.yaml"),
+                        CancellationToken::new()
+                    )
+                    .await
+                    .is_err()
+            );
         }
     }
 

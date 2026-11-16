@@ -51,27 +51,63 @@ public sealed class DockerComponentTests
     [InlineData(true, "2026.1.2", true)]
     [InlineData(true, "24.04", false)]
     [InlineData(true, "", false)]
-    public async Task ComponentVersionsUseSpecificMetadataAndImmutableIdentity(bool edt, string actualVersion, bool accepted)
+    public void ComponentVersionsUseSpecificMetadata(bool edt, string actualVersion, bool accepted)
+    {
+        var id = "sha256:" + new string('a', 64);
+        var expectedVersion = edt ? "2026.1.2" : "8.3.27.1859";
+        var labels = new Dictionary<string, string> { ["org.opencontainers.image.version"] = edt ? "24.04" : actualVersion };
+        if (edt && actualVersion.Length != 0) labels["edt.version"] = actualVersion;
+        using var metadata = JsonDocument.Parse(JsonSerializer.Serialize(new { Id = id, Os = "linux", Architecture = "amd64", Labels = labels }));
+        if (accepted) DockerClient.ValidateComponentMetadata(metadata.RootElement, id, expectedVersion, edt);
+        else Assert.Throws<IOException>(() => DockerClient.ValidateComponentMetadata(metadata.RootElement, id, expectedVersion, edt));
+    }
+
+    [Theory]
+    [InlineData("other-id", "linux", "amd64")]
+    [InlineData("expected-id", "windows", "amd64")]
+    [InlineData("expected-id", "linux", "arm64")]
+    public void ComponentMetadataRejectsDifferentIdentityOrPlatform(string id, string os, string architecture)
+    {
+        using var metadata = JsonDocument.Parse(JsonSerializer.Serialize(new { Id = id, Os = os, Architecture = architecture, Labels = new Dictionary<string, string> { ["onec.version"] = "8.3.27.1859" } }));
+        Assert.Throws<IOException>(() => DockerClient.ValidateComponentMetadata(metadata.RootElement, "expected-id", "8.3.27.1859", false));
+    }
+
+    [Theory]
+    [InlineData("8.3.27.1859", "wrong", true)]
+    [InlineData("wrong", "8.3.27.1859", false)]
+    public void ComponentSpecificVersionTakesPrecedenceOverGenericVersion(string specific, string generic, bool accepted)
+    {
+        using var metadata = JsonDocument.Parse(JsonSerializer.Serialize(new { Id = "expected-id", Os = "linux", Architecture = "amd64",
+            Labels = new Dictionary<string, string> { ["onec.version"] = specific, ["org.opencontainers.image.version"] = generic } }));
+        if (accepted) DockerClient.ValidateComponentMetadata(metadata.RootElement, "expected-id", "8.3.27.1859", false);
+        else Assert.Throws<IOException>(() => DockerClient.ValidateComponentMetadata(metadata.RootElement, "expected-id", "8.3.27.1859", false));
+    }
+
+    [Fact]
+    public async Task ComponentInspectionUsesImmutableIdentityInSelectedContext()
     {
         var root = Directory.CreateTempSubdirectory("v8-ci-component-metadata-").FullName;
         try
         {
-            var id = "sha256:" + new string('a', 64); var reference = edt ? "fixture-edt:current" : "fixture-platform:current";
-            var expectedVersion = edt ? "2026.1.2" : "8.3.27.1859";
-            var labels = new Dictionary<string, string> { ["org.opencontainers.image.version"] = edt ? "24.04" : actualVersion };
-            if (edt && actualVersion.Length != 0) labels["edt.version"] = actualVersion;
+            var id = "sha256:" + new string('a', 64); var reference = "fixture-platform:current";
+            var expectedVersion = "8.3.27.1859";
+            var labels = new Dictionary<string, string> { ["onec.version"] = expectedVersion };
+            var calls = Path.Combine(root, "calls.jsonl");
             var state = Path.Combine(root, "docker.json");
             await File.WriteAllTextAsync(state, JsonSerializer.Serialize(new { context = "fixture-context", endpoint = "npipe:////./pipe/fixture", imageId = id,
                 images = new[] { new { reference, id, size = 123L, labels } } }));
             var executable = Path.Combine(AppContext.BaseDirectory, "TestProcess", "V8Ci.Gui.TestProcess.exe");
             var owner = new OperationSnapshot(Guid.NewGuid(), ProjectCatalog.Resolve(root), OperationKind.Plan, executable, [], root, new Dictionary<string, string>(), [], []);
-            var client = new DockerClient(executable, owner, new Dictionary<string, string> { ["V8CI_TEST_DOCKER_STATE"] = state });
-            if (!accepted) await Assert.ThrowsAsync<IOException>(() => client.InspectComponentAsync("fixture-context", reference, expectedVersion, edt, CancellationToken.None));
-            else
-            {
-                var image = await client.InspectComponentAsync("fixture-context", reference, expectedVersion, edt, CancellationToken.None);
-                Assert.Equal(id, image.Id); Assert.Equal("fixture-context", image.Context);
-            }
+            var client = new DockerClient(executable, owner, new Dictionary<string, string> { ["V8CI_TEST_DOCKER_STATE"] = state, ["V8CI_TEST_DOCKER_CALLS"] = calls });
+            var image = await client.InspectComponentAsync("fixture-context", reference, expectedVersion, false, CancellationToken.None);
+            Assert.Equal(id, image.Id); Assert.Equal("fixture-context", image.Context);
+            var commands = (await File.ReadAllLinesAsync(calls)).Select(line => JsonSerializer.Deserialize<JsonElement>(line).GetProperty("args").Deserialize<string[]>()!).ToArray();
+            var metadataCommand = Assert.Single(commands, command => command.Contains("--format") && command.Last().Contains("Architecture", StringComparison.Ordinal));
+            Assert.Equal(new[] { "--context", "fixture-context", "image", "inspect", id, "--format" }, metadataCommand[..^1]);
+            var metadataIndex = Array.IndexOf(commands, metadataCommand);
+            var referenceCommand = new[] { "--context", "fixture-context", "image", "inspect", reference, "--format", "{{json .Id}}" };
+            Assert.Contains(commands[..metadataIndex], command => command.SequenceEqual(referenceCommand));
+            Assert.Contains(commands[(metadataIndex + 1)..], command => command.SequenceEqual(referenceCommand));
         }
         finally { Directory.Delete(root, true); }
     }
@@ -238,6 +274,7 @@ public sealed class DockerComponentTests
         try
         {
             await File.WriteAllTextAsync(Path.Combine(root, "v8ci.yaml"), "version: 2\npipelines: {ci: [v8.prepare]}\n");
+            await File.WriteAllTextAsync(Path.Combine(root, "v8project.yaml"), "format: EDT\nsource-set: [{name: main, type: CONFIGURATION, path: src}]\n");
             var project = ProjectCatalog.Resolve(root);
             var documents = await DocumentSet.LoadAsync(project, CancellationToken.None);
             var settings = await ImageSettings.LoadAsync(documents, CancellationToken.None);

@@ -16,6 +16,12 @@ on:
     tags:
       - "v*"
 
+# Shared across both workflows and all refs: one complete run at a time.
+concurrency:
+  group: v8-ci-self-hosted-build
+  cancel-in-progress: false
+  queue: max
+
 permissions:
   contents: read
 
@@ -27,6 +33,7 @@ jobs:
        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/fix/14_gitlab_prod'))
     name: linux-${{ matrix.target }}
     strategy:
+      max-parallel: 1
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
@@ -89,7 +96,10 @@ jobs:
       CARGO_HOME: C:/ProgramData/V8CiProjects/v8-ci/cache/cargo
       RUSTUP_HOME: C:/ProgramData/V8CiProjects/v8-ci/cache/rustup
     steps:
-      - uses: actions/checkout@v6
+      # v6 passes Windows credential paths as regex patterns during cleanup.
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - name: Fetch verified image runtime from LAN
         shell: pwsh
         run: '& "C:/Program Files/Python314/python.exe" C:/ProgramData/V8CiArtifacts/artifacts.py fetch --job-target windows-msvc --target musl --destination image-runtime'
@@ -211,7 +221,10 @@ jobs:
     env:
       HOLD_SECONDS: ${{ inputs.hold_seconds }}
     steps:
-      - uses: actions/checkout@v6
+      # v6 passes Windows credential paths as regex patterns during cleanup.
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - name: Verify batch identity and toolchain
         run: |
           $ErrorActionPreference = 'Stop'

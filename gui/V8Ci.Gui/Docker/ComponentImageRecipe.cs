@@ -17,21 +17,16 @@ public sealed class ComponentImageRecipe
 
     public IReadOnlyDictionary<string, string> Generate(DockerBuildSettings settings, string platformReference, string edtReference)
     {
-        ValidateReference(platformReference); ValidateReference(edtReference);
+        ValidateReference(platformReference);
+        if (settings.RequiresEdt) ValidateReference(edtReference);
         _ = new RecipeBuilder().Reference(settings);
         if (!Regex.IsMatch(settings.OnecVersion, @"\A8\.[0-9]+\.[0-9]+\.[0-9]+\z") ||
-            !Regex.IsMatch(settings.EdtVersion, @"\A[0-9]+(?:\.[0-9]+){1,3}\z") || settings.SeedMode is not ("file" or "server"))
+            settings.RequiresEdt && !Regex.IsMatch(settings.EdtVersion, @"\A[0-9]+(?:\.[0-9]+){1,3}\z") || settings.SeedMode is not ("file" or "server"))
             throw new InvalidOperationException("Укажите версии компонентов и формат исходной базы.");
         ScriptAdapter.ValidateControlledBuildArguments(new Dictionary<string, string> { ["V8_RUNNER_REPOSITORY"] = settings.RunnerRepository, ["V8_RUNNER_REV"] = settings.RunnerRevision });
         var replacements = new Dictionary<string, string> { ["PLATFORM_IMAGE"] = platformReference, ["EDT_IMAGE"] = edtReference,
             ["ONEC_VERSION"] = settings.OnecVersion, ["EDT_VERSION"] = settings.EdtVersion, ["SEED_FILE"] = settings.SeedMode == "server" ? "base.dt" : "1Cv8.1CD" };
-        string Template(string name)
-        {
-            using var stream = typeof(ComponentImageRecipe).Assembly.GetManifestResourceStream("V8Ci.Gui.Assets.Docker." + name + ".template") ?? throw new IOException("Не найден встроенный рецепт образа.");
-            using var reader = new StreamReader(stream); var text = reader.ReadToEnd().Replace("\r\n", "\n", StringComparison.Ordinal);
-            foreach (var pair in replacements) text = text.Replace("{{" + pair.Key + "}}", pair.Value, StringComparison.Ordinal);
-            return text;
-        }
+        string Template(string name) => DockerRecipeTemplate.Render(name, replacements, settings.RequiresEdt);
         return new Dictionary<string, string> { ["Dockerfile"] = Template("components.Dockerfile"), ["entrypoint.sh"] = Template("components.entrypoint.sh"),
             [".dockerignore"] = "*\n!Dockerfile\n!entrypoint.sh\n!base-ib.tar.gz\n!v8-ci\n" };
     }

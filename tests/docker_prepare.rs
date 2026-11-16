@@ -39,14 +39,20 @@ fn docker_prepare_preserves_dirty_and_untracked_inputs() {
 #[test]
 fn docker_prepare_host_edits_do_not_change_frozen_yaml() {
     use std::sync::Arc;
-    use v8_ci::runner::{AssignedInfobase, EffectiveConfigBuilder, FrozenProjectLayers};
+    use v8_ci::runner::{
+        AssignedInfobase, EffectiveConfigBuilder, FrozenProjectLayers, ProjectSourceLayout,
+    };
     let temp = tempdir().unwrap();
     let primary = temp.path().join("v8project.yaml");
-    std::fs::write(&primary, "name: changed\n").unwrap();
+    std::fs::write(
+        &primary,
+        "name: changed\nformat: EDT\nsource-set: [{name: main, type: CONFIGURATION, path: edt}]\n",
+    )
+    .unwrap();
     std::fs::write(temp.path().join("v8project.local.yaml"), "name: late\n").unwrap();
     let layers = Arc::new(FrozenProjectLayers {
         primary: primary.clone(),
-        primary_yaml: b"name: snapshot\n".to_vec(),
+        primary_yaml: b"name: snapshot\nformat: DESIGNER\nsource-set: [{name: main, type: CONFIGURATION, path: src/cf}]\n".to_vec(),
         local_yaml: None,
     });
     let config = EffectiveConfigBuilder::for_step(
@@ -63,6 +69,21 @@ fn docker_prepare_host_edits_do_not_change_frozen_yaml() {
     assert!(value.contains("snapshot"));
     assert!(!value.contains("late"));
     assert!(!value.contains("changed"));
+    // make.cf resolves its matrix from this effective file, after the live
+    // project has already diverged. Paths and format must use the same bytes.
+    let effective_layout = ProjectSourceLayout::read(config.path()).unwrap();
+    assert_eq!(
+        effective_layout.format,
+        v8_ci::infobase::bsp::SourceFormat::Designer
+    );
+    assert_eq!(
+        effective_layout.configuration_path,
+        temp.path().join("src/cf")
+    );
+    assert_eq!(
+        ProjectSourceLayout::read(&primary).unwrap().format,
+        v8_ci::infobase::bsp::SourceFormat::Edt
+    );
 }
 
 #[cfg(windows)]

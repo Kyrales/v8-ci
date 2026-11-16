@@ -98,7 +98,7 @@ public sealed partial class DockerViewModel : INotifyPropertyChanged, IDisposabl
         buildEnvironment=null; reviewedPostPush = null; PostPushChanged();
         DiscoverComponentContexts();
         ResetScriptReview();
-        Build = new DockerBuildForm(settings, () => InputsEditable, SafeReference, BuildSettingsChanged); Changed(nameof(Build));
+        Build = new DockerBuildForm(settings, () => InputsEditable, SafeReference, BuildSettingsChanged, () => RunnerSourceRequirements.Read(documents).RequiresEdt); Changed(nameof(Build));
         try { context = settings.Context; reference = settings.Reference; variable = settings.Variable; applyAfterPull = settings.ApplyAfterPull; RefreshProfiles(settings.Profile); variable = EffectiveImageVariable; Error = null; }
         catch (Exception error) when (error is IOException or InvalidOperationException or JsonException)
         { Error = "Проверьте файл .v8-ci/gui/docker.json."; }
@@ -149,7 +149,7 @@ public sealed partial class DockerViewModel : INotifyPropertyChanged, IDisposabl
     }
     private void SetSetting(Action action)
     { try { action(); Error = null; } catch (Exception error) when (error is IOException or InvalidOperationException or ArgumentException or JsonException) { Error = "Не удалось изменить настройки Docker."; } Changed(nameof(Error)); }
-    private void DocumentsChanged(object? sender, EventArgs args) { if (!IsBusy) { RefreshProfiles(profile?.Name); if (CurrentReference != observedProfileImage) LoadProfileReference(); } Changed(nameof(CurrentReference)); Changed(nameof(EnvironmentPath)); StateChanged(); }
+    private void DocumentsChanged(object? sender, EventArgs args) { if (!IsBusy) { RefreshProfiles(profile?.Name); if (CurrentReference != observedProfileImage) LoadProfileReference(); } Build?.RefreshSourceRequirements(); Changed(nameof(DockerfilePreview)); Changed(nameof(CurrentReference)); Changed(nameof(EnvironmentPath)); StateChanged(); }
     private async Task<OperationSnapshot> OwnerAsync()
     {
         var inherited = inheritedEnvironment(); var values = await environment.CreateSnapshotAsync(inherited);

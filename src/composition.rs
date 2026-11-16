@@ -30,7 +30,7 @@ use crate::run_store::{
 };
 use crate::runner::{
     AssignedCredentials, AssignedDbms, AssignedInfobase, CommandOutcome, EffectiveConfigBuilder,
-    RunnerClient,
+    ProjectSourceLayout, RunnerClient,
 };
 use crate::scheduler::{
     FailureReason, StageExecutionContext, StepExecutionOutcome, StoreStepExecutor, VaBlockStage,
@@ -348,7 +348,6 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         let mut workspace = None;
         let mut scoped_context = None;
         let mut bsp_mode = None;
-        let mut frozen_source_format = source_format(self.config);
         if crate::executor::docker_prepare::should_use_workspace(
             cfg!(windows),
             matches!(self.executor, ExecutorContext::Docker(_)),
@@ -395,8 +394,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                         .freeze_project(docker, &self.config.project, cancellation.clone())
                         .await
                     {
-                        Ok((format, mode)) => {
-                            frozen_source_format = format;
+                        Ok((_format, mode)) => {
                             bsp_mode = Some(mode);
                         }
                         Err(error) => {
@@ -420,6 +418,11 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             }
         }
         let executor = scoped_context.as_ref().unwrap_or(self.executor);
+        let source_layout = match ProjectSourceLayout::for_executor(&self.config.project, executor)
+        {
+            Ok(layout) => layout,
+            Err(error) => return infra(&self.config.redactions, "prepare.source-layout", error),
+        };
         let root = store.root().join("steps/v8-prepare");
         if let Err(error) = std::fs::create_dir_all(&root) {
             return infra(&self.config.redactions, "prepare.root", error);
@@ -453,7 +456,10 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         let request = PrepareRequest {
             bsp_mode,
             source: source.clone(),
-            source_set: SourceSet::configuration(project_root(self.config), frozen_source_format),
+            source_set: SourceSet::configuration(
+                &source_layout.configuration_path,
+                source_layout.format,
+            ),
             effective_config: mapped_config,
             close_epf,
             executor_step_root: mapped_root,
@@ -933,20 +939,9 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             return self.complete_cf(artifact);
         }
         if let Some(PreparedInfobase::File(file)) = self.prepared.as_ref() {
-            let configured = std::env::var_os("V8_CI_IBCMD")
-                .or_else(|| std::env::var_os("V8_CI_RUNNER"))
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("ibcmd"));
-            let ibcmd = match self.config.executor {
-                ExecutorConfig::Local(_) => {
-                    match resolve_host_executable("V8_CI_IBCMD", configured) {
-                        Ok(executable) => executable,
-                        Err(error) => {
-                            return infra(&self.config.redactions, "make-cf.executable", error);
-                        }
-                    }
-                }
-                ExecutorConfig::Docker(_) => configured,
+            let ibcmd = match executor_executable(self.config, "V8_CI_IBCMD", "ibcmd") {
+                Ok(executable) => executable,
+                Err(error) => return infra(&self.config.redactions, "make-cf.executable", error),
             };
             let result = MakeCfStep::new(self.executor, ibcmd, self.config.redactions.clone())
                 .with_credentials(credentials(self.config))
@@ -989,12 +984,18 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             },
         )
         .without_credentials()
-        .build(self.executor)
+        .build_for_loading(self.executor, cancellation.clone())
+        .await
         {
             Ok(config) => config,
+            Err(_) if cancellation.is_cancelled() => return StepExecutionOutcome::Cancelled,
             Err(error) => return infra(&self.config.redactions, "make-cf.effective-config", error),
         };
-        let (matrix, ibcmd) = match source_format(self.config) {
+        let source_layout = match ProjectSourceLayout::read(config.path()) {
+            Ok(layout) => layout,
+            Err(error) => return infra(&self.config.redactions, "make-cf.source-layout", error),
+        };
+        let (matrix, ibcmd) = match source_layout.format {
             SourceFormat::Designer => (
                 ProjectMatrix::designer(CfBuilder::Designer),
                 configured_executable("V8_CI_IBCMD", "ibcmd"),
@@ -1982,7 +1983,7 @@ struct RuntimeSeedOperations<'executor, 'context> {
 
 impl RuntimeSeedOperations<'_, '_> {
     fn designer(&self) -> Result<PathBuf, String> {
-        if self.executor.identity().executable.is_some() {
+        if matches!(self.executor, ExecutorContext::Local(_)) {
             resolve_executable(&self.designer).map_err(|error| error.to_string())
         } else {
             Ok(self.designer.clone())
@@ -2113,10 +2114,17 @@ impl PrepareOperations for RuntimePrepareOperations<'_, '_> {
             assigned,
         )
         .with_credentials(self.credentials.clone())
-        .build(self.executor)
-        .map_err(|error| PrepareError::Configuration {
-            operation: "effective config",
-            message: error.to_string(),
+        .build_for_loading(self.executor, cancellation.clone())
+        .await
+        .map_err(|error| {
+            if cancellation.is_cancelled() {
+                PrepareError::Cancelled
+            } else {
+                PrepareError::Configuration {
+                    operation: "effective config",
+                    message: error.to_string(),
+                }
+            }
         })?;
         RunnerClient::with_store_access(self.executor, store.reborrow(), self.redactions.clone())
             .with_timeout(self.runner_timeout)
@@ -2311,15 +2319,6 @@ fn local_publication_context(
         actor: None,
         pipeline_url: None,
     })
-}
-
-fn source_format(config: &ResolvedConfig) -> SourceFormat {
-    let root = project_root(config);
-    if root.join("Configuration.xml").is_file() || root.join("CommonModules").is_dir() {
-        SourceFormat::Designer
-    } else {
-        SourceFormat::Edt
-    }
 }
 
 fn configured_executable(variable: &str, fallback: &str) -> PathBuf {
@@ -2725,7 +2724,7 @@ impl<'executor, 'context> RuntimeServerOperations<'executor, 'context> {
     }
 
     fn append_designer_output(&self, args: &mut Vec<OsString>) {
-        if self.executor.identity().executable.is_none() {
+        if matches!(self.executor, ExecutorContext::Docker(_)) {
             args.extend([OsString::from("/Out"), OsString::from("/dev/stderr")]);
         }
     }
@@ -2926,7 +2925,7 @@ impl<'executor, 'context> RuntimeServerOperations<'executor, 'context> {
         args: Vec<OsString>,
         cancellation: CancellationToken,
     ) -> Result<crate::process::ProcessOutput, ServerOperationError> {
-        let executable = if self.executor.identity().executable.is_some() {
+        let executable = if matches!(self.executor, ExecutorContext::Local(_)) {
             resolve_executable(&executable).map_err(|error| ServerOperationError::Failed {
                 message: error.to_string(),
             })?
@@ -3287,6 +3286,89 @@ mod tests {
         NotificationOutcome, PublicationEvidence, ReleasePublication, ReportPublication,
     };
     use sha2::{Digest, Sha256};
+
+    #[tokio::test]
+    async fn local_server_probe_resolves_tools_without_runner_identity() {
+        use crate::executor::{ExecutorLayout, RunnerRequirement};
+        use crate::process::{ProcessPort, ProcessRequest};
+        struct AbsolutePort;
+        #[async_trait]
+        impl ProcessPort for AbsolutePort {
+            async fn run(
+                &self,
+                request: ProcessRequest,
+                _: CancellationToken,
+            ) -> Result<crate::process::ProcessOutput, ProcessError> {
+                assert!(
+                    request.executable.is_absolute(),
+                    "local tool was not resolved: {:?}",
+                    request.executable
+                );
+                assert_eq!(
+                    request.executable.canonicalize().unwrap(),
+                    request.executable
+                );
+                Ok(crate::process::ProcessOutput {
+                    status: ProcessStatus::Exited(0),
+                    stdout: Default::default(),
+                    stderr: Default::default(),
+                    duration: Duration::ZERO,
+                })
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let port = AbsolutePort;
+        let executor = ExecutorContext::prepare_scoped(
+            ExecutorConfig::Local(crate::config::LocalExecutorConfig {
+                env: BTreeMap::new(),
+            }),
+            crate::config::HostPolicy::deny_all(),
+            ExecutorLayout {
+                project_root: temp.path().into(),
+                run_root: temp.path().into(),
+                docker_executable: "unused-docker".into(),
+                runner_executable: "missing-runner".into(),
+                run_id: "probe".into(),
+            },
+            &port,
+            CancellationToken::new(),
+            None,
+            RunnerRequirement::NotRequired,
+        )
+        .await
+        .unwrap();
+        assert!(executor.identity().executable.is_none());
+        let mut operations = RuntimeServerOperations::new(
+            &executor,
+            temp.path().into(),
+            RedactionSet::default(),
+            RuntimeServerConnection {
+                server: "host".into(),
+                cluster_host: "host".into(),
+                ras_port: 1545,
+            },
+            None,
+            None,
+            Arc::new(Mutex::new(None)),
+        );
+        let tool = PathBuf::from(if cfg!(windows) { "cmd.exe" } else { "sh" });
+        operations.rac = tool.clone();
+        operations
+            .rac("probe", vec![], false, CancellationToken::new())
+            .await
+            .unwrap();
+        let mut output = vec![];
+        operations.append_designer_output(&mut output);
+        assert!(output.is_empty(), "local Designer must not use /dev/stderr");
+        let seed = RuntimeSeedOperations {
+            executor: &executor,
+            designer: tool,
+            project_root: temp.path().into(),
+            redactions: RedactionSet::default(),
+            log: Arc::new(Mutex::new(None)),
+        };
+        assert!(seed.designer().unwrap().is_absolute());
+    }
 
     #[tokio::test]
     async fn validation_reuses_server_catalog_for_all_assignments() {

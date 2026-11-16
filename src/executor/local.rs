@@ -80,7 +80,18 @@ impl<'a> LocalExecutor<'a> {
         let project = canonical(&self.layout.project_root)?;
         let run_root = canonical(&self.layout.run_root)?;
         if path.starts_with(project) || path.starts_with(run_root) {
-            utf8(path)
+            let path = utf8(path)?;
+            // Designer does not accept Rust's canonical Windows verbatim paths.
+            // Check containment above before translating the external tool path.
+            #[cfg(windows)]
+            let path = if let Some(rest) = path.as_str().strip_prefix(r"\\?\UNC\") {
+                Utf8PathBuf::from(format!(r"\\{rest}"))
+            } else if let Some(rest) = path.as_str().strip_prefix(r"\\?\") {
+                Utf8PathBuf::from(rest)
+            } else {
+                path
+            };
+            Ok(path)
         } else {
             Err(ExecutorError::PathNotMapped { path })
         }
