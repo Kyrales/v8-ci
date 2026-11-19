@@ -17,6 +17,20 @@ use tokio_util::sync::CancellationToken;
 mod consumer;
 pub(crate) use consumer::ConsumerIdentity;
 
+pub const INFOBASE_CORRUPTED: &str = "server.infobase.corrupted";
+
+#[derive(Clone, Debug, Eq, PartialEq, Error)]
+#[error(
+    "[server.infobase.corrupted] infobase \"{reference}\" on \"{server}\" is corrupted; {operation} exited with {exit_code}: {diagnostic}"
+)]
+pub struct InfobaseCorruption {
+    pub server: String,
+    pub reference: String,
+    pub operation: &'static str,
+    pub exit_code: i32,
+    pub diagnostic: String,
+}
+
 trait HeldResource: Any + Send + Sync {
     fn as_any(&self) -> &dyn Any;
 }
@@ -246,6 +260,11 @@ pub trait InfobaseProvider: Send + Sync {
 
 #[derive(Debug, Error)]
 pub enum InfobaseError {
+    #[error("{context}")]
+    ServerCorrupted {
+        failure: InfobaseCorruption,
+        context: String,
+    },
     #[error(transparent)]
     Store(#[from] RunStoreError),
     #[error("infobase I/O failed: {0}")]
@@ -262,4 +281,13 @@ pub enum InfobaseError {
     InvalidTestIdentity { identity: String },
     #[error("server provider failed: {message}")]
     Server { message: String },
+}
+
+impl InfobaseError {
+    pub fn corruption(&self) -> Option<&InfobaseCorruption> {
+        match self {
+            Self::ServerCorrupted { failure, .. } => Some(failure),
+            _ => None,
+        }
+    }
 }
