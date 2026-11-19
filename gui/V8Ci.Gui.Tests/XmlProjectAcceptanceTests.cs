@@ -1,4 +1,5 @@
 using System.IO;
+using System.Reflection;
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -87,7 +88,9 @@ public sealed class XmlProjectAcceptanceTests
         var output = runtime.StandardOutput.ReadToEndAsync(deadline.Token); var errors = runtime.StandardError.ReadToEndAsync(deadline.Token);
         await runtime.WaitForExitAsync(deadline.Token);
         var proof = await output + await errors; log.WriteLine(proof);
-        Assert.True(runtime.ExitCode == 0, proof); Assert.Contains("v8-ci 0.1.21", proof);
+        Assert.True(runtime.ExitCode == 0, proof);
+        var version = typeof(V8Ci.Gui.Shell.ShellViewModel).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()!.InformationalVersion;
+        Assert.Contains($"v8-ci {version}", proof);
         if (profile == "file") Assert.Contains(sourceHash.ToLowerInvariant(), proof.ToLowerInvariant());
         await File.WriteAllTextAsync(Path.Combine(reports, "gui-build-" + method + "-" + profile + ".json"),
             JsonSerializer.Serialize(new { model.SelectedImage, model.Status, SourceSha256 = sourceHash, RuntimeProof = proof, Operations = registry.Records.Where(operation => operation.Project.Id == documents.Project.Id) }, new JsonSerializerOptions { WriteIndented = true }), deadline.Token);
