@@ -2427,6 +2427,7 @@ fn legacy_release_retention_without_deleted_git_tags_deserializes() {
     .unwrap();
     assert_eq!(retention.deleted_release_objects, 1);
     assert!(retention.deleted_git_tags.is_empty());
+    assert_eq!(retention.deleted_package_versions, 0);
 }
 
 #[tokio::test]
@@ -3042,4 +3043,436 @@ async fn cancelled_http_notification_sends_nothing_and_oversize_is_typed() {
     );
     server.join().unwrap();
     assert_eq!(accepts.load(Ordering::SeqCst), 0);
+}
+
+fn snapshot_retention_fixture() -> (
+    serde_json::Value,
+    serde_json::Value,
+    Vec<(&'static str, Vec<u8>)>,
+) {
+    let current = serde_json::json!({
+        "id":"current", "tagName":"snapshot-abcdef123456", "commitId":"abcdef1234567890",
+        "preRelease":true, "attachmentFiles":[],
+        "description":generic_description("snapshot", "0.11259375.1193046", "otus_jenkinsexample_edt_snap.cf")
+    });
+    let old = serde_json::json!({
+        "id":"old", "tagName":"snapshot-111111111111", "commitId":"111111111111aaaa",
+        "preRelease":true, "createdAt":"2025-01-01T00:00:00Z", "attachmentFiles":[],
+        "description":generic_description("old", "0.1118481.1118481", "otus_jenkinsexample_edt_snap.cf")
+    });
+    let prefix = vec![
+        (
+            "200 OK",
+            br#"{"name":"snapshot-abcdef123456","commitId":"abcdef1234567890"}"#.to_vec(),
+        ),
+        (
+            "200 OK",
+            serde_json::to_vec(
+                &serde_json::json!({"_embedded":{"releaseTagModelList":[current.clone()]}}),
+            )
+            .unwrap(),
+        ),
+    ];
+    (current, old, prefix)
+}
+
+fn snapshot_package_list() -> Vec<u8> {
+    serde_json::to_vec(
+        &serde_json::json!({"_embedded":{"simplePackageInfoModelList":[
+        {"id":"package-id","name":"project","type":"generic"}
+    ]},"page":{"number":0,"totalPages":1}}),
+    )
+    .unwrap()
+}
+
+fn snapshot_package_version() -> Vec<u8> {
+    serde_json::to_vec(
+        &serde_json::json!({"version":"0.1118481.1118481", "packageFiles":[
+            {"name":"otus_jenkinsexample_edt_snap.cf"},
+            {"name":"otus_jenkinsexample_edt_snap.cf.sha256"}
+        ]}),
+    )
+    .unwrap()
+}
+
+async fn publish_snapshot_fixture(
+    endpoint: Url,
+) -> Result<ReleasePublication, v8_ci::integrations::IntegrationError> {
+    publish_snapshot_fixture_retaining(endpoint, 1).await
+}
+
+async fn publish_snapshot_fixture_retaining(
+    endpoint: Url,
+    retain: usize,
+) -> Result<ReleasePublication, v8_ci::integrations::IntegrationError> {
+    let publisher = GitFlicPublisher::for_local_test(
+        endpoint,
+        "group/project".into(),
+        "api-secret".into(),
+        Duration::from_secs(1),
+    )
+    .unwrap()
+    .with_registry_token("registry-secret".into())
+    .with_snapshot_retention(retain);
+    let mut request = direct_release_request(RefKind::Branch, "develop", "snapshot");
+    request.context.commit_sha = "abcdef1234567890".into();
+    publisher
+        .publish(
+            request,
+            PublishMode::Live,
+            CancellationToken::new(),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+}
+
+#[tokio::test]
+async fn gitflic_snapshot_retention_deletes_only_old_package_version() {
+    let (current, old, mut replies) = snapshot_retention_fixture();
+    let mut newer = old.clone();
+    newer["id"] = "newer".into();
+    newer["tagName"] = "snapshot-222222222222".into();
+    newer["commitId"] = "222222222222aaaa".into();
+    newer["createdAt"] = "2026-01-01T00:00:00Z".into();
+    newer["description"] = generic_description(
+        "newer",
+        "0.2236962.2236962",
+        "otus_jenkinsexample_edt_snap.cf",
+    )
+    .into();
+    replies.push((
+        "200 OK",
+        serde_json::to_vec(
+            &serde_json::json!({"_embedded":{"releaseTagModelList":[current,newer,old]}}),
+        )
+        .unwrap(),
+    ));
+    replies.extend([
+        ("200 OK", snapshot_package_list()),
+        ("200 OK", snapshot_package_version()),
+        ("200 OK", b"{}".to_vec()),
+        ("404 Not Found", b"{}".to_vec()),
+        ("200 OK", b"{}".to_vec()),
+        (
+            "200 OK",
+            br#"{"_embedded":{"tagList":[]},"page":{"totalPages":1}}"#.to_vec(),
+        ),
+    ]);
+    let (endpoint, trace, server) = scripted_status_server(replies);
+    let result = publish_snapshot_fixture_retaining(endpoint, 2).await;
+    let requests = trace.lock().unwrap().clone();
+    assert!(
+        requests.iter().any(|r| r.starts_with(
+            "POST /registry/project/group/project/package/package-id/0.1118481.1118481/delete "
+        )),
+        "old snapshot package was never deleted: {requests:?}"
+    );
+    let result = result.unwrap();
+    server.join().unwrap();
+    assert!(
+        requests[6].starts_with(
+            "GET /registry/project/group/project/package/package-id/0.1118481.1118481 "
+        )
+    );
+    assert!(requests[7].starts_with("DELETE /project/group/project/release/old "));
+    assert!(requests.iter().all(|r| !r.contains("registry-secret")));
+    let ReleasePublication::Published { retention, .. } = result else {
+        panic!("published")
+    };
+    assert_eq!(retention.deleted_release_objects, 1);
+    assert_eq!(retention.deleted_package_versions, 1);
+}
+
+async fn run_snapshot_retention_case(
+    old: serde_json::Value,
+    kept: Vec<serde_json::Value>,
+    registry: Vec<(&'static str, Vec<u8>)>,
+) -> (
+    Result<ReleasePublication, v8_ci::integrations::IntegrationError>,
+    Vec<String>,
+) {
+    let (current, _, mut replies) = snapshot_retention_fixture();
+    let mut releases = vec![current, old];
+    releases.extend(kept);
+    replies.push((
+        "200 OK",
+        serde_json::to_vec(&serde_json::json!({"_embedded":{"releaseTagModelList":releases}}))
+            .unwrap(),
+    ));
+    replies.extend(registry);
+    let count = replies.len();
+    let (endpoint, trace, server) = scripted_status_server(replies);
+    let result = publish_snapshot_fixture(endpoint).await;
+    let requests = trace.lock().unwrap().clone();
+    assert_eq!(
+        requests.len(),
+        count,
+        "unexpected request sequence: {requests:?}"
+    );
+    server.join().unwrap();
+    (result, requests)
+}
+
+fn retention_end() -> Vec<(&'static str, Vec<u8>)> {
+    vec![
+        ("200 OK", b"{}".to_vec()),
+        (
+            "200 OK",
+            br#"{"_embedded":{"tagList":[]},"page":{"totalPages":1}}"#.to_vec(),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn gitflic_snapshot_retention_rejects_shared_package_before_writes() {
+    for pre_release in [false, true] {
+        let (_, old, _) = snapshot_retention_fixture();
+        let mut kept = old.clone();
+        kept["id"] = "kept".into();
+        kept["preRelease"] = pre_release.into();
+        kept["tagName"] = if pre_release {
+            "snapshot-abcdef123456"
+        } else {
+            "1.2.3.4"
+        }
+        .into();
+        let (result, requests) = run_snapshot_retention_case(old, vec![kept], vec![]).await;
+        assert!(result.is_err());
+        assert!(requests.iter().all(|r| r.starts_with("GET ")));
+    }
+}
+
+#[tokio::test]
+async fn gitflic_snapshot_retention_rejects_foreign_or_malformed_contract() {
+    let (_, old, _) = snapshot_retention_fixture();
+    for (field, value) in [
+        ("commitId", "222222222222aaaa".to_string()),
+        (
+            "description",
+            old["description"]
+                .as_str()
+                .unwrap()
+                .replace("registry.gitflic.test", "foreign.test"),
+        ),
+        (
+            "description",
+            old["description"]
+                .as_str()
+                .unwrap()
+                .replace("group/project", "other/project"),
+        ),
+        (
+            "description",
+            old["description"]
+                .as_str()
+                .unwrap()
+                .replace("0.1118481.1118481", "0.1.2"),
+        ),
+        ("description", "old\n\nCF artifacts:\nmalformed".to_string()),
+    ] {
+        let mut invalid = old.clone();
+        invalid[field] = value.into();
+        let (result, requests) = run_snapshot_retention_case(invalid, vec![], vec![]).await;
+        assert!(result.is_err());
+        assert!(requests.iter().all(|r| r.starts_with("GET ")));
+    }
+    for files in [
+        serde_json::json!([{"name":"foreign.cf"}]),
+        serde_json::json!([
+            {"name":"otus_jenkinsexample_edt_snap.cf"},{"name":"otus_jenkinsexample_edt_snap.cf.sha256"},{"name":"extra.txt"}
+        ]),
+    ] {
+        let mut version: serde_json::Value =
+            serde_json::from_slice(&snapshot_package_version()).unwrap();
+        version["packageFiles"] = files;
+        let (result, requests) = run_snapshot_retention_case(
+            old.clone(),
+            vec![],
+            vec![
+                ("200 OK", snapshot_package_list()),
+                ("200 OK", serde_json::to_vec(&version).unwrap()),
+            ],
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(requests.iter().all(|r| r.starts_with("GET ")));
+    }
+}
+
+#[tokio::test]
+async fn gitflic_snapshot_retention_resumes_after_package_was_deleted() {
+    let (_, old, _) = snapshot_retention_fixture();
+    for mut registry in [
+        vec![("200 OK",snapshot_package_list()),("404 Not Found",b"{}".to_vec())],
+        vec![("200 OK",br#"{"_embedded":{"simplePackageInfoModelList":[]},"page":{"number":0,"totalPages":1}}"#.to_vec())],
+        vec![("200 OK",br#"{"page":{"number":0,"totalPages":0,"totalElements":0}}"#.to_vec())],
+    ] {
+        registry.extend(retention_end());
+        let (result,requests)=run_snapshot_retention_case(old.clone(),vec![],registry).await;
+        let ReleasePublication::Published{retention,..}=result.unwrap() else {panic!("published")};
+        assert_eq!(serde_json::to_value(retention).unwrap()["deleted_package_versions"],0);
+        assert!(requests.iter().any(|r|r.starts_with("DELETE /project/group/project/release/old ")));
+        assert!(!requests.iter().any(|r|r.starts_with("POST ")));
+    }
+}
+
+#[tokio::test]
+async fn gitflic_snapshot_retention_keeps_release_on_registry_failure() {
+    let (_, old, _) = snapshot_retention_fixture();
+    for status in ["403 Forbidden", "500 Internal Server Error"] {
+        let (result, requests) = run_snapshot_retention_case(
+            old.clone(),
+            vec![],
+            vec![
+                ("200 OK", snapshot_package_list()),
+                ("200 OK", snapshot_package_version()),
+                (status, b"{}".to_vec()),
+            ],
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(!requests.iter().any(|r| r.starts_with("DELETE ")));
+    }
+}
+
+#[tokio::test]
+async fn gitflic_snapshot_retention_verifies_deleted_package_version() {
+    let (_, old, _) = snapshot_retention_fixture();
+    for (status, body) in [
+        ("200 OK", snapshot_package_version()),
+        ("403 Forbidden", b"{}".to_vec()),
+        ("500 Internal Server Error", b"{}".to_vec()),
+    ] {
+        let (result, requests) = run_snapshot_retention_case(
+            old.clone(),
+            vec![],
+            vec![
+                ("200 OK", snapshot_package_list()),
+                ("200 OK", snapshot_package_version()),
+                ("200 OK", b"{}".to_vec()),
+                (status, body),
+            ],
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(!requests.iter().any(|r| r.starts_with("DELETE ")));
+    }
+}
+
+#[tokio::test]
+async fn gitflic_snapshot_retention_follows_package_pagination() {
+    let (_, old, _) = snapshot_retention_fixture();
+    let page = |number, items| {
+        serde_json::to_vec(&serde_json::json!({"_embedded":{"simplePackageInfoModelList":items},"page":{"number":number,"totalPages":2}})).unwrap()
+    };
+    let mut registry = vec![
+        (
+            "200 OK",
+            page(
+                0,
+                serde_json::json!([{"id":"foreign","name":"other","type":"generic"}]),
+            ),
+        ),
+        (
+            "200 OK",
+            page(
+                1,
+                serde_json::json!([{"id":"package-id","name":"project","type":"generic"}]),
+            ),
+        ),
+        ("200 OK", snapshot_package_version()),
+        ("200 OK", b"{}".to_vec()),
+        ("404 Not Found", b"{}".to_vec()),
+    ];
+    registry.extend(retention_end());
+    let (result, requests) = run_snapshot_retention_case(old, vec![], registry).await;
+    assert!(result.is_ok());
+    assert!(requests[4].contains("page=1 "));
+    assert!(requests[6].starts_with("POST /registry/project/group/project/package/package-id/"));
+}
+
+#[tokio::test]
+async fn gitflic_snapshot_retention_retry_after_release_delete_failure() {
+    let (_, old, _) = snapshot_retention_fixture();
+    let (result, requests) = run_snapshot_retention_case(
+        old,
+        vec![],
+        vec![
+            ("200 OK", snapshot_package_list()),
+            ("200 OK", snapshot_package_version()),
+            ("200 OK", b"{}".to_vec()),
+            ("404 Not Found", b"{}".to_vec()),
+            ("500 Internal Server Error", b"{}".to_vec()),
+        ],
+    )
+    .await;
+    assert!(result.is_err());
+    assert!(requests[7].starts_with("DELETE /project/group/project/release/old "));
+    // The replay of this same retained release with an absent version is pinned separately.
+    // No new publication, orphan scan or package-wide deletion is needed to recover.
+}
+
+#[tokio::test]
+async fn gitflic_snapshot_retention_protects_plain_and_encoded_references() {
+    for description in [
+        "Download: https://registry.gitflic.test/project/group/project/package/-/generic/project/0.1118481.1118481/otus_jenkinsexample_edt_snap.cf",
+        "[CF](https://registry.gitflic.test/project/group/project/package/-/generic/project/%30.1118481.1118481/otus_jenkinsexample_edt_snap.cf)",
+    ] {
+        let (_, old, _) = snapshot_retention_fixture();
+        let kept = serde_json::json!({"id":"kept","tagName":"1.2.3.4","commitId":"ffffffffffffffff","preRelease":false,"attachmentFiles":[],"description":description});
+        let (result, requests) = run_snapshot_retention_case(old, vec![kept], vec![]).await;
+        assert!(matches!(
+            result,
+            Err(v8_ci::integrations::IntegrationError::InvalidResponse(
+                "GitFlic snapshot package is referenced by a retained release"
+            ))
+        ));
+        assert!(requests.iter().all(|r| r.starts_with("GET ")));
+    }
+}
+
+#[tokio::test]
+async fn gitflic_snapshot_retention_retries_legacy_release_after_attachment_deletion() {
+    let (_, mut old, _) = snapshot_retention_fixture();
+    old.as_object_mut().unwrap().remove("description");
+    old["attachmentFiles"] = serde_json::json!([{"uuid":"old-file"}]);
+    let (first, requests) = run_snapshot_retention_case(
+        old.clone(),
+        vec![],
+        vec![
+            ("200 OK", b"{}".to_vec()),
+            ("500 Internal Server Error", b"{}".to_vec()),
+        ],
+    )
+    .await;
+    assert!(first.is_err());
+    assert!(requests[3].starts_with("DELETE /project/group/project/release/old/file "));
+    old["attachmentFiles"] = serde_json::json!([]);
+    let (second, requests) = run_snapshot_retention_case(old, vec![], retention_end()).await;
+    assert!(second.is_ok());
+    assert!(requests[3].starts_with("DELETE /project/group/project/release/old "));
+}
+
+#[tokio::test]
+async fn gitflic_snapshot_retention_protects_references_on_later_release_pages() {
+    let (current, old, mut replies) = snapshot_retention_fixture();
+    let mut kept = old.clone();
+    kept["id"] = "kept".into();
+    kept["preRelease"] = false.into();
+    kept["tagName"] = "1.2.3.4".into();
+    replies.push(("200 OK",serde_json::to_vec(&serde_json::json!({"_embedded":{"releaseTagModelList":[current,old]},"page":{"totalPages":2}})).unwrap()));
+    replies.push(("200 OK",serde_json::to_vec(&serde_json::json!({"_embedded":{"releaseTagModelList":[kept]},"page":{"totalPages":2}})).unwrap()));
+    let (endpoint, trace, server) = scripted_status_server(replies);
+    let result = publish_snapshot_fixture(endpoint).await;
+    assert!(matches!(
+        result,
+        Err(v8_ci::integrations::IntegrationError::InvalidResponse(
+            "GitFlic snapshot package is referenced by a retained release"
+        ))
+    ));
+    server.join().unwrap();
+    let requests = trace.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    assert!(requests[3].contains("page=1 "));
+    assert!(requests.iter().all(|r| r.starts_with("GET ")));
 }

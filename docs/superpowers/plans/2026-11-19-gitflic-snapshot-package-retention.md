@@ -42,20 +42,20 @@
 **Interfaces:**
 - Использовать существующие `RemoteRelease`, `ReleaseIdentity::package_version`, `GitFlicPublisher::list_releases`, `BoundedHttpClient` и `IntegrationError`.
 - Приватный `SnapshotPackageCandidate { version: String, cf_name: String }` описывает версию и имя CF, полученные из проверенного собственного контракта релиза.
-- Приватный `GitFlicPublisher::snapshot_package_candidate(&self, release: &RemoteRelease) -> Result<Option<SnapshotPackageCandidate>, IntegrationError>`: `None` только для прежнего релиза с вложениями, без CF-контракта; неоднозначный/повреждённый CF-контракт — ошибка.
+- Приватный `GitFlicPublisher::snapshot_package_candidate(&self, release: &RemoteRelease) -> Result<Option<SnapshotPackageCandidate>, IntegrationError>`: `None` для прежнего релиза без CF-контракта, в том числе после удаления его вложений при предыдущей попытке; неоднозначный/повреждённый CF-контракт — ошибка.
 - Приватный `GitFlicPublisher::delete_snapshot_package_version(&self, candidate: &SnapshotPackageCandidate, cancellation: CancellationToken, deadline: Instant) -> Result<bool, IntegrationError>`: `true` только после успешного удаления и подтверждённого отсутствия; `false`, если версия уже отсутствовала.
 - `ReleaseRetention::deleted_package_versions: usize` с `#[serde(default)]` — число подтверждённых удалений версий в текущем вызове.
 
-- [ ] **Step 1: Написать RED-тест успешной очистки своего старого CF-пакета.**
+- [x] **Step 1: Написать RED-тест успешной очистки своего старого CF-пакета.**
 
 Добавить `gitflic_snapshot_retention_deletes_only_old_package_version`: текущий и два старых snapshot, retention=2. Старейший содержит собственный CF-контракт и корректную пару файлов. Проверить порядок `POST .../{packageUuid}/{version}/delete` → `GET` с 404 → `DELETE .../release/{releaseUuid}`; не должно быть удаления двух сохраняемых версий, обычного релизного пакета или всего пакета. `retention.deleted_package_versions == 1`.
 
-- [ ] **Step 2: Зафиксировать воспроизведение дефекта.**
+- [x] **Step 2: Зафиксировать воспроизведение дефекта.**
 
 Run: `cargo test --test release_and_integrations gitflic_snapshot_retention_deletes_only_old_package_version -- --exact`
 Expected: тест не проходит на исходном коде (поле отсутствует либо нет ожидаемого удаления версии), не из-за недоступного toolchain/сервера.
 
-- [ ] **Step 3: Дополнить тесты защит и повторов перед реализацией.**
+- [x] **Step 3: Дополнить тесты защит и повторов перед реализацией.**
 
 Использовать существующий scripted HTTP server, не настоящий GitFlic. Для каждого сценария проверять trace запросов, а не только статус результата:
 
@@ -71,7 +71,7 @@ Expected: тест не проходит на исходном коде (пол�
 
 Сохранить проверку legacy-вложений в существующем retention-тесте. Расширить `legacy_release_retention_without_deleted_git_tags_deserializes`: новое поле в старом JSON отсутствует и читается как 0. Существующие preview/tag-проверки должны доказывать отсутствие новых registry-запросов в этих режимах.
 
-- [ ] **Step 4: Реализовать минимальное изменение протокола.**
+- [x] **Step 4: Реализовать минимальное изменение протокола.**
 
 Сохранить полный результат пагинированного `list_releases`, прежним способом выбрать удаляемые snapshot-релизы и отдельно определить все сохраняемые релизы. До первой мутации подготовить кандидатов и сравнить их версии с каноническими ссылками сохраняемых релизов. Собственный origin/project/package/version сравнивать через `url::Url` и канонические правила существующего publisher-а, без запросов на адрес из описания. Имена CF и checksum должны соответствовать существующему контракту; не вводить новый формат.
 
@@ -79,7 +79,7 @@ Expected: тест не проходит на исходном коде (пол�
 
 Удаление: POST того же пути версии с `/delete`; после успешного ответа — GET версии, ожидается 404. При 404 на POST всё равно подтвердить отсутствие GET. Пустой список пакетов или 404 при первоначальном GET версии означает `false`; ошибки авторизации, сервера, разбора и пагинации не трактовать как отсутствие. Затем выполнить прежнюю очистку вложений, записи релиза и тегов. Увеличивать счётчик только при `true`. Не вводить отдельную службу, обход orphan-пакетов или новые зависимости.
 
-- [ ] **Step 5: Проверить GREEN и весь интеграционный набор.**
+- [x] **Step 5: Проверить GREEN и весь интеграционный набор.**
 
 Run: `cargo test --test release_and_integrations gitflic_snapshot_retention`
 Expected: все новые и прежние snapshot-retention тесты проходят.
@@ -109,4 +109,13 @@ Expected: `build/release/windows/v8-ci.exe`, `v8-ci_gui.exe`, `build/release/lin
 
 ## Передача в реализацию
 
-Этот документ — план, продуктовый код ещё не изменён. Рекомендуется исполнение основным агентом в текущей сессии с независимым ревью в конце: это одно связное изменение одного механизма. Начать реализацию после согласования плана пользователем. Документы расположены в игнорируемом каталоге `docs/superpowers/`; для включения в ветку добавлять только эти конкретные файлы через `git add -f`, не менять общий `.gitignore`.
+План согласован пользователем и исполняется основным агентом в текущей сессии с независимым ревью Sol High. Это одно связное изменение одного механизма. Документы расположены в игнорируемом каталоге `docs/superpowers/`; для включения в ветку добавлять только эти конкретные файлы через `git add -f`, не менять общий `.gitignore`.
+
+## Проверка реализации — 2026-11-19
+
+- Воспроизведены RED-сценарии отсутствующего удаления пакета, ссылок в обычном тексте и с URL-экранированием, повтора legacy-очистки после удаления вложений и пустого HAL-ответа реестра.
+- `cargo test --test release_and_integrations`: 67 passed, 0 failed. Проверены сохранение N=2, ссылки сохраняемого релиза на следующей странице, безопасные повторы и отсутствие новых операций GitLab/preview/tag.
+- `cargo fmt --all -- --check` и `git diff --check`: успешно.
+- Строгий Clippy блокируют три прежних `clippy::collapsible_if` в `src/runner/effective.rs` (930, 942, 948); файл идентичен HEAD и не изменялся. `cargo clippy --all-targets -- -D warnings -A clippy::collapsible_if` проходит.
+- Независимое ревью `gpt-6.1-sol` / high: замечание о повторе legacy-очистки исправлено и проверено; проверка счётчика дополнена. После повторного ревью подтверждённых блокеров нет.
+- Реализация в `fix/16_gitflic_snapshot_retention`; отдельный worktree `fix/17_infobase_corruption` не изменяется.
