@@ -303,7 +303,7 @@ YAxUnit и Vanessa Automation показаны отдельными группа
 
 ## Сборка из исходников
 
-Для сборки нужны .NET SDK 10, Rust 1.98.0 и инструменты MSVC. Запустите из корня:
+Для сборки нужны .NET SDK 10.0.404, Rust 1.98.0 и инструменты MSVC. Версия SDK закреплена в корневом `global.json` без автоматического перехода на другую версию. При обновлении SDK обновляйте этот файл и NuGet lock-файлы вместе. Запустите из корня:
 
 ```powershell
 pwsh -File tools/publish-gui.ps1 -OutputDirectory artifacts/gui-win-x64
