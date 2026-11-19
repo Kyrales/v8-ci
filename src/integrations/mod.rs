@@ -110,6 +110,8 @@ pub enum ReleasePublication {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ReleaseRetention {
+    #[serde(default)]
+    pub deleted_package_versions: usize,
     pub deleted_release_objects: usize,
     pub deleted_attachments: usize,
     pub retained_git_tags: Vec<String>,
