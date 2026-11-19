@@ -79,7 +79,11 @@ impl Scheduler<'_> {
                 }
                 terminal => {
                     statuses.insert(node.id().clone(), NodeStatus::Terminal);
-                    outcomes.insert(node.id().clone(), persisted_outcome(terminal));
+                    let reason = self
+                        .store
+                        .latest_attempt_failure(node.id().as_str())
+                        .map(|(code, message)| FailureReason::new(code, message));
+                    outcomes.insert(node.id().clone(), persisted_outcome(terminal, reason));
                 }
             }
         }
@@ -326,10 +330,7 @@ async fn run_epoch(
                             .iter()
                             .any(|state| matches!(state, StepState::InfraFailed))
                         {
-                            StepExecutionOutcome::infra(
-                                "va.block",
-                                "one or more VA groups failed with an infrastructure error",
-                            )
+                            store.with(|store| va_block_failure(store))
                         } else if group_outcomes
                             .iter()
                             .any(|state| matches!(state, StepState::TestFailed))
@@ -339,6 +340,14 @@ async fn run_epoch(
                             StepExecutionOutcome::Succeeded
                         };
                         store.with(|store| {
+                            if let StepExecutionOutcome::InfraFailedWithReason { reason } = &outcome
+                            {
+                                store.record_attempt_reason(
+                                    id.as_str(),
+                                    &reason.code,
+                                    &reason.message,
+                                )?;
+                            }
                             store.record_attempt(&id, 1, outcome_name(&outcome), 0)
                         })?;
                         finish_stage(&mut store, &id, &outcome, writer, progress).await?;
@@ -433,6 +442,15 @@ async fn run_epoch(
             stop.cancel();
         }
         let outcome = if !result.resources_quiescent {
+            if result.outcome.is_non_retryable()
+                && let StepExecutionOutcome::InfraFailedWithReason { reason } = &result.outcome
+                && let Err(failure) = store.with(|store| {
+                    store.record_error(Some(finished.id.as_str()), &reason.code, &reason.message)
+                })
+                && error.is_none()
+            {
+                error = Some(failure.into());
+            }
             if let Err(failure) =
                 store.with(|store| {
                     if matches!(plan.node(&finished.id).map(PlanNode::payload), Some(StepPayload::BuiltIn { kind, .. }) if kind.is_test()) {
@@ -487,18 +505,19 @@ async fn run_epoch(
             StepPayload::BuiltIn { retry, .. } => *retry,
             _ => 0,
         };
-        let retryable = retryable_outcome(node, &outcome)
-            || matches!(
-                node.payload(),
-                StepPayload::BuiltIn {
-                    kind: crate::config::StepKind::Va,
-                    ..
-                }
-            ) && matches!(
-                outcome,
-                StepExecutionOutcome::InfraFailed
-                    | StepExecutionOutcome::InfraFailedWithReason { .. }
-            );
+        let retryable = !outcome.is_non_retryable()
+            && (retryable_outcome(node, &outcome)
+                || matches!(
+                    node.payload(),
+                    StepPayload::BuiltIn {
+                        kind: crate::config::StepKind::Va,
+                        ..
+                    }
+                ) && matches!(
+                    outcome,
+                    StepExecutionOutcome::InfraFailed
+                        | StepExecutionOutcome::InfraFailedWithReason { .. }
+                ));
         if error.is_none()
             && !stop.is_cancelled()
             && result.resources_quiescent

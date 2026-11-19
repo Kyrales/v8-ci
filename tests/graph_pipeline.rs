@@ -224,7 +224,7 @@ impl GraphStepExecutor for Checks {
         {
             panic!("injected worker panic");
         }
-        let resources_quiescent = !matches!(&outcome, StepExecutionOutcome::InfraFailedWithReason { reason } if reason.code == "test.unsafe");
+        let resources_quiescent = !matches!(&outcome, StepExecutionOutcome::InfraFailedWithReason { reason } if reason.code == "test.unsafe" || reason.message == "unsafe corruption");
         GraphWorkerResult {
             id: stage.node.id().clone(),
             outcome,
@@ -539,4 +539,139 @@ async fn graph_syntax_retry_is_one_attempt_per_worker() {
         summary.outcome(&StepId::new("v8.syntax")),
         Some(&StepExecutionOutcome::Succeeded)
     );
+}
+
+#[tokio::test]
+async fn graph_corruption_is_not_retried_and_primary_survives_unsafe_cleanup() {
+    for step in ["v8.syntax", "v8.test.va"] {
+        for unsafe_cleanup in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("v8ci.yaml");
+            fs::write(&path, format!("version: 2\ninfobase: {{type: file}}\npipelines:\n  ci:\n    - v8.prepare\n    - step: {step}\n      needs: [v8.prepare]\n      retry: 1\n    - v8.cleanup\n")).unwrap();
+            let config = v8_ci::config::resolve_config(
+                v8_ci::config::load_config(&path, &NoEnv).unwrap(),
+                Selection::default(),
+                &HostPolicy::deny_all(),
+            )
+            .unwrap();
+            let plan = v8_ci::planner::Planner::build(&config, "ci").unwrap();
+            let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+            let mut serial = Serial {
+                prepared: PreparedInfobase::File(FileInfobase::new(
+                    temp.path().join("prepared.1CD"),
+                    ResourceLease::new(Vec::new()),
+                )),
+            };
+            let id = step;
+            let failure = StepExecutionOutcome::infra(
+                "server.infobase.corrupted",
+                if unsafe_cleanup {
+                    "unsafe corruption"
+                } else {
+                    "confirmed corruption"
+                },
+            );
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let checks = Checks {
+                started: tx,
+                gates: BTreeMap::from([(id.into(), Arc::new(Semaphore::new(2)))]),
+                outcomes: Mutex::new(BTreeMap::from([(id.into(), failure.clone())])),
+                active: Default::default(),
+                peak: Default::default(),
+            };
+            let summary = Scheduler::new(&mut store, CancellationToken::new())
+                .run_graph(&plan, None, &checks, &mut serial)
+                .await
+                .unwrap();
+            assert_eq!(rx.try_recv().unwrap(), id);
+            assert!(rx.try_recv().is_err(), "corrupted restore was retried");
+            if unsafe_cleanup {
+                assert!(
+                    matches!(summary.outcome(&StepId::new(id)), Some(StepExecutionOutcome::InfraFailedWithReason { reason }) if reason.code == "graph.cleanup-uncertain")
+                );
+                let record = fs::read_to_string(store.root().join("run.json")).unwrap();
+                assert!(record.contains("server.infobase.corrupted"));
+            } else {
+                assert_eq!(summary.outcome(&StepId::new(id)), Some(&failure));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn mixed_va_corruption_barrier_keeps_group_causes_after_continue() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("v8ci.yaml");
+    fs::write(&path, "version: 2\nscheduling: {max_parallel: 2}\ninfobase: {type: file}\npipelines:\n  ci:\n    - v8.prepare\n    - step: v8.test.va\n      needs: [v8.prepare]\n      tag: one\n      retry: 1\n    - step: v8.test.va\n      needs: [v8.prepare]\n      tag: two\n    - v8.cleanup\n").unwrap();
+    let config = v8_ci::config::resolve_config(
+        v8_ci::config::load_config(&path, &NoEnv).unwrap(),
+        Selection::default(),
+        &HostPolicy::deny_all(),
+    )
+    .unwrap();
+    let plan = v8_ci::planner::Planner::build(&config, "ci").unwrap();
+    let mut store = RunStore::create(temp.path(), Default::default()).unwrap();
+    let mut serial = Serial {
+        prepared: PreparedInfobase::File(FileInfobase::new(
+            temp.path().join("prepared.1CD"),
+            ResourceLease::new(vec![]),
+        )),
+    };
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let corruption = StepExecutionOutcome::infra(
+        "server.infobase.corrupted",
+        "RestoreIB failed, tests were not started.",
+    );
+    let checks = Checks {
+        started: tx,
+        gates: ["v8.test.va.1", "v8.test.va.2"]
+            .map(|id| (id.into(), Arc::new(Semaphore::new(2))))
+            .into(),
+        outcomes: Mutex::new(BTreeMap::from([
+            ("v8.test.va.1".into(), corruption.clone()),
+            ("v8.test.va.2".into(), StepExecutionOutcome::TestFailed),
+        ])),
+        active: Default::default(),
+        peak: Default::default(),
+    };
+    let prefix = plan.prefix_through(&StepId::new("v8.test.va")).unwrap();
+    store.write_plan(&plan).unwrap();
+    let first = Scheduler::new(&mut store, CancellationToken::new())
+        .run_graph(&plan, Some(&prefix), &checks, &mut serial)
+        .await
+        .unwrap();
+    let Some(StepExecutionOutcome::InfraFailedWithReason { reason }) =
+        first.outcome(&StepId::new("v8.test.va.barrier"))
+    else {
+        panic!("missing barrier cause: {:?}", first.outcomes())
+    };
+    assert_eq!(reason.code, "va.block");
+    assert!(
+        reason
+            .message
+            .contains("v8.test.va.1 [server.infobase.corrupted]")
+    );
+    assert!(reason.message.contains("v8.test.va.2 [test-failed]"));
+    assert!(!reason.message.contains("tests were not started"));
+    assert_eq!(
+        (0..2)
+            .map(|_| rx.try_recv().unwrap())
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        2
+    );
+    assert!(rx.try_recv().is_err());
+    let continued = Scheduler::new(&mut store, CancellationToken::new())
+        .run_graph(&plan, Some(&prefix), &checks, &mut serial)
+        .await
+        .unwrap();
+    assert_eq!(
+        continued.outcome(&StepId::new("v8.test.va.1")),
+        Some(&corruption)
+    );
+    assert_eq!(
+        continued.outcome(&StepId::new("v8.test.va.barrier")),
+        first.outcome(&StepId::new("v8.test.va.barrier"))
+    );
+    assert!(rx.try_recv().is_err());
 }
