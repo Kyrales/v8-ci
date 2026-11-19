@@ -800,6 +800,11 @@ async fn syntax_retries_infrastructure_but_never_confirmed_syntax_errors() {
     for (first, count, exit) in [
         (StepExecutionOutcome::InfraFailed, 3, AppExitCode::Success),
         (StepExecutionOutcome::TestFailed, 2, AppExitCode::Test),
+        (
+            StepExecutionOutcome::infra("server.infobase.corrupted", "corrupted"),
+            2,
+            AppExitCode::Infra,
+        ),
     ] {
         let fake = FakeExecutor::scripted([
             ("v8.syntax", first.clone()),

@@ -413,6 +413,228 @@ impl GitFlicPublisher {
         })
     }
 
+    fn snapshot_package_candidate(
+        &self,
+        release: &RemoteRelease,
+    ) -> Result<Option<SnapshotPackageCandidate>, IntegrationError> {
+        let invalid =
+            || IntegrationError::InvalidResponse("invalid GitFlic snapshot package contract");
+        let description = release.description.as_deref().unwrap_or_default();
+        let Some((_, links)) = description.split_once("\n\nCF artifacts:\n") else {
+            if !description.contains("CF artifacts:") {
+                return Ok(None);
+            }
+            return Err(invalid());
+        };
+        if !automatic_snapshot_tag(&release.tag_name)
+            || release.commit_id.len() < 12
+            || !release.commit_id.bytes().all(|b| b.is_ascii_hexdigit())
+            || release.tag_name
+                != format!("snapshot-{}", release.commit_id[..12].to_ascii_lowercase())
+        {
+            return Err(invalid());
+        }
+        let identity = ReleaseIdentity {
+            tag: release.tag_name.clone(),
+            commit: release.commit_id.to_ascii_lowercase(),
+            pre_release: true,
+        };
+        let version = identity.package_version()?;
+        let cf_name = links
+            .strip_prefix("- [")
+            .and_then(|line| line.split_once("]("))
+            .map(|(name, _)| name)
+            .ok_or_else(invalid)?;
+        if !safe_segment(cf_name) || !cf_name.ends_with("_snap.cf") {
+            return Err(invalid());
+        }
+        let expected = [cf_name.to_owned(), format!("{cf_name}.sha256")]
+            .into_iter()
+            .map(|name| {
+                let url = self
+                    .registry_public_origin
+                    .join(&self.package_path(&version, &name))
+                    .map_err(|_| IntegrationError::OriginDrift)?;
+                Ok(format!("- [{name}]({url})"))
+            })
+            .collect::<Result<Vec<_>, IntegrationError>>()?
+            .join("\n");
+        if links != expected {
+            return Err(invalid());
+        }
+        Ok(Some(SnapshotPackageCandidate {
+            version,
+            cf_name: cf_name.to_owned(),
+        }))
+    }
+
+    fn references_snapshot_package(
+        &self,
+        release: &RemoteRelease,
+        candidate: &SnapshotPackageCandidate,
+    ) -> Result<bool, IntegrationError> {
+        let prefix = self
+            .registry_public_origin
+            .join(&self.package_path(&candidate.version, ""))
+            .map_err(|_| IntegrationError::OriginDrift)?;
+        let description = release.description.as_deref().unwrap_or_default();
+        for address in description
+            .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '<' | '>' | '"' | '\''))
+        {
+            let Ok(url) = self.registry_public_origin.join(address) else {
+                continue;
+            };
+            // URL path escaping must not bypass protection of a retained release.
+            let encoded = format!("path={}", url.path().replace('+', "%2B"));
+            let decoded = url::form_urlencoded::parse(encoded.as_bytes())
+                .next()
+                .map(|(_, path)| path.into_owned())
+                .unwrap_or_default();
+            if url.origin() == prefix.origin() && decoded.starts_with(prefix.path()) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    async fn delete_snapshot_package_version(
+        &self,
+        candidate: &SnapshotPackageCandidate,
+        cancellation: CancellationToken,
+        deadline: Instant,
+    ) -> Result<bool, IntegrationError> {
+        let invalid =
+            || IntegrationError::InvalidResponse("invalid GitFlic snapshot package metadata");
+        let base = format!("registry/project/{}/{}/package", self.owner, self.project);
+        let mut selected = None;
+        let mut page = 0;
+        loop {
+            let (status, body) = self
+                .client
+                .request(
+                    Method::GET,
+                    &format!("{base}?size=100&page={page}"),
+                    None,
+                    Some(&self.token),
+                    cancellation.clone(),
+                    deadline,
+                )
+                .await?;
+            if !status.is_success() {
+                return Err(IntegrationError::Remote(status));
+            }
+            let value: serde_json::Value = serde_json::from_slice(&body)?;
+            let pages = value
+                .pointer("/page/totalPages")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(invalid)?;
+            if pages > 100
+                || page >= 100
+                || value
+                    .pointer("/page/number")
+                    .and_then(serde_json::Value::as_u64)
+                    != Some(page)
+            {
+                return Err(invalid());
+            }
+            let packages = match value.pointer("/_embedded/simplePackageInfoModelList") {
+                Some(serde_json::Value::Array(packages)) => packages.as_slice(),
+                None if value
+                    .pointer("/page/totalElements")
+                    .and_then(serde_json::Value::as_u64)
+                    == Some(0) =>
+                {
+                    &[]
+                }
+                _ => return Err(invalid()),
+            };
+            for package in packages {
+                if package["name"].as_str() == Some(self.project.as_str())
+                    && package["type"].as_str() == Some("generic")
+                {
+                    if selected.is_some() {
+                        return Err(invalid());
+                    }
+                    let id = package["id"]
+                        .as_str()
+                        .filter(|id| safe_segment(id))
+                        .ok_or_else(invalid)?;
+                    selected = Some(id.to_owned());
+                }
+            }
+            page += 1;
+            if page >= pages {
+                break;
+            }
+        }
+        let Some(id) = selected else {
+            return Ok(false);
+        };
+        let path = format!("{base}/{}/{}", encode(&id), encode(&candidate.version));
+        let (status, body) = self
+            .client
+            .request(
+                Method::GET,
+                &path,
+                None,
+                Some(&self.token),
+                cancellation.clone(),
+                deadline,
+            )
+            .await?;
+        if status == StatusCode::NOT_FOUND {
+            return Ok(false);
+        }
+        if !status.is_success() {
+            return Err(IntegrationError::Remote(status));
+        }
+        let value: serde_json::Value = serde_json::from_slice(&body)?;
+        let files = value["packageFiles"].as_array().ok_or_else(invalid)?;
+        let names = files
+            .iter()
+            .map(|file| file["name"].as_str().ok_or_else(invalid))
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        let checksum = format!("{}.sha256", candidate.cf_name);
+        if value["version"].as_str() != Some(candidate.version.as_str())
+            || files.len() != 2
+            || names != BTreeSet::from([candidate.cf_name.as_str(), checksum.as_str()])
+        {
+            return Err(invalid());
+        }
+        let (status, _) = self
+            .client
+            .request(
+                Method::POST,
+                &format!("{path}/delete"),
+                None,
+                Some(&self.token),
+                cancellation.clone(),
+                deadline,
+            )
+            .await?;
+        if !status.is_success() && status != StatusCode::NOT_FOUND {
+            return Err(IntegrationError::Remote(status));
+        }
+        let deleted = status.is_success();
+        let (status, _) = self
+            .client
+            .request(
+                Method::GET,
+                &path,
+                None,
+                Some(&self.token),
+                cancellation,
+                deadline,
+            )
+            .await?;
+        if status != StatusCode::NOT_FOUND {
+            return Err(IntegrationError::InvalidResponse(
+                "GitFlic package version deletion was not confirmed",
+            ));
+        }
+        Ok(deleted)
+    }
+
     async fn apply_retention(
         &self,
         identity: &ReleaseIdentity,
@@ -422,11 +644,11 @@ impl GitFlicPublisher {
         let Some(retain) = self.snapshot_retention.filter(|_| identity.pre_release) else {
             return Ok(ReleaseRetention::default());
         };
-        let mut snapshots = self
-            .list_releases(cancellation.clone(), deadline)
-            .await?
-            .into_iter()
+        let releases = self.list_releases(cancellation.clone(), deadline).await?;
+        let mut snapshots = releases
+            .iter()
             .filter(|release| release.pre_release && automatic_snapshot_tag(&release.tag_name))
+            .cloned()
             .collect::<Vec<_>>();
         snapshots.sort_by(|left, right| right.created_at.cmp(&left.created_at));
         snapshots.retain(|release| release.tag_name != identity.tag);
@@ -439,8 +661,29 @@ impl GitFlicPublisher {
                     .map(|release| release.tag_name.clone()),
             )
             .collect::<BTreeSet<_>>();
+        let expired = snapshots.into_iter().skip(delete_from).collect::<Vec<_>>();
+        let expired_ids = expired
+            .iter()
+            .map(|release| release.id.as_str())
+            .collect::<BTreeSet<_>>();
+        let candidates = expired
+            .iter()
+            .map(|release| self.snapshot_package_candidate(release))
+            .collect::<Result<Vec<_>, _>>()?;
+        for candidate in candidates.iter().flatten() {
+            for release in releases
+                .iter()
+                .filter(|release| !expired_ids.contains(release.id.as_str()))
+            {
+                if self.references_snapshot_package(release, candidate)? {
+                    return Err(IntegrationError::InvalidResponse(
+                        "GitFlic snapshot package is referenced by a retained release",
+                    ));
+                }
+            }
+        }
         let mut outcome = ReleaseRetention::default();
-        for release in snapshots.into_iter().skip(delete_from) {
+        for (release, candidate) in expired.into_iter().zip(candidates) {
             let uuids = release
                 .attachment_files
                 .as_ref()
@@ -454,6 +697,16 @@ impl GitFlicPublisher {
                     ))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
+            if let Some(candidate) = candidate {
+                outcome.deleted_package_versions += usize::from(
+                    self.delete_snapshot_package_version(
+                        &candidate,
+                        cancellation.clone(),
+                        deadline,
+                    )
+                    .await?,
+                );
+            }
             if !uuids.is_empty() {
                 let (status, _) = self
                     .client
@@ -689,6 +942,11 @@ impl ReleasePublisher for GitFlicPublisher {
             retention,
         })
     }
+}
+
+struct SnapshotPackageCandidate {
+    version: String,
+    cf_name: String,
 }
 
 struct ReleaseIdentity {

@@ -37,6 +37,7 @@ struct FakeServer {
     restore_references: Mutex<Vec<String>>,
     fail_restore_refs: Mutex<BTreeSet<String>>,
     uncertain_restore_refs: Mutex<BTreeSet<String>>,
+    corrupt_restore_refs: Mutex<BTreeSet<String>>,
 }
 
 #[async_trait]
@@ -109,6 +110,22 @@ impl ServerOperations for FakeServer {
             barrier.wait().await;
         }
         self.action("restore", &cancellation)?;
+        if self
+            .corrupt_restore_refs
+            .lock()
+            .unwrap()
+            .contains(reference)
+        {
+            return Err(ServerOperationError::InfobaseCorrupted {
+                failure: v8_ci::infobase::InfobaseCorruption {
+                    server: "host".into(),
+                    reference: "prepare".into(),
+                    operation: "server-restore",
+                    exit_code: 1,
+                    diagnostic: "Информационная база разрушена".into(),
+                },
+            });
+        }
         if self
             .uncertain_restore_refs
             .lock()
@@ -786,6 +803,68 @@ async fn session_barrier_retains_primary_and_allow_sessions_failures() {
             .contains("injected allow-sessions failure")
     );
     assert!(store.server_barrier().is_some());
+}
+
+#[tokio::test]
+async fn server_provider_corruption_survives_session_barrier() {
+    for cleanup_fails in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("locks");
+        fs::create_dir_all(&root).unwrap();
+        let seed = temp.path().join("seed.dt");
+        fs::write(&seed, b"seed").unwrap();
+        let operations = Arc::new(FakeServer::default());
+        operations
+            .corrupt_restore_refs
+            .lock()
+            .unwrap()
+            .insert("Srvr=host.example:1545;Ref=ci_prepare".into());
+        if cleanup_fails {
+            operations
+                .failures
+                .lock()
+                .unwrap()
+                .insert("allow-sessions".into());
+        }
+        let provider = ServerProvider::new(config(&root), operations.clone()).unwrap();
+        let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+        let error = provider
+            .stage(
+                &mut store,
+                &InfobaseSource::DumpDt(SeedLocator::Host(seed)),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        let corruption = error
+            .corruption()
+            .expect("typed primary reason must survive provider conversion");
+        assert_eq!(corruption.exit_code, 1);
+        assert_eq!(corruption.reference, "prepare");
+        assert!(error.to_string().contains("Информационная база разрушена"));
+        assert_eq!(
+            error.to_string().contains("allow-sessions failure"),
+            cleanup_fails
+        );
+        assert_eq!(store.server_barrier().is_some(), cleanup_fails);
+        assert!(
+            operations
+                .trace()
+                .iter()
+                .any(|event| event == "allow-sessions")
+        );
+        let lease = lock::acquire(
+            &root,
+            &DatabaseLockKey::new("host.example:1545", "ci_prepare").unwrap(),
+            &LockOwner {
+                run_id: "probe".into(),
+                host: "test".into(),
+            },
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        assert!(lease.is_dirty());
+    }
 }
 
 #[tokio::test]
