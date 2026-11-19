@@ -9,6 +9,166 @@ struct RestorePort {
     calls: Mutex<Vec<Vec<OsString>>>,
 }
 
+struct CorruptProvider {
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    delay: bool,
+}
+
+fn corrupted() -> crate::infobase::InfobaseError {
+    crate::infobase::InfobaseError::ServerCorrupted {
+        failure: crate::infobase::InfobaseCorruption {
+            server: "server".into(),
+            reference: "base".into(),
+            operation: "server-restore",
+            exit_code: 1,
+            diagnostic: "Информационная база разрушена".into(),
+        },
+        context: "RestoreIB: Информационная база разрушена; allow_sessions failed".into(),
+    }
+}
+
+#[async_trait]
+impl InfobaseProvider for CorruptProvider {
+    async fn stage(
+        &self,
+        _: &mut RunStore,
+        _: &InfobaseSource,
+        _: CancellationToken,
+    ) -> Result<StagedInfobase, crate::infobase::InfobaseError> {
+        Err(corrupted())
+    }
+    async fn publish_prepared(
+        &self,
+        _: &mut RunStore,
+        _: StagedInfobase,
+        _: CancellationToken,
+    ) -> Result<PreparedInfobase, crate::infobase::InfobaseError> {
+        unreachable!("corrupt stage cannot be published")
+    }
+    async fn materialize_for_test(
+        &self,
+        _: &mut RunStore,
+        _: &PreparedInfobase,
+        _: &str,
+        _: CancellationToken,
+    ) -> Result<PreparedInfobase, crate::infobase::InfobaseError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.delay {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        Err(corrupted())
+    }
+    async fn reconcile_external_state(
+        &self,
+        _: &mut RunStore,
+    ) -> Result<(), crate::infobase::InfobaseError> {
+        Err(crate::infobase::InfobaseError::Server {
+            message: "allow_sessions failed again".into(),
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn corruption_survives_prepare_reconciliation_and_legacy_va_deadline() {
+    for prepare in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("seed.dt"), b"fixture").unwrap();
+        std::fs::write(
+            temp.path().join("v8project.yaml"),
+            "source-set:\n  - type: CONFIGURATION\n    path: src\n",
+        )
+        .unwrap();
+        let path = temp.path().join("v8ci.yaml");
+        std::fs::write(&path, "version: 1\ninfobase:\n  type: server\n  seed: seed.dt\n  server: server\n  user: fixture\n  databases: {prepare: prepare, yaxunit: yaxunit, va: va}\n  dbms: {kind: postgresql, server: db, user: fixture, password: fixture}\n  locks: {mode: local, root: locks, timeout: 1s}\npipelines:\n  ci:\n    - v8.prepare\n    - step: v8.test.va\n      timeout: 1s\n      retry: 1\n").unwrap();
+        let config = crate::config::resolve_config(
+            crate::config::load_config(&path, &crate::config::EmptyEnv).unwrap(),
+            Default::default(),
+            &crate::config::HostPolicy::deny_all(),
+        )
+        .unwrap();
+        let plan = crate::planner::Planner::build(&config, "ci").unwrap();
+        let mut store = RunStore::create(temp.path(), Default::default()).unwrap();
+        let port = RestorePort {
+            outputs: Mutex::new(VecDeque::new()),
+            calls: Mutex::new(vec![]),
+        };
+        let executor = ExecutorContext::prepare_scoped(
+            ExecutorConfig::Local(crate::config::LocalExecutorConfig {
+                env: BTreeMap::new(),
+            }),
+            crate::config::HostPolicy::deny_all(),
+            ExecutorLayout {
+                project_root: temp.path().into(),
+                run_root: store.root().into(),
+                docker_executable: "unused".into(),
+                runner_executable: "unused".into(),
+                run_id: "fixture".into(),
+            },
+            &port,
+            CancellationToken::new(),
+            None,
+            RunnerRequirement::NotRequired,
+        )
+        .await
+        .unwrap();
+        let mut pipeline = PipelineStepExecutor::new(&config, &executor, "fixture".into()).unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        pipeline.provider = Box::new(CorruptProvider {
+            calls: calls.clone(),
+            delay: !prepare,
+        });
+        pipeline.prepared = Some(PreparedInfobase::File(crate::infobase::FileInfobase::new(
+            temp.path().join("prepared.1CD"),
+            crate::infobase::ResourceLease::new(vec![]),
+        )));
+        let writer = crate::stage_log::StageLogWriter::open(
+            temp.path().join("step.log"),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        let log = ProcessLogContext {
+            stage_id: "fixture".into(),
+            process_id: "fixture".into(),
+            command: "fixture".into(),
+            stage: writer.handle(),
+            redactions: Default::default(),
+        };
+        if prepare {
+            let outcome = pipeline
+                .prepare(
+                    &mut store,
+                    Duration::from_secs(30),
+                    log,
+                    CancellationToken::new(),
+                )
+                .await;
+            assert!(
+                matches!(outcome, StepExecutionOutcome::InfraFailedWithReason { reason } if reason.code == "prepare.reconcile")
+            );
+            assert!(
+                std::fs::read_to_string(store.root().join("run.json"))
+                    .unwrap()
+                    .contains("server.infobase.corrupted")
+            );
+        } else {
+            let outcome = pipeline
+                .run_va_group(
+                    &mut RunStoreAccess::new(&mut store),
+                    plan.node(&StepId::new("v8.test.va")).unwrap(),
+                    log,
+                    CancellationToken::new(),
+                    None,
+                )
+                .await;
+            assert!(outcome.is_non_retryable(), "{outcome:?}");
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+        writer.finish("infra-failed").await.unwrap();
+        assert!(port.calls.lock().unwrap().is_empty());
+    }
+}
+
 #[async_trait]
 impl ProcessPort for RestorePort {
     async fn run(

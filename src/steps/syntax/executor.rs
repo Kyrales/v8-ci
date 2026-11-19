@@ -123,7 +123,17 @@ impl<'p, 'e, 'c> SyntaxStepExecutor<'p, 'e, 'c> {
                 result.outcome = StepExecutionOutcome::Cancelled;
                 return Ok(());
             }
-            Err(e) => return Err(e.to_string()),
+            Err(e) => {
+                if let Some(reason) = crate::steps::infobase_corruption_reason(
+                    &e,
+                    ", the syntax check was not started.",
+                    &self.redactions,
+                ) {
+                    result.failure = Some(reason);
+                    return Ok(());
+                }
+                return Err(e.to_string());
+            }
         };
         result.materialized = Some(materialized);
         let assigned =

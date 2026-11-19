@@ -1437,6 +1437,31 @@ fn attempt_failure_reason_is_typed_and_redacted() {
 }
 
 #[test]
+fn latest_attempt_failure_does_not_resurrect_older_reasons() {
+    let temp = tempdir().unwrap();
+    let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+    let step = StepId::new("v8.test.va.1");
+    assert_eq!(store.latest_attempt_failure(step.as_str()), None);
+    store
+        .record_attempt_reason(step.as_str(), "server.infobase.corrupted", "corrupted")
+        .unwrap();
+    store.record_attempt(&step, 1, "infra-failed", 1).unwrap();
+    assert_eq!(
+        store.latest_attempt_failure(step.as_str()),
+        Some(("server.infobase.corrupted", "corrupted"))
+    );
+    store.record_attempt(&step, 2, "succeeded", 1).unwrap();
+    assert_eq!(store.latest_attempt_failure(step.as_str()), None);
+    store.record_attempt(&step, 3, "infra-failed", 1).unwrap();
+    assert_ne!(
+        store
+            .latest_attempt_failure(step.as_str())
+            .map(|(code, _)| code),
+        Some("server.infobase.corrupted")
+    );
+}
+
+#[test]
 fn transitions_require_plan_identity_legal_edges_and_redact_reasons() {
     let temp = tempdir().expect("temp dir");
     let config = resolved_config();
