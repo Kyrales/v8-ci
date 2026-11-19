@@ -487,6 +487,13 @@ fn fake_runner(temp: &tempfile::TempDir, scenario: &str) -> std::path::PathBuf {
 }
 
 fn fake_server_tool(temp: &tempfile::TempDir) -> std::path::PathBuf {
+    fake_server_tool_with_corruption(temp, None)
+}
+
+fn fake_server_tool_with_corruption(
+    temp: &tempfile::TempDir,
+    corrupted_ref: Option<&str>,
+) -> std::path::PathBuf {
     let source = temp.path().join("fake-server-tool.rs");
     let trace = temp.path().join("server-calls.log");
     let terminated = temp.path().join("server-session-terminated");
@@ -497,6 +504,10 @@ fn fake_server_tool(temp: &tempfile::TempDir) -> std::path::PathBuf {
 fn main() {{
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     writeln!(std::fs::OpenOptions::new().create(true).append(true).open({trace:?}).unwrap(), "{{}}", args.join(" ")).unwrap();
+    if args.iter().any(|value| value == "/RestoreIB") && {corrupted_ref:?}.is_some_and(|reference: &str| args.iter().any(|value| value.ends_with(reference))) {{
+        eprintln!("Информационная база разрушена fixture-secret");
+        std::process::exit(1);
+    }}
     if let Some(position) = args.iter().position(|value| value == "/DumpIB") {{
         std::fs::write(&args[position + 1], b"snapshot").unwrap();
     }}
@@ -517,7 +528,8 @@ fn main() {{
     }}
 }}"#,
             trace = trace,
-            terminated = terminated
+            terminated = terminated,
+            corrupted_ref = corrupted_ref,
         ),
     )
     .unwrap();
@@ -2151,6 +2163,85 @@ fn public_run_composes_server_provider_with_rac_and_designer_ports() {
             .join("steps/yaxunit/attempt-1/v8-runner.json")
             .is_file()
     );
+}
+
+#[test]
+fn public_server_corruption_has_one_explanation_and_no_restore_fallback() {
+    for target in ["ci_prepare", "ci_va"] {
+        let (temp, config) = minimal_config();
+        write_server_config(&temp, &config);
+        let text = fs::read_to_string(&config).unwrap().replace(
+            "server: cluster.example:1545",
+            "server: cluster.example:1541",
+        );
+        fs::write(&config, text).unwrap();
+        if target == "ci_va" {
+            let mut text = fs::read_to_string(&config).unwrap();
+            text.push_str("    - step: v8.test.va\n      retry: 1\n");
+            fs::write(&config, text).unwrap();
+        }
+        let runner = fake_runner(&temp, "success");
+        let tool = fake_server_tool_with_corruption(&temp, Some(target));
+        let registry = temp.path().join("registry");
+        fs::create_dir(&registry).unwrap();
+        let policy = temp.path().join("policy.yaml");
+        fs::write(
+            &policy,
+            format!(
+                "allowed_env: [PG_PASSWORD]\nresource_registry_root: {}\n",
+                serde_json::to_string(&registry).unwrap()
+            ),
+        )
+        .unwrap();
+        let output = Command::cargo_bin("v8-ci")
+            .unwrap()
+            .env("V8_CI_RUNNER", runner)
+            .env("V8_CI_RAC", &tool)
+            .env("V8_CI_DESIGNER", &tool)
+            .env("PG_PASSWORD", "fixture-secret")
+            .args([
+                "--config",
+                config.to_str().unwrap(),
+                "--policy",
+                policy.to_str().unwrap(),
+                "run",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(3));
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(
+            stderr.matches("is corrupted; RestoreIB failed").count(),
+            1,
+            "{stderr}"
+        );
+        let step = if target == "ci_prepare" {
+            "v8.prepare"
+        } else {
+            "v8.test.va"
+        };
+        assert!(
+            stderr.contains(&format!(
+                "Step completed: {step}; outcome=infra-failed [server.infobase.corrupted]"
+            )),
+            "{stderr}"
+        );
+        if target == "ci_va" {
+            assert!(stderr.contains(". Tests were not started."));
+        } else {
+            assert!(!stderr.contains("Tests were not started"));
+        }
+        assert!(!stderr.contains("fixture-secret"));
+        assert!(!stderr.contains("Информационная база разрушена"));
+        let trace = fs::read_to_string(temp.path().join("server-calls.log")).unwrap();
+        assert_eq!(trace.lines().filter(|line| line.contains("/RestoreIB") && line.contains(&format!("\\{target} "))).count(), 1, "{trace}");
+        let root = single_run_root(&temp);
+        let record = fs::read_to_string(root.join("run.json")).unwrap();
+        assert!(record.contains("server.infobase.corrupted"));
+        assert!(record.contains("Информационная база разрушена"));
+        assert!(!record.contains("fixture-secret"));
+        assert!(!root.join("steps/va/attempt-1/v8-runner.json").exists());
+    }
 }
 
 #[test]

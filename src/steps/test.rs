@@ -159,6 +159,13 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
             Ok(value) => value,
             Err(InfobaseError::Cancelled) => return TestResult::cancelled(attempt_root),
             Err(error) => {
+                if let Some(reason) = super::infobase_corruption_reason(
+                    &error,
+                    ", tests were not started.",
+                    &self.redactions,
+                ) {
+                    return TestResult::infra(attempt_root, reason.code, reason.message);
+                }
                 return TestResult::infra(
                     attempt_root,
                     "test.provider",

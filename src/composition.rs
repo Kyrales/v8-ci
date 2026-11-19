@@ -494,6 +494,20 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         let mut result = PrepareStep::new(provider, &operations)
             .execute_shared(store, &request, cancellation)
             .await;
+        let primary_corruption = match &result {
+            Err(PrepareError::Infobase(error)) => {
+                crate::steps::infobase_corruption_reason(error, ".", &self.config.redactions)
+            }
+            _ => None,
+        };
+        let preserve_primary = |store: &mut RunStoreAccess<'_>| {
+            if let Some(reason) = &primary_corruption {
+                store.with(|store| {
+                    store.record_error(Some("v8.prepare"), &reason.code, &reason.message)
+                })?;
+            }
+            Ok::<(), crate::run_store::RunStoreError>(())
+        };
         if workspace.is_some() {
             let ExecutorContext::Docker(docker) = self.executor else {
                 unreachable!()
@@ -507,9 +521,13 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                 .await
             {
                 let message = match &result {
+                    // Keep the typed primary in the run even if cleanup replaces the terminal error.
                     Ok(_) => error.to_string(),
                     Err(primary) => format!("{primary}; workspace cleanup: {error}"),
                 };
+                if let Err(error) = preserve_primary(store) {
+                    return infra(&self.config.redactions, "prepare.primary-record", error);
+                }
                 let _ = store.with(|store| {
                     store.mark_cleanup_pending(
                         "prepare.workspace",
@@ -526,12 +544,18 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             if result.is_err()
                 && let Err(error) = self.provider.reconcile_external_state_shared(store).await
             {
+                if let Err(error) = preserve_primary(store) {
+                    return infra(&self.config.redactions, "prepare.primary-record", error);
+                }
                 return StepExecutionOutcome::infra(
                     "prepare.reconcile",
                     format!("prepare failed and server mutation reconciliation failed: {error}"),
                 );
             }
             if let Err(error) = store.with(|store| store.complete_reservation_mutation()) {
+                if let Err(error) = preserve_primary(store) {
+                    return infra(&self.config.redactions, "prepare.primary-record", error);
+                }
                 return StepExecutionOutcome::infra("prepare.reservation", error.to_string());
             }
         }
@@ -560,6 +584,13 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                 StepExecutionOutcome::Succeeded
             }
             Err(PrepareError::Cancelled) => StepExecutionOutcome::Cancelled,
+            Err(PrepareError::Infobase(error)) => {
+                match crate::steps::infobase_corruption_reason(&error, ".", &self.config.redactions)
+                {
+                    Some(reason) => StepExecutionOutcome::InfraFailedWithReason { reason },
+                    None => infra(&self.config.redactions, "prepare.failed", error),
+                }
+            }
             Err(error) => infra(&self.config.redactions, "prepare.failed", error),
         }
     }
@@ -626,7 +657,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                         attempt_cancellation.cancel();
                         // Keep ownership until process and restore cleanup finish.
                         let drained = execution.await;
-                        if matches!(&drained, StepExecutionOutcome::InfraFailedWithReason { reason } if reason.code == "test.cleanup-uncertain") { drained }
+                        if drained.is_non_retryable() || matches!(&drained, StepExecutionOutcome::InfraFailedWithReason { reason } if reason.code == "test.cleanup-uncertain") { drained }
                         else if cancellation.is_cancelled() { StepExecutionOutcome::Cancelled }
                         else { StepExecutionOutcome::infra("va.timeout", "VA group exceeded its execution timeout") }
                     }
@@ -654,7 +685,11 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                     | StepExecutionOutcome::InfraFailed
                     | StepExecutionOutcome::InfraFailedWithReason { .. }
             );
-            if !retryable || attempt > u32::from(retries) || cancellation.is_cancelled() {
+            if outcome.is_non_retryable()
+                || !retryable
+                || attempt > u32::from(retries)
+                || cancellation.is_cancelled()
+            {
                 break outcome;
             }
             if matches!(&outcome, StepExecutionOutcome::InfraFailedWithReason { reason } if reason.code == "test.cleanup-uncertain")
@@ -1755,10 +1790,7 @@ impl StoreStepExecutor for PipelineStepExecutor<'_, '_, '_> {
                     is_va_group_id(id.as_str())
                         && matches!(state, crate::domain::StepState::InfraFailed)
                 }) {
-                    StepExecutionOutcome::infra(
-                        "va.block",
-                        "one or more VA groups failed with an infrastructure error",
-                    )
+                    crate::scheduler::va_block_failure(store)
                 } else if states.iter().any(|(id, state)| {
                     is_va_group_id(id.as_str())
                         && matches!(state, crate::domain::StepState::TestFailed)
