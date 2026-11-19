@@ -848,9 +848,43 @@ async fn effective_config_and_provider_failures_keep_typed_reasons() {
     );
 }
 
+#[tokio::test]
+async fn corrupted_materialization_keeps_reason_and_never_starts_tests() {
+    for step in [TestStep::Yaxunit, TestStep::Vanessa] {
+        let mut harness = Harness::new([Ok(scripted(0, fixture("test-ok.json")))]);
+        harness.provider.corrupted = true;
+        let result = harness.execute(step, 1).await;
+        assert_eq!(result.outcome, TestOutcome::InfraFailed);
+        let failure = result.failure.unwrap();
+        assert_eq!(failure.code, "server.infobase.corrupted");
+        assert!(failure.message.contains("tests were not started"));
+        assert!(failure.message.contains("Информационная база разрушена"));
+        assert!(!failure.message.contains("provider-secret"));
+        assert_eq!(
+            harness.port.requests().len(),
+            1,
+            "only the runner version probe may execute"
+        );
+    }
+}
+
+#[tokio::test]
+async fn corrupted_materialization_keeps_reason_and_never_starts_syntax() {
+    let mut harness = Harness::new([Ok(scripted(0, fixture("test-ok.json")))]);
+    harness.provider.corrupted = true;
+    let result = harness.execute_syntax(&Default::default()).await;
+    let failure = result.failure.unwrap();
+    assert_eq!(failure.code, "server.infobase.corrupted");
+    assert!(failure.message.contains("syntax check was not started"));
+    assert!(!failure.message.contains("tests were not started"));
+    assert!(!failure.message.contains("provider-secret"));
+    assert_eq!(harness.port.requests().len(), 1);
+}
+
 struct FakeProvider {
     identities: Mutex<Vec<String>>,
     fail: bool,
+    corrupted: bool,
 }
 
 #[async_trait]
@@ -880,6 +914,19 @@ impl InfobaseProvider for FakeProvider {
         identity: &str,
         _: CancellationToken,
     ) -> Result<PreparedInfobase, InfobaseError> {
+        if self.corrupted {
+            return Err(InfobaseError::ServerCorrupted {
+                failure: v8_ci::infobase::InfobaseCorruption {
+                    server: "kantor2".into(),
+                    reference: "otus_jenkins_example_ci_va".into(),
+                    operation: "server-restore",
+                    exit_code: 1,
+                    diagnostic: "Информационная база разрушена provider-secret".into(),
+                },
+                context: "RestoreIB exited with 1: Информационная база разрушена provider-secret"
+                    .into(),
+            });
+        }
         if self.fail {
             return Err(InfobaseError::Server {
                 message: "provider-secret failure".to_owned(),
@@ -1027,6 +1074,7 @@ impl Harness {
             provider: FakeProvider {
                 identities: Mutex::new(Vec::new()),
                 fail: false,
+                corrupted: false,
             },
             port: RecordingPort {
                 results: Mutex::new(results),

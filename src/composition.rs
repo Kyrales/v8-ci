@@ -45,6 +45,8 @@ use crate::steps::prepare::{PrepareError, PrepareOperations, PrepareRequest, Pre
 use crate::steps::publish::{PublishExecution, PublishInput, PublishStep};
 use crate::steps::test::{TestRequest, TestStep, TestStepExecutor};
 
+#[cfg(test)]
+mod corruption_tests;
 mod graph;
 mod sonar;
 pub(crate) async fn verify_retained_server_consumers(
@@ -492,6 +494,20 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         let mut result = PrepareStep::new(provider, &operations)
             .execute_shared(store, &request, cancellation)
             .await;
+        let primary_corruption = match &result {
+            Err(PrepareError::Infobase(error)) => {
+                crate::steps::infobase_corruption_reason(error, ".", &self.config.redactions)
+            }
+            _ => None,
+        };
+        let preserve_primary = |store: &mut RunStoreAccess<'_>| {
+            if let Some(reason) = &primary_corruption {
+                store.with(|store| {
+                    store.record_error(Some("v8.prepare"), &reason.code, &reason.message)
+                })?;
+            }
+            Ok::<(), crate::run_store::RunStoreError>(())
+        };
         if workspace.is_some() {
             let ExecutorContext::Docker(docker) = self.executor else {
                 unreachable!()
@@ -505,9 +521,13 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                 .await
             {
                 let message = match &result {
+                    // Keep the typed primary in the run even if cleanup replaces the terminal error.
                     Ok(_) => error.to_string(),
                     Err(primary) => format!("{primary}; workspace cleanup: {error}"),
                 };
+                if let Err(error) = preserve_primary(store) {
+                    return infra(&self.config.redactions, "prepare.primary-record", error);
+                }
                 let _ = store.with(|store| {
                     store.mark_cleanup_pending(
                         "prepare.workspace",
@@ -524,12 +544,18 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             if result.is_err()
                 && let Err(error) = self.provider.reconcile_external_state_shared(store).await
             {
+                if let Err(error) = preserve_primary(store) {
+                    return infra(&self.config.redactions, "prepare.primary-record", error);
+                }
                 return StepExecutionOutcome::infra(
                     "prepare.reconcile",
                     format!("prepare failed and server mutation reconciliation failed: {error}"),
                 );
             }
             if let Err(error) = store.with(|store| store.complete_reservation_mutation()) {
+                if let Err(error) = preserve_primary(store) {
+                    return infra(&self.config.redactions, "prepare.primary-record", error);
+                }
                 return StepExecutionOutcome::infra("prepare.reservation", error.to_string());
             }
         }
@@ -558,6 +584,13 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                 StepExecutionOutcome::Succeeded
             }
             Err(PrepareError::Cancelled) => StepExecutionOutcome::Cancelled,
+            Err(PrepareError::Infobase(error)) => {
+                match crate::steps::infobase_corruption_reason(&error, ".", &self.config.redactions)
+                {
+                    Some(reason) => StepExecutionOutcome::InfraFailedWithReason { reason },
+                    None => infra(&self.config.redactions, "prepare.failed", error),
+                }
+            }
             Err(error) => infra(&self.config.redactions, "prepare.failed", error),
         }
     }
@@ -624,7 +657,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                         attempt_cancellation.cancel();
                         // Keep ownership until process and restore cleanup finish.
                         let drained = execution.await;
-                        if matches!(&drained, StepExecutionOutcome::InfraFailedWithReason { reason } if reason.code == "test.cleanup-uncertain") { drained }
+                        if drained.is_non_retryable() || matches!(&drained, StepExecutionOutcome::InfraFailedWithReason { reason } if reason.code == "test.cleanup-uncertain") { drained }
                         else if cancellation.is_cancelled() { StepExecutionOutcome::Cancelled }
                         else { StepExecutionOutcome::infra("va.timeout", "VA group exceeded its execution timeout") }
                     }
@@ -652,7 +685,11 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                     | StepExecutionOutcome::InfraFailed
                     | StepExecutionOutcome::InfraFailedWithReason { .. }
             );
-            if !retryable || attempt > u32::from(retries) || cancellation.is_cancelled() {
+            if outcome.is_non_retryable()
+                || !retryable
+                || attempt > u32::from(retries)
+                || cancellation.is_cancelled()
+            {
                 break outcome;
             }
             if matches!(&outcome, StepExecutionOutcome::InfraFailedWithReason { reason } if reason.code == "test.cleanup-uncertain")
@@ -1753,10 +1790,7 @@ impl StoreStepExecutor for PipelineStepExecutor<'_, '_, '_> {
                     is_va_group_id(id.as_str())
                         && matches!(state, crate::domain::StepState::InfraFailed)
                 }) {
-                    StepExecutionOutcome::infra(
-                        "va.block",
-                        "one or more VA groups failed with an infrastructure error",
-                    )
+                    crate::scheduler::va_block_failure(store)
                 } else if states.iter().any(|(id, state)| {
                     is_va_group_id(id.as_str())
                         && matches!(state, crate::domain::StepState::TestFailed)
@@ -2918,7 +2952,7 @@ impl<'executor, 'context> RuntimeServerOperations<'executor, 'context> {
         Ok((cluster, sessions))
     }
 
-    async fn command(
+    async fn command_output(
         &self,
         operation: &'static str,
         executable: PathBuf,
@@ -2966,6 +3000,19 @@ impl<'executor, 'context> RuntimeServerOperations<'executor, 'context> {
                     message: error.to_string(),
                 },
             })?;
+        Ok(output)
+    }
+
+    async fn command(
+        &self,
+        operation: &'static str,
+        executable: PathBuf,
+        args: Vec<OsString>,
+        cancellation: CancellationToken,
+    ) -> Result<crate::process::ProcessOutput, ServerOperationError> {
+        let output = self
+            .command_output(operation, executable, args, cancellation)
+            .await?;
         if output.status == ProcessStatus::Exited(0) {
             Ok(output)
         } else {
@@ -2973,6 +3020,42 @@ impl<'executor, 'context> RuntimeServerOperations<'executor, 'context> {
                 message: server_command_failure(operation, &output, &self.redactions),
             })
         }
+    }
+
+    async fn restore_command(
+        &self,
+        operation: &'static str,
+        reference: &str,
+        args: Vec<OsString>,
+        cancellation: CancellationToken,
+    ) -> Result<crate::process::ProcessOutput, ServerOperationError> {
+        let output = self
+            .command_output(operation, self.designer.clone(), args, cancellation)
+            .await?;
+        if output.status == ProcessStatus::Exited(0) {
+            return Ok(output);
+        }
+        let message = server_command_failure(operation, &output, &self.redactions);
+        if let ProcessStatus::Exited(exit_code) = output.status
+            && matches!(
+                operation,
+                "server-restore" | "server-restore-unauthenticated"
+            )
+            && [&output.stdout.text, &output.stderr.text]
+                .into_iter()
+                .any(|text| text.contains("Информационная база разрушена"))
+        {
+            return Err(ServerOperationError::InfobaseCorrupted {
+                failure: crate::infobase::InfobaseCorruption {
+                    server: self.server.clone(),
+                    reference: reference_name(reference)?.to_owned(),
+                    operation,
+                    exit_code,
+                    diagnostic: message,
+                },
+            });
+        }
+        Err(ServerOperationError::Failed { message })
     }
 }
 
@@ -3165,9 +3248,9 @@ impl ServerOperations for RuntimeServerOperations<'_, '_> {
         };
         let authenticated = self.infobase_credentials.is_some();
         match self
-            .command(
+            .restore_command(
                 "server-restore",
-                self.designer.clone(),
+                reference,
                 args(authenticated),
                 cancellation.clone(),
             )
@@ -3176,10 +3259,11 @@ impl ServerOperations for RuntimeServerOperations<'_, '_> {
             Ok(_) => Ok(()),
             Err(ServerOperationError::Cancelled) => Err(ServerOperationError::Cancelled),
             Err(uncertain @ ServerOperationError::Uncertain { .. }) => Err(uncertain),
+            Err(corrupted @ ServerOperationError::InfobaseCorrupted { .. }) => Err(corrupted),
             Err(primary) if authenticated => self
-                .command(
+                .restore_command(
                     "server-restore-unauthenticated",
-                    self.designer.clone(),
+                    reference,
                     args(false),
                     cancellation,
                 )
@@ -3187,6 +3271,10 @@ impl ServerOperations for RuntimeServerOperations<'_, '_> {
                 .map(|_| ())
                 .map_err(|fallback| match fallback {
                     uncertain @ ServerOperationError::Uncertain { .. } => uncertain,
+                    ServerOperationError::InfobaseCorrupted { mut failure } => {
+                        failure.diagnostic = format!("authenticated restore failed: {primary}; {}", failure.diagnostic);
+                        ServerOperationError::InfobaseCorrupted { failure }
+                    },
                     error => ServerOperationError::Failed { message: format!("authenticated restore failed: {primary}; unauthenticated restore failed: {error}") },
                 }),
             Err(error) => Err(error),

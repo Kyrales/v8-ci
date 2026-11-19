@@ -1642,6 +1642,15 @@ impl RunStore {
         self.record.cumulative_exit.unwrap_or(AppExitCode::Success)
     }
 
+    pub fn latest_attempt_failure(&self, step: &str) -> Option<(&str, &str)> {
+        let attempt = self.record.attempt_history.get(step)?.last()?;
+        if attempt.outcome != "infra-failed" {
+            return None;
+        }
+        let reason = attempt.reason.as_ref()?;
+        Some((&reason.code, &reason.message))
+    }
+
     pub fn record_attempt(
         &mut self,
         step: &StepId,

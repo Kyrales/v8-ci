@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main, 'feature/**', 'fix/**']
-    paths: ['gui/**', 'tools/publish-gui.ps1', 'tools/ci/**', 'Cargo.toml', 'Cargo.lock', 'src/**', '.github/workflows/windows-gui.yml']
+    paths: ['global.json', 'gui/**', 'tools/publish-gui.ps1', 'tools/ci/**', 'Cargo.toml', 'Cargo.lock', 'src/**', '.github/workflows/windows-gui.yml']
 
 # Shared across both workflows and all refs: one complete run at a time.
 concurrency:
@@ -79,7 +79,7 @@ jobs:
           $env:V8CI_GUI_PUBLISH_DIR = (Resolve-Path artifacts/gui-win-x64).Path
           dotnet test gui/V8Ci.Gui.sln -c Release --no-build --filter 'Category=Packaging' --logger 'trx;LogFileName=packaging.trx'
       - name: Publish release files and test reports to LAN
-        if: always()
+        if: ${{ always() && hashFiles('artifacts/gui-win-x64/**', 'gui/**/TestResults/*.trx') != '' }}
         run: '& "C:/Program Files/Python314/python.exe" C:/ProgramData/V8CiArtifacts/artifacts.py publish --target gui-win-x64 --include "artifacts/gui-win-x64/**" --include "gui/**/TestResults/*.trx"'
   release-windows:
     if: >-

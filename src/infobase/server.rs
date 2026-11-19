@@ -1077,6 +1077,12 @@ fn ensure_active(cancellation: &CancellationToken) -> Result<(), ServerProviderE
 }
 
 fn infobase_error(error: ServerProviderError) -> InfobaseError {
+    if let Some(failure) = error.corruption() {
+        return InfobaseError::ServerCorrupted {
+            failure: failure.clone(),
+            context: error.to_string(),
+        };
+    }
     match error {
         ServerProviderError::Cancelled => InfobaseError::Cancelled,
         error => InfobaseError::Server {
@@ -1087,6 +1093,8 @@ fn infobase_error(error: ServerProviderError) -> InfobaseError {
 
 #[derive(Debug, Error)]
 pub enum ServerOperationError {
+    #[error(transparent)]
+    InfobaseCorrupted { failure: super::InfobaseCorruption },
     #[error("server operation failed: {message}")]
     Failed { message: String },
     #[error("server operation cleanup is uncertain: {message}")]
@@ -1152,6 +1160,16 @@ impl From<ServerOperationError> for ServerProviderError {
         match error {
             ServerOperationError::Cancelled => Self::Cancelled,
             error => Self::Operation(error),
+        }
+    }
+}
+
+impl ServerProviderError {
+    pub fn corruption(&self) -> Option<&super::InfobaseCorruption> {
+        match self {
+            Self::Operation(ServerOperationError::InfobaseCorrupted { failure }) => Some(failure),
+            Self::SessionBarrier { primary, .. } => primary.corruption(),
+            _ => None,
         }
     }
 }
