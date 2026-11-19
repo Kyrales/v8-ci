@@ -87,19 +87,19 @@ Expected: все новые и прежние snapshot-retention тесты пр
 Run: `cargo test --test release_and_integrations`
 Expected: весь набор проходит, включая preview, теговые релизы, старый JSON и GitLab. При новом падении исправить причину; не ослаблять сохранность пакетов ради GREEN.
 
-- [ ] **Step 6: Проверить оформление и Rust.**
+- [x] **Step 6: Проверить оформление и Rust.**
 
 Run: `cargo fmt --all -- --check`
 Run: `cargo clippy --all-targets -- -D warnings`
 Run: `git diff --check`
 Expected: команды завершаются с кодом 0. Политики других CI checks изучить по текущим workflow перед исполнением; не добавлять новые требования toolchain.
 
-- [ ] **Step 7: Собрать стандартный комплект.**
+- [x] **Step 7: Собрать стандартный комплект.**
 
 Run из корня: `.\build-release.ps1`
 Expected: `build/release/windows/v8-ci.exe`, `v8-ci_gui.exe`, `build/release/linux/gnu/v8-ci`, `build/release/linux/musl/v8-ci`, контрольные суммы и `v8_ci_v<версия Cargo.toml>.zip` присутствуют; хеши совпадают с соответствующими файлами. До запуска проверить блокировки существующих EXE и сохраняемые результаты сборки, не останавливая процессы пользователя.
 
-- [ ] **Step 8: Финальное ревью и локальный коммит.**
+- [x] **Step 8: Финальное ревью и локальный коммит.**
 
 Проверить дифф на соответствие выбранному подходу: вне собственного GitFlic snapshot-пакета новых мутаций нет. Получить независимое ревью реализации перед завершением. После прохождения проверок создать локальный коммит `fix: remove CF packages with expired GitFlic snapshots`, включив связанные изменения и проверенные документы. Push и серверное развёртывание не выполнять.
 
@@ -119,3 +119,17 @@ Expected: `build/release/windows/v8-ci.exe`, `v8-ci_gui.exe`, `build/release/lin
 - Строгий Clippy блокируют три прежних `clippy::collapsible_if` в `src/runner/effective.rs` (930, 942, 948); файл идентичен HEAD и не изменялся. `cargo clippy --all-targets -- -D warnings -A clippy::collapsible_if` проходит.
 - Независимое ревью `gpt-6.1-sol` / high: замечание о повторе legacy-очистки исправлено и проверено; проверка счётчика дополнена. После повторного ревью подтверждённых блокеров нет.
 - Реализация в `fix/16_gitflic_snapshot_retention`; отдельный worktree `fix/17_infobase_corruption` не изменяется.
+
+## Актуализация main и версии
+
+По запросу пользователя локальный `main` (`fc44a68`) влит в фикс-ветку без конфликтов: merge `35d9b20`. После слияния полный `cargo test` завершился успешно: 782 passed, 0 failed, 4 ignored. Независимое повторное ревью Sol High относительно `main` подтвердило отсутствие проблем.
+
+Версия повышена с 0.1.21 до 0.1.22 в Cargo.toml и Cargo.lock. GUI берёт версию из Cargo.toml; проверка Docker-runtime в GUI-тесте теперь использует InformationalVersion вместо постоянной строки 0.1.21. CHANGELOG.md описывает очистку snapshot-пакетов и диагностику повреждённой серверной ИБ, пришедшую из main без повышения версии. Эти изменения отдельно проверены Sol High; замечаний нет. После повышения версии `cargo test --bin v8-ci`: 2 passed; Clippy с прежним исключением `collapsible_if` проходит.
+
+В установленном SDK .NET 10.0.404 ILLink.Tasks обновлён до 10.0.15, тогда как lock-файл фиксирует 10.0.14. Для стандартной сборки применяется process-local `CustomBeforeMicrosoftCommonTargets` с выбором зафиксированного KnownILLinkPack 10.0.14, как в проверенной сборке main. Исходники, зависимости и SDK не изменяются.
+
+## Итог проверки
+
+Стандартный `build-release.ps1` успешно сформировал релиз 0.1.22 в `build/release`: Windows CLI/GUI, Linux GNU/musl и `v8_ci_v0_1_22.zip`. Контрольные суммы четырёх бинарников совпали с sidecar-файлами и содержимым ZIP; целостность ZIP проверена. CLI `--version` и ProductVersion GUI равны 0.1.22. GUI-тест `ProjectIdentityTests.TitleUsesUnifiedCargoVersion`: 1 passed. Форматирование и `git diff --check` прошли.
+
+Работа сохранена локально в `fix/16_gitflic_snapshot_retention`: реализация `70256f2`, актуализация main `35d9b20`, повышение версии и итоговые документы — следующим коммитом. Main является предком текущей ветки. Push, новая публикация GitFlic и серверная установка не выполнялись.
