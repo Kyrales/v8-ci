@@ -45,6 +45,8 @@ use crate::steps::prepare::{PrepareError, PrepareOperations, PrepareRequest, Pre
 use crate::steps::publish::{PublishExecution, PublishInput, PublishStep};
 use crate::steps::test::{TestRequest, TestStep, TestStepExecutor};
 
+#[cfg(test)]
+mod corruption_tests;
 mod graph;
 mod sonar;
 pub(crate) async fn verify_retained_server_consumers(
@@ -2918,7 +2920,7 @@ impl<'executor, 'context> RuntimeServerOperations<'executor, 'context> {
         Ok((cluster, sessions))
     }
 
-    async fn command(
+    async fn command_output(
         &self,
         operation: &'static str,
         executable: PathBuf,
@@ -2966,6 +2968,19 @@ impl<'executor, 'context> RuntimeServerOperations<'executor, 'context> {
                     message: error.to_string(),
                 },
             })?;
+        Ok(output)
+    }
+
+    async fn command(
+        &self,
+        operation: &'static str,
+        executable: PathBuf,
+        args: Vec<OsString>,
+        cancellation: CancellationToken,
+    ) -> Result<crate::process::ProcessOutput, ServerOperationError> {
+        let output = self
+            .command_output(operation, executable, args, cancellation)
+            .await?;
         if output.status == ProcessStatus::Exited(0) {
             Ok(output)
         } else {
@@ -2973,6 +2988,42 @@ impl<'executor, 'context> RuntimeServerOperations<'executor, 'context> {
                 message: server_command_failure(operation, &output, &self.redactions),
             })
         }
+    }
+
+    async fn restore_command(
+        &self,
+        operation: &'static str,
+        reference: &str,
+        args: Vec<OsString>,
+        cancellation: CancellationToken,
+    ) -> Result<crate::process::ProcessOutput, ServerOperationError> {
+        let output = self
+            .command_output(operation, self.designer.clone(), args, cancellation)
+            .await?;
+        if output.status == ProcessStatus::Exited(0) {
+            return Ok(output);
+        }
+        let message = server_command_failure(operation, &output, &self.redactions);
+        if let ProcessStatus::Exited(exit_code) = output.status
+            && matches!(
+                operation,
+                "server-restore" | "server-restore-unauthenticated"
+            )
+            && [&output.stdout.text, &output.stderr.text]
+                .into_iter()
+                .any(|text| text.contains("Информационная база разрушена"))
+        {
+            return Err(ServerOperationError::InfobaseCorrupted {
+                failure: crate::infobase::InfobaseCorruption {
+                    server: self.server.clone(),
+                    reference: reference_name(reference)?.to_owned(),
+                    operation,
+                    exit_code,
+                    diagnostic: message,
+                },
+            });
+        }
+        Err(ServerOperationError::Failed { message })
     }
 }
 
@@ -3165,9 +3216,9 @@ impl ServerOperations for RuntimeServerOperations<'_, '_> {
         };
         let authenticated = self.infobase_credentials.is_some();
         match self
-            .command(
+            .restore_command(
                 "server-restore",
-                self.designer.clone(),
+                reference,
                 args(authenticated),
                 cancellation.clone(),
             )
@@ -3176,10 +3227,11 @@ impl ServerOperations for RuntimeServerOperations<'_, '_> {
             Ok(_) => Ok(()),
             Err(ServerOperationError::Cancelled) => Err(ServerOperationError::Cancelled),
             Err(uncertain @ ServerOperationError::Uncertain { .. }) => Err(uncertain),
+            Err(corrupted @ ServerOperationError::InfobaseCorrupted { .. }) => Err(corrupted),
             Err(primary) if authenticated => self
-                .command(
+                .restore_command(
                     "server-restore-unauthenticated",
-                    self.designer.clone(),
+                    reference,
                     args(false),
                     cancellation,
                 )
@@ -3187,6 +3239,10 @@ impl ServerOperations for RuntimeServerOperations<'_, '_> {
                 .map(|_| ())
                 .map_err(|fallback| match fallback {
                     uncertain @ ServerOperationError::Uncertain { .. } => uncertain,
+                    ServerOperationError::InfobaseCorrupted { mut failure } => {
+                        failure.diagnostic = format!("authenticated restore failed: {primary}; {}", failure.diagnostic);
+                        ServerOperationError::InfobaseCorrupted { failure }
+                    },
                     error => ServerOperationError::Failed { message: format!("authenticated restore failed: {primary}; unauthenticated restore failed: {error}") },
                 }),
             Err(error) => Err(error),
