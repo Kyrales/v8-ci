@@ -44,6 +44,10 @@ impl FailureReason {
 }
 
 impl StepExecutionOutcome {
+    pub(crate) fn is_non_retryable(&self) -> bool {
+        matches!(self, Self::InfraFailedWithReason { reason } if reason.code == crate::infobase::INFOBASE_CORRUPTED)
+    }
+
     pub fn infra(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self::InfraFailedWithReason {
             reason: FailureReason::new(code, message),
@@ -198,6 +202,71 @@ mod va_progress_tests {
         }
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn corruption_completion_is_concise_and_step_specific() {
+        for (step, consequence, completion) in [
+            (
+                "v8.test.va.1",
+                ", tests were not started.",
+                ". Tests were not started.",
+            ),
+            ("v8.prepare", ".", ""),
+            (
+                "v8.syntax",
+                ", the syntax check was not started.",
+                ". The syntax check was not started.",
+            ),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let mut store = RunStore::create(temp.path(), Default::default()).unwrap();
+            let id = StepId::new(step);
+            let config_path = temp.path().join("v8ci.yaml");
+            std::fs::write(&config_path, "version: 2\ninfobase: {type: file}\npipelines:\n  ci:\n    - v8.prepare\n    - v8.syntax\n    - step: v8.test.va\n      tag: one\n    - step: v8.test.va\n      tag: two\n    - v8.cleanup\n").unwrap();
+            let config = crate::config::resolve_config(
+                crate::config::load_config(&config_path, &crate::config::EmptyEnv).unwrap(),
+                Default::default(),
+                &crate::config::HostPolicy::deny_all(),
+            )
+            .unwrap();
+            let plan = crate::planner::Planner::build(&config, "ci").unwrap();
+            store.write_plan(&plan).unwrap();
+            store.transition(&id, StepState::Ready).unwrap();
+            store.transition(&id, StepState::Running).unwrap();
+            let writer = {
+                let mut scheduler = Scheduler::new(&mut store, CancellationToken::new());
+                scheduler.prepare_stage_logs(&plan).unwrap();
+                scheduler.open_stage_writer(&id).await.unwrap()
+            };
+            let relative_path = store.activate_stage_log(&id).unwrap().relative_path;
+            let artifact_path = store.root().join(relative_path);
+            let capture = Capture::default();
+            let progress = ProgressReporter::with_writer(capture.clone());
+            let explanation = format!(
+                "Infobase \"base\" on \"server\" is corrupted; RestoreIB failed{consequence}"
+            );
+            let outcome = StepExecutionOutcome::infra(
+                "server.infobase.corrupted",
+                format!("{explanation}\nTechnical platform details"),
+            );
+            finish_stage(
+                &mut RunStoreAccess::new(&mut store),
+                &id,
+                &outcome,
+                writer,
+                Some(&progress),
+            )
+            .await
+            .unwrap();
+            let text = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+            assert!(text.contains(&explanation), "{text}");
+            assert!(text.contains(&format!("Step completed: {step}; outcome=infra-failed [server.infobase.corrupted]{completion}")), "{text}");
+            assert_eq!(text.lines().count(), 2, "{text}");
+            assert!(!text.contains("Technical platform details"));
+            let artifact = std::fs::read_to_string(artifact_path).unwrap();
+            assert!(artifact.contains("Technical platform details"));
         }
     }
 
@@ -583,7 +652,11 @@ impl<'store> Scheduler<'store> {
                 }
                 terminal => {
                     statuses.insert(node.id().clone(), NodeStatus::Terminal);
-                    outcomes.insert(node.id().clone(), persisted_outcome(terminal));
+                    let reason = self
+                        .store
+                        .latest_attempt_failure(node.id().as_str())
+                        .map(|(code, message)| FailureReason::new(code, message));
+                    outcomes.insert(node.id().clone(), persisted_outcome(terminal, reason));
                 }
             }
         }
@@ -1311,6 +1384,9 @@ async fn execute_with_retry_store(
 }
 
 fn retryable_outcome(node: &PlanNode, outcome: &StepExecutionOutcome) -> bool {
+    if outcome.is_non_retryable() {
+        return false;
+    }
     if matches!(
         node.payload(),
         StepPayload::BuiltIn {
@@ -1365,11 +1441,42 @@ fn outcome_state(outcome: &StepExecutionOutcome) -> StepState {
     }
 }
 
-fn persisted_outcome(state: StepState) -> StepExecutionOutcome {
+pub(crate) fn va_block_failure(store: &RunStore) -> StepExecutionOutcome {
+    let sources = store
+        .state_snapshot()
+        .into_iter()
+        .filter(|(id, state)| {
+            id.as_str().starts_with("v8.test.va.")
+                && matches!(state, StepState::InfraFailed | StepState::TestFailed)
+        })
+        .map(|(id, state)| {
+            let fallback = if state == StepState::TestFailed {
+                "test-failed"
+            } else {
+                "infra-failed"
+            };
+            let code = store
+                .latest_attempt_failure(id.as_str())
+                .map_or(fallback, |(code, _)| code);
+            format!("{} [{code}]", id.as_str())
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    StepExecutionOutcome::infra(
+        "va.block",
+        format!(
+            "one or more VA groups failed with an infrastructure error; source groups: {sources}"
+        ),
+    )
+}
+
+fn persisted_outcome(state: StepState, reason: Option<FailureReason>) -> StepExecutionOutcome {
     match state {
         StepState::Succeeded => StepExecutionOutcome::Succeeded,
         StepState::TestFailed => StepExecutionOutcome::TestFailed,
-        StepState::InfraFailed => StepExecutionOutcome::InfraFailed,
+        StepState::InfraFailed => reason.map_or(StepExecutionOutcome::InfraFailed, |reason| {
+            StepExecutionOutcome::InfraFailedWithReason { reason }
+        }),
         StepState::Cancelled { .. } => StepExecutionOutcome::Cancelled,
         StepState::Skipped { reason } => StepExecutionOutcome::Skipped { cause: reason },
         StepState::Pending | StepState::Ready | StepState::Running => {
@@ -1410,13 +1517,32 @@ async fn finish_stage(
     store.with(|store| store.transition(id, terminal_state))?;
     store.with(|store| store.clear_stage_log_terminal(id))?;
     if let Some(progress) = progress {
+        let mut completion = format!("Step completed: {}; outcome={name}", id.as_str());
+        if outcome.is_non_retryable()
+            && let StepExecutionOutcome::InfraFailedWithReason { reason } = outcome
+        {
+            progress.emit(
+                ProgressLevel::Error,
+                reason.message.lines().next().unwrap_or_default(),
+            );
+            completion.push_str(&format!(" [{}]", reason.code));
+            if matches!(
+                id.as_str(),
+                "v8.test.yaxunit" | "v8.test.va" | "yaxunit" | "va" | "v8-test-va"
+            ) || id.as_str().starts_with("v8.test.va.")
+            {
+                completion.push_str(". Tests were not started.");
+            } else if matches!(id.as_str(), "v8.syntax" | "syntax") {
+                completion.push_str(". The syntax check was not started.");
+            }
+        }
         progress.emit(
             if name == "succeeded" {
                 ProgressLevel::Info
             } else {
                 ProgressLevel::Error
             },
-            format!("Step completed: {}; outcome={name}", id.as_str()),
+            completion,
         );
     }
     Ok(())
