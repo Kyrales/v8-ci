@@ -8,6 +8,8 @@
 
 **Tech Stack:** Rust 2024, существующие ProcessPort/ExecutorContext, Tokio, thiserror, RunStore, ProgressReporter, cargo tests; новых зависимостей нет.
 
+**Статус исполнения:** завершено в `fix/17_infobase_corruption`. Названия и размещение фактических проверок, замечания Sol high и итоговые результаты приведены в [отчёте проверки](../specs/2026-11-19-infobase-corruption-diagnostics-verification.md). Tasks 2–3 объединены в один согласованный коммит из-за общих изменений scheduler/graph. Дальнейшая интеграция ветки не выполнялась.
+
 **Spec:** `docs/superpowers/specs/2026-11-19-infobase-corruption-diagnostics-design.md` — включая уточнения ревью `gpt-6.1-sol`, reasoning `high`.
 
 ## Global Constraints

@@ -19,6 +19,8 @@ Step completed: v8.test.va.1; outcome=infra-failed [server.infobase.corrupted]. 
 
 ## Автоматические проверки
 
+Итоговый `cargo test`: **771 passed, 4 ignored, 0 failed**, 40 suites. `cargo fmt --check` и `git diff --check` прошли.
+
 - `restore_corruption*`: stdout/stderr, BOM/CRLF, auth fallback, успех, signal/unknown, timeout/cancel, другая операция и похожая строка.
 - `server_provider_corruption_survives_session_barrier`: составная ошибка восстановления/allow_sessions и освобождение блокировки.
 - `corrupted_materialization*`: причина и отсутствие запуска YAxUnit, VA и syntax; редактирование секретов.
@@ -53,3 +55,7 @@ Run ID: `4c866f01-b2fd-46cf-a293-4a6baa143040`, длительность 9 ми�
 ## Сборка
 
 Применён стандартный `./build-release.ps1` без `OutputDirectory`. На машине установлен SDK 10.0.404, который по умолчанию требует ILLink 10.0.15, тогда как GUI lock-файл фиксирует 10.0.14. Для этой сборки временный MSBuild import через переменную процесса `CustomBeforeMicrosoftCommonTargets` выбирает ILLink 10.0.14. `dotnet restore --locked-mode` прошёл; зависимости и lock-файлы репозитория не изменены.
+
+Сборка 0.1.21 завершилась успешно. Проверены Windows CLI/GUI, Linux GNU/musl, четыре SHA-256 и архив `v8_ci_v0_1_21.zip`. Все 11 файлов комплекта скопированы в `F:/1C/Projects/v8-ci/build/release` с повторной проверкой хешей. CLI из исходного и скопированного комплекта выводит `v8-ci 0.1.21`.
+
+Логи проверки и исполнения сохранены в `build/infobase-corruption-verification/` изолированной рабочей копии.
