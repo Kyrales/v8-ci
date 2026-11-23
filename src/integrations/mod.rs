@@ -193,7 +193,7 @@ pub(crate) struct BoundedHttpClient {
 impl BoundedHttpClient {
     pub(crate) fn new(origin: Url, connect_timeout: Duration) -> Result<Self, IntegrationError> {
         validate_origin(&origin)?;
-        Self::build(origin, connect_timeout, false)
+        Self::build(origin, connect_timeout, reqwest::Client::builder())
     }
 
     pub(crate) fn new_for_gitlab(
@@ -202,7 +202,28 @@ impl BoundedHttpClient {
         insecure_skip_tls_verify: bool,
     ) -> Result<Self, IntegrationError> {
         validate_origin(&origin)?;
-        Self::build(origin, connect_timeout, insecure_skip_tls_verify)
+        let mut builder =
+            reqwest::Client::builder().danger_accept_invalid_certs(insecure_skip_tls_verify);
+        if !insecure_skip_tls_verify {
+            let native = rustls_native_certs::load_native_certs();
+            if !native.errors.is_empty() {
+                return Err(IntegrationError::GitLabSystemCa);
+            }
+            let mut validated = rustls::RootCertStore::empty();
+            for cert in native.certs {
+                // With rustls, reqwest parses DER during build. Filter invalid
+                // entries here so one bad entry doesn't discard the whole store.
+                if validated.add(cert.as_ref().into()).is_ok() {
+                    let cert = reqwest::Certificate::from_der(cert.as_ref())
+                        .map_err(|_| IntegrationError::GitLabSystemCa)?;
+                    builder = builder.add_root_certificate(cert);
+                }
+            }
+            if validated.is_empty() {
+                return Err(IntegrationError::GitLabSystemCa);
+            }
+        }
+        Self::build(origin, connect_timeout, builder)
     }
 
     #[doc(hidden)]
@@ -210,19 +231,17 @@ impl BoundedHttpClient {
         origin: Url,
         connect_timeout: Duration,
     ) -> Result<Self, IntegrationError> {
-        validate_origin(&origin)?;
-        Self::build(origin, connect_timeout, false)
+        Self::new(origin, connect_timeout)
     }
 
     fn build(
         origin: Url,
         connect_timeout: Duration,
-        insecure_skip_tls_verify: bool,
+        builder: reqwest::ClientBuilder,
     ) -> Result<Self, IntegrationError> {
-        let client = reqwest::Client::builder()
+        let client = builder
             .connect_timeout(connect_timeout)
             .redirect(reqwest::redirect::Policy::none())
-            .danger_accept_invalid_certs(insecure_skip_tls_verify)
             .build()
             .map_err(|_| IntegrationError::Http)?;
         Ok(Self {
@@ -591,6 +610,8 @@ pub enum IntegrationError {
     Io(#[from] std::io::Error),
     #[error("HTTP request failed (details redacted)")]
     Http,
+    #[error("Failed to load system CA certificates for GitLab publication")]
+    GitLabSystemCa,
     #[error("publication serialization failed: {0}")]
     Json(#[from] serde_json::Error),
     #[error("diagnostics archive failed: {0}")]
