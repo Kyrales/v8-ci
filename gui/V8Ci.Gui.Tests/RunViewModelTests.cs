@@ -421,7 +421,8 @@ public sealed class RunViewModelTests
             Assert.True(await shell.SelectProjectAsync(documents.Project, CancellationToken.None));
             Sta.Run(() =>
             {
-                var window = new MainWindow(shell, new ProjectCatalog(Path.Combine(root, "projects.json"))) { Width = 1280, Height = 900 };
+                // Activation starts a Git subprocess that can hold the temporary project open during cleanup.
+                var window = new MainWindow(shell, new ProjectCatalog(Path.Combine(root, "projects.json"))) { Width = 1280, Height = 900, ShowActivated = false };
                 try
                 {
                     window.Show(); window.Dispatcher.Invoke(() => { }, DispatcherPriority.ContextIdle);
@@ -769,7 +770,7 @@ public sealed class RunViewModelTests
             await File.WriteAllTextAsync(Path.Combine(other, "v8ci.yaml"), "version: 2\ndefault_pipeline: other\nprofiles: {file: {executor: {type: local}}}\npipelines: {other: [v8.prepare]}\n");
             Sta.Run(() =>
             {
-                var window = new MainWindow(shell, new ProjectCatalog(Path.Combine(root, "ui-projects.json"))) { Width = 1100, Height = 800, Left = -20000, Top = -20000, ShowInTaskbar = false, WindowStartupLocation = WindowStartupLocation.Manual };
+                var window = new MainWindow(shell, new ProjectCatalog(Path.Combine(root, "ui-projects.json"))) { Width = 1100, Height = 800, Left = -20000, Top = -20000, ShowInTaskbar = false, ShowActivated = false, WindowStartupLocation = WindowStartupLocation.Manual };
                 try
                 {
                     window.Show(); window.Dispatcher.Invoke(() => { }, DispatcherPriority.ContextIdle);
@@ -1373,7 +1374,7 @@ public sealed class RunViewModelTests
                 Assert.True((await new SaveCoordinator(Path.Combine(root, "backups")).SaveAsync(shell.Documents, new HashSet<string>(), CancellationToken.None)).Success);
                 Sta.Run(() =>
                 {
-                    var window = new MainWindow(shell, new ProjectCatalog(Path.Combine(root, "projects.json")));
+                    var window = new MainWindow(shell, new ProjectCatalog(Path.Combine(root, "projects.json"))) { ShowActivated = false };
                     try
                     {
                         shell.SelectedSection = 5; window.Show(); window.Dispatcher.Invoke(() => { }, DispatcherPriority.ContextIdle); window.UpdateLayout();
