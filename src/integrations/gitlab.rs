@@ -39,12 +39,24 @@ impl GitLabPublisher {
     }
 
     pub fn new_with_tls_verification(
-        mut api_url: Url,
+        api_url: Url,
         project: String,
         token: String,
         registry_token: String,
         connect_timeout: Duration,
         insecure_skip_tls_verify: bool,
+    ) -> Result<Self, IntegrationError> {
+        Self::with_client(api_url, project, token, registry_token, |url| {
+            BoundedHttpClient::new_for_gitlab(url, connect_timeout, insecure_skip_tls_verify)
+        })
+    }
+
+    fn with_client(
+        mut api_url: Url,
+        project: String,
+        token: String,
+        registry_token: String,
+        create_client: impl FnOnce(Url) -> Result<BoundedHttpClient, IntegrationError>,
     ) -> Result<Self, IntegrationError> {
         if project.is_empty()
             || project.split('/').any(|part| {
@@ -63,11 +75,7 @@ impl GitLabPublisher {
             api_url.set_path(&format!("{}/", api_url.path()));
         }
         Ok(Self {
-            client: BoundedHttpClient::new_for_gitlab(
-                api_url,
-                connect_timeout,
-                insecure_skip_tls_verify,
-            )?,
+            client: create_client(api_url)?,
             project,
             token,
             registry_token,
@@ -83,10 +91,9 @@ impl GitLabPublisher {
         registry_token: String,
         connect_timeout: Duration,
     ) -> Result<Self, IntegrationError> {
-        let mut publisher = Self::new(api_url, project, token, registry_token, connect_timeout)?;
-        publisher.client =
-            BoundedHttpClient::for_local_test(publisher.client.origin.clone(), connect_timeout)?;
-        Ok(publisher)
+        Self::with_client(api_url, project, token, registry_token, |url| {
+            BoundedHttpClient::for_local_test(url, connect_timeout)
+        })
     }
 
     pub fn with_snapshot_retention(mut self, value: usize) -> Self {
