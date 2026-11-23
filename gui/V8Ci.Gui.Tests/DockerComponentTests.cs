@@ -32,9 +32,7 @@ public sealed class DockerComponentTests
             var state = Path.Combine(root, "docker.json");
             await File.WriteAllTextAsync(state, JsonSerializer.Serialize(new { context = "fixture-context", endpoint = "npipe:////./pipe/fixture", imageId = id,
                 imageListExit = unavailable ? 9 : 0, images = exists ? new[] { new { reference, id, size = 123L } } : [] }));
-            var executable = Path.Combine(AppContext.BaseDirectory, "TestProcess", "V8Ci.Gui.TestProcess.exe");
-            var owner = new OperationSnapshot(Guid.NewGuid(), ProjectCatalog.Resolve(root), OperationKind.Plan, executable, [], root, new Dictionary<string, string>(), [], []);
-            var client = new DockerClient(executable, owner, new Dictionary<string, string> { ["V8CI_TEST_DOCKER_STATE"] = state });
+            var client = CreateFixtureClient(root, state);
             if (unavailable) await Assert.ThrowsAsync<IOException>(() => client.FindTagAsync("fixture-context", reference, CancellationToken.None));
             else
             {
@@ -96,9 +94,7 @@ public sealed class DockerComponentTests
             var state = Path.Combine(root, "docker.json");
             await File.WriteAllTextAsync(state, JsonSerializer.Serialize(new { context = "fixture-context", endpoint = "npipe:////./pipe/fixture", imageId = id,
                 images = new[] { new { reference, id, size = 123L, labels } } }));
-            var executable = Path.Combine(AppContext.BaseDirectory, "TestProcess", "V8Ci.Gui.TestProcess.exe");
-            var owner = new OperationSnapshot(Guid.NewGuid(), ProjectCatalog.Resolve(root), OperationKind.Plan, executable, [], root, new Dictionary<string, string>(), [], []);
-            var client = new DockerClient(executable, owner, new Dictionary<string, string> { ["V8CI_TEST_DOCKER_STATE"] = state, ["V8CI_TEST_DOCKER_CALLS"] = calls });
+            var client = CreateFixtureClient(root, state, calls);
             var image = await client.InspectComponentAsync("fixture-context", reference, expectedVersion, false, CancellationToken.None);
             Assert.Equal(id, image.Id); Assert.Equal("fixture-context", image.Context);
             var commands = (await File.ReadAllLinesAsync(calls)).Select(line => JsonSerializer.Deserialize<JsonElement>(line).GetProperty("args").Deserialize<string[]>()!).ToArray();
@@ -111,6 +107,18 @@ public sealed class DockerComponentTests
         }
         finally { Directory.Delete(root, true); }
     }
+
+    private static DockerClient CreateFixtureClient(string project, string state, string? calls = null)
+    {
+        var executable = Path.Combine(AppContext.BaseDirectory, "TestProcess", "V8Ci.Gui.TestProcess.exe");
+        // The fixture takes absolute paths and does not need to hold the disposable project as its working directory.
+        var owner = new OperationSnapshot(Guid.NewGuid(), ProjectCatalog.Resolve(project), OperationKind.Plan,
+            executable, [], AppContext.BaseDirectory, new Dictionary<string, string>(), [], []);
+        var environment = new Dictionary<string, string> { ["V8CI_TEST_DOCKER_STATE"] = state };
+        if (calls is not null) environment["V8CI_TEST_DOCKER_CALLS"] = calls;
+        return new DockerClient(executable, owner, environment, TimeSpan.FromSeconds(45));
+    }
+
     [Fact]
     public void ComponentsRecipeMatchesRuntimeContract()
     {

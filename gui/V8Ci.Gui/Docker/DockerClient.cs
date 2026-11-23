@@ -17,6 +17,13 @@ public sealed class DockerClient(string executable, OperationSnapshot owner, IRe
     internal const string InspectFormat = "{\"Id\":{{json .Id}},\"Size\":{{json .Size}}}";
     internal const string ComponentFormat = "{\"Id\":{{json .Id}},\"Os\":{{json .Os}},\"Architecture\":{{json .Architecture}},\"Labels\":{{json .Config.Labels}}}";
     private readonly DockerRuntime runtime = new(executable, probeEnvironment);
+
+    internal DockerClient(string executable, OperationSnapshot owner, IReadOnlyDictionary<string, string> probeEnvironment, TimeSpan probeTimeout)
+        : this(executable, owner, probeEnvironment)
+    {
+        runtime = new(executable, probeEnvironment) { ProbeTimeout = probeTimeout };
+    }
+
     public async Task<DockerContextIdentity> InspectContextAsync(string context, CancellationToken ct)
     {
         ValidateContext(context); var value = await runtime.InspectContextAsync(owner, context, ct).ConfigureAwait(false);
