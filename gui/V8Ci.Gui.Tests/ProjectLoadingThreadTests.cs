@@ -25,7 +25,7 @@ public sealed class ProjectLoadingThreadTests
                 File.WriteAllText(Path.Combine(root, ".v8-ci", "gui", "docker.json"), "{\"version\":1,\"dockerContext\":\"desktop-linux\"}");
                 var model = new ShellViewModel(environmentRoot: Path.Combine(root, "state"), operations: new V8Ci.Gui.Execution.OperationRegistry(Path.Combine(root, "operations")));
                 window = new MainWindow(model, new ProjectCatalog(Path.Combine(root, "projects.json")))
-                    { Left = -20000, Top = -20000, ShowInTaskbar = false };
+                    { Left = -20000, Top = -20000, ShowInTaskbar = false, ShowActivated = false };
                 window.Show();
                 var selected = model.SelectProjectAsync(ProjectCatalog.Resolve(root), CancellationToken.None);
                 PumpUntil(selected);
