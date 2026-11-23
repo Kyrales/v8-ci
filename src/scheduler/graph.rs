@@ -287,10 +287,7 @@ async fn run_epoch(
                         }
                         DependencyStatus::Blocked(producer) => {
                             let outcome = StepExecutionOutcome::Skipped {
-                                cause: StateReason::new(
-                                    ReasonCode::Dependency,
-                                    format!("required artifact from {producer} is unavailable"),
-                                ),
+                                cause: dependency_skip_reason(&producer, outcomes.get(&producer)),
                             };
                             let writer = open_writer(&mut store, node.id()).await?;
                             finish_stage(&mut store, node.id(), &outcome, writer, progress).await?;

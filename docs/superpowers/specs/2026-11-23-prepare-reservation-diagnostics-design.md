@@ -5,7 +5,7 @@
 ## Что увидит оператор
 
 ```text
-[v8-ci] [ERROR] v8.prepare: [prepare.reservation] Infobase "sppr_ci_prepare" is reserved by pipeline 9213 (run 3cd3e3ef-c3d8-4c7e-8a3e-0c05bbd3553d). DT restore was not started.
+[v8-ci] [ERROR] v8.prepare: [prepare.reservation] Infobase "sppr_ci_prepare" is reserved by pipeline 9213 (run 3cd3e3ef-c3d8-4c7e-8a3e-0c05bbd3553d). DT restore was not started. Dependent tests were not started.
 [v8-ci] [INFO] Owner pipeline: https://gitlab.paas.sgk.eis/ck1c/sppr/-/pipelines/9213
 [v8-ci] [INFO] Reservation file: /srv/sppr-ci/locks/continuation/7f6488a468791ad3e1a729f5e93020eab4c4d8ae4ab5d6701bef781d7797b3ec.json
 [v8-ci] [INFO] Before removing the reservation JSON file, verify that the owning run has finished and that no lock or lease is active.

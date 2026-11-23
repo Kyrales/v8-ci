@@ -17,6 +17,15 @@ pub enum ReservationIdentity {
     Ordinary { local_run: OrdinaryRunIdentity },
 }
 
+impl ReservationIdentity {
+    fn run_id(&self) -> &str {
+        match self {
+            Self::Managed { run } => &run.run_id,
+            Self::Ordinary { local_run } => &local_run.run_id,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OrdinaryRunIdentity {
@@ -38,6 +47,22 @@ pub enum ReservationResource {
 }
 
 impl ReservationResource {
+    fn matches(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Server {
+                    cluster_id,
+                    reference,
+                },
+                Self::Server {
+                    cluster_id: expected,
+                    reference: name,
+                },
+            ) => cluster_id == expected && reference.trim().eq_ignore_ascii_case(name.trim()),
+            _ => self == other,
+        }
+    }
+
     fn validate(&self) -> bool {
         match self {
             Self::File { resource_id } => safe_id(resource_id),
@@ -123,12 +148,12 @@ impl ReservationStore {
             }
         }
         let key_resource = resource.clone();
-        self.with_record(&key_resource, |existing| match existing {
+        self.with_record(&key_resource, |path, existing| match existing {
             Some(existing)
                 if !matches!(existing.lifecycle, ReservationLifecycle::Released)
                     && existing.identity != identity =>
             {
-                Err(ReservationError::ForeignOwner)
+                Err(existing.owner_mismatch(&identity, &resource, path))
             }
             Some(existing)
                 if !matches!(existing.lifecycle, ReservationLifecycle::Released)
@@ -159,12 +184,12 @@ impl ReservationStore {
         identity: &ReservationIdentity,
         profile: &str,
     ) -> Result<DurableReservation, ReservationError> {
-        self.with_record(resource, |existing| {
+        self.with_record(resource, |path, existing| {
             let existing = existing.ok_or(ReservationError::Missing)?;
-            if &existing.identity != identity
-                || existing.profile != profile
-                || &existing.resource != resource
-            {
+            if &existing.identity != identity {
+                return Err(existing.owner_mismatch(identity, resource, path));
+            }
+            if existing.profile != profile || &existing.resource != resource {
                 return Err(ReservationError::IdentityMismatch);
             }
             if !matches!(existing.lifecycle, ReservationLifecycle::Active) {
@@ -183,11 +208,12 @@ impl ReservationStore {
         if !safe_id(operation) {
             return Err(ReservationError::Invalid);
         }
-        self.with_record(resource, |existing| {
+        self.with_record(resource, |path, existing| {
             let mut existing = existing.cloned().ok_or(ReservationError::Missing)?;
-            if &existing.identity != identity
-                || !matches!(existing.lifecycle, ReservationLifecycle::Active)
-            {
+            if &existing.identity != identity {
+                return Err(existing.owner_mismatch(identity, resource, path));
+            }
+            if !matches!(existing.lifecycle, ReservationLifecycle::Active) {
                 return Err(ReservationError::IdentityMismatch);
             }
             existing.generation = existing.generation.saturating_add(1);
@@ -203,7 +229,7 @@ impl ReservationStore {
         resource: &ReservationResource,
         identity: &ReservationIdentity,
     ) -> Result<DurableReservation, ReservationError> {
-        self.with_record(resource, |existing| {
+        self.with_record(resource, |_, existing| {
             let mut existing = existing.cloned().ok_or(ReservationError::Missing)?;
             if &existing.identity != identity
                 || !matches!(
@@ -224,7 +250,7 @@ impl ReservationStore {
         resource: &ReservationResource,
         identity: &ReservationIdentity,
     ) -> Result<DurableReservation, ReservationError> {
-        self.with_record(resource, |existing| {
+        self.with_record(resource, |_, existing| {
             let mut existing = existing.cloned().ok_or(ReservationError::Missing)?;
             if &existing.identity != identity {
                 return Err(ReservationError::IdentityMismatch);
@@ -248,7 +274,7 @@ impl ReservationStore {
         resource: &ReservationResource,
         identity: &ReservationIdentity,
     ) -> Result<DurableReservation, ReservationError> {
-        self.with_record(resource, |existing| {
+        self.with_record(resource, |_, existing| {
             let mut record = existing.cloned().ok_or(ReservationError::Missing)?;
             if &record.identity != identity
                 || matches!(record.lifecycle, ReservationLifecycle::Released)
@@ -271,6 +297,7 @@ impl ReservationStore {
         &self,
         resource: &ReservationResource,
         transition: impl FnOnce(
+            &Path,
             Option<&DurableReservation>,
         ) -> Result<(DurableReservation, bool), ReservationError>,
     ) -> Result<DurableReservation, ReservationError> {
@@ -281,11 +308,7 @@ impl ReservationStore {
         let result = (|| {
             let mut record_path = self.root.join(format!("{key}.json"));
             // Keep older case-sensitive records addressable without rewriting ownership.
-            if let ReservationResource::Server {
-                cluster_id,
-                reference,
-            } = resource
-            {
+            if matches!(resource, ReservationResource::Server { .. }) {
                 let mut matches = Vec::new();
                 for entry in fs::read_dir(&self.root)? {
                     let path = entry?.path();
@@ -299,19 +322,14 @@ impl ReservationStore {
                                 && stem.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
                         })
                         && let Some(record) = read_optional(&path)?
-                        && let ReservationResource::Server {
-                            cluster_id: old_cluster,
-                            reference: old_ref,
-                        } = &record.resource
-                        && old_cluster == cluster_id
-                        && old_ref.trim().eq_ignore_ascii_case(reference.trim())
+                        && resource.matches(&record.resource)
                         && !matches!(record.lifecycle, ReservationLifecycle::Released)
                     {
                         matches.push(path);
                     }
                 }
                 if matches.len() > 1 {
-                    return Err(ReservationError::IdentityMismatch);
+                    return Err(ReservationError::AmbiguousOwners);
                 }
                 if let Some(path) = matches.pop() {
                     record_path = path;
@@ -324,7 +342,7 @@ impl ReservationStore {
                 }
             }
             let existing = read_optional(&record_path)?;
-            let (next, changed) = transition(existing.as_ref())?;
+            let (next, changed) = transition(&record_path, existing.as_ref())?;
             if changed {
                 atomic_write(&record_path, &serde_json::to_vec_pretty(&next)?)?;
             }
@@ -332,6 +350,27 @@ impl ReservationStore {
         })();
         let _ = FileExt::unlock(&lock);
         result
+    }
+}
+
+impl DurableReservation {
+    fn owner_mismatch(
+        &self,
+        expected_owner: &ReservationIdentity,
+        resource: &ReservationResource,
+        path: &Path,
+    ) -> ReservationError {
+        if self.identity.run_id() != expected_owner.run_id()
+            && self.resource.matches(resource)
+            && !matches!(self.lifecycle, ReservationLifecycle::Released)
+        {
+            ReservationError::ForeignOwner {
+                path: path.to_owned(),
+                owner: Box::new(self.identity.clone()),
+            }
+        } else {
+            ReservationError::IdentityMismatch
+        }
     }
 }
 
@@ -484,7 +523,12 @@ pub enum ReservationError {
     #[error("invalid durable reservation")]
     Invalid,
     #[error("durable reservation is owned by another run")]
-    ForeignOwner,
+    ForeignOwner {
+        path: PathBuf,
+        owner: Box<ReservationIdentity>,
+    },
+    #[error("multiple durable reservations match this resource")]
+    AmbiguousOwners,
     #[error("durable reservation identity, profile or resource mismatch")]
     IdentityMismatch,
     #[error("durable reservation does not exist")]

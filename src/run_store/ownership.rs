@@ -174,7 +174,7 @@ impl RunStore {
         for resource in &owned.resources {
             registry
                 .continue_owner(resource, &owned.identity, &owned.profile)
-                .map_err(|_| RunStoreError::InvalidReservation)?;
+                .map_err(|error| RunStoreError::reservation(resource, error))?;
         }
         Ok(())
     }
@@ -254,7 +254,7 @@ impl RunStore {
         for resource in &owned.resources {
             registry
                 .begin_mutation(resource, &owned.identity, operation)
-                .map_err(|_| RunStoreError::InvalidReservation)?;
+                .map_err(|error| RunStoreError::reservation(resource, error))?;
         }
         Ok(())
     }
