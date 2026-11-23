@@ -15,6 +15,8 @@ fs2 = "0.4"
 java-properties = "2"
 encoding_rs = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls", "stream"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -37,7 +39,6 @@ libc = "0.2"
 process-wrap = { version = "8", default-features = false, features = ["kill-on-drop", "process-group", "tokio1"] }
 
 [dev-dependencies]
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 assert_cmd = "2"
 tokio = { version = "1", features = ["test-util"] }
 
