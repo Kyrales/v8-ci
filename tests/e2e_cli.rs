@@ -2166,6 +2166,177 @@ fn public_run_composes_server_provider_with_rac_and_designer_ports() {
 }
 
 #[test]
+fn prepare_reservation_conflict_is_visible_in_managed_ci() {
+    use v8_ci::ci_context::ProjectIdentity;
+    use v8_ci::continuation::{
+        ReservationIdentity, ReservationResource, ReservationStore, RunIdentity,
+        TrustedBinaryIdentity,
+    };
+
+    let (temp, config) = minimal_config();
+    write_server_config(&temp, &config);
+    let yaml = fs::read_to_string(&config)
+        .unwrap()
+        .replace("version: 1", "version: 2")
+        .replace("cluster.example:1545", "cluster.example:1541");
+    fs::write(
+        &config,
+        format!("{yaml}    - step: v8.test.yaxunit\n      needs: [v8.prepare]\n    - v8.cleanup\n"),
+    )
+    .unwrap();
+    for directory in ["state", "exports", "locks", "tools"] {
+        fs::create_dir(temp.path().join(directory)).unwrap();
+    }
+    let binary = temp
+        .path()
+        .join("tools")
+        .join(if cfg!(windows) { "v8-ci.exe" } else { "v8-ci" });
+    fs::copy(Command::cargo_bin("v8-ci").unwrap().get_program(), &binary).unwrap();
+    let policy = temp.path().join("policy.yaml");
+    fs::write(&policy, "allowed_env: [PG_PASSWORD]\ncontinuation:\n  managed_state_roots: {default: state}\n  ci_export_roots: [exports]\n  durable_lock_root: locks\n  runner_instance_id: test-runner\n  process_lease: 30s\n  max_handoff_bytes: 1048576\n  max_handoff_files: 64\n  max_handoff_file_bytes: 524288\n  trusted_tool_roots: [tools]\n").unwrap();
+    let context = temp.path().join("context.json");
+    fs::write(&context, r#"{"provider":"gitlab","project":"https://gitlab.example/group/project","pipeline_id":"9262","commit_sha":"0123456789abcdef","ref_name":"main","ref_kind":"branch"}"#).unwrap();
+    let resource = ReservationResource::Server {
+        cluster_id: format!("{:x}", Sha256::digest(b"cluster.example")),
+        reference: "ci_prepare".into(),
+    };
+    let owner = ReservationIdentity::Managed {
+        run: RunIdentity {
+            project: ProjectIdentity::new("https://gitlab.example", "group", "project").unwrap(),
+            pipeline_id: "9213".into(),
+            commit_sha: "a".repeat(40),
+            runner_instance_id: "test-runner".into(),
+            run_id: "previous-run".into(),
+            ci_context_sha256: "b".repeat(64),
+            config_fingerprint: "c".repeat(64),
+            plan_sha256: "d".repeat(64),
+            binary: TrustedBinaryIdentity {
+                product: "v8-ci".into(),
+                version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
+                sha256: "e".repeat(64),
+                canonical_path: binary.canonicalize().unwrap(),
+            },
+        },
+    };
+    let root = temp.path().join("locks");
+    let record = ReservationStore::open(&root)
+        .unwrap()
+        .claim(owner, "server".into(), resource)
+        .unwrap();
+    let record_path = fs::read_dir(root.canonicalize().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .unwrap();
+    let runner = fake_runner(&temp, "success");
+    let tool = fake_server_tool(&temp);
+
+    let mut ci: serde_json::Value = serde_json::from_slice(&fs::read(&context).unwrap()).unwrap();
+    for (pipeline, same_project, owner_pipeline, ambiguous, through) in [
+        ("9262", true, "9213", false, "v8.test.yaxunit"),
+        ("9263", false, "9213", false, "v8.test.yaxunit"),
+        ("9264", true, "9213", false, "v8.prepare"),
+        ("9265", true, "9213?query=1", false, "v8.prepare"),
+        ("9266", true, "9213", true, "v8.test.yaxunit"),
+    ] {
+        ci["pipeline_id"] = pipeline.into();
+        ci["project"] = if same_project {
+            "https://gitlab.example/group/project"
+        } else {
+            "https://gitlab.example/group/other-project"
+        }
+        .into();
+        fs::write(&context, serde_json::to_vec(&ci).unwrap()).unwrap();
+        let mut observed = record.clone();
+        let ReservationIdentity::Managed { run } = &mut observed.identity else {
+            unreachable!("fixture uses a managed reservation");
+        };
+        run.pipeline_id = owner_pipeline.into();
+        fs::write(&record_path, serde_json::to_vec(&observed).unwrap()).unwrap();
+        if ambiguous {
+            fs::write(
+                root.join(format!("{}.json", "a".repeat(64))),
+                serde_json::to_vec(&record).unwrap(),
+            )
+            .unwrap();
+        }
+        let output = Command::new(&binary)
+            .current_dir(temp.path())
+            .env("V8_CI_RUNNER", &runner)
+            .env("V8_CI_RAC", &tool)
+            .env("V8_CI_DESIGNER", &tool)
+            .env("PG_PASSWORD", "fixture-secret")
+            .arg("--config")
+            .arg(&config)
+            .arg("--policy")
+            .arg(&policy)
+            .args(["run", "ci", "--through", through, "--context"])
+            .arg(&context)
+            .arg("--handoff-out")
+            .arg(temp.path().join("exports").join(pipeline))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(3), "{stderr}");
+        assert!(
+            stderr
+                .contains("Step completed: v8.prepare; outcome=infra-failed [prepare.reservation]"),
+            "{stderr}"
+        );
+        assert_eq!(
+            stderr.contains(
+                "Step skipped: v8.test.yaxunit; reason=v8.prepare failed [prepare.reservation]"
+            ),
+            through == "v8.test.yaxunit",
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("DT restore was not started. Dependent tests were not started."),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("fixture-secret"), "{stderr}");
+        if ambiguous {
+            assert!(stderr.contains("Multiple reservation records match this infobase; the owner could not be determined."), "{stderr}");
+            assert!(
+                !stderr.contains("Reservation file:") && !stderr.contains("Owner pipeline:"),
+                "{stderr}"
+            );
+            assert!(!stderr.contains("Before removing"), "{stderr}");
+        } else {
+            assert!(
+                stderr.contains(&format!(
+                    "Infobase \"ci_prepare\" is reserved by pipeline {owner_pipeline} (run previous-run)."
+                )),
+                "{stderr}"
+            );
+            if same_project && owner_pipeline == "9213" {
+                assert!(
+                    stderr.contains(
+                        "Owner pipeline: https://gitlab.example/group/project/-/pipelines/9213"
+                    ),
+                    "{stderr}"
+                );
+            } else {
+                assert!(!stderr.contains("Owner pipeline:"), "{stderr}");
+            }
+            assert!(
+                stderr.contains(&format!("Reservation file: {}", record_path.display())),
+                "{stderr}"
+            );
+            assert!(stderr.contains("no lock or lease is active"), "{stderr}");
+            let run_path = find_file_option(&temp.path().join("state"), "run.json").unwrap();
+            let run_json = fs::read_to_string(run_path).unwrap();
+            assert!(
+                run_json.contains("\"code\": \"prepare.reservation\""),
+                "{run_json}"
+            );
+        }
+    }
+    let trace = fs::read_to_string(temp.path().join("server-calls.log")).unwrap();
+    assert!(!trace.contains("/RestoreIB"), "{trace}");
+}
+
+#[test]
 fn public_server_corruption_has_one_explanation_and_no_restore_fallback() {
     for target in ["ci_prepare", "ci_va"] {
         let (temp, config) = minimal_config();

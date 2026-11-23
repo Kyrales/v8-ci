@@ -1,9 +1,10 @@
+use crate::ci_context::{CiContext, CiProvider};
 use crate::config::{
     ConfigError, Credentials, DbmsKind, ExecutorConfig, InfobaseConfig, InfobaseSource,
     ResolvedConfig, RuntimeProbe, RuntimeVersion, SecretString, SeedLocator, ServerInfobaseConfig,
     StepKind,
 };
-use crate::continuation::ReservationResource;
+use crate::continuation::{ReservationError, ReservationIdentity, ReservationResource};
 use crate::domain::{PlanNode, StepId, StepPayload};
 use crate::executor::{ExecutionId, ExecutorCommand, ExecutorContext};
 use crate::infobase::bsp::{SourceFormat, SourceSet};
@@ -26,15 +27,15 @@ use crate::process::{
 };
 use crate::run_store::{
     ArtifactDestination, ArtifactMetadata, DatabasePayloadKind, ExternalPublicationIntent,
-    RunStore, RunStoreAccess, SharedRunStore,
+    RunStore, RunStoreAccess, RunStoreError, SharedRunStore,
 };
 use crate::runner::{
     AssignedCredentials, AssignedDbms, AssignedInfobase, CommandOutcome, EffectiveConfigBuilder,
     ProjectSourceLayout, RunnerClient,
 };
 use crate::scheduler::{
-    FailureReason, StageExecutionContext, StepExecutionOutcome, StoreStepExecutor, VaBlockStage,
-    VaWorkerFuture, join_va_workers,
+    FailureReason, PREPARE_RESERVATION_CODE, StageExecutionContext, StepExecutionOutcome,
+    StoreStepExecutor, VaBlockStage, VaWorkerFuture, join_va_workers,
 };
 use crate::steps::exec::ExecStep;
 use crate::steps::make_cf::{
@@ -337,13 +338,17 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                 reference: server.databases.prepare.clone(),
             };
             let profile = self.config.selected_profile.as_deref().unwrap_or("server");
-            if let Err(error) = store.with(|store| store.claim_reservation(profile, resource)) {
-                return StepExecutionOutcome::infra("prepare.reservation", error.to_string());
-            }
-            if let Err(error) =
-                store.with(|store| store.begin_reservation_mutation("server-prepare"))
-            {
-                return StepExecutionOutcome::infra("prepare.reservation", error.to_string());
+            if let Err(error) = store.with(|store| {
+                store.claim_reservation(profile, resource)?;
+                store.begin_reservation_mutation("server-prepare")
+            }) {
+                let ci = store.with(|store| store.ci_context()).ok().flatten();
+                return prepare_reservation_failure(
+                    &server.databases.prepare,
+                    &error,
+                    ci.as_ref(),
+                    &self.config.redactions,
+                );
             }
             server_mutation = true;
         }
@@ -556,7 +561,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                 if let Err(error) = preserve_primary(store) {
                     return infra(&self.config.redactions, "prepare.primary-record", error);
                 }
-                return StepExecutionOutcome::infra("prepare.reservation", error.to_string());
+                return infra(&self.config.redactions, PREPARE_RESERVATION_CODE, error);
             }
         }
         match result {
@@ -574,10 +579,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                             },
                         )
                     }) {
-                        return StepExecutionOutcome::infra(
-                            "prepare.reservation",
-                            error.to_string(),
-                        );
+                        return infra(&self.config.redactions, PREPARE_RESERVATION_CODE, error);
                     }
                 }
                 self.prepared = Some(prepared);
@@ -3092,6 +3094,89 @@ fn server_cluster_identity(server: &str) -> String {
     value.strip_suffix(":1541").unwrap_or(&value).to_owned()
 }
 
+fn prepare_reservation_failure(
+    prepare_reference: &str,
+    error: &RunStoreError,
+    ci: Option<&CiContext>,
+    redactions: &crate::config::RedactionSet,
+) -> StepExecutionOutcome {
+    let (reference, source) = match error {
+        RunStoreError::Reservation { reference, source } => (reference.as_str(), Some(source)),
+        _ => (prepare_reference, None),
+    };
+    let name = reference_name(reference)
+        .ok()
+        .map(|name| name.split(';').next().unwrap_or_default().trim())
+        .filter(|name| !name.is_empty());
+    let base = match name {
+        Some(name) => format!("Infobase {:?}", redactions.redact(name)),
+        None => "The configured infobase".to_owned(),
+    };
+    let consequence = "DT restore was not started. Dependent tests were not started.";
+    let log_value = |value: &str| reservation_log_value(&redactions.redact(value));
+    let message = match source {
+        Some(ReservationError::ForeignOwner { path, owner }) => {
+            let (description, url) = match owner.as_ref() {
+                ReservationIdentity::Managed { run } => {
+                    let url = ci
+                        .filter(|ci| {
+                            ci.provider == CiProvider::Gitlab
+                                && ci.project == run.project
+                                && ci.validate().is_ok()
+                                && !run.pipeline_id.is_empty()
+                                && run.pipeline_id.bytes().all(|byte| byte.is_ascii_digit())
+                        })
+                        .map(|ci| {
+                            format!("{}/-/pipelines/{}", ci.project.as_str(), run.pipeline_id)
+                        });
+                    (
+                        format!(
+                            "pipeline {} (run {})",
+                            log_value(&run.pipeline_id),
+                            log_value(&run.run_id)
+                        ),
+                        url,
+                    )
+                }
+                ReservationIdentity::Ordinary { local_run } => {
+                    (format!("local run {}", log_value(&local_run.run_id)), None)
+                }
+            };
+            let mut message = format!("{base} is reserved by {description}. {consequence}");
+            if let Some(url) = url {
+                message.push_str(&format!("\nOwner pipeline: {url}"));
+            }
+            message.push_str(&format!(
+                "\nReservation file: {}\nBefore removing the reservation JSON file, verify that the owning run has finished and that no lock or lease is active.",
+                log_value(&path.to_string_lossy())
+            ));
+            message
+        }
+        Some(ReservationError::Missing) => {
+            format!("{base}: No reservation was found for this run. {consequence}")
+        }
+        Some(ReservationError::AmbiguousOwners) => {
+            format!(
+                "{base}: Multiple reservation records match this infobase; the owner could not be determined. {consequence}"
+            )
+        }
+        _ => format!("{base}: Reservation verification failed. {consequence}"),
+    };
+    StepExecutionOutcome::infra(PREPARE_RESERVATION_CODE, redactions.redact(&message))
+}
+
+fn reservation_log_value(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        if character.is_control() {
+            escaped.extend(character.escape_default());
+        } else {
+            escaped.push(character);
+        }
+    }
+    escaped
+}
+
 fn server_host_port(server: &str) -> Result<(String, u16), ServerOperationError> {
     let server = server.trim();
     if server.is_empty() {
@@ -3374,6 +3459,63 @@ mod tests {
         NotificationOutcome, PublicationEvidence, ReleasePublication, ReportPublication,
     };
     use sha2::{Digest, Sha256};
+
+    #[test]
+    fn prepare_reservation_failure_uses_observed_evidence() {
+        let mut redactions = RedactionSet::default();
+        redactions.insert(SecretString::new("secret\nvalue"));
+        let local_owner = ReservationError::ForeignOwner {
+            path: PathBuf::from("/locks/observed.json"),
+            owner: Box::new(ReservationIdentity::Ordinary {
+                local_run: crate::continuation::OrdinaryRunIdentity {
+                    run_id: "local\nescape\x1bsecret\nvalue".to_owned(),
+                    run_root: PathBuf::from("/run"),
+                    registry_root: PathBuf::from("/locks"),
+                },
+            }),
+        };
+        for (source, expected) in [
+            (
+                ReservationError::Missing,
+                "No reservation was found for this run.",
+            ),
+            (
+                ReservationError::Invalid,
+                "Reservation verification failed.",
+            ),
+            (local_owner, "local run local\\nescape\\u{1b}[REDACTED]"),
+        ] {
+            let error = RunStoreError::Reservation {
+                reference:
+                    "Srvr=private.example;Usr=private-user;Ref=checked_base;Pwd=private-password"
+                        .to_owned(),
+                source,
+            };
+            let StepExecutionOutcome::InfraFailedWithReason { reason } =
+                prepare_reservation_failure("prepare_base", &error, None, &redactions)
+            else {
+                panic!("expected reservation failure");
+            };
+            assert_eq!(reason.code, PREPARE_RESERVATION_CODE);
+            assert!(reason.message.starts_with("Infobase \"checked_base\""));
+            assert!(!reason.message.contains("private-"));
+            assert!(!reason.message.contains("private.example"));
+            assert!(reason.message.contains(expected), "{}", reason.message);
+            assert!(!reason.message.contains("Owner pipeline:"));
+            assert_eq!(
+                reason
+                    .message
+                    .contains("Reservation file: /locks/observed.json"),
+                matches!(
+                    error,
+                    RunStoreError::Reservation {
+                        source: ReservationError::ForeignOwner { .. },
+                        ..
+                    }
+                ),
+            );
+        }
+    }
 
     #[tokio::test]
     async fn local_server_probe_resolves_tools_without_runner_identity() {
