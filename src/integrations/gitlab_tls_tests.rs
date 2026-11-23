@@ -12,13 +12,21 @@ fn tls_server(response: String) -> (Url, JoinHandle<()>) {
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
         include_bytes!("../../tests/fixtures/tls/localhost-key.der").to_vec(),
     ));
+    serve_tls(vec![cert], key, response)
+}
+
+fn serve_tls(
+    chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+    response: String,
+) -> (Url, JoinHandle<()>) {
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()
     .with_no_client_auth()
-    .with_single_cert(vec![cert], key)
+    .with_single_cert(chain, key)
     .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -65,66 +73,143 @@ fn tls_server(response: String) -> (Url, JoinHandle<()>) {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn default_gitlab_constructor_rejects_self_signed_tls() {
-    let (url, server) =
-        tls_server("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".into());
-    let publisher = GitLabPublisher::new(
-        url,
-        "group/project".into(),
-        String::new(),
-        String::new(),
-        Duration::from_secs(2),
-    )
-    .unwrap();
-    let result = tokio::time::timeout(
-        Duration::from_secs(6),
-        publisher.client.request(
-            Method::GET,
-            "probe",
-            None,
-            None,
-            CancellationToken::new(),
-            Instant::now() + Duration::from_secs(4),
-        ),
-    )
-    .await;
-    server.join().unwrap();
-    assert!(matches!(
-        result.expect("request timed out"),
-        Err(IntegrationError::Http)
-    ));
-}
+async fn gitlab_system_ca_store() {
+    const CASE: &str = "V8_CI_TEST_GITLAB_CA_CASE";
+    const ROOT: &str = include_str!("../../tests/fixtures/tls/chain-root.pem");
+    const UPPER: &str = include_str!("../../tests/fixtures/tls/chain-upper.pem");
+    const UNRELATED: &str = include_str!("../../tests/fixtures/tls/chain-unrelated.pem");
+    const INVALID_DER: &str = "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n";
 
-#[tokio::test(flavor = "current_thread")]
-async fn explicit_false_rejects_self_signed_tls() {
-    let (url, server) =
-        tls_server("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".into());
-    let publisher = GitLabPublisher::new_with_tls_verification(
-        url,
-        "group/project".into(),
-        String::new(),
-        String::new(),
-        Duration::from_secs(2),
-        false,
-    )
-    .unwrap();
-    let result = tokio::time::timeout(
-        Duration::from_secs(6),
-        publisher.client.request(
+    let Ok(case) = std::env::var(CASE) else {
+        let dir = tempfile::tempdir().unwrap();
+        for (case, bundle) in [
+            ("trusted", Some(format!("{ROOT}\n{UPPER}"))),
+            ("upper-only", Some(UPPER.into())),
+            ("mixed", Some(format!("{UPPER}\n{INVALID_DER}"))),
+            ("root-only", Some(ROOT.into())),
+            ("unrelated", Some(UNRELATED.into())),
+            ("default-self-signed", Some(ROOT.into())),
+            ("explicit-self-signed", Some(ROOT.into())),
+            ("wrong-host", Some(UPPER.into())),
+            ("standard", Some(UPPER.into())),
+            ("invalid-der", Some(INVALID_DER.into())),
+            ("missing", None),
+            ("bypass", None),
+            ("http-mock", None),
+        ] {
+            let path = dir.path().join(case);
+            if let Some(bundle) = bundle {
+                std::fs::write(&path, bundle).unwrap();
+            }
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "integrations::gitlab::tls_tests::gitlab_system_ca_store",
+                    "--nocapture",
+                ])
+                .env(CASE, case)
+                .env("SSL_CERT_FILE", path)
+                .env_remove("SSL_CERT_DIR")
+                .env("NO_PROXY", "127.0.0.1,localhost")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{case}: {stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        return;
+    };
+
+    let timeout = Duration::from_secs(3);
+    let publisher = |url, bypass| {
+        GitLabPublisher::new_with_tls_verification(
+            url,
+            "group/project".into(),
+            String::new(),
+            String::new(),
+            timeout,
+            bypass,
+        )
+    };
+    if matches!(case.as_str(), "missing" | "invalid-der") {
+        let error = publisher(Url::parse("https://127.0.0.1/").unwrap(), false)
+            .err()
+            .expect("invalid system store must fail during client construction");
+        assert_eq!(
+            error.to_string(),
+            "Failed to load system CA certificates for GitLab publication"
+        );
+        return;
+    }
+    if case == "http-mock" {
+        GitLabPublisher::for_local_test(
+            Url::parse("http://127.0.0.1/").unwrap(),
+            "group/project".into(),
+            String::new(),
+            String::new(),
+            timeout,
+        )
+        .unwrap();
+        return;
+    }
+
+    let chain = vec![
+        CertificateDer::from(include_bytes!("../../tests/fixtures/tls/chain-leaf.der").as_slice()),
+        CertificateDer::from(include_bytes!("../../tests/fixtures/tls/chain-lower.der").as_slice()),
+    ];
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+        include_bytes!("../../tests/fixtures/tls/chain-leaf-key.der").as_slice(),
+    ));
+    let response =
+        "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into();
+    let (mut url, server) = if case.ends_with("self-signed") {
+        tls_server(response)
+    } else {
+        serve_tls(chain, key, response)
+    };
+    if case == "wrong-host" {
+        url.set_host(Some("localhost")).unwrap();
+    }
+    let client = match case.as_str() {
+        "standard" => BoundedHttpClient::new(url, timeout).unwrap(),
+        "default-self-signed" => {
+            GitLabPublisher::new(
+                url,
+                "group/project".into(),
+                String::new(),
+                String::new(),
+                timeout,
+            )
+            .unwrap()
+            .client
+        }
+        _ => publisher(url, case == "bypass").unwrap().client,
+    };
+    let result = client
+        .request(
             Method::GET,
             "probe",
             None,
             None,
             CancellationToken::new(),
-            Instant::now() + Duration::from_secs(4),
-        ),
-    )
-    .await;
+            Instant::now() + timeout,
+        )
+        .await;
     server.join().unwrap();
-    assert!(matches!(
-        result.expect("request timed out"),
-        Err(IntegrationError::Http)
-    ));
+    match case.as_str() {
+        "root-only"
+        | "unrelated"
+        | "wrong-host"
+        | "standard"
+        | "default-self-signed"
+        | "explicit-self-signed" => {
+            assert!(matches!(result, Err(IntegrationError::Http)));
+        }
+        _ => assert_eq!(result.unwrap().0, StatusCode::UNAUTHORIZED),
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
