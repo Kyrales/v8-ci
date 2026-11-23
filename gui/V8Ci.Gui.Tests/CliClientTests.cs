@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO;
 using V8Ci.Gui.Configuration;
 using V8Ci.Gui.Execution;
@@ -296,6 +297,63 @@ public sealed class CliClientTests
             Assert.Contains(output, line => line.Text.Contains("cleanup complete", StringComparison.Ordinal));
             Assert.Contains(output, line => line.Text.Contains("invocation-finished", StringComparison.Ordinal));
         });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StopProbeWaitsForRunningOrAlreadyDisposedProcess(bool exitsNaturally)
+    {
+        await WithProject(async (project, _) =>
+        {
+            var start = new ProcessStartInfo(TestExecutable, "--version")
+            {
+                WorkingDirectory = project.RepositoryPath,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            start.Environment["V8CI_TEST_VERSION_WAIT_STDIN"] = "1";
+            using var allowCompletion = new ManualResetEventSlim();
+            var disposed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var process = new PausedDisposalProcess(disposed, allowCompletion) { StartInfo = start };
+            Assert.True(process.Start());
+            var snapshot = new OperationSnapshot(Guid.NewGuid(), project, OperationKind.Plan,
+                TestExecutable, ["--version"], project.RepositoryPath, new Dictionary<string, string>(), []);
+            var invocation = new CliInvocation(process, snapshot, new(process.Id, null, TestExecutable, ""));
+            try
+            {
+                if (exitsNaturally)
+                {
+                    process.StandardInput.Close();
+                    await disposed.Task.WaitAsync(TimeSpan.FromSeconds(15));
+                    Assert.False(invocation.Completion.IsCompleted);
+                }
+                var stop = invocation.StopProbeAsync();
+                allowCompletion.Set();
+                await stop;
+                Assert.True(invocation.Completion.IsCompletedSuccessfully);
+                Assert.Equal(exitsNaturally, await invocation.Completion == 0);
+            }
+            finally
+            {
+                allowCompletion.Set();
+                await invocation.Completion.WaitAsync(TimeSpan.FromSeconds(15));
+            }
+        });
+    }
+
+    private sealed class PausedDisposalProcess(TaskCompletionSource disposed, ManualResetEventSlim allowCompletion) : Process
+    {
+        protected override void Dispose(bool disposing)
+        {
+            base.Dispose(disposing);
+            if (!disposing) return;
+            disposed.TrySetResult();
+            if (!allowCompletion.Wait(TimeSpan.FromSeconds(15))) throw new TimeoutException("Test did not release process disposal.");
+        }
     }
 
     private static async Task<List<CliOutput>> CollectAsync(CliInvocation invocation)

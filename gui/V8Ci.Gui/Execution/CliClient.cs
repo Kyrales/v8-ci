@@ -56,6 +56,7 @@ public sealed class CliInvocation
     private long dropped;
     private long stdoutLines, stderrLines;
     private bool cancelSent;
+    private bool processDisposed;
     private readonly bool readOnlyProbe;
     private readonly bool dockerOperation;
     private readonly bool seedOperation;
@@ -89,16 +90,25 @@ public sealed class CliInvocation
     internal async Task StopProbeAsync()
     {
         if (!readOnlyProbe) throw new InvalidOperationException("Операция не является просмотром или проверкой CLI.");
+        Exception? stopFailure = null;
         await controlGate.WaitAsync().ConfigureAwait(false);
         try
         {
             if (Completion.IsCompleted) return;
-            try { process.Kill(entireProcessTree: true); }
-            catch (Exception error) when (error is Win32Exception or InvalidOperationException or ObjectDisposedException)
-            { if (!Completion.IsCompleted) throw new IOException("Не удалось завершить проверку CLI."); }
+            if (!processDisposed)
+            {
+                // Descendants can still hold redirected streams after the root exits.
+                try { process.Kill(entireProcessTree: true); }
+                catch (Exception error) when (error is Win32Exception or InvalidOperationException or AggregateException)
+                { stopFailure = error; }
+            }
         }
         finally { controlGate.Release(); }
-        await Completion.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+        try { await Completion.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false); }
+        catch (TimeoutException) when (stopFailure is not null)
+        { throw new IOException("Не удалось завершить проверку CLI.", stopFailure); }
+        if (stopFailure is AggregateException)
+            throw new IOException("Не удалось полностью завершить дерево процессов проверки CLI.", stopFailure);
     }
 
     public async Task SendCancelAsync()
@@ -107,7 +117,7 @@ public sealed class CliInvocation
         await controlGate.WaitAsync().ConfigureAwait(false);
         try
         {
-            if (cancelSent || Completion.IsCompleted) return;
+            if (cancelSent || processDisposed || Completion.IsCompleted) return;
             if (dockerOperation || seedOperation)
             {
                 try { process.Kill(entireProcessTree: cancelProcessTree); cancelSent = true; }
@@ -145,7 +155,16 @@ public sealed class CliInvocation
             output.Writer.TryComplete(new IOException("Не удалось дочитать вывод CLI."));
             throw;
         }
-        finally { process.Dispose(); }
+        finally
+        {
+            await controlGate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                processDisposed = true;
+                process.Dispose();
+            }
+            finally { controlGate.Release(); }
+        }
     }
 
     private async Task ReadAsync(StreamReader reader, CliOutputStream stream)
