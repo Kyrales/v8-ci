@@ -256,9 +256,9 @@ public sealed class DockerRecipeTests
             settings.Set("mode", build ? "dockerfile" : "ready"); settings.Set("dockerContext", "desktop-linux"); settings.Set("repository", "project-ci"); settings.Set("tag", "next");
             settings.Set("imageReference", reference); settings.Set("applyAfterBuild", true); settings.Set("applyAfterPull", true);
             var dockerfile = Path.Combine(root, "Dockerfile"); await File.WriteAllTextAsync(dockerfile, "FROM fixture\n"); settings.Set("dockerfilePath", dockerfile);
-            var state = Path.Combine(root, "state.json"); var marker = Path.Combine(root, "started"); var resume = Path.Combine(root, "resume");
+            var state = Path.Combine(root, "state.json");
             await File.WriteAllTextAsync(state, JsonSerializer.Serialize(new { context = "desktop-linux", endpoint = "npipe:////./pipe/dockerDesktopLinuxEngine", imageId = id,
-                buildWait = marker, buildContinue = resume, pullWait = marker, pullContinue = resume, images = new[] { new { reference, id, size = 123L } } }));
+                images = new[] { new { reference, id, size = 123L } } }));
             var executable = Path.Combine(AppContext.BaseDirectory, "TestProcess", "V8Ci.Gui.TestProcess.exe");
             using var registry = new OperationRegistry(Path.Combine(root, "operations"));
             using var model = new DockerViewModel(documents, environment, settings, registry, executable, inheritedEnvironment: () => new Dictionary<string, string>(),
@@ -269,18 +269,13 @@ public sealed class DockerRecipeTests
             Assert.True((await new SaveCoordinator(Path.Combine(root, "backups")).SaveAsync(documents, registry.GetLockedPaths(), CancellationToken.None)).Success);
             var originalEnv = await File.ReadAllBytesAsync(environment.ProtectedPath);
             var saves = 0; model.SaveAfterSuccess = _ => { saves++; return Task.FromResult(false); };
-            var externalChanged = false;
-            registry.Changed += () =>
+            var currentEnvironment = environment;
+            var confirmationCount = 0;
+            // Use the confirmation boundary after Docker succeeds and before the workspace guards run.
+            model.RunTargetProfile = () => "another-profile";
+            model.ConfirmImageApplication = async _ =>
             {
-                if (change == "disk" && !externalChanged && registry.Records.Any(record => record.State == OperationState.Succeeded))
-                { externalChanged = true; File.AppendAllText(config, "# changed outside GUI\n"); }
-            };
-            var task = build ? model.BuildAsync(CancellationToken.None) : model.PullAsync(CancellationToken.None);
-            try
-            {
-                using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-                while (!File.Exists(marker)) { if (task.IsCompleted) Assert.True(await task, model.Error); await Task.Delay(10, deadline.Token); }
-                var currentEnvironment = environment;
+                confirmationCount++;
                 if (change == "draft") environment.Set("CI_IMAGE", EnvValueKind.Value, "current:edit");
                 if (change == "workspace")
                 {
@@ -289,14 +284,21 @@ public sealed class DockerRecipeTests
                     currentEnvironment.Set("CI_IMAGE", EnvValueKind.Value, "current:edit");
                     model.SetWorkspace(next, currentEnvironment, await ImageSettings.LoadAsync(next, CancellationToken.None));
                 }
-                await File.WriteAllTextAsync(resume, "resume");
-                Assert.True(await task.WaitAsync(TimeSpan.FromSeconds(15)), model.Error);
+                if (change == "disk") await File.AppendAllTextAsync(config, "# changed outside GUI\n");
+                return true;
+            };
+            using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+            try
+            {
+                var succeeded = await (build ? model.BuildAsync(deadline.Token) : model.PullAsync(deadline.Token));
+                Assert.True(succeeded, string.Join(Environment.NewLine,
+                    new[] { model.Status, model.Error }.Concat(model.Log.Select(line => line.Text))));
+                Assert.Equal(1, confirmationCount);
                 Assert.True(model.ImageReady); Assert.False(model.EnvironmentApplied); Assert.Equal(0, saves);
                 Assert.Equal(change == "disk" ? "previous:tag" : "current:edit", currentEnvironment.ReadValue("CI_IMAGE"));
                 Assert.Equal(originalEnv, await File.ReadAllBytesAsync(environment.ProtectedPath));
-                Assert.Equal(change == "disk", externalChanged);
             }
-            finally { await model.CancelAsync(); await task.WaitAsync(TimeSpan.FromSeconds(10)); }
+            finally { await model.CancelAsync(); }
         }
         finally { Directory.Delete(root, true); }
     }
