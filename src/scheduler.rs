@@ -18,6 +18,9 @@ use tokio_util::sync::CancellationToken;
 mod graph;
 pub use graph::{GraphStage, GraphStepExecutor, GraphWorkerResult};
 
+pub(crate) const PREPARE_RESERVATION_CODE: &str = "prepare.reservation";
+const PREPARE_RESERVATION_SKIP: &str = "v8.prepare failed [prepare.reservation]";
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum StepExecutionOutcome {
     Succeeded,
@@ -940,16 +943,12 @@ impl<'store> Scheduler<'store> {
                         changed = true;
                     }
                     DependencyStatus::Blocked(producer) => {
-                        let cause = StateReason::new(
-                            ReasonCode::Dependency,
-                            format!("required artifact from {producer} is unavailable"),
-                        );
-                        let outcome = StepExecutionOutcome::Skipped {
-                            cause: cause.clone(),
-                        };
+                        let cause = dependency_skip_reason(&producer, outcomes.get(&producer));
+                        let reservation_skip = cause.message == PREPARE_RESERVATION_SKIP;
+                        let outcome = StepExecutionOutcome::Skipped { cause };
                         self.terminalize_without_execution(node.id(), outcome, statuses, outcomes)
                             .await?;
-                        if let Some(progress) = &self.progress {
+                        if !reservation_skip && let Some(progress) = &self.progress {
                             progress.emit(
                                 ProgressLevel::Info,
                                 format!("Step skipped: {}; reason=dependency", node.id().as_str()),
@@ -1028,6 +1027,27 @@ enum DependencyStatus {
     Waiting,
     Ready,
     Blocked(StepId),
+}
+
+fn dependency_skip_reason(
+    producer: &StepId,
+    outcome: Option<&StepExecutionOutcome>,
+) -> StateReason {
+    let reservation_failure = match outcome {
+        Some(StepExecutionOutcome::InfraFailedWithReason { reason }) => {
+            producer.as_str() == "v8.prepare" && reason.code == PREPARE_RESERVATION_CODE
+        }
+        Some(StepExecutionOutcome::Skipped { cause }) => {
+            cause.code == ReasonCode::Dependency && cause.message == PREPARE_RESERVATION_SKIP
+        }
+        _ => false,
+    };
+    let message = if reservation_failure {
+        PREPARE_RESERVATION_SKIP.to_owned()
+    } else {
+        format!("required artifact from {producer} is unavailable")
+    };
+    StateReason::new(ReasonCode::Dependency, message)
 }
 
 fn dependency_status(
@@ -1518,7 +1538,22 @@ async fn finish_stage(
     store.with(|store| store.clear_stage_log_terminal(id))?;
     if let Some(progress) = progress {
         let mut completion = format!("Step completed: {}; outcome={name}", id.as_str());
-        if outcome.is_non_retryable()
+        if let StepExecutionOutcome::InfraFailedWithReason { reason } = outcome
+            && id.as_str() == "v8.prepare"
+            && reason.code == PREPARE_RESERVATION_CODE
+        {
+            let mut lines = reason.message.lines();
+            if let Some(message) = lines.next() {
+                progress.emit(
+                    ProgressLevel::Error,
+                    format!("{id}: [{}] {message}", reason.code),
+                );
+            }
+            for detail in lines {
+                progress.emit(ProgressLevel::Info, detail);
+            }
+            completion.push_str(&format!(" [{}]", reason.code));
+        } else if outcome.is_non_retryable()
             && let StepExecutionOutcome::InfraFailedWithReason { reason } = outcome
         {
             progress.emit(
@@ -1544,6 +1579,15 @@ async fn finish_stage(
             },
             completion,
         );
+        if let StepExecutionOutcome::Skipped { cause } = outcome
+            && cause.code == ReasonCode::Dependency
+            && cause.message == PREPARE_RESERVATION_SKIP
+        {
+            progress.emit(
+                ProgressLevel::Info,
+                format!("Step skipped: {id}; reason={}", cause.message),
+            );
+        }
     }
     Ok(())
 }

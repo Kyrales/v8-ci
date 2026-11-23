@@ -2,8 +2,8 @@ use semver::Version;
 use std::fs;
 use v8_ci::ci_context::ProjectIdentity;
 use v8_ci::continuation::{
-    ReservationIdentity, ReservationLifecycle, ReservationResource, ReservationStore, RunIdentity,
-    TrustedBinaryIdentity,
+    ReservationError, ReservationIdentity, ReservationLifecycle, ReservationResource,
+    ReservationStore, RunIdentity, TrustedBinaryIdentity,
 };
 
 fn identity(run_id: &str) -> ReservationIdentity {
@@ -128,12 +128,31 @@ fn legacy_uppercase_record_remains_addressable_after_partial_release() {
     )
     .unwrap();
     let store = ReservationStore::open(temp.path()).unwrap();
-    store.finish_release(&resource, &owner).unwrap();
-    store.finish_release(&resource, &owner).unwrap();
     let alias = ReservationResource::Server {
         cluster_id: "cluster".into(),
         reference: "ci_prepare".into(),
     };
+    let error = store
+        .claim(identity("next"), "server".into(), alias.clone())
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        ReservationError::ForeignOwner { path, owner: actual_owner }
+            if path == temp.path().canonicalize().unwrap().join(format!("{legacy_key}.json"))
+                && *actual_owner == owner
+    ));
+    fs::write(
+        temp.path().join(format!("{}.json", "a".repeat(64))),
+        serde_json::to_vec(&record).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        store.claim(identity("next"), "server".into(), alias.clone()),
+        Err(ReservationError::AmbiguousOwners)
+    ));
+    fs::remove_file(temp.path().join(format!("{}.json", "a".repeat(64)))).unwrap();
+    store.finish_release(&resource, &owner).unwrap();
+    store.finish_release(&resource, &owner).unwrap();
     let next = identity("next");
     store
         .claim(next.clone(), "Сервер local".into(), alias.clone())
@@ -247,15 +266,26 @@ fn reservation_binds_full_identity_profile_and_fails_closed_during_mutation() {
         reference: "prepared_example-project".to_owned(),
     };
     let owner = identity("run-1");
+    assert!(matches!(
+        store.begin_mutation(&resource, &owner, "server-restore"),
+        Err(ReservationError::Missing)
+    ));
     store
         .claim(owner.clone(), "server".to_owned(), resource.clone())
         .unwrap();
+    let reacquired = store
+        .claim(owner.clone(), "server".to_owned(), resource.clone())
+        .unwrap();
+    assert_eq!(reacquired.generation, 1);
 
     let mut foreign = owner.clone();
     if let ReservationIdentity::Managed { run } = &mut foreign {
         run.commit_sha = "f".repeat(40);
     }
-    assert!(store.continue_owner(&resource, &foreign, "server").is_err());
+    assert!(matches!(
+        store.continue_owner(&resource, &foreign, "server"),
+        Err(ReservationError::IdentityMismatch)
+    ));
     assert!(store.continue_owner(&resource, &owner, "file").is_err());
 
     let pending = store

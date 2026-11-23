@@ -7,8 +7,8 @@ use crate::config::RedactionSet;
 use crate::config::{CanonicalConfigSnapshot, ContinuationPolicy};
 use crate::continuation::{
     GenerationRecord, GenerationStore, ManagedRunLocator, ProvisionalInvocationIdentity,
-    RecoveryAction, ReservationIdentity, ReservationResource, ReservationStore, RunIdentity,
-    TrustedBinaryIdentity, context_sha256, verify_trusted_binary,
+    RecoveryAction, ReservationError, ReservationIdentity, ReservationResource, ReservationStore,
+    RunIdentity, TrustedBinaryIdentity, context_sha256, verify_trusted_binary,
 };
 use crate::domain::{AppExitCode, ExecutablePlanSnapshot, Plan, StepId, StepState};
 use crate::executor::RunnerIdentity;
@@ -380,14 +380,14 @@ impl RunStore {
             .clone()
             .ok_or(RunStoreError::InvalidManagedIdentity)?;
         let reservations = ReservationStore::open(&managed.durable_lock_root)
-            .map_err(|_| RunStoreError::InvalidReservation)?;
+            .map_err(|error| RunStoreError::reservation(&resource, error))?;
         reservations
             .claim(
                 ReservationIdentity::Managed { run: identity },
                 profile.to_owned(),
                 resource.clone(),
             )
-            .map_err(|_| RunStoreError::InvalidReservation)?;
+            .map_err(|error| RunStoreError::reservation(&resource, error))?;
         self.record.reservation = Some(PersistedReservation {
             profile: profile.to_owned(),
             resource,
@@ -449,7 +449,7 @@ impl RunStore {
                     operation,
                 )
             })
-            .map_err(|_| RunStoreError::InvalidReservation)?;
+            .map_err(|error| RunStoreError::reservation(&reservation.resource, error))?;
         Ok(())
     }
 
@@ -4482,6 +4482,12 @@ pub enum RunStoreError {
     InvalidManagedIdentity,
     #[error("durable prepared-resource reservation is missing, foreign or ambiguous")]
     InvalidReservation,
+    #[error("{source}")]
+    Reservation {
+        reference: String,
+        #[source]
+        source: ReservationError,
+    },
     #[error("durable continuation generation is stale, active or ambiguous")]
     InvalidGeneration,
     #[error("durable server session barrier is missing, stale or ambiguous")]
@@ -4490,6 +4496,18 @@ pub enum RunStoreError {
     InvalidTestStatistics,
     #[error("durable external publication intent is missing, stale or ambiguous")]
     InvalidExternalPublication,
+}
+
+impl RunStoreError {
+    fn reservation(resource: &ReservationResource, source: ReservationError) -> Self {
+        match resource {
+            ReservationResource::Server { reference, .. } => Self::Reservation {
+                reference: reference.clone(),
+                source,
+            },
+            ReservationResource::File { .. } => Self::InvalidReservation,
+        }
+    }
 }
 
 fn io_error(operation: &'static str, path: impl AsRef<Path>, source: io::Error) -> RunStoreError {
