@@ -1434,7 +1434,8 @@ public sealed class RunViewModelTests
                 shell.DockerSettings.SelectedProfile = shell.DockerSettings.Profiles.Single(profile => profile.Name == "server");
                 Sta.Run(() =>
                 {
-                    var window = new MainWindow(shell, new ProjectCatalog(Path.Combine(root, "projects.json")));
+                    // Activation starts a Git subprocess in the temporary project.
+                    var window = new MainWindow(shell, new ProjectCatalog(Path.Combine(root, "projects.json"))) { ShowActivated = false };
                     try
                     {
                         window.Show(); window.Dispatcher.Invoke(() => { }, DispatcherPriority.ContextIdle); window.UpdateLayout();
