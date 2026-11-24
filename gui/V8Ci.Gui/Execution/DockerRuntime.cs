@@ -10,6 +10,8 @@ public sealed record DockerExecutionIdentity(string Context, string Endpoint, st
 
 public sealed class DockerRuntime(string executable, IReadOnlyDictionary<string, string>? probeEnvironment = null)
 {
+    internal TimeSpan ProbeTimeout { get; init; } = TimeSpan.FromSeconds(10);
+
     private static readonly HashSet<string> hostEnvironment = new(StringComparer.OrdinalIgnoreCase)
     { "PATH", "PATHEXT", "SystemRoot", "WINDIR", "SystemDrive", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "ProgramFiles", "ProgramFiles(x86)", "ProgramData", "DOTNET_ROOT", "DOCKER_CONFIG", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH", "DOCKER_API_VERSION", "DOCKER_CUSTOM_HEADERS" };
 
@@ -86,7 +88,7 @@ public sealed class DockerRuntime(string executable, IReadOnlyDictionary<string,
         if (probeEnvironment is not null) foreach (var entry in probeEnvironment) environment[entry.Key] = entry.Value;
         var snapshot = new OperationSnapshot(Guid.NewGuid(), owner.Project, OperationKind.Plan, executable, args, owner.WorkingDirectory, environment, [], sensitiveValues: []);
         var invocation = await new CliClient().StartAsync(snapshot, ct).ConfigureAwait(false);
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct); deadline.CancelAfter(TimeSpan.FromSeconds(10));
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct); deadline.CancelAfter(ProbeTimeout);
         var text = new StringBuilder(); var oversized = false;
         try
         {
