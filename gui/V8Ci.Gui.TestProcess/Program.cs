@@ -179,6 +179,8 @@ if (Environment.GetEnvironmentVariable("V8CI_TEST_DOCKER_STATE") is { } dockerSt
 if (Environment.GetEnvironmentVariable("V8CI_TEST_CALLS") is { } calls) await File.AppendAllTextAsync(calls, JsonSerializer.Serialize(args) + "\n");
 if (args.Contains("--version"))
 {
+    if (Environment.GetEnvironmentVariable("V8CI_TEST_VERSION_WAIT_STDIN") == "1")
+        await Console.In.ReadLineAsync();
     if (Environment.GetEnvironmentVariable("V8CI_TEST_VERSION_DELAY_MS") is { } delay)
         await Task.Delay(int.Parse(delay));
     Console.WriteLine("v8-ci " + (Environment.GetEnvironmentVariable("V8CI_TEST_VERSION") ?? "0.1.14")); return 0;
