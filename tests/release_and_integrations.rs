@@ -214,6 +214,147 @@ fn cfe_only_release_request() -> ReleaseRequest {
 }
 
 #[tokio::test]
+async fn gitflic_cfe_dry_run_includes_the_extension_and_checksum() {
+    let publisher = GitFlicPublisher::for_local_test(
+        "http://127.0.0.1:9/".parse().unwrap(),
+        "group/project".into(),
+        "api-token".into(),
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    let outcome = publisher
+        .publish(
+            cfe_only_release_request(),
+            PublishMode::DryRun,
+            CancellationToken::new(),
+            Instant::now() + Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+    let ReleasePublication::DryRun { evidence } = outcome else {
+        panic!("expected dry-run evidence");
+    };
+    let json: serde_json::Value = serde_json::from_slice(&evidence.bytes).unwrap();
+    assert_eq!(json["files"][0]["display_name"], "Колонтитулы.cfe");
+    assert_eq!(json["files"][1]["display_name"], "Колонтитулы.cfe.sha256");
+}
+
+#[tokio::test]
+async fn gitflic_cfe_release_reconciles_partial_upload_and_rejects_changed_bytes() {
+    use serde_json::json;
+    for conflict in [false, true] {
+        let request = cfe_only_release_request();
+        let basename = request.files[0]
+            .metadata
+            .relative_path
+            .rsplit('/')
+            .next()
+            .unwrap();
+        let list = json!({
+            "_embedded":{"simplePackageInfoModelList":[{"id":"package","name":"project","type":"generic"}]},
+            "page":{"totalPages":1,"number":0,"totalElements":1},
+        });
+        let file_list = |names: &[&str]| {
+            json!({
+                "version":"1.2.3.4",
+                "packageFiles": names.iter().map(|name| json!({"name":name})).collect::<Vec<_>>(),
+            })
+        };
+        let mut replies = vec![
+            (
+                "200 OK",
+                json!({"name":"v1.2.3.4","commitId":request.context.commit_sha})
+                    .to_string()
+                    .into_bytes(),
+            ),
+            ("200 OK", b"[]".to_vec()),
+            ("200 OK", list.to_string().into_bytes()),
+            ("200 OK", file_list(&[basename]).to_string().into_bytes()),
+            (
+                "200 OK",
+                if conflict {
+                    b"corrupted".to_vec()
+                } else {
+                    request.files[0].bytes.clone()
+                },
+            ),
+        ];
+        if !conflict {
+            replies.extend([
+                ("200 OK", list.to_string().into_bytes()),
+                (
+                    "200 OK",
+                    file_list(&[basename, &format!("{basename}.sha256")])
+                        .to_string()
+                        .into_bytes(),
+                ),
+                ("200 OK", request.files[0].bytes.clone()),
+                ("200 OK", request.files[1].bytes.clone()),
+                (
+                    "200 OK",
+                    json!({
+                        "id":"release","tagName":"v1.2.3.4","commitId":request.context.commit_sha,
+                        "preRelease":false,"attachmentFiles":null,
+                    })
+                    .to_string()
+                    .into_bytes(),
+                ),
+            ]);
+        }
+        let (endpoint, trace, server) = scripted_status_server(replies);
+        let publisher = GitFlicPublisher::for_local_test(
+            endpoint,
+            "group/project".into(),
+            "api-token".into(),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let result = publisher
+            .publish(
+                request,
+                PublishMode::Live,
+                CancellationToken::new(),
+                Instant::now() + Duration::from_secs(3),
+            )
+            .await;
+        if conflict {
+            assert!(matches!(
+                result,
+                Err(IntegrationError::InvalidResponse(
+                    "GitFlic package file SHA-256 conflict"
+                ))
+            ));
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    Ok(ReleasePublication::Published { uploaded: true, .. })
+                ),
+                "{result:?}"
+            );
+        }
+        server.join().unwrap();
+        let trace = trace.lock().unwrap();
+        let uploads: Vec<_> = trace
+            .iter()
+            .filter(|item| item.starts_with("PUT "))
+            .collect();
+        if conflict {
+            assert!(uploads.is_empty());
+            assert!(!trace.iter().any(|item| item.starts_with("POST ")));
+        } else {
+            assert_eq!(uploads.len(), 1);
+            assert!(uploads[0].contains(".cfe.sha256 "));
+            assert!(
+                trace
+                    .iter()
+                    .any(|item| item.starts_with("POST ") && item.contains("[Колонтитулы.cfe]"))
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn gitlab_cfe_dry_run_shows_display_name_and_validates_checksum() {
     let mut request = cfe_only_release_request();
     request.context.provider = CiProvider::Gitlab;
@@ -2595,7 +2736,7 @@ fn scripted_status_server(
                     && request
                         .lines()
                         .next()
-                        .is_some_and(|line| line.contains(".sha256 "))
+                        .is_some_and(|line| line.contains(".cf.sha256 "))
                 {
                     "409 Conflict"
                 } else {
@@ -3341,6 +3482,57 @@ fn retention_end() -> Vec<(&'static str, Vec<u8>)> {
             br#"{"_embedded":{"tagList":[]},"page":{"totalPages":1}}"#.to_vec(),
         ),
     ]
+}
+
+#[tokio::test]
+async fn gitflic_cfe_retention_validates_exact_package_version() {
+    use serde_json::json;
+    for unexpected_file in [false, true] {
+        let (_, mut old, _) = snapshot_retention_fixture();
+        let version = "0.1118481.1118481";
+        let basename = "cfe-extension-917f70ab6fa62cd3.cfe";
+        let base = format!(
+            "https://registry.gitflic.test/project/group/project/package/-/generic/project/{version}"
+        );
+        old["description"] = json!(format!(
+            "snapshot\n\n<!-- v8-ci release artifacts v1: {} -->\n- [Колонтитулы.cfe]({base}/{basename})\n- [Колонтитулы.cfe.sha256]({base}/{basename}.sha256)\n<!-- end v8-ci release artifacts -->",
+            "a".repeat(64)
+        ));
+        let mut package_files = vec![
+            json!({"name":basename}),
+            json!({"name":format!("{basename}.sha256")}),
+        ];
+        if unexpected_file {
+            package_files.push(json!({"name":"unrelated.txt"}));
+        }
+        let mut registry = vec![
+            ("200 OK", snapshot_package_list()),
+            (
+                "200 OK",
+                json!({"version":version,"packageFiles":package_files})
+                    .to_string()
+                    .into_bytes(),
+            ),
+        ];
+        if !unexpected_file {
+            registry.extend([
+                ("200 OK", b"{}".to_vec()),
+                ("404 Not Found", b"{}".to_vec()),
+            ]);
+            registry.extend(retention_end());
+        }
+        let (result, requests) = run_snapshot_retention_case(old, vec![], registry).await;
+        if unexpected_file {
+            assert!(result.is_err());
+            assert!(requests.iter().all(|request| request.starts_with("GET ")));
+        } else {
+            let ReleasePublication::Published { retention, .. } = result.unwrap() else {
+                panic!("expected publication");
+            };
+            assert_eq!(retention.deleted_package_versions, 1);
+            assert_eq!(retention.deleted_release_objects, 1);
+        }
+    }
 }
 
 #[tokio::test]
