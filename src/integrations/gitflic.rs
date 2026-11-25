@@ -148,16 +148,24 @@ impl GitFlicPublisher {
         &self,
         request: &ReleaseRequest,
         identity: &ReleaseIdentity,
+        manifest: &super::ReleasePackageManifest,
     ) -> Result<String, IntegrationError> {
         let version = identity.package_version()?;
         let mut links = Vec::with_capacity(request.files.len());
-        for file in &request.files {
-            let name = file_name(file)?;
+        for (name, file) in &manifest.files {
             let url = self
                 .registry_public_origin
                 .join(&self.package_path(&version, name))
                 .map_err(|_| IntegrationError::OriginDrift)?;
-            links.push(format!("- [{name}]({url})"));
+            links.push(format!("- [{}]({url})", file.display_name));
+        }
+        if manifest.files.keys().any(|name| name.ends_with(".cfe")) {
+            return Ok(format!(
+                "{}\n\n{MANAGED_ARTIFACTS_START} {} -->\n{}\n{MANAGED_ARTIFACTS_END}",
+                request.title,
+                manifest.fingerprint()?,
+                links.join("\n"),
+            ));
         }
         Ok(format!(
             "{}\n\nCF artifacts:\n{}",
@@ -193,6 +201,112 @@ impl GitFlicPublisher {
                 StatusCode::CONFLICT => {}
                 status => return Err(IntegrationError::Remote(status)),
             }
+        }
+        Ok(uploaded)
+    }
+
+    async fn verify_package_files(
+        &self,
+        version: &str,
+        manifest: &super::ReleasePackageManifest,
+        cancellation: CancellationToken,
+        deadline: Instant,
+    ) -> Result<BTreeSet<String>, IntegrationError> {
+        let Some((_, files)) = self
+            .read_package_version(version, cancellation.clone(), deadline)
+            .await?
+        else {
+            return Ok(BTreeSet::new());
+        };
+        let mut present = BTreeSet::new();
+        for file in files {
+            let name = file["name"]
+                .as_str()
+                .ok_or(IntegrationError::InvalidResponse(
+                    "invalid GitFlic package file name",
+                ))?;
+            let expected = manifest
+                .files
+                .get(name)
+                .ok_or(IntegrationError::InvalidResponse(
+                    "GitFlic package contains unexpected files",
+                ))?;
+            if !present.insert(name.to_owned()) {
+                return Err(IntegrationError::InvalidResponse(
+                    "duplicate GitFlic package file",
+                ));
+            }
+            let auth = format!("token {}", self.registry_token);
+            if !self
+                .registry_client
+                .matches_package_file(
+                    &self.package_path(version, name),
+                    (reqwest::header::AUTHORIZATION, &auth),
+                    expected,
+                    &cancellation,
+                    deadline,
+                )
+                .await?
+            {
+                return Err(IntegrationError::InvalidResponse(
+                    "GitFlic package file SHA-256 conflict",
+                ));
+            }
+        }
+        Ok(present)
+    }
+
+    async fn reconcile_package_files(
+        &self,
+        request: &ReleaseRequest,
+        version: &str,
+        manifest: &super::ReleasePackageManifest,
+        mut present: BTreeSet<String>,
+        cancellation: CancellationToken,
+        deadline: Instant,
+    ) -> Result<bool, IntegrationError> {
+        let mut uploaded = false;
+        for file in &request.files {
+            let name = file.basename()?;
+            if present.contains(name) {
+                continue;
+            }
+            let upload = self
+                .registry_client
+                .request_raw_authenticated(
+                    Method::PUT,
+                    &self.package_path(version, name),
+                    file.bytes.clone(),
+                    &self.registry_token,
+                    cancellation.clone(),
+                    deadline,
+                )
+                .await;
+            match upload {
+                Ok((status, _)) if status.is_success() => uploaded = true,
+                Ok((StatusCode::CONFLICT, _)) | Err(IntegrationError::Http) => {
+                    present = self
+                        .verify_package_files(version, manifest, cancellation.clone(), deadline)
+                        .await?;
+                    if !present.contains(name) {
+                        return Err(IntegrationError::InvalidResponse(
+                            "GitFlic package upload could not be reconciled",
+                        ));
+                    }
+                }
+                Ok((status, _)) => return Err(IntegrationError::Remote(status)),
+                Err(error) => return Err(error),
+            }
+        }
+        if uploaded {
+            present = self
+                .verify_package_files(version, manifest, cancellation, deadline)
+                .await?;
+        }
+        if present.len() != manifest.files.len() {
+            return Err(IntegrationError::InvalidResponse(
+                "GitFlic release package is incomplete",
+            ));
         }
         Ok(uploaded)
     }
@@ -420,12 +534,17 @@ impl GitFlicPublisher {
         let invalid =
             || IntegrationError::InvalidResponse("invalid GitFlic snapshot package contract");
         let description = release.description.as_deref().unwrap_or_default();
-        let Some((_, links)) = description.split_once("\n\nCF artifacts:\n") else {
-            if !description.contains("CF artifacts:") {
-                return Ok(None);
-            }
-            return Err(invalid());
-        };
+        let managed = managed_artifact_section(description)?;
+        let legacy = description
+            .split_once("\n\nCF artifacts:\n")
+            .map(|(_, links)| links);
+        if managed.is_none() && legacy.is_none() {
+            return if description.contains("CF artifacts:") {
+                Err(invalid())
+            } else {
+                Ok(None)
+            };
+        }
         if !automatic_snapshot_tag(&release.tag_name)
             || release.commit_id.len() < 12
             || !release.commit_id.bytes().all(|b| b.is_ascii_hexdigit())
@@ -440,6 +559,49 @@ impl GitFlicPublisher {
             pre_release: true,
         };
         let version = identity.package_version()?;
+        if let Some((_, links)) = managed {
+            let prefix = self
+                .registry_public_origin
+                .join(&self.package_path(&version, ""))
+                .map_err(|_| IntegrationError::OriginDrift)?;
+            let mut files = BTreeSet::new();
+            let mut last = "";
+            for line in links.lines() {
+                let (label, url) = line
+                    .strip_prefix("- [")
+                    .and_then(|line| line.split_once("]("))
+                    .and_then(|(label, url)| url.strip_suffix(')').map(|url| (label, url)))
+                    .ok_or_else(invalid)?;
+                let name = url.strip_prefix(prefix.as_str()).ok_or_else(invalid)?;
+                if label.is_empty()
+                    || !safe_segment(name)
+                    || name <= last
+                    || !(name.ends_with(".cfe")
+                        || name.ends_with(".cfe.sha256")
+                        || name.ends_with("_snap.cf")
+                        || name.ends_with("_snap.cf.sha256"))
+                {
+                    return Err(invalid());
+                }
+                last = name;
+                files.insert(name.to_owned());
+            }
+            if !files.iter().any(|name| name.ends_with(".cfe"))
+                || files
+                    .iter()
+                    .filter(|name| name.ends_with("_snap.cf"))
+                    .count()
+                    > 1
+                || files.iter().any(|name| match name.strip_suffix(".sha256") {
+                    Some(binary) => !files.contains(binary),
+                    None => !files.contains(&format!("{name}.sha256")),
+                })
+            {
+                return Err(invalid());
+            }
+            return Ok(Some(SnapshotPackageCandidate { version, files }));
+        }
+        let links = legacy.ok_or_else(invalid)?;
         let cf_name = links
             .strip_prefix("- [")
             .and_then(|line| line.split_once("]("))
@@ -464,7 +626,7 @@ impl GitFlicPublisher {
         }
         Ok(Some(SnapshotPackageCandidate {
             version,
-            cf_name: cf_name.to_owned(),
+            files: BTreeSet::from([cf_name.to_owned(), format!("{cf_name}.sha256")]),
         }))
     }
 
@@ -497,14 +659,13 @@ impl GitFlicPublisher {
         Ok(false)
     }
 
-    async fn delete_snapshot_package_version(
+    async fn read_package_version(
         &self,
-        candidate: &SnapshotPackageCandidate,
+        version: &str,
         cancellation: CancellationToken,
         deadline: Instant,
-    ) -> Result<bool, IntegrationError> {
-        let invalid =
-            || IntegrationError::InvalidResponse("invalid GitFlic snapshot package metadata");
+    ) -> Result<Option<(String, Vec<serde_json::Value>)>, IntegrationError> {
+        let invalid = || IntegrationError::InvalidResponse("invalid GitFlic package metadata");
         let base = format!("registry/project/{}/{}/package", self.owner, self.project);
         let mut selected = None;
         let mut page = 0;
@@ -568,9 +729,9 @@ impl GitFlicPublisher {
             }
         }
         let Some(id) = selected else {
-            return Ok(false);
+            return Ok(None);
         };
-        let path = format!("{base}/{}/{}", encode(&id), encode(&candidate.version));
+        let path = format!("{base}/{}/{}", encode(&id), encode(version));
         let (status, body) = self
             .client
             .request(
@@ -583,22 +744,41 @@ impl GitFlicPublisher {
             )
             .await?;
         if status == StatusCode::NOT_FOUND {
-            return Ok(false);
+            return Ok(None);
         }
         if !status.is_success() {
             return Err(IntegrationError::Remote(status));
         }
         let value: serde_json::Value = serde_json::from_slice(&body)?;
-        let files = value["packageFiles"].as_array().ok_or_else(invalid)?;
+        if value["version"].as_str() != Some(version) {
+            return Err(invalid());
+        }
+        let files = value["packageFiles"]
+            .as_array()
+            .ok_or_else(invalid)?
+            .clone();
+        Ok(Some((path, files)))
+    }
+
+    async fn delete_snapshot_package_version(
+        &self,
+        candidate: &SnapshotPackageCandidate,
+        cancellation: CancellationToken,
+        deadline: Instant,
+    ) -> Result<bool, IntegrationError> {
+        let Some((path, files)) = self
+            .read_package_version(&candidate.version, cancellation.clone(), deadline)
+            .await?
+        else {
+            return Ok(false);
+        };
+        let invalid =
+            || IntegrationError::InvalidResponse("invalid GitFlic snapshot package metadata");
         let names = files
             .iter()
-            .map(|file| file["name"].as_str().ok_or_else(invalid))
+            .map(|file| file["name"].as_str().map(str::to_owned).ok_or_else(invalid))
             .collect::<Result<BTreeSet<_>, _>>()?;
-        let checksum = format!("{}.sha256", candidate.cf_name);
-        if value["version"].as_str() != Some(candidate.version.as_str())
-            || files.len() != 2
-            || names != BTreeSet::from([candidate.cf_name.as_str(), checksum.as_str()])
-        {
+        if files.len() != names.len() || names != candidate.files {
             return Err(invalid());
         }
         let (status, _) = self
@@ -777,7 +957,31 @@ impl ReleasePublisher for GitFlicPublisher {
         cancellation: CancellationToken,
         deadline: Instant,
     ) -> Result<ReleasePublication, IntegrationError> {
-        validate_release_bytes(&request)?;
+        let manifest = super::ReleasePackageManifest::from_request(&request)?;
+        let has_cfe = manifest.files.keys().any(|name| name.ends_with(".cfe"));
+        if !has_cfe {
+            validate_release_bytes(&request)?;
+        } else if let Some(name) = manifest.files.keys().find(|name| name.ends_with(".cf")) {
+            let expected =
+                crate::steps::make_cf::release_cf_name(&crate::steps::make_cf::CfNamingContext {
+                    project: request
+                        .context
+                        .project
+                        .as_str()
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    ref_kind: request.context.ref_kind,
+                    ref_name: request.context.ref_name.clone(),
+                })
+                .map_err(|_| IntegrationError::InvalidResponse("invalid release file name"))?;
+            if *name != expected {
+                return Err(IntegrationError::InvalidResponse(
+                    "invalid release file name",
+                ));
+            }
+        }
         let identity = ReleaseIdentity::from_request(&request)?;
         match mode {
             PublishMode::Disabled => return Ok(ReleasePublication::Disabled),
@@ -798,6 +1002,7 @@ impl ReleasePublisher for GitFlicPublisher {
                                 .unwrap_or_default(),
                             size: file.metadata.size,
                             sha256: &file.metadata.sha256,
+                            display_name: file.display_name.as_deref(),
                         })
                         .collect(),
                 })?;
@@ -811,10 +1016,30 @@ impl ReleasePublisher for GitFlicPublisher {
             PublishMode::Live => {}
         }
 
-        match self
+        let existing_tag = self
             .get_tag(&identity.tag, cancellation.clone(), deadline)
-            .await?
-        {
+            .await?;
+        let description = self.release_description(&request, &identity, &manifest)?;
+        let mut preflight = None;
+        if has_cfe {
+            if let Some(tag) = &existing_tag {
+                validate_tag_identity(tag, &identity)?;
+            }
+            let release = self
+                .reconcile_release(&identity, &description, cancellation.clone(), deadline)
+                .await?;
+            if existing_tag.is_none() && release.is_some() {
+                return Err(IntegrationError::InvalidResponse(
+                    "GitFlic release has no matching tag",
+                ));
+            }
+            let version = identity.package_version()?;
+            let present = self
+                .verify_package_files(&version, &manifest, cancellation.clone(), deadline)
+                .await?;
+            preflight = Some((release, version, present));
+        }
+        match existing_tag {
             Some(tag) => validate_tag_identity(&tag, &identity)?,
             None => {
                 let body = serde_json::to_vec(&CreateTag {
@@ -868,16 +1093,33 @@ impl ReleasePublisher for GitFlicPublisher {
             }
         }
 
-        let description = self.release_description(&request, &identity)?;
-        let (release, uploaded) = match self
-            .reconcile_release(&identity, &description, cancellation.clone(), deadline)
-            .await?
-        {
-            Some(release) => (release, false),
+        let (existing_release, uploaded) = if let Some((release, version, present)) = preflight {
+            let uploaded = self
+                .reconcile_package_files(
+                    &request,
+                    &version,
+                    &manifest,
+                    present,
+                    cancellation.clone(),
+                    deadline,
+                )
+                .await?;
+            (release, uploaded)
+        } else {
+            let release = self
+                .reconcile_release(&identity, &description, cancellation.clone(), deadline)
+                .await?;
+            let uploaded = if release.is_none() {
+                self.upload_packages(&request, &identity, cancellation.clone(), deadline)
+                    .await?
+            } else {
+                false
+            };
+            (release, uploaded)
+        };
+        let release = match existing_release {
+            Some(release) => release,
             None => {
-                let uploaded = self
-                    .upload_packages(&request, &identity, cancellation.clone(), deadline)
-                    .await?;
                 let body = serde_json::to_vec(&CreateRelease {
                     title: &request.title,
                     description: &description,
@@ -930,7 +1172,7 @@ impl ReleasePublisher for GitFlicPublisher {
                     Ok((status, _)) => return Err(IntegrationError::Remote(status)),
                     Err(error) => return Err(error),
                 };
-                (release, uploaded)
+                release
             }
         };
         let retention = self
@@ -946,7 +1188,7 @@ impl ReleasePublisher for GitFlicPublisher {
 
 struct SnapshotPackageCandidate {
     version: String,
-    cf_name: String,
+    files: BTreeSet<String>,
 }
 
 struct ReleaseIdentity {
@@ -1306,11 +1548,49 @@ fn validate_release_identity(
     }
 }
 
+const MANAGED_ARTIFACTS_PREFIX: &str = "<!-- v8-ci release artifacts";
+const MANAGED_ARTIFACTS_START: &str = "<!-- v8-ci release artifacts v1:";
+const MANAGED_ARTIFACTS_END: &str = "<!-- end v8-ci release artifacts -->";
+
+fn managed_artifact_section(description: &str) -> Result<Option<(&str, &str)>, IntegrationError> {
+    let invalid = || IntegrationError::InvalidResponse("invalid GitFlic release artifact manifest");
+    let Some((before, remainder)) = description.split_once(MANAGED_ARTIFACTS_PREFIX) else {
+        if description.contains(MANAGED_ARTIFACTS_END) {
+            return Err(invalid());
+        }
+        return Ok(None);
+    };
+    let (opening, body) = remainder.split_once('\n').ok_or_else(invalid)?;
+    let fingerprint = opening
+        .strip_prefix(" v1: ")
+        .and_then(|opening| opening.strip_suffix(" -->"))
+        .filter(|hash| hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .ok_or_else(invalid)?;
+    let (body, after) = body.split_once(MANAGED_ARTIFACTS_END).ok_or_else(invalid)?;
+    if before.contains(MANAGED_ARTIFACTS_END)
+        || body.contains(MANAGED_ARTIFACTS_PREFIX)
+        || after.contains(MANAGED_ARTIFACTS_PREFIX)
+        || after.contains(MANAGED_ARTIFACTS_END)
+    {
+        return Err(invalid());
+    }
+    let links = body
+        .strip_suffix('\n')
+        .filter(|links| !links.is_empty())
+        .ok_or_else(invalid)?;
+    Ok(Some((fingerprint, links)))
+}
+
 fn validate_release_manifest(
     release: &RemoteRelease,
     description: &str,
 ) -> Result<(), IntegrationError> {
-    if release.description.as_deref() == Some(description)
+    let actual = release.description.as_deref().unwrap_or_default();
+    let matches = match managed_artifact_section(description)? {
+        Some(expected) => managed_artifact_section(actual)? == Some(expected),
+        None => actual == description,
+    };
+    if matches
         && release
             .attachment_files
             .as_deref()
@@ -1536,4 +1816,6 @@ struct DryRunFile<'a> {
     name: &'a str,
     size: u64,
     sha256: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    display_name: Option<&'a str>,
 }
