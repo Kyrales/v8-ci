@@ -863,6 +863,16 @@ impl Plan {
                 StepPayload::VaBarrier => false,
                 StepPayload::BuiltIn { kind, .. } => {
                     matches!(kind, StepKind::Prepare | StepKind::Yaxunit | StepKind::Va)
+                        || (*kind == StepKind::MakeCfe
+                            && !node.dependencies.iter().any(|dependency| {
+                                matches!(
+                                    dependency,
+                                    Dependency::Artifact {
+                                        artifact: ArtifactKind::PreparedInfobase,
+                                        ..
+                                    }
+                                )
+                            }))
                 }
             };
             if project_bound {
