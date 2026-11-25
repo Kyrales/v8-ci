@@ -237,6 +237,25 @@ async fn gitflic_cfe_dry_run_includes_the_extension_and_checksum() {
     let json: serde_json::Value = serde_json::from_slice(&evidence.bytes).unwrap();
     assert_eq!(json["files"][0]["display_name"], "Колонтитулы.cfe");
     assert_eq!(json["files"][1]["display_name"], "Колонтитулы.cfe.sha256");
+
+    let mut mixed = direct_release_request(RefKind::Tag, "v1.2.3.4", "release");
+    mixed.files.extend(cfe_only_release_request().files);
+    let ReleasePublication::DryRun { evidence } = publisher
+        .publish(
+            mixed,
+            PublishMode::DryRun,
+            CancellationToken::new(),
+            Instant::now() + Duration::from_secs(1),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected dry-run evidence");
+    };
+    let json: serde_json::Value = serde_json::from_slice(&evidence.bytes).unwrap();
+    assert_eq!(json["files"].as_array().unwrap().len(), 4);
+    assert_eq!(json["files"][0]["name"], "1_2_3_4.cf");
+    assert_eq!(json["files"][2]["display_name"], "Колонтитулы.cfe");
 }
 
 #[tokio::test]
@@ -379,6 +398,17 @@ async fn gitlab_cfe_dry_run_shows_display_name_and_validates_checksum() {
     };
     let json: serde_json::Value = serde_json::from_slice(&evidence.bytes).unwrap();
     assert_eq!(json["files"][0]["display_name"], "Колонтитулы.cfe");
+    let mut mixed = request.clone();
+    mixed
+        .files
+        .extend(direct_release_request(RefKind::Tag, "v1.2.3.4", "release").files);
+    let ReleasePublication::DryRun { evidence } = publish(mixed).await.unwrap() else {
+        panic!("expected dry-run evidence");
+    };
+    let json: serde_json::Value = serde_json::from_slice(&evidence.bytes).unwrap();
+    assert_eq!(json["files"].as_array().unwrap().len(), 4);
+    assert_eq!(json["files"][0]["name"], "1_2_3_4.cf");
+    assert_eq!(json["files"][2]["display_name"], "Колонтитулы.cfe");
     request.files[1].bytes[0] ^= 1;
     request.files[1].metadata.sha256 = format!("{:x}", Sha256::digest(&request.files[1].bytes));
     assert!(publish(request).await.is_err());
