@@ -1048,6 +1048,23 @@ fn resumed_executor_config(
     configured
 }
 
+fn freeze_release_extensions(
+    store: &mut RunStore,
+    config: &config::ResolvedConfig,
+    plan: &domain::Plan,
+    executor: &ExecutorContext<'_>,
+) -> Result<(), AppError> {
+    if let Some(node) = plan.node(&domain::StepId::new("v8.make.cfe")) {
+        let extensions = runner::ProjectSourceLayout::for_executor(&config.project, executor)
+            .and_then(|layout| layout.select_extensions(node.extensions()))
+            .map_err(|error| AppError::Config(error.to_string()))?;
+        store
+            .freeze_release_extensions(extensions)
+            .map_err(|error| AppError::Unavailable(error.to_string()))?;
+    }
+    Ok(())
+}
+
 // Runner and scanner identities are deliberately independent at this boundary.
 #[allow(clippy::too_many_arguments)]
 async fn execute_managed_prefix(
@@ -1120,6 +1137,7 @@ async fn execute_managed_prefix(
             .map_err(|error| AppError::Unavailable(error.to_string()))?;
     }
     if !continuation {
+        freeze_release_extensions(store, config, plan, &executor_context)?;
         composition::validate_runtime(config, &executor_context, cancellation.clone())
             .await
             .map_err(config_error)?;
@@ -2343,6 +2361,7 @@ async fn run_pipeline(
                 .write_docker_identity(identity)
                 .map_err(|error| AppError::Unavailable(error.to_string()))?;
         }
+        freeze_release_extensions(&mut store, config, &plan, &context)?;
         if let Err(error) =
             composition::validate_runtime(config, &context, cancellation.clone()).await
         {

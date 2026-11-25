@@ -256,6 +256,17 @@ pub trait InfobaseProvider: Send + Sync {
     async fn reconcile_external_state(&self, _store: &mut RunStore) -> Result<(), InfobaseError> {
         Ok(())
     }
+
+    async fn export_prepared_cfe(
+        &self,
+        _store: &mut RunStore,
+        _prepared: &PreparedInfobase,
+        _destination: &Path,
+        _extension: &str,
+        _cancellation: CancellationToken,
+    ) -> Result<(), InfobaseError> {
+        Err(InfobaseError::WrongProvider)
+    }
 }
 
 #[derive(Debug, Error)]

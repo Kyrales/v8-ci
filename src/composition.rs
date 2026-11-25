@@ -120,7 +120,9 @@ pub(crate) fn server_resources(
     let mut resources = Vec::new();
     for node in plan.nodes() {
         let reference = match node.payload().built_in_kind() {
-            Some(StepKind::Prepare | StepKind::MakeCf) => Some(server.databases.prepare.as_str()),
+            Some(StepKind::Prepare | StepKind::MakeCf | StepKind::MakeCfe) => {
+                Some(server.databases.prepare.as_str())
+            }
             Some(StepKind::Syntax) => server.databases.syntax.as_deref(),
             Some(StepKind::Yaxunit) => Some(server.databases.yaxunit.as_str()),
             Some(StepKind::Va) => node
@@ -1065,6 +1067,129 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         StepExecutionOutcome::Succeeded
     }
 
+    async fn make_cfe(
+        &self,
+        store: &mut RunStore,
+        timeout: Duration,
+        log: ProcessLogContext,
+        cancellation: CancellationToken,
+    ) -> StepExecutionOutcome {
+        let result = self
+            .export_extensions(store, timeout, log, cancellation.clone())
+            .await;
+        match result {
+            Ok(()) => StepExecutionOutcome::Succeeded,
+            Err(_) if cancellation.is_cancelled() => StepExecutionOutcome::Cancelled,
+            Err(error) => infra(&self.config.redactions, "make-cfe.failed", error),
+        }
+    }
+
+    async fn export_extensions(
+        &self,
+        store: &mut RunStore,
+        timeout: Duration,
+        log: ProcessLogContext,
+        cancellation: CancellationToken,
+    ) -> Result<(), String> {
+        use crate::steps::make_cfe::{commit_cfe_manifest, release_cfe_name};
+        let extensions = store
+            .release_extensions()
+            .ok_or("missing extension selection for this run")?
+            .to_vec();
+        let names: std::collections::BTreeSet<_> = extensions
+            .iter()
+            .map(|name| release_cfe_name(name))
+            .collect();
+        if names.len() != extensions.len() {
+            return Err("extension output names collide".into());
+        }
+        store.verify_reservation().map_err(|err| err.to_string())?;
+        let attempt = uuid::Uuid::new_v4().to_string();
+        let staging = store.root().join("staging/cfe").join(&attempt);
+        std::fs::create_dir_all(&staging).map_err(|err| err.to_string())?;
+        if let Some(prepared @ PreparedInfobase::Server(_)) = self.prepared.as_ref() {
+            self.provider
+                .reconcile_external_state(store)
+                .await
+                .map_err(|err| err.to_string())?;
+            for name in &extensions {
+                self.provider
+                    .export_prepared_cfe(
+                        store,
+                        prepared,
+                        &staging.join(release_cfe_name(name)),
+                        name,
+                        cancellation.clone(),
+                    )
+                    .await
+                    .map_err(|err| format!("extension '{name}': {err}"))?;
+            }
+        } else {
+            let ibcmd = executor_executable(self.config, "V8_CI_IBCMD", "ibcmd")
+                .map_err(|err| err.to_string())?;
+            let mut exporter =
+                MakeCfStep::new(self.executor, ibcmd, self.config.redactions.clone())
+                    .with_timeout(timeout)
+                    .with_log(log.clone());
+            let database = if let Some(PreparedInfobase::File(file)) = self.prepared.as_ref() {
+                exporter = exporter.with_credentials(credentials(self.config));
+                file.database().to_owned()
+            } else {
+                let step_root = store.root().join("steps/v8-make-cfe");
+                let database = step_root.join("infobase/1Cv8.1CD");
+                store
+                    .allocate_file_infobase(DatabasePayloadKind::StepInfobase, &database)
+                    .map_err(|err| err.to_string())?;
+                self.seed_operations
+                    .initialize_empty(&database, cancellation.clone())
+                    .await
+                    .map_err(|err| err.to_string())?;
+                store
+                    .verify_file_infobase(&database)
+                    .map_err(|err| err.to_string())?;
+                let generated = EffectiveConfigBuilder::for_step(
+                    self.config.project.clone(),
+                    step_root,
+                    AssignedInfobase::File {
+                        database: database.clone(),
+                    },
+                )
+                .without_credentials()
+                .build_for_loading(self.executor, cancellation.clone())
+                .await
+                .map_err(|err| err.to_string())?;
+                let outcome =
+                    RunnerClient::new(self.executor, store, self.config.redactions.clone())
+                        .with_optional_log(Some(log))
+                        .with_timeout(timeout)
+                        .push("make-cfe-push", generated, cancellation.clone())
+                        .await
+                        .map_err(|err| err.to_string())?;
+                if outcome != CommandOutcome::Succeeded {
+                    return Err(format!("CFE source load failed: {outcome:?}"));
+                }
+                database
+            };
+            for name in &extensions {
+                exporter
+                    .export_file(
+                        store,
+                        &database,
+                        &staging.join(release_cfe_name(name)),
+                        Some(name),
+                        cancellation.clone(),
+                    )
+                    .await
+                    .map_err(|err| format!("extension '{name}': {err}"))?;
+            }
+        }
+        if cancellation.is_cancelled() {
+            return Err("extension export cancelled".into());
+        }
+        commit_cfe_manifest(store, &staging, &extensions).map_err(|err| err.to_string())?;
+        Ok(())
+    }
+
     async fn report(
         &mut self,
         store: &mut RunStore,
@@ -1876,10 +2001,15 @@ impl StoreStepExecutor for PipelineStepExecutor<'_, '_, '_> {
                     )
                     .await
                 }
-                StepKind::MakeCfe => StepExecutionOutcome::infra(
-                    "make-cfe.unavailable",
-                    "configuration extension builder is unavailable",
-                ),
+                StepKind::MakeCfe => {
+                    self.make_cfe(
+                        store,
+                        timeout.unwrap_or(Duration::from_secs(300)),
+                        process_log.clone(),
+                        cancellation,
+                    )
+                    .await
+                }
                 StepKind::ReleasePublish => self.release(store, cancellation).await,
                 StepKind::NotifySend => self.notify(store, cancellation).await,
                 StepKind::Cleanup => self.cleanup(store).await,
@@ -3407,6 +3537,30 @@ impl ServerOperations for RuntimeServerOperations<'_, '_> {
         destination: &Path,
         cancellation: CancellationToken,
     ) -> Result<(), ServerOperationError> {
+        self.export_configuration(reference, destination, None, cancellation)
+            .await
+    }
+
+    async fn export_cfe(
+        &self,
+        reference: &str,
+        destination: &Path,
+        extension: &str,
+        cancellation: CancellationToken,
+    ) -> Result<(), ServerOperationError> {
+        self.export_configuration(reference, destination, Some(extension), cancellation)
+            .await
+    }
+}
+
+impl RuntimeServerOperations<'_, '_> {
+    async fn export_configuration(
+        &self,
+        reference: &str,
+        destination: &Path,
+        extension: Option<&str>,
+        cancellation: CancellationToken,
+    ) -> Result<(), ServerOperationError> {
         let destination =
             self.executor
                 .map_path(destination)
@@ -3420,15 +3574,21 @@ impl ServerOperations for RuntimeServerOperations<'_, '_> {
         ];
         self.append_infobase_credentials(&mut args);
         self.append_permission_code(&mut args);
+        args.extend(["/DumpCfg".into(), destination.as_str().into()]);
+        if let Some(extension) = extension {
+            args.extend(["-Extension".into(), extension.into()]);
+        }
         args.extend([
-            "/DumpCfg".into(),
-            destination.as_str().into(),
             "/DisableStartupMessages".into(),
             "/DisableStartupDialogs".into(),
         ]);
         self.append_designer_output(&mut args);
         self.command(
-            "server-export-cf",
+            if extension.is_some() {
+                "server-export-cfe"
+            } else {
+                "server-export-cf"
+            },
             self.designer.clone(),
             args,
             cancellation,

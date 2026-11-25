@@ -299,10 +299,21 @@ impl<'executor, 'context> MakeCfStep<'executor, 'context> {
         database: &Path,
         credentials: Option<&AssignedCredentials>,
     ) -> Result<Vec<OsString>, MakeCfError> {
+        Self::ibcmd_export_argv(artifact, data, database, credentials, None)
+    }
+
+    pub(crate) fn ibcmd_export_argv(
+        artifact: &Path,
+        data: &Path,
+        database: &Path,
+        credentials: Option<&AssignedCredentials>,
+        extension: Option<&str>,
+    ) -> Result<Vec<OsString>, MakeCfError> {
         if !executor_absolute(artifact)
             || !executor_absolute(data)
             || !executor_absolute(database)
-            || artifact.extension().and_then(|value| value.to_str()) != Some("cf")
+            || artifact.extension().and_then(|value| value.to_str())
+                != Some(if extension.is_some() { "cfe" } else { "cf" })
         {
             return Err(MakeCfError::InvalidArtifact(artifact.to_path_buf()));
         }
@@ -326,6 +337,9 @@ impl<'executor, 'context> MakeCfStep<'executor, 'context> {
                 args.push(OsString::from("--password"));
                 args.push(OsString::from(password));
             }
+        }
+        if let Some(extension) = extension {
+            args.extend([OsString::from("--extension"), OsString::from(extension)]);
         }
         args.push(artifact.as_os_str().to_owned());
         Ok(args)
@@ -393,6 +407,7 @@ impl<'executor, 'context> MakeCfStep<'executor, 'context> {
                         mapped_data.as_std_path(),
                         mapped_database.as_std_path(),
                         &staged_dir,
+                        None,
                         cancellation,
                     )
                     .await?
@@ -423,17 +438,27 @@ impl<'executor, 'context> MakeCfStep<'executor, 'context> {
             .join(Uuid::new_v4().to_string());
         fs::create_dir_all(&staged_dir).map_err(MakeCfError::Io)?;
         let artifact = staged_dir.join("release.cf");
+        self.export_file(store, database, &artifact, None, cancellation)
+            .await?;
+        publish_cf_artifacts(store, &artifact, cf_name)
+    }
+
+    pub(crate) async fn export_file(
+        &self,
+        store: &mut RunStore,
+        database: &Path,
+        artifact: &Path,
+        extension: Option<&str>,
+        cancellation: CancellationToken,
+    ) -> Result<(), MakeCfError> {
+        store.verify_file_infobase(database)?;
         let data = store.root().join("ibcmd-data");
         fs::create_dir_all(&data).map_err(MakeCfError::Io)?;
         store.register_infobase(DatabasePayloadKind::IbcmdData, &data)?;
-        let mapped_dir = self.executor.map_path(&staged_dir)?;
-        let mapped_artifact = match self.executor {
-            ExecutorContext::Local(_) => PathBuf::from(mapped_dir.as_str()).join("release.cf"),
-            ExecutorContext::Docker(_) => PathBuf::from(format!(
-                "{}/release.cf",
-                mapped_dir.as_str().trim_end_matches('/')
-            )),
-        };
+        let staged_dir = artifact
+            .parent()
+            .ok_or_else(|| MakeCfError::InvalidArtifact(artifact.to_path_buf()))?;
+        let mapped_artifact = self.executor.map_path(artifact)?;
         let mapped_data = self.executor.map_path(&data)?;
         let database_dir = database
             .parent()
@@ -441,21 +466,22 @@ impl<'executor, 'context> MakeCfStep<'executor, 'context> {
         let mapped_database = self.executor.map_path(database_dir)?;
         let outcome = self
             .save_with_ibcmd(
-                &mapped_artifact,
+                mapped_artifact.as_std_path(),
                 mapped_data.as_std_path(),
                 mapped_database.as_std_path(),
-                &staged_dir,
+                staged_dir,
+                extension,
                 cancellation,
             )
             .await?;
         if outcome != CommandOutcome::Succeeded {
             return Err(MakeCfError::Command(outcome));
         }
-        let metadata = fs::symlink_metadata(&artifact).map_err(MakeCfError::Io)?;
+        let metadata = fs::symlink_metadata(artifact).map_err(MakeCfError::Io)?;
         if !metadata.is_file() || metadata.file_type().is_symlink() {
-            return Err(MakeCfError::InvalidArtifact(artifact));
+            return Err(MakeCfError::InvalidArtifact(artifact.to_path_buf()));
         }
-        publish_cf_artifacts(store, &artifact, cf_name)
+        Ok(())
     }
 
     async fn save_with_ibcmd(
@@ -464,6 +490,7 @@ impl<'executor, 'context> MakeCfStep<'executor, 'context> {
         data: &Path,
         database: &Path,
         cwd: &Path,
+        extension: Option<&str>,
         cancellation: CancellationToken,
     ) -> Result<CommandOutcome, MakeCfError> {
         let output = self
@@ -471,11 +498,12 @@ impl<'executor, 'context> MakeCfStep<'executor, 'context> {
             .run(
                 ExecutorCommand {
                     executable: self.ibcmd.clone(),
-                    args: Self::ibcmd_save_argv(
+                    args: Self::ibcmd_export_argv(
                         artifact,
                         data,
                         database,
                         self.credentials.as_ref(),
+                        extension,
                     )?,
                     cwd: cwd.to_path_buf(),
                     env: BTreeMap::new(),

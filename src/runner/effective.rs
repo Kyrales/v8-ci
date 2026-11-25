@@ -170,6 +170,7 @@ pub struct FrozenProjectLayers {
 pub struct ProjectSourceLayout {
     pub format: crate::infobase::bsp::SourceFormat,
     pub configuration_path: PathBuf,
+    extensions: Vec<Option<String>>,
 }
 
 impl ProjectSourceLayout {
@@ -236,7 +237,72 @@ impl ProjectSourceLayout {
         Ok(Self {
             format,
             configuration_path,
+            extensions: sources
+                .iter()
+                .filter(|source| source.get("type").and_then(Value::as_str) == Some("EXTENSION"))
+                .map(|source| {
+                    source
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .collect(),
         })
+    }
+
+    pub fn select_extensions(
+        &self,
+        names: Option<&[String]>,
+    ) -> Result<Vec<String>, EffectiveConfigError> {
+        let mut available = std::collections::BTreeSet::new();
+        let mut platform_names = std::collections::BTreeSet::new();
+        for name in &self.extensions {
+            let name = name
+                .as_deref()
+                .filter(|name| {
+                    let mut chars = name.chars();
+                    chars
+                        .next()
+                        .is_some_and(|ch| ch == '_' || ch.is_alphabetic())
+                        && chars.all(|ch| ch == '_' || ch.is_alphanumeric())
+                })
+                .ok_or_else(|| {
+                    EffectiveConfigError::ExtensionSelection(
+                        "expected an extension name in source-set".into(),
+                    )
+                })?;
+            if !platform_names.insert(name.to_lowercase()) {
+                return Err(EffectiveConfigError::ExtensionSelection(format!(
+                    "ambiguous extension name '{name}' in source-set"
+                )));
+            }
+            available.insert(name);
+        }
+        let filtered = match names {
+            Some(names) => {
+                let mut selected = std::collections::BTreeSet::new();
+                for name in names {
+                    if !available.contains(name.as_str()) {
+                        return Err(EffectiveConfigError::ExtensionSelection(format!(
+                            "unknown extension '{name}'"
+                        )));
+                    }
+                    if !selected.insert(name.as_str()) {
+                        return Err(EffectiveConfigError::ExtensionSelection(format!(
+                            "duplicate extension '{name}'"
+                        )));
+                    }
+                }
+                selected
+            }
+            None => available,
+        };
+        if filtered.is_empty() {
+            return Err(EffectiveConfigError::ExtensionSelection(
+                "no extensions selected from source-set".into(),
+            ));
+        }
+        Ok(filtered.into_iter().map(str::to_owned).collect())
     }
 
     pub fn read(primary: &Path) -> Result<Self, EffectiveConfigError> {
@@ -268,6 +334,38 @@ impl ProjectSourceLayout {
         }
         Self::read(primary)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn selects_effective_cfe_extension_names() {
+    let primary = b"format: EDT\nsource-set: [{name: Main, type: CONFIGURATION, path: main}, {name: Old, type: EXTENSION, path: old}]\n";
+    let local = "source-set: [{name: Main, type: CONFIGURATION, path: main}, {name: Колонтитулы, type: EXTENSION, path: headers}, {name: YAXUNIT, type: EXTENSION, path: yaxunit}]\n";
+    let layout = ProjectSourceLayout::from_layers(
+        Path::new("project/v8project.yaml"),
+        primary,
+        Some(local.as_bytes()),
+    )
+    .unwrap();
+    assert_eq!(
+        layout.select_extensions(None).unwrap(),
+        ["YAXUNIT", "Колонтитулы"]
+    );
+    assert_eq!(
+        layout
+            .select_extensions(Some(&["Колонтитулы".to_owned()]))
+            .unwrap(),
+        ["Колонтитулы"]
+    );
+    assert!(layout.select_extensions(Some(&["Old".to_owned()])).is_err());
+    let duplicate = local.replace("YAXUNIT", "Колонтитулы");
+    let layout = ProjectSourceLayout::from_layers(
+        Path::new("project/v8project.yaml"),
+        primary,
+        Some(duplicate.as_bytes()),
+    )
+    .unwrap();
+    assert!(layout.select_extensions(None).is_err());
 }
 
 /// Only platform discovery is needed to check an already prepared database.
@@ -981,6 +1079,8 @@ impl Drop for EffectiveConfigGuard {
 
 #[derive(Debug, Error)]
 pub enum EffectiveConfigError {
+    #[error("v8.make.cfe: {0}")]
+    ExtensionSelection(String),
     #[error("source staging was cancelled")]
     Cancelled,
     #[error("primary config has no parent directory")]

@@ -262,6 +262,17 @@ pub trait ServerOperations: Send + Sync {
         destination: &Path,
         cancellation: CancellationToken,
     ) -> Result<(), ServerOperationError>;
+    async fn export_cfe(
+        &self,
+        _reference: &str,
+        _destination: &Path,
+        _extension: &str,
+        _cancellation: CancellationToken,
+    ) -> Result<(), ServerOperationError> {
+        Err(ServerOperationError::Failed {
+            message: "server CFE export is unavailable".to_owned(),
+        })
+    }
 }
 
 pub struct ServerProvider<'operations> {
@@ -514,6 +525,18 @@ impl<'operations> ServerProvider<'operations> {
         destination: &Path,
         cancellation: CancellationToken,
     ) -> Result<(), ServerProviderError> {
+        self.export_prepared_configuration(store, prepared, destination, None, cancellation)
+            .await
+    }
+
+    async fn export_prepared_configuration(
+        &self,
+        store: &mut RunStore,
+        prepared: &PreparedInfobase,
+        destination: &Path,
+        extension: Option<&str>,
+        cancellation: CancellationToken,
+    ) -> Result<(), ServerProviderError> {
         let PreparedInfobase::Server(server) = prepared else {
             return Err(ServerProviderError::WrongProvider);
         };
@@ -564,9 +587,20 @@ impl<'operations> ServerProvider<'operations> {
             store.advance_server_barrier(ServerBarrierPhase::Quiesced)?;
             acceptance_pause_after_barrier(store, ServerBarrierPhase::Quiesced, &cancellation)
                 .await?;
-            self.operations
-                .export_cf(server.reference(), destination, cancellation.clone())
-                .await?;
+            if let Some(extension) = extension {
+                self.operations
+                    .export_cfe(
+                        server.reference(),
+                        destination,
+                        extension,
+                        cancellation.clone(),
+                    )
+                    .await?;
+            } else {
+                self.operations
+                    .export_cf(server.reference(), destination, cancellation.clone())
+                    .await?;
+            }
             ensure_active(&cancellation)?;
             let metadata = fs::symlink_metadata(destination)?;
             if !metadata.is_file() || metadata.file_type().is_symlink() {
@@ -827,8 +861,10 @@ fn validated_barrier_destination(
         || relative
             .components()
             .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir))
-        || !relative.starts_with("staging/cf")
-        || relative.extension().and_then(|value| value.to_str()) != Some("cf")
+        || !(relative.starts_with("staging/cf")
+            && relative.extension().is_some_and(|ext| ext == "cf")
+            || relative.starts_with("staging/cfe")
+                && relative.extension().is_some_and(|ext| ext == "cfe"))
     {
         return Err(ServerProviderError::AmbiguousBarrier);
     }
@@ -986,6 +1022,25 @@ impl InfobaseProvider for ServerProvider<'_> {
         ServerProvider::export_prepared_cf(self, store, prepared, destination, cancellation)
             .await
             .map_err(infobase_error)
+    }
+
+    async fn export_prepared_cfe(
+        &self,
+        store: &mut RunStore,
+        prepared: &PreparedInfobase,
+        destination: &Path,
+        extension: &str,
+        cancellation: CancellationToken,
+    ) -> Result<(), InfobaseError> {
+        self.export_prepared_configuration(
+            store,
+            prepared,
+            destination,
+            Some(extension),
+            cancellation,
+        )
+        .await
+        .map_err(infobase_error)
     }
 
     async fn reconcile_external_state(&self, store: &mut RunStore) -> Result<(), InfobaseError> {
