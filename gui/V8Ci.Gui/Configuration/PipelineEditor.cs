@@ -4,7 +4,7 @@ namespace V8Ci.Gui.Configuration;
 
 public static class PipelineEditor
 {
-    public static IReadOnlyList<string> BuiltInSteps { get; } = Array.AsReadOnly(new[] { "v8.prepare", "v8.syntax", "v8.test.yaxunit", "v8.test.va", "sonar.scan", "report.publish", "v8.make.cf", "release.publish", "notify.send", "v8.cleanup" });
+    public static IReadOnlyList<string> BuiltInSteps { get; } = Array.AsReadOnly(new[] { "v8.prepare", "v8.syntax", "v8.test.yaxunit", "v8.test.va", "sonar.scan", "report.publish", "v8.make.cf", "v8.make.cfe", "release.publish", "notify.send", "v8.cleanup" });
     public static IReadOnlyList<string> Kinds { get; } = Array.AsReadOnly(BuiltInSteps.Append("exec").ToArray());
     public static bool CanEnableParallel => true;
     public static bool CanRetry(string kind) => kind is "v8.syntax" or "v8.test.yaxunit" or "v8.test.va";
@@ -28,6 +28,7 @@ public static class PipelineEditor
         { form.SetValue(keys, kind == "exec" ? new JsonObject { ["step"] = kind } : JsonValue.Create(kind)); return; }
         mapping["step"] = kind;
         if (kind != "v8.test.va") { mapping.Remove("tag"); mapping.Remove("untag"); }
+        if (kind != "v8.make.cfe") mapping.Remove("extensions");
         if (kind == "exec") { mapping.Remove("retry"); mapping.Remove("needs"); }
         else
         {

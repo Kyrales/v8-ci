@@ -228,7 +228,13 @@ public sealed partial class ConfigurationFormView : UserControl
                     var actions = new StackPanel { Orientation = Orientation.Horizontal };
                     actions.Children.Add(Button("↑", () => form.Move(keys, captured, captured - 1), captured > 0));
                     actions.Children.Add(Button("↓", () => form.Move(keys, captured, captured + 1), captured + 1 < array.Count));
-                    actions.Children.Add(Button("Удалить", () => form.Remove([.. keys, captured.ToString(CultureInfo.InvariantCulture)])));
+                    actions.Children.Add(Button("Удалить", () =>
+                    {
+                        if (keys is ["pipelines", _, _, "extensions"] && array.Count == 1)
+                            form.Remove(keys);
+                        else
+                            form.Remove([.. keys, captured.ToString(CultureInfo.InvariantCulture)]);
+                    }));
                     entry.Children.Add(actions); entry.Children.Add(Row(form, [.. keys, index.ToString(CultureInfo.InvariantCulture)], depth + 1)); children.Children.Add(entry);
                 }
                 children.Children.Add(Button("Добавить элемент", () => form.Append(keys, Default(form.Descriptor([.. keys, "0"])))));
@@ -433,6 +439,7 @@ public sealed partial class ConfigurationFormView : UserControl
         {
             var names = mapping.Select(p => p.Key).Concat(new[] { "timeout" }).Concat(kind != "exec" ? ["needs"] : Array.Empty<string>()).Concat(PipelineEditor.CanRetry(kind) ? ["retry"] : Array.Empty<string>())
                  .Concat(kind == "v8.test.va" ? ["tag", "untag"] : Array.Empty<string>())
+                 .Concat(kind == "v8.make.cfe" ? ["extensions"] : Array.Empty<string>())
                 .Concat(kind == "exec" ? ["command", "args", "cwd", "env"] : Array.Empty<string>()).Where(p => p != "step").Distinct(StringComparer.Ordinal);
             foreach (var key in names)
             {

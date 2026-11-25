@@ -79,6 +79,9 @@ internal static class OrchestratorFields
         Add("pipelines.*.*.step", "Choice", "Конвейер", "step-name", PipelineEditor.Kinds.ToArray()); Add("pipelines.*.*.retry", "Number", "Конвейер", "test-retry");
         Add("pipelines.*.*.needs", "Collection", "Конвейер", "strings");
         Add("pipelines.*.*.needs.*", "Text", "Конвейер", "string");
+        Add("pipelines.*.*.extensions", "Collection", "Конвейер", "strings");
+        Add("pipelines.*.*.extensions.*", "Text", "Конвейер", "string");
+        fields["pipelines.*.*.extensions"] = fields["pipelines.*.*.extensions"] with { Tooltip = "Точные имена из source-set. Без списка собираются все расширения проекта." };
         foreach (var prefix in new[] { "report", "report.publish", "release", "release.publish", "notify", "notify.send" }) Add(prefix, "Object", "Интеграции", "object");
         foreach (var prefix in new[] { "report.publish.allure", "release.publish.gitflic", "release.publish.gitlab", "notify.send.telegram" })
         {
