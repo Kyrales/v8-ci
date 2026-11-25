@@ -113,6 +113,7 @@ pub async fn validate_staged(
     }
     let plan =
         Planner::build(&config, &pipeline).map_err(|error| AppError::Config(error.to_string()))?;
+    crate::resolve_release_extensions(&config, &plan, None)?;
     request
         .boundary
         .prefix(&plan)
@@ -526,7 +527,9 @@ async fn validate_continuation(
         }
         return Ok(());
     } else {
-        validate_new_output(request, policy.continuation())?;
+        if request.handoff_out.is_some() || prefix.nodes.len() != inspected.plan.nodes().len() {
+            validate_new_output(request, policy.continuation())?;
+        }
         inspected
             .plan
             .validate_continuation_delta(

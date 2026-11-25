@@ -136,6 +136,29 @@ fn resolve_config_with_scope(
         .pipeline
         .as_deref()
         .or(raw.default_pipeline.as_deref());
+    let standalone_release = raw.version == 2
+        && selected_pipeline
+            .and_then(|pipeline| raw.pipelines.get(pipeline))
+            .or_else(|| {
+                (raw.pipelines.len() == 1)
+                    .then(|| raw.pipelines.values().next())
+                    .flatten()
+            })
+            .is_some_and(|steps| {
+                let mut has_builder = false;
+                for step in steps {
+                    let name = match step {
+                        RawStepSpec::Short(name) => name.as_str(),
+                        RawStepSpec::Extended(step) => step.step.as_str(),
+                    };
+                    match StepKind::from_identity(name) {
+                        Some(kind) if kind.is_release_builder() => has_builder = true,
+                        Some(StepKind::ReleasePublish | StepKind::Cleanup) => {}
+                        _ => return false,
+                    }
+                }
+                has_builder
+            });
     let selected_kinds = if let Some(kinds) = segment_steps {
         kinds.to_vec()
     } else {
@@ -195,7 +218,7 @@ fn resolve_config_with_scope(
         policy,
         &mut redactions,
     )?;
-    let infobase = if uses_infobase {
+    let infobase = if uses_infobase && !standalone_release {
         resolve_infobase(
             raw_infobase.ok_or(ConfigError::MissingInfobase)?,
             &executor,
@@ -214,7 +237,7 @@ fn resolve_config_with_scope(
     };
     let prepare = resolve_prepare(
         &raw.prepare,
-        prepare_in_scope,
+        prepare_in_scope && !standalone_release,
         &raw.source_dir,
         raw.env.as_ref(),
         policy,

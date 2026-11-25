@@ -31,6 +31,27 @@ fn minimal_config() -> (tempfile::TempDir, std::path::PathBuf) {
 }
 
 #[test]
+fn validate_rejects_unknown_cfe_before_runner_preflight() {
+    let (temp, config) = minimal_config();
+    fs::write(temp.path().join("v8project.yaml"),
+        "source-set: [{name: Main, type: CONFIGURATION, path: .}, {name: Available, type: EXTENSION, path: .}]\n")
+        .unwrap();
+    fs::write(&config,
+        "version: 2\ndefault_pipeline: ci\npipelines:\n  ci: [{step: v8.make.cfe, extensions: [Absent]}]\n")
+        .unwrap();
+    let output = Command::cargo_bin("v8-ci")
+        .unwrap()
+        .env("V8_CI_RUNNER", temp.path().join("missing-runner"))
+        .arg("--config")
+        .arg(&config)
+        .arg("validate")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("unknown extension 'Absent'"));
+}
+
+#[test]
 fn cli_structural_catalog_and_exact_plan_work_without_unselected_inputs() {
     let (temp, config) = minimal_config();
     fs::write(&config, "version: 2\ndefault_pipeline: ci\ninfobase: {type: file}\npipelines:\n  ci:\n    - v8.prepare\n    - {step: v8.syntax, needs: []}\n    - {step: exec, command: '${MISSING_COMMAND}', env: [MISSING_SECRET]}\n    - report.publish\n    - v8.cleanup\n").unwrap();
