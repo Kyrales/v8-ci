@@ -35,7 +35,7 @@
 - Ответ реестра о дубликате может относиться к другим байтам, а отсутствующая ссылка может быть результатом прерванной записи. Проверки в задачах 4 и 5.
 - Ссылка на удаляемую версию может находиться в обычном релизе или на следующей странице списка. Проверка в задаче 5.
 
-## 1. Добавить шаг и зависимости в схему и граф
+### Task 1: Добавить шаг и зависимости в схему и граф
 
 **Файлы.** `src/config/{model,validate,snapshot}.rs`, `src/domain/{step,plan,selection}.rs`, `src/planner.rs`, `src/planner/selection.rs`, `tests/{config,planner}.rs`.
 
@@ -47,7 +47,7 @@
 - [ ] Выполнить `cargo test --test config --test planner`. Все проверки конфигурации и плана проходят.
 - [ ] Сделать коммит `feat: plan configuration extension builds`.
 
-## 2. Выбрать расширения и собрать проверяемый комплект
+### Task 2: Выбрать расширения и собрать проверяемый комплект
 
 **Файлы.** `src/runner/effective.rs`, `src/steps/{mod,make_cf,make_cfe}.rs`, `src/infobase/{mod,server}.rs`, `src/composition.rs`, `src/composition/graph.rs`, `tests/runner_contract.rs`.
 
@@ -62,7 +62,7 @@
 - [ ] Выполнить `cargo test --lib cfe` и `cargo test --test runner_contract`. Сборка и старые команды runner проходят.
 - [ ] Сделать коммит `feat: build configuration extension artifacts`.
 
-## 3. Восстановить артефакты и передать комплект публикации
+### Task 3: Восстановить артефакты и передать комплект публикации
 
 **Файлы.** `src/composition.rs`, `src/lib.rs`, `src/run_store.rs`, `src/continuation/handoff.rs`, `src/integrations/mod.rs`, `tests/{handoff,release_and_integrations}.rs`.
 
@@ -74,7 +74,7 @@
 - [ ] Выполнить `cargo test --test handoff --test release_and_integrations`. Сохранённые CF-планы и новый сценарий продолжения проходят.
 - [ ] Сделать коммит `feat: restore CFE release inputs across CI jobs`.
 
-## 4. Публиковать комплект через GitLab
+### Task 4: Публиковать комплект через GitLab
 
 **Файлы.** `src/integrations/{mod,gitlab}.rs`, `tests/release_and_integrations.rs`.
 
@@ -87,7 +87,7 @@
 - [ ] Выполнить `cargo test --test release_and_integrations gitlab`. Сетевой dry-run сохраняет evidence и обходится без запросов записи. Сценарии snapshot и TLS проходят.
 - [ ] Сделать коммит `feat: publish CFE artifacts in GitLab releases`.
 
-## 5. Публиковать комплект через GitFlic и расширить очистку snapshots
+### Task 5: Публиковать комплект через GitFlic и расширить очистку snapshots
 
 **Файлы.** `src/integrations/gitflic.rs`, `tests/release_and_integrations.rs`.
 
@@ -100,7 +100,7 @@
 - [ ] Выполнить `cargo test --test release_and_integrations gitflic`. Все тесты публикации и очистки GitFlic проходят.
 - [ ] Сделать коммит `feat: publish and retain CFE packages in GitFlic`.
 
-## 6. Подключить GUI и проверить рабочие сценарии
+### Task 6: Подключить GUI и проверить рабочие сценарии
 
 **Файлы.** `gui/V8Ci.Gui/Configuration/{PipelineEditor,FieldValidation}.cs`, `gui/V8Ci.Gui/Execution/{CliPlan,CommandBuilder}.cs`, существующие редактор шага и тесты `gui/V8Ci.Gui.Tests`, `src/integrations/telegram.rs`, `docs/{configuration,architecture}.md`.
 

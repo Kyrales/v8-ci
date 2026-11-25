@@ -26,6 +26,7 @@ fn built_in_with_retry(step: StepKind, retry: u8) -> StepSpec {
     StepSpec::BuiltIn {
         needs: None,
         va_selection: None,
+        extensions: None,
         step,
         timeout: None,
         retry,

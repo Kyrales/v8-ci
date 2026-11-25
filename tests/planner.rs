@@ -15,6 +15,7 @@ fn built_in(step: StepKind) -> StepSpec {
     StepSpec::BuiltIn {
         needs: None,
         va_selection: None,
+        extensions: None,
         step,
         timeout: None,
         retry: 0,
@@ -119,6 +120,57 @@ fn selection_structure(
 ) -> Result<v8_ci::config::PipelineStructure, v8_ci::config::ConfigError> {
     let raw = serde_yaml::from_str(yaml).unwrap();
     v8_ci::config::validate_structure(&raw, &Selection::default())
+}
+
+#[test]
+fn release_requires_all_declared_builders() {
+    let structure = selection_structure(
+        "version: 2\ndefault_pipeline: ci\npipelines:\n  ci: [v8.make.cf, v8.make.cfe, release.publish]\n",
+    )
+    .unwrap();
+    let catalog = Planner::catalog(&structure).unwrap();
+    assert!(
+        catalog
+            .validate(&only(&["v8.make.cf", "v8.make.cfe", "release.publish"]))
+            .is_ok()
+    );
+    assert!(
+        catalog
+            .validate(&only(&["v8.make.cf", "release.publish"]))
+            .is_err()
+    );
+    assert!(
+        catalog
+            .validate(&only(&["v8.make.cfe", "release.publish"]))
+            .is_err()
+    );
+}
+
+#[test]
+fn executable_plan_round_trips_cfe_options() {
+    let raw = serde_yaml::from_str(
+        "version: 2\ninfobase: {type: file}\npipelines:\n  ci: [{step: v8.make.cfe, extensions: [Колонтитулы], timeout: 6m}, release.publish]\n",
+    )
+    .unwrap();
+    let config = resolve_config(raw, Selection::default(), &HostPolicy::deny_all()).unwrap();
+    let plan = Planner::build(&config, "ci").unwrap();
+    let bytes =
+        serde_json::to_vec(&v8_ci::domain::ExecutablePlanSnapshot::from_plan(&plan)).unwrap();
+    let restored = v8_ci::domain::ExecutablePlanSnapshot::decode_strict(&bytes)
+        .unwrap()
+        .into_plan()
+        .unwrap();
+    assert_eq!(
+        restored.node(&id("v8.make.cfe")).unwrap().extensions(),
+        Some(&["Колонтитулы".to_owned()][..])
+    );
+    assert_eq!(
+        restored.dependencies(&id("release.publish")).unwrap(),
+        [Dependency::artifact(
+            id("v8.make.cfe"),
+            ArtifactKind::CfeArtifacts
+        )]
+    );
 }
 
 #[test]
@@ -1210,6 +1262,7 @@ fn built_in_with_retry(step: StepKind, retry: u8) -> StepSpec {
     StepSpec::BuiltIn {
         needs: None,
         va_selection: None,
+        extensions: None,
         step,
         timeout: None,
         retry,

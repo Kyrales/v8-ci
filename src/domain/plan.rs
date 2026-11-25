@@ -91,6 +91,7 @@ pub struct PlanNode {
     publish_mode: Option<PublishMode>,
     pipeline_ordinal: Option<StepOrdinal>,
     va_group: Option<VaGroup>,
+    extensions: Option<Vec<String>>,
     dependencies: Vec<Dependency>,
     dependency_origins: Vec<DependencyOrigin>,
 }
@@ -116,6 +117,7 @@ impl PlanNode {
             publish_mode: None,
             pipeline_ordinal: None,
             va_group: None,
+            extensions: None,
             dependencies,
             dependency_origins,
         }
@@ -138,6 +140,15 @@ impl PlanNode {
 
     pub fn va_group(&self) -> Option<&VaGroup> {
         self.va_group.as_ref()
+    }
+
+    pub(crate) fn with_extensions(mut self, extensions: Option<Vec<String>>) -> Self {
+        self.extensions = extensions;
+        self
+    }
+
+    pub fn extensions(&self) -> Option<&[String]> {
+        self.extensions.as_deref()
     }
 
     pub(crate) fn pipeline_ordinal(&self) -> Option<StepOrdinal> {
@@ -177,13 +188,18 @@ impl Serialize for PlanNode {
     {
         let mut node = serializer.serialize_struct(
             "PlanNode",
-            4 + usize::from(self.pipeline_ordinal.is_some()) + usize::from(self.va_group.is_some()),
+            4 + usize::from(self.pipeline_ordinal.is_some())
+                + usize::from(self.va_group.is_some())
+                + usize::from(self.extensions.is_some()),
         )?;
         if let Some(ordinal) = self.pipeline_ordinal {
             node.serialize_field("pipeline_ordinal", &ordinal)?;
         }
         if let Some(group) = &self.va_group {
             node.serialize_field("va_group", group)?;
+        }
+        if let Some(extensions) = &self.extensions {
+            node.serialize_field("extensions", extensions)?;
         }
         node.serialize_field("id", &self.id)?;
         node.serialize_field("ordinal", &self.ordinal)?;
@@ -290,6 +306,8 @@ struct ExecutableNodeSnapshot {
     pipeline_ordinal: Option<StepOrdinal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     va_group: Option<VaGroup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    extensions: Option<Vec<String>>,
     dependencies: Vec<Dependency>,
 }
 
@@ -348,6 +366,7 @@ impl ExecutablePlanSnapshotV1 {
                 publish_mode: node.publish_mode,
                 pipeline_ordinal: node.pipeline_ordinal,
                 va_group: node.va_group.clone(),
+                extensions: node.extensions.clone(),
                 dependencies: node.dependencies.clone(),
             })
             .collect();
@@ -419,6 +438,7 @@ impl ExecutablePlanSnapshotV1 {
                 Ok(
                     PlanNode::new(node.id, node.ordinal, payload, node.dependencies)
                         .with_publish_mode(node.publish_mode)
+                        .with_extensions(node.extensions)
                         .with_group_metadata(node.pipeline_ordinal, node.va_group),
                 )
             })
@@ -1102,15 +1122,36 @@ fn validate_semantics(
                 kind: StepKind::ReleasePublish,
                 ..
             } => {
-                let current = vec![Dependency::artifact(
-                    StepId::new(StepKind::MakeCf.identity()),
-                    ArtifactKind::CfArtifact,
-                )];
+                let current: Vec<_> = [
+                    (StepKind::MakeCf, ArtifactKind::CfArtifact),
+                    (StepKind::MakeCfe, ArtifactKind::CfeArtifacts),
+                ]
+                .into_iter()
+                .filter(|(kind, _)| {
+                    nodes
+                        .iter()
+                        .any(|candidate| candidate.payload.built_in_kind() == Some(*kind))
+                })
+                .map(|(kind, artifact)| {
+                    Dependency::artifact(StepId::new(kind.identity()), artifact)
+                })
+                .collect();
+                if current.is_empty() {
+                    return Err(PlannerError::ReleaseWithoutArtifact);
+                }
                 let legacy = vec![Dependency::artifact(
                     StepId::new(StepKind::MakeCf.identity()),
                     ArtifactKind::ReleaseArchive,
                 )];
-                if node.dependencies == current || node.dependencies == legacy {
+                if node.dependencies == current
+                    || (current.len() == 1
+                        && current[0]
+                            == Dependency::artifact(
+                                StepId::new(StepKind::MakeCf.identity()),
+                                ArtifactKind::CfArtifact,
+                            )
+                        && node.dependencies == legacy)
+                {
                     node.dependencies.clone()
                 } else {
                     current
@@ -1137,17 +1178,26 @@ fn validate_semantics(
                     .collect(),
             )],
             StepPayload::BuiltIn {
-                kind: StepKind::MakeCf,
+                kind: StepKind::MakeCf | StepKind::MakeCfe,
                 ..
-            } if segmented || mode == PipelineExecutionMode::Graph => vec![
-                Dependency::artifact(
-                    StepId::new(StepKind::Prepare.identity()),
-                    ArtifactKind::PreparedInfobase,
-                ),
-                Dependency::all_selected_tests_succeeded(selected_tests.clone()),
-            ],
+            } if segmented || mode == PipelineExecutionMode::Graph => {
+                let mut dependencies = Vec::new();
+                if nodes
+                    .iter()
+                    .any(|candidate| candidate.payload.built_in_kind() == Some(StepKind::Prepare))
+                {
+                    dependencies.push(Dependency::artifact(
+                        StepId::new(StepKind::Prepare.identity()),
+                        ArtifactKind::PreparedInfobase,
+                    ));
+                    dependencies.push(Dependency::all_selected_tests_succeeded(
+                        selected_tests.clone(),
+                    ));
+                }
+                dependencies
+            }
             StepPayload::BuiltIn {
-                kind: StepKind::Prepare | StepKind::MakeCf | StepKind::SonarScan,
+                kind: StepKind::Prepare | StepKind::MakeCf | StepKind::MakeCfe | StepKind::SonarScan,
                 ..
             }
             | StepPayload::Exec(_) => Vec::new(),
@@ -1293,8 +1343,10 @@ pub enum PlannerError {
     },
     #[error("report.publish requires at least one selected test")]
     ReportWithoutTests,
-    #[error("release.publish requires a selected v8.make.cf artifact")]
+    #[error("release.publish requires a selected v8.make.cf or v8.make.cfe artifact")]
     ReleaseWithoutArtifact,
+    #[error("v8.make.cfe requires schema v2")]
+    MakeCfeRequiresV2,
     #[error("step {consumer} references missing node {missing}")]
     MissingNodeReference { consumer: StepId, missing: StepId },
     #[error("pipeline graph contains a cycle")]
@@ -1317,9 +1369,9 @@ pub enum PlannerError {
     V2MissingCleanup,
     #[error("schema v2 cleanup must be the terminal step after prepare")]
     V2CleanupNotTerminal,
-    #[error("schema v2 v8.make.cf must follow v8.prepare")]
+    #[error("schema v2 release builders must follow v8.prepare when present")]
     V2MakeBeforePrepare,
-    #[error("schema v2 release.publish must follow v8.make.cf")]
+    #[error("schema v2 release.publish must follow all declared release builders")]
     V2ReleaseBeforeMake,
     #[error("continuation delta still consumes project-bound step {id}")]
     ProjectBoundContinuation { id: StepId },
