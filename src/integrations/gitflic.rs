@@ -1090,7 +1090,7 @@ impl ReleasePublisher for GitFlicPublisher {
                         deadline,
                     )
                     .await;
-                let release = match create {
+                match create {
                     Ok((status, body)) if status.is_success() => {
                         let release: RemoteRelease = serde_json::from_slice(&body)?;
                         validate_release_identity(&release, &identity)?;
@@ -1122,8 +1122,7 @@ impl ReleasePublisher for GitFlicPublisher {
                     }
                     Ok((status, _)) => return Err(IntegrationError::Remote(status)),
                     Err(error) => return Err(error),
-                };
-                release
+                }
             }
         };
         let retention = self
