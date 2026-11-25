@@ -61,6 +61,7 @@ impl StepOrdinal {
 pub enum ArtifactKind {
     PreparedInfobase,
     CfArtifact,
+    CfeArtifacts,
     ReleaseArchive,
 }
 

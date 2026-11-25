@@ -1876,6 +1876,10 @@ impl StoreStepExecutor for PipelineStepExecutor<'_, '_, '_> {
                     )
                     .await
                 }
+                StepKind::MakeCfe => StepExecutionOutcome::infra(
+                    "make-cfe.unavailable",
+                    "configuration extension builder is unavailable",
+                ),
                 StepKind::ReleasePublish => self.release(store, cancellation).await,
                 StepKind::NotifySend => self.notify(store, cancellation).await,
                 StepKind::Cleanup => self.cleanup(store).await,

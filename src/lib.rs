@@ -802,7 +802,9 @@ fn resolution_scope_through(kind: config::StepKind) -> Vec<config::StepKind> {
         Prepare | config::StepKind::Syntax | config::StepKind::Yaxunit | config::StepKind::Va => {
             vec![Prepare]
         }
-        ReportPublish | config::StepKind::MakeCf => vec![Prepare, ReportPublish],
+        ReportPublish | config::StepKind::MakeCf | config::StepKind::MakeCfe => {
+            vec![Prepare, ReportPublish]
+        }
         ReleasePublish => vec![Prepare, ReportPublish, ReleasePublish],
         NotifySend | config::StepKind::Cleanup => {
             vec![Prepare, ReportPublish, ReleasePublish, NotifySend]
