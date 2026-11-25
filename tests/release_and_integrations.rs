@@ -184,100 +184,227 @@ async fn gitlab_release_dry_run_contains_immutable_pair_evidence() {
     assert!(text.contains("snapshot-0123456789ab"));
 }
 
+fn cfe_only_release_request() -> ReleaseRequest {
+    let mut request = direct_release_request(RefKind::Tag, "v1.2.3.4", "release");
+    let basename = "cfe-extension-abcd0123456789ef.cfe";
+    let bytes = b"extension".to_vec();
+    let sha256 = format!("{:x}", Sha256::digest(&bytes));
+    let checksum = format!("{sha256}  {basename}\n").into_bytes();
+    request.files = vec![
+        ReleaseFile {
+            metadata: ArtifactMetadata {
+                relative_path: format!("results/cfe/{basename}"),
+                size: bytes.len() as u64,
+                sha256,
+            },
+            bytes,
+            display_name: Some("Колонтитулы.cfe".into()),
+        },
+        ReleaseFile {
+            metadata: ArtifactMetadata {
+                relative_path: format!("results/cfe/{basename}.sha256"),
+                size: checksum.len() as u64,
+                sha256: format!("{:x}", Sha256::digest(&checksum)),
+            },
+            bytes: checksum,
+            display_name: Some("Колонтитулы.cfe.sha256".into()),
+        },
+    ];
+    request
+}
+
+#[tokio::test]
+async fn gitlab_cfe_dry_run_shows_display_name_and_validates_checksum() {
+    let mut request = cfe_only_release_request();
+    request.context.provider = CiProvider::Gitlab;
+    let publisher = GitLabPublisher::for_local_test(
+        "http://127.0.0.1:9/api/v4/".parse().unwrap(),
+        "otus/v8_ci_gitlab".into(),
+        "api-token".into(),
+        "registry-token".into(),
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    let publish = |request| {
+        publisher.publish(
+            request,
+            PublishMode::DryRun,
+            CancellationToken::new(),
+            Instant::now() + Duration::from_secs(1),
+        )
+    };
+    let ReleasePublication::DryRun { evidence } = publish(request.clone()).await.unwrap() else {
+        panic!("expected dry-run evidence");
+    };
+    let json: serde_json::Value = serde_json::from_slice(&evidence.bytes).unwrap();
+    assert_eq!(json["files"][0]["display_name"], "Колонтитулы.cfe");
+    request.files[1].bytes[0] ^= 1;
+    request.files[1].metadata.sha256 = format!("{:x}", Sha256::digest(&request.files[1].bytes));
+    assert!(publish(request).await.is_err());
+}
+
 #[tokio::test]
 async fn gitlab_release_live_uses_job_token_and_cleans_snapshot_resources() {
     gitlab_release_live_contract(false).await;
     gitlab_release_live_contract(true).await;
 }
 
+#[tokio::test]
+async fn gitlab_cfe_release_reconciles_partial_upload_and_checks_conflicts_before_writes() {
+    use serde_json::json;
+    for conflict in [false, true] {
+        let mut request = cfe_only_release_request();
+        request.context.provider = CiProvider::Gitlab;
+        request.context.project =
+            ProjectIdentity::new("https://gitlab.kpkrs.ru", "otus", "v8_ci_gitlab").unwrap();
+        let mut files = gitlab_package_files(&request);
+        let commit = request.context.commit_sha.clone();
+        let outcome = run_gitlab_sequence(request, move |_| {
+            let project = "/api/v4/projects/otus%2Fv8_ci_gitlab";
+            let tag = "v1.2.3.4";
+            let package = json!([{"id":10,"name":"v8_ci_gitlab","version":tag,"package_type":"generic"}]);
+            let packages = format!("GET {project}/packages?package_type=generic&package_name=v8_ci_gitlab&package_version={tag}&");
+            let file_list = format!("GET {project}/packages/10/package_files?");
+            let mut existing = files[0].clone();
+            if conflict {
+                existing["file_sha256"] = json!("e".repeat(64));
+            }
+            let mut responses = vec![
+                (format!("GET {project}/repository/tags/{tag} "), "200 OK", json!({"commit":{"id":commit}})),
+                (format!("GET {project}/releases/{tag} "), "404 Not Found", json!({})),
+                (packages.clone(), "200 OK", package.clone()),
+                (file_list.clone(), "200 OK", json!([existing])),
+            ];
+            if !conflict {
+                responses.extend([
+                    (format!("PUT {project}/packages/generic/v8_ci_gitlab/{tag}/cfe-extension-abcd0123456789ef.cfe.sha256 "), "201 Created", json!({})),
+                    (packages, "200 OK", package),
+                    (file_list, "200 OK", json!(std::mem::take(&mut files))),
+                    (format!("POST {project}/releases "), "201 Created", json!({})),
+                    (format!("POST {project}/releases/{tag}/assets/links "), "201 Created", json!({})),
+                    (format!("POST {project}/releases/{tag}/assets/links "), "201 Created", json!({})),
+                ]);
+            }
+            responses
+        }).await;
+        if conflict {
+            assert!(matches!(
+                outcome,
+                Err(IntegrationError::InvalidResponse(
+                    "GitLab package file SHA-256 conflict"
+                ))
+            ));
+        } else {
+            assert!(matches!(
+                outcome,
+                Ok(ReleasePublication::Published { uploaded: true, .. })
+            ));
+        }
+    }
+}
+
 async fn gitlab_release_live_contract(reconcile: bool) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let endpoint =
-        Url::parse(&format!("http://{}/api/v4", listener.local_addr().unwrap())).unwrap();
-    let server = std::thread::spawn(move || {
+    let mut request = direct_release_request(RefKind::Branch, "develop", "develop");
+    request.files[0].bytes = vec![0x42; 9 * 1024 * 1024];
+    let metadata = &mut request.files[0].metadata;
+    metadata.size = 9 * 1024 * 1024;
+    let basename = metadata.relative_path.rsplit('/').next().unwrap();
+    metadata.sha256 = format!("{:x}", Sha256::digest(vec![0x42; 9 * 1024 * 1024]));
+    let checksum = cf_checksum_contents(&metadata.sha256, basename).unwrap();
+    request.files[1].metadata.size = checksum.len() as u64;
+    request.files[1].metadata.sha256 = format!("{:x}", Sha256::digest(&checksum));
+    request.files[1].bytes = checksum;
+    request.context.provider = CiProvider::Gitlab;
+    request.context.project =
+        ProjectIdentity::new("https://gitlab.kpkrs.ru", "otus", "v8_ci_gitlab").unwrap();
+    let files = gitlab_package_files(&request);
+    let outcome = run_gitlab_sequence(request, move |origin| {
+        let project = "/api/v4/projects/otus%2Fv8_ci_gitlab";
+        let tag = "snapshot-0123456789ab";
+        let tag_path = format!("GET {project}/repository/tags/{tag} ");
+        let release_path = format!("GET {project}/releases/{tag} ");
+        let links_path = format!("GET {project}/releases/{tag}/assets/links?");
+        let packages_path = format!("GET {project}/packages?package_type=generic&package_name=v8_ci_gitlab&package_version={tag}&");
+        let files_path = format!("GET {project}/packages/10/package_files?");
+        let package = serde_json::json!([{"id":10,"name":"v8_ci_gitlab","version":tag,"package_type":"generic"}]);
         let mut replies = vec![
-            ("PUT ", "201 Created", "{}"),
-            ("PUT ", "201 Created", "{}"),
-            (
-                "POST /api/v4/projects/otus%2Fv8_ci_gitlab/repository/tags ",
-                "400 Bad Request",
-                "{}",
-            ),
-            (
-                "GET /api/v4/projects/otus%2Fv8_ci_gitlab/repository/tags/snapshot-0123456789ab ",
-                "200 OK",
-                r#"{"commit":{"id":"0123456789abcdef"}}"#,
-            ),
-            (
-                "POST /api/v4/projects/otus%2Fv8_ci_gitlab/releases ",
-                if reconcile {
-                    "409 Conflict"
-                } else {
-                    "201 Created"
-                },
-                "{}",
-            ),
-            (
-                "POST ",
-                if reconcile {
-                    "400 Bad Request"
-                } else {
-                    "201 Created"
-                },
-                "{}",
-            ),
-            (
-                "POST ",
-                if reconcile {
-                    "409 Conflict"
-                } else {
-                    "201 Created"
-                },
-                "{}",
-            ),
-            (
-                "GET /api/v4/projects/otus%2Fv8_ci_gitlab/releases?per_page=100&page=1 ",
-                "200 OK",
-                r#"[{"tag_name":"snapshot-old","created_at":"2026-01-01"}]"#,
-            ),
-            (
-                "DELETE /api/v4/projects/otus%2Fv8_ci_gitlab/releases/snapshot-old ",
-                if reconcile {
-                    "404 Not Found"
-                } else {
-                    "204 No Content"
-                },
-                "",
-            ),
-            (
-                "DELETE /api/v4/projects/otus%2Fv8_ci_gitlab/repository/tags/snapshot-old ",
-                "204 No Content",
-                "",
-            ),
-            (
-                "GET /api/v4/projects/otus%2Fv8_ci_gitlab/packages?",
-                "200 OK",
-                r#"[{"id":42,"name":"v8_ci_gitlab","version":"snapshot-old"},{"id":43,"name":"other","version":"snapshot-old"}]"#,
-            ),
-            (
-                "DELETE /api/v4/projects/otus%2Fv8_ci_gitlab/packages/42 ",
-                "204 No Content",
-                "",
-            ),
+            (tag_path, "200 OK", serde_json::json!({"commit":{"id":"0123456789abcdef"}})),
         ];
         if reconcile {
-            replies.insert(
-                5,
-                (
-                    "GET /api/v4/projects/otus%2Fv8_ci_gitlab/releases/snapshot-0123456789ab ",
-                    "200 OK",
-                    r#"{"tag_name":"snapshot-0123456789ab"}"#,
-                ),
-            );
-            replies.insert(7, ("GET /api/v4/projects/otus%2Fv8_ci_gitlab/releases/snapshot-0123456789ab/assets/links?", "200 OK", "[]"));
-            replies.insert(9, ("GET /api/v4/projects/otus%2Fv8_ci_gitlab/releases/snapshot-0123456789ab/assets/links?", "200 OK", "[]"));
+            let links = files.iter().map(|file| {
+                let name = file["file_name"].as_str().unwrap();
+                serde_json::json!({"name":name,"url":format!("{origin}{project}/packages/generic/v8_ci_gitlab/{tag}/{name}")})
+            }).collect::<Vec<_>>();
+            replies.extend([
+                (release_path, "200 OK", serde_json::json!({
+                    "tag_name": tag,
+                    "description": "v8-ci release for https://gitlab.kpkrs.ru/otus/v8_ci_gitlab",
+                })),
+                (links_path, "200 OK", serde_json::json!(links)),
+                (packages_path, "200 OK", package),
+                (files_path, "200 OK", serde_json::json!(files)),
+            ]);
+        } else {
+            replies.extend([
+                (release_path, "404 Not Found", serde_json::json!({})),
+                (packages_path.clone(), "200 OK", serde_json::json!([])),
+                ("PUT ".to_owned(), "201 Created", serde_json::json!({})),
+                ("PUT ".to_owned(), "201 Created", serde_json::json!({})),
+                (packages_path, "200 OK", package),
+                (files_path, "200 OK", serde_json::json!(files)),
+                (format!("POST {project}/releases "), "201 Created", serde_json::json!({})),
+                (format!("POST {project}/releases/{tag}/assets/links "), "201 Created", serde_json::json!({})),
+                (format!("POST {project}/releases/{tag}/assets/links "), "201 Created", serde_json::json!({})),
+            ]);
         }
-        let mut last_link = serde_json::Value::Null;
+        replies.extend([
+            (format!("GET {project}/releases?"), "200 OK", serde_json::json!([{"tag_name":"snapshot-old","created_at":"2026-01-01"}])),
+            (format!("DELETE {project}/releases/snapshot-old "), if reconcile { "404 Not Found" } else { "204 No Content" }, serde_json::json!({})),
+            (format!("DELETE {project}/repository/tags/snapshot-old "), "204 No Content", serde_json::json!({})),
+            (format!("GET {project}/packages?"), "200 OK", serde_json::json!([{"id":42,"name":"v8_ci_gitlab","version":"snapshot-old"},{"id":43,"name":"other","version":"snapshot-old"}])),
+            (format!("DELETE {project}/packages/42 "), "204 No Content", serde_json::json!({})),
+        ]);
+        replies
+    }).await.unwrap();
+    let ReleasePublication::Published {
+        retention,
+        uploaded,
+        ..
+    } = outcome
+    else {
+        panic!("expected publication");
+    };
+    assert_eq!(uploaded, !reconcile);
+    assert_eq!(
+        retention.deleted_release_objects,
+        if reconcile { 0 } else { 1 }
+    );
+    assert_eq!(retention.deleted_git_tags, vec!["snapshot-old"]);
+}
+
+fn gitlab_package_files(request: &ReleaseRequest) -> Vec<serde_json::Value> {
+    request
+        .files
+        .iter()
+        .map(|file| {
+            serde_json::json!({
+                "file_name": file.metadata.relative_path.rsplit('/').next().unwrap(),
+                "file_sha256": file.metadata.sha256,
+                "size": file.metadata.size,
+            })
+        })
+        .collect()
+}
+
+async fn run_gitlab_sequence(
+    request: ReleaseRequest,
+    replies: impl FnOnce(&str) -> Vec<(String, &'static str, serde_json::Value)>,
+) -> Result<ReleasePublication, IntegrationError> {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let endpoint = Url::parse(&format!("{origin}/api/v4")).unwrap();
+    let replies = replies(&origin);
+    let server = std::thread::spawn(move || {
         for (prefix, status, body) in replies {
             let (mut stream, _) = listener.accept().unwrap();
             stream
@@ -285,33 +412,30 @@ async fn gitlab_release_live_contract(reconcile: bool) {
                 .unwrap();
             let bytes = read_http_request(&mut stream);
             let request = String::from_utf8_lossy(&bytes);
-            assert!(request.starts_with(prefix), "{request}");
-            if request.starts_with("POST ")
-                && request.lines().next().unwrap().contains("/assets/links")
-            {
-                last_link =
-                    serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
-            }
-            let body = if prefix.contains("/assets/links?") {
-                serde_json::to_string(&vec![last_link.clone()]).unwrap()
-            } else {
-                body.to_owned()
-            };
-            let headers = request.split("\r\n\r\n").next().unwrap().to_lowercase();
-            if prefix == "PUT " {
+            assert!(
+                request.starts_with(&prefix),
+                "expected {prefix}, got {:?}",
+                request.lines().next()
+            );
+            let headers = request
+                .split("\r\n\r\n")
+                .next()
+                .unwrap()
+                .to_ascii_lowercase();
+            if prefix.starts_with("PUT ") {
                 assert!(headers.contains("job-token: job-secret"));
                 assert!(!headers.contains("private-token:"));
             } else {
                 assert!(headers.contains("private-token: api-secret"));
             }
+            let body = if status.starts_with("204") {
+                String::new()
+            } else {
+                body.to_string()
+            };
             write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
         }
     });
-    let mut request = direct_release_request(RefKind::Branch, "develop", "develop");
-    request.files[0].bytes = vec![0x42; 9 * 1024 * 1024];
-    request.context.provider = CiProvider::Gitlab;
-    request.context.project =
-        ProjectIdentity::new("https://gitlab.kpkrs.ru", "otus", "v8_ci_gitlab").unwrap();
     let publisher = GitLabPublisher::for_local_test(
         endpoint,
         "otus/v8_ci_gitlab".into(),
@@ -321,24 +445,18 @@ async fn gitlab_release_live_contract(reconcile: bool) {
     )
     .unwrap()
     .with_snapshot_retention(1);
-    let outcome = publisher
+    let result = publisher
         .publish(
             request,
             PublishMode::Live,
             CancellationToken::new(),
             Instant::now() + Duration::from_secs(10),
         )
-        .await
-        .unwrap();
-    server.join().unwrap();
-    let ReleasePublication::Published { retention, .. } = outcome else {
-        panic!("expected publication");
-    };
-    assert_eq!(
-        retention.deleted_release_objects,
-        if reconcile { 0 } else { 1 }
-    );
-    assert_eq!(retention.deleted_git_tags, vec!["snapshot-old"]);
+        .await;
+    if server.is_finished() || result.is_ok() {
+        server.join().unwrap();
+    }
+    result
 }
 
 fn generic_description(title: &str, version: &str, cf_name: &str) -> String {

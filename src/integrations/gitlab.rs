@@ -1,12 +1,13 @@
 use super::{
-    BoundedHttpClient, IntegrationError, PublicationEvidence, ReleaseFile, ReleasePublication,
-    ReleasePublisher, ReleaseRequest, ReleaseRetention,
+    BoundedHttpClient, IntegrationError, PublicationEvidence, ReleaseFile, ReleasePackageManifest,
+    ReleasePublication, ReleasePublisher, ReleaseRequest, ReleaseRetention,
 };
 use crate::config::PublishMode;
 use async_trait::async_trait;
 use reqwest::{Method, StatusCode, header::HeaderName};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::time::Duration;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -18,6 +19,45 @@ pub struct GitLabPublisher {
     token: String,
     registry_token: String,
     snapshot_retention: usize,
+}
+
+fn has_release_link(links: &[serde_json::Value], name: &str, url: &str) -> bool {
+    links
+        .iter()
+        .any(|link| link["name"].as_str() == Some(name) && link["url"].as_str() == Some(url))
+}
+
+fn verify_release_links(
+    links: &[serde_json::Value],
+    expected: &[(&str, String)],
+    package_prefix: &str,
+) -> Result<(), IntegrationError> {
+    for link in links {
+        let name = link["name"]
+            .as_str()
+            .ok_or(IntegrationError::InvalidResponse(
+                "invalid GitLab release link name",
+            ))?;
+        let url = link["url"]
+            .as_str()
+            .ok_or(IntegrationError::InvalidResponse(
+                "invalid GitLab release link URL",
+            ))?;
+        let managed = url.starts_with(package_prefix)
+            || expected
+                .iter()
+                .any(|(expected_name, expected_url)| name == *expected_name || url == expected_url);
+        if managed
+            && !expected
+                .iter()
+                .any(|(expected_name, expected_url)| name == *expected_name && url == expected_url)
+        {
+            return Err(IntegrationError::InvalidResponse(
+                "GitLab release link conflict",
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl GitLabPublisher {
@@ -141,12 +181,7 @@ impl GitLabPublisher {
         cancellation: CancellationToken,
         deadline: Instant,
     ) -> Result<(), IntegrationError> {
-        let name = std::path::Path::new(&file.metadata.relative_path)
-            .file_name()
-            .and_then(|v| v.to_str())
-            .ok_or(IntegrationError::InvalidArtifact(
-                file.metadata.relative_path.clone().into(),
-            ))?;
+        let name = file.basename()?;
         let encoded_version =
             url::form_urlencoded::byte_serialize(version.as_bytes()).collect::<String>();
         let path = format!(
@@ -176,6 +211,123 @@ impl GitLabPublisher {
         }
         Ok(())
     }
+
+    async fn get_optional(
+        &self,
+        path: &str,
+        cancellation: CancellationToken,
+        deadline: Instant,
+    ) -> Result<Option<serde_json::Value>, IntegrationError> {
+        let (status, body) = self
+            .client
+            .request_with_header(
+                Method::GET,
+                path,
+                HeaderName::from_static("private-token"),
+                &self.token,
+                cancellation,
+                deadline,
+            )
+            .await?;
+        if status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(IntegrationError::Remote(status));
+        }
+        Ok(Some(serde_json::from_slice(&body)?))
+    }
+
+    async fn verify_package_files(
+        &self,
+        package: &str,
+        tag: &str,
+        manifest: &ReleasePackageManifest,
+        cancellation: CancellationToken,
+        deadline: Instant,
+    ) -> Result<BTreeSet<String>, IntegrationError> {
+        let project = self.project_path();
+        let version = url::form_urlencoded::byte_serialize(tag.as_bytes()).collect::<String>();
+        let packages = self.list_all(
+            &format!("projects/{project}/packages?package_type=generic&package_name={package}&package_version={version}"),
+            cancellation.clone(),
+            deadline,
+        ).await?;
+        let mut candidates = packages.iter().filter(|entry| {
+            entry["name"].as_str() == Some(package)
+                && entry["version"].as_str() == Some(tag)
+                && entry["package_type"].as_str() == Some("generic")
+        });
+        let Some(entry) = candidates.next() else {
+            return Ok(BTreeSet::new());
+        };
+        if candidates.next().is_some() {
+            return Err(IntegrationError::InvalidResponse(
+                "ambiguous GitLab package version",
+            ));
+        }
+        let id = entry["id"]
+            .as_u64()
+            .ok_or(IntegrationError::InvalidResponse(
+                "invalid GitLab package id",
+            ))?;
+        let entries = self
+            .list_all(
+                &format!("projects/{project}/packages/{id}/package_files"),
+                cancellation.clone(),
+                deadline,
+            )
+            .await?;
+        let mut present = BTreeSet::new();
+        for entry in entries {
+            let name = entry["file_name"]
+                .as_str()
+                .ok_or(IntegrationError::InvalidResponse(
+                    "invalid GitLab package file name",
+                ))?;
+            let expected = manifest
+                .files
+                .get(name)
+                .ok_or(IntegrationError::InvalidResponse(
+                    "GitLab package contains unexpected files",
+                ))?;
+            if !present.insert(name.to_owned()) {
+                return Err(IntegrationError::InvalidResponse(
+                    "duplicate GitLab package file",
+                ));
+            }
+            let size = entry["size"].as_u64();
+            if size.is_some_and(|size| size != expected.size) {
+                return Err(IntegrationError::InvalidResponse(
+                    "GitLab package file size conflict",
+                ));
+            }
+            let matches = match (size, entry["file_sha256"].as_str()) {
+                (Some(_), Some(hash)) if !hash.is_empty() => {
+                    hash.eq_ignore_ascii_case(&expected.sha256)
+                }
+                _ => {
+                    self.client
+                        .matches_package_file(
+                            &format!(
+                                "projects/{project}/packages/generic/{package}/{version}/{name}"
+                            ),
+                            (HeaderName::from_static("job-token"), &self.registry_token),
+                            expected,
+                            &cancellation,
+                            deadline,
+                        )
+                        .await?
+                }
+            };
+            if !matches {
+                return Err(IntegrationError::InvalidResponse(
+                    "GitLab package file SHA-256 conflict",
+                ));
+            }
+        }
+        Ok(present)
+    }
 }
 
 #[async_trait]
@@ -190,13 +342,17 @@ impl ReleasePublisher for GitLabPublisher {
         if mode == PublishMode::Disabled {
             return Ok(ReleasePublication::Disabled);
         }
+        let manifest = ReleasePackageManifest::from_request(&request)?;
         let tag = Self::tag(&request);
         let encoded_tag = url::form_urlencoded::byte_serialize(tag.as_bytes()).collect::<String>();
         let package = Self::package_name(&request)?;
         if mode == PublishMode::DryRun {
-            let body = serde_json::to_vec(
-                &json!({"provider":"gitlab","project":self.project,"tag":tag,"files":request.files.iter().map(|f| json!({"name":f.metadata.relative_path,"size":f.metadata.size,"sha256":f.metadata.sha256})).collect::<Vec<_>>() }),
-            )?;
+            let body = serde_json::to_vec(&json!({
+                "provider": "gitlab",
+                "project": self.project,
+                "tag": tag,
+                "files": manifest.files.values().collect::<Vec<_>>(),
+            }))?;
             return Ok(ReleasePublication::DryRun {
                 evidence: PublicationEvidence {
                     file_name: "gitlab-release.json".into(),
@@ -204,150 +360,223 @@ impl ReleasePublisher for GitLabPublisher {
                 },
             });
         }
-        for file in &request.files {
-            self.put_package(&package, &tag, file, cancellation.clone(), deadline)
-                .await?;
-        }
+
         let project = self.project_path();
-        let tag_path = format!("projects/{project}/repository/tags");
-        let tag_body =
-            serde_json::to_vec(&json!({"tag_name":tag,"ref":request.context.commit_sha}))?;
-        let (status, _) = self
-            .client
-            .request_json_with_header(
-                Method::POST,
-                &tag_path,
-                tag_body,
-                HeaderName::from_static("private-token"),
-                &self.token,
-                cancellation.clone(),
-                deadline,
-            )
-            .await?;
-        if status == StatusCode::BAD_REQUEST || status == StatusCode::CONFLICT {
-            let tag_path = format!(
-                "projects/{project}/repository/tags/{}",
-                url::form_urlencoded::byte_serialize(tag.as_bytes()).collect::<String>()
-            );
-            let (verify_status, verify_body) = self
-                .client
-                .request_with_header(
-                    Method::GET,
-                    &tag_path,
-                    HeaderName::from_static("private-token"),
-                    &self.token,
-                    cancellation.clone(),
-                    deadline,
-                )
-                .await?;
-            let matches_commit = verify_status.is_success()
-                && serde_json::from_slice::<serde_json::Value>(&verify_body)
-                    .ok()
-                    .and_then(|value| value.get("commit")?.get("id")?.as_str().map(str::to_owned))
-                    .as_deref()
-                    == Some(request.context.commit_sha.as_str());
-            if !matches_commit {
-                return Err(IntegrationError::Remote(status));
-            }
-        } else if !(status.is_success() || status == StatusCode::CONFLICT) {
-            return Err(IntegrationError::Remote(status));
-        }
-        let release_path = format!("projects/{project}/releases");
-        let body = serde_json::to_vec(
-            &json!({"name":request.title,"tag_name":tag,"ref":request.context.commit_sha,"description":format!("v8-ci release for {}", request.context.project.as_str())}),
-        )?;
-        let (status, response) = self
-            .client
-            .request_json_with_header(
-                Method::POST,
-                &release_path,
-                body,
-                HeaderName::from_static("private-token"),
-                &self.token,
-                cancellation.clone(),
-                deadline,
-            )
-            .await?;
-        if !(status.is_success() || status == StatusCode::CONFLICT) {
-            return Err(IntegrationError::Remote(status));
-        }
-        if status == StatusCode::CONFLICT {
-            let (existing_status, existing_body) = self
-                .client
-                .request_with_header(
-                    Method::GET,
-                    &format!("projects/{project}/releases/{encoded_tag}"),
-                    HeaderName::from_static("private-token"),
-                    &self.token,
-                    cancellation.clone(),
-                    deadline,
-                )
-                .await?;
-            let existing: serde_json::Value = serde_json::from_slice(&existing_body)?;
-            if !existing_status.is_success() || existing["tag_name"].as_str() != Some(tag.as_str())
-            {
-                return Err(IntegrationError::InvalidResponse("GitLab release conflict"));
-            }
-        }
-        let release_id = serde_json::from_slice::<serde_json::Value>(&response)
-            .ok()
-            .and_then(|v| {
-                v.get("tag_name")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_owned)
+        let tag_collection = format!("projects/{project}/repository/tags");
+        let tag_path = format!("{tag_collection}/{encoded_tag}");
+        let release_collection = format!("projects/{project}/releases");
+        let release_path = format!("{release_collection}/{encoded_tag}");
+        let links_path = format!("{release_path}/assets/links");
+        let package_prefix = self.client.public_url(&format!(
+            "projects/{project}/packages/generic/{package}/{encoded_tag}/"
+        ))?;
+        let expected_links = manifest
+            .files
+            .values()
+            .map(|file| {
+                let url = package_prefix
+                    .join(&file.name)
+                    .map_err(|_| IntegrationError::OriginDrift)?;
+                Ok((file.display_name.as_str(), url.to_string()))
             })
-            .unwrap_or_else(|| tag.clone());
-        for file in &request.files {
-            let name = std::path::Path::new(&file.metadata.relative_path)
-                .file_name()
-                .and_then(|v| v.to_str())
-                .ok_or(IntegrationError::InvalidArtifact(
-                    file.metadata.relative_path.clone().into(),
-                ))?;
-            let package_path =
-                format!("projects/{project}/packages/generic/{package}/{encoded_tag}/{name}");
-            let link_body = serde_json::to_vec(&json!({
-                "name": name,
-                "url": self.client.public_url(&package_path)?.to_string(),
-                "link_type": "package"
-            }))?;
-            let (link_status, _) = self
+            .collect::<Result<Vec<_>, IntegrationError>>()?;
+        let marker_prefix = "<!-- v8-ci release manifest v1:";
+        let marker = format!("{marker_prefix} {} -->", manifest.fingerprint()?);
+        let description = format!(
+            "v8-ci release for {}\n\n{marker}",
+            request.context.project.as_str()
+        );
+        let validate_tag = |value: &serde_json::Value| {
+            if value["commit"]["id"].as_str() == Some(request.context.commit_sha.as_str()) {
+                Ok(())
+            } else {
+                Err(IntegrationError::InvalidResponse(
+                    "GitLab release tag points to another commit",
+                ))
+            }
+        };
+        let validate_release = |value: &serde_json::Value| {
+            let existing = value["description"].as_str().unwrap_or_default();
+            let markers: Vec<_> = existing
+                .lines()
+                .filter(|line| line.contains(marker_prefix))
+                .collect();
+            let legacy_cf = manifest.files.len() == 2
+                && manifest.files.keys().any(|name| name.ends_with(".cf"))
+                && existing == format!("v8-ci release for {}", request.context.project.as_str());
+            if value["tag_name"].as_str() != Some(tag.as_str())
+                || (markers.as_slice() != [marker.as_str()] && !(markers.is_empty() && legacy_cf))
+            {
+                return Err(IntegrationError::InvalidResponse(
+                    "GitLab release artifact set conflict",
+                ));
+            }
+            Ok(())
+        };
+
+        let existing_tag = self
+            .get_optional(&tag_path, cancellation.clone(), deadline)
+            .await?;
+        if let Some(existing) = &existing_tag {
+            validate_tag(existing)?;
+        }
+        let existing_release = self
+            .get_optional(&release_path, cancellation.clone(), deadline)
+            .await?;
+        let mut links = Vec::new();
+        if let Some(existing) = &existing_release {
+            validate_release(existing)?;
+            if existing_tag.is_none() {
+                return Err(IntegrationError::InvalidResponse(
+                    "GitLab release has no matching tag",
+                ));
+            }
+            links = self
+                .list_all(&links_path, cancellation.clone(), deadline)
+                .await?;
+            verify_release_links(&links, &expected_links, package_prefix.as_str())?;
+        }
+
+        let mut present = self
+            .verify_package_files(&package, &tag, &manifest, cancellation.clone(), deadline)
+            .await?;
+        let mut uploaded = false;
+        for entry in &request.files {
+            let name = entry.basename()?;
+            if present.contains(name) {
+                continue;
+            }
+            match self
+                .put_package(&package, &tag, entry, cancellation.clone(), deadline)
+                .await
+            {
+                Ok(()) => uploaded = true,
+                Err(
+                    error @ (IntegrationError::Http
+                    | IntegrationError::Remote(
+                        StatusCode::BAD_REQUEST | StatusCode::CONFLICT,
+                    )),
+                ) => {
+                    present = self
+                        .verify_package_files(
+                            &package,
+                            &tag,
+                            &manifest,
+                            cancellation.clone(),
+                            deadline,
+                        )
+                        .await?;
+                    if !present.contains(name) {
+                        return Err(error);
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if uploaded {
+            present = self
+                .verify_package_files(&package, &tag, &manifest, cancellation.clone(), deadline)
+                .await?;
+        }
+        if present.len() != manifest.files.len() {
+            return Err(IntegrationError::InvalidResponse(
+                "GitLab release package is incomplete",
+            ));
+        }
+
+        let header = HeaderName::from_static("private-token");
+        if existing_tag.is_none() {
+            let (status, _) = self
                 .client
                 .request_json_with_header(
                     Method::POST,
-                    &format!("projects/{project}/releases/{encoded_tag}/assets/links"),
-                    link_body,
-                    HeaderName::from_static("private-token"),
+                    &tag_collection,
+                    serde_json::to_vec(
+                        &json!({"tag_name": tag, "ref": request.context.commit_sha}),
+                    )?,
+                    header.clone(),
                     &self.token,
                     cancellation.clone(),
                     deadline,
                 )
                 .await?;
-            if !(link_status.is_success()
-                || link_status == StatusCode::CONFLICT
-                || link_status == StatusCode::BAD_REQUEST)
-            {
-                return Err(IntegrationError::Remote(link_status));
+            if matches!(status, StatusCode::BAD_REQUEST | StatusCode::CONFLICT) {
+                let remote = self
+                    .get_optional(&tag_path, cancellation.clone(), deadline)
+                    .await?
+                    .ok_or(IntegrationError::InvalidResponse(
+                        "GitLab release tag disappeared",
+                    ))?;
+                validate_tag(&remote)?;
+            } else if !status.is_success() {
+                return Err(IntegrationError::Remote(status));
             }
-            if link_status == StatusCode::CONFLICT || link_status == StatusCode::BAD_REQUEST {
-                let links = self
-                    .list_all(
-                        &format!("projects/{project}/releases/{encoded_tag}/assets/links"),
-                        cancellation.clone(),
-                        deadline,
-                    )
+        }
+        if existing_release.is_none() {
+            let (status, _) = self
+                .client
+                .request_json_with_header(
+                    Method::POST,
+                    &release_collection,
+                    serde_json::to_vec(&json!({
+                        "name": request.title,
+                        "tag_name": tag,
+                        "ref": request.context.commit_sha,
+                        "description": description,
+                    }))?,
+                    header.clone(),
+                    &self.token,
+                    cancellation.clone(),
+                    deadline,
+                )
+                .await?;
+            if status == StatusCode::CONFLICT {
+                let remote = self
+                    .get_optional(&release_path, cancellation.clone(), deadline)
+                    .await?
+                    .ok_or(IntegrationError::InvalidResponse(
+                        "GitLab release disappeared",
+                    ))?;
+                validate_release(&remote)?;
+                links = self
+                    .list_all(&links_path, cancellation.clone(), deadline)
                     .await?;
-                let expected_url = self.client.public_url(&package_path)?.to_string();
-                if !links.iter().any(|link| {
-                    link["name"].as_str() == Some(name)
-                        && link["url"].as_str() == Some(expected_url.as_str())
-                }) {
+                verify_release_links(&links, &expected_links, package_prefix.as_str())?;
+            } else if !status.is_success() {
+                return Err(IntegrationError::Remote(status));
+            }
+        }
+        for (name, url) in &expected_links {
+            if has_release_link(&links, name, url) {
+                continue;
+            }
+            let (status, _) = self
+                .client
+                .request_json_with_header(
+                    Method::POST,
+                    &links_path,
+                    serde_json::to_vec(&json!({"name": name, "url": url, "link_type": "package"}))?,
+                    header.clone(),
+                    &self.token,
+                    cancellation.clone(),
+                    deadline,
+                )
+                .await?;
+            if matches!(status, StatusCode::BAD_REQUEST | StatusCode::CONFLICT) {
+                links = self
+                    .list_all(&links_path, cancellation.clone(), deadline)
+                    .await?;
+                verify_release_links(&links, &expected_links, package_prefix.as_str())?;
+                if !has_release_link(&links, name, url) {
                     return Err(IntegrationError::InvalidResponse(
                         "GitLab release link conflict",
                     ));
                 }
+            } else if !status.is_success() {
+                return Err(IntegrationError::Remote(status));
             }
         }
+        let release_id = tag.clone();
         let retention = if request.context.ref_kind == crate::ci_context::RefKind::Branch {
             self.retain_snapshots(&project, &tag, cancellation, deadline)
                 .await?
@@ -356,7 +585,7 @@ impl ReleasePublisher for GitLabPublisher {
         };
         Ok(ReleasePublication::Published {
             release_id,
-            uploaded: true,
+            uploaded,
             retention: ReleaseRetention { ..retention },
         })
     }
