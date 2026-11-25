@@ -2,6 +2,8 @@ use crate::config::PublishMode;
 use async_trait::async_trait;
 use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::Duration;
 use thiserror::Error;
@@ -90,6 +92,114 @@ pub struct ReleaseRequest {
     pub files: Vec<ReleaseFile>,
     pub context: crate::ci_context::CiContext,
     pub title: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct PackageFile {
+    pub name: String,
+    pub display_name: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(transparent)]
+pub(crate) struct ReleasePackageManifest {
+    pub files: BTreeMap<String, PackageFile>,
+}
+
+impl ReleasePackageManifest {
+    pub(crate) fn from_request(request: &ReleaseRequest) -> Result<Self, IntegrationError> {
+        let invalid = || IntegrationError::InvalidResponse("invalid release artifact set");
+        let mut files = BTreeMap::new();
+        let mut insensitive_names = BTreeSet::new();
+        let mut labels = BTreeSet::new();
+        for file in &request.files {
+            let name = file.basename()?;
+            let basename = name.strip_suffix(".sha256").unwrap_or(name);
+            let directory = if basename.ends_with(".cfe") {
+                "results/cfe"
+            } else if basename.ends_with(".cf") {
+                "results"
+            } else {
+                return Err(invalid());
+            };
+            let display_name = file.display_name.as_deref().unwrap_or(name);
+            if file.metadata.relative_path != format!("{directory}/{name}")
+                || display_name.is_empty()
+                || display_name
+                    .chars()
+                    .any(|ch| ch.is_control() || matches!(ch, '[' | ']'))
+                || file.bytes.is_empty()
+                || file.bytes.len() as u64 != file.metadata.size
+                || format!("{:x}", Sha256::digest(&file.bytes)) != file.metadata.sha256
+                || !insensitive_names.insert(name.to_ascii_lowercase())
+                || !labels.insert(display_name)
+            {
+                return Err(invalid());
+            }
+            files.insert(name.to_owned(), (file, display_name));
+        }
+        if files.is_empty() || files.keys().filter(|name| name.ends_with(".cf")).count() > 1 {
+            return Err(invalid());
+        }
+        for (name, (file, label)) in &files {
+            if let Some(binary) = name.strip_suffix(".sha256") {
+                if !files.contains_key(binary) {
+                    return Err(invalid());
+                }
+            } else {
+                let Some((checksum, checksum_label)) = files.get(&format!("{name}.sha256")) else {
+                    return Err(invalid());
+                };
+                if checksum.bytes
+                    != crate::steps::make_cfe::checksum_bytes(&file.metadata.sha256, name)
+                    || *checksum_label != format!("{label}.sha256")
+                {
+                    return Err(invalid());
+                }
+            }
+        }
+        Ok(Self {
+            files: files
+                .into_iter()
+                .map(|(name, (file, label))| {
+                    let entry = PackageFile {
+                        name: name.clone(),
+                        display_name: label.to_owned(),
+                        size: file.metadata.size,
+                        sha256: file.metadata.sha256.clone(),
+                    };
+                    (name, entry)
+                })
+                .collect(),
+        })
+    }
+
+    pub(crate) fn fingerprint(&self) -> Result<String, IntegrationError> {
+        Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(self)?)))
+    }
+}
+
+impl ReleaseFile {
+    pub(crate) fn basename(&self) -> Result<&str, IntegrationError> {
+        let name = self
+            .metadata
+            .relative_path
+            .rsplit('/')
+            .next()
+            .unwrap_or_default();
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+        {
+            return Err(IntegrationError::InvalidArtifact(
+                self.metadata.relative_path.clone().into(),
+            ));
+        }
+        Ok(name)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -408,6 +518,47 @@ impl BoundedHttpClient {
     ) -> Result<(StatusCode, Vec<u8>), IntegrationError> {
         let builder = self.request_builder(method, path)?.header(header, value);
         self.send(builder, cancellation, deadline).await
+    }
+
+    pub(crate) async fn matches_package_file(
+        &self,
+        path: &str,
+        auth: (reqwest::header::HeaderName, &str),
+        file: &PackageFile,
+        cancellation: &CancellationToken,
+        deadline: Instant,
+    ) -> Result<bool, IntegrationError> {
+        let builder = self
+            .request_builder(Method::GET, path)?
+            .header(auth.0, auth.1);
+        let mut response = await_http(builder.send(), cancellation, deadline)
+            .await?
+            .map_err(|_| IntegrationError::Http)?;
+        if response.status().is_redirection() {
+            return Err(IntegrationError::OriginDrift);
+        }
+        if !response.status().is_success() {
+            return Err(IntegrationError::Remote(response.status()));
+        }
+        if response
+            .content_length()
+            .is_some_and(|size| size != file.size)
+        {
+            return Ok(false);
+        }
+        let mut hasher = Sha256::new();
+        let mut size = 0_u64;
+        while let Some(chunk) = await_http(response.chunk(), cancellation, deadline)
+            .await?
+            .map_err(|_| IntegrationError::Http)?
+        {
+            size = size.saturating_add(chunk.len() as u64);
+            if size > file.size {
+                return Ok(false);
+            }
+            hasher.update(&chunk);
+        }
+        Ok(size == file.size && format!("{:x}", hasher.finalize()) == file.sha256)
     }
 
     pub(crate) fn public_url(&self, path: &str) -> Result<Url, IntegrationError> {
