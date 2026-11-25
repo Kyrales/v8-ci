@@ -1074,9 +1074,22 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         log: ProcessLogContext,
         cancellation: CancellationToken,
     ) -> StepExecutionOutcome {
-        let result = self
-            .export_extensions(store, timeout, log, cancellation.clone())
-            .await;
+        let operation = cancellation.child_token();
+        let execution = self.export_extensions(store, timeout, log, operation.clone());
+        tokio::pin!(execution);
+        let result = tokio::select! {
+            result = &mut execution => result,
+            _ = tokio::time::sleep(timeout) => {
+                operation.cancel();
+                // Keep the run lease until the platform command and session cleanup exit.
+                let _ = execution.await;
+                return if cancellation.is_cancelled() {
+                    StepExecutionOutcome::Cancelled
+                } else {
+                    StepExecutionOutcome::infra("make-cfe.timeout", "CFE build exceeded its execution timeout")
+                };
+            }
+        };
         match result {
             Ok(()) => StepExecutionOutcome::Succeeded,
             Err(_) if cancellation.is_cancelled() => StepExecutionOutcome::Cancelled,
@@ -1140,12 +1153,9 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                 store
                     .allocate_file_infobase(DatabasePayloadKind::StepInfobase, &database)
                     .map_err(|err| err.to_string())?;
-                self.seed_operations
-                    .initialize_empty(&database, cancellation.clone())
+                exporter
+                    .initialize_extension_database(store, &database, cancellation.clone())
                     .await
-                    .map_err(|err| err.to_string())?;
-                store
-                    .verify_file_infobase(&database)
                     .map_err(|err| err.to_string())?;
                 let generated = EffectiveConfigBuilder::for_step(
                     self.config.project.clone(),
@@ -1263,9 +1273,77 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         finish_publication(store, "report.publish", &execution, &self.config.redactions)
     }
 
+    fn release_files(&self, store: &RunStore, node: &PlanNode) -> Result<Vec<ReleaseFile>, String> {
+        use crate::domain::{ArtifactKind, Dependency};
+        use crate::run_store::ArtifactMetadata;
+        let mut files = Vec::new();
+        let mut append = |metadata: &ArtifactMetadata, display_name| -> Result<(), String> {
+            let path = store
+                .registered_artifact_path(&metadata.relative_path)
+                .map_err(|err| err.to_string())?
+                .ok_or_else(|| format!("missing release file '{}'", metadata.relative_path))?;
+            let bytes = std::fs::read(path).map_err(|err| err.to_string())?;
+            if bytes.len() as u64 != metadata.size
+                || format!("{:x}", Sha256::digest(&bytes)) != metadata.sha256
+            {
+                return Err(format!(
+                    "release file '{}' has changed",
+                    metadata.relative_path
+                ));
+            }
+            files.push(ReleaseFile {
+                metadata: metadata.clone(),
+                bytes,
+                display_name,
+            });
+            Ok(())
+        };
+        for dependency in node.dependencies() {
+            match dependency {
+                Dependency::Artifact {
+                    artifact: ArtifactKind::CfArtifact | ArtifactKind::ReleaseArchive,
+                    ..
+                } => {
+                    let artifact = self
+                        .cf_artifact
+                        .as_ref()
+                        .ok_or("release CF artifact is unavailable")?;
+                    append(&artifact.metadata, None)?;
+                    append(&artifact.checksum, None)?;
+                }
+                Dependency::Artifact {
+                    artifact: ArtifactKind::CfeArtifacts,
+                    ..
+                } => {
+                    let extensions = store
+                        .release_extensions()
+                        .ok_or("missing extension selection for this run")?;
+                    let manifest = crate::steps::make_cfe::restore_cfe_artifacts(store, extensions)
+                        .map_err(|err| err.to_string())?;
+                    for artifact in manifest.artifacts {
+                        append(
+                            &artifact.metadata,
+                            Some(format!("{}.cfe", artifact.extension)),
+                        )?;
+                        append(
+                            &artifact.checksum,
+                            Some(format!("{}.cfe.sha256", artifact.extension)),
+                        )?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if files.is_empty() {
+            return Err("release artifact set is empty".into());
+        }
+        Ok(files)
+    }
+
     async fn release(
         &mut self,
         store: &mut RunStore,
+        node: &PlanNode,
         cancellation: CancellationToken,
     ) -> StepExecutionOutcome {
         let Some(config) = self.config.gitflic.as_ref().or(self.config.gitlab.as_ref()) else {
@@ -1276,16 +1354,19 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                 &self.config.redactions,
             );
         };
-        let Some(artifact) = self.cf_artifact.as_ref() else {
-            return StepExecutionOutcome::infra(
-                "release.artifact",
-                "release CF artifact is unavailable",
-            );
+        let files = match self.release_files(store, node) {
+            Ok(files) => files,
+            Err(error) => return infra(&self.config.redactions, "release.artifact", error),
         };
         let context = match store.ci_context() {
             Ok(Some(context)) => context,
             Ok(None) if config.publish_mode != crate::config::PublishMode::Live => {
-                match local_publication_context(config, store, &self.config.project) {
+                let provider = if self.config.gitlab.is_some() {
+                    crate::ci_context::CiProvider::Gitlab
+                } else {
+                    crate::ci_context::CiProvider::Gitflic
+                };
+                match local_publication_context(config, store, &self.config.project, provider) {
                     Ok(context) => context,
                     Err(error) => {
                         return infra(&self.config.redactions, "release.context", error);
@@ -1339,27 +1420,6 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                 }
             }
         };
-        let mut files = Vec::with_capacity(2);
-        for metadata in [&artifact.metadata, &artifact.checksum] {
-            let path = match store.registered_artifact_path(&metadata.relative_path) {
-                Ok(Some(path)) => path,
-                Ok(None) => {
-                    return StepExecutionOutcome::infra(
-                        "release.artifact",
-                        "registered release files are unavailable",
-                    );
-                }
-                Err(error) => return infra(&self.config.redactions, "release.artifact", error),
-            };
-            let bytes = match std::fs::read(path) {
-                Ok(bytes) => bytes,
-                Err(error) => return infra(&self.config.redactions, "release.artifact", error),
-            };
-            files.push(ReleaseFile {
-                metadata: metadata.clone(),
-                bytes,
-            });
-        }
         let request = ReleaseRequest {
             files,
             title: context.ref_name.clone(),
@@ -1379,7 +1439,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                     serde_json::to_vec(&serde_json::json!({
                         "operation_id": &operation_id,
                         "commit_id": &context.commit_sha,
-                        "files": [&artifact.metadata, &artifact.checksum],
+                        "files": request.files.iter().map(|file| &file.metadata).collect::<Vec<_>>(),
                     }))
                     .unwrap_or_default()
                 )
@@ -2010,7 +2070,7 @@ impl StoreStepExecutor for PipelineStepExecutor<'_, '_, '_> {
                     )
                     .await
                 }
-                StepKind::ReleasePublish => self.release(store, cancellation).await,
+                StepKind::ReleasePublish => self.release(store, node, cancellation).await,
                 StepKind::NotifySend => self.notify(store, cancellation).await,
                 StepKind::Cleanup => self.cleanup(store).await,
             },
@@ -2458,13 +2518,14 @@ fn local_publication_context(
     config: &crate::config::GitFlicConfig,
     store: &RunStore,
     project_path: &Path,
+    provider: crate::ci_context::CiProvider,
 ) -> Result<crate::ci_context::CiContext, String> {
     let naming = resolve_cf_naming_context(store, project_path, Some(&config.project))
         .map_err(|error| error.to_string())?;
     let (namespace, project) = config
         .project
-        .split_once('/')
-        .ok_or_else(|| "GitFlic project must be owner/project".to_owned())?;
+        .rsplit_once('/')
+        .ok_or_else(|| "release project must be namespace/project".to_owned())?;
     let project = crate::ci_context::ProjectIdentity::new(
         &config.api_url.origin().ascii_serialization(),
         namespace,
@@ -2472,7 +2533,7 @@ fn local_publication_context(
     )
     .map_err(|error| error.to_string())?;
     Ok(crate::ci_context::CiContext {
-        provider: crate::ci_context::CiProvider::Gitflic,
+        provider,
         project,
         pipeline_id: store
             .root()

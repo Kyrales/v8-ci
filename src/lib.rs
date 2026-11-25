@@ -1630,7 +1630,7 @@ fn continuation_completions(
     states
         .iter()
         .filter_map(|(id, state)| match state {
-            domain::StepState::Succeeded if id.as_str() == "v8.make.cf" => {
+            domain::StepState::Succeeded if matches!(id.as_str(), "v8.make.cf" | "v8.make.cfe") => {
                 Some(domain::Completion::artifact_succeeded(id.clone()))
             }
             domain::StepState::Succeeded => Some(domain::Completion::succeeded(id.clone())),
