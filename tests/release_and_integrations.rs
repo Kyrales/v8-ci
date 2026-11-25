@@ -301,7 +301,7 @@ async fn gitflic_cfe_release_reconciles_partial_upload_and_rejects_changed_bytes
                 ),
             ]);
         }
-        let (endpoint, trace, server) = scripted_status_server(replies);
+        let (endpoint, trace, server) = scripted_gitflic_server(replies, false);
         let publisher = GitFlicPublisher::for_local_test(
             endpoint,
             "group/project".into(),
@@ -1872,11 +1872,11 @@ async fn gitflic_uploads_cf_and_checksum_to_generic_registry_and_links_release()
         ),
         (
             "200 OK",
-            b"{\"name\":\"snapshot-0123456789ab\",\"commitId\":\"0123456789abcdef\"}".to_vec(),
+            b"{\"page\":{\"size\":10,\"totalElements\":0,\"totalPages\":0,\"number\":0}}".to_vec(),
         ),
         (
             "200 OK",
-            b"{\"page\":{\"size\":10,\"totalElements\":0,\"totalPages\":0,\"number\":0}}".to_vec(),
+            b"{\"name\":\"snapshot-0123456789ab\",\"commitId\":\"0123456789abcdef\"}".to_vec(),
         ),
         (
             "200 OK",
@@ -1913,7 +1913,7 @@ async fn gitflic_uploads_cf_and_checksum_to_generic_registry_and_links_release()
     assert_eq!(trace.len(), 7);
     assert!(trace[0].starts_with("GET /project/group/project/tag/snapshot-0123456789ab "));
     assert!(trace[1].starts_with("GET /project/group/project/tag?size=100&page=0 "));
-    assert!(trace[2].starts_with("POST /project/group/project/tag/create "));
+    assert!(trace[3].starts_with("POST /project/group/project/tag/create "));
     assert!(trace[4].starts_with(
         "PUT /project/group/project/package/-/generic/project/0.74565.6785451/otus_jenkinsexample_edt_snap.cf "
     ));
@@ -1922,7 +1922,7 @@ async fn gitflic_uploads_cf_and_checksum_to_generic_registry_and_links_release()
     ));
     assert!(trace[4].ends_with("\r\n\r\nrelease"));
     assert!(trace[5].ends_with(String::from_utf8_lossy(&request.files[1].bytes).as_ref()));
-    assert!(trace[3].starts_with("GET /project/group/project/release?size=100&page=0 "));
+    assert!(trace[2].starts_with("GET /project/group/project/release?size=100&page=0 "));
     assert!(trace[6].starts_with("POST /project/group/project/release "));
     assert!(trace[6].contains("[otus_jenkinsexample_edt_snap.cf](https://registry.gitflic.test/"));
     assert!(
@@ -1944,7 +1944,7 @@ async fn gitflic_uploads_cf_and_checksum_to_generic_registry_and_links_release()
         assert!(request.to_ascii_lowercase().contains(expected));
     }
     assert!(
-        trace[2]
+        trace[3]
             .to_ascii_lowercase()
             .contains("content-type: application/json")
     );
@@ -2140,6 +2140,16 @@ async fn gitflic_tag_creation_deadline_reconciles_and_stops_as_ambiguous() {
             "HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
         )
         .unwrap();
+        let (mut release_list, _) = listener.accept().unwrap();
+        read_http_request(&mut release_list);
+        send_fixture_response(&mut release_list, "200 OK", b"[]");
+        let (mut package_list, _) = listener.accept().unwrap();
+        read_http_request(&mut package_list);
+        send_fixture_response(
+            &mut package_list,
+            "200 OK",
+            br#"{"page":{"number":0,"totalPages":0,"totalElements":0}}"#,
+        );
         let (mut create, _) = listener.accept().unwrap();
         read_http_request(&mut create);
         std::thread::sleep(Duration::from_millis(100));
@@ -2189,14 +2199,32 @@ async fn gitflic_release_creation_deadline_reconciles_and_stops_as_ambiguous() {
         let (mut stream, _) = listener.accept().unwrap();
         read_http_request(&mut stream);
         write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]").unwrap();
+        let mut package = LegacyGitFlicPackageFixture::default();
+        let (mut stream, _) = listener.accept().unwrap();
+        let request = read_http_request(&mut stream);
+        send_fixture_response(
+            &mut stream,
+            "200 OK",
+            &package.read(&String::from_utf8_lossy(&request)).unwrap(),
+        );
         for _ in 0..2 {
             let (mut stream, _) = listener.accept().unwrap();
-            read_http_request(&mut stream);
+            let request = read_http_request(&mut stream);
+            package.upload(&String::from_utf8_lossy(&request));
             write!(
                 stream,
                 "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             )
             .unwrap();
+        }
+        for _ in 0..4 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = read_http_request(&mut stream);
+            send_fixture_response(
+                &mut stream,
+                "200 OK",
+                &package.read(&String::from_utf8_lossy(&request)).unwrap(),
+            );
         }
         let (mut create, _) = listener.accept().unwrap();
         let create_request = read_http_request(&mut create);
@@ -2717,8 +2745,111 @@ async fn gitflic_rejects_an_existing_tag_at_a_foreign_commit() {
     assert_eq!(trace.lock().unwrap().len(), 1);
 }
 
+fn send_fixture_response(stream: &mut std::net::TcpStream, status: &str, body: &[u8]) {
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    ).unwrap();
+    stream.write_all(body).unwrap();
+}
+
+#[derive(Default)]
+struct LegacyGitFlicPackageFixture {
+    version: Option<String>,
+    files: std::collections::BTreeMap<String, Vec<u8>>,
+}
+
+impl LegacyGitFlicPackageFixture {
+    fn observe_release(&mut self, body: &[u8]) {
+        let text = String::from_utf8_lossy(body);
+        let Some((_, after)) = text.split_once("/project/group/project/package/-/generic/project/")
+        else {
+            return;
+        };
+        let Some((version, rest)) = after.split_once('/') else {
+            return;
+        };
+        let Some((name, _)) = rest.split_once(')') else {
+            return;
+        };
+        if !name.ends_with(".cf") {
+            return;
+        }
+        let binary = b"release".to_vec();
+        let sha = format!("{:x}", Sha256::digest(&binary));
+        self.version = Some(version.to_owned());
+        self.files.insert(name.to_owned(), binary);
+        self.files.insert(
+            format!("{name}.sha256"),
+            cf_checksum_contents(&sha, name).unwrap(),
+        );
+    }
+
+    fn read(&self, request: &str) -> Option<Vec<u8>> {
+        use serde_json::json;
+        let path = request
+            .lines()
+            .next()?
+            .strip_prefix("GET ")?
+            .split_whitespace()
+            .next()?;
+        if path.starts_with("/registry/project/group/project/package/legacy-fixture/") {
+            let version = self.version.as_deref()?;
+            assert!(path.ends_with(version));
+            return Some(json!({
+                "version":version,
+                "packageFiles": self.files.keys().map(|name| json!({"name":name})).collect::<Vec<_>>(),
+            }).to_string().into_bytes());
+        }
+        if path.starts_with("/registry/project/group/project/package?") {
+            return Some(if self.version.is_some() {
+                json!({"_embedded":{"simplePackageInfoModelList":[{"id":"legacy-fixture","name":"project","type":"generic"}]},"page":{"number":0,"totalPages":1}})
+            } else {
+                json!({"page":{"number":0,"totalPages":0,"totalElements":0}})
+            }.to_string().into_bytes());
+        }
+        let (version, filename) = path
+            .strip_prefix("/project/group/project/package/-/generic/project/")?
+            .split_once('/')?;
+        if Some(version) != self.version.as_deref() {
+            return None;
+        }
+        self.files.get(filename).cloned()
+    }
+
+    fn upload(&mut self, request: &str) {
+        let relevant = request
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap();
+        let (version, filename) = relevant.rsplit_once('/').unwrap();
+        let version = version.rsplit('/').next().unwrap();
+        self.version = Some(version.to_owned());
+        self.files.insert(
+            filename.to_owned(),
+            request
+                .split_once("\r\n\r\n")
+                .unwrap()
+                .1
+                .as_bytes()
+                .to_vec(),
+        );
+    }
+}
+
 fn scripted_status_server(
     responses: Vec<(&'static str, Vec<u8>)>,
+) -> (Url, Arc<Mutex<Vec<String>>>, std::thread::JoinHandle<()>) {
+    scripted_gitflic_server(responses, true)
+}
+
+fn scripted_gitflic_server(
+    responses: Vec<(&'static str, Vec<u8>)>,
+    legacy_cf_fixture: bool,
 ) -> (Url, Arc<Mutex<Vec<String>>>, std::thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
@@ -2726,30 +2857,66 @@ fn scripted_status_server(
     let server_trace = Arc::clone(&trace);
     let server = std::thread::spawn(move || {
         let mut responses = std::collections::VecDeque::from(responses);
-        while responses.front().is_some() {
+        let mut package = LegacyGitFlicPackageFixture::default();
+        let mut releases_seen = 0;
+        let mut package_checked = false;
+        while responses.front().is_some()
+            || (legacy_cf_fixture && releases_seen > 0 && !package_checked)
+        {
             let (mut stream, _) = listener.accept().unwrap();
             let bytes = read_http_request(&mut stream);
             let request = String::from_utf8_lossy(&bytes).into_owned();
+            if legacy_cf_fixture
+                && releases_seen == 1
+                && let Some(body) = package.read(&request)
+            {
+                if request.contains("/package/-/generic/")
+                    && request.lines().next().unwrap().contains(".sha256 ")
+                {
+                    package_checked = true;
+                }
+                send_fixture_response(&mut stream, "200 OK", &body);
+                continue;
+            }
             server_trace.lock().unwrap().push(request.clone());
             if request.starts_with("PUT ") && request.contains("/package/-/generic/") {
-                let status = if request.starts_with("PUT ")
-                    && request
-                        .lines()
-                        .next()
-                        .is_some_and(|line| line.contains(".cf.sha256 "))
-                {
-                    "409 Conflict"
-                } else {
-                    "201 Created"
-                };
+                if legacy_cf_fixture {
+                    package.upload(&request);
+                }
                 write!(
                     stream,
-                    "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 )
                 .unwrap();
                 continue;
             }
             let (status, mut body) = responses.pop_front().unwrap();
+            if request.starts_with("GET /project/group/project/release?") {
+                if request.starts_with("GET /project/group/project/release?size=100&page=0 ") {
+                    releases_seen += 1;
+                }
+                if legacy_cf_fixture && releases_seen == 1 {
+                    let valid = serde_json::from_slice::<serde_json::Value>(&body)
+                        .ok()
+                        .is_some_and(|value| {
+                            let entries = value.as_array().or_else(|| {
+                                value
+                                    .pointer("/_embedded/releaseTagModelList")
+                                    .and_then(serde_json::Value::as_array)
+                            });
+                            entries.is_none_or(|entries| {
+                                entries
+                                    .iter()
+                                    .all(|entry| entry.get("attachmentFiles").is_some())
+                            })
+                        });
+                    if valid {
+                        package.observe_release(&body);
+                    } else {
+                        package_checked = true;
+                    }
+                }
+            }
             if request.starts_with("POST /project/group/project/release ")
                 && let (Some(request_body), Ok(mut response)) = (
                     request.split_once("\r\n\r\n").map(|(_, body)| body),

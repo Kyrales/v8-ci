@@ -169,6 +169,7 @@ impl GitLabPublisher {
                     .commit_sha
                     .get(..12)
                     .unwrap_or(&request.context.commit_sha)
+                    .to_ascii_lowercase()
             ),
         }
     }
@@ -387,7 +388,10 @@ impl ReleasePublisher for GitLabPublisher {
             request.context.project.as_str()
         );
         let validate_tag = |value: &serde_json::Value| {
-            if value["commit"]["id"].as_str() == Some(request.context.commit_sha.as_str()) {
+            if value["commit"]["id"]
+                .as_str()
+                .is_some_and(|id| id.eq_ignore_ascii_case(&request.context.commit_sha))
+            {
                 Ok(())
             } else {
                 Err(IntegrationError::InvalidResponse(
@@ -403,7 +407,10 @@ impl ReleasePublisher for GitLabPublisher {
                 .collect();
             let legacy_cf = manifest.files.len() == 2
                 && manifest.files.keys().any(|name| name.ends_with(".cf"))
-                && existing == format!("v8-ci release for {}", request.context.project.as_str());
+                && existing.lines().next()
+                    == Some(
+                        format!("v8-ci release for {}", request.context.project.as_str()).as_str(),
+                    );
             if value["tag_name"].as_str() != Some(tag.as_str())
                 || (markers.as_slice() != [marker.as_str()] && !(markers.is_empty() && legacy_cf))
             {
@@ -440,6 +447,34 @@ impl ReleasePublisher for GitLabPublisher {
         let mut present = self
             .verify_package_files(&package, &tag, &manifest, cancellation.clone(), deadline)
             .await?;
+        let header = HeaderName::from_static("private-token");
+        if existing_tag.is_none() {
+            let (status, _) = self
+                .client
+                .request_json_with_header(
+                    Method::POST,
+                    &tag_collection,
+                    serde_json::to_vec(
+                        &json!({"tag_name": tag, "ref": request.context.commit_sha}),
+                    )?,
+                    header.clone(),
+                    &self.token,
+                    cancellation.clone(),
+                    deadline,
+                )
+                .await?;
+            if matches!(status, StatusCode::BAD_REQUEST | StatusCode::CONFLICT) {
+                let remote = self
+                    .get_optional(&tag_path, cancellation.clone(), deadline)
+                    .await?
+                    .ok_or(IntegrationError::InvalidResponse(
+                        "GitLab release tag disappeared",
+                    ))?;
+                validate_tag(&remote)?;
+            } else if !status.is_success() {
+                return Err(IntegrationError::Remote(status));
+            }
+        }
         let mut uploaded = false;
         for entry in &request.files {
             let name = entry.basename()?;
@@ -484,34 +519,6 @@ impl ReleasePublisher for GitLabPublisher {
             ));
         }
 
-        let header = HeaderName::from_static("private-token");
-        if existing_tag.is_none() {
-            let (status, _) = self
-                .client
-                .request_json_with_header(
-                    Method::POST,
-                    &tag_collection,
-                    serde_json::to_vec(
-                        &json!({"tag_name": tag, "ref": request.context.commit_sha}),
-                    )?,
-                    header.clone(),
-                    &self.token,
-                    cancellation.clone(),
-                    deadline,
-                )
-                .await?;
-            if matches!(status, StatusCode::BAD_REQUEST | StatusCode::CONFLICT) {
-                let remote = self
-                    .get_optional(&tag_path, cancellation.clone(), deadline)
-                    .await?
-                    .ok_or(IntegrationError::InvalidResponse(
-                        "GitLab release tag disappeared",
-                    ))?;
-                validate_tag(&remote)?;
-            } else if !status.is_success() {
-                return Err(IntegrationError::Remote(status));
-            }
-        }
         if existing_release.is_none() {
             let (status, _) = self
                 .client

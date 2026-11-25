@@ -277,19 +277,23 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
     ) -> Result<Self, CompositionError> {
         let mut value = Self::new(config, executor, run_id)?;
         value.test_artifacts = restored_store_test_artifacts(store);
-        let naming = resolve_cf_naming_context(
-            store,
-            &config.project,
-            config
-                .gitflic
-                .as_ref()
-                .map(|gitflic| gitflic.project.as_str()),
-        )
-        .map_err(|error| CompositionError::Server(error.to_string()))?;
-        let cf_name = release_cf_name(&naming)
+        if store.state_snapshot().get(&StepId::new("v8.make.cf"))
+            == Some(&crate::domain::StepState::Succeeded)
+        {
+            let naming = resolve_cf_naming_context(
+                store,
+                &config.project,
+                config
+                    .gitflic
+                    .as_ref()
+                    .map(|gitflic| gitflic.project.as_str()),
+            )
             .map_err(|error| CompositionError::Server(error.to_string()))?;
-        value.cf_artifact = restore_cf_artifact(store, &cf_name)
-            .map_err(|error| CompositionError::Server(error.to_string()))?;
+            let cf_name = release_cf_name(&naming)
+                .map_err(|error| CompositionError::Server(error.to_string()))?;
+            value.cf_artifact = restore_cf_artifact(store, &cf_name)
+                .map_err(|error| CompositionError::Server(error.to_string()))?;
+        }
         value.prepared = value
             .provider
             .hydrate_prepared(store)
@@ -1425,6 +1429,46 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             title: context.ref_name.clone(),
             context: context.clone(),
         };
+        let deadline = tokio::time::Instant::now() + config.request_timeout;
+        let _release_lock = if config.publish_mode == crate::config::PublishMode::Live
+            && store.identity().is_some()
+        {
+            let root = self
+                .config
+                .policy
+                .continuation()
+                .durable_lock_root
+                .join("releases");
+            let endpoint = config.api_url.origin().ascii_serialization();
+            let key = match crate::infobase::lock::DatabaseLockKey::new(&endpoint, &config.project)
+            {
+                Ok(key) => key,
+                Err(error) => return infra(&self.config.redactions, "release.lock", error),
+            };
+            let owner = crate::infobase::lock::LockOwner {
+                run_id: store
+                    .identity()
+                    .map(|identity| identity.run_id.clone())
+                    .unwrap_or_default(),
+                host: host_name(),
+            };
+            let timeout = config.request_timeout;
+            let token = cancellation.clone();
+            match tokio::task::spawn_blocking(move || {
+                crate::infobase::lock::acquire_cancellable(&root, &key, &owner, timeout, &token)
+            })
+            .await
+            {
+                Ok(Ok(lock)) => Some(lock),
+                Ok(Err(_)) if cancellation.is_cancelled() => {
+                    return StepExecutionOutcome::Cancelled;
+                }
+                Ok(Err(error)) => return infra(&self.config.redactions, "release.lock", error),
+                Err(error) => return infra(&self.config.redactions, "release.lock", error),
+            }
+        } else {
+            None
+        };
         if config.publish_mode == crate::config::PublishMode::Live {
             let operation_id = match context.ref_kind {
                 crate::ci_context::RefKind::Branch => format!(
@@ -1468,7 +1512,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                 },
                 config.publish_mode,
                 cancellation,
-                tokio::time::Instant::now() + config.request_timeout,
+                deadline,
             )
             .await;
         if let Some(log) = self.active_stage_log() {

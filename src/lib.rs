@@ -384,10 +384,23 @@ async fn run_cli_inner(
             Ok(AppExitCode::Success)
         }
         Command::Validate { pipeline, .. } => {
-            if pipeline.is_some() || config.default_pipeline.is_some() {
-                let pipeline = resolve_pipeline(&config, pipeline)?;
-                Planner::build(&config, &pipeline)
-                    .map_err(|error| AppError::Config(error.to_string()))?;
+            let plans = if pipeline.is_some() || config.default_pipeline.is_some() {
+                vec![
+                    Planner::build(&config, &resolve_pipeline(&config, pipeline)?)
+                        .map_err(|error| AppError::Config(error.to_string()))?,
+                ]
+            } else {
+                config
+                    .pipelines
+                    .keys()
+                    .map(|name| {
+                        Planner::build(&config, name)
+                            .map_err(|error| AppError::Config(error.to_string()))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            for plan in &plans {
+                resolve_release_extensions(&config, plan, None)?;
             }
             eprintln!("[v8-ci] [INFO] Validation: static configuration passed");
             if !policy.continuation().trusted_tool_roots.is_empty() {
@@ -1048,16 +1061,31 @@ fn resumed_executor_config(
     configured
 }
 
+pub(crate) fn resolve_release_extensions(
+    config: &config::ResolvedConfig,
+    plan: &domain::Plan,
+    executor: Option<&ExecutorContext<'_>>,
+) -> Result<Option<Vec<String>>, AppError> {
+    let Some(node) = plan.node(&domain::StepId::new("v8.make.cfe")) else {
+        return Ok(None);
+    };
+    let layout = match executor {
+        Some(executor) => runner::ProjectSourceLayout::for_executor(&config.project, executor),
+        None => runner::ProjectSourceLayout::read(&config.project),
+    };
+    layout
+        .and_then(|layout| layout.select_extensions(node.extensions()))
+        .map(Some)
+        .map_err(|error| AppError::Config(error.to_string()))
+}
+
 fn freeze_release_extensions(
     store: &mut RunStore,
     config: &config::ResolvedConfig,
     plan: &domain::Plan,
     executor: &ExecutorContext<'_>,
 ) -> Result<(), AppError> {
-    if let Some(node) = plan.node(&domain::StepId::new("v8.make.cfe")) {
-        let extensions = runner::ProjectSourceLayout::for_executor(&config.project, executor)
-            .and_then(|layout| layout.select_extensions(node.extensions()))
-            .map_err(|error| AppError::Config(error.to_string()))?;
+    if let Some(extensions) = resolve_release_extensions(config, plan, Some(executor))? {
         store
             .freeze_release_extensions(extensions)
             .map_err(|error| AppError::Unavailable(error.to_string()))?;
@@ -1344,6 +1372,12 @@ async fn continue_pipeline(
     let sonar_prefix = plan
         .prefix_through(&sonar_target)
         .map_err(|error| AppError::Config(error.to_string()))?;
+    let terminal_frontier = sonar_prefix.nodes.len() == plan.nodes().len();
+    if !terminal_frontier && handoff_out.is_none() {
+        return Err(AppError::Config(
+            "--handoff-out is required before the final pipeline frontier".to_owned(),
+        ));
+    }
     steps::sonar::validate_continuation_checkout(&sonar_prefix, &store.state_snapshot())
         .map_err(|error| AppError::Config(error.to_string()))?;
     // Reject a conflicting immutable image expectation before claiming the
@@ -1555,7 +1589,7 @@ async fn continue_pipeline(
         .record_cumulative_outcome(summary.exit_code())
         .map_err(|error| AppError::Unavailable(error.to_string()))?;
 
-    if target.as_str() == config::StepKind::Cleanup.identity() && handoff_out.is_none() {
+    if terminal_frontier && handoff_out.is_none() {
         let exit = store
             .finish_with_retention(cumulative, !config.cleanup.enabled)
             .map_err(|error| AppError::Unavailable(error.to_string()))?;
@@ -1564,7 +1598,7 @@ async fn continue_pipeline(
         return Ok(adapt_segment_exit(context_source, through, exit));
     }
     let output = handoff_out.ok_or_else(|| {
-        AppError::Config("--handoff-out is required before the cleanup frontier".to_owned())
+        AppError::Config("--handoff-out is required before the final pipeline frontier".to_owned())
     })?;
     let pending_digest = continuation_export_digest(&store, &target)?;
     let pending = generations

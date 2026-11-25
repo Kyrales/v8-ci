@@ -1,6 +1,6 @@
 use super::{
-    BoundedHttpClient, IntegrationError, PublicationEvidence, ReleaseFile, ReleasePublication,
-    ReleasePublisher, ReleaseRequest, ReleaseRetention, reject_reparse_chain,
+    BoundedHttpClient, IntegrationError, PublicationEvidence, ReleasePublication, ReleasePublisher,
+    ReleaseRequest, ReleaseRetention, reject_reparse_chain,
 };
 use crate::ci_context::RefKind;
 use crate::config::{PublishMode, RedactionSet, SecretString};
@@ -172,37 +172,6 @@ impl GitFlicPublisher {
             request.title,
             links.join("\n")
         ))
-    }
-
-    async fn upload_packages(
-        &self,
-        request: &ReleaseRequest,
-        identity: &ReleaseIdentity,
-        cancellation: CancellationToken,
-        deadline: Instant,
-    ) -> Result<bool, IntegrationError> {
-        let version = identity.package_version()?;
-        let mut uploaded = false;
-        for file in &request.files {
-            let name = file_name(file)?;
-            let (status, _) = self
-                .registry_client
-                .request_raw_authenticated(
-                    Method::PUT,
-                    &self.package_path(&version, name),
-                    file.bytes.clone(),
-                    &self.registry_token,
-                    cancellation.clone(),
-                    deadline,
-                )
-                .await?;
-            match status {
-                status if status.is_success() => uploaded = true,
-                StatusCode::CONFLICT => {}
-                status => return Err(IntegrationError::Remote(status)),
-            }
-        }
-        Ok(uploaded)
     }
 
     async fn verify_package_files(
@@ -1020,25 +989,21 @@ impl ReleasePublisher for GitFlicPublisher {
             .get_tag(&identity.tag, cancellation.clone(), deadline)
             .await?;
         let description = self.release_description(&request, &identity, &manifest)?;
-        let mut preflight = None;
-        if has_cfe {
-            if let Some(tag) = &existing_tag {
-                validate_tag_identity(tag, &identity)?;
-            }
-            let release = self
-                .reconcile_release(&identity, &description, cancellation.clone(), deadline)
-                .await?;
-            if existing_tag.is_none() && release.is_some() {
-                return Err(IntegrationError::InvalidResponse(
-                    "GitFlic release has no matching tag",
-                ));
-            }
-            let version = identity.package_version()?;
-            let present = self
-                .verify_package_files(&version, &manifest, cancellation.clone(), deadline)
-                .await?;
-            preflight = Some((release, version, present));
+        if let Some(tag) = &existing_tag {
+            validate_tag_identity(tag, &identity)?;
         }
+        let existing_release = self
+            .reconcile_release(&identity, &description, cancellation.clone(), deadline)
+            .await?;
+        if existing_tag.is_none() && existing_release.is_some() {
+            return Err(IntegrationError::InvalidResponse(
+                "GitFlic release has no matching tag",
+            ));
+        }
+        let version = identity.package_version()?;
+        let present = self
+            .verify_package_files(&version, &manifest, cancellation.clone(), deadline)
+            .await?;
         match existing_tag {
             Some(tag) => validate_tag_identity(&tag, &identity)?,
             None => {
@@ -1093,30 +1058,16 @@ impl ReleasePublisher for GitFlicPublisher {
             }
         }
 
-        let (existing_release, uploaded) = if let Some((release, version, present)) = preflight {
-            let uploaded = self
-                .reconcile_package_files(
-                    &request,
-                    &version,
-                    &manifest,
-                    present,
-                    cancellation.clone(),
-                    deadline,
-                )
-                .await?;
-            (release, uploaded)
-        } else {
-            let release = self
-                .reconcile_release(&identity, &description, cancellation.clone(), deadline)
-                .await?;
-            let uploaded = if release.is_none() {
-                self.upload_packages(&request, &identity, cancellation.clone(), deadline)
-                    .await?
-            } else {
-                false
-            };
-            (release, uploaded)
-        };
+        let uploaded = self
+            .reconcile_package_files(
+                &request,
+                &version,
+                &manifest,
+                present,
+                cancellation.clone(),
+                deadline,
+            )
+            .await?;
         let release = match existing_release {
             Some(release) => release,
             None => {
@@ -1761,15 +1712,6 @@ fn safe_segment(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-}
-
-fn file_name(file: &ReleaseFile) -> Result<&str, IntegrationError> {
-    Path::new(&file.metadata.relative_path)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| {
-            IntegrationError::InvalidArtifact(file.metadata.relative_path.clone().into())
-        })
 }
 
 fn registry_origin(endpoint: &Url) -> Result<Url, IntegrationError> {
