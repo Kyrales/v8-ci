@@ -82,6 +82,7 @@ pub trait ReportPublisher: Send + Sync {
 pub struct ReleaseFile {
     pub metadata: crate::run_store::ArtifactMetadata,
     pub bytes: Vec<u8>,
+    pub display_name: Option<String>,
 }
 
 #[derive(Clone, Debug)]

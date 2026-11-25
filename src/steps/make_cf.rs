@@ -484,6 +484,49 @@ impl<'executor, 'context> MakeCfStep<'executor, 'context> {
         Ok(())
     }
 
+    pub(crate) async fn initialize_extension_database(
+        &self,
+        store: &mut RunStore,
+        database: &Path,
+        cancellation: CancellationToken,
+    ) -> Result<(), MakeCfError> {
+        let data = store.root().join("ibcmd-data");
+        fs::create_dir_all(&data).map_err(MakeCfError::Io)?;
+        store.register_infobase(DatabasePayloadKind::IbcmdData, &data)?;
+        let directory = database
+            .parent()
+            .ok_or_else(|| MakeCfError::InvalidArtifact(database.to_path_buf()))?;
+        let mapped_data = self.executor.map_path(&data)?;
+        let mapped_database = self.executor.map_path(directory)?;
+        let output = self
+            .executor
+            .run(
+                ExecutorCommand {
+                    executable: self.ibcmd.clone(),
+                    args: [
+                        OsString::from("infobase"),
+                        OsString::from(format!("--data={mapped_data}")),
+                        OsString::from(format!("--db-path={mapped_database}")),
+                        OsString::from("create"),
+                    ]
+                    .into(),
+                    cwd: directory.to_path_buf(),
+                    env: BTreeMap::new(),
+                    timeout: self.timeout,
+                    sensitivity: ProcessSensitivity::sensitive(self.redactions.clone()),
+                    id: ExecutionId::new("make-cfe-create-ibcmd", 0),
+                    log: self.log.clone(),
+                },
+                cancellation,
+            )
+            .await?;
+        if output.status != ProcessStatus::Exited(0) {
+            return Err(MakeCfError::Command(CommandOutcome::InfraFailed));
+        }
+        store.verify_file_infobase(database)?;
+        Ok(())
+    }
+
     async fn save_with_ibcmd(
         &self,
         artifact: &Path,

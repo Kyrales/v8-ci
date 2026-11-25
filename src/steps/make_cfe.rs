@@ -40,6 +40,62 @@ mod tests {
     }
 
     #[test]
+    fn continue_rejects_missing_or_changed_cfe_after_success() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = RunStore::create(temp.path(), Default::default()).unwrap();
+        let staging = store.root().join("staging/cfe/test");
+        std::fs::create_dir_all(&staging).unwrap();
+        let names = ["Колонтитулы".to_owned()];
+        let basename = release_cfe_name(&names[0]);
+        std::fs::write(staging.join(&basename), b"extension").unwrap();
+        let manifest = commit_cfe_manifest(&mut store, &staging, &names).unwrap();
+        assert_eq!(restore_cfe_artifacts(&store, &names).unwrap(), manifest);
+        assert!(restore_cfe_artifacts(&store, &["YAXUNIT".to_owned()]).is_err());
+        let output = store
+            .root()
+            .join(&manifest.artifacts[0].metadata.relative_path);
+        std::fs::write(&output, b"corrupted").unwrap();
+        assert!(restore_cfe_artifacts(&store, &names).is_err());
+        std::fs::write(output, b"extension").unwrap();
+        std::fs::remove_file(store.root().join(MANIFEST_PATH)).unwrap();
+        assert!(restore_cfe_artifacts(&store, &names).is_err());
+        assert!(
+            !store
+                .portable_artifact_paths()
+                .iter()
+                .any(|path| path.starts_with("results/cfe"))
+        );
+    }
+
+    #[test]
+    fn continue_restores_cfe_release_inputs_from_durable_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = RunStore::create(temp.path(), Default::default()).unwrap();
+        let run_id = store
+            .root()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let extensions = vec!["Колонтитулы".to_owned()];
+        store.freeze_release_extensions(extensions.clone()).unwrap();
+        let staging = store.root().join("staging/cfe/test");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join(release_cfe_name(&extensions[0])), b"extension").unwrap();
+        let manifest = commit_cfe_manifest(&mut store, &staging, &extensions).unwrap();
+        store
+            .finish(crate::domain::AppExitCode::Success, false)
+            .unwrap();
+        drop(store);
+        let resumed = RunStore::open_local_workspace(temp.path(), &run_id).unwrap();
+        let frozen = resumed.release_extensions().unwrap();
+        assert_eq!(frozen, extensions);
+        assert_eq!(restore_cfe_artifacts(&resumed, frozen).unwrap(), manifest);
+        assert!(resumed.portable_artifact_paths().is_empty());
+    }
+
+    #[test]
     fn cfe_export_uses_assigned_infobase() {
         use crate::runner::AssignedCredentials;
         use crate::steps::make_cf::MakeCfStep;
@@ -134,6 +190,54 @@ pub(crate) fn checksum_bytes(sha256: &str, basename: &str) -> Vec<u8> {
     format!("{sha256}  {basename}\n").into_bytes()
 }
 
+pub(crate) fn restore_cfe_artifacts(
+    store: &RunStore,
+    expected_extensions: &[String],
+) -> Result<CfeManifest, MakeCfeError> {
+    let metadata = store
+        .artifact_metadata(MANIFEST_PATH)
+        .ok_or(MakeCfeError::InvalidManifest)?;
+    if metadata.size > 4 * 1024 * 1024 {
+        return Err(MakeCfeError::InvalidManifest);
+    }
+    let path = store
+        .registered_artifact_path(MANIFEST_PATH)?
+        .ok_or(MakeCfeError::InvalidManifest)?;
+    let manifest: CfeManifest = serde_json::from_slice(&std::fs::read(path)?)?;
+    if manifest.version != 1
+        || expected_extensions.is_empty()
+        || manifest.artifacts.len() != expected_extensions.len()
+    {
+        return Err(MakeCfeError::InvalidManifest);
+    }
+    for (artifact, extension) in manifest.artifacts.iter().zip(expected_extensions) {
+        if &artifact.extension != extension {
+            return Err(MakeCfeError::InvalidManifest);
+        }
+        let basename = release_cfe_name(extension);
+        let binary = format!("results/cfe/{basename}");
+        let checksum = format!("{binary}.sha256");
+        let expected_checksum = checksum_bytes(&artifact.metadata.sha256, &basename);
+        if artifact.metadata.relative_path != binary
+            || artifact.metadata.size == 0
+            || artifact.checksum.relative_path != checksum
+            || artifact.checksum.size != expected_checksum.len() as u64
+            || store.artifact_metadata(&binary).as_ref() != Some(&artifact.metadata)
+            || store.artifact_metadata(&checksum).as_ref() != Some(&artifact.checksum)
+            || store.registered_artifact_path(&binary)?.is_none()
+        {
+            return Err(MakeCfeError::InvalidManifest);
+        }
+        let path = store
+            .registered_artifact_path(&checksum)?
+            .ok_or(MakeCfeError::InvalidManifest)?;
+        if std::fs::read(path)? != expected_checksum {
+            return Err(MakeCfeError::InvalidManifest);
+        }
+    }
+    Ok(manifest)
+}
+
 pub(crate) fn commit_cfe_manifest(
     store: &mut RunStore,
     staging: &Path,
@@ -180,6 +284,8 @@ pub(crate) fn commit_cfe_manifest(
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum MakeCfeError {
+    #[error("CFE manifest is missing or does not match the release extensions")]
+    InvalidManifest,
     #[error("invalid CFE output: {0}")]
     InvalidOutput(PathBuf),
     #[error(transparent)]

@@ -380,6 +380,29 @@ fn exporter_rejects_forbidden_secret_and_protocol_caps_cannot_be_raised() {
 }
 
 #[test]
+fn cfe_binary_is_excluded_even_under_a_portable_path() {
+    let (temp, policy, source, identity) = setup();
+    let relative = PathBuf::from("results/publications/report.publish/extension.cfe");
+    fs::write(source.join(&relative), b"extension").unwrap();
+    let output = temp.path().join("exports/handoff-cfe");
+    assert!(
+        HandoffExporter::export(
+            &policy,
+            &source,
+            &output,
+            &identity,
+            1,
+            uuid::Uuid::new_v4().to_string(),
+            StepId::new("report.publish"),
+            BTreeMap::new(),
+            &[relative],
+            &RedactionSet::default(),
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn handoff_generation_nonce_is_claimed_exactly_once() {
     let (temp, policy, source, identity) = setup();
     let plan = plan(temp.path());

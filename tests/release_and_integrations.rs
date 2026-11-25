@@ -135,6 +135,7 @@ fn direct_release_request(kind: RefKind, ref_name: &str, title: &str) -> Release
                     sha256: cf_hash,
                 },
                 bytes: cf_bytes,
+                display_name: None,
             },
             ReleaseFile {
                 metadata: ArtifactMetadata {
@@ -143,6 +144,7 @@ fn direct_release_request(kind: RefKind, ref_name: &str, title: &str) -> Release
                     sha256: checksum_hash,
                 },
                 bytes: checksum_bytes,
+                display_name: None,
             },
         ],
         context,
