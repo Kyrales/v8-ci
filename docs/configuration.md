@@ -285,7 +285,7 @@ approved_shared_lock_roots: [C:\ci-locks]
 Если Allure ещё не установлен, используйте [готовую Compose-схему API/UI](allure-docker.md)
 с отдельным хранилищем истории и инструкцией подключения `report.publish`.
 
-Доступны Allure (`allure`), GitFlic (`gitflic`) и Telegram (`telegram`). Поля Allure и GitFlic
+Доступны Allure (`allure`), GitFlic (`gitflic`), GitLab (`gitlab`) и Telegram (`telegram`). Поля Allure и GitFlic
 показаны в [примере](../v8ci.example.yaml); Telegram использует `api_url`, `chat_id`, `token`,
 `request_timeout`, `publish_mode`. Режимы:
 
@@ -293,7 +293,7 @@ approved_shared_lock_roots: [C:\ci-locks]
 - `dry-run` — запрос не отправляется, сохраняется evidence;
 - `live` — выполняется реальная публикация по настроенному HTTP или HTTPS URL.
 
-`report.publish` использует Allure, `release.publish` — GitFlic, `notify.send` — Telegram.
+`report.publish` использует Allure, `release.publish` — GitFlic или GitLab, `notify.send` — Telegram.
 После `v8.make.cf` два отдельных файла загружаются без ZIP в Generic Package Registry, а
 GitFlic Release получает ссылки на них: для запуска из ветки — `<project>_snap.cf` и
 `<project>_snap.cf.sha256`. Теги `1.1.5.1`, `1_1_5_1`,
@@ -336,8 +336,9 @@ Allure-отчёт. Токены храните в окружении.
 
 ## Schema v2 и continuation policy
 
-В v2 integrations вложены в `report.publish`, `release.publish` и `notify.send`; pipeline явно
-заканчивается `v8.cleanup`. GitFlic `snapshot_retention` принимает 1–100 и по умолчанию равен 5.
+В v2 integrations вложены в `report.publish`, `release.publish` и `notify.send`. Конвейер с
+`v8.prepare` заканчивается `v8.cleanup`. В коротком релизном конвейере `v8.cleanup`
+опционален. GitFlic `snapshot_retention` принимает 1–100 и по умолчанию равен 5.
 Полный пример находится в [v8ci.example.yaml](../v8ci.example.yaml).
 
 Нормализованный `context.json` содержит `provider`, стабильный `project`, `pipeline_id`,
