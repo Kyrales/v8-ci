@@ -505,7 +505,7 @@ pub struct RawExecSpec {
 #[serde(untagged)]
 pub enum RawStepSpec {
     Short(String),
-    Extended(RawExtendedStep),
+    Extended(Box<RawExtendedStep>),
 }
 
 #[derive(Clone, Debug, Default)]
