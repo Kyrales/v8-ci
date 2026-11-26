@@ -396,8 +396,9 @@ public sealed class ShellTests
                 Pump();
                 var pathBox = (TextBox)window.FindName("ProjectPathBox");
                 var tabs = (TabControl)window.FindName("NavigationTabs");
-                Assert.Equal(8, tabs.Items.Count);
+                Assert.Equal(9, tabs.Items.Count);
                 Assert.Equal("Запуск", tabs.Items[0]);
+                Assert.Equal("Серверы", tabs.Items[ShellViewModel.ServersSection]);
                 await model.SelectProjectAsync(first, CancellationToken.None);
                 for (var i = 0; i < 9; i++)
                 {
