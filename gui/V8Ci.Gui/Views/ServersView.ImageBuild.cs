@@ -32,7 +32,7 @@ public partial class ServersView
         var current = imageDrafts.GetValueOrDefault(profile.Id) ?? saved ?? new RemoteImageInputs();
         var baseSection = ImageSection("Исходная база");
         var baseMode = SourceOptions(baseSection, "Источник базы", ["Оставить текущий", "Выгрузка .dt", "Файловая база 1Cv8.1CD"],
-            saved?.Base.ExistingServerPath is not null, saved?.Base == current.Base && saved?.Base.ExistingServerPath is not null ? 0 : current.BaseFormat == RemoteBaseFormat.File ? 2 : 1);
+            saved is not null, saved is not null ? 0 : current.BaseFormat == RemoteBaseFormat.File ? 2 : 1);
         var baseCurrent = PathSummary(baseSection,"На ПК");
         var baseEditor = new StackPanel();
         var baseFile = FileInput(baseEditor, "Путь на ПК", current.Base.LocalPath, "Исходная база|*.dt;*.1cd|Все файлы|*");
@@ -48,7 +48,7 @@ public partial class ServersView
 
         var platformSection = ImageSection("Платформа 1С", "Linux x64 · .run или ZIP");
         var platformMode = SourceOptions(platformSection, "Источник платформы", ["Оставить текущий", "Выбрать файл на ПК"],
-            saved?.Platform.ExistingServerPath is not null, saved?.Platform == current.Platform && saved?.Platform.ExistingServerPath is not null ? 0 : 1);
+            saved is not null, saved is not null ? 0 : 1);
         var platformCurrent = PathSummary(platformSection,"На ПК");
         var platformCurrentVersion = Text("");
         platformSection.Children.Add(platformCurrentVersion);
@@ -60,8 +60,7 @@ public partial class ServersView
 
         var edtSection = ImageSection("EDT", "Offline Linux x64 · .tar.gz");
         var edtMode = SourceOptions(edtSection, "Источник EDT", ["Оставить текущий", "Выбрать файл на ПК", "Без EDT"],
-            saved is not null && (saved.Edt is null || saved.Edt.ExistingServerPath is not null),
-            saved is not null && current.Edt == saved.Edt && (saved.Edt is null || saved.Edt.ExistingServerPath is not null) ? 0 : current.Edt is null ? 2 : 1);
+            saved is not null, saved is not null ? 0 : current.Edt is null ? 2 : 1);
         var edtCurrent = PathSummary(edtSection,"На ПК");
         var edtCurrentVersion = Text("");
         edtSection.Children.Add(edtCurrentVersion);
@@ -75,7 +74,7 @@ public partial class ServersView
         static string DisplayRepository(string value) => value.TrimEnd('/').EndsWith(".git", StringComparison.OrdinalIgnoreCase)
             ? value.TrimEnd('/')[..^4] : value;
         var runnerMode = SourceOptions(runnerSection, "Источник v8-runner", ["Оставить текущий", "Изменить репозиторий или версию"],
-            saved is not null, saved is not null && current.RunnerRepository == saved.RunnerRepository && current.RunnerRevision == saved.RunnerRevision ? 0 : 1);
+            saved is not null, saved is not null ? 0 : 1);
         var runnerEditor = new StackPanel();
         var runner = Input(runnerEditor, "Репозиторий", DisplayRepository(current.RunnerRepository));
         var openRepository = Button("↗", () =>
@@ -141,6 +140,9 @@ public partial class ServersView
             baseLocation.Text = layout.BasePath;
             platformLocation.Text = layout.PlatformPath;
             edtLocation.Text = layout.EdtPath ?? "";
+            baseLocation.ToolTip = inputs.Base.ExistingServerPath is null ? "Файл будет скопирован с ПК: " + inputs.Base.LocalPath + "\n" + layout.BasePath : layout.BasePath;
+            platformLocation.ToolTip = inputs.Platform.ExistingServerPath is null ? "Файл будет скопирован с ПК: " + inputs.Platform.LocalPath + "\n" + layout.PlatformPath : layout.PlatformPath;
+            edtLocation.ToolTip = inputs.Edt is { ExistingServerPath: null } edt ? "Файл будет скопирован с ПК: " + edt.LocalPath + "\n" + layout.EdtPath : layout.EdtPath;
             ((FrameworkElement)edtLocation.Parent).Visibility = layout.EdtPath is null ? Visibility.Collapsed : Visibility.Visible;
         }
         baseMode.SelectionChanged += (_,_) =>
