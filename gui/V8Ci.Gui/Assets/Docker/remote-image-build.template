@@ -23,7 +23,7 @@ finish() {
         printf 'Ошибка на этапе %s, код %s.\n' "$stage" "$code" >&2
         state failed || true
     fi
-    rm -rf -- context builder runner-source runner-out overlay || true
+    rm -rf -- context builder runner-out overlay || true
     exit "$code"
 }
 trap finish EXIT
@@ -32,17 +32,12 @@ state running
 sha256sum -- context/inputs/* context/v8-ci > inputs.sha256
 
 stage=runner; state running
-mkdir -m 700 -- runner-source
-git -C runner-source init --quiet
-export GIT_TERMINAL_PROMPT=0 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
-git -C runner-source -c credential.helper= -c core.hooksPath=/dev/null fetch --depth 1 --no-tags -- {{REPOSITORY}} {{REVISION}}
-resolved=$(git -C runner-source rev-parse --verify 'FETCH_HEAD^{commit}')
+docker_cmd buildx build --platform linux/amd64 --no-cache-filter runner-source \
+    --build-arg RUNNER_REPOSITORY={{REPOSITORY}} --build-arg RUNNER_REVISION={{REVISION}} \
+    --output type=local,dest=runner-out builder
+resolved=$(cat -- runner-out/commit)
 [[ $resolved =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]
 commit=$resolved
-git -C runner-source -c core.hooksPath=/dev/null checkout --quiet --detach "$commit"
-mkdir builder/source
-git -C runner-source archive "$commit" | tar -x -C builder/source
-docker_cmd buildx build --platform linux/amd64 --output type=local,dest=runner-out builder
 test -s runner-out/v8-runner && test -x runner-out/v8-runner
 actual=$(cat -- runner-out/version)
 [[ $actual =~ ^v8-runner\ ([0-9]+\.[0-9]+\.[0-9]+([-+][a-zA-Z0-9.-]+)*)$ ]]
