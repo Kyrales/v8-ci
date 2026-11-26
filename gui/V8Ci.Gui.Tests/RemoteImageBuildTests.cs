@@ -66,9 +66,12 @@ public sealed class RemoteImageBuildTests
         Assert.Contains(ssh.Uploads, item => item.Path.EndsWith("/context/v8-ci") && item.Contents == "runtime");
         Assert.Contains(ssh.Uploads, item => item.Path.EndsWith("/context/inputs/base.dt") && item.Contents == "base contents");
         var script = Assert.Single(ssh.Uploads, item => item.Path.EndsWith("/build.sh")).Contents;
-        Assert.Contains("git -C runner-source rev-parse --verify 'FETCH_HEAD^{commit}'", script);
+        Assert.DoesNotContain("git -C", script);
         Assert.Contains("buildx build --platform linux/amd64", script);
-        Assert.Contains("cargo build --locked --release", Assert.Single(ssh.Uploads, item => item.Path.EndsWith("/builder/Dockerfile")).Contents);
+        Assert.Contains("--no-cache-filter runner-source", script);
+        var runnerRecipe = Assert.Single(ssh.Uploads, item => item.Path.EndsWith("/builder/Dockerfile")).Contents;
+        Assert.Contains("git rev-parse --verify 'FETCH_HEAD^{commit}'", runnerRecipe);
+        Assert.Contains("cargo build --locked --release", runnerRecipe);
         Assert.Contains(ssh.Commands, entry => entry.Command.Contains("nohup timeout"));
         Assert.DoesNotContain("docker_cmd push", script);
     }
