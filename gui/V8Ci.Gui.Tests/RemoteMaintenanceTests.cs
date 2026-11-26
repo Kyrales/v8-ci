@@ -112,6 +112,27 @@ public sealed class RemoteMaintenanceTests
     }
 
     [Fact]
+    public async Task PullCanInspectImageWithNoLabels()
+    {
+        const string reference = "docker.io/library/hello-world:linux";
+        var ssh = new FixtureSsh((command, _) =>
+        {
+            if (command.Contains("pull --")) return Ok("");
+            if (command.Contains("image inspect"))
+            {
+                Assert.DoesNotContain(".Config.Labels", command);
+                return Ok("""{"Id":"sha256:fixture","RepoDigests":[]}""");
+            }
+            if (command.Contains("image ls --filter label=v8-ci.runtime")) return Ok("");
+            throw new InvalidOperationException(command);
+        });
+        var registry = new ServerRegistry(ssh,"docker.io",null);
+        var image = await registry.PullAsync(reference,CancellationToken.None);
+        Assert.Equal(reference,image.Reference);
+        Assert.False(image.IsCiImage);
+    }
+
+    [Fact]
     public async Task ImageInUseCannotBeDeleted()
     {
         const string image = "registry.example/project/ci:stable";

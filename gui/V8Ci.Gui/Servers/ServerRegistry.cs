@@ -39,8 +39,7 @@ public sealed class ServerRegistry
     {
         const string format = """'{{.Repository}}\t{{.Tag}}\t{{.ID}}\t{{.Digest}}'""";
         var listings = await RunDockerAsync($"image ls --digests --no-trunc --format {format}", ct);
-        var marked = await RunDockerAsync("image ls --filter label=v8-ci.runtime --no-trunc --format '{{.ID}}'", ct);
-        var ciIds = Lines(marked).ToHashSet(StringComparer.Ordinal);
+        var ciIds = await ListCiImageIdsAsync(ct);
         var images = Lines(listings).Select(line => line.Split('\t')).Where(parts => parts.Length == 4).ToArray();
         var digests = images.Where(parts => parts[0] != "<none>" && parts[3] != "<none>")
             .ToLookup(parts => parts[2], parts => parts[0] + "@" + parts[3], StringComparer.Ordinal);
@@ -104,7 +103,8 @@ public sealed class ServerRegistry
         if (!reference.Contains('@') && (SameReference(workingImage, reference) || SameReference(rollbackImage, reference)))
             throw new ServerRegistryException("Этот тег закреплён для CI или сохранён для отката. Укажите другой тег или точный digest.");
         await RunDockerAsync($"pull -- {Quote(reference)}", ct, TimeSpan.FromMinutes(30));
-        return await InspectImageAsync(reference, ct) ?? throw new ServerRegistryException("Загруженный образ не найден в Docker Engine.");
+        var imageInfo = await InspectImageAsync(reference, ct) ?? throw new ServerRegistryException("Загруженный образ не найден в Docker Engine.");
+        return imageInfo with { IsCiImage = imageInfo.IsCiImage || (await ListCiImageIdsAsync(ct)).Contains(imageInfo.Id) };
     }
 
     public async Task RemoveAsync(string image, string? activeImage, string? rollbackImage, CancellationToken ct,
@@ -155,7 +155,7 @@ public sealed class ServerRegistry
 
     private async Task<ServerImage?> InspectImageAsync(string reference, CancellationToken ct)
     {
-        var format = """'{"Id":{{json .Id}},"RepoDigests":{{json .RepoDigests}},"Config":{"Labels":{{json .Config.Labels}}}}'""";
+        var format = """'{"Id":{{json .Id}},"RepoDigests":{{json .RepoDigests}}}'""";
         var result = await ssh.RunAsync($"{docker} image inspect --format {format} -- {Quote(reference)}", ct);
         if (result.ExitCode != 0 && (result.Error.Contains("No such image", StringComparison.OrdinalIgnoreCase) ||
             result.Error.Contains("No such object", StringComparison.OrdinalIgnoreCase))) return null;
@@ -165,15 +165,20 @@ public sealed class ServerRegistry
             using var document = JsonDocument.Parse(result.Output);
             var image = document.RootElement.ValueKind == JsonValueKind.Array ? document.RootElement[0] : document.RootElement;
             var digests = image.GetProperty("RepoDigests");
-            var labels = image.GetProperty("Config").GetProperty("Labels");
             return new ServerImage(reference, image.GetProperty("Id").GetString()!,
                 digests.ValueKind == JsonValueKind.Array ? digests.EnumerateArray().Select(item => item.GetString()!).ToArray() : [],
-                SameReference(workingImage, reference) || labels.ValueKind == JsonValueKind.Object && labels.TryGetProperty("v8-ci.runtime", out _));
+                SameReference(workingImage, reference));
         }
         catch (Exception error) when (error is JsonException or KeyNotFoundException or InvalidOperationException or IndexOutOfRangeException)
         {
             throw new ServerRegistryException("Docker Engine вернул неожиданные сведения об образе.");
         }
+    }
+
+    private async Task<HashSet<string>> ListCiImageIdsAsync(CancellationToken ct)
+    {
+        var marked = await RunDockerAsync("image ls --filter label=v8-ci.runtime --no-trunc --format '{{.ID}}'", ct);
+        return Lines(marked).ToHashSet(StringComparer.Ordinal);
     }
 
     private async Task<IReadOnlyList<string>> ReadRegistryAsync(string path, string field, CancellationToken ct)
