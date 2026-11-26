@@ -96,6 +96,19 @@ public sealed class RemoteMaintenanceTests
     }
 
     [Fact]
+    public async Task PinnedManifestDigestPreservesRegistryPort()
+    {
+        var digest="sha256:"+new string('a',64);
+        var ssh=new FixtureSsh((command,_)=>
+        {
+            Assert.Contains("'/v2/project/ci/manifests/"+digest+"'",command);
+            return Ok(digest);
+        });
+        var registry=new ServerRegistry(ssh,"registry.example:5443",null);
+        Assert.Equal(digest,await registry.GetManifestDigestAsync("registry.example:5443/project/ci@"+digest,default));
+    }
+
+    [Fact]
     public async Task ManifestDigestRejectsUnexpectedOutput()
     {
         var registry = new ServerRegistry(new FixtureSsh((_, _) => Ok("invalid-response")), "registry.example", null);

@@ -1,0 +1,109 @@
+using System.IO;
+using System.Security.Cryptography;
+using System.Text;
+using static V8Ci.Gui.Servers.ServerSsh;
+
+namespace V8Ci.Gui.Servers;
+
+public sealed partial class ServerImageBuild
+{
+    internal async Task RequireFinalizationIdleAsync(Guid operationId,CancellationToken ct)
+    {
+        var op=Quote(OperationPath(operationId));
+        var result=await ssh.RunAsync($"op={op}; test \"$(realpath -e -- \"$op\")\" = \"$op\" || exit 45; if [ -f \"$op/finalize.lock\" ]; then exec 9< \"$op/finalize.lock\"; flock -n 9 || exit 75; fi",ct);
+        if(result.ExitCode!=0) throw new IOException("Финализация образа ещё выполняется либо её состояние недоступно. Повторите проверку позже.");
+    }
+    internal async Task<RemoteImageBuildState> FinalizeAsync(RemoteImageBuildState candidate,RemoteImageInputs inputs,
+        CancellationToken ct,Func<string,Task>? beforeReplace=null)
+    {
+        if(!candidate.Verified || candidate.ImageId is null) throw new IOException("Сначала требуется проверить собранный образ.");
+        var plan=Preview(candidate.OperationId,inputs);
+        if(candidate.Reference==plan.Reference) return candidate;
+        if(candidate.Reference!=plan.CandidateReference) throw new IOException("Кандидат не относится к выбранному составу образа.");
+        var latest=await GetStatusAsync(candidate.OperationId,ct);
+        if(latest is not {Verified:true} || latest.ImageId!=candidate.ImageId || latest.Reference!=candidate.Reference)
+            throw new IOException("Состояние кандидата изменилось. Обновите сборку.");
+        var target=Quote(plan.Reference);
+        var id=Quote(candidate.ImageId);
+        var operation=Quote(OperationPath(candidate.OperationId));
+        var repository=plan.Reference[..plan.Reference.LastIndexOf(':')];
+        string? previousDigest=null;
+        if(plan.RequiresPush)
+        {
+            try { previousDigest=await new ServerRegistry(ssh,null,plan.Reference,profile.DockerConfigPath).GetManifestDigestAsync(plan.Reference,ct); }
+            catch(ServerRegistryException error) when(error.HttpStatus==404) { }
+        }
+        if(beforeReplace is not null) await beforeReplace(previousDigest is null?"":repository+"@"+previousDigest);
+        var backup=Quote(repository+":v8ci-backup-"+candidate.OperationId.ToString("N"));
+        var tagLock=Quote(root+"/.image-tag-"+Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(plan.Reference)))+".lock");
+        var publish=plan.RequiresPush?$$"""
+            publication_started=1
+            docker_cmd push "$target" > "$op/push-final.log" 2>&1 || exit 71
+            cat "$op/push-final.log" >> "$op/finalize.log"
+            pushed=$(awk '$2 == "digest:" && !seen++ {print $3}' "$op/push-final.log")
+            [[ $pushed =~ ^sha256:[0-9a-f]{64}$ ]] || exit 72
+            actual=$({{RegistryDigest(plan.Reference)}}) || exit 72
+            [[ $actual == "$pushed" ]] || exit 72
+            digest=$pushed
+            """:"digest=-";
+        var rollback=previousDigest is null?"":$$"""
+            docker_cmd pull {{Quote(repository+"@"+previousDigest)}} >> "$op/finalize.log" 2>&1 &&
+            docker_cmd tag {{Quote(repository+"@"+previousDigest)}} "$target" &&
+            docker_cmd push "$target" >> "$op/finalize.log" 2>&1 &&
+            [[ $({{RegistryDigest(plan.Reference)}}) == {{Quote(previousDigest)}} ]] || restored=0
+            """;
+        if(previousDigest is null && plan.RequiresPush) rollback="if (( publication_started )); then restored=0; fi";
+        var registryGuard=!plan.RequiresPush?"":previousDigest is not null
+            ? "[[ $("+RegistryDigest(plan.Reference)+") == "+Quote(previousDigest)+" ]] || exit 45"
+            : $$"""
+              if existing=$( { {{RegistryDigest(plan.Reference)}}; } 2> "$op/tag-check.err"); then
+                exit 45
+              else
+                grep -Eiq 'not found|manifest unknown|MANIFEST_UNKNOWN' "$op/tag-check.err" || exit 45
+              fi
+              """;
+        var result=await ssh.RunAsync("bash -s",ct,$$"""
+            set -euo pipefail
+            op={{operation}}; target={{target}}; candidate={{Quote(candidate.Reference)}}; expected={{id}}; backup={{backup}}
+            docker_cmd() { {{docker}} "$@"; }
+            [[ $(realpath -e -- "$op") == "$op" ]] || exit 45
+            exec 8> "$op/finalize.lock"; flock -n 8 || exit 75
+            tag_lock={{tagLock}}; [[ ! -L $tag_lock ]] || exit 45
+            exec 7> "$tag_lock"; flock -n 7 || exit 75
+            {{registryGuard}}
+            [[ $({{ImageIdentity(candidate.Reference)}}) == {{Quote(candidate.ImageId+" "+candidate.OperationId.ToString("N"))}} ]] || exit 45
+            old=$(docker_cmd image inspect --format {{Quote("{{.Id}}")}} -- "$target" 2>/dev/null || true)
+            if [[ -n $old ]]; then docker_cmd tag "$old" "$backup"; fi
+            changed=0; publication_started=0
+            restore() {
+              code=$?; trap - EXIT
+              if (( code != 0 && changed == 1 )) && [[ ! -f "$op/finalized" ]]; then
+                restored=1
+                if [[ -n $old ]]; then docker_cmd tag "$old" "$target" || restored=0
+                else docker_cmd image rm --no-prune -- "$target" >> "$op/finalize.log" 2>&1 || restored=0; fi
+                {{rollback}}
+                if [[ $restored == 1 ]]; then
+                  if [[ -n $old ]]; then docker_cmd image rm --no-prune -- "$backup" >> "$op/finalize.log" 2>&1 || true; fi
+                  printf 'restored\n'; exit 0
+                fi
+              fi
+              exit "$code"
+            }
+            trap restore EXIT
+            changed=1
+            docker_cmd tag "$expected" "$target"
+            {{publish}}
+            [[ $(docker_cmd image inspect --format {{Quote("{{.Id}}")}} -- "$target") == "$expected" ]]
+            printf '%s\nsucceeded\tcomplete\t%s\t%s\t%s\t%s\n' "$target" "$expected" "$digest" {{Quote(candidate.RunnerCommit!)}} {{Quote(candidate.RunnerVersion!)}} > "$op/finalized.tmp"
+            mv -f -- "$op/finalized.tmp" "$op/finalized"
+            trap - EXIT
+            docker_cmd image rm --no-prune -- "$candidate" >> "$op/finalize.log" 2>&1 || true
+            {{(dockerman?"docker_cmd image rm --no-prune -- "+Quote("v8-ci-remote-base:"+candidate.OperationId.ToString("N"))+" >> \"$op/finalize.log\" 2>&1 || true":"")}}
+            if [[ -n $old ]]; then docker_cmd image rm --no-prune -- "$backup" >> "$op/finalize.log" 2>&1 || true; fi
+            printf 'published\n'
+            """,TimeSpan.FromMinutes(30));
+        if(result.ExitCode!=0) throw new IOException("Итоговый тег не подтверждён. Сверьте состояние обслуживания перед повтором.");
+        if(result.Output.Trim()=="restored") return candidate with {Log=candidate.Log+"\nНе удалось заменить итоговый тег. Прежний образ восстановлен."};
+        return await GetStatusAsync(candidate.OperationId,ct) ?? throw new IOException("Итоговое состояние сборки недоступно.");
+    }
+}
