@@ -181,7 +181,53 @@ async fn gitlab_release_dry_run_contains_immutable_pair_evidence() {
     let text = String::from_utf8(evidence.bytes).unwrap();
     assert!(text.contains("gitlab"));
     assert!(text.contains("sha256"));
-    assert!(text.contains("snapshot-0123456789ab"));
+    assert!(text.contains("snapshot-0123456789ab-pipeline-42"));
+}
+
+#[tokio::test]
+async fn gitlab_branch_snapshots_are_distinct_per_pipeline_and_stable_for_retries() {
+    let publisher = GitLabPublisher::for_local_test(
+        Url::parse("http://127.0.0.1:9/api/v4/").unwrap(),
+        "otus/v8_ci_gitlab".into(),
+        "api-token".into(),
+        "registry-token".into(),
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    let mut tags = Vec::new();
+    for (kind, pipeline_id) in [
+        (RefKind::Branch, "53"),
+        (RefKind::Branch, "54"),
+        (RefKind::Branch, "53"),
+        (RefKind::Tag, "53"),
+    ] {
+        let mut request = direct_release_request(kind, "v1.2.3.4", "release");
+        request.context.provider = CiProvider::Gitlab;
+        request.context.pipeline_id = pipeline_id.into();
+        let publication = publisher
+            .publish(
+                request,
+                PublishMode::DryRun,
+                CancellationToken::new(),
+                Instant::now() + Duration::from_secs(1),
+            )
+            .await
+            .unwrap();
+        let ReleasePublication::DryRun { evidence } = publication else {
+            panic!("expected evidence")
+        };
+        let value: serde_json::Value = serde_json::from_slice(&evidence.bytes).unwrap();
+        tags.push(value["tag"].as_str().unwrap().to_owned());
+    }
+    assert_eq!(
+        tags,
+        [
+            "snapshot-0123456789ab-pipeline-53",
+            "snapshot-0123456789ab-pipeline-54",
+            "snapshot-0123456789ab-pipeline-53",
+            "v1.2.3.4"
+        ]
+    );
 }
 
 fn cfe_only_release_request() -> ReleaseRequest {
@@ -475,6 +521,11 @@ async fn gitlab_cfe_release_reconciles_partial_upload_and_checks_conflicts_befor
 }
 
 async fn gitlab_release_live_contract(reconcile: bool) {
+    let old_tag = if reconcile {
+        "snapshot-old"
+    } else {
+        "snapshot-0123456789ab-pipeline-41"
+    };
     let mut request = direct_release_request(RefKind::Branch, "develop", "develop");
     request.files[0].bytes = vec![0x42; 9 * 1024 * 1024];
     let metadata = &mut request.files[0].metadata;
@@ -491,7 +542,7 @@ async fn gitlab_release_live_contract(reconcile: bool) {
     let files = gitlab_package_files(&request);
     let outcome = run_gitlab_sequence(request, move |origin| {
         let project = "/api/v4/projects/otus%2Fv8_ci_gitlab";
-        let tag = "snapshot-0123456789ab";
+        let tag = "snapshot-0123456789ab-pipeline-42";
         let tag_path = format!("GET {project}/repository/tags/{tag} ");
         let release_path = format!("GET {project}/releases/{tag} ");
         let links_path = format!("GET {project}/releases/{tag}/assets/links?");
@@ -529,10 +580,10 @@ async fn gitlab_release_live_contract(reconcile: bool) {
             ]);
         }
         replies.extend([
-            (format!("GET {project}/releases?"), "200 OK", serde_json::json!([{"tag_name":"snapshot-old","created_at":"2026-01-01"}])),
-            (format!("DELETE {project}/releases/snapshot-old "), if reconcile { "404 Not Found" } else { "204 No Content" }, serde_json::json!({})),
-            (format!("DELETE {project}/repository/tags/snapshot-old "), "204 No Content", serde_json::json!({})),
-            (format!("GET {project}/packages?"), "200 OK", serde_json::json!([{"id":42,"name":"v8_ci_gitlab","version":"snapshot-old"},{"id":43,"name":"other","version":"snapshot-old"}])),
+            (format!("GET {project}/releases?"), "200 OK", serde_json::json!([{"tag_name":old_tag,"created_at":"2026-01-01"},{"tag_name":tag,"created_at":"2026-11-26"},{"tag_name":"v1.2.3.4","created_at":"2026-01-01"}])),
+            (format!("DELETE {project}/releases/{old_tag} "), if reconcile { "404 Not Found" } else { "204 No Content" }, serde_json::json!({})),
+            (format!("DELETE {project}/repository/tags/{old_tag} "), "204 No Content", serde_json::json!({})),
+            (format!("GET {project}/packages?"), "200 OK", serde_json::json!([{"id":42,"name":"v8_ci_gitlab","version":old_tag},{"id":43,"name":"other","version":old_tag}])),
             (format!("DELETE {project}/packages/42 "), "204 No Content", serde_json::json!({})),
         ]);
         replies
@@ -550,7 +601,7 @@ async fn gitlab_release_live_contract(reconcile: bool) {
         retention.deleted_release_objects,
         if reconcile { 0 } else { 1 }
     );
-    assert_eq!(retention.deleted_git_tags, vec!["snapshot-old"]);
+    assert_eq!(retention.deleted_git_tags, vec![old_tag]);
 }
 
 fn gitlab_package_files(request: &ReleaseRequest) -> Vec<serde_json::Value> {
