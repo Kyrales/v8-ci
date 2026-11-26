@@ -25,13 +25,20 @@ public sealed class RecipeBuilder
         if (reference.Length > 1024) throw new InvalidOperationException("Имя образа слишком длинное.");
         return reference;
     }
-    public IReadOnlyDictionary<string, string> Generate(ProjectIdentity project, DockerBuildSettings settings)
+    public IReadOnlyDictionary<string, string> Generate(ProjectIdentity project, DockerBuildSettings settings) => Generate(settings, remote: false);
+
+    internal IReadOnlyDictionary<string, string> GenerateRemote(DockerBuildSettings settings) => Generate(settings, remote: true);
+
+    internal const string RuntimeRunnerVersion = "__V8_CI_REMOTE_RUNNER_VERSION__";
+
+    private IReadOnlyDictionary<string, string> Generate(DockerBuildSettings settings, bool remote)
     {
         var reference = Reference(settings);
         if (settings.BaseImage != DockerBuildSettings.DefaultBaseImage && settings.BaseImage != "ubuntu:22.04" ||
             !Regex.IsMatch(settings.OnecVersion, @"\A8\.[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}\z") ||
-            settings.RequiresEdt && !Regex.IsMatch(settings.EdtVersion, @"\A2026\.1\.[0-9]+\z") ||
-            !Regex.IsMatch(settings.RunnerVersion, @"\A0\.11\.[0-9]+\z") || settings.SeedMode is not ("file" or "server"))
+            settings.RequiresEdt && !Regex.IsMatch(settings.EdtVersion, remote ? @"\A[0-9]+(?:\.[0-9]+){1,3}\z" : @"\A2026\.1\.[0-9]+\z") ||
+            !(remote ? settings.RunnerVersion == RuntimeRunnerVersion || Regex.IsMatch(settings.RunnerVersion, @"\A[0-9]+\.[0-9]+\.[0-9]+(?:[-+][a-zA-Z0-9.-]+)*\z") :
+                Regex.IsMatch(settings.RunnerVersion, @"\A0\.11\.[0-9]+\z")) || settings.SeedMode is not ("file" or "server"))
             throw new InvalidOperationException("Для шаблона нужны закреплённый образ Astra UBI18, версия платформы 1С в формате 8.x.x.x, EDT 2026.1 и v8-runner 0.11 для Linux x64. Для другой базы выберите собственный Dockerfile.");
         var extra = new HashSet<string>(["curl", "git", "postgresql-client", "unzip"], StringComparer.Ordinal);
         if (settings.Packages.Count > 16 || settings.Packages.Any(package => !extra.Contains(package)))
