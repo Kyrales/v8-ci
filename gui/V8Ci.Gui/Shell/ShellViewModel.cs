@@ -32,7 +32,7 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
     public bool IsEmpty => !HasProject && SelectedSection != ServersSection && !ShowRemoteRun && !ShowRemoteHistory;
     private int selectedSection;
     public int SelectedSection { get => selectedSection; set { if (value < 0 || value >= Sections.Count) return; selectedSection = value; Changed(); Changed(nameof(SectionTitle)); NotifyRemoteNavigation(); } }
-    public string SectionTitle => Sections[SelectedSection];
+    public string SectionTitle => SelectedSection == ServersSection ? ServersPageTitle : Sections[SelectedSection];
     private string? error;
     public string? Error { get => error; set { error = value; Changed(); } }
 
@@ -168,6 +168,7 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
         Changed(nameof(PolicySettings));
         SelectedDocument = loaded.Get(loaded.ConfigurationPath);
         Documents.Changed += DocumentsChanged;
+        DisconnectForProjectChange();
         selectedProject = project;
         GitBranchName = null; Changed(nameof(GitBranchName)); Changed(nameof(HasGitBranch));
         await RefreshGitBranchAsync();

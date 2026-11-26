@@ -31,6 +31,12 @@
    </Grid>
   </Border>
   <TabControl x:Name="NavigationTabs" Grid.Row="3" TabStripPlacement="Left" ItemsSource="{Binding Sections}" SelectedIndex="{Binding SelectedSection}" Background="{DynamicResource SurfaceBrush}" Foreground="{DynamicResource TextBrush}" BorderBrush="{DynamicResource BorderBrush}" Padding="12">
+   <TabControl.ItemTemplate><DataTemplate><StackPanel Orientation="Horizontal">
+    <TextBlock Text="{Binding}"/>
+    <TextBlock Text="●" Foreground="{DynamicResource SuccessBrush}" Margin="10,0,0,0" ToolTip="{Binding DataContext.ConnectedServerLabel, RelativeSource={RelativeSource AncestorType=Window}}">
+     <TextBlock.Style><Style TargetType="TextBlock"><Setter Property="Visibility" Value="Collapsed"/><Style.Triggers><MultiDataTrigger><MultiDataTrigger.Conditions><Condition Binding="{Binding}" Value="Серверы"/><Condition Binding="{Binding DataContext.IsServerConnected, RelativeSource={RelativeSource AncestorType=Window}}" Value="True"/></MultiDataTrigger.Conditions><Setter Property="Visibility" Value="Visible"/></MultiDataTrigger></Style.Triggers></Style></TextBlock.Style>
+    </TextBlock>
+   </StackPanel></DataTemplate></TabControl.ItemTemplate>
    <TabControl.ContentTemplate><DataTemplate><Grid><ScrollViewer VerticalScrollBarVisibility="Auto"><ScrollViewer.Style><Style TargetType="ScrollViewer"><Style.Triggers><DataTrigger Binding="{Binding DataContext.SelectedSection, RelativeSource={RelativeSource AncestorType=Window}}" Value="2"><Setter Property="Visibility" Value="Collapsed"/></DataTrigger><DataTrigger Binding="{Binding DataContext.SelectedSection, RelativeSource={RelativeSource AncestorType=Window}}" Value="7"><Setter Property="Visibility" Value="Collapsed"/></DataTrigger></Style.Triggers></Style></ScrollViewer.Style><StackPanel DataContext="{Binding DataContext, RelativeSource={RelativeSource AncestorType=Window}}">
     <TextBlock Text="{Binding SectionTitle}" FontSize="20" FontWeight="SemiBold" Margin="0,0,0,8"/>
     <views:ServersView>

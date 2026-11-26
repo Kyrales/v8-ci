@@ -53,6 +53,10 @@ public sealed class RemoteNavigationTests
                     window.UpdateLayout();
                     Assert.Contains(Walk(window).OfType<ServersView>(),item => item.IsVisible);
                     Assert.DoesNotContain(Walk(window).OfType<RunView>(),item => item.IsVisible);
+                    var servers = Walk(window).OfType<ServersView>().Single(item => item.IsVisible);
+                    var selector = Assert.IsType<System.Windows.Controls.ComboBox>(servers.FindName("ServerList"));
+                    Assert.False(selector.IsEnabled);
+                    Assert.Null(selector.SelectedItem);
                 }
                 finally { window.Close(); }
             });
@@ -60,6 +64,128 @@ public sealed class RemoteNavigationTests
         finally { Directory.Delete(root,true); }
     }
 
+    [Fact]
+    public async Task ChangingProjectDisconnectsConfirmedServerAndRemoteHistory()
+    {
+        var root = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(root,"first"));
+            Directory.CreateDirectory(Path.Combine(root,"second"));
+            var model = new ShellViewModel(environmentRoot:Path.Combine(root,"settings"));
+            Assert.True(await model.SelectProjectAsync(ProjectCatalog.Resolve(Path.Combine(root,"first")),CancellationToken.None));
+            var profile = new ServerProfile { Name = "connected", Host = "example.test" };
+            model.SetConnectedServer(profile);
+            model.OpenRemoteSection(profile,7);
+            var disconnected = false;
+            model.ServerDisconnectRequested += (_,_) => disconnected = true;
+            Assert.True(await model.SelectProjectAsync(ProjectCatalog.Resolve(Path.Combine(root,"second")),CancellationToken.None));
+            Assert.True(disconnected);
+            Assert.False(model.IsServerConnected);
+            Assert.Null(model.RemoteServer);
+            model.DisposeOperations();
+        }
+        finally { Directory.Delete(root,true); }
+    }
+
+    [Fact]
+    public async Task ImageWizardHasFourCurrentSourceSelectorsAndReadablePaths()
+    {
+        var root = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            var repository = Path.Combine(root,"project");
+            Directory.CreateDirectory(repository);
+            await Sta.RunAsync(async () =>
+            {
+                var shell = new ShellViewModel(environmentRoot:Path.Combine(root,"settings"));
+                Assert.True(await shell.SelectProjectAsync(ProjectCatalog.Resolve(repository),CancellationToken.None));
+                var window = new MainWindow(shell,new ProjectCatalog(Path.Combine(root,"projects.json")))
+                { ShowInTaskbar = false,Left = -20000,Top = -20000,WindowStartupLocation = WindowStartupLocation.Manual };
+                try
+                {
+                    window.Show();
+                    shell.SelectedSection = ShellViewModel.ServersSection;
+                    window.Dispatcher.Invoke(() => {},System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+                    var view = Walk(window).OfType<ServersView>().Single(item=>item.IsVisible);
+                    var profile = new ServerProfile { Name="dockerhost",Host="192.0.2.59",ProjectUrl="https://gitlab.example.test/otus/v8_ci_gitlab" };
+                    var inputs = new RemoteImageInputs { Base=new(@"C:\Projects\v8_ci_gitlab\build\seed\base.dt"),
+                        Platform=new(@"C:\Projects\example-org\onec-images\distr\server64_8_5_1_1522.zip"),
+                        Edt=new(@"C:\Projects\example-org\onec-images\distr\1c_edt_distr_offline_2026.2.2_21_linux_x86_64.tar.gz"),EdtVersion="2026.2.2" };
+                    profile = profile with { ImageInputs = new ServerImageBuild(new UnusedSsh(),profile).Preview(Guid.NewGuid(),inputs).Promote(inputs) };
+                    var method = typeof(ServersView).GetMethod("ShowImageBuild",System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Instance)!;
+                    await (Task)method.Invoke(view,[profile,new UnusedSsh(),CancellationToken.None])!;
+                    Assert.Equal("Обновить CI-образ",shell.SectionTitle);
+                    var selectors=Walk(view).OfType<System.Windows.Controls.ComboBox>()
+                        .Where(item=>System.Windows.Automation.AutomationProperties.GetName(item).StartsWith("Источник",StringComparison.Ordinal)).ToArray();
+                    Assert.Equal(4,selectors.Length);
+                    Assert.All(selectors,item=>Assert.Equal(0,item.SelectedIndex));
+                    Assert.Equal(3,Walk(view).OfType<System.Windows.Controls.Button>().Count(item=>
+                        System.Windows.Automation.AutomationProperties.GetName(item)=="Копировать путь на сервере"));
+                    Assert.Equal(3,Walk(view).OfType<System.Windows.Controls.Button>().Count(item=>item.IsVisible &&
+                        System.Windows.Automation.AutomationProperties.GetName(item)=="Копировать путь на ПК"));
+                    var source = selectors.Single(item=>System.Windows.Automation.AutomationProperties.GetName(item)=="Источник EDT");
+                    source.SelectedIndex=2;
+                    var check = Walk(view).OfType<System.Windows.Controls.Button>().Single(button=>Equals(button.Content,"Проверить состав"));
+                    check.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
+                    Assert.Contains(Walk(view).OfType<System.Windows.Controls.TextBlock>(),item=>item.Text=="Без EDT");
+                    Assert.Equal(2,Walk(view).OfType<System.Windows.Controls.Button>().Count(item=>item.IsVisible &&
+                        System.Windows.Automation.AutomationProperties.GetName(item)=="Копировать путь на ПК"));
+                    var back=Walk(view).OfType<System.Windows.Controls.Button>().Single(button=>Equals(button.Content,"Назад"));
+                    back.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
+                    Assert.Equal(2,source.SelectedIndex);
+                    source.SelectedIndex=0;
+                    var output = Environment.GetEnvironmentVariable("V8_CI_GUI_RENDER_DIR");
+                    if (output is not null)
+                    {
+                        Directory.CreateDirectory(output);
+                        foreach (var width in new[] { 1024,1380 })
+                        {
+                            window.Width=width;
+                            window.Height=900;
+                            window.UpdateLayout();
+                            window.Dispatcher.Invoke(() => {},System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+                            var content=(FrameworkElement)window.Content;
+                            var bitmap=new System.Windows.Media.Imaging.RenderTargetBitmap((int)content.ActualWidth,(int)content.ActualHeight,96,96,PixelFormats.Pbgra32);
+                            bitmap.Render(content);
+                            var encoder=new System.Windows.Media.Imaging.PngBitmapEncoder();
+                            encoder.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(bitmap));
+                            using var file=File.Create(Path.Combine(output,$"remote-image-{width}.png"));
+                            encoder.Save(file);
+                            var scroll=Walk(window).OfType<System.Windows.Controls.ScrollViewer>().First(item=>Walk(item).Contains(view));
+                            for (var pass=0;pass<3;pass++)
+                            {
+                                scroll.ScrollToEnd();
+                                window.UpdateLayout();
+                                Assert.Equal(scroll.ScrollableHeight,scroll.VerticalOffset,2);
+                                if (pass==2)
+                                {
+                                    bitmap.Clear();
+                                    bitmap.Render(content);
+                                    var bottom=new System.Windows.Media.Imaging.PngBitmapEncoder();
+                                    bottom.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(bitmap));
+                                    using var bottomFile=File.Create(Path.Combine(output,$"remote-image-{width}-bottom.png"));
+                                    bottom.Save(bottomFile);
+                                }
+                                scroll.ScrollToHome();
+                                window.UpdateLayout();
+                                Assert.Equal(0,scroll.VerticalOffset);
+                            }
+                        }
+                    }
+                }
+                finally { window.Close(); shell.DisposeOperations(); }
+            });
+        }
+        finally { Directory.Delete(root,true); }
+    }
+
+    private sealed class UnusedSsh : IServerSsh
+    {
+        public Task<ServerCommandResult> RunAsync(string command,CancellationToken ct,string? standardInput=null,TimeSpan? timeout=null) => throw new InvalidOperationException("Wizard layout must not access SSH.");
+        public Task UploadAsync(Stream source,string remotePath,CancellationToken ct) => throw new NotSupportedException();
+        public Task DownloadAsync(string remotePath,Stream target,CancellationToken ct) => throw new NotSupportedException();
+    }
     private static IEnumerable<DependencyObject> Walk(DependencyObject root)
     {
         yield return root;

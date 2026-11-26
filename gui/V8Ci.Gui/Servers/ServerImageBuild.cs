@@ -289,10 +289,20 @@ public sealed class ServerImageBuild
     private string Destination(Guid operationId, RemoteImageInput input, string component, string name)
     {
         var prefix = $"{root}/{component}/{scope}/";
-        if (input.ExistingServerPath is not { } existing) return $"{prefix}{operationId:N}/{name}";
+        var label = Uri.TryCreate(profile.ProjectUrl,UriKind.Absolute,out var project)
+            ? project.AbsolutePath.TrimEnd('/').Split('/').Last() : profile.Name;
+        var slug = Regex.Replace(label.ToLowerInvariant(), "[^a-z0-9_-]+", "-").Trim('-');
+        if (slug.Length == 0) slug = "server";
+        if (slug.Length > 36) slug = slug[..36];
+        var storageKey = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(scope)))[..12];
+        var shortPrefix = $"{root}/inputs/{slug}-{storageKey}/";
+        if (input.ExistingServerPath is not { } existing) return $"{shortPrefix}{operationId.ToString("N")[..12]}/{name}";
         ValidateAbsolutePath(existing);
-        if (!existing.StartsWith(prefix, StringComparison.Ordinal) ||
-            !Regex.IsMatch(existing[prefix.Length..], @"\A[0-9a-f]{32}/" + Regex.Escape(name) + @"\z"))
+        var oldPath = existing.StartsWith(prefix,StringComparison.Ordinal) &&
+            Regex.IsMatch(existing[prefix.Length..], @"\A[0-9a-f]{32}/" + Regex.Escape(name) + @"\z");
+        var shortPath = Regex.IsMatch(existing, "\\A" + Regex.Escape(root + "/inputs/") +
+            "[a-z0-9_-]{1,36}-" + storageKey + "/[0-9a-f]{12}/" + Regex.Escape(name) + "\\z");
+        if (!oldPath && !shortPath)
             throw new ArgumentException("Сохранённый вход не принадлежит этому серверу и CI-проекту.");
         return existing;
     }
