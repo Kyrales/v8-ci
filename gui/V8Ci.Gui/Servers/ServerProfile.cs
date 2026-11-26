@@ -26,10 +26,17 @@ public sealed record ServerProfile
     public string? CiProjectId { get; init; }
     public string? WorkingImage { get; init; }
     public string? RollbackImage { get; init; }
+    public string? RollbackImageId { get; init; }
+    public string? RollbackImageDigest { get; init; }
+    public PendingImageChange? PendingImageChange { get; init; }
+    public PendingServerMaintenance? PendingMaintenance { get; init; }
     public string? Registry { get; init; }
     public string? DockerConfigPath { get; init; }
     public string? GitLabActivationLockPath { get; init; }
     public string? LaunchRunnerName { get; init; }
+    public Guid? ImageOperationId { get; init; }
+    public RemoteImageInputs? ImageInputs { get; init; }
+    public RemoteImageInputs? PendingImageInputs { get; init; }
 
     internal void ValidateConnection()
     {
@@ -43,6 +50,11 @@ public sealed record ServerProfile
             throw new ArgumentException("Укажите способ аутентификации SSH.");
     }
 }
+
+public sealed record PendingImageChange(string PreviousReference,string PreviousId,string PreviousDigest,
+    string NextReference,string NextId,string NextDigest);
+public sealed record PendingServerMaintenance(string Owner,long RunnerId,bool InitiallyPaused,string LockPath,bool ImageAccessOnly = false,
+    string? ExpectedBinaryHash = null,string? PreviousBinaryHash = null,bool ImageSwitch = false);
 
 public sealed class ServerProfileStore(string? root = null, SecretStore? secrets = null)
 {

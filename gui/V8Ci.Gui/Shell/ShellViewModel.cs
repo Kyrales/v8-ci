@@ -17,7 +17,8 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
 {
     public string WindowTitle { get; } = "v8-ci " + typeof(ShellViewModel).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()!.InformationalVersion;
     public string BrandTitle => "v8-ci";
-    public IReadOnlyList<string> Sections { get; } = ["Запуск", "Проект", "Базы и профили", "Конвейер", "Тесты", "Docker", "Интеграции", "История"];
+    public const int ServersSection = 8;
+    public IReadOnlyList<string> Sections { get; } = ["Запуск", "Проект", "Базы и профили", "Конвейер", "Тесты", "Docker", "Интеграции", "История", "Серверы"];
     public ObservableCollection<BuildCardViewModel> ActiveBuilds { get; } = [];
     public IEnumerable<BuildCardViewModel> VisibleBuilds => ActiveBuilds.Take(2);
     public int ActiveBuildCount => ActiveBuilds.Count;
@@ -28,9 +29,9 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
     public ProjectIdentity? SelectedProject => selectedProject;
     public string RepositoryPath => selectedProject?.RepositoryPath ?? "Проект не выбран";
     public bool HasProject => selectedProject is not null;
-    public bool IsEmpty => !HasProject;
+    public bool IsEmpty => !HasProject && SelectedSection != ServersSection && !ShowRemoteRun && !ShowRemoteHistory;
     private int selectedSection;
-    public int SelectedSection { get => selectedSection; set { if (value < 0 || value >= Sections.Count) return; selectedSection = value; Changed(); Changed(nameof(SectionTitle)); } }
+    public int SelectedSection { get => selectedSection; set { if (value < 0 || value >= Sections.Count) return; selectedSection = value; Changed(); Changed(nameof(SectionTitle)); NotifyRemoteNavigation(); } }
     public string SectionTitle => Sections[SelectedSection];
     private string? error;
     public string? Error { get => error; set { error = value; Changed(); } }
@@ -180,7 +181,7 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
         Changed(nameof(RunDisplay));
         UpdateBuildSelection();
         Error = null;
-        Changed(nameof(SelectedProject)); Changed(nameof(RepositoryPath)); Changed(nameof(HasProject)); Changed(nameof(IsEmpty));
+        Changed(nameof(SelectedProject)); Changed(nameof(RepositoryPath)); Changed(nameof(HasProject)); NotifyRemoteNavigation();
         Changed(nameof(SelectedOperationId)); Changed(nameof(IsDockerOperationSelected)); Changed(nameof(IsRecoveredDockerSelected)); Changed(nameof(RecoveredDockerBlocksControls)); Changed(nameof(CanDetachRecoveredDocker)); Changed(nameof(RecoveredDockerMessage));
         DocumentsChanged(this, EventArgs.Empty);
         return true;

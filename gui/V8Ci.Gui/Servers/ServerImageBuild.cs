@@ -66,8 +66,7 @@ public sealed class ServerImageBuild
         this.ssh = ssh;
         this.profile = profile;
         this.openRuntime = openRuntime;
-        root = ValidateAbsolutePath(profile.StateRoot);
-        if (root == "/") throw new ArgumentException("Укажите отдельный каталог состояния v8-ci.");
+        root = "/srv/v8-ci";
         dockerman = Uri.TryCreate(profile.ProjectUrl, UriKind.Absolute, out var project) &&
             project.Host.Equals("gitlab.kpkrs.ru", StringComparison.OrdinalIgnoreCase) &&
             project.AbsolutePath.TrimEnd('/') == "/otus/v8_ci_gitlab";
@@ -81,6 +80,11 @@ public sealed class ServerImageBuild
     {
         _ = OperationPath(operationId);
         _ = GenerateRecipe(inputs, RecipeBuilder.RuntimeRunnerVersion);
+        return Describe(operationId,inputs);
+    }
+
+    internal RemoteImageBuildPlan Describe(Guid operationId, RemoteImageInputs inputs)
+    {
         var baseName = inputs.BaseFormat == RemoteBaseFormat.Dump ? "base.dt" : "1Cv8.1CD";
         var unavailable = dockerman ? (inputs.BaseFormat, inputs.PlatformVersion, inputs.Edt) switch
         {
@@ -159,8 +163,7 @@ public sealed class ServerImageBuild
         {
             try
             {
-                await RequireAsync($"umask 077; printf '%s\\n' 'failed\ttransfer\t-\t-\t-\t-' > {Quote(operation + "/status.tmp")} && mv -- {Quote(operation + "/status.tmp")} {Quote(operation + "/status")}",
-                    "Не удалось сохранить состояние передачи.", ct);
+                await DiscardStagingAsync(operationId,ct);
             }
             catch (Exception saveError) when (saveError is not OperationCanceledException) { }
             throw new IOException("Не удалось подготовить удалённую сборку. " + error.Message, error);
@@ -170,9 +173,9 @@ public sealed class ServerImageBuild
         var launch = await ssh.RunAsync($"""
             umask 077; op={Quote(operation)};
             test "$(realpath -e -- "$op")" = "$op" || exit 45;
-            mkdir -- "$op/launch" || exit 44;
             exec 9> "$op/worker.lock";
             flock -n 9 || exit 45;
+            mkdir -- "$op/launch" || exit 44;
             secret=-;
             {(credentials is null ? "" : """
             test "$(stat -f -c %T /dev/shm)" = tmpfs || exit 45;
@@ -187,6 +190,25 @@ public sealed class ServerImageBuild
             """, ct, credentials);
         if (launch.ExitCode is not (0 or 44)) throw new IOException("Сервер не подтвердил запуск сборки. Сверьте состояние операции.");
         return await GetStatusAsync(operationId, ct) ?? throw new IOException("Сервер не подтвердил состояние сборки.");
+    }
+
+    public async Task DiscardStagingAsync(Guid operationId,CancellationToken ct)
+    {
+        var operation = Quote(OperationPath(operationId));
+        var command = $$"""
+            set -eu
+            op={{operation}}
+            test "$(realpath -e -- "$op")" = "$op" && test -O "$op"
+            exec 9> "$op/worker.lock"
+            flock -n 9
+            IFS= read -r current < "$op/status"
+            case "$current" in staging*) ;; *) exit 45;; esac
+            if [ ! -d "$op/launch" ]; then mkdir -- "$op/launch"; fi
+            printf 'failed\ttransfer\t-\t-\t-\t-\n' > "$op/status.tmp"
+            mv -- "$op/status.tmp" "$op/status"
+            rm -rf -- "$op/context" "$op/builder"
+            """;
+        await RequireAsync(command,"Операция уже запущена либо каталог подготовки недоступен. Обновите состояние.",ct,TimeSpan.FromMinutes(2));
     }
 
     public async Task<RemoteImageBuildState?> GetStatusAsync(Guid operationId, CancellationToken ct)

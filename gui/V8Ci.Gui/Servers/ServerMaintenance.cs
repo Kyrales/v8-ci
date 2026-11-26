@@ -87,7 +87,8 @@ public sealed class ServerMaintenance
     }
 
     public async Task<ServerInstallResult> InstallV8CiAsync(string localBinaryPath, CancellationToken ct,
-        Func<Func<CancellationToken, Task>, CancellationToken, Task>? coordinate = null)
+        Func<Func<CancellationToken, Task>, CancellationToken, Task>? coordinate = null,
+        Action<string,string?>? deploymentCheckpoint = null)
     {
         ServerInspection? before = null;
         string? staging = null;
@@ -123,6 +124,16 @@ public sealed class ServerMaintenance
 
             async Task DeployAsync(CancellationToken token)
             {
+                if (deploymentCheckpoint is not null)
+                {
+                    var target = Quote(binaryPath);
+                    var before = await ssh.RunAsync($"if [ -f {target} ]; then sha256sum -- {target} | cut -d ' ' -f 1; fi",token);
+                    if (before.ExitCode != 0) throw new IOException("Не удалось проверить предыдущий бинарник.");
+                    var hashBefore = before.Output.Trim();
+                    if (hashBefore.Length != 0 && !Regex.IsMatch(hashBefore,@"\A[a-f0-9]{64}\z"))
+                        throw new IOException("Не удалось проверить контрольную сумму предыдущего бинарника.");
+                    deploymentCheckpoint(expectedSha,hashBefore.Length == 0 ? null : hashBefore);
+                }
                 var command = $$"""
                     if [ -w {{parent}} ]; then exec sh -s
                     elif command -v sudo >/dev/null 2>&1 && sudo -n true; then exec sudo -n sh -s
