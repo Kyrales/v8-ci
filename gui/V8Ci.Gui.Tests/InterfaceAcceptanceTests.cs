@@ -121,7 +121,7 @@ public sealed class InterfaceAcceptanceTests
                     for (var index = 0; index < model.Sections.Count; index++)
                     {
                         navigation.SelectedIndex = index; Pump(); window.UpdateLayout();
-                        if (index == model.Sections.Count - 1 && model.History is { } history)
+                        if (model.SectionTitle == "История" && model.History is { } history)
                         {
                             Wait(history.RefreshAsync(CancellationToken.None));
                             history.Selected = history.Entries.FirstOrDefault();
