@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Globalization;
 using System.Text.RegularExpressions;
 using static V8Ci.Gui.Servers.ServerSsh;
 
@@ -9,7 +10,12 @@ public sealed class ServerRegistryException(string message, int? httpStatus = nu
     public int? HttpStatus { get; } = httpStatus;
 }
 
-public sealed record ServerImage(string Reference, string Id, IReadOnlyList<string> Digests, bool IsCiImage);
+public sealed record ServerImage(string Reference, string Id, IReadOnlyList<string> Digests, bool IsCiImage)
+{
+    public string? SizeDisplay { get; init; }
+    public DateTimeOffset? CreatedAt { get; init; }
+    public string MetadataLabel => $"Размер: {SizeDisplay ?? "нет данных"} · Собран: {CreatedAt?.ToLocalTime().ToString("dd.MM.yyyy HH:mm:ss") ?? "нет данных"}";
+}
 
 public sealed class ServerRegistry
 {
@@ -37,10 +43,10 @@ public sealed class ServerRegistry
 
     public async Task<IReadOnlyList<ServerImage>> ListImagesAsync(CancellationToken ct)
     {
-        const string format = """'{{.Repository}}\t{{.Tag}}\t{{.ID}}\t{{.Digest}}'""";
+        const string format = """'{{.Repository}}\t{{.Tag}}\t{{.ID}}\t{{.Digest}}\t{{.Size}}\t{{.CreatedAt}}'""";
         var listings = await RunDockerAsync($"image ls --digests --no-trunc --format {format}", ct);
         var ciIds = await ListCiImageIdsAsync(ct);
-        var images = Lines(listings).Select(line => line.Split('\t')).Where(parts => parts.Length == 4).ToArray();
+        var images = Lines(listings).Select(line => line.Split('\t')).Where(parts => parts.Length is 4 or 6).ToArray();
         var digests = images.Where(parts => parts[0] != "<none>" && parts[3] != "<none>")
             .ToLookup(parts => parts[2], parts => parts[0] + "@" + parts[3], StringComparer.Ordinal);
         foreach (var image in images)
@@ -52,10 +58,17 @@ public sealed class ServerRegistry
         return images
             .Where(parts => parts[0] != "<none>")
             .Select(parts => new ServerImage(parts[1] == "<none>" ? parts[0] + "@" + parts[3] : parts[0] + ":" + parts[1],
-                parts[2], digests[parts[2]].Distinct(StringComparer.Ordinal).ToArray(), ciIds.Contains(parts[2])))
+                parts[2], digests[parts[2]].Distinct(StringComparer.Ordinal).ToArray(), ciIds.Contains(parts[2]))
+                { SizeDisplay=parts.Length==6 && parts[4].Length>0?parts[4]:null,CreatedAt=parts.Length==6?ParseCreatedAt(parts[5]):null })
             .Where(image => !image.Reference.EndsWith("@<none>", StringComparison.Ordinal))
             .DistinctBy(image => image.Reference, StringComparer.Ordinal)
             .ToArray();
+    }
+
+    private static DateTimeOffset? ParseCreatedAt(string value)
+    {
+        value=Regex.Replace(value,@"\s+[A-Za-z]{2,8}$","");
+        return DateTimeOffset.TryParse(value,CultureInfo.InvariantCulture,DateTimeStyles.AllowWhiteSpaces,out var parsed)?parsed:null;
     }
 
     public Task<IReadOnlyList<string>> ListRepositoriesAsync(CancellationToken ct) =>
