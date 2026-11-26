@@ -76,6 +76,13 @@ impl Planner {
             .nodes
             .into_iter()
             .map(|node| {
+                let extensions = match node
+                    .source_position
+                    .map(|position| &pipeline.steps[position])
+                {
+                    Some(StepSpec::BuiltIn { extensions, .. }) => extensions.clone(),
+                    _ => None,
+                };
                 let payload = match node.source_position {
                     None => StepPayload::VaBarrier,
                     Some(position) => match &pipeline.steps[position] {
@@ -104,6 +111,7 @@ impl Planner {
                 )
                 .with_dependency_origins(origins)
                 .with_publish_mode(publish_mode)
+                .with_extensions(extensions)
                 .with_group_metadata(node.pipeline_ordinal, node.va_group)
             })
             .collect();
@@ -119,6 +127,16 @@ impl Planner {
         validate_payloads(pipeline)?;
         if version == 2 {
             validate_v2_pipeline(pipeline)?;
+        } else if pipeline.steps.iter().any(|step| {
+            matches!(
+                step,
+                StepSpec::BuiltIn {
+                    step: StepKind::MakeCfe,
+                    ..
+                }
+            )
+        }) {
+            return Err(PlannerError::MakeCfeRequiresV2);
         }
         reject_duplicate_built_ins(pipeline)?;
         let built_ins = pipeline
@@ -375,6 +393,7 @@ fn publication_mode(config: &ResolvedConfig, kind: StepKind) -> Option<PublishMo
         | StepKind::Yaxunit
         | StepKind::Va
         | StepKind::MakeCf
+        | StepKind::MakeCfe
         | StepKind::Cleanup
         | StepKind::SonarScan => None,
     }
@@ -404,6 +423,30 @@ fn validate_v2_pipeline<E>(config: &PipelineConfig<E>) -> Result<(), PlannerErro
             StepSpec::Exec(_) => None,
         })
         .collect::<Vec<_>>();
+    if let Some((publish, _)) = built_ins
+        .iter()
+        .find(|(_, kind)| *kind == StepKind::ReleasePublish)
+        && (!built_ins.iter().any(|(_, kind)| kind.is_release_builder())
+            || built_ins
+                .iter()
+                .any(|(position, kind)| kind.is_release_builder() && position >= publish))
+    {
+        return Err(PlannerError::V2ReleaseBeforeMake);
+    }
+    if built_ins.iter().any(|(_, kind)| kind.is_release_builder())
+        && built_ins.len() == config.steps.len()
+        && built_ins.iter().all(|(_, kind)| {
+            kind.is_release_builder()
+                || matches!(kind, StepKind::ReleasePublish | StepKind::Cleanup)
+        })
+    {
+        if built_ins.iter().any(|(position, kind)| {
+            *kind == StepKind::Cleanup && *position != config.steps.len().saturating_sub(1)
+        }) {
+            return Err(PlannerError::V2CleanupNotTerminal);
+        }
+        return Ok(());
+    }
     if built_ins
         .iter()
         .any(|(_, kind)| *kind == StepKind::SonarScan)
@@ -434,15 +477,8 @@ fn validate_v2_pipeline<E>(config: &PipelineConfig<E>) -> Result<(), PlannerErro
     }
     for (position, kind) in &built_ins {
         match kind {
-            StepKind::MakeCf if *position <= prepare => {
+            kind if kind.is_release_builder() && *position <= prepare => {
                 return Err(PlannerError::V2MakeBeforePrepare);
-            }
-            StepKind::ReleasePublish
-                if !built_ins.iter().any(|(make_position, make)| {
-                    *make == StepKind::MakeCf && make_position < position
-                }) =>
-            {
-                return Err(PlannerError::V2ReleaseBeforeMake);
             }
             _ => {}
         }
@@ -504,32 +540,42 @@ fn dependencies_for(
         StepKind::ReportPublish => Ok(vec![Dependency::all_selected_tests_terminal(
             tests.to_vec(),
         )]),
-        StepKind::MakeCf if version == 2 || graph => Ok(vec![
-            Dependency::artifact(
-                StepId::new(StepKind::Prepare.identity()),
-                ArtifactKind::PreparedInfobase,
-            ),
-            Dependency::all_selected_tests_succeeded(tests.to_vec()),
-        ]),
-        StepKind::ReleasePublish
-            if !(if version == 2 {
-                preceding_has(StepKind::MakeCf)
-            } else {
-                has_make_cf
-            }) =>
-        {
+        StepKind::MakeCf | StepKind::MakeCfe if version == 2 || graph => {
+            let mut dependencies = Vec::new();
+            if preceding_has(StepKind::Prepare) {
+                dependencies.push(Dependency::artifact(
+                    StepId::new(StepKind::Prepare.identity()),
+                    ArtifactKind::PreparedInfobase,
+                ));
+            }
+            if !tests.is_empty() || preceding_has(StepKind::Prepare) {
+                dependencies.push(Dependency::all_selected_tests_succeeded(tests.to_vec()));
+            }
+            Ok(dependencies)
+        }
+        StepKind::ReleasePublish if !has_make_cf && !preceding_has(StepKind::MakeCfe) => {
             Err(PlannerError::ReleaseWithoutArtifact)
         }
-        StepKind::ReleasePublish => Ok(vec![Dependency::artifact(
-            StepId::new(StepKind::MakeCf.identity()),
-            ArtifactKind::CfArtifact,
-        )]),
+        StepKind::ReleasePublish => Ok([
+            (has_make_cf, StepKind::MakeCf, ArtifactKind::CfArtifact),
+            (
+                preceding_has(StepKind::MakeCfe),
+                StepKind::MakeCfe,
+                ArtifactKind::CfeArtifacts,
+            ),
+        ]
+        .into_iter()
+        .filter(|(present, _, _)| *present)
+        .map(|(_, kind, artifact)| Dependency::artifact(StepId::new(kind.identity()), artifact))
+        .collect()),
         StepKind::NotifySend => Ok(vec![Dependency::pipeline_terminal(
             preceding.iter().map(|node| node.id().clone()).collect(),
         )]),
         StepKind::Cleanup => Ok(vec![Dependency::pipeline_terminal(
             preceding.iter().map(|node| node.id().clone()).collect(),
         )]),
-        StepKind::Prepare | StepKind::MakeCf | StepKind::SonarScan => Ok(Vec::new()),
+        StepKind::Prepare | StepKind::MakeCf | StepKind::MakeCfe | StepKind::SonarScan => {
+            Ok(Vec::new())
+        }
     }
 }

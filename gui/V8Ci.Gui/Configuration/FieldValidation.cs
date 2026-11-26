@@ -166,11 +166,19 @@ public static class FieldValidation
                         var kindName = step.TryGetProperty("step", out var stepKind) && stepKind.ValueKind == JsonValueKind.String ? stepKind.GetString() : null;
                         string StepPointer(string field) => Pointer(["pipelines", pipeline.Name, index.ToString(CultureInfo.InvariantCulture), field]);
                         foreach (var property in step.EnumerateObject())
-                            if (property.Name is not ("step" or "timeout" or "retry" or "tag" or "untag" or "needs" or "command" or "args" or "cwd" or "env"))
+                            if (property.Name is not ("step" or "timeout" or "retry" or "tag" or "untag" or "needs" or "extensions" or "command" or "args" or "cwd" or "env"))
                                 errors.Add(new(file, StepPointer(property.Name), "неизвестное поле этапа."));
                         if (kindName != "v8.test.va")
                             foreach (var field in new[] {"tag", "untag"})
                                 if (step.TryGetProperty(field, out _)) errors.Add(new(file, StepPointer(field), "поле поддерживается только для Vanessa Automation."));
+                        if (step.TryGetProperty("extensions", out var extensions))
+                        {
+                            if (kindName != "v8.make.cfe")
+                                errors.Add(new(file, StepPointer("extensions"), "поле поддерживается только для Сборки CFE."));
+                            else if (extensions.ValueKind != JsonValueKind.Array || extensions.GetArrayLength() == 0 ||
+                                !ValidExtensionNames(extensions))
+                                errors.Add(new(file, StepPointer("extensions"), "укажите уникальные непустые имена или удалите поле для сборки всех расширений."));
+                        }
                         if (kindName == "exec")
                         {
                             if (step.TryGetProperty("needs", out _)) errors.Add(new(file, StepPointer("needs"), "поле не поддерживается для exec."));
@@ -196,6 +204,14 @@ public static class FieldValidation
         var tag = entry.Trim().TrimStart('@');
         return tag.Length > 0 && !tag.Any(char.IsWhiteSpace) && !tag.Contains('@');
     });
+
+    private static bool ValidExtensionNames(JsonElement extensions)
+    {
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        return extensions.EnumerateArray().All(value =>
+            value.ValueKind == JsonValueKind.String && value.GetString() is { } name &&
+            !string.IsNullOrWhiteSpace(name) && names.Add(name));
+    }
 
     private static void ValidateRequiredFields(JsonElement root, string file, List<FieldDiagnostic> errors)
     {

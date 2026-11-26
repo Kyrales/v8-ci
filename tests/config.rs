@@ -63,6 +63,46 @@ fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
+#[test]
+fn make_cfe_options_are_scoped_to_schema_v2_step() {
+    for (version, steps, valid) in [
+        (
+            2,
+            "[{step: v8.make.cfe, extensions: [Колонтитулы], timeout: 6m}]",
+            true,
+        ),
+        (2, "[v8.make.cfe, release.publish]", true),
+        (2, "[v8.make.cf, release.publish]", true),
+        (
+            2,
+            "[v8.make.cf, v8.make.cfe, release.publish, v8.cleanup]",
+            true,
+        ),
+        (2, "[release.publish]", false),
+        (2, "[v8.make.cf, release.publish, v8.make.cfe]", false),
+        (2, "[v8.make.cfe, v8.prepare, v8.cleanup]", false),
+        (2, "[{step: v8.make.cfe, extensions: []}]", false),
+        (
+            2,
+            "[{step: v8.make.cfe, extensions: [Колонтитулы, Колонтитулы]}]",
+            false,
+        ),
+        (2, "[{step: v8.make.cf, extensions: [Колонтитулы]}]", false),
+        (1, "[v8.make.cfe]", false),
+    ] {
+        let yaml =
+            format!("version: {version}\ninfobase: {{type: file}}\npipelines:\n  ci: {steps}\n");
+        let outcome = serde_yaml::from_str(&yaml)
+            .map_err(|err| err.to_string())
+            .and_then(|raw| {
+                resolve_config(raw, Selection::default(), &HostPolicy::deny_all())
+                    .map_err(|err| err.to_string())
+            })
+            .and_then(|config| validate_static(&config).map_err(|err| err.to_string()));
+        assert_eq!(outcome.is_ok(), valid, "{steps}: {outcome:?}");
+    }
+}
+
 fn env_for_fixtures() -> TestEnv {
     TestEnv::new(&[
         (

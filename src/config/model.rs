@@ -505,7 +505,7 @@ pub struct RawExecSpec {
 #[serde(untagged)]
 pub enum RawStepSpec {
     Short(String),
-    Extended(RawExtendedStep),
+    Extended(Box<RawExtendedStep>),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -554,6 +554,8 @@ pub struct RawExtendedStep {
     #[serde(default, skip_serializing_if = "Presence::is_missing")]
     pub needs: Presence<Vec<String>>,
     pub step: String,
+    #[serde(default, skip_serializing_if = "Presence::is_missing")]
+    pub extensions: Presence<Vec<String>>,
     #[serde(default, skip_serializing_if = "Presence::is_missing")]
     pub tag: Presence<String>,
     #[serde(default, skip_serializing_if = "Presence::is_missing")]
@@ -1169,6 +1171,7 @@ impl ResolvedConfig {
                             | StepKind::Yaxunit
                             | StepKind::Va
                             | StepKind::MakeCf
+                            | StepKind::MakeCfe
                     )
                 })
             })
@@ -1388,6 +1391,7 @@ pub enum StepSpec<E = ExecSpec> {
         needs: Option<Vec<crate::domain::StepId>>,
         step: StepKind,
         va_selection: Option<VaStepSelection>,
+        extensions: Option<Vec<String>>,
         timeout: Option<Duration>,
         retry: u8,
     },
@@ -1437,6 +1441,8 @@ pub enum StepKind {
     ReportPublish,
     #[serde(rename = "v8.make.cf")]
     MakeCf,
+    #[serde(rename = "v8.make.cfe")]
+    MakeCfe,
     #[serde(rename = "release.publish")]
     ReleasePublish,
     #[serde(rename = "notify.send")]
@@ -1446,6 +1452,10 @@ pub enum StepKind {
 }
 
 impl StepKind {
+    pub(crate) fn is_release_builder(self) -> bool {
+        matches!(self, Self::MakeCf | Self::MakeCfe)
+    }
+
     pub fn is_test(self) -> bool {
         matches!(self, Self::Syntax | Self::Yaxunit | Self::Va)
     }
@@ -1459,6 +1469,7 @@ impl StepKind {
             Self::Va => "v8.test.va",
             Self::ReportPublish => "report.publish",
             Self::MakeCf => "v8.make.cf",
+            Self::MakeCfe => "v8.make.cfe",
             Self::ReleasePublish => "release.publish",
             Self::NotifySend => "notify.send",
             Self::Cleanup => "v8.cleanup",
@@ -1474,6 +1485,7 @@ impl StepKind {
             Self::Va,
             Self::ReportPublish,
             Self::MakeCf,
+            Self::MakeCfe,
             Self::ReleasePublish,
             Self::NotifySend,
             Self::Cleanup,

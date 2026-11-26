@@ -136,6 +136,29 @@ fn resolve_config_with_scope(
         .pipeline
         .as_deref()
         .or(raw.default_pipeline.as_deref());
+    let standalone_release = raw.version == 2
+        && selected_pipeline
+            .and_then(|pipeline| raw.pipelines.get(pipeline))
+            .or_else(|| {
+                (raw.pipelines.len() == 1)
+                    .then(|| raw.pipelines.values().next())
+                    .flatten()
+            })
+            .is_some_and(|steps| {
+                let mut has_builder = false;
+                for step in steps {
+                    let name = match step {
+                        RawStepSpec::Short(name) => name.as_str(),
+                        RawStepSpec::Extended(step) => step.step.as_str(),
+                    };
+                    match StepKind::from_identity(name) {
+                        Some(kind) if kind.is_release_builder() => has_builder = true,
+                        Some(StepKind::ReleasePublish | StepKind::Cleanup) => {}
+                        _ => return false,
+                    }
+                }
+                has_builder
+            });
     let selected_kinds = if let Some(kinds) = segment_steps {
         kinds.to_vec()
     } else {
@@ -162,6 +185,7 @@ fn resolve_config_with_scope(
                     | StepKind::Yaxunit
                     | StepKind::Va
                     | StepKind::MakeCf
+                    | StepKind::MakeCfe
             )
         });
     let uses_infobase = scope.as_ref().map_or(!standalone_sonar, |scope| {
@@ -173,6 +197,7 @@ fn resolve_config_with_scope(
                     | StepKind::Yaxunit
                     | StepKind::Va
                     | StepKind::MakeCf
+                    | StepKind::MakeCfe
             )
         })
     });
@@ -193,7 +218,7 @@ fn resolve_config_with_scope(
         policy,
         &mut redactions,
     )?;
-    let infobase = if uses_infobase {
+    let infobase = if uses_infobase && !standalone_release {
         resolve_infobase(
             raw_infobase.ok_or(ConfigError::MissingInfobase)?,
             &executor,
@@ -212,7 +237,7 @@ fn resolve_config_with_scope(
     };
     let prepare = resolve_prepare(
         &raw.prepare,
-        prepare_in_scope,
+        prepare_in_scope && !standalone_release,
         &raw.source_dir,
         raw.env.as_ref(),
         policy,
@@ -873,12 +898,14 @@ pub(super) fn parse_pipeline<E>(
                 timeout: None,
                 retry: 0,
                 va_selection: None,
+                extensions: None,
             }),
             RawStepSpec::Extended(spec) if spec.step == "exec" => {
                 if spec.needs.is_present()
                     || spec.retry.is_present()
                     || spec.tag.is_present()
                     || spec.untag.is_present()
+                    || spec.extensions.is_present()
                 {
                     return Err(ConfigError::InvalidStepFields {
                         step: spec.step.clone(),
@@ -887,6 +914,7 @@ pub(super) fn parse_pipeline<E>(
                             (spec.retry.is_present(), "retry"),
                             (spec.tag.is_present(), "tag"),
                             (spec.untag.is_present(), "untag"),
+                            (spec.extensions.is_present(), "extensions"),
                         ]
                         .into_iter()
                         .filter(|(present, _)| *present)
@@ -927,6 +955,23 @@ pub(super) fn parse_pipeline<E>(
                     });
                 }
                 let step = parse_step(&spec.step)?;
+                let extensions = match &spec.extensions {
+                    Presence::Missing => None,
+                    Presence::Value(names)
+                        if step == StepKind::MakeCfe
+                            && !names.is_empty()
+                            && names.iter().all(|name| !name.trim().is_empty())
+                            && names.iter().collect::<BTreeSet<_>>().len() == names.len() =>
+                    {
+                        Some(names.clone())
+                    }
+                    _ => {
+                        return Err(ConfigError::InvalidStepFields {
+                            step: spec.step.clone(),
+                            fields: vec!["extensions".into()],
+                        });
+                    }
+                };
                 if step != StepKind::Va && (spec.tag.is_present() || spec.untag.is_present()) {
                     return Err(ConfigError::InvalidStepFields {
                         step: spec.step.clone(),
@@ -973,6 +1018,7 @@ pub(super) fn parse_pipeline<E>(
                         .transpose()?,
                     retry,
                     va_selection,
+                    extensions,
                 })
             }
         })
@@ -1248,6 +1294,7 @@ fn parse_step(value: &str) -> Result<StepKind, ConfigError> {
         "v8.test.va" => Ok(StepKind::Va),
         "report.publish" => Ok(StepKind::ReportPublish),
         "v8.make.cf" => Ok(StepKind::MakeCf),
+        "v8.make.cfe" => Ok(StepKind::MakeCfe),
         "release.publish" => Ok(StepKind::ReleasePublish),
         "notify.send" => Ok(StepKind::NotifySend),
         "v8.cleanup" => Ok(StepKind::Cleanup),
@@ -1565,8 +1612,9 @@ pub fn validate_static(config: &ResolvedConfig) -> Result<(), ConfigError> {
                 StepKind::ReportPublish if !kinds.iter().any(|kind| kind.is_test()) => {
                     Some("a test step")
                 }
-                StepKind::ReleasePublish if !kinds.contains(&StepKind::MakeCf) => {
-                    Some("v8.make.cf")
+                StepKind::MakeCfe if config.version != 2 => Some("schema v2"),
+                StepKind::ReleasePublish if !kinds.iter().any(|kind| kind.is_release_builder()) => {
+                    Some("v8.make.cf or v8.make.cfe")
                 }
                 StepKind::Prepare
                 | StepKind::Syntax
@@ -1574,6 +1622,7 @@ pub fn validate_static(config: &ResolvedConfig) -> Result<(), ConfigError> {
                 | StepKind::Va
                 | StepKind::ReportPublish
                 | StepKind::MakeCf
+                | StepKind::MakeCfe
                 | StepKind::ReleasePublish
                 | StepKind::NotifySend => None,
                 StepKind::Cleanup | StepKind::SonarScan => None,
@@ -1599,6 +1648,36 @@ fn validate_v2_pipeline(pipeline: &PipelineConfig) -> Result<(), ConfigError> {
             StepSpec::Exec(_) => None,
         })
         .collect::<Vec<_>>();
+    if let Some((publish, _)) = positions
+        .iter()
+        .find(|(_, kind)| *kind == StepKind::ReleasePublish)
+        && (!positions.iter().any(|(_, kind)| kind.is_release_builder())
+            || positions
+                .iter()
+                .any(|(position, kind)| kind.is_release_builder() && position >= publish))
+    {
+        return Err(ConfigError::InvalidGraphInput {
+            step: StepKind::ReleasePublish.identity().into(),
+            required: "all declared release build steps before publication".into(),
+        });
+    }
+    if positions.iter().any(|(_, kind)| kind.is_release_builder())
+        && positions.len() == pipeline.steps.len()
+        && positions.iter().all(|(_, kind)| {
+            kind.is_release_builder()
+                || matches!(kind, StepKind::ReleasePublish | StepKind::Cleanup)
+        })
+    {
+        if positions.iter().any(|(position, kind)| {
+            *kind == StepKind::Cleanup && *position != pipeline.steps.len().saturating_sub(1)
+        }) {
+            return Err(ConfigError::InvalidGraphInput {
+                step: "v8.cleanup".into(),
+                required: "last step".into(),
+            });
+        }
+        return Ok(());
+    }
     if positions
         .iter()
         .any(|(_, kind)| *kind == StepKind::SonarScan)
@@ -1640,22 +1719,10 @@ fn validate_v2_pipeline(pipeline: &PipelineConfig) -> Result<(), ConfigError> {
         });
     }
     for (position, kind) in &positions {
-        let invalid = match kind {
-            StepKind::MakeCf => *position <= prepare,
-            StepKind::ReleasePublish => !positions
-                .iter()
-                .any(|(make_position, make)| *make == StepKind::MakeCf && make_position < position),
-            _ => false,
-        };
-        if invalid {
+        if kind.is_release_builder() && *position <= prepare {
             return Err(ConfigError::InvalidGraphInput {
                 step: kind.identity().to_owned(),
-                required: if *kind == StepKind::MakeCf {
-                    "earlier v8.prepare"
-                } else {
-                    "earlier v8.make.cf"
-                }
-                .to_owned(),
+                required: "earlier v8.prepare".to_owned(),
             });
         }
     }

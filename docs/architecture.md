@@ -199,7 +199,9 @@ Schema v2 может выполнить один статический DAG не
 
 Все сегменты обязаны попасть на один физический runner с тем же `runner_instance_id` и
 administrative managed-state root. Native cumulative outcome хранится отдельно от exit code
-промежуточной job. Test failure допускает report/notify/cleanup, но блокирует make/release;
+промежуточной job. Комплект CFE и SHA-256 хранится в `results/cfe/` управляемого запуска.
+Перед публикацией проверяются зарегистрированный манифест, имена расширений, контрольные
+суммы и состояние сборщиков. Test failure допускает report/notify/cleanup, но блокирует make/release;
 infra/cancel допускает только diagnostic notify и cleanup.
 
 ## 5. Конфигурация и `HostPolicy`

@@ -157,6 +157,18 @@ impl CleanReport {
 }
 
 impl RunStore {
+    pub(crate) fn freeze_release_extensions(
+        &mut self,
+        extensions: Vec<String>,
+    ) -> Result<(), RunStoreError> {
+        self.ensure_running("configure CFE export")?;
+        self.record.release_extensions = Some(extensions);
+        self.persist()
+    }
+
+    pub(crate) fn release_extensions(&self) -> Option<&[String]> {
+        self.record.release_extensions.as_deref()
+    }
     /// Opens a retained ordinary run or abandoned local Docker prepare workspace,
     /// retaining its lease. Managed identities use the separate trusted path.
     pub fn open_local_workspace(build_root: &Path, id: &str) -> Result<Self, RunStoreError> {
@@ -1091,8 +1103,10 @@ impl RunStore {
                 path: destination.to_path_buf(),
             }
         })?)?;
-        if !relative.starts_with("staging/cf")
-            || relative.extension().and_then(|value| value.to_str()) != Some("cf")
+        if !(relative.starts_with("staging/cf")
+            && relative.extension().is_some_and(|ext| ext == "cf")
+            || relative.starts_with("staging/cfe")
+                && relative.extension().is_some_and(|ext| ext == "cfe"))
         {
             return Err(RunStoreError::InvalidServerBarrier);
         }
@@ -4235,6 +4249,8 @@ enum CleanupIntent {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct RunRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    release_extensions: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cleanup_server_target: Option<ownership::CleanupServerTarget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

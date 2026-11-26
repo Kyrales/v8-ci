@@ -8,6 +8,34 @@ namespace V8Ci.Gui.Tests;
 public sealed class PipelineEditorTests
 {
     [Fact]
+    public async Task MakeCfeRoundTripsExtensionNamesAndTimeout()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "v8-ci-cfe-editor-" + Guid.NewGuid());
+        Directory.CreateDirectory(root);
+        try
+        {
+            Assert.Contains("v8.make.cfe", PipelineEditor.Kinds);
+            var config = Path.Combine(root, "v8ci.yaml");
+            await File.WriteAllTextAsync(config, "version: 2\npipelines:\n  ci:\n    - v8.make.cfe\n");
+            var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None);
+            var form = new ConfigurationForm(documents, config, "orchestrator");
+            string[] extensions = ["pipelines", "ci", "0", "extensions"];
+            string[] timeout = ["pipelines", "ci", "0", "timeout"];
+            Assert.Equal("Collection", form.Descriptor(extensions)?.Editor);
+            form.SetValue(extensions, new JsonArray(JsonValue.Create("Колонтитулы")));
+            form.SetValue(timeout, JsonValue.Create("6m"));
+            var updated = new ConfigurationForm(documents, config, "orchestrator");
+            Assert.Equal("Колонтитулы", updated.ReadValue([.. extensions, "0"])!.GetValue<string>());
+            Assert.Equal("6m", updated.ReadValue(timeout)!.GetValue<string>());
+            Assert.DoesNotContain(FieldValidation.ValidateDetailed(documents), issue => issue.Pointer.EndsWith("/extensions", StringComparison.Ordinal));
+            updated.Remove(extensions);
+            Assert.Null(updated.ReadValue(extensions));
+            Assert.Equal("6m", updated.ReadValue(timeout)!.GetValue<string>());
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
     public async Task DetailedStepPreservesUnknownFieldsAndCannotBeSilentlyCollapsed()
     {
         var root = Path.Combine(Path.GetTempPath(), "v8-ci-pipeline-editor-" + Guid.NewGuid());
