@@ -14,10 +14,20 @@ public sealed record CiRef(string Name, bool IsTag)
     public string Label => IsTag ? $"{Name} · тег" : $"{Name} · ветка";
 }
 public sealed record CiPipeline(string Id, string LocalId, string ProjectId, string Ref, string Status,
-    string? Commit, Uri? WebUrl, DateTimeOffset? CreatedAt);
+    string? Commit, Uri? WebUrl, DateTimeOffset? CreatedAt)
+{
+    public string Label => $"#{LocalId} · {Ref} · {Status}";
+    public DateTimeOffset? CreatedAtLocal => CreatedAt?.ToLocalTime();
+}
 public sealed record CiPipelineLaunch(string? Id, bool OutcomeUnknown);
 public sealed record CiJob(string Id, string LocalId, string PipelineId, string Name, string Stage, string Status,
-    string? Runner, Uri? WebUrl);
+    string? Runner, Uri? WebUrl)
+{
+    public DateTimeOffset? StartedAt { get; init; }
+    public DateTimeOffset? CreatedAt { get; init; }
+    public string Label => $"{Name} · {Status}";
+    public DateTimeOffset? StartedAtLocal => StartedAt?.ToLocalTime();
+}
 public sealed record GitLabRunner(long Id, string Description, bool Paused, string RunnerType, IReadOnlyList<string> ProjectIds);
 public sealed record GitLabImageVariable(string Value, string EnvironmentScope, string VariableType,
     bool Masked, bool Protected, bool Raw, bool? Hidden, string? Description);
@@ -147,7 +157,7 @@ public sealed class CiProviderClient : IDisposable
             if (Uuid(Required(response, "id")) != Uuid(job.Id))
                 throw InvalidData();
             var artifacts = await ReadPagesAsync(link, token, jobRoute + "/artifacts", "restPipelineJobArtifactModelList", ct);
-            var logs = artifacts.Where(value => Text(value, "fileType") == "metadata" &&
+            var logs = artifacts.Where(value => Text(value, "fileType") == "trace" &&
                 Text(value, "fileName")?.EndsWith(".log", StringComparison.OrdinalIgnoreCase) == true &&
                 Text(value, "jobLocalId") == localId).ToArray();
             if (logs.Length != 1)
@@ -343,8 +353,12 @@ public sealed class CiProviderClient : IDisposable
         var url = pipeline is null ? null :
             new Uri(link.WebUrl.AbsoluteUri + (lab ? $"/-/jobs/{id}" : $"/ci-cd/job/{localId}"));
         return new CiJob(id, localId, pipeline?.Id ?? runId ?? "", Required(value, "name"),
-            Required(value, lab ? "stage" : "stageName"), Required(value, "status"), runnerName, url);
+            Required(value, lab ? "stage" : "stageName"), Required(value, "status"), runnerName, url)
+        { StartedAt = Clock(value,lab ? "started_at" : "startedAt"), CreatedAt = Clock(value,lab ? "created_at" : "createdAt") };
     }
+
+    private static DateTimeOffset? Clock(JsonElement value,string name) => DateTimeOffset.TryParse(Text(value,name),
+        CultureInfo.InvariantCulture,DateTimeStyles.AssumeUniversal,out var clock) ? clock : null;
 
     private async Task<List<JsonElement>> ReadPagesAsync(CiProjectLink link, string token, string route, string? embeddedList,
         CancellationToken ct, int? pageLimit = null)

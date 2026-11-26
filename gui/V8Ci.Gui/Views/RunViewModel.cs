@@ -55,7 +55,7 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
     private Guid? displayedOperationId;
     public Guid? DisplayOperationId => displayedOperationId ?? recoveredOperationId;
     public bool IsActive => active || recoveredAlive;
-    public bool InputsEditable => !IsHistoryMode && !busy && !IsActive;
+    public bool InputsEditable => !IsRemoteMode && !IsHistoryMode && !busy && !IsActive;
     public bool CanPrepare => InputsEditable && !WorkspaceBlocked && !documents.IsDirty && File.Exists(executable);
     public bool CanCheck => InputsEditable && !WorkspaceBlocked && SelectionValid && documents.CanExecute && documents.HostPolicy?.IsTrusted == true && File.Exists(executable);
     private bool WorkspaceBlocked => operations?.Diagnostic is not null || operations?.Active.Any(record => record.Id != activeOperationId &&

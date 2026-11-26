@@ -52,7 +52,8 @@ public sealed partial class RunViewModel
         .ThenBy(group => group.Key.StartsWith("results/tests/", StringComparison.OrdinalIgnoreCase) ? 0 : 1)
         .ThenBy(group => group.Key, StringComparer.OrdinalIgnoreCase).Select(group =>
         {
-            var available = group.Any(artifact => new ResultLinks().ResolveArtifact(run.Root, artifact.RelativePath) is not null);
+            var available = group.Any(artifact => new ResultLinks().ResolveArtifact(run.Root, artifact.RelativePath) is not null ||
+                IsRemoteMode && RemoteArtifactLoader is not null && artifact.RelativePath.StartsWith("results/",StringComparison.Ordinal) && artifact.Sha256.Length == 64 && artifact.Size <= 64 * 1024 * 1024);
             var name = group.Key switch
             {
                 "results/tests/syntax" => "Синтаксическая проверка · результаты", "results/diagnostics/syntax" => "Синтаксическая проверка · диагностика",
@@ -61,7 +62,7 @@ public sealed partial class RunViewModel
                 "results/publications/report.publish" => "Отчёты", "results/publications/release.publish" => "Публикация релиза",
                 "." => "Каталог сборки", "results" => "Результаты и файлы сборки", _ => group.Key
             };
-            return new ResultArtifact(MaskResult(name), group.Key, group.Count(), available, available ? "Открыть папку" : "Папка или файлы недоступны");
+            return new ResultArtifact(MaskResult(name), group.Key, group.Count(), available, available ? IsRemoteMode ? "Получить и открыть" : "Открыть папку" : "Папка или файлы недоступны");
         }).ToArray();
     private static int ArtifactStageOrder(RunObservation run, string folder)
     {

@@ -11,6 +11,10 @@ internal sealed record RemoteRun(string Root, string Id, string PipelineId, stri
 {
     public IReadOnlyDictionary<string,string> Logs { get; init; } = new Dictionary<string,string>();
     public IReadOnlyList<PlannedStage> Plan { get; init; } = [];
+    public string StateJson { get; init; } = "";
+    public string PlanJson { get; init; } = "";
+    public DateTimeOffset? StartedAt { get; init; }
+    public string Label => $"{StartedAt?.ToLocalTime().ToString("dd.MM.yyyy HH:mm:ss") ?? "Время не указано"} · {Id}";
 }
 
 internal sealed class RemoteRunSource(IServerSsh ssh, string stateRoot, string project, string provider)
@@ -68,6 +72,8 @@ internal sealed class RemoteRunSource(IServerSsh ssh, string stateRoot, string p
                 path != prefix + "/" + parts[^2] + "/" + id.ToString("D") || (pipelineId is not null && pipelineId != parts[^2])) continue;
             var observation = await ReadAsync(path,parts[^2],parts[^1],ct);
             if (observation is not null) runs.Add(observation);
+            else if(pipelineId is not null)
+                throw new IOException("Каталог запуска существует, но его состояние временно недоступно или не подтверждено.");
         }
         return runs;
     }
@@ -125,7 +131,10 @@ internal sealed class RemoteRunSource(IServerSsh ssh, string stateRoot, string p
                         !filenames.Add(name)) return null;
                     logs.Add(log.Name,name);
                 }
-            return new RemoteRun(root,id,pipeline,phase,s.TryGetProperty("terminal_exit",out var exit) ? exit.GetString() : null,states) { Logs = logs,Plan = displayPlan };
+            var ordered = states.OrderBy(stage => planned[stage.Id]).ToArray();
+            return new RemoteRun(root,id,pipeline,phase,s.TryGetProperty("terminal_exit",out var exit) ? exit.GetString() : null,ordered)
+            { Logs = logs,Plan = displayPlan,StateJson = stateText,PlanJson = displayPlanText,
+                StartedAt = s.TryGetProperty("started_unix_ms",out var started) && started.TryGetInt64(out var ms) && ms > 0 ? DateTimeOffset.FromUnixTimeMilliseconds(ms) : null };
         }
         catch (Exception error) when (error is JsonException or IOException and not ServerHostKeyException or ArgumentException or InvalidOperationException or KeyNotFoundException) { return null; }
     }
