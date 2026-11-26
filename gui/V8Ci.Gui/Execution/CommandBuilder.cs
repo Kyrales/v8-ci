@@ -193,7 +193,7 @@ public sealed class CommandBuilder(string executable)
                 if (host.EndsWith(":1541", StringComparison.Ordinal)) host = host[..^5];
                 if (server["databases"] is System.Text.Json.Nodes.JsonObject databases)
                     foreach (var database in databases.Where(item => stageSelection is not { Mode: "subset" } scope || item.Key switch {
-                        "prepare" => scope.Ids.Contains("v8.prepare") || scope.Ids.Contains("v8.make.cf"),
+                        "prepare" => scope.Ids.Contains("v8.prepare") || scope.Ids.Contains("v8.make.cf") || scope.Ids.Contains("v8.make.cfe"),
                         "syntax" => scope.Ids.Contains("v8.syntax"), "yaxunit" => scope.Ids.Contains("v8.test.yaxunit"),
                         "va" => scope.Ids.Any(id => id == "v8.test.va" || id.StartsWith("v8.test.va.", StringComparison.Ordinal)),
                         _ => false

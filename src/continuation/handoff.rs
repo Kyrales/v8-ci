@@ -349,6 +349,7 @@ fn validate_whitelisted_path(path: &Path) -> Result<(), HandoffError> {
     if !fixed && !portable
         || text.ends_with(".zip")
         || text.ends_with(".cf")
+        || text.ends_with(".cfe")
         || text.ends_with(".dt")
         || text.ends_with(".1CD")
         || text.contains("/.git/")

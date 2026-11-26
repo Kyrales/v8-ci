@@ -35,6 +35,7 @@ impl Planner {
                             .va_group
                             .as_ref()
                             .and_then(|group| group.selection.clone()),
+                        extensions: None,
                         timeout: None,
                         retry: 0,
                     });
@@ -50,7 +51,15 @@ impl Planner {
                 StageDescriptor::VaBarrier => return Err(super::PlannerError::InvalidVaGroup),
             }
         }
-        let version = if execution.mode == crate::config::PipelineExecutionMode::Legacy
+        let version = if steps.iter().any(|step| {
+            matches!(
+                step,
+                StepSpec::BuiltIn {
+                    step: StepKind::MakeCfe,
+                    ..
+                }
+            )
+        }) || (execution.mode == crate::config::PipelineExecutionMode::Legacy
             && catalog.nodes.iter().any(|node| {
                 matches!(
                     node.step,
@@ -61,7 +70,7 @@ impl Planner {
                     .edges
                     .iter()
                     .any(|edge| matches!(edge.dependency, Dependency::Artifact { .. }))
-            }) {
+            })) {
             2
         } else {
             1
@@ -132,7 +141,7 @@ impl Planner {
             if !included.contains(&shape.id) {
                 continue;
             }
-            let payload = if shape.selectable {
+            let (payload, extensions) = if shape.selectable {
                 match payloads.next().ok_or_else(|| SelectionError::Unknown {
                     id: shape.id.clone(),
                 })? {
@@ -140,16 +149,20 @@ impl Planner {
                         step,
                         timeout,
                         retry,
+                        extensions,
                         ..
-                    } => StepPayload::BuiltIn {
-                        kind: *step,
-                        timeout: *timeout,
-                        retry: *retry,
-                    },
-                    crate::config::StepSpec::Exec(spec) => StepPayload::Exec(spec.clone()),
+                    } => (
+                        StepPayload::BuiltIn {
+                            kind: *step,
+                            timeout: *timeout,
+                            retry: *retry,
+                        },
+                        extensions.clone(),
+                    ),
+                    crate::config::StepSpec::Exec(spec) => (StepPayload::Exec(spec.clone()), None),
                 }
             } else {
-                StepPayload::VaBarrier
+                (StepPayload::VaBarrier, None)
             };
             let mode = payload
                 .built_in_kind()
@@ -163,6 +176,7 @@ impl Planner {
                 crate::domain::PlanNode::new(shape.id.clone(), shape.ordinal, payload, edges)
                     .with_dependency_origins(shape.edges.iter().map(|edge| edge.origin).collect())
                     .with_publish_mode(mode)
+                    .with_extensions(extensions)
                     .with_group_metadata(shape.pipeline_ordinal, shape.va_group.clone()),
             );
         }

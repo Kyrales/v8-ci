@@ -836,6 +836,7 @@ fn notification_steps_follow_pipeline_ordinals_instead_of_step_ids() {
                 .map(|step| StepSpec::BuiltIn {
                     needs: None,
                     va_selection: None,
+                    extensions: None,
                     step,
                     timeout: None,
                     retry: 0,
@@ -2205,6 +2206,7 @@ fn test_statistics_accept_real_va_group_ids_and_reject_foreign_groups() {
             tag: vec!["sales".to_owned()],
             untag: vec![],
         }),
+        extensions: None,
     });
     let plan = Planner::build(&config, "ci").unwrap();
     store.write_plan(&plan).unwrap();

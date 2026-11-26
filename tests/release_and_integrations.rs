@@ -135,6 +135,7 @@ fn direct_release_request(kind: RefKind, ref_name: &str, title: &str) -> Release
                     sha256: cf_hash,
                 },
                 bytes: cf_bytes,
+                display_name: None,
             },
             ReleaseFile {
                 metadata: ArtifactMetadata {
@@ -143,6 +144,7 @@ fn direct_release_request(kind: RefKind, ref_name: &str, title: &str) -> Release
                     sha256: checksum_hash,
                 },
                 bytes: checksum_bytes,
+                display_name: None,
             },
         ],
         context,
@@ -182,100 +184,398 @@ async fn gitlab_release_dry_run_contains_immutable_pair_evidence() {
     assert!(text.contains("snapshot-0123456789ab"));
 }
 
+fn cfe_only_release_request() -> ReleaseRequest {
+    let mut request = direct_release_request(RefKind::Tag, "v1.2.3.4", "release");
+    let basename = "cfe-extension-abcd0123456789ef.cfe";
+    let bytes = b"extension".to_vec();
+    let sha256 = format!("{:x}", Sha256::digest(&bytes));
+    let checksum = format!("{sha256}  {basename}\n").into_bytes();
+    request.files = vec![
+        ReleaseFile {
+            metadata: ArtifactMetadata {
+                relative_path: format!("results/cfe/{basename}"),
+                size: bytes.len() as u64,
+                sha256,
+            },
+            bytes,
+            display_name: Some("Колонтитулы.cfe".into()),
+        },
+        ReleaseFile {
+            metadata: ArtifactMetadata {
+                relative_path: format!("results/cfe/{basename}.sha256"),
+                size: checksum.len() as u64,
+                sha256: format!("{:x}", Sha256::digest(&checksum)),
+            },
+            bytes: checksum,
+            display_name: Some("Колонтитулы.cfe.sha256".into()),
+        },
+    ];
+    request
+}
+
+#[tokio::test]
+async fn gitflic_cfe_dry_run_includes_the_extension_and_checksum() {
+    let publisher = GitFlicPublisher::for_local_test(
+        "http://127.0.0.1:9/".parse().unwrap(),
+        "group/project".into(),
+        "api-token".into(),
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    let outcome = publisher
+        .publish(
+            cfe_only_release_request(),
+            PublishMode::DryRun,
+            CancellationToken::new(),
+            Instant::now() + Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+    let ReleasePublication::DryRun { evidence } = outcome else {
+        panic!("expected dry-run evidence");
+    };
+    let json: serde_json::Value = serde_json::from_slice(&evidence.bytes).unwrap();
+    assert_eq!(json["files"][0]["display_name"], "Колонтитулы.cfe");
+    assert_eq!(json["files"][1]["display_name"], "Колонтитулы.cfe.sha256");
+
+    let mut mixed = direct_release_request(RefKind::Tag, "v1.2.3.4", "release");
+    mixed.files.extend(cfe_only_release_request().files);
+    let ReleasePublication::DryRun { evidence } = publisher
+        .publish(
+            mixed,
+            PublishMode::DryRun,
+            CancellationToken::new(),
+            Instant::now() + Duration::from_secs(1),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected dry-run evidence");
+    };
+    let json: serde_json::Value = serde_json::from_slice(&evidence.bytes).unwrap();
+    assert_eq!(json["files"].as_array().unwrap().len(), 4);
+    assert_eq!(json["files"][0]["name"], "1_2_3_4.cf");
+    assert_eq!(json["files"][2]["display_name"], "Колонтитулы.cfe");
+}
+
+#[tokio::test]
+async fn gitflic_cfe_release_reconciles_partial_upload_and_rejects_changed_bytes() {
+    use serde_json::json;
+    for conflict in [false, true] {
+        let request = cfe_only_release_request();
+        let basename = request.files[0]
+            .metadata
+            .relative_path
+            .rsplit('/')
+            .next()
+            .unwrap();
+        let list = json!({
+            "_embedded":{"simplePackageInfoModelList":[{"id":"package","name":"project","type":"generic"}]},
+            "page":{"totalPages":1,"number":0,"totalElements":1},
+        });
+        let file_list = |names: &[&str]| {
+            json!({
+                "version":"1.2.3.4",
+                "packageFiles": names.iter().map(|name| json!({"name":name})).collect::<Vec<_>>(),
+            })
+        };
+        let mut replies = vec![
+            (
+                "200 OK",
+                json!({"name":"v1.2.3.4","commitId":request.context.commit_sha})
+                    .to_string()
+                    .into_bytes(),
+            ),
+            ("200 OK", b"[]".to_vec()),
+            ("200 OK", list.to_string().into_bytes()),
+            ("200 OK", file_list(&[basename]).to_string().into_bytes()),
+            (
+                "200 OK",
+                if conflict {
+                    b"corrupted".to_vec()
+                } else {
+                    request.files[0].bytes.clone()
+                },
+            ),
+        ];
+        if !conflict {
+            replies.extend([
+                ("200 OK", list.to_string().into_bytes()),
+                (
+                    "200 OK",
+                    file_list(&[basename, &format!("{basename}.sha256")])
+                        .to_string()
+                        .into_bytes(),
+                ),
+                ("200 OK", request.files[0].bytes.clone()),
+                ("200 OK", request.files[1].bytes.clone()),
+                (
+                    "200 OK",
+                    json!({
+                        "id":"release","tagName":"v1.2.3.4","commitId":request.context.commit_sha,
+                        "preRelease":false,"attachmentFiles":null,
+                    })
+                    .to_string()
+                    .into_bytes(),
+                ),
+            ]);
+        }
+        let (endpoint, trace, server) = scripted_gitflic_server(replies, false);
+        let publisher = GitFlicPublisher::for_local_test(
+            endpoint,
+            "group/project".into(),
+            "api-token".into(),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let result = publisher
+            .publish(
+                request,
+                PublishMode::Live,
+                CancellationToken::new(),
+                Instant::now() + Duration::from_secs(3),
+            )
+            .await;
+        if conflict {
+            assert!(matches!(
+                result,
+                Err(IntegrationError::InvalidResponse(
+                    "GitFlic package file SHA-256 conflict"
+                ))
+            ));
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    Ok(ReleasePublication::Published { uploaded: true, .. })
+                ),
+                "{result:?}"
+            );
+        }
+        server.join().unwrap();
+        let trace = trace.lock().unwrap();
+        let uploads: Vec<_> = trace
+            .iter()
+            .filter(|item| item.starts_with("PUT "))
+            .collect();
+        if conflict {
+            assert!(uploads.is_empty());
+            assert!(!trace.iter().any(|item| item.starts_with("POST ")));
+        } else {
+            assert_eq!(uploads.len(), 1);
+            assert!(uploads[0].contains(".cfe.sha256 "));
+            assert!(
+                trace
+                    .iter()
+                    .any(|item| item.starts_with("POST ") && item.contains("[Колонтитулы.cfe]"))
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn gitlab_cfe_dry_run_shows_display_name_and_validates_checksum() {
+    let mut request = cfe_only_release_request();
+    request.context.provider = CiProvider::Gitlab;
+    let publisher = GitLabPublisher::for_local_test(
+        "http://127.0.0.1:9/api/v4/".parse().unwrap(),
+        "otus/v8_ci_gitlab".into(),
+        "api-token".into(),
+        "registry-token".into(),
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    let publish = |request| {
+        publisher.publish(
+            request,
+            PublishMode::DryRun,
+            CancellationToken::new(),
+            Instant::now() + Duration::from_secs(1),
+        )
+    };
+    let ReleasePublication::DryRun { evidence } = publish(request.clone()).await.unwrap() else {
+        panic!("expected dry-run evidence");
+    };
+    let json: serde_json::Value = serde_json::from_slice(&evidence.bytes).unwrap();
+    assert_eq!(json["files"][0]["display_name"], "Колонтитулы.cfe");
+    let mut mixed = request.clone();
+    mixed
+        .files
+        .extend(direct_release_request(RefKind::Tag, "v1.2.3.4", "release").files);
+    let ReleasePublication::DryRun { evidence } = publish(mixed).await.unwrap() else {
+        panic!("expected dry-run evidence");
+    };
+    let json: serde_json::Value = serde_json::from_slice(&evidence.bytes).unwrap();
+    assert_eq!(json["files"].as_array().unwrap().len(), 4);
+    assert_eq!(json["files"][0]["name"], "1_2_3_4.cf");
+    assert_eq!(json["files"][2]["display_name"], "Колонтитулы.cfe");
+    request.files[1].bytes[0] ^= 1;
+    request.files[1].metadata.sha256 = format!("{:x}", Sha256::digest(&request.files[1].bytes));
+    assert!(publish(request).await.is_err());
+}
+
 #[tokio::test]
 async fn gitlab_release_live_uses_job_token_and_cleans_snapshot_resources() {
     gitlab_release_live_contract(false).await;
     gitlab_release_live_contract(true).await;
 }
 
+#[tokio::test]
+async fn gitlab_cfe_release_reconciles_partial_upload_and_checks_conflicts_before_writes() {
+    use serde_json::json;
+    for conflict in [false, true] {
+        let mut request = cfe_only_release_request();
+        request.context.provider = CiProvider::Gitlab;
+        request.context.project =
+            ProjectIdentity::new("https://gitlab.kpkrs.ru", "otus", "v8_ci_gitlab").unwrap();
+        let mut files = gitlab_package_files(&request);
+        let commit = request.context.commit_sha.clone();
+        let outcome = run_gitlab_sequence(request, move |_| {
+            let project = "/api/v4/projects/otus%2Fv8_ci_gitlab";
+            let tag = "v1.2.3.4";
+            let package = json!([{"id":10,"name":"v8_ci_gitlab","version":tag,"package_type":"generic"}]);
+            let packages = format!("GET {project}/packages?package_type=generic&package_name=v8_ci_gitlab&package_version={tag}&");
+            let file_list = format!("GET {project}/packages/10/package_files?");
+            let mut existing = files[0].clone();
+            if conflict {
+                existing["file_sha256"] = json!("e".repeat(64));
+            }
+            let mut responses = vec![
+                (format!("GET {project}/repository/tags/{tag} "), "200 OK", json!({"commit":{"id":commit}})),
+                (format!("GET {project}/releases/{tag} "), "404 Not Found", json!({})),
+                (packages.clone(), "200 OK", package.clone()),
+                (file_list.clone(), "200 OK", json!([existing])),
+            ];
+            if !conflict {
+                responses.extend([
+                    (format!("PUT {project}/packages/generic/v8_ci_gitlab/{tag}/cfe-extension-abcd0123456789ef.cfe.sha256 "), "201 Created", json!({})),
+                    (packages, "200 OK", package),
+                    (file_list, "200 OK", json!(std::mem::take(&mut files))),
+                    (format!("POST {project}/releases "), "201 Created", json!({})),
+                    (format!("POST {project}/releases/{tag}/assets/links "), "201 Created", json!({})),
+                    (format!("POST {project}/releases/{tag}/assets/links "), "201 Created", json!({})),
+                ]);
+            }
+            responses
+        }).await;
+        if conflict {
+            assert!(matches!(
+                outcome,
+                Err(IntegrationError::InvalidResponse(
+                    "GitLab package file SHA-256 conflict"
+                ))
+            ));
+        } else {
+            assert!(matches!(
+                outcome,
+                Ok(ReleasePublication::Published { uploaded: true, .. })
+            ));
+        }
+    }
+}
+
 async fn gitlab_release_live_contract(reconcile: bool) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let endpoint =
-        Url::parse(&format!("http://{}/api/v4", listener.local_addr().unwrap())).unwrap();
-    let server = std::thread::spawn(move || {
+    let mut request = direct_release_request(RefKind::Branch, "develop", "develop");
+    request.files[0].bytes = vec![0x42; 9 * 1024 * 1024];
+    let metadata = &mut request.files[0].metadata;
+    metadata.size = 9 * 1024 * 1024;
+    let basename = metadata.relative_path.rsplit('/').next().unwrap();
+    metadata.sha256 = format!("{:x}", Sha256::digest(vec![0x42; 9 * 1024 * 1024]));
+    let checksum = cf_checksum_contents(&metadata.sha256, basename).unwrap();
+    request.files[1].metadata.size = checksum.len() as u64;
+    request.files[1].metadata.sha256 = format!("{:x}", Sha256::digest(&checksum));
+    request.files[1].bytes = checksum;
+    request.context.provider = CiProvider::Gitlab;
+    request.context.project =
+        ProjectIdentity::new("https://gitlab.kpkrs.ru", "otus", "v8_ci_gitlab").unwrap();
+    let files = gitlab_package_files(&request);
+    let outcome = run_gitlab_sequence(request, move |origin| {
+        let project = "/api/v4/projects/otus%2Fv8_ci_gitlab";
+        let tag = "snapshot-0123456789ab";
+        let tag_path = format!("GET {project}/repository/tags/{tag} ");
+        let release_path = format!("GET {project}/releases/{tag} ");
+        let links_path = format!("GET {project}/releases/{tag}/assets/links?");
+        let packages_path = format!("GET {project}/packages?package_type=generic&package_name=v8_ci_gitlab&package_version={tag}&");
+        let files_path = format!("GET {project}/packages/10/package_files?");
+        let package = serde_json::json!([{"id":10,"name":"v8_ci_gitlab","version":tag,"package_type":"generic"}]);
         let mut replies = vec![
-            ("PUT ", "201 Created", "{}"),
-            ("PUT ", "201 Created", "{}"),
-            (
-                "POST /api/v4/projects/otus%2Fv8_ci_gitlab/repository/tags ",
-                "400 Bad Request",
-                "{}",
-            ),
-            (
-                "GET /api/v4/projects/otus%2Fv8_ci_gitlab/repository/tags/snapshot-0123456789ab ",
-                "200 OK",
-                r#"{"commit":{"id":"0123456789abcdef"}}"#,
-            ),
-            (
-                "POST /api/v4/projects/otus%2Fv8_ci_gitlab/releases ",
-                if reconcile {
-                    "409 Conflict"
-                } else {
-                    "201 Created"
-                },
-                "{}",
-            ),
-            (
-                "POST ",
-                if reconcile {
-                    "400 Bad Request"
-                } else {
-                    "201 Created"
-                },
-                "{}",
-            ),
-            (
-                "POST ",
-                if reconcile {
-                    "409 Conflict"
-                } else {
-                    "201 Created"
-                },
-                "{}",
-            ),
-            (
-                "GET /api/v4/projects/otus%2Fv8_ci_gitlab/releases?per_page=100&page=1 ",
-                "200 OK",
-                r#"[{"tag_name":"snapshot-old","created_at":"2026-01-01"}]"#,
-            ),
-            (
-                "DELETE /api/v4/projects/otus%2Fv8_ci_gitlab/releases/snapshot-old ",
-                if reconcile {
-                    "404 Not Found"
-                } else {
-                    "204 No Content"
-                },
-                "",
-            ),
-            (
-                "DELETE /api/v4/projects/otus%2Fv8_ci_gitlab/repository/tags/snapshot-old ",
-                "204 No Content",
-                "",
-            ),
-            (
-                "GET /api/v4/projects/otus%2Fv8_ci_gitlab/packages?",
-                "200 OK",
-                r#"[{"id":42,"name":"v8_ci_gitlab","version":"snapshot-old"},{"id":43,"name":"other","version":"snapshot-old"}]"#,
-            ),
-            (
-                "DELETE /api/v4/projects/otus%2Fv8_ci_gitlab/packages/42 ",
-                "204 No Content",
-                "",
-            ),
+            (tag_path, "200 OK", serde_json::json!({"commit":{"id":"0123456789abcdef"}})),
         ];
         if reconcile {
-            replies.insert(
-                5,
-                (
-                    "GET /api/v4/projects/otus%2Fv8_ci_gitlab/releases/snapshot-0123456789ab ",
-                    "200 OK",
-                    r#"{"tag_name":"snapshot-0123456789ab"}"#,
-                ),
-            );
-            replies.insert(7, ("GET /api/v4/projects/otus%2Fv8_ci_gitlab/releases/snapshot-0123456789ab/assets/links?", "200 OK", "[]"));
-            replies.insert(9, ("GET /api/v4/projects/otus%2Fv8_ci_gitlab/releases/snapshot-0123456789ab/assets/links?", "200 OK", "[]"));
+            let links = files.iter().map(|file| {
+                let name = file["file_name"].as_str().unwrap();
+                serde_json::json!({"name":name,"url":format!("{origin}{project}/packages/generic/v8_ci_gitlab/{tag}/{name}")})
+            }).collect::<Vec<_>>();
+            replies.extend([
+                (release_path, "200 OK", serde_json::json!({
+                    "tag_name": tag,
+                    "description": "v8-ci release for https://gitlab.kpkrs.ru/otus/v8_ci_gitlab",
+                })),
+                (links_path, "200 OK", serde_json::json!(links)),
+                (packages_path, "200 OK", package),
+                (files_path, "200 OK", serde_json::json!(files)),
+            ]);
+        } else {
+            replies.extend([
+                (release_path, "404 Not Found", serde_json::json!({})),
+                (packages_path.clone(), "200 OK", serde_json::json!([])),
+                ("PUT ".to_owned(), "201 Created", serde_json::json!({})),
+                ("PUT ".to_owned(), "201 Created", serde_json::json!({})),
+                (packages_path, "200 OK", package),
+                (files_path, "200 OK", serde_json::json!(files)),
+                (format!("POST {project}/releases "), "201 Created", serde_json::json!({})),
+                (format!("POST {project}/releases/{tag}/assets/links "), "201 Created", serde_json::json!({})),
+                (format!("POST {project}/releases/{tag}/assets/links "), "201 Created", serde_json::json!({})),
+            ]);
         }
-        let mut last_link = serde_json::Value::Null;
+        replies.extend([
+            (format!("GET {project}/releases?"), "200 OK", serde_json::json!([{"tag_name":"snapshot-old","created_at":"2026-01-01"}])),
+            (format!("DELETE {project}/releases/snapshot-old "), if reconcile { "404 Not Found" } else { "204 No Content" }, serde_json::json!({})),
+            (format!("DELETE {project}/repository/tags/snapshot-old "), "204 No Content", serde_json::json!({})),
+            (format!("GET {project}/packages?"), "200 OK", serde_json::json!([{"id":42,"name":"v8_ci_gitlab","version":"snapshot-old"},{"id":43,"name":"other","version":"snapshot-old"}])),
+            (format!("DELETE {project}/packages/42 "), "204 No Content", serde_json::json!({})),
+        ]);
+        replies
+    }).await.unwrap();
+    let ReleasePublication::Published {
+        retention,
+        uploaded,
+        ..
+    } = outcome
+    else {
+        panic!("expected publication");
+    };
+    assert_eq!(uploaded, !reconcile);
+    assert_eq!(
+        retention.deleted_release_objects,
+        if reconcile { 0 } else { 1 }
+    );
+    assert_eq!(retention.deleted_git_tags, vec!["snapshot-old"]);
+}
+
+fn gitlab_package_files(request: &ReleaseRequest) -> Vec<serde_json::Value> {
+    request
+        .files
+        .iter()
+        .map(|file| {
+            serde_json::json!({
+                "file_name": file.metadata.relative_path.rsplit('/').next().unwrap(),
+                "file_sha256": file.metadata.sha256,
+                "size": file.metadata.size,
+            })
+        })
+        .collect()
+}
+
+async fn run_gitlab_sequence(
+    request: ReleaseRequest,
+    replies: impl FnOnce(&str) -> Vec<(String, &'static str, serde_json::Value)>,
+) -> Result<ReleasePublication, IntegrationError> {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let endpoint = Url::parse(&format!("{origin}/api/v4")).unwrap();
+    let replies = replies(&origin);
+    let server = std::thread::spawn(move || {
         for (prefix, status, body) in replies {
             let (mut stream, _) = listener.accept().unwrap();
             stream
@@ -283,33 +583,30 @@ async fn gitlab_release_live_contract(reconcile: bool) {
                 .unwrap();
             let bytes = read_http_request(&mut stream);
             let request = String::from_utf8_lossy(&bytes);
-            assert!(request.starts_with(prefix), "{request}");
-            if request.starts_with("POST ")
-                && request.lines().next().unwrap().contains("/assets/links")
-            {
-                last_link =
-                    serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
-            }
-            let body = if prefix.contains("/assets/links?") {
-                serde_json::to_string(&vec![last_link.clone()]).unwrap()
-            } else {
-                body.to_owned()
-            };
-            let headers = request.split("\r\n\r\n").next().unwrap().to_lowercase();
-            if prefix == "PUT " {
+            assert!(
+                request.starts_with(&prefix),
+                "expected {prefix}, got {:?}",
+                request.lines().next()
+            );
+            let headers = request
+                .split("\r\n\r\n")
+                .next()
+                .unwrap()
+                .to_ascii_lowercase();
+            if prefix.starts_with("PUT ") {
                 assert!(headers.contains("job-token: job-secret"));
                 assert!(!headers.contains("private-token:"));
             } else {
                 assert!(headers.contains("private-token: api-secret"));
             }
+            let body = if status.starts_with("204") {
+                String::new()
+            } else {
+                body.to_string()
+            };
             write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
         }
     });
-    let mut request = direct_release_request(RefKind::Branch, "develop", "develop");
-    request.files[0].bytes = vec![0x42; 9 * 1024 * 1024];
-    request.context.provider = CiProvider::Gitlab;
-    request.context.project =
-        ProjectIdentity::new("https://gitlab.kpkrs.ru", "otus", "v8_ci_gitlab").unwrap();
     let publisher = GitLabPublisher::for_local_test(
         endpoint,
         "otus/v8_ci_gitlab".into(),
@@ -319,24 +616,18 @@ async fn gitlab_release_live_contract(reconcile: bool) {
     )
     .unwrap()
     .with_snapshot_retention(1);
-    let outcome = publisher
+    let result = publisher
         .publish(
             request,
             PublishMode::Live,
             CancellationToken::new(),
             Instant::now() + Duration::from_secs(10),
         )
-        .await
-        .unwrap();
-    server.join().unwrap();
-    let ReleasePublication::Published { retention, .. } = outcome else {
-        panic!("expected publication");
-    };
-    assert_eq!(
-        retention.deleted_release_objects,
-        if reconcile { 0 } else { 1 }
-    );
-    assert_eq!(retention.deleted_git_tags, vec!["snapshot-old"]);
+        .await;
+    if server.is_finished() || result.is_ok() {
+        server.join().unwrap();
+    }
+    result
 }
 
 fn generic_description(title: &str, version: &str, cf_name: &str) -> String {
@@ -1611,11 +1902,11 @@ async fn gitflic_uploads_cf_and_checksum_to_generic_registry_and_links_release()
         ),
         (
             "200 OK",
-            b"{\"name\":\"snapshot-0123456789ab\",\"commitId\":\"0123456789abcdef\"}".to_vec(),
+            b"{\"page\":{\"size\":10,\"totalElements\":0,\"totalPages\":0,\"number\":0}}".to_vec(),
         ),
         (
             "200 OK",
-            b"{\"page\":{\"size\":10,\"totalElements\":0,\"totalPages\":0,\"number\":0}}".to_vec(),
+            b"{\"name\":\"snapshot-0123456789ab\",\"commitId\":\"0123456789abcdef\"}".to_vec(),
         ),
         (
             "200 OK",
@@ -1652,7 +1943,7 @@ async fn gitflic_uploads_cf_and_checksum_to_generic_registry_and_links_release()
     assert_eq!(trace.len(), 7);
     assert!(trace[0].starts_with("GET /project/group/project/tag/snapshot-0123456789ab "));
     assert!(trace[1].starts_with("GET /project/group/project/tag?size=100&page=0 "));
-    assert!(trace[2].starts_with("POST /project/group/project/tag/create "));
+    assert!(trace[3].starts_with("POST /project/group/project/tag/create "));
     assert!(trace[4].starts_with(
         "PUT /project/group/project/package/-/generic/project/0.74565.6785451/example-project_snap.cf "
     ));
@@ -1661,7 +1952,7 @@ async fn gitflic_uploads_cf_and_checksum_to_generic_registry_and_links_release()
     ));
     assert!(trace[4].ends_with("\r\n\r\nrelease"));
     assert!(trace[5].ends_with(String::from_utf8_lossy(&request.files[1].bytes).as_ref()));
-    assert!(trace[3].starts_with("GET /project/group/project/release?size=100&page=0 "));
+    assert!(trace[2].starts_with("GET /project/group/project/release?size=100&page=0 "));
     assert!(trace[6].starts_with("POST /project/group/project/release "));
     assert!(trace[6].contains("[example-project_snap.cf](https://registry.gitflic.test/"));
     assert!(
@@ -1683,7 +1974,7 @@ async fn gitflic_uploads_cf_and_checksum_to_generic_registry_and_links_release()
         assert!(request.to_ascii_lowercase().contains(expected));
     }
     assert!(
-        trace[2]
+        trace[3]
             .to_ascii_lowercase()
             .contains("content-type: application/json")
     );
@@ -1879,6 +2170,16 @@ async fn gitflic_tag_creation_deadline_reconciles_and_stops_as_ambiguous() {
             "HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
         )
         .unwrap();
+        let (mut release_list, _) = listener.accept().unwrap();
+        read_http_request(&mut release_list);
+        send_fixture_response(&mut release_list, "200 OK", b"[]");
+        let (mut package_list, _) = listener.accept().unwrap();
+        read_http_request(&mut package_list);
+        send_fixture_response(
+            &mut package_list,
+            "200 OK",
+            br#"{"page":{"number":0,"totalPages":0,"totalElements":0}}"#,
+        );
         let (mut create, _) = listener.accept().unwrap();
         read_http_request(&mut create);
         std::thread::sleep(Duration::from_millis(100));
@@ -1928,14 +2229,32 @@ async fn gitflic_release_creation_deadline_reconciles_and_stops_as_ambiguous() {
         let (mut stream, _) = listener.accept().unwrap();
         read_http_request(&mut stream);
         write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]").unwrap();
+        let mut package = LegacyGitFlicPackageFixture::default();
+        let (mut stream, _) = listener.accept().unwrap();
+        let request = read_http_request(&mut stream);
+        send_fixture_response(
+            &mut stream,
+            "200 OK",
+            &package.read(&String::from_utf8_lossy(&request)).unwrap(),
+        );
         for _ in 0..2 {
             let (mut stream, _) = listener.accept().unwrap();
-            read_http_request(&mut stream);
+            let request = read_http_request(&mut stream);
+            package.upload(&String::from_utf8_lossy(&request));
             write!(
                 stream,
                 "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             )
             .unwrap();
+        }
+        for _ in 0..4 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = read_http_request(&mut stream);
+            send_fixture_response(
+                &mut stream,
+                "200 OK",
+                &package.read(&String::from_utf8_lossy(&request)).unwrap(),
+            );
         }
         let (mut create, _) = listener.accept().unwrap();
         let create_request = read_http_request(&mut create);
@@ -2456,8 +2775,111 @@ async fn gitflic_rejects_an_existing_tag_at_a_foreign_commit() {
     assert_eq!(trace.lock().unwrap().len(), 1);
 }
 
+fn send_fixture_response(stream: &mut std::net::TcpStream, status: &str, body: &[u8]) {
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    ).unwrap();
+    stream.write_all(body).unwrap();
+}
+
+#[derive(Default)]
+struct LegacyGitFlicPackageFixture {
+    version: Option<String>,
+    files: std::collections::BTreeMap<String, Vec<u8>>,
+}
+
+impl LegacyGitFlicPackageFixture {
+    fn observe_release(&mut self, body: &[u8]) {
+        let text = String::from_utf8_lossy(body);
+        let Some((_, after)) = text.split_once("/project/group/project/package/-/generic/project/")
+        else {
+            return;
+        };
+        let Some((version, rest)) = after.split_once('/') else {
+            return;
+        };
+        let Some((name, _)) = rest.split_once(')') else {
+            return;
+        };
+        if !name.ends_with(".cf") {
+            return;
+        }
+        let binary = b"release".to_vec();
+        let sha = format!("{:x}", Sha256::digest(&binary));
+        self.version = Some(version.to_owned());
+        self.files.insert(name.to_owned(), binary);
+        self.files.insert(
+            format!("{name}.sha256"),
+            cf_checksum_contents(&sha, name).unwrap(),
+        );
+    }
+
+    fn read(&self, request: &str) -> Option<Vec<u8>> {
+        use serde_json::json;
+        let path = request
+            .lines()
+            .next()?
+            .strip_prefix("GET ")?
+            .split_whitespace()
+            .next()?;
+        if path.starts_with("/registry/project/group/project/package/legacy-fixture/") {
+            let version = self.version.as_deref()?;
+            assert!(path.ends_with(version));
+            return Some(json!({
+                "version":version,
+                "packageFiles": self.files.keys().map(|name| json!({"name":name})).collect::<Vec<_>>(),
+            }).to_string().into_bytes());
+        }
+        if path.starts_with("/registry/project/group/project/package?") {
+            return Some(if self.version.is_some() {
+                json!({"_embedded":{"simplePackageInfoModelList":[{"id":"legacy-fixture","name":"project","type":"generic"}]},"page":{"number":0,"totalPages":1}})
+            } else {
+                json!({"page":{"number":0,"totalPages":0,"totalElements":0}})
+            }.to_string().into_bytes());
+        }
+        let (version, filename) = path
+            .strip_prefix("/project/group/project/package/-/generic/project/")?
+            .split_once('/')?;
+        if Some(version) != self.version.as_deref() {
+            return None;
+        }
+        self.files.get(filename).cloned()
+    }
+
+    fn upload(&mut self, request: &str) {
+        let relevant = request
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap();
+        let (version, filename) = relevant.rsplit_once('/').unwrap();
+        let version = version.rsplit('/').next().unwrap();
+        self.version = Some(version.to_owned());
+        self.files.insert(
+            filename.to_owned(),
+            request
+                .split_once("\r\n\r\n")
+                .unwrap()
+                .1
+                .as_bytes()
+                .to_vec(),
+        );
+    }
+}
+
 fn scripted_status_server(
     responses: Vec<(&'static str, Vec<u8>)>,
+) -> (Url, Arc<Mutex<Vec<String>>>, std::thread::JoinHandle<()>) {
+    scripted_gitflic_server(responses, true)
+}
+
+fn scripted_gitflic_server(
+    responses: Vec<(&'static str, Vec<u8>)>,
+    legacy_cf_fixture: bool,
 ) -> (Url, Arc<Mutex<Vec<String>>>, std::thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
@@ -2465,30 +2887,66 @@ fn scripted_status_server(
     let server_trace = Arc::clone(&trace);
     let server = std::thread::spawn(move || {
         let mut responses = std::collections::VecDeque::from(responses);
-        while responses.front().is_some() {
+        let mut package = LegacyGitFlicPackageFixture::default();
+        let mut releases_seen = 0;
+        let mut package_checked = false;
+        while responses.front().is_some()
+            || (legacy_cf_fixture && releases_seen > 0 && !package_checked)
+        {
             let (mut stream, _) = listener.accept().unwrap();
             let bytes = read_http_request(&mut stream);
             let request = String::from_utf8_lossy(&bytes).into_owned();
+            if legacy_cf_fixture
+                && releases_seen == 1
+                && let Some(body) = package.read(&request)
+            {
+                if request.contains("/package/-/generic/")
+                    && request.lines().next().unwrap().contains(".sha256 ")
+                {
+                    package_checked = true;
+                }
+                send_fixture_response(&mut stream, "200 OK", &body);
+                continue;
+            }
             server_trace.lock().unwrap().push(request.clone());
             if request.starts_with("PUT ") && request.contains("/package/-/generic/") {
-                let status = if request.starts_with("PUT ")
-                    && request
-                        .lines()
-                        .next()
-                        .is_some_and(|line| line.contains(".sha256 "))
-                {
-                    "409 Conflict"
-                } else {
-                    "201 Created"
-                };
+                if legacy_cf_fixture {
+                    package.upload(&request);
+                }
                 write!(
                     stream,
-                    "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 )
                 .unwrap();
                 continue;
             }
             let (status, mut body) = responses.pop_front().unwrap();
+            if request.starts_with("GET /project/group/project/release?") {
+                if request.starts_with("GET /project/group/project/release?size=100&page=0 ") {
+                    releases_seen += 1;
+                }
+                if legacy_cf_fixture && releases_seen == 1 {
+                    let valid = serde_json::from_slice::<serde_json::Value>(&body)
+                        .ok()
+                        .is_some_and(|value| {
+                            let entries = value.as_array().or_else(|| {
+                                value
+                                    .pointer("/_embedded/releaseTagModelList")
+                                    .and_then(serde_json::Value::as_array)
+                            });
+                            entries.is_none_or(|entries| {
+                                entries
+                                    .iter()
+                                    .all(|entry| entry.get("attachmentFiles").is_some())
+                            })
+                        });
+                    if valid {
+                        package.observe_release(&body);
+                    } else {
+                        package_checked = true;
+                    }
+                }
+            }
             if request.starts_with("POST /project/group/project/release ")
                 && let (Some(request_body), Ok(mut response)) = (
                     request.split_once("\r\n\r\n").map(|(_, body)| body),
@@ -3221,6 +3679,57 @@ fn retention_end() -> Vec<(&'static str, Vec<u8>)> {
             br#"{"_embedded":{"tagList":[]},"page":{"totalPages":1}}"#.to_vec(),
         ),
     ]
+}
+
+#[tokio::test]
+async fn gitflic_cfe_retention_validates_exact_package_version() {
+    use serde_json::json;
+    for unexpected_file in [false, true] {
+        let (_, mut old, _) = snapshot_retention_fixture();
+        let version = "0.1118481.1118481";
+        let basename = "cfe-extension-917f70ab6fa62cd3.cfe";
+        let base = format!(
+            "https://registry.gitflic.test/project/group/project/package/-/generic/project/{version}"
+        );
+        old["description"] = json!(format!(
+            "snapshot\n\n<!-- v8-ci release artifacts v1: {} -->\n- [Колонтитулы.cfe]({base}/{basename})\n- [Колонтитулы.cfe.sha256]({base}/{basename}.sha256)\n<!-- end v8-ci release artifacts -->",
+            "a".repeat(64)
+        ));
+        let mut package_files = vec![
+            json!({"name":basename}),
+            json!({"name":format!("{basename}.sha256")}),
+        ];
+        if unexpected_file {
+            package_files.push(json!({"name":"unrelated.txt"}));
+        }
+        let mut registry = vec![
+            ("200 OK", snapshot_package_list()),
+            (
+                "200 OK",
+                json!({"version":version,"packageFiles":package_files})
+                    .to_string()
+                    .into_bytes(),
+            ),
+        ];
+        if !unexpected_file {
+            registry.extend([
+                ("200 OK", b"{}".to_vec()),
+                ("404 Not Found", b"{}".to_vec()),
+            ]);
+            registry.extend(retention_end());
+        }
+        let (result, requests) = run_snapshot_retention_case(old, vec![], registry).await;
+        if unexpected_file {
+            assert!(result.is_err());
+            assert!(requests.iter().all(|request| request.starts_with("GET ")));
+        } else {
+            let ReleasePublication::Published { retention, .. } = result.unwrap() else {
+                panic!("expected publication");
+            };
+            assert_eq!(retention.deleted_package_versions, 1);
+            assert_eq!(retention.deleted_release_objects, 1);
+        }
+    }
 }
 
 #[tokio::test]

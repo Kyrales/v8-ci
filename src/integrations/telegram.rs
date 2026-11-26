@@ -717,6 +717,7 @@ fn step_label(id: &str) -> &str {
         "v8.test.va.barrier" => "Сборка результатов VA",
         "report.publish" => "Allure report",
         "v8.make.cf" => "Формирование CF",
+        "v8.make.cfe" => "Формирование CFE",
         "release.publish" => "GitFlic release",
         "notify.send" => "Telegram",
         "v8.cleanup" => "Очистка",

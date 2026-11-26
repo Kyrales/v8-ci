@@ -1,6 +1,7 @@
 pub mod cleanup;
 pub mod exec;
 pub mod make_cf;
+pub mod make_cfe;
 pub mod prepare;
 pub mod publish;
 pub mod sonar;

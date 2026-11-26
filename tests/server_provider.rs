@@ -167,6 +167,18 @@ impl ServerOperations for FakeServer {
         fs::write(destination, b"server cf").unwrap();
         Ok(())
     }
+
+    async fn export_cfe(
+        &self,
+        reference: &str,
+        destination: &Path,
+        extension: &str,
+        cancellation: CancellationToken,
+    ) -> Result<(), ServerOperationError> {
+        self.action("export-cfe", &cancellation)?;
+        fs::write(destination, format!("{reference}|{extension}")).unwrap();
+        Ok(())
+    }
 }
 
 impl FakeServer {
@@ -343,6 +355,33 @@ async fn server_cf_exports_exact_prepared_ref_and_restores_durable_barrier() {
     let record: serde_json::Value =
         serde_json::from_slice(&fs::read(store.root().join("run.json")).unwrap()).unwrap();
     assert!(record.get("server_barrier").is_none());
+
+    let destination = store.root().join("staging/cfe/server-extension.cfe");
+    provider
+        .export_prepared_cfe(
+            &mut store,
+            &prepared,
+            &destination,
+            "Колонтитулы",
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(destination).unwrap(),
+        "Srvr=host.example:1545;Ref=ci_prepare|Колонтитулы"
+    );
+    assert_eq!(
+        &operations.trace()[operations.trace().len() - 5..],
+        [
+            "deny-sessions",
+            "terminate",
+            "verify",
+            "export-cfe",
+            "allow-sessions"
+        ]
+    );
+    assert!(store.server_barrier().is_none());
 }
 
 #[tokio::test]

@@ -149,7 +149,7 @@ pipelines:
     - report.publish
 ```
 
-Встроенные шаги: `v8.prepare`, `v8.test.yaxunit`, `v8.test.va`, `report.publish`, `v8.make.cf`,
+Встроенные шаги: `v8.prepare`, `v8.test.yaxunit`, `v8.test.va`, `report.publish`, `v8.make.cf`, `v8.make.cfe`,
 `release.publish`, `notify.send`.
 
 Расширенная запись:
@@ -217,15 +217,53 @@ infobase:
 У `exec` обязательна `command`, а `retry` запрещён. У встроенного шага поля команды запрещены.
 
 Production composition направляет `v8.prepare` в `PrepareStep` и `RunnerClient`, тестовые шаги —
-в `TestStep`, `exec` — в прямой `ExecStep`, `v8.make.cf` — в сборщик CF, а три шага публикации —
-в настроенные Allure/GitFlic/Telegram adapters. Отсутствующая необязательная интеграция делает
-соответствующий шаг успешным no-op; для release с настроенным GitFlic сначала нужен созданный CF.
+в `TestStep`, `exec` — в прямой `ExecStep`, `v8.make.cf` и `v8.make.cfe` — в сборщики.
+Шаги публикации используют настроенные адаптеры Allure, GitFlic, GitLab и Telegram.
+Отсутствующая необязательная интеграция делает соответствующий шаг успешным no-op.
 Pipeline `v8.make.cf → release.publish` можно запускать без `v8.prepare`: сборщик использует
 отдельную пустую file-базу внутри каталога запуска и удаляет её при terminal cleanup. Такая база
 не наследует `user`/`password` основной или server-ИБ: до загрузки конфигурации этих пользователей
 в ней ещё нет. Настроенный timeout `v8.make.cf` ограничивает и `v8-runner push`, и `ibcmd save`.
 Для EDT/IBCMD сборки save получает только run-confined `--data` и `--db-path`; наружные базы и
 profile seed при выпуске CF не изменяются.
+
+### Выпуск расширений
+
+Добавьте `v8.make.cfe` в конвейер schema v2. В `extensions` перечислите точные имена
+записей `EXTENSION` из эффективного `source-set` в `v8project.yaml`. При отсутствии
+поля собираются все расширения, включая тестовые, если они перечислены в `source-set`.
+Явный пустой список, дубликаты и неизвестные имена приводят к ошибке.
+
+```yaml
+pipelines:
+  extensions:
+    - step: v8.make.cfe
+      extensions: [Колонтитулы]
+      timeout: 6m
+    - release.publish
+  full_release:
+    - v8.prepare
+    - v8.make.cf
+    - v8.make.cfe
+    - release.publish
+    - v8.cleanup
+```
+
+Шаг использует подготовленную файловую или серверную ИБ. В коротком конвейере он
+создаёт временную файловую ИБ и загружает исходники Designer или EDT. Таймаут действует
+на создание базы, загрузку и все выгрузки вместе. При локальном запуске на Windows
+платформе могут потребоваться `TEMP` и `TMP`; при поиске EDT через `PATH` передайте
+также `PATH`. Перечислите нужные имена в `executor.env` и в `allowed_env` политики.
+
+Укажите `release.publish.gitlab` или `release.publish.gitflic` по действующим правилам.
+CF, CFE и контрольные суммы прикрепляются к одному релизу. Скачиваемые CFE имеют
+стабильные ASCII-имена. В ссылках релиза отображаются исходные имена расширений,
+а в файле SHA-256 записано имя скачиваемого бинарника.
+
+При разделении CI на задания `continue` читает собранные файлы из каталога того же
+управляемого запуска на том же runner. В portable handoff бинарники не попадают.
+Запуски с общим `durable_lock_root` публикуют релизы одного проекта по очереди.
+Для runner с разными корнями блокировок сериализуйте публикацию одного проекта в CI.
 
 ## Переменные и политика хоста
 
@@ -247,7 +285,7 @@ approved_shared_lock_roots: [C:\ci-locks]
 Если Allure ещё не установлен, используйте [готовую Compose-схему API/UI](allure-docker.md)
 с отдельным хранилищем истории и инструкцией подключения `report.publish`.
 
-Доступны Allure (`allure`), GitFlic (`gitflic`) и Telegram (`telegram`). Поля Allure и GitFlic
+Доступны Allure (`allure`), GitFlic (`gitflic`), GitLab (`gitlab`) и Telegram (`telegram`). Поля Allure и GitFlic
 показаны в [примере](../v8ci.example.yaml); Telegram использует `api_url`, `chat_id`, `token`,
 `request_timeout`, `publish_mode`. Режимы:
 
@@ -255,7 +293,7 @@ approved_shared_lock_roots: [C:\ci-locks]
 - `dry-run` — запрос не отправляется, сохраняется evidence;
 - `live` — выполняется реальная публикация по настроенному HTTP или HTTPS URL.
 
-`report.publish` использует Allure, `release.publish` — GitFlic, `notify.send` — Telegram.
+`report.publish` использует Allure, `release.publish` — GitFlic или GitLab, `notify.send` — Telegram.
 После `v8.make.cf` два отдельных файла загружаются без ZIP в Generic Package Registry, а
 GitFlic Release получает ссылки на них: для запуска из ветки — `<project>_snap.cf` и
 `<project>_snap.cf.sha256`. Теги `1.1.5.1`, `1_1_5_1`,
@@ -298,8 +336,9 @@ Allure-отчёт. Токены храните в окружении.
 
 ## Schema v2 и continuation policy
 
-В v2 integrations вложены в `report.publish`, `release.publish` и `notify.send`; pipeline явно
-заканчивается `v8.cleanup`. GitFlic `snapshot_retention` принимает 1–100 и по умолчанию равен 5.
+В v2 integrations вложены в `report.publish`, `release.publish` и `notify.send`. Конвейер с
+`v8.prepare` заканчивается `v8.cleanup`. В коротком релизном конвейере `v8.cleanup`
+опционален. GitFlic `snapshot_retention` принимает 1–100 и по умолчанию равен 5.
 Полный пример находится в [v8ci.example.yaml](../v8ci.example.yaml).
 
 Нормализованный `context.json` содержит `provider`, стабильный `project`, `pipeline_id`,

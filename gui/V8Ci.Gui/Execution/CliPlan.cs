@@ -42,7 +42,7 @@ public static class CliPlan
             if (string.IsNullOrWhiteSpace(id) || id.Length > 256 || id.Any(char.IsControl) || !ids.Add(id) || ordinal < 0 || ordinal == int.MaxValue || !ordinals.Add(ordinal)) throw new JsonException();
             var step = node.GetProperty("step"); var type = step.GetProperty("type").GetString();
             var name = type switch { "exec" => "Команда", "va-barrier" => "Завершение Vanessa", "built-in" => step.GetProperty("kind").GetString()!, _ => "Неизвестный этап" };
-            name = name switch { "v8.prepare" => "Подготовка", "v8.syntax" => "Синтаксическая проверка", "v8.test.yaxunit" => "YAxUnit", "v8.test.va" => "Vanessa", "sonar.scan" => "SonarQube", "report.publish" => "Отчёты", "v8.make.cf" => "Сборка CF", "release.publish" => "Публикация", "notify.send" => "Уведомление", "v8.cleanup" => "Очистка", _ => name };
+            name = name switch { "v8.prepare" => "Подготовка", "v8.syntax" => "Синтаксическая проверка", "v8.test.yaxunit" => "YAxUnit", "v8.test.va" => "Vanessa", "sonar.scan" => "SonarQube", "report.publish" => "Отчёты", "v8.make.cf" => "Сборка CF", "v8.make.cfe" => "Сборка CFE", "release.publish" => "Публикация", "notify.send" => "Уведомление", "v8.cleanup" => "Очистка", _ => name };
             int? groupIndex = null; string? database = null;
             IReadOnlyList<string> tags = [], excluded = [];
             if (node.TryGetProperty("va_group", out var group) && group.ValueKind != JsonValueKind.Null)
