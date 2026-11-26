@@ -1,0 +1,89 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+cd -P -- "$(dirname -- "$0")"
+secret=$1
+id={{ID}}
+reference={{REFERENCE}}
+base_image={{BASE_IMAGE}}
+image=- digest=- commit=- version=- stage=inputs
+promoted=()
+docker_cmd() { {{DOCKER}} "$@"; }
+
+state() {
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$stage" "$image" "$digest" "$commit" "$version" > status.tmp
+    mv -f -- status.tmp status
+}
+finish() {
+    code=$?
+    trap - EXIT
+    if [[ $secret != - ]]; then rm -f -- "$secret"; fi
+    if (( code != 0 )); then
+        if ((${#promoted[@]} != 0)); then rm -f -- "${promoted[@]}"; fi
+        printf 'Ошибка на этапе %s, код %s.\n' "$stage" "$code" >&2
+        state failed || true
+    fi
+    rm -rf -- context builder runner-source runner-out overlay || true
+    exit "$code"
+}
+trap finish EXIT
+trap 'exit 130' INT TERM
+state running
+sha256sum -- context/inputs/* context/v8-ci > inputs.sha256
+
+stage=runner; state running
+mkdir -m 700 -- runner-source
+git -C runner-source init --quiet
+export GIT_TERMINAL_PROMPT=0 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
+git -C runner-source -c credential.helper= -c core.hooksPath=/dev/null fetch --depth 1 --no-tags -- {{REPOSITORY}} {{REVISION}}
+resolved=$(git -C runner-source rev-parse --verify 'FETCH_HEAD^{commit}')
+[[ $resolved =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]
+commit=$resolved
+git -C runner-source -c core.hooksPath=/dev/null checkout --quiet --detach "$commit"
+mkdir builder/source
+git -C runner-source archive "$commit" | tar -x -C builder/source
+docker_cmd buildx build --platform linux/amd64 --output type=local,dest=runner-out builder
+test -s runner-out/v8-runner && test -x runner-out/v8-runner
+actual=$(cat -- runner-out/version)
+[[ $actual =~ ^v8-runner\ ([0-9]+\.[0-9]+\.[0-9]+([-+][a-zA-Z0-9.-]+)*)$ ]]
+version=${BASH_REMATCH[1]}
+printf '%s\n' "$actual · $commit"
+cp -- runner-out/v8-runner context/inputs/v8-runner
+sha256sum -- context/inputs/v8-runner >> inputs.sha256
+sed -i "s/{{RUNNER_PLACEHOLDER}}/$version/g" context/Dockerfile
+
+stage=image; state running
+docker_cmd build --platform linux/amd64 --tag "$base_image" --label v8-ci.build-operation="$id" context
+{{OVERLAY}}
+
+stage=verify; state running
+identity=$({{IMAGE_IDENTITY}})
+[[ $identity =~ ^(sha256:[0-9a-f]{64})\ $id$ ]]
+image=${BASH_REMATCH[1]}
+docker_cmd run --rm --network none --cap-drop ALL --security-opt no-new-privileges "$image" \
+    /bin/bash -ec {{VERIFY_IMAGE}} -- "$version"
+{{VERIFY_BASE}}
+{{PUBLISH}}
+[[ $({{IMAGE_IDENTITY}}) == "$image $id" ]]
+
+promote() {
+    local source=$1 destination=$2 parent=${2%/*}
+    [[ $(realpath -m -- "$parent") == "$parent" ]]
+    mkdir -p -- "$parent"
+    [[ $(realpath -e -- "$parent") == "$parent" ]]
+    # Each candidate gets a new storage path. Never replace the previous inputs.
+    chmod 600 -- "$source"
+    if ! ln -- "$source" "$destination"; then
+        local temporary
+        temporary=$(mktemp -- "$parent/.input.XXXXXXXXXX")
+        if ! cp --reflink=auto -- "$source" "$temporary" || ! ln -- "$temporary" "$destination"; then
+            rm -f -- "$temporary"
+            return 1
+        fi
+        rm -- "$temporary"
+    fi
+    promoted+=("$destination")
+}
+stage=save-inputs; state running
+{{PROMOTE}}
+stage=complete; state succeeded

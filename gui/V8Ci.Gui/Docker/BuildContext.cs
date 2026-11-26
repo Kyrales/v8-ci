@@ -125,7 +125,7 @@ public static class BuildContext
         if (source.Length is <= 0 or > 16L * 1024 * 1024 * 1024) throw new IOException("Неподдерживаемый размер дистрибутива EDT.");
         await ValidateArchiveAsync(source, ct).ConfigureAwait(false);
     }
-    private static async Task CopyZipInstallerAsync(Stream source, Stream target, CancellationToken ct)
+    internal static async Task CopyZipInstallerAsync(Stream source, Stream target, CancellationToken ct)
     {
         using var archive = new ZipArchive(source, ZipArchiveMode.Read, leaveOpen: true);
         if (archive.Entries.Count > 4096) throw new InvalidOperationException("В архиве платформы слишком много файлов.");
@@ -144,7 +144,7 @@ public static class BuildContext
         }
         if (copied != installer.Length) throw new IOException("Установщик в ZIP неполный.");
     }
-    private static async Task ValidateArchiveAsync(Stream source, CancellationToken ct)
+    internal static async Task ValidateArchiveAsync(Stream source, CancellationToken ct)
     {
         using var compressed = new GZipStream(source, CompressionMode.Decompress, leaveOpen: true);
         using var reader = new TarReader(compressed, leaveOpen: true);

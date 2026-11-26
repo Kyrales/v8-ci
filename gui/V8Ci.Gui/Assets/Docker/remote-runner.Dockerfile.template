@@ -1,0 +1,12 @@
+FROM rust:1.98 AS builder
+RUN apt-get update && apt-get install -y --no-install-recommends musl-tools \
+    && rm -rf /var/lib/apt/lists/* && rustup target add x86_64-unknown-linux-musl
+WORKDIR /src
+COPY source/ .
+RUN cargo build --locked --release --target x86_64-unknown-linux-musl --bin v8-runner \
+    && mkdir /out \
+    && cp target/x86_64-unknown-linux-musl/release/v8-runner /out/v8-runner \
+    && /out/v8-runner --version > /out/version
+
+FROM scratch
+COPY --from=builder /out/ /

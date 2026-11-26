@@ -1,0 +1,204 @@
+using System.IO;
+using System.Text;
+using V8Ci.Gui.Servers;
+
+namespace V8Ci.Gui.Tests;
+
+public sealed class RemoteImageBuildTests
+{
+    private static readonly Guid Operation = Guid.Parse("41eec743-44ce-461d-8b79-12a95b080b26");
+    private static readonly ServerProfile Profile = new() { Host = "build.example" };
+    private static RemoteImageInputs Inputs(RemoteBaseFormat format = RemoteBaseFormat.Dump) => new()
+    {
+        BaseFormat = format,
+        Base = new(format == RemoteBaseFormat.Dump ? @"C:\source\seed.dt" : @"C:\source\1Cv8.1CD"),
+        Platform = new(@"C:\source\platform.run")
+    };
+
+    [Theory]
+    [InlineData(RemoteBaseFormat.Dump, "base.dt")]
+    [InlineData(RemoteBaseFormat.File, "1Cv8.1CD")]
+    public void BaseFormatsMapToExpectedPaths(RemoteBaseFormat format, string file)
+    {
+        var plan = new ServerImageBuild(new FixtureSsh(), Profile).Preview(Operation, Inputs(format));
+
+        Assert.StartsWith("/srv/v8-ci/", plan.BasePath);
+        Assert.EndsWith("/" + file, plan.BasePath);
+        Assert.StartsWith("/srv/v8-ci/platform/", plan.PlatformPath);
+        Assert.Null(plan.EdtPath);
+        Assert.False(plan.RequiresPush);
+    }
+
+    [Fact]
+    public void WithoutEdtUsesEdtFreeRecipe()
+    {
+        var files = ServerImageBuild.GenerateRecipe(Inputs(), "0.12.0-beta.1");
+
+        Assert.DoesNotContain("1cedt", files["Dockerfile"]);
+        Assert.DoesNotContain("edt.tar.gz", files[".dockerignore"]);
+        Assert.DoesNotContain("scripts/prune-edt-natives.sh", files.Keys);
+        Assert.Contains("v8-runner 0.12.0-beta.1", files["Dockerfile"]);
+        Assert.Contains("LABEL v8-ci.runtime=\"embedded-musl\"", files["Dockerfile"]);
+    }
+
+    [Fact]
+    public async Task BuildRecoveryDoesNotRelaunchExistingOperation()
+    {
+        var ssh = new FixtureSsh { Existing = $"v8-ci-remote:{Operation:N}\nrunning\trunner\t-\t-\t-\t-\nrunner is compiling" };
+        var result = await new ServerImageBuild(ssh, Profile).BuildAsync(Operation, Inputs(), null, CancellationToken.None);
+
+        Assert.Equal("running", result.Status);
+        Assert.Equal("runner", result.Stage);
+        Assert.Equal("runner is compiling", result.Log);
+        Assert.Single(ssh.Commands);
+        Assert.Empty(ssh.Uploads);
+    }
+
+    [Fact]
+    public async Task BuildUsesSshWithoutLocalDocker()
+    {
+        using var source = new LocalInputs();
+        var ssh = new FixtureSsh();
+        var builder = Builder(ssh);
+        var result = await builder.BuildAsync(Operation, source.Inputs, null, CancellationToken.None);
+
+        Assert.Equal("running", result.Status);
+        Assert.Contains(ssh.Uploads, item => item.Path.EndsWith("/context/v8-ci") && item.Contents == "runtime");
+        Assert.Contains(ssh.Uploads, item => item.Path.EndsWith("/context/inputs/base.dt") && item.Contents == "base contents");
+        var script = Assert.Single(ssh.Uploads, item => item.Path.EndsWith("/build.sh")).Contents;
+        Assert.Contains("git -C runner-source rev-parse --verify 'FETCH_HEAD^{commit}'", script);
+        Assert.Contains("buildx build --platform linux/amd64", script);
+        Assert.Contains("cargo build --locked --release", Assert.Single(ssh.Uploads, item => item.Path.EndsWith("/builder/Dockerfile")).Contents);
+        Assert.Contains(ssh.Commands, entry => entry.Command.Contains("nohup timeout"));
+        Assert.DoesNotContain("docker_cmd push", script);
+    }
+
+    [Fact]
+    public async Task ExistingInputsSurviveFailedBuild()
+    {
+        using var source = new LocalInputs();
+        var ssh = new FixtureSsh { FinalStatus = "failed" };
+        var builder = Builder(ssh);
+        var original = builder.Preview(Guid.NewGuid(), source.Inputs).Promote(source.Inputs);
+        var replacePlatform = original with { Platform = source.Inputs.Platform };
+        var result = await builder.BuildAsync(Operation, replacePlatform, null, CancellationToken.None);
+
+        Assert.Equal("failed", result.Status);
+        Assert.False(result.Verified);
+        Assert.Contains(ssh.Commands, item => item.Command.Contains("cp --reflink=auto") &&
+            item.Command.Contains(original.Base.ExistingServerPath!));
+        Assert.DoesNotContain(ssh.Uploads, item => item.Path.EndsWith("/context/inputs/base.dt"));
+        Assert.DoesNotContain(original.Base.ExistingServerPath!, ssh.Uploads.Single(item => item.Path.EndsWith("/build.sh")).Contents);
+        Assert.Empty(await builder.VerifyInputsAsync(original, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task FileBaseCredentialsAreSentOnlyThroughSshStdin()
+    {
+        const string secret = "password of the fixture";
+        using var source = new LocalInputs(RemoteBaseFormat.File);
+        var ssh = new FixtureSsh();
+        await Builder(ssh).BuildAsync(Operation, source.Inputs with { BaseLogin = "Тест" }, secret, CancellationToken.None);
+
+        Assert.All(ssh.Commands, item => Assert.DoesNotContain(secret, item.Command));
+        Assert.All(ssh.Uploads, item => Assert.DoesNotContain(secret, item.Contents));
+        Assert.Contains("/P \"" + secret + "\"", Assert.Single(ssh.Commands, item => item.Input is not null).Input);
+    }
+
+    [Fact]
+    public void DockermanWithNoEdtCanBuildLocally()
+    {
+        var profile = Profile with
+        {
+            ProjectUrl = "https://gitlab.kpkrs.ru/otus/v8_ci_gitlab", CiProvider = "GitLab",
+            WorkingImage = "registry.example/ci:active"
+        };
+        var builder = new ServerImageBuild(new FixtureSsh(), profile);
+
+        var without = builder.Preview(Operation, Inputs());
+        Assert.False(without.RequiresPush);
+        Assert.Contains("без EDT", without.ActivationUnavailableReason);
+        var with = builder.Preview(Operation, Inputs() with { Edt = new(@"C:\source\edt.tar.gz") });
+        Assert.True(with.RequiresPush);
+        Assert.StartsWith("registry.example/ci:", with.Reference);
+        Assert.NotEqual(profile.WorkingImage, with.Reference);
+    }
+
+    [Theory]
+    [InlineData(0, true)]
+    [InlineData(1, false)]
+    public async Task PublishedCandidateRequiresDockerIdAndRegistryDigest(int verificationExit, bool eligible)
+    {
+        var id = "sha256:" + new string('a', 64);
+        var digest = "sha256:" + new string('b', 64);
+        var commit = new string('c', 40);
+        var ssh = new FixtureSsh
+        {
+            Existing = $"registry.example/ci:{Operation:N}\nsucceeded\tcomplete\t{id}\t{digest}\t{commit}\t0.12.0\n",
+            VerificationExit = verificationExit
+        };
+        var result = await Builder(ssh).GetStatusAsync(Operation, CancellationToken.None);
+
+        Assert.NotNull(result);
+        Assert.Equal(id, result.ImageId);
+        Assert.Equal(digest, result.Digest);
+        Assert.Equal(eligible, result.IsActivationEligible);
+        var verification = Assert.Single(ssh.Commands, item => item.Command.Contains("image inspect")).Command;
+        Assert.Contains($"{id} {Operation:N}", verification);
+        Assert.Contains("buildx imagetools inspect", verification);
+        Assert.Contains(digest, verification);
+    }
+
+    private static ServerImageBuild Builder(FixtureSsh ssh) => new(ssh, Profile,
+        _ => Task.FromResult<Stream>(new MemoryStream("runtime"u8.ToArray())));
+
+    private sealed class LocalInputs : IDisposable
+    {
+        private readonly DirectoryInfo directory = Directory.CreateTempSubdirectory("v8-ci-remote-image-");
+        public RemoteImageInputs Inputs { get; }
+
+        public LocalInputs(RemoteBaseFormat format = RemoteBaseFormat.Dump)
+        {
+            var seed = Path.Combine(directory.FullName, format == RemoteBaseFormat.Dump ? "seed.dt" : "1Cv8.1CD");
+            var platform = Path.Combine(directory.FullName, "platform.run");
+            File.WriteAllText(seed, "base contents");
+            File.WriteAllText(platform, "platform contents");
+            Inputs = new() { BaseFormat = format, Base = new(seed), Platform = new(platform) };
+        }
+
+        public void Dispose() => directory.Delete(true);
+    }
+
+    private sealed class FixtureSsh : IServerSsh
+    {
+        public string? Existing { get; init; }
+        public string FinalStatus { get; init; } = "running";
+        public int VerificationExit { get; init; }
+        private bool launched;
+        public List<(string Command, string? Input)> Commands { get; } = [];
+        public List<(string Path, string Contents)> Uploads { get; } = [];
+
+        public Task<ServerCommandResult> RunAsync(string command, CancellationToken ct,
+            string? standardInput = null, TimeSpan? timeout = null)
+        {
+            Commands.Add((command, standardInput));
+            if (command.Contains("tail -c", StringComparison.Ordinal))
+            {
+                var state = Existing ?? (launched ? $"v8-ci-remote:{Operation:N}\n{FinalStatus}\trunner\t-\t-\t-\t-\nbuild log" : null);
+                return Task.FromResult(state is null ? new ServerCommandResult(44, "", "") : new(0, state, ""));
+            }
+            if (command.Contains("nohup timeout", StringComparison.Ordinal)) launched = true;
+            if (command.Contains("image inspect", StringComparison.Ordinal))
+                return Task.FromResult(new ServerCommandResult(VerificationExit, "", ""));
+            return Task.FromResult(new ServerCommandResult(0, "", ""));
+        }
+
+        public async Task UploadAsync(Stream source, string remotePath, CancellationToken ct)
+        {
+            using var reader = new StreamReader(source, Encoding.UTF8, leaveOpen: true);
+            Uploads.Add((remotePath, await reader.ReadToEndAsync(ct)));
+        }
+
+        public Task DownloadAsync(string remotePath, Stream target, CancellationToken ct) => throw new NotSupportedException();
+    }
+}
