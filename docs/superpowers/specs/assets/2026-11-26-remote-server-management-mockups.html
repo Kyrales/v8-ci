@@ -1,0 +1,737 @@
+<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="data:,"><title>Макеты управления серверами v8-ci</title><style>html{color-scheme:light dark}body{margin:0 auto;max-width:1100px;padding:16px;background:light-dark(#edf1f5,#10161e)}</style></head><body>
+<div id="remote-server-mock">
+  <div class="screen-picker">
+    <label for="v8-screen">Макеты экранов</label>
+    <select id="v8-screen"></select>
+  </div>
+  <div class="app">
+    <header class="top">
+      <span class="app-name"><b>8</b> v8-ci</span>
+      <span class="scope" id="v8-scope"></span>
+      <button data-go="local" class="quiet">Локальный режим</button>
+    </header>
+    <div class="workspace">
+      <nav aria-label="Разделы v8-ci">
+        <button data-go="servers" data-nav="servers">Серверы</button>
+        <button data-go="monitor" data-nav="monitor">Запуск</button>
+        <button data-go="history" data-nav="history">История</button>
+        <button data-go="local" data-nav="local">Docker</button>
+      </nav>
+      <main id="v8-view" aria-live="polite"></main>
+    </div>
+  </div>
+</div>
+<style>
+#remote-server-mock {
+  --canvas: light-dark(#f1f5f7,#10161e); --surface: light-dark(#fff,#19232e);
+  --raised: light-dark(#f6f8fa,#23303d); --line: light-dark(#d0d8df,#354555);
+  --ink: light-dark(#182633,#edf2f8); --dim: light-dark(#43566a,#aebdcd);
+  --gold: light-dark(#f2c55b,#f2c55b); --green: light-dark(#146144,#91dec0);
+  --red: light-dark(#9a2835,#ff8f9b); --blue: light-dark(#1d5a80,#a0d5f5);
+  color-scheme: light dark; color: var(--ink); font: 14px/1.48 "Segoe UI", Inter, sans-serif;
+  overflow-wrap: anywhere;
+}
+#remote-server-mock * { box-sizing: border-box; }
+#remote-server-mock [hidden] { display: none !important; }
+#remote-server-mock .screen-picker { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px; }
+#remote-server-mock .screen-picker label { font-size: 12px; color: var(--dim); }
+#remote-server-mock .screen-picker select { width: auto; max-width: 100%; }
+#remote-server-mock .app { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+#remote-server-mock .top { min-height: 58px; padding: 10px 15px; display: flex; flex-wrap: wrap; gap: 14px; align-items: center; background: var(--canvas); border-bottom: 1px solid var(--line); }
+#remote-server-mock .app-name { font-weight: 650; display: flex; gap: 8px; align-items: center; white-space: nowrap; }
+#remote-server-mock .app-name b { display: grid; place-items: center; background: #653440; color: #fff; border-radius: 5px; width: 25px; height: 25px; }
+#remote-server-mock .scope { flex: 1; color: var(--dim); font-size: 13px; min-width: 130px; }
+#remote-server-mock .workspace { display: grid; grid-template-columns: 135px minmax(0,1fr); }
+#remote-server-mock nav { padding: 12px 8px; display: flex; gap: 4px; flex-direction: column; background: var(--canvas); border-right: 1px solid var(--line); }
+#remote-server-mock nav button { text-align: left; border-color: transparent; background: transparent; }
+#remote-server-mock nav button[aria-current="page"] { border-color: var(--line); background: var(--raised); font-weight: 650; }
+#remote-server-mock main { min-width: 0; min-height: 420px; padding: 20px clamp(14px,3vw,29px) 24px; }
+#remote-server-mock h2, #remote-server-mock h3, #remote-server-mock p { margin: 0; }
+#remote-server-mock h2 { font-size: 24px; line-height: 1.2; font-weight: 650; }
+#remote-server-mock h3 { font-size: 15px; font-weight: 650; }
+#remote-server-mock .dim, #remote-server-mock small { color: var(--dim); }
+#remote-server-mock small { font-size: 12px; }
+#remote-server-mock .green { color: var(--green); }
+#remote-server-mock .red { color: var(--red); }
+#remote-server-mock .blue { color: var(--blue); }
+#remote-server-mock .stack { display: grid; gap: 14px; }
+#remote-server-mock .compact { display: grid; gap: 6px; }
+#remote-server-mock .row { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; }
+#remote-server-mock .push { justify-content: space-between; }
+#remote-server-mock .actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+#remote-server-mock .row > div, #remote-server-mock .grid > *, #remote-server-mock .sources > * { min-width: 0; }
+#remote-server-mock .grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px; }
+#remote-server-mock .field { display: grid; gap: 4px; min-width: 0; }
+#remote-server-mock input, #remote-server-mock select, #remote-server-mock textarea, #remote-server-mock button {
+  color: inherit; font: inherit; border: 1px solid var(--line); border-radius: 5px; background: var(--raised); min-height: 34px;
+}
+#remote-server-mock input, #remote-server-mock select, #remote-server-mock textarea { width: 100%; padding: 5px 8px; }
+#remote-server-mock input[type="checkbox"] { min-height: auto; width: auto; flex: none; }
+#remote-server-mock input[type="file"] { max-width: 100%; }
+#remote-server-mock button { padding: 5px 11px; text-align: center; }
+#remote-server-mock button:hover { border-color: var(--dim); }
+#remote-server-mock button.primary { background: var(--gold); border-color: var(--gold); color: #211908; font-weight: 650; }
+#remote-server-mock button.quiet { background: transparent; border-color: transparent; color: var(--dim); }
+#remote-server-mock button.danger { color: var(--red); }
+#remote-server-mock button:disabled { opacity: .55; }
+#remote-server-mock :focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+#remote-server-mock .list { display: grid; border-top: 1px solid var(--line); }
+#remote-server-mock .item { min-height: 55px; padding: 9px 0; border-bottom: 1px solid var(--line); }
+#remote-server-mock .hint { border-left: 3px solid var(--blue); padding: 7px 10px; background: var(--raised); }
+#remote-server-mock .hint.error { border-left-color: var(--red); }
+#remote-server-mock .sources { display: grid; grid-template-columns: minmax(110px,1fr) minmax(180px,2.2fr); gap: 9px 15px; align-items: start; }
+#remote-server-mock .sources + .sources { padding-top: 9px; border-top: 1px solid var(--line); }
+#remote-server-mock .path-pair { display: grid; gap: 5px; margin: 0; }
+#remote-server-mock .path-pair div { display: grid; grid-template-columns: 84px minmax(0,1fr); gap: 8px; }
+#remote-server-mock .path-pair dt { color: var(--dim); }
+#remote-server-mock .path-pair dd { margin: 0; }
+#remote-server-mock .file-pick { display: grid; grid-template-columns: minmax(0,1fr) auto; align-items: start; gap: 6px; }
+#remote-server-mock .file-pick button { white-space: nowrap; }
+#remote-server-mock details { min-width: 0; }
+#remote-server-mock details[open] summary { margin-bottom: 9px; }
+#remote-server-mock summary { color: var(--blue); }
+#remote-server-mock .log { background: var(--canvas); padding: 9px 11px; white-space: pre-wrap; font: 12px/1.65 "Cascadia Mono", Consolas, monospace; color: var(--ink); margin: 0; }
+#remote-server-mock progress { width: 100%; accent-color: var(--gold); height: 8px; }
+#remote-server-mock .step { color: var(--dim); font-size: 12px; }
+#remote-server-mock .step strong { color: var(--ink); }
+#remote-server-mock [aria-invalid="true"] { border-color: var(--red); }
+#remote-server-mock .field-error { color: var(--red); }
+#remote-server-mock .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+@media(max-width: 650px) {
+  #remote-server-mock .workspace { grid-template-columns: minmax(0,1fr); }
+  #remote-server-mock nav { flex-direction: row; flex-wrap: wrap; border-right: none; border-bottom: 1px solid var(--line); }
+  #remote-server-mock .sources { grid-template-columns: minmax(0,1fr); }
+}
+@media(max-width: 400px) {
+  #remote-server-mock .grid { grid-template-columns: minmax(0,1fr); }
+}
+</style>
+<script>
+(() => {
+  const root = document.getElementById('remote-server-mock');
+  const view = root.querySelector('#v8-view');
+  const picker = root.querySelector('#v8-screen');
+  const scope = root.querySelector('#v8-scope');
+  const state = { server: 'dockerman', auth: 'key', docker: false, active: false };
+  const demo = {
+    empty:'Серверов ещё нет', servers:'Список серверов', add:'Добавить сервер · пароль', key:'Настроить SSH · ключ',
+    trust:'Первое подключение', authError:'Ошибка входа', changed:'Ключ сервера изменился', overview:'Карточка dockerman',
+    provider:'Настройка GitLab / GitFlic', providerMissing:'GitLab · нужен токен',
+    fresh:'Новый сервер', docker:'Установка Docker', dockerDone:'Docker установлен', dockerError:'Нет доступа к Docker', binary:'Установка или обновление v8-ci',
+    binarySuccess:'v8-ci · обновление выполнено', binaryFailure:'v8-ci · ошибка обновления', image:'CI-образ · состав', check:'CI-образ · проверка', inputError:'CI-образ · ошибка проверки',
+    build:'Сборка на сервере', buildError:'Ошибка сборки', buildStale:'Связь потеряна во время сборки',
+    candidate:'Образ готов', standalone:'Локальный образ на сервере готов', switching:'Переключение образа в GitLab',
+    active:'Образ активирован', activationUnknown:'Статус активации неизвестен', rollback:'Откат образа', images:'Образы на сервере', pull:'Получить образ из registry',
+    remove:'Удалить образ', history:'История на сервере', monitor:'Текущий pipeline', stale:'Связь потеряна',
+    disconnected:'Сервер отключён', local:'Локальный режим'
+  };
+  const b = (label, to, kind = '') => '<button class="' + kind + '" data-go="' + to + '">' + label + '</button>';
+  const actions = (...buttons) => '<div class="actions">' + buttons.join('') + '</div>';
+  const title = (heading, desc = '', button = '') => '<div class="row push"><div class="compact"><h2>' + heading + '</h2>' + (desc ? '<p class="dim">' + desc + '</p>' : '') + '</div>' + button + '</div>';
+  const field = (label, value = '', type = 'text', hint = '') => '<label class="field"><span>' + label + '</span><input type="' + type + '" value="' + value + '" autocomplete="off">' + (hint ? '<small>' + hint + '</small>' : '') + '</label>';
+  const row = (label, desc, action = '') => '<div class="item row push"><div class="compact"><strong>' + label + '</strong><small>' + desc + '</small></div>' + action + '</div>';
+  const rows = (...items) => '<div class="list">' + items.join('') + '</div>';
+  const note = (copy, error = false) => '<p class="hint' + (error ? ' error red" role="alert' : '') + '">' + copy + '</p>';
+  const back = (to = 'overview', label = 'Назад') => b(label, to, 'quiet');
+  const list = (...items) => '<div class="stack">' + items.join('') + '</div>';
+  const badge = (label) => '<span class="green">● ' + label + '</span>';
+  const profiles = {
+    dockerman: {ssh:['dockerman','192.168.1.59','root','22'], paths:['/srv/v8-ci-gitlab/state','/srv/v8-ci-gitlab/tools/v8-ci','/srv/v8-ci-gitlab/tools/v8-ci-policy.yaml'], known:true, auth:'key', images:['smoke'], version:'0.1.23', binaryPath:'F:\\1C\\Projects\\v8-ci\\build\\release\\linux\\musl\\v8-ci'},
+    test: {ssh:['Тестовый сервер','192.168.1.98','root','22'], paths:['/srv/v8-ci/state','/srv/v8-ci/v8-ci','/srv/v8-ci/policy.yaml'], known:false, auth:'password', images:[], version:'', binaryPath:''}
+  };
+  const profile = () => profiles[state.server];
+  const gitlabUrl = 'https://gitlab.kpkrs.ru/otus/v8_ci_gitlab';
+  const links = {dockerman:{kind:'GitLab',url:gitlabUrl,ready:true},test:{kind:'none',url:'',ready:false}};
+  const integration = () => links[state.server];
+  const hasDockermanBinding = () => state.server === 'dockerman' && integration().kind === 'GitLab' && integration().url === gitlabUrl && integration().ready;
+  let providerDraft;
+  let returnToCandidate = false;
+  let switchingTimer;
+  const server = () => escape(profile().ssh[0]);
+  const host = () => profile().ssh[1];
+  const card = () => state.server === 'test' ? 'fresh' : 'overview';
+  const log = (entries) => '<pre class="log">' + entries.join('\n') + '</pre>';
+  const runnerHome = 'https://github.com/Kyrales/v8-runner-rust.git';
+  const previousFiles = {
+    base:{type:'dt',local:'D:\\CI\\Базы\\base.dt'},
+    platform:{type:'pc',local:'D:\\CI\\1С\\platform-8.5.1.1522-linux-x64.zip'},
+    edt:{type:'pc',local:'D:\\CI\\EDT\\edt-2026.1.2-linux-x64.tar.gz'}
+  };
+  const savedBuilds = {dockerman:{files:previousFiles,runner:{repository:runnerHome,revision:'0.11.2'}}};
+  const componentLabels = {base:'Исходная база',platform:'Платформа 1С',edt:'EDT'};
+  const modes = {
+    base:[['dt','Выгрузка .dt с ПК'],['file','Файловая база 1Cv8.1CD с ПК']],
+    platform:[['pc','Выбрать файл на ПК']],
+    edt:[['pc','Выбрать файл на ПК'],['none','Без EDT']]
+  };
+  let sources, editFiles, runnerMode, runnerRepository, runnerRevision;
+  let draftView = null;
+  let sample = false;
+  const operations = {};
+  let sshDraft = null;
+  let connected = true;
+  let monitored = 0;
+  let current = 'overview';
+  const escape = value => value.replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+  const dockerStatus = count => 'Docker работает · Подготовлено образов для v8-ci: ' + count;
+  const saved = () => savedBuilds[state.server];
+  const transferSummary = () => Object.entries(sources).filter(([,type]) => type !== 'last' && type !== 'none').length;
+  const windowsName = path => path.trim().split(/[\\/]/).pop() || '';
+  const onServer = (component, file) => {
+    if (file.type === 'none') return '';
+    if (component === 'base') return file.type === 'file' ? '/srv/v8-ci/1Cv8.1CD' : '/srv/v8-ci/base.dt';
+    const name = windowsName(file.local);
+    return name ? '/srv/v8-ci/' + (component === 'platform' ? 'platform' : 'edt') + '/' + name : '';
+  };
+  const selectedFile = component => sources[component] === 'last' ? saved().files[component]
+    : sources[component] === 'none' ? {type:'none',local:''} : editFiles[component === 'base' ? sources.base : component];
+  const pathLine = (label,value) => '<div><dt>' + label + '</dt><dd><code>' + escape(value || '—') + '</code></dd></div>';
+  const filePaths = (component,file) => '<dl class="path-pair">' + pathLine('На ПК',file.local) + pathLine('На сервере',onServer(component,file)) + '</dl>';
+  const sourceSummary = component => selectedFile(component).type === 'none' ? 'EDT не будет добавлен в образ' : filePaths(component,selectedFile(component));
+  const selectedRunner = () => runnerMode === 'last' ? saved().runner : {repository:runnerRepository.trim(),revision:runnerRevision.trim()};
+  const runnerSummary = () => '<dl class="path-pair">' + pathLine('Репозиторий',selectedRunner().repository) + pathLine('Версия / ветка',selectedRunner().revision) + '</dl>';
+  function resetImage() {
+    sources = {base:saved()?.files.base ? 'last' : 'dt',platform:saved()?.files.platform ? 'last' : 'pc',edt:saved()?.files.edt ? 'last' : 'pc'};
+    const files = saved()?.files;
+    const currentBase = files?.base;
+    const baseFolder = currentBase?.local.match(/^.*[\\/]/)?.[0] || '';
+    editFiles = {
+      dt:{type:'dt',local:currentBase?.type === 'dt' ? currentBase.local : baseFolder && baseFolder + 'base.dt'},
+      file:{type:'file',local:currentBase?.type === 'file' ? currentBase.local : baseFolder && baseFolder + '1Cv8.1CD',login:currentBase?.login || '',password:''},
+      platform:{type:'pc',local:files?.platform?.local || ''},
+      edt:{type:'pc',local:files?.edt?.local || ''}
+    };
+    runnerMode = saved()?.runner ? 'last' : 'repo';
+    runnerRepository = saved()?.runner.repository || runnerHome;
+    runnerRevision = saved()?.runner.revision || 'develop';
+  }
+  function clearBasePassword() {
+    editFiles.file.password = '';
+    const input = draftView?.querySelector('#v8-base-password') || view.querySelector('#v8-base-password');
+    if (input) input.value = '';
+  }
+  const review = () => rows(
+    row('Исходная база', sourceSummary('base')),
+    row('Платформа 1С', sourceSummary('platform')),
+    row('EDT', sourceSummary('edt')),
+    row('v8-runner', runnerSummary())
+  );
+  const oldTag = 'registry2.kpkrs.ru/v8_ci_gitlab-ci:2026-11-25-r03';
+  const tag = () => state.server === 'test' ? 'ci/smoke:2026-11-26' : 'registry2.kpkrs.ru/v8_ci_gitlab-ci:2026-11-26-r01';
+  const registryHost = () => profile().registry || (hasDockermanBinding() ? oldTag.split('/')[0] : '');
+  const binaryStatus = () => profile().binaryResult ? '<div role="status">' + note(profile().binaryResult.message,!profile().binaryResult.ok) + '</div>' : '';
+  const versionLabel = () => profile().version ? 'Версия ' + profile().version + ' · Linux x64' : 'Можно установить из релиза';
+  const smokeImage = () => escape(profile().pulledImage || 'ci/smoke:latest');
+  const providerRow = () => row(integration().kind === 'none' ? 'GitLab / GitFlic' : integration().kind,
+    integration().url ? escape(integration().url) + ' · ' + (integration().ready ? 'Подключено' : 'Нужен токен') : 'Проект не подключён',
+    b(integration().kind === 'none' ? 'Настроить CI' : 'Настроить ' + integration().kind, 'editProvider'));
+  const providerFields = () => providerDraft.kind === 'none' ? '' : '<div class="stack"><label class="field">URL проекта<input id="v8-provider-url" type="url" value="' +
+    escape(providerDraft.url) + '" placeholder="https://…"><small id="v8-provider-url-source">' +
+    (providerDraft.kind === 'GitLab' && providerDraft.url === gitlabUrl && state.server === 'dockerman' ? 'Подставлен из Git remote origin' : '') +
+    '</small></label><label class="field">Токен ' + providerDraft.kind + '<input id="v8-provider-token" type="password" autocomplete="new-password" placeholder="' +
+    (providerDraft.kind === integration().kind && providerDraft.url === integration().url && integration().ready ? 'Токен сохранён в Windows' : 'Вставьте токен') +
+    '"></label><small>Токен хранится в защищённом хранилище Windows.</small></div>';
+  const providerForm = () => list(title('GitLab / GitFlic',server()),
+    '<label class="field">Провайдер<select id="v8-provider-kind">' + [['none','Не использовать'],['GitLab','GitLab'],['GitFlic','GitFlic']]
+      .map(([value,label]) => option(value,label,providerDraft.kind)).join('') + '</select></label>',
+    '<div id="v8-provider-fields">' + providerFields() + '</div><p id="v8-provider-status" class="red" role="alert" hidden></p>',
+    actions(b(providerDraft.kind === 'none' ? 'Сохранить' : 'Проверить подключение','checkProvider','primary'),
+      back(returnToCandidate ? 'candidate' : card(),'Отмена')));
+  const imageCount = () => profile().images.length + (state.server === 'dockerman' ? 1 : 0);
+  const paths = () => '<details data-paths><summary>Пути на сервере</summary><div class="stack"><div class="grid">' +
+    ['Путь к состоянию','Путь к v8-ci','Путь к политике'].map((label,index) => field(label,escape(profile().paths[index]))).join('') +
+    '</div>' + actions(b('Сохранить пути','savePaths')) + '<small data-path-status role="status"></small></div></details>';
+  const option = (value,label,selected) => '<option value="' + value + '"' + (value === selected ? ' selected' : '') + '>' + label + '</option>';
+  const sourceInput = component => {
+    const type = sources[component];
+    if (type === 'last' || type === 'none') return sourceSummary(component);
+    const entry = selectedFile(component);
+    const example = component === 'base' && type === 'file' ? 'D:\\CI\\Базы\\1Cv8.1CD' : previousFiles[component].local;
+    const accept = component === 'platform' ? '.run,.zip' : component === 'edt' ? '.tar.gz' : type === 'file' ? '.1cd' : '.dt';
+    return '<div class="compact"><label for="v8-local-' + component + '">Путь на ПК</label><div class="file-pick">' +
+      '<input id="v8-local-' + component + '" data-local="' + component + '" value="' + escape(entry.local) + '" placeholder="' + escape(example) + '">' +
+      '<button type="button" data-browse="' + component + '" aria-label="Обзор… ' + componentLabels[component] + '">Обзор…</button></div>' +
+      '<input type="file" data-picker="' + component + '" accept="' + accept + '" hidden>' +
+      '<small data-file-hint="' + component + '"' + (entry.picked ? '' : ' hidden') + '>Браузер показывает имя выбранного файла. В Windows GUI здесь будет полный путь.</small>' +
+      '<dl class="path-pair"><div><dt>На сервере</dt><dd><code data-remote="' + component + '">' + escape(onServer(component,entry) || 'Появится после выбора файла') + '</code></dd></div></dl>' +
+      (type === 'file' ? '<div class="grid"><label class="field">Логин базы<input id="v8-base-login" value="' + escape(entry.login) + '"></label>' +
+        '<label class="field">Пароль базы<input id="v8-base-password" type="password" autocomplete="off"></label></div>' : '') + '</div>';
+  };
+  function updatePath(component) {
+    const entry = selectedFile(component);
+    view.querySelector('[data-remote="' + component + '"]').textContent = onServer(component,entry) || 'Появится после выбора файла';
+    view.querySelector('[data-file-hint="' + component + '"]').hidden = !entry.picked;
+  }
+  const src = (component, hint = '') => '<div class="sources"><div class="compact"><h3>' + componentLabels[component] + '</h3>' + (hint ? '<small>' + hint + '</small>' : '') +
+    '</div><div class="compact"><label class="sr-only" for="src-' + component + '">Источник · ' + componentLabels[component] + '</label><select id="src-' + component + '" data-src="' + component + '">' +
+    (saved()?.files[component] ? option('last','Оставить текущий',sources[component]) : '') +
+    modes[component].map(([value,label]) => option(value,label,sources[component])).join('') +
+    '</select><div data-source-field="' + component + '">' + sourceInput(component) + '</div></div></div>';
+  const runnerInput = () => runnerMode === 'last' ? runnerSummary() :
+    '<div class="compact"><label class="field">Репозиторий<input id="v8-runner-repo" type="url" value="' + escape(runnerRepository) + '"></label>' +
+    '<label class="field">Версия или develop<input id="v8-runner-version" value="' + escape(runnerRevision) + '"></label></div>';
+  const operationAction = () => {
+    const page = operations[state.server];
+    const labels = {build:['Сборка выполняется на сервере','Открыть ход сборки'],candidate:['Сборка завершена','Открыть результат'],switching:['Образ переключается в GitLab','Открыть ход обновления'],activationUnknown:['Результат активации требует проверки','Проверить активацию'],buildStale:['Связь со сборкой потеряна','Проверить сборку']};
+    return page in labels ? row('Обновление CI-образа', labels[page][0], b(labels[page][1], page, 'primary')) : '';
+  };
+  const canActivate = () => saved()?.files.edt?.type !== 'none';
+  function validateImage() {
+    const checks = [];
+    for (const component of Object.keys(modes)) {
+      const type = selectedFile(component).type;
+      const input = view.querySelector('[data-local="' + component + '"]');
+      if (state.server === 'dockerman' && component === 'base' && type === 'file') {
+        checks.push([input || view.querySelector('#src-base'),false,'Текущий проект GitLab использует выгрузку .dt. Выберите файл .dt для этого сервера.']);
+        continue;
+      }
+      if (!input) continue;
+      const pattern = component === 'platform' ? /\.(run|zip)$/i : component === 'edt' ? /\.tar\.gz$/i : type === 'file' ? /^1Cv8\.1CD$/i : /\.dt$/i;
+      const file = input.value.trim();
+      checks.push([input, (selectedFile(component).picked || /^(?:[A-Za-z]:[\\/]|\\\\)/.test(file)) && pattern.test(windowsName(file)),
+        'Укажите полный путь на ПК к ' + (component === 'platform' ? 'файлу .run или ZIP.' : component === 'edt' ? 'архиву .tar.gz.' : type === 'file' ? 'файлу 1Cv8.1CD.' : 'выгрузке .dt.')]);
+    }
+    if (runnerMode === 'repo') {
+      checks.push([view.querySelector('#v8-runner-repo'), /^https:\/\/[^/\s@]+\/[^?#\s]+$/.test(runnerRepository.trim()), 'Укажите HTTPS-адрес репозитория.']);
+      checks.push([view.querySelector('#v8-runner-version'), /^(develop|v?\d+\.\d+\.\d+)$/.test(runnerRevision.trim()), 'Укажите версию, например 0.11.2, или develop.']);
+    }
+    view.querySelectorAll('.field-error').forEach(node => node.remove());
+    let firstError = null;
+    checks.forEach(([input, valid, message], index) => {
+      input.removeAttribute('aria-describedby');
+      input.removeAttribute('aria-invalid');
+      if (valid) return;
+      const error = document.createElement('small');
+      error.id = 'v8-issue-' + index;
+      error.className = 'field-error';
+      error.textContent = message;
+      input.setAttribute('aria-invalid','true');
+      input.setAttribute('aria-describedby',error.id);
+      input.after(error);
+      firstError ||= input;
+    });
+    firstError?.focus();
+    return !firstError;
+  }
+  const stages = (failed = false) => rows(
+    row('Передача файлов', badge('Готово')), row('Проверка входов и загрузка v8-runner', badge('Готово')),
+    row('Сборка Docker-образа', failed ? '<span class="red">Ошибка</span>' : '<span class="blue">Выполняется</span>'),
+    row('Проверка и публикация', 'Ожидает сборки')
+  );
+  function sshForm(existing) {
+    const key = state.auth === 'key';
+    const values = sshDraft || profile().ssh;
+    return list(title(existing ? 'Настроить подключение' : 'Добавить сервер', existing ? 'Параметры SSH для ' + server() : 'Доступ к Linux-серверу по SSH'),
+      '<div class="grid" data-ssh>' + ['Название','Адрес','Пользователь','Порт'].map((label,index) => field(label,escape(values[index]),index === 3 ? 'number' : 'text')).join('') + '</div>',
+      '<label class="field">Способ входа<select id="v8-auth"><option value="password"' + (key ? '' : ' selected') + '>Пароль</option><option value="key"' + (key ? ' selected' : '') + '>Приватный ключ OpenSSH</option></select></label>',
+      key ? '<div class="grid"><label class="field">Файл приватного ключа<input type="file"></label>' + field('Парольная фраза, если задана', '', 'password') + '</div>'
+        : field('Пароль SSH', '', 'password') + '<label class="row"><input type="checkbox"> Запомнить пароль в Windows</label>',
+      actions(b(existing ? 'Проверить и сохранить' : 'Подключиться', 'checkSsh', 'primary'), back(existing ? card() : 'servers', 'Отмена')));
+  }
+  function render(id) {
+    current = id;
+    picker.value = id;
+    const section = ['monitor','stale'].includes(id) ? 'monitor' : ['history'].includes(id) ? 'history' : id === 'local' ? 'local' : 'servers';
+    root.querySelectorAll('[data-nav]').forEach(el => el.setAttribute('aria-current', el.dataset.nav === section ? 'page' : 'false'));
+    scope.textContent = id === 'local' ? 'Локальный проект' : id === 'empty' || id === 'servers' ? 'Управление серверами' : profile().ssh[0] + ' · ' + (id === 'trust' ? sshDraft?.[1] || host() : host());
+    const screens = {
+      empty: () => list(title('Серверы'), '<p class="dim">Добавьте Linux-сервер, чтобы проверить v8-ci, Docker и историю запусков.</p>', actions(b('Добавить сервер','add','primary'))),
+      servers: () => list(title('Серверы', '', b('Добавить сервер','add','primary')), rows(
+        row(escape(profiles.dockerman.ssh[0]), escape(profiles.dockerman.ssh[1]) + ' · GitLab Runner', b('Открыть','overview')),
+        row(escape(profiles.test.ssh[0]), escape(profiles.test.ssh[1]) + ' · Linux', b('Открыть','fresh')))),
+      add: () => sshForm(false), key: () => sshForm(true),
+      trust: () => list(title('Проверьте ключ сервера', escape(sshDraft?.[1] || host()) + ' · ED25519'), note('Сверьте отпечаток с консолью сервера или данными администратора.'),
+        log(['SHA256:… · пример отпечатка']), actions(b('Отпечаток совпадает','connected','primary'), back('servers','Отмена'))),
+      authError: () => list(title('Не удалось войти по SSH', server()), note('Сервер отклонил учётные данные. Проверьте пользователя, пароль или файл ключа.', true),
+        actions(b('Исправить подключение','edit','primary'), back('servers'))),
+      changed: () => list(title('Ключ сервера изменился', server()), note('Подключение остановлено. Получите актуальный отпечаток через консоль или у администратора.', true),
+        rows(row('Сохранённый отпечаток','SHA256:…A7'),row('Отпечаток сервера','SHA256:…F2')), actions(b('Сверить новый отпечаток','trust'), back('servers'))),
+      overview: () => list(title(server(), escape(host()) + ' · GitLab Runner'), '<div class="row push">' + badge('Подключён по SSH') + actions(b('Настроить SSH','edit'), b('Отключиться','disconnected','quiet')) + '</div>',
+        binaryStatus(), rows(providerRow(), operationAction() || row('Рабочий CI-образ', hasDockermanBinding() ? (state.active ? tag() : oldTag) : 'Рабочий образ для этого подключения не определён', b('Обновить CI-образ','image','primary')),
+          row('v8-ci',versionLabel(),b('Обновить','binary')),
+          row('Docker',dockerStatus(imageCount()),b('Образы','images'))), paths(),
+        actions(b('История','history'), b('Текущий pipeline','monitor'))),
+      fresh: () => list(title(server(),escape(host()) + ' · Linux'), '<div class="row push">' + badge('Подключён по SSH') + actions(b('Настроить SSH','edit'),b('Отключиться','disconnected','quiet')) + '</div>',
+        binaryStatus(), rows(providerRow(), row('Docker',state.docker ? dockerStatus(imageCount()) : 'Docker не установлен', state.docker ? b('Образы','images') : b('Установить Docker','docker','primary')),
+          row('v8-ci',versionLabel(), b(profile().version ? 'Обновить' : 'Установить','binary')),
+          operationAction() || row('CI-образ',state.docker ? 'Сборка будет выполнена на этом сервере' : 'Сначала установите Docker на сервере', state.docker ? b('Настроить CI-образ','image','primary') : '')), paths()),
+      provider: providerForm, providerMissing: providerForm,
+      docker: () => list(title('Установить Docker',server() + ' · Debian, пример'), note('Будут установлены Docker Engine и плагины из официального пакетного репозитория.'),
+        rows(row('Доступ','Установка с правами администратора'),row('Результат','Проверка версии и подключения к Engine')),
+        actions(b('Установить Docker','dockerDone','primary'),back(card()))),
+      dockerDone: () => list(title('Docker установлен', server()), badge('Docker работает'), log(['Пакеты установлены','Docker работает']),
+        actions(b('Продолжить настройку',card(),'primary'))),
+      dockerError: () => list(title('Нет доступа к Docker',server()), note('Docker найден, но SSH-пользователь не может подключиться к Engine. Проверьте права и повторите диагностику.',true),
+        actions(b('Повторить диагностику','dockerDone','primary'),back(card()))),
+      binary: () => list(title(profile().version ? 'Обновить v8-ci' : 'Установить v8-ci', server()),
+        '<div class="compact"><label for="v8-binary-local">Файл v8-ci на ПК</label><div class="file-pick"><input id="v8-binary-local" value="' + escape(profile().binaryPath) +
+        '" placeholder="Путь к Linux-бинарнику"><button type="button" data-binary-browse>Обзор…</button></div><input id="v8-binary-picker" type="file" hidden>' +
+        '<small id="v8-binary-pick-hint" hidden>В макете доступно имя файла. Windows GUI подставит полный путь.</small></div>',
+        '<dl class="path-pair">' + pathLine('На сервере',profile().paths[1]) + '</dl>',
+        note(state.server === 'test' ? 'После установки GUI проверит версию.' : 'GUI дождётся завершения активных заданий, временно приостановит Runner и проверит новую версию.'),
+        actions(b('Установить и проверить','binaryDone','primary'),back(card(),'Отмена'))),
+      binarySuccess: () => state.server === 'test' ? screens.fresh() : screens.overview(),
+      binaryFailure: () => state.server === 'test' ? screens.fresh() : screens.overview(),
+      image: () => list(title(state.server === 'test' ? 'Настроить CI-образ' : 'Обновить CI-образ',server() + ' · сборка на сервере'), '<p class="step"><strong>Состав образа</strong> → Проверка</p>',
+        src('base'),
+        src('platform','Linux x64 · .run или ZIP'),
+        src('edt','Offline Linux x64 · .tar.gz'),
+        '<div class="sources"><h3>v8-runner</h3><div class="compact"><label class="sr-only" for="v8-runner-mode">Источник · v8-runner</label><select id="v8-runner-mode">' +
+        (saved()?.runner ? option('last','Оставить текущий',runnerMode) : '') + option('repo','Указать репозиторий',runnerMode) +
+        '</select><div id="v8-runner-fields">' + runnerInput() + '</div></div></div>',
+        actions(b('Проверить состав','check','primary'),back(card()))),
+      check: () => list(title('Проверка состава',server() + ' · сборка на сервере'), '<p class="step">Состав образа → <strong>Проверка</strong></p>',
+        review(), rows(row('Тег нового образа',tag())),
+        note(transferSummary() ? 'Новые файлы с ПК будут скопированы по указанным путям на сервере.' : 'Сборка использует ранее скопированные файлы на сервере.'),
+        hasDockermanBinding() ? '<small>Рабочий образ GitLab: ' + (state.active ? tag() : oldTag) + '</small>' : '',
+        actions(b('Собрать на сервере','build','primary'),back('image'))),
+      inputError: () => list(title('Проверьте состав CI-образа',server()), note('Версия v8-runner не найдена. Укажите номер версии или develop.',true),
+        actions(b('Исправить состав','image','primary'),back(card()))),
+      build: () => list(title('Сборка на сервере',server() + ' · ' + tag()), stages(), '<progress aria-label="Выполнение сборки"></progress>',
+        '<details><summary>Журнал сборки</summary>' + log(['Платформа 1С установлена','Распаковка дистрибутива EDT…']) + '</details>',
+        actions(b('В карточку сервера',card()), b('Завершить сборку в макете','candidate','quiet'))),
+      buildError: () => list(title('Сборка прервана',server()), note('Архив EDT повреждён. Выберите другой файл и повторите проверку.',true), stages(true),
+        '<details><summary>Журнал сборки</summary>' + log(['EDT: unexpected end of archive']) + '</details>',
+        actions(b('Исправить состав','image','primary'),back(card()))),
+      buildStale: () => list(title('Связь со сборкой потеряна', server()), note('Последний подтверждённый этап — входные файлы проверены. После подключения GUI сверит состояние операции.',true),
+        rows(row('Операция','build-071 · проверка связи прервана')), actions(b('Восстановить связь','build','primary'),back(card()))),
+      candidate: () => list(title('CI-образ готов',server()), badge(state.server === 'test' ? 'Образ проверен на сервере' : 'Образ проверен и опубликован'),
+        rows(hasDockermanBinding() ? row('Сейчас в GitLab',state.active ? tag() : oldTag) : '',
+          row('Новый образ',tag())),
+        '<details><summary>Технические сведения</summary>' + rows(row('Docker Image ID','sha256:…e17c'), state.server === 'test' ? '' : row('Digest в registry','sha256:…4c81')) + '</details>',
+        state.server === 'dockerman' && !canActivate() ? note('Образ собран без EDT. Текущий pipeline GitLab требует EDT.') : '',
+        hasDockermanBinding() && canActivate() ? '<p class="dim">GUI дождётся окончания активных заданий и переключит образ для следующих pipeline.</p>' : '',
+        actions(hasDockermanBinding() && canActivate() ? b('Использовать в GitLab','startSwitch','primary')
+          : state.server === 'dockerman' && canActivate() && !integration().ready ? b('Настроить GitLab','editProvider','primary')
+          : b('Открыть образы','images','primary'), back(card(),'В карточку сервера'))),
+      switching: () => list(title('Переключение образа в GitLab',escape(integration().url)),rows(row('Новый образ',tag()),row('GitLab Runner','Ожидание завершения активных заданий')),
+        '<progress aria-label="Переключение CI-образа"></progress>',actions(back(card(),'В карточку сервера'))),
+      active: () => list(title('CI-образ активирован',escape(integration().url || gitlabUrl)),
+        rows(row('Рабочий образ',tag()),row('Предыдущий образ',oldTag),row('GitLab Runner',badge('Исходное состояние восстановлено')),row('Проверка в CI','Ожидает следующего запуска')),
+        actions(b('Вернуться к серверу','overview','primary'),b('Откатить образ','rollback'))),
+      activationUnknown: () => list(title('Нужно проверить результат активации','dockerman · проект v8-ci-gitlab'),
+        note('Связь прервалась после запроса к GitLab. Перед повтором GUI сверит тег проекта, ID образа и состояние Runner.',true),
+        rows(row('Последняя проверка','Runner на паузе'),row('Планировалось активировать','2026-11-26-r01')),
+        actions(b('Сверить состояние','stillUnknown','primary'),back('overview','К серверу'))),
+      rollback: () => list(title('Откатить CI-образ','dockerman · проект v8-ci-gitlab'),rows(row('Сейчас в работе','2026-11-26-r01'),row('Будет восстановлен','2026-11-25-r03')),
+        note('Откат выполняется после завершения активных заданий.'),
+        actions(b('Подтвердить откат','rolledBack','primary'),back('active','Отмена'))),
+      images: () => list(title('Образы на сервере',server(),'<div class="row"><div class="compact"><span>Registry: <code>' + escape(registryHost() || 'не указан') +
+        '</code></span>' + (!profile().registry && hasDockermanBinding() ? '<small>Из рабочего CI-образа</small>' : '') + '</div>' +
+        b(registryHost() ? 'Получить из registry' : 'Указать registry','pull','primary') + '</div>'), imageCount() ? rows(
+        state.server === 'dockerman' ? row(state.active ? tag() : 'ci/v8:рабочий', 'Используется CI') : '',
+        ...profile().images.map(image => row(image === 'smoke' ? smokeImage() : tag(), 'Готов для v8-ci', b('Удалить',image === 'smoke' ? 'remove' : 'removeBuilt','danger'))))
+        : '<p class="dim">На этом сервере пока нет подготовленных образов для v8-ci.</p>',actions(back(card()))),
+      pull: () => list(title('Получить образ из registry',server()),
+        '<label class="field">Адрес registry<input id="v8-registry" value="' + escape(registryHost()) + '" placeholder="registry.example.org"></label>',
+        '<label class="field">Имя образа с тегом или digest<input id="v8-pull-image" placeholder="ci/smoke:latest"></label><p id="v8-pull-error" class="red" role="alert" hidden></p>',
+        note('Будут использованы данные входа, настроенные на сервере.'),
+        actions(b('Получить образ','pulled','primary'),back('images','Отмена'))),
+      remove: () => list(title('Удалить образ с сервера',server()), rows(row(removeTarget === 'smoke' ? smokeImage() : tag(),'Образ свободен')),
+        actions(b('Удалить образ','removed','danger'),back('images','Отмена'))),
+      history: () => list(title('История',server()), !connected ? actions(b('Подключиться','reconnect','primary')) : state.server === 'test' ? '<p class="dim">На этом сервере пока нет завершённых запусков.</p>' : rows(
+        row('Pipeline #1842 · Test','26 ноября, 15:20 · завершён',b('Открыть результаты','historyRun')),
+        row('Pipeline #1839 · develop','26 ноября, 12:04 · ошибки в тестах',b('Открыть результаты','historyFailed'))), actions(back(connected ? card() : 'disconnected','К серверу'))),
+      monitor: () => list(title('Запуск',server()), !connected ? actions(b('Подключиться','reconnect','primary')) : state.server === 'test' ? '<p class="dim">На этом сервере нет активных запусков.</p>' :
+        '<label class="field">Pipeline<select id="v8-pipeline"><option value="0">#1847 · develop</option><option value="1">#1848 · feature/example</option></select></label>' +
+        (monitored ? rows(row('Подготовка базы','Выполняется'),row('Тесты YAxUnit','Ожидание')) + log(['15:27:10 Запуск подготовки базы'])
+          : rows(row('Подготовка базы',badge('Готово')),row('Тесты YAxUnit','Выполняются')) + log(['15:26:40 Подготовка завершена','15:26:41 Запуск YAxUnit'])),actions(back(connected ? card() : 'disconnected','К серверу'))),
+      stale: () => list(title('Связь потеряна',server() + ' · Pipeline #1847'), note('Показаны данные на 15:26:41. Выполнение на сервере продолжается.',true),
+        log(['Последний этап: тесты YAxUnit']),actions(b('Восстановить связь','monitor','primary'),back(card()))),
+      disconnected: () => list(title('Сервер отключён',server()), '<p class="dim">Подключитесь снова, чтобы управлять сервером и обновлять данные запусков.</p>',
+        actions(b('Подключиться','reconnect','primary'),back('servers','Все серверы'))),
+      local: () => list(title('Локальный режим'),rows(row('Локальный репозиторий','Проект выбирается в основном окне v8-ci'),row('Docker на ПК','Не обнаружен',b('Открыть серверы','servers'))))
+    };
+    if (id === 'image' && draftView) view.replaceChildren(draftView);
+    else view.innerHTML = screens[id]();
+    const pipeline = view.querySelector('#v8-pipeline');
+    if (pipeline) pipeline.value = monitored;
+  }
+  Object.entries(demo).forEach(([key,label]) => picker.add(new Option(label,key)));
+  const pagesForTest = new Set(['fresh','docker','dockerDone','dockerError','add','standalone']);
+  let removeTarget = 'smoke';
+  function go(id, gallery = false) {
+    if (gallery) {
+      clearTimeout(switchingTimer);
+      state.server = pagesForTest.has(id) ? 'test' : 'dockerman';
+      state.docker = id === 'dockerDone';
+      state.active = id === 'active' || id === 'rollback';
+      resetImage();
+      draftView = null;
+      delete operations[state.server];
+      sample = true;
+      sshDraft = null;
+      connected = id !== 'disconnected';
+      removeTarget = 'smoke';
+    }
+    if (id === 'add' || id === 'fresh') state.server = 'test';
+    if (id === 'overview' || id === 'activate' || id === 'active') state.server = 'dockerman';
+    if (id === 'add') state.auth = 'password';
+    if (id === 'providerMissing') {
+      returnToCandidate = true;
+      providerDraft = {kind:'GitLab',url:gitlabUrl};
+      if (gallery) links.dockerman = {...providerDraft,ready:false};
+    }
+    if (id === 'provider' || id === 'editProvider') {
+      returnToCandidate = current === 'candidate' && !gallery;
+      providerDraft = {...integration()};
+      if (returnToCandidate && providerDraft.kind === 'none') providerDraft = {kind:'GitLab',url:gitlabUrl};
+      id = 'provider';
+    }
+    if (id === 'checkProvider') {
+      const kind = providerDraft.kind;
+      let url = '';
+      if (kind !== 'none') {
+        const status = view.querySelector('#v8-provider-status');
+        const showError = message => { status.hidden = false; status.textContent = message; };
+        const address = view.querySelector('#v8-provider-url').value.trim();
+        const tokenEntered = Boolean(view.querySelector('#v8-provider-token').value.trim());
+        try {
+          const parsed = new URL(address);
+          if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.search || parsed.hash || parsed.pathname.split('/').filter(Boolean).length < 2) throw new Error();
+          url = parsed.href.replace(/\/$/,'').replace(/\.git$/,'');
+        } catch {
+          showError('Укажите полный HTTPS-адрес проекта.');
+          return;
+        }
+        const previous = integration();
+        if (!tokenEntered && !(previous.ready && previous.kind === kind && previous.url === url)) {
+          showError('Введите токен для этого проекта.');
+          return;
+        }
+      }
+      links[state.server] = {kind,url,ready:kind !== 'none'};
+      id = returnToCandidate ? 'candidate' : card();
+      returnToCandidate = false;
+    }
+    if (id === 'startSwitch') {
+      if (!hasDockermanBinding() || !canActivate()) return;
+      operations[state.server] = 'switching';
+      const target = state.server;
+      switchingTimer = setTimeout(() => {
+        if (operations[target] !== 'switching') return;
+        delete operations[target];
+        if (state.server !== target) return;
+        state.active = true;
+        if (current === 'switching') go('active');
+        else if (current === card()) render(card());
+      }, 1800);
+      id = 'switching';
+    }
+    if (id === 'key' && gallery) state.auth = 'key';
+    if (id === 'edit') {
+      state.auth = profile().auth;
+      if (current !== 'authError') sshDraft = null;
+      id = 'key';
+    }
+    if (id === 'checkSsh') {
+      sshDraft = [...view.querySelectorAll('[data-ssh] input')].map(input => input.value.trim());
+      const missing = [...view.querySelectorAll('[data-ssh] input')].find(input => !input.value.trim());
+      if (missing) { missing.focus(); return; }
+      const port = Number(sshDraft[3]);
+      if (!Number.isInteger(port) || port < 1 || port > 65535) { view.querySelector('[data-ssh] input[type=number]').focus(); return; }
+      id = profile().known && sshDraft[1] === host() && sshDraft[3] === profile().ssh[3] ? 'connected' : 'trust';
+    }
+    if (id === 'savePaths') {
+      const fields = [...view.querySelectorAll('[data-paths] input')];
+      const error = fields.find(input => !input.value.trim().startsWith('/'));
+      const status = view.querySelector('[data-path-status]');
+      if (error) { status.textContent = 'Укажите абсолютный путь на сервере.'; error.focus(); return; }
+      profile().paths = fields.map(input => input.value.trim());
+      status.textContent = 'Пути сохранены.';
+      return;
+    }
+    if (id === 'standalone') {
+      render('candidate');
+      picker.value = 'standalone';
+      return;
+    }
+    if (id === 'reconnect') id = profile().known ? 'connected' : 'trust';
+    if (id === 'connected') {
+      const previous = profile().ssh;
+      if (sshDraft) {
+        if (previous[1] !== sshDraft[1] || previous[3] !== sshDraft[3]) {
+          delete operations[state.server];
+          profile().images = [];
+        }
+        profile().ssh = sshDraft;
+      }
+      profile().auth = state.auth;
+      profile().known = true;
+      sshDraft = null;
+      id = card();
+    }
+    if (id === 'disconnected') connected = false;
+    if (id === 'overview' || id === 'fresh') connected = true;
+    if (id === 'image' && !draftView && !gallery && current !== 'inputError' && current !== 'buildError') {
+      sample = false;
+      resetImage();
+    }
+    if (current === 'image' && id === 'check' && !gallery) {
+      if (!sample && !validateImage()) return;
+      draftView = view.firstElementChild;
+      draftView.remove();
+    }
+    if (id === 'build' && !gallery) operations[state.server] = 'build';
+    if (id === 'candidate' && !gallery) {
+      clearBasePassword();
+      if (current === 'build') savedBuilds[state.server] = {
+        files:Object.fromEntries(Object.keys(modes).map(component => {
+          const {type,local,login} = selectedFile(component);
+          return [component,{type,local,login}];
+        })),
+        runner:selectedRunner()
+      };
+      operations[state.server] = 'candidate';
+      if (!profile().images.includes('built')) profile().images.push('built');
+    }
+    if (id === 'activationUnknown' || id === 'buildStale') operations[state.server] = id;
+    if (id === 'stillUnknown') {
+      render('activationUnknown');
+      view.querySelector('.actions').insertAdjacentHTML('beforebegin', note('GitLab пока недоступен. Повторите проверку после восстановления связи.', true));
+      return;
+    }
+    if (((current === 'image' || current === 'check') && !['image','check','build'].includes(id)) || ['disconnected','local','servers'].includes(id)) {
+      clearBasePassword();
+      draftView = null;
+    }
+    if (id === 'dockerDone') state.docker = true;
+    if (id === 'binaryDone' || id === 'binarySuccess' || id === 'binaryFailure') {
+      const input = id === 'binaryDone' ? view.querySelector('#v8-binary-local') : null;
+      const selection = input?.value.trim() || '';
+      const completePath = /^(?:[A-Za-z]:[\\/]|\\\\)/.test(selection);
+      if (completePath && windowsName(selection) === 'v8-ci') profile().binaryPath = selection;
+      const ok = id === 'binarySuccess' || ((completePath || input?.dataset.picked === 'true') && windowsName(selection) === 'v8-ci');
+      const wasInstalled = Boolean(profile().version);
+      if (ok) profile().version = wasInstalled ? '0.1.24' : '0.1.23';
+      profile().binaryResult = {
+        ok,
+        message:ok ? 'v8-ci ' + profile().version + (wasInstalled ? ' обновлён. Версия проверена на сервере.' : ' установлен. Версия проверена на сервере.')
+          : 'Не удалось ' + (wasInstalled ? 'обновить' : 'установить') + ' v8-ci. Проверьте путь к Linux-бинарнику и повторите.' + (wasInstalled ? ' На сервере осталась версия ' + profile().version + '.' : '')
+      };
+      if (gallery) { render(id); return; }
+      id = card();
+    }
+    if (id === 'active') { state.active = true; delete operations[state.server]; profile().images = profile().images.filter(image => image !== 'built'); draftView = null; }
+    if (id === 'rolledBack') { state.active = false; id = 'overview'; }
+    if (id === 'removeBuilt') { removeTarget = 'built'; id = 'remove'; }
+    else if (id === 'remove') removeTarget = 'smoke';
+    if (id === 'removed') {
+      profile().images = profile().images.filter(image => image !== removeTarget);
+      if (removeTarget === 'built') delete operations[state.server];
+      id = 'images';
+    }
+    if (id === 'pulled') {
+      const address = view.querySelector('#v8-registry').value.trim();
+      const image = view.querySelector('#v8-pull-image').value.trim();
+      const error = view.querySelector('#v8-pull-error');
+      if (!/^[a-z0-9.-]+(?::\d+)?$/i.test(address) || !image || /\s/.test(image)) {
+        error.hidden = false;
+        error.textContent = 'Укажите адрес registry и имя образа.';
+        return;
+      }
+      const first = image.split('/')[0];
+      if (image.includes('/') && /[.:]/.test(first) && first !== address) {
+        error.hidden = false;
+        error.textContent = 'Адрес в имени образа должен совпадать с выбранным registry.';
+        return;
+      }
+      profile().registry = address;
+      profile().pulledImage = image.startsWith(address + '/') ? image : address + '/' + image;
+      if (!profile().images.includes('smoke')) profile().images.push('smoke');
+      id = 'images';
+    }
+    if (id === 'historyRun' || id === 'historyFailed') {
+      const failed = id === 'historyFailed';
+      render('monitor');
+      view.innerHTML = list(title(failed ? 'Результаты pipeline #1839' : 'Результаты pipeline #1842',server() + ' · v8-ci-gitlab'),
+        rows(row('Подготовка базы',badge('Готово')),row('Тесты YAxUnit',failed ? '<span class="red">Есть ошибки</span>' : badge('Пройдены')),row('Публикация отчёта',badge('Готово'))),actions(back('history','К истории')));
+      return;
+    }
+    render(id);
+  }
+  picker.addEventListener('change', () => go(picker.value, true));
+  root.addEventListener('click', event => {
+    if (event.target.closest('[data-binary-browse]')) {
+      view.querySelector('#v8-binary-picker').click();
+      return;
+    }
+    const browse = event.target.closest('[data-browse]');
+    if (browse) {
+      view.querySelector('[data-picker="' + browse.dataset.browse + '"]').click();
+      return;
+    }
+    const button = event.target.closest('[data-go]');
+    if (button) go(button.dataset.go);
+  });
+  root.addEventListener('input', event => {
+    if (event.target.id === 'v8-binary-local') {
+      delete event.target.dataset.picked;
+      view.querySelector('#v8-binary-pick-hint').hidden = true;
+    }
+    if (event.target.id === 'v8-provider-url') {
+      providerDraft.url = event.target.value;
+      view.querySelector('#v8-provider-url-source').textContent = '';
+    }
+    if (event.target.id === 'v8-runner-repo') runnerRepository = event.target.value;
+    if (event.target.id === 'v8-runner-version') runnerRevision = event.target.value;
+    if (event.target.id === 'v8-base-login') editFiles.file.login = event.target.value;
+    if (event.target.id === 'v8-base-password') editFiles.file.password = event.target.value;
+    const component = event.target.dataset.local;
+    if (component) {
+      const entry = selectedFile(component);
+      entry.local = event.target.value;
+      entry.picked = false;
+      updatePath(component);
+    }
+  });
+  root.addEventListener('change', event => {
+    if (event.target.id === 'v8-binary-picker' && event.target.files[0]) {
+      const input = view.querySelector('#v8-binary-local');
+      input.value = event.target.files[0].name;
+      input.dataset.picked = 'true';
+      view.querySelector('#v8-binary-pick-hint').hidden = false;
+    }
+    if (event.target.id === 'v8-provider-kind') {
+      const kind = event.target.value;
+      providerDraft = {kind,url:kind === integration().kind ? integration().url : kind === 'GitLab' && state.server === 'dockerman' ? gitlabUrl : ''};
+      render('provider');
+      view.querySelector('#v8-provider-kind').focus();
+    }
+    const component = event.target.dataset.picker;
+    const file = event.target.files?.[0];
+    if (component && file) {
+      const entry = selectedFile(component);
+      entry.local = file.name;
+      entry.picked = true;
+      view.querySelector('[data-local="' + component + '"]').value = file.name;
+      updatePath(component);
+    }
+    if (event.target.id === 'v8-pipeline') {
+      monitored = Number(event.target.value);
+      render('monitor');
+      view.querySelector('#v8-pipeline').focus();
+    }
+    if (event.target.id === 'v8-runner-mode') {
+      runnerMode = event.target.value;
+      view.querySelector('#v8-runner-fields').innerHTML = runnerInput();
+    }
+    if (event.target.id === 'v8-auth') {
+      state.auth = event.target.value;
+      const inputs = [...view.querySelectorAll('input')].slice(0,4).map(input => input.value);
+      render(picker.value);
+      view.querySelectorAll('input').forEach((input,index) => { if (index < inputs.length) input.value = inputs[index]; });
+      view.querySelector('#v8-auth').focus();
+    }
+    const mode = event.target.dataset.src;
+    if (!mode) return;
+    const target = view.querySelector('[data-source-field="' + mode + '"]');
+    sources[mode] = event.target.value;
+    target.innerHTML = sourceInput(mode);
+    if (mode === 'base' && sources.base === 'file') view.querySelector('#v8-base-password').value = editFiles.file.password;
+  });
+  resetImage();
+  render('overview');
+})();
+</script>
+</body></html>
