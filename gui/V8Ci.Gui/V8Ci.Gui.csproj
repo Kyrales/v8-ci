@@ -30,6 +30,7 @@
   <ItemGroup>
     <InternalsVisibleTo Include="V8Ci.Gui.Tests" />
     <PackageReference Include="JsonSchema.Net" Version="9.4.0" />
+    <PackageReference Include="SSH.NET" Version="2026.0.0" />
     <PackageReference Include="YamlDotNet" Version="18.1.0" />
   </ItemGroup>
 </Project>
