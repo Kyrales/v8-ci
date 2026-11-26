@@ -327,6 +327,7 @@ public sealed class ServerImageBuild
 
     private static void ValidateLocalFile(string path, string name)
     {
+        path = path.Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar);
         if (!Path.IsPathFullyQualified(path) || !File.Exists(path) ||
             !(name switch
             {
@@ -340,6 +341,7 @@ public sealed class ServerImageBuild
 
     private async Task UploadInputAsync(string path, string name, string target, CancellationToken ct)
     {
+        path = path.Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar);
         using var source = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 128 * 1024,
             FileOptions.Asynchronous | FileOptions.SequentialScan);
         if (source.Length is <= 0 or > SeedPreparation.MaximumBytes) throw new IOException("Файл должен быть непустым и не превышать 16 GiB: " + name);

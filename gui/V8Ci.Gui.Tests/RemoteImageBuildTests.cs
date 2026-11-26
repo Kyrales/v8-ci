@@ -60,7 +60,12 @@ public sealed class RemoteImageBuildTests
         using var source = new LocalInputs();
         var ssh = new FixtureSsh();
         var builder = Builder(ssh);
-        var result = await builder.BuildAsync(Operation, source.Inputs, null, CancellationToken.None);
+        var inputs = source.Inputs with
+        {
+            Base = new(source.Inputs.Base.LocalPath.Replace('\\', '/')),
+            Platform = new(source.Inputs.Platform.LocalPath.Replace('\\', '/'))
+        };
+        var result = await builder.BuildAsync(Operation, inputs, null, CancellationToken.None);
 
         Assert.Equal("running", result.Status);
         Assert.Contains(ssh.Uploads, item => item.Path.EndsWith("/context/v8-ci") && item.Contents == "runtime");
