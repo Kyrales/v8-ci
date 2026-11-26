@@ -111,7 +111,7 @@ public partial class ServersView
         foreach (var image in images)
         {
             var current = image.Reference == profile.WorkingImage;
-            ContentPanel.Children.Add(Row(image.Reference,image.Id, Button("Удалить",async () =>
+            ContentPanel.Children.Add(Row(image.Reference,image.MetadataLabel+"\n"+image.Id, Button("Удалить",async () =>
             {
                 if (!Confirm($"Удалить образ {image.Reference} с {profile.Name}?\n{image.Id}", "Удалить образ")) return;
                 await WithCurrentImages(profile,transport,async verified =>

@@ -7,6 +7,18 @@ namespace V8Ci.Gui.Tests;
 public sealed class RemoteMaintenanceTests
 {
     [Fact]
+    public async Task ImageListIncludesSizeAndCreationTime()
+    {
+        var ssh=new FixtureSsh((command,_)=>command.Contains("image ls --digests",StringComparison.Ordinal)
+            ? Ok("registry.example/project/ci\tstable\tsha256:fixture\tsha256:digest\t12.4GB\t2026-11-26 18:21:30 +0000 UTC\n")
+            : Ok("sha256:fixture\n"));
+        var image=Assert.Single(await new ServerRegistry(ssh,"registry.example",null).ListImagesAsync(default));
+        Assert.Equal("12.4GB",image.SizeDisplay);
+        Assert.Equal(new DateTimeOffset(2026,11,26,18,21,30,TimeSpan.Zero),image.CreatedAt);
+        Assert.Contains("Размер: 12.4GB",image.MetadataLabel);
+        Assert.Contains(image.CreatedAt!.Value.ToLocalTime().ToString("dd.MM.yyyy HH:mm:ss"),image.MetadataLabel);
+    }
+    [Fact]
     public async Task InstallUsesSiblingChecksum()
     {
         using var binary = new LocalBinary();
