@@ -163,6 +163,8 @@ public sealed class InterfaceCoherenceTests
         public string[] Sections { get; } = ["Запуск", "Проект", "Базы и профили", "Конвейер", "Тесты", "Docker", "Интеграции", "История"];
         public int SelectedSection { get; set; } = 7;
         public bool HasProject => true;
+        public bool ShowLocalHistory => true;
+        public bool ShowRemoteHistory => false;
         public bool IsEmpty => false;
         public int ActiveBuildCount => 0;
         public object History { get; } = new { HasSelection = false, HasCiHistorySettings = false, Error = "" };
