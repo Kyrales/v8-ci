@@ -159,18 +159,29 @@ impl GitLabPublisher {
             ))
     }
 
-    fn tag(request: &ReleaseRequest) -> String {
+    fn tag(request: &ReleaseRequest) -> Result<String, IntegrationError> {
         match request.context.ref_kind {
-            crate::ci_context::RefKind::Tag => request.context.ref_name.clone(),
-            crate::ci_context::RefKind::Branch => format!(
-                "snapshot-{}",
-                request
-                    .context
-                    .commit_sha
-                    .get(..12)
-                    .unwrap_or(&request.context.commit_sha)
-                    .to_ascii_lowercase()
-            ),
+            crate::ci_context::RefKind::Tag => Ok(request.context.ref_name.clone()),
+            crate::ci_context::RefKind::Branch => {
+                let pipeline = &request.context.pipeline_id;
+                if pipeline.is_empty()
+                    || pipeline.len() > 20
+                    || !pipeline.bytes().all(|byte| byte.is_ascii_digit())
+                {
+                    return Err(IntegrationError::InvalidResponse(
+                        "invalid GitLab pipeline identity for snapshot",
+                    ));
+                }
+                Ok(format!(
+                    "snapshot-{}-pipeline-{pipeline}",
+                    request
+                        .context
+                        .commit_sha
+                        .get(..12)
+                        .unwrap_or(&request.context.commit_sha)
+                        .to_ascii_lowercase()
+                ))
+            }
         }
     }
 
@@ -344,7 +355,7 @@ impl ReleasePublisher for GitLabPublisher {
             return Ok(ReleasePublication::Disabled);
         }
         let manifest = ReleasePackageManifest::from_request(&request)?;
-        let tag = Self::tag(&request);
+        let tag = Self::tag(&request)?;
         let encoded_tag = url::form_urlencoded::byte_serialize(tag.as_bytes()).collect::<String>();
         let package = Self::package_name(&request)?;
         if mode == PublishMode::DryRun {
