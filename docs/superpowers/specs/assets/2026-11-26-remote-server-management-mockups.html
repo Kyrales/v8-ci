@@ -122,7 +122,7 @@
     build:'Сборка на сервере', buildError:'Ошибка сборки', buildStale:'Связь потеряна во время сборки',
     candidate:'Образ готов', standalone:'Локальный образ на сервере готов', switching:'Переключение образа в GitLab',
     active:'Образ активирован', activationUnknown:'Статус активации неизвестен', rollback:'Откат образа', images:'Образы на сервере', pull:'Получить образ из registry',
-    remove:'Удалить образ', history:'История на сервере', monitor:'Текущий pipeline', stale:'Связь потеряна',
+    remove:'Удалить образ', history:'История на сервере', monitor:'Запуск CI', launchCheck:'Подтвердить запуск CI', stale:'Связь потеряна',
     disconnected:'Сервер отключён', local:'Локальный режим'
   };
   const b = (label, to, kind = '') => '<button class="' + kind + '" data-go="' + to + '">' + label + '</button>';
@@ -171,6 +171,8 @@
   let sshDraft = null;
   let connected = true;
   let monitored = 0;
+  let launchRef = 'develop';
+  let launchedRef = null;
   let current = 'overview';
   const escape = value => value.replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
   const dockerStatus = count => 'Docker работает · Подготовлено образов для v8-ci: ' + count;
@@ -331,7 +333,7 @@
   function render(id) {
     current = id;
     picker.value = id;
-    const section = ['monitor','stale'].includes(id) ? 'monitor' : ['history'].includes(id) ? 'history' : id === 'local' ? 'local' : 'servers';
+    const section = ['monitor','launchCheck','stale'].includes(id) ? 'monitor' : ['history'].includes(id) ? 'history' : id === 'local' ? 'local' : 'servers';
     root.querySelectorAll('[data-nav]').forEach(el => el.setAttribute('aria-current', el.dataset.nav === section ? 'page' : 'false'));
     scope.textContent = id === 'local' ? 'Локальный проект' : id === 'empty' || id === 'servers' ? 'Управление серверами' : profile().ssh[0] + ' · ' + (id === 'trust' ? sshDraft?.[1] || host() : host());
     const screens = {
@@ -424,7 +426,9 @@
         : '<p class="dim">На этом сервере пока нет подготовленных образов для v8-ci.</p>',actions(back(card()))),
       pull: () => list(title('Получить образ из registry',server()),
         '<label class="field">Адрес registry<input id="v8-registry" value="' + escape(registryHost()) + '" placeholder="registry.example.org"></label>',
-        '<label class="field">Имя образа с тегом или digest<input id="v8-pull-image" placeholder="ci/smoke:latest"></label><p id="v8-pull-error" class="red" role="alert" hidden></p>',
+        '<label class="field">Имя образа с тегом или digest<input id="v8-pull-image" list="v8-registry-images" placeholder="ci/smoke:latest"></label>' +
+        '<datalist id="v8-registry-images"><option value="ci/v8:2026-11-26-r01"><option value="ci/smoke:latest"></datalist>' +
+        '<p id="v8-pull-error" class="red" role="alert" hidden></p>',
         note('Будут использованы данные входа, настроенные на сервере.'),
         actions(b('Получить образ','pulled','primary'),back('images','Отмена'))),
       remove: () => list(title('Удалить образ с сервера',server()), rows(row(removeTarget === 'smoke' ? smokeImage() : tag(),'Образ свободен')),
@@ -432,10 +436,21 @@
       history: () => list(title('История',server()), !connected ? actions(b('Подключиться','reconnect','primary')) : state.server === 'test' ? '<p class="dim">На этом сервере пока нет завершённых запусков.</p>' : rows(
         row('Pipeline #1842 · Test','26 ноября, 15:20 · завершён',b('Открыть результаты','historyRun')),
         row('Pipeline #1839 · develop','26 ноября, 12:04 · ошибки в тестах',b('Открыть результаты','historyFailed'))), actions(back(connected ? card() : 'disconnected','К серверу'))),
-      monitor: () => list(title('Запуск',server()), !connected ? actions(b('Подключиться','reconnect','primary')) : state.server === 'test' ? '<p class="dim">На этом сервере нет активных запусков.</p>' :
-        '<label class="field">Pipeline<select id="v8-pipeline"><option value="0">#1847 · develop</option><option value="1">#1848 · feature/example</option></select></label>' +
-        (monitored ? rows(row('Подготовка базы','Выполняется'),row('Тесты YAxUnit','Ожидание')) + log(['15:27:10 Запуск подготовки базы'])
-          : rows(row('Подготовка базы',badge('Готово')),row('Тесты YAxUnit','Выполняются')) + log(['15:26:40 Подготовка завершена','15:26:41 Запуск YAxUnit'])),actions(back(connected ? card() : 'disconnected','К серверу'))),
+      monitor: () => list(title('Запуск',server()), !connected ? actions(b('Подключиться','reconnect','primary')) : list(
+        integration().ready ? '<label class="field">Ветка или тег<select id="v8-launch-ref">' +
+          [['develop','develop · ветка'],['feature/example','feature/example · ветка'],['v0.1.24','v0.1.24 · тег']]
+            .map(([ref,label]) => '<option value="' + ref + '"' + (ref === launchRef ? ' selected' : '') + '>' + label + '</option>').join('') +
+          '</select></label>' + actions(b('Запустить CI','launchCheck','primary')) : note('Подключите проект GitLab или GitFlic в карточке сервера.'),
+        state.server === 'test' && !launchedRef ? '<p class="dim">На этом сервере нет активных запусков.</p>' : list(
+          '<label class="field">Pipeline<select id="v8-pipeline"><option value="0">#1847 · develop</option><option value="1">#1848 · feature/example</option>' +
+          (launchedRef ? '<option value="2">#1849 · ' + escape(launchedRef) + '</option>' : '') + '</select></label>',
+          monitored === 2 ? rows(row('Pipeline #1849','В очереди · ' + integration().kind)) :
+          monitored === 1 ? rows(row('Подготовка базы','Выполняется'),row('Тесты YAxUnit','Ожидание')) + log(['15:27:10 Запуск подготовки базы'])
+          : rows(row('Подготовка базы',badge('Готово')),row('Тесты YAxUnit','Выполняются')) + log(['15:26:40 Подготовка завершена','15:26:41 Запуск YAxUnit']))),
+        actions(back(connected ? card() : 'disconnected','К серверу'))),
+      launchCheck: () => list(title('Запустить CI',server()),
+        rows(row('Проект',escape(integration().url)),row(launchRef.startsWith('v') ? 'Тег' : 'Ветка',escape(launchRef))),
+        actions(b('Запустить CI','launched','primary'),back('monitor','Отмена'))),
       stale: () => list(title('Связь потеряна',server() + ' · Pipeline #1847'), note('Показаны данные на 15:26:41. Выполнение на сервере продолжается.',true),
         log(['Последний этап: тесты YAxUnit']),actions(b('Восстановить связь','monitor','primary'),back(card()))),
       disconnected: () => list(title('Сервер отключён',server()), '<p class="dim">Подключитесь снова, чтобы управлять сервером и обновлять данные запусков.</p>',
@@ -462,6 +477,8 @@
       sample = true;
       sshDraft = null;
       connected = id !== 'disconnected';
+      launchedRef = null;
+      monitored = 0;
       removeTarget = 'smoke';
     }
     if (id === 'add' || id === 'fresh') state.server = 'test';
@@ -648,6 +665,12 @@
         rows(row('Подготовка базы',badge('Готово')),row('Тесты YAxUnit',failed ? '<span class="red">Есть ошибки</span>' : badge('Пройдены')),row('Публикация отчёта',badge('Готово'))),actions(back('history','К истории')));
       return;
     }
+    if (id === 'launchCheck' && (!connected || !integration().ready)) return;
+    if (id === 'launched') {
+      launchedRef = launchRef;
+      monitored = 2;
+      id = 'monitor';
+    }
     render(id);
   }
   picker.addEventListener('change', () => go(picker.value, true));
@@ -712,6 +735,7 @@
       render('monitor');
       view.querySelector('#v8-pipeline').focus();
     }
+    if (event.target.id === 'v8-launch-ref') launchRef = event.target.value;
     if (event.target.id === 'v8-runner-mode') {
       runnerMode = event.target.value;
       view.querySelector('#v8-runner-fields').innerHTML = runnerInput();
