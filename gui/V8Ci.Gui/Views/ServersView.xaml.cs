@@ -1,0 +1,299 @@
+using System.IO;
+using System.Net.Http;
+using System.Windows;
+using System.Windows.Automation;
+using System.Windows.Controls;
+using Microsoft.Win32;
+using V8Ci.Gui.Servers;
+using V8Ci.Gui.Shell;
+
+namespace V8Ci.Gui.Views;
+
+public partial class ServersView : UserControl
+{
+    private readonly ServerProfileStore store = new();
+    private readonly List<ServerProfile> profiles = [];
+    private ServerProfile? selected;
+    private ServerSsh? ssh;
+    private ServerInspection? inspection;
+    private CancellationTokenSource connection = new();
+    private string? sessionCredential;
+    private bool busy;
+    private ShellViewModel Shell => (ShellViewModel)DataContext;
+    private CancellationToken ConnectionToken => connection.Token;
+
+    public ServersView()
+    {
+        InitializeComponent();
+        Loaded += (_, _) =>
+        {
+            if (ServerList.ItemsSource is not null) return;
+            try { profiles.AddRange(store.Load()); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
+            { StatusText.Text = "Не удалось прочитать профили серверов."; }
+            RefreshServerList(profiles.FirstOrDefault());
+            ShowCard();
+        };
+    }
+
+    private void RefreshServerList(ServerProfile? item)
+    {
+        ServerList.ItemsSource = profiles.ToArray();
+        ServerList.SelectedItem = item;
+    }
+
+    private void SelectServer(object sender, SelectionChangedEventArgs e)
+    {
+        if (ServerList.SelectedItem is not ServerProfile profile) return;
+        if (selected?.Id != profile.Id) DisconnectCore();
+        selected = profile;
+        ShowCard();
+    }
+
+    private void DisconnectCore()
+    {
+        imagePoll.Stop();
+        connection.Cancel();
+        connection.Dispose();
+        connection = new();
+        ssh = null;
+        inspection = null;
+        imageCount = null;
+        sessionCredential = null;
+        if (DataContext is ShellViewModel shell) shell.NotifyServerDisconnected(selected?.Id);
+    }
+
+    private void SaveProfile(ServerProfile profile)
+    {
+        var index = profiles.FindIndex(item => item.Id == profile.Id);
+        var next = profiles.ToList();
+        if (index < 0) next.Add(profile); else next[index] = profile;
+        store.Save(next);
+        profiles.Clear();
+        profiles.AddRange(next);
+        selected = profile;
+        RefreshServerList(profile);
+    }
+
+    private void AddServer(object sender, RoutedEventArgs e) => EditConnection(new ServerProfile { Name = "Новый сервер" }, true);
+
+    private void ShowCard()
+    {
+        imagePoll.Stop();
+        ContentPanel.Children.Clear();
+        if (selected is not { } profile)
+        {
+            ContentPanel.Children.Add(Text("Добавьте Linux-сервер для управления v8-ci."));
+            return;
+        }
+        ContentPanel.Children.Add(Row(profile.Name, $"{profile.Host}:{profile.Port} · {profile.Username}",
+            Button(ssh is null ? "Подключиться" : "Отключиться", async () =>
+            {
+                if (ssh is null) await ConnectAsync(profile, sessionCredential, false);
+                else { DisconnectCore(); StatusText.Text = "Сервер отключён."; ShowCard(); }
+            }),
+            Button("Настроить SSH", () => EditConnection(profile, false), CanRebind(profile))));
+        if (ssh is null || inspection is not { } info) return;
+        var transport = ssh;
+        var token = ConnectionToken;
+        AppendIntegration(profile);
+        var image = Button(profile.ImageOperationId is null ? "Обновить CI-образ" : "Открыть сборку",
+            () => ShowImageBuild(profile, transport, token), info.DockerStatus == ServerDockerStatus.Running);
+        if (profile.PendingImageChange is not null || profile.PendingMaintenance is not null)
+            ContentPanel.Children.Add(Row("Переключение CI-образа","Проверьте фактическое состояние GitLab и Runner.",
+                Button("Проверить результат",() => ReviewMaintenanceAsync(profile,transport,token))));
+        var imageActions = profile.RollbackImage is not null && profile.CiProvider == "GitLab"
+            ? new[] { image,Button("Откатить образ",() => RollBackImageAsync(profile,transport,token)) } : [image];
+        ContentPanel.Children.Add(Row("Рабочий CI-образ", profile.WorkingImage ?? "Рабочий образ не определён",imageActions));
+        ContentPanel.Children.Add(Row("v8-ci", info.V8CiVersion is { Length: > 0 } version ? version : "Можно установить из релиза",
+            Button(info.V8CiVersion is null ? "Установить" : "Обновить", () => ShowBinaryUpdate(profile, transport, token))));
+        AppendDocker(profile, transport, info, token);
+        var paths = new StackPanel();
+        var stateRoot = Input(paths,"Путь к состоянию",profile.StateRoot);
+        var binary = Input(paths,"Путь к v8-ci",profile.BinaryPath);
+        var policy = Input(paths,"Путь к политике",profile.PolicyPath);
+        paths.Children.Add(Button("Сохранить пути", async () =>
+        {
+            var updated = profile with
+            {
+                StateRoot = ServerSsh.ValidateAbsolutePath(stateRoot.Text.Trim()),
+                BinaryPath = ServerSsh.ValidateAbsolutePath(binary.Text.Trim()),
+                PolicyPath = ServerSsh.ValidateAbsolutePath(policy.Text.Trim())
+            };
+            var quotedBinary = ServerSsh.Quote(updated.BinaryPath);
+            var quotedState = ServerSsh.Quote(updated.StateRoot);
+            var quotedPolicy = ServerSsh.Quote(updated.PolicyPath);
+            var validation = await transport.RunAsync($"for path in {quotedBinary} {quotedState} {quotedPolicy}; do [ ! -e \"$path\" ] || [ \"$(realpath -e -- \"$path\")\" = \"$path\" ] || exit 1; done; [ ! -e {quotedState} ] || [ -d {quotedState} ]",token);
+            if (validation.ExitCode != 0) throw new IOException("Проверьте пути. Каталог состояния и файлы не должны быть ссылками.");
+            await ConnectAsync(updated, sessionCredential, false);
+        },CanRebind(profile)));
+        ContentPanel.Children.Add(new Expander { Header = "Пути на сервере", Content = paths, Margin = new Thickness(0,10,0,8) });
+        ContentPanel.Children.Add(Buttons(
+            Button("История", () => Shell.OpenRemoteSection(new RemoteWorkspace(profile,transport,token), 7)),
+            Button("Запуск", () => Shell.OpenRemoteSection(new RemoteWorkspace(profile,transport,token), 0))));
+    }
+
+    private static bool CanRebind(ServerProfile profile) => profile.PendingMaintenance is null && profile.PendingImageChange is null && profile.ImageOperationId is null;
+
+    private void EditConnection(ServerProfile profile, bool isNew)
+    {
+        ContentPanel.Children.Clear();
+        var name = Input(ContentPanel,"Название",profile.Name);
+        var host = Input(ContentPanel,"Адрес",profile.Host);
+        var username = Input(ContentPanel,"Пользователь",profile.Username);
+        var port = Input(ContentPanel,"Порт",profile.Port.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        var auth = Options(ContentPanel, "Способ входа", ["Пароль", "Приватный ключ OpenSSH"], profile.Authentication == ServerAuthentication.PrivateKey ? 1 : 0);
+        var keyPanel = new StackPanel();
+        var key = FileInput(keyPanel, "Путь к приватному ключу", profile.PrivateKeyPath, "Все файлы|*");
+        ContentPanel.Children.Add(keyPanel);
+        var credentialLabel = Text("Пароль SSH");
+        ContentPanel.Children.Add(credentialLabel);
+        var password = new PasswordBox { Margin = new Thickness(0,2,0,8) };
+        ContentPanel.Children.Add(password);
+        var remember = new CheckBox { Content = "Сохранить в Windows", Margin = new Thickness(0,4,0,8) };
+        ContentPanel.Children.Add(remember);
+        void UpdateAuthentication()
+        {
+            keyPanel.Visibility = auth.SelectedIndex == 1 ? Visibility.Visible : Visibility.Collapsed;
+            credentialLabel.Text = auth.SelectedIndex == 1 ? "Парольная фраза ключа, если задана" : "Пароль SSH";
+            AutomationProperties.SetName(password, credentialLabel.Text);
+        }
+        auth.SelectionChanged += (_, _) => { password.Clear(); UpdateAuthentication(); };
+        UpdateAuthentication();
+        ContentPanel.Children.Add(Buttons(Button(isNew ? "Подключиться" : "Проверить и сохранить", async () =>
+        {
+            if (!int.TryParse(port.Text, out var selectedPort)) throw new ArgumentException("Укажите порт SSH.");
+            var method = auth.SelectedIndex == 1 ? ServerAuthentication.PrivateKey : ServerAuthentication.Password;
+            var address = host.Text.Trim();
+            var user = username.Text.Trim();
+            var keyPath = method == ServerAuthentication.PrivateKey ? key.Text.Trim() : "";
+            var sameHost = address.Equals(profile.Host,StringComparison.OrdinalIgnoreCase) && selectedPort == profile.Port;
+            var sameCredential = sameHost && user == profile.Username && method == profile.Authentication && keyPath == profile.PrivateKeyPath;
+            var defaults = sameHost ? profile : new ServerProfile { Id = profile.Id };
+            var draft = defaults with { Name = name.Text.Trim(), Host = address, Username = user, Port = selectedPort,
+                Authentication = method, PrivateKeyPath = keyPath, HostKeyFingerprint = sameHost ? profile.HostKeyFingerprint : "" };
+            var entered = password.Password;
+            await ConnectAsync(draft, entered.Length > 0 ? entered : sameCredential ? sessionCredential ?? await store.ReadCredential(profile) : "", remember.IsChecked == true,
+                preserveStoredCredential: sameCredential && entered.Length == 0);
+        }), Button("Отмена", ShowCard)));
+    }
+
+    private async Task ConnectAsync(ServerProfile profile, string? credential, bool remember, bool preserveStoredCredential = true)
+    {
+        var token = ConnectionToken;
+        var saved = profiles.FirstOrDefault(item => item.Id == profile.Id);
+        var candidate = new ServerSsh(profile, store, credential);
+        ServerInspection result;
+        try { result = await new ServerMaintenance(candidate, profile.BinaryPath).InspectAsync(token); }
+        catch (ServerHostKeyException error)
+        {
+            if (error.IsChanged)
+            {
+                if (!Confirm($"Ключ {profile.Host}:{profile.Port} изменился.\n{error.Fingerprint}\n\nСверьте новый отпечаток через консоль сервера. Подтвердите замену только при точном совпадении.",
+                    "Ключ сервера изменился")) return;
+            }
+            else if (!Confirm($"{profile.Host}:{profile.Port}\n{error.Fingerprint}\n\nПодтвердите только после сверки с консолью сервера или доверенным администратором.", "Проверить ключ сервера")) return;
+            if (credential is null && profile.Authentication == ServerAuthentication.Password)
+                throw new InvalidOperationException("После смены ключа введите пароль заново через «Настроить SSH».");
+            profile = profile with { HostKeyFingerprint = error.Fingerprint };
+            candidate = new ServerSsh(profile, store, credential);
+            result = await new ServerMaintenance(candidate,profile.BinaryPath).InspectAsync(token);
+        }
+        token.ThrowIfCancellationRequested();
+        if (remember) await store.SaveCredential(profile, credential);
+        else if (!preserveStoredCredential && saved is not null) await store.SaveCredential(saved, null);
+        DisconnectCore();
+        ssh = candidate;
+        sessionCredential = credential;
+        inspection = result;
+        if (profile.DockerConfigPath is null && result.DockerStatus == ServerDockerStatus.Running)
+        {
+            var config = await candidate.RunAsync("test -r /srv/v8-ci/registry-client/config.json",ConnectionToken);
+            if (config.ExitCode == 0) profile = profile with { DockerConfigPath = "/srv/v8-ci/registry-client" };
+        }
+        await RefreshImageCount(profile,candidate,ConnectionToken);
+        SaveProfile(profile);
+        StatusText.Text = "Подключён по SSH.";
+        ShowCard();
+    }
+
+    private bool Confirm(string message, string caption) => MessageBox.Show(Window.GetWindow(this),message,caption,MessageBoxButton.OKCancel,
+        MessageBoxImage.Question,MessageBoxResult.Cancel) == MessageBoxResult.OK;
+
+    private async Task ExecuteAsync(Func<Task> action)
+    {
+        if (busy) return;
+        busy = true;
+        IsEnabled = false;
+        try { await action(); }
+        catch (OperationCanceledException) { StatusText.Text = "Операция прервана. При повторном подключении проверьте состояние сервера."; }
+        catch (Exception error) when (error is IOException or InvalidDataException or System.Text.Json.JsonException or InvalidOperationException or
+            ArgumentException or UnauthorizedAccessException or HttpRequestException or TimeoutException or Renci.SshNet.Common.SshException)
+        { StatusText.Text = error.Message; }
+        finally { busy = false; IsEnabled = true; }
+    }
+
+    private Button Button(string title, Func<Task> action, bool enabled = true)
+    {
+        var button = new Button { Content = title, IsEnabled = enabled, Margin = new Thickness(0,0,8,4) };
+        button.Click += async (_, _) => await ExecuteAsync(action);
+        return button;
+    }
+    private Button Button(string title, Action action, bool enabled = true) => Button(title, () => { action(); return Task.CompletedTask; }, enabled);
+    private static TextBlock Text(string value) => new() { Text = value, TextWrapping = TextWrapping.Wrap };
+    private static Panel Buttons(params Button[] buttons)
+    {
+        var panel = new WrapPanel();
+        foreach (var button in buttons) panel.Children.Add(button);
+        return panel;
+    }
+    private static FrameworkElement Row(string title, string description, params Button[] buttons)
+    {
+        var panel = new DockPanel { Margin = new Thickness(0,6,0,6) };
+        var actions = Buttons(buttons);
+        DockPanel.SetDock(actions,Dock.Right);
+        panel.Children.Add(actions);
+        var content = new StackPanel();
+        var heading = Text(title);
+        heading.FontWeight = FontWeights.SemiBold;
+        content.Children.Add(heading);
+        content.Children.Add(Text(description));
+        panel.Children.Add(content);
+        return panel;
+    }
+    private static TextBox Input(Panel panel, string label, string value)
+    {
+        panel.Children.Add(Text(label));
+        var box = new TextBox { Text = value, Margin = new Thickness(0,2,0,8) };
+        AutomationProperties.SetName(box,label);
+        panel.Children.Add(box);
+        return box;
+    }
+    private static ComboBox Options(Panel panel, string label, IReadOnlyList<string> values, int selection)
+    {
+        panel.Children.Add(Text(label));
+        var box = new ComboBox { ItemsSource = values, SelectedIndex = selection, Margin = new Thickness(0,2,0,8) };
+        AutomationProperties.SetName(box,label);
+        panel.Children.Add(box);
+        return box;
+    }
+    private TextBox FileInput(Panel panel, string label, string value, string filter)
+    {
+        var row = new DockPanel();
+        panel.Children.Add(Text(label));
+        panel.Children.Add(row);
+        var box = new TextBox { Text = value, Margin = new Thickness(0,2,0,8) };
+        AutomationProperties.SetName(box,label);
+        var browse = Button("Обзор…", () =>
+        {
+            var dialog = new OpenFileDialog { Filter = filter, CheckFileExists = true };
+            if (Path.IsPathFullyQualified(box.Text)) { dialog.InitialDirectory = Path.GetDirectoryName(box.Text) ?? ""; dialog.FileName = Path.GetFileName(box.Text); }
+            if (dialog.ShowDialog(Window.GetWindow(this)) == true) box.Text = dialog.FileName;
+        });
+        AutomationProperties.SetName(browse,"Обзор… " + label);
+        DockPanel.SetDock(browse,Dock.Right);
+        row.Children.Add(browse);
+        row.Children.Add(box);
+        return box;
+    }
+}
