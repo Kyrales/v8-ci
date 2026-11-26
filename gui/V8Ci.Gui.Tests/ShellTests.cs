@@ -407,6 +407,8 @@ public sealed class ShellTests
                     Assert.Equal(first.RepositoryPath, pathBox.Text);
                     Assert.Equal(first, model.SelectedProject);
                 }
+                tabs.SelectedIndex = 7;
+                Pump();
                 await model.SelectProjectAsync(second, CancellationToken.None);
                 Pump();
                 Assert.Equal(7, tabs.SelectedIndex);
