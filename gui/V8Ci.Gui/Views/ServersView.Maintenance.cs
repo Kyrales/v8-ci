@@ -55,7 +55,7 @@ public partial class ServersView
         ContentPanel.Children.Clear();
         ContentPanel.Children.Add(Row(inspection?.V8CiVersion is null ? "Установить v8-ci" : "Обновить v8-ci", profile.Name));
         var local = FileInput(ContentPanel,"Файл v8-ci на ПК",profile.LocalBinaryPath,"Linux v8-ci|v8-ci|Все файлы|*");
-        ContentPanel.Children.Add(Text("На сервере: " + profile.BinaryPath));
+        ServerPath(ContentPanel).Text = profile.BinaryPath;
         ContentPanel.Children.Add(Buttons(Button("Установить и проверить", async () =>
         {
             var file = local.Text.Trim();
@@ -75,12 +75,22 @@ public partial class ServersView
                     throw new InvalidOperationException("Для рабочего GitFlic-сервера требуется подтверждённый порядок обновления v8-ci.");
                 var result = await installation.InstallV8CiAsync(file,ct,coordinate,coordinate is null ? null : (expected,previous) =>
                 {
-                    var live = selected ?? profile;
+                    var live = CurrentProfile(profile);
                     if (live.PendingMaintenance is not { } journal) throw new IOException("Журнал обслуживания не создан.");
                     SaveProfile(live with { PendingMaintenance = journal with { ExpectedBinaryHash = expected,PreviousBinaryHash = previous } });
                 });
                 if (result.Succeeded || result.Inspection.DockerStatus != ServerDockerStatus.Unknown) inspection = result.Inspection;
                 StatusText.Text = result.Succeeded ? $"v8-ci установлен. На сервере {result.Inspection.V8CiVersion}." : result.Error ?? "Не удалось обновить v8-ci.";
+                if (!result.Succeeded && result.Inspection.DockerStatus == ServerDockerStatus.Unknown)
+                {
+                    DisconnectCore();
+                    StatusText.Text = "Не удалось подтвердить состояние сервера. Подключитесь повторно. " + result.Error;
+                }
+            }
+            catch (Exception error) when (error is TimeoutException or Renci.SshNet.Common.SshException)
+            {
+                DisconnectCore();
+                StatusText.Text = "Связь с сервером прервана. Подключитесь снова и проверьте результат обновления. " + error.Message;
             }
             catch (Exception error) when (error is IOException or InvalidOperationException or ArgumentException or UnauthorizedAccessException or
                 HttpRequestException or TimeoutException or Renci.SshNet.Common.SshException)

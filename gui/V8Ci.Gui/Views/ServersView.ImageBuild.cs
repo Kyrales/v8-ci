@@ -13,138 +13,259 @@ public partial class ServersView
     private readonly Dictionary<Guid,RemoteImageInputs> imageDrafts = [];
     private bool imageTimerRegistered;
 
-    private async Task ShowImageBuild(ServerProfile profile,IServerSsh transport,CancellationToken ct)
+    private async Task ShowImageBuild(ServerProfile profile, IServerSsh transport, CancellationToken ct)
     {
+        Shell.ServersPageTitle = "Обновить CI-образ";
+        ServerToolbar.Visibility = Visibility.Collapsed;
         if (profile.ImageOperationId is { } active)
         {
-            await ShowBuildStatusAsync(profile,transport,active,ct);
+            await ShowBuildStatusAsync(profile, transport, active, ct);
             return;
         }
         ContentPanel.Children.Clear();
-        ContentPanel.Children.Add(Row("Обновить CI-образ","Сборка выполняется на сервере."));
-        var current = imageDrafts.GetValueOrDefault(profile.Id) ?? profile.ImageInputs;
-        var baseFormat = Options(ContentPanel,"Исходная база",["Выгрузка .dt","Файловая база 1Cv8.1CD"],current?.BaseFormat == RemoteBaseFormat.File ? 1 : 0);
-        var baseFile = FileInput(ContentPanel,"Путь к базе на ПК",current?.Base.LocalPath ?? "","Исходная база|*.dt;*.1cd|Все файлы|*");
-        var baseLocation = Text("");
-        ContentPanel.Children.Add(baseLocation);
-        var fileCredentials = new StackPanel();
-        var baseLogin = Input(fileCredentials,"Логин базы",current?.BaseLogin ?? "");
-        fileCredentials.Children.Add(Text("Пароль базы"));
-        var basePassword = new PasswordBox { Margin = new Thickness(0,2,0,8) };
-        AutomationProperties.SetName(basePassword,"Пароль базы");
-        fileCredentials.Children.Add(basePassword);
-        ContentPanel.Children.Add(fileCredentials);
-        var platform = FileInput(ContentPanel,"Дистрибутив платформы на ПК",current?.Platform.LocalPath ?? "","Linux установщик|*.run;*.zip|Все файлы|*");
-        var platformLocation = Text("");
-        ContentPanel.Children.Add(platformLocation);
-        var platformVersion = Input(ContentPanel,"Версия платформы 1С",current?.PlatformVersion ?? "8.5.1.1522");
-        var edtMode = Options(ContentPanel,"EDT",["Дистрибутив EDT","Без EDT"],current is { Edt: null } ? 1 : 0);
-        var edtPanel = new StackPanel();
-        var edtFile = FileInput(edtPanel,"Дистрибутив EDT на ПК",current?.Edt?.LocalPath ?? "","Архив EDT|*.tar.gz|Все файлы|*");
-        var edtLocation = Text("");
-        edtPanel.Children.Add(edtLocation);
-        var edtVersion = Input(edtPanel,"Версия EDT",current?.EdtVersion ?? "2026.1.2");
-        ContentPanel.Children.Add(edtPanel);
-        var runner = Input(ContentPanel,"Репозиторий v8-runner",current?.RunnerRepository ?? "https://github.com/Kyrales/v8-runner-rust.git");
-        var revision = Input(ContentPanel,"Версия или ветка v8-runner",current?.RunnerRevision ?? "develop");
-        var keepBase = KeepCurrent(ContentPanel,"Оставить текущую базу на сервере",current?.Base);
-        var keepPlatform = KeepCurrent(ContentPanel,"Оставить текущую платформу на сервере",current?.Platform);
-        var keepEdt = KeepCurrent(edtPanel,"Оставить текущий EDT на сервере",current?.Edt);
+        ContentPanel.Children.Add(Text(profile.Name + " · Сборка на сервере"));
+        var steps = Text("Состав образа → Проверка");
+        steps.FontWeight = FontWeights.SemiBold;
+        steps.Margin = new Thickness(0, 10, 0, 6);
+        ContentPanel.Children.Add(steps);
+        var saved = profile.ImageInputs;
+        var current = imageDrafts.GetValueOrDefault(profile.Id) ?? saved ?? new RemoteImageInputs();
+        var baseSection = ImageSection("Исходная база");
+        var baseMode = SourceOptions(baseSection, "Источник базы", ["Оставить текущий", "Выгрузка .dt", "Файловая база 1Cv8.1CD"],
+            saved?.Base.ExistingServerPath is not null, saved?.Base == current.Base && saved?.Base.ExistingServerPath is not null ? 0 : current.BaseFormat == RemoteBaseFormat.File ? 2 : 1);
+        var baseCurrent = PathSummary(baseSection,"На ПК");
+        var baseEditor = new StackPanel();
+        var baseFile = FileInput(baseEditor, "Путь на ПК", current.Base.LocalPath, "Исходная база|*.dt;*.1cd|Все файлы|*");
+        baseSection.Children.Add(baseEditor);
+        var baseLocation = ServerPath(baseSection);
+        var credentials = new StackPanel();
+        var baseLogin = Input(credentials, "Логин базы", current.BaseLogin);
+        credentials.Children.Add(Text("Пароль базы"));
+        var basePassword = new PasswordBox { Margin = new Thickness(0, 2, 0, 8) };
+        AutomationProperties.SetName(basePassword, "Пароль базы");
+        credentials.Children.Add(basePassword);
+        baseSection.Children.Add(credentials);
+
+        var platformSection = ImageSection("Платформа 1С", "Linux x64 · .run или ZIP");
+        var platformMode = SourceOptions(platformSection, "Источник платформы", ["Оставить текущий", "Выбрать файл на ПК"],
+            saved?.Platform.ExistingServerPath is not null, saved?.Platform == current.Platform && saved?.Platform.ExistingServerPath is not null ? 0 : 1);
+        var platformCurrent = PathSummary(platformSection,"На ПК");
+        var platformCurrentVersion = Text("");
+        platformSection.Children.Add(platformCurrentVersion);
+        var platformEditor = new StackPanel();
+        var platform = FileInput(platformEditor, "Путь на ПК", current.Platform.LocalPath, "Linux установщик|*.run;*.zip|Все файлы|*");
+        var platformVersion = Input(platformEditor, "Версия платформы 1С", current.PlatformVersion);
+        platformSection.Children.Add(platformEditor);
+        var platformLocation = ServerPath(platformSection);
+
+        var edtSection = ImageSection("EDT", "Offline Linux x64 · .tar.gz");
+        var edtMode = SourceOptions(edtSection, "Источник EDT", ["Оставить текущий", "Выбрать файл на ПК", "Без EDT"],
+            saved is not null && (saved.Edt is null || saved.Edt.ExistingServerPath is not null),
+            saved is not null && current.Edt == saved.Edt && (saved.Edt is null || saved.Edt.ExistingServerPath is not null) ? 0 : current.Edt is null ? 2 : 1);
+        var edtCurrent = PathSummary(edtSection,"На ПК");
+        var edtCurrentVersion = Text("");
+        edtSection.Children.Add(edtCurrentVersion);
+        var edtEditor = new StackPanel();
+        var edtFile = FileInput(edtEditor, "Путь на ПК", current.Edt?.LocalPath ?? "", "Архив EDT|*.tar.gz|Все файлы|*");
+        var edtVersion = Input(edtEditor, "Версия EDT", current.EdtVersion);
+        edtSection.Children.Add(edtEditor);
+        var edtLocation = ServerPath(edtSection);
+
+        var runnerSection = ImageSection("v8-runner");
+        static string DisplayRepository(string value) => value.TrimEnd('/').EndsWith(".git", StringComparison.OrdinalIgnoreCase)
+            ? value.TrimEnd('/')[..^4] : value;
+        var runnerMode = SourceOptions(runnerSection, "Источник v8-runner", ["Оставить текущий", "Изменить репозиторий или версию"],
+            saved is not null, saved is not null && current.RunnerRepository == saved.RunnerRepository && current.RunnerRevision == saved.RunnerRevision ? 0 : 1);
+        var runnerEditor = new StackPanel();
+        var runner = Input(runnerEditor, "Репозиторий", DisplayRepository(current.RunnerRepository));
+        var openRepository = Button("↗", () =>
+        {
+            var url = (runnerMode.SelectedIndex == 0 ? saved!.RunnerRepository : runner.Text).Trim();
+            if (!Uri.TryCreate(url, UriKind.Absolute, out var address) || address.Scheme != "https" || address.UserInfo.Length != 0)
+                throw new ArgumentException("Укажите HTTPS-адрес репозитория.");
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(address.AbsoluteUri) { UseShellExecute = true });
+        });
+        openRepository.ToolTip = "Открыть репозиторий в браузере";
+        AutomationProperties.SetName(openRepository, "Открыть репозиторий v8-runner в браузере");
+        var repositoryRow = new DockPanel();
+        DockPanel.SetDock(openRepository, Dock.Right);
+        repositoryRow.Children.Add(openRepository);
+        var runnerFields = new StackPanel();
+        var runnerCurrent = Text("");
+        runnerFields.Children.Add(runnerCurrent);
+        runnerFields.Children.Add(runnerEditor);
+        repositoryRow.Children.Add(runnerFields);
+        runnerSection.Children.Add(repositoryRow);
+        var revision = Input(runnerEditor, "Версия / ветка", current.RunnerRevision);
         var id = Guid.NewGuid();
-        var service = new ServerImageBuild(transport,profile);
+        var service = new ServerImageBuild(transport, profile);
 
         RemoteImageInputs ReadInputs()
         {
-            var format = baseFormat.SelectedIndex == 1 ? RemoteBaseFormat.File : RemoteBaseFormat.Dump;
+            var format = baseMode.SelectedIndex == 0 ? saved!.BaseFormat : baseMode.SelectedIndex == 2 ? RemoteBaseFormat.File : RemoteBaseFormat.Dump;
             return new RemoteImageInputs
             {
-                BaseFormat = format, Base = new(baseFile.Text.Trim(),keepBase.IsChecked == true && format == current?.BaseFormat ? current.Base.ExistingServerPath : null),
-                Platform = new(platform.Text.Trim(),keepPlatform.IsChecked == true ? current?.Platform.ExistingServerPath : null),
-                Edt = edtMode.SelectedIndex == 0 ? new RemoteImageInput(edtFile.Text.Trim(),keepEdt.IsChecked == true ? current?.Edt?.ExistingServerPath : null) : null,
-                PlatformVersion = platformVersion.Text.Trim(), EdtVersion = edtVersion.Text.Trim(), RunnerRepository = runner.Text.Trim(),
-                RunnerRevision = revision.Text.Trim(), BaseLogin = format == RemoteBaseFormat.File ? baseLogin.Text : ""
+                BaseFormat = format, Base = baseMode.SelectedIndex == 0 ? saved!.Base : new(baseFile.Text.Trim()),
+                Platform = platformMode.SelectedIndex == 0 ? saved!.Platform : new(platform.Text.Trim()),
+                Edt = edtMode.SelectedIndex == 0 ? saved!.Edt : edtMode.SelectedIndex == 2 ? null : new(edtFile.Text.Trim()),
+                PlatformVersion = platformMode.SelectedIndex == 0 ? saved!.PlatformVersion : platformVersion.Text.Trim(),
+                EdtVersion = edtMode.SelectedIndex == 0 ? saved!.EdtVersion : edtVersion.Text.Trim(),
+                RunnerRepository = runnerMode.SelectedIndex == 0 ? saved!.RunnerRepository : runner.Text.Trim(),
+                RunnerRevision = runnerMode.SelectedIndex == 0 ? saved!.RunnerRevision : revision.Text.Trim(),
+                BaseLogin = format == RemoteBaseFormat.File ? baseLogin.Text : ""
             };
         }
-        void RefreshPaths()
+        void Refresh()
         {
-            var isFile = baseFormat.SelectedIndex == 1;
-            fileCredentials.Visibility = isFile ? Visibility.Visible : Visibility.Collapsed;
-            if (!isFile) basePassword.Clear();
-            edtPanel.Visibility = edtMode.SelectedIndex == 0 ? Visibility.Visible : Visibility.Collapsed;
-            try
-            {
-                var layout = service.Describe(id,ReadInputs());
-                baseLocation.Text = "На сервере: " + layout.BasePath;
-                platformLocation.Text = "На сервере: " + layout.PlatformPath;
-                edtLocation.Text = "На сервере: " + layout.EdtPath;
-            }
-            catch (ArgumentException)
-            {
-                baseLocation.Text = "Сохранённый путь требует повторного выбора файла.";
-                platformLocation.Text = edtLocation.Text = "";
-            }
+            baseEditor.Visibility = baseMode.SelectedIndex == 0 ? Visibility.Collapsed : Visibility.Visible;
+            ((FrameworkElement)baseCurrent.Parent).Visibility = baseMode.SelectedIndex == 0 ? Visibility.Visible : Visibility.Collapsed;
+            baseCurrent.Text = saved?.Base.LocalPath ?? "";
+            platformEditor.Visibility = platformMode.SelectedIndex == 0 ? Visibility.Collapsed : Visibility.Visible;
+            ((FrameworkElement)platformCurrent.Parent).Visibility = platformMode.SelectedIndex == 0 ? Visibility.Visible : Visibility.Collapsed;
+            platformCurrent.Text = saved?.Platform.LocalPath ?? "";
+            platformCurrentVersion.Visibility = platformMode.SelectedIndex == 0 ? Visibility.Visible : Visibility.Collapsed;
+            platformCurrentVersion.Text = "Версия   " + saved?.PlatformVersion;
+            edtEditor.Visibility = edtMode.SelectedIndex == 1 ? Visibility.Visible : Visibility.Collapsed;
+            ((FrameworkElement)edtCurrent.Parent).Visibility = edtMode.SelectedIndex == 0 && saved?.Edt is not null ? Visibility.Visible : Visibility.Collapsed;
+            edtCurrent.Text = saved?.Edt?.LocalPath ?? "";
+            edtCurrentVersion.Visibility = edtMode.SelectedIndex == 0 ? Visibility.Visible : Visibility.Collapsed;
+            edtCurrentVersion.Text = saved?.Edt is null ? "Без EDT" : "Версия   " + saved.EdtVersion;
+            runnerEditor.Visibility = runnerMode.SelectedIndex == 0 ? Visibility.Collapsed : Visibility.Visible;
+            runnerCurrent.Visibility = runnerMode.SelectedIndex == 0 ? Visibility.Visible : Visibility.Collapsed;
+            runnerCurrent.Text = "Репозиторий   " + DisplayRepository(saved?.RunnerRepository ?? "")
+                + "\nВерсия / ветка   " + saved?.RunnerRevision;
+            var inputs = ReadInputs();
+            credentials.Visibility = inputs.BaseFormat == RemoteBaseFormat.File ? Visibility.Visible : Visibility.Collapsed;
+            if (inputs.BaseFormat != RemoteBaseFormat.File) basePassword.Clear();
+            var layout = service.Describe(id, inputs);
+            baseLocation.Text = layout.BasePath;
+            platformLocation.Text = layout.PlatformPath;
+            edtLocation.Text = layout.EdtPath ?? "";
+            ((FrameworkElement)edtLocation.Parent).Visibility = layout.EdtPath is null ? Visibility.Collapsed : Visibility.Visible;
         }
-        baseFormat.SelectionChanged += (_,_) => { keepBase.IsChecked = false; RefreshPaths(); };
-        edtMode.SelectionChanged += (_,_) => RefreshPaths();
-        baseFile.TextChanged += (_,_) => { keepBase.IsChecked = false; RefreshPaths(); };
-        platform.TextChanged += (_,_) => { keepPlatform.IsChecked = false; RefreshPaths(); };
-        edtFile.TextChanged += (_,_) => { keepEdt.IsChecked = false; RefreshPaths(); };
-        foreach (var keep in new[] { keepBase,keepPlatform,keepEdt }) keep.Click += (_,_) => RefreshPaths();
-        RefreshPaths();
-        ContentPanel.Children.Add(Buttons(Button("Проверить состав",() =>
+        baseMode.SelectionChanged += (_,_) =>
+        {
+            baseFile.Tag = baseMode.SelectedIndex == 2 ? "Файловая база|1Cv8.1CD|Все файлы|*" : "Выгрузка базы|*.dt|Все файлы|*";
+            Refresh();
+        };
+        foreach (var mode in new[] { platformMode, edtMode, runnerMode }) mode.SelectionChanged += (_, _) => Refresh();
+        Refresh();
+        var check = Button("Проверить состав", () =>
         {
             var inputs = ReadInputs();
-            var preview = service.Preview(id,inputs);
+            var preview = service.Preview(id, inputs);
             imageDrafts[profile.Id] = inputs;
             var form = ContentPanel.Children.Cast<UIElement>().ToArray();
             ContentPanel.Children.Clear();
-            ContentPanel.Children.Add(Row("Проверка состава",profile.Name));
-            ContentPanel.Children.Add(Row("Исходная база",inputs.Base.LocalPath + "\n" + preview.BasePath));
-            ContentPanel.Children.Add(Row("Платформа 1С",inputs.Platform.LocalPath + "\n" + preview.PlatformPath));
-            ContentPanel.Children.Add(Row("EDT",inputs.Edt is null ? "Без EDT" : inputs.Edt.LocalPath + "\n" + preview.EdtPath));
-            ContentPanel.Children.Add(Row("v8-runner",inputs.RunnerRepository + " · " + inputs.RunnerRevision));
-            ContentPanel.Children.Add(Row("Новый образ",preview.Reference));
-            var transferred = new[] { inputs.Base,inputs.Platform,inputs.Edt }.OfType<RemoteImageInput>()
+            ContentPanel.Children.Add(Text(profile.Name + " · Проверка состава"));
+            AddImageSummary("Исходная база", inputs.Base.LocalPath, preview.BasePath);
+            AddImageSummary("Платформа 1С", inputs.Platform.LocalPath, preview.PlatformPath);
+            if (inputs.Edt is null) ContentPanel.Children.Add(Row("EDT", "Без EDT"));
+            else AddImageSummary("EDT", inputs.Edt.LocalPath, preview.EdtPath!);
+            ContentPanel.Children.Add(Row("v8-runner", DisplayRepository(inputs.RunnerRepository) + " · " + inputs.RunnerRevision));
+            ContentPanel.Children.Add(Row("Новый образ", preview.Reference));
+            var transferred = new[] { inputs.Base, inputs.Platform, inputs.Edt }.OfType<RemoteImageInput>()
                 .Where(file => file.ExistingServerPath is null && File.Exists(file.LocalPath)).Sum(file => new FileInfo(file.LocalPath).Length);
             ContentPanel.Children.Add(Text($"Файлы для передачи: {transferred:N0} байт."));
             if (preview.ActivationUnavailableReason is { } reason) ContentPanel.Children.Add(Text(reason));
-            ContentPanel.Children.Add(Buttons(Button("Собрать на сервере",async () =>
+            var build = Button("Собрать на сервере", async () =>
             {
                 if (!Confirm($"Скопировать выбранные файлы и собрать {preview.Reference} на {profile.Name}?", "Собрать CI-образ")) return;
-                var missing = await service.VerifyInputsAsync(inputs,ct);
-                if (missing.Length > 0)
-                    throw new IOException("На сервере отсутствуют файлы. Вернитесь к составу и выберите повторную передачу с ПК: " + string.Join(", ",missing));
-                SaveProfile(profile = profile with { ImageOperationId = id, PendingImageInputs = inputs });
+                var missing = await service.VerifyInputsAsync(inputs, ct);
+                if (missing.Length > 0) throw new IOException("Выберите файл на ПК для повторной передачи: " + string.Join(", ", missing));
+                SaveProfile(profile = CurrentProfile(profile) with { ImageOperationId = id, PendingImageInputs = inputs });
                 var password = basePassword.Password;
                 basePassword.Clear();
                 StatusText.Text = "Подготовка файлов на сервере.";
-                try
-                {
-                    await service.BuildAsync(id,inputs,password,ct,new Progress<string>(value => StatusText.Text = value));
-                }
+                try { await service.BuildAsync(id, inputs, password, ct, new Progress<string>(value => { if (!ct.IsCancellationRequested) StatusText.Text = value; })); }
                 catch (Exception)
                 {
-                    // Keep the operation ID to distinguish a rejected operation from a lost reply.
-                    await ShowBuildStatusAsync(profile,transport,id,ct);
+                    if (!ct.IsCancellationRequested) await ShowBuildStatusAsync(profile, transport, id, ct);
                     throw;
                 }
-                await ShowBuildStatusAsync(profile,transport,id,ct);
-            }),Button("Назад",() =>
+                await ShowBuildStatusAsync(profile, transport, id, ct);
+            });
+            build.SetResourceReference(StyleProperty, "PrimaryButton");
+            ContentPanel.Children.Add(Buttons(build, Button("Назад", () =>
             {
                 ContentPanel.Children.Clear();
                 foreach (var item in form) ContentPanel.Children.Add(item);
             })));
-        }),Button("Отмена",() => { basePassword.Clear(); ShowCard(); })));
+        });
+        check.SetResourceReference(StyleProperty, "PrimaryButton");
+        ContentPanel.Children.Add(Buttons(check, Button("Назад", () => { basePassword.Clear(); ShowCard(); })));
+        await Task.CompletedTask;
     }
 
-    private static CheckBox KeepCurrent(Panel panel,string title,RemoteImageInput? source)
+    private Panel ImageSection(string title, string? hint = null)
     {
-        var box = new CheckBox { Content = title, IsChecked = source?.ExistingServerPath is not null,
-            Visibility = source?.ExistingServerPath is not null ? Visibility.Visible : Visibility.Collapsed };
+        var body = new StackPanel();
+        var heading = new StackPanel { Margin = new Thickness(0, 3, 24, 0) };
+        var label = Text(title);
+        label.FontWeight = FontWeights.Bold;
+        label.FontSize = 15;
+        heading.Children.Add(label);
+        if (hint is not null)
+        {
+            var note = Text(hint);
+            note.FontSize = 12;
+            note.Margin = new Thickness(0, 6, 0, 0);
+            note.SetResourceReference(ForegroundProperty, "MutedBrush");
+            heading.Children.Add(note);
+        }
+        var layout = new Grid();
+        layout.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(220) });
+        layout.ColumnDefinitions.Add(new ColumnDefinition());
+        layout.Children.Add(heading);
+        Grid.SetColumn(body, 1);
+        layout.Children.Add(body);
+        var border = new Border { Child = layout, Padding = new Thickness(0, 9, 0, 10), BorderThickness = new Thickness(0, 0, 0, 1) };
+        border.SetResourceReference(Border.BorderBrushProperty, "BorderBrush");
+        ContentPanel.Children.Add(border);
+        return body;
+    }
+
+    private TextBlock ServerPath(Panel panel) => PathSummary(panel,"На сервере");
+
+    private TextBlock PathSummary(Panel panel, string location)
+    {
+        var row = new DockPanel { Margin = new Thickness(0, 6, 0, 6) };
+        var path = Text("");
+        path.TextWrapping = TextWrapping.NoWrap;
+        path.TextTrimming = TextTrimming.CharacterEllipsis;
+        path.SetBinding(ToolTipProperty, new System.Windows.Data.Binding(nameof(TextBlock.Text)) { Source = path });
+        path.FontFamily = new System.Windows.Media.FontFamily("Consolas");
+        var copy = CopyPathButton(() => path.Text,location);
+        AutomationProperties.SetName(copy, location == "На сервере" ? "Копировать путь на сервере" : "Копировать путь на ПК");
+        DockPanel.SetDock(copy, Dock.Right);
+        row.Children.Add(copy);
+        var label = Text(location);
+        label.Width = 95;
+        label.SetResourceReference(ForegroundProperty, "MutedBrush");
+        DockPanel.SetDock(label, Dock.Left);
+        row.Children.Add(label);
+        row.Children.Add(path);
+        panel.Children.Add(row);
+        return path;
+    }
+
+    private void AddImageSummary(string title, string local, string remote)
+    {
+        var body = ImageSection(title);
+        PathSummary(body,"На ПК").Text = local;
+        ServerPath(body).Text = remote;
+    }
+
+    private static ComboBox SourceOptions(Panel panel, string label, IReadOnlyList<string> values, bool hasCurrent, int selection)
+    {
+        var box = new ComboBox { Margin = new Thickness(0, 2, 0, 8) };
+        AutomationProperties.SetName(box, label);
+        for (var i = 0; i < values.Count; i++)
+            box.Items.Add(new ComboBoxItem { Content = values[i], IsEnabled = i != 0 || hasCurrent });
+        box.SelectedIndex = selection;
         panel.Children.Add(box);
         return box;
     }
-
     private async Task ShowBuildStatusAsync(ServerProfile profile,IServerSsh transport,Guid operation,CancellationToken ct)
     {
         imagePoll.Stop();
@@ -237,10 +358,10 @@ public partial class ServersView
                 await published.GetManifestDigestAsync(reference,operationCt) != expectedDigest)
                 throw new IOException("Опубликованный образ изменился. Переключение остановлено.");
             rollback = new(previous.Value,previousImage.Id,previousDigest,reference,expectedId,expectedDigest);
-            SaveProfile((selected ?? profile) with { PendingImageChange = rollback });
+            SaveProfile(CurrentProfile(profile) with { PendingImageChange = rollback });
             await provider.WriteImageVariableAsync(project,token,previous,reference,operationCt);
         },ct,imageSwitch:true);
-        SaveProfile((selected ?? profile) with { WorkingImage = reference,RollbackImage = previous.Value,RollbackImageId = rollback!.PreviousId,
+        SaveProfile(CurrentProfile(profile) with { WorkingImage = reference,RollbackImage = previous.Value,RollbackImageId = rollback!.PreviousId,
             RollbackImageDigest = rollback.PreviousDigest,PendingImageChange = null,ImageOperationId = null });
         StatusText.Text = "GitLab использует новый CI-образ. Проверка в pipeline ожидается.";
         ShowCard();
@@ -266,10 +387,10 @@ public partial class ServersView
             if (restored is null || restored.Id != candidate.Id || DigestFor(restored) != next.NextDigest ||
                 await new ServerRegistry(transport,null,rollback,profile.DockerConfigPath).GetManifestDigestAsync(rollback,operationCt) != next.NextDigest)
                 throw new IOException("Образ для отката изменился во время ожидания.");
-            SaveProfile((selected ?? profile) with { PendingImageChange = next });
+            SaveProfile(CurrentProfile(profile) with { PendingImageChange = next });
             await provider.WriteImageVariableAsync(project,token,previous,rollback,operationCt);
         },ct,imageSwitch:true);
-        SaveProfile((selected ?? profile) with { WorkingImage = rollback,RollbackImage = null,RollbackImageId = null,RollbackImageDigest = null,PendingImageChange = null });
+        SaveProfile(CurrentProfile(profile) with { WorkingImage = rollback,RollbackImage = null,RollbackImageId = null,RollbackImageDigest = null,PendingImageChange = null });
         StatusText.Text = "Предыдущий CI-образ восстановлен.";
         ShowCard();
     }

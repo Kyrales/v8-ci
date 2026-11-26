@@ -23,7 +23,9 @@ public partial class ServersView
 
     private async Task ShowProviderAsync(ServerProfile profile)
     {
-        var remote = await GitRemoteAsync(Shell.SelectedProject?.RepositoryPath,ConnectionToken);
+        var formToken = ConnectionToken;
+        var remote = await GitRemoteAsync(Shell.SelectedProject?.RepositoryPath,formToken);
+        formToken.ThrowIfCancellationRequested();
         ContentPanel.Children.Clear();
         var kind = Options(ContentPanel,"Провайдер",["Не использовать","GitLab","GitFlic"],profile.CiProvider switch { "GitLab" => 1,"GitFlic" => 2,_ => 0 });
         var fields = new StackPanel();
@@ -32,7 +34,28 @@ public partial class ServersView
         fields.Children.Add(Text("Токен проекта"));
         fields.Children.Add(password);
         AutomationProperties.SetName(password,"Токен проекта");
+        var tokenState = Text("");
+        tokenState.Margin = new Thickness(0,0,0,10);
+        tokenState.SetResourceReference(ForegroundProperty,"MutedBrush");
+        fields.Children.Add(tokenState);
         ContentPanel.Children.Add(fields);
+        var tokenRequest = 0;
+        async Task RefreshTokenState()
+        {
+            var request = ++tokenRequest;
+            tokenState.Text = "Токен не указан";
+            try
+            {
+                if (kind.SelectedIndex == 0 || address.Text.Length == 0) return;
+                var target = CiProjectLink.Resolve(address.Text,kind.SelectedIndex == 2 ? CiProvider.GitFlic : CiProvider.GitLab);
+                var savedToken = await providerSecrets.GetAsync(target.CredentialKey,"CI_TOKEN");
+                if (request != tokenRequest) return;
+                tokenState.Text = string.IsNullOrEmpty(savedToken) ? "Токен не указан" :
+                    "Токен сохранён в Windows · ••••••••" + (savedToken.Length > 8 ? savedToken[^4..] : "");
+            }
+            catch (ArgumentException) { }
+            catch (IOException) { if (request == tokenRequest) tokenState.Text = "Сохранённый токен недоступен"; }
+        }
         void SuggestAddress()
         {
             fields.Visibility = kind.SelectedIndex == 0 ? Visibility.Collapsed : Visibility.Visible;
@@ -48,6 +71,14 @@ public partial class ServersView
             catch (ArgumentException) { }
         }
         SuggestAddress();
+        address.TextChanged += async (_,_) => await RefreshTokenState();
+        password.PasswordChanged += (_,_) =>
+        {
+            if (password.Password.Length > 0) { ++tokenRequest; tokenState.Text = "Будет сохранён новый токен"; }
+            else _ = RefreshTokenState();
+        };
+        await RefreshTokenState();
+        formToken.ThrowIfCancellationRequested();
         var save = Button(kind.SelectedIndex == 0 ? "Сохранить" : "Проверить подключение",async () =>
         {
             if (kind.SelectedIndex == 0)
@@ -143,7 +174,7 @@ public partial class ServersView
         var path = MaintenanceLock(profile);
         if (profile.PendingMaintenance is not null) throw new InvalidOperationException("Сначала проверьте незавершённое обслуживание.");
         await new GitLabMaintenance(provider,project,token,transport,path).ApplyAsync(eligible[0],apply,ct,
-            pending => SaveProfile((selected ?? profile) with
+            pending => SaveProfile(CurrentProfile(profile) with
             { PendingMaintenance = pending is null ? null : pending with { ImageSwitch = imageSwitch } }));
     }
 
@@ -193,7 +224,7 @@ public partial class ServersView
             {
                 using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(20));
                 await ownership.ReleaseAsync(cleanup.Token);
-                SaveProfile((selected ?? profile) with { PendingMaintenance = null });
+                SaveProfile(CurrentProfile(profile) with { PendingMaintenance = null });
                 try { await ownership.CleanupAsync(cleanup.Token); }
                 catch (Exception error) when (error is IOException or TimeoutException or Renci.SshNet.Common.SshException or OperationCanceledException) { }
             }

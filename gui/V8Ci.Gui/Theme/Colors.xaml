@@ -8,4 +8,5 @@
   <SolidColorBrush x:Key="AccentBrush" Color="#F2C55B"/>
   <SolidColorBrush x:Key="BrandBrush" Color="#653440"/>
   <SolidColorBrush x:Key="ErrorBrush" Color="#FF8F9B"/>
+  <SolidColorBrush x:Key="SuccessBrush" Color="#83E4CB"/>
 </ResourceDictionary>

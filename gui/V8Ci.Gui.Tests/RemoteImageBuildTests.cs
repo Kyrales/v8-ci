@@ -24,9 +24,25 @@ public sealed class RemoteImageBuildTests
 
         Assert.StartsWith("/srv/v8-ci/", plan.BasePath);
         Assert.EndsWith("/" + file, plan.BasePath);
-        Assert.StartsWith("/srv/v8-ci/platform/", plan.PlatformPath);
+        Assert.StartsWith("/srv/v8-ci/inputs/", plan.PlatformPath);
+        Assert.True(plan.PlatformPath.Length < 110);
         Assert.Null(plan.EdtPath);
         Assert.False(plan.RequiresPush);
+    }
+
+    [Fact]
+    public void StoredInputsSurviveProfileRenameAndKeepLegacyPaths()
+    {
+        var inputs = Inputs();
+        var builder = new ServerImageBuild(new FixtureSsh(), Profile with { Name = "old-name" });
+        var saved = builder.Preview(Operation, inputs).Promote(inputs);
+        var renamed = new ServerImageBuild(new FixtureSsh(), Profile with { Name = "new-name" });
+        Assert.Equal(saved.Base.ExistingServerPath,renamed.Preview(Guid.NewGuid(),saved).BasePath);
+        var emptyProjectHash = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes("")));
+        var oldBase = $"/srv/v8-ci/ci-image-inputs/{Profile.Id:N}/{emptyProjectHash}/{Operation:N}/base.dt";
+        var legacy = inputs with { Base = inputs.Base with { ExistingServerPath = oldBase } };
+        Assert.Equal(oldBase,builder.Preview(Guid.NewGuid(),legacy).BasePath);
+        Assert.Throws<ArgumentException>(() => new ServerImageBuild(new FixtureSsh(),Profile with { Id = Guid.NewGuid() }).Preview(Operation,saved));
     }
 
     [Fact]
