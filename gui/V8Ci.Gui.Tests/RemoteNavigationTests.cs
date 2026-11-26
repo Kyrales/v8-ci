@@ -88,8 +88,10 @@ public sealed class RemoteNavigationTests
         finally { Directory.Delete(root,true); }
     }
 
-    [Fact]
-    public async Task ImageWizardHasFourCurrentSourceSelectorsAndReadablePaths()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ImageWizardHasFourCurrentSourceSelectorsAndReadablePaths(bool uploaded)
     {
         var root = Directory.CreateTempSubdirectory().FullName;
         try
@@ -112,7 +114,7 @@ public sealed class RemoteNavigationTests
                     var inputs = new RemoteImageInputs { Base=new(@"C:\Projects\v8_ci_gitlab\build\seed\base.dt"),
                         Platform=new(@"C:\Projects\example-org\onec-images\distr\server64_8_5_1_1522.zip"),
                         Edt=new(@"C:\Projects\example-org\onec-images\distr\1c_edt_distr_offline_2026.2.2_21_linux_x86_64.tar.gz"),EdtVersion="2026.2.2" };
-                    profile = profile with { ImageInputs = new ServerImageBuild(new UnusedSsh(),profile).Preview(Guid.NewGuid(),inputs).Promote(inputs) };
+                    profile = profile with { ImageInputs = uploaded ? new ServerImageBuild(new UnusedSsh(),profile).Preview(Guid.NewGuid(),inputs).Promote(inputs) : inputs };
                     var method = typeof(ServersView).GetMethod("ShowImageBuild",System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Instance)!;
                     await (Task)method.Invoke(view,[profile,new UnusedSsh(),CancellationToken.None])!;
                     Assert.Equal("Обновить CI-образ",shell.SectionTitle);
@@ -120,6 +122,13 @@ public sealed class RemoteNavigationTests
                         .Where(item=>System.Windows.Automation.AutomationProperties.GetName(item).StartsWith("Источник",StringComparison.Ordinal)).ToArray();
                     Assert.Equal(4,selectors.Length);
                     Assert.All(selectors,item=>Assert.Equal(0,item.SelectedIndex));
+                    foreach(var selector in selectors)
+                    {
+                        Assert.True(Assert.IsType<System.Windows.Controls.ComboBoxItem>(selector.Items[0]).IsEnabled);
+                        selector.SelectedIndex=1;
+                        selector.SelectedIndex=0;
+                        Assert.Equal(0,selector.SelectedIndex);
+                    }
                     Assert.Equal(3,Walk(view).OfType<System.Windows.Controls.Button>().Count(item=>
                         System.Windows.Automation.AutomationProperties.GetName(item)=="Копировать путь на сервере"));
                     Assert.Equal(3,Walk(view).OfType<System.Windows.Controls.Button>().Count(item=>item.IsVisible &&
