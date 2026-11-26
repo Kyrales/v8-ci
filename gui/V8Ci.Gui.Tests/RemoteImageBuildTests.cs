@@ -130,6 +130,27 @@ public sealed class RemoteImageBuildTests
     }
 
     [Fact]
+    public async Task UploadReportsEachFileAndCompletesOnlyAfterTransportReturns()
+    {
+        using var files=new LocalInputs();
+        var progress=new TransferCapture();
+        await Builder(new FixtureSsh()).BuildAsync(Operation,files.Inputs,null,default,transferProgress:progress);
+        foreach(var name in new[]{"base.dt","platform.run","v8-ci"})
+        {
+            var events=progress.Values.Where(value=>value.FileName==name).ToArray();
+            Assert.Equal(0,events[0].BytesRead);
+            Assert.False(events[0].Completed);
+            Assert.True(events[^1].Completed);
+            Assert.Equal(events[^1].TotalBytes,events[^1].BytesRead);
+        }
+    }
+    private sealed class TransferCapture : IProgress<RemoteImageTransferProgress>
+    {
+        internal readonly List<RemoteImageTransferProgress> Values=[];
+        public void Report(RemoteImageTransferProgress value)=>Values.Add(value);
+    }
+
+    [Fact]
     public void DockermanWithNoEdtCanBuildLocally()
     {
         var profile = Profile with

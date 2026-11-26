@@ -178,8 +178,20 @@ public partial class ServersView
                 SaveProfile(profile = CurrentProfile(profile) with { ImageOperationId = id, PendingImageInputs = inputs });
                 var password = basePassword.Password;
                 basePassword.Clear();
+                var progressView=new RemoteImageBuildProgressView(preview.Reference);
+                ContentPanel.Children.Clear();
+                ContentPanel.Children.Add(progressView);
                 StatusText.Text = "Подготовка файлов на сервере.";
-                try { await service.BuildAsync(id, inputs, password, ct, new Progress<string>(value => { if (!ct.IsCancellationRequested) StatusText.Text = value; })); }
+                try { await service.BuildAsync(id, inputs, password, ct,
+                    new Progress<string>(value =>
+                    {
+                        if(ct.IsCancellationRequested || !ContentPanel.Children.Contains(progressView)) return;
+                        StatusText.Text=value;
+                        progressView.Update("transfer",value);
+                    }),new Progress<RemoteImageTransferProgress>(value=>
+                    {
+                        if(!ct.IsCancellationRequested && ContentPanel.Children.Contains(progressView)) progressView.Transfer(value);
+                    })); }
                 catch (Exception)
                 {
                     if (!ct.IsCancellationRequested) await ShowBuildStatusAsync(profile, transport, id, ct);
@@ -281,7 +293,13 @@ public partial class ServersView
                 Button("Вернуться к составу",() => { SaveProfile(profile with { ImageOperationId = null }); ShowCard(); })));
             return;
         }
-        ContentPanel.Children.Add(Row(result.Verified ? "CI-образ готов" : "Сборка на сервере",$"{result.Reference}\n{result.Stage} · {result.Status}"));
+        var progressView=new RemoteImageBuildProgressView(result.Reference);
+        progressView.Update(result.Stage,result.Status=="staging"?"Передача файлов не завершена. Состояние можно восстановить после подключения.":
+            result.Verified?"Образ собран и проверен.":result.Status=="failed"?"Сборка завершилась ошибкой. Подробности в журнале ниже.":
+            result.Stage switch {"inputs"=>"Проверка переданных файлов","runner"=>"Загрузка и сборка v8-runner","image" or "overlay"=>"Сборка Docker-образа",
+                "verify"=>"Проверка и публикация образа","save-inputs"=>"Сохранение файлов на сервере","complete"=>"Подтверждение готовности образа",_=>"Ожидаем состояние сборки"},
+            result.Status,result.Verified);
+        ContentPanel.Children.Add(progressView);
         if (!string.IsNullOrWhiteSpace(result.Log))
             ContentPanel.Children.Add(new TextBox { Text = result.Log,IsReadOnly = true,Height = 230,TextWrapping = TextWrapping.NoWrap,
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,HorizontalScrollBarVisibility = ScrollBarVisibility.Auto });

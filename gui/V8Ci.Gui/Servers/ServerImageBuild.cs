@@ -118,7 +118,7 @@ public sealed class ServerImageBuild
     }
 
     public async Task<RemoteImageBuildState> BuildAsync(Guid operationId, RemoteImageInputs inputs, string? basePassword,
-        CancellationToken ct, IProgress<string>? progress = null)
+        CancellationToken ct, IProgress<string>? progress = null,IProgress<RemoteImageTransferProgress>? transferProgress=null)
     {
         var operation = OperationPath(operationId);
         if (await GetStatusAsync(operationId, ct) is { } recovered) return recovered;
@@ -148,12 +148,12 @@ public sealed class ServerImageBuild
             {
                 progress?.Report("Передача: " + name);
                 var staged = context + "/inputs/" + name;
-                if (input.ExistingServerPath is null) await UploadInputAsync(input.LocalPath, name, staged, ct);
+                if (input.ExistingServerPath is null) await UploadInputAsync(input.LocalPath, name, staged, ct,transferProgress);
                 else await RequireAsync($"{RegularFile(destination)} && (umask 077; cp --reflink=auto -- {Quote(destination)} {Quote(staged)})",
                     "Сохранённый вход недоступен: " + destination, ct, TimeSpan.FromMinutes(30));
             }
             progress?.Report("Передача рецепта и встроенного v8-ci");
-            await ssh.UploadAsync(runtime, context + "/v8-ci", ct);
+            await UploadWithProgressAsync(runtime,"v8-ci",context+"/v8-ci",ct,transferProgress);
             foreach (var (path, contents) in GenerateRecipe(inputs, RecipeBuilder.RuntimeRunnerVersion))
                 await UploadTextAsync(contents, context + "/" + path, ct);
             await UploadTextAsync(Template("remote-runner.Dockerfile"), operation + "/builder/Dockerfile", ct);
@@ -349,7 +349,7 @@ public sealed class ServerImageBuild
         SeedPreparation.RequireRegular(path);
     }
 
-    private async Task UploadInputAsync(string path, string name, string target, CancellationToken ct)
+    private async Task UploadInputAsync(string path, string name, string target, CancellationToken ct,IProgress<RemoteImageTransferProgress>? progress)
     {
         path = path.Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar);
         using var source = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 128 * 1024,
@@ -368,9 +368,18 @@ public sealed class ServerImageBuild
                 128 * 1024, FileOptions.Asynchronous | FileOptions.DeleteOnClose);
             await BuildContext.CopyZipInstallerAsync(source, extracted, ct);
             extracted.Position = 0;
-            await ssh.UploadAsync(extracted, target, ct);
+            await UploadWithProgressAsync(extracted,name,target,ct,progress);
         }
-        else await ssh.UploadAsync(source, target, ct);
+        else await UploadWithProgressAsync(source,name,target,ct,progress);
+    }
+
+    private async Task UploadWithProgressAsync(Stream source,string name,string target,CancellationToken ct,IProgress<RemoteImageTransferProgress>? progress)
+    {
+        if(progress is null) {await ssh.UploadAsync(source,target,ct);return;}
+        progress.Report(new(name,0,source.Length));
+        using var measured=new ImageTransferStream(source,name,progress);
+        await ssh.UploadAsync(measured,target,ct);
+        progress.Report(new(name,source.Length,source.Length,true));
     }
 
     private async Task UploadTextAsync(string text, string path, CancellationToken ct)
