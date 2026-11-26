@@ -43,6 +43,15 @@ public class RemoteRunTests
     }
 
     [Fact]
+    public async Task ExistingRunWithUnreadableStateIsNotReportedAsNoRuns()
+    {
+        const string project="https://gitlab.example.test/group/repo";
+        var path="/srv/state/"+RemoteRunSource.RelativePipelinePath(project,"425")+"/"+Guid.NewGuid().ToString("D");
+        var source=new RemoteRunSource(new FixtureSsh(new(0,path,"")),"/srv/state",project,"gitlab");
+        await Assert.ThrowsAsync<IOException>(()=>source.ListAsync("425",default));
+    }
+
+    [Fact]
     public async Task RemoteLogsAreBoundToTheSelectedRunAndStage()
     {
         const string project = "https://gitlab.example.test/group/repo";

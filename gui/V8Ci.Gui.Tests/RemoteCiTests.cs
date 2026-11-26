@@ -204,7 +204,7 @@ public sealed class RemoteCiTests
                 """),
             "/project/user/project/cicd/job/3" => Json($$"""{"id":"{{jobId}}","localId":3,"pipelineLocalId":8}"""),
             "/project/user/project/cicd/job/3/artifacts" => Json($$"""
-                {"_embedded":{"restPipelineJobArtifactModelList":[{"id":"{{artifactId}}","fileType":"metadata","fileName":"build.log","jobLocalId":3,"downloadUrl":"https://foreign.example.test/"}]},"page":{"number":0,"totalPages":1} }
+                {"_embedded":{"restPipelineJobArtifactModelList":[{"id":"{{artifactId}}","fileType":"trace","fileName":"build.log","jobLocalId":3,"downloadUrl":"https://foreign.example.test/"}]},"page":{"number":0,"totalPages":1} }
                 """),
             $"/project/user/project/cicd/job/3/artifact/{artifactId}/download" => Json("build failed"),
             _ => throw new InvalidOperationException("Unexpected request")
@@ -219,6 +219,35 @@ public sealed class RemoteCiTests
         var job = Assert.Single(await client.ListJobsAsync(link, "test-token", pipeline, default));
         Assert.Equal(pipelineId, job.PipelineId);
         Assert.Equal("build failed", await client.GetJobLogAsync(link, "test-token", job, default));
+    }
+
+    [Theory]
+    [InlineData(0,false)]
+    [InlineData(1,true)]
+    [InlineData(2,false)]
+    public async Task GitFlicTraceRejectsAmbiguousLogsAndIgnoresMetadataAndForeignJobs(int traceCount,bool available)
+    {
+        const string projectId="96c893ec-8af4-48ef-a6e2-d47ac28b4fb3";
+        const string jobId="a550da80-aaaa-aaaa-aaaa-1698bac3e8e9";
+        const string artifactId="9f887f57-ac95-4201-aa9b-0c82f866c25e";
+        var artifacts=new List<object>
+        {
+            new{id=artifactId,fileType="metadata",fileName="metadata.log",jobLocalId=3},
+            new{id=artifactId,fileType="trace",fileName="foreign.log",jobLocalId=4}
+        };
+        for(var index=0;index<traceCount;index++) artifacts.Add(new{id=artifactId,fileType="trace",fileName="job.log",jobLocalId=3});
+        using var handler=new StubHandler(request=>Task.FromResult(request.RequestUri!.AbsolutePath switch
+        {
+            "/project/user/project"=>Json($$"""{"id":"{{projectId}}","alias":"project","owner":{"alias":"user"},"httpTransportUrl":"https://gitflic.ru/project/user/project.git"}"""),
+            "/project/user/project/cicd/job/3"=>Json($$"""{"id":"{{jobId}}","localId":3}"""),
+            "/project/user/project/cicd/job/3/artifacts"=>Json(JsonSerializer.Serialize(new{_embedded=new{restPipelineJobArtifactModelList=artifacts},page=new{number=0,totalPages=1}})),
+            $"/project/user/project/cicd/job/3/artifact/{artifactId}/download"=>Json("verified trace"),
+            _=>throw new InvalidOperationException("Unexpected endpoint")
+        }));
+        using var client=new CiProviderClient(handler);
+        var link=await client.VerifyAsync(CiProjectLink.Resolve("git@gitflic.ru:user/project.git",CiProvider.GitFlic),"token",default);
+        var log=await client.GetJobLogAsync(link,"token",new(jobId,"3","pipeline","test","test","failed",null,null),default);
+        Assert.Equal(available?"verified trace":null,log);
     }
 
     private static CiProjectLink LabLink() => CiProjectLink.Resolve("git@ci.example.test:team/project.git", CiProvider.GitLab);
