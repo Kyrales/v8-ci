@@ -1,0 +1,88 @@
+using System.IO;
+using V8Ci.Gui.Servers;
+
+namespace V8Ci.Gui.Tests;
+
+public sealed class RemoteImageFinalizationTests
+{
+    private static readonly Guid Operation=Guid.Parse("41eec743-44ce-461d-8b79-12a95b080b26");
+    private static readonly string Image="sha256:"+new string('a',64);
+    private static readonly string Commit=new('b',40);
+    private static readonly RemoteImageInputs Inputs=new(){Base=new("base.dt"),Platform=new("platform.run"),Edt=null};
+
+    [Fact]
+    public async Task VerifiedCandidateGetsCompositeTagAndRepeatIsReadOnly()
+    {
+        var ssh=new FakeSsh();var builder=new ServerImageBuild(ssh,new());
+        var candidate=await builder.GetStatusAsync(Operation,default);
+        Assert.True(candidate!.Verified);
+        var final=await builder.FinalizeAsync(candidate,Inputs,default);
+        Assert.Equal("v8-ci-remote:8.5.1.1522_no-edt_dt",final.Reference);
+        Assert.True(final.Verified);
+        Assert.Single(ssh.Scripts);
+        Assert.Contains("docker_cmd tag \"$expected\" \"$target\"",ssh.Scripts[0]);
+        Assert.Contains("if [[ -n $old ]]; then docker_cmd tag \"$old\" \"$target\"",ssh.Scripts[0]);
+        Assert.Contains("trap restore EXIT",ssh.Scripts[0]);
+        Assert.Contains("mv -f -- \"$op/finalized.tmp\" \"$op/finalized\"",ssh.Scripts[0]);
+        Assert.DoesNotContain("mv -f -- \"$op/reference.tmp\"",ssh.Scripts[0]);
+        await builder.FinalizeAsync(final,Inputs,default);
+        Assert.Single(ssh.Scripts);
+    }
+    [Fact]
+    public void PinnedRollbackDigestDoesNotGetParsedAsATag()
+    {
+        var digest="sha256:"+new string('b',64);
+        var image=new ServerImage("registry.example:5000/ci@"+digest,"id",["registry.example:5000/ci@"+digest],true);
+        Assert.Equal(digest,V8Ci.Gui.Views.ServersView.DigestFor(image));
+    }
+    [Fact]
+    public async Task UnverifiedCandidateNeverReplacesOldTag()
+    {
+        var ssh=new FakeSsh();var builder=new ServerImageBuild(ssh,new());
+        var candidate=(await builder.GetStatusAsync(Operation,default))! with {Verified=false};
+        await Assert.ThrowsAsync<IOException>(()=>builder.FinalizeAsync(candidate,Inputs,default));
+        Assert.Empty(ssh.Scripts);
+    }
+    [Fact]
+    public async Task FailedPublicationKeepsCandidateAndConfirmsRestoration()
+    {
+        var ssh=new FakeSsh{Restore=true};var builder=new ServerImageBuild(ssh,new());
+        var candidate=(await builder.GetStatusAsync(Operation,default))!;
+        var result=await builder.FinalizeAsync(candidate,Inputs,default);
+        Assert.Equal(candidate.Reference,result.Reference);
+        Assert.Contains("восстановлен",result.Log);
+    }
+    [Fact]
+    public async Task LostResponseDoesNotClaimSuccess()
+    {
+        var ssh=new FakeSsh{LostResponse=true};var builder=new ServerImageBuild(ssh,new());
+        var candidate=(await builder.GetStatusAsync(Operation,default))!;
+        await Assert.ThrowsAsync<TimeoutException>(()=>builder.FinalizeAsync(candidate,Inputs,default));
+    }
+    private sealed class FakeSsh : IServerSsh
+    {
+        private bool final;
+        public bool Restore,LostResponse;
+        public readonly List<string> Scripts=[];
+        public Task<ServerCommandResult> RunAsync(string command,CancellationToken ct,string? standardInput=null,TimeSpan? timeout=null)
+        {
+            if(command=="bash -s")
+            {
+                Scripts.Add(standardInput!);
+                if(LostResponse) throw new TimeoutException();
+                final=!Restore;
+                if(Environment.GetEnvironmentVariable("V8_CI_FINALIZE_SCRIPT_DIR") is { } output)
+                {Directory.CreateDirectory(output);File.WriteAllText(Path.Combine(output,"finalize.sh"),standardInput);}
+                return Task.FromResult(new ServerCommandResult(0,Restore?"restored":"published",""));
+            }
+            if(command.Contains("head -c 2048",StringComparison.Ordinal))
+            {
+                var reference=final?"v8-ci-remote:8.5.1.1522_no-edt_dt":"v8-ci-remote:"+Operation.ToString("N");
+                return Task.FromResult(new ServerCommandResult(0,$"{reference}\nsucceeded\tcomplete\t{Image}\t-\t{Commit}\t0.12.0\nlog",""));
+            }
+            return Task.FromResult(new ServerCommandResult(0,"",""));
+        }
+        public Task UploadAsync(Stream source,string target,CancellationToken ct)=>throw new NotSupportedException();
+        public Task DownloadAsync(string source,Stream target,CancellationToken ct)=>throw new NotSupportedException();
+    }
+}

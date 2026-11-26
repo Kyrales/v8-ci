@@ -151,7 +151,7 @@ public sealed class RemoteImageBuildTests
     }
 
     [Fact]
-    public void dockerhostWithNoEdtCanBuildLocally()
+    public void dockerhostWithNoEdtPublishesSeparateTagButDoesNotActivateInIncompatiblePipeline()
     {
         var profile = Profile with
         {
@@ -161,12 +161,27 @@ public sealed class RemoteImageBuildTests
         var builder = new ServerImageBuild(new FixtureSsh(), profile);
 
         var without = builder.Preview(Operation, Inputs());
-        Assert.False(without.RequiresPush);
+        Assert.True(without.RequiresPush);
+        Assert.False(without.IsActivationEligible);
+        Assert.Equal("registry.example/ci:8.5.1.1522_no-edt_dt",without.Reference);
         Assert.Contains("без EDT", without.ActivationUnavailableReason);
         var with = builder.Preview(Operation, Inputs() with { Edt = new(@"C:\source\edt.tar.gz") });
         Assert.True(with.RequiresPush);
         Assert.StartsWith("registry.example/ci:", with.Reference);
         Assert.NotEqual(profile.WorkingImage, with.Reference);
+    }
+
+    [Fact]
+    public void FinalReferenceDependsOnCompositionAndCandidateDependsOnOperation()
+    {
+        var builder=new ServerImageBuild(new FixtureSsh(),Profile);
+        var inputs=Inputs() with {Edt=new("edt.tar.gz"),EdtVersion="2026.2.2"};
+        var first=builder.Preview(Guid.NewGuid(),inputs);
+        var second=builder.Preview(Guid.NewGuid(),inputs);
+        Assert.Equal("v8-ci-remote:8.5.1.1522_2026.2.2_dt",first.Reference);
+        Assert.Equal(first.Reference,second.Reference);
+        Assert.NotEqual(first.CandidateReference,second.CandidateReference);
+        Assert.Equal("v8-ci-remote:8.5.1.1522_no-edt_1cd",builder.Preview(Guid.NewGuid(),Inputs(RemoteBaseFormat.File)).Reference);
     }
 
     [Theory]

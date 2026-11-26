@@ -158,10 +158,10 @@ public partial class ServersView
         return (verified,token);
     }
 
-    private async Task CoordinateGitLab(ServerProfile profile, IServerSsh transport, Func<CancellationToken,Task> apply, CancellationToken ct)
+    private async Task CoordinateGitLab(ServerProfile profile, IServerSsh transport, Func<CancellationToken,Task> apply, CancellationToken ct,bool imageSwitch=false)
     {
         var (project,token) = await OpenProviderAsync(provider,profile,ct);
-        await CoordinateGitLab(profile,transport,project,token,apply,ct);
+        await CoordinateGitLab(profile,transport,project,token,apply,ct,imageSwitch);
     }
 
     private async Task CoordinateGitLab(ServerProfile profile, IServerSsh transport, CiProjectLink project, string token,

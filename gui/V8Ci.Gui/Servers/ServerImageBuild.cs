@@ -27,8 +27,9 @@ public sealed record RemoteImageInputs
 
 public sealed record RemoteImageBuildPlan(string Reference, string BasePath, string PlatformPath, string? EdtPath, bool RequiresPush)
 {
+    public string CandidateReference { get; init; } = "";
     public string? ActivationUnavailableReason { get; init; }
-    public bool IsActivationEligible => RequiresPush;
+    public bool IsActivationEligible => RequiresPush && ActivationUnavailableReason is null;
 
     public RemoteImageInputs Promote(RemoteImageInputs inputs) => inputs with
     {
@@ -44,7 +45,7 @@ public sealed record RemoteImageBuildState(Guid OperationId, string Status, stri
     public bool IsActivationEligible => Status == "succeeded" && Verified && Digest is not null;
 }
 
-public sealed class ServerImageBuild
+public sealed partial class ServerImageBuild
 {
     private const string RecipePrefix = ".v8-ci/docker/";
     private const string EmptyState = "staging\ttransfer\t-\t-\t-\t-";
@@ -94,14 +95,14 @@ public sealed class ServerImageBuild
             _ => null
         } : null;
         var gitlab = profile.CiProvider.Equals("GitLab", StringComparison.OrdinalIgnoreCase) && profile.ProjectUrl is not null;
-        string? repository = gitlab && unavailable is null ? RegistryRepository(profile.WorkingImage) : null;
+        string? repository = gitlab ? RegistryRepository(profile.WorkingImage) : null;
         if (gitlab && unavailable is null && repository is null)
             unavailable = "Для публикации укажите проверенный рабочий образ проекта с адресом registry.";
-        return new RemoteImageBuildPlan(Reference(operationId, repository),
+        return new RemoteImageBuildPlan(CombinedReference(inputs,repository),
             Destination(operationId, inputs.Base, "ci-image-inputs", baseName),
             Destination(operationId, inputs.Platform, "platform", "platform.run"),
             inputs.Edt is { } edt ? Destination(operationId, edt, "edt", "edt.tar.gz") : null,
-            repository is not null) { ActivationUnavailableReason = unavailable };
+            repository is not null) { ActivationUnavailableReason = unavailable,CandidateReference=Reference(operationId,repository) };
     }
 
     public async Task<string[]> VerifyInputsAsync(RemoteImageInputs inputs, CancellationToken ct)
@@ -122,7 +123,8 @@ public sealed class ServerImageBuild
     {
         var operation = OperationPath(operationId);
         if (await GetStatusAsync(operationId, ct) is { } recovered) return recovered;
-        var plan = Preview(operationId, inputs);
+        var preview = Preview(operationId, inputs);
+        var plan = preview with {Reference=preview.CandidateReference};
         var files = Files(inputs, plan).ToArray();
         foreach (var (input, name, _) in files)
             if (input.ExistingServerPath is null) ValidateLocalFile(input.LocalPath, name);
@@ -217,7 +219,10 @@ public sealed class ServerImageBuild
         var result = await ssh.RunAsync($"""
             op={Quote(operation)}; test -e "$op" || exit 44;
             test "$(realpath -e -- "$op")" = "$op" && test -O "$op" || exit 45;
-            if test -f "$op/status" && test -f "$op/reference"; then
+            if test -f "$op/finalized"; then
+              test "$(realpath -e -- "$op/finalized")" = "$op/finalized" || exit 45;
+              head -c 4096 -- "$op/finalized" || exit 45;
+            elif test -f "$op/status" && test -f "$op/reference"; then
               head -c 2048 -- "$op/reference" && status=$(head -c 2048 -- "$op/status") || exit 45;
               case "$status" in
                 running*) if test -f "$op/worker.lock" && flock -n "$op/worker.lock" -c true; then
@@ -245,7 +250,9 @@ public sealed class ServerImageBuild
         if (reference != "-")
         {
             ComponentImageRecipe.ValidateReference(reference);
-            if (!reference.EndsWith(":" + operationId.ToString("N"), StringComparison.Ordinal))
+            var tag=reference[(reference.LastIndexOf(':')+1)..];
+            if (!reference.EndsWith(":" + operationId.ToString("N"), StringComparison.Ordinal) &&
+                !Regex.IsMatch(tag,@"\A[0-9]+(?:\.[0-9]+){2,3}_(?:no-edt|[0-9]+(?:\.[0-9]+){1,3}(?:[-+][A-Za-z0-9.-]+)?)_(?:dt|1cd)\z"))
                 throw new IOException("Тег сборки не соответствует идентификатору операции.");
         }
         else if (fields[0] != "staging") throw new IOException("Не найден тег сборки.");
@@ -315,6 +322,14 @@ public sealed class ServerImageBuild
     }
 
     private static string Reference(Guid operationId, string? repository) => $"{repository ?? "v8-ci-remote"}:{operationId:N}";
+
+    private static string CombinedReference(RemoteImageInputs inputs,string? repository)
+    {
+        var tag=$"{inputs.PlatformVersion}_{(inputs.Edt is null?"no-edt":inputs.EdtVersion)}_{(inputs.BaseFormat==RemoteBaseFormat.Dump?"dt":"1cd")}";
+        var reference=$"{repository ?? "v8-ci-remote"}:{tag}";
+        ComponentImageRecipe.ValidateReference(reference);
+        return reference;
+    }
 
     private static string? RegistryRepository(string? workingImage)
     {
@@ -419,6 +434,8 @@ public sealed class ServerImageBuild
         var localBase = plan.RequiresPush && dockerhost ? "v8-ci-remote-base:" + id : plan.Reference;
         var policy = dockerhost && profile.PolicyPath == "/srv/v8-ci/policy.yaml"
             ? "/srv/v8-ci-gitlab/tools/v8-ci-policy.yaml" : profile.PolicyPath;
+        var seed=inputs.BaseFormat==RemoteBaseFormat.Dump?"base.dt":"1Cv8.1CD";
+        var overlayEdt=inputs.Edt is null?"test ! -e /opt/1C/1CE":"test -d /opt/1C/1CE";
         var overlay = plan.RequiresPush && dockerhost ? $$"""
             stage=overlay; state running
             {{RegularFile(ValidateAbsolutePath(policy))}}
@@ -429,7 +446,7 @@ public sealed class ServerImageBuild
             FROM {{localBase}}
             COPY v8-ci /usr/local/bin/v8-ci
             COPY policy.yaml /etc/v8-ci/policy.yaml
-            RUN chmod 0755 /usr/local/bin/v8-ci && /usr/local/bin/v8-ci --help >/dev/null && test -s /etc/v8-ci/policy.yaml && test -s /opt/onec-ci/base-ib/base.dt && test -x /opt/1cv8/x86_64/8.5.1.1522/ibcmd && test -d /opt/1C
+            RUN chmod 0755 /usr/local/bin/v8-ci && /usr/local/bin/v8-ci --help >/dev/null && test -s /etc/v8-ci/policy.yaml && test -s /opt/onec-ci/base-ib/{{seed}} && test -x /opt/1cv8/x86_64/{{inputs.PlatformVersion}}/ibcmd && {{overlayEdt}}
             LABEL org.opencontainers.image.title="v8_ci_gitlab CI"
             DOCKERFILE
             docker_cmd build --platform linux/amd64 --tag "$reference" --label v8-ci.build-operation="$id" overlay
@@ -452,14 +469,7 @@ public sealed class ServerImageBuild
             ["DOCKER"] = docker, ["REPOSITORY"] = Quote(inputs.RunnerRepository), ["REVISION"] = Quote(GitRevision(inputs.RunnerRevision)),
             ["RUNNER_PLACEHOLDER"] = RecipeBuilder.RuntimeRunnerVersion, ["OVERLAY"] = overlay, ["VERIFY_BASE"] = verifyBase,
             ["VERIFY_IMAGE"] = Quote(check), ["IMAGE_IDENTITY"] = ImageIdentity(plan.Reference),
-            ["PUBLISH"] = plan.RequiresPush ? $$"""
-                stage=publish; state running
-                docker_cmd push "$reference" | tee push.log
-                pushed=$(awk '$2 == "digest:" && !seen++ { print $3 }' push.log)
-                [[ $pushed =~ ^sha256:[0-9a-f]{64}$ ]]
-                [[ $({{RegistryDigest(plan.Reference)}}) == "$pushed" ]]
-                digest=$pushed
-                """ : "",
+            ["PUBLISH"] = "", // Only a verified image is published under its final component tag.
             ["PROMOTE"] = string.Join('\n', promotions)
         };
         return Regex.Replace(script, @"\{\{([A-Z_]+)\}\}", match => replacements[match.Groups[1].Value]);

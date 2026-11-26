@@ -293,7 +293,53 @@ public partial class ServersView
                 Button("Вернуться к составу",() => { SaveProfile(profile with { ImageOperationId = null }); ShowCard(); })));
             return;
         }
+        if(result.Verified && (profile.PendingImageInputs ?? profile.ImageInputs) is { } composition)
+        {
+            var finalizer=new ServerImageBuild(transport,profile);
+            var target=finalizer.Preview(operation,composition).Reference;
+            if(result.Reference!=target)
+            {
+                var publishing=new RemoteImageBuildProgressView(target);
+                publishing.Update("publish","Публикация итогового тега образа");
+                ContentPanel.Children.Add(publishing);
+                var before=result;
+                PendingImageChange? replacement=null;
+                async Task Finalize(CancellationToken cancel)
+                {
+                    result=await finalizer.FinalizeAsync(before,composition,cancel,async previous=>
+                    {
+                        if(profile.CiProvider!="GitLab" || profile.WorkingImage!=target) return;
+                        if(previous.Length==0) throw new IOException("Не найден digest прежнего рабочего образа. Замена остановлена.");
+                        var images=await Registry(profile,transport).ListImagesAsync(cancel);
+                        var old=images.SingleOrDefault(image=>image.Reference==target) ?? throw new IOException("Рабочий образ отсутствует на сервере.");
+                        var digest=previous.Split('@',2)[1];
+                        if(DigestFor(old)!=digest) throw new IOException("Локальный рабочий образ отличается от registry.");
+                        replacement=new(target,old.Id,digest,target,before.ImageId!,before.Digest ?? "");
+                        SaveProfile(CurrentProfile(profile) with {PendingImageChange=replacement});
+                    });
+                    if(result.Reference==target && !result.Verified) throw new IOException("Итоговый тег не прошёл проверку.");
+                    if(replacement is not null && result.Reference==target)
+                    {
+                        replacement=replacement with {NextDigest=result.Digest!};
+                        SaveProfile(CurrentProfile(profile) with {PendingImageChange=replacement});
+                    }
+                }
+                if(profile.CiProvider=="GitLab") await CoordinateGitLab(profile,transport,Finalize,ct,imageSwitch:true);
+                else await Finalize(ct);
+                profile=CurrentProfile(profile);
+                if(replacement is not null)
+                {
+                    if(result.Reference==target)
+                        profile=profile with {RollbackImage=target[..target.LastIndexOf(':')]+"@"+replacement.PreviousDigest,
+                            RollbackImageId=replacement.PreviousId,RollbackImageDigest=replacement.PreviousDigest};
+                    SaveProfile(profile=profile with {PendingImageChange=null});
+                }
+                if(result.Reference!=target) result=result with {Status="failed",Stage="publish",Verified=false};
+                ContentPanel.Children.Clear();
+            }
+        }
         var progressView=new RemoteImageBuildProgressView(result.Reference);
+        StatusText.Text=result.Verified?"CI-образ собран и проверен.":result.Status=="failed"?"Сборка образа завершилась ошибкой.":"Сборка выполняется на сервере.";
         progressView.Update(result.Stage,result.Status=="staging"?"Передача файлов не завершена. Состояние можно восстановить после подключения.":
             result.Verified?"Образ собран и проверен.":result.Status=="failed"?"Сборка завершилась ошибкой. Подробности в журнале ниже.":
             result.Stage switch {"inputs"=>"Проверка переданных файлов","runner"=>"Загрузка и сборка v8-runner","image" or "overlay"=>"Сборка Docker-образа",
@@ -312,7 +358,9 @@ public partial class ServersView
                 imageDrafts.Remove(profile.Id);
             }
             await RefreshImageCount(profile,transport,ct);
-            if (profile.CiProvider == "GitLab" && profile.WorkingImage is not null && result.IsActivationEligible && profile.PendingImageChange is null)
+            var activationInputs=profile.ImageInputs;
+            var canActivate=activationInputs is not null && new ServerImageBuild(transport,profile).Preview(operation,activationInputs).IsActivationEligible;
+            if (profile.CiProvider == "GitLab" && profile.WorkingImage is not null && result.IsActivationEligible && canActivate && profile.PendingImageChange is null && result.Reference!=profile.WorkingImage)
             {
                 ContentPanel.Children.Add(Row("Сейчас в GitLab",profile.WorkingImage));
                 ContentPanel.Children.Add(Row("Новый образ",result.Reference,Button("Использовать в GitLab",
@@ -396,14 +444,16 @@ public partial class ServersView
         if (previous.Value != active) throw new InvalidOperationException("Рабочий образ изменился. Обновите подключение GitLab.");
         var images = await Registry(profile,transport).ListImagesAsync(ct);
         var currentImage = images.FirstOrDefault(image => image.Reference == active);
-        var candidate = images.FirstOrDefault(image => image.Reference == rollback);
+        var candidate = images.FirstOrDefault(image => image.Reference == rollback)
+            ?? await Registry(profile,transport).PullAsync(rollback,ct);
         if (currentImage is null || candidate is null || profile.RollbackImageId != candidate.Id || profile.RollbackImageDigest is null)
             throw new InvalidOperationException("Сохранённый образ для отката отсутствует или изменился.");
         var next = new PendingImageChange(active,currentImage.Id,DigestFor(currentImage),rollback,candidate.Id,profile.RollbackImageDigest);
         await CoordinateGitLab(profile,transport,project,token,async operationCt =>
         {
             var listed = await Registry(profile,transport).ListImagesAsync(operationCt);
-            var restored = listed.FirstOrDefault(image => image.Reference == rollback);
+            var restored = listed.FirstOrDefault(image => image.Reference == rollback)
+                ?? await Registry(profile,transport).PullAsync(rollback,operationCt);
             if (restored is null || restored.Id != candidate.Id || DigestFor(restored) != next.NextDigest ||
                 await new ServerRegistry(transport,null,rollback,profile.DockerConfigPath).GetManifestDigestAsync(rollback,operationCt) != next.NextDigest)
                 throw new IOException("Образ для отката изменился во время ожидания.");
@@ -415,10 +465,11 @@ public partial class ServersView
         ShowCard();
     }
 
-    private static string DigestFor(ServerImage image)
+    internal static string DigestFor(ServerImage image)
     {
-        var separator = image.Reference.LastIndexOf(':');
-        var repository = separator > image.Reference.LastIndexOf('/') ? image.Reference[..separator] : image.Reference;
+        var repository = image.Reference.Split('@',2)[0];
+        var separator = repository.LastIndexOf(':');
+        repository = separator > repository.LastIndexOf('/') ? repository[..separator] : repository;
         return image.Digests.FirstOrDefault(value => value.StartsWith(repository + "@sha256:",StringComparison.Ordinal))?.Split('@',2)[1]
             ?? throw new IOException("Не удалось подтвердить идентификатор образа в registry.");
     }
@@ -428,6 +479,7 @@ public partial class ServersView
         var (project,token) = await OpenProviderAsync(provider,profile,ct);
         var pending = profile.PendingImageChange;
         GitLabImageVariable? current = null;
+        var nextConfirmed=false;
         if (profile.PendingMaintenance is { ImageAccessOnly: true } browse)
         {
             if (browse.LockPath != MaintenanceLock(profile)) throw new InvalidOperationException("Запись блокировки не относится к этой операции.");
@@ -447,6 +499,8 @@ public partial class ServersView
         }
         async Task Verify(CancellationToken verifyCt)
         {
+            if(pending is not null && profile.ImageOperationId is { } operation)
+                await new ServerImageBuild(transport,profile).RequireFinalizationIdleAsync(operation,verifyCt);
             if (pending is null)
             {
                 if (profile.PendingMaintenance is { ImageSwitch: true })
@@ -470,10 +524,12 @@ public partial class ServersView
             }
             current = await provider.ReadImageVariableAsync(project,token,"*",verifyCt);
             var actual = (await Registry(profile,transport).ListImagesAsync(verifyCt)).FirstOrDefault(image => image.Reference == current.Value);
-            var valid = actual is not null && ((current.Value == pending.NextReference && actual.Id == pending.NextId && DigestFor(actual) == pending.NextDigest) ||
+            var valid = actual is not null && ((current.Value == pending.NextReference && actual.Id == pending.NextId &&
+                (pending.NextDigest.Length==0 || DigestFor(actual) == pending.NextDigest)) ||
                 (current.Value == pending.PreviousReference && actual.Id == pending.PreviousId && DigestFor(actual) == pending.PreviousDigest));
             if (!valid || await new ServerRegistry(transport,null,current.Value,profile.DockerConfigPath).GetManifestDigestAsync(current.Value,verifyCt) != DigestFor(actual!))
                 throw new IOException("Не удалось подтвердить рабочий образ GitLab. Runner остаётся в текущем состоянии.");
+            nextConfirmed=current.Value==pending.NextReference && actual!.Id==pending.NextId;
         }
         await Verify(ct);
         if (profile.PendingMaintenance is { } maintenance)
@@ -481,8 +537,9 @@ public partial class ServersView
             if (!Confirm("Состояние проверено. Подтвердите, что прежняя операция завершилась, чтобы восстановить состояние Runner и снять её блокировку.", "Завершить обслуживание")) return;
             await new GitLabMaintenance(provider,project,token,transport,MaintenanceLock(profile)).RecoverAsync(maintenance,Verify,ct);
         }
-        if (pending is not null && current?.Value == pending.NextReference)
-            profile = profile with { WorkingImage = pending.NextReference,RollbackImage = pending.PreviousReference,
+        if (pending is not null && nextConfirmed)
+            profile = profile with { WorkingImage = pending.NextReference,RollbackImage = pending.PreviousReference==pending.NextReference
+                    ? pending.PreviousReference[..pending.PreviousReference.LastIndexOf(':')]+"@"+pending.PreviousDigest : pending.PreviousReference,
                 RollbackImageId = pending.PreviousId,RollbackImageDigest = pending.PreviousDigest,ImageOperationId = null };
         SaveProfile(profile with { PendingMaintenance = null,PendingImageChange = null });
         inspection = await new ServerMaintenance(transport,profile.BinaryPath).InspectAsync(ct);

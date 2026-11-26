@@ -93,7 +93,7 @@ public sealed class ServerRegistry
         if (separator < 0) throw new ArgumentException("Укажите точный тег или digest образа.", nameof(reference));
         var identifier = repository[(separator + 1)..];
         repository = repository[..separator];
-        if (byDigest && repository.Contains(':')) repository = repository[..repository.LastIndexOf(':')];
+        if (byDigest && repository.LastIndexOf(':')>repository.LastIndexOf('/')) repository = repository[..repository.LastIndexOf(':')];
         if ((RegistryHost is "docker.io" or "index.docker.io" or "registry-1.docker.io") && !repository.Contains('/'))
             repository = "library/" + repository;
 
