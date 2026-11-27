@@ -126,7 +126,7 @@ public sealed class ServerSsh(ServerProfile profile, ServerProfileStore? store =
     {
         using var commandCancellation = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var token = commandCancellation.Token;
-        using var request = client.CreateCommand(command);
+        using var request = client.CreateCommand(LinuxText(command));
         var execute = request.ExecuteAsync(token);
         var output = ReadBoundedAsync(request.OutputStream, commandCancellation);
         var error = ReadBoundedAsync(request.ExtendedOutputStream, commandCancellation);
@@ -152,6 +152,8 @@ public sealed class ServerSsh(ServerProfile profile, ServerProfileStore? store =
         var exit = request.ExitStatus ?? throw new IOException("SSH-сервер не подтвердил код завершения команды.");
         return new ServerCommandResult(exit, await output.ConfigureAwait(false), await error.ConfigureAwait(false));
     }
+
+    internal static string LinuxText(string text) => text.ReplaceLineEndings("\n");
 
     private static async Task<string> ReadBoundedAsync(Stream stream, CancellationTokenSource cancellation)
     {

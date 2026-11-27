@@ -62,7 +62,7 @@ public sealed partial class ServerImageBuild
                 grep -Eiq 'not found|manifest unknown|MANIFEST_UNKNOWN' "$op/tag-check.err" || exit 45
               fi
               """;
-        var result=await ssh.RunAsync("bash -s",ct,$$"""
+        var result=await ssh.RunAsync("bash -s",ct,LinuxText($$"""
             set -euo pipefail
             op={{operation}}; target={{target}}; candidate={{Quote(candidate.Reference)}}; expected={{id}}; backup={{backup}}
             docker_cmd() { {{docker}} "$@"; }
@@ -105,7 +105,7 @@ public sealed partial class ServerImageBuild
             docker_cmd image rm --no-prune -- "$candidate" >> "$op/finalize.log" 2>&1 || true
             if [[ -n $old ]]; then docker_cmd image rm --no-prune -- "$backup" >> "$op/finalize.log" 2>&1 || true; fi
             printf 'published\n'
-            """,TimeSpan.FromMinutes(30));
+            """),TimeSpan.FromMinutes(30));
         if(result.ExitCode!=0) throw new IOException("Итоговый тег не подтверждён. Сверьте состояние обслуживания перед повтором.");
         if(result.Output.Trim()=="restored") return candidate with {Log=candidate.Log+"\nНе удалось заменить итоговый тег. Прежний образ восстановлен."};
         return await GetStatusAsync(candidate.OperationId,ct) ?? throw new IOException("Итоговое состояние сборки недоступно.");

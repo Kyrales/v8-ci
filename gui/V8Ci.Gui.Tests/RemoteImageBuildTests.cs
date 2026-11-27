@@ -147,6 +147,16 @@ public sealed class RemoteImageBuildTests
         Assert.DoesNotContain("/srv/v8-ci-gitlab/tools/v8-ci-policy.yaml",script);
         Assert.Contains("if test -f '/srv/custom/policy.yaml'",script);
         Assert.DoesNotContain("/ibcmd",script);
+        Assert.DoesNotContain("\r",script);
+        var bash=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"Git","bin","bash.exe");
+        Assert.True(File.Exists(bash),"Regression requires the installed Git Bash syntax checker.");
+        using var process=System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(bash,"-n")
+            {RedirectStandardInput=true,RedirectStandardError=true,UseShellExecute=false,CreateNoWindow=true})!;
+        await process.StandardInput.WriteAsync(script);
+        process.StandardInput.Close();
+        var error=await process.StandardError.ReadToEndAsync();
+        await process.WaitForExitAsync();
+        Assert.True(process.ExitCode==0,error);
     }
 
     [Fact]
