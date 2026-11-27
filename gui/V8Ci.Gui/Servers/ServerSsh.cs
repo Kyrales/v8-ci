@@ -1,6 +1,7 @@
 using System.IO;
 using System.Security.Cryptography;
 using System.Text;
+using System.Net.Sockets;
 using Renci.SshNet;
 using Renci.SshNet.Common;
 
@@ -22,9 +23,11 @@ public sealed class ServerHostKeyException(string fingerprint, bool isChanged) :
     public bool IsChanged { get; } = isChanged;
 }
 
+public sealed class ServerConnectionException(string message, Exception inner) : IOException(message, inner);
+
 public sealed class ServerSsh(ServerProfile profile, ServerProfileStore? store = null, string? credential = null) : IServerSsh
 {
-    private static readonly TimeSpan ConnectionTimeout = TimeSpan.FromSeconds(20);
+    internal static readonly TimeSpan ConnectionTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan CommandTimeout = TimeSpan.FromSeconds(45);
     private static readonly TimeSpan TransferTimeout = TimeSpan.FromHours(2);
     private const int MaxOutputCharacters = 4 * 1024 * 1024;
@@ -53,7 +56,7 @@ public sealed class ServerSsh(ServerProfile profile, ServerProfileStore? store =
         }, TransferTimeout, ct);
     }
 
-    private static SftpClient CreateSftpClient(ConnectionInfo info) => new(info) { OperationTimeout = ConnectionTimeout };
+    private static SftpClient CreateSftpClient(ConnectionInfo info) => new(info) { OperationTimeout = TimeSpan.FromSeconds(20) };
 
     private async Task<T> WithClientAsync<TClient, T>(Func<ConnectionInfo, TClient> createClient,
         Func<TClient, CancellationToken, Task<T>> operation, TimeSpan timeout, CancellationToken ct) where TClient : BaseClient
@@ -90,13 +93,31 @@ public sealed class ServerSsh(ServerProfile profile, ServerProfileStore? store =
             using var connect = CancellationTokenSource.CreateLinkedTokenSource(token);
             connect.CancelAfter(ConnectionTimeout);
             try { await client.ConnectAsync(connect.Token).ConfigureAwait(false); }
+            catch (Exception) when (rejected is not null) { throw rejected; }
             catch (OperationCanceledException error) when (connect.IsCancellationRequested && !token.IsCancellationRequested)
-            { throw new TimeoutException("Истекло время подключения к SSH-серверу.", error); }
+            { throw ConnectionFailure(profile, error); }
+            catch (Exception error) when (error is SshException or SocketException or TimeoutException)
+            { throw ConnectionFailure(profile, error); }
             return await operation(client, token).ConfigureAwait(false);
         }
         catch (SshException) when (rejected is not null) { throw rejected; }
         catch (OperationCanceledException error) when (token.IsCancellationRequested && !ct.IsCancellationRequested)
         { throw new TimeoutException("Истекло время выполнения операции по SSH.", error); }
+    }
+
+    internal static ServerConnectionException ConnectionFailure(ServerProfile profile, Exception error)
+    {
+        var address = $"{profile.Host}:{profile.Port}";
+        var message = error switch
+        {
+            SshAuthenticationException => $"Не удалось войти на {address}. Проверьте пользователя, пароль или SSH-ключ в «Настроить SSH».",
+            SocketException {SocketErrorCode:SocketError.ConnectionRefused} => $"Сервер {address} отклонил SSH-подключение. Проверьте, что служба SSH работает и порт указан верно.",
+            SocketException {SocketErrorCode:SocketError.HostNotFound or SocketError.NoData} => $"Не найден сервер {address}. Проверьте имя или IP-адрес.",
+            SocketException {SocketErrorCode:SocketError.TimedOut} => $"Сервер {address} не ответил за 5 секунд. Возможно, он выключен или недоступен по сети. Проверьте питание сервера, сеть и порт SSH.",
+            OperationCanceledException or SshOperationTimeoutException or TimeoutException => $"Сервер {address} не ответил за 5 секунд. Возможно, он выключен или недоступен по сети. Проверьте питание сервера, сеть и порт SSH.",
+            _ => $"Не удалось подключиться к серверу {address} по SSH. Проверьте, что сервер включён, доступен по сети и служба SSH работает."
+        };
+        return new(message, error);
     }
 
     private static async Task<ServerCommandResult> RunCommandAsync(SshClient client, string command, string? standardInput, CancellationToken ct)
