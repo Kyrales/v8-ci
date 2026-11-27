@@ -2,7 +2,7 @@
  xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
  xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
  <StackPanel>
-  <TextBlock Text="Прямой запуск проекта по SSH" FontSize="18" FontWeight="SemiBold" Margin="0,0,0,8"/>
+  <TextBlock x:Name="LaunchHeading" Text="Прямой запуск проекта по SSH" FontSize="18" FontWeight="SemiBold" Margin="0,0,0,8"/>
   <StackPanel x:Name="Parameters">
    <TextBlock x:Name="ProjectLabel" TextWrapping="Wrap" Margin="0,0,0,8"/>
    <DockPanel Margin="0,0,0,6"><Button DockPanel.Dock="Right" Content="Копировать путь проекта" Click="CopyProjectPath" Margin="8,0,0,0"/><TextBox x:Name="ProjectPath" IsReadOnly="True" AutomationProperties.Name="Путь проекта SSH запуска"/></DockPanel>
