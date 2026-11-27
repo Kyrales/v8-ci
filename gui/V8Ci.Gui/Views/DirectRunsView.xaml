@@ -5,6 +5,7 @@
   <TextBlock x:Name="LaunchHeading" Text="Прямой запуск проекта по SSH" FontSize="18" FontWeight="SemiBold" Margin="0,0,0,8"/>
   <StackPanel x:Name="Parameters">
    <TextBlock x:Name="ProjectLabel" TextWrapping="Wrap" Margin="0,0,0,8"/>
+   <TextBlock x:Name="BranchLabel" TextWrapping="Wrap" Margin="0,0,0,8"/>
    <DockPanel Margin="0,0,0,6"><Button DockPanel.Dock="Right" Content="Копировать путь проекта" Click="CopyProjectPath" Margin="8,0,0,0"/><TextBox x:Name="ProjectPath" IsReadOnly="True" AutomationProperties.Name="Путь проекта SSH запуска"/></DockPanel>
    <DockPanel Margin="0,0,0,8"><Button DockPanel.Dock="Right" Content="Копировать путь конфигурации" Click="CopyConfigurationPath" Margin="8,0,0,0"/><TextBox x:Name="ConfigurationPath" IsReadOnly="True" AutomationProperties.Name="Путь конфигурации SSH запуска"/></DockPanel>
    <Grid x:Name="Choices"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="12"/><ColumnDefinition/></Grid.ColumnDefinitions>
@@ -22,12 +23,16 @@
   <TextBlock x:Name="Status" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" Margin="0,0,0,8"/>
   <DataGrid x:Name="History" Visibility="Collapsed" AutoGenerateColumns="False" IsReadOnly="True" SelectionMode="Single" SelectionChanged="SelectRun" MaxHeight="260" AutomationProperties.Name="История прямых SSH запусков">
    <DataGrid.Columns>
-    <DataGridTextColumn Header="Дата" Binding="{Binding SubmittedAtLocal, StringFormat=dd.MM.yyyy HH:mm:ss}" Width="175"/>
-    <DataGridTextColumn Header="Запуск" Binding="{Binding Id}" Width="*"/>
-    <DataGridTextColumn Header="Pipeline" Binding="{Binding Pipeline}" Width="150"/>
-    <DataGridTextColumn Header="Профиль" Binding="{Binding Profile}" Width="150"/>
+    <DataGridTextColumn Header="Дата" Binding="{Binding SubmittedAtLocal, StringFormat=dd.MM.yyyy HH:mm:ss}" Width="175" MinWidth="175"/>
+    <DataGridTextColumn Header="Ветка" Binding="{Binding BranchDisplay}" Width="180" MinWidth="180"/>
+    <DataGridTextColumn Header="Коммит" Binding="{Binding CommitDisplay}" Width="100" MinWidth="100">
+     <DataGridTextColumn.ElementStyle><Style TargetType="TextBlock"><Setter Property="ToolTip" Value="{Binding Commit}"/></Style></DataGridTextColumn.ElementStyle>
+    </DataGridTextColumn>
+    <DataGridTextColumn Header="Запуск" Binding="{Binding Id}" Width="*" MinWidth="280"/>
+    <DataGridTextColumn Header="Pipeline" Binding="{Binding Pipeline}" Width="150" MinWidth="150"/>
+    <DataGridTextColumn Header="Профиль" Binding="{Binding Profile}" Width="150" MinWidth="150"/>
    </DataGrid.Columns>
   </DataGrid>
-  <ContentControl x:Name="RunHost"/>
+  <ContentControl x:Name="RunHost" Visibility="Collapsed"/>
  </StackPanel>
 </UserControl>

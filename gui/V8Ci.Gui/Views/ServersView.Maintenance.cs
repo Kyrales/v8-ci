@@ -77,6 +77,7 @@ public partial class ServersView
         AutomationProperties.SetName(retention,"Срок хранения данных v8-ci, дней");
         if (existingClean is not null)
         {
+            autoClean.IsChecked = existingClean.Enabled && existingClean.Active;
             autoClean.IsEnabled = false;
             retention.Text = existingClean.RetentionDaysDisplay;
             retention.IsEnabled = false;

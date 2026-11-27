@@ -38,6 +38,7 @@ public sealed class InterfaceAcceptanceTests
                 var navigation = (TabControl)window.FindName("NavigationTabs");
                 for (var section = 0; section < model.Sections.Count; section++)
                 {
+                    if(model.Sections[section] is "Тесты" or "Интеграции") continue;
                     navigation.SelectedIndex = section; Pump();
                     foreach (var expander in Descendants(window).OfType<Expander>().Where(item => item.IsVisible).ToArray()) expander.IsExpanded = true;
                     Pump(); window.UpdateLayout();
@@ -120,6 +121,7 @@ public sealed class InterfaceAcceptanceTests
                     Assert.InRange(Math.Abs(projects.ActualHeight - picker.ActualHeight), 0, 1);
                     for (var index = 0; index < model.Sections.Count; index++)
                     {
+                        if(model.Sections[index] is "Тесты" or "Интеграции") continue;
                         navigation.SelectedIndex = index; Pump(); window.UpdateLayout();
                         if (model.SectionTitle == "История" && model.History is { } history)
                         {

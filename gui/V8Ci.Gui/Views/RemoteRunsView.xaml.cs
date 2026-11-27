@@ -37,7 +37,8 @@ public partial class RemoteRunsView : UserControl
             return runDisplay;
         }
     }
-    private bool working;
+    private bool working,observing;
+    private long observationVersion;
     private bool replacingRows;
     private DateTimeOffset? updated;
     private bool launchUnknown;
@@ -84,11 +85,11 @@ public partial class RemoteRunsView : UserControl
         Loaded+=async(_,_)=> { BindRoutingShell(); await ObserveAsync(true); StartTimerIfCurrent(); };
         IsVisibleChanged += async (_, _) =>
         {
-            if (!IsVisible) { timer.Stop(); ++detailsVersion; return; }
+            if (!IsVisible) { timer.Stop(); ++detailsVersion; ++observationVersion; return; }
             await ObserveAsync(true);
             StartTimerIfCurrent();
         };
-        Unloaded += (_,_) => { timer.Stop(); ++detailsVersion; display?.Dispose(); display=null; workspace=null; if(routingShell is not null) routingShell.PropertyChanged-=RoutingChanged; routingShell=null; };
+        Unloaded += (_,_) => { timer.Stop(); ++detailsVersion; ++observationVersion; display?.Dispose(); display=null; workspace=null; if(routingShell is not null) routingShell.PropertyChanged-=RoutingChanged; routingShell=null; };
         timer.Tick += async (_,_) => await ObserveAsync(false);
     }
 
@@ -143,10 +144,11 @@ public partial class RemoteRunsView : UserControl
 
     private async Task ObserveAsync(bool loadReferences)
     {
-        if (DataContext is not ShellViewModel shell || shell.RemoteWorkspace is not { } connected || working) return;
+        if (DataContext is not ShellViewModel shell || shell.RemoteWorkspace is not { } connected || working || observing) return;
         if(RouteDirect(connected)) return;
-        working=true;
-        LaunchButton.IsEnabled=false;
+        observing=true;
+        var version=observationVersion;
+        bool ObservationCurrent()=>Current(connected) && version==observationVersion;
         try
         {
             if (!ReferenceEquals(workspace,connected))
@@ -191,7 +193,7 @@ public partial class RemoteRunsView : UserControl
                 try
                 {
                     var pair=await ServersView.OpenProviderAsync(client,connected.Profile,connected.Connection);
-                    if(!Current(connected)) return;
+                    if(!ObservationCurrent()) return;
                     (project,token)=pair;
                     source=new(connected.Ssh,connected.Profile.StateRoot,RemoteRunSource.CanonicalProject(project),project.Provider.ToString().ToLowerInvariant());
                 }
@@ -200,9 +202,9 @@ public partial class RemoteRunsView : UserControl
                     var link=CiProjectLink.Resolve(connected.Profile.ProjectUrl,CiProvider.GitLab);
                     source=new(connected.Ssh,connected.Profile.StateRoot,RemoteRunSource.CanonicalProject(link),"gitlab");
                     var runs=await source.ListAsync(null,connected.Connection);
-                    if(!Current(connected)) return;
+                    if(!ObservationCurrent()) return;
                     await DisplayAsync(connected,RemoteRunSource.HistoryPipelines(runs),runs);
-                    if(Current(connected)) Status.Text="История v8-ci с сервера · GitLab API недоступен.";
+                    if(ObservationCurrent()) Status.Text="История v8-ci с сервера · GitLab API недоступен.";
                     return;
                 }
             }
@@ -210,24 +212,24 @@ public partial class RemoteRunsView : UserControl
             if(!HistoryMode && (loadReferences || References.ItemsSource is null))
             {
                 var references=await client.ListRefsAsync(project,token,connected.Connection);
-                if(!Current(connected)) return;
+                if(!ObservationCurrent()) return;
                 var prior=References.SelectedItem as CiRef;
                 References.ItemsSource=references;
                 References.SelectedItem=references.FirstOrDefault(item=>item==prior) ?? references.FirstOrDefault(item=>!item.IsTag && item.Name==project.DefaultBranch) ?? references.FirstOrDefault();
             }
             var pipelines=await client.ListPipelinesAsync(project,token,connected.Connection,HistoryMode?historyPages:1);
-            if(!Current(connected)) return;
+            if(!ObservationCurrent()) return;
             var pinned=pinnedPipeline ?? (HistoryMode?focusedPipeline:null);
             if(pinned is not null && !pipelines.Any(item=>item.Id==pinned))
             {
                 var found=await client.GetPipelineAsync(project,token,pinned,connected.Connection);
-                if(!Current(connected)) return;
+                if(!ObservationCurrent()) return;
                 if(found is not null) pipelines=[found,..pipelines];
             }
             Older.Visibility=HistoryMode && historyPages<500 && pipelines.Count==historyPages*100?Visibility.Visible:Visibility.Collapsed;
             var visible=RemoteRunSelection.Visible(pipelines,HistoryMode,launchUnknown,pinnedPipeline);
             var selected=await DisplayAsync(connected,visible);
-            if(!Current(connected)) return;
+            if(!ObservationCurrent()) return;
             updated=DateTimeOffset.Now;
             Status.Text=launchUnknown?"Исход запуска неизвестен. Выберите нужный pipeline и подтвердите его. Повторный запуск заблокирован.":
                 selected is null ? HistoryMode?"Завершённых сборок пока нет.":"Нет текущей сборки. Выберите ветку и запустите CI.":$"Обновлено в {updated:HH:mm:ss} · автоматически каждые 5 секунд";
@@ -235,12 +237,12 @@ public partial class RemoteRunsView : UserControl
         catch(OperationCanceledException) { }
         catch(Exception error) when(Expected(error))
         {
-            if(Current(connected)) Status.Text=(updated is { } time?$"Показаны данные на {time:HH:mm:ss}. ":"")+error.Message;
+            if(ObservationCurrent()) Status.Text=(updated is { } time?$"Показаны данные на {time:HH:mm:ss}. ":"")+error.Message;
         }
         finally
         {
-            working=false;
-            LaunchButton.IsEnabled=!launchUnknown && Current(connected) && project is not null && References.SelectedItem is CiRef;
+            observing=false;
+            if(!working && ObservationCurrent()) LaunchButton.IsEnabled=!launchUnknown && project is not null && References.SelectedItem is CiRef;
             if(IsLoaded && IsVisible && DataContext is ShellViewModel currentShell && !ReferenceEquals(connected,currentShell.RemoteWorkspace))
                 _=Dispatcher.BeginInvoke(new Action(async()=>await ObserveAsync(true)));
         }
@@ -350,6 +352,7 @@ public partial class RemoteRunsView : UserControl
     {
         if(working || replacingRows || workspace is not { } connected) return;
         if(launchUnknown) { ResolveUnknown.IsEnabled=true; return; }
+        ++observationVersion;
         working=true;
         try
         {
@@ -369,6 +372,7 @@ public partial class RemoteRunsView : UserControl
     private async void ConfirmUnknown(object sender,RoutedEventArgs e)
     {
         if(working || !launchUnknown || workspace is not { } connected || Pipelines.SelectedItem is not CiPipeline pipeline) return;
+        ++observationVersion;
         launches.Store(connected.Profile,new(pipeline.Id,false));
         launchUnknown=false;
         pinnedPipeline=pipeline.Id;
@@ -385,6 +389,7 @@ public partial class RemoteRunsView : UserControl
     private async void SelectConsole(object sender,SelectionChangedEventArgs e)
     {
         if(working || replacingRows || ConsoleJobs.SelectedItem is not CiJob job || workspace is not { } connected) return;
+        ++observationVersion;
         consoleJob=job.Id;
         manualConsole=true;
         working=true;
@@ -400,6 +405,8 @@ public partial class RemoteRunsView : UserControl
         if (working || launchUnknown || HistoryMode || workspace is not { } connected || project is null || token is null || References.SelectedItem is not CiRef reference) return;
         if (MessageBox.Show(Window.GetWindow(this),$"Проект: {project.WebUrl}\n{(reference.IsTag ? "Тег" : "Ветка")}: {reference.Name}",
             "Запустить CI",MessageBoxButton.OKCancel,MessageBoxImage.Question,MessageBoxResult.Cancel) != MessageBoxResult.OK) return;
+        ++observationVersion;
+        ++detailsVersion;
         working = true;
         LaunchButton.IsEnabled = false;
         try

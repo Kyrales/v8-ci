@@ -85,6 +85,7 @@ public partial class ServersView
             System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(address.AbsoluteUri) { UseShellExecute = true });
         });
         openRepository.ToolTip = "Открыть репозиторий в браузере";
+        openRepository.VerticalAlignment = VerticalAlignment.Center;
         AutomationProperties.SetName(openRepository, "Открыть репозиторий v8-runner в браузере");
         var repositoryRow = new DockPanel();
         DockPanel.SetDock(openRepository, Dock.Right);

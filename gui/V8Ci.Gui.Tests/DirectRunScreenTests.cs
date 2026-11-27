@@ -30,6 +30,7 @@ public sealed class DirectRunScreenTests
             Assert.Null(Assert.IsType<ContentControl>(router.FindName("DirectHost")).Content);
             var view=new DirectRunsView();
             Assert.Null(Assert.IsType<ContentControl>(view.FindName("RunHost")).Content);
+            Assert.Equal(Visibility.Collapsed,Assert.IsType<ContentControl>(view.FindName("RunHost")).Visibility);
             Assert.Equal(Visibility.Collapsed,Assert.IsType<DataGrid>(view.FindName("History")).Visibility);
             Assert.False(Assert.IsType<Button>(view.FindName("StartButton")).IsEnabled);
             view.HistoryMode=true;
@@ -82,6 +83,7 @@ public sealed class DirectRunScreenTests
                 {
                     window.Show();
                     await ssh.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                    Assert.True(Assert.IsType<StackPanel>(view.FindName("Parameters")).IsEnabled);
                     var refresh=typeof(DirectRunsView).GetMethod("ObserveAsync",BindingFlags.Instance|BindingFlags.NonPublic)!;
                     await (Task)refresh.Invoke(view,[false])!;
                     await (Task)refresh.Invoke(view,[true])!;

@@ -18,6 +18,12 @@ internal sealed record DirectRunSubmission(string Id, string Root, string Config
     public int Version { get; init; } = 1;
     public long SubmittedUnixMs { get; init; } = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
     public string PolicyPath { get; init; } = "";
+    public string? Branch { get; init; }
+    public string? Commit { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string BranchDisplay => Branch ?? (Commit is { Length: > 0 } commit ? "Без ветки · " + commit[..Math.Min(8, commit.Length)] : "Ветка не сохранена");
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string CommitDisplay => Commit is {Length:>0} commit ? commit[..Math.Min(8,commit.Length)] : "—";
     [System.Text.Json.Serialization.JsonIgnore]
     public DateTimeOffset SubmittedAtLocal => SubmittedUnixMs is >= 0 and <= 253402300799999
         ? DateTimeOffset.FromUnixTimeMilliseconds(SubmittedUnixMs).ToLocalTime() : DateTimeOffset.MinValue;
@@ -39,7 +45,9 @@ internal sealed partial class ServerDirectRun(IServerSsh ssh, ServerProfile prof
         var config = Path.GetFullPath(request.ConfigurationPath, local);
         var relative = Relative(local, config);
         var remoteConfig = root + "/workspace/" + relative + ".direct.json";
-        var submission = new DirectRunSubmission(id,root,remoteConfig,request.Pipeline,request.Profile) { PolicyPath=root+"/policy.json" };
+        var git = await CaptureGitAsync(local, ct);
+        var submission = new DirectRunSubmission(id,root,remoteConfig,request.Pipeline,request.Profile)
+            { PolicyPath=root+"/policy.json", Branch=git.Branch, Commit=git.Commit };
         var effective = ParseConfiguration(await File.ReadAllTextAsync(config,ct));
         var selected=effective["profiles"]?[request.Profile] as JsonObject;
         if(implicitProfile) selected=new JsonObject();
@@ -197,7 +205,7 @@ internal sealed partial class ServerDirectRun(IServerSsh ssh, ServerProfile prof
                 if((attributes&FileAttributes.ReparsePoint)!=0) throw new IOException("SSH-пакет не поддерживает ссылки: "+relative);
                 if((attributes&FileAttributes.Directory)!=0) { pending.Push(path); continue; }
                 if(path.Equals(originalConfig,StringComparison.OrdinalIgnoreCase)) continue;
-                if(++count>100000 || (size+=new FileInfo(path).Length)>2L*1024*1024*1024) throw new IOException("SSH-пакет превышает 100000 файлов или 2 ГБ.");
+                if(++count>100000 || (size+=new FileInfo(path).Length)>10L*1024*1024*1024) throw new IOException("SSH-пакет превышает 100000 файлов или 10 ГБ.");
                 await using var input=File.OpenRead(path);
                 if(path.Equals(runnerPath,StringComparison.OrdinalIgnoreCase))
                 {
