@@ -29,6 +29,13 @@ finish() {
 trap finish EXIT
 trap 'exit 130' INT TERM
 state running
+# Docker maintenance creates this root-owned, readable gate before checking worker locks.
+# A worker holds worker.lock before it reaches here, so there is no unchecked start window.
+if test -e /run/v8-ci-docker-update.lock; then
+    test ! -L /run/v8-ci-docker-update.lock
+    exec 8</run/v8-ci-docker-update.lock
+    flock -s 8
+fi
 sha256sum -- context/inputs/* context/v8-ci > inputs.sha256
 
 stage=runner; state running

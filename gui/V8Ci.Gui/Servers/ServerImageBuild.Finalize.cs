@@ -68,6 +68,11 @@ public sealed partial class ServerImageBuild
             docker_cmd() { {{docker}} "$@"; }
             [[ $(realpath -e -- "$op") == "$op" ]] || exit 45
             exec 8> "$op/finalize.lock"; flock -n 8 || exit 75
+            if test -e /run/v8-ci-docker-update.lock; then
+                test ! -L /run/v8-ci-docker-update.lock
+                exec 6</run/v8-ci-docker-update.lock
+                flock -s 6
+            fi
             tag_lock={{tagLock}}; [[ ! -L $tag_lock ]] || exit 45
             exec 7> "$tag_lock"; flock -n 7 || exit 75
             {{registryGuard}}

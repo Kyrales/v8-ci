@@ -20,17 +20,23 @@ public partial class ServersView
             _ => "Состояние Docker неизвестно"
         };
         if (info.DockerStatus == ServerDockerStatus.Running)
-            description += imageCount is { } number ? $" · Подготовлено образов для v8-ci: {number}" : " · Число образов не определено";
-        ContentPanel.Children.Add(Row("Docker", description, info.DockerStatus == ServerDockerStatus.Missing && info.CanInstallDocker
-            ? Button("Установить Docker", async () =>
+            description += $" · Версия {info.DockerVersion}" + (imageCount is { } number ? $" · Подготовлено образов для v8-ci: {number}" : " · Число образов не определено");
+        var actions = new List<Button>();
+        if (info.DockerStatus == ServerDockerStatus.Missing && info.CanInstallDocker)
+            actions.Add(Button("Установить Docker", async () =>
             {
                 if (!Confirm($"Установить Docker на {profile.Host} из официального репозитория для {info.OperatingSystem}?", "Установить Docker")) return;
                 inspection = await new ServerMaintenance(transport,profile.BinaryPath).InstallDockerAsync(true,ct);
                 StatusText.Text = inspection.DockerStatus == ServerDockerStatus.Running ? "Docker установлен и работает." : inspection.Message;
                 await RefreshImageCount(profile,transport,ct);
                 ShowCard();
-            })
-            : Button("Образы", () => ShowImagesAsync(profile,transport,ct), info.DockerStatus == ServerDockerStatus.Running)));
+            }));
+        else
+        {
+            actions.Add(Button("Образы", () => ShowImagesAsync(profile,transport,ct), info.DockerStatus == ServerDockerStatus.Running));
+            actions.Add(DockerUpdateButton(profile,transport,ct,info.DockerStatus == ServerDockerStatus.Running));
+        }
+        ContentPanel.Children.Add(Row("Docker", description, actions.ToArray()));
     }
 
     private int? imageCount;
@@ -50,14 +56,50 @@ public partial class ServersView
     private ServerRegistry Registry(ServerProfile profile, IServerSsh transport) =>
         new(transport,profile.Registry,profile.WorkingImage,profile.DockerConfigPath,profile.RollbackImage);
 
-    private void ShowBinaryUpdate(ServerProfile profile, IServerSsh transport, CancellationToken ct)
+    private async Task ShowBinaryUpdate(ServerProfile profile, IServerSsh transport, CancellationToken ct)
     {
+        var cleaner = new ServerAutoClean(transport,profile);
+        ServerAutoCleanStatus? existingClean = null;
+        string? cleanInspectionError = null;
+        try { existingClean = await cleaner.InspectAsync(ct); }
+        catch (Exception error) when (error is IOException or InvalidOperationException or System.Text.Json.JsonException or
+            TimeoutException or Renci.SshNet.Common.SshException)
+        { cleanInspectionError = error.Message; }
+        ct.ThrowIfCancellationRequested();
         ContentPanel.Children.Clear();
         ContentPanel.Children.Add(Row(inspection?.V8CiVersion is null ? "Установить v8-ci" : "Обновить v8-ci", profile.Name));
         var local = FileInput(ContentPanel,"Файл v8-ci на ПК",profile.LocalBinaryPath,"Linux v8-ci|v8-ci|Все файлы|*");
         ServerPath(ContentPanel).Text = profile.BinaryPath;
+        var autoClean = new CheckBox { Content = "Автоматически очищать старые данные v8-ci", IsChecked = true, Margin = new Thickness(0,8,0,8) };
+        AutomationProperties.SetName(autoClean,"Автоматическая очистка v8-ci");
+        ContentPanel.Children.Add(autoClean);
+        var retention = Input(ContentPanel,"Хранить данные, дней",existingClean?.RetentionDaysDisplay ?? "3");
+        AutomationProperties.SetName(retention,"Срок хранения данных v8-ci, дней");
+        if (existingClean is not null)
+        {
+            autoClean.IsEnabled = false;
+            retention.Text = existingClean.RetentionDaysDisplay;
+            retention.IsEnabled = false;
+            ContentPanel.Children.Add(Text("Существующее расписание сохранится. " + existingClean.Description));
+        }
+        else
+        {
+            autoClean.Checked += (_,_) => retention.IsEnabled = true;
+            autoClean.Unchecked += (_,_) => retention.IsEnabled = false;
+            ContentPanel.Children.Add(Text("Очистка управляемых данных в 06:00 и 18:00 по Москве. Образы и кеш Docker не удаляются."));
+            if (cleanInspectionError is not null)
+                ContentPanel.Children.Add(Text("Расписание пока не удалось проверить: " + cleanInspectionError + ". Перед настройкой оно будет проверено повторно."));
+        }
         ContentPanel.Children.Add(Buttons(Button("Установить и проверить", async () =>
         {
+            var retentionDays = 3;
+            if (autoClean.IsChecked == true && existingClean is null &&
+                (!int.TryParse(retention.Text.Trim(),out retentionDays) || retentionDays is < 1 or > 3650))
+            {
+                StatusText.Text = "Укажите срок хранения от 1 до 3650 дней.";
+                retention.Focus();
+                return;
+            }
             var file = local.Text.Trim();
             if (Path.IsPathFullyQualified(file) && Path.GetFileName(file) == "v8-ci")
                 SaveProfile(profile = profile with { LocalBinaryPath = file });
@@ -81,6 +123,19 @@ public partial class ServersView
                 });
                 if (result.Succeeded || result.Inspection.DockerStatus != ServerDockerStatus.Unknown) inspection = result.Inspection;
                 StatusText.Text = result.Succeeded ? $"v8-ci установлен. На сервере {result.Inspection.V8CiVersion}." : result.Error ?? "Не удалось обновить v8-ci.";
+                if (result.Succeeded && autoClean.IsChecked == true)
+                {
+                    try
+                    {
+                        var cleanStatus = await cleaner.EnsureAsync(retentionDays,ct);
+                        StatusText.Text += " Автоматическая очистка: " + cleanStatus.Description;
+                    }
+                    catch (Exception error) when (error is IOException or InvalidOperationException or ArgumentException or
+                        System.Text.Json.JsonException or TimeoutException or Renci.SshNet.Common.SshException)
+                    {
+                        StatusText.Text += " Автоматическую очистку настроить не удалось: " + error.Message;
+                    }
+                }
                 if (!result.Succeeded && result.Inspection.DockerStatus == ServerDockerStatus.Unknown)
                 {
                     DisconnectCore();
@@ -106,6 +161,7 @@ public partial class ServersView
         ct.ThrowIfCancellationRequested();
         ContentPanel.Children.Clear();
         ContentPanel.Children.Add(Row("Образы на сервере", "Registry: " + (registry.RegistryHost ?? "не указан"),
+            DockerUpdateButton(profile,transport,ct),
             Button(registry.RegistryHost is null ? "Указать registry" : "Получить из registry", () => ShowPullAsync(profile,transport,ct))));
         if (images.Count == 0) ContentPanel.Children.Add(Text("На сервере нет образов."));
         foreach (var image in images)

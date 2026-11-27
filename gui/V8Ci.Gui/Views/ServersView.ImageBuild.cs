@@ -175,6 +175,7 @@ public partial class ServersView
                 if (!Confirm($"Скопировать выбранные файлы и собрать {preview.Reference} на {profile.Name}?", "Собрать CI-образ")) return;
                 var missing = await service.VerifyInputsAsync(inputs, ct);
                 if (missing.Length > 0) throw new IOException("Выберите файл на ПК для повторной передачи: " + string.Join(", ", missing));
+                await service.EnsureStorageAsync(inputs, ct);
                 SaveProfile(profile = CurrentProfile(profile) with { ImageOperationId = id, PendingImageInputs = inputs });
                 var password = basePassword.Password;
                 basePassword.Clear();
@@ -347,8 +348,12 @@ public partial class ServersView
             result.Status,result.Verified);
         ContentPanel.Children.Add(progressView);
         if (!string.IsNullOrWhiteSpace(result.Log))
-            ContentPanel.Children.Add(new TextBox { Text = result.Log,IsReadOnly = true,Height = 230,TextWrapping = TextWrapping.NoWrap,
-                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,HorizontalScrollBarVisibility = ScrollBarVisibility.Auto });
+        {
+            var log = new TextBox { Text = result.Log,IsReadOnly = true,Height = 230,TextWrapping = TextWrapping.NoWrap,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,HorizontalScrollBarVisibility = ScrollBarVisibility.Auto };
+            FillBuildLogViewport(log);
+            ContentPanel.Children.Add(log);
+        }
         if (result.Verified)
         {
             if (profile.PendingImageInputs is { } pending)

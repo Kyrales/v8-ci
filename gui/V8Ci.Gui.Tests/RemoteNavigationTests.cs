@@ -11,6 +11,47 @@ namespace V8Ci.Gui.Tests;
 public sealed class RemoteNavigationTests
 {
     [Fact]
+    public void ServersContentUsesTheFullWideViewport()
+    {
+        Sta.Run(() =>
+        {
+            var view = new ServersView { DataContext = new ShellViewModel() };
+            view.Measure(new Size(2500, 1200));
+            view.Arrange(new Rect(0, 0, 2500, 1200));
+            view.UpdateLayout();
+            var panel = Assert.IsType<System.Windows.Controls.StackPanel>(view.FindName("ContentPanel"));
+            Assert.True(panel.ActualWidth > 2400, $"Content width: {panel.ActualWidth}");
+        });
+    }
+
+    [Fact]
+    public void BuildLogGrowsAndShrinksWithTheViewport()
+    {
+        Sta.Run(() =>
+        {
+            var log = new System.Windows.Controls.TextBox { Height = 230, Text = "build log" };
+            ServersView.FillBuildLogViewport(log);
+            var panel = new System.Windows.Controls.StackPanel();
+            panel.Children.Add(new System.Windows.Controls.TextBlock { Height = 160, Text = "Build progress" });
+            panel.Children.Add(log);
+            var viewport = new System.Windows.Controls.ScrollViewer { Content = panel, VerticalScrollBarVisibility = System.Windows.Controls.ScrollBarVisibility.Auto };
+            var window = new Window { Content = viewport, Width = 2500, Height = 1100, ShowInTaskbar = false, Left = -20000, Top = -20000 };
+            void Pump() => window.Dispatcher.Invoke(System.Windows.Threading.DispatcherPriority.ApplicationIdle, new Action(() => { }));
+            try
+            {
+                window.Show(); Pump();
+                Assert.True(log.ActualWidth > 2400);
+                Assert.True(log.Height > 650, $"Height: {log.Height}");
+                var large = log.Height;
+                window.Height = 850; Pump();
+                Assert.True(log.Height < large - 150);
+                Assert.True(log.Height >= 230);
+            }
+            finally { window.Close(); }
+        });
+    }
+
+    [Fact]
     public void ServersCanOpenWithoutProject()
     {
         var shell = new ShellViewModel();
@@ -183,7 +224,12 @@ public sealed class RemoteNavigationTests
                         }
                     }
                 }
-                finally { window.Close(); shell.DisposeOperations(); }
+                finally
+                {
+                    window.Close();
+                    await shell.RefreshGitBranchAsync();
+                    shell.DisposeOperations();
+                }
             });
         }
         finally { Directory.Delete(root,true); }
