@@ -1,9 +1,39 @@
 using V8Ci.Gui.Servers;
+using System.Text.Json;
 
 namespace V8Ci.Gui.Tests;
 
 public sealed class ReadableInputPathsTests
 {
+    [Fact]
+    public void CustomBaseNameChangesOnlyTheBasePathAndSurvivesSaving()
+    {
+        var node=System.Text.Json.JsonSerializer.SerializeToNode(Inputs)!;
+        node["BaseName"]="accounting.dt";
+        var inputs=node.Deserialize<RemoteImageInputs>()!;
+        var builder=new ServerImageBuild(null!,Profile);
+        var plan=builder.Preview(Guid.NewGuid(),inputs);
+        Assert.Equal("/srv/v8-ci/inputs/v8_ci_gitlab/base/accounting.dt",plan.BasePath);
+        Assert.Equal(builder.Preview(Guid.NewGuid(),Inputs).PlatformPath,plan.PlatformPath);
+        var saved=plan.Promote(inputs);
+        Assert.Equal(plan.BasePath,builder.Preview(Guid.NewGuid(),saved).BasePath);
+        node=System.Text.Json.JsonSerializer.SerializeToNode(saved)!;node["BaseName"]="another_base.dt";
+        var changed=node.Deserialize<RemoteImageInputs>()!;
+        Assert.Equal("/srv/v8-ci/inputs/v8_ci_gitlab/base/another_base.dt",builder.Preview(Guid.NewGuid(),changed).BasePath);
+    }
+
+    [Theory]
+    [InlineData("../other")]
+    [InlineData(".")]
+    [InlineData("/srv/other")]
+    [InlineData("no-extension")]
+    [InlineData(".dt")]
+    [InlineData("../base.dt")]
+    public void CustomBaseNameCannotEscapeOrOverwriteOtherComponents(string directory)
+    {
+        var node=System.Text.Json.JsonSerializer.SerializeToNode(Inputs)!;node["BaseName"]=directory;
+        Assert.Throws<ArgumentException>(()=>new ServerImageBuild(null!,Profile).Preview(Guid.NewGuid(),node.Deserialize<RemoteImageInputs>()!));
+    }
     private static readonly ServerProfile Profile=new(){ProjectUrl="https://gitlab.example/otus/v8_ci_gitlab"};
     private static RemoteImageInputs Inputs=>new()
     {
@@ -29,6 +59,17 @@ public sealed class ReadableInputPathsTests
         var inputs=Inputs with {BaseFormat=RemoteBaseFormat.File,Base=new(@"F:\bases\accounting\1Cv8.1CD")};
         var plan=new ServerImageBuild(null!,Profile).Preview(Guid.NewGuid(),inputs);
         Assert.Equal("/srv/v8-ci/inputs/v8_ci_gitlab/base/accounting/1Cv8.1CD",plan.BasePath);
+    }
+
+    [Fact]
+    public void CustomFileBaseNameChangesItsContainingFolderAndKeepsTheSharedBaseRoot()
+    {
+        var inputs=Inputs with {BaseFormat=RemoteBaseFormat.File,Base=new(@"F:\bases\accounting\1Cv8.1CD"),BaseName="test_base"};
+        var builder=new ServerImageBuild(null!,Profile);
+        var plan=builder.Preview(Guid.NewGuid(),inputs);
+        Assert.Equal("/srv/v8-ci/inputs/v8_ci_gitlab/base/test_base/1Cv8.1CD",plan.BasePath);
+        var saved=plan.Promote(inputs);
+        Assert.Equal("/srv/v8-ci/inputs/v8_ci_gitlab/base/updated/1Cv8.1CD",builder.Preview(Guid.NewGuid(),saved with {BaseName="updated"}).BasePath);
     }
 
     [Fact]

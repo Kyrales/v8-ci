@@ -43,6 +43,8 @@ public partial class ServersView
         var baseFile = FileInput(baseEditor, "Путь на ПК", current.Base.LocalPath, "Исходная база|*.dt;*.1cd|Все файлы|*");
         baseSection.Children.Add(baseEditor);
         var baseLocation = ServerPath(baseSection);
+        var baseDirectory=new BaseNameEditor(baseLocation,current.BaseName);
+        baseSection.Children.Add(baseDirectory);
         var credentials = new StackPanel();
         var baseLogin = Input(credentials, "Логин базы", current.BaseLogin);
         credentials.Children.Add(Text("Пароль базы"));
@@ -122,11 +124,13 @@ public partial class ServersView
                 RunnerServerPath = runnerMode.SelectedIndex == 0 ? saved!.RunnerServerPath : null,
                 RunnerStorageScope = runnerMode.SelectedIndex == 0 ? saved!.RunnerStorageScope : null,
                 BaseLogin = format == RemoteBaseFormat.File ? baseLogin.Text : "",
+                BaseName=baseDirectory.SelectedName,
                 TargetRepository=ServerImageTarget.QualifiedRepository(profile)
             };
         }
         void Refresh()
         {
+            baseDirectory.SelectFormat(baseMode.SelectedIndex==0?saved!.BaseFormat:baseMode.SelectedIndex==2?RemoteBaseFormat.File:RemoteBaseFormat.Dump);
             baseEditor.Visibility = baseMode.SelectedIndex == 0 ? Visibility.Collapsed : Visibility.Visible;
             ((FrameworkElement)baseCurrent.Parent).Visibility = baseMode.SelectedIndex == 0 ? Visibility.Visible : Visibility.Collapsed;
             baseCurrent.Text = saved?.Base.LocalPath ?? "";
@@ -156,7 +160,7 @@ public partial class ServersView
             }
             var slash=layout.Reference.IndexOf('/');
             destination?.SetReference(layout.Reference[..slash],layout.Reference[slash..]);
-            baseLocation.Text = layout.BasePath;
+            baseDirectory.SetPath(layout.BasePath,inputs.BaseFormat);
             platformLocation.Text = layout.PlatformPath;
             edtLocation.Text = layout.EdtPath ?? "";
             runnerLocation.Text = layout.RunnerPath;
@@ -179,6 +183,7 @@ public partial class ServersView
         });
         ContentPanel.Children.Add(destination);
         foreach (var field in new[] { baseFile, platformVersion, edtVersion, revision }) field.TextChanged += (_,_) => Refresh();
+        baseDirectory.Changed=Refresh;
         Refresh();
         var check = Button("Проверить состав", () =>
         {

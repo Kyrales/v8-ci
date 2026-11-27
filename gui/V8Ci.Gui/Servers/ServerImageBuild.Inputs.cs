@@ -38,6 +38,34 @@ public sealed partial class ServerImageBuild
         return slash<0?"base":ReadableSegment(LocalFileName(normalized[..slash]),true);
     }
 
+    internal static string ValidateBaseName(string value,RemoteBaseFormat format)
+    {
+        value=value.Trim();
+        if(value.Length is <1 or >80 || value is "." or ".." || value.StartsWith('.') ||
+            !Regex.IsMatch(value,@"\A[\p{L}\p{Nd}_-][\p{L}\p{Nd}_.-]*\z") ||
+            (format==RemoteBaseFormat.Dump && (!value.EndsWith(".dt",StringComparison.OrdinalIgnoreCase) || value.Length<=3)))
+            throw new ArgumentException(format==RemoteBaseFormat.Dump
+                ?"Укажите имя файла с расширением .dt без слешей."
+                :"Укажите имя папки базы без слешей: буквы, цифры, точка, дефис или подчёркивание.");
+        return value;
+    }
+    private string BaseDestination(RemoteImageInputs inputs,string name)
+    {
+        var selected=inputs.BaseName is null?null:ValidateBaseName(inputs.BaseName,inputs.BaseFormat);
+        var relative=inputs.BaseFormat==RemoteBaseFormat.Dump
+            ?"base/"+(selected??DumpName(inputs.Base.LocalPath))
+            :"base/"+(selected??BaseFolder(inputs.Base.LocalPath))+"/1Cv8.1CD";
+        var original=Destination(inputs.Base,"ci-image-inputs",name,relative);
+        if(selected is null || inputs.Base.ExistingServerPath is null)return original;
+        var prefix=root+"/inputs/";
+        if(inputs.Base.StorageScope==InputStorageScope && original.StartsWith(prefix,StringComparison.Ordinal))
+        {
+            var parts=original[prefix.Length..].Split('/');
+            parts[2]=selected;return prefix+string.Join('/',parts);
+        }
+        return ReadableInputRoot+"/"+relative;
+    }
+
     private string Destination(RemoteImageInput input,string component,string name,string relative)
     {
         if(input.ExistingServerPath is not { } existing)return ReadableInputRoot+"/"+relative;
@@ -59,7 +87,7 @@ public sealed partial class ServerImageBuild
         if(parts.Length<3 || !Regex.IsMatch(parts[0],@"\A[a-z0-9_-]{1,64}\z") ||
             parts.Skip(1).Any(part=>part is "" or "." or ".." || !Regex.IsMatch(part,@"\A[\p{L}\p{Nd}_.-]+\z")))return false;
         if(component=="ci-image-inputs")return parts[1]=="base" &&
-            (name=="base.dt"?parts.Length==3 && parts[2].EndsWith(".dt",StringComparison.Ordinal):parts.Length==4 && parts[3]=="1Cv8.1CD");
+            (name=="base.dt"?parts.Length==3 && parts[2].EndsWith(".dt",StringComparison.OrdinalIgnoreCase):parts.Length==4 && parts[3]=="1Cv8.1CD");
         return parts.Length==4 && parts[1]==component && parts[3]==name &&
             parts[2]==expectedRelative.Split('/')[1];
     }
