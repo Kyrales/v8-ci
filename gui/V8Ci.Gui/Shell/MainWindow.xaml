@@ -31,6 +31,10 @@
    </Grid>
   </Border>
   <TabControl x:Name="NavigationTabs" Grid.Row="3" TabStripPlacement="Left" ItemsSource="{Binding Sections}" SelectedIndex="{Binding SelectedSection}" Background="{DynamicResource SurfaceBrush}" Foreground="{DynamicResource TextBrush}" BorderBrush="{DynamicResource BorderBrush}" Padding="12">
+   <TabControl.ItemContainerStyle><Style TargetType="TabItem" BasedOn="{StaticResource {x:Type TabItem}}"><Style.Triggers>
+    <DataTrigger Binding="{Binding}" Value="Тесты"><Setter Property="Visibility" Value="Collapsed"/></DataTrigger>
+    <DataTrigger Binding="{Binding}" Value="Интеграции"><Setter Property="Visibility" Value="Collapsed"/></DataTrigger>
+   </Style.Triggers></Style></TabControl.ItemContainerStyle>
    <TabControl.ItemTemplate><DataTemplate><StackPanel Orientation="Horizontal">
     <TextBlock Text="{Binding}"/>
     <TextBlock Text="●" Foreground="{DynamicResource SuccessBrush}" Margin="10,0,0,0" ToolTip="{Binding DataContext.ConnectedServerLabel, RelativeSource={RelativeSource AncestorType=Window}}">

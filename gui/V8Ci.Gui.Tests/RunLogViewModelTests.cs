@@ -8,6 +8,27 @@ namespace V8Ci.Gui.Tests;
 public sealed class RunLogViewModelTests
 {
     [Fact]
+    public async Task IncomingLinesKeepExistingRowsWithoutResettingTheList()
+    {
+        await WithLog(async (root, observation) =>
+        {
+            var model=new RunLogViewModel(); model.UpdateObservation(observation);
+            await model.ReadNextPageAsync(CancellationToken.None);
+            var first=model.VisibleLines[0];
+            var changes=new List<System.Collections.Specialized.NotifyCollectionChangedAction>();
+            model.VisibleLines.CollectionChanged+=(_,e)=>changes.Add(e.Action);
+            await File.AppendAllTextAsync(Path.Combine(root,"test.log"),"incoming output\n");
+            await model.ReadNextPageAsync(CancellationToken.None);
+            Assert.Same(first,model.VisibleLines[0]);
+            Assert.NotEmpty(changes);
+            Assert.All(changes,action=>Assert.Equal(System.Collections.Specialized.NotifyCollectionChangedAction.Add,action));
+            changes.Clear();
+            await model.ReadNextPageAsync(CancellationToken.None);
+            Assert.Empty(changes);
+        });
+    }
+
+    [Fact]
     public async Task ParallelGroupsKeepIndependentTimingWhenOneFinishesAndAnotherRetries()
     {
         await WithLog(async (root, observation) =>
