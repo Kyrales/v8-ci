@@ -68,7 +68,6 @@ public sealed partial class ServerImageBuild
     private readonly string root;
     private readonly string scope;
     private readonly string docker;
-    private readonly bool dockerman;
 
     public ServerImageBuild(IServerSsh ssh, ServerProfile profile) : this(ssh, profile, CiImageRuntime.OpenAsync) { }
 
@@ -77,13 +76,11 @@ public sealed partial class ServerImageBuild
         this.ssh = ssh;
         this.profile = profile;
         this.openRuntime = openRuntime;
+        // Image distributions use the agreed common storage root, including existing operations.
         root = "/srv/v8-ci";
-        dockerman = Uri.TryCreate(profile.ProjectUrl, UriKind.Absolute, out var project) &&
-            project.Host.Equals("gitlab.kpkrs.ru", StringComparison.OrdinalIgnoreCase) &&
-            project.AbsolutePath.TrimEnd('/') == "/otus/v8_ci_gitlab";
         var projectHash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(profile.ProjectUrl ?? "")));
         scope = $"{profile.Id:N}/{projectHash}";
-        var config = profile.DockerConfigPath ?? (dockerman ? ServerRegistry.DockermanDockerConfig : null);
+        var config = profile.DockerConfigPath;
         docker = config is null ? "docker" : "docker --config " + Quote(ValidateAbsolutePath(config));
     }
 
@@ -97,13 +94,6 @@ public sealed partial class ServerImageBuild
     internal RemoteImageBuildPlan Describe(Guid operationId, RemoteImageInputs inputs)
     {
         var baseName = inputs.BaseFormat == RemoteBaseFormat.Dump ? "base.dt" : "1Cv8.1CD";
-        var unavailable = dockerman ? (inputs.BaseFormat, inputs.PlatformVersion, inputs.Edt) switch
-        {
-            (RemoteBaseFormat.File, _, _) => "Текущий pipeline dockerman требует исходную выгрузку base.dt.",
-            (_, not "8.5.1.1522", _) => "Текущий pipeline dockerman требует платформу 8.5.1.1522.",
-            (_, _, null) => "Для активации на dockerman нужна подтверждённая поддержка сборки без EDT в CI-проекте.",
-            _ => null
-        } : null;
         var repository = inputs.TargetRepository ?? ServerImageTarget.QualifiedRepository(profile);
         // Older operations used this exact bare repository before destinations were persisted.
         if (repository != "v8-ci-remote") ServerImageTarget.ValidateQualifiedRepository(repository);
@@ -112,7 +102,7 @@ public sealed partial class ServerImageBuild
             Destination(inputs.Platform,"platform","platform.run","platform/"+ReadableSegment(inputs.PlatformVersion)+"/platform.run"),
             inputs.Edt is { } edt ? Destination(edt,"edt","edt.tar.gz","edt/"+ReadableSegment(inputs.EdtVersion)+"/edt.tar.gz") : null,
             repository != "v8-ci-remote" && !repository.StartsWith("local/", StringComparison.Ordinal))
-            { ActivationUnavailableReason = unavailable,CandidateReference=Reference(operationId,repository),StorageScope=InputStorageScope,
+            { CandidateReference=Reference(operationId,repository),StorageScope=InputStorageScope,
                 RunnerPath=Destination(new RemoteImageInput("",inputs.RunnerServerPath){StorageScope=inputs.RunnerStorageScope},"v8-runner","v8-runner","v8-runner/"+ReadableSegment(inputs.RunnerRevision)+"/v8-runner") };
     }
 
@@ -419,14 +409,13 @@ public sealed partial class ServerImageBuild
     {
         var script = Template("remote-image-build");
         var id = operationId.ToString("N");
-        var localBase = plan.RequiresPush && dockerman ? "v8-ci-remote-base:" + id : plan.Reference;
-        var policy = dockerman && profile.PolicyPath == "/srv/v8-ci/policy.yaml"
-            ? "/srv/v8-ci-gitlab/tools/v8-ci-policy.yaml" : profile.PolicyPath;
-        var seed=inputs.BaseFormat==RemoteBaseFormat.Dump?"base.dt":"1Cv8.1CD";
-        var overlayEdt=inputs.Edt is null?"test ! -e /opt/1C/1CE":"test -d /opt/1C/1CE";
-        var overlay = plan.RequiresPush && dockerman ? $$"""
+        var localBase = plan.Reference;
+        var policy = profile.PolicyPath;
+        var overlay = $$"""
+            # An existing configured server policy is optional image content.
+            # A missing policy never restricts the selected platform/base/EDT composition.
+            if {{RegularFile(ValidateAbsolutePath(policy))}}; then
             stage=overlay; state running
-            {{RegularFile(ValidateAbsolutePath(policy))}}
             mkdir overlay
             cp -- {{Quote(policy)}} overlay/policy.yaml
             cp -- context/v8-ci overlay/v8-ci
@@ -434,11 +423,12 @@ public sealed partial class ServerImageBuild
             FROM {{localBase}}
             COPY v8-ci /usr/local/bin/v8-ci
             COPY policy.yaml /etc/v8-ci/policy.yaml
-            RUN chmod 0755 /usr/local/bin/v8-ci && /usr/local/bin/v8-ci --help >/dev/null && test -s /etc/v8-ci/policy.yaml && test -s /opt/onec-ci/base-ib/{{seed}} && test -x /opt/1cv8/x86_64/{{inputs.PlatformVersion}}/ibcmd && {{overlayEdt}}
-            LABEL org.opencontainers.image.title="v8_ci_gitlab CI"
+            RUN chmod 0755 /usr/local/bin/v8-ci && /usr/local/bin/v8-ci --help >/dev/null && test -s /etc/v8-ci/policy.yaml
+            LABEL org.opencontainers.image.title="v8-ci CI"
             DOCKERFILE
             docker_cmd build --platform linux/amd64 --tag "$reference" --label v8-ci.build-operation="$id" overlay
-            """ : "";
+            fi
+            """;
         var verifyBase = inputs.BaseFormat == RemoteBaseFormat.File ? """
             printf '%s\n' 'Проверка доступа к файловой исходной базе'
             docker_cmd run --rm --network none --cap-drop ALL --security-opt no-new-privileges \

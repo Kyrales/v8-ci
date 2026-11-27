@@ -10,6 +10,14 @@ public sealed class RemoteImageBuildTests
     private static readonly ServerProfile Profile = new() { Host = "build.example" };
 
     [Fact]
+    public void ImageInputsKeepAgreedSharedStorageRootIndependentOfRuntimeStateRoot()
+    {
+        var plan=new ServerImageBuild(new FixtureSsh(),Profile with {StateRoot="/srv/custom-ci"}).Preview(Operation,Inputs());
+        Assert.StartsWith("/srv/v8-ci/inputs/",plan.BasePath);
+        Assert.StartsWith("/srv/v8-ci/inputs/",plan.PlatformPath);
+    }
+
+    [Fact]
     public async Task LowDiskSpaceStopsBeforeCreatingOperationOrUploadingFiles()
     {
         using var source = new LocalInputs();
@@ -124,6 +132,23 @@ public sealed class RemoteImageBuildTests
         Assert.DoesNotContain("docker_cmd push", script);
     }
 
+    [Theory]
+    [InlineData("https://gitlab.kpkrs.ru/otus/v8_ci_gitlab")]
+    [InlineData("https://another.example/team/custom")]
+    public async Task CustomPolicyIsTakenFromProfileWithoutProjectAddressOverrides(string projectUrl)
+    {
+        using var source=new LocalInputs();var ssh=new FixtureSsh();
+        var profile=Profile with {CiProvider="GitLab",ProjectUrl=projectUrl,WorkingImage="registry.example/ci:active",PolicyPath="/srv/custom/policy.yaml"};
+        var builder=new ServerImageBuild(ssh,profile,_=>Task.FromResult<Stream>(new MemoryStream("runtime"u8.ToArray())));
+        await builder.BuildAsync(Operation,source.Inputs,null,default);
+        var script=ssh.Uploads.Single(item=>item.Path.EndsWith("/build.sh",StringComparison.Ordinal)).Contents;
+        Assert.Contains("/srv/custom/policy.yaml",script);
+        Assert.DoesNotContain("v8_ci_gitlab CI",script);
+        Assert.DoesNotContain("/srv/v8-ci-gitlab/tools/v8-ci-policy.yaml",script);
+        Assert.Contains("if test -f '/srv/custom/policy.yaml'",script);
+        Assert.DoesNotContain("/ibcmd",script);
+    }
+
     [Fact]
     public async Task ExistingInputsSurviveFailedBuild()
     {
@@ -177,8 +202,11 @@ public sealed class RemoteImageBuildTests
         public void Report(RemoteImageTransferProgress value)=>Values.Add(value);
     }
 
-    [Fact]
-    public void DockermanWithNoEdtPublishesSeparateTagButDoesNotActivateInIncompatiblePipeline()
+    [Theory]
+    [InlineData("8.5.4.2072",false,RemoteBaseFormat.Dump)]
+    [InlineData("8.3.27.1859",true,RemoteBaseFormat.File)]
+    [InlineData("8.5.1.1522",false,RemoteBaseFormat.File)]
+    public void ProjectIdentityDoesNotRestrictUserSelectedComposition(string version,bool edt,RemoteBaseFormat format)
     {
         var profile = Profile with
         {
@@ -187,11 +215,13 @@ public sealed class RemoteImageBuildTests
         };
         var builder = new ServerImageBuild(new FixtureSsh(), profile);
 
-        var without = builder.Preview(Operation, Inputs());
+        var inputs=Inputs(format) with {PlatformVersion=version,Edt=edt?new(@"C:\source\edt.tar.gz"):null};
+        var without = builder.Preview(Operation, inputs);
         Assert.True(without.RequiresPush);
-        Assert.False(without.IsActivationEligible);
-        Assert.Equal("registry.example/ci:8.5.1.1522_no-edt_dt",without.Reference);
-        Assert.Contains("без EDT", without.ActivationUnavailableReason);
+        Assert.True(without.IsActivationEligible);
+        Assert.Null(without.ActivationUnavailableReason);
+        var other=new ServerImageBuild(new FixtureSsh(),profile with {ProjectUrl="https://other.example/group/project"}).Preview(Operation,inputs);
+        Assert.Equal(other.Reference,without.Reference);
         var with = builder.Preview(Operation, Inputs() with { Edt = new(@"C:\source\edt.tar.gz") });
         Assert.True(with.RequiresPush);
         Assert.StartsWith("registry.example/ci:", with.Reference);
