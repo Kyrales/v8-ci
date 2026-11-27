@@ -1972,7 +1972,7 @@ public sealed class RunViewModelTests
         try
         {
             await File.WriteAllTextAsync(Path.Combine(project, "v8ci.yaml"), "version: 2\ndefault_pipeline: ci\ndefault_profile: local\ninfobase: {type: file}\nprofiles:\n  local:\n    executor: {type: local}\npipelines: {ci: [v8.prepare, v8.cleanup], unit: [v8.prepare, v8.cleanup]}\n");
-            await File.WriteAllTextAsync(Path.Combine(project, "v8project.yaml"), "workPath: build\ninfobase: {connection: File=placeholder}\n");
+            await File.WriteAllTextAsync(Path.Combine(project, "v8project.yaml"), "basePath: .\nformat: DESIGNER\nsource-set: [{name: main, type: CONFIGURATION, path: .}]\nworkPath: build\ninfobase: {connection: File=placeholder}\n");
             var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(project), CancellationToken.None);
             var environment = await EnvironmentWorkspace.LoadAsync(documents, Path.Combine(root, "environment"), CancellationToken.None);
             var policy = await PolicyWorkspace.LoadAsync(documents, environment, Path.Combine(root, "policies"), CancellationToken.None);

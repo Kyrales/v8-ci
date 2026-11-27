@@ -10,6 +10,29 @@ public sealed class RemoteServersTests : IDisposable
     private readonly string root = Directory.CreateTempSubdirectory().FullName;
 
     [Fact]
+    public void ConnectionTimeoutExplainsUnavailableServerAndPreservesCause()
+    {
+        var profile = new ServerProfile { Name = "Test", Host = "192.168.1.43", Username = "root" };
+        var cause = new OperationCanceledException();
+        var error = ServerSsh.ConnectionFailure(profile, cause);
+        Assert.Equal(TimeSpan.FromSeconds(5), ServerSsh.ConnectionTimeout);
+        Assert.Contains("192.168.1.43:22", error.Message);
+        Assert.Contains("не ответил за 5 секунд", error.Message);
+        Assert.Contains("выключен", error.Message);
+        Assert.Same(cause, error.InnerException);
+    }
+
+    [Fact]
+    public void ConnectionFailureDistinguishesLoginFromUnavailableServer()
+    {
+        var profile = new ServerProfile { Name = "Test", Host = "example.test", Username = "root" };
+        Assert.Contains("пароль или SSH-ключ", ServerSsh.ConnectionFailure(profile,
+            new Renci.SshNet.Common.SshAuthenticationException("Authentication failed")).Message);
+        Assert.Contains("отклонил SSH-подключение", ServerSsh.ConnectionFailure(profile,
+            new System.Net.Sockets.SocketException((int)System.Net.Sockets.SocketError.ConnectionRefused)).Message);
+    }
+
+    [Fact]
     public async Task CredentialsAreNotSerialized()
     {
         const string password = "SyntheticSSHPassword-746";

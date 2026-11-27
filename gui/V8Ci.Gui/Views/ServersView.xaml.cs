@@ -244,6 +244,7 @@ public partial class ServersView : UserControl
     {
         if (DataContext is not ShellViewModel { HasProject: true }) throw new InvalidOperationException("Выберите проект вверху.");
         var token = ConnectionToken;
+        StatusText.Text=$"Подключение к {profile.Host}:{profile.Port} по SSH… Ожидание ответа до 5 секунд.";
         var saved = profiles.FirstOrDefault(item => item.Id == profile.Id);
         var candidate = new ServerSsh(profile, store, credential);
         ServerInspection result;
@@ -294,6 +295,7 @@ public partial class ServersView : UserControl
         busy = true;
         IsEnabled = false;
         try { await action(); }
+        catch(ServerConnectionException error) { DisconnectCore(); ShowCard(); StatusText.Text=error.Message; }
         catch (OperationCanceledException) { StatusText.Text = "Операция прервана. При повторном подключении проверьте состояние сервера."; }
         catch (Renci.SshNet.Common.SshException error) { DisconnectCore(); ShowCard(); StatusText.Text = error.Message; }
         catch (TimeoutException error) { DisconnectCore(); ShowCard(); StatusText.Text = error.Message; }
