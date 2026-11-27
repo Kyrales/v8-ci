@@ -26,6 +26,7 @@ public sealed record RemoteImageInputs
     public string RunnerRepository { get; init; } = DefaultRunnerRepository;
     public string RunnerRevision { get; init; } = "develop";
     public string BaseLogin { get; init; } = "";
+    public string? BaseName { get; init; }
     public string? TargetRepository { get; init; }
     public string? RunnerServerPath { get; init; }
     public string? RunnerStorageScope { get; init; }
@@ -41,7 +42,7 @@ public sealed record RemoteImageBuildPlan(string Reference, string BasePath, str
 
     public RemoteImageInputs Promote(RemoteImageInputs inputs) => inputs with
     {
-        Base = inputs.Base with { ExistingServerPath = BasePath,StorageScope=inputs.Base.ExistingServerPath is null?StorageScope:inputs.Base.StorageScope },
+        Base = inputs.Base with { ExistingServerPath = BasePath,StorageScope=inputs.Base.ExistingServerPath!=BasePath?StorageScope:inputs.Base.StorageScope },
         Platform = inputs.Platform with { ExistingServerPath = PlatformPath,StorageScope=inputs.Platform.ExistingServerPath is null?StorageScope:inputs.Platform.StorageScope },
         Edt = inputs.Edt is { } edt ? edt with { ExistingServerPath = EdtPath,StorageScope=edt.ExistingServerPath is null?StorageScope:edt.StorageScope } : null,
         RunnerServerPath=RunnerPath,RunnerStorageScope=StorageScope
@@ -107,7 +108,7 @@ public sealed partial class ServerImageBuild
         // Older operations used this exact bare repository before destinations were persisted.
         if (repository != "v8-ci-remote") ServerImageTarget.ValidateQualifiedRepository(repository);
         return new RemoteImageBuildPlan(CombinedReference(inputs,repository),
-            Destination(inputs.Base,"ci-image-inputs",baseName,inputs.BaseFormat==RemoteBaseFormat.Dump?"base/"+DumpName(inputs.Base.LocalPath):"base/"+BaseFolder(inputs.Base.LocalPath)+"/1Cv8.1CD"),
+            BaseDestination(inputs,baseName),
             Destination(inputs.Platform,"platform","platform.run","platform/"+ReadableSegment(inputs.PlatformVersion)+"/platform.run"),
             inputs.Edt is { } edt ? Destination(edt,"edt","edt.tar.gz","edt/"+ReadableSegment(inputs.EdtVersion)+"/edt.tar.gz") : null,
             repository != "v8-ci-remote" && !repository.StartsWith("local/", StringComparison.Ordinal))
@@ -133,7 +134,7 @@ public sealed partial class ServerImageBuild
         foreach (var (input, _, destination) in Files(inputs, plan))
         {
             if (input.ExistingServerPath is null) continue;
-            var check = await ssh.RunAsync(StoredInputCheck(input,destination), ct);
+            var check = await ssh.RunAsync(StoredInputCheck(input,input.ExistingServerPath), ct);
             if (check.ExitCode != 0) missing.Add(destination);
         }
         return missing.ToArray();
@@ -173,8 +174,8 @@ public sealed partial class ServerImageBuild
                 progress?.Report("Передача: " + name);
                 var staged = context + "/inputs/" + name;
                 if (input.ExistingServerPath is null) await UploadInputAsync(input.LocalPath, name, staged, ct,transferProgress);
-                else await RequireAsync($"{StoredInputCheck(input,destination)} && (umask 077; cp --reflink=auto -- {Quote(destination)} {Quote(staged)})",
-                    "Сохранённый вход недоступен: " + destination, ct, TimeSpan.FromMinutes(30));
+                else await RequireAsync($"{StoredInputCheck(input,input.ExistingServerPath)} && (umask 077; cp --reflink=auto -- {Quote(input.ExistingServerPath)} {Quote(staged)})",
+                    "Сохранённый вход недоступен: " + input.ExistingServerPath, ct, TimeSpan.FromMinutes(30));
             }
             progress?.Report("Передача рецепта и встроенного v8-ci");
             await UploadWithProgressAsync(runtime,"v8-ci",context+"/v8-ci",ct,transferProgress);
@@ -448,7 +449,7 @@ public sealed partial class ServerImageBuild
         var edtCheck = inputs.Edt is not null ? "test -x /opt/1C/1CE/components/1cedt/1cedt;" : "test ! -e /opt/1C/1CE;";
         var seedCheck = "/opt/onec-ci/base-ib/" + files[0].Name;
         var check = $"v8-ci --version; v8-ci --help >/dev/null; test \"$(v8-runner --version)\" = \"v8-runner $1\"; test -x /opt/1cv8/x86_64/{inputs.PlatformVersion}/1cv8; test -s {seedCheck}; {edtCheck} test -S /tmp/.X11-unix/X99";
-        var promotions = files.Where(file => file.Input.ExistingServerPath is null).Select(file =>
+        var promotions = files.Where(file => file.Input.ExistingServerPath != file.Destination).Select(file =>
             $"promote {Quote("context/inputs/" + file.Name)} {Quote(file.Destination)}")
             .Append($"promote context/inputs/v8-runner {Quote(plan.RunnerPath)} 700");
         var replacements = new Dictionary<string, string>
