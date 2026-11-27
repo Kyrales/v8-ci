@@ -2,7 +2,7 @@ namespace V8Ci.Gui.Servers;
 
 public sealed partial class ServerMaintenance
 {
-    public async Task<ServerInspection> UpdateDockerAsync(bool confirmed, CancellationToken ct)
+    public async Task<ServerInspection> UpdateDockerAsync(bool confirmed, CancellationToken ct, string directStateRoot = "/srv/v8-ci")
     {
         if (!confirmed) throw new InvalidOperationException("Подтвердите обновление Docker Engine: служба может перезапуститься.");
         var initial = await InspectAsync(ct);
@@ -18,7 +18,8 @@ public sealed partial class ServerMaintenance
             else printf '%s\n' 'Для обновления Docker нужны root или доступный sudo без запроса пароля.' >&2; exit 77
             fi
             """;
-        var updated = await ssh.RunAsync(ShellText(command), ct, ShellText(DockerUpdate), TimeSpan.FromMinutes(15));
+        var script = DockerUpdate.Replace("{{DIRECT_RUN_ROOT}}", ServerSsh.Quote(ServerSsh.ValidateAbsolutePath(directStateRoot).TrimEnd('/') + "/direct"), StringComparison.Ordinal);
+        var updated = await ssh.RunAsync(ShellText(command), ct, ShellText(script), TimeSpan.FromMinutes(15));
         if (updated.ExitCode != 0)
             throw new InvalidOperationException($"Обновление Docker завершилось с ошибкой ({updated.ExitCode}). {updated.Error.Trim()}");
         var after = await InspectAsync(ct);
@@ -52,8 +53,9 @@ public sealed partial class ServerMaintenance
                 printf '%s\n' 'Обновление запрещено: на сервере работают контейнеры. Дождитесь завершения работ и остановите их самостоятельно.' >&2
                 return 75
             fi
-            if [ -d /srv/v8-ci/ci-image-builds ]; then
-                locks=$(find /srv/v8-ci/ci-image-builds -type f \( -name worker.lock -o -name finalize.lock \)) || return 1
+            for builds in /srv/v8-ci/ci-image-builds {{DIRECT_RUN_ROOT}}; do
+              if [ -d "$builds" ]; then
+                locks=$(find "$builds" -type f \( -name worker.lock -o -name finalize.lock \)) || return 1
                 printf '%s\n' "$locks" | while IFS= read -r lock; do
                     [ -n "$lock" ] || continue
                     flock -n "$lock" -c true || {
@@ -61,7 +63,8 @@ public sealed partial class ServerMaintenance
                         exit 75
                     }
                 done || return 75
-            fi
+              fi
+            done
         }
         check_idle
         apt-get -o DPkg::Lock::Timeout=0 -o APT::Update::Error-Mode=any update

@@ -44,25 +44,66 @@ public partial class RemoteRunsView : UserControl
     private int historyPages = 1;
     private long detailsVersion;
     private bool historyMode;
+    private DirectRunsView? direct;
+    private ShellViewModel? routingShell;
+
+    internal static bool UsesDirectSsh(ServerProfile profile) =>
+        string.IsNullOrWhiteSpace(profile.ProjectUrl) || string.IsNullOrWhiteSpace(profile.CiProvider);
+
+    private bool RouteDirect(RemoteWorkspace connected)
+    {
+        var enabled=UsesDirectSsh(connected.Profile);
+        ProviderPanel.Visibility=enabled?Visibility.Collapsed:Visibility.Visible;
+        DirectHost.Visibility=enabled?Visibility.Visible:Visibility.Collapsed;
+        if(enabled)
+        {
+            timer.Stop();
+            if(direct is null) { direct=new(); DirectHost.Content=direct; }
+            direct.HistoryMode=HistoryMode;
+        }
+        return enabled;
+    }
 
     public bool HistoryMode
     {
         get=>historyMode;
-        set { historyMode=value; if(Pipelines is not null) Pipelines.Visibility=value?Visibility.Visible:Visibility.Collapsed; }
+        set { historyMode=value; if(Pipelines is not null) Pipelines.Visibility=value?Visibility.Visible:Visibility.Collapsed; if(direct is not null) direct.HistoryMode=value; }
     }
     private ShellViewModel Shell => (ShellViewModel)DataContext;
 
     public RemoteRunsView()
     {
         InitializeComponent();
+        DataContextChanged+=(_,_)=>BindRoutingShell();
+        Loaded+=async(_,_)=> { BindRoutingShell(); await ObserveAsync(true); StartTimerIfCurrent(); };
         IsVisibleChanged += async (_, _) =>
         {
             if (!IsVisible) { timer.Stop(); ++detailsVersion; return; }
             await ObserveAsync(true);
-            if (IsVisible) timer.Start();
+            StartTimerIfCurrent();
         };
-        Unloaded += (_,_) => { timer.Stop(); ++detailsVersion; display?.Dispose(); display=null; workspace=null; };
+        Unloaded += (_,_) => { timer.Stop(); ++detailsVersion; display?.Dispose(); display=null; workspace=null; if(routingShell is not null) routingShell.PropertyChanged-=RoutingChanged; routingShell=null; };
         timer.Tick += async (_,_) => await ObserveAsync(false);
+    }
+
+    private void BindRoutingShell()
+    {
+        if(ReferenceEquals(routingShell,DataContext)) return;
+        if(routingShell is not null) routingShell.PropertyChanged-=RoutingChanged;
+        routingShell=DataContext as ShellViewModel;
+        if(routingShell is not null) routingShell.PropertyChanged+=RoutingChanged;
+        if(routingShell?.RemoteWorkspace is null) timer.Stop();
+    }
+    private void StartTimerIfCurrent()
+    {
+        if(IsLoaded && IsVisible && DataContext is ShellViewModel { RemoteWorkspace: { } connected } &&
+            !connected.Connection.IsCancellationRequested && !UsesDirectSsh(connected.Profile)) timer.Start();
+    }
+    private async void RoutingChanged(object? sender,System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if(e.PropertyName!=nameof(ShellViewModel.RemoteServer) || !IsVisible) return;
+        await ObserveAsync(true);
+        StartTimerIfCurrent();
     }
 
     private void Local(object sender,RoutedEventArgs e) => Shell.ReturnToLocal();
@@ -73,7 +114,7 @@ public partial class RemoteRunsView : UserControl
         historyPages++;
         await ObserveAsync(false);
     }
-    private bool Current(RemoteWorkspace value) => IsVisible && ReferenceEquals(value,Shell.RemoteWorkspace) && !value.Connection.IsCancellationRequested;
+    private bool Current(RemoteWorkspace value) => IsLoaded && IsVisible && DataContext is ShellViewModel shell && ReferenceEquals(value,shell.RemoteWorkspace) && !value.Connection.IsCancellationRequested;
     private bool DetailsCurrent(RemoteWorkspace value,long version) => Current(value) && version==detailsVersion;
 
     private void ClearDetails()
@@ -97,6 +138,7 @@ public partial class RemoteRunsView : UserControl
     private async Task ObserveAsync(bool loadReferences)
     {
         if (DataContext is not ShellViewModel shell || shell.RemoteWorkspace is not { } connected || working) return;
+        if(RouteDirect(connected)) return;
         working=true;
         LaunchButton.IsEnabled=false;
         try
@@ -193,7 +235,7 @@ public partial class RemoteRunsView : UserControl
         {
             working=false;
             LaunchButton.IsEnabled=!launchUnknown && Current(connected) && project is not null && References.SelectedItem is CiRef;
-            if(IsVisible && !ReferenceEquals(connected,Shell.RemoteWorkspace))
+            if(IsLoaded && IsVisible && DataContext is ShellViewModel currentShell && !ReferenceEquals(connected,currentShell.RemoteWorkspace))
                 _=Dispatcher.BeginInvoke(new Action(async()=>await ObserveAsync(true)));
         }
     }

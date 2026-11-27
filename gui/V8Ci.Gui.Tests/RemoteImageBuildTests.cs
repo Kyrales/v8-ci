@@ -75,6 +75,8 @@ public sealed class RemoteImageBuildTests
         Assert.DoesNotContain("scripts/prune-edt-natives.sh", files.Keys);
         Assert.Contains("v8-runner 0.12.0-beta.1", files["Dockerfile"]);
         Assert.Contains("LABEL v8-ci.runtime=\"embedded-musl\"", files["Dockerfile"]);
+        Assert.Contains("NH_SERVER_ADDR = ${ONEC_HASP_SERVER}", files["scripts/entrypoint.sh"]);
+        Assert.Contains("NH_USE_BROADCAST = Disabled", files["scripts/entrypoint.sh"]);
     }
 
     [Fact]

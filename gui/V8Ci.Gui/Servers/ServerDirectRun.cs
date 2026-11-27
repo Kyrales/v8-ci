@@ -1,0 +1,298 @@
+using System.Formats.Tar;
+using System.IO;
+using System.IO.Compression;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+using V8Ci.Gui.Configuration;
+using YamlDotNet.RepresentationModel;
+
+namespace V8Ci.Gui.Servers;
+
+internal sealed record DirectRunRequest(string ProjectRoot, string ConfigurationPath, string Pipeline, string Profile,
+    IReadOnlyList<string>? OnlyStages, IReadOnlyDictionary<string,string> Environment, string ImageReference);
+internal sealed record DirectRunSubmission(string Id, string Root, string ConfigurationPath, string Pipeline, string Profile)
+{
+    public int Version { get; init; } = 1;
+    public long SubmittedUnixMs { get; init; } = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+    public string PolicyPath { get; init; } = "";
+    [System.Text.Json.Serialization.JsonIgnore]
+    public DateTimeOffset SubmittedAtLocal => SubmittedUnixMs is >= 0 and <= 253402300799999
+        ? DateTimeOffset.FromUnixTimeMilliseconds(SubmittedUnixMs).ToLocalTime() : DateTimeOffset.MinValue;
+}
+internal sealed record DirectRunObservation(DirectRunSubmission Submission, RemoteRun? Run, string Console, int? ExitCode, bool Active);
+
+internal sealed partial class ServerDirectRun(IServerSsh ssh, ServerProfile profile, string localProjectId)
+{
+    internal string ProjectRoot => ServerSsh.ValidateAbsolutePath(profile.StateRoot).TrimEnd('/') + "/direct/" +
+        Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(Path.GetFullPath(localProjectId).TrimEnd('\\','/').ToUpperInvariant())));
+
+    internal async Task<DirectRunSubmission> StartAsync(DirectRunRequest request, CancellationToken ct)
+    {
+        var implicitProfile=string.IsNullOrWhiteSpace(request.Profile);
+        if(implicitProfile) request=request with { Profile="__direct" };
+        var id = Guid.NewGuid().ToString("D");
+        var root = ProjectRoot + "/" + id;
+        var local = Path.GetFullPath(request.ProjectRoot);
+        var config = Path.GetFullPath(request.ConfigurationPath, local);
+        var relative = Relative(local, config);
+        var remoteConfig = root + "/workspace/" + relative + ".direct.json";
+        var submission = new DirectRunSubmission(id,root,remoteConfig,request.Pipeline,request.Profile) { PolicyPath=root+"/policy.json" };
+        var effective = ParseConfiguration(await File.ReadAllTextAsync(config,ct));
+        var selected=effective["profiles"]?[request.Profile] as JsonObject;
+        if(implicitProfile) selected=new JsonObject();
+        if (selected is null || effective["pipelines"] is not JsonObject pipelines || !pipelines.ContainsKey(request.Pipeline))
+            throw new InvalidOperationException("Выберите существующие профиль и конвейер проекта.");
+        var executor = (selected["executor"] ?? effective["executor"])?.DeepClone() as JsonObject ?? new JsonObject();
+        executor["type"] = "docker";
+        executor["image"] = request.ImageReference;
+        selected["executor"] = executor;
+        // Only the selected profile is executed; removing others avoids shipping their credentials.
+        effective["profiles"] = new JsonObject { [request.Profile] = selected.DeepClone() };
+        effective.Remove("executor");
+        if(selected["infobase"] is not null) effective.Remove("infobase");
+        var selectedPipeline=pipelines[request.Pipeline]!.DeepClone();
+        effective["pipelines"]=new JsonObject { [request.Pipeline]=selectedPipeline };
+        effective["default_pipeline"]=request.Pipeline;
+        effective["default_profile"]=request.Profile;
+        var steps=(selectedPipeline as JsonArray??(selectedPipeline as JsonObject)?["steps"] as JsonArray??[])
+            .Select(step=>step is JsonObject specification?specification["step"]?.GetValue<string>():step?.GetValue<string>()).OfType<string>().ToArray();
+        foreach(var (section,stage) in new[]{("release","release.publish"),("report","report.publish"),("notify","notify.send"),("sonar","sonar.scan")})
+            if(!steps.Contains(stage) || request.OnlyStages is { } only && !only.Contains(stage)) effective.Remove(section);
+        var runnerValue=(selected["project"]??effective["project"])?.GetValue<string>()??"v8project.yaml";
+        runnerValue=Regex.Replace(runnerValue,@"\$\{([A-Za-z_][A-Za-z0-9_]*)\}",match=>
+            request.Environment.TryGetValue(match.Groups[1].Value,out var value)?value:throw new IOException("Не задана переменная пути проекта: "+match.Groups[1].Value));
+        var runnerPath=Path.GetFullPath(runnerValue,Path.GetDirectoryName(config)!);
+        Relative(local,runnerPath);
+        var runnerConfig=ParseConfiguration(await File.ReadAllTextAsync(runnerPath,ct));
+        var requiredDirectories=(runnerConfig["source-set"] as JsonArray??[]).OfType<JsonObject>()
+            .Select(source=>source["path"]?.GetValue<string>()).OfType<string>()
+            .Select(path=>Path.GetFullPath(path,Path.GetDirectoryName(runnerPath)!)).ToArray();
+        foreach(var path in requiredDirectories) Relative(local,path);
+        RewritePaths(effective,local,Path.GetDirectoryName(config)!,root + "/workspace");
+        var referenced = ReferencedEnvironment(effective,request.Environment);
+        foreach(var pair in ReferencedEnvironment(runnerConfig,request.Environment)) referenced[pair.Key]=pair.Value;
+        RewritePaths(runnerConfig,local,Path.GetDirectoryName(runnerPath)!,root+"/workspace");
+        foreach (var name in executor["env"] as JsonArray ?? [])
+            if (name?.GetValue<string>() is { } key && request.Environment.TryGetValue(key,out var value)) referenced[key]=value;
+        var archive = Path.Combine(Path.GetTempPath(),"v8-ci-direct-"+id+".tar.gz");
+        var stagingPrepared=false;
+        var launchDispatched=false;
+        try
+        {
+            await CreateArchiveAsync(local,config,relative+".direct.json",effective,archive,runnerPath,runnerConfig,requiredDirectories,ct);
+            // Resolve the tag on the target daemon, then pin both configuration and invocation.
+            var images = await new ServerRegistry(ssh,profile.Registry,profile.WorkingImage,profile.DockerConfigPath).ListImagesAsync(ct);
+            var image = images.FirstOrDefault(value=>value.Reference==request.ImageReference || value.Id==request.ImageReference);
+            if(image is null || !image.IsCiImage || !Regex.IsMatch(image.Id,@"\Asha256:[a-f0-9]{64}\z"))
+                throw new InvalidOperationException("Выберите проверенный CI-образ, установленный на сервере.");
+            var preparation = await ssh.RunAsync("python3 -",ct,PythonParameters(new { project=ProjectRoot, root })+Prepare);
+            Require(preparation,"Не удалось подготовить изолированный каталог SSH-запуска.");
+            stagingPrepared=true;
+            await using (var input=File.OpenRead(archive)) await ssh.UploadAsync(input,root+"/project.tar.gz",ct);
+            var args = new List<string> { profile.BinaryPath,"--config",remoteConfig,"--policy",submission.PolicyPath,"--gui-events","--gui-control","run",request.Pipeline,"--profile",request.Profile,"--expected-docker-image-id",image.Id };
+            foreach(var stage in request.OnlyStages??[]) { args.Add("--only-stage"); args.Add(stage); }
+            var payload = new { project=ProjectRoot, root, submission, args, environment=referenced, imageId=image.Id, worker=Worker };
+            launchDispatched=true;
+            var launched = await ssh.RunAsync("python3 -",ct,PythonParameters(payload)+Launch);
+            Require(launched,"Не удалось запустить проект по SSH. Проверьте доступы, образ и отсутствие активного запуска этого проекта.");
+            return submission;
+        }
+        catch
+        {
+            // A dispatched launch may have succeeded even when SSH lost its response.
+            if(stagingPrepared && !launchDispatched)
+                try
+                {
+                    using var cleanup=new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                    await ssh.RunAsync("python3 -",cleanup.Token,PythonParameters(new { project=ProjectRoot, root })+DiscardStaging,TimeSpan.FromSeconds(5));
+                }
+                catch(Exception) { /* Preserve the original failure if bounded best-effort cleanup also fails. */ }
+            throw;
+        }
+        finally { File.Delete(archive); }
+    }
+
+    internal static JsonObject ParseConfiguration(string text)
+    {
+        var yaml=new YamlStream(); yaml.Load(new StringReader(text));
+        return FieldValidation.ToJson(yaml.Documents.Single().RootNode) as JsonObject ?? throw new IOException("Ожидался объект настроек проекта.");
+    }
+
+    internal static Dictionary<string,string> ReferencedEnvironment(JsonNode config,IReadOnlyDictionary<string,string> environment)
+    {
+        var result=new Dictionary<string,string>(StringComparer.Ordinal);
+        foreach(Match match in Regex.Matches(config.ToJsonString(),@"\$\{([A-Za-z_][A-Za-z0-9_]*)\}"))
+            if(environment.TryGetValue(match.Groups[1].Value,out var value)) result[match.Groups[1].Value]=value;
+        return result;
+    }
+
+    private static readonly HashSet<string> ExcludedDirectories=new(StringComparer.OrdinalIgnoreCase)
+        { ".git",".ssh",".v8-ci","build","node_modules","target","bin","obj",".idea",".vs" };
+    internal static bool Excluded(string relative)
+    {
+        var parts=relative.Replace('\\','/').Split('/');
+        return parts.Any(p=>ExcludedDirectories.Contains(p)) || parts.Any(p=>p.StartsWith(".env",StringComparison.OrdinalIgnoreCase)) ||
+            parts[^1].Equals("v8project.local.yaml",StringComparison.OrdinalIgnoreCase) ||
+            new[]{".exe",".dll",".pdb",".key",".pem",".pfx"}.Contains(Path.GetExtension(relative),StringComparer.OrdinalIgnoreCase);
+    }
+    internal static string Relative(string root,string path)
+    {
+        var relative=Path.GetRelativePath(root,path).Replace('\\','/');
+        if(relative==".." || relative.StartsWith("../",StringComparison.Ordinal) || Path.IsPathRooted(relative))
+            throw new IOException("Зависимость проекта находится вне выбранного каталога: "+path);
+        return relative;
+    }
+    private static void RewritePaths(JsonNode node,string root,string documentDirectory,string remoteRoot)
+    {
+        if(node is JsonObject obj)
+            foreach(var pair in obj.ToArray())
+            {
+                if(pair.Value is JsonValue value && value.TryGetValue<string>(out var text) &&
+                    (Regex.IsMatch(text,@"\A[A-Za-z]:[\\/]") || text.StartsWith("\\\\",StringComparison.Ordinal)))
+                    obj[pair.Key]=remoteRoot+"/"+Relative(root,Path.GetFullPath(text));
+                else if(pair.Value is not null) RewritePaths(pair.Value,root,documentDirectory,remoteRoot);
+                if(pair.Value is JsonValue path && path.TryGetValue<string>(out var candidate) &&
+                    pair.Key is "project" or "exception_file" or "seed" or "params_path" or "epf_path" or "feature_path" or "path" or "source" &&
+                    !candidate.StartsWith("image:",StringComparison.Ordinal) && !candidate.Contains("${",StringComparison.Ordinal) && !candidate.Contains("://",StringComparison.Ordinal))
+                {
+                    var localPath=Path.GetFullPath(candidate,documentDirectory);
+                    var relative=Relative(root,localPath);
+                    if(Excluded(relative) || (!File.Exists(localPath) && !Directory.Exists(localPath)))
+                        throw new IOException("Зависимость не включена в SSH-пакет: "+candidate);
+                }
+            }
+        else if(node is JsonArray array) foreach(var child in array) if(child is not null) RewritePaths(child,root,documentDirectory,remoteRoot);
+    }
+    private static async Task CreateArchiveAsync(string root,string originalConfig,string generatedName,JsonObject config,string archive,string runnerPath,
+        JsonObject runnerConfig,IReadOnlyList<string> requiredDirectories,CancellationToken ct)
+    {
+        await using var output=new FileStream(archive,FileMode.CreateNew,FileAccess.Write,FileShare.None);
+        await using var gzip=new GZipStream(output,CompressionLevel.Fastest);
+        await using var tar=new TarWriter(gzip,leaveOpen:true);
+        var pending=new Stack<string>(); pending.Push(root);
+        long size=0; var count=0;
+        while(pending.TryPop(out var dir))
+            foreach(var path in Directory.EnumerateFileSystemEntries(dir))
+            {
+                ct.ThrowIfCancellationRequested();
+                var relative=Relative(root,path);
+                if(Excluded(relative))
+                {
+                    if(requiredDirectories.Any(source=>path.Equals(source,StringComparison.OrdinalIgnoreCase) || path.StartsWith(Path.TrimEndingDirectorySeparator(source)+Path.DirectorySeparatorChar,StringComparison.OrdinalIgnoreCase)))
+                        throw new IOException("Объявленный источник содержит исключённую зависимость SSH-пакета: "+relative);
+                    continue;
+                }
+                var attributes=File.GetAttributes(path);
+                if((attributes&FileAttributes.ReparsePoint)!=0) throw new IOException("SSH-пакет не поддерживает ссылки: "+relative);
+                if((attributes&FileAttributes.Directory)!=0) { pending.Push(path); continue; }
+                if(path.Equals(originalConfig,StringComparison.OrdinalIgnoreCase)) continue;
+                if(++count>100000 || (size+=new FileInfo(path).Length)>2L*1024*1024*1024) throw new IOException("SSH-пакет превышает 100000 файлов или 2 ГБ.");
+                await using var input=File.OpenRead(path);
+                if(path.Equals(runnerPath,StringComparison.OrdinalIgnoreCase))
+                {
+                    // Preserve relative source paths; machine-specific overlays are excluded above.
+                    using var bytes=new MemoryStream(Encoding.UTF8.GetBytes(runnerConfig.ToJsonString()));
+                    await tar.WriteEntryAsync(new PaxTarEntry(TarEntryType.RegularFile,relative){DataStream=bytes,Mode=UnixFileMode.UserRead|UnixFileMode.UserWrite},ct);
+                }
+                else await tar.WriteEntryAsync(new PaxTarEntry(TarEntryType.RegularFile,relative){DataStream=input,Mode=UnixFileMode.UserRead|UnixFileMode.UserWrite},ct);
+            }
+        using var generated=new MemoryStream(Encoding.UTF8.GetBytes(config.ToJsonString()));
+        await tar.WriteEntryAsync(new PaxTarEntry(TarEntryType.RegularFile,generatedName){DataStream=generated,Mode=UnixFileMode.UserRead|UnixFileMode.UserWrite},ct);
+    }
+    private static string PythonParameters(object value)=>"import json\np=json.loads("+JsonSerializer.Serialize(JsonSerializer.Serialize(value))+ ")\n";
+    private static void Require(ServerCommandResult result,string message) { if(result.ExitCode!=0) throw new IOException(message); }
+
+    private const string Prepare="""
+import os,pathlib,fcntl
+os.umask(0o077)
+project=pathlib.Path(p['project']); root=pathlib.Path(p['root'])
+for parent in [project,*project.parents]:
+ if parent.exists() and str(parent.resolve())!=str(parent): raise RuntimeError('redirected project parent')
+project.mkdir(parents=True,exist_ok=True)
+if str(project.resolve())!=str(project): raise RuntimeError('redirected project root')
+with open(project/'.launch.lock','a') as gate:
+ fcntl.flock(gate,fcntl.LOCK_EX|fcntl.LOCK_NB)
+root.mkdir(mode=0o700)
+""";
+    private const string DiscardStaging="""
+# discard-staging: only a private submission that has never dispatched a worker
+import pathlib,uuid,shutil
+project=pathlib.Path(p['project']); root=pathlib.Path(p['root'])
+if root.parent!=project or str(uuid.UUID(root.name))!=root.name: raise RuntimeError('invalid staging identity')
+if root.exists():
+ if str(root.resolve(strict=True))!=str(root) or str(project.resolve(strict=True))!=str(project): raise RuntimeError('redirected staging')
+ if any((root/name).exists() or (root/name).is_symlink() for name in ['submission.json','process.json','worker.lock','worker.py','exit.json']): raise RuntimeError('submission may have launched')
+ shutil.rmtree(root)
+""";
+    private const string Launch="""
+import os,pathlib,tarfile,fcntl,subprocess
+os.umask(0o077)
+project=pathlib.Path(p['project']); root=pathlib.Path(p['root'])
+if str(root.resolve())!=str(root): raise RuntimeError('redirected submission')
+with open(project/'.launch.lock','a') as lock:
+ fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+ for old in project.glob('*/process.json'):
+  if (old.parent/'exit.json').exists(): continue
+  try:
+   proc=json.loads(old.read_text()); stat=pathlib.Path('/proc')/str(proc['pid'])/'stat'
+   if stat.exists() and stat.read_text().split(') ',1)[1].split()[19]==proc['start']: raise RuntimeError('project already active')
+  except (ValueError,KeyError,FileNotFoundError): pass
+ workspace=root/'workspace'; workspace.mkdir(mode=0o700)
+ with tarfile.open(root/'project.tar.gz') as archive:
+  for member in archive.getmembers():
+   name=pathlib.PurePosixPath(member.name)
+   if not member.isfile() or name.is_absolute() or '..' in name.parts: raise RuntimeError('unsafe package entry')
+   target=workspace.joinpath(*name.parts)
+   if not target.resolve().is_relative_to(workspace.resolve()): raise RuntimeError('unsafe package path')
+   target.parent.mkdir(parents=True,exist_ok=True)
+   with archive.extractfile(member) as src,open(target,'xb') as dst:
+    import shutil
+    shutil.copyfileobj(src,dst)
+   target.chmod(0o600)
+ config=pathlib.Path(p['submission']['ConfigurationPath'])
+ data=json.loads(config.read_text()); data['profiles'][p['submission']['Profile']]['executor']['image']=p['imageId']; config.write_text(json.dumps(data))
+ (root/'submission.json').write_text(json.dumps(p['submission']))
+ (root/'policy.json').write_text(json.dumps({'allowed_env':list(p['environment']),'mount_roots':[str(workspace)]}))
+ (root/'request.json').write_text(json.dumps({'args':p['args'],'environment':p['environment']}))
+ (root/'worker.py').write_text(p['worker'])
+ with open(root/'bootstrap.log','ab') as output:
+  worker=subprocess.Popen(['python3',str(root/'worker.py'),str(root),str(lock.fileno())],stdin=subprocess.DEVNULL,stdout=output,stderr=output,start_new_session=True,close_fds=True,pass_fds=(lock.fileno(),))
+ (root/'project.tar.gz').unlink()
+print('started')
+""";
+    private const string Worker="""
+import os,json,pathlib,subprocess,time,sys,fcntl
+os.umask(0o077)
+root=pathlib.Path(sys.argv[1])
+project_lock_fd=int(sys.argv[2]); os.fstat(project_lock_fd)
+worker_lock=open(root/'worker.lock','a'); fcntl.flock(worker_lock,fcntl.LOCK_EX)
+start=pathlib.Path('/proc',str(os.getpid()),'stat').read_text().split(') ',1)[1].split()[19]
+registration=root/'process.tmp'
+registration.write_text(json.dumps({'pid':os.getpid(),'start':start})); registration.replace(root/'process.json')
+def finish(code):
+ tmp=root/'exit.tmp'; tmp.write_text(json.dumps({'exit':code})); tmp.replace(root/'exit.json')
+ marker=root/'exit.txt.tmp'; marker.write_text(str(code)); marker.replace(root/'exit.txt')
+try:
+ gate=pathlib.Path('/run/v8-ci-docker-update.lock')
+ if gate.exists() or gate.is_symlink():
+  gate_fd=os.open(gate,os.O_RDONLY|os.O_NOFOLLOW); fcntl.flock(gate_fd,fcntl.LOCK_SH)
+ request=json.loads((root/'request.json').read_text()); (root/'request.json').unlink()
+ environment=os.environ.copy(); environment.update(request['environment'])
+ with open(root/'stdout.log','ab',buffering=0) as output,open(root/'stderr.log','ab',buffering=0) as error:
+  child=subprocess.Popen(request['args'],cwd=root/'workspace',env=environment,stdin=subprocess.PIPE,stdout=output,stderr=error)
+  cancelled=False
+  while child.poll() is None:
+   if (root/'cancel').exists() and not cancelled:
+    try: child.stdin.write(b'{"protocol":1,"command":"cancel"}\n'); child.stdin.flush()
+    except BrokenPipeError: pass
+    cancelled=True
+   time.sleep(0.5)
+  finish(child.returncode)
+except BaseException:
+ finish(3)
+ raise
+""";
+}

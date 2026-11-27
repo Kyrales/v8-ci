@@ -1,5 +1,13 @@
 #!/bin/bash
 set -euo pipefail
+if [[ -n "${ONEC_HASP_SERVER:-}" ]]; then
+    install -d -m 0755 /opt/1cv8/conf
+    nethasp_tmp="$(mktemp /opt/1cv8/conf/.nethasp.ini.XXXXXX)"
+    printf '%s\n' '[NH_COMMON]' 'NH_TCPIP = Enabled' 'NH_IPX = Disabled' 'NH_NETBIOS = Disabled' \
+        '' '[NH_TCPIP]' "NH_SERVER_ADDR = ${ONEC_HASP_SERVER}" 'NH_USE_BROADCAST = Disabled' >"$nethasp_tmp"
+    chmod 0644 "$nethasp_tmp"
+    mv -f "$nethasp_tmp" /opt/1cv8/conf/nethasp.ini
+fi
 export DISPLAY="${DISPLAY:-:99}"
 number="${DISPLAY#:}"
 number="${number%%.*}"

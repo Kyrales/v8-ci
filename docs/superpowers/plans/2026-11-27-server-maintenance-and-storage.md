@@ -32,3 +32,7 @@
 Снимки и журналы: %TEMP%/v8ci-ubuntu43-build-retry/retry2.log; %TEMP%/v8ci-docker-update-acceptance/acceptance.log; build/test-results/server-maintenance-20261127/. Проектsppr_gitflic не изменялся. До реализации прямогоSSHзапуска remoteRun требуетGitLab/GitFlic; пользователю это объяснено, уточнение желаемого варианта ожидается.
 
 ОбщийReleaseGUI:917/918, единственная ошибка teardown ImageWizardHasFourCurrentSourceSelectorsAndReadablePaths(uploaded:false): temp project удерживался ещё работающим git symbolic-ref. RefreshGitBranchAsync теперь возвращает общую выполняющуюсяTask, teardown дожидается её послеClose. 28RemoteNavigation+AutoClean после исправления прошли. Итоговый общий прогон будет повторён вместе с прямымSSHрежимом по новому запросу пользователя.
+
+Итог: общий GUI-прогон с прямым SSH-режимом и исправленным teardown — 942/942. Полный прямой проход: prepare, syntax, YAxUnit99/99, Vanessa4/4, makeCF, cleanup; CF скачан с SHA256-проверкой. Подробности: 2026-11-27-direct-ssh-runs.md. Финальная стандартная пересборка выполняется после завершения тестов.
+
+Финальныйстандартныйрелиз0.1.24готов; четыребинарника/ихSHA256/содержимоеZIPсверены. Дополнительно60Releaseпроверокпослепересборкипрошли. ПолныйобщийGUIнабор942/942.
