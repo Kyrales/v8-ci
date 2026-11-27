@@ -58,6 +58,8 @@ public partial class RunView : UserControl
     public RunView()
     {
         InitializeComponent();
+        StageLogList.RequestBringIntoView+=KeepLogScrollInside;
+        CliLog.RequestBringIntoView+=KeepLogScrollInside;
         Loaded += (_, _) => { refreshLifetime ??= new(); AttachLog(); freshness.Start(); };
         Unloaded += (_, _) => { freshness.Stop(); DetachLog(); refreshLifetime?.Cancel(); refreshLifetime?.Dispose(); refreshLifetime = null; };
         DataContextChanged += (_, _) => { if (IsLoaded) AttachLog(); };
@@ -108,6 +110,7 @@ public partial class RunView : UserControl
                 StageLogList.ScrollIntoView(StageLogList.Items[^1]);
         }, DispatcherPriority.Background);
     }
+    private void KeepLogScrollInside(object sender,RequestBringIntoViewEventArgs args)=>args.Handled=true;
     private void StageSelected(object? sender, PipelineStageSelectedEventArgs args)
     { if (Model is { } model) model.RunLog.SelectedStageId = args.StageId; }
     private async void StageLogChanged(object? sender,PropertyChangedEventArgs args)
