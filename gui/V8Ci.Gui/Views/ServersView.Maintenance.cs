@@ -164,6 +164,20 @@ public partial class ServersView
     private async Task ShowImagesAsync(ServerProfile profile, IServerSsh transport, CancellationToken ct)
     {
         Shell.ServersPageTitle="Образы на сервере";
+        if(profile.CiProvider=="GitLab")
+        {
+            var (project,token)=await OpenProviderAsync(provider,profile,ct);
+            try
+            {
+                var actual=await provider.ReadImageVariableAsync(project,token,"*",ct);
+                SaveProfile(profile=CurrentProfile(profile) with{WorkingImage=actual.Value});
+            }
+            catch(HttpRequestException error) when(error.StatusCode==System.Net.HttpStatusCode.NotFound)
+            {
+                SaveProfile(profile=CurrentProfile(profile) with{WorkingImage=null});
+                StatusText.Text="В проекте не настроена общая переменная CI-образа.";
+            }
+        }
         var registry = Registry(profile,transport);
         var images = await registry.ListImagesAsync(ct);
         ct.ThrowIfCancellationRequested();
@@ -180,8 +194,8 @@ public partial class ServersView
         if (images.Count == 0) ContentPanel.Children.Add(Text("На сервере нет образов."));
         foreach (var image in images)
         {
-            var current = image.Reference == profile.WorkingImage;
-            ContentPanel.Children.Add(Row(image.Reference,image.MetadataLabel+"\n"+image.Id, Button("Удалить",async () =>
+            ContentPanel.Children.Add(ImageRow(profile,image,
+                ()=>ActivateImageAsync(profile,transport,image.Reference,image.Id,PublishedDigest(image),ct),async () =>
             {
                 if (!Confirm($"Удалить образ {image.Reference} с {profile.Name}?\n{image.Id}", "Удалить образ")) return;
                 await WithCurrentImages(profile,transport,async verified =>
@@ -194,9 +208,46 @@ public partial class ServersView
                 },ct);
                 await RefreshImageCount(profile,transport,ct);
                 await ShowImagesAsync(profile,transport,ct);
-            }, !current)));
+            }));
         }
         ContentPanel.Children.Add(Button("Назад",ShowCard));
+    }
+
+    private static string? PublishedDigest(ServerImage image)
+    {
+        try {return DigestFor(image);}
+        catch(IOException){return null;}
+    }
+
+    internal Border ImageRow(ServerProfile profile,ServerImage image,Func<Task> use,Func<Task> remove)
+    {
+        var current=image.Reference==profile.WorkingImage || image.Digests.Contains(profile.WorkingImage??"",StringComparer.Ordinal);
+        var actions=new List<Button>();
+        if(!current && image.IsCiImage && profile.CiProvider=="GitLab")
+        {
+            var action=Button("Использовать в "+profile.CiProvider,use,PublishedDigest(image) is not null && profile.WorkingImage is not null);
+            if(!action.IsEnabled)action.ToolTip="Для переключения подтвердите рабочий образ и публикацию выбранного образа в registry.";
+            actions.Add(action);
+        }
+        actions.Add(Button("Удалить",remove,!current));
+        var row=(Border)Row(image.Reference,image.MetadataLabel+"\n"+image.Id,actions.ToArray());
+        if(current)
+        {
+            AutomationProperties.SetName(row,"Текущий CI-образ");
+            row.BorderThickness=new Thickness(4,1,1,1);
+            row.CornerRadius=new CornerRadius(5);
+            row.Padding=new Thickness(12,8,8,8);
+            row.Margin=new Thickness(0,8,0,8);
+            row.SetResourceReference(Border.BorderBrushProperty,"SuccessBrush");
+            row.SetResourceReference(Border.BackgroundProperty,"RaisedBrush");
+            var badge=Text(profile.CiProvider is "GitLab" or "GitFlic"?"Используется в "+profile.CiProvider:"Используется сейчас");
+            badge.FontWeight=FontWeights.Bold;
+            badge.Margin=new Thickness(0,0,0,6);
+            badge.SetResourceReference(TextBlock.ForegroundProperty,"SuccessBrush");
+            var panel=(DockPanel)row.Child;
+            ((StackPanel)panel.Children[panel.Children.Count-1]).Children.Insert(0,badge);
+        }
+        return row;
     }
 
     private async Task ShowPullAsync(ServerProfile profile, IServerSsh transport, CancellationToken ct)

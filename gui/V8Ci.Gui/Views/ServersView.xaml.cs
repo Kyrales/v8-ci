@@ -142,15 +142,15 @@ public partial class ServersView : UserControl
         var image = Button(profile.ImageOperationId is null ? "Обновить CI-образ" : "Открыть сборку",
             () => ShowImageBuild(profile, transport, token), info.DockerStatus == ServerDockerStatus.Running);
         image.SetResourceReference(StyleProperty, "PrimaryButton");
-        if (profile.PendingImageChange is not null || profile.PendingMaintenance is not null)
-            ContentPanel.Children.Add(Row("Переключение CI-образа","Проверьте фактическое состояние GitLab и Runner.",
-                Button("Проверить результат",() => ReviewMaintenanceAsync(profile,transport,token))));
         var imageActions = profile.RollbackImage is not null && profile.CiProvider == "GitLab"
             ? new[] { image,Button("Откатить образ",() => RollBackImageAsync(profile,transport,token)) } : [image];
-        ContentPanel.Children.Add(Row("Рабочий CI-образ", profile.WorkingImage ?? "Рабочий образ не определён",imageActions));
         ContentPanel.Children.Add(Row("v8-ci", info.V8CiVersion is { Length: > 0 } version ? version : "Можно установить из релиза",
             Button(info.V8CiVersion is null ? "Установить" : "Обновить", () => ShowBinaryUpdate(profile, transport, token))));
         AppendDocker(profile, transport, info, token);
+        if (profile.PendingImageChange is not null || profile.PendingMaintenance is not null)
+            ContentPanel.Children.Add(Row("Переключение CI-образа","Проверьте фактическое состояние GitLab и Runner.",
+                Button("Проверить результат",() => ReviewMaintenanceAsync(profile,transport,token))));
+        ContentPanel.Children.Add(Row("Рабочий CI-образ", profile.WorkingImage ?? "Рабочий образ не определён",imageActions));
         var paths = new StackPanel();
         var stateRoot = Input(paths,"Путь к состоянию",profile.StateRoot,true);
         var binary = Input(paths,"Путь к v8-ci",profile.BinaryPath,true);
