@@ -9,6 +9,50 @@ namespace V8Ci.Gui.Tests;
 public sealed class ServerDirectRunTests
 {
     [Theory]
+    [InlineData(null,"SONAR_TOKEN")]
+    [InlineData("CUSTOM_SONAR_TOKEN","CUSTOM_SONAR_TOKEN")]
+    public void SonarNamedTokenIsIncludedWithoutTransferringUnrelatedSecrets(string? configured,string expected)
+    {
+        var sonar=new System.Text.Json.Nodes.JsonObject();
+        if(configured is not null) sonar["token_env"]=configured;
+        var config=new System.Text.Json.Nodes.JsonObject { ["sonar"]=sonar };
+        var environment=new Dictionary<string,string> { ["SONAR_TOKEN"]="one",["CUSTOM_SONAR_TOKEN"]="two",["UNRELATED_SECRET"]="never" };
+        var result=ServerDirectRun.ReferencedEnvironment(config,environment);
+        Assert.Equal(expected,Assert.Single(result).Key);
+    }
+    [Theory]
+    [InlineData("${ALLURE_LOCK_ROOT}")]
+    [InlineData("F:/1C/Projects/v8_ci_gitlab/.v8-ci/locks")]
+    public async Task SharedLockEnvironmentPathBecomesStableApprovedServerDirectory(string requestedRoot)
+    {
+        var directory=Directory.CreateTempSubdirectory();
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(directory.FullName,"src"));
+            await File.WriteAllTextAsync(Path.Combine(directory.FullName,"v8project.yaml"),"source-set: [{name: main, type: CONFIGURATION, path: src}]\n");
+            var config=Path.Combine(directory.FullName,"v8ci.yaml");
+            var original="version: 2\nprofiles: {server: {executor: {type: local}, infobase: {type: server, locks: {mode: local, root: build/server-locks}}}}\npipelines: {ci: [v8.prepare, report.publish]}\nreport: {publish: {allure: {locks: {mode: shared, root: '"+requestedRoot+"'}}}}\n";
+            await File.WriteAllTextAsync(config,original);
+            var ssh=new FakeSsh();
+            var service=new ServerDirectRun(ssh,new ServerProfile {StateRoot="/srv/state"},directory.FullName);
+            var request=new DirectRunRequest(directory.FullName,config,"ci","server",null,
+                new Dictionary<string,string> { ["ALLURE_LOCK_ROOT"]="F:/1C/Projects/v8_ci_gitlab/.v8-ci/locks" },"ci:ready");
+            await service.StartAsync(request,default);
+            var effective=ServerDirectRun.ParseConfiguration(ssh.Files["v8ci.yaml.direct.json"]);
+            var shared=effective["report"]!["publish"]!["allure"]!["locks"]!["root"]!.GetValue<string>();
+            Assert.StartsWith("/srv/state/direct-locks/",shared);
+            Assert.DoesNotContain("${",shared);
+            Assert.DoesNotContain("F:",shared);
+            Assert.Contains("approved_shared_lock_roots",ssh.LaunchPayload);
+            Assert.DoesNotContain("ALLURE_LOCK_ROOT",ssh.LaunchPayload);
+            await service.StartAsync(request,default);
+            var second=ServerDirectRun.ParseConfiguration(ssh.Files["v8ci.yaml.direct.json"]);
+            Assert.Equal(shared,second["report"]!["publish"]!["allure"]!["locks"]!["root"]!.GetValue<string>());
+            Assert.Equal(original,await File.ReadAllTextAsync(config));
+        }
+        finally { directory.Delete(true); }
+    }
+    [Theory]
     [InlineData(".git/config")]
     [InlineData(".env.production")]
     [InlineData(".ssh/id_rsa")]

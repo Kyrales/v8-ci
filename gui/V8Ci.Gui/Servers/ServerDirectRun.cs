@@ -71,6 +71,7 @@ internal sealed partial class ServerDirectRun(IServerSsh ssh, ServerProfile prof
             .Select(source=>source["path"]?.GetValue<string>()).OfType<string>()
             .Select(path=>Path.GetFullPath(path,Path.GetDirectoryName(runnerPath)!)).ToArray();
         foreach(var path in requiredDirectories) Relative(local,path);
+        var lockDirectories=RewriteLockRoots(effective,Path.GetDirectoryName(config)!,request.Environment);
         RewritePaths(effective,local,Path.GetDirectoryName(config)!,root + "/workspace");
         var referenced = ReferencedEnvironment(effective,request.Environment);
         foreach(var pair in ReferencedEnvironment(runnerConfig,request.Environment)) referenced[pair.Key]=pair.Value;
@@ -94,7 +95,9 @@ internal sealed partial class ServerDirectRun(IServerSsh ssh, ServerProfile prof
             await using (var input=File.OpenRead(archive)) await ssh.UploadAsync(input,root+"/project.tar.gz",ct);
             var args = new List<string> { profile.BinaryPath,"--config",remoteConfig,"--policy",submission.PolicyPath,"--gui-events","--gui-control","run",request.Pipeline,"--profile",request.Profile,"--expected-docker-image-id",image.Id };
             foreach(var stage in request.OnlyStages??[]) { args.Add("--only-stage"); args.Add(stage); }
-            var payload = new { project=ProjectRoot, root, submission, args, environment=referenced, imageId=image.Id, worker=Worker };
+            var payload = new { project=ProjectRoot, root, submission, args, environment=referenced, imageId=image.Id, worker=Worker,
+                lockHome=ServerSsh.ValidateAbsolutePath(profile.StateRoot).TrimEnd('/')+"/direct-locks",
+                lockRoots=lockDirectories.Roots, approved_shared_lock_roots=lockDirectories.SharedRoots };
             launchDispatched=true;
             var launched = await ssh.RunAsync("python3 -",ct,PythonParameters(payload)+Launch);
             Require(launched,"Не удалось запустить проект по SSH. Проверьте доступы, образ и отсутствие активного запуска этого проекта.");
@@ -126,6 +129,11 @@ internal sealed partial class ServerDirectRun(IServerSsh ssh, ServerProfile prof
         var result=new Dictionary<string,string>(StringComparer.Ordinal);
         foreach(Match match in Regex.Matches(config.ToJsonString(),@"\$\{([A-Za-z_][A-Za-z0-9_]*)\}"))
             if(environment.TryGetValue(match.Groups[1].Value,out var value)) result[match.Groups[1].Value]=value;
+        if(config is JsonObject obj && obj["sonar"] is JsonObject sonar)
+        {
+            var name=sonar["token_env"]?.GetValue<string>()??"SONAR_TOKEN";
+            if(environment.TryGetValue(name,out var token)) result[name]=token;
+        }
         return result;
     }
 
@@ -254,8 +262,17 @@ with open(project/'.launch.lock','a') as lock:
    target.chmod(0o600)
  config=pathlib.Path(p['submission']['ConfigurationPath'])
  data=json.loads(config.read_text()); data['profiles'][p['submission']['Profile']]['executor']['image']=p['imageId']; config.write_text(json.dumps(data))
+ lock_home=pathlib.Path(p['lockHome'])
+ if p['lockRoots']:
+  lock_home.mkdir(mode=0o700,parents=True,exist_ok=True)
+  if str(lock_home.resolve())!=str(lock_home): raise RuntimeError('redirected lock home')
+ for name in p['lockRoots']:
+  folder=pathlib.Path(name)
+  if folder.parent!=lock_home or len(folder.name)!=64 or any(c not in '0123456789abcdef' for c in folder.name): raise RuntimeError('invalid lock root')
+  folder.mkdir(mode=0o700,exist_ok=True)
+  if str(folder.resolve())!=str(folder) or folder.stat().st_uid!=os.getuid(): raise RuntimeError('redirected lock root')
  (root/'submission.json').write_text(json.dumps(p['submission']))
- (root/'policy.json').write_text(json.dumps({'allowed_env':list(p['environment']),'mount_roots':[str(workspace)]}))
+ (root/'policy.json').write_text(json.dumps({'allowed_env':list(p['environment']),'mount_roots':[str(workspace)],'approved_shared_lock_roots':p['approved_shared_lock_roots']}))
  (root/'request.json').write_text(json.dumps({'args':p['args'],'environment':p['environment']}))
  (root/'worker.py').write_text(p['worker'])
  with open(root/'bootstrap.log','ab') as output:
