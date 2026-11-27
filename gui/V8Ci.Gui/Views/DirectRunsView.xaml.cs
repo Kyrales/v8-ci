@@ -31,7 +31,9 @@ public partial class DirectRunsView : UserControl
         {
             historyMode=value;
             Parameters.Visibility=StartButton.Visibility=value?Visibility.Collapsed:Visibility.Visible;
+            CancelButton.Visibility=RunHost.Visibility=LaunchHeading.Visibility=value?Visibility.Collapsed:Visibility.Visible;
             History.Visibility=value?Visibility.Visible:Visibility.Collapsed;
+            History.MaxHeight=value?double.PositiveInfinity:260;
         }
     }
 
@@ -137,6 +139,11 @@ public partial class DirectRunsView : UserControl
             History.ItemsSource=HistoryMode?rows:null;
             History.SelectedItem=selected;
             replacingRows=false;
+            if(HistoryMode)
+            {
+                Status.Text=rows.Count==0?"Прямых SSH запусков пока нет.":$"Запусков: {rows.Count} · обновлено {DateTime.Now:HH:mm:ss}";
+                return;
+            }
             if(selected is null)
             {
                 active=false; display?.ClearRemoteRun();
@@ -224,7 +231,7 @@ public partial class DirectRunsView : UserControl
     private void CopyConfigurationPath(object sender,RoutedEventArgs e) { if(ConfigurationPath.Text.Length>0) Clipboard.SetText(ConfigurationPath.Text); }
     private async void SelectRun(object sender,SelectionChangedEventArgs e)
     {
-        if(working || replacingRows || History.SelectedItem is not DirectRunSubmission submission) return;
+        if(HistoryMode || working || replacingRows || History.SelectedItem is not DirectRunSubmission submission) return;
         selected=submission; display?.ClearRemoteRun(); await ObserveAsync(false);
     }
     private static bool Expected(Exception error)=>error is IOException or InvalidOperationException or ArgumentException or TimeoutException or UnauthorizedAccessException or System.Text.Json.JsonException or Renci.SshNet.Common.SshException;

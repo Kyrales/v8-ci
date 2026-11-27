@@ -36,6 +36,10 @@ public sealed class DirectRunScreenTests
             Assert.Equal(Visibility.Visible,Assert.IsType<DataGrid>(view.FindName("History")).Visibility);
             Assert.Equal(Visibility.Collapsed,Assert.IsType<StackPanel>(view.FindName("Parameters")).Visibility);
             Assert.Equal(Visibility.Collapsed,Assert.IsType<Button>(view.FindName("StartButton")).Visibility);
+            Assert.Equal(Visibility.Collapsed,Assert.IsType<Button>(view.FindName("CancelButton")).Visibility);
+            Assert.Equal(Visibility.Collapsed,Assert.IsType<ContentControl>(view.FindName("RunHost")).Visibility);
+            var historyRouter=new RemoteRunsView {HistoryMode=true};
+            Assert.Equal(Visibility.Collapsed,Assert.IsType<StackPanel>(historyRouter.FindName("RunDetailsPanel")).Visibility);
             var timer=(DispatcherTimer)typeof(DirectRunsView).GetField("timer",BindingFlags.NonPublic|BindingFlags.Instance)!.GetValue(view)!;
             Assert.Equal(TimeSpan.FromSeconds(5),timer.Interval);
             Assert.False(timer.IsEnabled);

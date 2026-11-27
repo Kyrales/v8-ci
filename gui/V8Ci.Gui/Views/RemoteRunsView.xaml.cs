@@ -67,7 +67,13 @@ public partial class RemoteRunsView : UserControl
     public bool HistoryMode
     {
         get=>historyMode;
-        set { historyMode=value; if(Pipelines is not null) Pipelines.Visibility=value?Visibility.Visible:Visibility.Collapsed; if(direct is not null) direct.HistoryMode=value; }
+        set
+        {
+            historyMode=value;
+            if(Pipelines is not null) { Pipelines.Visibility=value?Visibility.Visible:Visibility.Collapsed; Pipelines.MaxHeight=value?double.PositiveInfinity:270; }
+            if(RunDetailsPanel is not null) RunDetailsPanel.Visibility=value?Visibility.Collapsed:Visibility.Visible;
+            if(direct is not null) direct.HistoryMode=value;
+        }
     }
     private ShellViewModel Shell => (ShellViewModel)DataContext;
 
@@ -261,6 +267,7 @@ public partial class RemoteRunsView : UserControl
 
     private async Task LoadDetailsAsync(RemoteWorkspace connected,CiPipeline pipeline,IReadOnlyList<RemoteRun>? prefetched=null)
     {
+        if(HistoryMode) return;
         var version=++detailsVersion;
         var jobs=project is not null && token is not null?await client.ListJobsAsync(project,token,pipeline,connected.Connection):[];
         if(!DetailsCurrent(connected,version)) return;
