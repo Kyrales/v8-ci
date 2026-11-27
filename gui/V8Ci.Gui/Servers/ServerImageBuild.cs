@@ -377,7 +377,7 @@ public sealed partial class ServerImageBuild
 
     private async Task UploadTextAsync(string text, string path, CancellationToken ct)
     {
-        using var source = new MemoryStream(Encoding.UTF8.GetBytes(text));
+        using var source = new MemoryStream(Encoding.UTF8.GetBytes(LinuxText(text)));
         await ssh.UploadAsync(source, path, ct);
     }
 

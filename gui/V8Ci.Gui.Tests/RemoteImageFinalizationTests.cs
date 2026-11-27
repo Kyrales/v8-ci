@@ -20,6 +20,7 @@ public sealed class RemoteImageFinalizationTests
         Assert.Equal("local/v8-ci:8.5.1.1522_no-edt_dt",final.Reference);
         Assert.True(final.Verified);
         Assert.Single(ssh.Scripts);
+        Assert.DoesNotContain("\r",ssh.Scripts[0]);
         Assert.Contains("docker_cmd tag \"$expected\" \"$target\"",ssh.Scripts[0]);
         Assert.Contains("if [[ -n $old ]]; then docker_cmd tag \"$old\" \"$target\"",ssh.Scripts[0]);
         Assert.Contains("trap restore EXIT",ssh.Scripts[0]);
