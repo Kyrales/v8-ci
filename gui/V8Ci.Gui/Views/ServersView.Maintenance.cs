@@ -54,7 +54,13 @@ public partial class ServersView
     }
 
     private ServerRegistry Registry(ServerProfile profile, IServerSsh transport) =>
-        new(transport,profile.Registry,profile.WorkingImage,profile.DockerConfigPath,profile.RollbackImage);
+        new(transport,ServerImageTarget.Registry(profile),profile.WorkingImage,profile.DockerConfigPath,profile.RollbackImage);
+
+    private static void RequireRegistryEditable(ServerProfile profile)
+    {
+        if(profile.ImageOperationId is not null && (profile.PendingImageInputs??profile.ImageInputs)?.TargetRepository is null)
+            throw new InvalidOperationException("Сначала завершите текущую сборку и закройте её результат, затем измените registry.");
+    }
 
     private async Task ShowBinaryUpdate(ServerProfile profile, IServerSsh transport, CancellationToken ct)
     {
@@ -157,13 +163,20 @@ public partial class ServersView
 
     private async Task ShowImagesAsync(ServerProfile profile, IServerSsh transport, CancellationToken ct)
     {
+        Shell.ServersPageTitle="Образы на сервере";
         var registry = Registry(profile,transport);
         var images = await registry.ListImagesAsync(ct);
         ct.ThrowIfCancellationRequested();
         ContentPanel.Children.Clear();
-        ContentPanel.Children.Add(Row("Образы на сервере", "Registry: " + (registry.RegistryHost ?? "не указан"),
+        ContentPanel.Children.Add(Row("", "",
             DockerUpdateButton(profile,transport,ct),
-            Button(registry.RegistryHost is null ? "Указать registry" : "Получить из registry", () => ShowPullAsync(profile,transport,ct))));
+            Button("Получить из registry", () => ShowPullAsync(profile,transport,ct))));
+        ContentPanel.Children.Add(new ImageRegistryEditor("Registry",ServerImageTarget.Registry(profile),"",async value=>
+        {
+            RequireRegistryEditable(profile);
+            SaveProfile(profile=CurrentProfile(profile) with {Registry=value});
+            await ShowImagesAsync(profile,transport,ct);
+        }));
         if (images.Count == 0) ContentPanel.Children.Add(Text("На сервере нет образов."));
         foreach (var image in images)
         {
@@ -188,81 +201,21 @@ public partial class ServersView
 
     private async Task ShowPullAsync(ServerProfile profile, IServerSsh transport, CancellationToken ct)
     {
+        Shell.ServersPageTitle="Получить образ из registry";
         ContentPanel.Children.Clear();
-        var initial = Registry(profile,transport);
-        var address = Input(ContentPanel,"Адрес registry",initial.RegistryHost ?? "");
-        var repository = Options(ContentPanel,"Образ",[], -1);
-        repository.IsEditable = true;
-        if (!string.IsNullOrWhiteSpace(profile.WorkingImage) && initial.RegistryHost is { } host &&
-            profile.WorkingImage.StartsWith(host + "/",StringComparison.OrdinalIgnoreCase))
-            repository.Text = profile.WorkingImage[(host.Length + 1)..].Split(new[] { ':', '@' }, 2)[0];
-        var tag = Options(ContentPanel,"Тег",[], -1);
-        tag.IsEditable = true;
-        var login = new StackPanel { Visibility = Visibility.Collapsed };
-        var user = Input(login,"Логин registry","");
-        var secret = new PasswordBox { Margin = new Thickness(0,2,0,8) };
-        AutomationProperties.SetName(secret,"Пароль или токен registry");
-        login.Children.Add(Text("Пароль или токен registry"));
-        login.Children.Add(secret);
-        ContentPanel.Children.Add(login);
-        ServerRegistry Current() => new(transport,address.Text.Trim(),profile.WorkingImage,profile.DockerConfigPath,profile.RollbackImage);
-        string? deniedHost = null;
-        async Task LoadRepositories()
+        var form=new RegistryPullView(transport,profile,ct,async reference=>
         {
-            if (string.IsNullOrWhiteSpace(address.Text)) return;
-            try
+            await WithCurrentImages(profile,transport,async verified=>
             {
-                var name = repository.Text;
-                repository.ItemsSource = await Current().ListRepositoriesAsync(ct);
-                repository.Text = name;
-            }
-            catch (ServerRegistryException error) when (error.HttpStatus is 401 or 403 or 404)
-            {
-                StatusText.Text = "Каталог недоступен. Можно указать имя образа вручную.";
-                if (error.HttpStatus == 401) { deniedHost = address.Text.Trim(); login.Visibility = Visibility.Visible; }
-            }
-        }
-        async Task LoadTags()
-        {
-            if (string.IsNullOrWhiteSpace(repository.Text)) return;
-            try { tag.ItemsSource = await Current().ListTagsAsync(repository.Text.Trim(),ct); }
-            catch (ServerRegistryException error) when (error.HttpStatus is 401 or 403 or 404)
-            {
-                StatusText.Text = "Список тегов недоступен. Можно указать тег вручную.";
-                if (error.HttpStatus == 401) { deniedHost = address.Text.Trim(); login.Visibility = Visibility.Visible; }
-            }
-        }
-        ContentPanel.Children.Add(Buttons(Button("Обновить каталог",LoadRepositories),Button("Получить теги",LoadTags),
-            Button("Получить образ",async () =>
-            {
-                var current = Current();
-                var reference = $"{current.RegistryHost}/{repository.Text.Trim()}{(tag.Text.StartsWith("sha256:",StringComparison.Ordinal) ? '@' : ':')}{tag.Text.Trim()}";
-                try
-                {
-                    if (login.Visibility == Visibility.Visible && address.Text.Trim() == deniedHost && secret.Password.Length > 0)
-                    {
-                        await current.LoginAsync(user.Text.Trim(),secret.Password,ct);
-                        secret.Clear();
-                    }
-                    await WithCurrentImages(profile,transport,async verified =>
-                    {
-                        var guarded = new ServerRegistry(transport,current.RegistryHost,verified.WorkingImage,verified.DockerConfigPath,verified.RollbackImage);
-                        await guarded.PullAsync(reference,ct);
-                    },ct);
-                }
-                catch (ServerRegistryException error) when (error.HttpStatus is 401 or 403)
-                {
-                    deniedHost = address.Text.Trim();
-                    login.Visibility = Visibility.Visible;
-                    StatusText.Text = "Приватный registry запросил вход.";
-                    return;
-                }
-                SaveProfile(profile = profile with { Registry = current.RegistryHost });
-                StatusText.Text = $"Образ {reference} получен на сервере.";
-                await RefreshImageCount(profile,transport,ct);
-                await ShowImagesAsync(profile,transport,ct);
-            }),Button("Отмена",() => ShowImagesAsync(profile,transport,ct))));
-        await LoadRepositories();
-        if (repository.Text.Length > 0) await LoadTags();
+                var host=reference[..reference.IndexOf('/')];
+                await new ServerRegistry(transport,host,verified.WorkingImage,verified.DockerConfigPath,verified.RollbackImage).PullAsync(reference,ct);
+                SaveProfile(profile=verified with {Registry=host});
+            },ct);
+            StatusText.Text=$"Образ {reference} получен на сервере.";
+            await RefreshImageCount(profile,transport,ct);
+            await ShowImagesAsync(profile,transport,ct);
+        },()=>ShowImagesAsync(profile,transport,ct));
+        ContentPanel.Children.Add(form);
+        await form.InitializeAsync();
     }
 }

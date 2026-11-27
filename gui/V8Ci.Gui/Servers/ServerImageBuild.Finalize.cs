@@ -17,7 +17,7 @@ public sealed partial class ServerImageBuild
         CancellationToken ct,Func<string,Task>? beforeReplace=null)
     {
         if(!candidate.Verified || candidate.ImageId is null) throw new IOException("Сначала требуется проверить собранный образ.");
-        var plan=Preview(candidate.OperationId,inputs);
+        var plan=Preview(candidate.OperationId,OperationInputs(candidate,inputs));
         if(candidate.Reference==plan.Reference) return candidate;
         if(candidate.Reference!=plan.CandidateReference) throw new IOException("Кандидат не относится к выбранному составу образа.");
         var latest=await GetStatusAsync(candidate.OperationId,ct);

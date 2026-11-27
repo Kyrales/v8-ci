@@ -23,6 +23,7 @@ public sealed record RemoteImageInputs
     public string RunnerRepository { get; init; } = DefaultRunnerRepository;
     public string RunnerRevision { get; init; } = "develop";
     public string BaseLogin { get; init; } = "";
+    public string? TargetRepository { get; init; }
 }
 
 public sealed record RemoteImageBuildPlan(string Reference, string BasePath, string PlatformPath, string? EdtPath, bool RequiresPush)
@@ -94,15 +95,25 @@ public sealed partial class ServerImageBuild
             (_, _, null) => "Для активации на dockerman нужна подтверждённая поддержка сборки без EDT в CI-проекте.",
             _ => null
         } : null;
-        var gitlab = profile.CiProvider.Equals("GitLab", StringComparison.OrdinalIgnoreCase) && profile.ProjectUrl is not null;
-        string? repository = gitlab ? RegistryRepository(profile.WorkingImage) : null;
-        if (gitlab && unavailable is null && repository is null)
-            unavailable = "Для публикации укажите проверенный рабочий образ проекта с адресом registry.";
+        var repository = inputs.TargetRepository ?? ServerImageTarget.QualifiedRepository(profile);
+        // Older operations used this exact bare repository before destinations were persisted.
+        if (repository != "v8-ci-remote") ServerImageTarget.ValidateQualifiedRepository(repository);
         return new RemoteImageBuildPlan(CombinedReference(inputs,repository),
             Destination(operationId, inputs.Base, "ci-image-inputs", baseName),
             Destination(operationId, inputs.Platform, "platform", "platform.run"),
             inputs.Edt is { } edt ? Destination(operationId, edt, "edt", "edt.tar.gz") : null,
-            repository is not null) { ActivationUnavailableReason = unavailable,CandidateReference=Reference(operationId,repository) };
+            repository != "v8-ci-remote" && !repository.StartsWith("local/", StringComparison.Ordinal)) { ActivationUnavailableReason = unavailable,CandidateReference=Reference(operationId,repository) };
+    }
+
+    internal static RemoteImageInputs OperationInputs(RemoteImageBuildState state, RemoteImageInputs inputs)
+    {
+        if (inputs.TargetRepository is not null || state.Reference == "-") return inputs;
+        ComponentImageRecipe.ValidateReference(state.Reference);
+        var repository = state.Reference.Split('@', 2)[0];
+        var colon = repository.LastIndexOf(':');
+        if (colon > repository.LastIndexOf('/')) repository = repository[..colon];
+        if (repository != "v8-ci-remote") ServerImageTarget.ValidateQualifiedRepository(repository);
+        return inputs with { TargetRepository = repository };
     }
 
     public async Task<string[]> VerifyInputsAsync(RemoteImageInputs inputs, CancellationToken ct)
@@ -322,28 +333,14 @@ public sealed partial class ServerImageBuild
         if (inputs.Edt is { } edt && plan.EdtPath is { } edtPath) yield return (edt, "edt.tar.gz", edtPath);
     }
 
-    private static string Reference(Guid operationId, string? repository) => $"{repository ?? "v8-ci-remote"}:{operationId:N}";
+    private static string Reference(Guid operationId, string repository) => $"{repository}:{operationId:N}";
 
-    private static string CombinedReference(RemoteImageInputs inputs,string? repository)
+    private static string CombinedReference(RemoteImageInputs inputs,string repository)
     {
         var tag=$"{inputs.PlatformVersion}_{(inputs.Edt is null?"no-edt":inputs.EdtVersion)}_{(inputs.BaseFormat==RemoteBaseFormat.Dump?"dt":"1cd")}";
-        var reference=$"{repository ?? "v8-ci-remote"}:{tag}";
+        var reference=$"{repository}:{tag}";
         ComponentImageRecipe.ValidateReference(reference);
         return reference;
-    }
-
-    private static string? RegistryRepository(string? workingImage)
-    {
-        if (string.IsNullOrWhiteSpace(workingImage)) return null;
-        ComponentImageRecipe.ValidateReference(workingImage);
-        var repository = workingImage.Split('@', 2)[0];
-        var slash = repository.LastIndexOf('/');
-        var colon = repository.LastIndexOf(':');
-        if (slash < 0) return null;
-        if (colon > slash) repository = repository[..colon];
-        var host = repository.Split('/', 2)[0];
-        if (!host.Contains('.') && !host.Contains(':') && host != "localhost") return null;
-        return repository;
     }
 
     private static string? Present(string value) => value == "-" ? null : value;

@@ -133,9 +133,10 @@ public partial class DirectRunsView : UserControl
                 var images=await new ServerRegistry(connected.Ssh,profile.Registry,profile.WorkingImage,profile.DockerConfigPath).ListImagesAsync(connected.Connection);
                 if(!Current(connected,project,version)) return;
                 var previous=(Images.SelectedItem as ServerImage)?.Reference;
-                var available=EligibleImages(images,profile.WorkingImage);
+                var preferred=profile.WorkingImage??profile.LastBuiltImage;
+                var available=EligibleImages(images,preferred);
                 Images.ItemsSource=available;
-                Images.SelectedItem=available.FirstOrDefault(item=>item.Reference==previous) ?? DefaultImage(available,profile.WorkingImage);
+                Images.SelectedItem=available.FirstOrDefault(item=>item.Reference==previous) ?? DefaultImage(available,preferred);
             }
             var rows=await client!.ListAsync(connected.Connection);
             if(!Current(connected,project,version)) return;
