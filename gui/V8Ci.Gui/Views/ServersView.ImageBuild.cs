@@ -102,6 +102,7 @@ public partial class ServersView
         repositoryRow.Children.Add(runnerFields);
         runnerSection.Children.Add(repositoryRow);
         var revision = Input(runnerEditor, "Версия / ветка", current.RunnerRevision);
+        var runnerLocation = ServerPath(runnerSection);
         var id = Guid.NewGuid();
         var service = new ServerImageBuild(transport, profile);
         ImageRegistryEditor? destination=null;
@@ -118,6 +119,8 @@ public partial class ServersView
                 EdtVersion = edtMode.SelectedIndex == 0 ? saved!.EdtVersion : edtVersion.Text.Trim(),
                 RunnerRepository = runnerMode.SelectedIndex == 0 ? saved!.RunnerRepository : runner.Text.Trim(),
                 RunnerRevision = runnerMode.SelectedIndex == 0 ? saved!.RunnerRevision : revision.Text.Trim(),
+                RunnerServerPath = runnerMode.SelectedIndex == 0 ? saved!.RunnerServerPath : null,
+                RunnerStorageScope = runnerMode.SelectedIndex == 0 ? saved!.RunnerStorageScope : null,
                 BaseLogin = format == RemoteBaseFormat.File ? baseLogin.Text : "",
                 TargetRepository=ServerImageTarget.QualifiedRepository(profile)
             };
@@ -156,6 +159,7 @@ public partial class ServersView
             baseLocation.Text = layout.BasePath;
             platformLocation.Text = layout.PlatformPath;
             edtLocation.Text = layout.EdtPath ?? "";
+            runnerLocation.Text = layout.RunnerPath;
             baseLocation.ToolTip = inputs.Base.ExistingServerPath is null ? "Файл будет скопирован с ПК: " + inputs.Base.LocalPath + "\n" + layout.BasePath : layout.BasePath;
             platformLocation.ToolTip = inputs.Platform.ExistingServerPath is null ? "Файл будет скопирован с ПК: " + inputs.Platform.LocalPath + "\n" + layout.PlatformPath : layout.PlatformPath;
             edtLocation.ToolTip = inputs.Edt is { ExistingServerPath: null } edt ? "Файл будет скопирован с ПК: " + edt.LocalPath + "\n" + layout.EdtPath : layout.EdtPath;
@@ -174,7 +178,7 @@ public partial class ServersView
             service=new ServerImageBuild(transport,profile);Refresh();return Task.CompletedTask;
         });
         ContentPanel.Children.Add(destination);
-        platformVersion.TextChanged+=(_,_)=>Refresh();edtVersion.TextChanged+=(_,_)=>Refresh();
+        foreach (var field in new[] { baseFile, platformVersion, edtVersion, revision }) field.TextChanged += (_,_) => Refresh();
         Refresh();
         var check = Button("Проверить состав", () =>
         {
@@ -189,6 +193,7 @@ public partial class ServersView
             if (inputs.Edt is null) ContentPanel.Children.Add(Row("EDT", "Без EDT"));
             else AddImageSummary("EDT", inputs.Edt.LocalPath, preview.EdtPath!);
             ContentPanel.Children.Add(Row("v8-runner", DisplayRepository(inputs.RunnerRepository) + " · " + inputs.RunnerRevision));
+            ServerPath(ContentPanel).Text = preview.RunnerPath;
             ContentPanel.Children.Add(Row("Новый образ", preview.Reference));
             var transferred = new[] { inputs.Base, inputs.Platform, inputs.Edt }.OfType<RemoteImageInput>()
                 .Where(file => file.ExistingServerPath is null && File.Exists(file.LocalPath)).Sum(file => new FileInfo(file.LocalPath).Length);

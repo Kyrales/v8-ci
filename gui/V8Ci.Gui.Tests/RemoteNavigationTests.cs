@@ -145,12 +145,15 @@ public sealed class RemoteNavigationTests
                 Assert.True(await shell.SelectProjectAsync(ProjectCatalog.Resolve(repository),CancellationToken.None));
                 var window = new MainWindow(shell,new ProjectCatalog(Path.Combine(root,"projects.json")))
                 { ShowInTaskbar = false,Left = -20000,Top = -20000,WindowStartupLocation = WindowStartupLocation.Manual };
+                var serverSettings = Path.Combine(root,"server-settings");
                 try
                 {
                     window.Show();
                     shell.SelectedSection = ShellViewModel.ServersSection;
                     window.Dispatcher.Invoke(() => {},System.Windows.Threading.DispatcherPriority.ApplicationIdle);
                     var view = Walk(window).OfType<ServersView>().Single(item=>item.IsVisible);
+                    typeof(ServersView).GetField("store",System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Instance)!
+                        .SetValue(view,new ServerProfileStore(serverSettings));
                     var profile = new ServerProfile { Name="dockerhost",Host="192.0.2.59",ProjectUrl="https://gitlab.example.test/otus/v8_ci_gitlab" };
                     var inputs = new RemoteImageInputs { Base=new(@"C:\Projects\v8_ci_gitlab\build\seed\base.dt"),
                         Platform=new(@"C:\Projects\example-org\onec-images\distr\server64_8_5_1_1522.zip"),
@@ -170,21 +173,48 @@ public sealed class RemoteNavigationTests
                         selector.SelectedIndex=0;
                         Assert.Equal(0,selector.SelectedIndex);
                     }
-                    Assert.Equal(3,Walk(view).OfType<System.Windows.Controls.Button>().Count(item=>
+                    Assert.Equal(4,Walk(view).OfType<System.Windows.Controls.Button>().Count(item=>
                         System.Windows.Automation.AutomationProperties.GetName(item)=="Копировать путь на сервере"));
                     Assert.Equal(3,Walk(view).OfType<System.Windows.Controls.Button>().Count(item=>item.IsVisible &&
                         System.Windows.Automation.AutomationProperties.GetName(item)=="Копировать путь на ПК"));
                     var source = selectors.Single(item=>System.Windows.Automation.AutomationProperties.GetName(item)=="Источник EDT");
+                    System.Windows.Controls.TextBox Field(string name) => Walk(view).OfType<System.Windows.Controls.TextBox>()
+                        .Single(item=>System.Windows.Automation.AutomationProperties.GetName(item)==name);
+                    void HasPath(string suffix) => Assert.Contains(Walk(view).OfType<System.Windows.Controls.TextBlock>(),
+                        item=>item.Text=="/srv/v8-ci/inputs/v8_ci_gitlab/"+suffix);
+                    HasPath("v8-runner/develop/v8-runner");
+                    foreach (var selector in selectors) selector.SelectedIndex=1;
+                    var localBase=Walk((DependencyObject)selectors[0].Parent).OfType<System.Windows.Controls.TextBox>()
+                        .Single(item=>System.Windows.Automation.AutomationProperties.GetName(item)=="Путь на ПК");
+                    localBase.Text=@"F:\exports\new seed.dt";
+                    HasPath("base/new_seed.dt");
+                    selectors[0].SelectedIndex=2;
+                    localBase.Text=@"F:\databases\daily-base\1Cv8.1CD";
+                    HasPath("base/daily-base/1Cv8.1CD");
+                    Field("Версия платформы 1С").Text="8.5.4.2072";
+                    HasPath("platform/8_5_4_2072/platform.run");
+                    Field("Версия EDT").Text="2026.2.3";
+                    HasPath("edt/2026_2_3/edt.tar.gz");
+                    Field("Версия / ветка").Text="release/next";
+                    HasPath("v8-runner/release_next/v8-runner");
+                    Field("Репозиторий").Text="https://github.com/example/another-runner";
+                    HasPath("v8-runner/release_next/v8-runner");
+                    foreach (var selector in selectors) selector.SelectedIndex=0;
+                    HasPath("v8-runner/develop/v8-runner");
                     source.SelectedIndex=2;
                     var check = Walk(view).OfType<System.Windows.Controls.Button>().Single(button=>Equals(button.Content,"Проверить состав"));
                     check.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
                     Assert.Contains(Walk(view).OfType<System.Windows.Controls.TextBlock>(),item=>item.Text=="Без EDT");
+                    HasPath("v8-runner/develop/v8-runner");
+                    Assert.Equal(3,Walk(view).OfType<System.Windows.Controls.Button>().Count(item=>
+                        System.Windows.Automation.AutomationProperties.GetName(item)=="Копировать путь на сервере"));
                     Assert.Equal(2,Walk(view).OfType<System.Windows.Controls.Button>().Count(item=>item.IsVisible &&
                         System.Windows.Automation.AutomationProperties.GetName(item)=="Копировать путь на ПК"));
                     var back=Walk(view).OfType<System.Windows.Controls.Button>().Single(button=>Equals(button.Content,"Назад"));
                     back.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
                     Assert.Equal(2,source.SelectedIndex);
                     source.SelectedIndex=0;
+                    Assert.False(File.Exists(Path.Combine(serverSettings,"servers.json")));
                     var output = Environment.GetEnvironmentVariable("V8_CI_GUI_RENDER_DIR");
                     if (output is not null)
                     {

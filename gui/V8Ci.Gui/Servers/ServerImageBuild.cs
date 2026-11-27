@@ -9,7 +9,10 @@ namespace V8Ci.Gui.Servers;
 
 public enum RemoteBaseFormat { Dump, File }
 
-public sealed record RemoteImageInput(string LocalPath, string? ExistingServerPath = null);
+public sealed record RemoteImageInput(string LocalPath, string? ExistingServerPath = null)
+{
+    public string? StorageScope { get; init; }
+}
 
 public sealed record RemoteImageInputs
 {
@@ -24,19 +27,24 @@ public sealed record RemoteImageInputs
     public string RunnerRevision { get; init; } = "develop";
     public string BaseLogin { get; init; } = "";
     public string? TargetRepository { get; init; }
+    public string? RunnerServerPath { get; init; }
+    public string? RunnerStorageScope { get; init; }
 }
 
 public sealed record RemoteImageBuildPlan(string Reference, string BasePath, string PlatformPath, string? EdtPath, bool RequiresPush)
 {
+    public string RunnerPath { get; init; } = "";
+    public string StorageScope { get; init; } = "";
     public string CandidateReference { get; init; } = "";
     public string? ActivationUnavailableReason { get; init; }
     public bool IsActivationEligible => RequiresPush && ActivationUnavailableReason is null;
 
     public RemoteImageInputs Promote(RemoteImageInputs inputs) => inputs with
     {
-        Base = inputs.Base with { ExistingServerPath = BasePath },
-        Platform = inputs.Platform with { ExistingServerPath = PlatformPath },
-        Edt = inputs.Edt is { } edt ? edt with { ExistingServerPath = EdtPath } : null
+        Base = inputs.Base with { ExistingServerPath = BasePath,StorageScope=inputs.Base.ExistingServerPath is null?StorageScope:inputs.Base.StorageScope },
+        Platform = inputs.Platform with { ExistingServerPath = PlatformPath,StorageScope=inputs.Platform.ExistingServerPath is null?StorageScope:inputs.Platform.StorageScope },
+        Edt = inputs.Edt is { } edt ? edt with { ExistingServerPath = EdtPath,StorageScope=edt.ExistingServerPath is null?StorageScope:edt.StorageScope } : null,
+        RunnerServerPath=RunnerPath,RunnerStorageScope=StorageScope
     };
 }
 
@@ -99,10 +107,12 @@ public sealed partial class ServerImageBuild
         // Older operations used this exact bare repository before destinations were persisted.
         if (repository != "v8-ci-remote") ServerImageTarget.ValidateQualifiedRepository(repository);
         return new RemoteImageBuildPlan(CombinedReference(inputs,repository),
-            Destination(operationId, inputs.Base, "ci-image-inputs", baseName),
-            Destination(operationId, inputs.Platform, "platform", "platform.run"),
-            inputs.Edt is { } edt ? Destination(operationId, edt, "edt", "edt.tar.gz") : null,
-            repository != "v8-ci-remote" && !repository.StartsWith("local/", StringComparison.Ordinal)) { ActivationUnavailableReason = unavailable,CandidateReference=Reference(operationId,repository) };
+            Destination(inputs.Base,"ci-image-inputs",baseName,inputs.BaseFormat==RemoteBaseFormat.Dump?"base/"+DumpName(inputs.Base.LocalPath):"base/"+BaseFolder(inputs.Base.LocalPath)+"/1Cv8.1CD"),
+            Destination(inputs.Platform,"platform","platform.run","platform/"+ReadableSegment(inputs.PlatformVersion)+"/platform.run"),
+            inputs.Edt is { } edt ? Destination(edt,"edt","edt.tar.gz","edt/"+ReadableSegment(inputs.EdtVersion)+"/edt.tar.gz") : null,
+            repository != "v8-ci-remote" && !repository.StartsWith("local/", StringComparison.Ordinal))
+            { ActivationUnavailableReason = unavailable,CandidateReference=Reference(operationId,repository),StorageScope=InputStorageScope,
+                RunnerPath=Destination(new RemoteImageInput("",inputs.RunnerServerPath){StorageScope=inputs.RunnerStorageScope},"v8-runner","v8-runner","v8-runner/"+ReadableSegment(inputs.RunnerRevision)+"/v8-runner") };
     }
 
     internal static RemoteImageInputs OperationInputs(RemoteImageBuildState state, RemoteImageInputs inputs)
@@ -123,7 +133,7 @@ public sealed partial class ServerImageBuild
         foreach (var (input, _, destination) in Files(inputs, plan))
         {
             if (input.ExistingServerPath is null) continue;
-            var check = await ssh.RunAsync(RegularFile(destination), ct);
+            var check = await ssh.RunAsync(StoredInputCheck(input,destination), ct);
             if (check.ExitCode != 0) missing.Add(destination);
         }
         return missing.ToArray();
@@ -163,7 +173,7 @@ public sealed partial class ServerImageBuild
                 progress?.Report("Передача: " + name);
                 var staged = context + "/inputs/" + name;
                 if (input.ExistingServerPath is null) await UploadInputAsync(input.LocalPath, name, staged, ct,transferProgress);
-                else await RequireAsync($"{RegularFile(destination)} && (umask 077; cp --reflink=auto -- {Quote(destination)} {Quote(staged)})",
+                else await RequireAsync($"{StoredInputCheck(input,destination)} && (umask 077; cp --reflink=auto -- {Quote(destination)} {Quote(staged)})",
                     "Сохранённый вход недоступен: " + destination, ct, TimeSpan.FromMinutes(30));
             }
             progress?.Report("Передача рецепта и встроенного v8-ci");
@@ -305,27 +315,6 @@ public sealed partial class ServerImageBuild
     private string OperationPath(Guid operationId) => operationId != Guid.Empty
         ? $"{root}/ci-image-builds/{scope}/{operationId:N}" : throw new ArgumentException("Не указан идентификатор сборки.");
 
-    private string Destination(Guid operationId, RemoteImageInput input, string component, string name)
-    {
-        var prefix = $"{root}/{component}/{scope}/";
-        var label = Uri.TryCreate(profile.ProjectUrl,UriKind.Absolute,out var project)
-            ? project.AbsolutePath.TrimEnd('/').Split('/').Last() : profile.Name;
-        var slug = Regex.Replace(label.ToLowerInvariant(), "[^a-z0-9_-]+", "-").Trim('-');
-        if (slug.Length == 0) slug = "server";
-        if (slug.Length > 36) slug = slug[..36];
-        var storageKey = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(scope)))[..12];
-        var shortPrefix = $"{root}/inputs/{slug}-{storageKey}/";
-        if (input.ExistingServerPath is not { } existing) return $"{shortPrefix}{operationId.ToString("N")[..12]}/{name}";
-        ValidateAbsolutePath(existing);
-        var oldPath = existing.StartsWith(prefix,StringComparison.Ordinal) &&
-            Regex.IsMatch(existing[prefix.Length..], @"\A[0-9a-f]{32}/" + Regex.Escape(name) + @"\z");
-        var shortPath = Regex.IsMatch(existing, "\\A" + Regex.Escape(root + "/inputs/") +
-            "[a-z0-9_-]{1,36}-" + storageKey + "/[0-9a-f]{12}/" + Regex.Escape(name) + "\\z");
-        if (!oldPath && !shortPath)
-            throw new ArgumentException("Сохранённый вход не принадлежит этому серверу и CI-проекту.");
-        return existing;
-    }
-
     private static IEnumerable<(RemoteImageInput Input, string Name, string Destination)> Files(RemoteImageInputs inputs, RemoteImageBuildPlan plan)
     {
         yield return (inputs.Base, inputs.BaseFormat == RemoteBaseFormat.Dump ? "base.dt" : "1Cv8.1CD", plan.BasePath);
@@ -460,7 +449,8 @@ public sealed partial class ServerImageBuild
         var seedCheck = "/opt/onec-ci/base-ib/" + files[0].Name;
         var check = $"v8-ci --version; v8-ci --help >/dev/null; test \"$(v8-runner --version)\" = \"v8-runner $1\"; test -x /opt/1cv8/x86_64/{inputs.PlatformVersion}/1cv8; test -s {seedCheck}; {edtCheck} test -S /tmp/.X11-unix/X99";
         var promotions = files.Where(file => file.Input.ExistingServerPath is null).Select(file =>
-            $"promote {Quote("context/inputs/" + file.Name)} {Quote(file.Destination)}");
+            $"promote {Quote("context/inputs/" + file.Name)} {Quote(file.Destination)}")
+            .Append($"promote context/inputs/v8-runner {Quote(plan.RunnerPath)} 700");
         var replacements = new Dictionary<string, string>
         {
             ["ID"] = Quote(id), ["REFERENCE"] = Quote(plan.Reference), ["BASE_IMAGE"] = Quote(localBase),
@@ -468,6 +458,8 @@ public sealed partial class ServerImageBuild
             ["RUNNER_PLACEHOLDER"] = RecipeBuilder.RuntimeRunnerVersion, ["OVERLAY"] = overlay, ["VERIFY_BASE"] = verifyBase,
             ["VERIFY_IMAGE"] = Quote(check), ["IMAGE_IDENTITY"] = ImageIdentity(plan.Reference),
             ["PUBLISH"] = "", // Only a verified image is published under its final component tag.
+            ["INPUTS_BASE"]=Quote(root+"/inputs"),["INPUT_OWNER"]=Quote(InputStorageScope),
+            ["INPUT_LOCK"]=Quote(root+"/.input-store-"+InputStorageScope+".lock"),
             ["PROMOTE"] = string.Join('\n', promotions)
         };
         return Regex.Replace(script, @"\{\{([A-Z_]+)\}\}", match => replacements[match.Groups[1].Value]);
