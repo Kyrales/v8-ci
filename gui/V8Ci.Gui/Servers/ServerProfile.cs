@@ -25,6 +25,8 @@ public sealed record ServerProfile
     public string? ProjectUrl { get; init; }
     public string? CiProjectId { get; init; }
     public string? WorkingImage { get; init; }
+    public string? LastBuiltImage { get; init; }
+    public string? ImageRepository { get; init; }
     public string? RollbackImage { get; init; }
     public string? RollbackImageId { get; init; }
     public string? RollbackImageDigest { get; init; }

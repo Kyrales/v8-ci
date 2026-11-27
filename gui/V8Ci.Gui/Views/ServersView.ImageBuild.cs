@@ -23,6 +23,11 @@ public partial class ServersView
             return;
         }
         ContentPanel.Children.Clear();
+        if(profile.ImageRepository is null)
+        {
+            var folder=Shell.Documents is { } documents?Path.GetFileName(documents.Project.RepositoryPath.TrimEnd('\\','/')):null;
+            profile=profile with {ImageRepository=ServerImageTarget.Repository(profile,folder)};
+        }
         ContentPanel.Children.Add(Text(profile.Name + " · Сборка на сервере"));
         var steps = Text("Состав образа → Проверка");
         steps.FontWeight = FontWeights.SemiBold;
@@ -99,6 +104,7 @@ public partial class ServersView
         var revision = Input(runnerEditor, "Версия / ветка", current.RunnerRevision);
         var id = Guid.NewGuid();
         var service = new ServerImageBuild(transport, profile);
+        ImageRegistryEditor? destination=null;
 
         RemoteImageInputs ReadInputs()
         {
@@ -112,7 +118,8 @@ public partial class ServersView
                 EdtVersion = edtMode.SelectedIndex == 0 ? saved!.EdtVersion : edtVersion.Text.Trim(),
                 RunnerRepository = runnerMode.SelectedIndex == 0 ? saved!.RunnerRepository : runner.Text.Trim(),
                 RunnerRevision = runnerMode.SelectedIndex == 0 ? saved!.RunnerRevision : revision.Text.Trim(),
-                BaseLogin = format == RemoteBaseFormat.File ? baseLogin.Text : ""
+                BaseLogin = format == RemoteBaseFormat.File ? baseLogin.Text : "",
+                TargetRepository=ServerImageTarget.QualifiedRepository(profile)
             };
         }
         void Refresh()
@@ -137,7 +144,15 @@ public partial class ServersView
             var inputs = ReadInputs();
             credentials.Visibility = inputs.BaseFormat == RemoteBaseFormat.File ? Visibility.Visible : Visibility.Collapsed;
             if (inputs.BaseFormat != RemoteBaseFormat.File) basePassword.Clear();
-            var layout = service.Describe(id, inputs);
+            RemoteImageBuildPlan layout;
+            try {layout=service.Describe(id,inputs);}
+            catch(ArgumentException)
+            {
+                destination?.SetReference(ServerImageTarget.Registry(profile),"/"+ServerImageTarget.Repository(profile)+": укажите версии");
+                return;
+            }
+            var slash=layout.Reference.IndexOf('/');
+            destination?.SetReference(layout.Reference[..slash],layout.Reference[slash..]);
             baseLocation.Text = layout.BasePath;
             platformLocation.Text = layout.PlatformPath;
             edtLocation.Text = layout.EdtPath ?? "";
@@ -152,6 +167,14 @@ public partial class ServersView
             Refresh();
         };
         foreach (var mode in new[] { platformMode, edtMode, runnerMode }) mode.SelectionChanged += (_, _) => Refresh();
+        destination=new ImageRegistryEditor("Итоговый образ",ServerImageTarget.Registry(profile),"",value=>
+        {
+            RequireRegistryEditable(profile);
+            SaveProfile(profile=CurrentProfile(profile) with {Registry=value,ImageRepository=profile.ImageRepository});
+            service=new ServerImageBuild(transport,profile);Refresh();return Task.CompletedTask;
+        });
+        ContentPanel.Children.Add(destination);
+        platformVersion.TextChanged+=(_,_)=>Refresh();edtVersion.TextChanged+=(_,_)=>Refresh();
         Refresh();
         var check = Button("Проверить состав", () =>
         {
@@ -177,7 +200,7 @@ public partial class ServersView
                 var missing = await service.VerifyInputsAsync(inputs, ct);
                 if (missing.Length > 0) throw new IOException("Выберите файл на ПК для повторной передачи: " + string.Join(", ", missing));
                 await service.EnsureStorageAsync(inputs, ct);
-                SaveProfile(profile = CurrentProfile(profile) with { ImageOperationId = id, PendingImageInputs = inputs });
+                SaveProfile(profile = CurrentProfile(profile) with { ImageOperationId = id, PendingImageInputs = inputs,ImageRepository=profile.ImageRepository });
                 var password = basePassword.Password;
                 basePassword.Clear();
                 var progressView=new RemoteImageBuildProgressView(preview.Reference);
@@ -297,6 +320,7 @@ public partial class ServersView
         }
         if(result.Verified && (profile.PendingImageInputs ?? profile.ImageInputs) is { } composition)
         {
+            composition=ServerImageBuild.OperationInputs(result,composition);
             var finalizer=new ServerImageBuild(transport,profile);
             var target=finalizer.Preview(operation,composition).Reference;
             if(result.Reference!=target)
@@ -326,7 +350,7 @@ public partial class ServersView
                         SaveProfile(CurrentProfile(profile) with {PendingImageChange=replacement});
                     }
                 }
-                if(profile.CiProvider=="GitLab") await CoordinateGitLab(profile,transport,Finalize,ct,imageSwitch:true);
+                if(profile.CiProvider=="GitLab" && finalizer.Preview(operation,composition).RequiresPush) await CoordinateGitLab(profile,transport,Finalize,ct,imageSwitch:true);
                 else await Finalize(ct);
                 profile=CurrentProfile(profile);
                 if(replacement is not null)
@@ -357,14 +381,16 @@ public partial class ServersView
         }
         if (result.Verified)
         {
+            if(profile.LastBuiltImage!=result.Reference) SaveProfile(profile=CurrentProfile(profile) with {LastBuiltImage=result.Reference});
             if (profile.PendingImageInputs is { } pending)
             {
+                pending=ServerImageBuild.OperationInputs(result,pending);
                 var previous = new ServerImageBuild(transport,profile).Preview(operation,pending);
                 SaveProfile(profile = profile with { ImageInputs = previous.Promote(pending), PendingImageInputs = null });
                 imageDrafts.Remove(profile.Id);
             }
             await RefreshImageCount(profile,transport,ct);
-            var activationInputs=profile.ImageInputs;
+            var activationInputs=profile.ImageInputs is { } stored?ServerImageBuild.OperationInputs(result,stored):null;
             var canActivate=activationInputs is not null && new ServerImageBuild(transport,profile).Preview(operation,activationInputs).IsActivationEligible;
             if (profile.CiProvider == "GitLab" && profile.WorkingImage is not null && result.IsActivationEligible && canActivate && profile.PendingImageChange is null && result.Reference!=profile.WorkingImage)
             {

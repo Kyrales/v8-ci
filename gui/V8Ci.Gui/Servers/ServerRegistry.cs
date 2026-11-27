@@ -35,7 +35,8 @@ public sealed class ServerRegistry
         this.workingImage = string.IsNullOrWhiteSpace(workingImage) ? null : workingImage.Trim();
         this.rollbackImage = string.IsNullOrWhiteSpace(rollbackImage) ? null : rollbackImage.Trim();
         this.dockerConfigPath = string.IsNullOrWhiteSpace(dockerConfigPath) ? null : ValidateAbsolutePath(dockerConfigPath);
-        RegistryHost = string.IsNullOrWhiteSpace(registry) ? RegistryFromImage(this.workingImage) : NormalizeHost(registry);
+        RegistryHost = string.Equals(registry?.Trim(), "local", StringComparison.OrdinalIgnoreCase) ? null :
+            string.IsNullOrWhiteSpace(registry) ? RegistryFromImage(this.workingImage) : NormalizeHost(registry);
         docker = this.dockerConfigPath is null ? "docker" : "docker --config " + Quote(this.dockerConfigPath);
     }
 
@@ -249,7 +250,7 @@ public sealed class ServerRegistry
         throw new ServerRegistryException($"Операция Docker Engine завершилась с ошибкой ({result.ExitCode}).");
     }
 
-    private string RequireRegistry() => RegistryHost ?? throw new ServerRegistryException("Укажите адрес registry.");
+    private string RequireRegistry() => RegistryHost ?? throw new ServerRegistryException("Для локальных образов registry не задан. Укажите адрес registry.");
     private static ServerRegistryException LoginFailure() => new("Вход в registry на сервере не выполнен.", 401);
     private static IEnumerable<string> Lines(string output) => output.Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
 
@@ -427,9 +428,14 @@ public sealed class ServerRegistry
             url = base + path
             expected_path = urllib.parse.urlsplit(url).path
             accept = ', '.join(manifest_types) if field == 'manifest' else 'application/json'
-            auth = None
-            credentials = None
-            read_credentials = False
+            # Some registries return a filtered anonymous catalog with HTTP 200.
+            # Apply the saved Docker login before the first request.
+            try:
+                credentials = docker_credentials()
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+                print('registry-credentials', file=sys.stderr)
+                sys.exit(1)
+            auth = credentials
             seen = set()
             result = []
             for page in range(200):
@@ -441,13 +447,6 @@ public sealed class ServerRegistry
                 if response.status == 401:
                     with response:
                         options = response.headers.get_all('WWW-Authenticate', [])
-                    if not read_credentials:
-                        try:
-                            credentials = docker_credentials()
-                        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
-                            print('registry-credentials', file=sys.stderr)
-                            sys.exit(1)
-                        read_credentials = True
                     challenge = next((item for item in options if item.lower().startswith('bearer ')), None)
                     if credentials and credentials.startswith('Bearer '):
                         auth = credentials
