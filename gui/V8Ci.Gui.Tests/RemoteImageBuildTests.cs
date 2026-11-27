@@ -36,7 +36,7 @@ public sealed class RemoteImageBuildTests
     };
 
     [Theory]
-    [InlineData(RemoteBaseFormat.Dump, "base.dt")]
+    [InlineData(RemoteBaseFormat.Dump, "seed.dt")]
     [InlineData(RemoteBaseFormat.File, "1Cv8.1CD")]
     public void BaseFormatsMapToExpectedPaths(RemoteBaseFormat format, string file)
     {
@@ -112,6 +112,11 @@ public sealed class RemoteImageBuildTests
         Assert.DoesNotContain("git -C", script);
         Assert.Contains("buildx build --platform linux/amd64", script);
         Assert.Contains("--no-cache-filter runner-source", script);
+        Assert.DoesNotContain("{{INPUT_",script);
+        Assert.DoesNotContain("{{INPUTS_",script);
+        Assert.Contains("/v8-runner/develop/v8-runner' 700",script);
+        Assert.Contains("exec 7>>\"$input_lock\"",script);
+        Assert.DoesNotContain("exec 9>>\"$input_lock\"",script);
         var runnerRecipe = Assert.Single(ssh.Uploads, item => item.Path.EndsWith("/builder/Dockerfile")).Contents;
         Assert.Contains("git rev-parse --verify 'FETCH_HEAD^{commit}'", runnerRecipe);
         Assert.Contains("cargo build --locked --release", runnerRecipe);

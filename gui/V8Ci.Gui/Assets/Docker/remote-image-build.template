@@ -8,6 +8,11 @@ reference={{REFERENCE}}
 base_image={{BASE_IMAGE}}
 image=- digest=- commit=- version=- stage=inputs
 promoted=()
+backups=()
+prepared=()
+inputs_base={{INPUTS_BASE}}
+input_owner={{INPUT_OWNER}}
+input_lock={{INPUT_LOCK}}
 docker_cmd() { {{DOCKER}} "$@"; }
 
 state() {
@@ -16,13 +21,28 @@ state() {
 }
 finish() {
     code=$?
+    set +e
     trap - EXIT
     if [[ $secret != - ]]; then rm -f -- "$secret"; fi
     if (( code != 0 )); then
-        if ((${#promoted[@]} != 0)); then rm -f -- "${promoted[@]}"; fi
+        # Undo in reverse order while the project lock is still held. A failed
+        # restore deliberately keeps its backup for recovery.
+        for ((index=${#promoted[@]}-1; index>=0; index--)); do
+            if [[ -n ${backups[index]} ]]; then
+                mv -fT -- "${backups[index]}" "${promoted[index]}" || true
+            else
+                rm -f -- "${promoted[index]}" || true
+            fi
+        done
         printf 'Ошибка на этапе %s, код %s.\n' "$stage" "$code" >&2
         state failed || true
     fi
+    if (( code == 0 && ${#backups[@]} != 0 )); then
+        for backup in "${backups[@]}"; do
+            if [[ -n $backup ]]; then rm -f -- "$backup" || true; fi
+        done
+    fi
+    if ((${#prepared[@]} != 0)); then rm -f -- "${prepared[@]}" || true; fi
     rm -rf -- context builder runner-out overlay || true
     exit "$code"
 }
@@ -68,24 +88,62 @@ docker_cmd run --rm --network none --cap-drop ALL --security-opt no-new-privileg
 {{PUBLISH}}
 [[ $({{IMAGE_IDENTITY}}) == "$image $id" ]]
 
-promote() {
-    local source=$1 destination=$2 parent=${2%/*}
-    [[ $(realpath -m -- "$parent") == "$parent" ]]
-    mkdir -p -- "$parent"
-    [[ $(realpath -e -- "$parent") == "$parent" ]]
-    # Each candidate gets a new storage path. Never replace the previous inputs.
-    chmod 600 -- "$source"
-    if ! ln -- "$source" "$destination"; then
-        local temporary
-        temporary=$(mktemp -- "$parent/.input.XXXXXXXXXX")
-        if ! cp --reflink=auto -- "$source" "$temporary" || ! ln -- "$temporary" "$destination"; then
-            rm -f -- "$temporary"
-            return 1
-        fi
-        rm -- "$temporary"
+physical_directory() {
+    local directory=$1
+    [[ $directory == /* && $(realpath -m -- "$directory") == "$directory" ]]
+    mkdir -p -- "$directory"
+    [[ $(realpath -e -- "$directory") == "$directory" ]]
+}
+claim_project() {
+    local project=$1 marker="$1/.v8-ci-owner" temporary
+    physical_directory "$project"
+    [[ ! -L $marker ]]
+    if [[ ! -e $marker ]]; then
+        temporary=$(mktemp -- "$project/.input.XXXXXXXXXX")
+        prepared+=("$temporary")
+        printf '%s\n' "$input_owner" > "$temporary"
+        # Different scopes use different locks. The hardlink is the atomic
+        # ownership claim when their readable project names happen to collide.
+        ln -- "$temporary" "$marker" 2>/dev/null || [[ -f $marker ]]
+        rm -f -- "$temporary"
     fi
+    [[ ! -L $marker && -f $marker && $(cat -- "$marker") == "$input_owner" ]]
+}
+promote() {
+    local source=$1 destination=$2 mode=${3:-600} parent=${2%/*}
+    local relative project temporary backup=
+    [[ $destination == "$inputs_base/"* ]]
+    relative=${destination#"$inputs_base/"}
+    [[ $relative == */* ]]
+    project="$inputs_base/${relative%%/*}"
+    claim_project "$project"
+    physical_directory "$parent"
+    [[ ! -L $destination && ( ! -e $destination || -f $destination ) ]]
+    [[ -f $source && ! -L $source ]]
+    temporary=$(mktemp -- "$parent/.input.XXXXXXXXXX")
+    prepared+=("$temporary")
+    rm -- "$temporary"
+    if ! ln -- "$source" "$temporary" 2>/dev/null; then
+        cp --reflink=auto -- "$source" "$temporary"
+    fi
+    chmod "$mode" -- "$temporary"
+    if [[ -e $destination ]]; then
+        backup=$(mktemp -- "$parent/.input.XXXXXXXXXX")
+        rm -- "$backup"
+        ln -- "$destination" "$backup"
+    fi
+    # Register before rename so a signal between the two cannot lose an old file.
+    backups+=("$backup")
     promoted+=("$destination")
+    mv -fT -- "$temporary" "$destination"
 }
 stage=save-inputs; state running
+physical_directory "$inputs_base"
+[[ $input_owner =~ ^[0-9a-f]{64}$ ]]
+physical_directory "${input_lock%/*}"
+[[ ! -L $input_lock && ( ! -e $input_lock || -f $input_lock ) ]]
+# The launcher keeps worker.lock on fd 9; fd 8 is the Docker maintenance gate.
+exec 7>>"$input_lock"
+flock -x 7
 {{PROMOTE}}
 stage=complete; state succeeded
