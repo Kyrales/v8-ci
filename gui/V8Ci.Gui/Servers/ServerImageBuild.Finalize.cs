@@ -103,7 +103,6 @@ public sealed partial class ServerImageBuild
             mv -f -- "$op/finalized.tmp" "$op/finalized"
             trap - EXIT
             docker_cmd image rm --no-prune -- "$candidate" >> "$op/finalize.log" 2>&1 || true
-            {{(dockerhost?"docker_cmd image rm --no-prune -- "+Quote("v8-ci-remote-base:"+candidate.OperationId.ToString("N"))+" >> \"$op/finalize.log\" 2>&1 || true":"")}}
             if [[ -n $old ]]; then docker_cmd image rm --no-prune -- "$backup" >> "$op/finalize.log" 2>&1 || true; fi
             printf 'published\n'
             """,TimeSpan.FromMinutes(30));

@@ -182,7 +182,7 @@ public partial class ServersView
     {
         var projectRoot = profile.BinaryPath.EndsWith("/tools/v8-ci",StringComparison.Ordinal) ? profile.BinaryPath[..^"/tools/v8-ci".Length] : null;
         return profile.GitLabActivationLockPath ?? (projectRoot is not null ? projectRoot + "/locks/image-activation.lock"
-            : "/srv/v8-ci/image-activation.lock");
+            : ServerSsh.ValidateAbsolutePath(profile.StateRoot).TrimEnd('/')+"/image-activation.lock");
     }
 
     private async Task WithCurrentImages(ServerProfile profile,IServerSsh transport,Func<ServerProfile,Task> apply,CancellationToken ct)
@@ -191,7 +191,7 @@ public partial class ServersView
         {
             if (profile.CiProvider == "GitFlic")
                 throw new InvalidOperationException("Для подключённого GitFlic нужно определить рабочий образ перед загрузкой или удалением.");
-            if (profile.BinaryPath.EndsWith("/tools/v8-ci",StringComparison.Ordinal) || profile.PendingImageChange is not null)
+            if (profile.PendingImageChange is not null)
                 throw new InvalidOperationException("Подключите рабочий проект GitLab, чтобы проверить защищённые образы.");
             await apply(profile);
             return;

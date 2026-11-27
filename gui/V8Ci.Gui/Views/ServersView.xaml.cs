@@ -268,8 +268,9 @@ public partial class ServersView : UserControl
         else if (!preserveStoredCredential && saved is not null) await store.SaveCredential(saved, null);
         if (profile.DockerConfigPath is null && result.DockerStatus == ServerDockerStatus.Running)
         {
-            var config = await candidate.RunAsync("test -r /srv/v8-ci/registry-client/config.json",token);
-            if (config.ExitCode == 0) profile = profile with { DockerConfigPath = "/srv/v8-ci/registry-client" };
+            var registryConfig=ServerSsh.ValidateAbsolutePath(profile.StateRoot).TrimEnd('/')+"/registry-client";
+            var config = await candidate.RunAsync("test -r "+ServerSsh.Quote(registryConfig+"/config.json"),token);
+            if (config.ExitCode == 0) profile = profile with { DockerConfigPath = registryConfig };
         }
         var connectedImages = result.DockerStatus == ServerDockerStatus.Running
             ? await Registry(profile,candidate).ListImagesAsync(token) : null;
