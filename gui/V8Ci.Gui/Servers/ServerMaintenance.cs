@@ -13,7 +13,7 @@ public sealed record ServerInspection(ServerDockerStatus DockerStatus, string? D
 
 public sealed record ServerInstallResult(bool Succeeded, ServerInspection Inspection, string? Error);
 
-public sealed class ServerMaintenance
+public sealed partial class ServerMaintenance
 {
     public const string DockerPackages = "docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin";
     private const string OsProbe = """

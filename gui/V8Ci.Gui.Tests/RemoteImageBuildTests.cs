@@ -8,6 +8,26 @@ public sealed class RemoteImageBuildTests
 {
     private static readonly Guid Operation = Guid.Parse("41eec743-44ce-461d-8b79-12a95b080b26");
     private static readonly ServerProfile Profile = new() { Host = "build.example" };
+
+    [Fact]
+    public async Task LowDiskSpaceStopsBeforeCreatingOperationOrUploadingFiles()
+    {
+        using var source = new LocalInputs();
+        var ssh = new FixtureSsh { AvailableBytes = 9L << 30 };
+        var error = await Assert.ThrowsAsync<IOException>(() => Builder(ssh).BuildAsync(Operation, source.Inputs, null, default));
+        Assert.Contains("Недостаточно места", error.Message);
+        Assert.Contains("/srv", error.Message);
+        Assert.Empty(ssh.Uploads);
+        Assert.DoesNotContain(ssh.Commands, item => item.Command.Contains("mkdir -m 700"));
+    }
+
+    [Fact]
+    public void StorageBudgetIncludesUnpackedDistributionsAndBuildkitLayers()
+    {
+        Assert.Equal(40L << 30, ServerImageBuild.EstimateStorageBytes(6L << 30, true));
+        Assert.Equal(60L << 30, ServerImageBuild.EstimateStorageBytes(10L << 30, true));
+        Assert.Equal(20L << 30, ServerImageBuild.EstimateStorageBytes(1L << 30, false));
+    }
     private static RemoteImageInputs Inputs(RemoteBaseFormat format = RemoteBaseFormat.Dump) => new()
     {
         BaseFormat = format,
@@ -231,6 +251,7 @@ public sealed class RemoteImageBuildTests
 
     private sealed class FixtureSsh : IServerSsh
     {
+        public long AvailableBytes { get; init; } = 1L << 40;
         public string? Existing { get; init; }
         public string FinalStatus { get; init; } = "running";
         public int VerificationExit { get; init; }
@@ -242,6 +263,9 @@ public sealed class RemoteImageBuildTests
             string? standardInput = null, TimeSpan? timeout = null)
         {
             Commands.Add((command, standardInput));
+            if (command.Contains("v8-ci-storage-probe"))
+                return Task.FromResult(new ServerCommandResult(0, $"/srv\t{AvailableBytes}\n/var/lib/docker\t{AvailableBytes}\n", ""));
+            if (command.Contains("stat -c %s")) return Task.FromResult(new ServerCommandResult(0, "123", ""));
             if (command.Contains("tail -c", StringComparison.Ordinal))
             {
                 var state = Existing ?? (launched ? $"v8-ci-remote:{Operation:N}\n{FinalStatus}\trunner\t-\t-\t-\t-\nbuild log" : null);

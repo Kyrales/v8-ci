@@ -23,6 +23,8 @@ public sealed class RemoteImageFinalizationTests
         Assert.Contains("docker_cmd tag \"$expected\" \"$target\"",ssh.Scripts[0]);
         Assert.Contains("if [[ -n $old ]]; then docker_cmd tag \"$old\" \"$target\"",ssh.Scripts[0]);
         Assert.Contains("trap restore EXIT",ssh.Scripts[0]);
+        Assert.Contains("exec 6</run/v8-ci-docker-update.lock",ssh.Scripts[0]);
+        Assert.Contains("flock -s 6",ssh.Scripts[0]);
         Assert.Contains("mv -f -- \"$op/finalized.tmp\" \"$op/finalized\"",ssh.Scripts[0]);
         Assert.DoesNotContain("mv -f -- \"$op/reference.tmp\"",ssh.Scripts[0]);
         await builder.FinalizeAsync(final,Inputs,default);

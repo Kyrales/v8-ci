@@ -10,6 +10,21 @@ public sealed class RemoteServersTests : IDisposable
     private readonly string root = Directory.CreateTempSubdirectory().FullName;
 
     [Fact]
+    public async Task SilentSshEndpointStillTimesOutInFiveSecondsWithLongerSessionTimeout()
+    {
+        using var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        var endpoint = (System.Net.IPEndPoint)listener.LocalEndpoint;
+        var profile = new ServerProfile { Host = "127.0.0.1", Port = endpoint.Port, Username = "test" };
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        var connect = new ServerSsh(profile).RunAsync("true", default);
+        using var socket = await listener.AcceptTcpClientAsync();
+        var error = await Assert.ThrowsAsync<ServerConnectionException>(() => connect);
+        Assert.Contains("5 секунд", error.Message);
+        Assert.InRange(clock.Elapsed.TotalSeconds, 4, 9);
+    }
+
+    [Fact]
     public void ConnectionTimeoutExplainsUnavailableServerAndPreservesCause()
     {
         var profile = new ServerProfile { Name = "Test", Host = "192.0.2.43", Username = "root" };

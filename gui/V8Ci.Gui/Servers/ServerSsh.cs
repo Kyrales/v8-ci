@@ -74,7 +74,9 @@ public sealed class ServerSsh(ServerProfile profile, ServerProfileStore? store =
         using AuthenticationMethod authentication = needsTrust ? new NoneAuthenticationMethod(profile.Username)
             : key is null ? new PasswordAuthenticationMethod(profile.Username, secret ?? "")
             : new PrivateKeyAuthenticationMethod(profile.Username, key);
-        var info = new ConnectionInfo(profile.Host, profile.Port, profile.Username, authentication) { Timeout = ConnectionTimeout };
+        // Connection cancellation has its own five-second deadline. SSH flow control also uses
+        // ConnectionInfo.Timeout while uploading, so keep the session timeout independent.
+        var info = new ConnectionInfo(profile.Host, profile.Port, profile.Username, authentication) { Timeout = TimeSpan.FromSeconds(20) };
         using var client = createClient(info);
         ServerHostKeyException? rejected = null;
         client.HostKeyReceived += (_, e) =>

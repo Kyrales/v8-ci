@@ -128,6 +128,7 @@ public sealed partial class ServerImageBuild
         var files = Files(inputs, plan).ToArray();
         foreach (var (input, name, _) in files)
             if (input.ExistingServerPath is null) ValidateLocalFile(input.LocalPath, name);
+        await EnsureStorageAsync(inputs, ct);
         var credentials = inputs.BaseFormat == RemoteBaseFormat.File ? DesignerArguments(inputs.BaseLogin, basePassword) : null;
         using var runtime = await openRuntime(ct);
         var context = operation + "/context";
