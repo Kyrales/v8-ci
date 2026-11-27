@@ -78,6 +78,11 @@ public sealed class RemoteRunScreenTests
                     window.Show();
                     var flags=BindingFlags.NonPublic|BindingFlags.Instance;
                     void Set(string name,object? value)=>typeof(RemoteRunsView).GetField(name,flags)!.SetValue(view,value);
+                    // Exercise CI rendering directly; a providerless profile now opens the SSH screen.
+                    var ciDisplay=new RunViewModel(shell.Documents!,shell.EnvironmentSettings!);
+                    ciDisplay.ClearRemoteRun();
+                    Set("display",ciDisplay);
+                    ((RunView)typeof(RemoteRunsView).GetProperty("RunDisplay",flags)!.GetValue(view)!).DataContext=ciDisplay;
                     Set("source",new RemoteRunSource(ssh,"/srv/state","https://example.test/group/project","gitlab"));
                     Set("snapshot",new RemoteRunSnapshot(ssh,Path.Combine(root,"cache")));
                     Set("pinnedPipeline","53");

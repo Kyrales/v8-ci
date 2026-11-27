@@ -12,7 +12,7 @@ public partial class ServersView
                 "Обновить Docker")) return;
             StatusText.Text = "Проверка сервера и обновление Docker…";
             ServerInspection? updated = null;
-            async Task Apply(CancellationToken token) => updated = await new ServerMaintenance(transport,profile.BinaryPath).UpdateDockerAsync(true,token);
+            async Task Apply(CancellationToken token) => updated = await new ServerMaintenance(transport,profile.BinaryPath).UpdateDockerAsync(true,token,profile.StateRoot);
             if (profile.CiProvider == "GitLab" && !string.IsNullOrWhiteSpace(profile.ProjectUrl))
                 await CoordinateGitLab(profile,transport,Apply,ct);
             else await Apply(ct);
@@ -22,4 +22,3 @@ public partial class ServersView
             StatusText.Text = updated!.Message ?? $"Docker обновлён и работает. Версия {updated.DockerVersion}.";
         }, enabled && profile.PendingMaintenance is null && profile.PendingImageChange is null);
 }
-

@@ -73,11 +73,16 @@ public sealed class ServerAutoClean
         var payload = JsonSerializer.Serialize(new { unit, service, timer, args, bootstrap, policyText,
             policyHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(policyText))).ToLowerInvariant(), privateRoot });
         var script = Parameters() + Probe + "\npayload=json.loads(" + JsonSerializer.Serialize(payload) + ")\n" + Install;
-        var worker = "transaction=" + JsonSerializer.Serialize(script) + "\n" + Worker;
-        var launch = "worker=" + JsonSerializer.Serialize(worker) + "\njob=" + JsonSerializer.Serialize("v8-ci-clean-install-" + identity + "-" + Guid.NewGuid().ToString("N")) + "\n" + Launch;
-        var installed = await ssh.RunAsync(RootPython, ct, launch, TimeSpan.FromMinutes(5));
+        var installed = await RunSetupAsync(ssh, script, "v8-ci-clean-install-" + identity, ct);
         Check(installed, "v8-ci установлен, но автоматическая очистка не настроена");
         return JsonSerializer.Deserialize<ServerAutoCleanStatus>(installed.Output, Json) ?? throw new IOException("Не получено подтверждение расписания очистки.");
+    }
+
+    internal static Task<ServerCommandResult> RunSetupAsync(IServerSsh ssh, string script, string name, CancellationToken ct)
+    {
+        var worker = "transaction=" + JsonSerializer.Serialize(script) + "\n" + Worker;
+        var launch = "worker=" + JsonSerializer.Serialize(worker) + "\njob=" + JsonSerializer.Serialize(name + "-" + Guid.NewGuid().ToString("N")) + "\n" + Launch;
+        return ssh.RunAsync(RootPython, ct, launch, TimeSpan.FromMinutes(5));
     }
 
     private string Parameters() => "binary=" + JsonSerializer.Serialize(profile.BinaryPath) + "\npolicy=" + JsonSerializer.Serialize(profile.PolicyPath) + "\n";

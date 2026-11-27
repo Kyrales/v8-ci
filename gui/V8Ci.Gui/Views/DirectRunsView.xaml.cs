@@ -1,0 +1,233 @@
+using System.ComponentModel;
+using System.IO;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Threading;
+using V8Ci.Gui.Configuration;
+using V8Ci.Gui.Execution;
+using V8Ci.Gui.Servers;
+using V8Ci.Gui.Shell;
+
+namespace V8Ci.Gui.Views;
+
+public partial class DirectRunsView : UserControl
+{
+    private readonly DispatcherTimer timer=new() { Interval=TimeSpan.FromSeconds(5) };
+    private ShellViewModel? shell;
+    private RemoteWorkspace? workspace;
+    private DocumentSet? documents;
+    private ServerDirectRun? client;
+    private RemoteRunSnapshot? snapshot;
+    private RunViewModel? choices,display;
+    private DirectRunSubmission? selected;
+    private IReadOnlyList<string> secrets=[];
+    private bool working,replacingRows,active;
+    private long generation;
+    private bool historyMode;
+    public bool HistoryMode
+    {
+        get=>historyMode;
+        set
+        {
+            historyMode=value;
+            Parameters.Visibility=StartButton.Visibility=value?Visibility.Collapsed:Visibility.Visible;
+            History.Visibility=value?Visibility.Visible:Visibility.Collapsed;
+        }
+    }
+
+    public DirectRunsView()
+    {
+        InitializeComponent();
+        DataContextChanged+=(_,_)=>BindShell();
+        Loaded+=async(_,_)=> { BindShell(); await ObserveAsync(true); StartTimerIfCurrent(); };
+        Unloaded+=(_,_)=> { timer.Stop(); UnbindShell(); Reset(); };
+        IsVisibleChanged+=async(_,_)=>
+        {
+            if(!IsVisible) { timer.Stop(); ++generation; return; }
+            await ObserveAsync(true);
+            StartTimerIfCurrent();
+        };
+        timer.Tick+=async(_,_)=>await ObserveAsync(false);
+        Images.SelectionChanged+=(_,_)=>UpdateButtons();
+    }
+
+    private void StartTimerIfCurrent()
+    {
+        if(IsLoaded && IsVisible && shell?.RemoteWorkspace is { } connected && !connected.Connection.IsCancellationRequested) timer.Start();
+    }
+
+    private void BindShell()
+    {
+        if(ReferenceEquals(shell,DataContext)) return;
+        UnbindShell();
+        shell=DataContext as ShellViewModel;
+        if(shell is not null) shell.PropertyChanged+=ShellChanged;
+        if(shell?.RemoteWorkspace is null) timer.Stop();
+        Reset();
+    }
+    private void UnbindShell() { if(shell is not null) shell.PropertyChanged-=ShellChanged; shell=null; }
+    private async void ShellChanged(object? sender,PropertyChangedEventArgs e)
+    {
+        if(e.PropertyName is not (nameof(ShellViewModel.Documents) or nameof(ShellViewModel.RemoteServer))) return;
+        ++generation;
+        UpdateButtons();
+        if(IsVisible) await ObserveAsync(true);
+    }
+    private bool Current(RemoteWorkspace connected,DocumentSet project,long version)=>
+        IsLoaded && IsVisible && version==generation && ReferenceEquals(connected,shell?.RemoteWorkspace) && ReferenceEquals(project,shell?.Documents) && !connected.Connection.IsCancellationRequested;
+    private void Reset()
+    {
+        ++generation;
+        choices?.Dispose(); display?.Dispose(); choices=display=null;
+        workspace=null; documents=null; client=null; snapshot=null; selected=null; active=false; secrets=[];
+        Choices.DataContext=null; RunHost.Content=null; History.ItemsSource=null; Images.ItemsSource=null;
+        UpdateButtons();
+    }
+    private void UpdateButtons()
+    {
+        var connected=ReferenceEquals(workspace,shell?.RemoteWorkspace) && workspace is not null && !workspace.Connection.IsCancellationRequested;
+        var project=ReferenceEquals(documents,shell?.Documents) && documents is not null;
+        StartButton.IsEnabled=!working && !active && !HistoryMode && connected && project && choices?.SelectedPipeline is not null && choices.SelectedProfile is not null && Images.SelectedItem is ServerImage;
+        CancelButton.IsEnabled=!working && active && selected is not null && connected;
+        Parameters.IsEnabled=!working && !active;
+    }
+    private void ChoicesChanged(object? sender,PropertyChangedEventArgs e)=>UpdateButtons();
+
+    private async Task ObserveAsync(bool loadImages)
+    {
+        if(working || !IsVisible || shell?.RemoteWorkspace is not { } connected || shell.Documents is not { } project || shell.EnvironmentSettings is not { } environment) return;
+        working=true;
+        UpdateButtons();
+        try
+        {
+            if(!ReferenceEquals(workspace,connected) || !ReferenceEquals(documents,project))
+            {
+                Reset(); workspace=connected; documents=project;
+                client=new(connected.Ssh,connected.Profile,Path.GetFullPath(project.Project.RepositoryPath));
+                snapshot=new(connected.Ssh);
+                choices=new(project,environment); choices.PropertyChanged+=ChoicesChanged; Choices.DataContext=choices;
+                display=new(project,environment); display.ClearRemoteRun();
+                var known=InheritedEnvironment();
+                foreach(var entry in environment.Current.Entries)
+                    if(environment.ReadValue(entry.Name) is { } value) known[entry.Name]=value;
+                secrets=SensitiveValuesCollector.Collect(project,environment,known);
+                display.RemoteArtifactLoader=(run,artifact,ct)=>snapshot.DownloadFolderAsync(run,artifact,ct);
+                display.RemoteRefreshRequested=()=>ObserveAsync(false);
+                RunHost.Content=new RunView {DataContext=display};
+                ProjectLabel.Text=$"Сервер: {connected.Profile.Username}@{connected.Profile.Host}:{connected.Profile.Port}";
+                ProjectPath.Text=project.Project.RepositoryPath;
+                ConfigurationPath.Text=project.ConfigurationPath;
+                loadImages=true;
+            }
+            var version=generation;
+            if(!HistoryMode && loadImages)
+            {
+                var profile=connected.Profile;
+                var images=await new ServerRegistry(connected.Ssh,profile.Registry,profile.WorkingImage,profile.DockerConfigPath).ListImagesAsync(connected.Connection);
+                if(!Current(connected,project,version)) return;
+                var previous=(Images.SelectedItem as ServerImage)?.Reference;
+                var available=EligibleImages(images,profile.WorkingImage);
+                Images.ItemsSource=available;
+                Images.SelectedItem=available.FirstOrDefault(item=>item.Reference==previous) ?? DefaultImage(available,profile.WorkingImage);
+            }
+            var rows=await client!.ListAsync(connected.Connection);
+            if(!Current(connected,project,version)) return;
+            selected=rows.FirstOrDefault(item=>item.Id==selected?.Id) ?? rows.FirstOrDefault();
+            replacingRows=true;
+            History.ItemsSource=HistoryMode?rows:null;
+            History.SelectedItem=selected;
+            replacingRows=false;
+            if(selected is null)
+            {
+                active=false; display?.ClearRemoteRun();
+                Status.Text=HistoryMode?"Прямых SSH запусков пока нет.":"Выберите профиль, pipeline и образ на сервере.";
+                return;
+            }
+            await ReadAsync(connected,project,version);
+        }
+        catch(OperationCanceledException) { }
+        catch(Exception error) when(Expected(error)) { if(IsVisible && ReferenceEquals(connected,shell?.RemoteWorkspace) && ReferenceEquals(project,shell?.Documents)) { display?.RemoteStateUnavailable(); Status.Text=error.Message; } }
+        finally
+        {
+            working=false; UpdateButtons();
+            if(IsVisible && (!ReferenceEquals(workspace,shell?.RemoteWorkspace) || !ReferenceEquals(documents,shell?.Documents)))
+                _=Dispatcher.BeginInvoke(new Action(async()=>await ObserveAsync(true)));
+        }
+    }
+
+    internal static IReadOnlyList<ServerImage> EligibleImages(IReadOnlyList<ServerImage> images,string? workingImage)=>
+        images.Where(item=>item.IsCiImage || item.Reference==workingImage || item.Digests.Contains(workingImage??"",StringComparer.Ordinal)).ToArray();
+    internal static ServerImage? DefaultImage(IReadOnlyList<ServerImage> images,string? workingImage)=>
+        images.FirstOrDefault(item=>item.Reference==workingImage || item.Digests.Contains(workingImage??"",StringComparer.Ordinal)) ??
+        (images.Where(item=>item.Reference.EndsWith(":latest",StringComparison.Ordinal)).ToArray() is {Length:1} latest?latest[0]:null);
+
+    private async Task ReadAsync(RemoteWorkspace connected,DocumentSet project,long version)
+    {
+        var submission=selected!;
+        var observation=await client!.ReadAsync(submission,connected.Connection);
+        if(!Current(connected,project,version) || selected?.Id!=submission.Id) return;
+        active=observation.Active;
+        if(observation.Run is { } run)
+        {
+            var local=await snapshot!.RefreshAsync(run,display!.RunLog.SelectedStageId,connected.Connection);
+            if(!Current(connected,project,version) || selected?.Id!=submission.Id) return;
+            await display.ObserveRemoteAsync(local,$"SSH · {connected.Profile.Host}",secrets,connected.Connection,snapshot.LogsReset);
+        }
+        else display!.ClearRemoteRun(true);
+        var console=observation.Console;
+        foreach(var secret in secrets.Where(value=>value.Length>0)) console=console.Replace(secret,"[скрыто]",StringComparison.Ordinal);
+        display!.SetRemoteConsole(console,$"SSH · {connected.Profile.Username}@{connected.Profile.Host}:{connected.Profile.Port}");
+        Status.Text=$"{submission.Pipeline} · {submission.Profile} · {(active?"Выполняется":observation.ExitCode is { } code?$"Код завершения: {code}":"Ожидаем состояние запуска")} · обновлено {DateTime.Now:HH:mm:ss}";
+    }
+
+    private async void Launch(object sender,RoutedEventArgs e)
+    {
+        if(!StartButton.IsEnabled || working || workspace is not { } connected || documents is not { } project || choices is null || Images.SelectedItem is not ServerImage image || shell?.EnvironmentSettings is not { } environment) return;
+        if(project.IsDirty || project.HasUnresolvedWrites) { Status.Text="Сначала сохраните изменения проекта кнопкой «Сохранить», затем повторите запуск по SSH."; return; }
+        var pipeline=choices.SelectedPipeline!;
+        var profile=choices.SelectedProfile?.Name ?? project.ReadYamlScalar(project.ConfigurationPath,["default_profile"]) ?? "";
+        var version=generation;
+        working=true; UpdateButtons();
+        try
+        {
+            var inherited=InheritedEnvironment();
+            var values=await environment.CreateSnapshotAsync(inherited);
+            if(!Current(connected,project,version) || project.IsDirty || project.HasUnresolvedWrites) return;
+            secrets=SensitiveValuesCollector.Collect(project,environment,values);
+            var cleanup=await new ServerAutoClean(connected.Ssh,connected.Profile).InspectAsync(connected.Connection);
+            if(cleanup is { Enabled:true,Active:true } && int.TryParse(cleanup.RetentionDaysDisplay,out var days))
+                await ServerDirectCleanup.EnsureAsync(connected.Ssh,connected.Profile,days,connected.Connection);
+            if(!Current(connected,project,version) || project.IsDirty || project.HasUnresolvedWrites) return;
+            var submission=await client!.StartAsync(new(project.Project.RepositoryPath,project.ConfigurationPath,pipeline,profile,null,values,image.Reference),connected.Connection);
+            if(!Current(connected,project,version)) return;
+            selected=submission; active=true;
+            display!.ClearRemoteRun();
+            await ReadAsync(connected,project,version);
+        }
+        catch(OperationCanceledException) { }
+        catch(Exception error) when(Expected(error)) { if(Current(connected,project,version)) Status.Text=error.Message; }
+        finally { working=false; UpdateButtons(); }
+    }
+    private async void Cancel(object sender,RoutedEventArgs e)
+    {
+        if(working || !active || selected is null || client is null || workspace is not { } connected || documents is not { } project) return;
+        var version=generation;
+        working=true; UpdateButtons();
+        try { await client.CancelAsync(selected,connected.Connection); if(Current(connected,project,version)) Status.Text="Запрос отмены передан на SSH-сервер."; }
+        catch(OperationCanceledException) { }
+        catch(Exception error) when(Expected(error)) { if(Current(connected,project,version)) Status.Text=error.Message; }
+        finally { working=false; UpdateButtons(); }
+        await ObserveAsync(false);
+    }
+    private async void Refresh(object sender,RoutedEventArgs e)=>await ObserveAsync(true);
+    private void CopyProjectPath(object sender,RoutedEventArgs e) { if(ProjectPath.Text.Length>0) Clipboard.SetText(ProjectPath.Text); }
+    private void CopyConfigurationPath(object sender,RoutedEventArgs e) { if(ConfigurationPath.Text.Length>0) Clipboard.SetText(ConfigurationPath.Text); }
+    private async void SelectRun(object sender,SelectionChangedEventArgs e)
+    {
+        if(working || replacingRows || History.SelectedItem is not DirectRunSubmission submission) return;
+        selected=submission; display?.ClearRemoteRun(); await ObserveAsync(false);
+    }
+    private static bool Expected(Exception error)=>error is IOException or InvalidOperationException or ArgumentException or TimeoutException or UnauthorizedAccessException or System.Text.Json.JsonException or Renci.SshNet.Common.SshException;
+    private static Dictionary<string,string> InheritedEnvironment()=>Environment.GetEnvironmentVariables().Cast<System.Collections.DictionaryEntry>()
+        .ToDictionary(item=>(string)item.Key,item=>(string)item.Value!,StringComparer.OrdinalIgnoreCase);
+}

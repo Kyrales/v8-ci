@@ -7,6 +7,8 @@
    <Button DockPanel.Dock="Right" Content="Локальный режим" Click="Local"/>
    <TextBlock Text="{Binding RemoteServerLabel}" VerticalAlignment="Center" TextWrapping="Wrap"/>
   </DockPanel>
+  <ContentControl x:Name="DirectHost" Visibility="Collapsed"/>
+  <StackPanel x:Name="ProviderPanel">
   <WrapPanel Margin="0,0,0,8">
    <StackPanel x:Name="LaunchPanel" Orientation="Horizontal">
     <ComboBox x:Name="References" DisplayMemberPath="Label" Width="240" AutomationProperties.Name="Ветка или тег" Margin="0,0,8,0"/>
@@ -46,6 +48,7 @@
   <StackPanel x:Name="ConsoleChoice" Margin="0,8,0,0">
    <TextBlock Text="Источник журнала команды CLI" Foreground="{DynamicResource MutedBrush}"/>
    <ComboBox x:Name="ConsoleJobs" DisplayMemberPath="Label" SelectionChanged="SelectConsole" AutomationProperties.Name="Задание CI для консоли"/>
+  </StackPanel>
   </StackPanel>
  </StackPanel>
 </UserControl>
