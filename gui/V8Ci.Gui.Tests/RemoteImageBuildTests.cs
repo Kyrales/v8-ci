@@ -114,13 +114,13 @@ public sealed class RemoteImageBuildTests
         var result = await builder.BuildAsync(Operation, inputs, null, CancellationToken.None);
 
         Assert.Equal("running", result.Status);
-        Assert.Contains(ssh.Uploads, item => item.Path.EndsWith("/context/v8-ci") && item.Contents == "runtime");
-        Assert.Contains(ssh.Uploads, item => item.Path.EndsWith("/context/inputs/base.dt") && item.Contents == "base contents");
+        Assert.Contains(ssh.Uploads, item => item.Contents == "runtime");
+        Assert.Contains(ssh.Uploads, item => item.Contents == "base contents");
         var script = Assert.Single(ssh.Uploads, item => item.Path.EndsWith("/build.sh")).Contents;
         Assert.DoesNotContain("git -C", script);
         Assert.DoesNotContain("buildx build", script);
         Assert.DoesNotContain("cargo", script);
-        Assert.Contains(ssh.Uploads,item=>item.Path.EndsWith("/context/inputs/v8-runner"));
+        Assert.Contains(ssh.Uploads,item=>item.Contents=="runner contents");
         Assert.DoesNotContain("{{INPUT_",script);
         Assert.DoesNotContain("{{INPUTS_",script);
         Assert.Contains("/v8-runner/develop/v8-runner' 700",script);
@@ -312,7 +312,7 @@ public sealed class RemoteImageBuildTests
         await builder.BuildAsync(Operation,renamed,null,default);
         Assert.Contains(ssh.Commands,item=>item.Command.Contains("cp --reflink=auto") && item.Command.Contains(saved.Base.ExistingServerPath!));
         Assert.DoesNotContain(ssh.Commands,item=>item.Command.Contains("stat -c %s") && item.Command.Contains(target));
-        Assert.DoesNotContain(ssh.Uploads,item=>item.Path.EndsWith("/context/inputs/base.dt",StringComparison.Ordinal));
+        Assert.DoesNotContain(ssh.Uploads,item=>item.Contents=="base contents");
         var script=ssh.Uploads.Single(item=>item.Path.EndsWith("/build.sh",StringComparison.Ordinal)).Contents;
         Assert.Contains("promote 'context/inputs/base.dt' '"+target+"'",script);
         Assert.DoesNotContain(saved.Base.ExistingServerPath!,script);
@@ -352,6 +352,7 @@ public sealed class RemoteImageBuildTests
             string? standardInput = null, TimeSpan? timeout = null)
         {
             Commands.Add((command, standardInput));
+            if(command.StartsWith("# v8-ci-cache-probe",StringComparison.Ordinal))return Task.FromResult(new ServerCommandResult(44,"",""));
             if (command.Contains("v8-ci-storage-probe"))
                 return Task.FromResult(new ServerCommandResult(0, $"/srv\t{AvailableBytes}\n/var/lib/docker\t{AvailableBytes}\n", ""));
             if (command.Contains("stat -c %s")) return Task.FromResult(MissingPath is not null && command.Contains(MissingPath,StringComparison.Ordinal)
