@@ -91,8 +91,8 @@ internal sealed class OfflineSystemBuild
                   mv -fT -- "$receipt" "$offline_images/base-{{manifest[7..]}}.image"
                 fi
                 stage=system; state running
-                sed "s|^FROM .*|FROM $astra_image|" system/Dockerfile > system/Dockerfile.effective
-                docker_cmd build --platform linux/amd64 --pull=false --network=none --file system/Dockerfile.effective --tag {{Quote(SystemReference)}} system
+                docker_cmd tag "$astra_image" {{Quote(BaseReference)}}
+                docker_cmd build --platform linux/amd64 --pull=false --network=none --file system/Dockerfile --tag {{Quote(SystemReference)}} system
                 actual=$(docker_cmd image inspect --format {{Quote(SystemIdentity)}} {{Quote(SystemReference)}})
                 system_image=${actual%% *}
                 [[ $system_image =~ ^sha256:[0-9a-f]{64}$ && $actual == "$system_image amd64 linux {{Revision}}" ]]
@@ -100,6 +100,9 @@ internal sealed class OfflineSystemBuild
                 printf '%s\n' "$system_image" > "$receipt"
                 mv -fT -- "$receipt" "$offline_images/system-{{Revision}}.image"
               fi
+              system_image_id=$system_image
+              system_image={{Quote(SystemReference+"-use-")}}"$id"
+              docker_cmd tag "$system_image_id" "$system_image"
               flock -u 6
               exec 6>&-
             }

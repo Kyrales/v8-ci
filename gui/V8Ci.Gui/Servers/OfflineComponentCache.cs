@@ -8,7 +8,7 @@ using V8Ci.Gui.Docker;
 namespace V8Ci.Gui.Servers;
 
 internal sealed record OfflineArtifact(string Name,string Source,string Sha256,long Bytes);
-internal sealed record OfflinePreparationProgress(string Component,string File,string State,long Bytes=0,long Total=0);
+public sealed record OfflinePreparationProgress(string Component,string File,string State,long Bytes=0,long Total=0);
 internal sealed record CachedOfflineFile(string RelativePath,string Sha256,long Bytes);
 internal sealed record OfflineCacheManifest(string Identity,CachedOfflineFile[] Files,CachedOfflineFile[] Derived,string[] Retired);
 

@@ -43,7 +43,8 @@ finish() {
         done
     fi
     if ((${#prepared[@]} != 0)); then rm -f -- "${prepared[@]}" || true; fi
-    rm -rf -- context builder runner-out overlay || true
+    if [[ ${system_image:-} == local/v8-ci-offline-system:*-use-$id ]]; then docker_cmd image rm -- "$system_image" >/dev/null 2>&1 || true; fi
+    rm -rf -- context builder runner-out overlay system || true
     exit "$code"
 }
 trap finish EXIT
