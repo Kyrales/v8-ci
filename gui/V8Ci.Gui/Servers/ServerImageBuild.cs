@@ -75,6 +75,7 @@ public sealed partial class ServerImageBuild
     private readonly ServerProfile profile;
     private readonly Func<CancellationToken, Task<Stream>> openRuntime;
     private readonly Func<RemoteImageInputs,CancellationToken,Task<RunnerDownload>> prepareRunner;
+    private readonly Func<RemoteImageInputs,CancellationToken,Task<OfflineImageBundle>> prepareOffline;
     private readonly string root;
     private readonly string scope;
     private readonly string docker;
@@ -82,12 +83,14 @@ public sealed partial class ServerImageBuild
     public ServerImageBuild(IServerSsh ssh, ServerProfile profile) : this(ssh, profile, CiImageRuntime.OpenAsync) { }
 
     internal ServerImageBuild(IServerSsh ssh, ServerProfile profile, Func<CancellationToken, Task<Stream>> openRuntime,
-        Func<RemoteImageInputs,CancellationToken,Task<RunnerDownload>>? prepareRunner=null)
+        Func<RemoteImageInputs,CancellationToken,Task<RunnerDownload>>? prepareRunner=null,
+        Func<RemoteImageInputs,CancellationToken,Task<OfflineImageBundle>>? prepareOffline=null)
     {
         this.ssh = ssh;
         this.profile = profile;
         this.openRuntime = openRuntime;
         this.prepareRunner=prepareRunner??((inputs,ct)=>RunnerReleaseDownload.PrepareAsync(inputs,ct));
+        this.prepareOffline=prepareOffline??((inputs,ct)=>OfflineImageBundle.PrepareAsync(inputs.ImageFilesDirectory,ct));
         // Image distributions use the agreed common storage root, including existing operations.
         root = "/srv/v8-ci";
         var projectHash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(profile.ProjectUrl ?? "")));
@@ -152,7 +155,11 @@ public sealed partial class ServerImageBuild
         var files = Files(inputs, plan).ToArray();
         foreach (var (input, name, _) in files)
             if (input.ExistingServerPath is null) ValidateLocalFile(input.LocalPath, name);
-        await EnsureStorageAsync(inputs, ct);
+        using var offline=inputs.ServerWithoutInternet?await prepareOffline(inputs,ct):null;
+        var offlineDefinition=offline is null?null:new OfflineSystemBuild(offline.RecipeRevision,offline.LocalReference,offline.SourceManifestDigest,offline.BaseLayers);
+        await EnsureStorageAsync(inputs, ct,offline?.Files.Sum(file=>file.Bytes)??0);
+        var systemReady=offlineDefinition is not null&&await IsOfflineImageReadyAsync(offlineDefinition,false,ct);
+        var baseReady=offlineDefinition is not null&&!systemReady&&await IsOfflineImageReadyAsync(offlineDefinition,true,ct);
         using var runner=inputs.RunnerServerPath is null?await prepareRunner(inputs,ct):null;
         if(runner is not null)inputs=inputs with{RunnerCommit=runner.Commit,RunnerVersion=runner.Version,RunnerSha256=runner.Sha256};
         var credentials = inputs.BaseFormat == RemoteBaseFormat.File ? DesignerArguments(inputs.BaseLogin, basePassword) : null;
@@ -196,7 +203,9 @@ public sealed partial class ServerImageBuild
                 await RequireAsync($"{StoredInputCheck(kept,inputs.RunnerServerPath!)} && (umask 077; cp --reflink=auto -- {Quote(inputs.RunnerServerPath!)} {Quote(context+"/inputs/v8-runner")})",
                     "Сохранённый v8-runner недоступен. Выберите версию или ветку заново.",ct,TimeSpan.FromMinutes(5));
             }
-            await UploadTextAsync(BuildScript(operationId, inputs, plan, files), operation + "/build.sh", ct);
+            var systemScript=offlineDefinition is null?"":offlineDefinition.WorkerScript(systemReady?"-":
+                await StageOfflineSystemAsync(offline!,offlineDefinition,baseReady,operation,ct,transferProgress,progress));
+            await UploadTextAsync(BuildScript(operationId, inputs, plan, files,systemScript), operation + "/build.sh", ct);
         }
         catch (Exception error) when (!ct.IsCancellationRequested)
         {
@@ -326,7 +335,7 @@ public sealed partial class ServerImageBuild
             Repository = "v8-ci-remote", RequiresEdt = inputs.Edt is not null, OnecVersion = inputs.PlatformVersion,
             EdtVersion = inputs.EdtVersion, SeedMode = inputs.BaseFormat == RemoteBaseFormat.Dump ? "server" : "file", RunnerVersion = runnerVersion
         };
-        return new RecipeBuilder().GenerateRemote(settings)
+        return (inputs.ServerWithoutInternet?new RecipeBuilder().GenerateRemoteOffline(settings):new RecipeBuilder().GenerateRemote(settings))
             .Where(pair => pair.Key != RecipePrefix + "build.env")
             .ToDictionary(pair => pair.Key[RecipePrefix.Length..], pair => pair.Value, StringComparer.Ordinal);
     }
@@ -433,7 +442,7 @@ public sealed partial class ServerImageBuild
         $"{docker} buildx imagetools inspect {Quote(reference)} | awk '$1 == \"Digest:\" && !seen++ {{ print $2 }}'";
 
     private string BuildScript(Guid operationId, RemoteImageInputs inputs, RemoteImageBuildPlan plan,
-        (RemoteImageInput Input, string Name, string Destination)[] files)
+        (RemoteImageInput Input, string Name, string Destination)[] files,string offlineSystem="")
     {
         var script = Template("remote-image-build");
         var id = operationId.ToString("N");
@@ -454,7 +463,7 @@ public sealed partial class ServerImageBuild
             RUN chmod 0755 /usr/local/bin/v8-ci && /usr/local/bin/v8-ci --help >/dev/null && test -s /etc/v8-ci/policy.yaml
             LABEL org.opencontainers.image.title="v8-ci CI"
             DOCKERFILE
-            docker_cmd build --platform linux/amd64 --tag "$reference" --label v8-ci.build-operation="$id" --label v8-ci.runner-sha256="$runner_sha" overlay
+            docker_cmd build --platform linux/amd64 {{(inputs.ServerWithoutInternet?"--pull=false --network=none":"")}} --tag "$reference" --label v8-ci.build-operation="$id" --label v8-ci.runner-sha256="$runner_sha" overlay
             fi
             """;
         var verifyBase = inputs.BaseFormat == RemoteBaseFormat.File ? """
@@ -477,6 +486,8 @@ public sealed partial class ServerImageBuild
             ["RUNNER_PLACEHOLDER"] = RecipeBuilder.RuntimeRunnerVersion, ["OVERLAY"] = overlay, ["VERIFY_BASE"] = verifyBase,
             ["RUNNER_COMMIT"]=Quote(inputs.RunnerCommit??"-"),["RUNNER_VERSION"]=Quote(inputs.RunnerVersion??"-"),
             ["RUNNER_SHA"]=Quote(inputs.RunnerSha256??"-"),
+            ["OFFLINE_SYSTEM"]=offlineSystem,
+            ["BUILD_ARGUMENTS"]=inputs.ServerWithoutInternet?"--pull=false --network=none --build-arg \"V8_CI_SYSTEM_IMAGE=$system_image\"":"",
             ["VERIFY_IMAGE"] = Quote(check), ["IMAGE_IDENTITY"] = ImageIdentity(plan.Reference),
             ["PUBLISH"] = "", // Only a verified image is published under its final component tag.
             ["INPUTS_BASE"]=Quote(root+"/inputs"),["INPUT_OWNER"]=Quote(InputStorageScope),

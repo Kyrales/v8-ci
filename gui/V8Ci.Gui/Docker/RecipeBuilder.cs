@@ -29,6 +29,18 @@ public sealed class RecipeBuilder
 
     internal IReadOnlyDictionary<string, string> GenerateRemote(DockerBuildSettings settings) => Generate(settings, remote: true);
 
+    internal IReadOnlyDictionary<string,string> GenerateRemoteOffline(DockerBuildSettings settings)
+    {
+        var files=new Dictionary<string,string>(Generate(settings,remote:true),StringComparer.Ordinal);
+        const string key=".v8-ci/docker/Dockerfile";
+        var recipe=files[key];
+        var start=recipe.IndexOf("COPY scripts/install.sh",StringComparison.Ordinal);
+        if(start<0)throw new IOException("Не найден этап установки локальных дистрибутивов в рецепте.");
+        files[key]="ARG V8_CI_SYSTEM_IMAGE\nFROM ${V8_CI_SYSTEM_IMAGE}\n"+
+            "SHELL [\"/bin/bash\", \"-o\", \"pipefail\", \"-c\"]\nENV DEBIAN_FRONTEND=noninteractive\n"+recipe[start..];
+        return files;
+    }
+
     internal const string RuntimeRunnerVersion = "__V8_CI_REMOTE_RUNNER_VERSION__";
 
     private IReadOnlyDictionary<string, string> Generate(DockerBuildSettings settings, bool remote)

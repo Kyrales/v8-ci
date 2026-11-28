@@ -299,6 +299,41 @@ public sealed class RemoteImageBuildTests
         Assert.DoesNotContain("buildx build",ssh.Uploads.Single(item=>item.Path.EndsWith("/build.sh")).Contents);
     }
 
+    [Theory]
+    [InlineData(false,false)]
+    [InlineData(false,true)]
+    [InlineData(true,false)]
+    public async Task OfflineBuildStagesSystemInputsOnlyWhenVerifiedSystemImageIsMissing(bool ready,bool baseReady)
+    {
+        using var source=new LocalInputs();var ssh=new FixtureSsh{SystemReady=ready,BaseReady=baseReady};
+        var archive=Path.Combine(Path.GetDirectoryName(source.Inputs.Platform.LocalPath)!,"base-image.tar");
+        File.WriteAllText(archive,"base archive");
+        var hash=Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(archive)));
+        var bundle=new OfflineImageBundle{BaseArchivePath=archive,LocalReference="local/v8-ci-offline-astra:"+new string('b',12),
+            SourceManifestDigest="sha256:"+new string('c',64),BaseLayers=["sha256:"+new string('d',64)],RecipeRevision=new string('a',64),
+            Files=[new("01_AstraLinux",archive,"01_AstraLinux/base-image.tar",hash,new FileInfo(archive).Length)]};
+        var builder=new ServerImageBuild(ssh,Profile,_=>Task.FromResult<Stream>(new MemoryStream("runtime"u8.ToArray())),FakeRunner,
+            (_,_)=>Task.FromResult(bundle));
+        await builder.BuildAsync(Operation,source.Inputs with{ServerWithoutInternet=true,ImageFilesDirectory=@"Z:\unused-test-path"},null,default);
+        var script=ssh.Uploads.Single(item=>item.Path.EndsWith("/build.sh")).Contents;
+        Assert.Contains("--pull=false --network=none",script);
+        Assert.Contains("V8_CI_SYSTEM_IMAGE=$system_image",script);
+        Assert.Equal(!ready&&!baseReady,ssh.Uploads.Any(item=>item.Contents=="base archive"));
+        Assert.Contains(ssh.Uploads,item=>item.Contents.StartsWith("ARG V8_CI_SYSTEM_IMAGE"));
+    }
+
+    [Fact]
+    public async Task NormalModeDoesNotReadOrPrepareSavedOfflineDirectory()
+    {
+        using var source=new LocalInputs();var ssh=new FixtureSsh();
+        var folder=Path.Combine(Path.GetDirectoryName(source.Inputs.Platform.LocalPath)!,"must-not-exist");
+        var builder=new ServerImageBuild(ssh,Profile,_=>Task.FromResult<Stream>(new MemoryStream("runtime"u8.ToArray())),FakeRunner,
+            (_,_)=>throw new InvalidOperationException("Offline preparation is forbidden in normal mode"));
+        await builder.BuildAsync(Operation,source.Inputs with{ImageFilesDirectory=folder},null,default);
+        Assert.False(Directory.Exists(folder));
+        Assert.DoesNotContain(ssh.Commands,item=>item.Command.StartsWith("# v8-ci-offline-probe"));
+    }
+
     [Fact]
     public async Task RenamingSavedBaseReadsOriginalOnServerAndPublishesToTheNewName()
     {
@@ -344,6 +379,8 @@ public sealed class RemoteImageBuildTests
         public string FinalStatus { get; init; } = "running";
         public int VerificationExit { get; init; }
         public string? MissingPath { get; set; }
+        public bool SystemReady;
+        public bool BaseReady;
         private bool launched;
         public List<(string Command, string? Input)> Commands { get; } = [];
         public List<(string Path, string Contents)> Uploads { get; } = [];
@@ -352,6 +389,8 @@ public sealed class RemoteImageBuildTests
             string? standardInput = null, TimeSpan? timeout = null)
         {
             Commands.Add((command, standardInput));
+            if(command.StartsWith("# v8-ci-offline-probe",StringComparison.Ordinal))
+                return Task.FromResult((command.StartsWith("# v8-ci-offline-probe base")?BaseReady:SystemReady)?new ServerCommandResult(0,"sha256:"+new string('e',64)+"\n",""):new(44,"",""));
             if(command.StartsWith("# v8-ci-cache-probe",StringComparison.Ordinal))return Task.FromResult(new ServerCommandResult(44,"",""));
             if (command.Contains("v8-ci-storage-probe"))
                 return Task.FromResult(new ServerCommandResult(0, $"/srv\t{AvailableBytes}\n/var/lib/docker\t{AvailableBytes}\n", ""));
