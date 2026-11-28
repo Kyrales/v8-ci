@@ -10,7 +10,8 @@ public sealed record DockerExecutionIdentity(string Context, string Endpoint, st
 
 public sealed class DockerRuntime(string executable, IReadOnlyDictionary<string, string>? probeEnvironment = null)
 {
-    internal TimeSpan ProbeTimeout { get; init; } = TimeSpan.FromSeconds(10);
+    // Cold CLI startup on the Windows runner can exceed ten seconds.
+    internal TimeSpan ProbeTimeout { get; init; } = TimeSpan.FromSeconds(30);
 
     private static readonly HashSet<string> hostEnvironment = new(StringComparer.OrdinalIgnoreCase)
     { "PATH", "PATHEXT", "SystemRoot", "WINDIR", "SystemDrive", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "ProgramFiles", "ProgramFiles(x86)", "ProgramData", "DOTNET_ROOT", "DOCKER_CONFIG", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH", "DOCKER_API_VERSION", "DOCKER_CUSTOM_HEADERS" };
