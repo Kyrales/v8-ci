@@ -305,7 +305,7 @@ public sealed class RemoteImageBuildTests
     [InlineData(true,false)]
     public async Task OfflineBuildStagesSystemInputsOnlyWhenVerifiedSystemImageIsMissing(bool ready,bool baseReady)
     {
-        using var source=new LocalInputs();var ssh=new FixtureSsh{SystemReady=ready,BaseReady=baseReady};
+        using var source=new LocalInputs(RemoteBaseFormat.File);var ssh=new FixtureSsh{SystemReady=ready,BaseReady=baseReady};
         var archive=Path.Combine(Path.GetDirectoryName(source.Inputs.Platform.LocalPath)!,"base-image.tar");
         File.WriteAllText(archive,"base archive");
         var hash=Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(archive)));
@@ -318,6 +318,10 @@ public sealed class RemoteImageBuildTests
         var script=ssh.Uploads.Single(item=>item.Path.EndsWith("/build.sh")).Contents;
         Assert.Contains("--pull=false --network=none",script);
         Assert.Contains("V8_CI_SYSTEM_IMAGE=$system_image",script);
+        Assert.Contains("tool=/opt/1cv8/",script);
+        Assert.Contains("infobase --db-path",script);
+        Assert.DoesNotContain("--password=",script);
+        Assert.Contains("требуется доступная лицензия",script);
         Assert.Equal(!ready&&!baseReady,ssh.Uploads.Any(item=>item.Contents=="base archive"));
         Assert.Contains(ssh.Uploads,item=>item.Contents.StartsWith("ARG V8_CI_SYSTEM_IMAGE"));
     }
