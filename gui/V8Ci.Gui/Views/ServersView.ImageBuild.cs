@@ -125,7 +125,8 @@ public partial class ServersView
                 RunnerStorageScope = runnerMode.SelectedIndex == 0 ? saved!.RunnerStorageScope : null,
                 BaseLogin = format == RemoteBaseFormat.File ? baseLogin.Text : "",
                 BaseName=baseDirectory.SelectedName,
-                TargetRepository=ServerImageTarget.QualifiedRepository(profile)
+                TargetRepository=ServerImageTarget.QualifiedRepository(profile),
+                ServerWithoutInternet=profile.ServerWithoutInternet,ImageFilesDirectory=profile.ImageFilesDirectory
             };
         }
         void Refresh()

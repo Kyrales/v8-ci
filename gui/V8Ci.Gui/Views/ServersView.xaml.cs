@@ -202,6 +202,8 @@ public partial class ServersView : UserControl
         var credentialState = Text(hasStoredCredential ? "Секрет сохранён в Windows" : "Секрет не сохранён");
         credentialState.SetResourceReference(ForegroundProperty,"MutedBrush");
         ContentPanel.Children.Add(credentialState);
+        var offline=new OfflineServerSettings(profile);
+        ContentPanel.Children.Add(offline);
         void UpdateAuthentication()
         {
             keyPanel.Visibility = auth.SelectedIndex == 1 ? Visibility.Visible : Visibility.Collapsed;
@@ -232,8 +234,8 @@ public partial class ServersView : UserControl
             var sameHost = address.Equals(profile.Host,StringComparison.OrdinalIgnoreCase) && selectedPort == profile.Port;
             var sameCredential = sameHost && user == profile.Username && method == profile.Authentication && keyPath == profile.PrivateKeyPath;
             var defaults = sameHost ? profile : new ServerProfile { Id = profile.Id };
-            var draft = defaults with { Name = name.Text.Trim(), Host = address, Username = user, Port = selectedPort,
-                Authentication = method, PrivateKeyPath = keyPath, HostKeyFingerprint = sameHost ? profile.HostKeyFingerprint : "" };
+            var draft = offline.Apply(defaults with { Name = name.Text.Trim(), Host = address, Username = user, Port = selectedPort,
+                Authentication = method, PrivateKeyPath = keyPath, HostKeyFingerprint = sameHost ? profile.HostKeyFingerprint : "" });
             var entered = password.Password;
             await ConnectAsync(draft, entered.Length > 0 ? entered : sameCredential ? sessionCredential ?? savedCredential : "", remember.IsChecked == true,
                 preserveStoredCredential: sameCredential && entered.Length == 0 && remember.IsChecked == true);
