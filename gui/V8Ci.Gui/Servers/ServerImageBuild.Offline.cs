@@ -8,7 +8,7 @@ namespace V8Ci.Gui.Servers;
 
 public sealed partial class ServerImageBuild
 {
-    private async Task<bool> IsOfflineImageReadyAsync(OfflineSystemBuild definition,bool baseOnly,CancellationToken ct)
+    internal async Task<bool> IsOfflineImageReadyAsync(OfflineSystemBuild definition,bool baseOnly,CancellationToken ct)
     {
         var result=await ssh.RunAsync("# v8-ci-offline-probe "+(baseOnly?"base":"system")+"\n"+definition.ProbeScript(docker,baseOnly),ct,timeout:TimeSpan.FromMinutes(2));
         if(result.ExitCode==44)return false;
@@ -16,7 +16,7 @@ public sealed partial class ServerImageBuild
         return true;
     }
 
-    private async Task<string> StageOfflineSystemAsync(OfflineImageBundle bundle,OfflineSystemBuild definition,bool baseReady,string operation,
+    internal async Task<string> StageOfflineSystemAsync(OfflineImageBundle bundle,OfflineSystemBuild definition,bool baseReady,string operation,
         CancellationToken ct,IProgress<RemoteImageTransferProgress>? transfers,IProgress<string>? progress)
     {
         progress?.Report("Проверка файлов на сервере");

@@ -1,3 +1,4 @@
 tests/fixtures/telegram/*.txt text eol=lf
 tests/fixtures/*.json text eol=lf
 tools/offline-image/*.sh text eol=lf
+tests/shell/*.sh text eol=lf

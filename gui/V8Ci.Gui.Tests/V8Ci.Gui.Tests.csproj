@@ -20,6 +20,7 @@
     <Content Include="../V8Ci.Gui/Assets/Schemas/*.json" Link="Schemas/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="../../src/config/model.rs" Link="Contracts/orchestrator-model.rs" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="../../tests/fixtures/config/*.yaml" Link="Fixtures/Config/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="../../tests/shell/offline-daemon.sh" Link="Shell/offline-daemon.sh" CopyToOutputDirectory="PreserveNewest" />
     <RuntimeHostConfigurationOption Include="Switch.System.Windows.Media.ShouldRenderEvenWhenNoDisplayDevicesAreAvailable" Value="true" />
     <ProjectReference Include="../V8Ci.Gui/V8Ci.Gui.csproj" />
     <ProjectReference Include="../V8Ci.Gui.TestProcess/V8Ci.Gui.TestProcess.csproj" ReferenceOutputAssembly="false" />
