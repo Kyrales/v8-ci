@@ -74,8 +74,8 @@ public sealed partial class ServerImageBuild
     private readonly IServerSsh ssh;
     private readonly ServerProfile profile;
     private readonly Func<CancellationToken, Task<Stream>> openRuntime;
-    private readonly Func<RemoteImageInputs,CancellationToken,Task<RunnerDownload>> prepareRunner;
-    private readonly Func<RemoteImageInputs,CancellationToken,Task<OfflineImageBundle>> prepareOffline;
+    private readonly Func<RemoteImageInputs,CancellationToken,IProgress<OfflinePreparationProgress>?,Task<RunnerDownload>> prepareRunner;
+    private readonly Func<RemoteImageInputs,CancellationToken,IProgress<OfflinePreparationProgress>?,Task<OfflineImageBundle>> prepareOffline;
     private readonly string root;
     private readonly string scope;
     private readonly string docker;
@@ -89,8 +89,8 @@ public sealed partial class ServerImageBuild
         this.ssh = ssh;
         this.profile = profile;
         this.openRuntime = openRuntime;
-        this.prepareRunner=prepareRunner??((inputs,ct)=>RunnerReleaseDownload.PrepareAsync(inputs,ct));
-        this.prepareOffline=prepareOffline??((inputs,ct)=>OfflineImageBundle.PrepareAsync(inputs.ImageFilesDirectory,ct));
+        this.prepareRunner=(inputs,ct,progress)=>prepareRunner is null?RunnerReleaseDownload.PrepareAsync(inputs,ct,progress):prepareRunner(inputs,ct);
+        this.prepareOffline=(inputs,ct,progress)=>prepareOffline is null?OfflineImageBundle.PrepareAsync(inputs.ImageFilesDirectory,ct,progress):prepareOffline(inputs,ct);
         // Image distributions use the agreed common storage root, including existing operations.
         root = "/srv/v8-ci";
         var projectHash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(profile.ProjectUrl ?? "")));
@@ -146,7 +146,8 @@ public sealed partial class ServerImageBuild
     }
 
     public async Task<RemoteImageBuildState> BuildAsync(Guid operationId, RemoteImageInputs inputs, string? basePassword,
-        CancellationToken ct, IProgress<string>? progress = null,IProgress<RemoteImageTransferProgress>? transferProgress=null)
+        CancellationToken ct, IProgress<string>? progress = null,IProgress<RemoteImageTransferProgress>? transferProgress=null,
+        IProgress<OfflinePreparationProgress>? preparationProgress=null)
     {
         var operation = OperationPath(operationId);
         if (await GetStatusAsync(operationId, ct) is { } recovered) return recovered;
@@ -155,13 +156,14 @@ public sealed partial class ServerImageBuild
         var files = Files(inputs, plan).ToArray();
         foreach (var (input, name, _) in files)
             if (input.ExistingServerPath is null) ValidateLocalFile(input.LocalPath, name);
-        using var offline=inputs.ServerWithoutInternet?await prepareOffline(inputs,ct):null;
+        using var offline=inputs.ServerWithoutInternet?await prepareOffline(inputs,ct,preparationProgress):null;
         var offlineDefinition=offline is null?null:new OfflineSystemBuild(offline.RecipeRevision,offline.LocalReference,offline.SourceManifestDigest,offline.BaseLayers);
         await EnsureStorageAsync(inputs, ct,offline?.Files.Sum(file=>file.Bytes)??0);
+        using var runner=inputs.RunnerServerPath is null?await prepareRunner(inputs,ct,preparationProgress):null;
+        if(runner is not null)inputs=inputs with{RunnerCommit=runner.Commit,RunnerVersion=runner.Version,RunnerSha256=runner.Sha256};
+        progress?.Report("Проверка файлов на сервере");
         var systemReady=offlineDefinition is not null&&await IsOfflineImageReadyAsync(offlineDefinition,false,ct);
         var baseReady=offlineDefinition is not null&&!systemReady&&await IsOfflineImageReadyAsync(offlineDefinition,true,ct);
-        using var runner=inputs.RunnerServerPath is null?await prepareRunner(inputs,ct):null;
-        if(runner is not null)inputs=inputs with{RunnerCommit=runner.Commit,RunnerVersion=runner.Version,RunnerSha256=runner.Sha256};
         var credentials = inputs.BaseFormat == RemoteBaseFormat.File ? DesignerArguments(inputs.BaseLogin, basePassword) : null;
         using var runtime = await openRuntime(ct);
         var context = operation + "/context";

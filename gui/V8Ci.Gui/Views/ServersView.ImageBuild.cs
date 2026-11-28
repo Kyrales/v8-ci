@@ -9,6 +9,9 @@ namespace V8Ci.Gui.Views;
 
 public partial class ServersView
 {
+    private Guid? displayedImageOperation;
+    private RemoteImageBuildProgressView? displayedImageProgress;
+    private TextBox? displayedImageLog;
     private readonly DispatcherTimer imagePoll = new() { Interval = TimeSpan.FromSeconds(4) };
     private readonly Dictionary<Guid,RemoteImageInputs> imageDrafts = [];
     private bool imageTimerRegistered;
@@ -206,7 +209,7 @@ public partial class ServersView
             ContentPanel.Children.Add(Row("Новый образ", preview.Reference));
             var transferred = new[] { inputs.Base, inputs.Platform, inputs.Edt }.OfType<RemoteImageInput>()
                 .Where(file => file.ExistingServerPath is null && File.Exists(file.LocalPath)).Sum(file => new FileInfo(file.LocalPath).Length);
-            ContentPanel.Children.Add(Text($"Файлы для передачи: {transferred:N0} байт."));
+            ContentPanel.Children.Add(Text($"Выбраны локальные файлы: {transferred:N0} байт. Неизменившиеся файлы повторно не передаются."));
             if (preview.ActivationUnavailableReason is { } reason) ContentPanel.Children.Add(Text(reason));
             var build = Button("Собрать на сервере", async () =>
             {
@@ -217,19 +220,23 @@ public partial class ServersView
                 SaveProfile(profile = CurrentProfile(profile) with { ImageOperationId = id, PendingImageInputs = inputs,ImageRepository=profile.ImageRepository });
                 var password = basePassword.Password;
                 basePassword.Clear();
-                var progressView=new RemoteImageBuildProgressView(preview.Reference);
+                var progressView=new RemoteImageBuildProgressView(preview.Reference,inputs.ServerWithoutInternet,preview.RequiresPush);
                 ContentPanel.Children.Clear();
                 ContentPanel.Children.Add(progressView);
+                if(inputs.ServerWithoutInternet)AddImageSummary("Каталог файлов для образа",inputs.ImageFilesDirectory,"/srv/v8-ci/offline-cache");
                 StatusText.Text = "Подготовка файлов на сервере.";
                 try { await service.BuildAsync(id, inputs, password, ct,
                     new Progress<string>(value =>
                     {
                         if(ct.IsCancellationRequested || !ContentPanel.Children.Contains(progressView)) return;
                         StatusText.Text=value;
-                        progressView.Update("transfer",value);
+                        progressView.Message(value);
                     }),new Progress<RemoteImageTransferProgress>(value=>
                     {
                         if(!ct.IsCancellationRequested && ContentPanel.Children.Contains(progressView)) progressView.Transfer(value);
+                    }),new Progress<OfflinePreparationProgress>(value=>
+                    {
+                        if(!ct.IsCancellationRequested && ContentPanel.Children.Contains(progressView))progressView.Preparation(value);
                     })); }
                 catch (Exception)
                 {
@@ -322,11 +329,18 @@ public partial class ServersView
     private async Task ShowBuildStatusAsync(ServerProfile profile,IServerSsh transport,Guid operation,CancellationToken ct)
     {
         imagePoll.Stop();
-        var result = await new ServerImageBuild(transport,profile).GetStatusAsync(operation,ct);
+        RemoteImageBuildState? result;
+        try{result=await new ServerImageBuild(transport,profile).GetStatusAsync(operation,ct);}
+        catch(Exception error) when(error is IOException or TimeoutException or Renci.SshNet.Common.SshException)
+        {
+            StatusText.Text="Не удалось обновить состояние. Показан последний подтверждённый этап. "+error.Message;
+            imagePoll.Start();
+            return;
+        }
         ct.ThrowIfCancellationRequested();
-        ContentPanel.Children.Clear();
         if (result is null)
         {
+            ContentPanel.Children.Clear();
             ContentPanel.Children.Add(Row("Состояние сборки","Запись операции не найдена. Проверьте соединение перед повтором."));
             ContentPanel.Children.Add(Buttons(Button("Обновить",() => ShowBuildStatusAsync(profile,transport,operation,ct)),
                 Button("Вернуться к составу",() => { SaveProfile(profile with { ImageOperationId = null }); ShowCard(); })));
@@ -339,8 +353,10 @@ public partial class ServersView
             var target=finalizer.Preview(operation,composition).Reference;
             if(result.Reference!=target)
             {
-                var publishing=new RemoteImageBuildProgressView(target);
-                publishing.Update("publish","Публикация итогового тега образа");
+                var publishing=new RemoteImageBuildProgressView(target,composition.ServerWithoutInternet,finalizer.Preview(operation,composition).RequiresPush);
+                var requiresPush=finalizer.Preview(operation,composition).RequiresPush;
+                publishing.Update(requiresPush?"publish":"verify",requiresPush?"Публикация итогового тега образа":"Сохранение имени образа на сервере");
+                ContentPanel.Children.Clear();
                 ContentPanel.Children.Add(publishing);
                 var before=result;
                 PendingImageChange? replacement=null;
@@ -378,19 +394,40 @@ public partial class ServersView
                 ContentPanel.Children.Clear();
             }
         }
-        var progressView=new RemoteImageBuildProgressView(result.Reference);
+        var snapshot=profile.PendingImageInputs??profile.ImageInputs;
+        var reuse=result.Status is "running" or "staging"&&displayedImageOperation==operation&&displayedImageProgress is not null&&ContentPanel.Children.Contains(displayedImageProgress);
+        var progressView=reuse?displayedImageProgress!:new RemoteImageBuildProgressView(result.Reference,snapshot?.ServerWithoutInternet??false,
+            snapshot is not null&&new ServerImageBuild(transport,profile).Preview(operation,snapshot).RequiresPush);
         StatusText.Text=result.Verified?"CI-образ собран и проверен.":result.Status=="failed"?"Сборка образа завершилась ошибкой.":"Сборка выполняется на сервере.";
         progressView.Update(result.Stage,result.Status=="staging"?"Передача файлов не завершена. Состояние можно восстановить после подключения.":
             result.Verified?"Образ собран и проверен.":result.Status=="failed"?"Сборка завершилась ошибкой. Подробности в журнале ниже.":
-            result.Stage switch {"inputs"=>"Проверка переданных файлов","runner"=>"Загрузка и сборка v8-runner","image" or "overlay"=>"Сборка Docker-образа",
+            result.Stage switch {"inputs"=>"Проверка переданных файлов","runner"=>"Проверка v8-runner","system"=>"Подготовка системного образа без интернета","import"=>"Импорт подготовленного образа Astra","image" or "overlay"=>"Сборка Docker-образа",
                 "verify"=>"Проверка и публикация образа","save-inputs"=>"Сохранение файлов на сервере","complete"=>"Подтверждение готовности образа",_=>"Ожидаем состояние сборки"},
             result.Status,result.Verified);
+        if(reuse)
+        {
+            if(displayedImageLog is null&&!string.IsNullOrWhiteSpace(result.Log))
+            {
+                displayedImageLog=new TextBox{IsReadOnly=true,Height=230,TextWrapping=TextWrapping.NoWrap,
+                    VerticalScrollBarVisibility=ScrollBarVisibility.Auto,HorizontalScrollBarVisibility=ScrollBarVisibility.Auto};
+                FillBuildLogViewport(displayedImageLog);ContentPanel.Children.Insert(1,displayedImageLog);
+            }
+            if(displayedImageLog is {} existing && existing.Text!=result.Log)
+            {
+                var vertical=existing.VerticalOffset;var horizontal=existing.HorizontalOffset;
+                existing.Text=result.Log;existing.ScrollToVerticalOffset(vertical);existing.ScrollToHorizontalOffset(horizontal);
+            }
+            imagePoll.Start();return;
+        }
+        ContentPanel.Children.Clear();
+        displayedImageOperation=operation;displayedImageProgress=progressView;displayedImageLog=null;
         ContentPanel.Children.Add(progressView);
         if (!string.IsNullOrWhiteSpace(result.Log))
         {
             var log = new TextBox { Text = result.Log,IsReadOnly = true,Height = 230,TextWrapping = TextWrapping.NoWrap,
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,HorizontalScrollBarVisibility = ScrollBarVisibility.Auto };
             FillBuildLogViewport(log);
+            displayedImageLog=log;
             ContentPanel.Children.Add(log);
         }
         if (result.Verified)
