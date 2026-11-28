@@ -58,6 +58,7 @@ public sealed class RemoteFileCacheTests
         public bool RejectPublish;
         public Task<ServerCommandResult> RunAsync(string command,CancellationToken ct,string? standardInput=null,TimeSpan? timeout=null)
         {
+            command=ServerSsh.LinuxText(command);
             Commands.Add(command);var first=command.Split('\n')[0].Split(' ');var marker=first[1];var hash=first.Length>2?first[2]:"";
             if(marker=="v8-ci-cache-probe")return Task.FromResult(new ServerCommandResult(Valid.Contains(hash)?0:44,"",""));
             if(marker=="v8-ci-cache-publish")
