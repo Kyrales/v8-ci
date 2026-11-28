@@ -30,6 +30,11 @@ public sealed record RemoteImageInputs
     public string? TargetRepository { get; init; }
     public string? RunnerServerPath { get; init; }
     public string? RunnerStorageScope { get; init; }
+    public bool ServerWithoutInternet { get; init; }
+    public string ImageFilesDirectory { get; init; } = "";
+
+    public RemoteImageInputs WithServerPreparation(ServerProfile profile)=>this with
+    {ServerWithoutInternet=profile.ServerWithoutInternet,ImageFilesDirectory=profile.ImageFilesDirectory};
 }
 
 public sealed record RemoteImageBuildPlan(string Reference, string BasePath, string PlatformPath, string? EdtPath, bool RequiresPush)

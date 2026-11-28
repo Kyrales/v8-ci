@@ -20,6 +20,8 @@ public sealed record ServerProfile
     public string StateRoot { get; init; } = "/srv/v8-ci";
     public string BinaryPath { get; init; } = "/usr/local/bin/v8-ci";
     public string PolicyPath { get; init; } = "/srv/v8-ci/policy.yaml";
+    public bool ServerWithoutInternet { get; init; }
+    public string ImageFilesDirectory { get; init; } = "";
     public string LocalBinaryPath { get; init; } = "";
     public string CiProvider { get; init; } = "";
     public string? ProjectUrl { get; init; }
