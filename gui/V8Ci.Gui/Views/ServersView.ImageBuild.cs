@@ -123,6 +123,9 @@ public partial class ServersView
                 RunnerRevision = runnerMode.SelectedIndex == 0 ? saved!.RunnerRevision : revision.Text.Trim(),
                 RunnerServerPath = runnerMode.SelectedIndex == 0 ? saved!.RunnerServerPath : null,
                 RunnerStorageScope = runnerMode.SelectedIndex == 0 ? saved!.RunnerStorageScope : null,
+                RunnerCommit=runnerMode.SelectedIndex==0?saved!.RunnerCommit:null,
+                RunnerVersion=runnerMode.SelectedIndex==0?saved!.RunnerVersion:null,
+                RunnerSha256=runnerMode.SelectedIndex==0?saved!.RunnerSha256:null,
                 BaseLogin = format == RemoteBaseFormat.File ? baseLogin.Text : "",
                 BaseName=baseDirectory.SelectedName,
                 TargetRepository=ServerImageTarget.QualifiedRepository(profile),
@@ -395,7 +398,8 @@ public partial class ServersView
             if(profile.LastBuiltImage!=result.Reference) SaveProfile(profile=CurrentProfile(profile) with {LastBuiltImage=result.Reference});
             if (profile.PendingImageInputs is { } pending)
             {
-                pending=ServerImageBuild.OperationInputs(result,pending);
+                pending=ServerImageBuild.OperationInputs(result,pending) with
+                {RunnerCommit=result.RunnerCommit,RunnerVersion=result.RunnerVersion,RunnerSha256=result.RunnerSha256};
                 var previous = new ServerImageBuild(transport,profile).Preview(operation,pending);
                 SaveProfile(profile = profile with { ImageInputs = previous.Promote(pending), PendingImageInputs = null });
                 imageDrafts.Remove(profile.Id);

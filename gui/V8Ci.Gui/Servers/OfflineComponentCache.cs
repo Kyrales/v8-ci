@@ -19,7 +19,8 @@ internal sealed class OfflineComponentCache(Func<OfflineArtifact,CancellationTok
     private static readonly HashSet<string> Components=["01_AstraLinux","02_SystemPackages","03_Scrot","04_Fonts","05_v8-runner"];
 
     internal async Task<OfflineComponentLease> PrepareAsync(string directory,string component,string version,
-        IReadOnlyList<OfflineArtifact> artifacts,CancellationToken ct,IProgress<OfflinePreparationProgress>? progress=null)
+        IReadOnlyList<OfflineArtifact> artifacts,CancellationToken ct,IProgress<OfflinePreparationProgress>? progress=null,
+        Func<IReadOnlyList<string>,CancellationToken,Task>? validate=null)
     {
         if(!Components.Contains(component) || !Regex.IsMatch(version,@"\A[A-Za-z0-9][A-Za-z0-9_.-]{0,100}\z"))throw new IOException("Недопустимое имя компонента или версии.");
         if(!Path.IsPathFullyQualified(directory))throw new IOException("Выберите полный путь к каталогу файлов для образа.");
@@ -96,6 +97,8 @@ internal sealed class OfflineComponentCache(Func<OfflineArtifact,CancellationTok
                     }
                     finally{if(File.Exists(temporary))File.Delete(temporary);}
                 }
+                // Validate semantic content before retiring the previous usable component.
+                if(validate is not null)await validate(files.Select(file=>OwnedPath(root,file.RelativePath)).ToArray(),ct);
                 var retained=files.Select(item=>item.RelativePath).ToHashSet(StringComparer.OrdinalIgnoreCase);
                 var derived=previous?.Identity==identity?previous.Derived:[];
                 retained.UnionWith(derived.Select(item=>item.RelativePath));

@@ -91,10 +91,10 @@ internal sealed class OfflineImageBundle:IDisposable
     private static async Task BuildBaseArchiveAsync(OfflineComponentLease lease,OfflineArtifact[] artifacts,OfflineBundleCatalog catalog,
         string reference,string destination,CancellationToken ct)
     {
-        var temporary=destination+".partial";
+        var temporary=destination+"."+Guid.NewGuid().ToString("N")+".partial";
         try
         {
-            await using(var output=new FileStream(temporary,FileMode.Create,FileAccess.Write,FileShare.None,128*1024,FileOptions.Asynchronous))
+            await using(var output=new FileStream(temporary,FileMode.CreateNew,FileAccess.Write,FileShare.None,128*1024,FileOptions.Asynchronous))
             {
                 await using var writer=new TarWriter(output,TarEntryFormat.Ustar,leaveOpen:true);
                 async Task Bytes(string name,byte[] bytes)

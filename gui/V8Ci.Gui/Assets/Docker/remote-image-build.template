@@ -6,7 +6,7 @@ secret=$1
 id={{ID}}
 reference={{REFERENCE}}
 base_image={{BASE_IMAGE}}
-image=- digest=- commit=- version=- stage=inputs
+image=- digest=- commit=- version=- runner_sha=- stage=inputs
 promoted=()
 backups=()
 prepared=()
@@ -16,7 +16,7 @@ input_lock={{INPUT_LOCK}}
 docker_cmd() { {{DOCKER}} "$@"; }
 
 state() {
-    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$stage" "$image" "$digest" "$commit" "$version" > status.tmp
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$stage" "$image" "$digest" "$commit" "$version" "$runner_sha" > status.tmp
     mv -f -- status.tmp status
 }
 finish() {
@@ -59,23 +59,23 @@ fi
 sha256sum -- context/inputs/* context/v8-ci > inputs.sha256
 
 stage=runner; state running
-docker_cmd buildx build --platform linux/amd64 --no-cache-filter runner-source \
-    --build-arg RUNNER_REPOSITORY={{REPOSITORY}} --build-arg RUNNER_REVISION={{REVISION}} \
-    --output type=local,dest=runner-out builder
-resolved=$(cat -- runner-out/commit)
-[[ $resolved =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]
-commit=$resolved
-test -s runner-out/v8-runner && test -x runner-out/v8-runner
-actual=$(cat -- runner-out/version)
+commit={{RUNNER_COMMIT}}
+expected_version={{RUNNER_VERSION}}
+expected_sha={{RUNNER_SHA}}
+[[ $commit == - || $commit =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]
+test -s context/inputs/v8-runner
+chmod 0700 context/inputs/v8-runner
+runner_sha=$(sha256sum -- context/inputs/v8-runner | cut -d' ' -f1)
+[[ $expected_sha == - || $runner_sha == "$expected_sha" ]]
+actual=$(context/inputs/v8-runner --version)
 [[ $actual =~ ^v8-runner\ ([0-9]+\.[0-9]+\.[0-9]+([-+][a-zA-Z0-9.-]+)*)$ ]]
 version=${BASH_REMATCH[1]}
+[[ $expected_version == - || $version == "$expected_version" ]]
 printf '%s\n' "$actual · $commit"
-cp -- runner-out/v8-runner context/inputs/v8-runner
-sha256sum -- context/inputs/v8-runner >> inputs.sha256
 sed -i "s/{{RUNNER_PLACEHOLDER}}/$version/g" context/Dockerfile
 
 stage=image; state running
-docker_cmd build --platform linux/amd64 --tag "$base_image" --label v8-ci.build-operation="$id" context
+docker_cmd build --platform linux/amd64 --tag "$base_image" --label v8-ci.build-operation="$id" --label v8-ci.runner-sha256="$runner_sha" context
 {{OVERLAY}}
 
 stage=verify; state running
@@ -83,7 +83,7 @@ identity=$({{IMAGE_IDENTITY}})
 [[ $identity =~ ^(sha256:[0-9a-f]{64})\ $id$ ]]
 image=${BASH_REMATCH[1]}
 docker_cmd run --rm --network none --cap-drop ALL --security-opt no-new-privileges "$image" \
-    /bin/bash -ec {{VERIFY_IMAGE}} -- "$version"
+    /bin/bash -ec {{VERIFY_IMAGE}} -- "$version" "$runner_sha"
 {{VERIFY_BASE}}
 {{PUBLISH}}
 [[ $({{IMAGE_IDENTITY}}) == "$image $id" ]]

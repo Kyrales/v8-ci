@@ -99,7 +99,7 @@ public sealed partial class ServerImageBuild
             docker_cmd tag "$expected" "$target"
             {{publish}}
             [[ $(docker_cmd image inspect --format {{Quote("{{.Id}}")}} -- "$target") == "$expected" ]]
-            printf '%s\nsucceeded\tcomplete\t%s\t%s\t%s\t%s\n' "$target" "$expected" "$digest" {{Quote(candidate.RunnerCommit!)}} {{Quote(candidate.RunnerVersion!)}} > "$op/finalized.tmp"
+            printf '%s\nsucceeded\tcomplete\t%s\t%s\t%s\t%s\t%s\n' "$target" "$expected" "$digest" {{Quote(candidate.RunnerCommit??"-")}} {{Quote(candidate.RunnerVersion!)}} {{Quote(candidate.RunnerSha256??"-")}} > "$op/finalized.tmp"
             mv -f -- "$op/finalized.tmp" "$op/finalized"
             trap - EXIT
             docker_cmd image rm --no-prune -- "$candidate" >> "$op/finalize.log" 2>&1 || true

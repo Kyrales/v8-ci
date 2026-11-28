@@ -77,14 +77,34 @@ public sealed class RemoteImageFinalizationTests
         var candidate=(await builder.GetStatusAsync(Operation,default))!;
         await Assert.ThrowsAsync<TimeoutException>(()=>builder.FinalizeAsync(candidate,Inputs,default));
     }
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task KeptRunnerContentProofSurvivesVerificationAndFinalization(bool knownCommit)
+    {
+        var hash=new string('c',64);
+        var ssh=new FakeSsh{RunnerHash=hash,UnknownCommit=!knownCommit};
+        var builder=new ServerImageBuild(ssh,new());
+        var candidate=(await builder.GetStatusAsync(Operation,default))!;
+        Assert.True(candidate.Verified);Assert.Equal(hash,candidate.RunnerSha256);
+        Assert.Equal(knownCommit?Commit:null,candidate.RunnerCommit);
+        var final=await builder.FinalizeAsync(candidate,Inputs,default);
+        Assert.True(final.Verified);Assert.Equal(hash,final.RunnerSha256);
+        Assert.Contains("'"+hash+"'",Assert.Single(ssh.Scripts));
+        Assert.All(ssh.Commands,item=>Assert.Contains("v8-ci.runner-sha256",item));
+    }
     private sealed class FakeSsh : IServerSsh
     {
         private bool final;
         public bool Restore,LostResponse;
+        public bool UnknownCommit;
+        public string? RunnerHash;
         public string Repository="local/v8-ci";
         public readonly List<string> Scripts=[];
+        public readonly List<string> Commands=[];
         public Task<ServerCommandResult> RunAsync(string command,CancellationToken ct,string? standardInput=null,TimeSpan? timeout=null)
         {
+            if(command.Contains("image inspect"))Commands.Add(command);
             if(command=="bash -s")
             {
                 Scripts.Add(standardInput!);
@@ -97,7 +117,7 @@ public sealed class RemoteImageFinalizationTests
             if(command.Contains("head -c 2048",StringComparison.Ordinal))
             {
                 var reference=Repository+":"+(final?"8.5.1.1522_no-edt_dt":Operation.ToString("N"));
-                return Task.FromResult(new ServerCommandResult(0,$"{reference}\nsucceeded\tcomplete\t{Image}\t-\t{Commit}\t0.12.0\nlog",""));
+                return Task.FromResult(new ServerCommandResult(0,$"{reference}\nsucceeded\tcomplete\t{Image}\t-\t{(UnknownCommit?"-":Commit)}\t0.12.0{(RunnerHash is {} hash?"\t"+hash:"")}\nlog",""));
             }
             return Task.FromResult(new ServerCommandResult(0,"",""));
         }

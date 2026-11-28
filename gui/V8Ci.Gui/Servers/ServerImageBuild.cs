@@ -30,6 +30,9 @@ public sealed record RemoteImageInputs
     public string? TargetRepository { get; init; }
     public string? RunnerServerPath { get; init; }
     public string? RunnerStorageScope { get; init; }
+    public string? RunnerCommit { get; init; }
+    public string? RunnerVersion { get; init; }
+    public string? RunnerSha256 { get; init; }
     public bool ServerWithoutInternet { get; init; }
     public string ImageFilesDirectory { get; init; } = "";
 
@@ -57,6 +60,7 @@ public sealed record RemoteImageBuildPlan(string Reference, string BasePath, str
 public sealed record RemoteImageBuildState(Guid OperationId, string Status, string Stage, string Reference,
     string? ImageId, string? Digest, string? RunnerCommit, string? RunnerVersion, string Log, bool Verified)
 {
+    public string? RunnerSha256 { get; init; }
     public bool IsActivationEligible => Status == "succeeded" && Verified && Digest is not null;
 }
 
@@ -70,17 +74,20 @@ public sealed partial class ServerImageBuild
     private readonly IServerSsh ssh;
     private readonly ServerProfile profile;
     private readonly Func<CancellationToken, Task<Stream>> openRuntime;
+    private readonly Func<RemoteImageInputs,CancellationToken,Task<RunnerDownload>> prepareRunner;
     private readonly string root;
     private readonly string scope;
     private readonly string docker;
 
     public ServerImageBuild(IServerSsh ssh, ServerProfile profile) : this(ssh, profile, CiImageRuntime.OpenAsync) { }
 
-    internal ServerImageBuild(IServerSsh ssh, ServerProfile profile, Func<CancellationToken, Task<Stream>> openRuntime)
+    internal ServerImageBuild(IServerSsh ssh, ServerProfile profile, Func<CancellationToken, Task<Stream>> openRuntime,
+        Func<RemoteImageInputs,CancellationToken,Task<RunnerDownload>>? prepareRunner=null)
     {
         this.ssh = ssh;
         this.profile = profile;
         this.openRuntime = openRuntime;
+        this.prepareRunner=prepareRunner??((inputs,ct)=>RunnerReleaseDownload.PrepareAsync(inputs,ct));
         // Image distributions use the agreed common storage root, including existing operations.
         root = "/srv/v8-ci";
         var projectHash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(profile.ProjectUrl ?? "")));
@@ -146,6 +153,8 @@ public sealed partial class ServerImageBuild
         foreach (var (input, name, _) in files)
             if (input.ExistingServerPath is null) ValidateLocalFile(input.LocalPath, name);
         await EnsureStorageAsync(inputs, ct);
+        using var runner=inputs.RunnerServerPath is null?await prepareRunner(inputs,ct):null;
+        if(runner is not null)inputs=inputs with{RunnerCommit=runner.Commit,RunnerVersion=runner.Version,RunnerSha256=runner.Sha256};
         var credentials = inputs.BaseFormat == RemoteBaseFormat.File ? DesignerArguments(inputs.BaseLogin, basePassword) : null;
         using var runtime = await openRuntime(ct);
         var context = operation + "/context";
@@ -156,7 +165,7 @@ public sealed partial class ServerImageBuild
             mkdir -m 700 -- "$op" || { test -d "$op" && exit 44; exit 45; };
             printf '%s\n' {{Quote(plan.Reference)}} > "$op/reference" &&
             printf '%s\n' {{Quote(EmptyState)}} > "$op/status.tmp" && mv -- "$op/status.tmp" "$op/status" &&
-            mkdir -p -- "$op/context/inputs" "$op/context/scripts" "$op/builder" || exit 45
+            mkdir -p -- "$op/context/inputs" "$op/context/scripts" || exit 45
             """, ct);
         if (created.ExitCode == 44)
             return await GetStatusAsync(operationId, ct) ?? throw new IOException("Операция сборки уже зарезервирована на сервере.");
@@ -176,7 +185,14 @@ public sealed partial class ServerImageBuild
             await UploadWithProgressAsync(runtime,"v8-ci",context+"/v8-ci",ct,transferProgress);
             foreach (var (path, contents) in GenerateRecipe(inputs, RecipeBuilder.RuntimeRunnerVersion))
                 await UploadTextAsync(contents, context + "/" + path, ct);
-            await UploadTextAsync(Template("remote-runner.Dockerfile"), operation + "/builder/Dockerfile", ct);
+            if(runner is not null)
+                await UploadInputAsync(runner.LocalPath,"v8-runner",context+"/inputs/v8-runner",ct,transferProgress);
+            else
+            {
+                var kept=new RemoteImageInput("",inputs.RunnerServerPath){StorageScope=inputs.RunnerStorageScope};
+                await RequireAsync($"{StoredInputCheck(kept,inputs.RunnerServerPath!)} && (umask 077; cp --reflink=auto -- {Quote(inputs.RunnerServerPath!)} {Quote(context+"/inputs/v8-runner")})",
+                    "Сохранённый v8-runner недоступен. Выберите версию или ветку заново.",ct,TimeSpan.FromMinutes(5));
+            }
             await UploadTextAsync(BuildScript(operationId, inputs, plan, files), operation + "/build.sh", ct);
         }
         catch (Exception error) when (!ct.IsCancellationRequested)
@@ -260,10 +276,11 @@ public sealed partial class ServerImageBuild
         if (lines.Length < 2) throw new IOException("Некорректная запись состояния сборки.");
         var reference = lines[0];
         var fields = lines[1].Split('\t');
-        if (fields.Length != 6 || fields[0] is not ("staging" or "running" or "succeeded" or "failed") ||
+        if (fields.Length is not (6 or 7) || fields[0] is not ("staging" or "running" or "succeeded" or "failed") ||
             !Regex.IsMatch(fields[1], @"\A[a-z-]{1,32}\z") ||
             fields[2] != "-" && !Hash.IsMatch(fields[2]) || fields[3] != "-" && !Hash.IsMatch(fields[3]) ||
-            fields[4] != "-" && !Commit.IsMatch(fields[4]) || fields[5] != "-" && !Version.IsMatch(fields[5]))
+            fields[4] != "-" && !Commit.IsMatch(fields[4]) || fields[5] != "-" && !Version.IsMatch(fields[5]) ||
+            fields.Length==7 && fields[6]!="-" && !Regex.IsMatch(fields[6],@"\A[0-9a-f]{64}\z"))
             throw new IOException("Некорректная запись состояния сборки.");
         if (reference != "-")
         {
@@ -275,15 +292,18 @@ public sealed partial class ServerImageBuild
         }
         else if (fields[0] != "staging") throw new IOException("Не найден тег сборки.");
         var state = new RemoteImageBuildState(operationId, fields[0], fields[1], reference,
-            Present(fields[2]), Present(fields[3]), Present(fields[4]), Present(fields[5]), lines.ElementAtOrDefault(2) ?? "", false);
+            Present(fields[2]), Present(fields[3]), Present(fields[4]), Present(fields[5]), lines.ElementAtOrDefault(2) ?? "", false)
+            {RunnerSha256=fields.Length==7?Present(fields[6]):null};
         return state.Status == "succeeded" ? state with { Verified = await VerifyImageAsync(state, ct) } : state;
     }
 
     private async Task<bool> VerifyImageAsync(RemoteImageBuildState state, CancellationToken ct)
     {
-        if (state.ImageId is null || state.RunnerCommit is null || state.RunnerVersion is null) return false;
+        if (state.ImageId is null || state.RunnerCommit is null && state.RunnerSha256 is null || state.RunnerVersion is null) return false;
         var identity = ImageIdentity(state.Reference);
         var command = $"test \"$({identity})\" = {Quote(state.ImageId + " " + state.OperationId.ToString("N"))}";
+        if(state.RunnerSha256 is {} runnerHash)
+            command+=$" && test \"$({docker} image inspect --format {Quote("{{index .Config.Labels \"v8-ci.runner-sha256\"}}") } {Quote(state.Reference)})\" = {Quote(runnerHash)}";
         if (state.Digest is { } digest)
             command += $" && test \"$({RegistryDigest(state.Reference)})\" = {Quote(digest)}";
         return (await ssh.RunAsync(command, ct, timeout: TimeSpan.FromMinutes(2))).ExitCode == 0;
@@ -431,7 +451,7 @@ public sealed partial class ServerImageBuild
             RUN chmod 0755 /usr/local/bin/v8-ci && /usr/local/bin/v8-ci --help >/dev/null && test -s /etc/v8-ci/policy.yaml
             LABEL org.opencontainers.image.title="v8-ci CI"
             DOCKERFILE
-            docker_cmd build --platform linux/amd64 --tag "$reference" --label v8-ci.build-operation="$id" overlay
+            docker_cmd build --platform linux/amd64 --tag "$reference" --label v8-ci.build-operation="$id" --label v8-ci.runner-sha256="$runner_sha" overlay
             fi
             """;
         var verifyBase = inputs.BaseFormat == RemoteBaseFormat.File ? """
@@ -443,15 +463,17 @@ public sealed partial class ServerImageBuild
             """ : "";
         var edtCheck = inputs.Edt is not null ? "test -x /opt/1C/1CE/components/1cedt/1cedt;" : "test ! -e /opt/1C/1CE;";
         var seedCheck = "/opt/onec-ci/base-ib/" + files[0].Name;
-        var check = $"v8-ci --version; v8-ci --help >/dev/null; test \"$(v8-runner --version)\" = \"v8-runner $1\"; test -x /opt/1cv8/x86_64/{inputs.PlatformVersion}/1cv8; test -s {seedCheck}; {edtCheck} test -S /tmp/.X11-unix/X99";
+        var check = $"v8-ci --version; v8-ci --help >/dev/null; test \"$(v8-runner --version)\" = \"v8-runner $1\"; test \"$(sha256sum /usr/local/bin/v8-runner | cut -d' ' -f1)\" = \"$2\"; test -x /opt/1cv8/x86_64/{inputs.PlatformVersion}/1cv8; test -s {seedCheck}; {edtCheck} test -S /tmp/.X11-unix/X99";
         var promotions = files.Where(file => file.Input.ExistingServerPath != file.Destination).Select(file =>
             $"promote {Quote("context/inputs/" + file.Name)} {Quote(file.Destination)}")
             .Append($"promote context/inputs/v8-runner {Quote(plan.RunnerPath)} 700");
         var replacements = new Dictionary<string, string>
         {
             ["ID"] = Quote(id), ["REFERENCE"] = Quote(plan.Reference), ["BASE_IMAGE"] = Quote(localBase),
-            ["DOCKER"] = docker, ["REPOSITORY"] = Quote(inputs.RunnerRepository), ["REVISION"] = Quote(GitRevision(inputs.RunnerRevision)),
+            ["DOCKER"] = docker,
             ["RUNNER_PLACEHOLDER"] = RecipeBuilder.RuntimeRunnerVersion, ["OVERLAY"] = overlay, ["VERIFY_BASE"] = verifyBase,
+            ["RUNNER_COMMIT"]=Quote(inputs.RunnerCommit??"-"),["RUNNER_VERSION"]=Quote(inputs.RunnerVersion??"-"),
+            ["RUNNER_SHA"]=Quote(inputs.RunnerSha256??"-"),
             ["VERIFY_IMAGE"] = Quote(check), ["IMAGE_IDENTITY"] = ImageIdentity(plan.Reference),
             ["PUBLISH"] = "", // Only a verified image is published under its final component tag.
             ["INPUTS_BASE"]=Quote(root+"/inputs"),["INPUT_OWNER"]=Quote(InputStorageScope),
@@ -463,5 +485,4 @@ public sealed partial class ServerImageBuild
 
     private static string Template(string name) => DockerRecipeTemplate.Render(name, new Dictionary<string, string>(), false);
 
-    private static string GitRevision(string revision) => Version.IsMatch(revision) ? "refs/tags/v" + revision : revision;
 }
