@@ -22,6 +22,21 @@ public sealed class OfflineImageBundleTests:IDisposable
     });
 
     [Fact]
+    public void SystemImageIdentityIncludesRecipeAndContentButNotDownloadLocation()
+    {
+        var catalog=OfflineImageBundle.Catalog();
+        var first=OfflineImageBundle.SystemIdentity(catalog,"recipe-a\n");
+        Assert.NotEqual(first,OfflineImageBundle.SystemIdentity(catalog,"recipe-b\n"));
+        Assert.Equal(first,OfflineImageBundle.SystemIdentity(catalog,"recipe-a\r\n"));
+        var moved=catalog with{Revision="new-catalog",Components=catalog.Components.ToDictionary(pair=>pair.Key,
+            pair=>pair.Value.Select(item=>item with{Source="https://mirror.example/"+item.Name}).ToArray())};
+        Assert.Equal(first,OfflineImageBundle.SystemIdentity(moved,"recipe-a\n"));
+        moved=moved with{Components=moved.Components.ToDictionary(pair=>pair.Key,pair=>pair.Value.ToArray())};
+        moved.Components["04_Fonts"][0]=moved.Components["04_Fonts"][0] with{Sha256=new string('a',64)};
+        Assert.NotEqual(first,OfflineImageBundle.SystemIdentity(moved,"recipe-a\n"));
+    }
+
+    [Fact]
     public async Task SameManifestReusesVerifiedFilesWithoutDownloadingAgain()
     {
         var cache=Cache();var artifact=Artifact("package-one");
@@ -58,6 +73,16 @@ public sealed class OfflineImageBundleTests:IDisposable
         await Assert.ThrowsAsync<IOException>(()=>cache.PrepareAsync(root,"02_SystemPackages","v2",next,default));
         Assert.All(paths,path=>Assert.True(File.Exists(path)));
         Assert.Equal(2,Directory.GetFiles(root,"*.deb",SearchOption.AllDirectories).Length);
+    }
+
+    [Fact]
+    public async Task DamagedManifestFailsClearlyWithoutRemovingExistingFiles()
+    {
+        var cache=Cache();var artifact=Artifact("one");string path;
+        using(var first=await cache.PrepareAsync(root,"02_SystemPackages","v1",[artifact],default))path=first.Files.Single();
+        await File.WriteAllTextAsync(Path.Combine(root,"02_SystemPackages",".v8-ci-manifest.json"),"{\"Identity\":\"broken\",\"Files\":null}");
+        await Assert.ThrowsAsync<IOException>(()=>cache.PrepareAsync(root,"02_SystemPackages","v2",[Artifact("two")],default));
+        Assert.Equal("one",await File.ReadAllTextAsync(path));
     }
 
     [Fact]

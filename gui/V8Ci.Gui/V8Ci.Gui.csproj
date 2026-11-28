@@ -26,6 +26,7 @@
     <Error Condition="!Exists('$(CiImageRuntimePath)')" Text="Build Linux musl v8-ci first with build-release.ps1; missing CiImageRuntimePath." />
   </Target>
   <ItemGroup><EmbeddedResource Include="Assets/Schemas/*.json" /><EmbeddedResource Include="Assets/Docker/*.template" WithCulture="false" /><EmbeddedResource Include="Assets/Docker/*.ps1" WithCulture="false" /></ItemGroup>
+  <ItemGroup><EmbeddedResource Include="Assets/Offline/*" LogicalName="V8Ci.Gui.Offline.%(Filename)%(Extension)" /></ItemGroup>
 
   <ItemGroup>
     <InternalsVisibleTo Include="V8Ci.Gui.Tests" />

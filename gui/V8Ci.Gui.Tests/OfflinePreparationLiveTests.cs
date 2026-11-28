@@ -1,0 +1,54 @@
+using System.Diagnostics;
+using System.IO;
+using System.Text.Json;
+using V8Ci.Gui.Servers;
+
+namespace V8Ci.Gui.Tests;
+
+public sealed class OfflinePreparationLiveTests
+{
+    [Fact]
+    [Trait("Category","Workstation")]
+    public async Task DesktopDownloadsRealComponentsAndSecondPreparationTransfersNoBodies()
+    {
+        var directory=Environment.GetEnvironmentVariable("V8CI_OFFLINE_LIVE_ROOT")??throw new InvalidOperationException("Set a disposable V8CI_OFFLINE_LIVE_ROOT.");
+        var progress=new Capture();string archive,reference;string[] layers;
+        using(var first=await OfflineImageBundle.PrepareAsync(directory,default,progress))
+        {
+            Assert.True(first.Files.Count>250);
+            Assert.True(File.Exists(first.BaseArchivePath));
+            archive=first.BaseArchivePath;reference=first.LocalReference;layers=first.BaseLayers.ToArray();
+            Console.WriteLine($"Prepared {first.Files.Count} files; {first.Files.Sum(file=>file.Bytes)} bytes for server");
+            await File.WriteAllTextAsync(Path.Combine(directory,"live-result.json"),JsonSerializer.Serialize(new{first.RecipeRevision,first.BaseArchivePath,first.LocalReference,first.SourceManifestDigest,first.BaseLayers,first.Files}));
+        }
+        var repeated=new Capture();
+        using(var second=await OfflineImageBundle.PrepareAsync(directory,default,repeated))Assert.Empty(repeated.Downloads);
+        if(Environment.GetEnvironmentVariable("V8CI_OFFLINE_VERIFY_DOCKER")=="1")
+        {
+            async Task<string> Docker(params string[] arguments)
+            {
+                var start=new ProcessStartInfo("docker"){RedirectStandardOutput=true,RedirectStandardError=true,UseShellExecute=false,CreateNoWindow=true};
+                foreach(var argument in arguments)start.ArgumentList.Add(argument);
+                using var process=Process.Start(start)!;var output=process.StandardOutput.ReadToEndAsync();var error=process.StandardError.ReadToEndAsync();
+                await process.WaitForExitAsync();Assert.True(process.ExitCode==0,await error);return await output;
+            }
+            Console.WriteLine(await Docker("load","--input",archive));
+            // Import may convert distribution manifests to OCI, changing ImageId but not rootfs.
+            Assert.Equal(string.Join(' ',layers)+" amd64 linux",(await Docker("image","inspect",reference,"--format","{{join .RootFS.Layers \" \"}} {{.Architecture}} {{.Os}}")).Trim());
+            var actualId=(await Docker("image","inspect",reference,"--format","{{.Id}}")).Trim();
+            Assert.Matches("^sha256:[0-9a-f]{64}$",actualId);
+            await File.WriteAllTextAsync(Path.Combine(directory,"imported-image-id.txt"),actualId);
+        }
+    }
+
+    private sealed class Capture:IProgress<OfflinePreparationProgress>
+    {
+        public HashSet<string> Downloads {get;}=[];
+        private string? component;
+        public void Report(OfflinePreparationProgress value)
+        {
+            if(value.State=="Загружается")Downloads.Add(value.Component+"/"+value.File);
+            if(component!=value.Component){component=value.Component;Console.WriteLine(value.Component+": "+value.State);}
+        }
+    }
+}
