@@ -35,7 +35,9 @@ public sealed class RemoteNavigationTests
             panel.Children.Add(new System.Windows.Controls.TextBlock { Height = 160, Text = "Build progress" });
             panel.Children.Add(log);
             var viewport = new System.Windows.Controls.ScrollViewer { Content = panel, VerticalScrollBarVisibility = System.Windows.Controls.ScrollBarVisibility.Auto };
-            var window = new Window { Content = viewport, Width = 2500, Height = 1100, ShowInTaskbar = false, Left = -20000, Top = -20000 };
+            // A CI desktop may clamp native windows to its monitor. Explicit track limits
+            // keep this wide-layout regression independent of the runner's screen size.
+            var window = new Window { Content = viewport, Width = 2500, Height = 1100, MaxWidth=3000, MaxHeight=1500, ShowInTaskbar = false, Left = -20000, Top = -20000 };
             void Pump() => window.Dispatcher.Invoke(System.Windows.Threading.DispatcherPriority.ApplicationIdle, new Action(() => { }));
             try
             {
