@@ -40,6 +40,9 @@ public sealed class OfflineSystemLiveTests
             var setup=await control.RunAsync($"umask 077; test \"$(realpath -m /srv/v8-ci/ci-image-builds)\" = /srv/v8-ci/ci-image-builds && mkdir -p /srv/v8-ci/ci-image-builds && mkdir -m 700 '{operation}'",default);
             Assert.Equal(0,setup.ExitCode);
             var checksum=await builder.StageOfflineSystemAsync(bundle,definition,false,operation,default,null,null);
+            var layout=await control.RunAsync("find "+ServerSsh.Quote(operation+"/system")+" -mindepth 2 -type d -print",default);
+            Assert.Equal(0,layout.ExitCode);Assert.Equal("",layout.Output.Trim());
+            Assert.All(bundle.Files,file=>Assert.Equal(file.Component+"/"+Path.GetFileName(file.LocalPath),file.RelativePath));
             var worker="set -euo pipefail\numask 077\nid="+id+"\ncd "+ServerSsh.Quote(operation)+"\ndocker_cmd() { printf '%q ' \"$@\" >> docker-commands.log; printf '\\n' >> docker-commands.log; docker \"$@\"; }\nstate() { :; }\n";
             var first=await ssh.RunAsync(worker+definition.WorkerScript(checksum),default,timeout:TimeSpan.FromMinutes(15));
             await File.WriteAllTextAsync(Path.Combine(local,"isolated-system-build.log"),first.Output+first.Error);

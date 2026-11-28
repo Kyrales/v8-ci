@@ -36,8 +36,7 @@ internal sealed class OfflineComponentCache(Func<OfflineArtifact,CancellationTok
         try
         {
             var identity=Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(artifacts))));
-            var folder=version+"-"+identity[..12];
-            var currentDirectory=Path.Combine(root,folder);EnsureDirectory(currentDirectory);
+            var currentDirectory=root;
             var manifestPath=Path.Combine(root,".v8-ci-manifest.json");
             if(File.Exists(manifestPath))SeedPreparation.RequireRegular(manifestPath);
             OfflineCacheManifest? previous=null;
@@ -49,8 +48,10 @@ internal sealed class OfflineComponentCache(Func<OfflineArtifact,CancellationTok
                     previous.Files.Any(file=>file is null) || previous.Derived.Any(file=>file is null) || previous.Retired.Any(string.IsNullOrEmpty))
                     throw new IOException("Повреждён manifest компонента: "+component);
             }
-            var files=artifacts.Select(item=>new CachedOfflineFile(folder+"/"+item.Name,item.Sha256,item.Bytes)).ToArray();
-            var created=new List<string>();
+            var files=artifacts.Select(item=>new CachedOfflineFile(item.Name,item.Sha256,item.Bytes)).ToArray();
+            var pending=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
+            var backups=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
+            var installed=new List<string>();
             var committed=false;
             try
             {
@@ -92,19 +93,50 @@ internal sealed class OfflineComponentCache(Func<OfflineArtifact,CancellationTok
                             if(check.Length!=item.Bytes || Convert.ToHexStringLower(await SHA256.HashDataAsync(check,ct))!=item.Sha256)
                                 throw new IOException("Загруженный файл не прошёл проверку: "+item.Name);
                         _=OwnedPath(root,file.RelativePath);
-                        File.Move(temporary,destination,true);created.Add(destination);
+                        pending.Add(destination,temporary);temporary="";
                         progress?.Report(new(component,item.Name,"Готов"));
                     }
                     finally{if(File.Exists(temporary))File.Delete(temporary);}
                 }
                 // Validate semantic content before retiring the previous usable component.
-                if(validate is not null)await validate(files.Select(file=>OwnedPath(root,file.RelativePath)).ToArray(),ct);
+                if(validate is not null)await validate(files.Select(file=>
+                {
+                    var destination=OwnedPath(root,file.RelativePath);
+                    return pending.GetValueOrDefault(destination,destination);
+                }).ToArray(),ct);
                 var retained=files.Select(item=>item.RelativePath).ToHashSet(StringComparer.OrdinalIgnoreCase);
-                var derived=previous?.Identity==identity?previous.Derived:[];
+                var derived=new List<CachedOfflineFile>();
+                if(previous?.Identity==identity)
+                    foreach(var old in previous.Derived)
+                    {
+                        if(!await ValidAsync(root,old,ct))continue;
+                        var name=Path.GetFileName(old.RelativePath);var destination=OwnedPath(root,name);
+                        if(retained.Contains(name))throw new IOException("Производный файл совпадает с дистрибутивом.");
+                        if(old.RelativePath!=name)
+                        {
+                            var temporary=destination+"."+Guid.NewGuid().ToString("N")+".partial";
+                            File.Copy(OwnedPath(root,old.RelativePath),temporary);pending.Add(destination,temporary);
+                        }
+                        derived.Add(old with{RelativePath=name});
+                    }
                 retained.UnionWith(derived.Select(item=>item.RelativePath));
                 var retired=(previous?.Retired??[]).Concat((previous?.Files??[]).Concat(previous?.Derived??[]).Select(item=>item.RelativePath))
                     .Where(path=>!retained.Contains(path)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-                var manifest=new OfflineCacheManifest(identity,files,derived,retired);
+                var manifest=new OfflineCacheManifest(identity,files,derived.ToArray(),retired);
+                foreach(var (destination,temporary) in pending)
+                {
+                    _=OwnedPath(root,Path.GetRelativePath(root,destination));
+                    if(File.Exists(destination))
+                    {
+                        var relative=Path.GetRelativePath(root,destination).Replace('\\','/');
+                        if(!(previous?.Files??[]).Concat(previous?.Derived??[]).Any(file=>
+                            string.Equals(file.RelativePath,relative,StringComparison.OrdinalIgnoreCase)))
+                            throw new IOException("Файл уже существует и не принадлежит набору v8-ci: "+destination);
+                        var backup=destination+"."+Guid.NewGuid().ToString("N")+".backup";
+                        File.Move(destination,backup);backups.Add(destination,backup);
+                    }
+                    File.Move(temporary,destination);installed.Add(destination);
+                }
                 await SaveAsync(manifestPath,manifest,ct);
                 committed=true;
                 // Save retirement before deleting: an interrupted cleanup resumes on the next acquisition.
@@ -120,11 +152,18 @@ internal sealed class OfflineComponentCache(Func<OfflineArtifact,CancellationTok
             }
             catch
             {
-                // Never remove a previously committed path if the source fails or cancellation arrives.
-                var oldPaths=(previous?.Files??[]).Select(item=>OwnedPath(root,item.RelativePath)).ToHashSet(StringComparer.OrdinalIgnoreCase);
-                foreach(var file in created.Where(file=>!oldPaths.Contains(file)))
-                    if(!committed && File.Exists(file)){SeedPreparation.RequireRegular(file);File.Delete(file);}
+                if(!committed)
+                {
+                    foreach(var file in installed)if(File.Exists(file))File.Delete(file);
+                    foreach(var (destination,backup) in backups)File.Move(backup,destination,true);
+                }
                 throw;
+            }
+            finally
+            {
+                foreach(var temporary in pending.Values)if(File.Exists(temporary))File.Delete(temporary);
+                // Failed rollback must retain the only remaining copy of the old component.
+                if(committed)foreach(var backup in backups.Values)if(File.Exists(backup))File.Delete(backup);
             }
         }
         catch{guard.Dispose();throw;}
