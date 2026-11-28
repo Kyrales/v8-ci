@@ -118,16 +118,15 @@ public sealed class RemoteImageBuildTests
         Assert.Contains(ssh.Uploads, item => item.Path.EndsWith("/context/inputs/base.dt") && item.Contents == "base contents");
         var script = Assert.Single(ssh.Uploads, item => item.Path.EndsWith("/build.sh")).Contents;
         Assert.DoesNotContain("git -C", script);
-        Assert.Contains("buildx build --platform linux/amd64", script);
-        Assert.Contains("--no-cache-filter runner-source", script);
+        Assert.DoesNotContain("buildx build", script);
+        Assert.DoesNotContain("cargo", script);
+        Assert.Contains(ssh.Uploads,item=>item.Path.EndsWith("/context/inputs/v8-runner"));
         Assert.DoesNotContain("{{INPUT_",script);
         Assert.DoesNotContain("{{INPUTS_",script);
         Assert.Contains("/v8-runner/develop/v8-runner' 700",script);
         Assert.Contains("exec 7>>\"$input_lock\"",script);
         Assert.DoesNotContain("exec 9>>\"$input_lock\"",script);
-        var runnerRecipe = Assert.Single(ssh.Uploads, item => item.Path.EndsWith("/builder/Dockerfile")).Contents;
-        Assert.Contains("git rev-parse --verify 'FETCH_HEAD^{commit}'", runnerRecipe);
-        Assert.Contains("cargo build --locked --release", runnerRecipe);
+        Assert.DoesNotContain(ssh.Uploads,item=>item.Path.EndsWith("/builder/Dockerfile"));
         Assert.Contains(ssh.Commands, entry => entry.Command.Contains("nohup timeout"));
         Assert.DoesNotContain("docker_cmd push", script);
     }
@@ -139,7 +138,7 @@ public sealed class RemoteImageBuildTests
     {
         using var source=new LocalInputs();var ssh=new FixtureSsh();
         var profile=Profile with {CiProvider="GitLab",ProjectUrl=projectUrl,WorkingImage="registry.example/ci:active",PolicyPath="/srv/custom/policy.yaml"};
-        var builder=new ServerImageBuild(ssh,profile,_=>Task.FromResult<Stream>(new MemoryStream("runtime"u8.ToArray())));
+        var builder=new ServerImageBuild(ssh,profile,_=>Task.FromResult<Stream>(new MemoryStream("runtime"u8.ToArray())),FakeRunner);
         await builder.BuildAsync(Operation,source.Inputs,null,default);
         var script=ssh.Uploads.Single(item=>item.Path.EndsWith("/build.sh",StringComparison.Ordinal)).Contents;
         Assert.Contains("/srv/custom/policy.yaml",script);
@@ -197,7 +196,7 @@ public sealed class RemoteImageBuildTests
         using var files=new LocalInputs();
         var progress=new TransferCapture();
         await Builder(new FixtureSsh()).BuildAsync(Operation,files.Inputs,null,default,transferProgress:progress);
-        foreach(var name in new[]{"base.dt","platform.run","v8-ci"})
+        foreach(var name in new[]{"base.dt","platform.run","v8-ci","v8-runner"})
         {
             var events=progress.Values.Where(value=>value.FileName==name).ToArray();
             Assert.Equal(0,events[0].BytesRead);
@@ -277,7 +276,28 @@ public sealed class RemoteImageBuildTests
     }
 
     private static ServerImageBuild Builder(FixtureSsh ssh) => new(ssh, Profile,
-        _ => Task.FromResult<Stream>(new MemoryStream("runtime"u8.ToArray())));
+        _ => Task.FromResult<Stream>(new MemoryStream("runtime"u8.ToArray())),FakeRunner);
+
+    private static Task<RunnerDownload> FakeRunner(RemoteImageInputs inputs,CancellationToken ct)
+    {
+        var path=Path.Combine(Path.GetDirectoryName(inputs.Platform.LocalPath)!,"fake-runner");
+        File.WriteAllText(path,"runner contents");
+        return Task.FromResult(new RunnerDownload(path,new string('a',40),"0.11.3",
+            Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(path)))));
+    }
+
+    [Fact]
+    public async Task KeepCurrentRunnerDoesNotInvokeDesktopDownloaderOrServerBuilder()
+    {
+        using var source=new LocalInputs();var ssh=new FixtureSsh();
+        var builder=new ServerImageBuild(ssh,Profile,_=>Task.FromResult<Stream>(new MemoryStream("runtime"u8.ToArray())),
+            (_,_)=>throw new InvalidOperationException("No HTTP for keep current"));
+        var saved=builder.Preview(Operation,source.Inputs).Promote(source.Inputs);
+        await builder.BuildAsync(Operation,saved,null,default);
+        Assert.DoesNotContain(ssh.Uploads,item=>item.Path.EndsWith("/context/inputs/v8-runner"));
+        Assert.Contains(ssh.Commands,item=>item.Command.Contains(saved.RunnerServerPath!)&&item.Command.Contains("cp --reflink=auto"));
+        Assert.DoesNotContain("buildx build",ssh.Uploads.Single(item=>item.Path.EndsWith("/build.sh")).Contents);
+    }
 
     [Fact]
     public async Task RenamingSavedBaseReadsOriginalOnServerAndPublishesToTheNewName()

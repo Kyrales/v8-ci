@@ -7,6 +7,30 @@ namespace V8Ci.Gui.Tests;
 
 public sealed class OfflinePreparationLiveTests
 {
+    [Theory]
+    [InlineData("0.11.3")]
+    [InlineData("develop")]
+    [Trait("Category","Workstation")]
+    public async Task DesktopDownloadsPublishedMuslRunnerAndReusesItsVerifiedBinary(string revision)
+    {
+        var directory=Environment.GetEnvironmentVariable("V8CI_OFFLINE_LIVE_ROOT")??throw new InvalidOperationException("Set a disposable V8CI_OFFLINE_LIVE_ROOT.");
+        using var http=new System.Net.Http.HttpClient{Timeout=TimeSpan.FromMinutes(5)};
+        http.DefaultRequestHeaders.UserAgent.ParseAdd("v8-ci-GUI-live-test");
+        var inputs=new RemoteImageInputs{RunnerRevision=revision};
+        string path,commit,hash;
+        using(var first=await RunnerReleaseDownload.PrepareAsync(inputs,directory,http,default))
+        {
+            Assert.Equal("0.11.3",first.Version);Assert.Equal("123d0f4396ba970d3d5b5c3cb95923ee9697bc71",first.Commit);
+            Assert.Equal("8f9fec15bc54b7b8cc79f51d60603ecd660d47b76b5c7b694092d936a4b494ef",first.Sha256);
+            Assert.True(new FileInfo(first.LocalPath).Length>1000000);
+            path=first.LocalPath;commit=first.Commit;hash=first.Sha256;
+        }
+        var progress=new Capture();
+        using var second=await RunnerReleaseDownload.PrepareAsync(inputs,directory,http,default,progress);
+        Assert.Empty(progress.Downloads);Assert.Equal(path,second.LocalPath);
+        await File.WriteAllTextAsync(Path.Combine(directory,"runner-live-"+revision+".json"),JsonSerializer.Serialize(new{path,commit,hash}));
+    }
+
     [Fact]
     [Trait("Category","Workstation")]
     public async Task DesktopDownloadsRealComponentsAndSecondPreparationTransfersNoBodies()
