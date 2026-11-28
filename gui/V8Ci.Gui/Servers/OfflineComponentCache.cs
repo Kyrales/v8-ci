@@ -39,7 +39,15 @@ internal sealed class OfflineComponentCache(Func<OfflineArtifact,CancellationTok
             var currentDirectory=Path.Combine(root,folder);EnsureDirectory(currentDirectory);
             var manifestPath=Path.Combine(root,".v8-ci-manifest.json");
             if(File.Exists(manifestPath))SeedPreparation.RequireRegular(manifestPath);
-            var previous=File.Exists(manifestPath)?JsonSerializer.Deserialize<OfflineCacheManifest>(await File.ReadAllTextAsync(manifestPath,ct)):null;
+            OfflineCacheManifest? previous=null;
+            if(File.Exists(manifestPath))
+            {
+                try{previous=JsonSerializer.Deserialize<OfflineCacheManifest>(await File.ReadAllTextAsync(manifestPath,ct));}
+                catch(JsonException error){throw new IOException("Повреждён manifest компонента: "+component,error);}
+                if(previous is null || previous.Files is null || previous.Derived is null || previous.Retired is null ||
+                    previous.Files.Any(file=>file is null) || previous.Derived.Any(file=>file is null) || previous.Retired.Any(string.IsNullOrEmpty))
+                    throw new IOException("Повреждён manifest компонента: "+component);
+            }
             var files=artifacts.Select(item=>new CachedOfflineFile(folder+"/"+item.Name,item.Sha256,item.Bytes)).ToArray();
             var created=new List<string>();
             var committed=false;

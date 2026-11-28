@@ -62,9 +62,11 @@
 Public-to-assembly contracts to define before dependent tasks:
 
 ```csharp
-internal sealed record OfflineComponentFile(string Component, string LocalPath, string Sha256, long Bytes);
-internal sealed record OfflineImageBundle(string BaseArchivePath, string LocalReference, string BaseImageId,
-    string RecipeRevision, IReadOnlyList<OfflineComponentFile> Files);
+internal sealed record OfflineComponentFile(string Component, string LocalPath, string RelativePath, string Sha256, long Bytes);
+// OfflineImageBundle owns disposable component leases. SourceManifestDigest is the
+// source registry manifest identity; imported Docker ImageId is observed separately.
+// BaseLayers contains verified config rootfs diffIDs, checked after docker load.
+internal sealed class OfflineImageBundle : IDisposable;
 internal sealed record RunnerDownload(byte[] Binary, string Commit);
 // Add to ServerProfile, missing JSON fields retain these defaults:
 public bool ServerWithoutInternet { get; init; } = false;
@@ -103,6 +105,17 @@ Task ServerImageBuild.ImportOfflineBaseAsync(OfflineImageBundle bundle, string o
 - [ ] Проверить профиль/форму и commit `feat: configure optional offline server preparation`.
 
 ### Task 1: Раздельный системный набор и каталог актуальных файлов без Docker на ПК
+
+**Промежуточная проверка 2026-11-28:** реализованы desktop HTTP/cache, manifest/config/layers Astra,
+253 deb-пакета с локальным индексом, scrot с исходниками/лицензией, 11 установщиков шрифтов.
+15 целевых тестов прошли. Настоящая подготовка GUI собрала 267 файлов; второй проход
+не скачал содержимое повторно (`build/offline-image/gui-live-test-v5.log`). Docker-load
+проверен по rootfs/архитектуре: импорт может изменить manifest/ImageId, поэтому digest
+registry не сравнивается напрямую с imported ImageId. Системный рецепт успешно собран
+с `--network=none --pull=false --no-cache` (`system-build-test-v5.log`), включая scrot/font assertions.
+Причина первоначального сбоя apt найдена: обработчик docker-clean очищал заранее
+скопированные .deb при локальном apt update; копирование перенесено после update.
+Общий GUI-прогон, подключение набора к SSH и конечная изолированная приёмка ещё не завершены.
 
 **Files:** tools/offline-image/*, .github/workflows/offline-image.yml, OfflineImageBundle.cs, OfflineImageBundleTests.cs.
 
