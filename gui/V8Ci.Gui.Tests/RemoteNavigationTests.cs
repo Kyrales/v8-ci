@@ -34,10 +34,9 @@ public sealed class RemoteNavigationTests
             var panel = new System.Windows.Controls.StackPanel();
             panel.Children.Add(new System.Windows.Controls.TextBlock { Height = 160, Text = "Build progress" });
             panel.Children.Add(log);
-            var viewport = new System.Windows.Controls.ScrollViewer { Content = panel, VerticalScrollBarVisibility = System.Windows.Controls.ScrollBarVisibility.Auto };
-            // A CI desktop may clamp native windows to its monitor. Explicit track limits
-            // keep this wide-layout regression independent of the runner's screen size.
-            var window = new Window { Content = viewport, Width = 2500, Height = 1100, MaxWidth=3000, MaxHeight=1500, ShowInTaskbar = false, Left = -20000, Top = -20000 };
+            // Test a fixed logical viewport, independent of native window/monitor limits.
+            var viewport = new System.Windows.Controls.ScrollViewer { Content = panel, Width=2500, Height=1100, VerticalScrollBarVisibility = System.Windows.Controls.ScrollBarVisibility.Auto };
+            var window = new Window { Content = viewport, Width = 900, Height = 700, ShowInTaskbar = false, Left = -20000, Top = -20000 };
             void Pump() => window.Dispatcher.Invoke(System.Windows.Threading.DispatcherPriority.ApplicationIdle, new Action(() => { }));
             try
             {
@@ -45,7 +44,7 @@ public sealed class RemoteNavigationTests
                 Assert.True(log.ActualWidth > 2400);
                 Assert.True(log.Height > 650, $"Height: {log.Height}");
                 var large = log.Height;
-                window.Height = 850; Pump();
+                viewport.Height = 850; Pump();
                 Assert.True(log.Height < large - 150);
                 Assert.True(log.Height >= 230);
             }
