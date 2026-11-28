@@ -18,7 +18,7 @@ internal sealed class RemoteImageBuildProgressView : StackPanel
     {
         this.offline=offline;
         names=offline?["Проверка файлов на ПК","Актуализация файлов на ПК","Проверка файлов на сервере","Передача изменённых файлов","Подготовка системного образа","Сборка без интернета","Проверка"]:
-            ["Передача файлов","Проверка входов и v8-runner","Сборка Docker-образа",requiresPush?"Проверка и публикация":"Проверка"];
+            ["Передача файлов","Проверка файлов и v8-runner","Сборка Docker-образа",requiresPush?"Проверка и публикация":"Проверка"];
         if(offline&&requiresPush)names=[..names,"Публикация"];
         AutomationProperties.SetName(bar,"Выполнение сборки CI-образа");
         Children.Add(heading);

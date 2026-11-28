@@ -348,7 +348,10 @@ public sealed class RemoteImageBuildTests
         ssh.MissingPath=target;
         Assert.NotEqual(saved.Base.ExistingServerPath,target);
         await builder.VerifyInputsAsync(renamed,default);
-        await builder.BuildAsync(Operation,renamed,null,default);
+        var messages=new List<string>();
+        await builder.BuildAsync(Operation,renamed,null,default,new Messages(messages));
+        Assert.Contains(messages,message=>message=="Использование файла на сервере: base.dt");
+        Assert.DoesNotContain(messages,message=>message=="Передача: base.dt");
         Assert.Contains(ssh.Commands,item=>item.Command.Contains("cp --reflink=auto") && item.Command.Contains(saved.Base.ExistingServerPath!));
         Assert.DoesNotContain(ssh.Commands,item=>item.Command.Contains("stat -c %s") && item.Command.Contains(target));
         Assert.DoesNotContain(ssh.Uploads,item=>item.Contents=="base contents");
@@ -358,6 +361,9 @@ public sealed class RemoteImageBuildTests
         var promoted=builder.Preview(Operation,renamed).Promote(renamed);
         Assert.Equal(target,promoted.Base.ExistingServerPath);Assert.NotNull(promoted.Base.StorageScope);
     }
+
+    private sealed class Messages(List<string> messages):IProgress<string>
+    { public void Report(string value)=>messages.Add(value); }
 
     private sealed class LocalInputs : IDisposable
     {

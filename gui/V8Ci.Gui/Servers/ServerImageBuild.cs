@@ -184,9 +184,9 @@ public sealed partial class ServerImageBuild
         {
             foreach (var (input, name, destination) in files)
             {
-                progress?.Report("Передача: " + name);
+                progress?.Report((input.ExistingServerPath is null?"Проверка файла: ":"Использование файла на сервере: ")+name);
                 var staged = context + "/inputs/" + name;
-                if (input.ExistingServerPath is null) await UploadInputAsync(input.LocalPath, name, staged, ct,transferProgress);
+                if (input.ExistingServerPath is null) await UploadInputAsync(input.LocalPath, name, staged, ct,transferProgress,progress);
                 else await RequireAsync($"{StoredInputCheck(input,input.ExistingServerPath)} && (umask 077; cp --reflink=auto -- {Quote(input.ExistingServerPath)} {Quote(staged)})",
                     "Сохранённый вход недоступен: " + input.ExistingServerPath, ct, TimeSpan.FromMinutes(30));
             }
@@ -198,7 +198,7 @@ public sealed partial class ServerImageBuild
                 await StageCachedAsync(text,path,context+"/"+path,ct,transferProgress,progress);
             }
             if(runner is not null)
-                await UploadInputAsync(runner.LocalPath,"v8-runner",context+"/inputs/v8-runner",ct,transferProgress);
+                await UploadInputAsync(runner.LocalPath,"v8-runner",context+"/inputs/v8-runner",ct,transferProgress,progress);
             else
             {
                 var kept=new RemoteImageInput("",inputs.RunnerServerPath){StorageScope=inputs.RunnerStorageScope};
@@ -381,7 +381,7 @@ public sealed partial class ServerImageBuild
         SeedPreparation.RequireRegular(path);
     }
 
-    private async Task UploadInputAsync(string path, string name, string target, CancellationToken ct,IProgress<RemoteImageTransferProgress>? progress)
+    private async Task UploadInputAsync(string path, string name, string target, CancellationToken ct,IProgress<RemoteImageTransferProgress>? progress,IProgress<string>? status=null)
     {
         path = path.Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar);
         using var source = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 128 * 1024,
@@ -400,9 +400,9 @@ public sealed partial class ServerImageBuild
                 128 * 1024, FileOptions.Asynchronous | FileOptions.DeleteOnClose);
             await BuildContext.CopyZipInstallerAsync(source, extracted, ct);
             extracted.Position = 0;
-            await StageCachedAsync(extracted,name,target,ct,progress);
+            await StageCachedAsync(extracted,name,target,ct,progress,status);
         }
-        else await StageCachedAsync(source,name,target,ct,progress);
+        else await StageCachedAsync(source,name,target,ct,progress,status);
     }
 
     private async Task UploadWithProgressAsync(Stream source,string name,string target,CancellationToken ct,IProgress<RemoteImageTransferProgress>? progress)
