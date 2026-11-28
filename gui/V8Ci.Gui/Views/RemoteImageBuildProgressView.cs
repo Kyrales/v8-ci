@@ -11,16 +11,35 @@ internal sealed class RemoteImageBuildProgressView : StackPanel
     private readonly TextBlock detail=new(){TextWrapping=TextWrapping.Wrap,Margin=new(0,8,0,12)};
     private readonly ProgressBar bar=new(){Height=12,Minimum=0,Maximum=100,IsIndeterminate=true};
     private readonly TextBlock[] stages;
-    private static readonly string[] Names=["Передача файлов","Проверка входов и загрузка v8-runner","Сборка Docker-образа","Проверка и публикация"];
-    internal RemoteImageBuildProgressView(string reference)
+    private readonly string[] names;
+    private readonly bool offline;
+    private bool localUpdateStarted;
+    internal RemoteImageBuildProgressView(string reference,bool offline=false,bool requiresPush=true)
     {
+        this.offline=offline;
+        names=offline?["Проверка файлов на ПК","Актуализация файлов на ПК","Проверка файлов на сервере","Передача изменённых файлов","Подготовка системного образа","Сборка без интернета","Проверка"]:
+            ["Передача файлов","Проверка входов и v8-runner","Сборка Docker-образа",requiresPush?"Проверка и публикация":"Проверка"];
+        if(offline&&requiresPush)names=[..names,"Публикация"];
         AutomationProperties.SetName(bar,"Выполнение сборки CI-образа");
         Children.Add(heading);
         Children.Add(new TextBlock{Text=reference,TextWrapping=TextWrapping.Wrap,Margin=new(0,0,0,12)});
         Children.Add(bar);Children.Add(detail);
-        stages=Names.Select(name=>new TextBlock{Text=name,Margin=new(0,6,0,6)}).ToArray();
+        stages=names.Select(name=>new TextBlock{Text=name,Margin=new(0,6,0,6)}).ToArray();
         foreach(var stage in stages) Children.Add(stage);
         Update("transfer","Подготовка передачи файлов");
+    }
+    internal void Preparation(OfflinePreparationProgress value)
+    {
+        localUpdateStarted|=value.State is "Загружается" or "Подготавливается";
+        var stage=localUpdateStarted?"prepare-update":"prepare-check";
+        Update(stage,$"{value.Component} · {value.File} · {value.State}");
+        if(value.State=="Загружается"&&value.Total>0)
+        {bar.IsIndeterminate=false;bar.Value=Math.Min(100,100.0*value.Bytes/value.Total);detail.Text+=$" · {value.Bytes/1048576.0:N1} из {value.Total/1048576.0:N1} МБ";}
+    }
+    internal void Message(string value)
+    {
+        if(value.StartsWith("Уже на сервере",StringComparison.Ordinal)||value=="Проверка файлов на сервере")Update("server-check",value);
+        else Update("transfer",value);
     }
     internal void Transfer(RemoteImageTransferProgress value)
     {
@@ -31,7 +50,9 @@ internal sealed class RemoteImageBuildProgressView : StackPanel
     }
     internal void Update(string stage,string message,string status="running",bool verified=false)
     {
-        var index=stage switch {"transfer" or "start"=>0,"inputs" or "runner"=>1,"image" or "overlay"=>2,"verify" or "publish" or "save-inputs" or "complete"=>3,_=>-1};
+        var index=offline?stage switch {"prepare-check"=>0,"prepare-update"=>1,"server-check"=>2,"transfer" or "start" or "inputs" or "runner"=>3,
+            "system" or "import"=>4,"image" or "overlay"=>5,"verify"=>6,"publish" or "save-inputs" or "complete"=>names.Length-1,_=>-1}:
+            stage switch {"prepare-check" or "prepare-update" or "server-check" or "transfer" or "start"=>0,"inputs" or "runner"=>1,"image" or "overlay"=>2,"verify" or "publish" or "save-inputs" or "complete"=>3,_=>-1};
         var failed=status=="failed";
         var unverified=status is "succeeded" or "ready" && !verified;
         heading.Text=verified?"CI-образ готов":failed?"Ошибка сборки":unverified?"Сборка завершена · проверка образа не подтверждена":"Сборка на сервере";
@@ -41,7 +62,7 @@ internal sealed class RemoteImageBuildProgressView : StackPanel
         bar.SetResourceReference(Control.ForegroundProperty,failed?"ErrorBrush":"AccentBrush");
         for(var i=0;i<stages.Length;i++)
         {
-            stages[i].Text=(verified || i<index?"✓ ":i==index?failed?"! ":"▶ ":"○ ")+Names[i];
+            stages[i].Text=(verified || i<index?"✓ ":i==index?failed?"! ":"▶ ":"○ ")+names[i];
             stages[i].SetResourceReference(TextBlock.ForegroundProperty,verified || i<index?"SuccessBrush":i==index?failed?"ErrorBrush":"TextBrush":"MutedBrush");
         }
     }

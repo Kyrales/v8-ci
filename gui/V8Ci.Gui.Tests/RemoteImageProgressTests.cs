@@ -9,6 +9,57 @@ namespace V8Ci.Gui.Tests;
 public sealed class RemoteImageProgressTests
 {
     [Fact]
+    public async Task StatusPollingPreservesExistingProgressControls()
+    {
+        await Sta.RunAsync(async()=>
+        {
+            var view=new ServersView{DataContext=new V8Ci.Gui.Shell.ShellViewModel()};
+            var id=Guid.NewGuid();var profile=new ServerProfile();var ssh=new RunningSsh(id);
+            var method=typeof(ServersView).GetMethod("ShowBuildStatusAsync",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic)!;
+            Task Poll()=>(Task)method.Invoke(view,[profile,ssh,id,CancellationToken.None])!;
+            await Poll();var panel=(StackPanel)view.FindName("ContentPanel");var first=panel.Children[0];
+            await Poll();Assert.Same(first,panel.Children[0]);
+            ssh.Fail=true;await Poll();Assert.Same(first,panel.Children[0]);
+        });
+    }
+    private sealed class RunningSsh(Guid id):IServerSsh
+    {
+        internal bool Fail;
+        public Task<ServerCommandResult> RunAsync(string command,CancellationToken ct,string? standardInput=null,TimeSpan? timeout=null)=>
+            Fail?throw new IOException("Temporary SSH failure"):Task.FromResult(new ServerCommandResult(0,$"local/ci:{id:N}\nrunning\timage\t-\t-\t-\t-\nlog", ""));
+        public Task UploadAsync(Stream source,string target,CancellationToken ct)=>throw new NotSupportedException();
+        public Task DownloadAsync(string source,Stream target,CancellationToken ct)=>throw new NotSupportedException();
+    }
+    [Theory]
+    [InlineData(1024)]
+    [InlineData(1380)]
+    [InlineData(2500)]
+    public void OfflineProgressUsesAvailableWidth(int width)
+    {
+        Sta.Run(()=>
+        {
+            var view=new RemoteImageBuildProgressView("local/v8-ci:8.5.1.1621_2026.2.2_dt",true,false);
+            view.Measure(new Size(width,720));view.Arrange(new Rect(0,0,width,720));view.UpdateLayout();
+            Assert.Equal(width,Assert.Single(view.Children.OfType<ProgressBar>()).ActualWidth,1);
+        });
+    }
+    [Fact]
+    public void OfflinePreparationShowsRealDownloadProgressAndNoPublicationForLocalImage()
+    {
+        Sta.Run(()=>
+        {
+            var view=new RemoteImageBuildProgressView("local/ci:test",true,false);
+            view.Preparation(new("04_Fonts","arial32.exe","Загружается",25,100));
+            var bar=Assert.Single(view.Children.OfType<ProgressBar>());
+            Assert.False(bar.IsIndeterminate);Assert.Equal(25,bar.Value);
+            Assert.Contains(view.Children.OfType<TextBlock>(),item=>item.Text.Contains("Актуализация файлов на ПК"));
+            view.Preparation(new("04_Fonts","arial32.exe","Готов"));
+            Assert.Contains(view.Children.OfType<TextBlock>(),item=>item.Text=="▶ Актуализация файлов на ПК");
+            view.Update("system","Подготовка системного образа");Assert.True(bar.IsIndeterminate);
+            Assert.DoesNotContain(view.Children.OfType<TextBlock>(),item=>item.Text.Contains("Публикация"));
+        });
+    }
+    [Fact]
     public void ViewShowsFilePercentageAndFourStagesAndNeverInventsDockerPercentage()
     {
         Sta.Run(()=>
