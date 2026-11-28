@@ -182,9 +182,12 @@ public sealed partial class ServerImageBuild
                     "Сохранённый вход недоступен: " + input.ExistingServerPath, ct, TimeSpan.FromMinutes(30));
             }
             progress?.Report("Передача рецепта и встроенного v8-ci");
-            await UploadWithProgressAsync(runtime,"v8-ci",context+"/v8-ci",ct,transferProgress);
+            await StageCachedAsync(runtime,"v8-ci",context+"/v8-ci",ct,transferProgress,progress);
             foreach (var (path, contents) in GenerateRecipe(inputs, RecipeBuilder.RuntimeRunnerVersion))
-                await UploadTextAsync(contents, context + "/" + path, ct);
+            {
+                using var text=new MemoryStream(Encoding.UTF8.GetBytes(LinuxText(contents)));
+                await StageCachedAsync(text,path,context+"/"+path,ct,transferProgress,progress);
+            }
             if(runner is not null)
                 await UploadInputAsync(runner.LocalPath,"v8-runner",context+"/inputs/v8-runner",ct,transferProgress);
             else
@@ -386,9 +389,9 @@ public sealed partial class ServerImageBuild
                 128 * 1024, FileOptions.Asynchronous | FileOptions.DeleteOnClose);
             await BuildContext.CopyZipInstallerAsync(source, extracted, ct);
             extracted.Position = 0;
-            await UploadWithProgressAsync(extracted,name,target,ct,progress);
+            await StageCachedAsync(extracted,name,target,ct,progress);
         }
-        else await UploadWithProgressAsync(source,name,target,ct,progress);
+        else await StageCachedAsync(source,name,target,ct,progress);
     }
 
     private async Task UploadWithProgressAsync(Stream source,string name,string target,CancellationToken ct,IProgress<RemoteImageTransferProgress>? progress)
