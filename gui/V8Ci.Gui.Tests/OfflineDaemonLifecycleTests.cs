@@ -34,6 +34,8 @@ public sealed class OfflineDaemonLifecycleTests
             var start=await ssh.RunAsync("bash -s -- start "+id,default,Script,TimeSpan.FromMinutes(2));
             Assert.True(start.ExitCode==0,start.Output+start.Error);
             Assert.Contains("OFFLINE_DAEMON_READY",start.Output);Assert.Contains("NO_EXTERNAL_ROUTES",start.Output);
+            var images=await ssh.RunAsync("docker --host unix:///srv/v8-ci/offline-acceptance/"+id+"/docker.sock image ls -q",default);
+            Assert.Equal(0,images.ExitCode);Assert.Equal("",images.Output.Trim());
         }
         finally
         {
