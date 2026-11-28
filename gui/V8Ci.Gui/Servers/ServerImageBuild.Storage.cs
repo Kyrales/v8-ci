@@ -6,10 +6,11 @@ namespace V8Ci.Gui.Servers;
 
 public sealed partial class ServerImageBuild
 {
-    public async Task EnsureStorageAsync(RemoteImageInputs inputs, CancellationToken ct)
+    public async Task EnsureStorageAsync(RemoteImageInputs inputs, CancellationToken ct,long preparedBytes=0)
     {
         var plan = Preview(Guid.NewGuid(), inputs);
-        long inputBytes = 0;
+        if(preparedBytes<0)throw new ArgumentOutOfRangeException(nameof(preparedBytes));
+        long inputBytes = preparedBytes;
         foreach (var (input, name, destination) in Files(inputs, plan))
         {
             if (input.ExistingServerPath is null)

@@ -15,12 +15,12 @@ internal sealed record OfflineBundleCatalog(int SchemaVersion,string Revision,st
 internal sealed class OfflineImageBundle:IDisposable
 {
     private readonly List<OfflineComponentLease> leases=[];
-    internal string BaseArchivePath {get;private set;}="";
-    internal string LocalReference {get;private set;}="";
-    internal string SourceManifestDigest {get;private set;}="";
-    internal IReadOnlyList<string> BaseLayers {get;private set;}=[];
-    internal string RecipeRevision {get;private set;}="";
-    internal IReadOnlyList<OfflineComponentFile> Files {get;private set;}=[];
+    internal string BaseArchivePath {get;set;}="";
+    internal string LocalReference {get;set;}="";
+    internal string SourceManifestDigest {get;set;}="";
+    internal IReadOnlyList<string> BaseLayers {get;set;}=[];
+    internal string RecipeRevision {get;set;}="";
+    internal IReadOnlyList<OfflineComponentFile> Files {get;set;}=[];
     internal static string SystemIdentity(OfflineBundleCatalog catalog,string recipe)
     {
         var contents=catalog.Components.OrderBy(pair=>pair.Key,StringComparer.Ordinal).Select(pair=>new
