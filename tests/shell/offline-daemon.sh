@@ -35,6 +35,7 @@ case "$action" in
 start)
     [[ $(id -u) == 0 ]]
     command -v dockerd >/dev/null
+    command -v containerd >/dev/null
     command -v unshare >/dev/null
     command -v nsenter >/dev/null
     physical_directory /srv/v8-ci
@@ -43,8 +44,17 @@ start)
     physical_directory "$base"
     physical_directory "$runtime"
     printf '{}\n' > "$base/daemon.json"
-    nohup unshare --net /bin/bash -c 'ip link set lo up; exec "$@"' -- \
+    nohup unshare --net /bin/bash -c '
+        ip link set lo up
+        base=$1; runtime=$2; shift 2
+        containerd --address "$runtime/containerd.sock" --root "$base/containerd" --state "$runtime/containerd" > "$base/containerd.log" 2>&1 &
+        printf "%s\n" "$!" > "$base/containerd.pid"
+        for attempt in {1..60}; do [[ -S $runtime/containerd.sock ]] && break; sleep 0.25; done
+        [[ -S $runtime/containerd.sock ]] || exit 45
+        exec "$@"
+        ' -- "$base" "$runtime" \
         dockerd --config-file "$base/daemon.json" --host "unix://$socket" \
+        --containerd "$runtime/containerd.sock" \
         --data-root "$base/data" --exec-root "$runtime" --pidfile "$base/daemon.pid" \
         --bridge none --iptables=false --ip-forward=false --ip-masq=false \
         > "$base/daemon.log" 2>&1 </dev/null &
@@ -74,6 +84,34 @@ stop)
     elif [[ -f $base/daemon.pid ]]; then
         IFS= read -r pid < "$base/daemon.pid"
         [[ $pid =~ ^[0-9]+$ && ! -r /proc/$pid/cmdline ]] || exit 45
+    fi
+    # Startup can time out before dockerd writes daemon.pid. Stop that launcher first,
+    # so it cannot create a daemon while its owned directories are being removed.
+    if [[ -f $base/launcher.pid ]]; then
+        IFS= read -r launcher < "$base/launcher.pid"
+        [[ $launcher =~ ^[0-9]+$ ]] || exit 45
+        if [[ -r /proc/$launcher/cmdline && -n $(tr '\0' '\n' < "/proc/$launcher/cmdline") ]]; then
+            tr '\0' '\n' < "/proc/$launcher/cmdline" | grep -Fx -e "$base" -e "$base/data" >/dev/null
+            kill -TERM "$launcher"
+            for attempt in {1..60}; do
+                [[ ! -r /proc/$launcher/cmdline || -z $(tr '\0' '\n' < "/proc/$launcher/cmdline") ]] && break
+                sleep 0.25
+            done
+            [[ ! -r /proc/$launcher/cmdline || -z $(tr '\0' '\n' < "/proc/$launcher/cmdline") ]] || exit 45
+        fi
+    fi
+    if [[ -f $base/containerd.pid ]]; then
+        IFS= read -r child < "$base/containerd.pid"
+        [[ $child =~ ^[0-9]+$ ]] || exit 45
+        if [[ -r /proc/$child/cmdline && -n $(tr '\0' '\n' < "/proc/$child/cmdline") ]]; then
+            tr '\0' '\n' < "/proc/$child/cmdline" | grep -Fx -- "$base/containerd" >/dev/null
+            kill -TERM "$child"
+            for attempt in {1..60}; do
+                [[ ! -r /proc/$child/cmdline || -z $(tr '\0' '\n' < "/proc/$child/cmdline") ]] && break
+                sleep 0.25
+            done
+            [[ ! -r /proc/$child/cmdline || -z $(tr '\0' '\n' < "/proc/$child/cmdline") ]] || exit 45
+        fi
     fi
     # Both absolute targets are fixed under the unique, checked test identity.
     [[ $(realpath -m -- "$runtime") == "$runtime" ]] || exit 45

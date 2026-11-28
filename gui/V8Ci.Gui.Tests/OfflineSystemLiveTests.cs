@@ -44,6 +44,7 @@ public sealed class OfflineSystemLiveTests
             var first=await ssh.RunAsync(worker+definition.WorkerScript(checksum),default,timeout:TimeSpan.FromMinutes(15));
             await File.WriteAllTextAsync(Path.Combine(local,"isolated-system-build.log"),first.Output+first.Error);
             Assert.True(first.ExitCode==0,"System build failed; see isolated-system-build.log: "+first.Error);
+            Assert.NotEqual(0,(await control.RunAsync("docker image inspect "+ServerSsh.Quote(definition.SystemReference),default)).ExitCode);
             Assert.True(await builder.IsOfflineImageReadyAsync(definition,false,default));
             var transferred=ssh.Bytes;
             var remove=await control.RunAsync($"test \"$(realpath -e '{operation}/system')\" = '{operation}/system' && test -O '{operation}/system' && rm -rf -- '{operation}/system'; : > '{operation}/docker-commands.log'",default);
@@ -120,7 +121,7 @@ public sealed class OfflineSystemLiveTests
     {
         internal long Bytes;
         public Task<ServerCommandResult> RunAsync(string command,CancellationToken ct,string? standardInput=null,TimeSpan? timeout=null)=>
-            inner.RunAsync("unset DOCKER_CONTEXT DOCKER_HOST BUILDX_BUILDER BUILDKIT_HOST; export DOCKER_CONFIG="+
+            inner.RunAsync("unset DOCKER_CONTEXT BUILDX_BUILDER BUILDKIT_HOST; export DOCKER_HOST="+ServerSsh.Quote(host)+"; export DOCKER_CONFIG="+
                 ServerSsh.Quote(host[7..host.LastIndexOf('/')]+"/client")+"; export BUILDX_CONFIG=\"$DOCKER_CONFIG/buildx\"\n"+
                 "docker() { command /usr/bin/docker --host "+ServerSsh.Quote(host)+" \"$@\"; }; export -f docker\n"+command,ct,standardInput,timeout);
         public async Task UploadAsync(Stream source,string target,CancellationToken ct)
@@ -130,7 +131,7 @@ public sealed class OfflineSystemLiveTests
                 // Pin detached workers too: no inherited shell or client context can select the default daemon.
                 using var reader=new StreamReader(source,Encoding.UTF8,leaveOpen:true);
                 var script=await reader.ReadToEndAsync(ct);
-                script=script.Replace("#!/bin/bash\n","#!/bin/bash\ndocker() { command /usr/bin/docker --host "+ServerSsh.Quote(host)+" \"$@\"; }\n",StringComparison.Ordinal);
+                script=script.Replace("#!/bin/bash\n","#!/bin/bash\nexport DOCKER_HOST="+ServerSsh.Quote(host)+"\ndocker() { command /usr/bin/docker --host "+ServerSsh.Quote(host)+" \"$@\"; }\n",StringComparison.Ordinal);
                 using var pinned=new MemoryStream(Encoding.UTF8.GetBytes(script));
                 await inner.UploadAsync(pinned,target,ct);Bytes+=pinned.Length;return;
             }
