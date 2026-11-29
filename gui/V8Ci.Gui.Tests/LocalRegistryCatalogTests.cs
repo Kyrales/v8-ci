@@ -7,6 +7,17 @@ namespace V8Ci.Gui.Tests;
 
 public sealed class LocalRegistryCatalogTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task InvalidCredentialConfigurationIsReportedAsAnIoFailure(bool missingHelper)
+    {
+        using var http = new HttpClient(new Handler(_ => throw new InvalidOperationException("Network must not be reached")));
+        var catalog = new LocalRegistryCatalog(http, (_, _) => missingHelper
+            ? throw new System.ComponentModel.Win32Exception("helper not installed")
+            : throw new FormatException("invalid credential encoding"));
+        await Assert.ThrowsAsync<System.IO.IOException>(() => catalog.ListRepositoriesAsync("registry.example.test", default));
+    }
     [Fact]
     public async Task CatalogAndTagsUseBasicCredentialsAndFollowSameHostPagination()
     {
