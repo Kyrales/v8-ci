@@ -54,6 +54,11 @@ public partial class ServersView : UserControl
             RefreshServerList(selected);
             ShowCard();
         };
+        IsVisibleChanged += (_, _) =>
+        {
+            if (IsVisible && selected is null && ContentPanel.Children.Count == 0 && DataContext is ShellViewModel { HasProject: true })
+                ShowCard();
+        };
     }
 
     private void RefreshServerList(ServerProfile? item)

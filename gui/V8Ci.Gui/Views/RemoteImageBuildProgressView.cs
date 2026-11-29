@@ -92,10 +92,10 @@ internal sealed class RemoteImageBuildProgressView : StackPanel
             stage switch {"prepare-check" or "prepare-update" or "server-check" or "transfer" or "start"=>0,"inputs" or "runner"=>1,"image" or "overlay"=>2,"verify" or "publish" or "save-inputs" or "complete"=>3,_=>-1};
         var failed=status=="failed";
         var unverified=status is "succeeded" or "ready" && !verified;
-        heading.Text=verified?"CI-образ готов":failed?"Ошибка сборки":unverified?"Сборка завершена · проверка образа не подтверждена":local?"Подготовка CI-образа":"Сборка на сервере";
+        heading.Text=verified?"CI-образ готов":failed?"Ошибка сборки":status=="unknown"?"Результат операции требует проверки":unverified?"Сборка завершена · проверка образа не подтверждена":local?"Подготовка CI-образа":"Сборка на сервере";
         detail.Text=message;
         detail.Visibility=string.IsNullOrWhiteSpace(message)||names.Contains(message,StringComparer.Ordinal)?Visibility.Collapsed:Visibility.Visible;
-        bar.IsIndeterminate=!verified && !failed && !unverified;
+        bar.IsIndeterminate=!verified && !failed && !unverified && status!="unknown";
         bar.Value=verified?100:0;
         percentage.Visibility=Visibility.Collapsed;
         if(verified)ShowPercentage();

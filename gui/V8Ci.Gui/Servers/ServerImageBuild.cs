@@ -473,7 +473,7 @@ public sealed partial class ServerImageBuild
             timeout 600 "$tool" infobase --db-path /tmp/v8-ci-base config save "${auth[@]}" /tmp/v8-ci-base/check.cf >/dev/null 2>&1 || { printf '%s\n' 'Не удалось прочитать файловую базу через ibcmd. Проверьте имя пользователя и файл базы.'; exit 1; }
             fi
             test -s /tmp/v8-ci-base/check.cf
-            """;
+            """.Replace("\r\n", "\n");
 
     private string ImageIdentity(string reference) =>
         $"{docker} image inspect --format '{{{{.Id}}}} {{{{index .Config.Labels \"v8-ci.build-operation\"}}}}' -- {Quote(reference)}";

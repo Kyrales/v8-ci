@@ -20,6 +20,8 @@ public sealed class LocalImageBuildOperationTests : IDisposable
     [InlineData("apply-success")]
     [InlineData("cancel")]
     [InlineData("file-password")]
+    [InlineData("http-failure")]
+    [InlineData("timeout")]
     public async Task CandidateIsVerifiedUnderOneReservationWithoutReplacingFinalTag(string scenario)
     {
         var project = ProjectCatalog.Resolve(root);
@@ -48,12 +50,22 @@ public sealed class LocalImageBuildOperationTests : IDisposable
         var identity = await new DockerClient(executable, owner, probe).InspectContextAsync("desktop-linux", default);
         var target = new LocalBuildTarget(new(project.Id, config), null, new(identity, "fixture-engine", "29.1.1"), owner, final, oldId);
         var inputs = new RemoteImageInputs { Base = new(seed), BaseFormat = fileBase ? RemoteBaseFormat.File : RemoteBaseFormat.Dump, Platform = new(platform), PlatformVersion = "8.5.4.2072", EdtVersion = "" };
+        inputs = inputs with { RunnerCommit = new string('c', 40), RunnerVersion = "0.11.3", RunnerSha256 = runnerHash };
         var docs = await DocumentSet.LoadAsync(project, default);
         var environment = await EnvironmentWorkspace.LoadAsync(docs, Path.Combine(root, "environment"), default);
         var store = new LocalImageSettingsStore(Path.Combine(root, "local-preferences"));
         await store.SaveAsync(target.Project, new(inputs, []), default);
         var invoked = false;
-        var operation = new LocalImageBuild(executable, registry, probe, (_, _, _) => Task.FromResult(new RunnerDownload(runner, new string('c', 40), "0.11.3", runnerHash)));
+        var operation = new LocalImageBuild(executable, registry, probe, (selection, _, _) =>
+        {
+            Assert.Equal(inputs.RunnerCommit, selection.RunnerRevision);
+            return scenario switch
+            {
+            "http-failure" => throw new System.Net.Http.HttpRequestException("download unavailable"),
+            "timeout" => throw new TimeoutException("probe timed out"),
+            _ => Task.FromResult(new RunnerDownload(runner, new string('c', 40), "0.11.3", runnerHash))
+            };
+        });
         const string password = "synthetic-local-base-password-912";
         using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(40));
         var building = operation.BuildAndApplyAsync(target, inputs, fileBase ? password : null, new Progress<LocalBuildProgress>(), (candidate, _) =>
@@ -61,6 +73,8 @@ public sealed class LocalImageBuildOperationTests : IDisposable
             invoked = true;
             Assert.Equal(owner.Id, Assert.Single(registry.Active).Id);
             Assert.True(candidate.Verified);
+            Assert.Equal(inputs.RunnerCommit, candidate.Composition!.RunnerCommit);
+            Assert.Equal(runnerHash, candidate.Composition.RunnerSha256);
             Assert.Contains(DockerResourceIdentity.Key(identity.Endpoint, final), candidate.Target!.Owner.ResourceKeys);
             if (fileBase)
             {

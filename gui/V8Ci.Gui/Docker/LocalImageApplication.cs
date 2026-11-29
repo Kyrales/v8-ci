@@ -80,7 +80,7 @@ public sealed class LocalImageApplication
             registry.RecordComponentCheckpoint(target.Owner.Id, component with { Phase = ComponentBuildPhase.Promoted });
             return new(true, false, "Образ проверен и выбран для локального запуска.");
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or OperationCanceledException or System.Text.Json.JsonException)
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or OperationCanceledException or TimeoutException or System.Net.Http.HttpRequestException or System.Text.Json.JsonException)
         {
             if (pending is null)
             {
@@ -95,7 +95,7 @@ public sealed class LocalImageApplication
                 return new(false, false, error is OperationCanceledException ? "Применение отменено; кандидат сохранён отдельно." : error.Message);
             }
             if (pending.Phase == LocalApplyPhase.Committed) return new(false, true, "Применение требует итоговой сверки после сохранения: " + error.Message);
-            if (error is OperationCanceledException or LocalDockerCommandException { Uncertain: true })
+            if (error is OperationCanceledException or TimeoutException or LocalDockerCommandException { Uncertain: true })
                 return new(false, true, "Ответ Docker при применении потерян. Выполните сверку состояния; блокировка сохранена.");
             try
             {
@@ -103,7 +103,7 @@ public sealed class LocalImageApplication
                 await RestoreAsync(target, pending, documents, recovery.Token);
                 return new(false, false, "Образ собран, но не применён. Прежний образ и профиль восстановлены. " + error.Message);
             }
-            catch (Exception failure) when (failure is IOException or UnauthorizedAccessException or InvalidOperationException or OperationCanceledException)
+            catch (Exception failure) when (failure is IOException or UnauthorizedAccessException or InvalidOperationException or OperationCanceledException or TimeoutException)
             { return new(false, true, "Исход применения неизвестен. Блокировка сохранена: " + failure.Message); }
         }
     }
@@ -164,7 +164,7 @@ public sealed class LocalImageApplication
             registry.FinishComponentOperation(owner.Id, 1, false);
             return new(false, false, "Прежний образ и профиль восстановлены. Проверенный кандидат сохранён отдельно.");
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or OperationCanceledException or System.Text.Json.JsonException)
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or OperationCanceledException or TimeoutException or System.Text.Json.JsonException)
         { return new(false, true, "Исход применения неизвестен; блокировка сохранена. " + error.Message); }
     }
 
@@ -186,7 +186,19 @@ public sealed class LocalImageApplication
     private async Task RestoreAsync(LocalBuildTarget target, LocalApplyCheckpoint checkpoint, DocumentSet documents, CancellationToken ct)
     {
         await EnsureDesktopAsync(target, ct);
-        if (checkpoint.ConfigurationRecoveryPath is not null)
+        if (documents.Recovery is not null && (checkpoint.ConfigurationRecoveryPath is null ||
+            !string.Equals(documents.RecoveryPath, checkpoint.ConfigurationRecoveryPath, StringComparison.OrdinalIgnoreCase)))
+            throw new IOException("Открыт другой журнал восстановления. Автоматический откат остановлен.");
+        var needsProfileRestore = checkpoint.ConfigurationRecoveryPath is not null && documents.Recovery is not null;
+        if (checkpoint.ConfigurationRecoveryPath is not null && !needsProfileRestore)
+        {
+            // A previous version may have archived the journal before persisting rollback completion.
+            // Only accept that window when every original file is already restored and no draft exists.
+            if (checkpoint.Phase != LocalApplyPhase.RollingBack || documents.IsDirty || documents.HasUnresolvedWrites ||
+                !await ReadinessService.FilesMatchAsync(target.Owner, ct))
+                throw new IOException("Журнал восстановления профиля недоступен.");
+        }
+        if (needsProfileRestore)
         {
             if (documents.Recovery is not { } packet) throw new IOException("Журнал восстановления профиля недоступен.");
             foreach (var entry in packet.Files)
@@ -209,7 +221,7 @@ public sealed class LocalImageApplication
                 checkpoint.OldFinalImageId is { } old ? ["image", "tag", old, target.FinalReference] : ["image", "rm", target.FinalReference], ct, probeEnvironment);
         if ((await client.FindTagAsync(target.Desktop.Identity.Context, target.FinalReference, ct))?.Id != checkpoint.OldFinalImageId)
             throw new IOException("Прежний рабочий тег не подтверждён.");
-        if (checkpoint.ConfigurationRecoveryPath is not null)
+        if (needsProfileRestore)
         {
             var result = await saver.RestoreAsync(documents, OtherLockedPaths(target.Owner.Id), ct);
             if (!result.Success) throw new IOException(string.Join("; ", result.Diagnostics));

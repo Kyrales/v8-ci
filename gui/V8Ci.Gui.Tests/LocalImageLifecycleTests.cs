@@ -16,11 +16,33 @@ public sealed class LocalImageLifecycleTests : IDisposable
     private static string Id(char c) => "sha256:" + new string(c, 64);
     private static string Fixture => Path.Combine(AppContext.BaseDirectory, "TestProcess", "V8Ci.Gui.TestProcess.exe");
 
+    [Fact]
+    public async Task MissingRollbackJournalNeverRestoresAnotherRecoveryPacket()
+    {
+        var (target, built, docs, store, environment, probe) = await Setup();
+        registry!.ReleaseTemporaryInputLeases(target.Owner.Id, [docs.ConfigurationPath]);
+        var saver = new SaveCoordinator(Path.Combine(root, "recovery"));
+        docs.SetYamlValue(docs.ConfigurationPath, ["executor", "image"], "local/user:edit");
+        var foreign = await saver.PrepareOnlyAsync(docs, new HashSet<string>(), new HashSet<string> { docs.ConfigurationPath }, default);
+        var previous = store.Read(target.Project)!.Bindings.Single();
+        var checkpoint = new LocalApplyCheckpoint(target.Owner.Id, target.Project, target.Profile, target.Desktop,
+            target.FinalReference, LocalApplyPhase.RollingBack, built.Candidate!, target.OldFinalImageId, previous,
+            previous with { Image = built.Candidate! }, target.Owner.FileHashes, target.Owner.ResourceKeys, Path.Combine(root, "missing-journal"));
+        await store.SaveAsync(target.Project, store.Read(target.Project)! with { PendingApply = checkpoint }, default);
+        var result = await new LocalImageApplication(store, registry, Fixture, saver, probe).ReconcileAsync(target.Project, docs, default);
+        Assert.True(result.Uncertain);
+        Assert.True(File.Exists(foreign));
+        Assert.Equal(foreign, docs.RecoveryPath);
+        Assert.Contains("local/user:edit", docs.Get(docs.ConfigurationPath).Draft);
+        Assert.NotNull(store.Read(target.Project)!.PendingApply);
+    }
+
     [Theory]
     [InlineData(LocalApplyPhase.Prepared, false)]
     [InlineData(LocalApplyPhase.Promoted, false)]
     [InlineData(LocalApplyPhase.ProfileWritten, false)]
     [InlineData(LocalApplyPhase.Committed, false)]
+    [InlineData(LocalApplyPhase.RollingBack, false)]
     [InlineData(LocalApplyPhase.Promoted, true)]
     public async Task RestartReconcilesEachPhaseWithoutOverwritingExternalChanges(LocalApplyPhase phase, bool external)
     {
@@ -39,6 +61,11 @@ public sealed class LocalImageLifecycleTests : IDisposable
             { DesiredConfigurationHash = ConfigurationDocument.Hash(docs.Get(docs.ConfigurationPath).EncodeDraft()) };
         var preferences = store.Read(target.Project)!;
         await store.SaveAsync(target.Project, preferences with { PendingApply = checkpoint, Bindings = [phase == LocalApplyPhase.Committed ? desired : previous] }, default);
+        if (phase == LocalApplyPhase.RollingBack)
+        {
+            // Simulate an older interrupted rollback: disk restored, journal archived, preferences not yet saved.
+            Assert.True((await saver.RestoreAsync(docs, new HashSet<string>(), default)).Success);
+        }
         registry.Dispose();
         if (external) await File.AppendAllTextAsync(docs.ConfigurationPath, "# external during restart\n");
         registry = new OperationRegistry(Path.Combine(root, "operations"));
