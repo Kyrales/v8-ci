@@ -29,7 +29,10 @@ public sealed class LocalRegistryCatalog
         host=ServerRegistry.NormalizeHost(host);
         var origin=new Uri("https://"+host);
         var uri=new Uri(origin,path);
-        var secret=await credentials(host,ct);
+        (string User,string Secret)? secret;
+        try { secret=await credentials(host,ct); }
+        catch(Exception error) when(error is System.ComponentModel.Win32Exception or FormatException or KeyNotFoundException)
+        { throw new IOException("Не удалось прочитать авторизацию Docker. Выполните вход в registry заново.",error); }
         AuthenticationHeaderValue? authorization=secret is {} login&&login.User!="<token>"?new("Basic",Convert.ToBase64String(Encoding.UTF8.GetBytes(login.User+":"+login.Secret))):null;
         var seen=new HashSet<string>();var values=new HashSet<string>(StringComparer.Ordinal);
         for(var page=0;page<100;page++)
