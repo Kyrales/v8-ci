@@ -30,6 +30,7 @@ public sealed class ProjectLoadingThreadTests
                 var selected = model.SelectProjectAsync(ProjectCatalog.Resolve(root), CancellationToken.None);
                 PumpUntil(selected);
                 Assert.True(selected.GetAwaiter().GetResult(), model.Error);
+                PumpUntil(model.EnsureLegacyDockerAsync(CancellationToken.None));
                 Dispatcher.CurrentDispatcher.Invoke(() => { }, DispatcherPriority.ApplicationIdle);
                 Assert.Equal("server", model.Run?.SelectedProfile?.Name);
                 Assert.Equal("desktop-linux", model.DockerSettings?.Context);
