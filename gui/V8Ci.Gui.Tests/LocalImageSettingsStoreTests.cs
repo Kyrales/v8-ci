@@ -19,6 +19,24 @@ public sealed class LocalImageSettingsStoreTests : IDisposable
         new(reference, "sha256:" + new string('a', 64), 10, "desktop-linux", "npipe:////./pipe/dockerDesktopLinuxEngine", "desktop-fingerprint");
 
     [Fact]
+    public async Task PendingApplySurvivesRestartAndBlocksRunIdentityUntilReconciled()
+    {
+        var store = new LocalImageSettingsStore(Settings);
+        var image = Image();
+        var binding = new LocalImageBinding("server", image, "engine-one");
+        var pending = new LocalApplyCheckpoint(Guid.NewGuid(), Key(), "server", new(new(image.Context, image.Endpoint, image.ContextFingerprint), "engine-one", "29.1"),
+            image.Reference, LocalApplyPhase.Prepared, image with { Reference = "v8-ci-current-pc:candidate" }, "sha256:" + new string('b', 64),
+            null, binding, new Dictionary<string, string?> { [Key().ConfigurationPath] = "file-hash" }, ["resource"], "encrypted-recovery.bin");
+        await store.SaveAsync(Key(), Preferences() with { Bindings = [binding], PendingApply = pending }, default);
+        var reopened = new LocalImageSettingsStore(Settings);
+        Assert.Equal(pending.OperationId, reopened.Read(Key())!.PendingApply!.OperationId);
+        Assert.Throws<IOException>(() => reopened.FindBinding(Key(), "server", image.Reference));
+        Assert.Throws<IOException>(() => reopened.FindBinding(Key(), "server", "local/other:tag"));
+        await reopened.SaveAsync(Key(), reopened.Read(Key())! with { PendingApply = null }, default);
+        Assert.Equal(image.Id, reopened.FindBinding(Key(), "server", image.Reference)!.Image.Id);
+    }
+
+    [Fact]
     public async Task PersistsPerProjectConfigurationAndProfile()
     {
         Directory.CreateDirectory(Settings);

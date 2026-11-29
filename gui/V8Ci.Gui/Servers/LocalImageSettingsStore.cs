@@ -21,9 +21,18 @@ public sealed record LocalProjectKey(string ProjectId, string ConfigurationPath)
 }
 
 public sealed record LocalImageBinding(string? Profile, DockerImage Image, string EngineId);
+public enum LocalApplyPhase { Prepared, Promoted, ProfileWritten, Committed, RollingBack }
+public sealed record LocalApplyCheckpoint(Guid OperationId, LocalProjectKey Project, string? Profile, LocalDesktopInfo Desktop,
+    string FinalReference, LocalApplyPhase Phase, DockerImage Candidate, string? OldFinalImageId,
+    LocalImageBinding? PreviousBinding, LocalImageBinding DesiredBinding,
+    IReadOnlyDictionary<string, string?> OriginalFileHashes, IReadOnlyList<string> ResourceKeys, string? ConfigurationRecoveryPath)
+{
+    public string? DesiredConfigurationHash { get; init; }
+}
 public sealed record LocalImagePreferences(RemoteImageInputs Composition, IReadOnlyList<LocalImageBinding> Bindings)
 {
     public IReadOnlyList<string> Notices { get; init; } = [];
+    public LocalApplyCheckpoint? PendingApply { get; init; }
 }
 
 /// <summary>User preferences for the built-in current-PC target, independent of Legacy and SSH.</summary>
@@ -51,8 +60,12 @@ public sealed class LocalImageSettingsStore
         return value;
     }
 
-    public LocalImageBinding? FindBinding(LocalProjectKey key, string? profile, string reference) =>
-        Read(key)?.Bindings.SingleOrDefault(binding => binding.Profile == profile && binding.Image.Reference == reference);
+    public LocalImageBinding? FindBinding(LocalProjectKey key, string? profile, string reference)
+    {
+        var value = Read(key);
+        if (value?.PendingApply is not null) throw new IOException("Применение образа не завершено. Откройте «Серверы → Текущий ПК» для проверки результата.");
+        return value?.Bindings.SingleOrDefault(binding => binding.Profile == profile && binding.Image.Reference == reference);
+    }
 
     public async Task SaveAsync(LocalProjectKey key, LocalImagePreferences value, CancellationToken ct)
     {
@@ -118,6 +131,8 @@ public sealed class LocalImageSettingsStore
                 if (entry is null || entry.Key is null || entry.Value is null || !keys.Add(entry.Key.Canonical()))
                     throw new IOException("Повреждена идентичность проекта в настройках образов.");
                 Validate(entry.Value);
+                if (entry.Value.PendingApply is { } pending && (pending.Project.Canonical() != entry.Key.Canonical() ||
+                    pending.OperationId == Guid.Empty || !Enum.IsDefined(pending.Phase))) throw new IOException("Повреждена запись применения образа.");
             }
             return (state with { Entries = state.Entries.Select(entry => entry with { Value = Normalize(entry.Value) }).ToArray() }, Convert.ToHexString(SHA256.HashData(buffer)));
         }

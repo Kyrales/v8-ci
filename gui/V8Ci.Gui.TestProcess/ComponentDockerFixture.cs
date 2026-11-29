@@ -24,9 +24,17 @@ internal static class ComponentDockerFixture
         }
         async Task Save() => await File.WriteAllTextAsync(path, state.ToJsonString());
         if (args.SequenceEqual(new[] { "context", "show" })) { Console.WriteLine(context); return 0; }
+        if (args.SequenceEqual(new[] { "context", "ls", "--format", "{{json .}}" }))
+        { Console.WriteLine(JsonSerializer.Serialize(new { Name = context })); return 0; }
         if (args.SequenceEqual(new[] { "context", "inspect", context }))
         { Console.WriteLine(JsonSerializer.Serialize(new[] { new { Name = context, Endpoints = new { docker = new { Host = endpoint } }, TLSMaterial = new { docker = Array.Empty<string>() }, Storage = new { TLSPath = "" } } })); return 0; }
         if (args.Length < 3 || args[0] != "--context" || args[1] != context) return 3;
+        if (args.SequenceEqual(new[] { "--context", context, "info", "--format", "{{json .}}" }))
+        {
+            Console.WriteLine(JsonSerializer.Serialize(new { OSType = state["engineOs"]?.GetValue<string>() ?? "linux",
+                Architecture = state["engineArch"]?.GetValue<string>() ?? "amd64", ID = state["engineId"]?.GetValue<string>() ?? "fixture-engine",
+                ServerVersion = state["serverVersion"]?.GetValue<string>() ?? "29.1.1" })); return 0;
+        }
         if (args[2] == "image" && args[3] == "ls")
         {
             foreach (var row in images.Where(row => args.Length != 9 || row!["reference"]!.GetValue<string>() == args[8]["reference=".Length..]))
