@@ -152,6 +152,9 @@ public sealed class LocalImageBuild
     }
     public static string Reference(RemoteImageInputs inputs, string repository)
     {
+        if(!Enum.IsDefined(inputs.BaseFormat) || !System.Text.RegularExpressions.Regex.IsMatch(inputs.PlatformVersion,@"\A8\.[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}\z") ||
+            inputs.Edt is not null && !System.Text.RegularExpressions.Regex.IsMatch(inputs.EdtVersion,@"\A[0-9]+(?:\.[0-9]+){1,3}\z"))
+            throw new ArgumentException("Укажите полную версию платформы и версию EDT, если он включён.");
         ServerImageTarget.ValidateQualifiedRepository(repository);
         var reference = $"{repository}:{inputs.PlatformVersion}_{(inputs.Edt is null ? "no-edt" : inputs.EdtVersion)}_{(inputs.BaseFormat == RemoteBaseFormat.Dump ? "dt" : "1cd")}";
         ComponentImageRecipe.ValidateReference(reference);
