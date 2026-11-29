@@ -314,6 +314,7 @@ public sealed class RemoteNavigationTests
                     shell.SelectedSection = ShellViewModel.ServersSection;
                     window.Dispatcher.Invoke(() => {},System.Windows.Threading.DispatcherPriority.ApplicationIdle);
                     var view = Walk(window).OfType<ServersView>().Single(item=>item.IsVisible);
+                    await view.LocalCardObservation;
                     typeof(ServersView).GetField("store",System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Instance)!
                         .SetValue(view,new ServerProfileStore(serverSettings));
                     var profile = new ServerProfile { Name="dockerman",Host="192.168.1.59",ProjectUrl="https://gitlab.example.test/otus/v8_ci_gitlab" };

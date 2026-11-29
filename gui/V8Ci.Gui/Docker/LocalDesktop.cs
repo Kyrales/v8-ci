@@ -37,7 +37,7 @@ internal static class LocalDockerCommand
 {
     internal static async Task RunAsync(string executable, OperationRegistry registry, OperationSnapshot owner,
         LocalDesktopInfo desktop, IReadOnlyList<string> arguments, CancellationToken ct,
-        IReadOnlyDictionary<string,string>? probeEnvironment = null, Action<CliOutput>? output = null)
+        IReadOnlyDictionary<string,string>? probeEnvironment = null, Action<CliOutput>? output = null, TimeSpan? timeout = null)
     {
         var environment = DockerRuntime.CreateHostEnvironment(owner.Environment);
         if (arguments.Contains("ONEC_HASP_SERVER") && owner.Environment.TryGetValue("ONEC_HASP_SERVER", out var licenseServer))
@@ -47,7 +47,7 @@ internal static class LocalDockerCommand
             new[] { "--context", desktop.Identity.Context }.Concat(arguments).ToArray(), owner.WorkingDirectory, environment, [], owner.SensitiveValues,
             dockerEndpoint: desktop.Identity.Endpoint, dockerContext: desktop.Identity.Context);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        deadline.CancelAfter(TimeSpan.FromMinutes(10));
+        deadline.CancelAfter(timeout ?? TimeSpan.FromMinutes(10));
         var child = await new CliClient().StartAsync(command, deadline.Token).ConfigureAwait(false);
         registry.AttachComponentProcess(owner.Id, command, child.Identity);
         try

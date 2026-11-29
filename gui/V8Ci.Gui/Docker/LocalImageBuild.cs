@@ -153,7 +153,9 @@ public sealed class LocalImageBuild
         }
         if (target.Owner.Environment.ContainsKey("ONEC_HASP_SERVER")) args.AddRange(["--env", "ONEC_HASP_SERVER"]);
         args.Add(image.Id); args.AddRange(["/bin/bash", "-ec", script]);
-        await LocalDockerCommand.RunAsync(executable, registry, target.Owner, target.Desktop, args, ct, probeEnvironment, line => Output?.Invoke(line));
+        // Let the inner 600-second 1C check report its terminal result before the transport deadline.
+        await LocalDockerCommand.RunAsync(executable, registry, target.Owner, target.Desktop, args, ct, probeEnvironment,
+            line => Output?.Invoke(line), TimeSpan.FromMinutes(12));
     }
     public static string Reference(RemoteImageInputs inputs, string repository)
     {
