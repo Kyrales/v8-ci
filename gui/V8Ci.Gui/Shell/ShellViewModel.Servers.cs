@@ -4,6 +4,23 @@ namespace V8Ci.Gui.Shell;
 
 public sealed partial class ShellViewModel
 {
+    internal int CurrentPcImagesRequest { get; private set; }
+    internal Guid? RequestedCurrentPcBuild { get; private set; }
+    internal void OpenCurrentPcImages(string? profile=null,Guid? operationId=null)
+    {
+        if(profile is not null && Run is { } run)
+        {
+            var target=run.Profiles.FirstOrDefault(item=>item.Name==profile);
+            if(target is null || !run.InputsEditable && target!=run.SelectedProfile)
+            {Error="Не удалось выбрать профиль для управления образом. Дождитесь завершения запуска.";return;}
+            run.SelectedProfile=target;
+        }
+        ReturnToLocal();
+        SelectedSection=ServersSection;
+        RequestedCurrentPcBuild=operationId;
+        CurrentPcImagesRequest++;
+        Changed(nameof(CurrentPcImagesRequest));
+    }
     private int localSection;
     private int lastLocalSection;
     private Guid? remoteProfileId;

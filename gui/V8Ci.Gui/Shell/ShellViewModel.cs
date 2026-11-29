@@ -393,7 +393,9 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
         if (!isDocker && selectedLiveDisplay is null && Run?.ActiveOperationId != build.OperationId && selectedRecord is { } record)
             await Run!.ObserveRecoveredAsync(record, ct);
         UpdateBuildSelection();
-        SelectedSection = isDocker ? 5 : 0;
+        var currentPcBuild = selectedRecord?.ComponentBuild?.CandidateReference.StartsWith("v8-ci-current-pc:", StringComparison.Ordinal) == true;
+        SelectedSection = isDocker ? currentPcBuild ? ServersSection : 5 : 0;
+        if(currentPcBuild)OpenCurrentPcImages(operationId:build.OperationId);
         Changed(nameof(SelectedOperationId)); Changed(nameof(IsDockerOperationSelected)); Changed(nameof(IsRecoveredDockerSelected)); Changed(nameof(RecoveredDockerBlocksControls)); Changed(nameof(CanDetachRecoveredDocker)); Changed(nameof(RecoveredDockerMessage));
     }
 
@@ -411,17 +413,21 @@ public sealed class BuildCardViewModel(ProjectIdentity project, Guid operationId
 {
     public string KindLabel => kindLabel;
     internal void Update(string newState, string newStage, string newDuration, Guid? newRunId)
-    { state = newState; stage = newStage; duration = newDuration; runId = newRunId; foreach (var name in new[] { nameof(Detail), nameof(FullDescription), nameof(ShortId), nameof(RunIdText), nameof(CanCopyRunId) }) PropertyChanged?.Invoke(this, new(name)); }
+    { state = newState; stage = newStage; duration = newDuration; runId = newRunId; foreach (var name in new[] { nameof(Detail), nameof(FullDescription), nameof(ShortId), nameof(ShortIdCaption), nameof(RunIdText), nameof(CanCopyRunId) }) PropertyChanged?.Invoke(this, new(name)); }
     private bool isSelected;
     public bool IsSelected { get => isSelected; internal set { isSelected = value; PropertyChanged?.Invoke(this, new(nameof(IsSelected))); PropertyChanged?.Invoke(this, new(nameof(SelectedCaption))); } }
     public string SelectedCaption => IsSelected ? "Выбрана" : "";
     public event PropertyChangedEventHandler? PropertyChanged;
     public ProjectIdentity Project { get; } = project;
     public Guid OperationId { get; } = operationId;
-    public bool CanCopyRunId => runId is not null;
-    public string RunIdText => runId?.ToString() ?? "";
-    public string ShortId => runId?.ToString("N")[..8] ?? "ещё не получен";
+    private Guid? DisplayId => kindLabel == "Docker" ? OperationId : runId;
+    public string IdCaption => kindLabel == "Docker" ? "ID операции" : "ID сборки";
+    public string ShortIdCaption => $"{IdCaption}: {ShortId}";
+    public string CopyIdCaption => $"Копировать {IdCaption}";
+    public bool CanCopyRunId => DisplayId is not null;
+    public string RunIdText => DisplayId?.ToString() ?? "";
+    public string ShortId => DisplayId?.ToString("N")[..8] ?? "ещё не получен";
     public string Heading => $"{Project.Name} · {pipeline}";
     public string Detail => $"{state} · {stage} · {duration}";
-    public string FullDescription => $"{Project.RepositoryPath}\n{Heading}\n{Detail}\nID сборки: {(CanCopyRunId ? RunIdText : "ещё не получен")}";
+    public string FullDescription => $"{Project.RepositoryPath}\n{Heading}\n{Detail}\n{IdCaption}: {(CanCopyRunId ? RunIdText : "ещё не получен")}";
 }

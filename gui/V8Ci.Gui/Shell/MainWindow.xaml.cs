@@ -195,37 +195,10 @@ public partial class MainWindow : Window
             return await Model.SaveDocumentsAsync(CancellationToken.None);
         }) { Owner = this }.ShowDialog();
     }
-    private async void OpenRunDocker(object? sender, EventArgs args)
-    {
-        try { await Model.EnsureLegacyDockerAsync(CancellationToken.None); }
-        catch (Exception error) when (error is IOException or InvalidOperationException or System.Text.Json.JsonException)
-        { Model.Error = "Не удалось открыть Docker (Legacy): " + error.Message; return; }
-        if (Model.DockerSettings is { } docker && Model.RunDisplay is { } run)
-        {
-            var target = docker.Profiles.FirstOrDefault(profile => profile.Name == run.EffectiveProfileName);
-            if (target is not null && docker.SelectedProfile != target)
-            {
-                if (docker.InputsEditable) docker.SelectedProfile = target;
-                else Model.Error = "Дождитесь завершения операции Docker, чтобы открыть настройки другого профиля.";
-            }
-        }
-        Model.SelectedSection = 5;
-    }
+    private void OpenRunDocker(object? sender, EventArgs args) => Model.OpenCurrentPcImages();
     private void DetachRecoveredDocker(object sender, RoutedEventArgs args)
     { if (Model.CanDetachRecoveredDocker && Model.SelectedOperationId is { } id) ConfirmDetach(id); }
-    private async void ProfileDocker(object? sender, EventArgs args)
-    {
-        try { await Model.EnsureLegacyDockerAsync(CancellationToken.None); }
-        catch (Exception error) when (error is IOException or InvalidOperationException or System.Text.Json.JsonException)
-        { Model.Error = "Не удалось открыть Docker (Legacy): " + error.Message; return; }
-        if (Model.DockerSettings is not { } docker) return;
-        var profile = (sender as ConfigurationFormView)?.EditingProfile;
-        var target = docker.Profiles.FirstOrDefault(item => item.Name == profile);
-        if (target is null) { Model.Error = "Для выбранного профиля настройки Docker недоступны."; return; }
-        docker.SelectedProfile = target;
-        if (docker.SelectedProfile?.Name != target.Name) { Model.Error = "Дождитесь завершения операции Docker, чтобы сменить профиль."; return; }
-        Model.SelectedSection = 5;
-    }
+    private void ProfileDocker(object? sender, EventArgs args) => Model.OpenCurrentPcImages((sender as ConfigurationFormView)?.EditingProfile);
     private void OpenSourceEditor(object sender, RoutedEventArgs args)
     {
         if (Model.Documents is not { } documents) return;
@@ -370,6 +343,7 @@ public partial class MainWindow : Window
         var copy = new Button { Content = "Копировать ID сборки", IsEnabled = false, Margin = new Thickness(16, 0, 16, 8), HorizontalAlignment = HorizontalAlignment.Left };
         DockPanel.SetDock(copy, Dock.Bottom); panel.Children.Add(copy);
         copy.SetBinding(IsEnabledProperty, new System.Windows.Data.Binding("SelectedItem.CanCopyRunId") { Source = list, FallbackValue = false, TargetNullValue = false });
+        copy.SetBinding(ContentProperty, new System.Windows.Data.Binding("SelectedItem.CopyIdCaption") { Source = list, FallbackValue = "Копировать ID", TargetNullValue = "Копировать ID" });
         copy.Click += (_, _) => { if (list.SelectedItem is BuildCardViewModel build) CopyBuildIdToClipboard(build); };
         var detach = new Button { Content = "Отвязать неизвестную операцию…", IsEnabled = false, Margin = new Thickness(16, 0, 16, 16), HorizontalAlignment = HorizontalAlignment.Left };
         DockPanel.SetDock(detach, Dock.Bottom); panel.Children.Add(detach); panel.Children.Add(list);
