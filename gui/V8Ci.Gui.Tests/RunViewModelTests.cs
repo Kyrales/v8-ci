@@ -1420,7 +1420,7 @@ public sealed class RunViewModelTests
         });
     }
     [Fact]
-    public async Task RunDockerLinkOpensSelectedRunProfileAndPreservesConnection()
+    public async Task RunImageLinkOpensServersAndPreservesProfileAndConnection()
     {
         await WithRun(async (_, documents, root) =>
         {
@@ -1432,23 +1432,26 @@ public sealed class RunViewModelTests
             try
             {
                 Assert.True(await shell.SelectProjectAsync(documents.Project, CancellationToken.None));
-                await shell.EnsureLegacyDockerAsync(CancellationToken.None);
-                shell.DockerSettings!.Context = "desktop-linux";
-                shell.DockerSettings.SelectedProfile = shell.DockerSettings.Profiles.Single(profile => profile.Name == "server");
+                shell.Run!.DockerContext = "desktop-linux";
+                Assert.Null(shell.DockerSettings);
                 Sta.Run(() =>
                 {
-                    // Activation starts a Git subprocess in the temporary project.
                     var window = new MainWindow(shell, new ProjectCatalog(Path.Combine(root, "projects.json"))) { ShowActivated = false };
                     try
                     {
-                        window.Show(); window.Dispatcher.Invoke(() => { }, DispatcherPriority.ContextIdle); window.UpdateLayout();
-                        var runView = Descendants(window).OfType<RunView>().Single();
+                        var rootContent=(FrameworkElement)window.Content;
+                        rootContent.Measure(new Size(1366,900));rootContent.Arrange(new Rect(0,0,1366,900));
+                        window.Dispatcher.Invoke(() => { }, DispatcherPriority.ContextIdle); window.UpdateLayout();
+                        var runView = Descendants(rootContent).OfType<RunView>().Single();
                         Assert.Contains(Descendants(runView).OfType<TextBlock>(), block => block.Text.Contains("registry.example/runtime:one"));
-                        var button = Descendants(runView).OfType<Button>().Single(item => Equals(item.Content, "Открыть настройки Docker"));
+                        var button = Descendants(runView).OfType<Button>().Single(item => Equals(item.Content, "Управление образом"));
+                        var imageRow = Assert.IsType<WrapPanel>(button.Parent);
+                        Assert.Equal(1,imageRow.Children.IndexOf(button));
+                        Assert.Contains(imageRow.Children.OfType<TextBlock>(), text => text.Text.Contains("registry.example/runtime:one"));
                         if (Environment.GetEnvironmentVariable("V8_CI_GUI_RENDER_DIR") is { } output)
                         {
                             Directory.CreateDirectory(output);
-                            foreach (var size in new[] { new Size(1024, 720), new Size(1366, 900) })
+                            foreach (var size in new[] { new Size(1024, 720), new Size(1366, 900), new Size(2560,1440) })
                             {
                                 window.Width = size.Width; window.Height = size.Height;
                                 var content = (FrameworkElement)window.Content;
@@ -1459,10 +1462,13 @@ public sealed class RunViewModelTests
                             }
                         }
                         button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); window.UpdateLayout();
-                        Assert.Equal(5, shell.SelectedSection);
-                        Assert.Equal("local", shell.DockerSettings.SelectedProfile?.Name);
-                        Assert.Equal("registry.example/runtime:one", shell.DockerSettings.Reference);
+                        Assert.Equal(ShellViewModel.ServersSection, shell.SelectedSection);
+                        Assert.Null(shell.DockerSettings);
+                        Assert.Equal("local",shell.Run.SelectedProfile?.Name);
                         Assert.Equal("desktop-linux", shell.Run!.DockerContext);
+                        shell.OpenCurrentPcImages("server");
+                        Assert.Equal("server",shell.Run.SelectedProfile?.Name);
+                        Assert.Contains("registry.example/other:two",shell.Run.RunImageSummary);
                     }
                     finally { foreach (var file in shell.Documents!.Documents) file.Draft = file.OriginalText; window.Close(); }
                 });

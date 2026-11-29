@@ -74,6 +74,18 @@ public partial class ServersView : UserControl
     private void DisconnectRequested(object? sender, EventArgs e) { DisconnectCore(); selected = null; }
     private void ShellChanged(object? sender, PropertyChangedEventArgs e)
     {
+        if(e.PropertyName==nameof(ShellViewModel.CurrentPcImagesRequest))
+        {
+            // First load already selects Current PC; otherwise reset the previously viewed SSH target.
+            if(ServerList.ItemsSource is null)return;
+            DisconnectCore();selected=null;RefreshServerList(null);
+            if(Shell.Documents is { } documents && Shell.RequestedCurrentPcBuild is { } id &&
+                Shell.Operations.Records.Any(record=>record.Id==id && record.ComponentBuild?.CandidateReference.StartsWith("v8-ci-current-pc:",StringComparison.Ordinal)==true) &&
+                Shell.LocalImageBuilds.TryGetValue(LocalProjectKey.From(documents),out var session))
+                ShowLocalBuildStatus(LocalProjectKey.From(documents),session);
+            else ShowCard();
+            return;
+        }
         if (e.PropertyName != nameof(ShellViewModel.HasProject)) return;
         RefreshServerList(selected);
         ShowCard();

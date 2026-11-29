@@ -79,6 +79,55 @@ public sealed class ShellTests
     }
 
     [Fact]
+    public void DockerCardShowsItsOperationIdentityImmediately()
+    {
+        var operationId=Guid.NewGuid();
+        var card=new BuildCardViewModel(new ProjectIdentity("project","F:\\project"),operationId,"Сборка образа","В работе","—","00:01","Docker");
+        Assert.True(card.CanCopyRunId);
+        Assert.Equal(operationId.ToString(),card.RunIdText);
+        Assert.Equal("ID операции",card.IdCaption);
+        Assert.Contains(operationId.ToString(),card.FullDescription);
+        Assert.DoesNotContain("ещё не получен",card.ShortIdCaption);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CurrentPcBuildOpensServersWhileLegacyBuildKeepsItsPage(bool currentPc)
+    {
+        var root=Directory.CreateTempSubdirectory("image-card-navigation-").FullName;
+        using var registry=new OperationRegistry(Path.Combine(root,"operations"));
+        var shell=new ShellViewModel(environmentRoot:Path.Combine(root,"settings"),operations:registry);
+        var id=Guid.NewGuid();
+        try
+        {
+            var project=ProjectCatalog.Resolve(root);
+            var candidate=(currentPc?"v8-ci-current-pc:":"v8-ci-component-build:")+id.ToString("N");
+            const string endpoint="npipe:////./pipe/dockerDesktopLinuxEngine";
+            registry.Reserve(new(id,project,OperationKind.DockerBuild,Path.Combine(root,"docker.exe"),[],root,
+                new Dictionary<string,string>(),[],[],dockerEndpoint:endpoint,dockerContext:"desktop-linux",
+                resourceKeys:new[]{candidate,"local/project:tag"}.Select(reference=>V8Ci.Gui.Docker.DockerResourceIdentity.Key(endpoint,reference)).ToArray()));
+            var workspace=Directory.CreateDirectory(Path.Combine(root,"v8-ci-docker-context-"+Guid.NewGuid().ToString("N"))).FullName;
+            registry.RecordComponentCheckpoint(id,new(workspace,candidate,
+                "local/project:tag",null,null,ComponentBuildPhase.Preparing,[]));
+            await shell.SelectBuildAsync(Assert.Single(shell.ActiveBuilds),default);
+            Assert.Equal(currentPc?ShellViewModel.ServersSection:5,shell.SelectedSection);
+            Assert.Equal(currentPc?id:(Guid?)null,shell.RequestedCurrentPcBuild);
+            if(currentPc)
+            {
+                shell.OpenCurrentPcImages();
+                Assert.Null(shell.RequestedCurrentPcBuild);
+            }
+        }
+        finally
+        {
+            shell.DisposeOperations();
+            registry.Dispose();
+            Directory.Delete(root,true);
+        }
+    }
+
+    [Fact]
     public async Task PreviouslySelectedConfigurationKeepsCliOnlyHistoryAfterRestart()
     {
         var root = Path.Combine(Path.GetTempPath(), "v8-ci-cli-history-config-" + Guid.NewGuid()); Directory.CreateDirectory(root);

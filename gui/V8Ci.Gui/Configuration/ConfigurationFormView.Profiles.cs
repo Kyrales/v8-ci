@@ -110,7 +110,7 @@ public sealed partial class ConfigurationFormView
         if (executor?["type"]?.ToString() == "docker" && editingProfile is null)
             execution.Children.Add(CompactField(form, [.. effectiveExecutor, "image"], "Образ Docker"));
         else if (executor?["type"]?.ToString() == "docker")
-        { var docker = new Button { Content = "Настройки Docker →", Margin = new Thickness(6, 18, 0, 4) }; docker.Click += (_, _) => DockerRequested?.Invoke(this, EventArgs.Empty); execution.Children.Add(docker); }
+        { var docker = new Button { Content = "Управление образом →", ToolTip = "Открыть раздел «Серверы»", Margin = new Thickness(6, 18, 0, 4) }; docker.Click += (_, _) => DockerRequested?.Invoke(this, EventArgs.Empty); execution.Children.Add(docker); }
         ((FrameworkElement)execution.Children[0]).IsEnabled = !inheritedExecutor; panel.Children.Add(execution);
         if (executor?["type"]?.ToString() == "docker")
         {
