@@ -9,7 +9,7 @@ using V8Ci.Gui.Projects;
 
 namespace V8Ci.Gui.Execution;
 
-public sealed class CommandBuilder(string executable)
+public sealed class CommandBuilder(string executable, V8Ci.Gui.Servers.LocalImageSettingsStore? localImages = null)
 {
     public OperationSnapshot Create(ProjectIdentity project, DocumentSet documents, CliRequest request,
         IReadOnlyDictionary<string, string> environment, IReadOnlyList<string>? sensitiveValues = null, string? dockerContext = null, Runs.StageSelectionSnapshot? stageSelection = null)
@@ -158,8 +158,12 @@ public sealed class CommandBuilder(string executable)
             }
             // CLI staged preflight verifies manifest/index/generation/artifacts; this preview grants no trust.
         }
-        if (request is RunRequest or ValidateRequest && image is not null &&
-            V8Ci.Gui.Docker.ImageSettings.AppliedImage(documents, profile, image) is { } applied)
+        var localBinding = request is RunRequest or ValidateRequest && image is not null
+            ? localImages?.FindBinding(V8Ci.Gui.Servers.LocalProjectKey.From(documents), profile, image) : null;
+        var expectation = localBinding is { } binding
+            ? new DockerExpectation(binding.Image.Context, binding.Image.Endpoint, binding.Image.Id)
+            : request is RunRequest or ValidateRequest && image is not null ? V8Ci.Gui.Docker.ImageSettings.AppliedImage(documents, profile, image) : null;
+        if (expectation is { } applied)
         {
             if (dockerContext is not null && dockerContext != applied.Context)
                 throw new InvalidOperationException("Образ применён для другого Docker context. Выберите и примените образ для нужного context.");

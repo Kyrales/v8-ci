@@ -18,6 +18,7 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
     private DocumentSet documents;
     private readonly ReadinessService checker;
     private readonly OperationRegistry? operations;
+    private readonly V8Ci.Gui.Servers.LocalImageSettingsStore? localImages;
     private Guid? activeOperationId;
     public Guid? ActiveOperationId => activeOperationId;
     private readonly Func<IReadOnlyDictionary<string, string>> inheritedEnvironment;
@@ -103,12 +104,14 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
         (!continuing ? !string.IsNullOrWhiteSpace(handoffOut) : !string.IsNullOrWhiteSpace(handoffIn)));
 
     public RunViewModel(DocumentSet documents, EnvironmentWorkspace environment, string? executable = null, ReadinessService? checker = null,
-        Func<IReadOnlyDictionary<string, string>>? inheritedEnvironment = null, OperationRegistry? operations = null)
+        Func<IReadOnlyDictionary<string, string>>? inheritedEnvironment = null, OperationRegistry? operations = null,
+        V8Ci.Gui.Servers.LocalImageSettingsStore? localImages = null)
     {
         this.documents = documents; EnvironmentSettings = environment;
         this.executable = executable ?? Path.Combine(AppContext.BaseDirectory, "v8-ci.exe");
         this.checker = checker ?? new();
         this.operations = operations;
+        this.localImages = localImages;
         if (operations is not null) operations.Changed += AvailabilityChanged;
         this.inheritedEnvironment = inheritedEnvironment ?? (() => Environment.GetEnvironmentVariables().Cast<System.Collections.DictionaryEntry>()
             .ToDictionary(entry => (string)entry.Key, entry => (string)entry.Value!, StringComparer.OrdinalIgnoreCase));
@@ -171,7 +174,7 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
             var options = staged ? new StagedOptions(through, Empty(context), Empty(provider), continuing ? Empty(handoffIn) : null, Empty(handoffOut)) : null;
             request = continuing && staged ? new ContinueRequest(options!) : new RunRequest(new(profile!.Name, pipeline!, keepFailed), options, OnlyStageIds: OnlyStageIds);
         }
-        return new CommandBuilder(executable).Create(documents.Project, documents, request, environment, sensitive, Empty(dockerContext), catalogOnly ? null : SelectionSnapshot);
+        return new CommandBuilder(executable, localImages).Create(documents.Project, documents, request, environment, sensitive, Empty(dockerContext), catalogOnly ? null : SelectionSnapshot);
     }
     private static string? Empty(string value) => string.IsNullOrWhiteSpace(value) ? null : value;
 

@@ -13,6 +13,33 @@ namespace V8Ci.Gui.Tests;
 public sealed class CliClientTests
 {
     [Fact]
+    public async Task CurrentPcBindingPinsRunAndValidationWithoutLegacyPreferences()
+    {
+        await WithProject(async (project, documents) =>
+        {
+            documents.SetYamlValue(documents.ConfigurationPath, ["executor", "type"], "docker");
+            documents.SetYamlValue(documents.ConfigurationPath, ["executor", "image"], "local/fixture:8.5.4.2072_no-edt_dt");
+            var store = new V8Ci.Gui.Servers.LocalImageSettingsStore(Path.Combine(project.RepositoryPath, "user-preferences"));
+            var image = new V8Ci.Gui.Docker.DockerImage("local/fixture:8.5.4.2072_no-edt_dt", "sha256:" + new string('a', 64), 1,
+                "desktop-linux", "npipe:////./pipe/dockerDesktopLinuxEngine", new string('b', 64));
+            await store.SaveAsync(V8Ci.Gui.Servers.LocalProjectKey.From(documents), new(new(), [new(null, image, "current-engine")]), default);
+            var builder = new CommandBuilder(TestExecutable, store);
+            foreach (var request in new CliRequest[] { new RunRequest(new(null, "ci", false)), new ValidateRequest(new(null, "ci", false)) })
+            {
+                var snapshot = builder.Create(project, documents, request, new Dictionary<string, string>());
+                Assert.Equal(image.Id, snapshot.Arguments[snapshot.Arguments.ToList().IndexOf("--expected-docker-image-id") + 1]);
+                Assert.Equal(image.Endpoint, snapshot.Arguments[snapshot.Arguments.ToList().IndexOf("--expected-docker-endpoint") + 1]);
+                Assert.Equal("desktop-linux", snapshot.Arguments[snapshot.Arguments.ToList().IndexOf("--docker-context") + 1]);
+            }
+            Assert.DoesNotContain(documents.Documents, document => document.Role == DocumentRole.DockerPreferences);
+            var legacy = Path.Combine(project.RepositoryPath, ".v8-ci", "gui", "docker.json");
+            Directory.CreateDirectory(Path.GetDirectoryName(legacy)!);
+            await File.WriteAllTextAsync(legacy, "{changed Legacy file is not a dependency");
+            Assert.Contains(image.Id, builder.Create(project, documents, new RunRequest(new(null, "ci", false)), new Dictionary<string, string>()).Arguments);
+        });
+    }
+
+    [Fact]
     public async Task SelectedServerScopeDoesNotLockUnselectedTestBases()
     {
         await WithProject((project, documents) => {
