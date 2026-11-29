@@ -41,5 +41,24 @@ public sealed class LocalImageCatalogTests : IDisposable
         Assert.Equal(bound?1:0,remaining.Count);
         Assert.Empty(registry.Active);
     }
+    [Fact]
+    public async Task LoginUsesPasswordStdinAndNeverPersistsSecretInOperation()
+    {
+        var state=Path.Combine(root,"state.json");var calls=Path.Combine(root,"calls.jsonl");
+        await File.WriteAllTextAsync(state,new JsonObject{["context"]="desktop-linux",["endpoint"]="npipe:////./pipe/dockerDesktopLinuxEngine",
+            ["engineOs"]="linux",["engineArch"]="amd64",["engineId"]="fixture-engine",["serverVersion"]="29.1.1",["images"]=new JsonArray()}.ToJsonString());
+        var probe=new Dictionary<string,string>{["V8CI_TEST_DOCKER_STATE"]=state,["V8CI_TEST_DOCKER_CALLS"]=calls};
+        var executable=Path.Combine(AppContext.BaseDirectory,"TestProcess","V8Ci.Gui.TestProcess.exe");
+        var owner=new OperationSnapshot(Guid.NewGuid(),ProjectCatalog.Resolve(root),OperationKind.Plan,executable,[],root,probe,[]);
+        using var registry=new OperationRegistry(Path.Combine(root,"operations"));
+        var desktop=await new LocalDesktop(executable,registry,probe).ProbeAsync(owner,default);
+        var catalog=new LocalImageCatalog(executable,registry,new LocalImageSettingsStore(Path.Combine(root,"preferences")),probe);
+        const string secret="synthetic-registry-password-311";
+        await catalog.LoginAsync(owner,desktop,"registry.example.test","user",secret,default);
+        var commands=await File.ReadAllTextAsync(calls);
+        Assert.Contains("--password-stdin",commands);Assert.DoesNotContain(secret,commands);
+        Assert.DoesNotContain(secret,System.Text.Json.JsonSerializer.Serialize(registry.Records));
+        Assert.Empty(registry.Active);
+    }
     public void Dispose()=>Directory.Delete(root,true);
 }

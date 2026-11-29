@@ -100,17 +100,21 @@ public partial class ServersView
         ContentPanel.Children.Add(Button("Назад",()=>ShowLocalCardAsync(ct)));
     }
 
-    private Task ShowLocalRegistryAsync(OperationSnapshot owner,LocalDesktopInfo desktop,LocalImageCatalog catalog,CancellationToken ct)
+    private async Task ShowLocalRegistryAsync(OperationSnapshot owner,LocalDesktopInfo desktop,LocalImageCatalog catalog,CancellationToken ct)
     {
         ContentPanel.Children.Clear();
         Shell.ServersPageTitle="Получить из registry";
-        var reference=Input(ContentPanel,"Полное имя образа","");
-        ContentPanel.Children.Add(Buttons(Button("Получить образ",async()=>
+        var key=LocalProjectKey.From(Shell.Documents!);
+        var repository=Shell.LocalImages.Read(key)?.Composition.TargetRepository??"local";
+        var host=repository.StartsWith("local/",StringComparison.Ordinal)?"":repository.Split('/')[0];
+        var query=new LocalRegistryCatalog();
+        var form=new RegistryPullView(host,null,ct,async reference=>
         {
-            await catalog.PullAsync(owner,desktop,reference.Text.Trim(),ct);
+            await catalog.PullAsync(owner,desktop,reference,ct);
             ShowResult("Образ загружен на текущий ПК.");await ShowLocalImagesAsync(ct);
-        }),Button("Назад",()=>ShowLocalImagesAsync(ct))));
-        return Task.CompletedTask;
+        },()=>ShowLocalImagesAsync(ct),query.ListRepositoriesAsync,query.ListTagsAsync,
+            (registry,user,password,token)=>catalog.LoginAsync(owner,desktop,registry,user,password,token));
+        ContentPanel.Children.Add(form);await form.InitializeAsync();
     }
     internal async Task ShowLocalImageBuildAsync(CancellationToken ct)
     {

@@ -16,8 +16,10 @@ internal sealed class RegistryPullView : UserControl
     private readonly TextBlock authentication=new(){Text="Сохранённый вход на сервере используется автоматически. Можно выполнить вход заново.",TextWrapping=TextWrapping.Wrap,Margin=new(0,6,0,10)};
     internal readonly Button SignIn=new(){Content="Войти",HorizontalAlignment=HorizontalAlignment.Left};
     internal readonly Button Pull=new(){Content="Получить образ"};
-    private readonly IServerSsh ssh;
-    private readonly ServerProfile profile;
+    private readonly Func<string,CancellationToken,Task<IReadOnlyList<string>>> listRepositories;
+    private readonly Func<string,string,CancellationToken,Task<IReadOnlyList<string>>> listTags;
+    private readonly Func<string,string,string,CancellationToken,Task> login;
+    private readonly bool local;
     private readonly CancellationTokenSource lifetime;
     private readonly Func<string,Task> pull;
     private bool loadingCatalog,loadingTags,settingItems;
@@ -26,11 +28,21 @@ internal sealed class RegistryPullView : UserControl
     private int revision;
 
     internal RegistryPullView(IServerSsh ssh,ServerProfile profile,CancellationToken ct,Func<string,Task> pull,Func<Task> back)
+        : this(ServerImageTarget.Registry(profile),profile.WorkingImage,ct,pull,back,
+            (host,token)=>new ServerRegistry(ssh,host,profile.WorkingImage,profile.DockerConfigPath,profile.RollbackImage).ListRepositoriesAsync(token),
+            (host,repository,token)=>new ServerRegistry(ssh,host,profile.WorkingImage,profile.DockerConfigPath,profile.RollbackImage).ListTagsAsync(repository,token),
+            (host,user,password,token)=>new ServerRegistry(ssh,host,profile.WorkingImage,profile.DockerConfigPath,profile.RollbackImage).LoginAsync(user,password,token),false) { }
+
+    internal RegistryPullView(string host,string? workingImage,CancellationToken ct,Func<string,Task> pull,Func<Task> back,
+        Func<string,CancellationToken,Task<IReadOnlyList<string>>> listRepositories,
+        Func<string,string,CancellationToken,Task<IReadOnlyList<string>>> listTags,
+        Func<string,string,string,CancellationToken,Task> login,bool local=true)
     {
-        this.ssh=ssh;this.profile=profile;this.pull=pull;
+        this.pull=pull;this.listRepositories=listRepositories;this.listTags=listTags;this.login=login;this.local=local;
+        if(local)authentication.Text="Используется локальный вход Docker Desktop. Можно выполнить вход заново.";
         lifetime=CancellationTokenSource.CreateLinkedTokenSource(ct);
         var panel=new StackPanel();Content=panel;
-        var host=ServerImageTarget.Registry(profile);Address.Text=host=="local"?"":host;
+        Address.Text=host=="local"?"":host;
         Add(panel,"Адрес registry",Address);
         Add(panel,"Логин",Username);Add(panel,"Пароль или токен",Password);panel.Children.Add(SignIn);
         panel.Children.Add(authentication);
@@ -38,8 +50,8 @@ internal sealed class RegistryPullView : UserControl
         var actions=new WrapPanel();actions.Children.Add(Pull);
         var cancel=new Button {Content="Назад",Margin=new(8,0,0,0)};actions.Children.Add(cancel);panel.Children.Add(actions);
         AutomationProperties.SetName(SignIn,"Войти в registry");
-        AutomationProperties.SetName(Pull,"Получить образ на сервер");
-        if(profile.WorkingImage is { } working && host!="local" && working.StartsWith(host+"/",StringComparison.OrdinalIgnoreCase))
+        AutomationProperties.SetName(Pull,local?"Получить образ на текущий ПК":"Получить образ на сервер");
+        if(workingImage is { } working && host!="local" && working.StartsWith(host+"/",StringComparison.OrdinalIgnoreCase))
         {
             var name=working[(host.Length+1)..];var separator=name.IndexOf('@');
             if(separator<0) separator=name.LastIndexOf(':');
@@ -47,7 +59,7 @@ internal sealed class RegistryPullView : UserControl
             if(name.Contains('@') && Repository.Text.LastIndexOf(':') is var tagColon && tagColon>=0)
                 Repository.Text=Repository.Text[..tagColon];
         }
-        Address.TextChanged+=(_,_)=>{++revision;Repository.ItemsSource=null;TagSelector.ItemsSource=null;Password.Clear();authentication.Text="Сохранённый вход на сервере используется автоматически. Можно выполнить вход заново.";Status.Text="";};
+        Address.TextChanged+=(_,_)=>{++revision;Repository.ItemsSource=null;TagSelector.ItemsSource=null;Password.Clear();authentication.Text=local?"Используется локальный вход Docker Desktop. Можно выполнить вход заново.":"Сохранённый вход на сервере используется автоматически. Можно выполнить вход заново.";Status.Text="";};
         Address.LostKeyboardFocus+=async(_,_)=>await LoadCatalogAsync();
         Repository.DropDownOpened+=async(_,_)=>await LoadCatalogAsync();
         TagSelector.DropDownOpened+=async(_,_)=>await LoadTagsAsync();
@@ -74,7 +86,7 @@ internal sealed class RegistryPullView : UserControl
         IsEnabled=false;
         try
         {
-            var registry=Current();await registry.LoginAsync(Username.Text.Trim(),Password.Password,lifetime.Token);
+            await login(CurrentHost(),Username.Text.Trim(),Password.Password,lifetime.Token);
             Password.Clear();if(!Current(version))return;
             authentication.Text="Вход выполнен: "+Username.Text.Trim()+".";
             await LoadCatalogAsync();if(Repository.Text.Length>0)await LoadTagsAsync();
@@ -89,7 +101,7 @@ internal sealed class RegistryPullView : UserControl
         var version=revision;var request=++catalogRequest;catalogRevision=version;loadingCatalog=true;
         try
         {
-            var values=await Current().ListRepositoriesAsync(lifetime.Token);
+            var values=await listRepositories(CurrentHost(),lifetime.Token);
             if(!Current(version) || request!=catalogRequest)return;
             var previous=Repository.Text;settingItems=true;
             try {Repository.ItemsSource=values;Repository.Text=previous;} finally {settingItems=false;}
@@ -112,7 +124,7 @@ internal sealed class RegistryPullView : UserControl
         var request=++tagsRequest;tagsKey=key;loadingTags=true;
         try
         {
-            var values=await Current().ListTagsAsync(repository,lifetime.Token);
+            var values=await listTags(CurrentHost(),repository,lifetime.Token);
             if(!Current(version) || request!=tagsRequest || Repository.Text.Trim()!=repository)return;
             var previous=TagSelector.Text;TagSelector.ItemsSource=values;
             TagSelector.Text=previous.Length>0?previous:values.Contains("latest",StringComparer.Ordinal)?"latest":values.FirstOrDefault()??"";
@@ -129,18 +141,18 @@ internal sealed class RegistryPullView : UserControl
         IsEnabled=false;
         try
         {
-            var registry=Current();var tag=TagSelector.Text.Trim();
+            var host=CurrentHost();var tag=TagSelector.Text.Trim();
             if(Repository.Text.Trim().Length==0 || tag.Length==0)throw new ArgumentException("Выберите образ и тег.");
-            await pull(registry.RegistryHost+"/"+Repository.Text.Trim()+(tag.StartsWith("sha256:",StringComparison.Ordinal)?"@":":")+tag);
+            await pull(host+"/"+Repository.Text.Trim()+(tag.StartsWith("sha256:",StringComparison.Ordinal)?"@":":")+tag);
         }
         catch(Exception error) when(Expected(error)){if(!lifetime.IsCancellationRequested)Status.Text=error.Message;}
         finally {IsEnabled=true;}
     }
-    private ServerRegistry Current()
+    private string CurrentHost()
     {
         var host=ServerImageTarget.NormalizeRegistry(Address.Text);
         if(host=="local")throw new ArgumentException("Для получения образа укажите адрес registry вместо local.");
-        return new(ssh,host,profile.WorkingImage,profile.DockerConfigPath,profile.RollbackImage);
+        return host;
     }
     private bool Current(int version)=>version==revision && !lifetime.IsCancellationRequested;
     private static bool Expected(Exception error)=>error is ArgumentException or InvalidOperationException or System.IO.IOException or

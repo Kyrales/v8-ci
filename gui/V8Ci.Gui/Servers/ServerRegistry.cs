@@ -290,7 +290,7 @@ public sealed class ServerRegistry
             ? NormalizeHost(first) : null;
     }
 
-    private static string NormalizeHost(string host)
+    internal static string NormalizeHost(string host)
     {
         host = host.Trim();
         if (!host.Contains("://", StringComparison.Ordinal)) host = "https://" + host;
