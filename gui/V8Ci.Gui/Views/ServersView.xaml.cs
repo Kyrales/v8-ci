@@ -22,6 +22,7 @@ public partial class ServersView : UserControl
     private bool busy;
     private ShellViewModel? subscribedShell;
     private bool refreshingList;
+    internal Task LocalCardObservation { get; private set; } = Task.CompletedTask;
     private ShellViewModel Shell => (ShellViewModel)DataContext;
     private CancellationToken ConnectionToken => connection.Token;
 
@@ -139,7 +140,7 @@ public partial class ServersView : UserControl
         if (DataContext is not ShellViewModel { HasProject: true }) return;
         if (selected is not { } profile)
         {
-            if (IsVisible) _ = ShowLocalCardAsync(ConnectionToken);
+            if (IsVisible) LocalCardObservation = ShowLocalCardAsync(ConnectionToken);
             return;
         }
         ContentPanel.Children.Add(Row(profile.Name, $"{profile.Host}:{profile.Port} · {profile.Username}",

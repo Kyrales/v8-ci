@@ -10,6 +10,10 @@ namespace V8Ci.Gui.Tests;
 
 public sealed class CurrentPcImageWorkstationTests
 {
+    [Fact]
+    [Trait("Category", "Workstation")]
+    public Task RealDesktopReplacesTheSameVerifiedTag() => RealDesktopBuildsAndAppliesSelectedComposition(false, false);
+
     [Theory]
     [Trait("Category","Workstation")]
     [InlineData(false,false)]
@@ -39,7 +43,7 @@ public sealed class CurrentPcImageWorkstationTests
         var inputs=new RemoteImageInputs{Base=new(Input(fileBase?"V8CI_CURRENT_PC_1CD":"V8CI_CURRENT_PC_DT")),
             BaseFormat=fileBase?RemoteBaseFormat.File:RemoteBaseFormat.Dump,Platform=new(Input("V8CI_CURRENT_PC_PLATFORM")),
             PlatformVersion=Input("V8CI_CURRENT_PC_PLATFORM_VERSION"),Edt=edt?new(Input("V8CI_CURRENT_PC_EDT")):null,
-            EdtVersion=edt?Input("V8CI_CURRENT_PC_EDT_VERSION"):"",TargetRepository="local/v8-ci-current-pc-acceptance-"+(fileBase?"1cd":"dt")+(edt?"-edt":"-no-edt")};
+            EdtVersion=edt?Input("V8CI_CURRENT_PC_EDT_VERSION"):"",TargetRepository=(Environment.GetEnvironmentVariable("V8CI_CURRENT_PC_IMAGE_PREFIX")??"local/v8-ci-current-pc-acceptance")+"-"+(fileBase?"1cd":"dt")+(edt?"-edt":"-no-edt")};
         var reference=LocalImageBuild.Reference(inputs,inputs.TargetRepository);
         var previous=await new DockerClient(executable,owner).FindTagAsync(desktop.Identity.Context,reference,default);
         await store.SaveAsync(LocalProjectKey.From(docs),new(inputs,[]),default);
@@ -56,5 +60,6 @@ public sealed class CurrentPcImageWorkstationTests
         Assert.Equal(reference,docs.ReadYamlScalar(config,["executor","image"]));
         Assert.Equal(result.Candidate!.Id,store.FindBinding(LocalProjectKey.From(docs),null,reference)!.Image.Id);
         Assert.False(File.Exists(Path.Combine(projectRoot,".v8-ci","gui","docker.json")));
+        if (previous is not null) Assert.NotEqual(previous.Id, result.Candidate.Id);
     }
 }
