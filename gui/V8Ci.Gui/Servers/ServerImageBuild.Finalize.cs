@@ -101,6 +101,7 @@ public sealed partial class ServerImageBuild
             [[ $(docker_cmd image inspect --format {{Quote("{{.Id}}")}} -- "$target") == "$expected" ]]
             printf '%s\nsucceeded\tcomplete\t%s\t%s\t%s\t%s\t%s\n' "$target" "$expected" "$digest" {{Quote(candidate.RunnerCommit??"-")}} {{Quote(candidate.RunnerVersion!)}} {{Quote(candidate.RunnerSha256??"-")}} > "$op/finalized.tmp"
             mv -f -- "$op/finalized.tmp" "$op/finalized"
+            date +%s > "$op/finished-at.tmp" && mv -f -- "$op/finished-at.tmp" "$op/finished-at"
             trap - EXIT
             docker_cmd image rm --no-prune -- "$candidate" >> "$op/finalize.log" 2>&1 || true
             if [[ -n $old ]]; then docker_cmd image rm --no-prune -- "$backup" >> "$op/finalize.log" 2>&1 || true; fi

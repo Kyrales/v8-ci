@@ -28,6 +28,8 @@ public partial class ServersView : UserControl
     public ServersView()
     {
         InitializeComponent();
+        resultTimer.Tick+=(_,_)=>{resultTimer.Stop();resultPopup.IsOpen=false;};
+        Unloaded+=(_,_)=>{resultTimer.Stop();resultPopup.IsOpen=false;};
         DataContextChanged += (_, _) =>
         {
             if (subscribedShell is not null)
@@ -81,6 +83,7 @@ public partial class ServersView : UserControl
 
     private void DisconnectCore()
     {
+        ResetFeedback();
         imagePoll.Stop();
         connection.Cancel();
         connection.Dispose();
@@ -105,6 +108,7 @@ public partial class ServersView : UserControl
         store.Save(next);
         profiles.Clear();
         profiles.AddRange(next);
+        if(DataContext is ShellViewModel model)model.RefreshConnectedProfile(profile);
         if (selected is null || selected.Id == profile.Id)
         {
             selected = profile;
@@ -284,34 +288,34 @@ public partial class ServersView : UserControl
         sessionCredential = credential;
         inspection = result;
         SaveProfile(profile);
-        Shell.SetConnectedServer(profile);
-        StatusText.Text = "Подключён по SSH.";
+        Shell.SetConnectedWorkspace(new RemoteWorkspace(profile,candidate,ConnectionToken));
+        ShowResult("Подключение по SSH проверено.");
         ShowCard();
     }
 
     private bool Confirm(string message, string caption) => MessageBox.Show(Window.GetWindow(this),message,caption,MessageBoxButton.OKCancel,
         MessageBoxImage.Question,MessageBoxResult.Cancel) == MessageBoxResult.OK;
 
-    private async Task ExecuteAsync(Func<Task> action)
+    private async Task ExecuteAsync(Func<Task> action,bool background=false)
     {
         if (busy) return;
         busy = true;
-        IsEnabled = false;
+        if(!background)IsEnabled = false;
         try { await action(); }
-        catch(ServerConnectionException error) { DisconnectCore(); ShowCard(); StatusText.Text=error.Message; }
-        catch (OperationCanceledException) { StatusText.Text = "Операция прервана. При повторном подключении проверьте состояние сервера."; }
-        catch (Renci.SshNet.Common.SshException error) { DisconnectCore(); ShowCard(); StatusText.Text = error.Message; }
-        catch (TimeoutException error) { DisconnectCore(); ShowCard(); StatusText.Text = error.Message; }
+        catch(ServerConnectionException error) { DisconnectCore(); ShowCard(); ShowResult(error.Message,false); }
+        catch (OperationCanceledException) { ShowResult("Операция прервана. При повторном подключении проверьте состояние сервера.",false); }
+        catch (Renci.SshNet.Common.SshException error) { DisconnectCore(); ShowCard(); ShowResult(error.Message,false); }
+        catch (TimeoutException error) { DisconnectCore(); ShowCard(); ShowResult(error.Message,false); }
         catch (Exception error) when (error is IOException or InvalidDataException or System.Text.Json.JsonException or InvalidOperationException or
             ArgumentException or UnauthorizedAccessException or HttpRequestException or TimeoutException or Renci.SshNet.Common.SshException)
-        { StatusText.Text = error.Message; }
-        finally { busy = false; IsEnabled = true; }
+        { ShowResult(error.Message,false); }
+        finally { busy = false; if(!background)IsEnabled = true; }
     }
 
     private Button Button(string title, Func<Task> action, bool enabled = true)
     {
         var button = new Button { Content = title, IsEnabled = enabled, Margin = new Thickness(0,0,8,4) };
-        button.Click += async (_, _) => await ExecuteAsync(action);
+        button.Click += async (_, _) => { ResetFeedback();await ExecuteAsync(action); };
         return button;
     }
     private Button Button(string title, Action action, bool enabled = true) => Button(title, () => { action(); return Task.CompletedTask; }, enabled);

@@ -73,6 +73,7 @@ public partial class RemoteRunsView : UserControl
             historyMode=value;
             if(Pipelines is not null) { Pipelines.Visibility=value?Visibility.Visible:Visibility.Collapsed; Pipelines.MaxHeight=value?double.PositiveInfinity:270; }
             if(RunDetailsPanel is not null) RunDetailsPanel.Visibility=value?Visibility.Collapsed:Visibility.Visible;
+            if(OpenHistoryResult is not null)OpenHistoryResult.Visibility=value?Visibility.Visible:Visibility.Collapsed;
             if(direct is not null) direct.HistoryMode=value;
         }
     }
@@ -185,6 +186,8 @@ public partial class RemoteRunsView : UserControl
                 }
             }
             LaunchPanel.Visibility=HistoryMode || string.IsNullOrEmpty(connected.Profile.ProjectUrl)?Visibility.Collapsed:Visibility.Visible;
+            if(!HistoryMode && shell.TakeRemoteResult(false) is {} requested)
+            { pinnedPipeline=requested;launchUnknown=false; }
             Pipelines.Visibility=HistoryMode || launchUnknown?Visibility.Visible:Visibility.Collapsed;
             ResolveUnknown.Visibility=launchUnknown?Visibility.Visible:Visibility.Collapsed;
             ResolveUnknown.IsEnabled=launchUnknown && Pipelines.SelectedItem is CiPipeline;
@@ -225,6 +228,7 @@ public partial class RemoteRunsView : UserControl
                 var found=await client.GetPipelineAsync(project,token,pinned,connected.Connection);
                 if(!ObservationCurrent()) return;
                 if(found is not null) pipelines=[found,..pipelines];
+                else if(!HistoryMode){ClearDetails();Status.Text="Выбранный pipeline недоступен. Откройте другой запуск из истории.";return;}
             }
             Older.Visibility=HistoryMode && historyPages<500 && pipelines.Count==historyPages*100?Visibility.Visible:Visibility.Collapsed;
             var visible=RemoteRunSelection.Visible(pipelines,HistoryMode,launchUnknown,pinnedPipeline);
@@ -255,6 +259,7 @@ public partial class RemoteRunsView : UserControl
         replacingRows=true;
         Pipelines.ItemsSource=rows;
         Pipelines.SelectedItem=launchUnknown?rows.FirstOrDefault(item=>item.Id==unknownCandidate):selected;
+        OpenHistoryResult.IsEnabled=HistoryMode&&selected is not null;
         ResolveUnknown.IsEnabled=launchUnknown && Pipelines.SelectedItem is CiPipeline;
         ActivePipelines.ItemsSource=rows;
         ActivePipelines.SelectedItem=selected;
@@ -331,8 +336,13 @@ public partial class RemoteRunsView : UserControl
         else
         {
             selectedRun=null;
-            display?.ClearRemoteRun(true);
-            RunStatus.Text+=choices.Length>1?" · Выберите запуск v8-ci.":" · Ожидаем состояние v8-ci на сервере.";
+            if(choices.Length>1){display?.ClearRemoteRun(true);RunStatus.Text+=" · Выберите запуск v8-ci.";}
+            else
+            {
+                var terminal=RemoteRunSelection.Terminal(pipeline.Status);
+                display?.RemoteStageLogsUnavailable(terminal);
+                RunStatus.Text+=terminal?" · Сохранённое состояние v8-ci на сервере не найдено.":" · Ожидаем состояние v8-ci на сервере.";
+            }
         }
         if(!DetailsCurrent(connected,version)) return;
         // Clearing a missing managed run must not clear the independent CI console.
@@ -366,7 +376,23 @@ public partial class RemoteRunsView : UserControl
         finally { working=false; }
     }
     private async void SelectPipeline(object sender,SelectionChangedEventArgs e)
-    { if(!replacingRows && Pipelines.SelectedItem is CiPipeline pipeline) await ChoosePipelineAsync(pipeline); }
+    {
+        OpenHistoryResult.IsEnabled=HistoryMode&&Pipelines.SelectedItem is CiPipeline;
+        if(HistoryMode && !replacingRows && Pipelines.SelectedItem is CiPipeline historyPipeline)focusedPipeline=historyPipeline.Id;
+        if(!HistoryMode && !replacingRows && Pipelines.SelectedItem is CiPipeline pipeline) await ChoosePipelineAsync(pipeline);
+    }
+    internal void OpenSelectedHistoryResult()
+    {
+        if(HistoryMode && !working && Pipelines.SelectedItem is CiPipeline pipeline && workspace is {} connected)
+            Shell.OpenRemoteResults(connected,pipeline.Id,false);
+    }
+    private void OpenHistoryResultClick(object sender,RoutedEventArgs e)=>OpenSelectedHistoryResult();
+    private void OpenHistoryResultDoubleClick(object sender,System.Windows.Input.MouseButtonEventArgs e)
+    {
+        if(ItemsControl.ContainerFromElement(Pipelines,e.OriginalSource as DependencyObject) is DataGridRow)OpenSelectedHistoryResult();
+    }
+    private void OpenHistoryResultKey(object sender,System.Windows.Input.KeyEventArgs e)
+    { if(e.Key==System.Windows.Input.Key.Enter && HistoryMode){OpenSelectedHistoryResult();e.Handled=true;} }
     private async void SelectActive(object sender,SelectionChangedEventArgs e)
     { if(!replacingRows && ActivePipelines.SelectedItem is CiPipeline pipeline) await ChoosePipelineAsync(pipeline); }
     private async void ConfirmUnknown(object sender,RoutedEventArgs e)

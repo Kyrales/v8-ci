@@ -27,7 +27,8 @@ public partial class ServersView
             {
                 if (!Confirm($"Установить Docker на {profile.Host} из официального репозитория для {info.OperatingSystem}?", "Установить Docker")) return;
                 inspection = await new ServerMaintenance(transport,profile.BinaryPath).InstallDockerAsync(true,ct);
-                StatusText.Text = inspection.DockerStatus == ServerDockerStatus.Running ? "Docker установлен и работает." : inspection.Message;
+                StatusText.Text = inspection.DockerStatus == ServerDockerStatus.Running ? "Docker установлен и работает." : inspection.Message??"Не удалось установить Docker.";
+                ShowResult(StatusText.Text,inspection.DockerStatus==ServerDockerStatus.Running);
                 await RefreshImageCount(profile,transport,ct);
                 ShowCard();
             }));
@@ -103,7 +104,7 @@ public partial class ServersView
             if (autoClean.IsChecked == true && existingClean is null &&
                 (!int.TryParse(retention.Text.Trim(),out retentionDays) || retentionDays is < 1 or > 3650))
             {
-                StatusText.Text = "Укажите срок хранения от 1 до 3650 дней.";
+                ShowResult("Укажите срок хранения от 1 до 3650 дней.",false);
                 retention.Focus();
                 return;
             }
@@ -129,6 +130,7 @@ public partial class ServersView
                     SaveProfile(live with { PendingMaintenance = journal with { ExpectedBinaryHash = expected,PreviousBinaryHash = previous } });
                 });
                 if (result.Succeeded || result.Inspection.DockerStatus != ServerDockerStatus.Unknown) inspection = result.Inspection;
+                var succeeded=result.Succeeded;
                 StatusText.Text = result.Succeeded ? $"v8-ci установлен. На сервере {result.Inspection.V8CiVersion}." : result.Error ?? "Не удалось обновить v8-ci.";
                 if (result.Succeeded && autoClean.IsChecked == true)
                 {
@@ -141,6 +143,7 @@ public partial class ServersView
                         System.Text.Json.JsonException or TimeoutException or Renci.SshNet.Common.SshException)
                     {
                         StatusText.Text += " Автоматическую очистку настроить не удалось: " + error.Message;
+                        succeeded=false;
                     }
                 }
                 if (!result.Succeeded && result.Inspection.DockerStatus == ServerDockerStatus.Unknown)
@@ -148,15 +151,16 @@ public partial class ServersView
                     DisconnectCore();
                     StatusText.Text = "Не удалось подтвердить состояние сервера. Подключитесь повторно. " + result.Error;
                 }
+                ShowResult(StatusText.Text,succeeded);
             }
             catch (Exception error) when (error is TimeoutException or Renci.SshNet.Common.SshException)
             {
                 DisconnectCore();
-                StatusText.Text = "Связь с сервером прервана. Подключитесь снова и проверьте результат обновления. " + error.Message;
+                ShowResult("Связь с сервером прервана. Подключитесь снова и проверьте результат обновления. " + error.Message,false);
             }
             catch (Exception error) when (error is IOException or InvalidOperationException or ArgumentException or UnauthorizedAccessException or
                 HttpRequestException or TimeoutException or Renci.SshNet.Common.SshException)
-            { StatusText.Text = "Не удалось обновить v8-ci. " + error.Message; }
+            { ShowResult("Не удалось обновить v8-ci. " + error.Message,false); }
             ShowCard();
         }), Button("Отмена",ShowCard)));
     }
@@ -182,6 +186,7 @@ public partial class ServersView
         var images = await registry.ListImagesAsync(ct);
         ct.ThrowIfCancellationRequested();
         ContentPanel.Children.Clear();
+        ContentPanel.Children.Add(Button("← Назад",ShowCard));
         ContentPanel.Children.Add(Row("", "",
             DockerUpdateButton(profile,transport,ct),
             Button("Получить из registry", () => ShowPullAsync(profile,transport,ct))));
@@ -190,6 +195,7 @@ public partial class ServersView
             RequireRegistryEditable(profile);
             SaveProfile(profile=CurrentProfile(profile) with {Registry=value});
             await ShowImagesAsync(profile,transport,ct);
+            ShowResult("Адрес registry сохранён.");
         }));
         if (images.Count == 0) ContentPanel.Children.Add(Text("На сервере нет образов."));
         foreach (var image in images)
@@ -208,6 +214,7 @@ public partial class ServersView
                 },ct);
                 await RefreshImageCount(profile,transport,ct);
                 await ShowImagesAsync(profile,transport,ct);
+                ShowResult($"Образ {image.Reference} удалён с сервера.");
             }));
         }
         ContentPanel.Children.Add(Button("Назад",ShowCard));
@@ -262,7 +269,7 @@ public partial class ServersView
                 await new ServerRegistry(transport,host,verified.WorkingImage,verified.DockerConfigPath,verified.RollbackImage).PullAsync(reference,ct);
                 SaveProfile(profile=verified with {Registry=host});
             },ct);
-            StatusText.Text=$"Образ {reference} получен на сервере.";
+            ShowResult($"Образ {reference} получен на сервере.");
             await RefreshImageCount(profile,transport,ct);
             await ShowImagesAsync(profile,transport,ct);
         },()=>ShowImagesAsync(profile,transport,ct));

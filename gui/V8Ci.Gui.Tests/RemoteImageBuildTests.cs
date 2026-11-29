@@ -159,6 +159,19 @@ public sealed class RemoteImageBuildTests
     }
 
     [Fact]
+    public async Task OnlineFileBaseVerificationUsesLicenseFreeIbCmdForAnUnprotectedBase()
+    {
+        using var source=new LocalInputs(RemoteBaseFormat.File);
+        var ssh=new FixtureSsh();
+        await Builder(ssh).BuildAsync(Operation,source.Inputs,null,default);
+        var script=ssh.Uploads.Single(item=>item.Path.EndsWith("/build.sh",StringComparison.Ordinal)).Contents;
+        Assert.Contains("tool=/opt/1cv8/",script);
+        Assert.Contains("infobase --db-path",script);
+        Assert.Contains("if grep -q",script);
+        Assert.DoesNotContain("--password=",script);
+    }
+
+    [Fact]
     public async Task ExistingInputsSurviveFailedBuild()
     {
         using var source = new LocalInputs();
@@ -273,6 +286,18 @@ public sealed class RemoteImageBuildTests
         Assert.Contains($"{id} {Operation:N}", verification);
         Assert.Contains("buildx imagetools inspect", verification);
         Assert.Contains(digest, verification);
+    }
+
+    [Theory]
+    [InlineData("@v8-ci-duration:3799\nbuild log",3799)]
+    [InlineData("build log",null)]
+    public async Task BuildDurationSurvivesReopeningWithoutPollutingLog(string log,int? seconds)
+    {
+        var ssh=new FixtureSsh { Existing=$"v8-ci-remote:{Operation:N}\nfailed\timage\t-\t-\t-\t-\n{log}" };
+        var result=await Builder(ssh).GetStatusAsync(Operation,CancellationToken.None);
+        Assert.NotNull(result);
+        Assert.Equal(seconds is {} value?TimeSpan.FromSeconds(value):(TimeSpan?)null,result.Duration);
+        Assert.Equal("build log",result.Log);
     }
 
     private static ServerImageBuild Builder(FixtureSsh ssh) => new(ssh, Profile,

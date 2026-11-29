@@ -11,6 +11,167 @@ namespace V8Ci.Gui.Tests;
 public sealed class RemoteNavigationTests
 {
     [Fact]
+    public void ConnectingInServersMakesSidebarRunAndHistoryRemoteUntilExplicitLocalMode()
+    {
+        var shell=new ShellViewModel();
+        shell.SelectedSection=1;
+        shell.SelectedSection=ShellViewModel.ServersSection;
+        var profile=new ServerProfile {Host="example.test"};
+        var workspace=new RemoteWorkspace(profile,new UnusedSsh(),default);
+        shell.SetConnectedWorkspace(workspace);
+        Assert.Equal(ShellViewModel.ServersSection,shell.SelectedSection);
+        Assert.True(shell.IsServerConnected);
+        shell.SelectedSection=7;
+        Assert.True(shell.ShowRemoteHistory);
+        Assert.False(shell.ShowLocalHistory);
+        Assert.Same(workspace,shell.RemoteWorkspace);
+        shell.SelectedSection=0;
+        Assert.True(shell.ShowRemoteRun);
+        shell.ReturnToLocal();
+        Assert.Null(shell.RemoteWorkspace);
+        Assert.Null(shell.RemoteServer);
+        Assert.True(shell.IsServerConnected);
+        shell.SelectedSection=7;
+        Assert.False(shell.ShowRemoteHistory);
+    }
+
+    [Fact]
+    public void ConnectedSidebarUsesUpdatedCiSettingsWithoutLeavingExplicitLocalMode()
+    {
+        var shell=new ShellViewModel();
+        shell.SelectedSection=ShellViewModel.ServersSection;
+        var profile=new ServerProfile {Host="example.test"};
+        var workspace=new RemoteWorkspace(profile,new UnusedSsh(),default);
+        shell.SetConnectedWorkspace(workspace);
+        var updated=profile with {CiProvider="GitLab",ProjectUrl="https://gitlab.example/team/project"};
+        shell.RefreshConnectedProfile(updated);
+        Assert.Equal(updated,shell.RemoteWorkspace!.Profile);
+        Assert.Same(workspace.Ssh,shell.RemoteWorkspace.Ssh);
+        shell.ReturnToLocal();
+        shell.RefreshConnectedProfile(updated with {CiProvider="GitFlic"});
+        Assert.Null(shell.RemoteWorkspace);
+        Assert.Null(shell.RemoteServer);
+    }
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RemoteHistoryOpensTheSelectedResultInRunWithoutLoadingDetailsInHistory(bool direct)
+    {
+        Sta.Run(()=>
+        {
+            var shell=new ShellViewModel();
+            var workspace=new RemoteWorkspace(new ServerProfile {Name="test",Host="example.test"},new UnusedSsh(),default);
+            shell.OpenRemoteSection(workspace,7);
+            var flags=System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Instance;
+            const string id="selected-older-run";
+            if(direct)
+            {
+                var view=new DirectRunsView {DataContext=shell,HistoryMode=true};
+                typeof(DirectRunsView).GetField("workspace",flags)!.SetValue(view,workspace);
+                var grid=(System.Windows.Controls.DataGrid)view.FindName("History");
+                var run=new DirectRunSubmission(id,"/srv/test","/srv/test/config","ci","file");
+                grid.ItemsSource=new[]{run};grid.SelectedItem=run;
+                Assert.Equal(Visibility.Collapsed,((System.Windows.Controls.ContentControl)view.FindName("RunHost")).Visibility);
+                Assert.True(((System.Windows.Controls.Button)view.FindName("OpenHistoryResult")).IsEnabled);
+                view.OpenSelectedHistoryResult();
+            }
+            else
+            {
+                var view=new RemoteRunsView {DataContext=shell,HistoryMode=true};
+                typeof(RemoteRunsView).GetField("workspace",flags)!.SetValue(view,workspace);
+                var grid=(System.Windows.Controls.DataGrid)view.FindName("Pipelines");
+                var run=new CiPipeline(id,"54","54","develop","success",null,null,null);
+                grid.ItemsSource=new[]{run};grid.SelectedItem=run;
+                Assert.Equal(Visibility.Collapsed,((System.Windows.Controls.StackPanel)view.FindName("RunDetailsPanel")).Visibility);
+                Assert.True(((System.Windows.Controls.Button)view.FindName("OpenHistoryResult")).IsEnabled);
+                view.OpenSelectedHistoryResult();
+            }
+            Assert.True(shell.ShowRemoteRun);
+            Assert.Same(workspace,shell.RemoteWorkspace);
+            Assert.Null(shell.TakeRemoteResult(!direct));
+            Assert.Equal(id,shell.TakeRemoteResult(direct));
+            Assert.Null(shell.TakeRemoteResult(direct));
+        });
+    }
+
+    [Fact]
+    public void SwitchingRemoteWorkspaceDiscardsPendingHistorySelection()
+    {
+        var shell=new ShellViewModel();
+        var first=new RemoteWorkspace(new ServerProfile(),new UnusedSsh(),default);
+        var second=new RemoteWorkspace(new ServerProfile(),new UnusedSsh(),default);
+        shell.OpenRemoteSection(first,7);
+        shell.OpenRemoteResults(first,"54",false);
+        shell.OpenRemoteSection(second,0);
+        Assert.Null(shell.TakeRemoteResult(false));
+        shell.OpenRemoteResults(first,"55",false);
+        Assert.Null(shell.TakeRemoteResult(false));
+    }
+    [Fact]
+    public void DirectLaunchParametersAreCollapsedByDefault()
+    {
+        Sta.Run(()=>
+        {
+            var view=new DirectRunsView();
+            var parameters=Assert.IsType<System.Windows.Controls.Expander>(view.FindName("LaunchParameters"));
+            Assert.False(parameters.IsExpanded);
+            Assert.Equal("Параметры запуска",parameters.Header);
+            Assert.NotNull(view.FindName("Images"));
+            parameters.IsExpanded=true;
+            Assert.True(parameters.IsExpanded);
+        });
+    }
+    [Fact]
+    public void ServerResultsShowDistinctPersistentSuccessAndErrorBanners()
+    {
+        Sta.Run(() =>
+        {
+            var view=new ServersView();
+            view.Resources["SuccessBrush"]=Brushes.Green;
+            view.Resources["ErrorBrush"]=Brushes.Red;
+            var banner=Assert.IsType<System.Windows.Controls.Border>(view.FindName("StatusBanner"));
+            var icon=Assert.IsType<System.Windows.Controls.TextBlock>(view.FindName("StatusIcon"));
+            var text=Assert.IsType<System.Windows.Controls.TextBlock>(view.FindName("StatusText"));
+            view.ShowResult("Настройки сохранены.");
+            Assert.Equal("✓",icon.Text);
+            Assert.Equal(Brushes.Green,banner.BorderBrush);
+            Assert.Equal(new Thickness(1),banner.BorderThickness);
+            view.ShowResult("Нет доступа к проекту.",false);
+            Assert.Equal("!",icon.Text);
+            Assert.Equal(Brushes.Red,banner.BorderBrush);
+            Assert.Equal("Нет доступа к проекту.",text.Text);
+            Assert.Equal(Visibility.Visible,icon.Visibility);
+        });
+    }
+
+    [Fact]
+    public void ImageBuildAutoScrollOnlyMovesTheLogAndCanBeDisabled()
+    {
+        Sta.Run(() =>
+        {
+            var log=new System.Windows.Controls.TextBox { Height=100,Text=string.Join("\n",Enumerable.Range(0,100)),VerticalScrollBarVisibility=System.Windows.Controls.ScrollBarVisibility.Auto };
+            var panel=new System.Windows.Controls.StackPanel();
+            panel.Children.Add(log);
+            panel.Children.Add(new System.Windows.Controls.Border { Height=1000 });
+            var outer=new System.Windows.Controls.ScrollViewer { Content=panel };
+            var window=new Window { Content=outer,Width=600,Height=400,ShowInTaskbar=false,Left=-20000,Top=-20000 };
+            void Pump()=>window.Dispatcher.Invoke(System.Windows.Threading.DispatcherPriority.ApplicationIdle,new Action(()=>{}));
+            try
+            {
+                window.Show();Pump();
+                ServersView.UpdateImageBuildLog(log,log.Text+"\nlast",true);Pump();
+                Assert.True(log.VerticalOffset>0);
+                Assert.Equal(0,outer.VerticalOffset);
+                log.ScrollToVerticalOffset(0);Pump();
+                ServersView.UpdateImageBuildLog(log,log.Text+"\nnext",false);Pump();
+                Assert.Equal(0,log.VerticalOffset);
+                Assert.Equal(0,outer.VerticalOffset);
+            }
+            finally { window.Close(); }
+        });
+    }
+
+    [Fact]
     public void ServersContentUsesTheFullWideViewport()
     {
         Sta.Run(() =>

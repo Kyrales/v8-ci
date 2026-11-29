@@ -19,6 +19,6 @@ public partial class ServersView
             inspection = updated!;
             await RefreshImageCount(profile,transport,ct);
             ShowCard();
-            StatusText.Text = updated!.Message ?? $"Docker обновлён и работает. Версия {updated.DockerVersion}.";
+            ShowResult(updated!.Message ?? $"Docker обновлён и работает. Версия {updated.DockerVersion}.");
         }, enabled && profile.PendingMaintenance is null && profile.PendingImageChange is null);
 }

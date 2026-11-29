@@ -6,6 +6,8 @@
   <StackPanel x:Name="Parameters">
    <TextBlock x:Name="ProjectLabel" TextWrapping="Wrap" Margin="0,0,0,8"/>
    <TextBlock x:Name="BranchLabel" TextWrapping="Wrap" Margin="0,0,0,8"/>
+   <Expander x:Name="LaunchParameters" Header="Параметры запуска" IsExpanded="False" Margin="0,0,0,4">
+    <StackPanel>
    <DockPanel Margin="0,0,0,6"><Button DockPanel.Dock="Right" Content="Копировать путь проекта" Click="CopyProjectPath" Margin="8,0,0,0"/><TextBox x:Name="ProjectPath" IsReadOnly="True" AutomationProperties.Name="Путь проекта SSH запуска"/></DockPanel>
    <DockPanel Margin="0,0,0,8"><Button DockPanel.Dock="Right" Content="Копировать путь конфигурации" Click="CopyConfigurationPath" Margin="8,0,0,0"/><TextBox x:Name="ConfigurationPath" IsReadOnly="True" AutomationProperties.Name="Путь конфигурации SSH запуска"/></DockPanel>
    <Grid x:Name="Choices"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="12"/><ColumnDefinition/></Grid.ColumnDefinitions>
@@ -14,14 +16,17 @@
    </Grid>
    <TextBlock Text="Образ на SSH-сервере" Margin="0,8,0,0"/>
    <ComboBox x:Name="Images" DisplayMemberPath="Reference" AutomationProperties.Name="Образ прямого SSH запуска"/>
+    </StackPanel>
+   </Expander>
   </StackPanel>
   <WrapPanel Margin="0,8,0,8">
    <Button x:Name="StartButton" Content="Запустить по SSH" Click="Launch" Style="{DynamicResource PrimaryButton}" Margin="0,0,8,0" IsEnabled="False"/>
    <Button x:Name="CancelButton" Content="Отменить запуск" Click="Cancel" Margin="0,0,8,0" IsEnabled="False"/>
    <Button Content="Обновить" Click="Refresh"/>
+   <Button x:Name="OpenHistoryResult" Content="Открыть результаты" Click="OpenHistoryResultClick" Visibility="Collapsed" IsEnabled="False" Style="{DynamicResource PrimaryButton}" Margin="8,0,0,0"/>
   </WrapPanel>
   <TextBlock x:Name="Status" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" Margin="0,0,0,8"/>
-  <DataGrid x:Name="History" Visibility="Collapsed" AutoGenerateColumns="False" IsReadOnly="True" SelectionMode="Single" SelectionChanged="SelectRun" MaxHeight="260" AutomationProperties.Name="История прямых SSH запусков">
+  <DataGrid x:Name="History" Visibility="Collapsed" AutoGenerateColumns="False" IsReadOnly="True" SelectionMode="Single" SelectionChanged="SelectRun" MouseDoubleClick="OpenHistoryResultDoubleClick" KeyDown="OpenHistoryResultKey" MaxHeight="260" AutomationProperties.Name="История прямых SSH запусков">
    <DataGrid.Columns>
     <DataGridTextColumn Header="Дата" Binding="{Binding SubmittedAtLocal, StringFormat=dd.MM.yyyy HH:mm:ss}" Width="175" MinWidth="175"/>
     <DataGridTextColumn Header="Ветка" Binding="{Binding BranchDisplay}" Width="180" MinWidth="180"/>

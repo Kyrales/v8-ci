@@ -1,6 +1,8 @@
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
+using System.Diagnostics;
+using System.Windows.Threading;
 using V8Ci.Gui.Servers;
 
 namespace V8Ci.Gui.Views;
@@ -9,7 +11,12 @@ internal sealed class RemoteImageBuildProgressView : StackPanel
 {
     private readonly TextBlock heading=new(){FontSize=18,FontWeight=FontWeights.SemiBold,Margin=new(0,0,0,12)};
     private readonly TextBlock detail=new(){TextWrapping=TextWrapping.Wrap,Margin=new(0,8,0,12)};
-    private readonly ProgressBar bar=new(){Height=12,Minimum=0,Maximum=100,IsIndeterminate=true};
+    private readonly ProgressBar bar=new(){Height=20,Minimum=0,Maximum=100,IsIndeterminate=true};
+    private readonly TextBlock percentage=new(){HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center,FontWeight=FontWeights.SemiBold,Visibility=Visibility.Collapsed,IsHitTestVisible=false};
+    private readonly TextBlock timing=new(){Margin=new(12,0,0,0),VerticalAlignment=VerticalAlignment.Top};
+    private readonly DispatcherTimer elapsedTimer=new(){Interval=TimeSpan.FromSeconds(1)};
+    private readonly Stopwatch elapsedClock=Stopwatch.StartNew();
+    private TimeSpan elapsedBase;
     private readonly TextBlock[] stages;
     private readonly string[] names;
     private readonly bool offline;
@@ -22,11 +29,38 @@ internal sealed class RemoteImageBuildProgressView : StackPanel
         if(offline&&requiresPush)names=[..names,"Публикация"];
         AutomationProperties.SetName(bar,"Выполнение сборки CI-образа");
         Children.Add(heading);
-        Children.Add(new TextBlock{Text=reference,TextWrapping=TextWrapping.Wrap,Margin=new(0,0,0,12)});
-        Children.Add(bar);Children.Add(detail);
+        var identity=new DockPanel{Margin=new(0,0,0,12)};
+        DockPanel.SetDock(timing,Dock.Right);identity.Children.Add(timing);
+        identity.Children.Add(new TextBlock{Text=reference,TextWrapping=TextWrapping.Wrap});
+        Children.Add(identity);
+        var meter=new Grid();meter.Children.Add(bar);meter.Children.Add(percentage);
+        percentage.SetResourceReference(TextBlock.ForegroundProperty,"BackgroundBrush");
+        Children.Add(meter);Children.Add(detail);
         stages=names.Select(name=>new TextBlock{Text=name,Margin=new(0,6,0,6)}).ToArray();
         foreach(var stage in stages) Children.Add(stage);
         Update("transfer","Подготовка передачи файлов");
+        elapsedTimer.Tick+=(_,_)=>RenderElapsed();
+        Loaded+=(_,_)=>{if(elapsedClock.IsRunning)elapsedTimer.Start();};
+        Unloaded+=(_,_)=>elapsedTimer.Stop();
+        RenderElapsed();
+    }
+    internal void Elapsed(TimeSpan? duration,bool finished)
+    {
+        timing.Visibility=duration is null?Visibility.Collapsed:Visibility.Visible;
+        if(duration is not {} value){elapsedTimer.Stop();return;}
+        elapsedBase=value;elapsedClock.Restart();
+        if(finished){elapsedClock.Stop();elapsedTimer.Stop();}
+        else if(IsLoaded)elapsedTimer.Start();
+        RenderElapsed();
+    }
+    private void RenderElapsed()
+    {
+        var value=elapsedBase+elapsedClock.Elapsed;
+        timing.Text=$"{(elapsedClock.IsRunning?"Прошло":"Всего")}: {(long)value.TotalHours:00}:{value.Minutes:00}:{value.Seconds:00}";
+    }
+    private void ShowPercentage()
+    {
+        percentage.Text=$"{bar.Value:N0}%";percentage.Visibility=Visibility.Visible;
     }
     internal void Preparation(OfflinePreparationProgress value)
     {
@@ -34,7 +68,7 @@ internal sealed class RemoteImageBuildProgressView : StackPanel
         var stage=localUpdateStarted?"prepare-update":"prepare-check";
         Update(stage,$"{value.Component} · {value.File} · {value.State}");
         if(value.State=="Загружается"&&value.Total>0)
-        {bar.IsIndeterminate=false;bar.Value=Math.Min(100,100.0*value.Bytes/value.Total);detail.Text+=$" · {value.Bytes/1048576.0:N1} из {value.Total/1048576.0:N1} МБ";}
+        {bar.IsIndeterminate=false;bar.Value=Math.Min(100,100.0*value.Bytes/value.Total);ShowPercentage();detail.Text+=$" · {value.Bytes/1048576.0:N1} из {value.Total/1048576.0:N1} МБ";}
     }
     internal void Message(string value)
     {
@@ -44,9 +78,10 @@ internal sealed class RemoteImageBuildProgressView : StackPanel
     internal void Transfer(RemoteImageTransferProgress value)
     {
         Update("transfer","Передача: "+value.FileName);
-        bar.IsIndeterminate=false;
+        bar.IsIndeterminate=value.TotalBytes<=0;
         bar.Value=value.TotalBytes>0?Math.Min(value.Completed?100:99,100.0*value.BytesRead/value.TotalBytes):0;
-        detail.Text=$"{value.FileName} · {value.BytesRead/1048576.0:N1} из {value.TotalBytes/1048576.0:N1} МБ · {bar.Value:N0}%";
+        if(!bar.IsIndeterminate)ShowPercentage();
+        detail.Text=value.TotalBytes>0?$"{value.FileName} · {value.BytesRead/1048576.0:N1} из {value.TotalBytes/1048576.0:N1} МБ":$"{value.FileName} · {value.BytesRead/1048576.0:N1} МБ";
     }
     internal void Update(string stage,string message,string status="running",bool verified=false)
     {
@@ -57,8 +92,11 @@ internal sealed class RemoteImageBuildProgressView : StackPanel
         var unverified=status is "succeeded" or "ready" && !verified;
         heading.Text=verified?"CI-образ готов":failed?"Ошибка сборки":unverified?"Сборка завершена · проверка образа не подтверждена":"Сборка на сервере";
         detail.Text=message;
+        detail.Visibility=string.IsNullOrWhiteSpace(message)||names.Contains(message,StringComparer.Ordinal)?Visibility.Collapsed:Visibility.Visible;
         bar.IsIndeterminate=!verified && !failed && !unverified;
         bar.Value=verified?100:0;
+        percentage.Visibility=Visibility.Collapsed;
+        if(verified)ShowPercentage();
         bar.SetResourceReference(Control.ForegroundProperty,failed?"ErrorBrush":"AccentBrush");
         for(var i=0;i<stages.Length;i++)
         {

@@ -60,6 +60,7 @@ public sealed record RemoteImageBuildPlan(string Reference, string BasePath, str
 public sealed record RemoteImageBuildState(Guid OperationId, string Status, string Stage, string Reference,
     string? ImageId, string? Digest, string? RunnerCommit, string? RunnerVersion, string Log, bool Verified)
 {
+    public TimeSpan? Duration { get; init; }
     public string? RunnerSha256 { get; init; }
     public bool IsActivationEligible => Status == "succeeded" && Verified && Digest is not null;
 }
@@ -149,6 +150,7 @@ public sealed partial class ServerImageBuild
         CancellationToken ct, IProgress<string>? progress = null,IProgress<RemoteImageTransferProgress>? transferProgress=null,
         IProgress<OfflinePreparationProgress>? preparationProgress=null)
     {
+        var preparationClock = System.Diagnostics.Stopwatch.StartNew();
         var operation = OperationPath(operationId);
         if (await GetStatusAsync(operationId, ct) is { } recovered) return recovered;
         var preview = Preview(operationId, inputs);
@@ -172,6 +174,7 @@ public sealed partial class ServerImageBuild
             test "$(realpath -m -- "$parent")" = "$parent" && mkdir -p -- "$parent" || exit 45;
             test "$(realpath -e -- "$parent")" = "$parent" || exit 45;
             mkdir -m 700 -- "$op" || { test -d "$op" && exit 44; exit 45; };
+            printf '%s\n' "$(( $(date +%s) - {{(long)preparationClock.Elapsed.TotalSeconds}} ))" > "$op/started-at" || exit 45;
             printf '%s\n' {{Quote(plan.Reference)}} > "$op/reference" &&
             printf '%s\n' {{Quote(EmptyState)}} > "$op/status.tmp" && mv -- "$op/status.tmp" "$op/status" &&
             mkdir -p -- "$op/context/inputs" "$op/context/scripts" || exit 45
@@ -282,6 +285,12 @@ public sealed partial class ServerImageBuild
             else
               printf '%s\n' '-' {Quote(EmptyState)};
             fi;
+            if test -f "$op/started-at"; then
+              started=$(head -c 32 -- "$op/started-at"); ended=$(date +%s);
+              if test -f "$op/finished-at"; then ended=$(head -c 32 -- "$op/finished-at"); fi;
+              if ! test -f "$op/finished-at" && grep -qE '^(failed|succeeded)' "$op/status"; then ended=$(stat -c %Y -- "$op/status"); fi;
+              case "$started:$ended" in *[!0-9:]*|:*|*:) ;; *) printf '@v8-ci-duration:%s\n' "$((ended-started))";; esac;
+            fi;
             if test -f "$op/build.log"; then tail -c 65536 -- "$op/build.log"; fi
             """, ct);
         if (result.ExitCode == 44) return null;
@@ -305,9 +314,18 @@ public sealed partial class ServerImageBuild
                 throw new IOException("Тег сборки не соответствует идентификатору операции.");
         }
         else if (fields[0] != "staging") throw new IOException("Не найден тег сборки.");
+        var log=lines.ElementAtOrDefault(2)??"";
+        TimeSpan? duration=null;
+        if(log.StartsWith("@v8-ci-duration:",StringComparison.Ordinal))
+        {
+            var end=log.IndexOf('\n');
+            if(end>=0 && long.TryParse(log[16..end],out var seconds) && seconds>=0 && seconds<=TimeSpan.MaxValue.TotalSeconds)
+                duration=TimeSpan.FromSeconds(seconds);
+            if(end>=0)log=log[(end+1)..];
+        }
         var state = new RemoteImageBuildState(operationId, fields[0], fields[1], reference,
-            Present(fields[2]), Present(fields[3]), Present(fields[4]), Present(fields[5]), lines.ElementAtOrDefault(2) ?? "", false)
-            {RunnerSha256=fields.Length==7?Present(fields[6]):null};
+            Present(fields[2]), Present(fields[3]), Present(fields[4]), Present(fields[5]), log, false)
+            {RunnerSha256=fields.Length==7?Present(fields[6]):null,Duration=duration};
         return state.Status == "succeeded" ? state with { Verified = await VerifyImageAsync(state, ct) } : state;
     }
 
@@ -468,7 +486,7 @@ public sealed partial class ServerImageBuild
             docker_cmd build --platform linux/amd64 {{(inputs.ServerWithoutInternet?"--pull=false --network=none":"")}} --tag "$reference" --label v8-ci.build-operation="$id" --label v8-ci.runner-sha256="$runner_sha" overlay
             fi
             """;
-        var checkBase = inputs.ServerWithoutInternet ? $$"""
+        var checkBase = $$"""
             mkdir -m 700 /tmp/v8-ci-base
             cp /opt/onec-ci/base-ib/1Cv8.1CD /tmp/v8-ci-base/
             if grep -q '^/P "' /run/v8-ci-designer.args; then
@@ -476,17 +494,17 @@ public sealed partial class ServerImageBuild
                 timeout 600 1cv8 @/run/v8-ci-designer.args >/dev/null 2>&1 || { printf '%s\n' 'Не удалось проверить защищённую базу: проверьте учётные данные и лицензию 1С на сервере.'; exit 1; }
             else
             tool=/opt/1cv8/x86_64/{{inputs.PlatformVersion}}/ibcmd
-            test -x "$tool" || { printf '%s\n' 'Для автономной проверки файловой базы требуется ibcmd в дистрибутиве платформы.'; exit 1; }
+            test -x "$tool" || { printf '%s\n' 'Для проверки файловой базы требуется ibcmd в дистрибутиве платформы.'; exit 1; }
             auth=()
             while IFS= read -r arg; do
                 case "$arg" in
                     '/N "'*'"') auth+=("--user=${arg:4:${#arg}-5}");;
                 esac
             done < /run/v8-ci-designer.args
-            timeout 600 "$tool" infobase --db-path /tmp/v8-ci-base config save "${auth[@]}" /tmp/v8-ci-base/check.cf >/dev/null 2>&1
+            timeout 600 "$tool" infobase --db-path /tmp/v8-ci-base config save "${auth[@]}" /tmp/v8-ci-base/check.cf >/dev/null 2>&1 || { printf '%s\n' 'Не удалось прочитать файловую базу через ibcmd. Проверьте имя пользователя и файл базы.'; exit 1; }
             fi
             test -s /tmp/v8-ci-base/check.cf
-            """ : "mkdir -m 700 /tmp/v8-ci-base; cp /opt/onec-ci/base-ib/1Cv8.1CD /tmp/v8-ci-base/; timeout 600 1cv8 @/run/v8-ci-designer.args >/dev/null 2>&1; test -s /tmp/v8-ci-base/check.cf";
+            """;
         var verifyBase = inputs.BaseFormat == RemoteBaseFormat.File ? $$"""
             printf '%s\n' 'Проверка доступа к файловой исходной базе'
             docker_cmd run --rm --network none --cap-drop ALL --security-opt no-new-privileges \

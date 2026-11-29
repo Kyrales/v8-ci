@@ -15,7 +15,12 @@
    <TextBlock Text="●" Foreground="{DynamicResource SuccessBrush}" Margin="0,0,8,0" AutomationProperties.Name="Сервер подключён"/>
    <TextBlock Text="{Binding ConnectedServerLabel}" Foreground="{DynamicResource SuccessBrush}" FontWeight="SemiBold"/>
   </StackPanel>
-  <TextBlock x:Name="StatusText" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" Margin="0,0,0,8"/>
+  <Border x:Name="StatusBanner" CornerRadius="6" BorderThickness="0" Padding="0" Margin="0,0,0,8">
+   <Border.Style><Style TargetType="Border"><Style.Triggers><DataTrigger Binding="{Binding Text, ElementName=StatusText}" Value=""><Setter Property="Visibility" Value="Collapsed"/></DataTrigger></Style.Triggers></Style></Border.Style>
+   <DockPanel><TextBlock x:Name="StatusIcon" Margin="0,0,8,0" Visibility="Collapsed" FontWeight="SemiBold"/>
+    <TextBlock x:Name="StatusText" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
+   </DockPanel>
+  </Border>
   <StackPanel x:Name="ContentPanel" IsEnabled="{Binding HasProject}"/>
  </StackPanel>
 </UserControl>
