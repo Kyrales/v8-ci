@@ -10,6 +10,24 @@ namespace V8Ci.Gui.Tests;
 public sealed class LocalImageCatalogTests : IDisposable
 {
     private readonly string root = Directory.CreateTempSubdirectory("local-image-catalog-").FullName;
+
+    [Fact]
+    [Trait("Category","Workstation")]
+    public async Task RealDesktopCatalogIncludesExpectedImageWithoutDuplicateReferences()
+    {
+        var executable=Environment.GetEnvironmentVariable("V8CI_GUI_DOCKER_ACCEPTANCE")??throw new InvalidOperationException("Set V8CI_GUI_DOCKER_ACCEPTANCE.");
+        var expected=Environment.GetEnvironmentVariable("V8CI_EXPECTED_DOCKER_IMAGE")??throw new InvalidOperationException("Set V8CI_EXPECTED_DOCKER_IMAGE.");
+        var host=Environment.GetEnvironmentVariables().Cast<System.Collections.DictionaryEntry>()
+            .ToDictionary(pair=>(string)pair.Key,pair=>(string)pair.Value!,StringComparer.OrdinalIgnoreCase);
+        var owner=new OperationSnapshot(Guid.NewGuid(),ProjectCatalog.Resolve(root),OperationKind.Plan,executable,[],root,host,[],[]);
+        using var registry=new OperationRegistry(Path.Combine(root,"operations"));
+        using var timeout=new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        var desktop=await new LocalDesktop(executable,registry).ProbeAsync(owner,timeout.Token);
+        var images=await new LocalImageCatalog(executable,registry,new LocalImageSettingsStore(Path.Combine(root,"preferences"))).ListAsync(owner,desktop,timeout.Token);
+        Assert.Contains(images,image=>image.Reference==expected);
+        Assert.Equal(images.Count,images.Select(image=>image.Reference).Distinct().Count());
+        Assert.Empty(registry.Records);
+    }
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

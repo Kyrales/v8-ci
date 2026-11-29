@@ -45,12 +45,15 @@ public sealed class DockerClient(string executable, OperationSnapshot owner, IRe
         var value = (await runtime.ProbeAsync(owner, ["context", "show"], ct).ConfigureAwait(false)).Trim();
         ValidateContext(value); return value;
     }
-    public async Task<IReadOnlyList<DockerImage>> ListImagesAsync(string context, CancellationToken ct)
+    public Task<IReadOnlyList<DockerImage>> ListImagesAsync(string context, CancellationToken ct) => ListImagesCoreAsync(context, true, ct);
+    internal Task<IReadOnlyList<DockerImage>> ListImageReferencesAsync(string context, CancellationToken ct) => ListImagesCoreAsync(context, false, ct);
+    private async Task<IReadOnlyList<DockerImage>> ListImagesCoreAsync(string context, bool includeSize, CancellationToken ct)
     {
         ValidateContext(context);
         var before = await runtime.InspectContextAsync(owner, context, ct).ConfigureAwait(false);
         var text = await runtime.ProbeAsync(owner, ["--context", context, "image", "ls", "--no-trunc", "--format", "{{json .}}"], ct).ConfigureAwait(false);
         var images = new List<DockerImage>(); var sizes = new Dictionary<string, long>(StringComparer.Ordinal);
+        var references = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
         foreach (var line in Lines(text))
         {
             using var parsed = Parse(line); var row = parsed.RootElement;
@@ -59,8 +62,16 @@ public sealed class DockerClient(string executable, OperationSnapshot owner, IRe
             var tag = row.GetProperty("Tag").GetString() ?? throw new JsonException();
             var reference = repository == "<none>" || tag == "<none>" ? id : repository + ":" + tag;
             ValidateReference(reference);
-            if (images.Any(image => image.Reference == reference)) throw new JsonException();
-            if (!sizes.TryGetValue(id, out var size)) { size = await ReadSizeAsync(context, id, id, ct).ConfigureAwait(false); sizes.Add(id, size); }
+            if (!references.TryGetValue(reference, out var ids)) references[reference] = ids = new(StringComparer.Ordinal);
+            ids.Add(id);
+        }
+        foreach (var (reference, ids) in references)
+        {
+            // Docker's containerd store may list an old manifest and its current index under one tag.
+            var id = ids.Count == 1 ? ids.Single() : (await runtime.InspectAsync(owner, context, reference, ct).ConfigureAwait(false)).ImageId;
+            if (!ids.Contains(id)) throw new IOException("Тег образа изменился во время чтения списка. Обновите список.");
+            var size = 0L;
+            if (includeSize && !sizes.TryGetValue(id, out size)) { size = await ReadSizeAsync(context, id, id, ct).ConfigureAwait(false); sizes.Add(id, size); }
             images.Add(new(reference, id, size, context, before.Endpoint, before.Fingerprint));
         }
         if (before != await runtime.InspectContextAsync(owner, context, ct).ConfigureAwait(false)) throw new IOException("Docker context изменился во время чтения списка.");
@@ -103,19 +114,19 @@ public sealed class DockerClient(string executable, OperationSnapshot owner, IRe
         if (reference.Contains('@') || reference.StartsWith("sha256:", StringComparison.Ordinal)) throw new ArgumentException("Укажите имя и тег образа.");
         var before = await InspectContextAsync(context, ct).ConfigureAwait(false);
         var rows = Lines(await runtime.ProbeAsync(owner, ["--context", context, "image", "ls", "--no-trunc", "--format", "{{json .}}", "--filter", "reference=" + reference], ct).ConfigureAwait(false));
-        string? id = null;
+        var ids = new HashSet<string>(StringComparer.Ordinal);
         foreach (var line in rows)
         {
             using var parsed = Parse(line); var row = parsed.RootElement;
             var found = row.GetProperty("Repository").GetString() + ":" + row.GetProperty("Tag").GetString(); ValidateReference(found);
             if (DockerResourceIdentity.Key(before.Endpoint, reference) != DockerResourceIdentity.Key(before.Endpoint, found)) throw new IOException("Docker вернул другой тег.");
             var candidate = row.GetProperty("ID").GetString() ?? throw new JsonException(); ValidateId(candidate);
-            if (id is not null) throw new IOException("Docker вернул неоднозначный тег."); id = candidate;
+            ids.Add(candidate);
         }
         if (before != await InspectContextAsync(context, ct).ConfigureAwait(false)) throw new IOException("Docker context изменился во время поиска тега.");
-        if (id is null) return null;
+        if (ids.Count == 0) return null;
         var image = await InspectAsync(context, reference, ct).ConfigureAwait(false);
-        if (image.Id != id || image.Endpoint != before.Endpoint || image.ContextFingerprint != before.Fingerprint) throw new IOException("Docker tag изменился во время поиска.");
+        if (!ids.Contains(image.Id) || image.Endpoint != before.Endpoint || image.ContextFingerprint != before.Fingerprint) throw new IOException("Docker tag изменился во время поиска.");
         return image;
     }
     public async Task<DockerImage?> FindDigestAsync(string context, string reference, CancellationToken ct)

@@ -12,7 +12,7 @@ public sealed partial class RunViewModel
     public bool UsesContextFile => string.IsNullOrWhiteSpace(CiProvider);
     public bool UsesCiProvider { get => !UsesContextFile; set { if (!InputsEditable) return; CiProvider = value ? "gitflic" : ""; } }
     public string EffectiveProfileName => SelectedProfile?.Name ?? documents.ReadYamlScalar(documents.ConfigurationPath, ["default_profile"]) ?? "Основной";
-    public string RunImageSummary
+    public string RunImageReference
     {
         get
         {
@@ -27,9 +27,10 @@ public sealed partial class RunViewModel
                 image=SensitiveValuesCollector.IsSecretVariable(documents,EnvironmentSettings,key)?"[скрыто]":EnvironmentSettings.ReadValue(key)??"Не задан";
             }
             string Safe(string value)=>SensitiveValuesCollector.ContainsSecret(documents,EnvironmentSettings,value)?"[скрыто]":value;
-            return $"Образ запуска CI: {Safe(name)} · {Safe(image)}";
+            return Safe(image);
         }
     }
+    public string RunImageSummary => !IsDocker ? "" : $"Образ запуска CI: {(SensitiveValuesCollector.ContainsSecret(documents,EnvironmentSettings,EffectiveProfileName)?"[скрыто]":EffectiveProfileName)} · {RunImageReference}";
     public IReadOnlyList<string> ThroughChoices
     {
         get
