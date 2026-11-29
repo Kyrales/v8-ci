@@ -112,4 +112,10 @@ internal sealed class RemoteImageBuildProgressView : StackPanel
         if(value.TotalBytes is >0 && value.Bytes is {} bytes)
         {bar.IsIndeterminate=false;bar.Value=Math.Clamp(100d*bytes/value.TotalBytes.Value,0,100);ShowPercentage();}
     }
+    internal void LocalResult(V8Ci.Gui.Docker.LocalBuildProgress value,V8Ci.Gui.Docker.LocalImageBuildResult result)
+    {
+        var success=result.Verified && result.Application?.Applied==true && !result.Uncertain;
+        Update(success?"complete":value.Stage,result.Error??result.Application?.Message??"",
+            success?"succeeded":result.Uncertain?"unknown":"failed",success);
+    }
 }

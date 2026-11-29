@@ -21,6 +21,7 @@ public sealed class LocalImageBuildOperationTests : IDisposable
     [InlineData("cancel")]
     [InlineData("file-password")]
     [InlineData("http-failure")]
+    [InlineData("rate-limit")]
     [InlineData("timeout")]
     public async Task CandidateIsVerifiedUnderOneReservationWithoutReplacingFinalTag(string scenario)
     {
@@ -62,6 +63,7 @@ public sealed class LocalImageBuildOperationTests : IDisposable
             return scenario switch
             {
             "http-failure" => throw new System.Net.Http.HttpRequestException("download unavailable"),
+            "rate-limit" => throw new IOException("Исчерпан лимит запросов GitHub"),
             "timeout" => throw new TimeoutException("probe timed out"),
             _ => Task.FromResult(new RunnerDownload(runner, new string('c', 40), "0.11.3", runnerHash))
             };
@@ -93,13 +95,18 @@ public sealed class LocalImageBuildOperationTests : IDisposable
             cancellation.Cancel();
         }
         var result = await building;
-        Assert.Equal(scenario is "success" or "apply-success" or "file-password", invoked);
-        Assert.Equal(scenario is "success" or "apply-success" or "file-password", result.Verified);
+        Assert.True((scenario is "success" or "apply-success" or "file-password")==invoked,result.Error);
+        Assert.True((scenario is "success" or "apply-success" or "file-password")==result.Verified,result.Error);
         Assert.True((scenario == "cancel") == result.Uncertain, result.Error);
         Assert.Single(registry.Records);
         if (scenario == "cancel") Assert.Single(registry.Active); else Assert.Empty(registry.Active);
         Assert.Equal(scenario == "apply-success" ? "sha256:" + new string('d', 64) : oldId, (await new DockerClient(executable, owner, probe).FindTagAsync("desktop-linux", final, default))!.Id);
         var commands = await File.ReadAllTextAsync(calls);
+        if(scenario is "rate-limit" or "http-failure" or "timeout")
+        {
+            Assert.DoesNotContain("\"build\"",commands);
+            Assert.DoesNotContain("\"run\"",commands);
+        }
         Assert.DoesNotContain("push", commands);
         Assert.DoesNotContain("postPush", commands);
         Assert.DoesNotContain("ssh", commands);
