@@ -9,7 +9,7 @@
   <DockPanel x:Name="ServerToolbar" Margin="0,0,0,12">
    <Button DockPanel.Dock="Right" Content="Добавить сервер" Click="AddServer" Margin="8,0,0,0" IsEnabled="{Binding HasProject}"/>
    <ComboBox x:Name="ServerList" DisplayMemberPath="Name" SelectionChanged="SelectServer"
-             IsEnabled="{Binding HasProject}" AutomationProperties.Name="Сохранённые серверы"/>
+             AutomationProperties.Name="Сохранённые серверы"/>
   </DockPanel>
   <StackPanel Orientation="Horizontal" Margin="0,0,0,10" Visibility="{Binding IsServerConnected, Converter={StaticResource BoolToVisibility}}">
    <TextBlock Text="●" Foreground="{DynamicResource SuccessBrush}" Margin="0,0,8,0" AutomationProperties.Name="Сервер подключён"/>

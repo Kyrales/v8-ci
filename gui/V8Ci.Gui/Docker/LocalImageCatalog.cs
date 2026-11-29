@@ -1,0 +1,90 @@
+using System.IO;
+using System.Text.Json;
+using V8Ci.Gui.Execution;
+using V8Ci.Gui.Servers;
+
+namespace V8Ci.Gui.Docker;
+
+public sealed class LocalImageCatalog(string executable, OperationRegistry registry, LocalImageSettingsStore store,
+    IReadOnlyDictionary<string,string>? probeEnvironment = null)
+{
+    internal const string MetadataFormat = "{\"Id\":{{json .Id}},\"Size\":{{json .Size}},\"Created\":{{json .Created}},\"Metadata\":{{json .Metadata}},\"Labels\":{{json .Config.Labels}},\"RepoDigests\":{{json .RepoDigests}}}";
+    private async Task EnsureAsync(OperationSnapshot owner, LocalDesktopInfo desktop, CancellationToken ct)
+    {
+        var actual = await new LocalDesktop(executable,registry,probeEnvironment).ProbeAsync(owner,ct);
+        if(actual.Identity!=desktop.Identity || actual.EngineId!=desktop.EngineId)throw new IOException("Docker Desktop Engine изменился. Обновите список.");
+    }
+    public async Task<IReadOnlyList<ServerImage>> ListAsync(OperationSnapshot owner,LocalDesktopInfo desktop,CancellationToken ct)
+    {
+        await EnsureAsync(owner,desktop,ct);
+        var runtime=new DockerRuntime(executable,probeEnvironment);
+        var listed=await new DockerClient(executable,owner,probeEnvironment).ListImagesAsync(desktop.Identity.Context,ct);
+        var result=new List<ServerImage>();
+        foreach(var image in listed)
+        {
+            using var json=JsonDocument.Parse(await runtime.ProbeAsync(owner,["--context",desktop.Identity.Context,"image","inspect",image.Reference,"--format",MetadataFormat],ct));
+            var data=json.RootElement;
+            if(data.GetProperty("Id").GetString()!=image.Id)throw new IOException("Образ изменился во время чтения списка.");
+            var labels=data.TryGetProperty("Labels",out var value)&&value.ValueKind==JsonValueKind.Object?value:default;
+            var ci=labels.ValueKind==JsonValueKind.Object && (labels.TryGetProperty("onec.version",out _) || labels.TryGetProperty("v8-ci.build-operation",out _));
+            var digests=data.TryGetProperty("RepoDigests",out var dig)&&dig.ValueKind==JsonValueKind.Array?dig.EnumerateArray().Select(v=>v.GetString()!).ToArray():[];
+            DateTimeOffset? created=data.TryGetProperty("Created",out var creation)&&DateTimeOffset.TryParse(creation.GetString(),out var parsed)?parsed:null;
+            DateTimeOffset? placed=data.TryGetProperty("Metadata",out var metadata)&&metadata.ValueKind==JsonValueKind.Object&&metadata.TryGetProperty("LastTagTime",out var time)&&DateTimeOffset.TryParse(time.GetString(),out var tagged)&&tagged>DateTimeOffset.UnixEpoch?tagged:null;
+            result.Add(new(image.Reference,image.Id,digests,ci){SizeDisplay=image.SizeLabel,CreatedAt=created,PlacedAt=placed});
+        }
+        await EnsureAsync(owner,desktop,ct);return result;
+    }
+    public async Task RemoveAsync(OperationSnapshot owner,LocalDesktopInfo desktop,string reference,string expectedId,CancellationToken ct)
+    {
+        await EnsureAsync(owner,desktop,ct);
+        var client=new DockerClient(executable,owner,probeEnvironment);
+        var image=await client.InspectAsync(desktop.Identity.Context,reference,ct);
+        if(image.Id!=expectedId)throw new IOException("Образ изменился. Обновите список.");
+        void ProtectBinding()
+        {
+            if(store.ProtectedBindings().Any(binding=>binding.EngineId==desktop.EngineId&&binding.Image.Endpoint==desktop.Identity.Endpoint&&
+                (binding.Image.Id==image.Id||binding.Image.Reference==reference)))throw new IOException("Образ используется для локального запуска или применения.");
+            if(registry.Active.Any(record=>record.DockerEndpoint==desktop.Identity.Endpoint&&record.DockerImageId==image.Id))
+                throw new IOException("Образ используется выполняющейся операцией.");
+        }
+        ProtectBinding();
+        var environment=DockerRuntime.CreateHostEnvironment(owner.Environment);
+        if(probeEnvironment is not null)foreach(var pair in probeEnvironment)environment[pair.Key]=pair.Value;
+        var snapshot=new OperationSnapshot(Guid.NewGuid(),owner.Project,OperationKind.DockerBuild,executable,
+            ["--context",desktop.Identity.Context,"image","rm",reference],owner.WorkingDirectory,environment,[],owner.SensitiveValues,
+            dockerImageReference:reference,resourceKeys:[DockerResourceIdentity.Key(desktop.Identity.Endpoint,reference),DockerResourceIdentity.Key(desktop.Identity.Endpoint,image.Id)],
+            dockerEndpoint:desktop.Identity.Endpoint,dockerContext:desktop.Identity.Context);
+        await registry.ReserveAsync(snapshot,ct);
+        CliInvocation? child=null;
+        try
+        {
+            await EnsureAsync(owner,desktop,ct);ProtectBinding();
+            if((await client.InspectAsync(desktop.Identity.Context,reference,ct)).Id!=expectedId)throw new IOException("Тег изменился перед удалением.");
+            var runtime=new DockerRuntime(executable,probeEnvironment);
+            var containers=await runtime.ProbeAsync(owner,["--context",desktop.Identity.Context,"ps","-aq","--no-trunc","--filter","ancestor="+image.Id],ct);
+            if(!string.IsNullOrWhiteSpace(containers))throw new IOException("Образ используется контейнером Docker.");
+            child=await new CliClient().StartAsync(snapshot,ct);registry.AttachProcess(snapshot.Id,child.Identity);
+            await foreach(var _ in child.Output.ReadAllAsync(ct)){}
+            var exit=await child.Completion;
+            if(exit!=0){registry.FinishFailedDockerOperation(snapshot.Id,child);throw new IOException("Docker не удалил образ. Проверьте используемые контейнеры.");}
+            registry.Release(snapshot.Id,0);
+        }
+        catch
+        {
+            if(registry.Active.Any(record=>record.Id==snapshot.Id))
+            {
+                if(child is null)registry.Release(snapshot.Id,0);
+                else registry.Release(snapshot.Id);
+            }
+            throw;
+        }
+    }
+    public async Task<DockerImage> PullAsync(OperationSnapshot owner,LocalDesktopInfo desktop,string reference,CancellationToken ct)
+    {
+        await EnsureAsync(owner,desktop,ct);
+        using var operation=new DockerOperation(executable,registry,probeEnvironment);
+        var result=await operation.PullAsync(owner,desktop.Identity.Context,reference,ct);
+        if(!result.Succeeded||result.Image is null)throw new IOException(result.Uncertain?"Результат загрузки неизвестен. Проверьте Docker.":"Образ не загружен. Проверьте авторизацию registry.");
+        await EnsureAsync(owner,desktop,ct);return result.Image;
+    }
+}

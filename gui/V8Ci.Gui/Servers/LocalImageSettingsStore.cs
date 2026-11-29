@@ -66,6 +66,10 @@ public sealed class LocalImageSettingsStore
         if (value?.PendingApply is not null) throw new IOException("Применение образа не завершено. Откройте «Серверы → Текущий ПК» для проверки результата.");
         return value?.Bindings.SingleOrDefault(binding => binding.Profile == profile && binding.Image.Reference == reference);
     }
+    internal IReadOnlyList<LocalImageBinding> ProtectedBindings() => Load().State.Entries.SelectMany(entry =>
+        entry.Value.Bindings.Concat(entry.Value.PendingApply is { } pending
+            ? new[] { pending.PreviousBinding, pending.DesiredBinding, new LocalImageBinding(pending.Profile, pending.Candidate, pending.Desktop.EngineId) }.OfType<LocalImageBinding>()
+            : [])).ToArray();
 
     public async Task SaveAsync(LocalProjectKey key, LocalImagePreferences value, CancellationToken ct)
     {

@@ -20,11 +20,13 @@ internal sealed class RemoteImageBuildProgressView : StackPanel
     private readonly TextBlock[] stages;
     private readonly string[] names;
     private readonly bool offline;
+    private readonly bool local;
     private bool localUpdateStarted;
-    internal RemoteImageBuildProgressView(string reference,bool offline=false,bool requiresPush=true)
+    internal RemoteImageBuildProgressView(string reference,bool offline=false,bool requiresPush=true,bool local=false)
     {
         this.offline=offline;
-        names=offline?["Проверка файлов на ПК","Актуализация файлов на ПК","Проверка файлов на сервере","Передача изменённых файлов","Подготовка системного образа","Сборка без интернета","Проверка"]:
+        this.local=local;
+        names=local?["Проверка файлов на ПК","Подготовка контекста и v8-runner","Сборка Docker-образа","Проверка и применение"]:offline?["Проверка файлов на ПК","Актуализация файлов на ПК","Проверка файлов на сервере","Передача изменённых файлов","Подготовка системного образа","Сборка без интернета","Проверка"]:
             ["Передача файлов","Проверка файлов и v8-runner","Сборка Docker-образа",requiresPush?"Проверка и публикация":"Проверка"];
         if(offline&&requiresPush)names=[..names,"Публикация"];
         AutomationProperties.SetName(bar,"Выполнение сборки CI-образа");
@@ -38,7 +40,7 @@ internal sealed class RemoteImageBuildProgressView : StackPanel
         Children.Add(meter);Children.Add(detail);
         stages=names.Select(name=>new TextBlock{Text=name,Margin=new(0,6,0,6)}).ToArray();
         foreach(var stage in stages) Children.Add(stage);
-        Update("transfer","Подготовка передачи файлов");
+        Update(local?"validate":"transfer",local?"":"Подготовка передачи файлов");
         elapsedTimer.Tick+=(_,_)=>RenderElapsed();
         Loaded+=(_,_)=>{if(elapsedClock.IsRunning)elapsedTimer.Start();};
         Unloaded+=(_,_)=>elapsedTimer.Stop();
@@ -85,12 +87,12 @@ internal sealed class RemoteImageBuildProgressView : StackPanel
     }
     internal void Update(string stage,string message,string status="running",bool verified=false)
     {
-        var index=offline?stage switch {"prepare-check"=>0,"prepare-update"=>1,"server-check"=>2,"transfer" or "start" or "inputs" or "runner"=>3,
+        var index=local?stage switch {"validate"=>0,"prepare"=>1,"build"=>2,"verify" or "apply" or "complete"=>3,_=>-1}:offline?stage switch {"prepare-check"=>0,"prepare-update"=>1,"server-check"=>2,"transfer" or "start" or "inputs" or "runner"=>3,
             "system" or "import"=>4,"image" or "overlay"=>5,"verify"=>6,"publish" or "save-inputs" or "complete"=>names.Length-1,_=>-1}:
             stage switch {"prepare-check" or "prepare-update" or "server-check" or "transfer" or "start"=>0,"inputs" or "runner"=>1,"image" or "overlay"=>2,"verify" or "publish" or "save-inputs" or "complete"=>3,_=>-1};
         var failed=status=="failed";
         var unverified=status is "succeeded" or "ready" && !verified;
-        heading.Text=verified?"CI-образ готов":failed?"Ошибка сборки":unverified?"Сборка завершена · проверка образа не подтверждена":"Сборка на сервере";
+        heading.Text=verified?"CI-образ готов":failed?"Ошибка сборки":unverified?"Сборка завершена · проверка образа не подтверждена":local?"Подготовка CI-образа":"Сборка на сервере";
         detail.Text=message;
         detail.Visibility=string.IsNullOrWhiteSpace(message)||names.Contains(message,StringComparer.Ordinal)?Visibility.Collapsed:Visibility.Visible;
         bar.IsIndeterminate=!verified && !failed && !unverified;
@@ -103,5 +105,11 @@ internal sealed class RemoteImageBuildProgressView : StackPanel
             stages[i].Text=(verified || i<index?"✓ ":i==index?failed?"! ":"▶ ":"○ ")+names[i];
             stages[i].SetResourceReference(TextBlock.ForegroundProperty,verified || i<index?"SuccessBrush":i==index?failed?"ErrorBrush":"TextBrush":"MutedBrush");
         }
+    }
+    internal void LocalProgress(V8Ci.Gui.Docker.LocalBuildProgress value)
+    {
+        Update(value.Stage,value.Message);
+        if(value.TotalBytes is >0 && value.Bytes is {} bytes)
+        {bar.IsIndeterminate=false;bar.Value=Math.Clamp(100d*bytes/value.TotalBytes.Value,0,100);ShowPercentage();}
     }
 }
