@@ -202,7 +202,7 @@ public partial class ServersView
                     session.Observation = BuildLocalAsync(session, target, inputs, password, documents, environment!);
                     await session.Observation;
                 }
-                catch (Exception error) when (error is IOException or InvalidOperationException or ArgumentException or OperationCanceledException or UnauthorizedAccessException)
+                catch (Exception error) when (error is IOException or InvalidOperationException or ArgumentException or OperationCanceledException or UnauthorizedAccessException or TimeoutException or System.Net.Http.HttpRequestException)
                 { ShowResult(error.Message, false); build.IsEnabled = true; }
             };
             ContentPanel.Children.Add(Buttons(build, Button("Назад", () =>
@@ -223,6 +223,8 @@ public partial class ServersView
                 new Progress<LocalBuildProgress>(session.Report), async (built, token) =>
                 {
                     session.Report(new("apply", ""));
+                    var preferences = Shell.LocalImages.Read(target.Project)!;
+                    await Shell.LocalImages.SaveAsync(target.Project, preferences with { Composition = built.Composition! }, token);
                     var application = new LocalImageApplication(Shell.LocalImages, Shell.Operations, DockerExecutable());
                     return await application.ApplyAsync(built.Target!, built, documents, environment, token);
                 }, session.Cancellation.Token);
@@ -230,7 +232,7 @@ public partial class ServersView
             { run.DockerContext = target.Desktop.Identity.Context; }
             session.Finish(result);
         }
-        catch (Exception error) when (error is IOException or InvalidOperationException or ArgumentException or OperationCanceledException or UnauthorizedAccessException)
+        catch (Exception error) when (error is IOException or InvalidOperationException or ArgumentException or OperationCanceledException or UnauthorizedAccessException or TimeoutException or System.Net.Http.HttpRequestException)
         { session.Finish(new(null, target.FinalReference, false, true, error.Message, session.Clock.Elapsed)); }
     }
 

@@ -10,6 +10,11 @@ namespace V8Ci.Gui.Tests;
 public sealed class LocalImageBuildTests : IDisposable
 {
     private readonly string root = Directory.CreateTempSubdirectory("local-image-build-").FullName;
+    [Fact]
+    public void FileBaseValidationUsesUnixLineEndings()
+    {
+        Assert.DoesNotContain("\r", ServerImageBuild.FileBaseValidationScript("8.5.1.1621"));
+    }
     [Theory]
     [InlineData("")]
     [InlineData("8.5")]

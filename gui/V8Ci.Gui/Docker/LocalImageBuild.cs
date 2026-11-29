@@ -18,6 +18,7 @@ public sealed record LocalImageBuildResult(DockerImage? Candidate, string FinalR
 {
     public LocalApplyResult? Application { get; init; }
     public LocalBuildTarget? Target { get; init; }
+    public RemoteImageInputs? Composition { get; init; }
 }
 
 public sealed class LocalImageBuild
@@ -76,7 +77,11 @@ public sealed class LocalImageBuild
             await registry.ReserveAsync(owner, ct); reserved = true;
             Save(new(workspace, reference, target.FinalReference, target.OldFinalImageId, null, ComponentBuildPhase.Preparing, []) { ContextFingerprint = desktop.Identity.Fingerprint });
             Stage("prepare", "Подготовка контекста и v8-runner на ПК");
-            using var runner = await prepareRunner(inputs, ct, new Progress<OfflinePreparationProgress>(value => progress.Report(new("prepare", value.State, value.Bytes, value.Total > 0 ? value.Total : null))));
+            using var runner = await prepareRunner(inputs.RunnerCommit is { } commit ? inputs with { RunnerRevision = commit } : inputs,
+                ct, new Progress<OfflinePreparationProgress>(value => progress.Report(new("prepare", value.State, value.Bytes, value.Total > 0 ? value.Total : null))));
+            if (inputs.RunnerCommit is not null && (runner.Commit != inputs.RunnerCommit || runner.Version != inputs.RunnerVersion || runner.Sha256 != inputs.RunnerSha256))
+                throw new IOException("Выбранный v8-runner не соответствует сохранённой версии и контрольной сумме.");
+            inputs = inputs with { RunnerCommit = runner.Commit, RunnerVersion = runner.Version, RunnerSha256 = runner.Sha256 };
             await registry.AddComponentInputLeasesAsync(owner.Id, new Dictionary<string,string?> { [runner.LocalPath] = runner.Sha256 }, ct);
             var context = await PrepareContextAsync(owner.Project, inputs, runner.LocalPath, runner.Version, ct, workspace);
             await File.AppendAllTextAsync(Path.Combine(context, "Dockerfile"), $"\nLABEL v8-ci.build-operation=\"{owner.Id:N}\" v8-ci.runner-sha256=\"{runner.Sha256}\"\n", ct);
@@ -101,7 +106,7 @@ public sealed class LocalImageBuild
                     catch (LocalDockerCommandException error) when (!error.Uncertain)
                     { knownRuntimeFailure = true; Save(checkpoint! with { RuntimeContainerName = null }); throw; }
                     verified = true;
-                    var completed = new LocalImageBuildResult(image, target.FinalReference, true, false, null, watch.Elapsed) { Target = target };
+                    var completed = new LocalImageBuildResult(image, target.FinalReference, true, false, null, watch.Elapsed) { Target = target, Composition = inputs };
                     applied = await apply(completed, token);
                     if (applied.Uncertain) throw new IOException(applied.Message);
                     if (!applied.Applied) return image;
@@ -117,7 +122,7 @@ public sealed class LocalImageBuild
             }
             return new(candidate, target.FinalReference, verified, false, null, watch.Elapsed) { Application = applied, Target = target };
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or OperationCanceledException or System.Text.Json.JsonException)
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or OperationCanceledException or TimeoutException or System.Net.Http.HttpRequestException or System.Text.Json.JsonException)
         {
             uncertain = reserved && checkpoint?.Phase is not ComponentBuildPhase.Preparing;
             return new(candidate, target.FinalReference, verified, uncertain,
