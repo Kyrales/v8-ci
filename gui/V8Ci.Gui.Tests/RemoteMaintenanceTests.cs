@@ -18,6 +18,21 @@ public sealed class RemoteMaintenanceTests
         Assert.Contains("Размер: 12.4GB",image.MetadataLabel);
         Assert.Contains(image.CreatedAt!.Value.ToLocalTime().ToString("dd.MM.yyyy HH:mm:ss"),image.MetadataLabel);
     }
+    [Theory]
+    [InlineData("{\"LastTagTime\":\"2026-11-28T14:31:19.618530296Z\"}",true)]
+    [InlineData("null",false)]
+    [InlineData("{\"LastTagTime\":\"0001-01-01T00:00:00Z\"}",false)]
+    public async Task ImagePlacementUsesLocalDockerMetadataNotUpstreamCreation(string metadata,bool known)
+    {
+        var ssh=new FixtureSsh((command,_)=>command.Contains("image ls --digests",StringComparison.Ordinal)
+            ?Ok("local/ci\tcurrent\tsha256:fixture\t<none>\t10GB\t2026-07-29 05:49:47 +0000 UTC\n")
+            :command.Contains("json .Metadata",StringComparison.Ordinal)?Ok("sha256:fixture\t"+metadata+"\n"):Ok("sha256:fixture\n"));
+        var image=Assert.Single(await new ServerRegistry(ssh,"local",null).ListImagesAsync(default));
+        Assert.Equal(known,image.PlacedAt.HasValue);
+        if(known)Assert.Equal(new DateTimeOffset(2026,11,28,14,31,19,TimeSpan.Zero),image.PlacedAt!.Value.AddTicks(-image.PlacedAt.Value.Ticks%TimeSpan.TicksPerSecond));
+        Assert.Contains("Размещён/обновлён:",image.MetadataLabel);
+        if(!known)Assert.Contains("Размещён/обновлён: нет данных",image.MetadataLabel);
+    }
     [Fact]
     public async Task InstallUsesSiblingChecksum()
     {

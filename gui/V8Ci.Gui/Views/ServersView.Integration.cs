@@ -79,14 +79,14 @@ public partial class ServersView
         };
         await RefreshTokenState();
         formToken.ThrowIfCancellationRequested();
-        var save = Button(kind.SelectedIndex == 0 ? "Сохранить" : "Проверить подключение",async () =>
+        var save = Button(kind.SelectedIndex == 0 ? "Сохранить" : "Сохранить и проверить подключение",async () =>
         {
             if (kind.SelectedIndex == 0)
             {
                 imageDrafts.Remove(profile.Id);
                 SaveProfile(profile with { CiProvider = "",ProjectUrl = null,CiProjectId = null,WorkingImage = null,LaunchRunnerName = null,
                     RollbackImage = null,RollbackImageId = null,RollbackImageDigest = null,ImageInputs = null,PendingImageInputs = null });
-                StatusText.Text = "Привязка CI удалена.";
+                ShowResult("Привязка CI удалена.");
                 ShowCard();
                 return;
             }
@@ -121,7 +121,7 @@ public partial class ServersView
             ct.ThrowIfCancellationRequested();
             SaveProfile(updated);
             password.Clear();
-            StatusText.Text = $"{updated.CiProvider} подключён.";
+            ShowResult($"Настройки {updated.CiProvider} сохранены. Подключение проверено.");
             ShowCard();
         });
         kind.SelectionChanged += (_, _) =>
@@ -129,7 +129,7 @@ public partial class ServersView
             address.Text = "";
             password.Clear();
             SuggestAddress();
-            save.Content = kind.SelectedIndex == 0 ? "Сохранить" : "Проверить подключение";
+            save.Content = kind.SelectedIndex == 0 ? "Сохранить" : "Сохранить и проверить подключение";
         };
         ContentPanel.Children.Add(Buttons(save,Button("Отмена",ShowCard)));
     }

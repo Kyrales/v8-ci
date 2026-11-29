@@ -15,13 +15,14 @@
     <Button x:Name="LaunchButton" Content="Запустить CI" Click="Launch" Style="{DynamicResource PrimaryButton}" Margin="0,0,8,0"/>
    </StackPanel>
    <Button Content="Обновить" Click="Refresh" Margin="0,0,8,0"/>
+   <Button x:Name="OpenHistoryResult" Content="Открыть результаты" Click="OpenHistoryResultClick" Visibility="Collapsed" IsEnabled="False" Style="{DynamicResource PrimaryButton}" Margin="0,0,8,0"/>
    <Button x:Name="Older" Content="Показать более ранние" Click="LoadOlder" Visibility="Collapsed"/>
   </WrapPanel>
   <TextBlock x:Name="Status" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" Margin="0,0,0,8"/>
   <ComboBox x:Name="ActivePipelines" DisplayMemberPath="Label" SelectionChanged="SelectActive" Visibility="Collapsed"
             AutomationProperties.Name="Текущая сборка CI" Margin="0,0,0,8"/>
   <DataGrid x:Name="Pipelines" AutoGenerateColumns="False" IsReadOnly="True" SelectionMode="Single" Visibility="Collapsed"
-            SelectionChanged="SelectPipeline" MaxHeight="270" AutomationProperties.Name="История удалённых запусков">
+            SelectionChanged="SelectPipeline" MouseDoubleClick="OpenHistoryResultDoubleClick" KeyDown="OpenHistoryResultKey" MaxHeight="270" AutomationProperties.Name="История удалённых запусков">
    <DataGrid.Columns>
     <DataGridTextColumn Header="Запуск" Binding="{Binding LocalId}" Width="105"/>
     <DataGridTextColumn Header="Ветка или тег" Binding="{Binding Ref}" Width="*"/>

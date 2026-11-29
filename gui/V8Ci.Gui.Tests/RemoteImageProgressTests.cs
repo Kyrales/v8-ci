@@ -9,15 +9,50 @@ namespace V8Ci.Gui.Tests;
 public sealed class RemoteImageProgressTests
 {
     [Fact]
+    public void CompactProgressShowsElapsedTimeWithoutDuplicateStageText()
+    {
+        Sta.Run(()=>
+        {
+            var view=new RemoteImageBuildProgressView("local/ci:current");
+            view.Update("image","Сборка Docker-образа");
+            view.Elapsed(TimeSpan.FromSeconds(125),false);
+            Assert.Contains(Elements<TextBlock>(view),item=>item.Text=="Прошло: 00:02:05");
+            Assert.DoesNotContain(Elements<TextBlock>(view),item=>item.Text=="Сборка Docker-образа"&&item.Visibility==Visibility.Visible);
+            Assert.True(Assert.Single(Elements<ProgressBar>(view)).IsIndeterminate);
+            view.Transfer(new("base.dt",1,0));
+            Assert.DoesNotContain(Elements<TextBlock>(view),item=>item.Text.Contains('%')&&item.Visibility==Visibility.Visible);
+            view.Elapsed(TimeSpan.FromSeconds(878),true);
+            Assert.Contains(Elements<TextBlock>(view),item=>item.Text=="Всего: 00:14:38");
+        });
+    }
+    [Fact]
+    public async Task BackgroundPollingDoesNotDisableOrReenableTheView()
+    {
+        await Sta.RunAsync(async()=>
+        {
+            var view=new ServersView();
+            var changes=0;
+            view.IsEnabledChanged+=(_,_)=>changes++;
+            var gate=new TaskCompletionSource();
+            var method=typeof(ServersView).GetMethod("ExecuteAsync",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic)!;
+            var pending=(Task)method.Invoke(view,new object[]{(Func<Task>)(()=>gate.Task),true})!;
+            Assert.True(view.IsEnabled);
+            gate.SetResult();await pending;
+            Assert.Equal(0,changes);
+        });
+    }
+
+    [Fact]
     public async Task StatusPollingPreservesExistingProgressControls()
     {
         await Sta.RunAsync(async()=>
         {
             var view=new ServersView{DataContext=new V8Ci.Gui.Shell.ShellViewModel()};
-            var id=Guid.NewGuid();var profile=new ServerProfile();var ssh=new RunningSsh(id);
+            var id=Guid.NewGuid();var profile=new ServerProfile {PendingImageInputs=new RemoteImageInputs {TargetRepository="local/ci",PlatformVersion="8.5.1.1621",EdtVersion="2026.2.2",Edt=new("edt.tar.gz")}};var ssh=new RunningSsh(id);
             var method=typeof(ServersView).GetMethod("ShowBuildStatusAsync",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic)!;
             Task Poll()=>(Task)method.Invoke(view,[profile,ssh,id,CancellationToken.None])!;
             await Poll();var panel=(StackPanel)view.FindName("ContentPanel");var first=panel.Children[0];
+            Assert.Contains(Elements<TextBlock>((Panel)first),item=>item.Text=="local/ci:8.5.1.1621_2026.2.2_dt");
             await Poll();Assert.Same(first,panel.Children[0]);
             ssh.Fail=true;await Poll();Assert.Same(first,panel.Children[0]);
         });
@@ -40,7 +75,7 @@ public sealed class RemoteImageProgressTests
         {
             var view=new RemoteImageBuildProgressView("local/v8-ci:8.5.1.1621_2026.2.2_dt",true,false);
             view.Measure(new Size(width,720));view.Arrange(new Rect(0,0,width,720));view.UpdateLayout();
-            Assert.Equal(width,Assert.Single(view.Children.OfType<ProgressBar>()).ActualWidth,1);
+            Assert.Equal(width,Assert.Single(Elements<ProgressBar>(view)).ActualWidth,1);
         });
     }
     [Fact]
@@ -50,13 +85,13 @@ public sealed class RemoteImageProgressTests
         {
             var view=new RemoteImageBuildProgressView("local/ci:test",true,false);
             view.Preparation(new("04_Fonts","arial32.exe","Загружается",25,100));
-            var bar=Assert.Single(view.Children.OfType<ProgressBar>());
+            var bar=Assert.Single(Elements<ProgressBar>(view));
             Assert.False(bar.IsIndeterminate);Assert.Equal(25,bar.Value);
-            Assert.Contains(view.Children.OfType<TextBlock>(),item=>item.Text.Contains("Актуализация файлов на ПК"));
+            Assert.Contains(Elements<TextBlock>(view),item=>item.Text.Contains("Актуализация файлов на ПК"));
             view.Preparation(new("04_Fonts","arial32.exe","Готов"));
-            Assert.Contains(view.Children.OfType<TextBlock>(),item=>item.Text=="▶ Актуализация файлов на ПК");
+            Assert.Contains(Elements<TextBlock>(view),item=>item.Text=="▶ Актуализация файлов на ПК");
             view.Update("system","Подготовка системного образа");Assert.True(bar.IsIndeterminate);
-            Assert.DoesNotContain(view.Children.OfType<TextBlock>(),item=>item.Text.Contains("Публикация"));
+            Assert.DoesNotContain(Elements<TextBlock>(view),item=>item.Text.Contains("Публикация"));
         });
     }
     [Fact]
@@ -65,26 +100,26 @@ public sealed class RemoteImageProgressTests
         Sta.Run(()=>
         {
             var view=new RemoteImageBuildProgressView("example/ci:candidate");
-            var bar=Assert.Single(view.Children.OfType<ProgressBar>());
+            var bar=Assert.Single(Elements<ProgressBar>(view));
             view.Transfer(new("edt.tar.gz",25,100));
             Assert.False(bar.IsIndeterminate);
             Assert.Equal(25,bar.Value);
-            Assert.Contains(view.Children.OfType<TextBlock>(),item=>item.Text.Contains("25%",StringComparison.Ordinal));
+            Assert.Contains(Elements<TextBlock>(view),item=>item.Text.Contains("25%",StringComparison.Ordinal));
             view.Update("image","Сборка Docker-образа");
             Assert.True(bar.IsIndeterminate);
-            Assert.Contains(view.Children.OfType<TextBlock>(),item=>item.Text=="▶ Сборка Docker-образа");
-            Assert.Contains(view.Children.OfType<TextBlock>(),item=>item.Text=="✓ Передача файлов");
+            Assert.Contains(Elements<TextBlock>(view),item=>item.Text=="▶ Сборка Docker-образа");
+            Assert.Contains(Elements<TextBlock>(view),item=>item.Text=="✓ Передача файлов");
             view.Update("verify","Ошибка проверки","failed");
             Assert.False(bar.IsIndeterminate);
             Assert.NotEqual(100,bar.Value);
             view.Update("complete","Готово","succeeded",true);
             Assert.Equal(100,bar.Value);
-            Assert.Equal(4,view.Children.OfType<TextBlock>().Count(item=>item.Text.StartsWith("✓",StringComparison.Ordinal)));
+            Assert.Equal(4,Elements<TextBlock>(view).Count(item=>item.Text.StartsWith("✓",StringComparison.Ordinal)));
             view.Update("complete","Проверка не подтверждена","succeeded");
             Assert.False(bar.IsIndeterminate);
             Assert.NotEqual(100,bar.Value);
             view.Update("interrupted","Состояние неизвестно");
-            Assert.DoesNotContain(view.Children.OfType<TextBlock>(),item=>item.Text.StartsWith("✓",StringComparison.Ordinal));
+            Assert.DoesNotContain(Elements<TextBlock>(view),item=>item.Text.StartsWith("✓",StringComparison.Ordinal));
             if(Environment.GetEnvironmentVariable("V8_CI_GUI_RENDER_DIR") is { } output)
             {
                 Directory.CreateDirectory(output);
@@ -130,4 +165,13 @@ public sealed class RemoteImageProgressTests
     }
     private sealed class Capture : IProgress<RemoteImageTransferProgress>
     { public void Report(RemoteImageTransferProgress value) { Assert.InRange(value.BytesRead,0,value.TotalBytes); } }
+    private static IEnumerable<T> Elements<T>(Panel parent) where T:DependencyObject
+    {
+        foreach(var child in parent.Children.Cast<DependencyObject>())
+        {
+            if(child is T value)yield return value;
+            if(child is Panel panel)foreach(var nested in Elements<T>(panel))yield return nested;
+        }
+    }
+
 }

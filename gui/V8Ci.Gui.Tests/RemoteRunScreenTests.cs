@@ -15,6 +15,34 @@ namespace V8Ci.Gui.Tests;
 public sealed class RemoteRunScreenTests
 {
     [Fact]
+    public async Task MissingHistoricalStageLogsAreExplainedWithoutClearingTheCiConsole()
+    {
+        var root=Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            await Sta.RunAsync(async()=>
+            {
+                var project=Path.Combine(root,"project");Directory.CreateDirectory(project);
+                var shell=new ShellViewModel(environmentRoot:Path.Combine(root,"settings"));
+                Assert.True(await shell.SelectProjectAsync(ProjectCatalog.Resolve(project),default));
+                using var display=new RunViewModel(shell.Documents!,shell.EnvironmentSettings!);
+                display.SetRemoteConsole("Job succeeded","v8_ci");
+                display.RemoteStageLogsUnavailable(true);
+                Assert.False(display.HasStageLogData);
+                Assert.Contains("не найдены",display.StageLogUnavailableMessage);
+                Assert.Contains(display.Log,line=>line.Text=="Job succeeded");
+                display.RemoteStageLogsUnavailable(false);
+                Assert.Contains("ещё не появились",display.StageLogUnavailableMessage);
+                display.ClearRemoteRun(true);
+                Assert.True(display.HasStageLogData);
+                Assert.Null(display.StageLogUnavailableMessage);
+                Assert.Contains(display.Log,line=>line.Text=="Job succeeded");
+                shell.DisposeOperations();
+            });
+        }
+        finally {Directory.Delete(root,true);}
+    }
+    [Fact]
     public void RunDoesNotShowHistoryAndHasSeparateCliConsole()
     {
         Sta.Run(() =>

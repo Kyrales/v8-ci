@@ -12,6 +12,7 @@ public partial class ServersView
     private Guid? displayedImageOperation;
     private RemoteImageBuildProgressView? displayedImageProgress;
     private TextBox? displayedImageLog;
+    private readonly CheckBox imageLogAutoScroll = new() { Content = "Автопрокрутка", IsChecked = true, Margin = new(0,8,0,8) };
     private readonly DispatcherTimer imagePoll = new() { Interval = TimeSpan.FromSeconds(4) };
     private readonly Dictionary<Guid,RemoteImageInputs> imageDrafts = [];
     private bool imageTimerRegistered;
@@ -395,33 +396,36 @@ public partial class ServersView
             }
         }
         var snapshot=profile.PendingImageInputs??profile.ImageInputs;
+        var displayPlan=snapshot is null?null:new ServerImageBuild(transport,profile).Describe(operation,ServerImageBuild.OperationInputs(result,snapshot));
         var reuse=result.Status is "running" or "staging"&&displayedImageOperation==operation&&displayedImageProgress is not null&&ContentPanel.Children.Contains(displayedImageProgress);
-        var progressView=reuse?displayedImageProgress!:new RemoteImageBuildProgressView(result.Reference,snapshot?.ServerWithoutInternet??false,
-            snapshot is not null&&new ServerImageBuild(transport,profile).Preview(operation,snapshot).RequiresPush);
-        StatusText.Text=result.Verified?"CI-образ собран и проверен.":result.Status=="failed"?"Сборка образа завершилась ошибкой.":"Сборка выполняется на сервере.";
+        var progressView=reuse?displayedImageProgress!:new RemoteImageBuildProgressView(displayPlan?.Reference??result.Reference,snapshot?.ServerWithoutInternet??false,
+            displayPlan?.RequiresPush??false);
+        if(result.Verified || result.Status=="failed")ShowResult(result.Verified?"CI-образ собран и проверен.":"Сборка образа завершилась ошибкой.",result.Verified);
+        else StatusText.Text="";
         progressView.Update(result.Stage,result.Status=="staging"?"Передача файлов не завершена. Состояние можно восстановить после подключения.":
-            result.Verified?"Образ собран и проверен.":result.Status=="failed"?"Сборка завершилась ошибкой. Подробности в журнале ниже.":
-            result.Stage switch {"inputs"=>"Проверка переданных файлов","runner"=>"Проверка v8-runner","system"=>"Подготовка системного образа без интернета","import"=>"Импорт подготовленного образа Astra","image" or "overlay"=>"Сборка Docker-образа",
-                "verify"=>"Проверка и публикация образа","save-inputs"=>"Сохранение файлов на сервере","complete"=>"Подтверждение готовности образа",_=>"Ожидаем состояние сборки"},
+            result.Status=="failed"?"Подробности ошибки в журнале ниже.":result.Stage=="save-inputs"?"Сохранение файлов на сервере":"",
             result.Status,result.Verified);
+        progressView.Elapsed(result.Duration,result.Status is "succeeded" or "failed");
         if(reuse)
         {
             if(displayedImageLog is null&&!string.IsNullOrWhiteSpace(result.Log))
             {
                 displayedImageLog=new TextBox{IsReadOnly=true,Height=230,TextWrapping=TextWrapping.NoWrap,
                     VerticalScrollBarVisibility=ScrollBarVisibility.Auto,HorizontalScrollBarVisibility=ScrollBarVisibility.Auto};
-                FillBuildLogViewport(displayedImageLog);ContentPanel.Children.Insert(1,displayedImageLog);
+                FillBuildLogViewport(displayedImageLog);ContentPanel.Children.Insert(2,displayedImageLog);
             }
             if(displayedImageLog is {} existing && existing.Text!=result.Log)
             {
-                var vertical=existing.VerticalOffset;var horizontal=existing.HorizontalOffset;
-                existing.Text=result.Log;existing.ScrollToVerticalOffset(vertical);existing.ScrollToHorizontalOffset(horizontal);
+                UpdateImageBuildLog(existing,result.Log,imageLogAutoScroll.IsChecked==true);
             }
             imagePoll.Start();return;
         }
         ContentPanel.Children.Clear();
+        imageLogAutoScroll.Checked -= ScrollImageLog;
+        imageLogAutoScroll.Checked += ScrollImageLog;
         displayedImageOperation=operation;displayedImageProgress=progressView;displayedImageLog=null;
         ContentPanel.Children.Add(progressView);
+        ContentPanel.Children.Add(imageLogAutoScroll);
         if (!string.IsNullOrWhiteSpace(result.Log))
         {
             var log = new TextBox { Text = result.Log,IsReadOnly = true,Height = 230,TextWrapping = TextWrapping.NoWrap,
@@ -429,6 +433,7 @@ public partial class ServersView
             FillBuildLogViewport(log);
             displayedImageLog=log;
             ContentPanel.Children.Add(log);
+            UpdateImageBuildLog(log,result.Log,imageLogAutoScroll.IsChecked==true);
         }
         if (result.Verified)
         {
@@ -478,11 +483,27 @@ public partial class ServersView
                 imagePoll.Tick += async (_,_) =>
                 {
                     if (!IsVisible || selected is not { ImageOperationId: { } current } active || ssh is null) { imagePoll.Stop(); return; }
-                    await ExecuteAsync(() => ShowBuildStatusAsync(active,ssh,current,ConnectionToken));
+                    await ExecuteAsync(() => ShowBuildStatusAsync(active,ssh,current,ConnectionToken),background:true);
                 };
             }
             imagePoll.Start();
         }
+    }
+
+    private void ScrollImageLog(object sender,RoutedEventArgs e)
+    {
+        if(displayedImageLog is {} log) UpdateImageBuildLog(log,log.Text,true);
+    }
+
+    internal static void UpdateImageBuildLog(TextBox log,string text,bool autoScroll)
+    {
+        var vertical=log.VerticalOffset;var horizontal=log.HorizontalOffset;
+        if(log.Text!=text) log.Text=text;
+        log.Dispatcher.BeginInvoke(() =>
+        {
+            log.ScrollToVerticalOffset(autoScroll?double.MaxValue:vertical);
+            log.ScrollToHorizontalOffset(horizontal);
+        },DispatcherPriority.Loaded);
     }
 
     private async Task ActivateImageAsync(ServerProfile profile,IServerSsh transport,string reference,string? expectedId,string? expectedDigest,CancellationToken ct)
@@ -515,7 +536,7 @@ public partial class ServersView
         },ct,imageSwitch:true);
         SaveProfile(CurrentProfile(profile) with { WorkingImage = reference,RollbackImage = previous.Value,RollbackImageId = rollback!.PreviousId,
             RollbackImageDigest = rollback.PreviousDigest,PendingImageChange = null,ImageOperationId = null });
-        StatusText.Text = "GitLab использует новый CI-образ. Проверка в pipeline ожидается.";
+        ShowResult("GitLab использует новый CI-образ. Проверка в pipeline ожидается.");
         ShowCard();
     }
 
@@ -545,7 +566,7 @@ public partial class ServersView
             await provider.WriteImageVariableAsync(project,token,previous,rollback,operationCt);
         },ct,imageSwitch:true);
         SaveProfile(CurrentProfile(profile) with { WorkingImage = rollback,RollbackImage = null,RollbackImageId = null,RollbackImageDigest = null,PendingImageChange = null });
-        StatusText.Text = "Предыдущий CI-образ восстановлен.";
+        ShowResult("Предыдущий CI-образ восстановлен.");
         ShowCard();
     }
 
@@ -627,7 +648,7 @@ public partial class ServersView
                 RollbackImageId = pending.PreviousId,RollbackImageDigest = pending.PreviousDigest,ImageOperationId = null };
         SaveProfile(profile with { PendingMaintenance = null,PendingImageChange = null });
         inspection = await new ServerMaintenance(transport,profile.BinaryPath).InspectAsync(ct);
-        StatusText.Text = "Фактическое состояние проверено. Обслуживание завершено.";
+        ShowResult("Фактическое состояние проверено. Обслуживание завершено.");
         ShowCard();
     }
 }

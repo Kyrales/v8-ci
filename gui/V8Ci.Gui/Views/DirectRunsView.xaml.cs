@@ -31,6 +31,7 @@ public partial class DirectRunsView : UserControl
         {
             historyMode=value;
             Parameters.Visibility=StartButton.Visibility=value?Visibility.Collapsed:Visibility.Visible;
+            OpenHistoryResult.Visibility=value?Visibility.Visible:Visibility.Collapsed;
             CancelButton.Visibility=LaunchHeading.Visibility=value?Visibility.Collapsed:Visibility.Visible;
             RunHost.Visibility=!value && selected is not null?Visibility.Visible:Visibility.Collapsed;
             History.Visibility=value?Visibility.Visible:Visibility.Collapsed;
@@ -140,11 +141,17 @@ public partial class DirectRunsView : UserControl
             }
             var rows=await client!.ListAsync(connected.Connection);
             if(!Current(connected,project,version)) return;
+            if(!HistoryMode && shell!.TakeRemoteResult(true) is {} requested)
+            {
+                selected=rows.FirstOrDefault(item=>item.Id==requested);
+                if(selected is null){display?.ClearRemoteRun();Status.Text="Выбранный запуск недоступен. Откройте другой запуск из истории.";return;}
+            }
             selected=rows.FirstOrDefault(item=>item.Id==selected?.Id) ?? rows.FirstOrDefault();
             replacingRows=true;
             if(HistoryMode && (History.ItemsSource is not IReadOnlyList<DirectRunSubmission> prior || !prior.SequenceEqual(rows)))
                 History.ItemsSource=rows;
             History.SelectedItem=selected;
+            OpenHistoryResult.IsEnabled=HistoryMode&&selected is not null;
             replacingRows=false;
             if(HistoryMode)
             {
@@ -240,9 +247,21 @@ public partial class DirectRunsView : UserControl
     private void CopyConfigurationPath(object sender,RoutedEventArgs e) { if(ConfigurationPath.Text.Length>0) Clipboard.SetText(ConfigurationPath.Text); }
     private async void SelectRun(object sender,SelectionChangedEventArgs e)
     {
-        if(HistoryMode || working || replacingRows || History.SelectedItem is not DirectRunSubmission submission) return;
+        OpenHistoryResult.IsEnabled=HistoryMode&&History.SelectedItem is DirectRunSubmission;
+        if(working || replacingRows || History.SelectedItem is not DirectRunSubmission submission) return;
+        if(HistoryMode){selected=submission;return;}
         selected=submission; display?.ClearRemoteRun(); await ObserveAsync(false);
     }
+    internal void OpenSelectedHistoryResult()
+    {
+        if(HistoryMode && !working && History.SelectedItem is DirectRunSubmission submission && workspace is {} connected)
+            shell?.OpenRemoteResults(connected,submission.Id,true);
+    }
+    private void OpenHistoryResultClick(object sender,RoutedEventArgs e)=>OpenSelectedHistoryResult();
+    private void OpenHistoryResultDoubleClick(object sender,System.Windows.Input.MouseButtonEventArgs e)
+    { if(ItemsControl.ContainerFromElement(History,e.OriginalSource as DependencyObject) is DataGridRow)OpenSelectedHistoryResult(); }
+    private void OpenHistoryResultKey(object sender,System.Windows.Input.KeyEventArgs e)
+    { if(e.Key==System.Windows.Input.Key.Enter && HistoryMode){OpenSelectedHistoryResult();e.Handled=true;} }
     private static bool Expected(Exception error)=>error is IOException or InvalidOperationException or ArgumentException or TimeoutException or UnauthorizedAccessException or System.Text.Json.JsonException or Renci.SshNet.Common.SshException;
     private static Dictionary<string,string> InheritedEnvironment()=>Environment.GetEnvironmentVariables().Cast<System.Collections.DictionaryEntry>()
         .ToDictionary(item=>(string)item.Key,item=>(string)item.Value!,StringComparer.OrdinalIgnoreCase);

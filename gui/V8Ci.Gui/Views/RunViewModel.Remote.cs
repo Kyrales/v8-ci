@@ -6,11 +6,24 @@ namespace V8Ci.Gui.Views;
 public sealed partial class RunViewModel
 {
     public bool IsRemoteMode { get; private set; }
+    public string? StageLogUnavailableMessage { get; private set; }
+    public bool HasStageLogData=>StageLogUnavailableMessage is null;
+    private void SetStageLogMessage(string? message)
+    {
+        StageLogUnavailableMessage=message;
+        Changed(nameof(StageLogUnavailableMessage));Changed(nameof(HasStageLogData));
+    }
+    internal void RemoteStageLogsUnavailable(bool terminal)
+    {
+        ClearRemoteRun(true);
+        SetStageLogMessage(terminal?"Журналы этапов не найдены на сервере. Ниже доступен сохранённый журнал команды CLI.":"Журналы этапов ещё не появились на сервере. Ниже доступен журнал команды CLI.");
+    }
     internal Func<Task>? RemoteRefreshRequested { get; set; }
     internal Func<RunObservation,ResultArtifact,CancellationToken,Task<string>>? RemoteArtifactLoader { get; set; }
 
     internal async Task ObserveRemoteAsync(string root,string branch,IReadOnlyList<string> secrets,CancellationToken ct,bool resetLogs=false)
     {
+        SetStageLogMessage(null);
         var selected=resetLogs?RunLog.SelectedStageId:null;
         var follow=RunLog.AutoScroll;
         if (!IsRemoteMode || trackedRoot != root)
@@ -34,6 +47,7 @@ public sealed partial class RunViewModel
 
     internal void ClearRemoteRun(bool keepConsole=false)
     {
+        SetStageLogMessage(null);
         ClearDisplayedRun();
         IsRemoteMode = true;
         Changed(nameof(IsRemoteMode));
