@@ -40,6 +40,8 @@ internal static class LocalDockerCommand
         IReadOnlyDictionary<string,string>? probeEnvironment = null, Action<CliOutput>? output = null)
     {
         var environment = DockerRuntime.CreateHostEnvironment(owner.Environment);
+        if (arguments.Contains("ONEC_HASP_SERVER") && owner.Environment.TryGetValue("ONEC_HASP_SERVER", out var licenseServer))
+            environment["ONEC_HASP_SERVER"] = licenseServer;
         if (probeEnvironment is not null) foreach (var pair in probeEnvironment) environment[pair.Key] = pair.Value;
         var command = new OperationSnapshot(owner.Id, owner.Project, OperationKind.DockerBuild, executable,
             new[] { "--context", desktop.Identity.Context }.Concat(arguments).ToArray(), owner.WorkingDirectory, environment, [], owner.SensitiveValues,
@@ -51,8 +53,9 @@ internal static class LocalDockerCommand
         try
         {
             await foreach (var line in child.Output.ReadAllAsync(deadline.Token).ConfigureAwait(false)) output?.Invoke(line);
-            if (await child.Completion.WaitAsync(deadline.Token).ConfigureAwait(false) != 0 || child.DockerOutcomeUncertain)
-                throw new IOException("Docker не подтвердил выполнение действия. Проверьте журнал.");
+            var exit = await child.Completion.WaitAsync(deadline.Token).ConfigureAwait(false);
+            if (exit != 0 || child.DockerOutcomeUncertain)
+                throw new LocalDockerCommandException(exit, child.DockerOutcomeUncertain);
         }
         finally
         {
@@ -61,4 +64,10 @@ internal static class LocalDockerCommand
             if (child.Completion.IsCompletedSuccessfully) registry.ObserveComponentProcessExit(owner.Id, child);
         }
     }
+}
+
+internal sealed class LocalDockerCommandException(int exitCode, bool uncertain)
+    : IOException("Docker завершил проверку с кодом " + exitCode + ". Подробности в журнале.")
+{
+    internal bool Uncertain => uncertain;
 }

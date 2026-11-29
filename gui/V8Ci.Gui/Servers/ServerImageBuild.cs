@@ -443,7 +443,7 @@ public sealed partial class ServerImageBuild
         if ((await ssh.RunAsync(command, ct, timeout: timeout)).ExitCode != 0) throw new IOException(error);
     }
 
-    private static string DesignerArguments(string login, string? password)
+    internal static string DesignerArguments(string login, string? password)
     {
         static string Argument(string name, string value)
         {
@@ -454,6 +454,26 @@ public sealed partial class ServerImageBuild
         return "DESIGNER\n/F /tmp/v8-ci-base\n/DisableStartupMessages\n/DisableStartupDialogs\n/DumpCfg /tmp/v8-ci-base/check.cf\n" +
             Argument("/N", login) + Argument("/P", password ?? "");
     }
+
+    internal static string FileBaseValidationScript(string platformVersion) => $$"""
+            mkdir -m 700 /tmp/v8-ci-base
+            cp /opt/onec-ci/base-ib/1Cv8.1CD /tmp/v8-ci-base/
+            if grep -q '^/P "' /run/v8-ci-designer.args; then
+                printf '%s\n' 'Проверка базы с паролем через Designer: требуется доступная лицензия 1С.'
+                timeout 600 1cv8 @/run/v8-ci-designer.args >/dev/null 2>&1 || { printf '%s\n' 'Не удалось проверить защищённую базу: проверьте учётные данные и лицензию 1С на сервере.'; exit 1; }
+            else
+            tool=/opt/1cv8/x86_64/{{platformVersion}}/ibcmd
+            test -x "$tool" || { printf '%s\n' 'Для проверки файловой базы требуется ibcmd в дистрибутиве платформы.'; exit 1; }
+            auth=()
+            while IFS= read -r arg; do
+                case "$arg" in
+                    '/N "'*'"') auth+=("--user=${arg:4:${#arg}-5}");;
+                esac
+            done < /run/v8-ci-designer.args
+            timeout 600 "$tool" infobase --db-path /tmp/v8-ci-base config save "${auth[@]}" /tmp/v8-ci-base/check.cf >/dev/null 2>&1 || { printf '%s\n' 'Не удалось прочитать файловую базу через ibcmd. Проверьте имя пользователя и файл базы.'; exit 1; }
+            fi
+            test -s /tmp/v8-ci-base/check.cf
+            """;
 
     private string ImageIdentity(string reference) =>
         $"{docker} image inspect --format '{{{{.Id}}}} {{{{index .Config.Labels \"v8-ci.build-operation\"}}}}' -- {Quote(reference)}";
@@ -486,25 +506,7 @@ public sealed partial class ServerImageBuild
             docker_cmd build --platform linux/amd64 {{(inputs.ServerWithoutInternet?"--pull=false --network=none":"")}} --tag "$reference" --label v8-ci.build-operation="$id" --label v8-ci.runner-sha256="$runner_sha" overlay
             fi
             """;
-        var checkBase = $$"""
-            mkdir -m 700 /tmp/v8-ci-base
-            cp /opt/onec-ci/base-ib/1Cv8.1CD /tmp/v8-ci-base/
-            if grep -q '^/P "' /run/v8-ci-designer.args; then
-                printf '%s\n' 'Проверка базы с паролем через Designer: требуется доступная лицензия 1С.'
-                timeout 600 1cv8 @/run/v8-ci-designer.args >/dev/null 2>&1 || { printf '%s\n' 'Не удалось проверить защищённую базу: проверьте учётные данные и лицензию 1С на сервере.'; exit 1; }
-            else
-            tool=/opt/1cv8/x86_64/{{inputs.PlatformVersion}}/ibcmd
-            test -x "$tool" || { printf '%s\n' 'Для проверки файловой базы требуется ibcmd в дистрибутиве платформы.'; exit 1; }
-            auth=()
-            while IFS= read -r arg; do
-                case "$arg" in
-                    '/N "'*'"') auth+=("--user=${arg:4:${#arg}-5}");;
-                esac
-            done < /run/v8-ci-designer.args
-            timeout 600 "$tool" infobase --db-path /tmp/v8-ci-base config save "${auth[@]}" /tmp/v8-ci-base/check.cf >/dev/null 2>&1 || { printf '%s\n' 'Не удалось прочитать файловую базу через ibcmd. Проверьте имя пользователя и файл базы.'; exit 1; }
-            fi
-            test -s /tmp/v8-ci-base/check.cf
-            """;
+        var checkBase = FileBaseValidationScript(inputs.PlatformVersion);
         var verifyBase = inputs.BaseFormat == RemoteBaseFormat.File ? $$"""
             printf '%s\n' 'Проверка доступа к файловой исходной базе'
             docker_cmd run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
