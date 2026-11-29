@@ -100,6 +100,10 @@ if (Environment.GetEnvironmentVariable("V8CI_TEST_DOCKER_STATE") is { } dockerSt
             TLSMaterial = new { docker = tls is null ? Array.Empty<string>() : new[] { "ca.pem" } }, Storage = new { TLSPath = tls ?? "" } } }, new JsonSerializerOptions { WriteIndented = true }));
     }
     else if (args.SequenceEqual(new[] { "context", "ls", "--format", "{{json .}}" })) Console.WriteLine(JsonSerializer.Serialize(new { Name = context }));
+    else if (args.SequenceEqual(new[] { "--context", context!, "info", "--format", "{{json .}}" }))
+        Console.WriteLine(JsonSerializer.Serialize(new { OSType = state.RootElement.GetProperty("engineOs").GetString(),
+            Architecture = state.RootElement.GetProperty("engineArch").GetString(), ID = state.RootElement.GetProperty("engineId").GetString(),
+            ServerVersion = state.RootElement.GetProperty("serverVersion").GetString() }));
     else if (args.Length is 7 or 9 && args[0] == "--context" && args[1] == context && args[2] == "image" && args[3] == "ls")
     {
         if (state.RootElement.TryGetProperty("imageListExit", out var listExit) && listExit.GetInt32() != 0) return listExit.GetInt32();

@@ -76,6 +76,7 @@ public sealed class DockerRuntime(string executable, IReadOnlyDictionary<string,
     }
 
     internal static bool IsInspectionArguments(IReadOnlyList<string> args) => args.SequenceEqual(new[] { "context", "show" }) ||
+        args.Count == 5 && args[0] == "--context" && args[2] == "info" && args[3] == "--format" && args[4] == "{{json .}}" ||
         args.SequenceEqual(new[] { "context", "ls", "--format", "{{json .}}" }) ||
         args.Count == 3 && args[0] == "context" && args[1] == "inspect" ||
         args.Count == 7 && args[0] == "--context" && args[2] == "image" && args[3] == "inspect" && args[5] == "--format" && args[6] is "{{json .Id}}" or V8Ci.Gui.Docker.DockerClient.InspectFormat or V8Ci.Gui.Docker.DockerClient.ComponentFormat ||
