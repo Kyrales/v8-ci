@@ -11,6 +11,22 @@ namespace V8Ci.Gui.Tests;
 public sealed class RegistryPullViewTests
 {
     [Fact]
+    public async Task LocalCatalogUsesCallbacksAndHasNoServerWording()
+    {
+        await Sta.RunAsync(async()=>
+        {
+            var logins=0;
+            var view=new RegistryPullView("registry.example","registry.example/project:one",default,_=>Task.CompletedTask,()=>Task.CompletedTask,
+                (_,_)=>Task.FromResult<IReadOnlyList<string>>(["project"]),(_,_,_)=>Task.FromResult<IReadOnlyList<string>>(["one","two"]),
+                (_,_,_,_)=>{logins++;return Task.CompletedTask;});
+            await view.InitializeAsync();
+            Assert.Equal("project",Assert.Single(view.Repository.ItemsSource.Cast<string>()));
+            Assert.Equal(new[]{"one","two"},view.TagSelector.ItemsSource.Cast<string>());
+            await view.LoginAsync();Assert.Equal(1,logins);
+            Assert.DoesNotContain(Walk(view).OfType<TextBlock>(),item=>item.Text.Contains("на сервере"));
+        });
+    }
+    [Fact]
     public async Task LoginLoadsCatalogAndSelectingAnImageLoadsItsTags()
     {
         await Sta.RunAsync(async()=>

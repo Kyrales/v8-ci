@@ -87,4 +87,31 @@ public sealed class LocalImageCatalog(string executable, OperationRegistry regis
         if(!result.Succeeded||result.Image is null)throw new IOException(result.Uncertain?"Результат загрузки неизвестен. Проверьте Docker.":"Образ не загружен. Проверьте авторизацию registry.");
         await EnsureAsync(owner,desktop,ct);return result.Image;
     }
+    public async Task LoginAsync(OperationSnapshot owner,LocalDesktopInfo desktop,string host,string user,string password,CancellationToken ct)
+    {
+        host=ServerRegistry.NormalizeHost(host);
+        if(string.IsNullOrWhiteSpace(user)||user.Any(char.IsControl)||password.Any(character=>character is '\r' or '\n' or '\0'))
+            throw new ArgumentException("Укажите логин и однострочный пароль или токен registry.");
+        await EnsureAsync(owner,desktop,ct);
+        var environment=DockerRuntime.CreateHostEnvironment(owner.Environment);
+        if(probeEnvironment is not null)foreach(var pair in probeEnvironment)environment[pair.Key]=pair.Value;
+        var snapshot=new OperationSnapshot(Guid.NewGuid(),owner.Project,OperationKind.DockerBuild,executable,
+            ["--context",desktop.Identity.Context,"login","--username",user,"--password-stdin",host],owner.WorkingDirectory,environment,[],
+            owner.SensitiveValues.Append(password).ToArray(),resourceKeys:["docker-login|"+host],dockerEndpoint:desktop.Identity.Endpoint,dockerContext:desktop.Identity.Context);
+        await registry.ReserveAsync(snapshot,ct);
+        CliInvocation? child=null;
+        try
+        {
+            child=await new CliClient().StartAsync(snapshot,ct);registry.AttachProcess(snapshot.Id,child.Identity);
+            await child.WriteInputAsync(password+"\n",ct);
+            await foreach(var _ in child.Output.ReadAllAsync(ct)){}
+            if(await child.Completion!=0){registry.FinishFailedDockerOperation(snapshot.Id,child);throw new IOException("Registry не принял логин или пароль.");}
+            registry.Release(snapshot.Id,0);
+        }
+        catch
+        {
+            if(registry.Active.Any(record=>record.Id==snapshot.Id))registry.Release(snapshot.Id,child is null?0:null);
+            throw;
+        }
+    }
 }

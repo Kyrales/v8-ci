@@ -92,6 +92,8 @@ if (Environment.GetEnvironmentVariable("V8CI_TEST_DOCKER_STATE") is { } dockerSt
     if (state.RootElement.TryGetProperty("components", out var components) && components.GetBoolean())
         return await ComponentDockerFixture.RunAsync(args, dockerState);
     var context = state.RootElement.GetProperty("context").GetString();
+    if(args.Length==7&&args[0]=="--context"&&args[2]=="login"&&args[3]=="--username"&&args[5]=="--password-stdin")
+    {var password=await Console.In.ReadToEndAsync();if(password.Length<2)return 2;Console.WriteLine("Login Succeeded");return 0;}
     if (args.SequenceEqual(new[] { "context", "show" })) Console.WriteLine(context);
     else if (args.Length == 3 && args[0] == "context" && args[1] == "inspect" && args[2] == context)
     {
