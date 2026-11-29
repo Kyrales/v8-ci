@@ -126,7 +126,7 @@ public sealed partial class ShellViewModel
             var currentSecrets = await Run.GetHistorySecretsAsync();
             var secrets = entry.OperationId is not null ? Operations.ReadRunSensitiveValues(entry.Project, entry.RunId, entry.RunRoot)
                 .Concat(currentSecrets).Distinct(StringComparer.Ordinal).ToArray() : currentSecrets;
-            display = new(Documents, EnvironmentSettings, Run.ExecutablePath, operations: Operations);
+            display = new(Documents, EnvironmentSettings, Run.ExecutablePath, operations: Operations, localImages: LocalImages);
             await display.ObserveHistoryAsync(entry, secrets, ct, configurationPaths.GetKnown(entry.Project));
             historicalDisplay?.Dispose(); historicalDisplay = display; Changed(nameof(RunDisplay)); SelectedSection = 0;
             return true;

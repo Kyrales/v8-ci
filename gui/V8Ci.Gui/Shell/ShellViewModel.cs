@@ -56,7 +56,7 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
         var previous = Run;
         if (previous.IsActive) retainedRuns.Add(previous);
         else { previous.PropertyChanged -= RunStateChanged; previous.Dispose(); }
-        Run = new(Documents, EnvironmentSettings, previous.ExecutablePath, operations: Operations);
+        Run = new(Documents, EnvironmentSettings, previous.ExecutablePath, operations: Operations, localImages: LocalImages);
         Run.SelectedProfile = Run.Profiles.FirstOrDefault(profile => profile.Name == previous.SelectedProfile?.Name);
         Run.SelectedPipeline = previous.SelectedPipeline; Run.DockerContext = previous.DockerContext;
         Run.ConfirmUpdatedDockerImage = previous.ConfirmUpdatedDockerImage;
@@ -72,7 +72,7 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
         if (Documents is null || EnvironmentSettings is null) return;
         if (!runModels.TryGetValue(Documents.Project.Id, out var model))
         {
-            model = new RunViewModel(Documents, EnvironmentSettings, operations: Operations);
+            model = new RunViewModel(Documents, EnvironmentSettings, operations: Operations, localImages: LocalImages);
             model.PropertyChanged += RunStateChanged;
             runModels[Documents.Project.Id] = model;
         }
@@ -106,9 +106,12 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
     public bool CanSave => !IsBusy && !OperationBlocksSave && Documents?.CanSave == true;
     public Func<DocumentSet, CancellationToken, Task<DirtySwitchChoice>> ResolveDirty { get; set; } = (_, _) => Task.FromResult(DirtySwitchChoice.Cancel);
     public Func<IReadOnlySet<string>> LockedPaths { get; set; } = () => new HashSet<string>();
-    public ShellViewModel(SaveCoordinator? saver = null, string? environmentRoot = null, string? policyRoot = null, OperationRegistry? operations = null)
+    public V8Ci.Gui.Servers.LocalImageSettingsStore LocalImages { get; }
+    public ShellViewModel(SaveCoordinator? saver = null, string? environmentRoot = null, string? policyRoot = null, OperationRegistry? operations = null,
+        V8Ci.Gui.Servers.LocalImageSettingsStore? localImages = null)
     {
         this.environmentRoot = environmentRoot;
+        LocalImages = localImages ?? new V8Ci.Gui.Servers.LocalImageSettingsStore(environmentRoot is null ? null : Path.Combine(environmentRoot, "local-images"));
         configurationPaths = new(environmentRoot);
         this.policyRoot = policyRoot ?? (environmentRoot is null ? null : Path.Combine(environmentRoot, "policies"));
         this.saver = saver ?? new SaveCoordinator();
