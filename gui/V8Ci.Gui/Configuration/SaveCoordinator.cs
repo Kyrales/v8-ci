@@ -8,6 +8,7 @@ public sealed class SaveCoordinator
 {
     private static readonly SemaphoreSlim SaveGate = new(1, 1);
     private readonly string backupRoot;
+    internal string BackupRoot => backupRoot;
     private readonly Func<string, string, CancellationToken, Task> replace;
 
     public SaveCoordinator(string? backupRoot = null, Func<string, string, CancellationToken, Task>? replace = null)
