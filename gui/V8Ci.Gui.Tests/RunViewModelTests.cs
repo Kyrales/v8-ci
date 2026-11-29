@@ -1340,6 +1340,7 @@ public sealed class RunViewModelTests
             try
             {
                 Assert.True(await shell.SelectProjectAsync(documents.Project, CancellationToken.None));
+                await shell.EnsureLegacyDockerAsync(CancellationToken.None);
                 Assert.NotNull(shell.DockerSettings);
                 shell.DockerSettings.Context = "desktop-linux";
                 Assert.Equal("desktop-linux", shell.Run!.DockerContext);
@@ -1431,6 +1432,7 @@ public sealed class RunViewModelTests
             try
             {
                 Assert.True(await shell.SelectProjectAsync(documents.Project, CancellationToken.None));
+                await shell.EnsureLegacyDockerAsync(CancellationToken.None);
                 shell.DockerSettings!.Context = "desktop-linux";
                 shell.DockerSettings.SelectedProfile = shell.DockerSettings.Profiles.Single(profile => profile.Name == "server");
                 Sta.Run(() =>

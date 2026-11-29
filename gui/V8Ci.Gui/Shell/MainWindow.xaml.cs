@@ -195,8 +195,11 @@ public partial class MainWindow : Window
             return await Model.SaveDocumentsAsync(CancellationToken.None);
         }) { Owner = this }.ShowDialog();
     }
-    private void OpenRunDocker(object? sender, EventArgs args)
+    private async void OpenRunDocker(object? sender, EventArgs args)
     {
+        try { await Model.EnsureLegacyDockerAsync(CancellationToken.None); }
+        catch (Exception error) when (error is IOException or InvalidOperationException or System.Text.Json.JsonException)
+        { Model.Error = "Не удалось открыть Docker (Legacy): " + error.Message; return; }
         if (Model.DockerSettings is { } docker && Model.RunDisplay is { } run)
         {
             var target = docker.Profiles.FirstOrDefault(profile => profile.Name == run.EffectiveProfileName);
@@ -210,8 +213,11 @@ public partial class MainWindow : Window
     }
     private void DetachRecoveredDocker(object sender, RoutedEventArgs args)
     { if (Model.CanDetachRecoveredDocker && Model.SelectedOperationId is { } id) ConfirmDetach(id); }
-    private void ProfileDocker(object? sender, EventArgs args)
+    private async void ProfileDocker(object? sender, EventArgs args)
     {
+        try { await Model.EnsureLegacyDockerAsync(CancellationToken.None); }
+        catch (Exception error) when (error is IOException or InvalidOperationException or System.Text.Json.JsonException)
+        { Model.Error = "Не удалось открыть Docker (Legacy): " + error.Message; return; }
         if (Model.DockerSettings is not { } docker) return;
         var profile = (sender as ConfigurationFormView)?.EditingProfile;
         var target = docker.Profiles.FirstOrDefault(item => item.Name == profile);

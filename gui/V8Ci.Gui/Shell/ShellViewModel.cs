@@ -18,7 +18,7 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
     public string WindowTitle { get; } = "v8-ci " + typeof(ShellViewModel).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()!.InformationalVersion;
     public string BrandTitle => "v8-ci";
     public const int ServersSection = 8;
-    public IReadOnlyList<string> Sections { get; } = ["Запуск", "Проект", "Базы и профили", "Конвейер", "Тесты", "Docker", "Интеграции", "История", "Серверы"];
+    public IReadOnlyList<string> Sections { get; } = ["Запуск", "Проект", "Базы и профили", "Конвейер", "Тесты", "Docker (Legacy)", "Интеграции", "История", "Серверы"];
     public ObservableCollection<BuildCardViewModel> ActiveBuilds { get; } = [];
     public IEnumerable<BuildCardViewModel> VisibleBuilds => ActiveBuilds.Take(2);
     public int ActiveBuildCount => ActiveBuilds.Count;
@@ -31,7 +31,7 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
     public bool HasProject => selectedProject is not null;
     public bool IsEmpty => !HasProject && SelectedSection != ServersSection && !ShowRemoteRun && !ShowRemoteHistory;
     private int selectedSection;
-    public int SelectedSection { get => selectedSection; set { if (value < 0 || value >= Sections.Count) return; selectedSection = value; Changed(); Changed(nameof(SectionTitle)); NotifyRemoteNavigation(); } }
+    public int SelectedSection { get => selectedSection; set { if (value < 0 || value >= Sections.Count) return; selectedSection = value; Changed(); Changed(nameof(SectionTitle)); NotifyRemoteNavigation(); if (value == 5) LegacySectionSelected(); } }
     public string SectionTitle => SelectedSection == ServersSection ? ServersPageTitle : Sections[SelectedSection];
     private string? error;
     public string? Error { get => error; set { error = value; Changed(); } }
@@ -176,7 +176,7 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
         GitBranchName = null; Changed(nameof(GitBranchName)); Changed(nameof(HasGitBranch));
         await RefreshGitBranchAsync();
         BindRun();
-        await BindDockerAsync(ct);
+        await BindDockerIfVisibleAsync(ct);
         await BindRecoveredAsync(ct);
         var restored = navigation.GetValueOrDefault(project.Id);
         SelectedSection = SelectedSection == 7 ? 7 : restored?.Section ?? 0;
@@ -235,7 +235,7 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
             Documents = loaded;
             EnvironmentSettings = environment; Changed(nameof(EnvironmentSettings));
             BindRun();
-            await BindDockerAsync(ct);
+            await BindDockerIfVisibleAsync(ct);
             Changed(nameof(PolicySettings));
             Documents.Changed += DocumentsChanged;
             SelectedDocument = loaded.Get(loaded.ConfigurationPath);
@@ -350,7 +350,7 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
         if (Documents is not null) Documents.Changed -= DocumentsChanged;
         Documents = loaded; EnvironmentSettings = environment;
         BindRun();
-        await BindDockerAsync(ct);
+        await BindDockerIfVisibleAsync(ct);
         SelectedDocument = loaded.Get(loaded.ConfigurationPath);
         loaded.Changed += DocumentsChanged;
         Changed(nameof(EnvironmentSettings)); Changed(nameof(PolicySettings));

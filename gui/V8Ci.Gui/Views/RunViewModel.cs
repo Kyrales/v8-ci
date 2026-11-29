@@ -226,17 +226,33 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
                 !await ReadinessService.FilesMatchAsync(result.PreparedSnapshot, ct) ||
                 !await checker.IsDockerImageCurrentAsync(result.PreparedSnapshot, updated, ct))
             { Invalidate(); Error = "Образ или настройки изменились во время подтверждения. Повторите проверку."; return false; }
-            var settings = await V8Ci.Gui.Docker.ImageSettings.LoadAsync(documents, ct);
             var image = new V8Ci.Gui.Docker.DockerImage(updated.ImageReference, updated.ImageId, 0, updated.Context, updated.Endpoint, updated.ContextFingerprint);
-            foreach (var name in Profiles.Select(choice => choice.Name).Append(EffectiveProfileName).Distinct().ToArray())
+            var localKey = V8Ci.Gui.Servers.LocalProjectKey.From(documents);
+            var preferences = localImages?.Read(localKey);
+            var localProfile = SelectedProfile?.Name ?? documents.ReadYamlScalar(documents.ConfigurationPath, ["default_profile"]);
+            var localBinding = preferences?.Bindings.SingleOrDefault(value => value.Profile == localProfile && value.Image.Reference == updated.ImageReference);
+            if (localBinding is not null)
             {
-                var previous = V8Ci.Gui.Docker.ImageSettings.AppliedImage(documents, name, updated.ImageReference);
-                if (previous is not null && previous.Context == updated.Context && previous.Endpoint == updated.Endpoint)
-                    settings.RecordAppliedImage(name, image);
+                var expected = ReadinessService.Argument(result.PreparedSnapshot.Arguments, "--expected-docker-image-id");
+                if (preferences!.PendingApply is not null || localBinding.Image.Id != expected || localBinding.Image.Context != updated.Context || localBinding.Image.Endpoint != updated.Endpoint)
+                    throw new IOException("Локальная привязка образа изменена во время подтверждения.");
+                await localImages!.SaveAsync(localKey, preferences with { Bindings = preferences.Bindings.Select(value =>
+                    value.EngineId == localBinding.EngineId && value.Image.Reference == updated.ImageReference && value.Image.Context == updated.Context &&
+                    value.Image.Endpoint == updated.Endpoint && value.Image.Id == expected ? value with { Image = image } : value).ToArray() }, ct);
             }
-            if (settings.Document.NeedsDiffApproval) documents.ApproveRewrite(settings.Document.Path, settings.Document.DraftHash);
-            if (!await SaveUpdatedDockerImage(ct) || documents.IsDirty)
-            { Error = "Не удалось сохранить выбор новой сборки. Сохраните настройки и повторите проверку."; return false; }
+            else
+            {
+                var settings = await V8Ci.Gui.Docker.ImageSettings.LoadAsync(documents, ct);
+                foreach (var name in Profiles.Select(choice => choice.Name).Append(EffectiveProfileName).Distinct().ToArray())
+                {
+                    var previous = V8Ci.Gui.Docker.ImageSettings.AppliedImage(documents, name, updated.ImageReference);
+                    if (previous is not null && previous.Context == updated.Context && previous.Endpoint == updated.Endpoint)
+                        settings.RecordAppliedImage(name, image);
+                }
+                if (settings.Document.NeedsDiffApproval) documents.ApproveRewrite(settings.Document.Path, settings.Document.DraftHash);
+                if (!await SaveUpdatedDockerImage(ct) || documents.IsDirty)
+                { Error = "Не удалось сохранить выбор новой сборки. Сохраните настройки и повторите проверку."; return false; }
+            }
         }
         catch (OperationCanceledException) { Status = "Проверка отменена"; return false; }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidOperationException or JsonException or ArgumentException)

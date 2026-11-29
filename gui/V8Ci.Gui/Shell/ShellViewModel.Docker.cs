@@ -1,6 +1,8 @@
 using System.ComponentModel;
 using V8Ci.Gui.Docker;
 using V8Ci.Gui.Views;
+using V8Ci.Gui.Configuration;
+using System.IO;
 
 namespace V8Ci.Gui.Shell;
 
@@ -8,6 +10,28 @@ public sealed partial class ShellViewModel
 {
     private readonly Dictionary<string, DockerViewModel> dockerModels = [];
     public DockerViewModel? DockerSettings { get; private set; }
+    internal Dictionary<V8Ci.Gui.Servers.LocalProjectKey, LocalImageBuildSession> LocalImageBuilds { get; } = [];
+    private DocumentSet? boundDockerDocuments;
+    private Task legacyBindingTask = Task.CompletedTask;
+    public Task EnsureLegacyDockerAsync(CancellationToken ct)
+    {
+        if (Documents is null || EnvironmentSettings is null || ReferenceEquals(boundDockerDocuments, Documents) && DockerSettings is not null)
+            return Task.CompletedTask;
+        return legacyBindingTask.IsCompleted ? legacyBindingTask = BindDockerAsync(ct) : legacyBindingTask;
+    }
+    private async void LegacySectionSelected()
+    {
+        try { await EnsureLegacyDockerAsync(CancellationToken.None); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException or System.Text.Json.JsonException)
+        { Error = "Не удалось открыть Docker (Legacy): " + error.Message; }
+    }
+    private Task BindDockerIfVisibleAsync(CancellationToken ct)
+    {
+        boundDockerDocuments = null;
+        if (SelectedSection == 5) return EnsureLegacyDockerAsync(ct);
+        DockerSettings = null; Changed(nameof(DockerSettings));
+        return Task.CompletedTask;
+    }
     private async Task BindDockerAsync(CancellationToken ct)
     {
         if (Documents is null || EnvironmentSettings is null) return;
@@ -28,9 +52,9 @@ public sealed partial class ShellViewModel
             model.ConfirmImageApplication = message => ConfirmImageApplication(message);
         }
         else model.SetWorkspace(Documents, EnvironmentSettings, settings);
-        DockerSettings = model; Changed(nameof(DockerSettings));
+        DockerSettings = model; boundDockerDocuments = Documents; Changed(nameof(DockerSettings));
         model.RefreshTarget();
-        if (Run is { InputsEditable: true }) Run.DockerContext = model.Context;
+        if (Run is { InputsEditable: true } && LocalImages.Read(V8Ci.Gui.Servers.LocalProjectKey.From(Documents))?.Bindings.Count is not > 0) Run.DockerContext = model.Context;
     }
     private void DockerStateChanged(object? sender, PropertyChangedEventArgs args)
     {
