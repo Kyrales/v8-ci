@@ -8,7 +8,7 @@ namespace V8Ci.Gui.Docker;
 public sealed class LocalImageCatalog(string executable, OperationRegistry registry, LocalImageSettingsStore store,
     IReadOnlyDictionary<string,string>? probeEnvironment = null)
 {
-    internal const string MetadataFormat = "{\"Id\":{{json .Id}},\"Size\":{{json .Size}},\"Created\":{{json .Created}},\"Metadata\":{{json .Metadata}},\"Labels\":{{json .Config.Labels}},\"RepoDigests\":{{json .RepoDigests}}}";
+    internal const string MetadataFormat = "{\"Id\":{{json .Id}},\"Size\":{{json .Size}},\"Created\":{{json .Created}},\"Metadata\":{{json .Metadata}},\"Labels\":{{if .Config}}{{json (index .Config \"Labels\")}}{{else}}null{{end}},\"RepoDigests\":{{json .RepoDigests}}}";
     private async Task EnsureAsync(OperationSnapshot owner, LocalDesktopInfo desktop, CancellationToken ct)
     {
         var actual = await new LocalDesktop(executable,registry,probeEnvironment).ProbeAsync(owner,ct);
@@ -18,19 +18,30 @@ public sealed class LocalImageCatalog(string executable, OperationRegistry regis
     {
         await EnsureAsync(owner,desktop,ct);
         var runtime=new DockerRuntime(executable,probeEnvironment);
-        var listed=await new DockerClient(executable,owner,probeEnvironment).ListImagesAsync(desktop.Identity.Context,ct);
+        var listed=await new DockerClient(executable,owner,probeEnvironment).ListImageReferencesAsync(desktop.Identity.Context,ct);
+        var metadataById=new Dictionary<string,JsonElement>(StringComparer.Ordinal);
+        foreach(var ids in listed.Select(image=>image.Id).Distinct(StringComparer.Ordinal).Chunk(16))
+        {
+            var output=await runtime.ProbeAsync(owner,["--context",desktop.Identity.Context,"image","inspect",..ids,"--format",MetadataFormat],ct);
+            foreach(var line in output.Split('\n',StringSplitOptions.RemoveEmptyEntries|StringSplitOptions.TrimEntries))
+            {
+                using var json=JsonDocument.Parse(line);var data=json.RootElement;var id=data.GetProperty("Id").GetString();
+                if(id is null || !ids.Contains(id,StringComparer.Ordinal) || !metadataById.TryAdd(id,data.Clone()))
+                    throw new IOException("Docker вернул неожиданные метаданные образа. Обновите список.");
+            }
+            if(ids.Any(id=>!metadataById.ContainsKey(id)))throw new IOException("Docker не вернул метаданные всех образов. Обновите список.");
+        }
         var result=new List<ServerImage>();
         foreach(var image in listed)
         {
-            using var json=JsonDocument.Parse(await runtime.ProbeAsync(owner,["--context",desktop.Identity.Context,"image","inspect",image.Reference,"--format",MetadataFormat],ct));
-            var data=json.RootElement;
-            if(data.GetProperty("Id").GetString()!=image.Id)throw new IOException("Образ изменился во время чтения списка.");
+            var data=metadataById[image.Id];
+            if(!data.GetProperty("Size").TryGetInt64(out var size)||size<0)throw new IOException("Docker не подтвердил размер образа.");
             var labels=data.TryGetProperty("Labels",out var value)&&value.ValueKind==JsonValueKind.Object?value:default;
             var ci=labels.ValueKind==JsonValueKind.Object && (labels.TryGetProperty("onec.version",out _) || labels.TryGetProperty("v8-ci.build-operation",out _));
             var digests=data.TryGetProperty("RepoDigests",out var dig)&&dig.ValueKind==JsonValueKind.Array?dig.EnumerateArray().Select(v=>v.GetString()!).ToArray():[];
             DateTimeOffset? created=data.TryGetProperty("Created",out var creation)&&DateTimeOffset.TryParse(creation.GetString(),out var parsed)?parsed:null;
             DateTimeOffset? placed=data.TryGetProperty("Metadata",out var metadata)&&metadata.ValueKind==JsonValueKind.Object&&metadata.TryGetProperty("LastTagTime",out var time)&&DateTimeOffset.TryParse(time.GetString(),out var tagged)&&tagged>DateTimeOffset.UnixEpoch?tagged:null;
-            result.Add(new(image.Reference,image.Id,digests,ci){SizeDisplay=image.SizeLabel,CreatedAt=created,PlacedAt=placed});
+            result.Add(new(image.Reference,image.Id,digests,ci){SizeDisplay=(image with{SizeBytes=size}).SizeLabel,CreatedAt=created,PlacedAt=placed});
         }
         await EnsureAsync(owner,desktop,ct);return result;
     }

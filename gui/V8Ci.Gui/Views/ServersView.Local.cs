@@ -43,7 +43,8 @@ public partial class ServersView
             var update = Button(hasSession ? "Открыть сборку" : "Обновить CI-образ", () => ShowLocalImageBuildAsync(ct),
                 hasSession || localDesktop is not null && preferences.PendingApply is null && Shell.Operations.CanUseProject(documents.Project));
             update.SetResourceReference(StyleProperty, "PrimaryButton");
-            ContentPanel.Children.Add(Row("Рабочий CI-образ", binding?.Image.Reference ?? "Образ ещё не подготовлен", update));
+            var configuredImage=Shell.Run?.RunImageReference;
+            ContentPanel.Children.Add(Row("Рабочий CI-образ", binding?.Image.Reference ?? (string.IsNullOrWhiteSpace(configuredImage)?"Образ для запуска не выбран":configuredImage), update));
             if (preferences.PendingApply is not null)
                 ContentPanel.Children.Add(Row("Незавершённое применение образа", "Проверьте состояние прежней операции перед новым запуском.", Button("Проверить результат", async () =>
                 {
@@ -70,6 +71,13 @@ public partial class ServersView
         ++localPageRevision;
         if(Shell.Documents is not {} documents)return;
         Shell.ServersPageTitle="Образы на текущем ПК";ServerToolbar.Visibility=Visibility.Visible;
+        ContentPanel.Children.Clear();
+        ContentPanel.Children.Add(Button("← Назад",()=>ShowLocalCardAsync(ct)));
+        var loading=Text("Чтение образов Docker на текущем ПК…");
+        var meter=new ProgressBar{IsIndeterminate=true,Height=8,Margin=new Thickness(0,8,0,12)};
+        ContentPanel.Children.Add(loading);ContentPanel.Children.Add(meter);
+        try
+        {
         var owner=LocalOwner(documents);
         var desktop=await new LocalDesktop(DockerExecutable(),Shell.Operations).ProbeAsync(owner,ct);
         var catalog=new LocalImageCatalog(DockerExecutable(),Shell.Operations,Shell.LocalImages);
@@ -98,6 +106,10 @@ public partial class ServersView
         if(secondary.Children.Count>0)ContentPanel.Children.Add(new Expander{Header="Служебные и прочие образы · "+secondary.Children.Count,Content=secondary,IsExpanded=false});
         if(images.Count==0)ContentPanel.Children.Add(Text("На текущем ПК нет образов."));
         ContentPanel.Children.Add(Button("Назад",()=>ShowLocalCardAsync(ct)));
+        }
+        catch(Exception error) when(error is IOException or System.Text.Json.JsonException or InvalidOperationException or TimeoutException)
+        {loading.Text="Не удалось получить список образов Docker. Повторите попытку.";throw;}
+        finally{ContentPanel.Children.Remove(meter);}
     }
 
     private async Task ShowLocalRegistryAsync(OperationSnapshot owner,LocalDesktopInfo desktop,LocalImageCatalog catalog,CancellationToken ct)
