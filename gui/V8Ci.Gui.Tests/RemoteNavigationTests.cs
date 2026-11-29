@@ -258,8 +258,8 @@ public sealed class RemoteNavigationTests
                     Assert.DoesNotContain(Walk(window).OfType<RunView>(),item => item.IsVisible);
                     var servers = Walk(window).OfType<ServersView>().Single(item => item.IsVisible);
                     var selector = Assert.IsType<System.Windows.Controls.ComboBox>(servers.FindName("ServerList"));
-                    Assert.False(selector.IsEnabled);
-                    Assert.Null(selector.SelectedItem);
+                    Assert.True(selector.IsEnabled);
+                    Assert.Equal("Текущий ПК", Assert.IsType<ServerTargetChoice>(selector.SelectedItem).Name);
                 }
                 finally { window.Close(); }
             });

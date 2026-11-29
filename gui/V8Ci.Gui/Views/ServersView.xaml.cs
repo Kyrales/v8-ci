@@ -50,7 +50,7 @@ public partial class ServersView : UserControl
             try { profiles.AddRange(store.Load()); }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
             { StatusText.Text = "Не удалось прочитать профили серверов."; }
-            selected = profiles.FirstOrDefault();
+            selected = null;
             RefreshServerList(selected);
             ShowCard();
         };
@@ -59,12 +59,13 @@ public partial class ServersView : UserControl
     private void RefreshServerList(ServerProfile? item)
     {
         refreshingList = true;
-        ServerList.ItemsSource = profiles.ToArray();
-        ServerList.SelectedItem = DataContext is ShellViewModel { HasProject: true } ? item : null;
+        var choices = new[] { new ServerTargetChoice("Текущий ПК", null) }.Concat(profiles.Select(profile => new ServerTargetChoice(profile.Name, profile))).ToArray();
+        ServerList.ItemsSource = choices;
+        ServerList.SelectedItem = choices.FirstOrDefault(choice => choice.Profile?.Id == item?.Id) ?? choices[0];
         refreshingList = false;
     }
 
-    private void DisconnectRequested(object? sender, EventArgs e) => DisconnectCore();
+    private void DisconnectRequested(object? sender, EventArgs e) { DisconnectCore(); selected = null; }
     private void ShellChanged(object? sender, PropertyChangedEventArgs e)
     {
         if (e.PropertyName != nameof(ShellViewModel.HasProject)) return;
@@ -74,8 +75,12 @@ public partial class ServersView : UserControl
 
     private void SelectServer(object sender, SelectionChangedEventArgs e)
     {
-        if (refreshingList || DataContext is not ShellViewModel { HasProject: true } ||
-            ServerList.SelectedItem is not ServerProfile profile) return;
+        if (refreshingList || DataContext is not ShellViewModel { HasProject: true }) return;
+        var profile = (ServerList.SelectedItem as ServerTargetChoice)?.Profile ?? ServerList.SelectedItem as ServerProfile;
+        if (profile is null)
+        {
+            DisconnectCore(); selected = null; Shell.ReturnToLocal(); ShowCard(); return;
+        }
         if (selected?.Id != profile.Id) DisconnectCore();
         selected = profile;
         ShowCard();
@@ -129,7 +134,7 @@ public partial class ServersView : UserControl
         if (DataContext is not ShellViewModel { HasProject: true }) return;
         if (selected is not { } profile)
         {
-            ContentPanel.Children.Add(Text("Добавьте Linux-сервер для управления v8-ci."));
+            if (IsVisible) _ = ShowLocalCardAsync(ConnectionToken);
             return;
         }
         ContentPanel.Children.Add(Row(profile.Name, $"{profile.Host}:{profile.Port} · {profile.Username}",
