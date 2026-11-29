@@ -1,0 +1,176 @@
+using System.IO;
+using System.Windows;
+using System.Windows.Automation;
+using System.Windows.Controls;
+using V8Ci.Gui.Servers;
+using static V8Ci.Gui.Views.ServersView;
+
+namespace V8Ci.Gui.Views;
+
+// Shared presentation of component choices; no SSH, Docker processes or preference writes.
+internal sealed class ImageCompositionView : StackPanel
+{
+    private readonly Func<RemoteImageInputs> readInputs;
+    private readonly Action<RemoteImageBuildPlan> setPaths;
+    internal PasswordBox BasePassword { get; }
+    internal event EventHandler? Changed;
+    internal RemoteImageInputs ReadInputs() => readInputs();
+    internal void SetServerPaths(RemoteImageBuildPlan layout) => setPaths(layout);
+
+    internal ImageCompositionView(ServersView owner, RemoteImageInputs? saved, bool showServerPaths, RemoteImageInputs? draft = null)
+    {
+        var current = draft ?? saved ?? new RemoteImageInputs();
+        var hasBase = saved is not null && (showServerPaths || File.Exists(saved.Base.LocalPath));
+        var hasPlatform = saved is not null && (showServerPaths || File.Exists(saved.Platform.LocalPath));
+        var hasEdt = saved is not null && (showServerPaths || saved.Edt is null || File.Exists(saved.Edt.LocalPath));
+        var hasRunner = saved is not null && (showServerPaths || saved.RunnerCommit is not null);
+        Panel ImageSection(string title, string? hint = null) => owner.ImageSection(title, hint, this);
+        TextBlock PathSummary(Panel panel, string location) => owner.PathSummary(panel, location);
+        TextBlock ServerPath(Panel panel) => showServerPaths ? owner.ServerPath(panel) : new TextBlock();
+        TextBox Input(Panel panel, string label, string value) => owner.Input(panel, label, value);
+        TextBox FileInput(Panel panel, string label, string value, string filter) => owner.FileInput(panel, label, value, filter);
+        Button Button(string title, Action action) => owner.Button(title, action);
+        var baseSection = ImageSection("Исходная база");
+        var baseMode = SourceOptions(baseSection, "Источник базы", ["Оставить текущий", "Выгрузка .dt", "Файловая база 1Cv8.1CD"],
+            hasBase, hasBase ? 0 : current.BaseFormat == RemoteBaseFormat.File ? 2 : 1);
+        var baseCurrent = PathSummary(baseSection,"На ПК");
+        var baseEditor = new StackPanel();
+        var baseFile = FileInput(baseEditor, "Путь на ПК", current.Base.LocalPath, "Исходная база|*.dt;*.1cd|Все файлы|*");
+        baseSection.Children.Add(baseEditor);
+        var baseLocation = ServerPath(baseSection);
+        var baseDirectory=new BaseNameEditor(baseLocation,current.BaseName);
+        if (showServerPaths) baseSection.Children.Add(baseDirectory);
+        var credentials = new StackPanel();
+        var baseLogin = Input(credentials, "Логин базы", current.BaseLogin);
+        credentials.Children.Add(Text("Пароль базы"));
+        var basePassword = new PasswordBox { Margin = new Thickness(0, 2, 0, 8) };
+        AutomationProperties.SetName(basePassword, "Пароль базы");
+        credentials.Children.Add(basePassword);
+        baseSection.Children.Add(credentials);
+
+        var platformSection = ImageSection("Платформа 1С", "Linux x64 · .run или ZIP");
+        var platformMode = SourceOptions(platformSection, "Источник платформы", ["Оставить текущий", "Выбрать файл на ПК"],
+            hasPlatform, hasPlatform ? 0 : 1);
+        var platformCurrent = PathSummary(platformSection,"На ПК");
+        var platformCurrentVersion = Text("");
+        platformSection.Children.Add(platformCurrentVersion);
+        var platformEditor = new StackPanel();
+        var platform = FileInput(platformEditor, "Путь на ПК", current.Platform.LocalPath, "Linux установщик|*.run;*.zip|Все файлы|*");
+        var platformVersion = Input(platformEditor, "Версия платформы 1С", current.PlatformVersion);
+        platformSection.Children.Add(platformEditor);
+        var platformLocation = ServerPath(platformSection);
+
+        var edtSection = ImageSection("EDT", "Offline Linux x64 · .tar.gz");
+        var edtMode = SourceOptions(edtSection, "Источник EDT", ["Оставить текущий", "Выбрать файл на ПК", "Без EDT"],
+            hasEdt, hasEdt ? 0 : current.Edt is null ? 2 : 1);
+        var edtCurrent = PathSummary(edtSection,"На ПК");
+        var edtCurrentVersion = Text("");
+        edtSection.Children.Add(edtCurrentVersion);
+        var edtEditor = new StackPanel();
+        var edtFile = FileInput(edtEditor, "Путь на ПК", current.Edt?.LocalPath ?? "", "Архив EDT|*.tar.gz|Все файлы|*");
+        var edtVersion = Input(edtEditor, "Версия EDT", current.EdtVersion);
+        edtSection.Children.Add(edtEditor);
+        var edtLocation = ServerPath(edtSection);
+
+        var runnerSection = ImageSection("v8-runner");
+        static string DisplayRepository(string value) => value.TrimEnd('/').EndsWith(".git", StringComparison.OrdinalIgnoreCase)
+            ? value.TrimEnd('/')[..^4] : value;
+        var runnerMode = SourceOptions(runnerSection, "Источник v8-runner", ["Оставить текущий", "Изменить репозиторий или версию"],
+            hasRunner, hasRunner ? 0 : 1);
+        var runnerEditor = new StackPanel();
+        var runner = Input(runnerEditor, "Репозиторий", DisplayRepository(current.RunnerRepository));
+        var openRepository = Button("↗", () =>
+        {
+            var url = (runnerMode.SelectedIndex == 0 ? saved!.RunnerRepository : runner.Text).Trim();
+            if (!Uri.TryCreate(url, UriKind.Absolute, out var address) || address.Scheme != "https" || address.UserInfo.Length != 0)
+                throw new ArgumentException("Укажите HTTPS-адрес репозитория.");
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(address.AbsoluteUri) { UseShellExecute = true });
+        });
+        openRepository.ToolTip = "Открыть репозиторий в браузере";
+        openRepository.VerticalAlignment = VerticalAlignment.Center;
+        AutomationProperties.SetName(openRepository, "Открыть репозиторий v8-runner в браузере");
+        var repositoryRow = new DockPanel();
+        DockPanel.SetDock(openRepository, Dock.Right);
+        repositoryRow.Children.Add(openRepository);
+        var runnerFields = new StackPanel();
+        var runnerCurrent = Text("");
+        runnerFields.Children.Add(runnerCurrent);
+        runnerFields.Children.Add(runnerEditor);
+        repositoryRow.Children.Add(runnerFields);
+        runnerSection.Children.Add(repositoryRow);
+        var revision = Input(runnerEditor, "Версия / ветка", current.RunnerRevision);
+        var runnerLocation = ServerPath(runnerSection);
+        RemoteImageInputs Read()
+        {
+            var format = baseMode.SelectedIndex == 0 ? saved!.BaseFormat : baseMode.SelectedIndex == 2 ? RemoteBaseFormat.File : RemoteBaseFormat.Dump;
+            return new RemoteImageInputs
+            {
+                BaseFormat = format, Base = baseMode.SelectedIndex == 0 ? saved!.Base : new(baseFile.Text.Trim()),
+                Platform = platformMode.SelectedIndex == 0 ? saved!.Platform : new(platform.Text.Trim()),
+                Edt = edtMode.SelectedIndex == 0 ? saved!.Edt : edtMode.SelectedIndex == 2 ? null : new(edtFile.Text.Trim()),
+                PlatformVersion = platformMode.SelectedIndex == 0 ? saved!.PlatformVersion : platformVersion.Text.Trim(),
+                EdtVersion = edtMode.SelectedIndex == 0 ? saved!.EdtVersion : edtVersion.Text.Trim(),
+                RunnerRepository = runnerMode.SelectedIndex == 0 ? saved!.RunnerRepository : runner.Text.Trim(),
+                RunnerRevision = runnerMode.SelectedIndex == 0 ? saved!.RunnerRevision : revision.Text.Trim(),
+                RunnerServerPath = runnerMode.SelectedIndex == 0 ? saved!.RunnerServerPath : null,
+                RunnerStorageScope = runnerMode.SelectedIndex == 0 ? saved!.RunnerStorageScope : null,
+                RunnerCommit=runnerMode.SelectedIndex==0?saved!.RunnerCommit:null,
+                RunnerVersion=runnerMode.SelectedIndex==0?saved!.RunnerVersion:null,
+                RunnerSha256=runnerMode.SelectedIndex==0?saved!.RunnerSha256:null,
+                BaseLogin = format == RemoteBaseFormat.File ? baseLogin.Text : "",
+                BaseName=baseDirectory.SelectedName,
+                TargetRepository=current.TargetRepository,
+                ServerWithoutInternet=current.ServerWithoutInternet,ImageFilesDirectory=current.ImageFilesDirectory
+            };
+        }
+        void Refresh()
+        {
+            baseDirectory.SelectFormat(baseMode.SelectedIndex==0?saved!.BaseFormat:baseMode.SelectedIndex==2?RemoteBaseFormat.File:RemoteBaseFormat.Dump);
+            baseEditor.Visibility = baseMode.SelectedIndex == 0 ? Visibility.Collapsed : Visibility.Visible;
+            ((FrameworkElement)baseCurrent.Parent).Visibility = baseMode.SelectedIndex == 0 ? Visibility.Visible : Visibility.Collapsed;
+            baseCurrent.Text = saved?.Base.LocalPath ?? "";
+            platformEditor.Visibility = platformMode.SelectedIndex == 0 ? Visibility.Collapsed : Visibility.Visible;
+            ((FrameworkElement)platformCurrent.Parent).Visibility = platformMode.SelectedIndex == 0 ? Visibility.Visible : Visibility.Collapsed;
+            platformCurrent.Text = saved?.Platform.LocalPath ?? "";
+            platformCurrentVersion.Visibility = platformMode.SelectedIndex == 0 ? Visibility.Visible : Visibility.Collapsed;
+            platformCurrentVersion.Text = "Версия   " + saved?.PlatformVersion;
+            edtEditor.Visibility = edtMode.SelectedIndex == 1 ? Visibility.Visible : Visibility.Collapsed;
+            ((FrameworkElement)edtCurrent.Parent).Visibility = edtMode.SelectedIndex == 0 && saved?.Edt is not null ? Visibility.Visible : Visibility.Collapsed;
+            edtCurrent.Text = saved?.Edt?.LocalPath ?? "";
+            edtCurrentVersion.Visibility = edtMode.SelectedIndex == 0 ? Visibility.Visible : Visibility.Collapsed;
+            edtCurrentVersion.Text = saved?.Edt is null ? "Без EDT" : "Версия   " + saved.EdtVersion;
+            runnerEditor.Visibility = runnerMode.SelectedIndex == 0 ? Visibility.Collapsed : Visibility.Visible;
+            runnerCurrent.Visibility = runnerMode.SelectedIndex == 0 ? Visibility.Visible : Visibility.Collapsed;
+            runnerCurrent.Text = "Репозиторий   " + DisplayRepository(saved?.RunnerRepository ?? "")
+                + "\nВерсия / ветка   " + saved?.RunnerRevision;
+            var inputs = Read();
+            credentials.Visibility = inputs.BaseFormat == RemoteBaseFormat.File ? Visibility.Visible : Visibility.Collapsed;
+            if (inputs.BaseFormat != RemoteBaseFormat.File) basePassword.Clear();
+            Changed?.Invoke(this, EventArgs.Empty);
+        }
+        readInputs = Read;
+        BasePassword = basePassword;
+        setPaths = layout =>
+        {
+            if (!showServerPaths) return;
+            baseDirectory.SetPath(layout.BasePath,Read().BaseFormat);
+            platformLocation.Text = layout.PlatformPath;
+            edtLocation.Text = layout.EdtPath ?? "";
+            runnerLocation.Text = layout.RunnerPath;
+            baseLocation.ToolTip = Read().Base.ExistingServerPath is null ? "Файл будет скопирован с ПК: " + Read().Base.LocalPath + "\n" + layout.BasePath : layout.BasePath;
+            platformLocation.ToolTip = Read().Platform.ExistingServerPath is null ? "Файл будет скопирован с ПК: " + Read().Platform.LocalPath + "\n" + layout.PlatformPath : layout.PlatformPath;
+            edtLocation.ToolTip = Read().Edt is { ExistingServerPath: null } edt ? "Файл будет скопирован с ПК: " + edt.LocalPath + "\n" + layout.EdtPath : layout.EdtPath;
+            ((FrameworkElement)edtLocation.Parent).Visibility = layout.EdtPath is null ? Visibility.Collapsed : Visibility.Visible;
+
+        };
+        baseMode.SelectionChanged += (_, _) =>
+        {
+            baseFile.Tag = baseMode.SelectedIndex == 2 ? "Файловая база|1Cv8.1CD|Все файлы|*" : "Выгрузка базы|*.dt|Все файлы|*";
+            Refresh();
+        };
+        foreach (var mode in new[] { platformMode, edtMode, runnerMode }) mode.SelectionChanged += (_, _) => Refresh();
+        foreach (var field in new[] { baseFile, platform, edtFile, platformVersion, edtVersion, runner, revision }) field.TextChanged += (_, _) => Refresh();
+        baseDirectory.Changed = Refresh;
+        Refresh();
+    }
+}

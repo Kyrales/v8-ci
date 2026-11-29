@@ -312,14 +312,14 @@ public partial class ServersView : UserControl
         finally { busy = false; if(!background)IsEnabled = true; }
     }
 
-    private Button Button(string title, Func<Task> action, bool enabled = true)
+    internal Button Button(string title, Func<Task> action, bool enabled = true)
     {
         var button = new Button { Content = title, IsEnabled = enabled, Margin = new Thickness(0,0,8,4) };
         button.Click += async (_, _) => { ResetFeedback();await ExecuteAsync(action); };
         return button;
     }
-    private Button Button(string title, Action action, bool enabled = true) => Button(title, () => { action(); return Task.CompletedTask; }, enabled);
-    private static TextBlock Text(string value) => new() { Text = value, TextWrapping = TextWrapping.Wrap };
+    internal Button Button(string title, Action action, bool enabled = true) => Button(title, () => { action(); return Task.CompletedTask; }, enabled);
+    internal static TextBlock Text(string value) => new() { Text = value, TextWrapping = TextWrapping.Wrap };
     private static Panel Buttons(params Button[] buttons)
     {
         var panel = new WrapPanel();
@@ -345,7 +345,7 @@ public partial class ServersView : UserControl
         border.SetResourceReference(Border.BorderBrushProperty,"BorderBrush");
         return border;
     }
-    private TextBox Input(Panel panel, string label, string value, bool copyPath = false)
+    internal TextBox Input(Panel panel, string label, string value, bool copyPath = false)
     {
         panel.Children.Add(Text(label));
         var box = new TextBox { Text = value, Margin = new Thickness(0,2,0,8) };
@@ -370,7 +370,7 @@ public partial class ServersView : UserControl
         panel.Children.Add(box);
         return box;
     }
-    private TextBox FileInput(Panel panel, string label, string value, string filter)
+    internal TextBox FileInput(Panel panel, string label, string value, string filter)
     {
         var row = new DockPanel();
         panel.Children.Add(Text(label));
