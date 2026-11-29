@@ -9,6 +9,38 @@ namespace V8Ci.Gui.Tests;
 public sealed class CurrentPcImageProgressTests
 {
     [Fact]
+    public void FailedPreparationDoesNotMarkBuildAndVerificationAsCompleted()
+    {
+        Sta.Run(()=>
+        {
+            var view=new RemoteImageBuildProgressView("local/project:tag",local:true);
+            view.LocalProgress(new("prepare","Подготовка v8-runner"));
+            view.LocalResult(new("prepare",""),new(null,"local/project:tag",false,false,"GitHub limit",TimeSpan.FromSeconds(9)));
+            var texts=CurrentPcServersViewTests.Walk(view).OfType<TextBlock>().Select(value=>value.Text).ToArray();
+            Assert.Contains("! Подготовка контекста и v8-runner",texts);
+            Assert.Contains("○ Сборка Docker-образа",texts);
+            Assert.Contains("○ Проверка и применение",texts);
+        });
+    }
+    [Theory]
+    [InlineData("validate",0)]
+    [InlineData("prepare",1)]
+    [InlineData("build",2)]
+    [InlineData("verify",3)]
+    public void FailureKeepsTheActualStageAndStopsProgress(string stage,int index)
+    {
+        Sta.Run(()=>
+        {
+            var view=new RemoteImageBuildProgressView("local/project:tag",local:true);
+            view.LocalResult(new(stage,""),new(null,"local/project:tag",false,false,"failure",TimeSpan.FromSeconds(9)));
+            var stages=CurrentPcServersViewTests.Walk(view).OfType<TextBlock>().Select(value=>value.Text)
+                .Where(text=>text.StartsWith("✓ ")||text.StartsWith("! ")||text.StartsWith("○ ")).ToArray();
+            Assert.Equal(4,stages.Length);
+            for(var i=0;i<stages.Length;i++)Assert.StartsWith(i<index?"✓ ":i==index?"! ":"○ ",stages[i]);
+            Assert.False(CurrentPcServersViewTests.Walk(view).OfType<ProgressBar>().Single().IsIndeterminate);
+        });
+    }
+    [Fact]
     public void LocalProgressHasNoTransferAndKnownBytesOnlyShowPercentage()
     {
         Sta.Run(() =>

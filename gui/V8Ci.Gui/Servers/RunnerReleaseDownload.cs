@@ -27,7 +27,7 @@ internal static class RunnerReleaseDownload
     {
         var directory=inputs.ServerWithoutInternet?inputs.ImageFilesDirectory:
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"v8-ci-gui","image-files");
-        using var http=new HttpClient{Timeout=TimeSpan.FromMinutes(10)};
+        using var http=new HttpClient(new GitHubApiAuthorizationHandler()){Timeout=TimeSpan.FromMinutes(10)};
         http.DefaultRequestHeaders.UserAgent.ParseAdd("v8-ci-GUI");
         return await PrepareAsync(inputs,directory,http,ct,progress);
     }
@@ -125,7 +125,11 @@ internal static class RunnerReleaseDownload
 
     private static async Task<JsonDocument> JsonAsync(HttpClient http,string url,CancellationToken ct)
     {
-        using var response=await http.GetAsync(url,HttpCompletionOption.ResponseHeadersRead,ct);response.EnsureSuccessStatusCode();
+        using var response=await http.GetAsync(url,HttpCompletionOption.ResponseHeadersRead,ct);
+        if(response.StatusCode==HttpStatusCode.TooManyRequests ||
+            response.StatusCode==HttpStatusCode.Forbidden && response.Headers.TryGetValues("X-RateLimit-Remaining",out var remaining) && remaining.Contains("0"))
+            throw new IOException("Исчерпан лимит запросов GitHub при подготовке v8-runner. Войдите в GitHub на этом ПК командой gh auth login или дождитесь восстановления лимита и повторите сборку.");
+        response.EnsureSuccessStatusCode();
         await using var source=await response.Content.ReadAsStreamAsync(ct);using var output=new MemoryStream();
         var buffer=new byte[16384];int count;
         while((count=await source.ReadAsync(buffer,ct))!=0)

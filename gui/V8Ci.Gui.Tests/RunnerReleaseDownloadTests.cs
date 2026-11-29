@@ -49,6 +49,36 @@ public sealed class RunnerReleaseDownloadTests:IDisposable
     private static byte[] Binary(){var bytes=new byte[64];new byte[]{127,69,76,70,2,1,1}.CopyTo(bytes,0);bytes[16]=2;bytes[18]=62;bytes[20]=1;return bytes;}
     private RemoteImageInputs Inputs(string revision="0.11.3",string suffix="")=>new(){RunnerRepository="https://github.com/"+Slug+suffix,RunnerRevision=revision};
 
+    [Fact]
+    [Trait("Category","Workstation")]
+    public async Task WorkstationResolvesCurrentDevelopWithExistingCredentials()
+    {
+        Assert.Equal("1",Environment.GetEnvironmentVariable("V8CI_RUNNER_DOWNLOAD_ACCEPTANCE"));
+        using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(90));
+        using var runner=await RunnerReleaseDownload.PrepareAsync(Inputs("develop"),timeout.Token);
+        Assert.True(File.Exists(runner.LocalPath));
+        Assert.Matches("^[0-9a-f]{40}$",runner.Commit);
+        Assert.Matches("^[0-9a-f]{64}$",runner.Sha256);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.Forbidden)]
+    [InlineData(HttpStatusCode.TooManyRequests)]
+    public async Task RateLimitHasActionableRussianDiagnostic(HttpStatusCode status)
+    {
+        using var http=new HttpClient(new Handler(_=>
+        {
+            var response=new HttpResponseMessage(status);
+            response.Headers.Add("X-RateLimit-Remaining","0");
+            response.Headers.Add("X-RateLimit-Reset","1795979368");
+            return response;
+        }));
+        var error=await Assert.ThrowsAsync<IOException>(()=>RunnerReleaseDownload.PrepareAsync(Inputs("develop"),root,http,default));
+        Assert.Contains("лимит",error.Message);
+        Assert.Contains("GitHub",error.Message);
+        Assert.Contains("gh auth login",error.Message);
+    }
+
     [Theory]
     [InlineData("0.11.3","")]
     [InlineData("v0.11.3",".git")]

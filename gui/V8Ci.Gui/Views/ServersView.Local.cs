@@ -263,7 +263,7 @@ public partial class ServersView
             progress.Elapsed(result?.Duration ?? session.Clock.Elapsed, result is not null);
             if (result is null) return;
             var success = result.Verified && result.Application?.Applied == true && !result.Uncertain;
-            progress.Update("complete", result.Error ?? result.Application?.Message ?? "", success ? "succeeded" : result.Uncertain ? "unknown" : "failed", success);
+            progress.LocalResult(session.Progress, result);
             if (!session.Notified)
             { session.Notified = true; ShowResult(result.Error ?? result.Application?.Message ?? "Сборка завершена.", success); }
         }
