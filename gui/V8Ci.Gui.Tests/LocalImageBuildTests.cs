@@ -11,6 +11,14 @@ public sealed class LocalImageBuildTests : IDisposable
 {
     private readonly string root = Directory.CreateTempSubdirectory("local-image-build-").FullName;
     [Theory]
+    [InlineData("")]
+    [InlineData("8.5")]
+    [InlineData("../8.5.4.2072")]
+    public void MissingOrInvalidPlatformDoesNotProduceAnApparentlyReadyTag(string version)
+    {
+        Assert.Throws<ArgumentException>(()=>LocalImageBuild.Reference(new RemoteImageInputs {PlatformVersion=version},"local/project"));
+    }
+    [Theory]
     [InlineData(false, false, "local/project:8.5.4.2072_no-edt_dt")]
     [InlineData(false, true, "local/project:8.5.4.2072_2026.2.2_dt")]
     [InlineData(true, false, "local/project:8.5.4.2072_no-edt_1cd")]
