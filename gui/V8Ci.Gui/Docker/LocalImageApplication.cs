@@ -95,6 +95,8 @@ public sealed class LocalImageApplication
                 return new(false, false, error is OperationCanceledException ? "Применение отменено; кандидат сохранён отдельно." : error.Message);
             }
             if (pending.Phase == LocalApplyPhase.Committed) return new(false, true, "Применение требует итоговой сверки после сохранения: " + error.Message);
+            if (error is OperationCanceledException or LocalDockerCommandException { Uncertain: true })
+                return new(false, true, "Ответ Docker при применении потерян. Выполните сверку состояния; блокировка сохранена.");
             try
             {
                 using var recovery = new CancellationTokenSource(TimeSpan.FromMinutes(2));
