@@ -10,6 +10,24 @@ namespace V8Ci.Gui.Tests;
 
 public sealed class ImageListParityTests
 {
+    [Fact]
+    public void ProjectFilterKeepsServiceGroupAndSearchDoesNotRevealUnrelatedCiImages()
+    {
+        Sta.Run(()=>
+        {
+            var view=new ServersView();var own=Image("local/example-ci:current",'a');var other=Image("local/unrelated:latest",'b');var service=Image("postgres:latest",'c') with{IsCiImage=false};
+            view.RenderImageSearch("project",[own,other,service],image=>view.RenderImageRow(image,image==own,"Используется для CI"),image=>image.IsCiImage,
+                image=>ProjectImages.Matches(image,"example",[own.Reference]));
+            var panel=(StackPanel)view.FindName("ContentPanel");
+            bool Contains(string reference)=>CurrentPcServersViewTests.Walk(panel).OfType<TextBlock>().Any(text=>text.Text==reference);
+            Assert.True(Contains(own.Reference));Assert.False(Contains(other.Reference));Assert.True(Contains(service.Reference));
+            Assert.Single(CurrentPcServersViewTests.Walk(panel).OfType<Expander>());
+            var query=CurrentPcServersViewTests.Walk(panel).OfType<TextBox>().Single();query.Text="unrelated";Assert.False(Contains(other.Reference));
+            var filter=CurrentPcServersViewTests.Walk(panel).OfType<CheckBox>().Single();filter.IsChecked=false;Assert.True(Contains(other.Reference));
+            filter.IsChecked=true;query.Clear();Assert.True(Contains(own.Reference));Assert.False(Contains(other.Reference));
+        });
+    }
+
     [Theory]
     [InlineData(1024, 500)]
     [InlineData(1366, 650)]
@@ -24,7 +42,7 @@ public sealed class ImageListParityTests
             var wentBack=false;
             view.RenderImageNavigation(()=>{wentBack=true;return Task.CompletedTask;},new Button{Content="Обновить список"},new Button{Content="Получить из registry"});
             var images=Enumerable.Range(0,60).Select(index=>Image("local/project:version-"+index,'a')).ToArray();
-            view.RenderImageSearch("test",images,image=>view.RenderImageRow(image,image==images[0],"Используется для CI",new Button{Content="Использовать для CI"}));
+            view.RenderImageSearch("test",images,image=>view.RenderImageRow(image,image==images[0],"Используется для CI",new Button{Content=image==images[0]?"Удалить":"Использовать для CI"}),project:_=>true);
             var panel=(StackPanel)view.FindName("ContentPanel");
             ((Panel)panel.Parent).Children.Remove(panel);
             var outer=new ScrollViewer{Content=panel,Width=width-220,Height=height,VerticalScrollBarVisibility=ScrollBarVisibility.Auto};

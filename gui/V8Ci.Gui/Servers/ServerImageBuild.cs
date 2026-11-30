@@ -16,6 +16,7 @@ public sealed record RemoteImageInput(string LocalPath, string? ExistingServerPa
 
 public sealed record RemoteImageInputs
 {
+    public string? ProjectName { get; init; }
     public const string DefaultRunnerRepository = "https://github.com/Kyrales/v8-runner-rust.git";
     public RemoteBaseFormat BaseFormat { get; init; }
     public RemoteImageInput Base { get; init; } = new("");
@@ -355,9 +356,11 @@ public sealed partial class ServerImageBuild
             Repository = "v8-ci-remote", RequiresEdt = inputs.Edt is not null, OnecVersion = inputs.PlatformVersion,
             EdtVersion = inputs.EdtVersion, SeedMode = inputs.BaseFormat == RemoteBaseFormat.Dump ? "server" : "file", RunnerVersion = runnerVersion
         };
-        return (inputs.ServerWithoutInternet?new RecipeBuilder().GenerateRemoteOffline(settings):new RecipeBuilder().GenerateRemote(settings))
+        var recipe = (inputs.ServerWithoutInternet?new RecipeBuilder().GenerateRemoteOffline(settings):new RecipeBuilder().GenerateRemote(settings))
             .Where(pair => pair.Key != RecipePrefix + "build.env")
             .ToDictionary(pair => pair.Key[RecipePrefix.Length..], pair => pair.Value, StringComparer.Ordinal);
+        if(inputs.ProjectName is {Length:>0} project)recipe["Dockerfile"] += $"\nLABEL {ProjectImages.Label}=\"{ProjectImages.Identity(project)}\"\n";
+        return recipe;
     }
 
     private string OperationPath(Guid operationId) => operationId != Guid.Empty
