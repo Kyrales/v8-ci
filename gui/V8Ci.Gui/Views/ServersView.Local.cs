@@ -154,7 +154,12 @@ public partial class ServersView
         composition.BasePassword.Password = await Shell.LocalImages.ReadBasePasswordAsync(key) ?? "";
         ContentPanel.Children.Add(composition);
         foreach (var notice in preferences.Notices) ContentPanel.Children.Add(Text(notice));
-        var repository = preferences.Composition.TargetRepository ?? "local/" + LocalProjectRepository(documents.Project.Name);
+        var currentImage = preferences.WorkingImage?.Image.Reference ?? Shell.Run?.RunImageReference;
+        var registry = currentImage is null or "" or "Не задан" or "[скрыто]" ? "local" :
+            ServerImageTarget.Registry(new ServerProfile { WorkingImage = currentImage });
+        var savedRepository = preferences.Composition.TargetRepository;
+        var repository = registry + "/" + (savedRepository is null ? LocalProjectRepository(documents.Project.Name) :
+            savedRepository[(savedRepository.IndexOf('/') + 1)..]);
         ImageRegistryEditor? destination = null;
         destination = new ImageRegistryEditor("Итоговый образ", repository.Split('/')[0], "", value =>
         {
