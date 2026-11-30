@@ -11,6 +11,7 @@ public sealed partial class ServerImageBuild
         var plan = Preview(Guid.NewGuid(), inputs);
         if(preparedBytes<0)throw new ArgumentOutOfRangeException(nameof(preparedBytes));
         long inputBytes = preparedBytes;
+        long savedBytes = 0;
         foreach (var (input, name, destination) in Files(inputs, plan))
         {
             if (input.ExistingServerPath is null)
@@ -25,6 +26,7 @@ public sealed partial class ServerImageBuild
                 if (size.ExitCode != 0 || !long.TryParse(size.Output.Trim(), out var bytes) || bytes <= 0)
                     throw new IOException("Не удалось определить размер сохранённого файла: " + source);
                 inputBytes = checked(inputBytes + bytes);
+                savedBytes = checked(savedBytes + bytes);
             }
         }
         var required = EstimateStorageBytes(inputBytes, inputs.Edt is not null);
@@ -51,7 +53,9 @@ public sealed partial class ServerImageBuild
             count++;
             if (available < required)
                 throw new IOException($"Недостаточно места на сервере: {fields[0]} — свободно {available / (double)(1L << 30):F1} ГиБ, " +
-                    $"для сборки ориентировочно нужно {required / (double)(1L << 30):F1} ГиБ. Увеличьте диск или освободите место и повторите сборку.");
+                    $"для сборки ориентировочно нужно {required / (double)(1L << 30):F1} ГиБ. " +
+                    (savedBytes>0?$"Сохранённые дистрибутивы найдены ({savedBytes / (double)(1L << 30):F1} ГиБ), повторная передача этих файлов с ПК не требуется. ":"")+
+                    "Оценка включает копии в контексте сборки, распаковку и новые слои Docker. Увеличьте диск или освободите место и повторите сборку.");
         }
         if (count < 2) throw new IOException("Не удалось проверить хранилище файлов и Docker на сервере.");
     }
