@@ -144,14 +144,15 @@ public sealed class InterfaceCoherenceTests
     {
         Sta.Run(() =>
         {
-            var view = new RunView { DataContext = new { IsDocker = isDocker, IsHistoryMode = false, IsActive = false } };
-            var window = new Window { Content = view, DataContext = new { DockerSettings = new { RunTargetSummary = "Образ запуска CI: server · registry.example/runtime:one" } } };
+            var view = new RunView { DataContext = new { IsDocker = isDocker, IsHistoryMode = false, IsActive = false,
+                RunImageSummary="Образ запуска CI: server · registry.example/runtime:one" } };
+            var window = new Window { Content = view };
             try
             {
                 window.Show(); window.UpdateLayout();
                 Assert.Empty(All(view).OfType<DockerOperationView>());
                 Assert.DoesNotContain(All(view).OfType<TextBox>(), field => System.Windows.Automation.AutomationProperties.GetName(field) == "Docker context для запуска");
-                var button = Assert.Single(All(view).OfType<Button>(), item => Equals(item.Content, "Открыть настройки Docker"));
+                var button = Assert.Single(All(view).OfType<Button>(), item => Equals(item.Content, "Управление образом"));
                 Assert.Equal(isDocker, button.IsVisible);
                 if (isDocker) Assert.Contains(All(view).OfType<TextBlock>(), item => item.Text.Contains("registry.example/runtime:one"));
             }

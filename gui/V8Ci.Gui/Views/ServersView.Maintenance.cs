@@ -198,9 +198,8 @@ public partial class ServersView
             ShowResult("Адрес registry сохранён.");
         }));
         if (images.Count == 0) ContentPanel.Children.Add(Text("На сервере нет образов."));
-        foreach (var image in images)
-        {
-            ContentPanel.Children.Add(ImageRow(profile,image,
+        ContentPanel.Children.Add(Button("Обновить список",()=>ShowImagesAsync(profile,transport,ct)));
+        RenderImageSearch(profile.Id.ToString(),images,image=>ImageRow(profile,image,
                 ()=>ActivateImageAsync(profile,transport,image.Reference,image.Id,PublishedDigest(image),ct),async () =>
             {
                 if (!Confirm($"Удалить образ {image.Reference} с {profile.Name}?\n{image.Id}", "Удалить образ")) return;
@@ -216,7 +215,6 @@ public partial class ServersView
                 await ShowImagesAsync(profile,transport,ct);
                 ShowResult($"Образ {image.Reference} удалён с сервера.");
             }));
-        }
         ContentPanel.Children.Add(Button("Назад",ShowCard));
     }
 
@@ -237,24 +235,7 @@ public partial class ServersView
             actions.Add(action);
         }
         actions.Add(Button("Удалить",remove,!current));
-        var row=(Border)Row(image.Reference,image.MetadataLabel+"\n"+image.Id,actions.ToArray());
-        if(current)
-        {
-            AutomationProperties.SetName(row,"Текущий CI-образ");
-            row.BorderThickness=new Thickness(4,1,1,1);
-            row.CornerRadius=new CornerRadius(5);
-            row.Padding=new Thickness(12,8,8,8);
-            row.Margin=new Thickness(0,8,0,8);
-            row.SetResourceReference(Border.BorderBrushProperty,"SuccessBrush");
-            row.SetResourceReference(Border.BackgroundProperty,"RaisedBrush");
-            var badge=Text(profile.CiProvider is "GitLab" or "GitFlic"?"Используется в "+profile.CiProvider:"Используется сейчас");
-            badge.FontWeight=FontWeights.Bold;
-            badge.Margin=new Thickness(0,0,0,6);
-            badge.SetResourceReference(TextBlock.ForegroundProperty,"SuccessBrush");
-            var panel=(DockPanel)row.Child;
-            ((StackPanel)panel.Children[panel.Children.Count-1]).Children.Insert(0,badge);
-        }
-        return row;
+        return RenderImageRow(image,current,profile.CiProvider is "GitLab" or "GitFlic"?"Используется в "+profile.CiProvider:"Используется сейчас",actions.ToArray());
     }
 
     private async Task ShowPullAsync(ServerProfile profile, IServerSsh transport, CancellationToken ct)

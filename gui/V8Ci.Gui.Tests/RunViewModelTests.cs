@@ -1406,10 +1406,10 @@ public sealed class RunViewModelTests
                         var runView = Assert.Single(Descendants(window).OfType<RunView>());
                         Assert.Empty(Descendants(runView).OfType<DockerOperationView>());
                         Assert.DoesNotContain(Descendants(runView).OfType<TextBox>(), field => System.Windows.Automation.AutomationProperties.GetName(field) == "Docker context для запуска");
-                        var openDocker = Assert.Single(Descendants(runView).OfType<Button>(), button => Equals(button.Content, "Открыть настройки Docker"));
+                        var openDocker = Assert.Single(Descendants(runView).OfType<Button>(), button => Equals(button.Content, "Управление образом"));
                         Assert.True(openDocker.IsVisible);
                         openDocker.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); window.UpdateLayout();
-                        Assert.Equal(5, shell.SelectedSection);
+                        Assert.Equal(ShellViewModel.ServersSection, shell.SelectedSection);
                         Assert.Equal("another-context", shell.DockerSettings.Context);
                         Assert.Equal("another-context", shell.Run.DockerContext);
                     }
