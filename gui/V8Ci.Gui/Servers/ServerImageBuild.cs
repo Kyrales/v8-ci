@@ -78,6 +78,7 @@ public sealed partial class ServerImageBuild
     private readonly Func<CancellationToken, Task<Stream>> openRuntime;
     private readonly Func<RemoteImageInputs,CancellationToken,IProgress<OfflinePreparationProgress>?,Task<RunnerDownload>> prepareRunner;
     private readonly Func<RemoteImageInputs,CancellationToken,IProgress<OfflinePreparationProgress>?,Task<OfflineImageBundle>> prepareOffline;
+    private readonly Func<RemoteImageInputs,CancellationToken,IProgress<OfflinePreparationProgress>?,Task<RegistryImageBundle?>> prepareScanner;
     private readonly string root;
     private readonly string scope;
     private readonly string docker;
@@ -86,13 +87,15 @@ public sealed partial class ServerImageBuild
 
     internal ServerImageBuild(IServerSsh ssh, ServerProfile profile, Func<CancellationToken, Task<Stream>> openRuntime,
         Func<RemoteImageInputs,CancellationToken,Task<RunnerDownload>>? prepareRunner=null,
-        Func<RemoteImageInputs,CancellationToken,Task<OfflineImageBundle>>? prepareOffline=null)
+        Func<RemoteImageInputs,CancellationToken,Task<OfflineImageBundle>>? prepareOffline=null,
+        Func<RemoteImageInputs,CancellationToken,IProgress<OfflinePreparationProgress>?,Task<RegistryImageBundle?>>? prepareScanner=null)
     {
         this.ssh = ssh;
         this.profile = profile;
         this.openRuntime = openRuntime;
         this.prepareRunner=(inputs,ct,progress)=>prepareRunner is null?RunnerReleaseDownload.PrepareAsync(inputs,ct,progress):prepareRunner(inputs,ct);
         this.prepareOffline=(inputs,ct,progress)=>prepareOffline is null?OfflineImageBundle.PrepareAsync(inputs.ImageFilesDirectory,ct,progress):prepareOffline(inputs,ct);
+        this.prepareScanner=prepareScanner??(async(inputs,ct,progress)=>await SonarScannerDownload.PrepareAsync(inputs.ImageFilesDirectory,ct,progress,IsScannerInstalledAsync));
         // Image distributions use the agreed common storage root, including existing operations.
         root = "/srv/v8-ci";
         var projectHash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(profile.ProjectUrl ?? "")));
@@ -166,11 +169,12 @@ public sealed partial class ServerImageBuild
         foreach (var (input, name, _) in files)
             if (input.ExistingServerPath is null) ValidateLocalFile(input.LocalPath, name);
         using var offline=inputs.ServerWithoutInternet?await prepareOffline(inputs,ct,preparationProgress):null;
+        using var scanner=inputs.ServerWithoutInternet?await prepareScanner(inputs,ct,preparationProgress):null;
         var offlineDefinition=offline is null?null:new OfflineSystemBuild(offline.RecipeRevision,offline.LocalReference,offline.SourceManifestDigest,offline.BaseLayers);
         var systemReady=offlineDefinition is not null&&await IsOfflineImageReadyAsync(offlineDefinition,false,ct);
         var baseReady=offlineDefinition is not null&&!systemReady&&await IsOfflineImageReadyAsync(offlineDefinition,true,ct);
         var systemBytes=offline is null||systemReady?0:offline.Files.Where(file=>!baseReady||file.Component!="01_AstraLinux").Sum(file=>file.Bytes);
-        await EnsureStorageAsync(inputs, ct,systemBytes);
+        await EnsureStorageAsync(inputs, ct,checked(systemBytes+(scanner?.ArchiveBytes??0)*3));
         using var runner=inputs.RunnerServerPath is null?await prepareRunner(inputs,ct,preparationProgress):null;
         if(runner is not null)inputs=inputs with{RunnerCommit=runner.Commit,RunnerVersion=runner.Version,RunnerSha256=runner.Sha256};
         progress?.Report("Проверка файлов на сервере");
@@ -218,6 +222,7 @@ public sealed partial class ServerImageBuild
             }
             var systemScript=offlineDefinition is null?"":offlineDefinition.WorkerScript(systemReady?"-":
                 await StageOfflineSystemAsync(offline!,offlineDefinition,baseReady,operation,ct,transferProgress,progress));
+            await StageScannerAsync(scanner,operation,ct,transferProgress,progress);
             await UploadTextAsync(BuildScript(operationId, inputs, plan, files,systemScript), operation + "/build.sh", ct);
         }
         catch (Exception error) when (!ct.IsCancellationRequested)
@@ -538,6 +543,7 @@ public sealed partial class ServerImageBuild
             ["RUNNER_COMMIT"]=Quote(inputs.RunnerCommit??"-"),["RUNNER_VERSION"]=Quote(inputs.RunnerVersion??"-"),
             ["RUNNER_SHA"]=Quote(inputs.RunnerSha256??"-"),
             ["OFFLINE_SYSTEM"]=offlineSystem,
+            ["SONAR_SCANNER"]=ScannerWorkerScript(null),
             ["BUILD_ARGUMENTS"]=inputs.ServerWithoutInternet?"--pull=false --network=none --build-arg \"V8_CI_SYSTEM_IMAGE=$system_image\"":"",
             ["VERIFY_IMAGE"] = Quote(check), ["IMAGE_IDENTITY"] = ImageIdentity(plan.Reference),
             ["PUBLISH"] = "", // Only a verified image is published under its final component tag.

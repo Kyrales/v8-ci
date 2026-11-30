@@ -416,7 +416,7 @@ public sealed class RemoteImageBuildTests
             SourceManifestDigest="sha256:"+new string('c',64),BaseLayers=["sha256:"+new string('d',64)],RecipeRevision=new string('a',64),
             Files=[new("01_AstraLinux",archive,"01_AstraLinux/base-image.tar",hash,new FileInfo(archive).Length)]};
         var builder=new ServerImageBuild(ssh,Profile,_=>Task.FromResult<Stream>(new MemoryStream("runtime"u8.ToArray())),FakeRunner,
-            (_,_)=>Task.FromResult(bundle));
+            (_,_)=>Task.FromResult(bundle),prepareScanner:(_,_,_)=>Task.FromResult<RegistryImageBundle?>(null));
         await builder.BuildAsync(Operation,source.Inputs with{ServerWithoutInternet=true,ImageFilesDirectory=@"Z:\unused-test-path"},null,default);
         var script=ssh.Uploads.Single(item=>item.Path.EndsWith("/build.sh")).Contents;
         Assert.Contains("--pull=false --network=none",script);
@@ -439,7 +439,7 @@ public sealed class RemoteImageBuildTests
         var bundle=new OfflineImageBundle{LocalReference="local/v8-ci-offline-astra:"+new string('b',12),SourceManifestDigest="sha256:"+new string('c',64),
             BaseLayers=["sha256:"+new string('d',64)],RecipeRevision=new string('a',64),
             Files=[new("02_SystemPackages",path,"02_SystemPackages/platform.run",new string('e',64),20L<<30)]};
-        var builder=new ServerImageBuild(ssh,Profile,_=>Task.FromResult<Stream>(new MemoryStream("runtime"u8.ToArray())),FakeRunner,(_,_)=>Task.FromResult(bundle));
+        var builder=new ServerImageBuild(ssh,Profile,_=>Task.FromResult<Stream>(new MemoryStream("runtime"u8.ToArray())),FakeRunner,(_,_)=>Task.FromResult(bundle),prepareScanner:(_,_,_)=>Task.FromResult<RegistryImageBundle?>(null));
         var inputs=source.Inputs with{ServerWithoutInternet=true,ImageFilesDirectory="unused"};
         if(ready)
         {

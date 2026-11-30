@@ -40,7 +40,7 @@ public sealed class OfflineServerSettingsTests
             var first=new ServerProfile{Name="first",Host="first.test",ServerWithoutInternet=true,ImageFilesDirectory=@"C:\offline-one"};
             var second=new ServerProfile{Name="second",Host="second.test",ImageFilesDirectory=@"D:\offline-two"};
             store.Save([first,second]);
-            Assert.Equal(new[]{first,second},store.Load());
+            Assert.Equal(JsonSerializer.Serialize(new[]{first,second}),JsonSerializer.Serialize(store.Load()));
             var snapshot=new RemoteImageInputs().WithServerPreparation(first);
             first=first with{ServerWithoutInternet=false,ImageFilesDirectory=@"E:\another"};
             Assert.True(snapshot.ServerWithoutInternet);

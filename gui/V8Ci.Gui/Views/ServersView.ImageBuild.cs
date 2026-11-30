@@ -305,7 +305,7 @@ public partial class ServersView
         if(result.Verified || result.Status=="failed")ShowResult(result.Verified?"CI-образ собран и проверен.":"Сборка образа завершилась ошибкой.",result.Verified);
         else StatusText.Text="";
         progressView.Update(result.Stage,result.Status=="staging"?"Передача файлов не завершена. Состояние можно восстановить после подключения.":
-            result.Status=="failed"?"Подробности ошибки в журнале ниже.":result.Stage=="save-inputs"?"Сохранение файлов на сервере":"",
+            result.Status=="failed"?"Подробности ошибки в журнале ниже.":result.Stage=="sonar-scanner"?"Sonar Scanner: проверка и подготовка отдельного образа":result.Stage=="save-inputs"?"Сохранение файлов на сервере":"",
             result.Status,result.Verified);
         progressView.Elapsed(result.Duration,result.Status is "succeeded" or "failed");
         if(reuse)
