@@ -63,7 +63,7 @@ internal static class ComponentDockerFixture
             { state["targetInspectFailed"] = true; await Save(); return 9; }
             var row = Find(args[4]); if (row is null) return 4;
             if (args[6] == "{{json .Id}}") Console.WriteLine(JsonSerializer.Serialize(row["id"]!.GetValue<string>()));
-            else if (args[6].Contains(".Config.Labels", StringComparison.Ordinal)) Console.WriteLine(JsonSerializer.Serialize(new { Id = row["id"]!.GetValue<string>(), Os = "linux", Architecture = "amd64", Labels = row["labels"] }));
+            else if (args[6].Contains(".Architecture", StringComparison.Ordinal)) Console.WriteLine(JsonSerializer.Serialize(new { Id = row["id"]!.GetValue<string>(), Os = "linux", Architecture = "amd64", Labels = row["labels"] }));
             else Console.WriteLine(JsonSerializer.Serialize(new { Id = row["id"]!.GetValue<string>(), Size = row["size"]!.GetValue<long>() }));
             return 0;
         }
