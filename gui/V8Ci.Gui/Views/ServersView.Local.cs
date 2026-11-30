@@ -121,12 +121,14 @@ public partial class ServersView
             {
                 var selectedImage=await new DockerClient(DockerExecutable(),owner).InspectAsync(desktop.Identity.Context,image.Reference,ct);
                 if(selectedImage.Id!=image.Id)throw new IOException("Образ изменился. Обновите список.");
+                await CheckImageCompatibilityAsync(()=>ImageCompatibility.CheckLocalAsync(DockerExecutable(),owner,desktop.Identity.Context,image.Id,ImageCompatibility.RequiresEdt(documents),ct));
                 await catalog.SelectAsync(owner,desktop,key,selectedImage,ct);
-                Shell.Run?.ImageSelectionChanged();ShowResult("Рабочий образ выбран для CI.");await ShowLocalImagesAsync(ct);
+                Shell.Run?.ImageSelectionChanged();ShowResult("Образ проверен и выбран для CI.");await ShowLocalImagesAsync(ct);
             },preferences.PendingApply is null&&Shell.Operations.CanUseProject(documents.Project)));
             actions.Add(delete);
             return RenderImageRow(image,used,"Используется для CI",actions.ToArray());
-        },image=>image.IsCiImage||image.Reference==activeReference);
+        },image=>image.IsCiImage||image.Reference==activeReference,
+            image=>ProjectImages.Matches(image,documents.Project.Name,new[]{activeReference,preferences.PreviousImage?.Image.Reference,preferences.Composition.TargetRepository}));
         if(images.Count==0)ContentPanel.Children.Add(Text("На текущем ПК нет образов."));
         }
         catch(Exception error) when(error is IOException or System.Text.Json.JsonException or InvalidOperationException or TimeoutException)

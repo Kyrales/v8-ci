@@ -213,7 +213,8 @@ public partial class ServersView
                 await RefreshImageCount(profile,transport,ct);
                 await ShowImagesAsync(profile,transport,ct);
                 ShowResult($"Образ {image.Reference} удалён с сервера.");
-            }));
+            }),image=>image.IsCiImage||image.Reference==profile.WorkingImage,
+            image=>ProjectImages.Matches(image,Shell.Documents?.Project.Name??"",new[]{profile.WorkingImage,profile.RollbackImage,profile.LastBuiltImage,ServerImageTarget.QualifiedRepository(profile)}));
     }
 
     private static string? PublishedDigest(ServerImage image)

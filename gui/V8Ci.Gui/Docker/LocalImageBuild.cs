@@ -172,7 +172,7 @@ public sealed class LocalImageBuild
     internal static async Task<string> PrepareContextAsync(ProjectIdentity project, RemoteImageInputs inputs,
         string runnerPath, string runnerVersion, CancellationToken ct, string? contextRoot = null)
     {
-        var recipe = ServerImageBuild.GenerateRecipe(inputs with { ServerWithoutInternet = false }, runnerVersion);
+        var recipe = ServerImageBuild.GenerateRecipe(inputs with { ServerWithoutInternet = false, ProjectName = project.Name }, runnerVersion);
         var settings = new DockerBuildSettings { PlatformDistribution = inputs.Platform.LocalPath,
             EdtDistribution = inputs.Edt?.LocalPath ?? "", RequiresEdt = inputs.Edt is not null,
             RunnerDistribution = runnerPath, RunnerVersion = runnerVersion, SeedPath = inputs.Base.LocalPath,

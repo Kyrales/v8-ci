@@ -15,7 +15,7 @@ public sealed record DockerContextIdentity(string Context, string Endpoint, stri
 public sealed class DockerClient(string executable, OperationSnapshot owner, IReadOnlyDictionary<string, string>? probeEnvironment = null)
 {
     internal const string InspectFormat = "{\"Id\":{{json .Id}},\"Size\":{{json .Size}}}";
-    internal const string ComponentFormat = "{\"Id\":{{json .Id}},\"Os\":{{json .Os}},\"Architecture\":{{json .Architecture}},\"Labels\":{{json .Config.Labels}}}";
+    internal const string ComponentFormat = "{\"Id\":{{json .Id}},\"Os\":{{json .Os}},\"Architecture\":{{json .Architecture}},\"Labels\":{{if .Config}}{{json (index .Config \"Labels\")}}{{else}}null{{end}}}";
     private readonly DockerRuntime runtime = new(executable, probeEnvironment);
 
     internal DockerClient(string executable, OperationSnapshot owner, IReadOnlyDictionary<string, string> probeEnvironment, TimeSpan probeTimeout)

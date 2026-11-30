@@ -12,6 +12,7 @@ public sealed class ServerRegistryException(string message, int? httpStatus = nu
 
 public sealed record ServerImage(string Reference, string Id, IReadOnlyList<string> Digests, bool IsCiImage)
 {
+    public string? ProjectName { get; init; }
     public string? SizeDisplay { get; init; }
     public DateTimeOffset? CreatedAt { get; init; }
     public DateTimeOffset? PlacedAt { get; init; }
@@ -50,17 +51,19 @@ public sealed class ServerRegistry
         var ciIds = await ListCiImageIdsAsync(ct);
         var images = Lines(listings).Select(line => line.Split('\t')).Where(parts => parts.Length is 4 or 6).ToArray();
         var placement=new Dictionary<string,DateTimeOffset>(StringComparer.Ordinal);
+        var projects=new Dictionary<string,string>(StringComparer.Ordinal);
         foreach(var batch in images.Select(parts=>parts[2]).Distinct(StringComparer.Ordinal).Chunk(100))
         {
-            var details=await ssh.RunAsync($"{docker} image inspect --format '{{{{.Id}}}}\t{{{{json .Metadata}}}}' -- {string.Join(" ",batch.Select(Quote))}",ct);
+            var details=await ssh.RunAsync($"{docker} image inspect --format '{{{{.Id}}}}\t{{{{json .Metadata}}}}\t{{{{if .Config.Labels}}}}{{{{json (index .Config.Labels \"v8-ci.project\")}}}}{{{{else}}}}null{{{{end}}}}' -- {string.Join(" ",batch.Select(Quote))}",ct);
             // A concurrent removal can fail one inspect while others still return valid metadata.
             foreach(var line in Lines(details.Output))
             {
-                var parts=line.Split('\t',2);
-                if(parts.Length!=2)continue;
+                var parts=line.Split('\t',3);
+                if(parts.Length<2)continue;
                 try
                 {
                     using var metadata=JsonDocument.Parse(parts[1]);
+                    if(parts.Length==3 && JsonSerializer.Deserialize<string?>(parts[2]) is {Length:>0} project)projects[parts[0]]=project;
                     if(metadata.RootElement.ValueKind==JsonValueKind.Object && metadata.RootElement.TryGetProperty("LastTagTime",out var value) &&
                         value.ValueKind==JsonValueKind.String && DateTimeOffset.TryParse(value.GetString(),CultureInfo.InvariantCulture,DateTimeStyles.RoundtripKind,out var time) && time>DateTimeOffset.UnixEpoch)
                         placement[parts[0]]=time;
@@ -81,7 +84,7 @@ public sealed class ServerRegistry
             .Select(parts => new ServerImage(parts[1] == "<none>" ? parts[0] + "@" + parts[3] : parts[0] + ":" + parts[1],
                 parts[2], digests[parts[2]].Distinct(StringComparer.Ordinal).ToArray(), ciIds.Contains(parts[2]))
                 { SizeDisplay=parts.Length==6 && parts[4].Length>0?parts[4]:null,CreatedAt=parts.Length==6?ParseCreatedAt(parts[5]):null,
-                    PlacedAt=placement.TryGetValue(parts[2],out var time)?time:null })
+                    PlacedAt=placement.TryGetValue(parts[2],out var time)?time:null,ProjectName=projects.GetValueOrDefault(parts[2]) })
             .Where(image => !image.Reference.EndsWith("@<none>", StringComparison.Ordinal))
             .DistinctBy(image => image.Reference, StringComparer.Ordinal)
             .ToArray();

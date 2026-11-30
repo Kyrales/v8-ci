@@ -74,6 +74,13 @@ public sealed class RemoteImageBuildTests
     }
 
     [Fact]
+    public void NewImageRecipeIncludesPortableProjectLabel()
+    {
+        var files=ServerImageBuild.GenerateRecipe(Inputs() with {ProjectName="Example project"},"0.12.0");
+        Assert.Contains("LABEL v8-ci.project=\""+ProjectImages.Identity("Example project")+"\"",files["Dockerfile"]);
+    }
+
+    [Fact]
     public void WithoutEdtUsesEdtFreeRecipe()
     {
         var files = ServerImageBuild.GenerateRecipe(Inputs(), "0.12.0-beta.1");
