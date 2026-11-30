@@ -4,6 +4,7 @@
  <StackPanel>
   <TextBlock x:Name="LaunchHeading" Text="Прямой запуск проекта по SSH" FontSize="18" FontWeight="SemiBold" Margin="0,0,0,8"/>
   <StackPanel x:Name="Parameters">
+   <WrapPanel Margin="0,0,0,14"><TextBlock x:Name="RunImageSummary" TextWrapping="Wrap" VerticalAlignment="Center" Margin="0,0,12,0"/><Button Content="Управление образом" Click="ManageImages" VerticalAlignment="Center"/></WrapPanel>
    <TextBlock x:Name="ProjectLabel" TextWrapping="Wrap" Margin="0,0,0,8"/>
    <TextBlock x:Name="BranchLabel" TextWrapping="Wrap" Margin="0,0,0,8"/>
    <Expander x:Name="LaunchParameters" Header="Параметры запуска" IsExpanded="False" Margin="0,0,0,4">

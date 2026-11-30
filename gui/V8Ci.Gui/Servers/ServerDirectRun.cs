@@ -12,7 +12,8 @@ using YamlDotNet.RepresentationModel;
 namespace V8Ci.Gui.Servers;
 
 internal sealed record DirectRunRequest(string ProjectRoot, string ConfigurationPath, string Pipeline, string Profile,
-    IReadOnlyList<string>? OnlyStages, IReadOnlyDictionary<string,string> Environment, string ImageReference);
+    IReadOnlyList<string>? OnlyStages, IReadOnlyDictionary<string,string> Environment, string ImageReference)
+{ public string? ExpectedImageId { get; init; } }
 internal sealed record DirectRunSubmission(string Id, string Root, string ConfigurationPath, string Pipeline, string Profile)
 {
     public int Version { get; init; } = 1;
@@ -94,8 +95,8 @@ internal sealed partial class ServerDirectRun(IServerSsh ssh, ServerProfile prof
             await CreateArchiveAsync(local,config,relative+".direct.json",effective,archive,runnerPath,runnerConfig,requiredDirectories,ct);
             // Resolve the tag on the target daemon, then pin both configuration and invocation.
             var images = await new ServerRegistry(ssh,profile.Registry,profile.WorkingImage,profile.DockerConfigPath).ListImagesAsync(ct);
-            var image = images.FirstOrDefault(value=>value.Reference==request.ImageReference || value.Id==request.ImageReference);
-            if(image is null || !image.IsCiImage || !Regex.IsMatch(image.Id,@"\Asha256:[a-f0-9]{64}\z"))
+            var image = images.FirstOrDefault(value=>value.Reference==request.ImageReference || value.Id==request.ImageReference || value.Digests.Contains(request.ImageReference,StringComparer.Ordinal));
+            if(image is null || request.ExpectedImageId is {} expected && image.Id!=expected || !image.IsCiImage || !Regex.IsMatch(image.Id,@"\Asha256:[a-f0-9]{64}\z"))
                 throw new InvalidOperationException("Выберите проверенный CI-образ, установленный на сервере.");
             var preparation = await ssh.RunAsync("python3 -",ct,PythonParameters(new { project=ProjectRoot, root })+Prepare);
             Require(preparation,"Не удалось подготовить изолированный каталог SSH-запуска.");

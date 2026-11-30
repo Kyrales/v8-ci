@@ -12,6 +12,47 @@ namespace V8Ci.Gui.Views;
 
 public partial class RunView : UserControl
 {
+    private bool replacingRunImages,loadingRunImages;
+    private CancellationTokenSource imageChoiceLifetime=new();
+    private void CancelImageChoices()
+    {
+        imageChoiceLifetime.Cancel();imageChoiceLifetime.Dispose();imageChoiceLifetime=new();
+        replacingRunImages=true;
+        try{RunImagePicker.ItemsSource=null;}finally{replacingRunImages=false;}
+    }
+    private async void LoadRunImages(object? sender,EventArgs args)
+    {
+        if(loadingRunImages||Model is not {} model)return;
+        loadingRunImages=true;var ct=imageChoiceLifetime.Token;
+        try
+        {
+            var images=await model.ReadImageChoicesAsync(ct);
+            if(ct.IsCancellationRequested||Model!=model)return;
+            replacingRunImages=true;
+            try{RunImagePicker.ItemsSource=images;RunImagePicker.SelectedItem=images.FirstOrDefault(model.IsConfirmedRunImage);}
+            finally{replacingRunImages=false;}
+        }
+        catch(OperationCanceledException){}
+        catch(Exception error) when(error is IOException or InvalidOperationException or System.Text.Json.JsonException or TimeoutException){ShowLogError(error.Message);}
+        finally{loadingRunImages=false;}
+    }
+    private async void SelectRunImage(object sender,SelectionChangedEventArgs args)
+    {
+        if(replacingRunImages||loadingRunImages||RunImagePicker.SelectedItem is not Servers.ServerImage image||Model is not {} model)return;
+        var ct=imageChoiceLifetime.Token;
+        try{await model.SelectRunImageAsync(image,ct);}
+        catch(OperationCanceledException){}
+        catch(Exception error) when(error is IOException or InvalidOperationException or System.Text.Json.JsonException or TimeoutException){ShowLogError(error.Message);}
+        finally
+        {
+            if(!ct.IsCancellationRequested&&Model==model)
+            {
+            replacingRunImages=true;
+            try{RunImagePicker.SelectedItem=(RunImagePicker.ItemsSource as IEnumerable<Servers.ServerImage>)?.FirstOrDefault(model.IsConfirmedRunImage);}
+            finally{replacingRunImages=false;}
+            }
+        }
+    }
     public event EventHandler? DockerRequested;
     private void OpenDocker(object sender, RoutedEventArgs args) => DockerRequested?.Invoke(this, EventArgs.Empty);
     public event EventHandler? DetachRequested;
@@ -58,6 +99,9 @@ public partial class RunView : UserControl
     public RunView()
     {
         InitializeComponent();
+        Unloaded+=(_,_)=>CancelImageChoices();
+        DataContextChanged+=(_,_)=>CancelImageChoices();
+        IsVisibleChanged+=(_,_)=>{if(!IsVisible)CancelImageChoices();};
         StageLogList.RequestBringIntoView+=KeepLogScrollInside;
         CliLog.RequestBringIntoView+=KeepLogScrollInside;
         Loaded += (_, _) => { refreshLifetime ??= new(); AttachLog(); freshness.Start(); };
@@ -95,6 +139,7 @@ public partial class RunView : UserControl
     }
     private async void ModelChanged(object? sender, PropertyChangedEventArgs args)
     {
+        if(args.PropertyName==nameof(RunViewModel.RepositoryPath))CancelImageChoices();
         if (args.PropertyName == nameof(RunViewModel.RunLog)) AttachLog();
         if (args.PropertyName == nameof(RunViewModel.IsPartialPipeline) && Model is { IsPartialPipeline: true, StageSelection: null, CanPrepare: true } model)
         {

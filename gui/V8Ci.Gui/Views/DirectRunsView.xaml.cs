@@ -21,7 +21,9 @@ public partial class DirectRunsView : UserControl
     private RunViewModel? choices,display;
     private DirectRunSubmission? selected;
     private IReadOnlyList<string> secrets=[];
-    private bool working,observing,replacingRows,active;
+    private ServerImage? confirmedImage;
+    private bool forceImageRefresh;
+    private bool working,observing,replacingRows,active,replacingImages;
     private long generation;
     private bool historyMode;
     public bool HistoryMode
@@ -52,7 +54,7 @@ public partial class DirectRunsView : UserControl
             StartTimerIfCurrent();
         };
         timer.Tick+=async(_,_)=>await ObserveAsync(false);
-        Images.SelectionChanged+=(_,_)=>UpdateButtons();
+        Images.SelectionChanged+=SelectImage;
     }
 
     private void StartTimerIfCurrent()
@@ -75,6 +77,7 @@ public partial class DirectRunsView : UserControl
         if(e.PropertyName==nameof(ShellViewModel.GitBranchName)) { UpdateBranchLabel(); return; }
         if(e.PropertyName is not (nameof(ShellViewModel.Documents) or nameof(ShellViewModel.RemoteServer))) return;
         ++generation;
+        forceImageRefresh=true;
         UpdateButtons();
         if(IsVisible) await ObserveAsync(true);
     }
@@ -83,21 +86,46 @@ public partial class DirectRunsView : UserControl
     private void Reset()
     {
         ++generation;
-        choices?.Dispose(); display?.Dispose(); choices=display=null;
+        choices?.Dispose(); display?.Dispose(); choices=display=null;confirmedImage=null;
         workspace=null; documents=null; client=null; snapshot=null; selected=null; active=false; secrets=[];
         Choices.DataContext=null; RunHost.Content=null; History.ItemsSource=null; Images.ItemsSource=null;
         UpdateButtons();
     }
+    private bool ConfirmedImageCurrent()=>workspace is {} connected&&documents is {} project&&confirmedImage is {} image&&
+        ServerRunImages.Direct(connected.Profile,LocalProjectKey.From(project)) is {} stored&&stored.Reference==image.Reference&&stored.Id==image.Id;
     private void UpdateButtons()
     {
         var connected=ReferenceEquals(workspace,shell?.RemoteWorkspace) && workspace is not null && !workspace.Connection.IsCancellationRequested;
         var project=ReferenceEquals(documents,shell?.Documents) && documents is not null;
-        StartButton.IsEnabled=!working && !active && !HistoryMode && connected && project && choices?.SelectedPipeline is not null && choices.SelectedProfile is not null && Images.SelectedItem is ServerImage;
+        StartButton.IsEnabled=!working && !active && !HistoryMode && connected && project && choices?.SelectedPipeline is not null && choices.SelectedProfile is not null && ConfirmedImageCurrent() && Images.SelectedItem is ServerImage candidate && candidate.Id==confirmedImage!.Id && candidate.Reference==confirmedImage.Reference;
         CancelButton.IsEnabled=!working && active && selected is not null && connected;
         Parameters.IsEnabled=!working && !active;
         RunHost.Visibility=!HistoryMode && selected is not null?Visibility.Visible:Visibility.Collapsed;
     }
-    private void ChoicesChanged(object? sender,PropertyChangedEventArgs e)=>UpdateButtons();
+    private void ChoicesChanged(object? sender,PropertyChangedEventArgs e){UpdateButtons();UpdateImageSummary();}
+    private void UpdateImageSummary()=>RunImageSummary.Text=$"Образ запуска CI: {choices?.EffectiveProfileName??"—"} · {(Images.SelectedItem as ServerImage)?.Reference??"Не выбран"}";
+    private void ManageImages(object sender,RoutedEventArgs e)=>shell?.OpenRemoteImages();
+    private async void SelectImage(object sender,SelectionChangedEventArgs e)
+    {
+        if(replacingImages||working||active||shell is null||Images.SelectedItem is not ServerImage image)return;
+        var owner=shell;var projectOwner=documents;var connectionOwner=workspace;
+        working=true;UpdateButtons();Status.Text="Проверка совместимости образа…";
+        try{await owner.SelectRemoteImageAsync(image,workspace?.Connection??default);Status.Text="Образ проверен и выбран для CI.";}
+        catch(OperationCanceledException){}
+        catch(Exception error) when(Expected(error)){Status.Text=error.Message;}
+        finally
+        {
+            if(ReferenceEquals(shell,owner)&&ReferenceEquals(documents,projectOwner)&&workspace?.Ssh==connectionOwner?.Ssh)
+            {
+            var saved=owner.RemoteWorkspace is {} current && documents is {} project?ServerRunImages.Direct(current.Profile,LocalProjectKey.From(project)):null;
+            if(saved?.Reference==image.Reference&&saved.Id==image.Id)confirmedImage=image;
+            replacingImages=true;
+            try{Images.SelectedItem=confirmedImage;}finally{replacingImages=false;}
+            UpdateImageSummary();working=false;UpdateButtons();await ObserveAsync(true);
+            }
+            else working=false;
+        }
+    }
     private void UpdateBranchLabel()=>BranchLabel.Text=$"Будет отправлена текущая копия проекта · Ветка: {shell?.GitBranchName ?? "без ветки"} · включая локальные изменения";
 
     private async Task ObserveAsync(bool loadImages)
@@ -107,7 +135,7 @@ public partial class DirectRunsView : UserControl
         var version=generation;
         try
         {
-            if(!ReferenceEquals(workspace,connected) || !ReferenceEquals(documents,project))
+            if(workspace?.Ssh!=connected.Ssh || workspace?.Profile.Id!=connected.Profile.Id || workspace?.Connection!=connected.Connection || !ReferenceEquals(documents,project))
             {
                 Reset(); workspace=connected; documents=project;
                 client=new(connected.Ssh,connected.Profile,Path.GetFullPath(project.Project.RepositoryPath));
@@ -127,17 +155,26 @@ public partial class DirectRunsView : UserControl
                 ConfigurationPath.Text=project.ConfigurationPath;
                 loadImages=true;
             }
+            workspace=connected;
+            client=new(connected.Ssh,connected.Profile,Path.GetFullPath(project.Project.RepositoryPath));
             version=generation;
-            if(!HistoryMode && loadImages)
+            if(!HistoryMode && (loadImages||forceImageRefresh))
             {
                 var profile=connected.Profile;
                 var images=await new ServerRegistry(connected.Ssh,profile.Registry,profile.WorkingImage,profile.DockerConfigPath).ListImagesAsync(connected.Connection);
                 if(!Current(connected,project,version)) return;
-                var previous=(Images.SelectedItem as ServerImage)?.Reference;
-                var preferred=profile.WorkingImage??profile.LastBuiltImage;
-                var available=EligibleImages(images,preferred);
-                Images.ItemsSource=available;
-                Images.SelectedItem=available.FirstOrDefault(item=>item.Reference==previous) ?? DefaultImage(available,preferred);
+                var preferred=ServerRunImages.Get(profile,LocalProjectKey.From(project));
+                var stored=ServerRunImages.Direct(profile,LocalProjectKey.From(project));
+                var available=EligibleImages(images,preferred).Where(image=>ProjectImages.Matches(image,project.Project.Name,new[]{preferred})).ToArray();
+                replacingImages=true;
+                try
+                {
+                    Images.ItemsSource=available;
+                    Images.SelectedItem=available.FirstOrDefault(image=>image.Reference==preferred && (stored is null||image.Id==stored.Id));
+                }
+                finally{replacingImages=false;}
+                confirmedImage=Images.SelectedItem as ServerImage;forceImageRefresh=false;
+                UpdateImageSummary();
             }
             var rows=await client!.ListAsync(connected.Connection);
             if(!Current(connected,project,version)) return;
@@ -179,8 +216,7 @@ public partial class DirectRunsView : UserControl
     internal static IReadOnlyList<ServerImage> EligibleImages(IReadOnlyList<ServerImage> images,string? workingImage)=>
         images.Where(item=>item.IsCiImage || item.Reference==workingImage || item.Digests.Contains(workingImage??"",StringComparer.Ordinal)).ToArray();
     internal static ServerImage? DefaultImage(IReadOnlyList<ServerImage> images,string? workingImage)=>
-        images.FirstOrDefault(item=>item.Reference==workingImage || item.Digests.Contains(workingImage??"",StringComparer.Ordinal)) ??
-        (images.Where(item=>item.Reference.EndsWith(":latest",StringComparison.Ordinal)).ToArray() is {Length:1} latest?latest[0]:null);
+        images.FirstOrDefault(item=>item.Reference==workingImage || item.Digests.Contains(workingImage??"",StringComparer.Ordinal)) ;
 
     private async Task ReadAsync(RemoteWorkspace connected,DocumentSet project,long version)
     {
@@ -205,7 +241,7 @@ public partial class DirectRunsView : UserControl
 
     private async void Launch(object sender,RoutedEventArgs e)
     {
-        if(!StartButton.IsEnabled || working || workspace is not { } connected || documents is not { } project || choices is null || Images.SelectedItem is not ServerImage image || shell?.EnvironmentSettings is not { } environment) return;
+        if(!ConfirmedImageCurrent() || !StartButton.IsEnabled || working || workspace is not { } connected || documents is not { } project || choices is null || Images.SelectedItem is not ServerImage image || shell?.EnvironmentSettings is not { } environment) return;
         if(project.IsDirty || project.HasUnresolvedWrites) { Status.Text="Сначала сохраните изменения проекта кнопкой «Сохранить», затем повторите запуск по SSH."; return; }
         var pipeline=choices.SelectedPipeline!;
         var profile=choices.SelectedProfile?.Name ?? project.ReadYamlScalar(project.ConfigurationPath,["default_profile"]) ?? "";
@@ -221,7 +257,7 @@ public partial class DirectRunsView : UserControl
             if(cleanup is { Enabled:true,Active:true } && int.TryParse(cleanup.RetentionDaysDisplay,out var days))
                 await ServerDirectCleanup.EnsureAsync(connected.Ssh,connected.Profile,days,connected.Connection);
             if(!Current(connected,project,version) || project.IsDirty || project.HasUnresolvedWrites) return;
-            var submission=await client!.StartAsync(new(project.Project.RepositoryPath,project.ConfigurationPath,pipeline,profile,null,values,image.Reference),connected.Connection);
+            var submission=await client!.StartAsync(new(project.Project.RepositoryPath,project.ConfigurationPath,pipeline,profile,null,values,image.Reference){ExpectedImageId=image.Id},connected.Connection);
             if(!Current(connected,project,version)) return;
             selected=submission; active=true;
             display!.ClearRemoteRun();

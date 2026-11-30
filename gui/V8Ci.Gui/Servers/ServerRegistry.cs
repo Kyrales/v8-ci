@@ -30,9 +30,11 @@ public sealed class ServerRegistry
     private readonly string? dockerConfigPath;
     private readonly string? workingImage;
     private readonly string? rollbackImage;
+    private readonly IReadOnlyList<string> protectedImages;
 
-    public ServerRegistry(IServerSsh ssh, string? registry, string? workingImage, string? dockerConfigPath = null, string? rollbackImage = null)
+    public ServerRegistry(IServerSsh ssh, string? registry, string? workingImage, string? dockerConfigPath = null, string? rollbackImage = null, IReadOnlyList<string>? protectedImages = null)
     {
+        this.protectedImages=protectedImages??[];
         this.ssh = ssh;
         this.workingImage = string.IsNullOrWhiteSpace(workingImage) ? null : workingImage.Trim();
         this.rollbackImage = string.IsNullOrWhiteSpace(rollbackImage) ? null : rollbackImage.Trim();
@@ -138,7 +140,7 @@ public sealed class ServerRegistry
             throw new ArgumentException("Образ должен принадлежать выбранному registry.", nameof(image));
         var reference = prefix + image;
         ValidateReference(reference);
-        if (!reference.Contains('@') && (SameReference(workingImage, reference) || SameReference(rollbackImage, reference)))
+        if (!reference.Contains('@') && (SameReference(workingImage, reference) || SameReference(rollbackImage, reference) || protectedImages.Any(value=>SameReference(value,reference))))
             throw new ServerRegistryException("Этот тег закреплён для CI или сохранён для отката. Укажите другой тег или точный digest.");
         await RunDockerAsync($"pull -- {Quote(reference)}", ct, TimeSpan.FromMinutes(30));
         var imageInfo = await InspectImageAsync(reference, ct) ?? throw new ServerRegistryException("Загруженный образ не найден в Docker Engine.");
@@ -152,7 +154,7 @@ public sealed class ServerRegistry
         var target = await InspectImageAsync(image, ct) ?? throw new ServerRegistryException("Образ отсутствует на сервере.");
         if (confirmedId is not null && target.Id != confirmedId)
             throw new ServerRegistryException("Тег образа изменился. Обновите список образов перед удалением.");
-        foreach (var protectedImage in new[] { activeImage, rollbackImage, workingImage, this.rollbackImage }
+        foreach (var protectedImage in new[] { activeImage, rollbackImage, workingImage, this.rollbackImage }.Concat(protectedImages)
                      .Where(value => !string.IsNullOrWhiteSpace(value)).Distinct())
         {
             if (SameReference(protectedImage, image) || protectedImage == target.Id || target.Digests.Contains(protectedImage!, StringComparer.Ordinal) ||

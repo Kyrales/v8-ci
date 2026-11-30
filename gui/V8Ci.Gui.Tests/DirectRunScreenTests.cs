@@ -15,7 +15,7 @@ public sealed class DirectRunScreenTests
     [Theory]
     [InlineData(null,"",true)]
     [InlineData("https://gitlab.example/a/b","",true)]
-    [InlineData(null,"GitLab",true)]
+    [InlineData(null,"GitLab",false)]
     [InlineData("https://gitlab.example/a/b","GitLab",false)]
     [InlineData("https://gitflic.ru/project/a/b","GitFlic",false)]
     public void ProviderlessServerUsesDirectSsh(string? url,string provider,bool direct)=>
@@ -48,7 +48,7 @@ public sealed class DirectRunScreenTests
     }
 
     [Fact]
-    public void DefaultImageUsesWorkingImageOrUniqueLatestAndNeverAnArbitraryImage()
+    public void DefaultImageRequiresExplicitSelectionAndNeverFallsBackToLatest()
     {
         var first=new ServerImage("registry/ci:old","1",[],true);
         var latest=first with {Reference="registry/ci:latest",Id="2"};
@@ -56,7 +56,7 @@ public sealed class DirectRunScreenTests
         var eligible=DirectRunsView.EligibleImages([first,latest,other],null);
         Assert.Equal([first,latest],eligible);
         Assert.Same(first,DirectRunsView.DefaultImage(eligible,first.Reference));
-        Assert.Same(latest,DirectRunsView.DefaultImage(eligible,null));
+        Assert.Null(DirectRunsView.DefaultImage(eligible,null));
         Assert.Null(DirectRunsView.DefaultImage([first],null));
         Assert.Null(DirectRunsView.DefaultImage([latest,latest with {Reference="another/ci:latest"}],null));
         Assert.Same(other,Assert.Single(DirectRunsView.EligibleImages([other],other.Reference)));
