@@ -88,8 +88,8 @@ internal sealed class RemoteImageBuildProgressView : StackPanel
     internal void Update(string stage,string message,string status="running",bool verified=false)
     {
         var index=local?stage switch {"validate"=>0,"prepare"=>1,"build"=>2,"verify" or "apply" or "complete"=>3,_=>-1}:offline?stage switch {"prepare-check"=>0,"prepare-update"=>1,"server-check"=>2,"transfer" or "start" or "inputs" or "runner"=>3,
-            "system" or "import"=>4,"image" or "overlay"=>5,"verify" or "sonar-scanner"=>6,"publish" or "save-inputs" or "complete"=>names.Length-1,_=>-1}:
-            stage switch {"prepare-check" or "prepare-update" or "server-check" or "transfer" or "start"=>0,"inputs" or "runner"=>1,"image" or "overlay"=>2,"verify" or "sonar-scanner" or "publish" or "save-inputs" or "complete"=>3,_=>-1};
+            "system" or "import"=>4,"image" or "overlay"=>5,"verify" or "sonar-scanner"=>6,"publish" or "save-inputs" or "complete" or "reused"=>names.Length-1,_=>-1}:
+            stage switch {"prepare-check" or "prepare-update" or "server-check" or "transfer" or "start"=>0,"inputs" or "runner"=>1,"image" or "overlay"=>2,"verify" or "sonar-scanner" or "publish" or "save-inputs" or "complete" or "reused"=>3,_=>-1};
         var failed=status=="failed";
         var unverified=status is "succeeded" or "ready" && !verified;
         heading.Text=verified?"CI-образ готов":failed?"Ошибка сборки":status=="unknown"?"Результат операции требует проверки":unverified?"Сборка завершена · проверка образа не подтверждена":local?"Подготовка CI-образа":"Сборка на сервере";

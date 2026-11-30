@@ -1,0 +1,31 @@
+# v8-ci-reuse-probe
+import hashlib,json,pathlib,re,shlex,subprocess,sys,uuid
+def unavailable(): sys.exit(44)
+def regular(path):
+ path=pathlib.Path(path)
+ if not path.is_file() or path.is_symlink() or path.resolve()!=path: unavailable()
+ return path
+result=subprocess.run(shlex.split(p['Docker'])+['image','inspect','--format','{{json .}}',p['Reference']],capture_output=True,text=True)
+if result.returncode: unavailable()
+try:
+ image=json.loads(result.stdout); labels=(image.get('Config') or {}).get('Labels') or {}; operation=labels['v8-ci.build-operation']
+ if not re.fullmatch('[0-9a-f]{32}',operation) or image['Os']!='linux' or image['Architecture']!='amd64': unavailable()
+ if labels.get('onec.version')!=p['PlatformVersion'] or (labels.get('edt.version') or '')!=(p['EdtVersion'] or '') or labels.get('v8-ci.runtime')!='embedded-musl':unavailable()
+ folder=pathlib.Path(p['Operations'])/operation
+ lines=regular(folder/'inputs.sha256').read_text().splitlines()
+ hashes={}
+ for line in lines:
+  checksum,name=line.split(None,1);name=name.lstrip('*')
+  if name.startswith('context/inputs/'): hashes[name[len('context/inputs/'):]]=checksum
+ required=set(p['ServerFiles'])|set(p['LocalHashes'])
+ if set(hashes)!=required or any(not re.fullmatch('[0-9a-f]{64}',value) for value in hashes.values()): unavailable()
+ for name,path in p['ServerFiles'].items():
+  checksum=hashlib.sha256()
+  with regular(path).open('rb') as source:
+   for block in iter(lambda:source.read(131072),b''):checksum.update(block)
+  if checksum.hexdigest()!=hashes[name]:unavailable()
+ if any(hashes[name]!=value for name,value in p['LocalHashes'].items()):unavailable()
+ journal=regular(folder/('finalized' if (folder/'finalized').exists() else 'status')).read_text().splitlines()[-1].split('\t')
+ if journal[0]!='succeeded' or journal[2]!=image['Id'] or labels['v8-ci.runner-sha256']!=hashes['v8-runner']:unavailable()
+ print(json.dumps({'OperationId':str(uuid.UUID(operation)),'ImageId':image['Id'],'RunnerCommit':None if journal[4]=='-' else journal[4],'RunnerVersion':journal[5],'RunnerSha256':hashes['v8-runner'],'Checksums':hashes,'Digest':None if journal[3]=='-' else journal[3]}))
+except (KeyError,ValueError,IndexError,OSError): unavailable()
