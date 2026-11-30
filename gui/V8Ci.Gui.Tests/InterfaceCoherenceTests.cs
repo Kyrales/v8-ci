@@ -16,7 +16,7 @@ public sealed class InterfaceCoherenceTests
             var view = new HistoryView { DataContext = new HistoryMetadataModel
             {
                 HasSelection = true, HasCiHistorySettings = false,
-                Selected = new { GitBranchLabel = "develop", ExecutionImageLabel = "local/project:original",
+                Selected = new { GitBranchName = "develop", GitBranchLabel = "develop", ExecutionImage = "local/project:original", ExecutionImageLabel = "local/project:original", RunRoot = @"F:\results\run",
                     StartedLabel = "30.11.2026 09:20:35", DurationLabel = "00:07:42", ArtifactsSizeLabel = "3,50 МБ" }
             } };
             view.Measure(new Size(1100, 600)); view.Arrange(new Rect(0, 0, 1100, 600)); view.UpdateLayout();
@@ -26,8 +26,13 @@ public sealed class InterfaceCoherenceTests
             {
                 var label = Assert.Single(texts, text => text.Text == heading);
                 var parent = Assert.IsType<StackPanel>(VisualTreeHelper.GetParent(label));
-                Assert.Equal(value, Assert.IsType<TextBlock>(parent.Children[parent.Children.IndexOf(label) + 1]).Text);
+                var next = parent.Children[parent.Children.IndexOf(label) + 1];
+                Assert.Contains(All(next).OfType<TextBlock>(), text => text.Text == value);
             }
+            var copy = All(view).OfType<Button>().Where(button => button.Content?.ToString() == "⧉").ToArray();
+            Assert.Equal(3, copy.Length);
+            Assert.Equal(new[] { "develop", "local/project:original", @"F:\results\run" }, copy.Select(button => button.Tag));
+            Assert.All(copy, button => { Assert.True(button.IsEnabled); Assert.Equal(Dock.Right, DockPanel.GetDock(button)); });
         });
     }
 
