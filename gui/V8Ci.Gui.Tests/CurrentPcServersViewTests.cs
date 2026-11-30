@@ -13,6 +13,49 @@ namespace V8Ci.Gui.Tests;
 public sealed class CurrentPcServersViewTests
 {
     [Theory]
+    [InlineData(null, "local")]
+    [InlineData("local/team/project:current", "local")]
+    [InlineData("registry.example:5443/team/project:current", "registry.example:5443")]
+    [InlineData("registry.example/team/project@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "registry.example")]
+    [InlineData("configured.example/team/project:current", "selected.example", "selected.example/team/project:chosen")]
+    public async Task LocalWizardSeedsRegistryFromCurrentImageInsteadOfPreviousBuild(string? image, string expected, string? selectedImage = null)
+    {
+        var root = Directory.CreateTempSubdirectory("current-pc-registry-").FullName;
+        try
+        {
+            await Sta.RunAsync(async () =>
+            {
+                var config = "version: 2\nexecutor: {type: docker" +
+                    (image is null ? "" : ", image: '" + image + "'") + "}\npipelines: {ci: []}\n";
+                await File.WriteAllTextAsync(Path.Combine(root, "v8ci.yaml"), config);
+                var shell = new ShellViewModel(environmentRoot: Path.Combine(root, "settings"));
+                try
+                {
+                    Assert.True(await shell.SelectProjectAsync(ProjectCatalog.Resolve(root), default));
+                    var key = LocalProjectKey.From(shell.Documents!);
+                    var saved = await shell.LocalImages.InitializeAsync(key, shell.Documents!, default);
+                    await shell.LocalImages.SaveAsync(key, saved with
+                    {
+                        Composition = saved.Composition with { TargetRepository = "previous.example/team/result" },
+                        WorkingImage = selectedImage is null ? null : new(null,
+                            new V8Ci.Gui.Docker.DockerImage(selectedImage, "sha256:" + new string('a', 64), 1,
+                                "desktop-linux", "npipe:////./pipe/dockerDesktopLinuxEngine", new string('b', 64)), "fixture-engine")
+                    }, default);
+                    var view = new ServersView { DataContext = shell };
+                    await view.ShowLocalImageBuildAsync(default);
+                    var destination = Walk(view).OfType<ImageRegistryEditor>().Single();
+                    var text = destination.Children.OfType<TextBlock>().Single(item => item.Inlines.OfType<System.Windows.Documents.Hyperlink>().Any());
+                    var link = text.Inlines.OfType<System.Windows.Documents.Hyperlink>().Single();
+                    Assert.Equal(expected, link.Inlines.OfType<System.Windows.Documents.Run>().Single().Text);
+                    Assert.Contains("/team/result", text.Inlines.OfType<System.Windows.Documents.Run>().Single().Text);
+                }
+                finally { shell.DisposeOperations(); }
+            });
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Theory]
     [InlineData(1024)]
     [InlineData(1380)]
     [InlineData(2500)]
