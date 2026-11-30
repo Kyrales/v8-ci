@@ -4,6 +4,10 @@ import io
 import json
 import pathlib
 import subprocess
+import os
+import shlex
+import shutil
+import sys
 import tempfile
 import types
 import unittest
@@ -14,6 +18,40 @@ PROBE = (ROOT / 'gui/V8Ci.Gui/Assets/Docker/remote-image-reuse-probe.py.template
 
 
 class CiReuseTests(unittest.TestCase):
+    def test_worker_preserves_ci_image_and_publishes_failure_if_tag_changes(self):
+        bash = shutil.which('bash')
+        if os.name == 'nt':
+            bash = 'C:/Program Files/Git/bin/bash.exe'
+        if not bash or not pathlib.Path(bash).is_file():
+            self.skipTest('Bash is not installed')
+        template = (ROOT / 'gui/V8Ci.Gui/Assets/Docker/remote-image-reuse.template').read_text(encoding='utf-8')
+        for changed in (False, True):
+            with self.subTest(changed=changed), tempfile.TemporaryDirectory() as temporary:
+                root = pathlib.Path(temporary).resolve()
+                scanner = root / 'scanner.py'
+                scanner.write_text("from pathlib import Path\nPath('scanner-ran').write_text('yes')\n", encoding='utf-8')
+                docker = root / 'docker.sh'
+                image_id = 'sha256:' + 'a' * 64
+                original = '1' * 32
+                docker.write_text('#!/bin/bash\nset -eu\n[[ $1 == image && $2 == inspect ]] || exit 99\n' +
+                                  ("if test -f scanner-ran; then printf 'changed\\n'; exit 0; fi\n" if changed else '') +
+                                  "printf '%s\\n' '" + image_id + ' ' + original + "'\n", encoding='utf-8')
+                values = {'DOCKER': shlex.quote(bash) + ' ' + shlex.quote(docker.as_posix()),
+                          'REFERENCE': 'local/project:ready', 'IMAGE_ID': image_id, 'ORIGINAL_OPERATION': original,
+                          'RUNNER_COMMIT': '-', 'RUNNER_VERSION': '0.11.3', 'RUNNER_SHA': 'd' * 64, 'DIGEST': '-'}
+                script = template
+                for key, value in values.items():
+                    script = script.replace('{{' + key + '}}', value)
+                script = script.replace('python3 scanner.py', shlex.quote(pathlib.Path(sys.executable).as_posix()) + ' scanner.py')
+                worker = root / 'build.sh'
+                worker.write_text(script, encoding='utf-8', newline='\n')
+                result = subprocess.run([bash, worker.as_posix()], cwd=root, capture_output=True, text=True)
+                self.assertEqual(not changed, result.returncode == 0, result.stderr)
+                self.assertTrue((root / 'scanner-ran').exists())
+                state = (root / 'status').read_text().split('\t')
+                self.assertEqual('failed' if changed else 'succeeded', state[0])
+                self.assertEqual(image_id, state[2])
+
     def probe(self, change=None):
         with tempfile.TemporaryDirectory() as temporary:
             root = pathlib.Path(temporary).resolve()
