@@ -16,7 +16,19 @@ internal sealed record RegistryImageSource(string Repository,string Tag,string O
     internal string Reference=>Repository+":"+Tag;
 }
 internal sealed record RegistryImageMetadata(string ManifestDigest,string ConfigDigest,string[] RootFsDiffIds,string ImportReference,
-    string ArchivePath,string ArchiveSha256,long ArchiveBytes,JsonElement RuntimeConfig);
+    string ArchivePath,string ArchiveSha256,long ArchiveBytes,JsonElement RuntimeConfig)
+{
+    internal static bool RuntimeMatches(JsonElement expected,JsonElement actual)
+    {
+        static bool IsDefault(JsonElement value)=>value.ValueKind is JsonValueKind.Null or JsonValueKind.False||
+            value.ValueKind==JsonValueKind.String&&value.GetString()==""||value.ValueKind==JsonValueKind.Array&&value.GetArrayLength()==0||
+            value.ValueKind==JsonValueKind.Object&&!value.EnumerateObject().Any();
+        if(expected.ValueKind!=JsonValueKind.Object||actual.ValueKind!=JsonValueKind.Object)return false;
+        var left=expected.EnumerateObject().Where(item=>!IsDefault(item.Value)).ToDictionary(item=>item.Name,item=>item.Value);
+        var right=actual.EnumerateObject().Where(item=>!IsDefault(item.Value)).ToDictionary(item=>item.Name,item=>item.Value);
+        return left.Count==right.Count&&left.All(item=>right.TryGetValue(item.Key,out var value)&&JsonElement.DeepEquals(item.Value,value));
+    }
+}
 internal sealed class RegistryImageBundle(RegistryImageMetadata metadata,FileStream lease):IDisposable
 {
     internal RegistryImageMetadata Metadata=>metadata;
@@ -46,8 +58,9 @@ internal sealed class RegistryImageDownload(HttpClient http)
         while(true)
         {
             ct.ThrowIfCancellationRequested();
-            try { var path=Path.Combine(root,".v8-ci-image-lock");if(File.Exists(path))SeedPreparation.RequireRegular(path);lease=new(path,FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None);break; }
-            catch(IOException){await Task.Delay(200,ct);}
+            var path=Path.Combine(root,".v8-ci-image-lock");if(File.Exists(path))SeedPreparation.RequireRegular(path);
+            try {lease=new(path,FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None);break; }
+            catch(IOException error)when((error.HResult&0xffff) is 32 or 33){await Task.Delay(200,ct);}
         }
         try
         {

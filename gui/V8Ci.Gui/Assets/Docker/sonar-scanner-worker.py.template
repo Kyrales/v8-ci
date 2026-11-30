@@ -94,16 +94,29 @@ def main():
             return json.loads(result.stdout) if result.returncode == 0 else None
 
         def matches(image):
-            return image and image['Os'] == 'linux' and image['Architecture'] == 'amd64' and image.get('RootFS', {}).get('Layers') == expected['RootFsDiffIds'] and all(image.get('Config', {}).get(key) == value for key, value in expected['RuntimeConfig'].items())
+            def normalize(config):
+                return {key: value for key, value in config.items() if value is not None and value is not False and value != '' and value != [] and value != {}}
+            return image and image['Os'] == 'linux' and image['Architecture'] == 'amd64' and image.get('RootFS', {}).get('Layers') == expected['RootFsDiffIds'] and normalize(image.get('Config') or {}) == normalize(expected['RuntimeConfig'])
 
         installed = inspect(reference)
+        if not matches(installed):
+            candidates = subprocess.run(docker + ['image', 'ls', '--quiet', '--no-trunc'], capture_output=True, text=True, check=True).stdout.split()
+            for candidate in dict.fromkeys(candidates):
+                available = inspect(candidate)
+                if matches(available):
+                    subprocess.run(docker + ['tag', available['Id'], reference], check=True)
+                    installed = available
+                    break
         if matches(installed):
             print('Sonar Scanner: Уже подготовлен', flush=True)
         elif args['Metadata']:
             if not args['Archive']:
                 raise RuntimeError('scanner changed after preparation; retry image update')
             with open(args['Archive'], 'rb') as source:
-                actual = hashlib.file_digest(source, 'sha256').hexdigest()
+                checksum = hashlib.sha256()
+                for block in iter(lambda: source.read(131072), b''):
+                    checksum.update(block)
+                actual = checksum.hexdigest()
             if actual != expected['ArchiveSha256'] or os.stat(args['Archive']).st_size != expected['ArchiveBytes']:
                 raise RuntimeError('scanner archive checksum mismatch')
             subprocess.run(docker + ['load', '--input', args['Archive']], check=True)
@@ -128,4 +141,3 @@ def main():
 
 if __name__ == '__main__':
     main()
-

@@ -22,7 +22,7 @@ loader.exec_module(worker)
 
 
 class ScannerWorkerTests(unittest.TestCase):
-    def run_worker(self, installed=True, load_failure=False, new_config=False):
+    def run_worker(self, installed=True, load_failure=False, new_config=False, alternate=False):
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
             archive = root / 'image.tar'
@@ -34,6 +34,8 @@ class ScannerWorkerTests(unittest.TestCase):
             current = {'Id': 'sha256:daemon', 'Os': 'linux', 'Architecture': 'amd64',
                        'RootFS': {'Layers': expected['RootFsDiffIds']}, 'Config': expected['RuntimeConfig']}
             stale = dict(current, Config={'Env': ['VERSION=old']})
+            if new_config == 'removed':
+                stale = dict(current, Config=dict(expected['RuntimeConfig'], Healthcheck={'Test': ['CMD', 'old']}))
             args = root / 'args.json'
             args.write_text(json.dumps({'Docker': 'docker', 'Reference': 'sonarsource/sonar-scanner-cli:latest',
                                         'Archive': str(archive), 'Metadata': expected}))
@@ -44,7 +46,7 @@ class ScannerWorkerTests(unittest.TestCase):
                 nonlocal loaded, installed, new_config
                 calls.append(command)
                 if command[1:3] == ['image', 'inspect']:
-                    if command[-1] == expected['ImportReference'] or installed:
+                    if command[-1] == expected['ImportReference'] or command[-1] == 'sha256:daemon' and alternate or installed:
                         return types.SimpleNamespace(returncode=0, stdout=json.dumps(stale if new_config else current))
                     return types.SimpleNamespace(returncode=1, stdout='')
                 if command[1] == 'load':
@@ -53,8 +55,10 @@ class ScannerWorkerTests(unittest.TestCase):
                     loaded = True
                     new_config = False
                 if command[1] == 'tag':
-                    self.assertTrue(loaded)
+                    self.assertTrue(loaded or alternate)
                     installed = True
+                if command[1:3] == ['image', 'ls']:
+                    return types.SimpleNamespace(returncode=0, stdout='sha256:daemon\n' if alternate else '')
                 return types.SimpleNamespace(returncode=0, stdout='')
 
             real_open = os.open
@@ -77,6 +81,11 @@ class ScannerWorkerTests(unittest.TestCase):
         calls = self.run_worker()
         self.assertFalse(any(call[1] in ('pull', 'load', 'tag') for call in calls))
 
+    def test_existing_image_under_another_tag_is_retagged_without_loading(self):
+        calls = self.run_worker(installed=False, alternate=True)
+        self.assertFalse(any(call[1] in ('pull', 'load') for call in calls))
+        self.assertTrue(any(call[1] == 'tag' for call in calls))
+
     def test_missing_image_is_loaded_verified_then_tagged_without_network(self):
         calls = self.run_worker(installed=False)
         self.assertEqual(['load', 'tag'], [call[1] for call in calls if call[1] != 'image'])
@@ -85,9 +94,18 @@ class ScannerWorkerTests(unittest.TestCase):
         calls = self.run_worker(new_config=True)
         self.assertTrue(any(call[1] == 'load' for call in calls))
 
+    def test_removed_config_field_requires_replacing_old_image(self):
+        calls = self.run_worker(new_config='removed')
+        self.assertTrue(any(call[1] == 'load' for call in calls))
+
     def test_load_failure_never_publishes_tag_or_success(self):
         calls = self.run_worker(installed=False, load_failure=True)
         self.assertFalse(any(call[1] == 'tag' for call in calls))
+
+    def test_install_does_not_require_python_311_file_digest(self):
+        with patch.object(worker.hashlib, 'file_digest', None, create=True):
+            calls = self.run_worker(installed=False)
+        self.assertTrue(any(call[1] == 'load' for call in calls))
 
 
 if __name__ == '__main__':

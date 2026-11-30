@@ -84,6 +84,7 @@ internal sealed partial class ServerDirectRun(IServerSsh ssh, ServerProfile prof
             .Select(step=>step is JsonObject specification?specification["step"]?.GetValue<string>():step?.GetValue<string>()).OfType<string>().ToArray();
         foreach(var (section,stage) in new[]{("release","release.publish"),("report","report.publish"),("notify","notify.send"),("sonar","sonar.scan")})
             if(!steps.Contains(stage) || request.OnlyStages is { } only && !only.Contains(stage)) effective.Remove(section);
+        var scannerIdentity=effective["sonar"] is JsonObject sonar?await PrepareScannerAsync(sonar,ct):null;
         var runnerValue=(selected["project"]??effective["project"])?.GetValue<string>()??"v8project.yaml";
         runnerValue=Regex.Replace(runnerValue,@"\$\{([A-Za-z_][A-Za-z0-9_]*)\}",match=>
             request.Environment.TryGetValue(match.Groups[1].Value,out var value)?value:throw new IOException("Не задана переменная пути проекта: "+match.Groups[1].Value));
@@ -101,6 +102,7 @@ internal sealed partial class ServerDirectRun(IServerSsh ssh, ServerProfile prof
         RewritePaths(runnerConfig,local,Path.GetDirectoryName(runnerPath)!,root+"/workspace");
         foreach (var name in executor["env"] as JsonArray ?? [])
             if (name?.GetValue<string>() is { } key && request.Environment.TryGetValue(key,out var value)) referenced[key]=value;
+        if(profile.DockerConfigPath is {} dockerConfig)referenced["DOCKER_CONFIG"]=ServerSsh.ValidateAbsolutePath(dockerConfig);
         var archive = Path.Combine(Path.GetTempPath(),"v8-ci-direct-"+id+".tar.gz");
         var stagingPrepared=false;
         var launchDispatched=false;
@@ -118,6 +120,9 @@ internal sealed partial class ServerDirectRun(IServerSsh ssh, ServerProfile prof
             stagingPrepared=true;
             await using (var input=File.OpenRead(archive)) await ssh.UploadAsync(input,root+"/project.tar.gz",ct);
             var args = new List<string> { profile.BinaryPath,"--config",remoteConfig,"--policy",submission.PolicyPath,"--gui-events","--gui-control","run",request.Pipeline,"--profile",request.Profile,"--expected-docker-image-id",image.Id };
+            if(scannerIdentity is {} scanner)
+                args.AddRange(["--managed-sonar-scanner-image",SonarScannerDownload.Reference,"--sonar-docker-context",scanner.Context,
+                    "--expected-sonar-docker-endpoint",scanner.Endpoint,"--expected-sonar-docker-image-id",scanner.ImageId]);
             foreach(var stage in request.OnlyStages??[]) { args.Add("--only-stage"); args.Add(stage); }
             var payload = new { project=ProjectRoot, root, submission, args, environment=referenced, imageId=image.Id, worker=Worker,
                 lockHome=ServerSsh.ValidateAbsolutePath(profile.StateRoot).TrimEnd('/')+"/direct-locks",
