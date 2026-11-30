@@ -79,7 +79,7 @@ public partial class ServersView
         if(Shell.Documents is not {} documents)return;
         Shell.ServersPageTitle="Образы на текущем ПК";ServerToolbar.Visibility=Visibility.Visible;
         ContentPanel.Children.Clear();
-        ContentPanel.Children.Add(Button("← Назад",()=>ShowLocalCardAsync(ct)));
+        RenderImageNavigation(()=>ShowLocalCardAsync(ct));
         var loading=Text("Чтение образов Docker на текущем ПК…");
         var meter=new ProgressBar{IsIndeterminate=true,Height=8,Margin=new Thickness(0,8,0,12)};
         ContentPanel.Children.Add(loading);ContentPanel.Children.Add(meter);
@@ -91,8 +91,7 @@ public partial class ServersView
         var images=await catalog.ListAsync(owner,desktop,ct);
         if(selected is not null || Shell.Documents!=documents || ct.IsCancellationRequested)return;
         ContentPanel.Children.Clear();
-        ContentPanel.Children.Add(Button("← Назад",()=>ShowLocalCardAsync(ct)));
-        ContentPanel.Children.Add(Buttons(Button("Обновить список",()=>ShowLocalImagesAsync(ct)),Button("Получить из registry",()=>ShowLocalRegistryAsync(owner,desktop,catalog,ct))));
+        RenderImageNavigation(()=>ShowLocalCardAsync(ct),Button("Обновить список",()=>ShowLocalImagesAsync(ct)),Button("Получить из registry",()=>ShowLocalRegistryAsync(owner,desktop,catalog,ct)));
         var key=LocalProjectKey.From(documents);
         var preferences=Shell.LocalImages.Read(key)!;
         var active=preferences.WorkingImage;
@@ -129,7 +128,6 @@ public partial class ServersView
             return RenderImageRow(image,used,"Используется для CI",actions.ToArray());
         },image=>image.IsCiImage||image.Reference==activeReference);
         if(images.Count==0)ContentPanel.Children.Add(Text("На текущем ПК нет образов."));
-        ContentPanel.Children.Add(Button("Назад",()=>ShowLocalCardAsync(ct)));
         }
         catch(Exception error) when(error is IOException or System.Text.Json.JsonException or InvalidOperationException or TimeoutException)
         {loading.Text="Не удалось получить список образов Docker. Повторите попытку.";throw;}
