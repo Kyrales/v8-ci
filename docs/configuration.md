@@ -278,7 +278,8 @@ mount_roots: [C:\ci-data]
 approved_shared_lock_roots: [C:\ci-locks]
 ```
 
-Без policy действует deny-all.
+Без `--policy` или `V8_CI_POLICY` действует deny-all: переменные окружения,
+монтирования, общие блокировки и live-публикации по умолчанию запрещены.
 
 ## Интеграции
 
@@ -335,6 +336,23 @@ Allure-отчёт. Токены храните в окружении.
 Перед `run` выполняйте `validate`, затем `plan`.
 
 ## Schema v2 и continuation policy
+
+Schema v2 также поддерживает staged-запуск без привязки ядра к GitFlic/GitLab.
+Первая job создаёт managed run. Следующие job продолжают его на том же
+физическом runner по одноразовому bounded handoff:
+
+```text
+v8-ci run ci-develop --before report.publish --context context.json --handoff-out /srv/gitflic-runner/exports/v8-ci/412-v8-ci
+v8-ci continue --handoff handoff-v8-ci --context context.json --through report.publish --handoff-out /srv/gitflic-runner/exports/v8-ci/412-report
+v8-ci continue --context context.json --through v8.cleanup
+```
+
+`--before report.publish` выполняет этапы до отчёта с зависимостями из YAML,
+включая все группы VA. Публикация остаётся следующей job. Этапы до границы
+не должны зависеть от этапов за ней. `--through` по-прежнему выбирает указанный
+этап и его зависимости; `--before` и `--through` взаимоисключаются.
+
+Обычный локальный запуск остаётся одним процессом: `v8-ci run ci-develop --profile file`.
 
 В v2 integrations вложены в `report.publish`, `release.publish` и `notify.send`. Конвейер с
 `v8.prepare` заканчивается `v8.cleanup`. В коротком релизном конвейере `v8.cleanup`
