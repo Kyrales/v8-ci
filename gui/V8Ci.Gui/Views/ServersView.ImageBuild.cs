@@ -358,7 +358,10 @@ public partial class ServersView
                 pending=ServerImageBuild.OperationInputs(result,pending) with
                 {RunnerCommit=result.RunnerCommit,RunnerVersion=result.RunnerVersion,RunnerSha256=result.RunnerSha256};
                 var previous = new ServerImageBuild(transport,profile).Preview(operation,pending);
-                SaveProfile(profile = profile with { ImageInputs = previous.Promote(pending), PendingImageInputs = null });
+                // Reuse does not promote files: keep their previously verified server locations,
+                // including older runner storage paths when the same runner was reselected locally.
+                SaveProfile(profile = profile with { ImageInputs = result.Stage=="reused"&&profile.ImageInputs is {} original
+                    ?original:previous.Promote(pending), PendingImageInputs = null });
                 imageDrafts.Remove(profile.Id);
             }
             await RefreshImageCount(profile,transport,ct);
