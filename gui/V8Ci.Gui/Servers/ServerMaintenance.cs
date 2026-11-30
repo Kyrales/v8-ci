@@ -306,10 +306,12 @@ public sealed partial class ServerMaintenance
                     exit 99
                 fi
             fi
-            rm -f -- "$state/new" "$state/new.properties"
-            if [ "$rc" -ne 0 ]; then
-                rm -f -- "$state/previous" "$state/previous.properties"
-                rmdir -- "$state"
+            # Successful replacement and successful rollback both release their backups.
+            # Failed rollback exits above and deliberately retains its recovery directory.
+            rm -f -- "$state/new" "$state/new.properties" "$state/previous" "$state/previous.properties"
+            if ! rmdir -- "$state"; then
+                printf 'Не удалось очистить каталог установки: %s\n' "$state" >&2
+                [ "$rc" -ne 0 ] || rc=97
             fi
             exit "$rc"
         }
