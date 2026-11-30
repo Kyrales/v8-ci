@@ -98,15 +98,6 @@ public partial class ServersView
         if(active?.EngineId!=desktop.EngineId||active?.Image.Endpoint!=desktop.Identity.Endpoint)active=null;
         var activeReference=images.FirstOrDefault(image=>image.Id==active?.Image.Id&&image.Reference==active.Image.Reference)?.Reference
             ??images.FirstOrDefault(image=>image.Id==active?.Image.Id)?.Reference;
-        var repository=preferences.Composition.TargetRepository??"local/"+LocalProjectRepository(documents.Project.Name);
-        ContentPanel.Children.Add(new ImageRegistryEditor("Registry",repository.Split('/')[0],"",async host=>
-        {
-            if(!Shell.Operations.CanUseProject(documents.Project))throw new IOException("Проект занят операцией.");
-            var latest=Shell.LocalImages.Read(key)!;
-            var slash=repository.IndexOf('/');
-            await Shell.LocalImages.SaveAsync(key,latest with{Composition=latest.Composition with{TargetRepository=host+(slash<0?"/"+repository:repository[slash..])}},ct);
-            ShowResult("Адрес registry сохранён.");
-        }));
         RenderImageSearch("local:"+key.ProjectId,images.OrderByDescending(image=>image.Reference==activeReference).ToArray(),image=>
         {
             var used=image.Reference==activeReference;
