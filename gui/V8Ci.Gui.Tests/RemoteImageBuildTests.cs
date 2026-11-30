@@ -46,6 +46,61 @@ public sealed class RemoteImageBuildTests
         Assert.Equal(saved.RunnerServerPath,Assert.Single(missing));
     }
     [Fact]
+    public void RepeatedStorageBudgetRetainsFullReplacementContextAndChangedSeedReserve()
+    {
+        var budget=ServerImageBuild.EstimateRepeatedStorageBytes(6L<<30,10L<<30,256L<<20,200L<<20);
+        Assert.Equal((28L<<30)+(1280L<<20)+(1000L<<20),budget);
+        Assert.True(budget<32L<<30);
+    }
+    [Theory]
+    [InlineData(true,true)]
+    [InlineData(false,false)]
+    public async Task RepeatedBuildUsesMeasuredInstalledImageOnlyWhenComponentsMatch(bool match,bool succeeds)
+    {
+        var reference="local/project:old";
+        var profile=Profile with{ImageRepository="project",LastBuiltImage=reference};
+        var ssh=new FixtureSsh{AvailableBytes=31L<<30,StoredBytes=2L<<30,ImageMetadata=System.Text.Json.JsonSerializer.Serialize(new
+        {
+            Id="sha256:"+new string('a',64),Size=10L<<30,Os="linux",Architecture="amd64",
+            Labels=new Dictionary<string,string>{{"onec.version",match?"8.5.1.1621":"8.5.0.1"},{"edt.version","2026.2.2"},{"v8-ci.runtime","embedded-musl"}}
+        })};
+        var builder=new ServerImageBuild(ssh,profile);
+        var inputs=Inputs() with{PlatformVersion="8.5.1.1621",EdtVersion="2026.2.2",Edt=new("C:/edt.tar.gz")};
+        var saved=builder.Preview(Operation,inputs).Promote(inputs);
+        if(succeeds)
+        {
+            var budget=await builder.EnsureStorageAsync(saved,default);
+            Assert.True(budget.RepeatedBuild);Assert.True(budget.RequiredBytes<31L<<30);
+        }
+        else await Assert.ThrowsAsync<IOException>(()=>builder.EnsureStorageAsync(saved,default));
+        Assert.Empty(ssh.Uploads);
+    }
+    [Theory]
+    [InlineData("malformed")]
+    [InlineData("architecture")]
+    [InlineData("runtime")]
+    [InlineData("edt")]
+    [InlineData("size")]
+    [InlineData("list-missing")]
+    public async Task UnconfirmedInstalledImageKeepsColdBudget(string failure)
+    {
+        var row=new System.Text.Json.Nodes.JsonObject
+        {
+            ["Id"]="sha256:"+new string('a',64),["Size"]=10L<<30,["Os"]="linux",["Architecture"]="amd64",
+            ["Labels"]=new System.Text.Json.Nodes.JsonObject{{"onec.version","8.5.1.1621"},{"edt.version","2026.2.2"},{"v8-ci.runtime","embedded-musl"}}
+        };
+        if(failure=="architecture")row["Architecture"]="arm64";
+        if(failure=="size")row["Size"]=0;
+        if(failure=="runtime")row["Labels"]!["v8-ci.runtime"]="unknown";
+        if(failure=="edt")row["Labels"]!["edt.version"]="2025.1";
+        var ssh=new FixtureSsh{AvailableBytes=31L<<30,ImageListMissing=failure=="list-missing",ImageMetadata=failure=="malformed"?"bad json":row.ToJsonString()};
+        var builder=new ServerImageBuild(ssh,Profile with{ImageRepository="project",LastBuiltImage="local/project:old"});
+        var inputs=Inputs() with{PlatformVersion="8.5.1.1621",EdtVersion="2026.2.2",Edt=new("C:/edt.tar.gz")};
+        var saved=builder.Preview(Operation,inputs).Promote(inputs);
+        var error=await Assert.ThrowsAsync<IOException>(()=>builder.EnsureStorageAsync(saved,default));
+        Assert.Contains("полной сборки",error.Message);Assert.Empty(ssh.Uploads);
+    }
+    [Fact]
     public void StorageBudgetIncludesUnpackedDistributionsAndBuildkitLayers()
     {
         Assert.Equal(40L << 30, ServerImageBuild.EstimateStorageBytes(6L << 30, true));
@@ -374,6 +429,30 @@ public sealed class RemoteImageBuildTests
         Assert.Contains(ssh.Uploads,item=>item.Contents.StartsWith("ARG V8_CI_SYSTEM_IMAGE"));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task OfflineReadySystemIsExcludedBeforeDefinitiveDiskGate(bool ready)
+    {
+        using var source=new LocalInputs();var ssh=new FixtureSsh{SystemReady=ready,AvailableBytes=45L<<30};
+        var path=source.Inputs.Platform.LocalPath;
+        var bundle=new OfflineImageBundle{LocalReference="local/v8-ci-offline-astra:"+new string('b',12),SourceManifestDigest="sha256:"+new string('c',64),
+            BaseLayers=["sha256:"+new string('d',64)],RecipeRevision=new string('a',64),
+            Files=[new("02_SystemPackages",path,"02_SystemPackages/platform.run",new string('e',64),20L<<30)]};
+        var builder=new ServerImageBuild(ssh,Profile,_=>Task.FromResult<Stream>(new MemoryStream("runtime"u8.ToArray())),FakeRunner,(_,_)=>Task.FromResult(bundle));
+        var inputs=source.Inputs with{ServerWithoutInternet=true,ImageFilesDirectory="unused"};
+        if(ready)
+        {
+            await builder.BuildAsync(Operation,inputs,null,default);
+            Assert.DoesNotContain(ssh.Uploads,file=>file.Path.Contains("/system/"));
+        }
+        else
+        {
+            await Assert.ThrowsAsync<IOException>(()=>builder.BuildAsync(Operation,inputs,null,default));
+            Assert.Empty(ssh.Uploads);
+        }
+    }
+
     [Fact]
     public async Task NormalModeDoesNotReadOrPrepareSavedOfflineDirectory()
     {
@@ -432,6 +511,9 @@ public sealed class RemoteImageBuildTests
 
     private sealed class FixtureSsh : IServerSsh
     {
+        public long StoredBytes {get;init;}=123;
+        public string? ImageMetadata {get;init;}
+        public bool ImageListMissing {get;init;}
         public long AvailableBytes { get; init; } = 1L << 40;
         public string? Existing { get; init; }
         public string FinalStatus { get; init; } = "running";
@@ -447,13 +529,15 @@ public sealed class RemoteImageBuildTests
             string? standardInput = null, TimeSpan? timeout = null)
         {
             Commands.Add((command, standardInput));
+            if(command.StartsWith("# v8-ci-storage-image-list"))return Task.FromResult(new ServerCommandResult(ImageListMissing?1:0,"{\"ID\":\"sha256:"+new string('a',64)+"\",\"Size\":\"10.7GB\"}",""));
+            if(command.StartsWith("# v8-ci-storage-image"))return Task.FromResult(ImageMetadata is null?new ServerCommandResult(1,"",""):new(0,ImageMetadata,""));
             if(command.StartsWith("# v8-ci-offline-probe",StringComparison.Ordinal))
                 return Task.FromResult((command.StartsWith("# v8-ci-offline-probe base")?BaseReady:SystemReady)?new ServerCommandResult(0,"sha256:"+new string('e',64)+"\n",""):new(44,"",""));
             if(command.StartsWith("# v8-ci-cache-probe",StringComparison.Ordinal))return Task.FromResult(new ServerCommandResult(44,"",""));
             if (command.Contains("v8-ci-storage-probe"))
                 return Task.FromResult(new ServerCommandResult(0, $"/srv\t{AvailableBytes}\n/var/lib/docker\t{AvailableBytes}\n", ""));
             if (command.Contains("stat -c %s")) return Task.FromResult(MissingPath is not null && command.Contains(MissingPath,StringComparison.Ordinal)
-                ?new ServerCommandResult(44,"","not found"):new(0,"123",""));
+                ?new ServerCommandResult(44,"","not found"):new(0,(command.Contains("seed.dt")?123:StoredBytes).ToString(System.Globalization.CultureInfo.InvariantCulture),""));
             if (command.Contains("tail -c", StringComparison.Ordinal))
             {
                 var state = Existing ?? (launched ? $"v8-ci-remote:{Operation:N}\n{FinalStatus}\trunner\t-\t-\t-\t-\nbuild log" : null);

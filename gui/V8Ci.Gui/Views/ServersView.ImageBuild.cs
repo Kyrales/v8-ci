@@ -110,14 +110,16 @@ public partial class ServersView
             ContentPanel.Children.Add(Row("Новый образ", preview.Reference));
             var transferred = new[] { inputs.Base, inputs.Platform, inputs.Edt }.OfType<RemoteImageInput>()
                 .Where(file => file.ExistingServerPath is null && File.Exists(file.LocalPath)).Sum(file => new FileInfo(file.LocalPath).Length);
-            ContentPanel.Children.Add(Text($"Выбраны локальные файлы: {transferred:N0} байт. Неизменившиеся файлы повторно не передаются."));
+            var size = transferred >= 1_000_000_000 ? $"{transferred / 1_000_000_000d:N2} ГБ" : $"{transferred / 1_000_000d:N2} МБ";
+            ContentPanel.Children.Add(Text($"Выбраны локальные файлы: {size}. Неизменившиеся файлы повторно не передаются."));
             if (preview.ActivationUnavailableReason is { } reason) ContentPanel.Children.Add(Text(reason));
             var build = Button("Собрать на сервере", async () =>
             {
                 if (!Confirm($"Скопировать выбранные файлы и собрать {preview.Reference} на {profile.Name}?", "Собрать CI-образ")) return;
                 var missing = await service.VerifyInputsAsync(inputs, ct);
                 if (missing.Length > 0) throw new IOException("Сохранённые файлы недоступны: " + string.Join(", ", missing) + ". Выберите соответствующие компоненты заново; для v8-runner выберите репозиторий или версию.");
-                await service.EnsureStorageAsync(inputs, ct);
+                // Preliminary lower bound; BuildAsync checks the actual system bundle after probing readiness.
+                await service.EnsureStorageAsync(inputs, ct,preparedBytes:0);
                 SaveProfile(profile = CurrentProfile(profile) with { ImageOperationId = id, PendingImageInputs = inputs,ImageRepository=profile.ImageRepository });
                 var password = basePassword.Password;
                 basePassword.Clear();
