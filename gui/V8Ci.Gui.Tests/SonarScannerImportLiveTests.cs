@@ -30,6 +30,7 @@ public sealed class SonarScannerImportLiveTests
             using var image=JsonDocument.Parse(await Docker("image","inspect","--format","{{json .}}",reference));
             Assert.Equal("linux",image.RootElement.GetProperty("Os").GetString());Assert.Equal("amd64",image.RootElement.GetProperty("Architecture").GetString());
             Assert.Equal(bundle.RootFsDiffIds,image.RootElement.GetProperty("RootFS").GetProperty("Layers").EnumerateArray().Select(value=>value.GetString()).ToArray());
+            Assert.True(RegistryImageMetadata.RuntimeMatches(bundle.Metadata.RuntimeConfig,image.RootElement.GetProperty("Config")),"Loaded runtime configuration must match the registry, including removed fields");
             var id=image.RootElement.GetProperty("Id").GetString()!;
             var output=await Docker("run","--rm","--pull=never","--network","none","--entrypoint","/bin/sh",id,"-c","python3 --version && /opt/sonar-scanner/bin/sonar-scanner --version");
             Assert.Contains("SonarScanner",output,StringComparison.OrdinalIgnoreCase);

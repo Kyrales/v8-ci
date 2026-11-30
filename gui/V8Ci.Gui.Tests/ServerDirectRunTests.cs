@@ -9,6 +9,34 @@ namespace V8Ci.Gui.Tests;
 public sealed class ServerDirectRunTests
 {
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ManagedScannerUsesLatestOnlyForSelectedSonarAndPreservesLocalYaml(bool skipSonar)
+    {
+        var directory=Directory.CreateTempSubdirectory();
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(directory.FullName,"v8project.yaml"),"format: EDT\n");
+            const string original="version: 2\nprofiles: {file: {executor: {type: local, env: [DOCKER_CONFIG]}}}\nsonar: {server_url: 'http://sonar', scanner: {image: 'old@sha256:abc', context: wrong, timeout: 10m, transport: copy}}\npipelines: {ci: [v8.prepare, sonar.scan]}\n";
+            var config=Path.Combine(directory.FullName,"v8ci.yaml");await File.WriteAllTextAsync(config,original);
+            var ssh=new FakeSsh();
+            await new ServerDirectRun(ssh,new(){WorkingImage="ci:ready",DockerConfigPath="/srv/registry"},directory.FullName).StartAsync(new(directory.FullName,config,"ci","file",skipSonar?["v8.prepare"]:null,new Dictionary<string,string>{{"DOCKER_CONFIG","/srv/wrong"}},"ci:ready"),default);
+            using var launch=JsonDocument.Parse(ssh.LaunchPayload);
+            Assert.Equal("/srv/registry",launch.RootElement.GetProperty("environment").GetProperty("DOCKER_CONFIG").GetString());
+            using var effective=JsonDocument.Parse(ssh.Files["v8ci.yaml.direct.json"]);
+            if(skipSonar){Assert.False(effective.RootElement.TryGetProperty("sonar",out _));Assert.DoesNotContain("--managed-sonar",ssh.LaunchPayload);}
+            else
+            {
+                var scanner=effective.RootElement.GetProperty("sonar").GetProperty("scanner");
+                Assert.Equal(SonarScannerDownload.Reference,scanner.GetProperty("image").GetString());
+                Assert.Equal("default",scanner.GetProperty("context").GetString());Assert.Equal("copy",scanner.GetProperty("transport").GetString());
+                Assert.Contains("--managed-sonar-scanner-image",ssh.LaunchPayload);Assert.Contains("--expected-sonar-docker-image-id",ssh.LaunchPayload);
+            }
+            Assert.Equal(original,await File.ReadAllTextAsync(config));
+        }
+        finally {directory.Delete(true);}
+    }
+    [Theory]
     [InlineData(null,"SONAR_TOKEN")]
     [InlineData("CUSTOM_SONAR_TOKEN","CUSTOM_SONAR_TOKEN")]
     public void SonarNamedTokenIsIncludedWithoutTransferringUnrelatedSecrets(string? configured,string expected)
@@ -210,6 +238,7 @@ public sealed class ServerDirectRunTests
         public Task<ServerCommandResult> RunAsync(string command,CancellationToken ct,string? standardInput=null,TimeSpan? timeout=null)
         {
             Calls++;
+            if(standardInput?.Contains("# managed-scanner-probe")==true)return Task.FromResult(new ServerCommandResult(0,JsonSerializer.Serialize(new {Context="default",Endpoint="unix:///var/run/docker.sock",ImageId="sha256:"+new string('b',64)}),""));
             if(standardInput?.Contains("# discard-staging")==true) CleanupRequested=true;
             var hash="sha256:"+new string('a',64);
             if(command.Contains("image ls --digests")) return Task.FromResult(new ServerCommandResult(0,"ci\tready\t"+hash+"\t<none>",""));

@@ -9,6 +9,9 @@ use url::Url;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawSonarConfig {
+    // Only the CLI can authorize this; never accepted from YAML or a snapshot.
+    #[serde(skip)]
+    pub(crate) managed_image: Option<String>,
     #[serde(default = "default_properties")]
     pub properties_file: String,
     pub server_url: String,
@@ -125,9 +128,11 @@ impl RawSonarConfig {
             policy,
         )?;
         let digest = image.rsplit_once("@sha256:").map(|(_, digest)| digest);
-        if !digest.is_some_and(|digest| {
-            digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())
-        }) {
+        if !(self.managed_image.is_some() && image == "sonarsource/sonar-scanner-cli:latest")
+            && !digest.is_some_and(|digest| {
+                digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+        {
             return Err(invalid(
                 "scanner.image must be pinned by a full sha256 digest",
             ));
@@ -179,7 +184,7 @@ impl RawSonarConfig {
             token_env: self.token_env.clone(),
             token,
             scanner: SonarScannerConfig {
-                image,
+                image: self.managed_image.clone().unwrap_or(image),
                 context: self.scanner.context.clone(),
                 transport: self.scanner.transport,
                 host_project_root,
@@ -212,5 +217,47 @@ fn invalid(message: &str) -> ConfigError {
     ConfigError::InvalidIntegrationEndpoint {
         integration: "sonar.scan".into(),
         reason: message.into(),
+    }
+}
+
+#[cfg(test)]
+mod managed_scanner_tests {
+    use super::*;
+    #[derive(Clone)]
+    struct Env;
+    impl EnvSource for Env {
+        fn get(&self, _: &str) -> Result<Option<String>, super::super::EnvError> {
+            Ok(Some("test-token".into()))
+        }
+        fn clone_box(&self) -> Box<dyn EnvSource> {
+            Box::new(self.clone())
+        }
+    }
+    #[test]
+    fn managed_scanner_freezes_id_without_authorizing_yaml_or_snapshots() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("sonar-project.properties"),
+            "sonar.projectKey=test\n",
+        )
+        .unwrap();
+        let mut raw: RawSonarConfig = serde_json::from_value(serde_json::json!({"server_url":"http://sonar:9000","scanner":{"image":"sonarsource/sonar-scanner-cli:latest"}})).unwrap();
+        let mut policy = HostPolicy::deny_all();
+        policy.allowed_env.insert("SONAR_TOKEN".into());
+        assert!(
+            raw.resolve(root.path(), &Env, &policy, &mut RedactionSet::default())
+                .is_err()
+        );
+        let id = format!("sha256:{}", "a".repeat(64));
+        raw.managed_image = Some(id.clone());
+        let resolved = raw
+            .resolve(root.path(), &Env, &policy, &mut RedactionSet::default())
+            .unwrap();
+        assert_eq!(resolved.scanner.image, id);
+        let snapshot = serde_json::to_value(&raw).unwrap();
+        assert!(snapshot.get("managed_image").is_none());
+        let reloaded: RawSonarConfig = serde_json::from_value(snapshot).unwrap();
+        assert!(reloaded.managed_image.is_none());
+        assert!(serde_json::from_value::<RawSonarConfig>(serde_json::json!({"managed_image":id,"server_url":"http://sonar","scanner":{"image":"sonarsource/sonar-scanner-cli:latest"}})).is_err());
     }
 }

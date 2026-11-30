@@ -142,6 +142,7 @@ async fn run_cli_inner(
         ));
     }
     let sonar_options = cli.sonar_options();
+    let managed_sonar_image = cli.managed_sonar_image().map_err(AppError::Config)?;
     if matches!(cli.command, Command::Run { .. }) {
         clear_gitlab_sonar_reports_before_run(&cli.config)?;
     }
@@ -298,6 +299,38 @@ async fn run_cli_inner(
         }
     };
     let mut raw = load_config(&cli.config, &ProcessEnv).map_err(config_error)?;
+    if let Some(image) = managed_sonar_image {
+        // Check the managed tag once, then freeze its immutable daemon ID for this invocation.
+        let executable =
+            process::resolve_executable(&executable_from_env("V8_CI_DOCKER", "docker"))
+                .map_err(|error| AppError::Unavailable(error.to_string()))?;
+        let identity = executor::resolve_docker_identity(
+            &SystemProcessPort::new(),
+            &executable,
+            cli.config
+                .parent()
+                .filter(|path| !path.as_os_str().is_empty())
+                .unwrap_or(std::path::Path::new(".")),
+            sonar_options.context.as_deref(),
+            image,
+            sonar_options.expected_image_id.as_deref(),
+            sonar_options.expected_endpoint.as_deref(),
+            cancellation.clone(),
+        )
+        .await
+        .map_err(executor_bootstrap_error)?;
+        let sonar = match &mut raw {
+            config::RawConfig::V1(config) => &mut config.sonar,
+            config::RawConfig::V2(config) => &mut config.sonar,
+        }
+        .as_mut()
+        .ok_or_else(|| {
+            AppError::Config("managed Sonar Scanner requires sonar configuration".into())
+        })?;
+        sonar.scanner.image = image.to_owned();
+        sonar.scanner.context = sonar_options.context.clone();
+        sonar.managed_image = Some(identity.image_id);
+    }
     raw.override_execution_image(cli.execution_image.as_deref())
         .map_err(AppError::Config)?;
     let selected_pipeline = match &cli.command {
