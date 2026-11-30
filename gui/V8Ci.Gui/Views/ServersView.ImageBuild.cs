@@ -127,12 +127,11 @@ public partial class ServersView
                 ContentPanel.Children.Clear();
                 ContentPanel.Children.Add(progressView);
                 if(inputs.ServerWithoutInternet)AddImageSummary("Каталог файлов для образа",inputs.ImageFilesDirectory,"/srv/v8-ci/offline-cache");
-                StatusText.Text = "Подготовка файлов на сервере.";
+                StatusText.Text = "";
                 try { await service.BuildAsync(id, inputs, password, ct,
                     new Progress<string>(value =>
                     {
                         if(ct.IsCancellationRequested || !ContentPanel.Children.Contains(progressView)) return;
-                        StatusText.Text=value;
                         progressView.Message(value);
                     }),new Progress<RemoteImageTransferProgress>(value=>
                     {
