@@ -32,7 +32,8 @@ public sealed partial class RunViewModel
         get
         {
             if(!IsDocker)return "";
-            var working=localImages?.FindWorkingImage(V8Ci.Gui.Servers.LocalProjectKey.From(documents));
+            // Display the existing selection even while recovery blocks new executions.
+            var working=localImages?.Read(V8Ci.Gui.Servers.LocalProjectKey.From(documents))?.WorkingImage;
             if(working is not null)return working.Image.Reference;
             var name=EffectiveProfileName;
             var image=documents.ReadYamlScalar(documents.ConfigurationPath,["profiles",name,"executor","image"])

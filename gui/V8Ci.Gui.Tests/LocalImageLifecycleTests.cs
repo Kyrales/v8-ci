@@ -52,6 +52,8 @@ public sealed class LocalImageLifecycleTests : IDisposable
             {ProjectSelection=true,PreviousWorkingImage=old,PreviousProjectImage=older,DesiredConfigurationHash=await ReadinessService.HashAsync(docs.ConfigurationPath,default)};
         await store.SaveAsync(target.Project,preferences with{PendingApply=checkpoint,WorkingImage=phase==LocalApplyPhase.Committed?desired:old,
             PreviousImage=phase==LocalApplyPhase.Committed?LocalImageApplication.RollbackImage(old):older},default);
+        using(var display=new V8Ci.Gui.Views.RunViewModel(docs,environment,localImages:store))
+            Assert.Equal(phase==LocalApplyPhase.Committed?desired.Image.Reference:old.Image.Reference,display.RunImageReference);
         var saver=new SaveCoordinator(Path.Combine(root,"foreign-recovery"));string? foreign=null;
         if(foreignRecovery)
         {
