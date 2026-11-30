@@ -298,7 +298,7 @@ public partial class ServersView
             var success = result.Verified && result.Application?.Applied == true && !result.Uncertain;
             progress.LocalResult(session.Progress, result);
             if (!session.Notified)
-            { session.Notified = true; ShowResult(result.Error ?? result.Application?.Message ?? "Сборка завершена.", success); }
+            { session.Notified = true; ShowResult(result.Error ?? result.Application?.Message ?? "Сборка завершена.", success, showBanner:false); }
         }
         session.Changed += Refresh;
         progress.Unloaded += (_, _) => session.Changed -= Refresh;
