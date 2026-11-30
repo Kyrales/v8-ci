@@ -38,13 +38,20 @@ public partial class ServersView
             ContentPanel.Children.Add(Row("Docker", localDesktop is { } desktop ? "Docker работает · Версия " + desktop.Version : dockerError ?? "Docker Desktop недоступен",
                 Button("Образы", () => ShowLocalImagesAsync(ct), localDesktop is not null)));
             var profile = Shell.Run?.SelectedProfile?.Name ?? documents.ReadYamlScalar(documents.ConfigurationPath, ["default_profile"]);
-            var binding = preferences.Bindings.SingleOrDefault(item => item.Profile == profile);
+            var binding = preferences.WorkingImage;
             var hasSession = Shell.LocalImageBuilds.ContainsKey(key);
             var update = Button(hasSession ? "Открыть сборку" : "Обновить CI-образ", () => ShowLocalImageBuildAsync(ct),
                 hasSession || localDesktop is not null && preferences.PendingApply is null && Shell.Operations.CanUseProject(documents.Project));
             update.SetResourceReference(StyleProperty, "PrimaryButton");
             var configuredImage=Shell.Run?.RunImageReference;
-            ContentPanel.Children.Add(Row("Рабочий CI-образ", binding?.Image.Reference ?? (string.IsNullOrWhiteSpace(configuredImage)?"Образ для запуска не выбран":configuredImage), update));
+            var actions=new List<Button>{update};
+            if(preferences.PreviousImage is {} previous && localDesktop is {} rollbackDesktop)
+                actions.Add(Button("Откатить образ",async()=>
+                {
+                    await new LocalImageCatalog(DockerExecutable(),Shell.Operations,Shell.LocalImages).SelectAsync(LocalOwner(documents),rollbackDesktop,key,previous.Image,ct);
+                    Shell.Run?.ImageSelectionChanged();ShowResult("Предыдущий образ выбран для CI.");await ShowLocalCardAsync(ct);
+                },preferences.PendingApply is null&&Shell.Operations.CanUseProject(documents.Project)));
+            ContentPanel.Children.Add(Row("Рабочий CI-образ", binding?.Image.Reference ?? (string.IsNullOrWhiteSpace(configuredImage)?"Образ для запуска не выбран":configuredImage), actions.ToArray()));
             if (preferences.PendingApply is not null)
                 ContentPanel.Children.Add(Row("Незавершённое применение образа", "Проверьте состояние прежней операции перед новым запуском.", Button("Проверить результат", async () =>
                 {
@@ -85,25 +92,42 @@ public partial class ServersView
         if(selected is not null || Shell.Documents!=documents || ct.IsCancellationRequested)return;
         ContentPanel.Children.Clear();
         ContentPanel.Children.Add(Button("← Назад",()=>ShowLocalCardAsync(ct)));
-        ContentPanel.Children.Add(Button("Получить из registry",()=>ShowLocalRegistryAsync(owner,desktop,catalog,ct)));
-        var preferences=Shell.LocalImages.Read(LocalProjectKey.From(documents));
-        var profile=Shell.Run?.SelectedProfile?.Name??documents.ReadYamlScalar(documents.ConfigurationPath,["default_profile"]);
-        var active=preferences?.Bindings.SingleOrDefault(binding=>binding.Profile==profile);
-        var secondary=new StackPanel();
-        foreach(var image in images.OrderByDescending(image=>active?.Image.Id==image.Id))
+        ContentPanel.Children.Add(Buttons(Button("Обновить список",()=>ShowLocalImagesAsync(ct)),Button("Получить из registry",()=>ShowLocalRegistryAsync(owner,desktop,catalog,ct))));
+        var key=LocalProjectKey.From(documents);
+        var preferences=Shell.LocalImages.Read(key)!;
+        var active=preferences.WorkingImage;
+        if(active?.EngineId!=desktop.EngineId||active?.Image.Endpoint!=desktop.Identity.Endpoint)active=null;
+        var activeReference=images.FirstOrDefault(image=>image.Id==active?.Image.Id&&image.Reference==active.Image.Reference)?.Reference
+            ??images.FirstOrDefault(image=>image.Id==active?.Image.Id)?.Reference;
+        var repository=preferences.Composition.TargetRepository??"local/"+LocalProjectRepository(documents.Project.Name);
+        ContentPanel.Children.Add(new ImageRegistryEditor("Registry",repository.Split('/')[0],"",async host=>
         {
-            var used=active?.Image.Id==image.Id;
+            if(!Shell.Operations.CanUseProject(documents.Project))throw new IOException("Проект занят операцией.");
+            var latest=Shell.LocalImages.Read(key)!;
+            var slash=repository.IndexOf('/');
+            await Shell.LocalImages.SaveAsync(key,latest with{Composition=latest.Composition with{TargetRepository=host+(slash<0?"/"+repository:repository[slash..])}},ct);
+            ShowResult("Адрес registry сохранён.");
+        }));
+        RenderImageSearch("local:"+key.ProjectId,images.OrderByDescending(image=>image.Reference==activeReference).ToArray(),image=>
+        {
+            var used=image.Reference==activeReference;
             var delete=Button("Удалить",async()=>
             {
                 if(!Confirm("Удалить образ "+image.Reference+" с текущего ПК?","Удалить образ"))return;
                 await catalog.RemoveAsync(owner,desktop,image.Reference,image.Id,ct);
                 ShowResult("Образ удалён с текущего ПК.");await ShowLocalImagesAsync(ct);
             },!used);
-            var row=Row(used?"✓ "+image.Reference:image.Reference,image.MetadataLabel+(used?" · Используется для запуска":""),delete);
-            if(used && row is Border border){border.BorderThickness=new Thickness(3,1,1,1);border.SetResourceReference(Border.BorderBrushProperty,"AccentBrush");}
-            if(image.IsCiImage||used)ContentPanel.Children.Add(row);else secondary.Children.Add(row);
-        }
-        if(secondary.Children.Count>0)ContentPanel.Children.Add(new Expander{Header="Служебные и прочие образы · "+secondary.Children.Count,Content=secondary,IsExpanded=false});
+            var actions=new List<Button>();
+            if(!used)actions.Add(Button("Использовать для CI",async()=>
+            {
+                var selectedImage=await new DockerClient(DockerExecutable(),owner).InspectAsync(desktop.Identity.Context,image.Reference,ct);
+                if(selectedImage.Id!=image.Id)throw new IOException("Образ изменился. Обновите список.");
+                await catalog.SelectAsync(owner,desktop,key,selectedImage,ct);
+                Shell.Run?.ImageSelectionChanged();ShowResult("Рабочий образ выбран для CI.");await ShowLocalImagesAsync(ct);
+            },preferences.PendingApply is null&&Shell.Operations.CanUseProject(documents.Project)));
+            actions.Add(delete);
+            return RenderImageRow(image,used,"Используется для CI",actions.ToArray());
+        },image=>image.IsCiImage||image.Reference==activeReference);
         if(images.Count==0)ContentPanel.Children.Add(Text("На текущем ПК нет образов."));
         ContentPanel.Children.Add(Button("Назад",()=>ShowLocalCardAsync(ct)));
         }
@@ -206,7 +230,7 @@ public partial class ServersView
                         owner.LockedPaths, SensitiveValuesCollector.Collect(documents, Shell.EnvironmentSettings, resolved), owner.FileHashes);
                     var previous = await new DockerClient(DockerExecutable(), owner).FindTagAsync(desktop.Identity.Context, reference, ct);
                     var target = new LocalBuildTarget(key, profile, desktop, owner, reference, previous?.Id)
-                        { OriginalBinding = latest.Bindings.SingleOrDefault(item => item.Profile == profile) };
+                        { OriginalBinding = latest.WorkingImage,ProjectSelection=true };
                     var session = new LocalImageBuildSession(reference);
                     Shell.LocalImageBuilds[key] = session;
                     ShowLocalBuildStatus(key, session);
@@ -241,7 +265,7 @@ public partial class ServersView
                     return await application.ApplyAsync(built.Target!, built, documents, environment, token);
                 }, session.Cancellation.Token);
             if (result.Application?.Applied == true && Shell.Documents == documents && Shell.Run is { InputsEditable: true } run)
-            { run.DockerContext = target.Desktop.Identity.Context; }
+            { run.DockerContext = target.Desktop.Identity.Context;run.ImageSelectionChanged(); }
             session.Finish(result);
         }
         catch (Exception error) when (error is IOException or InvalidOperationException or ArgumentException or OperationCanceledException or UnauthorizedAccessException or TimeoutException or System.Net.Http.HttpRequestException)
