@@ -150,8 +150,8 @@ public sealed partial class RunViewModel
             foreach (var original in StageGraph.Build(CurrentRun, false))
             {
                 var attempt = original.Attempt; var duration = original.DurationMs;
-                if (original.State == "running" && RunLog.AttemptFor(original.SourceId) is { } timing)
-                { attempt = timing.Number; duration = Math.Max(0, (long)((timing.EndedAt ?? DateTimeOffset.UtcNow) - timing.StartedAt).TotalMilliseconds); }
+                if (original.State is "running" or "interrupted" && RunLog.AttemptFor(original.SourceId) is { } timing)
+                { attempt = timing.Number; duration = Math.Max(0, (long)((timing.EndedAt ?? original.FinishedAt ?? DateTimeOffset.UtcNow) - timing.StartedAt).TotalMilliseconds); }
                 var stage = new StageNode(Mask(original.Id), original.Parent, Mask(original.Name), original.State, attempt, duration, Mask(original.Dependencies), original.StartedAt, original.FinishedAt) { SourceId = original.SourceId };
                 stage.SetGroupDetails(Mask(original.GroupDetails));
                 var existing = Stages.FirstOrDefault(card => card.SourceId == stage.SourceId);

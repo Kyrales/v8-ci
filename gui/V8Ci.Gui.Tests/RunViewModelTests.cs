@@ -551,7 +551,7 @@ public sealed class RunViewModelTests
         });
     }
     [Fact]
-    public async Task RunStartedLoadsStageGraphAndKeepsRunStateAfterInvocationExit()
+    public async Task RunStartedKeepsRecordedStateAndMarksUnfinishedStageInterruptedAfterInvocationExit()
     {
         await WithRun(async (model, documents, root) =>
         {
@@ -564,7 +564,7 @@ public sealed class RunViewModelTests
             Assert.Equal(0, model.InvocationExitCode);
             Assert.Equal("running", model.CurrentRun!.State);
             Assert.Equal(runRoot, model.CurrentRun.Root);
-            Assert.Equal("running", Assert.Single(model.Stages).State);
+            Assert.Equal("interrupted", Assert.Single(model.Stages).State);
             Assert.Contains("В работе", model.RunStatus);
             Assert.Equal("Команда CLI завершена: код 0", model.InvocationStatus);
             var statePath = Path.Combine(runRoot, "run.json");
@@ -1373,7 +1373,7 @@ public sealed class RunViewModelTests
                 Assert.True(shell.Documents!.IsDirty);
                 foreach (var file in shell.Documents.Documents.Where(file => file.NeedsDiffApproval)) shell.Documents.ApproveRewrite(file.Path, file.DraftHash);
                 Assert.True((await new SaveCoordinator(Path.Combine(root, "backups")).SaveAsync(shell.Documents, new HashSet<string>(), CancellationToken.None)).Success);
-                Sta.Run(() =>
+                await Sta.RunAsync(async () =>
                 {
                     var window = new MainWindow(shell, new ProjectCatalog(Path.Combine(root, "projects.json"))) { ShowActivated = false };
                     try
@@ -1410,6 +1410,8 @@ public sealed class RunViewModelTests
                         Assert.True(openDocker.IsVisible);
                         openDocker.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); window.UpdateLayout();
                         Assert.Equal(ShellViewModel.ServersSection, shell.SelectedSection);
+                        var servers = Assert.Single(Descendants(window).OfType<ServersView>(), item => item.IsVisible);
+                        await servers.LocalCardObservation;
                         Assert.Equal("another-context", shell.DockerSettings.Context);
                         Assert.Equal("another-context", shell.Run.DockerContext);
                     }
