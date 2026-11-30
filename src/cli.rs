@@ -60,6 +60,9 @@ mod sonar_tests {
 #[derive(Parser)]
 #[command(name = "v8-ci", version)]
 pub struct Cli {
+    /// Override the main Docker executor image for a fresh invocation; never rewrites YAML.
+    #[arg(long, global = true)]
+    pub execution_image: Option<String>,
     #[arg(long, default_value = "v8ci.yaml")]
     pub config: PathBuf,
     #[arg(long, env = "V8_CI_POLICY")]

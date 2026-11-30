@@ -9,6 +9,37 @@ namespace V8Ci.Gui.Tests;
 
 public sealed class LocalImageCatalogTests : IDisposable
 {
+    [Fact]
+    public async Task SelectExistingImageRejectsStaleIdAndProtectsWorkingAndRollbackImages()
+    {
+        const string endpoint="npipe:////./pipe/dockerDesktopLinuxEngine";const string reference="local/project:new";
+        var id="sha256:"+new string('a',64);var oldId="sha256:"+new string('b',64);
+        var state=Path.Combine(root,"select-state.json");
+        JsonObject Row(string name,string value)=>new(){["reference"]=name,["id"]=value,["size"]=1024L,["labels"]=new JsonObject()};
+        await File.WriteAllTextAsync(state,new JsonObject{["components"]=true,["context"]="desktop-linux",["endpoint"]=endpoint,["targetReference"]=reference,
+            ["candidateId"]=id,["scenario"]="success",["images"]=new JsonArray(Row(reference,id),Row("local/project:old",oldId))}.ToJsonString());
+        var probe=new Dictionary<string,string>{["V8CI_TEST_DOCKER_STATE"]=state};
+        var executable=Path.Combine(AppContext.BaseDirectory,"TestProcess","V8Ci.Gui.TestProcess.exe");var project=ProjectCatalog.Resolve(root);
+        var owner=new OperationSnapshot(Guid.NewGuid(),project,OperationKind.Plan,executable,[],root,probe,[],[]);
+        using var registry=new OperationRegistry(Path.Combine(root,"operations"));
+        var desktop=await new LocalDesktop(executable,registry,probe).ProbeAsync(owner,default);
+        var store=new LocalImageSettingsStore(Path.Combine(root,"preferences"));var key=new LocalProjectKey(project.Id,Path.Combine(root,"v8ci.yaml"));
+        var original=new DockerImage("local/project:old",oldId,1024,"desktop-linux",endpoint,desktop.Identity.Fingerprint);
+        await store.SaveAsync(key,new(new(),[]){WorkingImage=new(null,original,desktop.EngineId)},default);
+        var catalog=new LocalImageCatalog(executable,registry,store,probe);var selected=original with{Reference=reference,Id=id};
+        await Assert.ThrowsAsync<IOException>(()=>catalog.SelectAsync(owner,desktop,key,selected with{Id=oldId},default));
+        Assert.Equal(oldId,store.Read(key)!.WorkingImage!.Image.Id);
+        await catalog.SelectAsync(owner,desktop,key,selected,default);
+        Assert.Equal(id,store.Read(key)!.WorkingImage!.Image.Id);Assert.Equal(oldId,store.Read(key)!.PreviousImage!.Image.Reference);
+        await Assert.ThrowsAsync<IOException>(()=>catalog.RemoveAsync(owner,desktop,reference,id,default));
+        await catalog.SelectAsync(owner,desktop,key,store.Read(key)!.PreviousImage!.Image,default);
+        Assert.Equal(oldId,store.Read(key)!.WorkingImage!.Image.Id);
+        Assert.Empty(registry.Active);
+        var busy=new OperationSnapshot(Guid.NewGuid(),project,OperationKind.Run,executable,[],root,probe,[],[]);
+        await registry.ReserveAsync(busy,default);
+        await Assert.ThrowsAnyAsync<IOException>(()=>catalog.SelectAsync(owner,desktop,key,selected,default));
+        registry.Release(busy.Id,0);
+    }
     private readonly string root = Directory.CreateTempSubdirectory("local-image-catalog-").FullName;
 
     [Fact]
@@ -27,6 +58,26 @@ public sealed class LocalImageCatalogTests : IDisposable
         Assert.Contains(images,image=>image.Reference==expected);
         Assert.Equal(images.Count,images.Select(image=>image.Reference).Distinct().Count());
         Assert.Empty(registry.Records);
+    }
+
+    [Fact]
+    [Trait("Category","Workstation")]
+    public async Task RealDesktopSelectionUsesIsolatedPreferencesWithoutModifyingImages()
+    {
+        var executable=Environment.GetEnvironmentVariable("V8CI_GUI_DOCKER_ACCEPTANCE")??throw new InvalidOperationException("Set Docker executable.");
+        var reference=Environment.GetEnvironmentVariable("V8CI_EXPECTED_DOCKER_IMAGE")??throw new InvalidOperationException("Set expected image.");
+        var host=Environment.GetEnvironmentVariables().Cast<System.Collections.DictionaryEntry>().ToDictionary(pair=>(string)pair.Key,pair=>(string)pair.Value!,StringComparer.OrdinalIgnoreCase);
+        var project=ProjectCatalog.Resolve(root);var owner=new OperationSnapshot(Guid.NewGuid(),project,OperationKind.Plan,executable,[],root,host,[],[]);
+        using var registry=new OperationRegistry(Path.Combine(root,"operations"));
+        using var timeout=new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        var desktop=await new LocalDesktop(executable,registry).ProbeAsync(owner,timeout.Token);
+        var client=new DockerClient(executable,owner);var image=await client.InspectAsync(desktop.Identity.Context,reference,timeout.Token);
+        var store=new LocalImageSettingsStore(Path.Combine(root,"isolated-settings"));var key=new LocalProjectKey(project.Id,Path.Combine(root,"unused.yaml"));
+        await store.SaveAsync(key,new(new(),[]),timeout.Token);
+        await new LocalImageCatalog(executable,registry,store).SelectAsync(owner,desktop,key,image,timeout.Token);
+        Assert.Equal(image,new LocalImageSettingsStore(Path.Combine(root,"isolated-settings")).Read(key)!.WorkingImage!.Image);
+        Assert.Equal(image,await client.InspectAsync(desktop.Identity.Context,reference,timeout.Token));
+        Assert.False(File.Exists(key.ConfigurationPath));Assert.Empty(registry.Active);
     }
     [Theory]
     [InlineData(false)]

@@ -8,6 +8,21 @@ namespace V8Ci.Gui.Views;
 
 public sealed partial class RunViewModel
 {
+    internal void ImageSelectionChanged(){Invalidate();Changed(nameof(RunImageSummary));Changed(nameof(RunImageReference));}
+    internal bool WorkingImageIsCurrent(OperationSnapshot snapshot)
+    {
+        if(localImages is null||snapshot.DockerImageReference is null||snapshot.Kind is not (OperationKind.Run or OperationKind.Validate)||snapshot.Arguments.Contains("--handoff-in"))return true;
+        try
+        {
+            var image=localImages.FindWorkingImage(V8Ci.Gui.Servers.LocalProjectKey.From(documents))?.Image;
+            var expected=ReadinessService.Argument(snapshot.Arguments,"--execution-image");
+            return image is null?expected is null:expected==image.Reference&&
+                ReadinessService.Argument(snapshot.Arguments,"--expected-docker-image-id")==image.Id&&
+                ReadinessService.Argument(snapshot.Arguments,"--docker-context")==image.Context&&
+                ReadinessService.Argument(snapshot.Arguments,"--expected-docker-endpoint")==image.Endpoint;
+        }
+        catch(Exception error) when(error is IOException or InvalidOperationException){return false;}
+    }
     public bool IsContinuing => IsStaged && IsContinuation;
     public bool UsesContextFile => string.IsNullOrWhiteSpace(CiProvider);
     public bool UsesCiProvider { get => !UsesContextFile; set { if (!InputsEditable) return; CiProvider = value ? "gitflic" : ""; } }
@@ -17,6 +32,8 @@ public sealed partial class RunViewModel
         get
         {
             if(!IsDocker)return "";
+            var working=localImages?.FindWorkingImage(V8Ci.Gui.Servers.LocalProjectKey.From(documents));
+            if(working is not null)return working.Image.Reference;
             var name=EffectiveProfileName;
             var image=documents.ReadYamlScalar(documents.ConfigurationPath,["profiles",name,"executor","image"])
                 ??documents.ReadYamlScalar(documents.ConfigurationPath,["executor","image"])??"Не задан";

@@ -40,7 +40,8 @@ public sealed class CliCompatibility
                     .Select(item => item.Groups[1].Value).ToHashSet(StringComparer.Ordinal);
                 string[] scannerFlags = snapshot.SonarScannerImageReference is not null && command.Key is "run" or "validate"
                     ? ["sonar-docker-context", "expected-sonar-docker-endpoint", "expected-sonar-docker-image-id"] : [];
-                var missing = command.Value.Concat(scannerFlags).Where(flag => !flags.Contains(flag)).ToArray();
+                var overrideFlags=command.Key.Length==0&&snapshot.Arguments.Contains("--execution-image")?new[]{"execution-image"}:Array.Empty<string>();
+                var missing = command.Value.Concat(scannerFlags).Concat(overrideFlags).Where(flag => !flags.Contains(flag)).ToArray();
                 var selectedFlags = snapshot.Arguments.Where(flag => flag is "--only-stage" or "--catalog-only").Select(flag => flag[2..]).Distinct();
                 if (command.Key == "plan" && selectedFlags.Any(flag => !flags.Contains(flag)))
                     return new(false, version, hash, ["Для выбора этапов обновите v8-ci до версии 0.1.18 или новее."]);

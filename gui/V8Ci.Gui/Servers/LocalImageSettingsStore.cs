@@ -28,9 +28,14 @@ public sealed record LocalApplyCheckpoint(Guid OperationId, LocalProjectKey Proj
     IReadOnlyDictionary<string, string?> OriginalFileHashes, IReadOnlyList<string> ResourceKeys, string? ConfigurationRecoveryPath)
 {
     public string? DesiredConfigurationHash { get; init; }
+    public bool ProjectSelection { get; init; }
+    public LocalImageBinding? PreviousWorkingImage { get; init; }
+    public LocalImageBinding? PreviousProjectImage { get; init; }
 }
 public sealed record LocalImagePreferences(RemoteImageInputs Composition, IReadOnlyList<LocalImageBinding> Bindings)
 {
+    public LocalImageBinding? WorkingImage { get; init; }
+    public LocalImageBinding? PreviousImage { get; init; }
     public IReadOnlyList<string> Notices { get; init; } = [];
     public LocalApplyCheckpoint? PendingApply { get; init; }
 }
@@ -66,9 +71,15 @@ public sealed class LocalImageSettingsStore
         if (value?.PendingApply is not null) throw new IOException("Применение образа не завершено. Откройте «Серверы → Текущий ПК» для проверки результата.");
         return value?.Bindings.SingleOrDefault(binding => binding.Profile == profile && binding.Image.Reference == reference);
     }
+    internal LocalImageBinding? FindWorkingImage(LocalProjectKey key)
+    {
+        var value=Read(key);
+        if(value?.PendingApply is not null)throw new IOException("Применение образа не завершено. Откройте «Серверы → Текущий ПК».");
+        return value?.WorkingImage;
+    }
     internal IReadOnlyList<LocalImageBinding> ProtectedBindings() => Load().State.Entries.SelectMany(entry =>
-        entry.Value.Bindings.Concat(entry.Value.PendingApply is { } pending
-            ? new[] { pending.PreviousBinding, pending.DesiredBinding, new LocalImageBinding(pending.Profile, pending.Candidate, pending.Desktop.EngineId) }.OfType<LocalImageBinding>()
+        (entry.Value.WorkingImage is null?entry.Value.Bindings:[]).Concat(new[]{entry.Value.WorkingImage,entry.Value.PreviousImage}.OfType<LocalImageBinding>()).Concat(entry.Value.PendingApply is { } pending
+            ? new[] { pending.PreviousBinding, pending.DesiredBinding, pending.PreviousWorkingImage,pending.PreviousProjectImage, new LocalImageBinding(pending.Profile, pending.Candidate, pending.Desktop.EngineId) }.OfType<LocalImageBinding>()
             : [])).ToArray();
 
     public async Task SaveAsync(LocalProjectKey key, LocalImagePreferences value, CancellationToken ct)
@@ -136,7 +147,7 @@ public sealed class LocalImageSettingsStore
                     throw new IOException("Повреждена идентичность проекта в настройках образов.");
                 Validate(entry.Value);
                 if (entry.Value.PendingApply is { } pending && (pending.Project.Canonical() != entry.Key.Canonical() ||
-                    pending.OperationId == Guid.Empty || !Enum.IsDefined(pending.Phase))) throw new IOException("Повреждена запись применения образа.");
+                    pending.OperationId == Guid.Empty || !Enum.IsDefined(pending.Phase) || pending.ProjectSelection&&pending.ConfigurationRecoveryPath is not null)) throw new IOException("Повреждена запись применения образа.");
             }
             return (state with { Entries = state.Entries.Select(entry => entry with { Value = Normalize(entry.Value) }).ToArray() }, Convert.ToHexString(SHA256.HashData(buffer)));
         }
@@ -162,13 +173,19 @@ public sealed class LocalImageSettingsStore
             !Enum.IsDefined(value.Composition.BaseFormat) || value.Bindings.Any(binding => binding is null || binding.Image is null || string.IsNullOrWhiteSpace(binding.EngineId)) ||
             value.Bindings.Select(binding => binding.Profile).Distinct(StringComparer.Ordinal).Count() != value.Bindings.Count)
             throw new IOException("Повреждены настройки состава или привязки образа.");
+        foreach(var binding in new[]{value.WorkingImage,value.PreviousImage}.OfType<LocalImageBinding>())
+            if(binding.Image is null||string.IsNullOrWhiteSpace(binding.EngineId)||string.IsNullOrWhiteSpace(binding.Image.Context)||string.IsNullOrWhiteSpace(binding.Image.Endpoint)||
+                !System.Text.RegularExpressions.Regex.IsMatch(binding.Image.Id,@"\Asha256:[a-f0-9]{64}\z")||
+                !System.Text.RegularExpressions.Regex.IsMatch(binding.Image.Reference,@"\A[a-zA-Z0-9][a-zA-Z0-9._/:-]*(?:@sha256:[a-fA-F0-9]{64})?\z"))
+                throw new IOException("Повреждены настройки рабочего или предыдущего образа.");
     }
     private static LocalImagePreferences Normalize(LocalImagePreferences value)
     {
         Validate(value);
         static RemoteImageInput Local(RemoteImageInput input) => new(input.LocalPath);
         var inputs = value.Composition;
-        return value with { Composition = inputs with { Base = Local(inputs.Base), Platform = Local(inputs.Platform),
+        var unique=value.Bindings.Select(binding=>binding with{Profile=null}).Distinct().ToArray();
+        return value with { WorkingImage=value.WorkingImage??(unique.Length==1?unique[0]:null), Composition = inputs with { Base = Local(inputs.Base), Platform = Local(inputs.Platform),
             Edt = inputs.Edt is null ? null : Local(inputs.Edt), RunnerServerPath = null, RunnerStorageScope = null,
             ServerWithoutInternet = false, ImageFilesDirectory = "" } };
     }

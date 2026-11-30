@@ -8,6 +8,27 @@ namespace V8Ci.Gui.Docker;
 public sealed class LocalImageCatalog(string executable, OperationRegistry registry, LocalImageSettingsStore store,
     IReadOnlyDictionary<string,string>? probeEnvironment = null)
 {
+    public async Task SelectAsync(OperationSnapshot owner,LocalDesktopInfo desktop,LocalProjectKey key,DockerImage selected,CancellationToken ct)
+    {
+        await EnsureAsync(owner,desktop,ct);
+        var environment=DockerRuntime.CreateHostEnvironment(owner.Environment);
+        var reservation=new OperationSnapshot(Guid.NewGuid(),owner.Project,OperationKind.DockerBuild,executable,[],owner.WorkingDirectory,environment,[],owner.SensitiveValues,
+            resourceKeys:[DockerResourceIdentity.Key(desktop.Identity.Endpoint,selected.Reference),DockerResourceIdentity.Key(desktop.Identity.Endpoint,selected.Id)],
+            dockerEndpoint:desktop.Identity.Endpoint,dockerContext:desktop.Identity.Context);
+        await registry.ReserveAsync(reservation,ct);
+        try
+        {
+            var current=await new DockerClient(executable,owner,probeEnvironment).InspectAsync(desktop.Identity.Context,selected.Reference,ct);
+            if(current.Id!=selected.Id||current.Endpoint!=selected.Endpoint||current.ContextFingerprint!=selected.ContextFingerprint)
+                throw new IOException("Образ или Docker Engine изменился. Обновите список.");
+            var preferences=store.Read(key)??throw new IOException("Не найдены настройки проекта.");
+            if(preferences.PendingApply is not null)throw new IOException("Применение образа ещё не завершено.");
+            if(preferences.WorkingImage?.Image.Id==current.Id&&preferences.WorkingImage.Image.Reference==current.Reference)return;
+            await EnsureAsync(owner,desktop,ct);
+            await store.SaveAsync(key,preferences with{WorkingImage=new(null,current,desktop.EngineId),PreviousImage=LocalImageApplication.RollbackImage(preferences.WorkingImage)},ct);
+        }
+        finally{registry.Release(reservation.Id,0);}
+    }
     internal const string MetadataFormat = "{\"Id\":{{json .Id}},\"Size\":{{json .Size}},\"Created\":{{json .Created}},\"Metadata\":{{json .Metadata}},\"Labels\":{{if .Config}}{{json (index .Config \"Labels\")}}{{else}}null{{end}},\"RepoDigests\":{{json .RepoDigests}}}";
     private async Task EnsureAsync(OperationSnapshot owner, LocalDesktopInfo desktop, CancellationToken ct)
     {

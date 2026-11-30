@@ -10,6 +10,7 @@ public sealed record LocalBuildTarget(LocalProjectKey Project, string? Profile, 
     OperationSnapshot Owner, string FinalReference, string? OldFinalImageId)
 {
     public LocalImageBinding? OriginalBinding { get; init; }
+    public bool ProjectSelection { get; init; }
 }
 public sealed record LocalBuildProgress(string Stage, string Message, long? Bytes = null, long? TotalBytes = null);
 public sealed record LocalApplyResult(bool Applied, bool Uncertain, string Message);
