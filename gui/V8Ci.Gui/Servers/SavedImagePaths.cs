@@ -8,7 +8,7 @@ internal sealed record SavedImagePath(string Path, string? Version, RemoteBaseFo
 internal static class SavedImagePaths
 {
     internal static IReadOnlyList<RemoteImageInputs> Read(LocalImageSettingsStore local, ServerProfileStore servers) => local.ReadCompositions()
-        .Concat(servers.Load().SelectMany(profile => new[] { profile.ImageInputs, profile.PendingImageInputs }).OfType<RemoteImageInputs>()).ToArray();
+        .Concat(servers.Load().SelectMany(ServerProjectProfiles.Configurations).SelectMany(profile => new[] { profile.ImageInputs, profile.PendingImageInputs }).OfType<RemoteImageInputs>()).ToArray();
 
     internal static IReadOnlyList<SavedImagePath> Collect(IEnumerable<RemoteImageInputs> inputs, ImageInputKind kind)
     {

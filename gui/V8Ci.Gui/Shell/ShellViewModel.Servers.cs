@@ -24,7 +24,7 @@ public sealed partial class ShellViewModel
         lifetime.Token.ThrowIfCancellationRequested();
         if(RemoteWorkspace!=workspace||Documents!=documents||!Operations.CanUseProject(documents.Project))throw new System.IO.IOException("Проект или подключение изменились.");
         if(!persist)return;
-        var store=targetStore??new ServerProfileStore();var profiles=store.Load().ToList();
+        var store=targetStore??new ServerProfileStore();var profiles=store.Load(LocalProjectKey.From(documents)).ToList();
         var index=profiles.FindIndex(value=>value.Id==workspace.Profile.Id);
         if(index<0||!profiles[index].Host.Equals(workspace.Profile.Host,StringComparison.OrdinalIgnoreCase)||profiles[index].Port!=workspace.Profile.Port||!string.IsNullOrWhiteSpace(profiles[index].CiProvider))throw new System.IO.IOException("Настройки сервера изменились.");
         var updated=ServerRunImages.WithSelection(profiles[index],LocalProjectKey.From(documents),image.Reference,image.Id);

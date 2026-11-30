@@ -55,7 +55,7 @@ public partial class ServersView
     }
 
     private ServerRegistry Registry(ServerProfile profile, IServerSsh transport) =>
-        new(transport,ServerImageTarget.Registry(profile),profile.WorkingImage,profile.DockerConfigPath,profile.RollbackImage,profile.DirectImages.Values.SelectMany(value=>new[]{value.Reference,value.Id}).ToArray());
+        new(transport,ServerImageTarget.Registry(profile),profile.WorkingImage,profile.DockerConfigPath,profile.RollbackImage,ServerProjectProfiles.ProtectedImages(profile));
 
     private static void RequireRegistryEditable(ServerProfile profile)
     {
@@ -264,7 +264,7 @@ public partial class ServersView
             await WithCurrentImages(profile,transport,async verified=>
             {
                 var host=reference[..reference.IndexOf('/')];
-                await new ServerRegistry(transport,host,verified.WorkingImage,verified.DockerConfigPath,verified.RollbackImage,verified.DirectImages.Values.SelectMany(value=>new[]{value.Reference,value.Id}).ToArray()).PullAsync(reference,ct);
+                await Registry(verified with {Registry=host},transport).PullAsync(reference,ct);
                 SaveProfile(profile=verified with {Registry=host});
             },ct);
             ShowResult($"Образ {reference} получен на сервере.");

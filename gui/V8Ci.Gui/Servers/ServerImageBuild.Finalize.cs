@@ -20,6 +20,7 @@ public sealed partial class ServerImageBuild
         var plan=Preview(candidate.OperationId,OperationInputs(candidate,inputs));
         if(candidate.Reference==plan.Reference) return candidate;
         if(candidate.Reference!=plan.CandidateReference) throw new IOException("Кандидат не относится к выбранному составу образа.");
+        ServerProjectProfiles.RequireUnsharedBuildTarget(profile,plan.Reference);
         var latest=await GetStatusAsync(candidate.OperationId,ct);
         if(latest is not {Verified:true} || latest.ImageId!=candidate.ImageId || latest.Reference!=candidate.Reference)
             throw new IOException("Состояние кандидата изменилось. Обновите сборку.");

@@ -20,10 +20,10 @@ public partial class ServersView
     private async Task ShowImageBuild(ServerProfile profile, IServerSsh transport, CancellationToken ct)
     {
         // Card buttons may capture a profile before a completed build saved its inputs.
-        var latest = store.Load().FirstOrDefault(item => item.Id == profile.Id);
+        var latest = LoadProfiles().FirstOrDefault(item => item.Id == profile.Id);
         if(latest is not null)
         {
-            if(!latest.Host.Equals(profile.Host,StringComparison.OrdinalIgnoreCase) || latest.Port!=profile.Port ||
+            if(latest.ProjectScope!=profile.ProjectScope || !latest.Host.Equals(profile.Host,StringComparison.OrdinalIgnoreCase) || latest.Port!=profile.Port ||
                 latest.Username!=profile.Username || latest.HostKeyFingerprint!=profile.HostKeyFingerprint)
                 throw new IOException("Подключение сервера изменилось. Подключитесь повторно перед сборкой.");
             profile=latest;

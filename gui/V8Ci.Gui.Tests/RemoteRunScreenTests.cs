@@ -127,7 +127,7 @@ public sealed class RemoteRunScreenTests
                     await Refresh();
                     Assert.Same(common,view.FindName("RunDisplay"));
                     Assert.Equal(id,model.ResultRunId);
-                    Assert.Equal(Visibility.Visible,Assert.IsType<DataGrid>(view.FindName("Pipelines")).Visibility);
+                    Assert.Equal(Visibility.Visible,Assert.IsType<Grid>(view.FindName("ProviderHistoryLayout")).Visibility);
                     Assert.True(model.HasAllureReport);
 
                     var output=Environment.GetEnvironmentVariable("V8_CI_GUI_RENDER_DIR");
@@ -153,6 +153,7 @@ public sealed class RemoteRunScreenTests
                             }
                         }
                     }
+                    view.HistoryMode=false;
                     Set("launchUnknown",true);
                     await Refresh();
                     Assert.Null(model.CurrentRun);
