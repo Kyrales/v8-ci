@@ -88,6 +88,7 @@ image=${BASH_REMATCH[1]}
 docker_cmd run --rm --network none --cap-drop ALL --security-opt no-new-privileges "$image" \
     /bin/bash -ec {{VERIFY_IMAGE}} -- "$version" "$runner_sha"
 {{VERIFY_BASE}}
+{{SONAR_SCANNER}}
 {{PUBLISH}}
 [[ $({{IMAGE_IDENTITY}}) == "$image $id" ]]
 

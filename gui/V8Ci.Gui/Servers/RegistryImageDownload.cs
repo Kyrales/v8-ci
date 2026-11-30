@@ -16,7 +16,7 @@ internal sealed record RegistryImageSource(string Repository,string Tag,string O
     internal string Reference=>Repository+":"+Tag;
 }
 internal sealed record RegistryImageMetadata(string ManifestDigest,string ConfigDigest,string[] RootFsDiffIds,string ImportReference,
-    string ArchivePath,string ArchiveSha256,long ArchiveBytes);
+    string ArchivePath,string ArchiveSha256,long ArchiveBytes,JsonElement RuntimeConfig);
 internal sealed class RegistryImageBundle(RegistryImageMetadata metadata,FileStream lease):IDisposable
 {
     internal RegistryImageMetadata Metadata=>metadata;
@@ -35,12 +35,13 @@ internal sealed class RegistryImageDownload(HttpClient http)
     private string? bearer;
     private static string Hash(byte[] bytes)=>Convert.ToHexStringLower(SHA256.HashData(bytes));
     private static string Hex(string digest)=>Regex.IsMatch(digest,@"\Asha256:[0-9a-f]{64}\z")?digest[7..]:throw new IOException("Registry: неверный digest.");
-    internal async Task<RegistryImageBundle> PrepareAsync(RegistryImageSource source,string directory,CancellationToken ct,IProgress<OfflinePreparationProgress>? progress=null)
+    internal async Task<RegistryImageBundle> PrepareAsync(RegistryImageSource source,string directory,CancellationToken ct,IProgress<OfflinePreparationProgress>? progress=null,
+        Func<RegistryImageMetadata,CancellationToken,Task<bool>>? isInstalled=null)
     {
         if(!Regex.IsMatch(source.Repository,@"\A[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*\z")||source.Tag!="latest"||source.Os!="linux"||source.Architecture!="amd64"||source.CacheComponent!="06_SonarScanner")
             throw new IOException("Неподдерживаемый источник отдельного образа.");
         if(!Path.IsPathFullyQualified(directory))throw new IOException("Укажите полный каталог файлов для образа.");
-        var root=Path.Combine(directory,source.CacheComponent);Directory.CreateDirectory(root);SeedPreparation.RequireRegular(root);
+        var root=OfflineComponentCache.OwnedPath(Path.GetFullPath(directory),source.CacheComponent);Directory.CreateDirectory(root);SeedPreparation.RequireRegular(root);
         FileStream lease;
         while(true)
         {
@@ -74,6 +75,11 @@ internal sealed class RegistryImageDownload(HttpClient http)
             foreach(var diffId in diffIds)_=Hex(diffId);
             var layers=image.GetProperty("layers").EnumerateArray().ToArray();
             if(layers.Length!=diffIds.Length||layers.Length>256)throw new IOException("Registry: неверный состав слоёв.");
+            var runtime=config.RootElement.TryGetProperty("config",out var runtimeConfig)?runtimeConfig.Clone():JsonSerializer.SerializeToElement(new{});
+            var description=new RegistryImageMetadata(manifestDigest,configDescriptor.GetProperty("digest").GetString()!,diffIds,
+                "local/v8-ci-scanner-import:"+Hex(manifestDigest),"","",0,runtime);
+            if(isInstalled is not null&&await isInstalled(description,ct))
+            {progress?.Report(new(source.CacheComponent,source.Reference,"Уже подготовлен на сервере"));return new(description,lease);}
             var prefix=Hash(System.Text.Encoding.UTF8.GetBytes(source.Reference));
             var archivePath=Path.Combine(root,prefix+"-"+Hex(manifestDigest)+".tar");
             var metadataPath=archivePath+".json";
@@ -127,7 +133,7 @@ internal sealed class RegistryImageDownload(HttpClient http)
                 ct.ThrowIfCancellationRequested();
                 File.Move(temporaryArchive,archivePath,true);
                 await using var archive=File.OpenRead(archivePath);
-                var result=new RegistryImageMetadata(manifestDigest,configDescriptor.GetProperty("digest").GetString()!,diffIds,importReference,archivePath,Convert.ToHexStringLower(await SHA256.HashDataAsync(archive,ct)),archive.Length);
+                var result=description with {ArchivePath=archivePath,ArchiveSha256=Convert.ToHexStringLower(await SHA256.HashDataAsync(archive,ct)),ArchiveBytes=archive.Length};
                 var tempMetadata=metadataPath+".partial";
                 try {await File.WriteAllTextAsync(tempMetadata,JsonSerializer.Serialize(result),ct);File.Move(tempMetadata,metadataPath,true);}finally{File.Delete(tempMetadata);}
                 return new(result,lease);
@@ -209,10 +215,10 @@ internal static class SonarScannerDownload
 {
     internal const string Reference="sonarsource/sonar-scanner-cli:latest";
     internal static readonly RegistryImageSource Source=new("sonarsource/sonar-scanner-cli","latest","linux","amd64","06_SonarScanner");
-    internal static async Task<RegistryImageBundle> PrepareAsync(string directory,CancellationToken ct,IProgress<OfflinePreparationProgress>? progress=null)
+    internal static async Task<RegistryImageBundle> PrepareAsync(string directory,CancellationToken ct,IProgress<OfflinePreparationProgress>? progress=null,
+        Func<RegistryImageMetadata,CancellationToken,Task<bool>>? isInstalled=null)
     {
         using var handler=new HttpClientHandler{AllowAutoRedirect=false};using var http=new HttpClient(handler){Timeout=TimeSpan.FromMinutes(30)};
-        return await new RegistryImageDownload(http).PrepareAsync(Source,directory,ct,progress);
+        return await new RegistryImageDownload(http).PrepareAsync(Source,directory,ct,progress,isInstalled);
     }
 }
-
