@@ -393,6 +393,11 @@ public partial class ServersView : UserControl
         panel.Children.Add(box);
         return box;
     }
+    internal IReadOnlyList<RemoteImageInputs> ReadSavedImageInputs()
+    {
+        return SavedImagePaths.Read(DataContext is ShellViewModel model ? model.LocalImages : new LocalImageSettingsStore(), store);
+    }
+
     internal TextBox FileInput(Panel panel, string label, string value, string filter)
     {
         var row = new DockPanel();

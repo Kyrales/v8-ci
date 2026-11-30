@@ -17,7 +17,8 @@ internal sealed class ImageCompositionView : StackPanel
     internal RemoteImageInputs ReadInputs() => readInputs();
     internal void SetServerPaths(RemoteImageBuildPlan layout) => setPaths(layout);
 
-    internal ImageCompositionView(ServersView owner, RemoteImageInputs? saved, bool showServerPaths, RemoteImageInputs? draft = null)
+    internal ImageCompositionView(ServersView owner, RemoteImageInputs? saved, bool showServerPaths, RemoteImageInputs? draft = null,
+        Func<IReadOnlyList<RemoteImageInputs>>? pathHistory = null)
     {
         var current = draft ?? saved ?? new RemoteImageInputs();
         var hasBase = saved is not null && (showServerPaths || File.Exists(saved.Base.LocalPath));
@@ -171,6 +172,35 @@ internal sealed class ImageCompositionView : StackPanel
         foreach (var mode in new[] { platformMode, edtMode, runnerMode }) mode.SelectionChanged += (_, _) => Refresh();
         foreach (var field in new[] { baseFile, platform, edtFile, platformVersion, edtVersion, runner, revision }) field.TextChanged += (_, _) => Refresh();
         baseDirectory.Changed = Refresh;
+        void AddSavedPaths(TextBox field, ImageInputKind kind, string label, Action<SavedImagePath> select)
+        {
+            Button? button = null;
+            button = Button("▼", () =>
+            {
+                var inputs = (saved is null ? Array.Empty<RemoteImageInputs>() : new[] { saved })
+                    .Concat((pathHistory ?? owner.ReadSavedImageInputs)());
+                var menu = new ContextMenu { MaxHeight = 360, MaxWidth = 900, PlacementTarget = field,
+                    Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom };
+                foreach (var item in SavedImagePaths.Collect(inputs, kind))
+                {
+                    var option = new MenuItem { Header = new TextBlock { Text = item.Path, TextTrimming = TextTrimming.CharacterEllipsis },
+                        ToolTip = item.Path + (item.Version is { Length: > 0 } version ? "\nВерсия: " + version : "") };
+                    option.Click += (_, _) => select(item); menu.Items.Add(option);
+                }
+                if (menu.Items.Count == 0) menu.Items.Add(new MenuItem { Header = "Нет сохранённых путей", IsEnabled = false });
+                button!.ContextMenu = menu; menu.IsOpen = true;
+            });
+            button.Width = 34; button.ToolTip = "Выбрать сохранённый путь: " + label;
+            AutomationProperties.SetName(button, "Сохранённые пути: " + label);
+            var row = (DockPanel)field.Parent;
+            DockPanel.SetDock(button, Dock.Right); row.Children.Insert(row.Children.IndexOf(field), button);
+        }
+        AddSavedPaths(baseFile, ImageInputKind.Base, "Исходная база", item =>
+        { baseMode.SelectedIndex = item.BaseFormat == RemoteBaseFormat.File ? 2 : 1; baseFile.Text = item.Path; });
+        AddSavedPaths(platform, ImageInputKind.Platform, "Платформа 1С", item =>
+        { platformMode.SelectedIndex = 1; platformVersion.Text = item.Version ?? ""; platform.Text = item.Path; });
+        AddSavedPaths(edtFile, ImageInputKind.Edt, "EDT", item =>
+        { edtMode.SelectedIndex = 1; edtVersion.Text = item.Version ?? ""; edtFile.Text = item.Path; });
         Refresh();
     }
 }
