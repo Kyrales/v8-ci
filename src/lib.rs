@@ -131,6 +131,16 @@ async fn run_cli_inner(
         ));
     }
     let docker_options = cli.docker_options();
+    if cli.execution_image.is_some()
+        && !matches!(
+            cli.command,
+            Command::Run { .. } | Command::Validate { .. } | Command::Plan { .. }
+        )
+    {
+        return Err(AppError::Config(
+            "execution-image is only supported for fresh run, validate and plan".into(),
+        ));
+    }
     let sonar_options = cli.sonar_options();
     if matches!(cli.command, Command::Run { .. }) {
         clear_gitlab_sonar_reports_before_run(&cli.config)?;
@@ -157,6 +167,7 @@ async fn run_cli_inner(
         gui_preflight::validate_staged(
             gui_preflight::StagedPreflightRequest {
                 config_path: cli.config.clone(),
+                execution_image: cli.execution_image.clone(),
                 policy_path: cli.policy.clone(),
                 profile: profile.clone(),
                 pipeline: pipeline.clone(),
@@ -273,6 +284,7 @@ async fn run_cli_inner(
             handoff_out,
             &docker_options,
             &sonar_options,
+            cli.execution_image.as_deref(),
             cancellation,
         )
         .await;
@@ -285,7 +297,9 @@ async fn run_cli_inner(
             unreachable!("managed command returned before config loading")
         }
     };
-    let raw = load_config(&cli.config, &ProcessEnv).map_err(config_error)?;
+    let mut raw = load_config(&cli.config, &ProcessEnv).map_err(config_error)?;
+    raw.override_execution_image(cli.execution_image.as_deref())
+        .map_err(AppError::Config)?;
     let selected_pipeline = match &cli.command {
         Command::Validate { pipeline, .. } => pipeline.clone(),
         Command::Plan { pipeline, .. } => Some(pipeline.clone()),
@@ -877,6 +891,7 @@ async fn run_initial_segment_from_cli(
     handoff_out: &std::path::Path,
     docker_options: &executor::DockerExecutionOptions,
     sonar_options: &executor::DockerExecutionOptions,
+    execution_image: Option<&str>,
     cancellation: tokio_util::sync::CancellationToken,
 ) -> Result<AppExitCode, AppError> {
     if cancellation.is_cancelled() {
@@ -897,13 +912,15 @@ async fn run_initial_segment_from_cli(
     .map_err(|error| AppError::Unavailable(error.to_string()))?;
     gui_protocol::notify_run_started(store.root())
         .map_err(|error| AppError::Unavailable(error.to_string()))?;
-    let raw = match load_config(config_path, &ManagedCiEnv::new(ci_context.clone())) {
+    let mut raw = match load_config(config_path, &ManagedCiEnv::new(ci_context.clone())) {
         Ok(raw) => raw,
         Err(error) => {
             let _ = store.mark_cleanup_pending("config.load", &error.to_string());
             return Err(config_error(error));
         }
     };
+    raw.override_execution_image(execution_image)
+        .map_err(AppError::Config)?;
     let pipeline = match requested_pipeline.or_else(|| raw.default_pipeline().map(str::to_owned)) {
         Some(pipeline) => pipeline,
         None => {

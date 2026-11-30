@@ -355,7 +355,8 @@ public sealed class ReadinessTests
             model.ConfirmUpdatedDockerImage = _ => Task.FromResult(true);
             model.SaveUpdatedDockerImage = _ => throw new InvalidOperationException("Legacy saving must not be called");
             Assert.True(await model.CheckAsync(default), model.Error);
-            Assert.Equal(newId, store.Read(V8Ci.Gui.Servers.LocalProjectKey.From(reloaded))!.Bindings.Single().Image.Id);
+            Assert.Equal(newId, store.Read(V8Ci.Gui.Servers.LocalProjectKey.From(reloaded))!.WorkingImage!.Image.Id);
+            Assert.Equal(oldId, store.Read(V8Ci.Gui.Servers.LocalProjectKey.From(reloaded))!.PreviousImage!.Image.Id);
             Assert.DoesNotContain(reloaded.Documents, document => document.Role == DocumentRole.DockerPreferences);
         });
     }

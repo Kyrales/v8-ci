@@ -11,6 +11,63 @@ namespace V8Ci.Gui.Tests;
 
 public sealed class LocalImageLifecycleTests : IDisposable
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ProjectBuildSelectsImageWithoutEditingYamlAndKeepsRollback(bool dirty)
+    {
+        var(target,built,docs,store,environment,probe)=await Setup();
+        var before=await File.ReadAllTextAsync(docs.ConfigurationPath);
+        if(dirty)docs.SetYamlValue(docs.ConfigurationPath,["project"],"user-unsaved-draft");
+        var draft=docs.Get(docs.ConfigurationPath).Draft;
+        var previous=store.Read(target.Project)!.WorkingImage;
+        target=target with{ProjectSelection=true,OriginalBinding=previous};
+        var result=await new LocalImageApplication(store,registry!,Fixture,new SaveCoordinator(Path.Combine(root,"recovery")),probe)
+            .ApplyAsync(target,built,docs,environment,default);
+        Assert.True(result.Applied,result.Message);
+        Assert.Equal(before,await File.ReadAllTextAsync(docs.ConfigurationPath));Assert.Equal(dirty,docs.IsDirty);
+        Assert.Equal(draft,docs.Get(docs.ConfigurationPath).Draft);
+        var saved=store.Read(target.Project)!;
+        Assert.Equal(built.Candidate!.Id,saved.WorkingImage!.Image.Id);
+        Assert.Equal(previous!.Image.Id,saved.PreviousImage!.Image.Reference);
+    }
+
+    [Theory]
+    [InlineData(LocalApplyPhase.Prepared,false)]
+    [InlineData(LocalApplyPhase.Promoted,false)]
+    [InlineData(LocalApplyPhase.Committed,false)]
+    [InlineData(LocalApplyPhase.Committed,true)]
+    [InlineData(LocalApplyPhase.Prepared,true)]
+    [InlineData(LocalApplyPhase.Promoted,true)]
+    public async Task ProjectSelectionRecoveryPreservesPreviousPair(LocalApplyPhase phase,bool foreignRecovery)
+    {
+        var(target,built,docs,store,environment,probe)=await Setup();
+        var before=await File.ReadAllTextAsync(docs.ConfigurationPath);
+        var preferences=store.Read(target.Project)!;var old=preferences.WorkingImage!;
+        var older=old with{Image=old.Image with{Id=Id('e'),Reference="local/older:tag"}};
+        var desired=new V8Ci.Gui.Servers.LocalImageBinding(null,built.Candidate! with{Reference=target.FinalReference},target.Desktop.EngineId);
+        if(phase>=LocalApplyPhase.Promoted)await LocalDockerCommand.RunAsync(Fixture,registry!,target.Owner,target.Desktop,["image","tag",Id('d'),target.FinalReference],default,probe);
+        var checkpoint=new V8Ci.Gui.Servers.LocalApplyCheckpoint(target.Owner.Id,target.Project,target.Profile,target.Desktop,target.FinalReference,phase,
+            built.Candidate!,target.OldFinalImageId,null,desired,target.Owner.FileHashes,target.Owner.ResourceKeys,null)
+            {ProjectSelection=true,PreviousWorkingImage=old,PreviousProjectImage=older,DesiredConfigurationHash=await ReadinessService.HashAsync(docs.ConfigurationPath,default)};
+        await store.SaveAsync(target.Project,preferences with{PendingApply=checkpoint,WorkingImage=phase==LocalApplyPhase.Committed?desired:old,
+            PreviousImage=phase==LocalApplyPhase.Committed?LocalImageApplication.RollbackImage(old):older},default);
+        var saver=new SaveCoordinator(Path.Combine(root,"foreign-recovery"));string? foreign=null;
+        if(foreignRecovery)
+        {
+            registry!.ReleaseTemporaryInputLeases(target.Owner.Id,[docs.ConfigurationPath]);
+            docs.SetYamlValue(docs.ConfigurationPath,["project"],"foreign-unsaved-draft");
+            var file=docs.Get(docs.ConfigurationPath);if(file.NeedsDiffApproval)docs.ApproveRewrite(file.Path,file.DraftHash);
+            foreign=await saver.PrepareOnlyAsync(docs,new HashSet<string>(),new HashSet<string>{docs.ConfigurationPath},default);
+        }
+        var result=await new LocalImageApplication(store,registry!,Fixture,saver,probe).ReconcileAsync(target.Project,docs,default);
+        Assert.False(result.Uncertain,result.Message);
+        var restored=store.Read(target.Project)!;
+        Assert.Equal(phase==LocalApplyPhase.Committed?desired:old,restored.WorkingImage);
+        Assert.Equal(phase==LocalApplyPhase.Committed?LocalImageApplication.RollbackImage(old):older,restored.PreviousImage);
+        Assert.Equal(before,await File.ReadAllTextAsync(docs.ConfigurationPath));
+        if(foreignRecovery){Assert.Equal(foreign,docs.RecoveryPath);Assert.NotNull(docs.Recovery);Assert.True(File.Exists(foreign));}
+    }
     private readonly string root = Directory.CreateTempSubdirectory("local-image-lifecycle-").FullName;
     private OperationRegistry? registry;
     private static string Id(char c) => "sha256:" + new string(c, 64);

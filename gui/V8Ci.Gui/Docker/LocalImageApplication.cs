@@ -35,7 +35,7 @@ public sealed class LocalImageApplication
                 LocalProjectKey.From(documents).Canonical() != target.Project.Canonical()) throw new IOException("Кандидат образа не подтверждён для этого проекта.");
             var preferences = store.Read(target.Project) ?? throw new IOException("Не найдены локальные настройки состава образа.");
             if (preferences.PendingApply is not null) throw new IOException("Предыдущее применение образа не завершено.");
-            if (preferences.Bindings.SingleOrDefault(value => value.Profile == target.Profile) != target.OriginalBinding)
+            if ((target.ProjectSelection?preferences.WorkingImage:preferences.Bindings.SingleOrDefault(value => value.Profile == target.Profile)) != target.OriginalBinding)
                 throw new IOException("Привязка профиля изменена во время сборки. Кандидат сохранён отдельно.");
             await EnsureDesktopAsync(target, ct);
             if (!await ReadinessService.FilesMatchAsync(target.Owner, ct)) throw new IOException("Настройки проекта изменились во время сборки. Кандидат сохранён отдельно.");
@@ -44,19 +44,19 @@ public sealed class LocalImageApplication
                 throw new IOException("Рабочий тег изменён другим клиентом. Кандидат сохранён отдельно.");
             if ((await client.InspectAsync(target.Desktop.Identity.Context, candidate.Reference, ct)).Id != candidate.Id)
                 throw new IOException("Кандидат образа изменился после проверки.");
-            PrepareProfile(documents, target.Profile, candidate with { Reference = target.FinalReference });
-            profilePrepared = true;
+            if(!target.ProjectSelection){PrepareProfile(documents, target.Profile, candidate with { Reference = target.FinalReference });profilePrepared = true;}
             // Keep the logical reservation; release only our OS read handle for the file we are about to replace.
             registry.ReleaseTemporaryInputLeases(target.Owner.Id, [documents.ConfigurationPath]);
             string? journal = null;
             var file = documents.Get(documents.ConfigurationPath);
-            if (file.IsDirty)
+            if (!target.ProjectSelection && file.IsDirty)
                 journal = await saver.PrepareOnlyAsync(documents, OtherLockedPaths(target.Owner.Id), new HashSet<string> { file.Path }, ct);
             preparedJournal = journal;
-            var desired = new LocalImageBinding(target.Profile, candidate with { Reference = target.FinalReference }, target.Desktop.EngineId);
+            var desired = new LocalImageBinding(target.ProjectSelection?null:target.Profile, candidate with { Reference = target.FinalReference }, target.Desktop.EngineId);
             pending = new(target.Owner.Id, target.Project, target.Profile, target.Desktop, target.FinalReference, LocalApplyPhase.Prepared,
                 candidate, target.OldFinalImageId, preferences.Bindings.SingleOrDefault(value => value.Profile == target.Profile), desired,
-                target.Owner.FileHashes, target.Owner.ResourceKeys, journal) { DesiredConfigurationHash = ConfigurationDocument.Hash(file.EncodeDraft()) };
+                target.Owner.FileHashes, target.Owner.ResourceKeys, journal) { DesiredConfigurationHash = target.ProjectSelection?await ReadinessService.HashAsync(file.Path,ct):ConfigurationDocument.Hash(file.EncodeDraft()),
+                    ProjectSelection=target.ProjectSelection,PreviousWorkingImage=preferences.WorkingImage,PreviousProjectImage=preferences.PreviousImage };
             await StoreCheckpointAsync(pending, ct);
             var component = registry.Active.Single(record => record.Id == target.Owner.Id).ComponentBuild!;
             registry.RecordComponentCheckpoint(target.Owner.Id, component with { Phase = ComponentBuildPhase.Promoting });
@@ -74,7 +74,9 @@ public sealed class LocalImageApplication
             pending = pending with { Phase = LocalApplyPhase.ProfileWritten }; await StoreCheckpointAsync(pending, ct);
             var latest = store.Read(target.Project)!;
             pending = pending with { Phase = LocalApplyPhase.Committed };
-            await store.SaveAsync(target.Project, latest with { Bindings = latest.Bindings.Where(value => value.Profile != target.Profile).Append(desired).ToArray(), PendingApply = pending }, ct);
+            await store.SaveAsync(target.Project, target.ProjectSelection
+                ? latest with{WorkingImage=desired,PreviousImage=RollbackImage(preferences.WorkingImage),PendingApply=pending}
+                : latest with { Bindings = latest.Bindings.Where(value => value.Profile != target.Profile).Append(desired).ToArray(), PendingApply = pending }, ct);
             if (journal is not null) await saver.CompletePreparedAsync(documents, ct);
             await store.SaveAsync(target.Project, store.Read(target.Project)! with { PendingApply = null }, ct);
             registry.RecordComponentCheckpoint(target.Owner.Id, component with { Phase = ComponentBuildPhase.Promoted });
@@ -149,11 +151,14 @@ public sealed class LocalImageApplication
             if (pending.Phase == LocalApplyPhase.Committed)
             {
                 var current = await client.FindTagAsync(pending.Desktop.Identity.Context, pending.FinalReference, ct);
-                var binding = store.Read(key)!.Bindings.SingleOrDefault(value => value.Profile == pending.Profile);
+                var stored=store.Read(key)!;
+                var binding = pending.ProjectSelection?stored.WorkingImage:stored.Bindings.SingleOrDefault(value => value.Profile == pending.Profile);
                 if (current?.Id != pending.Candidate.Id || binding != pending.DesiredBinding ||
+                    pending.ProjectSelection && stored.PreviousImage!=RollbackImage(pending.PreviousWorkingImage) ||
                     await ReadinessService.HashAsync(documents.ConfigurationPath, ct) != pending.DesiredConfigurationHash)
                     throw new IOException("Сохранённые тег, профиль или ID изменились. Автоматическая сверка остановлена.");
-                if (documents.Recovery is not null) await saver.CompletePreparedAsync(documents, ct);
+                if (!pending.ProjectSelection && pending.ConfigurationRecoveryPath is not null && documents.RecoveryPath==pending.ConfigurationRecoveryPath && documents.Recovery is not null)
+                    await saver.CompletePreparedAsync(documents, ct);
                 await store.SaveAsync(key, store.Read(key)! with { PendingApply = null }, ct);
                 registry.RecordDockerImage(owner.Id, pending.DesiredBinding.Image);
                 registry.RecordComponentCheckpoint(owner.Id, component with { Phase = ComponentBuildPhase.Promoted });
@@ -180,13 +185,15 @@ public sealed class LocalImageApplication
         var preferences = store.Read(checkpoint.Project) ?? throw new IOException("Настройки проекта удалены.");
         if (preferences.PendingApply is { } existing && existing.OperationId != checkpoint.OperationId)
             throw new IOException("Другая операция уже изменяет образ проекта.");
+        if(checkpoint.ProjectSelection && (preferences.WorkingImage!=checkpoint.PreviousWorkingImage||preferences.PreviousImage!=checkpoint.PreviousProjectImage))
+            throw new IOException("Выбор рабочего или предыдущего образа изменён извне.");
         await store.SaveAsync(checkpoint.Project, preferences with { PendingApply = checkpoint }, ct);
     }
 
     private async Task RestoreAsync(LocalBuildTarget target, LocalApplyCheckpoint checkpoint, DocumentSet documents, CancellationToken ct)
     {
         await EnsureDesktopAsync(target, ct);
-        if (documents.Recovery is not null && (checkpoint.ConfigurationRecoveryPath is null ||
+        if (!checkpoint.ProjectSelection && documents.Recovery is not null && (checkpoint.ConfigurationRecoveryPath is null ||
             !string.Equals(documents.RecoveryPath, checkpoint.ConfigurationRecoveryPath, StringComparison.OrdinalIgnoreCase)))
             throw new IOException("Открыт другой журнал восстановления. Автоматический откат остановлен.");
         var needsProfileRestore = checkpoint.ConfigurationRecoveryPath is not null && documents.Recovery is not null;
@@ -208,8 +215,11 @@ public sealed class LocalImageApplication
                     throw new IOException("Профиль изменён вне операции. Восстановление остановлено.");
             }
         }
-        var currentBinding = store.Read(target.Project)?.Bindings.SingleOrDefault(binding => binding.Profile == checkpoint.Profile);
-        if (currentBinding != checkpoint.PreviousBinding && currentBinding != checkpoint.DesiredBinding)
+        var preferences=store.Read(target.Project)!;
+        var currentBinding = checkpoint.ProjectSelection?preferences.WorkingImage:preferences.Bindings.SingleOrDefault(binding => binding.Profile == checkpoint.Profile);
+        if(checkpoint.ProjectSelection && preferences.PreviousImage!=checkpoint.PreviousProjectImage && preferences.PreviousImage!=RollbackImage(checkpoint.PreviousWorkingImage))
+            throw new IOException("Предыдущий рабочий образ изменён извне; восстановление остановлено.");
+        if (currentBinding != (checkpoint.ProjectSelection?checkpoint.PreviousWorkingImage:checkpoint.PreviousBinding) && currentBinding != checkpoint.DesiredBinding)
             throw new IOException("Привязка образа изменена вне операции; восстановление остановлено.");
         var client = new DockerClient(executable, target.Owner, probeEnvironment);
         var current = await client.FindTagAsync(target.Desktop.Identity.Context, target.FinalReference, ct);
@@ -233,8 +243,11 @@ public sealed class LocalImageApplication
         if (latest.PendingApply?.OperationId != checkpoint.OperationId) throw new IOException("Запись применения изменена извне.");
         var bindings = latest.Bindings.Where(binding => binding.Profile != checkpoint.Profile).ToList();
         if (checkpoint.PreviousBinding is { } previous) bindings.Add(previous);
-        await store.SaveAsync(target.Project, latest with { Bindings = bindings, PendingApply = null }, ct);
+        await store.SaveAsync(target.Project, checkpoint.ProjectSelection
+            ?latest with{WorkingImage=checkpoint.PreviousWorkingImage,PreviousImage=checkpoint.PreviousProjectImage,PendingApply=null}
+            : latest with { Bindings = bindings, PendingApply = null }, ct);
     }
+    internal static LocalImageBinding? RollbackImage(LocalImageBinding? binding)=>binding is null?null:binding with{Profile=null,Image=binding.Image with{Reference=binding.Image.Id}};
 
     internal static void PrepareProfile(DocumentSet documents, string? profile, DockerImage image)
     {

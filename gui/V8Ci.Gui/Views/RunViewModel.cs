@@ -195,7 +195,7 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
         refreshingReadiness = true;
         try
         {
-            var current = SelectionIsCurrent() && await ready.IsCurrentAsync(ready.PreparedSnapshot, ct) && await AllureProjectIsCurrentAsync(ready.PreparedSnapshot);
+            var current = WorkingImageIsCurrent(ready.PreparedSnapshot) && SelectionIsCurrent() && await ready.IsCurrentAsync(ready.PreparedSnapshot, ct) && await AllureProjectIsCurrentAsync(ready.PreparedSnapshot);
             if (!ReferenceEquals(readiness, ready) || disposed || busy || active) return false;
             if (!current)
             {
@@ -231,7 +231,13 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
             var preferences = localImages?.Read(localKey);
             var localProfile = SelectedProfile?.Name ?? documents.ReadYamlScalar(documents.ConfigurationPath, ["default_profile"]);
             var localBinding = preferences?.Bindings.SingleOrDefault(value => value.Profile == localProfile && value.Image.Reference == updated.ImageReference);
-            if (localBinding is not null)
+            if(preferences?.WorkingImage is { } working && working.Image.Reference==updated.ImageReference)
+            {
+                if(working.Image.Id!=ReadinessService.Argument(result.PreparedSnapshot.Arguments,"--expected-docker-image-id"))
+                    throw new IOException("Рабочий образ изменился во время подтверждения.");
+                await localImages!.SaveAsync(localKey,preferences with{WorkingImage=working with{Image=image},PreviousImage=V8Ci.Gui.Docker.LocalImageApplication.RollbackImage(working)},ct);
+            }
+            else if (localBinding is not null)
             {
                 var expected = ReadinessService.Argument(result.PreparedSnapshot.Arguments, "--expected-docker-image-id");
                 if (preferences!.PendingApply is not null || localBinding.Image.Id != expected || localBinding.Image.Context != updated.Context || localBinding.Image.Endpoint != updated.Endpoint)
@@ -451,12 +457,13 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
             var ready = readiness;
             var startingRevision = revision;
             var branch = await V8Ci.Gui.Projects.GitBranch.ReadAsync(documents.Project.RepositoryPath);
-            if (!SelectionIsCurrent() || !await ready.IsCurrentAsync(ready.PreparedSnapshot, ct) || !await AllureProjectIsCurrentAsync(ready.PreparedSnapshot) || startingRevision != revision || !documents.CanExecute || documents.HostPolicy?.IsTrusted != true)
+            if (!WorkingImageIsCurrent(ready.PreparedSnapshot) || !SelectionIsCurrent() || !await ready.IsCurrentAsync(ready.PreparedSnapshot, ct) || !await AllureProjectIsCurrentAsync(ready.PreparedSnapshot) || startingRevision != revision || !documents.CanExecute || documents.HostPolicy?.IsTrusted != true)
             { Invalidate(); Error = "Настройки, CLI или Docker изменились. Повторите проверку."; return null; }
             var launch = ready.PreparedSnapshot.WithOperation(Guid.NewGuid()) with
                 { GitBranchName = branch };
             resultBranch = branch; Changed(nameof(ResultBranchLabel));
             if (operations is not null) activeOperationId = operations.Reserve(launch).Id;
+            if(!WorkingImageIsCurrent(launch))throw new InvalidOperationException("Рабочий образ изменился. Повторите проверку.");
             displayedOperationId = launch.Id;
             invocation = await new CliClient().StartAsync(launch, ct);
             activeSnapshot = launch; active = true; Status = "Выполняется";

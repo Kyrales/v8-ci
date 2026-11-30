@@ -308,6 +308,37 @@ pub enum RawExecutorConfig {
     },
 }
 
+impl RawConfig {
+    pub fn override_execution_image(&mut self, reference: Option<&str>) -> Result<(), String> {
+        let Some(reference) = reference else {
+            return Ok(());
+        };
+        if reference.is_empty()
+            || reference.len() > 1024
+            || !reference.starts_with(|c: char| c.is_ascii_alphanumeric())
+            || !reference
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._/:-@".contains(c))
+        {
+            return Err("invalid execution image reference".into());
+        }
+        fn replace(executor: &mut Option<RawExecutorConfig>, reference: &str) {
+            if let Some(RawExecutorConfig::Docker { image, .. }) = executor {
+                *image = reference.to_owned();
+            }
+        }
+        let (executor, profiles) = match self {
+            RawConfig::V1(value) => (&mut value.executor, &mut value.profiles),
+            RawConfig::V2(value) => (&mut value.executor, &mut value.profiles),
+        };
+        replace(executor, reference);
+        for profile in profiles.values_mut() {
+            replace(&mut profile.executor, reference);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawMountRequest {

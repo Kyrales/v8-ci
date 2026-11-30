@@ -1,4 +1,4 @@
-﻿using System.Security.Cryptography;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.IO;
@@ -193,7 +193,7 @@ if (args.Contains("--version"))
 }
 if (args.Contains("--help"))
 {
-    var flags = new[] { "config", "policy", "gui-events", "gui-control", "profile", "pipeline", "staged", "through", "context", "ci-context", "handoff-in", "handoff-out", "handoff", "keep-failed-infobase", "docker-context", "expected-docker-endpoint", "expected-docker-image-id", "sonar-docker-context", "expected-sonar-docker-endpoint", "expected-sonar-docker-image-id", "run-id", "root-id", "json", "older-than", "dry-run", "only-stage", "catalog-only" };
+    var flags = new[] { "config", "policy", "gui-events", "gui-control", "execution-image", "profile", "pipeline", "staged", "through", "context", "ci-context", "handoff-in", "handoff-out", "handoff", "keep-failed-infobase", "docker-context", "expected-docker-endpoint", "expected-docker-image-id", "sonar-docker-context", "expected-sonar-docker-endpoint", "expected-sonar-docker-image-id", "run-id", "root-id", "json", "older-than", "dry-run", "only-stage", "catalog-only" };
     foreach (var flag in flags.Where(flag => flag != Environment.GetEnvironmentVariable("V8CI_TEST_MISSING_FLAG"))) Console.WriteLine("      --" + flag + " <VALUE>");
     return 0;
 }
