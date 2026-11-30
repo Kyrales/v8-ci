@@ -10,6 +10,57 @@ namespace V8Ci.Gui.Tests;
 
 public sealed class ImageListParityTests
 {
+    [Theory]
+    [InlineData(1024, 500)]
+    [InlineData(1366, 650)]
+    [InlineData(2560, 1100)]
+    public void ImageListScrollsIndependentlyAndBackIsCompact(int width,int height)
+    {
+        Sta.Run(()=>
+        {
+            var view=new ServersView();
+            view.Resources.MergedDictionaries.Add(new ResourceDictionary{Source=new Uri("/v8-ci_gui;component/Theme/Colors.xaml",UriKind.Relative)});
+            view.Resources.MergedDictionaries.Add(new ResourceDictionary{Source=new Uri("/v8-ci_gui;component/Theme/Controls.xaml",UriKind.Relative)});
+            var wentBack=false;
+            view.RenderImageNavigation(()=>{wentBack=true;return Task.CompletedTask;},new Button{Content="Обновить список"},new Button{Content="Получить из registry"});
+            var images=Enumerable.Range(0,60).Select(index=>Image("local/project:version-"+index,'a')).ToArray();
+            view.RenderImageSearch("test",images,image=>view.RenderImageRow(image,image==images[0],"Используется для CI",new Button{Content="Использовать для CI"}));
+            var panel=(StackPanel)view.FindName("ContentPanel");
+            ((Panel)panel.Parent).Children.Remove(panel);
+            var outer=new ScrollViewer{Content=panel,Width=width-220,Height=height,VerticalScrollBarVisibility=ScrollBarVisibility.Auto};
+            outer.Resources.MergedDictionaries.Add(view.Resources);
+            var window=new Window{Content=outer,Width=width-190,Height=height+50,ShowInTaskbar=false,Left=-20000,Top=-20000,FontSize=14,FontFamily=new FontFamily("Segoe UI")};
+            outer.SetResourceReference(Control.BackgroundProperty,"SurfaceBrush");window.SetResourceReference(Control.ForegroundProperty,"TextBrush");
+            void Pump()=>window.Dispatcher.Invoke(System.Windows.Threading.DispatcherPriority.ApplicationIdle,new Action(()=>{}));
+            try
+            {
+                window.Show();Pump();
+                var list=CurrentPcServersViewTests.Walk(panel).OfType<ScrollViewer>().Single();
+                Assert.Equal(ScrollBarVisibility.Visible,list.VerticalScrollBarVisibility);
+                Assert.True(list.ScrollableHeight>0);
+                var back=Assert.Single(CurrentPcServersViewTests.Walk(panel).OfType<Button>(),button=>Equals(button.Content,"← Назад"));
+                Assert.True(back.ActualWidth<140);
+                var top=back.TranslatePoint(new Point(),outer).Y;
+                list.ScrollToBottom();Pump();
+                Assert.True(list.VerticalOffset>0);
+                Assert.Equal(top,back.TranslatePoint(new Point(),outer).Y);
+                Assert.InRange(outer.ScrollableHeight,0,1);
+                var query=CurrentPcServersViewTests.Walk(panel).OfType<TextBox>().Single();
+                query.Text="version-59";Pump();
+                Assert.Equal(0,list.VerticalOffset);
+                Assert.Contains(CurrentPcServersViewTests.Walk(list).OfType<TextBlock>(),text=>text.Text=="local/project:version-59");
+                query.Clear();Pump();
+                if(Environment.GetEnvironmentVariable("V8_CI_GUI_RENDER_DIR") is {} directory)
+                {
+                    Directory.CreateDirectory(directory);var bitmap=new RenderTargetBitmap(width-220,height,96,96,PixelFormats.Pbgra32);bitmap.Render(outer);
+                    var encoder=new PngBitmapEncoder();encoder.Frames.Add(BitmapFrame.Create(bitmap));using var output=File.Create(Path.Combine(directory,$"image-navigation-{width}.png"));encoder.Save(output);
+                }
+                back.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));Assert.True(wentBack);
+            }
+            finally{window.Close();}
+        });
+    }
+
     private static ServerImage Image(string name,char id)=>new(name,"sha256:"+new string(id,64),[],true);
     [Theory]
     [InlineData(1024)]

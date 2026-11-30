@@ -8,6 +8,16 @@ namespace V8Ci.Gui.Views;
 public partial class ServersView
 {
     private readonly Dictionary<string,string> imageSearch=[];
+    internal void RenderImageNavigation(Func<Task> back, params Button[] actions)
+    {
+        var toolbar=new DockPanel{Margin=new Thickness(0,0,0,12),LastChildFill=false};
+        var previous=Button("← Назад",back);previous.HorizontalAlignment=HorizontalAlignment.Left;
+        DockPanel.SetDock(previous,Dock.Left);toolbar.Children.Add(previous);
+        var commands=new WrapPanel{HorizontalAlignment=HorizontalAlignment.Right};
+        foreach(var action in actions){action.Margin=new Thickness(8,0,0,0);commands.Children.Add(action);}
+        DockPanel.SetDock(commands,Dock.Right);toolbar.Children.Add(commands);
+        ContentPanel.Children.Add(toolbar);
+    }
     internal Border RenderImageRow(ServerImage image,bool current,string badgeText,params Button[] actions)
     {
         var row=(Border)Row(image.Reference,image.MetadataLabel+"\n"+image.Id,actions);
@@ -28,10 +38,14 @@ public partial class ServersView
         var clear=new Button{Content="Сбросить",Margin=new Thickness(8,0,0,0)};DockPanel.SetDock(clear,Dock.Right);toolbar.Children.Add(clear);
         var query=new TextBox{Text=imageSearch.GetValueOrDefault(target)??"",ToolTip="Поиск по имени, тегу или ID образа"};
         AutomationProperties.SetName(query,"Поиск образов");toolbar.Children.Add(query);ContentPanel.Children.Add(toolbar);
-        var list=new StackPanel();ContentPanel.Children.Add(list);
+        var list=new StackPanel();
+        var viewport=new ScrollViewer{Content=list,VerticalScrollBarVisibility=ScrollBarVisibility.Visible,
+            HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,Height=300,Padding=new Thickness(0,0,8,0),CanContentScroll=false};
+        viewport.Resources.Add(typeof(System.Windows.Controls.Primitives.ScrollBar),FindResource("ImageListScrollBarStyle"));
+        AutomationProperties.SetName(viewport,"Список образов");FillImageListViewport(viewport);ContentPanel.Children.Add(viewport);
         void Filter()
         {
-            imageSearch[target]=query.Text;list.Children.Clear();
+            imageSearch[target]=query.Text;list.Children.Clear();viewport.ScrollToTop();
             var matches=images.Where(image=>image.Reference.Contains(query.Text.Trim(),StringComparison.OrdinalIgnoreCase)||image.Id.Contains(query.Text.Trim(),StringComparison.OrdinalIgnoreCase)).ToArray();
             if(matches.Length==0){list.Children.Add(Text(images.Count==0?"Нет образов.":"По запросу образы не найдены."));return;}
             var secondary=new StackPanel();

@@ -186,10 +186,10 @@ public partial class ServersView
         var images = await registry.ListImagesAsync(ct);
         ct.ThrowIfCancellationRequested();
         ContentPanel.Children.Clear();
-        ContentPanel.Children.Add(Button("← Назад",ShowCard));
-        ContentPanel.Children.Add(Row("", "",
+        RenderImageNavigation(()=>{ShowCard();return Task.CompletedTask;},
+            Button("Обновить список",()=>ShowImagesAsync(profile,transport,ct)),
             DockerUpdateButton(profile,transport,ct),
-            Button("Получить из registry", () => ShowPullAsync(profile,transport,ct))));
+            Button("Получить из registry", () => ShowPullAsync(profile,transport,ct)));
         ContentPanel.Children.Add(new ImageRegistryEditor("Registry",ServerImageTarget.Registry(profile),"",async value=>
         {
             RequireRegistryEditable(profile);
@@ -198,7 +198,6 @@ public partial class ServersView
             ShowResult("Адрес registry сохранён.");
         }));
         if (images.Count == 0) ContentPanel.Children.Add(Text("На сервере нет образов."));
-        ContentPanel.Children.Add(Button("Обновить список",()=>ShowImagesAsync(profile,transport,ct)));
         RenderImageSearch(profile.Id.ToString(),images,image=>ImageRow(profile,image,
                 ()=>ActivateImageAsync(profile,transport,image.Reference,image.Id,PublishedDigest(image),ct),async () =>
             {
@@ -215,7 +214,6 @@ public partial class ServersView
                 await ShowImagesAsync(profile,transport,ct);
                 ShowResult($"Образ {image.Reference} удалён с сервера.");
             }));
-        ContentPanel.Children.Add(Button("Назад",ShowCard));
     }
 
     private static string? PublishedDigest(ServerImage image)
