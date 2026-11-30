@@ -78,7 +78,10 @@ public partial class RemoteRunsView : UserControl
         {
             historyMode=value;
             LocalModeButton.Visibility=value?Visibility.Collapsed:Visibility.Visible;
-            if(Pipelines is not null) { Pipelines.Visibility=value?Visibility.Visible:Visibility.Collapsed; Pipelines.MaxHeight=value?double.PositiveInfinity:270; }
+            if(Pipelines is not null)Pipelines.Visibility=Visibility.Collapsed;
+            ProviderHistoryLayout.Visibility=value?Visibility.Visible:Visibility.Collapsed;
+            ProviderLaunchActions.Visibility=value?Visibility.Collapsed:Visibility.Visible;
+            ProviderImageHeader.Visibility=value?Visibility.Collapsed:Visibility.Visible;
             if(RunDetailsPanel is not null) RunDetailsPanel.Visibility=value?Visibility.Collapsed:Visibility.Visible;
             if(OpenHistoryResult is not null)OpenHistoryResult.Visibility=value?Visibility.Visible:Visibility.Collapsed;
             if(direct is not null) direct.HistoryMode=value;
@@ -89,21 +92,23 @@ public partial class RemoteRunsView : UserControl
     public RemoteRunsView()
     {
         InitializeComponent();
+        ProviderHistoryStatus.ItemsSource=new[]{"Все","В работе","Ожидает","Успешно","Ошибка","Отменено","Пропущено"}; ProviderHistoryStatus.SelectedIndex=0;
         DataContextChanged+=(_,_)=>BindRoutingShell();
         Loaded+=async(_,_)=> { BindRoutingShell(); await ObserveAsync(true); StartTimerIfCurrent(); };
         IsVisibleChanged += async (_, _) =>
         {
-            if (!IsVisible) { timer.Stop(); ++detailsVersion; ++observationVersion; return; }
+            if (!IsVisible) { timer.Stop(); ++detailsVersion; ++observationVersion; CancelProviderHistoryDetails(); return; }
             await ObserveAsync(true);
             StartTimerIfCurrent();
         };
-        Unloaded += (_,_) => { timer.Stop(); ++detailsVersion; ++observationVersion; display?.Dispose(); display=null; workspace=null; if(routingShell is not null) routingShell.PropertyChanged-=RoutingChanged; routingShell=null; };
+        Unloaded += (_,_) => { timer.Stop(); ++detailsVersion; ++observationVersion; CancelProviderHistoryDetails(); display?.Dispose(); display=null; workspace=null; if(routingShell is not null) routingShell.PropertyChanged-=RoutingChanged; routingShell=null; };
         timer.Tick += async (_,_) => await ObserveAsync(false);
     }
 
     private void BindRoutingShell()
     {
         if(ReferenceEquals(routingShell,DataContext)) return;
+        CancelProviderHistoryDetails();
         if(routingShell is not null) routingShell.PropertyChanged-=RoutingChanged;
         routingShell=DataContext as ShellViewModel;
         if(routingShell is not null) routingShell.PropertyChanged+=RoutingChanged;
@@ -116,7 +121,9 @@ public partial class RemoteRunsView : UserControl
     }
     private async void RoutingChanged(object? sender,System.ComponentModel.PropertyChangedEventArgs e)
     {
-        if(e.PropertyName!=nameof(ShellViewModel.RemoteServer) || !IsVisible) return;
+        if(e.PropertyName!=nameof(ShellViewModel.RemoteServer)) return;
+        if(!ReferenceEquals(workspace,routingShell?.RemoteWorkspace))CancelProviderHistoryDetails();
+        if(!IsVisible)return;
         await ObserveAsync(true);
         StartTimerIfCurrent();
     }
@@ -161,6 +168,7 @@ public partial class RemoteRunsView : UserControl
         {
             if (!ReferenceEquals(workspace,connected))
             {
+                CancelProviderHistoryDetails();
                 ClearDetails();
                 display?.Dispose();
                 display=null;
@@ -175,7 +183,7 @@ public partial class RemoteRunsView : UserControl
                 token=null;
                 source=null;
                 snapshot=new(connected.Ssh);
-                Pipelines.ItemsSource=null;
+                Pipelines.ItemsSource=null; historyRows=[]; ProviderHistory.ItemsSource=null;ProviderHistoryDetails.Visibility=Visibility.Collapsed;
                 References.ItemsSource=null;
                 if(shell.Documents is { } documents && shell.EnvironmentSettings is { } environment)
                 {
@@ -195,7 +203,7 @@ public partial class RemoteRunsView : UserControl
             LaunchPanel.Visibility=HistoryMode || string.IsNullOrEmpty(connected.Profile.ProjectUrl)?Visibility.Collapsed:Visibility.Visible;
             if(!HistoryMode && shell.TakeRemoteResult(false) is {} requested)
             { pinnedPipeline=requested;launchUnknown=false; }
-            Pipelines.Visibility=HistoryMode || launchUnknown?Visibility.Visible:Visibility.Collapsed;
+            Pipelines.Visibility=!HistoryMode && launchUnknown?Visibility.Visible:Visibility.Collapsed;
             ResolveUnknown.Visibility=launchUnknown?Visibility.Visible:Visibility.Collapsed;
             ResolveUnknown.IsEnabled=launchUnknown && Pipelines.SelectedItem is CiPipeline;
             if(project is null && !string.IsNullOrWhiteSpace(connected.Profile.ProjectUrl))
@@ -243,13 +251,15 @@ public partial class RemoteRunsView : UserControl
                 if(found is not null) pipelines=[found,..pipelines];
                 else if(!HistoryMode){ClearDetails();Status.Text="Выбранный pipeline недоступен. Откройте другой запуск из истории.";return;}
             }
-            Older.Visibility=HistoryMode && historyPages<500 && pipelines.Count==historyPages*100?Visibility.Visible:Visibility.Collapsed;
+            HistoryOlder.Visibility=HistoryMode && historyPages<500 && pipelines.Count==historyPages*100?Visibility.Visible:Visibility.Collapsed;
+            Older.Visibility=Visibility.Collapsed;
             var visible=RemoteRunSelection.Visible(pipelines,HistoryMode,launchUnknown,pinnedPipeline);
+            if(HistoryMode)Status.Text="";
             var selected=await DisplayAsync(connected,visible);
             if(!ObservationCurrent()) return;
             updated=DateTimeOffset.Now;
-            Status.Text=launchUnknown?"Исход запуска неизвестен. Выберите нужный pipeline и подтвердите его. Повторный запуск заблокирован.":
-                selected is null ? HistoryMode?"Завершённых сборок пока нет.":"Нет текущей сборки. Выберите ветку и запустите CI.":$"Обновлено в {updated:HH:mm:ss} · автоматически каждые 5 секунд";
+            if(!HistoryMode||selected is null)Status.Text=launchUnknown?"Исход запуска неизвестен. Выберите нужный pipeline и подтвердите его. Повторный запуск заблокирован.":
+                selected is null ? HistoryMode?"Завершённых сборок пока нет.":"Нет текущей сборки. Выберите ветку и запустите CI.":HistoryMode?"":$"Обновлено в {updated:HH:mm:ss} · автоматически каждые 5 секунд";
         }
         catch(OperationCanceledException) { }
         catch(Exception error) when(Expected(error))
@@ -267,6 +277,13 @@ public partial class RemoteRunsView : UserControl
 
     private async Task<CiPipeline?> DisplayAsync(RemoteWorkspace connected,IReadOnlyList<CiPipeline> rows,IReadOnlyList<RemoteRun>? runs=null)
     {
+        if(HistoryMode)
+        {
+            historyRows=rows;ApplyProviderHistoryFilter();
+            var historySelected=ProviderHistory.SelectedItem as CiPipeline;
+            if(historySelected is not null)_=ReadProviderHistoryDetailsAsync(connected,historySelected,runs);
+            return historySelected;
+        }
         var unknownCandidate=launchUnknown?(Pipelines.SelectedItem as CiPipeline)?.Id:null;
         var selected=launchUnknown?null:rows.FirstOrDefault(item=>item.Id==(pinnedPipeline ?? (HistoryMode?focusedPipeline:null))) ?? rows.FirstOrDefault();
         replacingRows=true;
@@ -396,13 +413,13 @@ public partial class RemoteRunsView : UserControl
     }
     internal void OpenSelectedHistoryResult()
     {
-        if(HistoryMode && !working && Pipelines.SelectedItem is CiPipeline pipeline && workspace is {} connected)
+        if(HistoryMode && !working && ProviderHistory.SelectedItem is CiPipeline pipeline && workspace is {} connected)
             Shell.OpenRemoteResults(connected,pipeline.Id,false);
     }
     private void OpenHistoryResultClick(object sender,RoutedEventArgs e)=>OpenSelectedHistoryResult();
     private void OpenHistoryResultDoubleClick(object sender,System.Windows.Input.MouseButtonEventArgs e)
     {
-        if(ItemsControl.ContainerFromElement(Pipelines,e.OriginalSource as DependencyObject) is DataGridRow)OpenSelectedHistoryResult();
+        if(ItemsControl.ContainerFromElement(ProviderHistory,e.OriginalSource as DependencyObject) is ListBoxItem)OpenSelectedHistoryResult();
     }
     private void OpenHistoryResultKey(object sender,System.Windows.Input.KeyEventArgs e)
     { if(e.Key==System.Windows.Input.Key.Enter && HistoryMode){OpenSelectedHistoryResult();e.Handled=true;} }

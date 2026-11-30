@@ -25,7 +25,7 @@ public sealed class SavedServerInputWizardTests
                 Assert.True(await shell.SelectProjectAsync(ProjectCatalog.Resolve(project),default));
                 try
                 {
-                    var stale=new ServerProfile{Name="test",Host="test",ImageRepository="project",ServerWithoutInternet=true};
+                    var stale=ServerProjectProfiles.ForProject(new ServerProfile{Name="test",Host="test",ServerWithoutInternet=true},LocalProjectKey.From(shell.Documents!)) with{ImageRepository="project"};
                     var original=new RemoteImageInputs{Base=new("C:/base.dt"),Platform=new("C:/platform.zip"),Edt=new("C:/edt.tar.gz"),PlatformVersion="8.5.1.1621",EdtVersion="2026.2.2"};
                     var layout=new ServerImageBuild(new NoSsh(),stale).Preview(Guid.NewGuid(),original);
                     var saved=layout.Promote(original);

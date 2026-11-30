@@ -19,6 +19,6 @@ internal static class ServerRunImages
         var images=new Dictionary<string,ServerRunImage>(profile.DirectImages){[Key(project)]=new(reference,id)};
         return profile with{DirectImages=images};
     }
-    internal static bool IsProtected(ServerProfile profile,ServerImage image)=>profile.DirectImages.Values.Any(value=>
-        value.Id==image.Id||value.Reference==image.Reference||image.Digests.Contains(value.Reference,StringComparer.Ordinal));
+    internal static bool IsProtected(ServerProfile profile,ServerImage image)=>ServerProjectProfiles.ProtectedImages(profile).Any(value=>
+        value==image.Id||value==image.Reference||image.Digests.Contains(value,StringComparer.Ordinal));
 }

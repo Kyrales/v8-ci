@@ -1,5 +1,6 @@
 using System.IO;
 using System.Text;
+using System.Text.Json;
 using V8Ci.Gui.Security;
 using V8Ci.Gui.Servers;
 
@@ -57,7 +58,7 @@ public sealed class RemoteServersTests : IDisposable
         profiles.Save([profile]);
         await profiles.SaveCredential(profile, password);
 
-        Assert.Equal(profile, Assert.Single(profiles.Load()));
+        Assert.Equal(JsonSerializer.Serialize(profile), JsonSerializer.Serialize(Assert.Single(profiles.Load())));
         Assert.Equal(password, await profiles.ReadCredential(profile));
         foreach (var path in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
             Assert.DoesNotContain(password, Encoding.UTF8.GetString(await File.ReadAllBytesAsync(path)), StringComparison.Ordinal);

@@ -10,6 +10,23 @@ public sealed class RemoteImageFinalizationTests
     private static readonly string Commit=new('b',40);
     private static readonly RemoteImageInputs Inputs=new(){Base=new("base.dt"),Platform=new("platform.run"),Edt=null};
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FinalizationCannotReplaceAnotherRepositoryWorkingTag(bool direct)
+    {
+        var a=new LocalProjectKey("a",Path.Combine(Path.GetTempPath(),"a.yaml"));
+        var b=new LocalProjectKey("b",Path.Combine(Path.GetTempPath(),"b.yaml"));
+        const string reference="local/v8-ci:8.5.1.1522_no-edt_dt";
+        var raw=new ServerProfile();
+        if(direct)raw=ServerRunImages.WithSelection(raw,a,reference,Image);
+        else raw=ServerProjectProfiles.Persist(ServerProjectProfiles.ForProject(raw,a) with {WorkingImage=reference},raw);
+        var ssh=new FakeSsh();var builder=new ServerImageBuild(ssh,ServerProjectProfiles.ForProject(raw,b));
+        var candidate=(await builder.GetStatusAsync(Operation,default))!;
+        await Assert.ThrowsAsync<IOException>(()=>builder.FinalizeAsync(candidate,Inputs,default));
+        Assert.Empty(ssh.Scripts);
+    }
+
     [Fact]
     public async Task VerifiedCandidateGetsCompositeTagAndRepeatIsReadOnly()
     {

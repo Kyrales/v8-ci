@@ -1,5 +1,7 @@
 using System.IO;
 using System.Net;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using V8Ci.Gui.Security;
 
@@ -23,6 +25,9 @@ public sealed record ServerProfile
     public bool ServerWithoutInternet { get; init; }
     public string ImageFilesDirectory { get; init; } = "";
     public string LocalBinaryPath { get; init; } = "";
+    public Dictionary<string,System.Text.Json.Nodes.JsonObject> ProjectBindings { get; init; } = [];
+    [System.Text.Json.Serialization.JsonIgnore] internal string? ProjectScope { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore] internal ServerProfile? LegacyProfile { get; init; }
     public string CiProvider { get; init; } = "";
     public string? ProjectUrl { get; init; }
     public string? CiProjectId { get; init; }
@@ -78,9 +83,61 @@ public sealed class ServerProfileStore(string? root = null, SecretStore? secrets
         return profiles;
     }
 
+    internal IReadOnlyList<ServerProfile> Load(LocalProjectKey project) => Load().Select(profile=>ServerProjectProfiles.ForProject(profile,project)).ToArray();
+
     public void Save(IReadOnlyList<ServerProfile> profiles)
     {
         ValidateIdentities(profiles);
+        WithWriteLock(() =>
+        {
+            var latest=Load();
+            Write(profiles.Select(profile=>ServerProjectProfiles.Persist(profile,latest.FirstOrDefault(item=>item.Id==profile.Id))).ToArray());
+        });
+    }
+
+    internal void UpdateLegacyRecovery(ServerProfile original, ServerProfile updated)
+    {
+        WithWriteLock(() =>
+        {
+            var latest = Load().ToArray();
+            var index = Array.FindIndex(latest, profile => profile.Id == original.Id);
+            if (index < 0 || updated.Id != original.Id)
+                throw new IOException("Профиль сервера был удалён или изменён. Обновите список серверов.");
+            var current = latest[index];
+            if (!SameEndpoint(current, original) || !SameEndpoint(current, updated) ||
+                current.PendingMaintenance != original.PendingMaintenance ||
+                current.PendingImageChange != original.PendingImageChange ||
+                current.ImageOperationId != original.ImageOperationId)
+                throw new IOException("Подключение или незавершённая операция сервера изменились. Обновите список серверов.");
+            latest[index] = ServerProjectProfiles.ApplyLegacyRecovery(updated, current);
+            Write(latest);
+        });
+    }
+
+    private static bool SameEndpoint(ServerProfile first, ServerProfile second) =>
+        first.Host.Equals(second.Host, StringComparison.OrdinalIgnoreCase) && first.Port == second.Port &&
+        first.Username == second.Username && first.HostKeyFingerprint == second.HostKeyFingerprint &&
+        first.Authentication == second.Authentication && first.PrivateKeyPath == second.PrivateKeyPath;
+
+    private void WithWriteLock(Action save)
+    {
+        var path = Path.Combine(directory, "servers.json");
+        var identity = OperatingSystem.IsWindows() ? path.ToUpperInvariant() : path;
+        using var mutex = new Mutex(false, "v8-ci-servers-" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(identity))));
+        var acquired = false;
+        try
+        {
+            try { acquired = mutex.WaitOne(TimeSpan.FromSeconds(10)); }
+            catch (AbandonedMutexException) { acquired = true; } // The previous process exited; ownership is ours.
+            if (!acquired)
+                throw new IOException($"Не удалось дождаться сохранения настроек серверов другим экземпляром GUI: {path}. Повторите сохранение.");
+            save();
+        }
+        finally { if (acquired) mutex.ReleaseMutex(); }
+    }
+
+    private void Write(IReadOnlyList<ServerProfile> profiles)
+    {
         Directory.CreateDirectory(directory);
         var path = Path.Combine(directory, "servers.json");
         var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";

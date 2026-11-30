@@ -46,7 +46,7 @@ public partial class ServersView : UserControl
         Loaded += (_, _) =>
         {
             if (ServerList.ItemsSource is not null) return;
-            try { profiles.AddRange(store.Load()); }
+            try { profiles.AddRange(LoadProfiles()); }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
             { StatusText.Text = "Не удалось прочитать профили серверов."; }
             selected = null;
@@ -96,6 +96,16 @@ public partial class ServersView : UserControl
             else ShowCard();
             return;
         }
+        if(e.PropertyName==nameof(ShellViewModel.Documents))
+        {
+            var scope=Shell.Documents is {} current?ServerProjectProfiles.Key(LocalProjectKey.From(current)):null;
+            if(profiles.Any(profile=>profile.ProjectScope!=scope))
+            {
+                var id=selected?.Id; DisconnectCore(); imageDrafts.Clear(); profiles.Clear();profiles.AddRange(LoadProfiles());
+                selected=profiles.FirstOrDefault(profile=>profile.Id==id);RefreshServerList(selected);ShowCard();
+            }
+            return;
+        }
         if (e.PropertyName != nameof(ShellViewModel.HasProject)) return;
         RefreshServerList(selected);
         ShowCard();
@@ -133,9 +143,12 @@ public partial class ServersView : UserControl
         }
     }
 
+    private IReadOnlyList<ServerProfile> LoadProfiles()=>DataContext is ShellViewModel {Documents:{} documents}?store.Load(LocalProjectKey.From(documents)):store.Load();
     private void SaveProfile(ServerProfile profile)
     {
-        var storedProfiles=store.Load();
+        var scope=Shell.Documents is {} documents?ServerProjectProfiles.Key(LocalProjectKey.From(documents)):null;
+        if(profile.ProjectScope!=scope)throw new IOException("Проект изменился. Откройте настройки сервера заново.");
+        var storedProfiles=LoadProfiles();
         profiles.Clear();profiles.AddRange(storedProfiles);
         var latest=storedProfiles.FirstOrDefault(value=>value.Id==profile.Id);
         if(latest is not null&&latest.Host.Equals(profile.Host,StringComparison.OrdinalIgnoreCase)&&latest.Port==profile.Port)profile=profile with{DirectImages=latest.DirectImages};
@@ -152,10 +165,16 @@ public partial class ServersView : UserControl
             RefreshServerList(profile);
         }
     }
-    private ServerProfile CurrentProfile(ServerProfile profile) => profiles.FirstOrDefault(item => item.Id == profile.Id) ?? profile;
+    private ServerProfile CurrentProfile(ServerProfile profile)
+    {
+        var current=profiles.FirstOrDefault(item=>item.Id==profile.Id)??profile;
+        if(current.ProjectScope!=profile.ProjectScope||!current.Host.Equals(profile.Host,StringComparison.OrdinalIgnoreCase)||current.Port!=profile.Port)
+            throw new IOException("Проект или подключение изменились. Откройте настройки сервера заново.");
+        return current;
+    }
 
     private async void AddServer(object sender, RoutedEventArgs e) =>
-        await ExecuteAsync(() => EditConnection(new ServerProfile { Name = "Новый сервер" }, true));
+        await ExecuteAsync(() => EditConnection(ServerProjectProfiles.ForProject(new ServerProfile { Name = "Новый сервер" },LocalProjectKey.From(Shell.Documents!)), true));
 
     private void ShowCard()
     {
@@ -217,7 +236,7 @@ public partial class ServersView : UserControl
             Button("Запуск", () => Shell.OpenRemoteSection(new RemoteWorkspace(CurrentProfile(profile),transport,token), 0))));
     }
 
-    private static bool CanRebind(ServerProfile profile) => profile.PendingMaintenance is null && profile.PendingImageChange is null && profile.ImageOperationId is null;
+    private static bool CanRebind(ServerProfile profile) => !ServerProjectProfiles.HasOperations(profile);
 
     private async Task EditConnection(ServerProfile profile, bool isNew)
     {
@@ -277,7 +296,7 @@ public partial class ServersView : UserControl
             var keyPath = method == ServerAuthentication.PrivateKey ? key.Text.Trim() : "";
             var sameHost = address.Equals(profile.Host,StringComparison.OrdinalIgnoreCase) && selectedPort == profile.Port;
             var sameCredential = sameHost && user == profile.Username && method == profile.Authentication && keyPath == profile.PrivateKeyPath;
-            var defaults = sameHost ? profile : new ServerProfile { Id = profile.Id };
+            var defaults = sameHost ? profile : new ServerProfile { Id = profile.Id,ProjectScope=profile.ProjectScope };
             var draft = offline.Apply(defaults with { Name = name.Text.Trim(), Host = address, Username = user, Port = selectedPort,
                 Authentication = method, PrivateKeyPath = keyPath, HostKeyFingerprint = verifiedProfile is not null && address.Equals(verifiedProfile.Host,StringComparison.OrdinalIgnoreCase) && selectedPort==verifiedProfile.Port ? verifiedProfile.HostKeyFingerprint : sameHost ? profile.HostKeyFingerprint : "" });
             var entered = password.Password;

@@ -17,6 +17,10 @@ public sealed record CiPipeline(string Id, string LocalId, string ProjectId, str
     string? Commit, Uri? WebUrl, DateTimeOffset? CreatedAt)
 {
     public string Label => $"#{LocalId} · {Ref} · {Status}";
+    public long? DurationMs { get; init; }
+    public string StartedLabel=>CreatedAtLocal?.ToString("dd.MM.yyyy HH:mm:ss")??"Дата неизвестна";
+    public string DurationLabel=>DurationMs is >=0 and <=315537897599999?TimeSpan.FromMilliseconds(DurationMs.Value).ToString(@"hh\:mm\:ss"):"Нет данных";
+    public string StatusLabel=>Status switch {"success"=>"Успешно","failed"=>"Ошибка","canceled" or "cancelled"=>"Отменено","skipped"=>"Пропущено","running"=>"В работе","pending" or "created" or "waiting_for_resource" or "preparing" or "manual" or "scheduled"=>"Ожидает",_=>Status};
     public DateTimeOffset? CreatedAtLocal => CreatedAt?.ToLocalTime();
 }
 public sealed record CiPipelineLaunch(string? Id, bool OutcomeUnknown);
@@ -335,7 +339,8 @@ public sealed class CiProviderClient : IDisposable
         if (projectId == link.ProjectId)
             url = new Uri(link.WebUrl.AbsoluteUri + (lab ? $"/-/pipelines/{id}" : $"/ci-cd/pipeline/{localId}"));
         return new CiPipeline(id, localId, projectId, Required(value, "ref"), Required(value, "status"),
-            Text(value, lab ? "sha" : "commitId"), url, date);
+            Text(value, lab ? "sha" : "commitId"), url, date)
+            {DurationMs=value.TryGetProperty("duration",out var duration)&&duration.ValueKind==JsonValueKind.Number&&duration.TryGetDouble(out var seconds)&&double.IsFinite(seconds)&&seconds>=0&&seconds<=315537897599?(long?)(seconds*1000):null};
     }
 
     private static CiJob ParseJob(CiProjectLink link, JsonElement value, CiPipeline? pipeline)

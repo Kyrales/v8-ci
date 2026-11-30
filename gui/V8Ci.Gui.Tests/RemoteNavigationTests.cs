@@ -79,7 +79,7 @@ public sealed class RemoteNavigationTests
             {
                 var view=new RemoteRunsView {DataContext=shell,HistoryMode=true};
                 typeof(RemoteRunsView).GetField("workspace",flags)!.SetValue(view,workspace);
-                var grid=(System.Windows.Controls.DataGrid)view.FindName("Pipelines");
+                var grid=(System.Windows.Controls.ListBox)view.FindName("ProviderHistory");
                 var run=new CiPipeline(id,"54","54","develop","success",null,null,null);
                 grid.ItemsSource=new[]{run};grid.SelectedItem=run;
                 Assert.Equal(Visibility.Collapsed,((System.Windows.Controls.StackPanel)view.FindName("RunDetailsPanel")).Visibility);

@@ -22,9 +22,11 @@ public sealed class SavedImagePathsTests
             await local.SaveAsync(new("two", Path.Combine(root,"two","v8ci.yaml")), new(second, []), default);
             servers.Save([new() { ImageInputs = first with { Platform = new(@"c:/distr/ONE.zip", "/srv/one.run") },
                 PendingImageInputs = first with { Platform = new(@"C:\distr\three.zip") } }]);
+            var scoped=servers.Load(new LocalProjectKey("scoped",Path.Combine(root,"scoped.yaml"))).ToArray();
+            scoped[0]=scoped[0] with {ImageInputs=first with {Platform=new(@"C:\distr\scoped.run")}}; servers.Save(scoped);
             var before = File.ReadAllBytes(Path.Combine(root,"local-images.json"));
             var result = SavedImagePaths.Collect(SavedImagePaths.Read(local, servers), ImageInputKind.Platform);
-            Assert.Equal(3, result.Count);
+            Assert.Equal(4, result.Count);
             Assert.DoesNotContain(result, item => item.Path.StartsWith("/srv"));
             Assert.Equal(before, File.ReadAllBytes(Path.Combine(root,"local-images.json")));
         }
