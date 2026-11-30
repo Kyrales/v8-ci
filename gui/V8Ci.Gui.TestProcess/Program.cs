@@ -11,10 +11,11 @@ if (args.Contains("DESIGNER") && args.Contains("/DumpIB"))
     var source = Path.Combine(Value("/F"), "1Cv8.1CD");
     var mode = await File.ReadAllTextAsync(source);
     var secret = args.Contains("/P") ? Value("/P") : "";
+    if (mode == "wait-before-ready") await Task.Delay(TimeSpan.FromSeconds(5));
     Console.WriteLine("designer-ready"); Console.Error.WriteLine("password=" + secret);
     await File.WriteAllTextAsync(Value("/Out"), "Designer log password=" + secret);
     await File.WriteAllTextAsync(source, "modified by designer fixture");
-    if (mode == "wait") await Task.Delay(TimeSpan.FromMinutes(1));
+    if (mode is "wait" or "wait-before-ready") await Task.Delay(TimeSpan.FromMinutes(1));
     if (mode == "fail") return 9;
     await File.WriteAllTextAsync(Value("/DumpIB"), mode == "empty" ? "" : "fixture-dt");
     return 0;
