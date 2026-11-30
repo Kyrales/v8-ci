@@ -39,6 +39,10 @@ public sealed record RunObservation(string RunId, string Root, string State, boo
     public DateTimeOffset? StartedAt { get; init; }
     public long? DurationMs { get; init; }
     public string? Profile { get; init; }
+    public string? ExecutionImage { get; init; }
+    public bool ExecutionStopped => InvocationExit is not null || TerminalExit is not null || State == "terminal";
+    public DateTimeOffset ExecutionEnd => StartedAt is { } start && DurationMs is > 0
+        ? start.AddMilliseconds(DurationMs.Value) : UpdatedAt;
     public StageSelectionSnapshot? Selection { get; init; }
     public RunObservation WithInvocationExit(int exit) => this with { InvocationExit = exit };
 }
@@ -221,11 +225,28 @@ public sealed class RunReader
                 long? runDuration = run.TryGetProperty("duration_ms", out var elapsed) && elapsed.TryGetInt64(out var value) && value >= 0 ? value : null;
                 var profile = run.TryGetProperty("profile", out var selectedProfile) && selectedProfile.ValueKind == JsonValueKind.String ? selectedProfile.GetString() : null;
                 if (profile?.Length > 256 || profile?.Any(char.IsControl) == true) profile = null;
+                string? executionImage = null;
+                if (run.TryGetProperty("cleanup_access", out var access) && access.ValueKind == JsonValueKind.Object &&
+                    access.TryGetProperty("canonical", out var canonical) && canonical.ValueKind == JsonValueKind.Object &&
+                    canonical.TryGetProperty("executor", out var executor) && executor.ValueKind == JsonValueKind.Object &&
+                    executor.TryGetProperty("type", out var executorType) && executorType.ValueKind == JsonValueKind.String && executorType.GetString() == "docker" &&
+                    executor.TryGetProperty("image", out var image) && image.ValueKind == JsonValueKind.String)
+                    executionImage = image.GetString();
+                if (executionImage?.Length is 0 or > 1024 || executionImage?.Any(char.IsControl) == true) executionImage = null;
                 var vaGroups = plan.Where(stage => stage.VaGroupIndex is not null).ToArray();
                 var parallelGroups = vaGroups.Length > 1 && vaGroups.All(stage => !stage.PredecessorIds.Any(id => vaGroups.Any(other => other.Id == id)));
+                DateTimeOffset updatedAt = File.GetLastWriteTimeUtc(Path.Combine(root, "run.json"));
+                if (terminal is not null && runDuration is null or 0)
+                {
+                    // Old failed runs lack a duration; later reconciliation may rewrite run.json.
+                    var logTimes = logs.Select(log => new ResultLinks().ResolveArtifact(root, log.RelativePath))
+                        .Where(path => path is not null && File.Exists(path)).Select(path => File.GetLastWriteTimeUtc(path!)).ToArray();
+                    if (logTimes.Length > 0) updatedAt = logTimes.Max();
+                }
                 var observation = new RunObservation(Path.GetFileName(root), root, phase, false, stages.AsReadOnly(), plan)
                     { VaGroupsParallel = executionMode == "graph" || parallelGroups, StageLogs = logs.AsReadOnly(), Artifacts = artifacts.AsReadOnly(), TerminalExit = terminal, Generation = generation, Issues = issues.AsReadOnly(), Cleanup = cleanup,
-                        StartedAt = started, DurationMs = runDuration, Profile = profile, ExecutionMode = executionMode, MaxParallel = maxParallel, Selection = selection };
+                        StartedAt = started, DurationMs = runDuration, Profile = profile, ExecutionImage = executionImage, ExecutionMode = executionMode, MaxParallel = maxParallel, Selection = selection,
+                        UpdatedAt = updatedAt };
                 if (lastGood.Count >= 64 && !lastGood.ContainsKey(root)) lastGood.Remove(lastGood.Keys.First());
                 lastGood[root] = observation;
                 return observation;

@@ -7,6 +7,40 @@ namespace V8Ci.Gui.Tests;
 
 public sealed class HistoryAndResultsTests
 {
+    [Theory]
+    [InlineData("docker", "local/project:original", "local/project:original")]
+    [InlineData("native", "ignored", "Не зафиксирован")]
+    [InlineData(null, null, "Не зафиксирован")]
+    public async Task HistoryShowsSavedExecutionImageDateAndArtifactSize(string? executorType, string? image, string expected)
+    {
+        var root = Directory.CreateTempSubdirectory("v8-ci-history-image-").FullName;
+        try
+        {
+            var project = ProjectCatalog.Resolve(root);
+            var run = Path.Combine(root, "build", "v8-ci", Guid.NewGuid().ToString()); Directory.CreateDirectory(run);
+            var started = DateTimeOffset.Parse("2026-11-30T09:20:35+03:00");
+            await File.WriteAllTextAsync(Path.Combine(run, "run.json"), System.Text.Json.JsonSerializer.Serialize(new
+            {
+                version = 1, lifecycle = new { phase = "terminal" }, terminal_exit = "success", states = new { },
+                started_unix_ms = started.ToUnixTimeMilliseconds(),
+                cleanup_access = executorType is null ? null : new { canonical = new { executor = new { type = executorType, image } } },
+                artifacts = new Dictionary<string, object>
+                {
+                    ["first"] = new { relative_path = "results/first.zip", size = 1_500_000 },
+                    ["second"] = new { relative_path = "results/second.zip", size = 2_000_000 }
+                }
+            }));
+            await File.WriteAllTextAsync(Path.Combine(run, "plan.json"), "{\"nodes\":[]}");
+            // Current settings must never supply the image of a historical run.
+            await File.WriteAllTextAsync(Path.Combine(root, "v8ci.yaml"), "executor: {type: docker, image: local/project:changed}\n");
+            var entry = Assert.Single(await new HistoryIndex().LoadAsync(project, CancellationToken.None));
+            Assert.Equal(expected, entry.ExecutionImageLabel);
+            Assert.Equal(started, entry.StartedAt);
+            Assert.Equal($"{3.5m:N2} МБ", entry.ArtifactsSizeLabel);
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
     [Fact]
     public async Task EditingAvailableHistoryBindingPreservesUnavailableStoredBinding()
     {

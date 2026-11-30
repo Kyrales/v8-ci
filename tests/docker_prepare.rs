@@ -107,6 +107,42 @@ fn docker_prepare_rejects_link_escape() {
 }
 
 #[test]
+fn pending_workspace_freezes_run_duration_on_failure() {
+    let temp = tempdir().unwrap();
+    let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+    store
+        .write_prepare_workspace(PrepareWorkspaceRecord::intent(
+            "test-run",
+            1,
+            DockerIdentity {
+                context: "desktop-linux".into(),
+                endpoint: "npipe:////./pipe/dockerDesktopLinuxEngine".into(),
+                image_id: "sha256:test".into(),
+            },
+        ))
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    store
+        .finish_with_retention(AppExitCode::Infra, true)
+        .unwrap();
+    let read = || {
+        serde_json::from_slice::<serde_json::Value>(
+            &std::fs::read(store.root().join("run.json")).unwrap(),
+        )
+        .unwrap()
+    };
+    let first = read()["duration_ms"].as_u64().unwrap();
+    assert!(first > 0);
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    store
+        .finish_with_retention(AppExitCode::Infra, true)
+        .unwrap();
+    let record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(store.root().join("run.json")).unwrap()).unwrap();
+    assert_eq!(record["duration_ms"].as_u64(), Some(first));
+}
+
+#[test]
 fn docker_prepare_terminalizing_retention_preserves_workspace() {
     let temp = tempdir().unwrap();
     let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
