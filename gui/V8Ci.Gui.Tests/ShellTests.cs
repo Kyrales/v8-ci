@@ -13,6 +13,27 @@ namespace V8Ci.Gui.Tests;
 
 public sealed class ShellTests
 {
+    [Fact]
+    public async Task CancelChangesReloadsSavedProfileWithoutWritingDraft()
+    {
+        var root=Directory.CreateTempSubdirectory("cancel-settings-").FullName;
+        var config=Path.Combine(root,"v8ci.yaml");
+        const string saved="version: 2\ndefault_profile: file\nprofiles: {file: {}, server: {}}\npipelines: {ci: []}\n";
+        await File.WriteAllTextAsync(config,saved);
+        var shell=new ShellViewModel(environmentRoot:Path.Combine(root,"settings"),policyRoot:Path.Combine(root,"policy"),operations:new OperationRegistry(Path.Combine(root,"operations")));
+        try
+        {
+            Assert.True(await shell.SelectProjectAsync(ProjectCatalog.Resolve(root),default));
+            Assert.False(shell.CanReviewSave);
+            shell.Documents!.Get(config).Draft=saved.Replace("default_profile: file","default_profile: server");
+            Assert.True(shell.CanReviewSave);
+            Assert.True(await shell.ReloadDocumentsAsync(default));
+            Assert.False(shell.CanReviewSave);
+            Assert.Equal(saved,shell.Documents!.Get(config).Draft);
+            Assert.Equal(saved,await File.ReadAllTextAsync(config));
+        }
+        finally { shell.DisposeOperations(); Directory.Delete(root,true); }
+    }
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
