@@ -267,8 +267,11 @@ public partial class ServersView : UserControl
         };
         password.PasswordChanged += (_, _) => { remember.IsEnabled = password.Password.Length > 0 || hasStoredCredential; };
         UpdateAuthentication();
-        ContentPanel.Children.Add(Buttons(Button(isNew ? "Подключиться" : "Проверить и сохранить", async () =>
+        ServerProfile? verifiedProfile=null;
+        async Task Submit(bool checkOnly)
         {
+          try
+          {
             if (!int.TryParse(port.Text, out var selectedPort)) throw new ArgumentException("Укажите порт SSH.");
             var method = auth.SelectedIndex == 1 ? ServerAuthentication.PrivateKey : ServerAuthentication.Password;
             var address = host.Text.Trim();
@@ -278,14 +281,23 @@ public partial class ServersView : UserControl
             var sameCredential = sameHost && user == profile.Username && method == profile.Authentication && keyPath == profile.PrivateKeyPath;
             var defaults = sameHost ? profile : new ServerProfile { Id = profile.Id };
             var draft = offline.Apply(defaults with { Name = name.Text.Trim(), Host = address, Username = user, Port = selectedPort,
-                Authentication = method, PrivateKeyPath = keyPath, HostKeyFingerprint = sameHost ? profile.HostKeyFingerprint : "" });
+                Authentication = method, PrivateKeyPath = keyPath, HostKeyFingerprint = verifiedProfile is not null && address.Equals(verifiedProfile.Host,StringComparison.OrdinalIgnoreCase) && selectedPort==verifiedProfile.Port ? verifiedProfile.HostKeyFingerprint : sameHost ? profile.HostKeyFingerprint : "" });
             var entered = password.Password;
-            await ConnectAsync(draft, entered.Length > 0 ? entered : sameCredential ? sessionCredential ?? savedCredential : "", remember.IsChecked == true,
-                preserveStoredCredential: sameCredential && entered.Length == 0 && remember.IsChecked == true);
-        }), Button("Отмена", ShowCard)));
+            var checkedProfile=await ConnectAsync(draft, entered.Length > 0 ? entered : sameCredential ? sessionCredential ?? savedCredential : "", remember.IsChecked == true,
+                preserveStoredCredential: sameCredential && entered.Length == 0 && remember.IsChecked == true, checkOnly:checkOnly);
+            if(checkOnly && checkedProfile is not null)
+            {
+                verifiedProfile=checkedProfile;
+                ShowResult("Проверка SSH выполнена успешно. Настройки ещё не сохранены.",showBanner:false);
+            }
+          }
+          catch(Exception error) when(error is IOException or InvalidOperationException or ArgumentException or UnauthorizedAccessException or TimeoutException or Renci.SshNet.Common.SshException)
+          { ShowResult(error.Message,false); }
+        }
+        ContentPanel.Children.Add(Buttons(Button("Проверить",()=>Submit(true)),Button("Сохранить",()=>Submit(false)),Button("Отменить",ShowCard)));
     }
 
-    private async Task ConnectAsync(ServerProfile profile, string? credential, bool remember, bool preserveStoredCredential = true)
+    private async Task<ServerProfile?> ConnectAsync(ServerProfile profile, string? credential, bool remember, bool preserveStoredCredential = true, bool checkOnly = false)
     {
         if (DataContext is not ShellViewModel { HasProject: true }) throw new InvalidOperationException("Выберите проект вверху.");
         var token = ConnectionToken;
@@ -299,9 +311,9 @@ public partial class ServersView : UserControl
             if (error.IsChanged)
             {
                 if (!Confirm($"Ключ {profile.Host}:{profile.Port} изменился.\n{error.Fingerprint}\n\nСверьте новый отпечаток через консоль сервера. Подтвердите замену только при точном совпадении.",
-                    "Ключ сервера изменился")) return;
+                    "Ключ сервера изменился")) return null;
             }
-            else if (!Confirm($"{profile.Host}:{profile.Port}\n{error.Fingerprint}\n\nПодтвердите только после сверки с консолью сервера или доверенным администратором.", "Проверить ключ сервера")) return;
+            else if (!Confirm($"{profile.Host}:{profile.Port}\n{error.Fingerprint}\n\nПодтвердите только после сверки с консолью сервера или доверенным администратором.", "Проверить ключ сервера")) return null;
             if (credential is null && profile.Authentication == ServerAuthentication.Password)
                 throw new InvalidOperationException("После смены ключа введите пароль заново через «Настроить SSH».");
             profile = profile with { HostKeyFingerprint = error.Fingerprint };
@@ -309,6 +321,7 @@ public partial class ServersView : UserControl
             result = await new ServerMaintenance(candidate,profile.BinaryPath).InspectAsync(token);
         }
         token.ThrowIfCancellationRequested();
+        if(checkOnly) return profile;
         if (remember) await store.SaveCredential(profile, credential);
         else if (!preserveStoredCredential && saved is not null) await store.SaveCredential(saved, null);
         if (profile.DockerConfigPath is null && result.DockerStatus == ServerDockerStatus.Running)
@@ -331,6 +344,7 @@ public partial class ServersView : UserControl
         ResetFeedback();
         StatusText.Text="";
         ShowCard();
+        return profile;
     }
 
     private bool Confirm(string message, string caption) => MessageBox.Show(Window.GetWindow(this),message,caption,MessageBoxButton.OKCancel,
