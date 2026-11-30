@@ -144,6 +144,12 @@ public sealed partial class ServerImageBuild
             var check = await ssh.RunAsync(StoredInputCheck(input,input.ExistingServerPath), ct);
             if (check.ExitCode != 0) missing.Add(destination);
         }
+        if(inputs.RunnerServerPath is {} runnerPath)
+        {
+            var runner=new RemoteImageInput("",runnerPath){StorageScope=inputs.RunnerStorageScope};
+            var check=await ssh.RunAsync(StoredInputCheck(runner,runnerPath),ct);
+            if(check.ExitCode!=0)missing.Add(runnerPath);
+        }
         return missing.ToArray();
     }
 

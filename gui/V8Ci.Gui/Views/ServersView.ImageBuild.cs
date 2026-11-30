@@ -19,6 +19,18 @@ public partial class ServersView
 
     private async Task ShowImageBuild(ServerProfile profile, IServerSsh transport, CancellationToken ct)
     {
+        // Card buttons may capture a profile before a completed build saved its inputs.
+        var latest = store.Load().FirstOrDefault(item => item.Id == profile.Id);
+        if(latest is not null)
+        {
+            if(!latest.Host.Equals(profile.Host,StringComparison.OrdinalIgnoreCase) || latest.Port!=profile.Port ||
+                latest.Username!=profile.Username || latest.HostKeyFingerprint!=profile.HostKeyFingerprint)
+                throw new IOException("Подключение сервера изменилось. Подключитесь повторно перед сборкой.");
+            profile=latest;
+            var index=profiles.FindIndex(item=>item.Id==profile.Id);
+            if(index>=0)profiles[index]=profile;
+            if(selected?.Id==profile.Id)selected=profile;
+        }
         Shell.ServersPageTitle = "Обновить CI-образ";
         ServerToolbar.Visibility = Visibility.Collapsed;
         if (profile.ImageOperationId is { } active)
@@ -43,6 +55,10 @@ public partial class ServersView
         var id = Guid.NewGuid();
         var service = new ServerImageBuild(transport, profile);
         ImageRegistryEditor? destination = null;
+        Button? check = null;
+        var validation = Text("");
+        validation.SetResourceReference(TextBlock.ForegroundProperty,"ErrorBrush");
+        AutomationProperties.SetName(validation,"Ошибка состава CI-образа");
         static string DisplayRepository(string value) => value.TrimEnd('/').EndsWith(".git", StringComparison.OrdinalIgnoreCase) ? value.TrimEnd('/')[..^4] : value;
         RemoteImageInputs ReadInputs() => composition.ReadInputs() with
         {
@@ -58,9 +74,15 @@ public partial class ServersView
                 var slash = layout.Reference.IndexOf('/');
                 destination?.SetReference(layout.Reference[..slash], layout.Reference[slash..]);
                 composition.SetServerPaths(layout);
+                validation.Text="";
+                if(check is not null)check.IsEnabled=true;
             }
-            catch (ArgumentException)
-            { destination?.SetReference(ServerImageTarget.Registry(profile), "/" + ServerImageTarget.Repository(profile) + ": укажите версии"); }
+            catch (ArgumentException error)
+            {
+                destination?.SetReference(ServerImageTarget.Registry(profile), "/" + ServerImageTarget.Repository(profile));
+                validation.Text=error.Message;
+                if(check is not null)check.IsEnabled=false;
+            }
         }
         destination = new ImageRegistryEditor("Итоговый образ", ServerImageTarget.Registry(profile), "", value =>
         {
@@ -69,9 +91,9 @@ public partial class ServersView
             service = new ServerImageBuild(transport, profile); Refresh(); return Task.CompletedTask;
         });
         ContentPanel.Children.Add(destination);
+        ContentPanel.Children.Add(validation);
         composition.Changed += (_, _) => Refresh();
-        Refresh();
-        var check = Button("Проверить состав", () =>
+        check = Button("Проверить состав", () =>
         {
             var inputs = ReadInputs();
             var preview = service.Preview(id, inputs);
@@ -94,7 +116,7 @@ public partial class ServersView
             {
                 if (!Confirm($"Скопировать выбранные файлы и собрать {preview.Reference} на {profile.Name}?", "Собрать CI-образ")) return;
                 var missing = await service.VerifyInputsAsync(inputs, ct);
-                if (missing.Length > 0) throw new IOException("Выберите файл на ПК для повторной передачи: " + string.Join(", ", missing));
+                if (missing.Length > 0) throw new IOException("Сохранённые файлы недоступны: " + string.Join(", ", missing) + ". Выберите соответствующие компоненты заново; для v8-runner выберите репозиторий или версию.");
                 await service.EnsureStorageAsync(inputs, ct);
                 SaveProfile(profile = CurrentProfile(profile) with { ImageOperationId = id, PendingImageInputs = inputs,ImageRepository=profile.ImageRepository });
                 var password = basePassword.Password;
@@ -133,6 +155,7 @@ public partial class ServersView
         });
         check.SetResourceReference(StyleProperty, "PrimaryButton");
         ContentPanel.Children.Add(Buttons(check, Button("Назад", () => { basePassword.Clear(); ShowCard(); })));
+        Refresh();
         await Task.CompletedTask;
     }
 

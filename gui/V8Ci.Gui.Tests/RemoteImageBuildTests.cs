@@ -30,6 +30,22 @@ public sealed class RemoteImageBuildTests
     }
 
     [Fact]
+    public async Task SavedDistributionsAreFoundBeforeSeparateSpaceFailureIncludingRunner()
+    {
+        var ssh=new FixtureSsh{AvailableBytes=9L<<30};
+        var builder=Builder(ssh);var inputs=Inputs() with{Edt=new("C:/source/edt.tar.gz")};
+        var saved=builder.Preview(Operation,inputs).Promote(inputs);
+        Assert.Empty(await builder.VerifyInputsAsync(saved,default));
+        Assert.Contains(ssh.Commands,value=>value.Command.Contains(saved.RunnerServerPath!,StringComparison.Ordinal));
+        var error=await Assert.ThrowsAsync<IOException>(()=>builder.EnsureStorageAsync(saved,default));
+        Assert.Contains("Сохранённые дистрибутивы найдены",error.Message);
+        Assert.Contains("контексте сборки",error.Message);
+        Assert.Empty(ssh.Uploads);
+        ssh.MissingPath=saved.RunnerServerPath;
+        var missing=await builder.VerifyInputsAsync(saved,default);
+        Assert.Equal(saved.RunnerServerPath,Assert.Single(missing));
+    }
+    [Fact]
     public void StorageBudgetIncludesUnpackedDistributionsAndBuildkitLayers()
     {
         Assert.Equal(40L << 30, ServerImageBuild.EstimateStorageBytes(6L << 30, true));
@@ -446,7 +462,7 @@ public sealed class RemoteImageBuildTests
             if (command.Contains("nohup timeout", StringComparison.Ordinal)) launched = true;
             if (command.Contains("image inspect", StringComparison.Ordinal))
                 return Task.FromResult(new ServerCommandResult(VerificationExit, "", ""));
-            return Task.FromResult(new ServerCommandResult(0, "", ""));
+            return Task.FromResult(new ServerCommandResult(MissingPath is not null&&command.Contains(MissingPath,StringComparison.Ordinal)?44:0, "", ""));
         }
 
         public async Task UploadAsync(Stream source, string remotePath, CancellationToken ct)
