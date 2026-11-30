@@ -29,8 +29,6 @@ public partial class ServersView : UserControl
     public ServersView()
     {
         InitializeComponent();
-        resultTimer.Tick+=(_,_)=>{resultTimer.Stop();resultPopup.IsOpen=false;};
-        Unloaded+=(_,_)=>{resultTimer.Stop();resultPopup.IsOpen=false;};
         DataContextChanged += (_, _) =>
         {
             if (subscribedShell is not null)
@@ -288,7 +286,7 @@ public partial class ServersView : UserControl
             if(checkOnly && checkedProfile is not null)
             {
                 verifiedProfile=checkedProfile;
-                ShowResult("Проверка SSH выполнена успешно. Настройки ещё не сохранены.",showBanner:false);
+                ShowResult("Проверка SSH выполнена успешно. Настройки ещё не сохранены.");
             }
           }
           catch(Exception error) when(error is IOException or InvalidOperationException or ArgumentException or UnauthorizedAccessException or TimeoutException or Renci.SshNet.Common.SshException)
@@ -308,12 +306,6 @@ public partial class ServersView : UserControl
         try { result = await new ServerMaintenance(candidate, profile.BinaryPath).InspectAsync(token); }
         catch (ServerHostKeyException error)
         {
-            if (error.IsChanged)
-            {
-                if (!Confirm($"Ключ {profile.Host}:{profile.Port} изменился.\n{error.Fingerprint}\n\nСверьте новый отпечаток через консоль сервера. Подтвердите замену только при точном совпадении.",
-                    "Ключ сервера изменился")) return null;
-            }
-            else if (!Confirm($"{profile.Host}:{profile.Port}\n{error.Fingerprint}\n\nПодтвердите только после сверки с консолью сервера или доверенным администратором.", "Проверить ключ сервера")) return null;
             if (credential is null && profile.Authentication == ServerAuthentication.Password)
                 throw new InvalidOperationException("После смены ключа введите пароль заново через «Настроить SSH».");
             profile = profile with { HostKeyFingerprint = error.Fingerprint };

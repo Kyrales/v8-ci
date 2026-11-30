@@ -122,7 +122,7 @@ public sealed class RemoteNavigationTests
         });
     }
     [Fact]
-    public void ServerResultsShowDistinctPersistentSuccessAndErrorBanners()
+    public void ServerResultsUseInlineTextWithoutBannersOrPopups()
     {
         Sta.Run(() =>
         {
@@ -133,14 +133,14 @@ public sealed class RemoteNavigationTests
             var icon=Assert.IsType<System.Windows.Controls.TextBlock>(view.FindName("StatusIcon"));
             var text=Assert.IsType<System.Windows.Controls.TextBlock>(view.FindName("StatusText"));
             view.ShowResult("Настройки сохранены.");
-            Assert.Equal("✓",icon.Text);
-            Assert.Equal(Brushes.Green,banner.BorderBrush);
-            Assert.Equal(new Thickness(1),banner.BorderThickness);
+            Assert.Equal("Настройки сохранены.",text.Text);
+            Assert.Equal(new Thickness(0),banner.BorderThickness);
+            Assert.Null(banner.Background);
             view.ShowResult("Нет доступа к проекту.",false);
-            Assert.Equal("!",icon.Text);
-            Assert.Equal(Brushes.Red,banner.BorderBrush);
             Assert.Equal("Нет доступа к проекту.",text.Text);
-            Assert.Equal(Visibility.Visible,icon.Visibility);
+            Assert.Equal(Brushes.Red,text.Foreground);
+            Assert.Equal(Visibility.Collapsed,icon.Visibility);
+            Assert.DoesNotContain(typeof(ServersView).GetFields(System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic),field=>field.FieldType==typeof(System.Windows.Controls.Primitives.Popup));
         });
     }
 
