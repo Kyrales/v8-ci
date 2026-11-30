@@ -120,7 +120,7 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
 
     public void SetWorkspace(DocumentSet next, EnvironmentWorkspace environment)
     {
-        Unsubscribe(); documents = next; EnvironmentSettings = environment; Subscribe(); if (!active) RefreshChoices(false); InvalidateCatalog();
+        oneRunImage=null; Unsubscribe(); documents = next; EnvironmentSettings = environment; Subscribe(); if (!active) RefreshChoices(false); InvalidateCatalog();
         Changed(nameof(RepositoryPath));
     }
     private void Subscribe() { documents.Changed += ConfigurationChanged; if (documents.HostPolicy is { } policy) policy.Updated += PolicyChanged; }
@@ -174,7 +174,7 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
             var options = staged ? new StagedOptions(through, Empty(context), Empty(provider), continuing ? Empty(handoffIn) : null, Empty(handoffOut)) : null;
             request = continuing && staged ? new ContinueRequest(options!) : new RunRequest(new(profile!.Name, pipeline!, keepFailed), options, OnlyStageIds: OnlyStageIds);
         }
-        return new CommandBuilder(executable, localImages).Create(documents.Project, documents, request, environment, sensitive, Empty(dockerContext), catalogOnly ? null : SelectionSnapshot);
+        return new CommandBuilder(executable, localImages, oneRunImage).Create(documents.Project, documents, request, environment, sensitive, Empty(dockerContext), catalogOnly ? null : SelectionSnapshot);
     }
     private static string? Empty(string value) => string.IsNullOrWhiteSpace(value) ? null : value;
 
@@ -231,7 +231,9 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
             var preferences = localImages?.Read(localKey);
             var localProfile = SelectedProfile?.Name ?? documents.ReadYamlScalar(documents.ConfigurationPath, ["default_profile"]);
             var localBinding = preferences?.Bindings.SingleOrDefault(value => value.Profile == localProfile && value.Image.Reference == updated.ImageReference);
-            if(preferences?.WorkingImage is { } working && working.Image.Reference==updated.ImageReference)
+            if(oneRunImage is {} temporary)
+                oneRunImage=temporary with{Image=image};
+            else if(preferences?.WorkingImage is { } working && working.Image.Reference==updated.ImageReference)
             {
                 if(working.Image.Id!=ReadinessService.Argument(result.PreparedSnapshot.Arguments,"--expected-docker-image-id"))
                     throw new IOException("Рабочий образ изменился во время подтверждения.");
@@ -471,6 +473,7 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
                 try { operations!.AttachProcess(operationId, invocation.Identity); }
                 catch (IOException) { Error = "CLI запущен, но не удалось обновить реестр операций. Не закрывайте GUI до завершения."; }
             Observation = ObserveAsync(invocation);
+            oneRunImage=null;Changed(nameof(RunImageSummary));Changed(nameof(RunImageReference));
             return invocation;
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException)

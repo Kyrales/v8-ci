@@ -12,7 +12,7 @@ public sealed partial class ShellViewModel
         RemoteImagesRequest++;
         Changed(nameof(RemoteImagesRequest));
     }
-    internal async Task SelectRemoteImageAsync(ServerImage image,CancellationToken ct,ServerProfileStore? targetStore=null)
+    internal async Task SelectRemoteImageAsync(ServerImage image,CancellationToken ct,ServerProfileStore? targetStore=null,bool persist=true)
     {
         if(RemoteWorkspace is not {} workspace||Documents is not {} documents)throw new System.IO.IOException("Подключитесь к серверу.");
         if(!string.IsNullOrWhiteSpace(workspace.Profile.CiProvider))throw new System.IO.IOException("Образ управляется подключённым CI-провайдером.");
@@ -23,6 +23,7 @@ public sealed partial class ShellViewModel
         if(current.ExitCode!=0||current.Output.Trim()!=image.Id)throw new System.IO.IOException("Образ изменился во время проверки. Обновите список.");
         lifetime.Token.ThrowIfCancellationRequested();
         if(RemoteWorkspace!=workspace||Documents!=documents||!Operations.CanUseProject(documents.Project))throw new System.IO.IOException("Проект или подключение изменились.");
+        if(!persist)return;
         var store=targetStore??new ServerProfileStore();var profiles=store.Load().ToList();
         var index=profiles.FindIndex(value=>value.Id==workspace.Profile.Id);
         if(index<0||!profiles[index].Host.Equals(workspace.Profile.Host,StringComparison.OrdinalIgnoreCase)||profiles[index].Port!=workspace.Profile.Port||!string.IsNullOrWhiteSpace(profiles[index].CiProvider))throw new System.IO.IOException("Настройки сервера изменились.");
