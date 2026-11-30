@@ -190,7 +190,18 @@ internal sealed class ImageCompositionView : StackPanel
                 if (menu.Items.Count == 0) menu.Items.Add(new MenuItem { Header = "Нет сохранённых путей", IsEnabled = false });
                 button!.ContextMenu = menu; menu.IsOpen = true;
             });
-            button.Width = 34; button.ToolTip = "Выбрать сохранённый путь: " + label;
+            button.Width = 34; button.Padding = new Thickness(0);
+            button.HorizontalContentAlignment = HorizontalAlignment.Center;
+            button.VerticalContentAlignment = VerticalAlignment.Center;
+            button.Content = new System.Windows.Shapes.Path
+            {
+                Data = System.Windows.Media.Geometry.Parse("M 0,0 L 4,4 L 8,0"),
+                Width = 10, Height = 6, Stretch = System.Windows.Media.Stretch.Fill,
+                StrokeThickness = 1.5,
+                HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center
+            };
+            ((System.Windows.Shapes.Path)button.Content).SetResourceReference(System.Windows.Shapes.Shape.StrokeProperty, "TextBrush");
+            button.ToolTip = "Выбрать сохранённый путь: " + label;
             AutomationProperties.SetName(button, "Сохранённые пути: " + label);
             var row = (DockPanel)field.Parent;
             DockPanel.SetDock(button, Dock.Right); row.Children.Insert(row.Children.IndexOf(field), button);
