@@ -8,6 +8,78 @@ namespace V8Ci.Gui.Tests;
 public sealed class PolicyWorkspaceTests
 {
     [Fact]
+    public async Task PermissionHistorySurvivesReloadAndDoesNotTrustUnrelatedProjects()
+    {
+        await WithWorkspace(async(documents,workspace,root)=>
+        {
+            workspace.Review=_=>Task.FromResult(PolicyReviewChoice.Accept);
+            var saver=new SaveCoordinator(Path.Combine(root,"backups"));
+            Assert.True((await saver.SaveAsync(documents,new HashSet<string>(),default)).Success);
+            documents.SetYamlValue(documents.ConfigurationPath,["infobase","password"],"${SECOND}");
+            Assert.True((await saver.SaveAsync(documents,new HashSet<string>(),default)).Success);
+            var reloaded=await DocumentSet.LoadAsync(documents.Project,default);
+            var env=await EnvironmentWorkspace.LoadAsync(reloaded,Path.Combine(root,"environment"),default);
+            var policy=await PolicyWorkspace.LoadAsync(reloaded,env,Path.Combine(root,"policies"),default);
+            policy.Review=_=>throw new Exception("Previously approved permission must not ask after reload");
+            reloaded.SetYamlValue(reloaded.ConfigurationPath,["infobase","password"],"${IB_PASSWORD}");
+            Assert.True((await saver.SaveAsync(reloaded,new HashSet<string>(),default)).Success);
+            Assert.True(policy.IsTrusted);
+            Assert.Empty(new PolicyTrust(Path.Combine(root,"policies","trust")).ApprovedGrants("another-project"));
+        });
+    }
+
+    [Fact]
+    public async Task EmptyPermissionSetNeedsNoReview()
+    {
+        await WithWorkspace(async(documents,workspace,root)=>
+        {
+            documents.SetYamlValue(documents.ConfigurationPath,["infobase","password"],"literal");
+            workspace.Review=_=>throw new Exception("No permission is being requested");
+            Assert.True((await new SaveCoordinator(Path.Combine(root,"backups")).SaveAsync(documents,new HashSet<string>(),default)).Success);
+            Assert.True(workspace.IsTrusted);
+        });
+    }
+
+    [Fact]
+    public async Task ProfileChangesAndRemovingPreviouslyApprovedAccessDoNotAskAgain()
+    {
+        await WithWorkspace(async (documents, workspace, root) =>
+        {
+            documents.SetDraft(documents.ConfigurationPath,documents.Get(documents.ConfigurationPath).Draft+"\nprofiles: {a: {}, b: {}}\n");
+            workspace.SelectProfile("a");var reviews=0;
+            workspace.Review=_=>{reviews++;return Task.FromResult(PolicyReviewChoice.Accept);};
+            var saver=new SaveCoordinator(Path.Combine(root,"backups"));
+            Assert.True((await saver.SaveAsync(documents,new HashSet<string>(),default)).Success);
+            Assert.Equal(1,reviews);
+            workspace.SelectProfile("b");
+            Assert.True((await saver.SaveAsync(documents,new HashSet<string>(),default)).Success);
+            Assert.Equal(1,reviews);Assert.True(workspace.IsTrusted);
+            documents.SetYamlValue(documents.ConfigurationPath,["infobase","password"],"literal");
+            Assert.True((await saver.SaveAsync(documents,new HashSet<string>(),default)).Success);
+            Assert.Equal(1,reviews);Assert.True(workspace.IsTrusted);
+            documents.SetYamlValue(documents.ConfigurationPath,["infobase","password"],"${IB_PASSWORD}");
+            Assert.True((await saver.SaveAsync(documents,new HashSet<string>(),default)).Success);
+            Assert.Equal(1,reviews);Assert.True(workspace.IsTrusted);
+        });
+    }
+
+    [Fact]
+    public async Task UnapprovedPermissionStillRequiresReviewAndCancelDoesNotGrantIt()
+    {
+        await WithWorkspace(async (documents,workspace,root)=>
+        {
+            workspace.Review=_=>Task.FromResult(PolicyReviewChoice.Accept);
+            var saver=new SaveCoordinator(Path.Combine(root,"backups"));
+            Assert.True((await saver.SaveAsync(documents,new HashSet<string>(),default)).Success);
+            documents.SetYamlValue(documents.ConfigurationPath,["infobase","password"],"${NEW_SECRET}");
+            var reviews=0;
+            workspace.Review=draft=>{reviews++;Assert.Contains(draft.TrustChanges,item=>item.Contains("NEW_SECRET"));return Task.FromResult(PolicyReviewChoice.Cancel);};
+            Assert.False((await saver.SaveAsync(documents,new HashSet<string>(),default)).Success);
+            Assert.Equal(1,reviews);Assert.False(workspace.IsTrusted);
+        });
+    }
+
+    [Fact]
     public async Task CommonSaveGeneratesPolicyButTrustRequiresExplicitAcceptance()
     {
         await WithWorkspace(async (documents, workspace, root) =>
