@@ -9,6 +9,7 @@
   </DockPanel>
   <ContentControl x:Name="DirectHost" Visibility="Collapsed"/>
   <StackPanel x:Name="ProviderPanel">
+  <WrapPanel x:Name="ProviderImageHeader" Margin="0,0,0,14"><TextBlock x:Name="ProviderImageSummary" TextWrapping="Wrap" VerticalAlignment="Center" Margin="0,0,12,0"/><Button Content="Управление образом" Click="ManageImages" VerticalAlignment="Center"/></WrapPanel>
   <WrapPanel Margin="0,0,0,8">
    <StackPanel x:Name="LaunchPanel" Orientation="Horizontal">
     <ComboBox x:Name="References" DisplayMemberPath="Label" Width="240" AutomationProperties.Name="Ветка или тег" Margin="0,0,8,0"/>

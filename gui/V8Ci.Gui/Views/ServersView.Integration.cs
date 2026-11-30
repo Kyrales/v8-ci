@@ -84,7 +84,7 @@ public partial class ServersView
             if (kind.SelectedIndex == 0)
             {
                 imageDrafts.Remove(profile.Id);
-                SaveProfile(profile with { CiProvider = "",ProjectUrl = null,CiProjectId = null,WorkingImage = null,LaunchRunnerName = null,
+                SaveProfile(CurrentProfile(profile) with { CiProvider = "",ProjectUrl = null,CiProjectId = null,WorkingImage = null,LaunchRunnerName = null,
                     RollbackImage = null,RollbackImageId = null,RollbackImageDigest = null,ImageInputs = null,PendingImageInputs = null });
                 ShowResult("Привязка CI удалена.");
                 ShowCard();
@@ -100,7 +100,7 @@ public partial class ServersView
                 throw new InvalidOperationException("Проект по этому адресу изменился. Введите токен нового проекта.");
             var same = profile.CiProjectId == verified.ProjectId && profile.ProjectUrl == verified.WebUrl.AbsoluteUri;
             if (!same) imageDrafts.Remove(profile.Id);
-            var updated = profile with { CiProvider = verified.Provider.ToString(),ProjectUrl = verified.WebUrl.AbsoluteUri,
+            var updated = CurrentProfile(profile) with { CiProvider = verified.Provider.ToString(),ProjectUrl = verified.WebUrl.AbsoluteUri,
                 CiProjectId = verified.ProjectId,WorkingImage = null,LaunchRunnerName = null,
                 RollbackImage = same ? profile.RollbackImage : null,RollbackImageId = same ? profile.RollbackImageId : null,
                 RollbackImageDigest = same ? profile.RollbackImageDigest : null,ImageInputs = same ? profile.ImageInputs : null };

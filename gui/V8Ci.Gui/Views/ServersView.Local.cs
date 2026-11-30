@@ -119,10 +119,7 @@ public partial class ServersView
             var actions=new List<Button>();
             if(!used)actions.Add(Button("Использовать для CI",async()=>
             {
-                var selectedImage=await new DockerClient(DockerExecutable(),owner).InspectAsync(desktop.Identity.Context,image.Reference,ct);
-                if(selectedImage.Id!=image.Id)throw new IOException("Образ изменился. Обновите список.");
-                await CheckImageCompatibilityAsync(()=>ImageCompatibility.CheckLocalAsync(DockerExecutable(),owner,desktop.Identity.Context,image.Id,ImageCompatibility.RequiresEdt(documents),ct));
-                await catalog.SelectAsync(owner,desktop,key,selectedImage,ct);
+                await CheckImageCompatibilityAsync(()=>catalog.SelectCheckedAsync(owner,desktop,key,image,ImageCompatibility.RequiresEdt(documents),ct));
                 Shell.Run?.ImageSelectionChanged();ShowResult("Образ проверен и выбран для CI.");await ShowLocalImagesAsync(ct);
             },preferences.PendingApply is null&&Shell.Operations.CanUseProject(documents.Project)));
             actions.Add(delete);

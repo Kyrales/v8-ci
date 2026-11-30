@@ -4,6 +4,31 @@ namespace V8Ci.Gui.Shell;
 
 public sealed partial class ShellViewModel
 {
+    internal int RemoteImagesRequest { get; private set; }
+    internal void OpenRemoteImages()
+    {
+        if(RemoteWorkspace is null)return;
+        SelectedSection=ServersSection;
+        RemoteImagesRequest++;
+        Changed(nameof(RemoteImagesRequest));
+    }
+    internal async Task SelectRemoteImageAsync(ServerImage image,CancellationToken ct,ServerProfileStore? targetStore=null)
+    {
+        if(RemoteWorkspace is not {} workspace||Documents is not {} documents)throw new System.IO.IOException("Подключитесь к серверу.");
+        if(!string.IsNullOrWhiteSpace(workspace.Profile.CiProvider))throw new System.IO.IOException("Образ управляется подключённым CI-провайдером.");
+        if(!Operations.CanUseProject(documents.Project))throw new System.IO.IOException("Проект занят операцией.");
+        using var lifetime=CancellationTokenSource.CreateLinkedTokenSource(ct,workspace.Connection);
+        await Docker.ImageCompatibility.CheckRemoteAsync(workspace.Ssh,image.Id,Docker.ImageCompatibility.RequiresEdt(documents),lifetime.Token);
+        var current=await workspace.Ssh.RunAsync("docker image inspect --format '{{.Id}}' -- "+ServerSsh.Quote(image.Reference),lifetime.Token);
+        if(current.ExitCode!=0||current.Output.Trim()!=image.Id)throw new System.IO.IOException("Образ изменился во время проверки. Обновите список.");
+        lifetime.Token.ThrowIfCancellationRequested();
+        if(RemoteWorkspace!=workspace||Documents!=documents||!Operations.CanUseProject(documents.Project))throw new System.IO.IOException("Проект или подключение изменились.");
+        var store=targetStore??new ServerProfileStore();var profiles=store.Load().ToList();
+        var index=profiles.FindIndex(value=>value.Id==workspace.Profile.Id);
+        if(index<0||!profiles[index].Host.Equals(workspace.Profile.Host,StringComparison.OrdinalIgnoreCase)||profiles[index].Port!=workspace.Profile.Port||!string.IsNullOrWhiteSpace(profiles[index].CiProvider))throw new System.IO.IOException("Настройки сервера изменились.");
+        var updated=ServerRunImages.WithSelection(profiles[index],LocalProjectKey.From(documents),image.Reference,image.Id);
+        profiles[index]=updated;store.Save(profiles);RefreshConnectedProfile(updated);
+    }
     internal int CurrentPcImagesRequest { get; private set; }
     internal Guid? RequestedCurrentPcBuild { get; private set; }
     internal void OpenCurrentPcImages(string? profile=null,Guid? operationId=null)

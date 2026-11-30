@@ -52,6 +52,23 @@ public sealed class ServerDirectRunTests
         }
         finally { directory.Delete(true); }
     }
+    [Fact]
+    public async Task ExplicitImageIdRejectsRetaggedSelectionBeforeUpload()
+    {
+        var directory=Directory.CreateTempSubdirectory();
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(directory.FullName,"src"));
+            await File.WriteAllTextAsync(Path.Combine(directory.FullName,"v8project.yaml"),"source-set: [{name: main, type: CONFIGURATION, path: src}]\n");
+            var config=Path.Combine(directory.FullName,"v8ci.yaml");
+            await File.WriteAllTextAsync(config,"profiles: {server: {executor: {type: docker}}}\npipelines: {ci: [v8.prepare]}\n");
+            var ssh=new FakeSsh();var service=new ServerDirectRun(ssh,new(){StateRoot="/srv/state"},directory.FullName);
+            await Assert.ThrowsAsync<InvalidOperationException>(()=>service.StartAsync(new(directory.FullName,config,"ci","server",null,new Dictionary<string,string>(),"ci:ready")
+                {ExpectedImageId="sha256:"+new string('f',64)},default));
+            Assert.Empty(ssh.Files);
+        }
+        finally{directory.Delete(true);}
+    }
     [Theory]
     [InlineData(".git/config")]
     [InlineData(".env.production")]

@@ -21,6 +21,10 @@
  <StackPanel><TextBlock Text="Профиль" Foreground="{DynamicResource MutedBrush}" Margin="0,0,0,7"/><ComboBox x:Name="ProfilePicker" ItemsSource="{Binding Profiles}" SelectedItem="{Binding SelectedProfile}" DisplayMemberPath="Label" AutomationProperties.Name="Профиль запуска"/></StackPanel>
      <StackPanel Grid.Column="2"><TextBlock Text="Pipeline" Foreground="{DynamicResource MutedBrush}" Margin="0,0,0,7"/><ComboBox x:Name="PipelinePicker" ItemsSource="{Binding Pipelines}" SelectedItem="{Binding SelectedPipeline, Mode=OneWay}" SelectionChanged="PipelineSelected" AutomationProperties.Name="Pipeline для запуска"/></StackPanel>
     </Grid>
+    <StackPanel Margin="0,12,0,0" Visibility="{Binding IsDocker, Converter={StaticResource BoolToVisibility}}" IsEnabled="{Binding InputsEditable}">
+     <TextBlock Text="Образ на текущем ПК" Margin="0,0,0,6"/>
+     <ComboBox x:Name="RunImagePicker" DisplayMemberPath="Reference" DropDownOpened="LoadRunImages" SelectionChanged="SelectRunImage" AutomationProperties.Name="Образ локального запуска"/>
+    </StackPanel>
     <WrapPanel Margin="0,16,0,0" IsEnabled="{Binding InputsEditable}"><CheckBox Content="Выполнить часть pipeline" IsChecked="{Binding IsPartialPipeline}" Foreground="{DynamicResource TextBrush}" Margin="0,0,22,0" ToolTip="Выберите этапы для выполнения на графе."/><CheckBox Content="Сохранить базу при ошибке" IsChecked="{Binding KeepFailed}" Foreground="{DynamicResource TextBrush}" ToolTip="Параметр CLI --keep-failed-infobase для нового запуска."><CheckBox.Style><Style TargetType="CheckBox"><Style.Triggers><DataTrigger Binding="{Binding IsContinuing}" Value="True"><Setter Property="Visibility" Value="Collapsed"/></DataTrigger></Style.Triggers></Style></CheckBox.Style></CheckBox></WrapPanel>
 
 

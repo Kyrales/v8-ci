@@ -44,16 +44,22 @@ public partial class RemoteRunsView : UserControl
     private bool launchUnknown;
     private int historyPages = 1;
     private long detailsVersion;
+    private string? providerImage;
     private bool historyMode;
     private DirectRunsView? direct;
     private ShellViewModel? routingShell;
 
     internal static bool UsesDirectSsh(ServerProfile profile) =>
-        string.IsNullOrWhiteSpace(profile.ProjectUrl) || string.IsNullOrWhiteSpace(profile.CiProvider);
+        string.IsNullOrWhiteSpace(profile.CiProvider);
 
+    private void ManageImages(object sender,RoutedEventArgs e)=>routingShell?.OpenRemoteImages();
     private bool RouteDirect(RemoteWorkspace connected)
     {
         var enabled=UsesDirectSsh(connected.Profile);
+        if(!ReferenceEquals(workspace,connected))providerImage=null;
+        var effective=connected.Profile.CiProvider=="GitLab"?providerImage:connected.Profile.WorkingImage;
+        ProviderImageSummary.Text=$"Образ запуска CI: {effective??"Не задан"} · из {connected.Profile.CiProvider}";
+        ProviderImageHeader.Visibility=HistoryMode?Visibility.Collapsed:Visibility.Visible;
         ProviderPanel.Visibility=enabled?Visibility.Collapsed:Visibility.Visible;
         DirectHost.Visibility=enabled?Visibility.Visible:Visibility.Collapsed;
         if(enabled)
@@ -158,7 +164,7 @@ public partial class RemoteRunsView : UserControl
                 display?.Dispose();
                 display=null;
                 RunDisplay.DataContext=null;
-                workspace=connected;
+                workspace=connected;providerImage=null;
                 focusedPipeline=null;
                 pinnedPipeline=null;
                 updated=null;
@@ -212,6 +218,12 @@ public partial class RemoteRunsView : UserControl
                 }
             }
             if(project is null || token is null) { Status.Text="Подключите проект GitLab или GitFlic в карточке сервера."; return; }
+            if(!HistoryMode && connected.Profile.CiProvider=="GitLab" && (loadReferences||providerImage is null))
+            {
+                try{await ReadProviderImageAsync(connected);}
+                catch(Exception error) when(Expected(error)){if(ObservationCurrent())Status.Text=error.Message;}
+                if(!ObservationCurrent())return;
+            }
             if(!HistoryMode && (loadReferences || References.ItemsSource is null))
             {
                 var references=await client.ListRefsAsync(project,token,connected.Connection);
@@ -246,7 +258,7 @@ public partial class RemoteRunsView : UserControl
         finally
         {
             observing=false;
-            if(!working && ObservationCurrent()) LaunchButton.IsEnabled=!launchUnknown && project is not null && References.SelectedItem is CiRef;
+            if(!working && ObservationCurrent()) LaunchButton.IsEnabled=!launchUnknown && project is not null && References.SelectedItem is CiRef && (connected.Profile.CiProvider!="GitLab"||providerImage is not null);
             if(IsLoaded && IsVisible && DataContext is ShellViewModel currentShell && !ReferenceEquals(connected,currentShell.RemoteWorkspace))
                 _=Dispatcher.BeginInvoke(new Action(async()=>await ObserveAsync(true)));
         }
@@ -426,6 +438,15 @@ public partial class RemoteRunsView : UserControl
         finally { working=false; }
     }
 
+    private async Task ReadProviderImageAsync(RemoteWorkspace connected)
+    {
+        providerImage=null;ProviderImageSummary.Text="Образ запуска CI: не задан · из GitLab";
+        if(project is null||token is null)throw new IOException("Подключите проект GitLab.");
+        var variable=await client.ReadImageVariableAsync(project,token,"*",connected.Connection);
+        if(string.IsNullOrWhiteSpace(variable.Value))throw new IOException("В GitLab не задана переменная CI-образа.");
+        if(!Current(connected))return;
+        providerImage=variable.Value;ProviderImageSummary.Text="Образ запуска CI: "+providerImage+" · из GitLab";
+    }
     private async void Launch(object sender,RoutedEventArgs e)
     {
         if (working || launchUnknown || HistoryMode || workspace is not { } connected || project is null || token is null || References.SelectedItem is not CiRef reference) return;
@@ -434,9 +455,12 @@ public partial class RemoteRunsView : UserControl
         ++observationVersion;
         ++detailsVersion;
         working = true;
+        var dispatched=false;
         LaunchButton.IsEnabled = false;
         try
         {
+            if(connected.Profile.CiProvider=="GitLab")await ReadProviderImageAsync(connected);
+            if(!Current(connected))return;
             if (!launches.TryBegin(connected.Profile))
             {
                 launchUnknown = true;
@@ -444,6 +468,7 @@ public partial class RemoteRunsView : UserControl
                 Status.Text = "Проверьте результат предыдущего запуска перед повтором.";
                 return;
             }
+            dispatched=true;
             var result = await client.CreatePipelineAsync(project,token,reference,connected.Connection);
             if (result.OutcomeUnknown || result.Id is null)
             {
@@ -459,14 +484,14 @@ public partial class RemoteRunsView : UserControl
             focusedPipeline = result.Id;
             Status.Text = $"Pipeline {result.Id} создан.";
         }
-        catch (OperationCanceledException) { launchUnknown = true; if(Current(connected)) ClearDetails(); }
+        catch (OperationCanceledException) { launchUnknown = dispatched; if(dispatched&&Current(connected)) ClearDetails(); }
         catch (HttpRequestException error) when (error.StatusCode is >= System.Net.HttpStatusCode.BadRequest and < System.Net.HttpStatusCode.InternalServerError)
         {
             launches.Store(connected.Profile,new RemoteLaunchReceipt(focusedPipeline,false));
             if (Current(connected)) Status.Text = error.Message;
         }
-        catch (Exception error) when (Expected(error)) { launchUnknown = true; if (Current(connected)) { ClearDetails(); Status.Text = error.Message; } }
-        finally { working = false; LaunchButton.IsEnabled = !launchUnknown && Current(connected); }
+        catch (Exception error) when (Expected(error)) { launchUnknown = dispatched; if (Current(connected)) { if(dispatched)ClearDetails(); Status.Text = error.Message; } }
+        finally { working = false; LaunchButton.IsEnabled = !launchUnknown && Current(connected) && (connected.Profile.CiProvider!="GitLab"||providerImage is not null); }
         if (focusedPipeline is not null) await ObserveAsync(false);
     }
 

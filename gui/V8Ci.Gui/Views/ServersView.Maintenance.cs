@@ -55,7 +55,7 @@ public partial class ServersView
     }
 
     private ServerRegistry Registry(ServerProfile profile, IServerSsh transport) =>
-        new(transport,ServerImageTarget.Registry(profile),profile.WorkingImage,profile.DockerConfigPath,profile.RollbackImage);
+        new(transport,ServerImageTarget.Registry(profile),profile.WorkingImage,profile.DockerConfigPath,profile.RollbackImage,profile.DirectImages.Values.SelectMany(value=>new[]{value.Reference,value.Id}).ToArray());
 
     private static void RequireRegistryEditable(ServerProfile profile)
     {
@@ -165,6 +165,9 @@ public partial class ServersView
         }), Button("Отмена",ShowCard)));
     }
 
+    private string? EffectiveServerImage(ServerProfile profile)=>Shell.Documents is {} documents
+        ?ServerRunImages.Get(profile,LocalProjectKey.From(documents)):profile.WorkingImage;
+
     private async Task ShowImagesAsync(ServerProfile profile, IServerSsh transport, CancellationToken ct)
     {
         Shell.ServersPageTitle="Образы на сервере";
@@ -199,11 +202,21 @@ public partial class ServersView
         }));
         if (images.Count == 0) ContentPanel.Children.Add(Text("На сервере нет образов."));
         RenderImageSearch(profile.Id.ToString(),images,image=>ImageRow(profile,image,
-                ()=>ActivateImageAsync(profile,transport,image.Reference,image.Id,PublishedDigest(image),ct),async () =>
+                async () =>
+                {
+                    if(string.IsNullOrWhiteSpace(profile.CiProvider))
+                    {
+                        await CheckImageCompatibilityAsync(()=>Shell.SelectRemoteImageAsync(image,ct,store));
+                        await ShowImagesAsync(CurrentProfile(profile),transport,ct);
+                        ShowResult("Образ проверен и выбран для CI.");
+                    }
+                    else await ActivateImageAsync(profile,transport,image.Reference,image.Id,PublishedDigest(image),ct);
+                },async () =>
             {
                 if (!Confirm($"Удалить образ {image.Reference} с {profile.Name}?\n{image.Id}", "Удалить образ")) return;
                 await WithCurrentImages(profile,transport,async verified =>
                 {
+                    if(ServerRunImages.IsProtected(verified,image))throw new IOException("Образ выбран для прямого SSH-запуска. Сначала выберите другой образ.");
                     var guarded = Registry(verified,transport);
                     var refreshed = await guarded.ListImagesAsync(ct);
                     if (!refreshed.Any(item => item.Reference == image.Reference && item.Id == image.Id))
@@ -213,8 +226,8 @@ public partial class ServersView
                 await RefreshImageCount(profile,transport,ct);
                 await ShowImagesAsync(profile,transport,ct);
                 ShowResult($"Образ {image.Reference} удалён с сервера.");
-            }),image=>image.IsCiImage||image.Reference==profile.WorkingImage,
-            image=>ProjectImages.Matches(image,Shell.Documents?.Project.Name??"",new[]{profile.WorkingImage,profile.RollbackImage,profile.LastBuiltImage,ServerImageTarget.QualifiedRepository(profile)}));
+            }),image=>image.IsCiImage||image.Reference==EffectiveServerImage(profile),
+            image=>ProjectImages.Matches(image,Shell.Documents?.Project.Name??"",new[]{EffectiveServerImage(profile)}));
     }
 
     private static string? PublishedDigest(ServerImage image)
@@ -225,16 +238,21 @@ public partial class ServersView
 
     internal Border ImageRow(ServerProfile profile,ServerImage image,Func<Task> use,Func<Task> remove)
     {
-        var current=image.Reference==profile.WorkingImage || image.Digests.Contains(profile.WorkingImage??"",StringComparer.Ordinal);
+        var reference=DataContext is V8Ci.Gui.Shell.ShellViewModel ? EffectiveServerImage(profile):profile.WorkingImage;
+        var current=image.Reference==reference || image.Digests.Contains(reference??"",StringComparer.Ordinal);
+        if(current && string.IsNullOrWhiteSpace(profile.CiProvider) && DataContext is V8Ci.Gui.Shell.ShellViewModel && Shell.Documents is {} document)
+            current=ServerRunImages.Direct(profile,LocalProjectKey.From(document))?.Id==image.Id;
         var actions=new List<Button>();
+        if(!current && image.IsCiImage && string.IsNullOrWhiteSpace(profile.CiProvider))
+            actions.Add(Button("Использовать для CI",use));
         if(!current && image.IsCiImage && profile.CiProvider=="GitLab")
         {
             var action=Button("Использовать в "+profile.CiProvider,use,PublishedDigest(image) is not null && profile.WorkingImage is not null);
             if(!action.IsEnabled)action.ToolTip="Для переключения подтвердите рабочий образ и публикацию выбранного образа в registry.";
             actions.Add(action);
         }
-        actions.Add(Button("Удалить",remove,!current));
-        return RenderImageRow(image,current,profile.CiProvider is "GitLab" or "GitFlic"?"Используется в "+profile.CiProvider:"Используется сейчас",actions.ToArray());
+        actions.Add(Button("Удалить",remove,!current&&!ServerRunImages.IsProtected(profile,image)));
+        return RenderImageRow(image,current,profile.CiProvider is "GitLab" or "GitFlic"?"Используется в "+profile.CiProvider:"Используется для CI",actions.ToArray());
     }
 
     private async Task ShowPullAsync(ServerProfile profile, IServerSsh transport, CancellationToken ct)
@@ -246,7 +264,7 @@ public partial class ServersView
             await WithCurrentImages(profile,transport,async verified=>
             {
                 var host=reference[..reference.IndexOf('/')];
-                await new ServerRegistry(transport,host,verified.WorkingImage,verified.DockerConfigPath,verified.RollbackImage).PullAsync(reference,ct);
+                await new ServerRegistry(transport,host,verified.WorkingImage,verified.DockerConfigPath,verified.RollbackImage,verified.DirectImages.Values.SelectMany(value=>new[]{value.Reference,value.Id}).ToArray()).PullAsync(reference,ct);
                 SaveProfile(profile=verified with {Registry=host});
             },ct);
             ShowResult($"Образ {reference} получен на сервере.");

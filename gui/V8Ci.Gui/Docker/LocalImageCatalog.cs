@@ -8,6 +8,14 @@ namespace V8Ci.Gui.Docker;
 public sealed class LocalImageCatalog(string executable, OperationRegistry registry, LocalImageSettingsStore store,
     IReadOnlyDictionary<string,string>? probeEnvironment = null)
 {
+    internal async Task SelectCheckedAsync(OperationSnapshot owner,LocalDesktopInfo desktop,LocalProjectKey key,ServerImage image,bool requiresEdt,CancellationToken ct)
+    {
+        var selected=await new DockerClient(executable,owner,probeEnvironment).InspectAsync(desktop.Identity.Context,image.Reference,ct);
+        if(selected.Id!=image.Id)throw new IOException("Образ изменился. Обновите список.");
+        await ImageCompatibility.CheckLocalAsync(executable,owner,desktop.Identity.Context,image.Id,requiresEdt,ct);
+        ct.ThrowIfCancellationRequested();
+        await SelectAsync(owner,desktop,key,selected,ct);
+    }
     public async Task SelectAsync(OperationSnapshot owner,LocalDesktopInfo desktop,LocalProjectKey key,DockerImage selected,CancellationToken ct)
     {
         await EnsureAsync(owner,desktop,ct);
@@ -25,6 +33,7 @@ public sealed class LocalImageCatalog(string executable, OperationRegistry regis
             if(preferences.PendingApply is not null)throw new IOException("Применение образа ещё не завершено.");
             if(preferences.WorkingImage?.Image.Id==current.Id&&preferences.WorkingImage.Image.Reference==current.Reference)return;
             await EnsureAsync(owner,desktop,ct);
+            ct.ThrowIfCancellationRequested();
             await store.SaveAsync(key,preferences with{WorkingImage=new(null,current,desktop.EngineId),PreviousImage=LocalImageApplication.RollbackImage(preferences.WorkingImage)},ct);
         }
         finally{registry.Release(reservation.Id,0);}

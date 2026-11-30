@@ -72,8 +72,20 @@ public partial class ServersView : UserControl
     }
 
     private void DisconnectRequested(object? sender, EventArgs e) { DisconnectCore(); selected = null; }
-    private void ShellChanged(object? sender, PropertyChangedEventArgs e)
+    private async void ShellChanged(object? sender, PropertyChangedEventArgs e)
     {
+        if(e.PropertyName==nameof(ShellViewModel.ConnectedServer) && Shell.ConnectedServer is {} updated)
+        {
+            var index=profiles.FindIndex(value=>value.Id==updated.Id);
+            if(index>=0)profiles[index]=updated;
+            if(selected?.Id==updated.Id){selected=updated;RefreshServerList(updated);}
+            return;
+        }
+        if(e.PropertyName==nameof(ShellViewModel.RemoteImagesRequest))
+        {
+            if(selected is not null && ssh is not null)await ExecuteAsync(()=>ShowImagesAsync(selected,ssh,ConnectionToken));
+            return;
+        }
         if(e.PropertyName==nameof(ShellViewModel.CurrentPcImagesRequest))
         {
             // First load already selects Current PC; otherwise reset the previously viewed SSH target.
@@ -125,6 +137,10 @@ public partial class ServersView : UserControl
 
     private void SaveProfile(ServerProfile profile)
     {
+        var storedProfiles=store.Load();
+        profiles.Clear();profiles.AddRange(storedProfiles);
+        var latest=storedProfiles.FirstOrDefault(value=>value.Id==profile.Id);
+        if(latest is not null&&latest.Host.Equals(profile.Host,StringComparison.OrdinalIgnoreCase)&&latest.Port==profile.Port)profile=profile with{DirectImages=latest.DirectImages};
         var index = profiles.FindIndex(item => item.Id == profile.Id);
         var next = profiles.ToList();
         if (index < 0) next.Add(profile); else next[index] = profile;
@@ -177,7 +193,7 @@ public partial class ServersView : UserControl
         if (profile.PendingImageChange is not null || profile.PendingMaintenance is not null)
             ContentPanel.Children.Add(Row("Переключение CI-образа","Проверьте фактическое состояние GitLab и Runner.",
                 Button("Проверить результат",() => ReviewMaintenanceAsync(profile,transport,token))));
-        ContentPanel.Children.Add(Row("Рабочий CI-образ", profile.WorkingImage ?? "Рабочий образ не определён",imageActions));
+        ContentPanel.Children.Add(Row("Рабочий CI-образ", EffectiveServerImage(profile) ?? "Рабочий образ не определён",imageActions));
         var paths = new StackPanel();
         var stateRoot = Input(paths,"Путь к состоянию",profile.StateRoot,true);
         var binary = Input(paths,"Путь к v8-ci",profile.BinaryPath,true);
@@ -199,8 +215,8 @@ public partial class ServersView : UserControl
         },CanRebind(profile)));
         ContentPanel.Children.Add(new Expander { Header = "Пути на сервере", Content = paths, Margin = new Thickness(0,10,0,8) });
         ContentPanel.Children.Add(Buttons(
-            Button("История", () => Shell.OpenRemoteSection(new RemoteWorkspace(profile,transport,token), 7)),
-            Button("Запуск", () => Shell.OpenRemoteSection(new RemoteWorkspace(profile,transport,token), 0))));
+            Button("История", () => Shell.OpenRemoteSection(new RemoteWorkspace(CurrentProfile(profile),transport,token), 7)),
+            Button("Запуск", () => Shell.OpenRemoteSection(new RemoteWorkspace(CurrentProfile(profile),transport,token), 0))));
     }
 
     private static bool CanRebind(ServerProfile profile) => profile.PendingMaintenance is null && profile.PendingImageChange is null && profile.ImageOperationId is null;
