@@ -167,12 +167,13 @@ public sealed partial class ServerImageBuild
             if (input.ExistingServerPath is null) ValidateLocalFile(input.LocalPath, name);
         using var offline=inputs.ServerWithoutInternet?await prepareOffline(inputs,ct,preparationProgress):null;
         var offlineDefinition=offline is null?null:new OfflineSystemBuild(offline.RecipeRevision,offline.LocalReference,offline.SourceManifestDigest,offline.BaseLayers);
-        await EnsureStorageAsync(inputs, ct,offline?.Files.Sum(file=>file.Bytes)??0);
+        var systemReady=offlineDefinition is not null&&await IsOfflineImageReadyAsync(offlineDefinition,false,ct);
+        var baseReady=offlineDefinition is not null&&!systemReady&&await IsOfflineImageReadyAsync(offlineDefinition,true,ct);
+        var systemBytes=offline is null||systemReady?0:offline.Files.Where(file=>!baseReady||file.Component!="01_AstraLinux").Sum(file=>file.Bytes);
+        await EnsureStorageAsync(inputs, ct,systemBytes);
         using var runner=inputs.RunnerServerPath is null?await prepareRunner(inputs,ct,preparationProgress):null;
         if(runner is not null)inputs=inputs with{RunnerCommit=runner.Commit,RunnerVersion=runner.Version,RunnerSha256=runner.Sha256};
         progress?.Report("Проверка файлов на сервере");
-        var systemReady=offlineDefinition is not null&&await IsOfflineImageReadyAsync(offlineDefinition,false,ct);
-        var baseReady=offlineDefinition is not null&&!systemReady&&await IsOfflineImageReadyAsync(offlineDefinition,true,ct);
         var credentials = inputs.BaseFormat == RemoteBaseFormat.File ? DesignerArguments(inputs.BaseLogin, basePassword) : null;
         using var runtime = await openRuntime(ct);
         var context = operation + "/context";
