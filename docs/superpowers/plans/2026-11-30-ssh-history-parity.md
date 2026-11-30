@@ -11,5 +11,6 @@
 - [x] Read optional run summary and persist chosen image identity on new submissions.
 - [x] Adapt direct history UI, filters, details and copying, keep background refresh selection stable.
 - [x] Run relevant tests and independent review; fix findings.
-- [ ] Commit owned files; build standard release and verify hashes/packaging when GUI is closed.
+- [x] Commit owned files; build standard release and verify hashes/packaging when GUI is closed.
+
 
