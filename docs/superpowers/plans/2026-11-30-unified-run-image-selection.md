@@ -43,3 +43,11 @@ Files: Views/DirectRunsView.xaml/.cs; RunView.xaml/.cs; new RunViewModel.ImageCh
 
 
 
+## Clarification: quick selection is one-run only
+
+User clarified during delivery: quick picker must NOT persist the project working image.
+- «Серверы → Образы → Использовать для CI» remains persistent.
+- Both quick pickers check compatibility and keep a transient reference+ID for the next successful submission; validation/plan use it too.
+- Successful launch consumes transient selection; failed preparation retains it for retry. Reopening the view/session uses persistent choice.
+- GitLab remains provider controlled, without transient overrides.
+- Add tests: CommandBuilder run/validate/plan override leaves preferences unchanged, next command uses saved choice; SSH check-only leaves settings unchanged.
