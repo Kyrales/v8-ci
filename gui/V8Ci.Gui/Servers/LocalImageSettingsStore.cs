@@ -77,6 +77,8 @@ public sealed class LocalImageSettingsStore
         if(value?.PendingApply is not null)throw new IOException("Применение образа не завершено. Откройте «Серверы → Текущий ПК».");
         return value?.WorkingImage;
     }
+    internal IReadOnlyList<RemoteImageInputs> ReadCompositions() => Load().State.Entries.Select(entry => entry.Value.Composition).ToArray();
+
     internal IReadOnlyList<LocalImageBinding> ProtectedBindings() => Load().State.Entries.SelectMany(entry =>
         (entry.Value.WorkingImage is null?entry.Value.Bindings:[]).Concat(new[]{entry.Value.WorkingImage,entry.Value.PreviousImage}.OfType<LocalImageBinding>()).Concat(entry.Value.PendingApply is { } pending
             ? new[] { pending.PreviousBinding, pending.DesiredBinding, pending.PreviousWorkingImage,pending.PreviousProjectImage, new LocalImageBinding(pending.Profile, pending.Candidate, pending.Desktop.EngineId) }.OfType<LocalImageBinding>()
