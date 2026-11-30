@@ -328,7 +328,8 @@ public partial class ServersView : UserControl
         inspection = result;
         SaveProfile(profile);
         Shell.SetConnectedWorkspace(new RemoteWorkspace(profile,candidate,ConnectionToken));
-        ShowResult("Подключение по SSH проверено.");
+        ResetFeedback();
+        StatusText.Text="";
         ShowCard();
     }
 
