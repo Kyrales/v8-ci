@@ -9,7 +9,7 @@ using V8Ci.Gui.Projects;
 
 namespace V8Ci.Gui.Execution;
 
-public sealed class CommandBuilder(string executable, V8Ci.Gui.Servers.LocalImageSettingsStore? localImages = null)
+public sealed class CommandBuilder(string executable, V8Ci.Gui.Servers.LocalImageSettingsStore? localImages = null, V8Ci.Gui.Servers.LocalImageBinding? runImage = null)
 {
     public OperationSnapshot Create(ProjectIdentity project, DocumentSet documents, CliRequest request,
         IReadOnlyDictionary<string, string> environment, IReadOnlyList<string>? sensitiveValues = null, string? dockerContext = null, Runs.StageSelectionSnapshot? stageSelection = null)
@@ -128,7 +128,7 @@ public sealed class CommandBuilder(string executable, V8Ci.Gui.Servers.LocalImag
         {
             image = documents.ReadYamlScalar(documents.ConfigurationPath, [.. executorKeys, "image"]) ?? "";
             image = Regex.Replace(image, @"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", match => environment.GetValueOrDefault(match.Groups[1].Value) ?? match.Value, RegexOptions.CultureInvariant);
-            working=localImages?.FindWorkingImage(V8Ci.Gui.Servers.LocalProjectKey.From(documents));
+            working=runImage??localImages?.FindWorkingImage(V8Ci.Gui.Servers.LocalProjectKey.From(documents));
             if(working is not null)
             {image=working.Image.Reference;Option("--execution-image",image);}
             if (sensitiveValues?.Any(secret => secret.Length != 0 && image.Contains(secret, StringComparison.Ordinal)) == true)

@@ -14,7 +14,7 @@ public sealed partial class RunViewModel
         if(localImages is null||snapshot.DockerImageReference is null||snapshot.Kind is not (OperationKind.Run or OperationKind.Validate)||snapshot.Arguments.Contains("--handoff-in"))return true;
         try
         {
-            var image=localImages.FindWorkingImage(V8Ci.Gui.Servers.LocalProjectKey.From(documents))?.Image;
+            var image=(oneRunImage??localImages.FindWorkingImage(V8Ci.Gui.Servers.LocalProjectKey.From(documents)))?.Image;
             var expected=ReadinessService.Argument(snapshot.Arguments,"--execution-image");
             return image is null?expected is null:expected==image.Reference&&
                 ReadinessService.Argument(snapshot.Arguments,"--expected-docker-image-id")==image.Id&&
@@ -33,7 +33,7 @@ public sealed partial class RunViewModel
         {
             if(!IsDocker)return "";
             // Display the existing selection even while recovery blocks new executions.
-            var working=localImages?.Read(V8Ci.Gui.Servers.LocalProjectKey.From(documents))?.WorkingImage;
+            var working=oneRunImage??localImages?.Read(V8Ci.Gui.Servers.LocalProjectKey.From(documents))?.WorkingImage;
             if(working is not null)return working.Image.Reference;
             var name=EffectiveProfileName;
             var image=documents.ReadYamlScalar(documents.ConfigurationPath,["profiles",name,"executor","image"])

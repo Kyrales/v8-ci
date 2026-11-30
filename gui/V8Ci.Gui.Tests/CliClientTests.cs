@@ -13,6 +13,29 @@ namespace V8Ci.Gui.Tests;
 public sealed class CliClientTests
 {
     [Fact]
+    public async Task OneRunImageOverridesSavedSelectionWithoutWritingPreferences()
+    {
+        await WithProject(async(project,documents)=>
+        {
+            documents.SetYamlValue(documents.ConfigurationPath,["executor"],System.Text.Json.Nodes.JsonNode.Parse("{\"type\":\"docker\",\"image\":\"local/default:tag\"}"));
+            var image=new V8Ci.Gui.Docker.DockerImage("local/saved:tag","sha256:"+new string('c',64),1,"desktop-linux","npipe:////./pipe/dockerDesktopLinuxEngine",new string('a',64));
+            var temporary=image with{Reference="local/temporary:tag",Id="sha256:"+new string('d',64)};
+            var store=new V8Ci.Gui.Servers.LocalImageSettingsStore(Path.Combine(project.RepositoryPath,"preferences"));
+            var key=V8Ci.Gui.Servers.LocalProjectKey.From(documents);
+            await store.SaveAsync(key,new(new(),[]){WorkingImage=new(null,image,"engine")},default);
+            foreach(var request in new CliRequest[]{new RunRequest(new(null,"ci",false)),new ValidateRequest(new(null,"ci",false)),new PlanRequest("ci",null)})
+            {
+                var snapshot=new CommandBuilder(TestExecutable,store,new(null,temporary,"engine")).Create(project,documents,request,new Dictionary<string,string>());
+                Assert.Equal(temporary.Reference,ReadinessService.Argument(snapshot.Arguments,"--execution-image"));
+                if(request is not PlanRequest)Assert.Equal(temporary.Id,ReadinessService.Argument(snapshot.Arguments,"--expected-docker-image-id"));
+            }
+            Assert.Equal(image,store.Read(key)!.WorkingImage!.Image);
+            var next=new CommandBuilder(TestExecutable,store).Create(project,documents,new RunRequest(new(null,"ci",false)),new Dictionary<string,string>());
+            Assert.Equal(image.Reference,ReadinessService.Argument(next.Arguments,"--execution-image"));
+        });
+    }
+
+    [Fact]
     public async Task ProjectWorkingImageOverridesBothDockerProfilesButNotNativeOrYaml()
     {
         await WithProject(async(project,documents)=>

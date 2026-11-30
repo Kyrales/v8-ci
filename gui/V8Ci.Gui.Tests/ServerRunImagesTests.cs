@@ -48,9 +48,10 @@ public sealed class ServerRunImagesTests
     }
     [Theory]
     [InlineData(false,false)]
+    [InlineData(false,false,false)]
     [InlineData(true,false)]
     [InlineData(false,true)]
-    public async Task RemoteSelectionSavesOnlyAfterSuccessfulProbeAndTagRecheck(bool incompatible,bool retagged)
+    public async Task RemoteSelectionSavesOnlyAfterSuccessfulProbeAndTagRecheck(bool incompatible,bool retagged,bool persist=true)
     {
         var root=Directory.CreateTempSubdirectory().FullName;
         try
@@ -67,12 +68,12 @@ public sealed class ServerRunImagesTests
                     var profile=ServerRunImages.WithSelection(new(){Host="test",Username="ci"},key,"local/project:old","sha256:"+new string('b',64));
                     var store=new ServerProfileStore(Path.Combine(root,"servers"));store.Save([profile]);
                     var ssh=new ProbeSsh(id,incompatible,retagged);shell.SetConnectedWorkspace(new(profile,ssh,default));
-                    var selection=shell.SelectRemoteImageAsync(new("local/project:new",id,[],true),default,store);
+                    var selection=shell.SelectRemoteImageAsync(new("local/project:new",id,[],true),default,store,persist);
                     if(incompatible)await Assert.ThrowsAsync<InvalidOperationException>(()=>selection);
                     else if(retagged)await Assert.ThrowsAsync<IOException>(()=>selection);
                     else await selection;
                     var saved=ServerRunImages.Direct(Assert.Single(store.Load()),key)!;
-                    Assert.Equal(incompatible||retagged?"local/project:old":"local/project:new",saved.Reference);
+                    Assert.Equal(incompatible||retagged||!persist?"local/project:old":"local/project:new",saved.Reference);
                     Assert.Contains(ssh.Commands,c=>c.StartsWith("docker rm -f"));
                 }
                 finally{shell.DisposeOperations();}

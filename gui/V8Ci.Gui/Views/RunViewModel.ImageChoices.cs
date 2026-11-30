@@ -6,7 +6,8 @@ using V8Ci.Gui.Servers;
 namespace V8Ci.Gui.Views;
 public sealed partial class RunViewModel
 {
-    internal bool IsConfirmedRunImage(ServerImage image)=>localImages?.FindWorkingImage(LocalProjectKey.From(documents))?.Image is {} saved&&saved.Reference==image.Reference&&saved.Id==image.Id;
+    private LocalImageBinding? oneRunImage;
+    internal bool IsConfirmedRunImage(ServerImage image)=>(oneRunImage??localImages?.FindWorkingImage(LocalProjectKey.From(documents)))?.Image is {} saved&&saved.Reference==image.Reference&&saved.Id==image.Id;
     private OperationSnapshot ImageOwner(string executable)=>new(Guid.NewGuid(),documents.Project,OperationKind.DockerBuild,
         executable,[],documents.Project.RepositoryPath,inheritedEnvironment(),documents.Documents.Select(file=>file.Path).ToArray(),[],
         documents.Documents.ToDictionary(file=>file.Path,file=>file.OriginalHash,StringComparer.OrdinalIgnoreCase));
@@ -34,8 +35,14 @@ public sealed partial class RunViewModel
             Status="Проверка совместимости образа…";
             var desktop=await new LocalDesktop(executable,operations).ProbeAsync(owner,ct);
             if(documents!=original)throw new IOException("Проект изменился.");
-            await new LocalImageCatalog(executable,operations,localImages).SelectCheckedAsync(owner,desktop,key,image,ImageCompatibility.RequiresEdt(original),ct);
-            ImageSelectionChanged();Status="Образ проверен и выбран для CI.";
+            var selected=await new DockerClient(executable,owner).InspectAsync(desktop.Identity.Context,image.Reference,ct);
+            if(selected.Id!=image.Id)throw new IOException("Образ изменился. Обновите список.");
+            await ImageCompatibility.CheckLocalAsync(executable,owner,desktop.Identity.Context,image.Id,ImageCompatibility.RequiresEdt(original),ct);
+            var checkedImage=await new DockerClient(executable,owner).InspectAsync(desktop.Identity.Context,image.Reference,ct);
+            ct.ThrowIfCancellationRequested();
+            if(documents!=original||checkedImage!=selected)throw new IOException("Проект или образ изменился.");
+            oneRunImage=new(null,selected,desktop.EngineId);
+            ImageSelectionChanged();Status="Образ проверен и выбран для следующего запуска.";
         }
         finally{busy=false;AvailabilityChanged();}
     }
