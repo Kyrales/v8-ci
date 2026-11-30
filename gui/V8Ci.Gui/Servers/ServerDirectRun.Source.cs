@@ -94,7 +94,34 @@ if project.exists():
   import uuid
   try:
    if str(uuid.UUID(folder.name))!=folder.name: continue
-   result.append(json.loads(read(folder/'submission.json')))
+   entry=json.loads(read(folder/'submission.json')); entry.pop('Summary',None)
+   config=pathlib.Path(entry.get('ConfigurationPath',''))
+   if entry.get('Root')!=str(folder) or not config.is_relative_to(folder/'workspace'): continue
+   runs=config.parent/'build/v8-ci'; state=None
+   try:
+    if runs.exists():
+     physical(runs)
+     for run in runs.iterdir():
+      if not run.is_dir(): continue
+      try:
+       if str(uuid.UUID(run.name))!=run.name: continue
+       physical(run); state=json.loads(read(run/'run.json'))
+       phase=state.get('lifecycle',{}).get('phase'); terminal=state.get('terminal_exit')
+       active=alive(folder)
+       if (folder/'exit.json').exists() or not active:
+        if phase!='terminal': phase='terminal'; terminal='infra'
+       duration=state.get('duration_ms')
+       if active and phase!='terminal' and isinstance(state.get('started_unix_ms'),int):
+        import time
+        duration=max(0,int(time.time()*1000)-state['started_unix_ms'])
+       sizes=[v.get('size') for v in state.get('artifacts',{}).values() if isinstance(v,dict)]
+       entry['Summary']={'Phase':phase,'Terminal':terminal,'StartedUnixMs':state.get('started_unix_ms'),
+        'DurationMs':duration,'ArtifactsBytes':sum(v for v in sizes if isinstance(v,int) and v>=0),
+        'RunId':run.name,'RunRoot':str(run),'ExecutionImage':state.get('docker_identity',{}).get('image_id')}
+       break
+      except (ValueError,OSError,RuntimeError,TypeError,AttributeError): continue
+   except (OSError,RuntimeError): pass
+   result.append(entry)
    if len(result)>=128: break
   except (ValueError,FileNotFoundError): continue
 print(json.dumps(sorted(result,key=lambda v:v.get('SubmittedUnixMs',0),reverse=True)))

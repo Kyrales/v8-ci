@@ -68,7 +68,7 @@ public sealed class RemoteNavigationTests
             {
                 var view=new DirectRunsView {DataContext=shell,HistoryMode=true};
                 typeof(DirectRunsView).GetField("workspace",flags)!.SetValue(view,workspace);
-                var grid=(System.Windows.Controls.DataGrid)view.FindName("History");
+                var grid=(System.Windows.Controls.ListBox)view.FindName("History");
                 var run=new DirectRunSubmission(id,"/srv/test","/srv/test/config","ci","file");
                 grid.ItemsSource=new[]{run};grid.SelectedItem=run;
                 Assert.Equal(Visibility.Collapsed,((System.Windows.Controls.ContentControl)view.FindName("RunHost")).Visibility);

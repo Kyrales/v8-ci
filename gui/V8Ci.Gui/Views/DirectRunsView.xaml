@@ -1,7 +1,7 @@
 <UserControl x:Class="V8Ci.Gui.Views.DirectRunsView"
  xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
  xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
- <StackPanel>
+<UserControl.Resources><BooleanToVisibilityConverter x:Key="HistoryBoolToVisibility"/><Style x:Key="OptionalText" TargetType="TextBlock"><Style.Triggers><Trigger Property="Text" Value=""><Setter Property="Visibility" Value="Collapsed"/></Trigger><Trigger Property="Text" Value="{x:Null}"><Setter Property="Visibility" Value="Collapsed"/></Trigger></Style.Triggers></Style><Style x:Key="CopyDetailButton" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}"><Setter Property="Width" Value="34"/><Setter Property="Height" Value="30"/><Setter Property="Padding" Value="0"/><Setter Property="Margin" Value="8,0,0,0"/><Setter Property="VerticalAlignment" Value="Top"/><Style.Triggers><Trigger Property="Tag" Value="{x:Null}"><Setter Property="IsEnabled" Value="False"/></Trigger><Trigger Property="Tag" Value=""><Setter Property="IsEnabled" Value="False"/></Trigger></Style.Triggers></Style></UserControl.Resources> <Grid><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions><StackPanel>
   <TextBlock x:Name="LaunchHeading" Text="Прямой запуск проекта по SSH" FontSize="18" FontWeight="SemiBold" Margin="0,0,0,8"/>
   <StackPanel x:Name="Parameters">
    <WrapPanel Margin="0,0,0,14"><TextBlock x:Name="RunImageSummary" TextWrapping="Wrap" VerticalAlignment="Center" Margin="0,0,12,0"/><Button Content="Управление образом" Click="ManageImages" VerticalAlignment="Center"/></WrapPanel>
@@ -20,25 +20,30 @@
     </StackPanel>
    </Expander>
   </StackPanel>
-  <WrapPanel Margin="0,8,0,8">
+  <WrapPanel x:Name="LaunchActions" Margin="0,8,0,8">
    <Button x:Name="StartButton" Content="Запустить по SSH" Click="Launch" Style="{DynamicResource PrimaryButton}" Margin="0,0,8,0" IsEnabled="False"/>
    <Button x:Name="CancelButton" Content="Отменить запуск" Click="Cancel" Margin="0,0,8,0" IsEnabled="False"/>
    <Button Content="Обновить" Click="Refresh"/>
-   <Button x:Name="OpenHistoryResult" Content="Открыть результаты" Click="OpenHistoryResultClick" Visibility="Collapsed" IsEnabled="False" Style="{DynamicResource PrimaryButton}" Margin="8,0,0,0"/>
   </WrapPanel>
   <TextBlock x:Name="Status" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" Margin="0,0,0,8"/>
-  <DataGrid x:Name="History" Visibility="Collapsed" AutoGenerateColumns="False" IsReadOnly="True" SelectionMode="Single" SelectionChanged="SelectRun" MouseDoubleClick="OpenHistoryResultDoubleClick" KeyDown="OpenHistoryResultKey" MaxHeight="260" AutomationProperties.Name="История прямых SSH запусков">
-   <DataGrid.Columns>
-    <DataGridTextColumn Header="Дата" Binding="{Binding SubmittedAtLocal, StringFormat=dd.MM.yyyy HH:mm:ss}" Width="175" MinWidth="175"/>
-    <DataGridTextColumn Header="Ветка" Binding="{Binding BranchDisplay}" Width="180" MinWidth="180"/>
-    <DataGridTextColumn Header="Коммит" Binding="{Binding CommitDisplay}" Width="100" MinWidth="100">
-     <DataGridTextColumn.ElementStyle><Style TargetType="TextBlock"><Setter Property="ToolTip" Value="{Binding Commit}"/></Style></DataGridTextColumn.ElementStyle>
-    </DataGridTextColumn>
-    <DataGridTextColumn Header="Запуск" Binding="{Binding Id}" Width="*" MinWidth="280"/>
-    <DataGridTextColumn Header="Pipeline" Binding="{Binding Pipeline}" Width="150" MinWidth="150"/>
-    <DataGridTextColumn Header="Профиль" Binding="{Binding Profile}" Width="150" MinWidth="150"/>
-   </DataGrid.Columns>
-  </DataGrid>
-  <ContentControl x:Name="RunHost" Visibility="Collapsed"/>
- </StackPanel>
+  </StackPanel>
+  <Grid x:Name="HistoryLayout" Grid.Row="1" Visibility="Collapsed">
+   <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+   <DockPanel Margin="0,0,0,6"><Button DockPanel.Dock="Right" Content="Обновить" Click="Refresh" Margin="12,0,0,0"/><ComboBox x:Name="HistoryStatus" DockPanel.Dock="Right" Width="155" Margin="12,0,0,0" SelectionChanged="FilterHistory" AutomationProperties.Name="Статус сборки SSH"/><TextBox x:Name="HistorySearch" TextChanged="FilterHistory" ToolTip="ID, pipeline, профиль, ветка или образ" AutomationProperties.Name="Поиск в истории SSH"/></DockPanel>
+   <Grid Grid.Row="1"><Grid.ColumnDefinitions><ColumnDefinition Width="2*" MinWidth="240"/><ColumnDefinition Width="10"/><ColumnDefinition Width="3*"/></Grid.ColumnDefinitions><ListBox x:Name="History" Visibility="Collapsed" SelectionChanged="SelectRun" MouseDoubleClick="OpenHistoryResultDoubleClick" KeyDown="OpenHistoryResultKey" VirtualizingPanel.ScrollUnit="Pixel" Background="{DynamicResource RaisedBrush}" Foreground="{DynamicResource TextBrush}" BorderBrush="{DynamicResource BorderBrush}" ScrollViewer.HorizontalScrollBarVisibility="Disabled" AutomationProperties.Name="История прямых SSH запусков">
+    <ListBox.ItemContainerStyle><Style TargetType="ListBoxItem"><Setter Property="HorizontalContentAlignment" Value="Stretch"/><Setter Property="Foreground" Value="{DynamicResource TextBrush}"/><Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ListBoxItem"><Border x:Name="Row" CornerRadius="6" BorderThickness="1" BorderBrush="Transparent" Margin="4,2" Padding="2"><ContentPresenter/></Border><ControlTemplate.Triggers><Trigger Property="IsSelected" Value="True"><Setter TargetName="Row" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/><Setter TargetName="Row" Property="Background" Value="{DynamicResource SurfaceBrush}"/></Trigger><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Row" Property="Background" Value="{DynamicResource BorderBrush}"/></Trigger></ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter></Style></ListBox.ItemContainerStyle>
+    <ListBox.ItemTemplate><DataTemplate><StackPanel Margin="6,4"><DockPanel><TextBlock DockPanel.Dock="Right" Text="{Binding DurationLabel}" Foreground="{DynamicResource MutedBrush}" FontSize="12" Margin="6,0,0,0"/><TextBlock Text="{Binding Pipeline}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/></DockPanel><TextBlock Text="{Binding BranchDisplay, StringFormat=Ветка: {0}}" Style="{StaticResource OptionalText}" Foreground="{DynamicResource MutedBrush}" FontSize="12" TextTrimming="CharacterEllipsis" ToolTip="{Binding Branch}"/><TextBlock Text="{Binding StartedLabel}" Foreground="{DynamicResource MutedBrush}" FontSize="12" Margin="0,2,0,0"/><TextBlock Text="{Binding StatusLabel}" FontSize="12" Margin="0,2,0,0"/><TextBlock Text="{Binding RunIdLabel}" FontFamily="Consolas" FontSize="10" TextTrimming="CharacterEllipsis" ToolTip="{Binding RunIdLabel}" Margin="0,2,0,0"/></StackPanel></DataTemplate></ListBox.ItemTemplate></ListBox><Border Grid.Column="2" Background="{DynamicResource RaisedBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="8" Padding="12" x:Name="HistoryDetails" DataContext="{Binding SelectedItem, ElementName=History}" Visibility="Collapsed"><ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"><StackPanel>
+    <TextBlock Text="{Binding StatusLabel}" FontSize="18" FontWeight="SemiBold"/><TextBlock Text="{Binding RunIdLabel}" FontFamily="Consolas" TextWrapping="Wrap" Margin="0,4,0,0"/>
+    <WrapPanel Margin="0,8,0,0"><Button Content="Открыть результаты" x:Name="OpenHistoryResult" Click="OpenHistoryResultClick" Style="{DynamicResource PrimaryButton}" Margin="0,0,6,6"/><Button Content="Копировать ID" Click="CopyHistoryId" Margin="0,0,6,6"/></WrapPanel>
+    <TextBlock Text="Pipeline" Foreground="{DynamicResource MutedBrush}" Margin="0,8,0,2"/><TextBlock Text="{Binding Pipeline}"/><TextBlock Text="Профиль" Foreground="{DynamicResource MutedBrush}" Margin="0,6,0,2"/><TextBlock Text="{Binding Profile}"/><TextBlock Text="Ветка" Foreground="{DynamicResource MutedBrush}" Margin="0,6,0,2"/><DockPanel><Button DockPanel.Dock="Right" Content="⧉" Tag="{Binding Branch}" Click="CopyDetail" Style="{StaticResource CopyDetailButton}" ToolTip="Копировать ветку" AutomationProperties.Name="Копировать ветку"/><TextBlock Text="{Binding BranchDisplay}" TextWrapping="Wrap" VerticalAlignment="Center"/></DockPanel>
+    <TextBlock Text="Коммит" Foreground="{DynamicResource MutedBrush}" Margin="0,6,0,2"/><TextBlock Text="{Binding CommitDisplay}" ToolTip="{Binding Commit}"/>
+    <TextBlock Text="Образ" Foreground="{DynamicResource MutedBrush}" Margin="0,6,0,2"/><DockPanel><Button DockPanel.Dock="Right" Content="⧉" Tag="{Binding ImageLabel}" Click="CopyDetail" Style="{StaticResource CopyDetailButton}" ToolTip="Копировать имя образа" AutomationProperties.Name="Копировать имя образа"/><TextBlock Text="{Binding ImageLabel}" TextWrapping="Wrap" ToolTip="{Binding ImageLabel}" VerticalAlignment="Center"/></DockPanel>
+    <TextBlock Text="Дата запуска" Foreground="{DynamicResource MutedBrush}" Margin="0,6,0,2"/><TextBlock Text="{Binding StartedLabel}"/><TextBlock Text="Длительность" Foreground="{DynamicResource MutedBrush}" Margin="0,6,0,2"/><TextBlock Text="{Binding DurationLabel}"/>
+    <TextBlock Text="Размер артефактов" Foreground="{DynamicResource MutedBrush}" Margin="0,6,0,2"/><TextBlock Text="{Binding ArtifactsSizeLabel}"/>
+    <TextBlock Text="Каталог результатов" Foreground="{DynamicResource MutedBrush}" Margin="0,6,0,2"/>
+    <DockPanel><Button DockPanel.Dock="Right" Content="⧉" Tag="{Binding ResultsPath}" Click="CopyDetail" Style="{StaticResource CopyDetailButton}" ToolTip="Копировать путь к результатам" AutomationProperties.Name="Копировать путь к результатам"/><TextBlock Text="{Binding ResultsPath}" TextWrapping="Wrap" ToolTip="{Binding ResultsPath}" FontFamily="Consolas" FontSize="12" VerticalAlignment="Center"/></DockPanel>
+
+   </StackPanel></ScrollViewer></Border></Grid></Grid>
+  <ContentControl Grid.Row="2" x:Name="RunHost" Visibility="Collapsed"/>
+ </Grid>
 </UserControl>

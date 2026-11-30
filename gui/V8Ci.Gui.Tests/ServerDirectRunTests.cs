@@ -107,6 +107,8 @@ public sealed class ServerDirectRunTests
             var service=new ServerDirectRun(ssh,new ServerProfile {StateRoot="/srv/state",WorkingImage="ci:ready"},directory.FullName);
             var submission=await service.StartAsync(new(directory.FullName,config,"ci","file",["v8.prepare"],new Dictionary<string,string> { ["LICENSE"]="license",["NO_COPY"]="secret" },"ci:ready"),default);
             Assert.Equal(original,await File.ReadAllTextAsync(config));
+            Assert.Equal("ci:ready",submission.ImageReference);
+            Assert.Equal("sha256:"+new string('a',64),submission.ImageId);
             Assert.Contains("src/module.bsl",ssh.Files.Keys);
             Assert.StartsWith("{",ssh.Files["runner.yaml"]);
             Assert.DoesNotContain(".env",ssh.Files.Keys); Assert.DoesNotContain(".git/config",ssh.Files.Keys);

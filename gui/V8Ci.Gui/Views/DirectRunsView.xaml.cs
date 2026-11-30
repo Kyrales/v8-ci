@@ -33,11 +33,12 @@ public partial class DirectRunsView : UserControl
         {
             historyMode=value;
             Parameters.Visibility=StartButton.Visibility=value?Visibility.Collapsed:Visibility.Visible;
-            OpenHistoryResult.Visibility=value?Visibility.Visible:Visibility.Collapsed;
+            HistoryLayout.Visibility=value?Visibility.Visible:Visibility.Collapsed;
+            Status.Visibility=value?Visibility.Collapsed:Visibility.Visible;
+            LaunchActions.Visibility=value?Visibility.Collapsed:Visibility.Visible;
             CancelButton.Visibility=LaunchHeading.Visibility=value?Visibility.Collapsed:Visibility.Visible;
             RunHost.Visibility=!value && selected is not null?Visibility.Visible:Visibility.Collapsed;
             History.Visibility=value?Visibility.Visible:Visibility.Collapsed;
-            History.MaxHeight=value?double.PositiveInfinity:260;
         }
     }
 
@@ -55,6 +56,7 @@ public partial class DirectRunsView : UserControl
         };
         timer.Tick+=async(_,_)=>await ObserveAsync(false);
         Images.SelectionChanged+=SelectImage;
+        HistoryStatus.ItemsSource=new[]{"Все","В работе","Успешно","Тесты не пройдены","Ошибка","Отменено","Неизвестно"}; HistoryStatus.SelectedIndex=0;
     }
 
     private void StartTimerIfCurrent()
@@ -88,7 +90,7 @@ public partial class DirectRunsView : UserControl
         ++generation;
         choices?.Dispose(); display?.Dispose(); choices=display=null;confirmedImage=oneRunImage=submittedImage=null;
         workspace=null; documents=null; client=null; snapshot=null; selected=null; active=false; secrets=[];
-        Choices.DataContext=null; RunHost.Content=null; History.ItemsSource=null; Images.ItemsSource=null;
+        Choices.DataContext=null; RunHost.Content=null; History.ItemsSource=null; historyRows=[]; HistoryDetails.Visibility=Visibility.Collapsed; Images.ItemsSource=null;
         UpdateButtons();
     }
     private bool ConfirmedImageCurrent()=>workspace is {} connected&&documents is {} project&&confirmedImage is {} image&&
@@ -112,7 +114,7 @@ public partial class DirectRunsView : UserControl
         working=true;UpdateButtons();Status.Text="Проверка совместимости образа…";
         try{await owner.SelectRemoteImageAsync(image,workspace?.Connection??default,persist:false);oneRunImage=image;Status.Text="Образ проверен и выбран для следующего запуска.";}
         catch(OperationCanceledException){}
-        catch(Exception error) when(Expected(error)){Status.Text=error.Message;}
+        catch(Exception error) when(Expected(error)){Status.Text=error.Message; Status.Visibility=Visibility.Visible;}
         finally
         {
             if(ReferenceEquals(shell,owner)&&ReferenceEquals(documents,projectOwner)&&workspace?.Ssh==connectionOwner?.Ssh)
@@ -185,13 +187,13 @@ public partial class DirectRunsView : UserControl
             }
             selected=rows.FirstOrDefault(item=>item.Id==selected?.Id) ?? rows.FirstOrDefault();
             replacingRows=true;
-            if(HistoryMode && (History.ItemsSource is not IReadOnlyList<DirectRunSubmission> prior || !prior.SequenceEqual(rows)))
-                History.ItemsSource=rows;
+            if(HistoryMode) { historyRows=rows; ApplyHistoryFilter(); }
             History.SelectedItem=selected;
             OpenHistoryResult.IsEnabled=HistoryMode&&selected is not null;
             replacingRows=false;
             if(HistoryMode)
             {
+                Status.Visibility=rows.Count==0?Visibility.Visible:Visibility.Collapsed;
                 Status.Text=rows.Count==0?"Прямых SSH запусков пока нет.":$"Запусков: {rows.Count} · обновлено {DateTime.Now:HH:mm:ss}";
                 return;
             }
@@ -204,7 +206,7 @@ public partial class DirectRunsView : UserControl
             await ReadAsync(connected,project,version);
         }
         catch(OperationCanceledException) { }
-        catch(Exception error) when(Expected(error)) { if(Current(connected,project,version)) { display?.RemoteStateUnavailable(); Status.Text=error.Message; } }
+        catch(Exception error) when(Expected(error)) { if(Current(connected,project,version)) { display?.RemoteStateUnavailable(); Status.Text=error.Message; Status.Visibility=Visibility.Visible; } }
         finally
         {
             observing=false; UpdateButtons();
@@ -264,7 +266,7 @@ public partial class DirectRunsView : UserControl
             await ReadAsync(connected,project,version);
         }
         catch(OperationCanceledException) { }
-        catch(Exception error) when(Expected(error)) { if(Current(connected,project,version)) Status.Text=error.Message; }
+        catch(Exception error) when(Expected(error)) { if(Current(connected,project,version)) { Status.Text=error.Message; Status.Visibility=Visibility.Visible; } }
         finally { working=false; UpdateButtons(); }
     }
     private async void Cancel(object sender,RoutedEventArgs e)
@@ -274,7 +276,7 @@ public partial class DirectRunsView : UserControl
         working=true; UpdateButtons();
         try { await client.CancelAsync(selected,connected.Connection); if(Current(connected,project,version)) Status.Text="Запрос отмены передан на SSH-сервер."; }
         catch(OperationCanceledException) { }
-        catch(Exception error) when(Expected(error)) { if(Current(connected,project,version)) Status.Text=error.Message; }
+        catch(Exception error) when(Expected(error)) { if(Current(connected,project,version)) { Status.Text=error.Message; Status.Visibility=Visibility.Visible; } }
         finally { working=false; UpdateButtons(); }
         await ObserveAsync(false);
     }
@@ -285,7 +287,7 @@ public partial class DirectRunsView : UserControl
     {
         OpenHistoryResult.IsEnabled=HistoryMode&&History.SelectedItem is DirectRunSubmission;
         if(working || replacingRows || History.SelectedItem is not DirectRunSubmission submission) return;
-        if(HistoryMode){selected=submission;return;}
+        if(HistoryMode){selected=submission; HistoryDetails.Visibility=Visibility.Visible; return;}
         selected=submission; display?.ClearRemoteRun(); await ObserveAsync(false);
     }
     internal void OpenSelectedHistoryResult()
@@ -295,7 +297,7 @@ public partial class DirectRunsView : UserControl
     }
     private void OpenHistoryResultClick(object sender,RoutedEventArgs e)=>OpenSelectedHistoryResult();
     private void OpenHistoryResultDoubleClick(object sender,System.Windows.Input.MouseButtonEventArgs e)
-    { if(ItemsControl.ContainerFromElement(History,e.OriginalSource as DependencyObject) is DataGridRow)OpenSelectedHistoryResult(); }
+    { if(ItemsControl.ContainerFromElement(History,e.OriginalSource as DependencyObject) is ListBoxItem)OpenSelectedHistoryResult(); }
     private void OpenHistoryResultKey(object sender,System.Windows.Input.KeyEventArgs e)
     { if(e.Key==System.Windows.Input.Key.Enter && HistoryMode){OpenSelectedHistoryResult();e.Handled=true;} }
     private static bool Expected(Exception error)=>error is IOException or InvalidOperationException or ArgumentException or TimeoutException or UnauthorizedAccessException or System.Text.Json.JsonException or Renci.SshNet.Common.SshException;
