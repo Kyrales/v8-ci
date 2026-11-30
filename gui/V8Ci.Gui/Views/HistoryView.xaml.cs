@@ -69,6 +69,12 @@ public partial class HistoryView : UserControl
         try { Clipboard.SetText(entry.RunId.ToString()); }
         catch (System.Runtime.InteropServices.ExternalException) { MessageBox.Show(Window.GetWindow(this), "Буфер обмена занят.", "История", MessageBoxButton.OK, MessageBoxImage.Information); }
     }
+    private void CopyDetail(object sender, RoutedEventArgs args)
+    {
+        if (sender is not Button { Tag: string text } || string.IsNullOrWhiteSpace(text)) return;
+        try { Clipboard.SetText(text); }
+        catch (System.Runtime.InteropServices.ExternalException) { MessageBox.Show(Window.GetWindow(this), "Буфер обмена занят.", "История", MessageBoxButton.OK, MessageBoxImage.Information); }
+    }
     private void OpenFolder(object sender, RoutedEventArgs args)
     {
         if (DataContext is not HistoryViewModel model) return;
