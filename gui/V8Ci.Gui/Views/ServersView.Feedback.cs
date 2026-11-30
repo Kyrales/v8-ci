@@ -13,15 +13,23 @@ public partial class ServersView
     private readonly DispatcherTimer resultTimer=new() { Interval=TimeSpan.FromSeconds(6) };
     private string? lastResult;
 
-    internal void ShowResult(string message,bool success=true)
+    internal void ShowResult(string message,bool success=true,bool showBanner=true)
     {
-        StatusText.Text=message;
+        StatusText.Text=showBanner?message:"";
         var brush=(Brush)FindResource(success?"SuccessBrush":"ErrorBrush");
+        if(showBanner)
+        {
         StatusBanner.BorderBrush=brush;
         StatusBanner.BorderThickness=new Thickness(1);
         StatusBanner.Padding=new Thickness(12);
         StatusBanner.Background=new SolidColorBrush(Color.FromArgb(24,((SolidColorBrush)brush).Color.R,((SolidColorBrush)brush).Color.G,((SolidColorBrush)brush).Color.B));
         StatusIcon.Text=success?"✓":"!";StatusIcon.Foreground=brush;StatusIcon.Visibility=Visibility.Visible;
+        }
+        else
+        {
+            StatusBanner.Background=null;StatusBanner.BorderThickness=new Thickness(0);StatusBanner.Padding=new Thickness(0);
+            StatusIcon.Visibility=Visibility.Collapsed;
+        }
         if(lastResult==message)return; // Polling must not repeat completion notifications.
         lastResult=message;
         resultTimer.Stop();resultPopup.IsOpen=false;
