@@ -118,8 +118,7 @@ public partial class ServersView
                 if (!Confirm($"Скопировать выбранные файлы и собрать {preview.Reference} на {profile.Name}?", "Собрать CI-образ")) return;
                 var missing = await service.VerifyInputsAsync(inputs, ct);
                 if (missing.Length > 0) throw new IOException("Сохранённые файлы недоступны: " + string.Join(", ", missing) + ". Выберите соответствующие компоненты заново; для v8-runner выберите репозиторий или версию.");
-                // Preliminary lower bound; BuildAsync checks the actual system bundle after probing readiness.
-                await service.EnsureStorageAsync(inputs, ct,preparedBytes:0);
+                // BuildAsync selects reuse versus rebuild before checking the corresponding storage budget.
                 SaveProfile(profile = CurrentProfile(profile) with { ImageOperationId = id, PendingImageInputs = inputs,ImageRepository=profile.ImageRepository });
                 var password = basePassword.Password;
                 basePassword.Clear();
@@ -142,7 +141,21 @@ public partial class ServersView
                     })); }
                 catch (Exception)
                 {
-                    if (!ct.IsCancellationRequested) await ShowBuildStatusAsync(profile, transport, id, ct);
+                    if (!ct.IsCancellationRequested)
+                    {
+                        // A disk/probe failure before remote staging must not leave a phantom active operation.
+                        if(await service.GetStatusAsync(id,ct) is null)
+                        {
+                            var current=CurrentProfile(profile);
+                            if(current.ImageOperationId==id)
+                            {
+                                SaveProfile(profile=current with {ImageOperationId=null,PendingImageInputs=null});
+                                imageDrafts[profile.Id]=inputs;
+                                await ShowImageBuild(profile,transport,ct);
+                            }
+                        }
+                        else await ShowBuildStatusAsync(profile, transport, id, ct);
+                    }
                     throw;
                 }
                 await ShowBuildStatusAsync(profile, transport, id, ct);
@@ -302,7 +315,7 @@ public partial class ServersView
         var reuse=result.Status is "running" or "staging"&&displayedImageOperation==operation&&displayedImageProgress is not null&&ContentPanel.Children.Contains(displayedImageProgress);
         var progressView=reuse?displayedImageProgress!:new RemoteImageBuildProgressView(displayPlan?.Reference??result.Reference,snapshot?.ServerWithoutInternet??false,
             displayPlan?.RequiresPush??false);
-        if(result.Verified || result.Status=="failed")ShowResult(result.Verified?"CI-образ собран и проверен.":"Сборка образа завершилась ошибкой.",result.Verified);
+        if(result.Verified || result.Status=="failed")ShowResult(result.Verified?result.Stage=="reused"?"CI-образ не изменился. Отдельные образы подготовлены.":"CI-образ собран и проверен.":"Сборка образа завершилась ошибкой.",result.Verified);
         else StatusText.Text="";
         progressView.Update(result.Stage,result.Status=="staging"?"Передача файлов не завершена. Состояние можно восстановить после подключения.":
             result.Status=="failed"?"Подробности ошибки в журнале ниже.":result.Stage=="sonar-scanner"?"Sonar Scanner: проверка и подготовка отдельного образа":result.Stage=="save-inputs"?"Сохранение файлов на сервере":"",

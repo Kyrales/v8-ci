@@ -1,0 +1,37 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+cd -P -- "$(dirname -- "$0")"
+reference={{REFERENCE}}
+image={{IMAGE_ID}}
+original={{ORIGINAL_OPERATION}}
+stage=sonar-scanner
+docker_cmd() { {{DOCKER}} "$@"; }
+state() {
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$stage" "$image" {{DIGEST}} {{RUNNER_COMMIT}} {{RUNNER_VERSION}} {{RUNNER_SHA}} > status.tmp
+  mv -f -- status.tmp status
+}
+finish() {
+  code=$?; trap - EXIT
+  if ((code!=0)); then state failed; fi
+  rm -f -- scanner.tar
+  date +%s > finished-at.tmp; mv -f -- finished-at.tmp finished-at
+  exit "$code"
+}
+trap finish EXIT
+trap 'exit 130' INT TERM
+if test -e /run/v8-ci-docker-update.lock; then
+  test ! -L /run/v8-ci-docker-update.lock
+  exec 8</run/v8-ci-docker-update.lock
+  flock -s 8
+fi
+verify() {
+  test "$(docker_cmd image inspect --format '{{.Id}} {{index .Config.Labels "v8-ci.build-operation"}}' -- "$reference")" = "$image $original"
+}
+verify
+state running
+printf '%s\n' 'Состав CI-образа не изменился. Пересборка и копирование дистрибутивов не требуются.'
+python3 scanner.py scanner.json
+verify
+stage=reused
+state succeeded
