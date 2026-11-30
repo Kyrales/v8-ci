@@ -77,6 +77,7 @@ public partial class RemoteRunsView : UserControl
         set
         {
             historyMode=value;
+            LocalModeButton.Visibility=value?Visibility.Collapsed:Visibility.Visible;
             if(Pipelines is not null) { Pipelines.Visibility=value?Visibility.Visible:Visibility.Collapsed; Pipelines.MaxHeight=value?double.PositiveInfinity:270; }
             if(RunDetailsPanel is not null) RunDetailsPanel.Visibility=value?Visibility.Collapsed:Visibility.Visible;
             if(OpenHistoryResult is not null)OpenHistoryResult.Visibility=value?Visibility.Visible:Visibility.Collapsed;

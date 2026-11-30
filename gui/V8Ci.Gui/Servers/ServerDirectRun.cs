@@ -16,7 +16,20 @@ internal sealed record DirectRunRequest(string ProjectRoot, string Configuration
 { public string? ExpectedImageId { get; init; } }
 internal sealed record DirectRunSubmission(string Id, string Root, string ConfigurationPath, string Pipeline, string Profile)
 {
-    public int Version { get; init; } = 1;
+    public string? ImageReference { get; init; }
+    public string? ImageId { get; init; }
+    public DirectHistorySummary? Summary { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore] public string RunIdLabel => Summary?.RunId ?? Id;
+    [System.Text.Json.Serialization.JsonIgnore] public string ResultsPath => Summary?.RunRoot ?? "Не определён";
+    [System.Text.Json.Serialization.JsonIgnore] public string ImageLabel => ImageReference ?? Summary?.ExecutionImage ?? ImageId ?? "Не зафиксирован";
+    [System.Text.Json.Serialization.JsonIgnore] public string StartedLabel => Summary?.StartedUnixMs is >=0 and <=253402300799999
+        ? DateTimeOffset.FromUnixTimeMilliseconds(Summary.StartedUnixMs.Value).ToLocalTime().ToString("dd.MM.yyyy HH:mm:ss") : SubmittedAtLocal.ToString("dd.MM.yyyy HH:mm:ss");
+    [System.Text.Json.Serialization.JsonIgnore] public string DurationLabel => Summary?.DurationMs is >=0 and <=315537897599999
+        ? TimeSpan.FromMilliseconds(Summary.DurationMs.Value).ToString(@"hh\:mm\:ss") : "Нет данных";
+    [System.Text.Json.Serialization.JsonIgnore] public string ArtifactsSizeLabel => Summary?.ArtifactsBytes is >=0 ? $"{Summary.ArtifactsBytes.Value/1_000_000m:N2} МБ" : "Нет данных";
+    [System.Text.Json.Serialization.JsonIgnore] public string StatusLabel => Summary?.Phase == "terminal" ? Summary.Terminal switch
+        { "success"=>"Успешно", "test"=>"Тесты не пройдены", "config" or "infra"=>"Ошибка", "cancelled"=>"Отменено", _=>"Неизвестно" } :
+        Summary?.Phase is "running" or "cleanup-pending" or "terminalizing" ? "В работе" : "Неизвестно";    public int Version { get; init; } = 1;
     public long SubmittedUnixMs { get; init; } = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
     public string PolicyPath { get; init; } = "";
     public string? Branch { get; init; }
@@ -29,6 +42,7 @@ internal sealed record DirectRunSubmission(string Id, string Root, string Config
     public DateTimeOffset SubmittedAtLocal => SubmittedUnixMs is >= 0 and <= 253402300799999
         ? DateTimeOffset.FromUnixTimeMilliseconds(SubmittedUnixMs).ToLocalTime() : DateTimeOffset.MinValue;
 }
+internal sealed record DirectHistorySummary(string? Phase,string? Terminal,long? StartedUnixMs,long? DurationMs,long? ArtifactsBytes,string? RunId,string? RunRoot,string? ExecutionImage);
 internal sealed record DirectRunObservation(DirectRunSubmission Submission, RemoteRun? Run, string Console, int? ExitCode, bool Active);
 
 internal sealed partial class ServerDirectRun(IServerSsh ssh, ServerProfile profile, string localProjectId)
@@ -98,6 +112,7 @@ internal sealed partial class ServerDirectRun(IServerSsh ssh, ServerProfile prof
             var image = images.FirstOrDefault(value=>value.Reference==request.ImageReference || value.Id==request.ImageReference || value.Digests.Contains(request.ImageReference,StringComparer.Ordinal));
             if(image is null || request.ExpectedImageId is {} expected && image.Id!=expected || !image.IsCiImage || !Regex.IsMatch(image.Id,@"\Asha256:[a-f0-9]{64}\z"))
                 throw new InvalidOperationException("Выберите проверенный CI-образ, установленный на сервере.");
+            submission=submission with {ImageReference=image.Reference,ImageId=image.Id};
             var preparation = await ssh.RunAsync("python3 -",ct,PythonParameters(new { project=ProjectRoot, root })+Prepare);
             Require(preparation,"Не удалось подготовить изолированный каталог SSH-запуска.");
             stagingPrepared=true;
