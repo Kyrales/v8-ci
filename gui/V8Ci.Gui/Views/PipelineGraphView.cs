@@ -179,7 +179,7 @@ public sealed class PipelineGraphView : UserControl
                 check.IsEnabled = SelectionEditable; updatingChecks = false;
             }
             button.ToolTip = string.Join("\n", observed.Select(s => s.DetailsText + " · " + s.StatusText + " · " + s.AttemptText));
-            button.SetResourceReference(BorderBrushProperty, node.SourceIds.Contains(SelectedStageId ?? "") ? "AccentBrush" : state is "infra-failed" or "test-failed" ? "ErrorBrush" : "BorderBrush");
+            button.SetResourceReference(BorderBrushProperty, node.SourceIds.Contains(SelectedStageId ?? "") ? "AccentBrush" : state is "infra-failed" or "test-failed" or "interrupted" ? "ErrorBrush" : "BorderBrush");
             AutomationProperties.SetName(button, node.Name + ": " + status.StatusText + ", " + status.TimingText);
         }
     }

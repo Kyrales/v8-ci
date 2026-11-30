@@ -542,6 +542,71 @@ async fn graph_syntax_retry_is_one_attempt_per_worker() {
 }
 
 #[tokio::test]
+async fn unsafe_prepare_finishes_attempt_before_marking_cleanup_pending() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("v8ci.yaml");
+    fs::write(&path, "version: 2\ninfobase: {type: file}\npipelines:\n  ci:\n    - v8.prepare\n    - step: v8.syntax\n      needs: [v8.prepare]\n    - v8.cleanup\n").unwrap();
+    let config = v8_ci::config::resolve_config(
+        v8_ci::config::load_config(&path, &NoEnv).unwrap(),
+        Selection::default(),
+        &HostPolicy::deny_all(),
+    )
+    .unwrap();
+    let plan = v8_ci::planner::Planner::build(&config, "ci").unwrap();
+    let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+    let mut serial = Serial {
+        prepared: PreparedInfobase::File(FileInfobase::new(
+            temp.path().join("unused.1CD"),
+            ResourceLease::new(Vec::new()),
+        )),
+    };
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let checks = Checks {
+        started: tx,
+        gates: BTreeMap::from([("v8.prepare".into(), Arc::new(Semaphore::new(1)))]),
+        outcomes: Mutex::new(BTreeMap::from([(
+            "v8.prepare".into(),
+            StepExecutionOutcome::infra("test.unsafe", "volume response timed out"),
+        )])),
+        active: Default::default(),
+        peak: Default::default(),
+    };
+    let summary = Scheduler::new(&mut store, CancellationToken::new())
+        .run_graph(&plan, None, &checks, &mut serial)
+        .await
+        .unwrap();
+    assert!(matches!(
+        summary.outcome(&StepId::new("v8.prepare")),
+        Some(StepExecutionOutcome::InfraFailedWithReason { .. })
+    ));
+    assert_eq!(store.lifecycle_name(), "cleanup-pending");
+    let record: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(store.root().join("run.json")).unwrap()).unwrap();
+    assert_eq!(
+        record["attempt_history"]["v8.prepare"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(record["states"]["v8.prepare"]["state"], "infra-failed");
+    assert!(
+        !record["states"]
+            .as_object()
+            .unwrap()
+            .values()
+            .any(|state| state["state"] == "running")
+    );
+    assert!(
+        record["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|issue| issue["message"] == "volume response timed out")
+    );
+}
+
+#[tokio::test]
 async fn graph_corruption_is_not_retried_and_primary_survives_unsafe_cleanup() {
     for step in ["v8.syntax", "v8.test.va"] {
         for unsafe_cleanup in [false, true] {

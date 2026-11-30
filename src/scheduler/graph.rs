@@ -166,6 +166,13 @@ impl Scheduler<'_> {
                 .await?;
         }
         let states = outcomes.values().map(outcome_state).collect::<Vec<_>>();
+        // Drain workers and persist their terminal states before closing the running lifecycle.
+        if unsafe_resources {
+            self.store.mark_cleanup_pending(
+                "graph.cleanup-uncertain",
+                "worker resources require reconciliation",
+            )?;
+        }
         Ok(RunSummary {
             exit_code: aggregate_exit(self.cancellation.is_cancelled(), &states),
             outcomes,
@@ -439,8 +446,7 @@ async fn run_epoch(
             stop.cancel();
         }
         let outcome = if !result.resources_quiescent {
-            if result.outcome.is_non_retryable()
-                && let StepExecutionOutcome::InfraFailedWithReason { reason } = &result.outcome
+            if let StepExecutionOutcome::InfraFailedWithReason { reason } = &result.outcome
                 && let Err(failure) = store.with(|store| {
                     store.record_error(Some(finished.id.as_str()), &reason.code, &reason.message)
                 })
@@ -453,7 +459,7 @@ async fn run_epoch(
                     if matches!(plan.node(&finished.id).map(PlanNode::payload), Some(StepPayload::BuiltIn { kind, .. }) if kind.is_test()) {
                         store.mark_consumer_unsafe(finished.id.as_str())
                     } else {
-                        store.mark_cleanup_pending("graph.cleanup-uncertain", finished.id.as_str())
+                        store.record_error(Some(finished.id.as_str()), "graph.cleanup-uncertain", "worker resources require reconciliation")
                     }
                 })
                 && error.is_none()

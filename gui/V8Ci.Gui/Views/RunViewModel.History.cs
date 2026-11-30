@@ -36,9 +36,11 @@ public sealed partial class RunViewModel
         get
         {
             long? milliseconds = CurrentRun?.DurationMs ?? HistoryResult?.DurationMs;
-            if (CurrentRun is { State: "running" or "cleanup-pending" or "terminalizing" } &&
+            if (CurrentRun is { ExecutionStopped: false, State: "running" or "cleanup-pending" or "terminalizing" } &&
                 (CurrentRun.StartedAt ?? HistoryResult?.StartedAt) is { } start)
                 milliseconds = Math.Max(0, (long)(DateTimeOffset.UtcNow - start).TotalMilliseconds);
+            else if (CurrentRun is { ExecutionStopped: true, StartedAt: { } stoppedStart } stopped && milliseconds is null or 0)
+                milliseconds = Math.Max(0, (long)(stopped.ExecutionEnd - stoppedStart).TotalMilliseconds);
             if (milliseconds is null) return "Длительность: Нет данных";
             var seconds = milliseconds.Value / 1000;
             return $"Длительность: {seconds / 3600:00}:{seconds / 60 % 60:00}:{seconds % 60:00}";
