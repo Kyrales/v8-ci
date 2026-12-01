@@ -11,13 +11,13 @@ internal static class ImageCompatibility
 {
     internal static bool RequiresEdt(DocumentSet documents) => RunnerSourceRequirements.Read(documents).RequiresEdt;
 
-    internal static string Script(bool edt) => """
+    internal static string Script(bool edt) => ("""
         if ! command -v v8-runner >/dev/null 2>&1; then echo V8CI_INCOMPATIBLE:runner-missing; exit 0; fi
         if ! v8-runner --version >/dev/null 2>&1; then echo V8CI_INCOMPATIBLE:runner-broken; exit 0; fi
         found=0; for file in /opt/1cv8/x86_64/*/1cv8; do if test -x "$file"; then found=1; break; fi; done
         if test "$found" = 0 && ! command -v 1cv8 >/dev/null 2>&1; then echo V8CI_INCOMPATIBLE:platform-missing; exit 0; fi
         """ + (edt?"\nif ! test -x /opt/1C/1CE/components/1cedt/1cedt && ! command -v 1cedtcli >/dev/null 2>&1; then echo V8CI_INCOMPATIBLE:edt-missing; exit 0; fi":"")+
-        "\necho V8CI_COMPATIBLE";
+        "\necho V8CI_COMPATIBLE").ReplaceLineEndings("\n");
 
     internal static void ValidateMetadata(string json,string id)
     {
