@@ -20,6 +20,7 @@ pub mod runner;
 pub mod scheduler;
 pub mod stage_log;
 pub mod steps;
+mod user_storage;
 
 use cli::{CiContextSource, Cli, Command, SegmentBoundary};
 use config::{
@@ -569,7 +570,10 @@ struct ValidationRoot(std::path::PathBuf, bool);
 
 impl ValidationRoot {
     fn create() -> Result<Self, AppError> {
-        let path = std::env::temp_dir().join(format!("v8-ci-validate-{}", uuid::Uuid::new_v4()));
+        let parent = user_storage::directory("service/workspaces/validation").map_err(|error| {
+            AppError::Unavailable(format!("cannot prepare validation storage: {error}"))
+        })?;
+        let path = parent.join(format!("v8-ci-validate-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&path).map_err(|error| {
             AppError::Unavailable(format!("cannot create private validation root: {error}"))
         })?;

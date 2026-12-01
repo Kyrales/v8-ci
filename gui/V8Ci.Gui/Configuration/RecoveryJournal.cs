@@ -10,7 +10,7 @@ internal sealed record RecoveryPackage(int Version, string ProjectId, string Con
 
 internal static class RecoveryJournal
 {
-    public static string DefaultRoot => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "v8-ci-gui", "backups");
+    public static string DefaultRoot => V8Ci.Gui.Storage.UserStorage.PathFor("service/backups");
     private const int MaximumPacketBytes = 64 * 1024 * 1024;
 
     public static string PathFor(DocumentSet documents, string root)

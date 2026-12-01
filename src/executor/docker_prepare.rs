@@ -473,12 +473,18 @@ rm /volume/input.tar
         executor: &DockerExecutor<'_>,
     ) -> Result<(), ExecutorError> {
         self.quiesce(executor).await?;
+        // No inputs or runner commands can execute before Created is persisted.
+        if self.record.state == PrepareWorkspaceState::Intent {
+            return Ok(());
+        }
         // Enumerate rather than import a fixed runner log list. The manifest is a
         // file, so ProcessPort's stdout capture limit cannot truncate diagnostics.
         self.helper(executor, r#"rm -rf /exchange/diagnostics
 mkdir -p /exchange/diagnostics
-cd /volume/m1
 : > /exchange/diagnostics.sha256
+if test ! -e /volume/m1 && test ! -L /volume/m1; then exit 0; fi
+test ! -L /volume/m1
+cd /volume/m1
 find . -type f -print0 | while IFS= read -r -d '' file; do
  case "$file" in
   *.log|*.log.*|*/logs/*|*/diagnostics/*|*/technology/*|*/result.exit|*/1cedtcli*|*/platform.out*|*/platform.stderr*)
@@ -611,7 +617,7 @@ cp --parents -- "$1" /exchange/database/
         }
         executor.verify_endpoint(cancellation.clone()).await?;
         let os = executor
-            .docker_control(&["info", "--format", "{{.OSType}}"], None)
+            .docker_prepare_control(&["info", "--format", "{{.OSType}}"], log.clone())
             .await?;
         if os.status != ProcessStatus::Exited(0)
             || os.stdout.truncated
@@ -691,7 +697,7 @@ cp --parents -- "$1" /exchange/database/
             .map_err(store_error)?;
         let name = &workspace.record.name;
         let output = executor
-            .docker_control(
+            .docker_prepare_control(
                 &[
                     "volume",
                     "create",
@@ -703,7 +709,7 @@ cp --parents -- "$1" /exchange/database/
                     &format!("v8-ci.nonce={}", workspace.record.nonce),
                     name,
                 ],
-                None,
+                workspace.log.clone(),
             )
             .await?;
         if output.status != ProcessStatus::Exited(0)
@@ -773,8 +779,8 @@ cp --parents -- "$1" /exchange/database/
             return Err(ExecutorError::DockerEndpointMismatch);
         }
         executor.verify_endpoint(CancellationToken::new()).await?;
-        let output = executor.docker_control(&["volume", "inspect", "--format",
-            "{{ index .Labels \"v8-ci.run\" }}|{{ index .Labels \"v8-ci.step\" }}|{{ index .Labels \"v8-ci.nonce\" }}", &self.record.name], None).await?;
+        let output = executor.docker_prepare_control(&["volume", "inspect", "--format",
+            "{{ index .Labels \"v8-ci.run\" }}|{{ index .Labels \"v8-ci.step\" }}|{{ index .Labels \"v8-ci.nonce\" }}", &self.record.name], self.log.clone()).await?;
         let expected = format!("{}|v8.prepare|{}", self.record.run_id, self.record.nonce);
         if output.status != ProcessStatus::Exited(0)
             || output.stdout.truncated
@@ -1429,6 +1435,8 @@ mod tests {
         bad_export: bool,
         frozen_yaml: Option<Vec<u8>>,
         bsp_source: Option<String>,
+        slow_create: bool,
+        logged_controls: Vec<String>,
     }
     struct Port {
         state: Mutex<State>,
@@ -1456,6 +1464,13 @@ mod tests {
                 .map(|arg| arg.to_string_lossy().to_string())
                 .collect::<Vec<_>>();
             let mut state = self.state.lock().unwrap();
+            if request.log.is_some() {
+                if let Some(index) = args.iter().position(|arg| arg == "volume") {
+                    state
+                        .logged_controls
+                        .push(format!("volume {}", args[index + 1]));
+                }
+            }
             if args.iter().any(|arg| arg == "context") {
                 return output(if state.wrong_endpoint {
                     "tcp://foreign"
@@ -1469,6 +1484,9 @@ mod tests {
             if let Some(index) = args.iter().position(|arg| arg == "volume") {
                 match args[index + 1].as_str() {
                     "create" => {
+                        if state.slow_create && request.timeout < Duration::from_secs(8) {
+                            return Err(ProcessError::Timeout);
+                        }
                         state.creates += 1;
                         let json: serde_json::Value = serde_json::from_slice(
                             &std::fs::read(self.root.join("run.json")).unwrap(),
@@ -1696,6 +1714,21 @@ mod tests {
         .await
         .unwrap();
         assert!(port.state.lock().unwrap().intent_seen);
+        {
+            let state = port.state.lock().unwrap();
+            assert!(
+                state
+                    .logged_controls
+                    .iter()
+                    .any(|command| command == "volume create")
+            );
+            assert!(
+                state
+                    .logged_controls
+                    .iter()
+                    .any(|command| command == "volume inspect")
+            );
+        }
         DockerPrepareWorkspace::reconcile_logged(&docker, &mut store, Some(log))
             .await
             .unwrap();
@@ -1710,6 +1743,54 @@ mod tests {
             assert!(text.contains(&format!("{operation}: начало")));
             assert!(text.contains(&format!("{operation}: завершено; длительность=")));
         }
+    }
+
+    #[tokio::test]
+    async fn docker_prepare_creation_allows_slow_docker_response() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+        let port = Port {
+            state: Mutex::new(State {
+                slow_create: true,
+                ..Default::default()
+            }),
+            root: store.root().into(),
+        };
+        let docker = executor(&port, temp.path());
+        DockerPrepareWorkspace::create(&docker, &mut store, 1, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(port.state.lock().unwrap().creates, 1);
+    }
+
+    #[tokio::test]
+    async fn docker_prepare_intent_cleanup_does_not_export_uninitialized_workspace() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+        let port = Port {
+            state: Mutex::new(State {
+                bad_export: true,
+                ..Default::default()
+            }),
+            root: store.root().into(),
+        };
+        let docker = executor(&port, temp.path());
+        let record = PrepareWorkspaceRecord::intent(
+            "run-test",
+            1,
+            docker.docker_identity().unwrap().clone(),
+        );
+        port.state.lock().unwrap().labels =
+            Some(format!("{}|v8.prepare|{}", record.run_id, record.nonce));
+        store.write_prepare_workspace(record).unwrap();
+        DockerPrepareWorkspace::reconcile(&docker, &mut store)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.prepare_workspace().unwrap().state,
+            PrepareWorkspaceState::Removed
+        );
+        assert_eq!(port.state.lock().unwrap().removes, 1);
     }
 
     #[tokio::test]

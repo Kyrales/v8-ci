@@ -17,9 +17,7 @@ public sealed class ProjectCatalog
 
     public ProjectCatalog(string? catalogPath = null)
     {
-        this.catalogPath = catalogPath ?? Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "v8-ci-gui", "projects.json");
+        this.catalogPath = catalogPath ?? V8Ci.Gui.Storage.UserStorage.PathFor("projects.json");
         if (!File.Exists(this.catalogPath)) return;
         // Resolve aliases when reloading; unavailable directories are skipped.
         string[] stored;
@@ -75,7 +73,7 @@ public sealed class ProjectCatalog
         var temp = catalogPath + "." + Guid.NewGuid() + ".tmp";
         try
         {
-            File.WriteAllText(temp, JsonSerializer.Serialize(Projects.Select(p => p.RepositoryPath)), Encoding.UTF8);
+            File.WriteAllText(temp, JsonSerializer.Serialize(Projects.Select(p => p.RepositoryPath), V8Ci.Gui.Storage.SettingsJson.Options), Encoding.UTF8);
             File.Move(temp, catalogPath, true);
         }
         finally { if (File.Exists(temp)) File.Delete(temp); }

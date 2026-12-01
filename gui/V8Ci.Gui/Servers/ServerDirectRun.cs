@@ -103,7 +103,7 @@ internal sealed partial class ServerDirectRun(IServerSsh ssh, ServerProfile prof
         foreach (var name in executor["env"] as JsonArray ?? [])
             if (name?.GetValue<string>() is { } key && request.Environment.TryGetValue(key,out var value)) referenced[key]=value;
         if(profile.DockerConfigPath is {} dockerConfig)referenced["DOCKER_CONFIG"]=ServerSsh.ValidateAbsolutePath(dockerConfig);
-        var archive = Path.Combine(Path.GetTempPath(),"v8-ci-direct-"+id+".tar.gz");
+        var archive = Path.Combine(V8Ci.Gui.Storage.UserStorage.TemporaryRoot,"v8-ci-direct-"+id+".tar.gz");
         var stagingPrepared=false;
         var launchDispatched=false;
         try

@@ -25,11 +25,11 @@ public sealed record PolicyDraft(string Path, string Text, IReadOnlyList<string>
 /// Building or saving this document never constitutes acceptance of those requests.</summary>
 public sealed partial class PolicyBuilder(string? policiesRoot = null)
 {
-    public static string DefaultRoot => System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "v8-ci-gui", "policies");
+    public static string DefaultRoot => V8Ci.Gui.Storage.UserStorage.PathFor("security/policies");
 
     public PolicyDraft Build(ProjectIdentity project, DocumentSet documents, bool staged,
         IReadOnlyDictionary<string, string>? environment = null, PolicyExceptions? exceptions = null,
-        ContinuationPolicySettings? continuation = null, string? profileName = null)
+        ContinuationPolicySettings? continuation = null, string? profileName = null, IReadOnlySet<string>? preparedDirectories = null)
     {
         if (project != documents.Project) throw new ArgumentException("Настройки принадлежат другому проекту.");
         if (staged && continuation is null) throw new InvalidOperationException("Для продолжения CI задайте и проверьте корни состояния, инструменты и аренду процесса.");
@@ -78,8 +78,8 @@ public sealed partial class PolicyBuilder(string? policiesRoot = null)
                 value = resolved;
             }
             var path = System.IO.Path.GetFullPath(value, documents.ConfigurationRoot);
-            if (!Directory.Exists(path) && !File.Exists(path)) throw new InvalidOperationException("Путь разрешения не существует: " + field);
-            path = ProjectCatalog.FinalPath(path);
+            if (!Directory.Exists(path) && !File.Exists(path) && preparedDirectories?.Contains(path) != true) throw new InvalidOperationException("Путь разрешения не существует: " + field);
+            path = Directory.Exists(path)||File.Exists(path)?ProjectCatalog.FinalPath(path):path;
             var profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
             if (path.Equals(System.IO.Path.GetPathRoot(path), StringComparison.OrdinalIgnoreCase) ||
                 path.Equals(profile, StringComparison.OrdinalIgnoreCase))
@@ -196,11 +196,11 @@ public sealed partial class PolicyBuilder(string? policiesRoot = null)
             {
                 if (string.IsNullOrEmpty(entry.Key) || entry.Key.Length > 128 || entry.Key.Any(char.IsControl)) throw new InvalidOperationException("Некорректный ID корня состояния.");
                 var path = ExplicitRoot(entry.Value, "Корень состояния " + entry.Key);
-                if (!Directory.Exists(path)) throw new InvalidOperationException("Корень состояния должен быть каталогом.");
+                if (!Directory.Exists(path)&&preparedDirectories?.Contains(path)!=true) throw new InvalidOperationException("Корень состояния должен быть каталогом.");
                 state.Add(entry.Key, path);
             }
             string DirectoryRoot(string path, string field)
-            { var result = ExplicitRoot(path, field); if (!Directory.Exists(result)) throw new InvalidOperationException("Ожидается каталог: " + field); return result; }
+            { var result = ExplicitRoot(path, field); if (!Directory.Exists(result)&&preparedDirectories?.Contains(result)!=true) throw new InvalidOperationException("Ожидается каталог: " + field); return result; }
             var export = options.CiExportRoots.Select(path => DirectoryRoot(path, "CI export")).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
             var durable = DirectoryRoot(options.DurableLockRoot, "Блокировки продолжения");
             var tools = options.ToolPaths.Select(path =>

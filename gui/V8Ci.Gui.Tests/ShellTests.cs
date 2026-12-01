@@ -14,6 +14,86 @@ namespace V8Ci.Gui.Tests;
 public sealed class ShellTests
 {
     [Fact]
+    public async Task GuiEnablesAutomaticGeneratedPolicyOnOpenAndReload()
+    {
+        var root = Directory.CreateTempSubdirectory("shell-auto-policy-").FullName;
+        var shell = new ShellViewModel(environmentRoot: Path.Combine(root, "settings"));
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(root, "v8ci.yaml"),
+                "version: 2\ninfobase: {type: file, password: '${TEST_PERMISSION}'}\npipelines: {ci: [v8.prepare, v8.cleanup]}\n");
+            await File.WriteAllTextAsync(Path.Combine(root, "v8project.yaml"), "workPath: build\n");
+            shell.ReviewPolicy = _ => throw new Exception("Generated GUI policy must not open a confirmation dialog");
+            Assert.True(await shell.SelectProjectAsync(ProjectCatalog.Resolve(root), default), shell.Error);
+            Assert.True(shell.PolicySettings!.AutomaticallyTrustGenerated);
+            Assert.False(shell.Run!.NeedsPolicyReview);
+            Assert.True(await shell.SaveDocumentsAsync(default), shell.Error);
+            Assert.True(shell.PolicySettings.IsTrusted);
+            Assert.True(await shell.ReloadDocumentsAsync(default), shell.Error);
+            Assert.True(shell.PolicySettings!.AutomaticallyTrustGenerated);
+            Assert.True(shell.PolicySettings.IsTrusted);
+        }
+        finally { shell.DisposeOperations(); Directory.Delete(root, true); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OperationRefreshSurvivesNavigationChangingRunModels(bool retainedRun)
+    {
+        var root=Directory.CreateTempSubdirectory("shell-navigation-refresh-").FullName;
+        var registry=new OperationRegistry(Path.Combine(root,"operations"));
+        var shell=new ShellViewModel(environmentRoot:Path.Combine(root,"settings"),operations:registry);
+        try
+        {
+            var project=ProjectCatalog.Resolve(root);
+            Assert.True(await shell.SelectProjectAsync(project,default));
+            var id=Guid.NewGuid();
+            registry.Reserve(new(id,project,OperationKind.Run,Path.Combine(root,"v8-ci.exe"),["run","ci"],root,new Dictionary<string,string>(),[],[]));
+            registry.Release(id,0);
+            var current=shell.Run!;
+            await current.ObserveRecoveredAsync(Assert.Single(registry.Records),default);
+            var added=new V8Ci.Gui.Views.RunViewModel(shell.Documents!,shell.EnvironmentSettings!,operations:registry,localImages:shell.LocalImages);
+            const System.Reflection.BindingFlags modelFields=System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Instance;
+            if(retainedRun)
+            {
+                ((Dictionary<string,V8Ci.Gui.Views.RunViewModel>)typeof(ShellViewModel).GetField("runModels",modelFields)!.GetValue(shell)!).Clear();
+                ((List<V8Ci.Gui.Views.RunViewModel>)typeof(ShellViewModel).GetField("retainedRuns",modelFields)!.GetValue(shell)!).Add(current);
+            }
+            var registered=false;
+            // Reproduce navigation registration at the exact observation notification, without
+            // relying on disk speed or a timer to land between two MoveNext calls.
+            System.ComponentModel.PropertyChangedEventHandler change=(_,args)=>
+            {
+                if(registered || args.PropertyName!=nameof(V8Ci.Gui.Views.RunViewModel.AllureReport))return;
+                registered=true;
+                const System.Reflection.BindingFlags flags=System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Instance;
+                if(retainedRun)
+                    ((List<V8Ci.Gui.Views.RunViewModel>)typeof(ShellViewModel).GetField("retainedRuns",flags)!.GetValue(shell)!).Add(added);
+                else
+                    ((Dictionary<string,V8Ci.Gui.Views.RunViewModel>)typeof(ShellViewModel).GetField("runModels",flags)!.GetValue(shell)!).Add("newly-opened-project",added);
+                shell.SelectedSection=7;
+            };
+            current.PropertyChanged+=change;
+            try
+            {
+                await shell.RefreshOperationsAsync(default);
+                Assert.True(registered);
+                Assert.Equal(id,current.RecoveredOperationId);
+                for(var repeat=0;repeat<50;repeat++)
+                {
+                    shell.SelectedSection=repeat%shell.Sections.Count;
+                    await shell.RefreshOperationsAsync(default);
+                }
+                Assert.Null(shell.Error);
+                Assert.Single(registry.Records);
+            }
+            finally { current.PropertyChanged-=change; }
+        }
+        finally { shell.DisposeOperations();Directory.Delete(root,true); }
+    }
+
+    [Fact]
     public async Task CancelChangesReloadsSavedProfileWithoutWritingDraft()
     {
         var root=Directory.CreateTempSubdirectory("cancel-settings-").FullName;

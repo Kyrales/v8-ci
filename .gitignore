@@ -9,9 +9,9 @@ docs/superpowers/
 AGENTS.md
 
 .playwright-cli/
-deploy-v8-ci-145.ps1
-deploy-v8-ci-145.cmd
-deploy-v8-ci-145.md
+deploy-v8-*.ps1
+deploy-v8-*.cmd
+deploy-v8-*.md
 
 **/__pycache__/
 **/TestResults/

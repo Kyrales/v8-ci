@@ -5,8 +5,7 @@ namespace V8Ci.Gui.Projects;
 
 internal sealed class ProjectConfigurationPaths(string? preferencesRoot)
 {
-    private readonly string root = Path.Combine(preferencesRoot ?? Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "v8-ci-gui"), "configuration-paths");
+    private readonly string root = Path.Combine(preferencesRoot ?? V8Ci.Gui.Storage.UserStorage.PathFor("preferences"), "configuration-paths");
 
     private string PreferencePath(ProjectIdentity project) => Path.Combine(root,
         Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(project.Id))) + ".json");
@@ -41,7 +40,7 @@ internal sealed class ProjectConfigurationPaths(string? preferencesRoot)
         var temporary = file + "." + Guid.NewGuid() + ".tmp";
         try
         {
-            File.WriteAllText(temporary, JsonSerializer.Serialize(new Selection(current, history)));
+            File.WriteAllText(temporary, JsonSerializer.Serialize(new Selection(current, history), V8Ci.Gui.Storage.SettingsJson.Options));
             File.Move(temporary, file, true);
         }
         finally { if (File.Exists(temporary)) File.Delete(temporary); }

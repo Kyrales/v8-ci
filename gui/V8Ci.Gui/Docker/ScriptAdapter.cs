@@ -58,7 +58,7 @@ public sealed partial class ScriptAdapter
     }
     private static string CreatePrivateDirectory()
     {
-        var root = Path.Combine(Path.GetTempPath(), "v8-ci-script-" + Guid.NewGuid().ToString("N"));
+        var root = Path.Combine(V8Ci.Gui.Storage.UserStorage.TemporaryRoot, "v8-ci-script-" + Guid.NewGuid().ToString("N"));
         var security = new DirectorySecurity(); security.SetAccessRuleProtection(true, false);
         security.AddAccessRule(new FileSystemAccessRule(WindowsIdentity.GetCurrent().User!, FileSystemRights.FullControl,
             InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));

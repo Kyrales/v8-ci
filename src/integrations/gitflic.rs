@@ -1268,7 +1268,8 @@ struct AskPassDirectory {
 
 impl AskPassDirectory {
     fn create() -> Result<Self, IntegrationError> {
-        let root = std::env::temp_dir().join(format!("v8-ci-git-askpass-{}", uuid::Uuid::new_v4()));
+        let root = crate::user_storage::directory("cache/temporary")?
+            .join(format!("v8-ci-git-askpass-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root)?;
         fs::create_dir_all(root.join("objects"))?;
         fs::create_dir_all(root.join("refs/heads"))?;

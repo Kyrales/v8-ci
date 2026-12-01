@@ -53,7 +53,7 @@ public sealed class OnecImagesRecipe
         }
         var seed = RegularFile(project, settings.SeedPath);
         if (Path.GetFileName(seed).StartsWith(".env",StringComparison.OrdinalIgnoreCase) || seed.EndsWith(".lic",StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("Выберите файл seed-базы.");
-        var temporary = Directory.CreateTempSubdirectory("v8-ci-seed-archive-").FullName;
+        var temporary = V8Ci.Gui.Storage.UserStorage.CreateTemporaryDirectory("v8-ci-seed-archive-");
         var archive = Path.Combine(temporary,"base-ib.tar.gz");
         try
         {

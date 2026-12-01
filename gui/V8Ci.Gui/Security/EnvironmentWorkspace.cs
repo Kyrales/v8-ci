@@ -57,7 +57,7 @@ public sealed class EnvironmentWorkspace
 
     public static async Task<EnvironmentWorkspace> LoadAsync(DocumentSet documents, string? root, CancellationToken ct, bool useProjectPlainFile = true)
     {
-        root ??= Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "v8-ci-gui", "environments");
+        root ??= V8Ci.Gui.Storage.UserStorage.PathFor("preferences/environments");
         var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(documents.Project.Id)));
         var path = Path.Combine(Path.GetFullPath(root), key, "environment.bin");
         var file = await documents.AddDocumentAsync(path, DocumentRole.ProtectedEnvironment, ct).ConfigureAwait(false);
@@ -89,7 +89,7 @@ public sealed class EnvironmentWorkspace
         { throw new IOException("Не удалось прочитать настройки окружения проекта."); }
     }
 
-    private void WriteStored(StoredEnvironment stored) => documents.SetDraft(protectedDocument.Path, JsonSerializer.Serialize(stored));
+    private void WriteStored(StoredEnvironment stored) => documents.SetDraft(protectedDocument.Path, JsonSerializer.Serialize(stored, V8Ci.Gui.Storage.SettingsJson.Options));
 
     private async Task<ConfigurationDocument> AttachPlainFileAsync(string path, CancellationToken ct)
     {

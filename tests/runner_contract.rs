@@ -1123,6 +1123,140 @@ fn empty_file_assignment_can_remove_inherited_credentials() {
 }
 
 #[tokio::test]
+async fn syntax_reported_platform_log_is_included_in_stage_diagnostics() {
+    use v8_ci::config::{EnvError, EnvSource, Selection, load_config, resolve_config};
+    use v8_ci::domain::StepId;
+    use v8_ci::process::ProcessLogContext;
+    use v8_ci::stage_log::StageLogWriter;
+    struct Env;
+    impl EnvSource for Env {
+        fn get(&self, _: &str) -> Result<Option<String>, EnvError> {
+            Ok(None)
+        }
+        fn clone_box(&self) -> Box<dyn EnvSource> {
+            Box::new(Env)
+        }
+    }
+    for case in [
+        "absolute",
+        "relative",
+        "outside",
+        "parent",
+        "junction",
+        "incomplete",
+    ] {
+        let temp = tempdir().unwrap();
+        let project = temp.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(project.join("v8project.yaml"), "basePath: .\n").unwrap();
+        let config_file = project.join("v8ci.yaml");
+        fs::write(&config_file, "version: 2\ninfobase: {type: file}\npipelines: {ci: [v8.prepare, v8.syntax, v8.cleanup]}\n").unwrap();
+        let resolved = resolve_config(
+            load_config(&config_file, &Env).unwrap(),
+            Selection::default(),
+            &HostPolicy::deny_all(),
+        )
+        .unwrap();
+        let plan = v8_ci::planner::Planner::build(&resolved, "ci").unwrap();
+        let redactions = RedactionSet::from_secrets([SecretString::new("platform-secret")]);
+        let mut store = RunStore::create(temp.path(), redactions.clone()).unwrap();
+        store.write_plan(&plan).unwrap();
+        store.begin_stage_log(&StepId::new("v8.syntax"), 1).unwrap();
+        store.activate_stage_log(&StepId::new("v8.syntax")).unwrap();
+        let path = store.root().join("v8_syntax.log");
+        let writer = StageLogWriter::open(path.clone(), redactions.clone())
+            .await
+            .unwrap();
+        let attempt = store.root().join("steps/syntax/attempt-1");
+        fs::create_dir_all(attempt.join("custom")).unwrap();
+        fs::write(
+            attempt.join("custom/designer.log"),
+            "Первичная ошибка Конфигуратора platform-secret\n",
+        )
+        .unwrap();
+        let mut response: serde_json::Value =
+            serde_json::from_slice(&load("syntax-issues.json")).unwrap();
+        let reported = match case {
+            "relative" => "custom/designer.log".to_owned(),
+            "outside" => {
+                let outside = temp.path().join("outside.log");
+                fs::write(&outside, "PRIVATE OUTSIDE LOG").unwrap();
+                outside
+                    .to_string_lossy()
+                    .trim_start_matches(r"\\?\")
+                    .to_owned()
+            }
+            "parent" => "../outside.log".to_owned(),
+            "junction" => {
+                let outside = temp.path().join("outside");
+                fs::create_dir(&outside).unwrap();
+                fs::write(outside.join("designer.log"), "PRIVATE OUTSIDE LOG").unwrap();
+                let link = attempt.join("linked");
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(&outside, &link).unwrap();
+                #[cfg(windows)]
+                assert!(
+                    std::process::Command::new("cmd")
+                        .args(["/c", "mklink", "/J"])
+                        .arg(&link)
+                        .arg(&outside)
+                        .output()
+                        .unwrap()
+                        .status
+                        .success()
+                );
+                "linked/designer.log".to_owned()
+            }
+            _ => attempt
+                .join("custom/designer.log")
+                .to_string_lossy()
+                .trim_start_matches(r"\\?\")
+                .to_owned(),
+        };
+        response["data"]["platform_log_path"] = serde_json::json!(reported);
+        if case == "incomplete" {
+            response["data"]["status"] = serde_json::json!("unsupported-status");
+        }
+        let port = RecordingPort::new([
+            Ok(process_output(
+                0,
+                String::from_utf8(load("version-ok.json")).unwrap(),
+                "",
+            )),
+            Ok(process_output(3, response.to_string(), "")),
+        ]);
+        let runner = temp.path().join("v8-runner.exe");
+        fs::write(&runner, []).unwrap();
+        let context = local_context(&port, &project, store.root(), &runner).await;
+        let config = effective(&project, attempt);
+        let result = RunnerClient::new(&context, &mut store, redactions.clone())
+            .with_log(ProcessLogContext {
+                stage_id: "v8.syntax".into(),
+                process_id: "syntax".into(),
+                command: "syntax".into(),
+                stage: writer.handle(),
+                redactions,
+            })
+            .syntax("syntax/attempt-1", config, &[], CancellationToken::new())
+            .await;
+        if case == "incomplete" {
+            assert!(result.is_err());
+        } else {
+            assert_eq!(result.unwrap().outcome, CommandOutcome::TestFailed);
+        }
+        writer.finish("test-failed").await.unwrap();
+        let text = fs::read_to_string(path).unwrap();
+        assert_eq!(
+            text.contains("Первичная ошибка Конфигуратора"),
+            !matches!(case, "outside" | "parent" | "junction"),
+            "case={case}: {text}"
+        );
+        assert!(!text.contains("platform-secret"));
+        assert!(!text.contains("PRIVATE OUTSIDE LOG"));
+    }
+}
+
+#[tokio::test]
 async fn syntax_client_uses_existing_alias_and_retains_structured_diagnostics() {
     let temp = tempdir().unwrap();
     let project = temp.path().join("project");

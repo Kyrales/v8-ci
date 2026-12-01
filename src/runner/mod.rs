@@ -363,7 +363,27 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
             });
         }
 
-        self.import_external_logs(&diagnostic_step, &cwd).await?;
+        // The platform /Out file is independent of the runner's stdout envelope.
+        // Preserve it even when classification below rejects a failed/incomplete reply.
+        let reported_log = if command == RunnerCommand::Syntax {
+            result
+                .as_ref()
+                .ok()
+                .and_then(|output| {
+                    serde_json::from_str::<serde_json::Value>(&output.stdout.text).ok()
+                })
+                .and_then(|value| {
+                    value
+                        .get("data")?
+                        .get("platform_log_path")?
+                        .as_str()
+                        .map(PathBuf::from)
+                })
+        } else {
+            None
+        };
+        self.import_external_logs(&diagnostic_step, &cwd, reported_log.as_deref())
+            .await?;
 
         match result {
             Ok(output) => {
@@ -505,10 +525,11 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
         }
     }
 
-    async fn import_external_logs(
+    pub(crate) async fn import_external_logs(
         &mut self,
         operation: &str,
         directory: &Path,
+        reported_log: Option<&Path>,
     ) -> Result<(), RunnerClientError> {
         let Some(log_context) = self.log.clone() else {
             return Ok(());
@@ -537,6 +558,14 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
             .collect::<Vec<_>>();
         sources.extend([
             (
+                "platform.out.log".to_owned(),
+                operation_root.join("platform.out.log"),
+            ),
+            (
+                "platform.stderr.log".to_owned(),
+                operation_root.join("platform.stderr.log"),
+            ),
+            (
                 "logs/mcp/actions.log".to_owned(),
                 operation_root.join("logs/mcp/actions.log"),
             ),
@@ -557,6 +586,32 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
                 operation_root.join("edt-build-workspace/.metadata/1cedtcli-shutdown-hook.log"),
             ),
         ]);
+        if let Some(reported) = reported_log {
+            let mapped = self.executor.map_path(operation_root)?;
+            let relative = if reported.has_root() {
+                reported.strip_prefix(Path::new(mapped.as_str())).ok()
+            } else {
+                Some(reported)
+            };
+            if let Some(relative) = relative.filter(|path| {
+                !path.as_os_str().is_empty()
+                    && path
+                        .components()
+                        .all(|part| matches!(part, std::path::Component::Normal(_)))
+            }) {
+                let path = operation_root.join(relative);
+                if !sources.iter().any(|(_, existing)| existing == &path) {
+                    sources.push((relative.to_string_lossy().into_owned(), path));
+                }
+            } else {
+                log.message(
+                    "ЛОГ-ФАЙЛ",
+                    format!("{operation}: отклонён путь платформенного лога вне каталога операции"),
+                )
+                .await
+                .map_err(|error| RunnerClientError::ExternalLog(error.to_string()))?;
+            }
+        }
         if validate_external_log_chain(operation_root, Path::new("logs/platform")).is_ok()
             && let Ok(platform_dir) = operation_dir.open_dir("logs/platform")
             && let Ok(entries) = platform_dir.entries()

@@ -11,13 +11,34 @@ public sealed class ProjectImageCompatibilityTests
 {
     private const string Id="sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CompatibilityScriptUsesUnixLineEndings(bool edt)
+    {
+        var script = ImageCompatibility.Script(edt);
+        Assert.DoesNotContain("\r", script);
+        Assert.Contains("\necho V8CI_COMPATIBLE", script);
+    }
+
+    [Theory]
     [InlineData("local/example-ci:old",null,true)]
     [InlineData("registry.test/team/example-ci:old",null,true)]
-    [InlineData("local/example-other:old",null,false)]
+    [InlineData("local/example-other:old",null,true)]
     [InlineData("local/other:old","example",true)]
     [InlineData("local/example-ci:old","other",false)]
     public void ProjectMatchIsBoundedAndPrefersExplicitLabel(string reference,string? label,bool matches)
         =>Assert.Equal(matches,ProjectImages.Matches(new(reference,Id,[],true){ProjectName=label is null?null:ProjectImages.Identity(label)},"example",[]));
+
+    [Theory]
+    [InlineData("registry.example/team/otus-jenkinsexample-xml-ci:tag", true)]
+    [InlineData("registry.example/team/otus_JenkinsExample-edt-ci:tag", true)]
+    [InlineData("registry.example/team/otus-jenkinsexample:tag", true)]
+    [InlineData("local/prefix-otus-jenkinsexample-ci:tag", true)]
+    [InlineData("local/otus-jenkinsexample2-ci:tag", false)]
+    [InlineData("local/nototus-jenkinsexample-ci:tag", false)]
+    [InlineData("registry.example/otus-jenkinsexample/another-project:tag", false)]
+    public void ProjectNameFilterMatchesBoundedNamesWithEquivalentSeparators(string reference, bool matches)
+        => Assert.Equal(matches, ProjectImages.Matches(new(reference, Id, [], true), "otus_JenkinsExample", []));
 
     [Fact]
     public void PortableProjectLabelsPreserveUnicodeAndAvoidSlugCollisions()
@@ -71,9 +92,11 @@ public sealed class ProjectImageCompatibilityTests
         Assert.StartsWith("Не удалось",error.Message);Assert.Equal(3,ssh.Commands.Count);
     }
     [Fact]
+    [Trait("Category", "Workstation")]
     public async Task RealSshImagePassesSameQuickCheck()
     {
-        if(Environment.GetEnvironmentVariable("V8CI_LIVE_SSH_IMAGE_CHECK")!="1")return;
+        if(Environment.GetEnvironmentVariable("V8CI_LIVE_SSH_IMAGE_CHECK")!="1")
+            throw new InvalidOperationException("Set V8CI_LIVE_SSH_IMAGE_CHECK=1 and configure the SSH image check target.");
         var host=Environment.GetEnvironmentVariable("V8CI_LIVE_SSH_IMAGE_HOST")??"192.0.2.43";
         var store=new ServerProfileStore();var profile=store.Load().Single(item=>item.Host==host);
         var ssh=new ServerSsh(profile,store);
@@ -84,9 +107,11 @@ public sealed class ProjectImageCompatibilityTests
         Assert.Equal(0,containers.ExitCode);Assert.Empty(containers.Output.Trim());
     }
     [Fact]
+    [Trait("Category", "Workstation")]
     public async Task RealCurrentProjectImagePassesQuickCheckWithoutContainersLeftBehind()
     {
-        if(Environment.GetEnvironmentVariable("V8CI_LIVE_IMAGE_CHECK")!="1")return;
+        if(Environment.GetEnvironmentVariable("V8CI_LIVE_IMAGE_CHECK")!="1")
+            throw new InvalidOperationException("Set V8CI_LIVE_IMAGE_CHECK=1 and prepare the Docker Desktop acceptance images.");
         var root=Directory.CreateTempSubdirectory("v8-ci-image-check-").FullName;
         try
         {

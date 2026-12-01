@@ -52,7 +52,7 @@ public static class StagedPolicyDefaults
     public static ContinuationPolicySettings Create(ProjectIdentity project, ContinuationPolicySettings existing,
         string? root = null, IReadOnlyList<string>? tools = null)
     {
-        root ??= Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "v8-ci-gui", "continuation");
+        root ??= V8Ci.Gui.Storage.UserStorage.PathFor("service/continuation");
         var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(project.Id)));
         var directory = Path.Combine(Path.GetFullPath(root), key);
         return existing with

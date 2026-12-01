@@ -96,8 +96,10 @@ public partial class ServersView
         var preferences=Shell.LocalImages.Read(key)!;
         var active=preferences.WorkingImage;
         if(active?.EngineId!=desktop.EngineId||active?.Image.Endpoint!=desktop.Identity.Endpoint)active=null;
+        var configuredImage=preferences.WorkingImage is null?Shell.Run?.RunImageReference:null;
         var activeReference=images.FirstOrDefault(image=>image.Id==active?.Image.Id&&image.Reference==active.Image.Reference)?.Reference
-            ??images.FirstOrDefault(image=>image.Id==active?.Image.Id)?.Reference;
+            ??images.FirstOrDefault(image=>image.Id==active?.Image.Id)?.Reference
+            ??images.FirstOrDefault(image=>image.Reference==configuredImage)?.Reference;
         RenderImageSearch("local:"+key.ProjectId,images.OrderByDescending(image=>image.Reference==activeReference).ToArray(),image=>
         {
             var used=image.Reference==activeReference;
@@ -116,7 +118,7 @@ public partial class ServersView
             actions.Add(delete);
             return RenderImageRow(image,used,"Используется для CI",actions.ToArray());
         },image=>image.IsCiImage||image.Reference==activeReference,
-            image=>ProjectImages.Matches(image,documents.Project.Name,new[]{activeReference,preferences.PreviousImage?.Image.Reference,preferences.Composition.TargetRepository}));
+            image=>ProjectImages.Matches(image,documents.Project.Name,new[]{activeReference,Shell.Run?.RunImageReference,preferences.PreviousImage?.Image.Reference,preferences.Composition.TargetRepository}));
         if(images.Count==0)ContentPanel.Children.Add(Text("На текущем ПК нет образов."));
         }
         catch(Exception error) when(error is IOException or System.Text.Json.JsonException or InvalidOperationException or TimeoutException)

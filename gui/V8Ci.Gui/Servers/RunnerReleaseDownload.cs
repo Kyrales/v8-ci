@@ -26,7 +26,7 @@ internal static class RunnerReleaseDownload
     internal static async Task<RunnerDownload> PrepareAsync(RemoteImageInputs inputs,CancellationToken ct,IProgress<OfflinePreparationProgress>? progress=null)
     {
         var directory=inputs.ServerWithoutInternet?inputs.ImageFilesDirectory:
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"v8-ci-gui","image-files");
+            V8Ci.Gui.Storage.UserStorage.PathFor("cache/downloads");
         using var http=new HttpClient(new GitHubApiAuthorizationHandler()){Timeout=TimeSpan.FromMinutes(10)};
         http.DefaultRequestHeaders.UserAgent.ParseAdd("v8-ci-GUI");
         return await PrepareAsync(inputs,directory,http,ct,progress);
@@ -110,7 +110,7 @@ internal static class RunnerReleaseDownload
                             throw new IOException("Бинарник v8-runner не соответствует manifest.");
                     var provenancePath=Path.Combine(lease.DirectoryPath,"provenance.json");
                     var provenanceJson=JsonSerializer.Serialize(new{Repository="https://github.com/"+slug,Revision=revision,
-                        Commit=commit,Version=version,BinarySha256=binaryHash,ArchiveSha256=sha});
+                        Commit=commit,Version=version,BinarySha256=binaryHash,ArchiveSha256=sha},V8Ci.Gui.Storage.SettingsJson.Options);
                     if(File.Exists(provenancePath))SeedPreparation.RequireRegular(provenancePath);
                     if(!File.Exists(provenancePath)||await File.ReadAllTextAsync(provenancePath,ct)!=provenanceJson)
                         await File.WriteAllTextAsync(provenancePath,provenanceJson,ct);

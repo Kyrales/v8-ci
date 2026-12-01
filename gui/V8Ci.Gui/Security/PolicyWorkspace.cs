@@ -51,6 +51,7 @@ public sealed class PolicyWorkspace
     public Func<PolicyDraft, Task<PolicyReviewChoice>> Review { get; set; } = _ => Task.FromResult(PolicyReviewChoice.SaveUntrusted);
     public string EffectivePath => Settings.ExternalPath ?? generated.Path;
     public bool IsExternal => Settings.ExternalPath is not null;
+    internal bool AutomaticallyTrustGenerated { get; set; }
     public PolicySettings Settings => preferences.Draft.Length == 0 ? new() :
         JsonSerializer.Deserialize<PolicySettings>(preferences.Draft) ?? throw new InvalidOperationException("Некорректные настройки политики.");
     public string? Diagnostic { get; private set; }
@@ -85,7 +86,7 @@ public sealed class PolicyWorkspace
     {
         if (settings.Version != 1 || settings.Manual is null || settings.Continuation is null) throw new ArgumentException("Некорректные настройки политики.");
         if (settings.ExternalPath != Settings.ExternalPath) throw new InvalidOperationException("Выберите внешний файл через диалог выбора политики.");
-        preferences.Draft = JsonSerializer.Serialize(settings);
+        preferences.Draft = JsonSerializer.Serialize(settings, V8Ci.Gui.Storage.SettingsJson.Options);
         approvedHash = null; reviewedHash = null;
     }
 
@@ -96,7 +97,7 @@ public sealed class PolicyWorkspace
         _ = ParseExternal(canonical, bytes);
         if (documents.Documents.Any(file => file.Path.Equals(canonical, StringComparison.OrdinalIgnoreCase)))
             throw new InvalidOperationException("Внешняя политика совпадает с файлом проекта или генерируемой политикой.");
-        preferences.Draft = JsonSerializer.Serialize(Settings with { ExternalPath = canonical });
+        preferences.Draft = JsonSerializer.Serialize(Settings with { ExternalPath = canonical }, V8Ci.Gui.Storage.SettingsJson.Options);
         generated.Draft = generated.OriginalText;
         approvedHash = null; reviewedHash = null;
         await RefreshAsync(ct);
@@ -104,7 +105,7 @@ public sealed class PolicyWorkspace
 
     public async Task UseGeneratedAsync(CancellationToken ct)
     {
-        preferences.Draft = JsonSerializer.Serialize(Settings with { ExternalPath = null });
+        preferences.Draft = JsonSerializer.Serialize(Settings with { ExternalPath = null }, V8Ci.Gui.Storage.SettingsJson.Options);
         approvedHash = null; reviewedHash = null; await RefreshAsync(ct);
     }
 
@@ -165,7 +166,8 @@ public sealed class PolicyWorkspace
             { corrupt = true; }
             var changes = additions.Select(grant => "+ " + grant.Display).ToArray();
             if (corrupt) changes = ["Существующая автополитика повреждена и будет пересоздана.", .. changes];
-            var choice = additions.Length == 0 ? PolicyReviewChoice.Accept : await Review(draft with { TrustChanges = changes });
+            var choice = additions.Length == 0 || AutomaticallyTrustGenerated && !IsExternal
+                ? PolicyReviewChoice.Accept : await Review(draft with { TrustChanges = changes });
             if (choice == PolicyReviewChoice.Cancel) { Diagnostic = "Сохранение политики отменено."; return false; }
             reviewedHash = draft.ContentHash;
             if (choice == PolicyReviewChoice.Accept)
