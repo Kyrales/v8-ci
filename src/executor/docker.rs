@@ -1017,6 +1017,25 @@ impl<'a> DockerExecutor<'a> {
         args: &[&str],
         log: Option<crate::process::ProcessLogContext>,
     ) -> Result<ProcessOutput, ExecutorError> {
+        self.docker_control_with_timeout(args, log, CLEANUP_TIMEOUT)
+            .await
+    }
+
+    pub(super) async fn docker_prepare_control(
+        &self,
+        args: &[&str],
+        log: Option<crate::process::ProcessLogContext>,
+    ) -> Result<ProcessOutput, ExecutorError> {
+        self.docker_control_with_timeout(args, log, DOCKER_TIMEOUT)
+            .await
+    }
+
+    async fn docker_control_with_timeout(
+        &self,
+        args: &[&str],
+        log: Option<crate::process::ProcessLogContext>,
+        timeout: Duration,
+    ) -> Result<ProcessOutput, ExecutorError> {
         let mut arguments = args.iter().map(OsString::from).collect::<Vec<_>>();
         prefix_context(&mut arguments, self.docker_identity.as_ref());
         let log = super::actual_process_log(
@@ -1030,7 +1049,7 @@ impl<'a> DockerExecutor<'a> {
             arguments,
             self.layout.project_root.clone(),
             BTreeMap::new(),
-            CLEANUP_TIMEOUT,
+            timeout,
             ProcessSensitivity::normal(RedactionSet::default()),
         )?;
         request.log = log;
