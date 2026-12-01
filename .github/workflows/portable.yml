@@ -54,6 +54,10 @@ jobs:
           done
           exit 1
       - uses: actions/checkout@v6
+      - name: Validate release metadata before building
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: python3 tools/release-notes.py "$GITHUB_REF_NAME" > /dev/null
       - name: Build archive
         shell: bash
         run: |
@@ -158,14 +162,7 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
-          version="${GITHUB_REF_NAME#v}"
-          awk -v version="${version}" '
-            index($0, "## [" version "] - ") == 1 { found = 1; next }
-            found && /^## \[/ { exit }
-            found { print }
-            END { if (!found) exit 1 }
-          ' CHANGELOG.md > release-notes.md
-          test -s release-notes.md
+          python3 tools/release-notes.py "$GITHUB_REF_NAME" > release-notes.md
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
