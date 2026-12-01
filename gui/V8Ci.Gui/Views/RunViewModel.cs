@@ -66,13 +66,15 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
     private bool startingWithCheck;
     public bool CanStart => CanPrepare && !startingWithCheck && (!IsPartialPipeline || StageSelection is { ValidationError: null });
     public bool CanCancel => checking is not null || active && invocation?.CanCancel == true;
-    public string? Error { get => error; private set { error = value; Changed(); } }
+    public string? Error { get => error; private set { error = value; Changed(); Changed(nameof(Prerequisite)); } }
     public string Status { get => status; private set { status = value; Changed(); } }
-    public string Prerequisite => WorkspaceBlocked ? "Проект или его файлы заняты другой операцией" : documents.IsDirty ? "Сохраните изменения" : documents.ImportGuard?.IsBlocked == true ? "Заполните настройки после копирования" :
-        !documents.CanExecute ? "Проверьте настройки проекта" : documents.HostPolicy?.IsTrusted != true ? "Подтвердите политику хоста при сохранении" :
+    private string PrerequisiteReason => WorkspaceBlocked ? "Проект или его файлы заняты другой операцией" : documents.IsDirty ? "Сохраните изменения" : documents.ImportGuard?.IsBlocked == true ? "Заполните настройки после копирования" :
+        !documents.CanExecute ? "Проверьте настройки проекта" : documents.HostPolicy?.IsTrusted != true && !AutomaticGeneratedPolicy ? "Подтвердите политику хоста при сохранении" :
         !File.Exists(executable) ? "Не найден v8-ci.exe — укажите файл CLI" : !SelectionValid ? "Выберите pipeline и параметры запуска" : "";
+    public string Prerequisite => PrerequisiteReason == Error ? "" : PrerequisiteReason;
+    private bool AutomaticGeneratedPolicy => documents.HostPolicy is { AutomaticallyTrustGenerated: true, IsExternal: false };
     public string ExecutablePath { get => executable; set { if (!InputsEditable || executable == value) return; executable = value; Invalidate(); Changed(); } }
-    public bool NeedsPolicyReview => documents.HostPolicy is { IsTrusted: false } && InputsEditable;
+    public bool NeedsPolicyReview => documents.HostPolicy is { IsTrusted: false } && !AutomaticGeneratedPolicy && InputsEditable;
     public string? SelectedPipeline { get => pipeline; set { if (refreshingChoices || !InputsEditable || pipeline == value) return; pipelineSelectedExplicitly = true; pipeline = value; InvalidateCatalog(); Changed(); SegmentChoicesChanged(); } }
     public RunProfileChoice? SelectedProfile { get => profile; set { if (refreshingChoices || !InputsEditable || profile == value) return; profileSelectedExplicitly = true; profile = value; documents.HostPolicy?.SelectProfile(profile?.Name); InvalidateCatalog(); Changed(); Changed(nameof(IsDocker)); Changed(nameof(EffectiveProfileName)); Changed(nameof(RunImageSummary)); Changed(nameof(RunImageReference)); } }
     public bool IsStaged { get => staged; set { if (!InputsEditable || staged == value) return; staged = value; Invalidate(); Changed(); SegmentChoicesChanged(); } }
@@ -278,7 +280,37 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
         {
             await documents.ReloadSourceDocumentsAsync(ct);
             if (documents.CanExecute && documents.HostPolicy is { } policy)
-            { if (structuralOnly || IsPartialPipeline) await policy.RefreshSavedAsync(ct); else await policy.RefreshAsync(ct); }
+            {
+                if (!structuralOnly && AutomaticGeneratedPolicy)
+                {
+                    if (IsPartialPipeline) await policy.RefreshSavedAsync(ct);
+                    else await policy.RefreshAsync(ct);
+                    if (!policy.IsTrusted)
+                    {
+                        if (IsPartialPipeline) await policy.RefreshAsync(ct);
+                        if (policy.Preview is null) throw new InvalidOperationException(policy.Diagnostic ?? "Не удалось подготовить доступы проекта.");
+                        var generated = documents.Get(policy.EffectivePath);
+                        var previousDraft = generated.Draft;
+                        var previousOriginal = generated.OriginalText;
+                        try
+                        {
+                            var saved = await new SaveCoordinator().SaveOnlyAsync(documents, operations?.GetLockedPaths() ?? new HashSet<string>(),
+                                new HashSet<string>(StringComparer.OrdinalIgnoreCase) { policy.EffectivePath }, ct);
+                            if (!saved.Success || !policy.IsTrusted)
+                                throw new InvalidOperationException(string.Join("\n", saved.Diagnostics.DefaultIfEmpty("Не удалось сохранить доступы проекта.")));
+                        }
+                        finally
+                        {
+                            // A failed attempt must not turn a clean project into an unsaved policy draft.
+                            // Preserve real writes and recovery journals for the normal recovery flow.
+                            if (!policy.IsTrusted && generated.OriginalText == previousOriginal && documents.Recovery is null && !documents.HasUnresolvedWrites)
+                                generated.Draft = previousDraft;
+                        }
+                    }
+                }
+                else if (structuralOnly || IsPartialPipeline) await policy.RefreshSavedAsync(ct);
+                else await policy.RefreshAsync(ct);
+            }
             if (documents.CanExecute && SelectionValid && (structuralOnly || documents.HostPolicy?.IsTrusted == true)) return true;
             Invalidate();
             Error = documents.SourceDocuments.SelectMany(document => document.Diagnostics)

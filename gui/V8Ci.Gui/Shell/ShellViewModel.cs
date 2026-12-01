@@ -169,6 +169,7 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
         if (ImportRoot is not null) await ImportGuard.LoadExistingAsync(loaded, ct, ImportRoot, environmentRoot);
         var environment = await EnvironmentWorkspace.LoadAsync(loaded, environmentRoot, ct);
         var policy = await PolicyWorkspace.LoadAsync(loaded, environment, policyRoot, ct);
+        policy.AutomaticallyTrustGenerated = true;
         policy.Review = draft => ReviewPolicy(draft);
         if (configurationPath is not null) configurationPaths.Set(project, loaded.ConfigurationPath);
         if (selectedProject is { } previous)
@@ -240,6 +241,7 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
             if (ImportRoot is not null) await ImportGuard.LoadExistingAsync(loaded, ct, ImportRoot, environmentRoot);
             var environment = await EnvironmentWorkspace.LoadAsync(loaded, environmentRoot, ct);
             var policy = await PolicyWorkspace.LoadAsync(loaded, environment, policyRoot, ct);
+            policy.AutomaticallyTrustGenerated = true;
             policy.Review = draft => ReviewPolicy(draft);
             Documents.Changed -= DocumentsChanged;
             Documents = loaded;
@@ -289,6 +291,7 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
         if (loaded.ImportGuard is null && ImportRoot is not null) await ImportGuard.LoadExistingAsync(loaded, ct, ImportRoot, environmentRoot);
         var environment = await EnvironmentWorkspace.LoadAsync(loaded, environmentRoot, ct);
         var policy = await PolicyWorkspace.LoadAsync(loaded, environment, policyRoot, ct);
+        policy.AutomaticallyTrustGenerated = true;
         policy.Review = draft => ReviewPolicy(draft);
         if (Documents is not null) Documents.Changed -= DocumentsChanged;
         Documents = loaded; EnvironmentSettings = environment;

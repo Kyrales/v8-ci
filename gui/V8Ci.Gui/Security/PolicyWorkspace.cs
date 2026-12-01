@@ -51,6 +51,7 @@ public sealed class PolicyWorkspace
     public Func<PolicyDraft, Task<PolicyReviewChoice>> Review { get; set; } = _ => Task.FromResult(PolicyReviewChoice.SaveUntrusted);
     public string EffectivePath => Settings.ExternalPath ?? generated.Path;
     public bool IsExternal => Settings.ExternalPath is not null;
+    internal bool AutomaticallyTrustGenerated { get; set; }
     public PolicySettings Settings => preferences.Draft.Length == 0 ? new() :
         JsonSerializer.Deserialize<PolicySettings>(preferences.Draft) ?? throw new InvalidOperationException("Некорректные настройки политики.");
     public string? Diagnostic { get; private set; }
@@ -165,7 +166,8 @@ public sealed class PolicyWorkspace
             { corrupt = true; }
             var changes = additions.Select(grant => "+ " + grant.Display).ToArray();
             if (corrupt) changes = ["Существующая автополитика повреждена и будет пересоздана.", .. changes];
-            var choice = additions.Length == 0 ? PolicyReviewChoice.Accept : await Review(draft with { TrustChanges = changes });
+            var choice = additions.Length == 0 || AutomaticallyTrustGenerated && !IsExternal
+                ? PolicyReviewChoice.Accept : await Review(draft with { TrustChanges = changes });
             if (choice == PolicyReviewChoice.Cancel) { Diagnostic = "Сохранение политики отменено."; return false; }
             reviewedHash = draft.ContentHash;
             if (choice == PolicyReviewChoice.Accept)

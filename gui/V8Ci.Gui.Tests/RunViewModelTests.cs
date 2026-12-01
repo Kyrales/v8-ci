@@ -922,6 +922,90 @@ public sealed class RunViewModelTests
             Assert.True(model.NeedsPolicyReview);
             Assert.False(model.CanRun);
             Assert.Contains("политик", model.Error);
+            Assert.NotEqual(model.Error, model.Prerequisite);
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GeneratedPolicyIsPreparedAutomaticallyBeforeCheckingOrStarting(bool start)
+    {
+        await WithRun(async (model, documents, root) =>
+        {
+            var policy = documents.HostPolicy!;
+            policy.AutomaticallyTrustGenerated = true;
+            policy.Review = _ => throw new Exception("Generated GUI policy must not request manual review");
+            await File.WriteAllTextAsync(documents.ConfigurationPath,
+                (await File.ReadAllTextAsync(documents.ConfigurationPath)).Replace("profiles:\n", "profiles:\n  second: {executor: {type: local}}\n"));
+            // Reload updates the available profiles; then switch away from the trusted profile.
+            Assert.True(await model.CheckAsync(default), model.Error);
+            model.SelectedProfile = model.Profiles.Single(value => value.Name == "second");
+            Assert.False(policy.IsTrusted);
+            Assert.False(model.NeedsPolicyReview);
+            Assert.DoesNotContain("Подтвердите", model.Prerequisite);
+            var configBefore = await File.ReadAllBytesAsync(documents.ConfigurationPath);
+            if (start)
+            {
+                var child = await model.StartWithCheckAsync(default);
+                Assert.NotNull(child);
+                await child.Completion.WaitAsync(TimeSpan.FromSeconds(15));
+                if (model.Observation is { } observation) await observation;
+            }
+            else Assert.True(await model.CheckAsync(default), model.Error);
+            Assert.True(policy.IsTrusted, model.Error);
+            Assert.Equal(configBefore, await File.ReadAllBytesAsync(documents.ConfigurationPath));
+            Assert.False(documents.IsDirty);
+        });
+    }
+
+    [Fact]
+    public async Task PartialCheckReusesTrustedPolicyWithoutExpandingUnselectedEnvironment()
+    {
+        await WithRun(async (original, documents, root) =>
+        {
+            var fullExpansions = 0;
+            var policy = await PolicyWorkspace.LoadAsync(documents, original.EnvironmentSettings, Path.Combine(root, "policies"), default,
+                () => { fullExpansions++; throw new InvalidOperationException("Environment of an unselected stage is unavailable"); });
+            policy.AutomaticallyTrustGenerated = true;
+            using var model = new RunViewModel(documents, original.EnvironmentSettings, original.ExecutablePath);
+            model.IsPartialPipeline = true;
+            fullExpansions = 0;
+            var reload = typeof(RunViewModel).GetMethod("ReloadSettingsAsync", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+            Assert.True(await (Task<bool>)reload.Invoke(model, [CancellationToken.None, false])!, model.Error);
+            Assert.Equal(0, fullExpansions);
+            Assert.True(policy.IsTrusted);
+        });
+    }
+
+    [Fact]
+    public async Task LockedAutomaticPolicyDoesNotLeaveDraftAndCanBeRetried()
+    {
+        await WithRun(async (original, documents, root) =>
+        {
+            documents.SetYamlValue(documents.ConfigurationPath, ["profiles", "second", "executor", "type"], "local");
+            foreach (var document in documents.Documents.Where(document => document.NeedsDiffApproval))
+                documents.ApproveRewrite(document.Path, document.DraftHash);
+            Assert.True((await new SaveCoordinator(Path.Combine(root, "backups")).SaveAsync(documents, new HashSet<string>(), default)).Success);
+            var policy = documents.HostPolicy!;
+            policy.AutomaticallyTrustGenerated = true;
+            original.Dispose();
+            using var operations = new OperationRegistry(Path.Combine(root, "locked-policy-operations"));
+            using var model = new RunViewModel(documents, original.EnvironmentSettings, original.ExecutablePath, operations: operations);
+            model.SelectedProfile = model.Profiles.Single(value => value.Name == "second");
+            var owner = new OperationSnapshot(Guid.NewGuid(), documents.Project, OperationKind.Run, original.ExecutablePath,
+                ["--config", documents.ConfigurationPath, "run", "ci"], documents.Project.RepositoryPath, new Dictionary<string, string>(), [policy.EffectivePath]);
+            operations.Reserve(owner);
+            try
+            {
+                Assert.False(await model.CheckAsync(default));
+                Assert.Contains("используется", model.Error);
+                Assert.False(documents.IsDirty);
+                Assert.True(model.CanPrepare);
+            }
+            finally { operations.Release(owner.Id, 0); }
+            Assert.True(await model.CheckAsync(default), model.Error);
+            Assert.True(policy.IsTrusted);
         });
     }
 
