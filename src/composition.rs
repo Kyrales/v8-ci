@@ -2414,6 +2414,7 @@ impl PrepareOperations for RuntimePrepareOperations<'_, '_> {
 
     async fn migrate(
         &self,
+        store: &mut RunStoreAccess<'_>,
         argv: &[OsString],
         cancellation: CancellationToken,
     ) -> Result<CommandOutcome, PrepareError> {
@@ -2470,6 +2471,18 @@ impl PrepareOperations for RuntimePrepareOperations<'_, '_> {
                 cancellation,
             )
             .await;
+        RunnerClient::with_store_access(self.executor, store.reborrow(), self.redactions.clone())
+            .with_log(self.log.clone())
+            .import_external_logs(
+                "v8-prepare/migration",
+                &self.step_root.join("migration"),
+                None,
+            )
+            .await
+            .map_err(|error| PrepareError::Configuration {
+                operation: "migration logs",
+                message: self.redactions.redact(&error.to_string()),
+            })?;
         Ok(process_outcome(output))
     }
 
@@ -3729,6 +3742,175 @@ mod tests {
         NotificationOutcome, PublicationEvidence, ReleasePublication, ReportPublication,
     };
     use sha2::{Digest, Sha256};
+
+    #[tokio::test]
+    async fn migration_platform_errors_reach_stage_log_and_telegram_archive() {
+        use crate::config::{
+            EnvSource, HostPolicy, LocalExecutorConfig, Selection, load_config, resolve_config,
+        };
+        use crate::executor::{ExecutorLayout, RunnerRequirement};
+        use crate::process::{ProcessPort, ProcessRequest};
+        use std::fs;
+        struct Env;
+        impl EnvSource for Env {
+            fn get(&self, _: &str) -> Result<Option<String>, crate::config::EnvError> {
+                Ok(None)
+            }
+            fn clone_box(&self) -> Box<dyn EnvSource> {
+                Box::new(Env)
+            }
+        }
+        struct MigrationPort {
+            step: PathBuf,
+            exit: i32,
+        }
+        #[async_trait]
+        impl ProcessPort for MigrationPort {
+            async fn run(
+                &self,
+                _: ProcessRequest,
+                _: CancellationToken,
+            ) -> Result<crate::process::ProcessOutput, ProcessError> {
+                fs::write(self.step.join("platform.out.log"), "\u{feff}ERROR: несуществующая роль рт_ЧтениеФактическихТрудозатрат; migration-secret\n").unwrap();
+                fs::write(
+                    self.step.join("platform.stderr.log"),
+                    "Ошибка обновления БСП\n",
+                )
+                .unwrap();
+                if self.exit == -1 {
+                    return Err(ProcessError::Timeout);
+                }
+                if self.exit == -2 {
+                    return Err(ProcessError::Cancelled);
+                }
+                Ok(crate::process::ProcessOutput {
+                    status: ProcessStatus::Exited(self.exit),
+                    stdout: Default::default(),
+                    stderr: Default::default(),
+                    duration: Duration::ZERO,
+                })
+            }
+        }
+        for exit in [0, 1, -1, -2] {
+            let temp = tempfile::tempdir().unwrap();
+            let primary = temp.path().join("v8project.yaml");
+            fs::write(&primary, "basePath: .\n").unwrap();
+            let config = temp.path().join("v8ci.yaml");
+            fs::write(&config, "version: 2\ninfobase: {type: file}\npipelines: {ci: [v8.prepare, notify.send, v8.cleanup]}\n").unwrap();
+            let resolved = resolve_config(
+                load_config(&config, &Env).unwrap(),
+                Selection::default(),
+                &HostPolicy::deny_all(),
+            )
+            .unwrap();
+            let plan = crate::planner::Planner::build(&resolved, "ci").unwrap();
+            let redactions =
+                RedactionSet::from_secrets([crate::config::SecretString::new("migration-secret")]);
+            let mut store = RunStore::create(temp.path(), redactions.clone()).unwrap();
+            store.write_plan(&plan).unwrap();
+            store
+                .begin_stage_log(&StepId::new("v8.prepare"), 0)
+                .unwrap();
+            store
+                .activate_stage_log(&StepId::new("v8.prepare"))
+                .unwrap();
+            let log_path = store.root().join("v8_prepare.log");
+            let writer =
+                crate::stage_log::StageLogWriter::open(log_path.clone(), redactions.clone())
+                    .await
+                    .unwrap();
+            let step = store.root().join("steps/v8-prepare");
+            fs::create_dir_all(&step).unwrap();
+            let port = MigrationPort {
+                step: step.clone(),
+                exit,
+            };
+            let executor = ExecutorContext::prepare_scoped(
+                ExecutorConfig::Local(LocalExecutorConfig {
+                    env: BTreeMap::new(),
+                }),
+                HostPolicy::deny_all(),
+                ExecutorLayout {
+                    project_root: temp.path().into(),
+                    run_root: store.root().into(),
+                    docker_executable: "unused".into(),
+                    runner_executable: "unused".into(),
+                    run_id: "migration".into(),
+                },
+                &port,
+                CancellationToken::new(),
+                None,
+                RunnerRequirement::NotRequired,
+            )
+            .await
+            .unwrap();
+            let operations = RuntimePrepareOperations {
+                executor: &executor,
+                primary,
+                step_root: step.clone(),
+                assigned: Mutex::new(Some(AssignedInfobase::File {
+                    database: step.join("infobase/1Cv8.1CD"),
+                })),
+                redactions: redactions.clone(),
+                project_root: temp.path().into(),
+                credentials: AssignedCredentials {
+                    user: String::new(),
+                    password: None,
+                },
+                dbms: None,
+                runner_timeout: Duration::from_secs(60),
+                log: ProcessLogContext {
+                    stage_id: "v8.prepare".into(),
+                    process_id: "migration".into(),
+                    command: "migration".into(),
+                    stage: writer.handle(),
+                    redactions,
+                },
+            };
+            let outcome = operations
+                .migrate(
+                    &mut RunStoreAccess::new(&mut store),
+                    &[
+                        "v8-runner".into(),
+                        "--config".into(),
+                        "unused".into(),
+                        "launch".into(),
+                    ],
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                outcome,
+                match exit {
+                    0 => CommandOutcome::Succeeded,
+                    -2 => CommandOutcome::Cancelled,
+                    _ => CommandOutcome::InfraFailed,
+                }
+            );
+            writer.finish("infra-failed").await.unwrap();
+            assert!(!step.join("result.exit").exists());
+            let archives = crate::diagnostics::build_diagnostics_archives(
+                &temp.path().join("telegram"),
+                &[log_path],
+                1024 * 1024,
+            )
+            .unwrap();
+            let mut archive = zip::ZipArchive::new(fs::File::open(&archives[0]).unwrap()).unwrap();
+            let mut text = String::new();
+            std::io::Read::read_to_string(
+                &mut archive.by_name("v8_prepare.log").unwrap(),
+                &mut text,
+            )
+            .unwrap();
+            assert!(
+                text.contains("несуществующая роль рт_ЧтениеФактическихТрудозатрат"),
+                "missing primary error: {text}"
+            );
+            assert!(text.contains("Ошибка обновления БСП"));
+            assert!(!text.contains("migration-secret"));
+        }
+    }
 
     #[test]
     fn prepare_reservation_failure_uses_observed_evidence() {

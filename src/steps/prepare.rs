@@ -52,6 +52,7 @@ pub trait PrepareOperations: Send + Sync {
 
     async fn migrate(
         &self,
+        store: &mut RunStoreAccess<'_>,
         argv: &[OsString],
         cancellation: CancellationToken,
     ) -> Result<CommandOutcome, PrepareError>;
@@ -115,7 +116,9 @@ impl<'provider, 'operations> PrepareStep<'provider, 'operations> {
             let argv = migration_argv(request)?;
             require_success(
                 "migration external_epf_wait",
-                self.operations.migrate(&argv, cancellation.clone()).await?,
+                self.operations
+                    .migrate(store, &argv, cancellation.clone())
+                    .await?,
             )?;
             if bsp == BspMode::Bsp {
                 let marker = request.host_step_root.join("result.exit");
