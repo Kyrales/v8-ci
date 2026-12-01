@@ -195,7 +195,7 @@ internal sealed class OfflineComponentCache(Func<OfflineArtifact,CancellationTok
     internal static async Task SaveAsync(string path,OfflineCacheManifest manifest,CancellationToken ct)
     {
         var temporary=path+"."+Guid.NewGuid().ToString("N")+".tmp";
-        try{await File.WriteAllTextAsync(temporary,JsonSerializer.Serialize(manifest),ct);File.Move(temporary,path,true);}
+        try{await File.WriteAllTextAsync(temporary,JsonSerializer.Serialize(manifest,V8Ci.Gui.Storage.SettingsJson.Options),ct);File.Move(temporary,path,true);}
         finally{if(File.Exists(temporary))File.Delete(temporary);}
     }
 

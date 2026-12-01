@@ -50,7 +50,7 @@ public sealed class XmlProjectAcceptanceTests
             settings.Set("distributions.runner", Path.Combine(root, "build/tools/v8-runner"));
             settings.Set("distributions.seed", Path.Combine(root, "build/seed-xml/1Cv8.1CD"));
         }
-        var buildRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "v8-ci-gui", "build-environments");
+        var buildRoot = V8Ci.Gui.Storage.UserStorage.PathFor("preferences/build-environments");
         var buildEnvironment = await EnvironmentWorkspace.LoadAsync(documents, buildRoot, deadline.Token, useProjectPlainFile: false);
         buildEnvironment.Set("ServerUser1C", EnvValueKind.Value, "Администратор");
         buildEnvironment.Set("ServerPassword1C", EnvValueKind.Empty, "");

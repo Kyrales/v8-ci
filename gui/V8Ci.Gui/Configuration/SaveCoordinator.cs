@@ -13,7 +13,7 @@ public sealed class SaveCoordinator
 
     public SaveCoordinator(string? backupRoot = null, Func<string, string, CancellationToken, Task>? replace = null)
     {
-        this.backupRoot = backupRoot ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "v8-ci-gui", "backups");
+        this.backupRoot = backupRoot ?? V8Ci.Gui.Storage.UserStorage.PathFor("service/backups");
         this.replace = replace ?? ReplaceAsync;
     }
 

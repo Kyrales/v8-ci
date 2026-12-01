@@ -25,7 +25,7 @@ public sealed record PolicyDraft(string Path, string Text, IReadOnlyList<string>
 /// Building or saving this document never constitutes acceptance of those requests.</summary>
 public sealed partial class PolicyBuilder(string? policiesRoot = null)
 {
-    public static string DefaultRoot => System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "v8-ci-gui", "policies");
+    public static string DefaultRoot => V8Ci.Gui.Storage.UserStorage.PathFor("security/policies");
 
     public PolicyDraft Build(ProjectIdentity project, DocumentSet documents, bool staged,
         IReadOnlyDictionary<string, string>? environment = null, PolicyExceptions? exceptions = null,

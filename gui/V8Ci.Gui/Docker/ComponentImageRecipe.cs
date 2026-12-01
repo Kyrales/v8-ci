@@ -33,7 +33,7 @@ public sealed class ComponentImageRecipe
 
     public static string CreateWorkspace(string? storageRoot = null)
     {
-        var parent = Path.GetFullPath(storageRoot ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "v8-ci", "docker-operations"));
+        var parent = Path.GetFullPath(storageRoot ?? V8Ci.Gui.Storage.UserStorage.PathFor("service/workspaces/docker-operations"));
         // Validate the existing ancestry before creating anything, then the resulting path again.
         for (var current = parent; current is not null; current = Path.GetDirectoryName(current))
             if (File.Exists(current) || Directory.Exists(current) && (File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)

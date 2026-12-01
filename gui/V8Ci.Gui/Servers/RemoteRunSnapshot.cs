@@ -11,7 +11,7 @@ namespace V8Ci.Gui.Servers;
 // Only validated run metadata, stage logs and declared results enter this private cache.
 internal sealed class RemoteRunSnapshot(IServerSsh ssh, string? cacheRoot = null)
 {
-    private readonly string root = cacheRoot ?? Path.Combine(Path.GetTempPath(),"v8-ci-remote-view",Guid.NewGuid().ToString("N"));
+    private readonly string root = cacheRoot ?? Path.Combine(V8Ci.Gui.Storage.UserStorage.TemporaryRoot,"v8-ci-remote-view",Guid.NewGuid().ToString("N"));
     private readonly Dictionary<string,RemoteRun> runs = new(StringComparer.OrdinalIgnoreCase);
     private int nextLog;
     private readonly Dictionary<string,long> completeLogs = new(StringComparer.OrdinalIgnoreCase);

@@ -54,7 +54,7 @@ public sealed class ImportGuard
     }
     private bool Pending(ImportRestriction issue) => issue.Kind is not ("hidden-review" or "format" or "file") &&
         (issue.Kind == "path-field" ? !PathResolved(issue) : issue.Kind != "resource" || !ResourceResolved(issue));
-    public static string DefaultRoot => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "v8-ci-gui", "imports");
+    public static string DefaultRoot => V8Ci.Gui.Storage.UserStorage.PathFor("service/imports");
     public static async Task<ImportGuard> LoadAsync(DocumentSet documents, string? root, CancellationToken ct, string? environmentRoot = null)
     {
         var path = Path.Combine(root ?? DefaultRoot, Hash(documents.Project.Id), "import-state.json");
@@ -76,7 +76,7 @@ public sealed class ImportGuard
             await LoadAsync(documents, root, ct, environmentRoot);
     }
     internal void SetRestrictions(IEnumerable<ImportRestriction> restrictions)
-    { state.Draft = JsonSerializer.Serialize(new State(1, restrictions.ToArray())); ApplyMetadata(); }
+    { state.Draft = JsonSerializer.Serialize(new State(1, restrictions.ToArray()), V8Ci.Gui.Storage.SettingsJson.Options); ApplyMetadata(); }
     private void ApplyMetadata()
     {
         foreach (var issue in Restrictions.Where(issue => issue.Kind == "format"))

@@ -7,7 +7,7 @@ namespace V8Ci.Gui.Security;
 public sealed class SecretStore(string? root = null)
 {
     private const int MaximumBlobBytes = 1024 * 1024;
-    private readonly string directory = Path.GetFullPath(root ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "v8-ci-gui", "secrets"));
+    private readonly string directory = Path.GetFullPath(root ?? V8Ci.Gui.Storage.UserStorage.PathFor("security/secrets"));
     private static byte[] Entropy(string projectId, string name) => SHA256.HashData(Encoding.UTF8.GetBytes(projectId + "\0" + name.ToUpperInvariant()));
     private string PathFor(string projectId, string name)
     {

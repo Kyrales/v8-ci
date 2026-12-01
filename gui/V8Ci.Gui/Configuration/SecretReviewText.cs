@@ -14,7 +14,7 @@ internal static class SecretReviewText
             {
                 var root = JsonNode.Parse(text);
                 MaskJson(root, false, 0);
-                return root?.ToJsonString(new JsonSerializerOptions { WriteIndented = true }) ?? text;
+                return root?.ToJsonString(V8Ci.Gui.Storage.SettingsJson.Options) ?? text;
             }
             var stream = new YamlStream(); stream.Load(new System.IO.StringReader(text));
             var spans = new HashSet<(int Start, int End)>();

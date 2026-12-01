@@ -9,7 +9,7 @@ public sealed record StoredHistoryMapping(string ProjectId, string Configuration
 
 public sealed class HistoryMappingStore(string? path = null)
 {
-    private readonly string path = Path.GetFullPath(path ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "v8-ci-gui", "history-mappings.json"));
+    private readonly string path = Path.GetFullPath(path ?? V8Ci.Gui.Storage.UserStorage.PathFor("service/history-mappings.json"));
     public IReadOnlyList<ManagedHistoryBinding> GetBindings(HistoryProjectMapping mapping, IReadOnlyList<ManagedHistoryBinding> availableRoots)
         => Read().Where(item => item.ProjectId == mapping.Project.Id && item.ConfigurationPath.Equals(mapping.ConfigurationPath, StringComparison.OrdinalIgnoreCase))
             .Select(item => availableRoots.SingleOrDefault(root => root.RootId == item.RootId) is { } root ? root with { CiProjectIdentity = item.CiProjectIdentity } : null)
@@ -38,7 +38,7 @@ public sealed class HistoryMappingStore(string? path = null)
         using var lease = new FileStream(path + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
         var values = update(Read());
         if (values.Length > 4096) throw new IOException("Слишком много связей истории.");
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(values);
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(values, V8Ci.Gui.Storage.SettingsJson.Options);
         if (bytes.Length > 1024 * 1024) throw new IOException("Настройки истории слишком большие.");
         var temporary = path + "." + Guid.NewGuid() + ".tmp";
         try
