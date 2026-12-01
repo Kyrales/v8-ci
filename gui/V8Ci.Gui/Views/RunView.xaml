@@ -23,7 +23,20 @@
     </Grid>
     <StackPanel Margin="0,12,0,0" Visibility="{Binding IsDocker, Converter={StaticResource BoolToVisibility}}" IsEnabled="{Binding InputsEditable}">
      <TextBlock Text="Образ на текущем ПК" Margin="0,0,0,6"/>
-     <ComboBox x:Name="RunImagePicker" DisplayMemberPath="Reference" DropDownOpened="LoadRunImages" SelectionChanged="SelectRunImage" AutomationProperties.Name="Образ локального запуска"/>
+     <Grid>
+      <ComboBox x:Name="RunImagePicker" DisplayMemberPath="Reference" DropDownOpened="LoadRunImages" SelectionChanged="SelectRunImage" AutomationProperties.Name="Образ локального запуска"/>
+      <TextBlock x:Name="CurrentRunImageText" Margin="10,0,32,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" IsHitTestVisible="False">
+       <TextBlock.Style><Style TargetType="TextBlock">
+        <Setter Property="Text" Value="{Binding RunImageReference}"/>
+        <Setter Property="Visibility" Value="Collapsed"/>
+        <Style.Triggers>
+         <DataTrigger Binding="{Binding SelectedItem, ElementName=RunImagePicker}" Value="{x:Null}"><Setter Property="Visibility" Value="Visible"/></DataTrigger>
+         <DataTrigger Binding="{Binding RunImageReference}" Value="Не задан"><Setter Property="Text" Value="Образ не выбран"/></DataTrigger>
+         <DataTrigger Binding="{Binding RunImageReference}" Value=""><Setter Property="Text" Value="Образ не выбран"/></DataTrigger>
+        </Style.Triggers>
+       </Style></TextBlock.Style>
+      </TextBlock>
+     </Grid>
     </StackPanel>
     <WrapPanel Margin="0,16,0,0" IsEnabled="{Binding InputsEditable}"><CheckBox Content="Выполнить часть pipeline" IsChecked="{Binding IsPartialPipeline}" Foreground="{DynamicResource TextBrush}" Margin="0,0,22,0" ToolTip="Выберите этапы для выполнения на графе."/><CheckBox Content="Сохранить базу при ошибке" IsChecked="{Binding KeepFailed}" Foreground="{DynamicResource TextBrush}" ToolTip="Параметр CLI --keep-failed-infobase для нового запуска."><CheckBox.Style><Style TargetType="CheckBox"><Style.Triggers><DataTrigger Binding="{Binding IsContinuing}" Value="True"><Setter Property="Visibility" Value="Collapsed"/></DataTrigger></Style.Triggers></Style></CheckBox.Style></CheckBox></WrapPanel>
 
