@@ -179,6 +179,46 @@ public sealed class ProjectCopyTests : IDisposable
         var entries=JsonNode.Parse(File.ReadAllText(Path.Combine(State,"local-images.json")))!["Entries"]!.AsArray();
         Assert.Equal(2,entries.Count);Assert.Null(entries[1]!["Value"]!["PendingApply"]);
     }
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NestedImageBindingPathsAreRebasedInObjectsAndArrays(bool server)
+    {
+        var request=Request();Put(Path.Combine(Source,"v8ci.yaml"),"version: 2\n");
+        var sourceKey=new V8Ci.Gui.Servers.LocalProjectKey(ProjectCatalog.Resolve(Source).Id,Path.Combine(Source,"v8ci.yaml"));
+        var targetKey=new V8Ci.Gui.Servers.LocalProjectKey(request.Target.Id,request.TargetConfigurationPath);
+        var sourceIdentity=V8Ci.Gui.Servers.ServerProjectProfiles.Key(sourceKey);
+        var targetIdentity=V8Ci.Gui.Servers.ServerProjectProfiles.Key(targetKey);
+        var inputs=new JsonObject
+        {
+            ["Base"]=new JsonObject{["LocalPath"]=Path.Combine(Source,"build","seed.dt")},
+            ["Files"]=new JsonArray(null,Path.Combine(Source,"tools","tool.zip"),
+                new JsonObject{["Path"]=Path.Combine(Source,"src")},new JsonArray(Path.Combine(Source,"nested"))),
+            ["External"]=Source+"-other",["Image"]="registry.example/project:tag",["Count"]=3,["Enabled"]=true
+        };
+        var original=inputs.ToJsonString();
+        var path=Path.Combine(State,server?"servers.json":"local-images.json");
+        var value=new JsonObject{["ImageInputs"]=inputs.DeepClone()};
+        JsonNode store=server
+            ?new JsonArray(new JsonObject{["ProjectBindings"]=new JsonObject{[sourceIdentity]=value}})
+            :new JsonObject{["Version"]=1,["Entries"]=new JsonArray(new JsonObject{["Key"]=System.Text.Json.JsonSerializer.SerializeToNode(sourceKey),["Value"]=value})};
+        Put(path,store.ToJsonString());
+        var plan=await new ProjectCopy(State).PrepareAsync(request,default);
+        Assert.True((await new ProjectCopyTransaction(State).CommitAsync(plan,default)).Success);
+        var saved=JsonNode.Parse(File.ReadAllText(path))!;
+        var copied=server?saved[0]!["ProjectBindings"]![targetIdentity]!["ImageInputs"]!:saved["Entries"]![1]!["Value"]!["ImageInputs"]!;
+        Assert.Equal(Path.Combine(Target,"build","seed.dt"),copied["Base"]!["LocalPath"]!.GetValue<string>());
+        Assert.Null(copied["Files"]![0]);
+        Assert.Equal(Path.Combine(Target,"tools","tool.zip"),copied["Files"]![1]!.GetValue<string>());
+        Assert.Equal(Path.Combine(Target,"src"),copied["Files"]![2]!["Path"]!.GetValue<string>());
+        Assert.Equal(Path.Combine(Target,"nested"),copied["Files"]![3]![0]!.GetValue<string>());
+        Assert.Equal(Source+"-other",copied["External"]!.GetValue<string>());
+        Assert.Equal("registry.example/project:tag",copied["Image"]!.GetValue<string>());
+        Assert.Equal(3,copied["Count"]!.GetValue<int>());Assert.True(copied["Enabled"]!.GetValue<bool>());
+        var unchanged=server?saved[0]!["ProjectBindings"]![sourceIdentity]!["ImageInputs"]!:saved["Entries"]![0]!["Value"]!["ImageInputs"]!;
+        Assert.Equal(original,unchanged.ToJsonString());
+    }
+
     [Fact]
     public async Task MoreThan64FilesAndLargePacketsPublishAndRecover()
     {
