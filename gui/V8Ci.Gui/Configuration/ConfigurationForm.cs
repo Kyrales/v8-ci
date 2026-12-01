@@ -91,7 +91,7 @@ public sealed class ConfigurationForm(DocumentSet documents, string documentPath
         else if (parent is JsonObject mapping) mapping.Remove(keys[^1]);
         else throw new InvalidOperationException("Родительское поле не является коллекцией.");
         if (parentKeys.Length == 0)
-            documents.ProposeRewrite(documentPath, root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+            documents.ProposeRewrite(documentPath, root.ToJsonString(V8Ci.Gui.Storage.SettingsJson.Options));
         else Write(parentKeys, parent);
     }
 

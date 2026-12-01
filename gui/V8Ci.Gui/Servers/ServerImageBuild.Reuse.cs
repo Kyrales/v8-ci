@@ -41,7 +41,7 @@ public sealed partial class ServerImageBuild
             await using var source=File.OpenRead(input.LocalPath);
             if(name=="platform.run"&&input.LocalPath.EndsWith(".zip",StringComparison.OrdinalIgnoreCase))
             {
-                var temporary=Path.Combine(Path.GetTempPath(),"v8-ci-reuse-"+Guid.NewGuid().ToString("N"));
+                var temporary=Path.Combine(V8Ci.Gui.Storage.UserStorage.TemporaryRoot,"v8-ci-reuse-"+Guid.NewGuid().ToString("N"));
                 await using var extracted=new FileStream(temporary,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None,128*1024,FileOptions.Asynchronous|FileOptions.DeleteOnClose);
                 await BuildContext.CopyZipInstallerAsync(source,extracted,ct);extracted.Position=0;
                 localHashes[name]=Convert.ToHexStringLower(await SHA256.HashDataAsync(extracted,ct));

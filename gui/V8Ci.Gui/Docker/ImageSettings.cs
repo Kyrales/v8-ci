@@ -84,7 +84,7 @@ public sealed class ImageSettings
             var target = root;
             foreach (var part in keys[..^1]) { target[part] ??= new JsonObject(); target = target[part] as JsonObject ?? throw new IOException("Исправьте настройки Docker."); }
             target[keys[^1]] = value;
-            documents.SetDraft(Document.Path, root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+            documents.SetDraft(Document.Path, root.ToJsonString(V8Ci.Gui.Storage.SettingsJson.Options));
         }
         else documents.SetJsonValue(Document.Path, keys, value);
     }

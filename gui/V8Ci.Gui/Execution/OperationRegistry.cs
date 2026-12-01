@@ -22,7 +22,7 @@ public sealed partial class OperationRegistry : IDisposable
 
     public OperationRegistry(string? directory = null)
     {
-        this.directory = Path.GetFullPath(directory ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "v8-ci-gui", "operations"));
+        this.directory = Path.GetFullPath(directory ?? V8Ci.Gui.Storage.UserStorage.PathFor("service/operations"));
         try { Refresh(); }
         catch (IOException) { /* Keep the window usable while all mutations remain blocked. */ }
     }
@@ -287,7 +287,7 @@ public sealed partial class OperationRegistry : IDisposable
         var target = Path.Combine(directory, record.Id + ".json"); var temporary = target + "." + Guid.NewGuid() + ".tmp";
         try
         {
-            var bytes = JsonSerializer.SerializeToUtf8Bytes(record);
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(record, V8Ci.Gui.Storage.SettingsJson.Options);
             if (bytes.Length > 1024 * 1024) throw new IOException("Запись операции слишком большая.");
             using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             { stream.Write(bytes); stream.Flush(true); }

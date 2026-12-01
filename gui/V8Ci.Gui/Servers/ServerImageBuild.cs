@@ -455,7 +455,7 @@ public sealed partial class ServerImageBuild
         }
         if (name == "platform.run" && path.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
         {
-            var temporary = Path.Combine(Path.GetTempPath(), "v8-ci-platform-" + Guid.NewGuid().ToString("N"));
+            var temporary = Path.Combine(V8Ci.Gui.Storage.UserStorage.TemporaryRoot, "v8-ci-platform-" + Guid.NewGuid().ToString("N"));
             using var extracted = new FileStream(temporary, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None,
                 128 * 1024, FileOptions.Asynchronous | FileOptions.DeleteOnClose);
             await BuildContext.CopyZipInstallerAsync(source, extracted, ct);

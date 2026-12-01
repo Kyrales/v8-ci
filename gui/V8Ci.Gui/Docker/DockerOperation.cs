@@ -77,7 +77,7 @@ public sealed class DockerOperation(string executable, OperationRegistry registr
                 var inputs = await build.FreezeFilesAsync(cancellation.Token);
                 foreach (var pair in inputs) { hashes[pair.Key] = pair.Value; lockedPaths.Add(pair.Key); }
                 if (reserved) await registry.AddComponentInputLeasesAsync(owner.Id, inputs, cancellation.Token);
-                iidDirectory = Directory.CreateTempSubdirectory("v8-ci-docker-iid-").FullName; iidFile = Path.Combine(iidDirectory, "image-id.txt");
+                iidDirectory = V8Ci.Gui.Storage.UserStorage.CreateTemporaryDirectory("v8-ci-docker-iid-"); iidFile = Path.Combine(iidDirectory, "image-id.txt");
                 arguments.AddRange(["build", "--iidfile", iidFile, "--tag", reference, "--file", Path.GetFullPath(build.DockerfilePath)]);
                 if (build.NoCache) arguments.Add("--no-cache");
                 if (build.PullBase) arguments.Add("--pull");

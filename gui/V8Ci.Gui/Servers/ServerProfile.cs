@@ -68,9 +68,8 @@ public sealed record PendingServerMaintenance(string Owner,long RunnerId,bool In
 
 public sealed class ServerProfileStore(string? root = null, SecretStore? secrets = null)
 {
-    private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
-    private readonly string directory = Path.GetFullPath(root ?? Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".v8-ci"));
+    private static readonly JsonSerializerOptions JsonOptions = new(V8Ci.Gui.Storage.SettingsJson.Options);
+    private readonly string directory = Path.GetFullPath(root ?? V8Ci.Gui.Storage.UserStorage.Root);
     private readonly SecretStore secretStore = secrets ?? new SecretStore();
 
     public IReadOnlyList<ServerProfile> Load()

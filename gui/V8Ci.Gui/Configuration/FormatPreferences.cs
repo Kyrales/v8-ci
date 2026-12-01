@@ -15,7 +15,7 @@ public sealed class FormatPreferences
     {
         if (string.IsNullOrEmpty(projectId)) throw new ArgumentException("Некорректный идентификатор проекта.");
         var projectKey = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(projectId)));
-        directory = Path.Combine(root ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "v8-ci-gui", "formats"), projectKey);
+        directory = Path.Combine(root ?? V8Ci.Gui.Storage.UserStorage.PathFor("preferences/formats"), projectKey);
     }
     private string PreferencePath(string documentPath) => Path.Combine(directory,
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(Path.GetFullPath(documentPath).ToUpperInvariant()))) + ".json");
@@ -52,7 +52,7 @@ public sealed class FormatPreferences
         var temporary = path + "." + Guid.NewGuid() + ".tmp";
         try
         {
-            var bytes = JsonSerializer.SerializeToUtf8Bytes(new { format });
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(new { format }, V8Ci.Gui.Storage.SettingsJson.Options);
             using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             { stream.Write(bytes); stream.Flush(true); }
             File.Move(temporary, path, true);

@@ -46,7 +46,8 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
     public EnvironmentWorkspace? EnvironmentSettings { get; private set; }
     private readonly Dictionary<string, RunViewModel> runModels = new(StringComparer.Ordinal);
     private readonly List<RunViewModel> retainedRuns = [];
-    private IEnumerable<RunViewModel> AllRunModels => runModels.Values.Concat(retainedRuns).Distinct();
+    // Observers await I/O and notify navigation: never keep a live collection enumerator across them.
+    private RunViewModel[] AllRunModels => runModels.Values.Concat(retainedRuns).Distinct().ToArray();
     public RunViewModel? Run { get; private set; }
     public bool PrepareAdditionalRun()
     {

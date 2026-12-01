@@ -379,7 +379,7 @@ public sealed partial class ProjectImport(string? stateRoot = null, string? envi
         if (Within(source, destination) || destination == path) throw new InvalidOperationException("Настройки Docker ведут обратно в источник.");
         var target = await documents.AddDocumentAsync(destination, DocumentRole.DockerPreferences, ct);
         if (target.Role != DocumentRole.DockerPreferences) throw new InvalidOperationException("Настройки Docker совпадают с другой ролью.");
-        documents.SetDraft(destination, removedAppliedIdentity ? root.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true }) : original.Draft);
+        documents.SetDraft(destination, removedAppliedIdentity ? root.ToJsonString(V8Ci.Gui.Storage.SettingsJson.Options) : original.Draft);
         var recipes = new List<string>();
         foreach (var leaf in leaves)
         {

@@ -53,7 +53,7 @@ public sealed class LocalImageSettingsStore
 
     public LocalImageSettingsStore(string? directory = null, SecretStore? secrets = null)
     {
-        this.directory = Path.GetFullPath(directory ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".v8-ci"));
+        this.directory = Path.GetFullPath(directory ?? V8Ci.Gui.Storage.UserStorage.Root);
         this.secrets = secrets ?? new SecretStore();
     }
 
@@ -201,7 +201,7 @@ public sealed class LocalImageSettingsStore
             foreach (var property in type.Properties.Where(property => property.Name is "ExistingServerPath" or "StorageScope" or
                 "RunnerServerPath" or "RunnerStorageScope" or "ServerWithoutInternet" or "ImageFilesDirectory").ToArray()) property.ShouldSerialize = (_, _) => false;
         });
-        return new() { WriteIndented = true, TypeInfoResolver = resolver };
+        return new(V8Ci.Gui.Storage.SettingsJson.Options) { TypeInfoResolver = resolver };
     }
 
     private static async Task<LocalImagePreferences> ImportAsync(string repository, CancellationToken ct)

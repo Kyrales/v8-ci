@@ -85,7 +85,7 @@ public sealed class PolicyWorkspace
     {
         if (settings.Version != 1 || settings.Manual is null || settings.Continuation is null) throw new ArgumentException("Некорректные настройки политики.");
         if (settings.ExternalPath != Settings.ExternalPath) throw new InvalidOperationException("Выберите внешний файл через диалог выбора политики.");
-        preferences.Draft = JsonSerializer.Serialize(settings);
+        preferences.Draft = JsonSerializer.Serialize(settings, V8Ci.Gui.Storage.SettingsJson.Options);
         approvedHash = null; reviewedHash = null;
     }
 
@@ -96,7 +96,7 @@ public sealed class PolicyWorkspace
         _ = ParseExternal(canonical, bytes);
         if (documents.Documents.Any(file => file.Path.Equals(canonical, StringComparison.OrdinalIgnoreCase)))
             throw new InvalidOperationException("Внешняя политика совпадает с файлом проекта или генерируемой политикой.");
-        preferences.Draft = JsonSerializer.Serialize(Settings with { ExternalPath = canonical });
+        preferences.Draft = JsonSerializer.Serialize(Settings with { ExternalPath = canonical }, V8Ci.Gui.Storage.SettingsJson.Options);
         generated.Draft = generated.OriginalText;
         approvedHash = null; reviewedHash = null;
         await RefreshAsync(ct);
@@ -104,7 +104,7 @@ public sealed class PolicyWorkspace
 
     public async Task UseGeneratedAsync(CancellationToken ct)
     {
-        preferences.Draft = JsonSerializer.Serialize(Settings with { ExternalPath = null });
+        preferences.Draft = JsonSerializer.Serialize(Settings with { ExternalPath = null }, V8Ci.Gui.Storage.SettingsJson.Options);
         approvedHash = null; reviewedHash = null; await RefreshAsync(ct);
     }
 

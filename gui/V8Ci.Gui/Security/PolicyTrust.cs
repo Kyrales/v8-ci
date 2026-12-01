@@ -11,8 +11,7 @@ namespace V8Ci.Gui.Security;
 public sealed class PolicyTrust(string? trustRoot = null)
 {
     private sealed record Approval(int Version, string ProjectId, string ContentHash, string? PolicyPath = null, PolicyGrant[]? Grants = null);
-    private string PathFor(string projectId) => Path.Combine(trustRoot ?? Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "v8-ci-gui", "policy-trust"),
+    private string PathFor(string projectId) => Path.Combine(trustRoot ?? V8Ci.Gui.Storage.UserStorage.PathFor("security/policy-trust"),
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(projectId))) + ".json");
 
     public bool IsTrusted(string projectId, string contentHash, string? policyPath = null)
@@ -61,7 +60,7 @@ public sealed class PolicyTrust(string? trustRoot = null)
         var temporary = path + "." + Guid.NewGuid() + ".tmp";
         try
         {
-            var bytes = JsonSerializer.SerializeToUtf8Bytes(approval);
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(approval, V8Ci.Gui.Storage.SettingsJson.Options);
             using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             { stream.Write(bytes); stream.Flush(true); }
             if (File.Exists(path)) File.Replace(temporary, path, null); else File.Move(temporary, path);

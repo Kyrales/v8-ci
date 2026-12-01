@@ -9,7 +9,7 @@ internal sealed record RemoteLaunchReceipt(string? PipelineId, bool Unknown);
 
 internal sealed class RemoteLaunchStore(string? directory = null)
 {
-    private readonly string root = directory ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),".v8-ci","launches");
+    private readonly string root = directory ?? V8Ci.Gui.Storage.UserStorage.PathFor("service/launches");
 
     private string Location(ServerProfile profile) => Path.Combine(root,Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(
         string.Join('|',profile.Id,profile.CiProvider,profile.ProjectUrl,profile.CiProjectId)))) + ".json");
@@ -47,7 +47,7 @@ internal sealed class RemoteLaunchStore(string? directory = null)
         {
             using (var file = new FileStream(temporary,FileMode.CreateNew,FileAccess.Write,FileShare.None))
             {
-                JsonSerializer.Serialize(file,receipt);
+                JsonSerializer.Serialize(file,receipt,V8Ci.Gui.Storage.SettingsJson.Options);
                 file.Flush(true);
             }
             File.Move(temporary,path,true);
