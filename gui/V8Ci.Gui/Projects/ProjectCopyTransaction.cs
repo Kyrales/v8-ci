@@ -96,6 +96,13 @@ internal sealed class ProjectCopyTransaction(string? storageRoot=null,Action<int
                 foreach(var entry in entries)if(CurrentHash(entry.Path)!=entry.DesiredHash)throw new IOException("Проверка сохранённой копии не пройдена.");
                 ct.ThrowIfCancellationRequested();
                 File.Move(pending,Path.Combine(directory,"completed.bin"));pending=null;
+                if(plan.Request.UnsavedDrafts.Count==0)
+                {
+                    var journalRoot=Path.GetFullPath(Path.Combine(Root,"service","project-copy",plan.Request.Target.Id));
+                    if(!ProjectCopy.Inside(journalRoot,Path.GetFullPath(directory)))throw new IOException("Некорректный каталог журнала.");
+                    try{StorageMigration.RequirePhysicalPath(directory);Directory.Delete(directory,true);}
+                    catch(Exception cleanup)when(cleanup is IOException or UnauthorizedAccessException){ /* A completed journal never blocks a saved copy. */ }
+                }
                 return new ProjectCopyResult(true,reportPath,plan.Issues);
             });
         }

@@ -16,10 +16,7 @@ public partial class ImportSettingsView:Window
     }
     private async void Copy(object sender,RoutedEventArgs e)
     {
-        if(await Model.CopyAsync(CancellationToken.None))
-        {
-            // Keep the result/report path visible without adding a separate apply step.
-            CopyButton.IsEnabled=false;
-        }
+        if(Model.IsCompleted){Close();return;}
+        await Model.CopyAsync(CancellationToken.None);
     }
 }

@@ -68,6 +68,14 @@ public sealed class DocumentSet
         formatPreferences = new FormatPreferences(project.Id, preferencesRoot);
     }
 
+    // A copy builds permissions from its exact prepared bytes before publishing anything.
+    internal static DocumentSet ForPolicy(ProjectIdentity project,string configurationPath,byte[] bytes)
+    {
+        var set=new DocumentSet(project,configurationPath,null);
+        set.documents.Add(configurationPath,new ConfigurationDocument(configurationPath,DocumentRole.Orchestrator,bytes));
+        return set;
+    }
+
     public static Task<DocumentSet> LoadAsync(ProjectIdentity project, CancellationToken ct) =>
         LoadAsync(project, Path.Combine(project.RepositoryPath, "v8ci.yaml"), ct);
 
