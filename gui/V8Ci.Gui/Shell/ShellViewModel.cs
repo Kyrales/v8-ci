@@ -88,10 +88,8 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
     public PolicyWorkspace? PolicySettings => Documents?.HostPolicy;
     private readonly string? environmentRoot;
     private readonly string? policyRoot;
-    private string? ImportRoot => environmentRoot is null ? null : Path.Combine(environmentRoot, "imports");
-    private ImportDraft? preparedImport;
-    private DocumentSet? importBase;
-    private IReadOnlyDictionary<string, string>? importBaseHashes;
+    private readonly string? projectCopyRoot;
+    private string? ImportRoot => projectCopyRoot is not null ? Path.Combine(projectCopyRoot,"service","imports") : environmentRoot is null ? null : Path.Combine(environmentRoot, "imports");
     public Func<PolicyDraft, Task<PolicyReviewChoice>> ReviewPolicy { get; set; } = _ => Task.FromResult(PolicyReviewChoice.SaveUntrusted);
     public Func<IReadOnlyList<string>, Task<bool>> ConfirmPlaintext { get; set; } = _ => Task.FromResult(false);
     public Func<string, Task<bool>> ConfirmImageApplication { get; set; } = _ => Task.FromResult(false);
@@ -109,11 +107,19 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
     public Func<IReadOnlySet<string>> LockedPaths { get; set; } = () => new HashSet<string>();
     public V8Ci.Gui.Servers.LocalImageSettingsStore LocalImages { get; }
     public ShellViewModel(SaveCoordinator? saver = null, string? environmentRoot = null, string? policyRoot = null, OperationRegistry? operations = null,
-        V8Ci.Gui.Servers.LocalImageSettingsStore? localImages = null)
+        V8Ci.Gui.Servers.LocalImageSettingsStore? localImages = null, string? projectCopyRoot = null)
     {
+        this.projectCopyRoot = projectCopyRoot;
+        if(projectCopyRoot is not null)
+        {
+            environmentRoot=Path.Combine(projectCopyRoot,"preferences","environments");
+            policyRoot=Path.Combine(projectCopyRoot,"security","policies");
+        }
         this.environmentRoot = environmentRoot;
-        LocalImages = localImages ?? new V8Ci.Gui.Servers.LocalImageSettingsStore(environmentRoot is null ? null : Path.Combine(environmentRoot, "local-images"));
-        configurationPaths = new(environmentRoot);
+        LocalImages = localImages ?? (projectCopyRoot is not null
+            ?new V8Ci.Gui.Servers.LocalImageSettingsStore(projectCopyRoot,new SecretStore(Path.Combine(projectCopyRoot,"security","secrets")))
+            :new V8Ci.Gui.Servers.LocalImageSettingsStore(environmentRoot is null ? null : Path.Combine(environmentRoot, "local-images")));
+        configurationPaths = new(projectCopyRoot is null?environmentRoot:Path.Combine(projectCopyRoot,"preferences"));
         this.policyRoot = policyRoot ?? (environmentRoot is null ? null : Path.Combine(environmentRoot, "policies"));
         this.saver = saver ?? new SaveCoordinator();
         Operations = operations ?? new OperationRegistry(environmentRoot is null ? null : Path.Combine(environmentRoot, "operations"));
@@ -158,6 +164,7 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
                 if (!result.Success) { Error = string.Join("\n", result.Diagnostics); return false; }
             }
         }
+        await new ProjectCopyTransaction(projectCopyRoot).RecoverAsync(project,ct);
         var loaded = await DocumentSet.LoadAsync(project, configurationPath ?? configurationPaths.Get(project), ct);
         if (ImportRoot is not null) await ImportGuard.LoadExistingAsync(loaded, ct, ImportRoot, environmentRoot);
         var environment = await EnvironmentWorkspace.LoadAsync(loaded, environmentRoot, ct);
@@ -191,6 +198,8 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
         DocumentsChanged(this, EventArgs.Empty);
         return true;
         }
+        catch(ProjectCopyRecoveryException recovery)
+        {Error="Не удалось восстановить перенос. Сохранён журнал: "+recovery.JournalPath;return false;}
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Text.DecoderFallbackException or System.Security.Cryptography.CryptographicException or System.Text.Json.JsonException or InvalidOperationException)
         { Error = "Не удалось прочитать настройки проекта."; return false; }
         finally { IsBusy = false; }
@@ -273,73 +282,6 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
         if (!await ConfirmPlaintext(paths)) { Error = "Сохранение env-файла отменено."; return false; }
         EnvironmentSettings.AcceptPlaintextPaths(paths);
         return true;
-    }
-
-    public async Task<ImportDraft?> PrepareImportAsync(string source, ImportOptions options, CancellationToken ct)
-    {
-        if (IsBusy || Documents is null || SelectedProject is null) return null;
-        IsBusy = true; preparedImport = null;
-        try
-        {
-            if (Documents.IsDirty)
-            {
-                var choice = await ResolveDirty(Documents, ct);
-                if (choice == DirtySwitchChoice.Cancel) return null;
-                if (choice == DirtySwitchChoice.Save)
-                {
-                    if (!await ApprovePlaintextAsync()) return null;
-                    var saved = await saver.SaveAsync(Documents, CurrentLockedPaths(), ct);
-                    if (!saved.Success || Documents.IsDirty) { Error = string.Join("\n", saved.Diagnostics); return null; }
-                }
-                else
-                {
-                    if (Documents.HasUnresolvedWrites)
-                    {
-                        var restored = await saver.RestoreAsync(Documents, CurrentLockedPaths(), ct);
-                        if (!restored.Success) { Error = string.Join("\n", restored.Diagnostics); return null; }
-                    }
-                    var clean = await DocumentSet.LoadAsync(SelectedProject, Documents.ConfigurationPath, ct);
-                    await ReplaceImportDocumentsAsync(clean, ct);
-                }
-            }
-            var draft = await new ProjectImport(ImportRoot, environmentRoot,environmentRoot is null ? null : Path.Combine(environmentRoot,"build-environments")).PrepareAsync(source, SelectedProject, Documents, ct, options);
-            importBase = Documents;
-            importBaseHashes = Documents.Documents.ToDictionary(file => file.Path, file => file.DraftHash, StringComparer.OrdinalIgnoreCase);
-            preparedImport = draft; Error = null; return draft;
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or System.Text.Json.JsonException or System.Security.Cryptography.CryptographicException)
-        { Error = "Не удалось подготовить копию настроек. Проверьте источник и сопоставления каталогов."; return null; }
-        finally { IsBusy = false; }
-    }
-
-    public async Task<bool> ApplyImportAsync(ImportDraft draft, CancellationToken ct)
-    {
-        if (IsBusy || !ReferenceEquals(draft, preparedImport) || !ReferenceEquals(Documents, importBase) ||
-            Documents is null || Documents.IsDirty || draft.Documents.Project != SelectedProject || importBaseHashes is null ||
-            Documents.Documents.Count != importBaseHashes.Count || Documents.Documents.Any(file => !importBaseHashes.TryGetValue(file.Path, out var hash) || file.DraftHash != hash))
-        { Error = "Проект или настройки изменились. Подготовьте копию повторно."; return false; }
-        IsBusy = true;
-        try
-        {
-            foreach (var snapshot in draft.SourceHashes)
-            {
-                var actual = await DocumentSet.ReadBytesAsync(snapshot.Key, ct);
-                if ((actual is null ? null : ConfigurationDocument.Hash(actual)) != snapshot.Value)
-                { Error = "Источник изменился. Подготовьте копию повторно."; return false; }
-            }
-            foreach (var document in Documents.Documents)
-            {
-                var actual = await DocumentSet.ReadBytesAsync(document.Path, ct);
-                if ((actual is null ? null : ConfigurationDocument.Hash(actual)) != document.OriginalHash)
-                { Error = "Файлы текущего проекта изменились. Перечитайте настройки перед копированием."; return false; }
-            }
-            await ReplaceImportDocumentsAsync(draft.Documents, ct);
-            preparedImport = null; importBase = null; importBaseHashes = null;
-            SelectedSection = 1; Error = null; return true;
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException or System.Text.Json.JsonException or System.Security.Cryptography.CryptographicException)
-        { Error = "Не удалось применить копию настроек."; return false; }
-        finally { IsBusy = false; }
     }
 
     private async Task ReplaceImportDocumentsAsync(DocumentSet loaded, CancellationToken ct)
