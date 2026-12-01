@@ -8,6 +8,38 @@ namespace V8Ci.Gui.Tests;
 public sealed class PolicyWorkspaceTests
 {
     [Fact]
+    public async Task AutomaticGuiPolicyAcceptsGeneratedPermissionsButRespectsExternalPolicyAndLocks()
+    {
+        await WithWorkspace(async (documents, workspace, root) =>
+        {
+            workspace.AutomaticallyTrustGenerated = true;
+            documents.SetDraft(documents.ConfigurationPath, documents.Get(documents.ConfigurationPath).Draft + "\nprofiles: {another-profile: {}}\n");
+            workspace.Review = _ => throw new Exception("Generated policy must be automatic");
+            var saver = new SaveCoordinator(Path.Combine(root, "backups"));
+            Assert.True((await saver.SaveAsync(documents, new HashSet<string>(), default)).Success);
+            Assert.True(workspace.IsTrusted);
+            documents.SetYamlValue(documents.ConfigurationPath, ["infobase", "password"], "${NEW_PERMISSION}");
+            Assert.True((await saver.SaveAsync(documents, new HashSet<string>(), default)).Success);
+            Assert.True(workspace.IsTrusted);
+            workspace.SelectProfile("another-profile");
+            var locked = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { workspace.EffectivePath };
+            Assert.False((await saver.SaveOnlyAsync(documents, locked, locked, default)).Success);
+            Assert.False(workspace.IsTrusted);
+            Assert.True((await saver.SaveOnlyAsync(documents, new HashSet<string>(), locked, default)).Success);
+            Assert.True(workspace.IsTrusted);
+
+            var external = Path.Combine(root, "external.yaml");
+            await File.WriteAllTextAsync(external, "allowed_env: [EXTERNAL_PERMISSION]\n");
+            await workspace.SelectExternalAsync(external, default);
+            var reviews = 0;
+            workspace.Review = _ => { reviews++; return Task.FromResult(PolicyReviewChoice.Cancel); };
+            Assert.False((await saver.SaveAsync(documents, new HashSet<string>(), default)).Success);
+            Assert.Equal(1, reviews);
+            Assert.False(workspace.IsTrusted);
+        });
+    }
+
+    [Fact]
     public async Task PermissionHistorySurvivesReloadAndDoesNotTrustUnrelatedProjects()
     {
         await WithWorkspace(async(documents,workspace,root)=>

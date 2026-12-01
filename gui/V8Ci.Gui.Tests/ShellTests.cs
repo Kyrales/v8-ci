@@ -13,6 +13,29 @@ namespace V8Ci.Gui.Tests;
 
 public sealed class ShellTests
 {
+    [Fact]
+    public async Task GuiEnablesAutomaticGeneratedPolicyOnOpenAndReload()
+    {
+        var root = Directory.CreateTempSubdirectory("shell-auto-policy-").FullName;
+        var shell = new ShellViewModel(environmentRoot: Path.Combine(root, "settings"));
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(root, "v8ci.yaml"),
+                "version: 2\ninfobase: {type: file, password: '${TEST_PERMISSION}'}\npipelines: {ci: [v8.prepare, v8.cleanup]}\n");
+            await File.WriteAllTextAsync(Path.Combine(root, "v8project.yaml"), "workPath: build\n");
+            shell.ReviewPolicy = _ => throw new Exception("Generated GUI policy must not open a confirmation dialog");
+            Assert.True(await shell.SelectProjectAsync(ProjectCatalog.Resolve(root), default), shell.Error);
+            Assert.True(shell.PolicySettings!.AutomaticallyTrustGenerated);
+            Assert.False(shell.Run!.NeedsPolicyReview);
+            Assert.True(await shell.SaveDocumentsAsync(default), shell.Error);
+            Assert.True(shell.PolicySettings.IsTrusted);
+            Assert.True(await shell.ReloadDocumentsAsync(default), shell.Error);
+            Assert.True(shell.PolicySettings!.AutomaticallyTrustGenerated);
+            Assert.True(shell.PolicySettings.IsTrusted);
+        }
+        finally { shell.DisposeOperations(); Directory.Delete(root, true); }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
