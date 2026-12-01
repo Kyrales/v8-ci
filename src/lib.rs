@@ -131,7 +131,18 @@ async fn run_cli_inner(
         ));
     }
     let docker_options = cli.docker_options();
+    if cli.execution_image.is_some()
+        && !matches!(
+            cli.command,
+            Command::Run { .. } | Command::Validate { .. } | Command::Plan { .. }
+        )
+    {
+        return Err(AppError::Config(
+            "execution-image is only supported for fresh run, validate and plan".into(),
+        ));
+    }
     let sonar_options = cli.sonar_options();
+    let managed_sonar_image = cli.managed_sonar_image().map_err(AppError::Config)?;
     if matches!(cli.command, Command::Run { .. }) {
         clear_gitlab_sonar_reports_before_run(&cli.config)?;
     }
@@ -157,6 +168,7 @@ async fn run_cli_inner(
         gui_preflight::validate_staged(
             gui_preflight::StagedPreflightRequest {
                 config_path: cli.config.clone(),
+                execution_image: cli.execution_image.clone(),
                 policy_path: cli.policy.clone(),
                 profile: profile.clone(),
                 pipeline: pipeline.clone(),
@@ -273,6 +285,7 @@ async fn run_cli_inner(
             handoff_out,
             &docker_options,
             &sonar_options,
+            cli.execution_image.as_deref(),
             cancellation,
         )
         .await;
@@ -285,7 +298,41 @@ async fn run_cli_inner(
             unreachable!("managed command returned before config loading")
         }
     };
-    let raw = load_config(&cli.config, &ProcessEnv).map_err(config_error)?;
+    let mut raw = load_config(&cli.config, &ProcessEnv).map_err(config_error)?;
+    if let Some(image) = managed_sonar_image {
+        // Check the managed tag once, then freeze its immutable daemon ID for this invocation.
+        let executable =
+            process::resolve_executable(&executable_from_env("V8_CI_DOCKER", "docker"))
+                .map_err(|error| AppError::Unavailable(error.to_string()))?;
+        let identity = executor::resolve_docker_identity(
+            &SystemProcessPort::new(),
+            &executable,
+            cli.config
+                .parent()
+                .filter(|path| !path.as_os_str().is_empty())
+                .unwrap_or(std::path::Path::new(".")),
+            sonar_options.context.as_deref(),
+            image,
+            sonar_options.expected_image_id.as_deref(),
+            sonar_options.expected_endpoint.as_deref(),
+            cancellation.clone(),
+        )
+        .await
+        .map_err(executor_bootstrap_error)?;
+        let sonar = match &mut raw {
+            config::RawConfig::V1(config) => &mut config.sonar,
+            config::RawConfig::V2(config) => &mut config.sonar,
+        }
+        .as_mut()
+        .ok_or_else(|| {
+            AppError::Config("managed Sonar Scanner requires sonar configuration".into())
+        })?;
+        sonar.scanner.image = image.to_owned();
+        sonar.scanner.context = sonar_options.context.clone();
+        sonar.managed_image = Some(identity.image_id);
+    }
+    raw.override_execution_image(cli.execution_image.as_deref())
+        .map_err(AppError::Config)?;
     let selected_pipeline = match &cli.command {
         Command::Validate { pipeline, .. } => pipeline.clone(),
         Command::Plan { pipeline, .. } => Some(pipeline.clone()),
@@ -877,6 +924,7 @@ async fn run_initial_segment_from_cli(
     handoff_out: &std::path::Path,
     docker_options: &executor::DockerExecutionOptions,
     sonar_options: &executor::DockerExecutionOptions,
+    execution_image: Option<&str>,
     cancellation: tokio_util::sync::CancellationToken,
 ) -> Result<AppExitCode, AppError> {
     if cancellation.is_cancelled() {
@@ -897,13 +945,15 @@ async fn run_initial_segment_from_cli(
     .map_err(|error| AppError::Unavailable(error.to_string()))?;
     gui_protocol::notify_run_started(store.root())
         .map_err(|error| AppError::Unavailable(error.to_string()))?;
-    let raw = match load_config(config_path, &ManagedCiEnv::new(ci_context.clone())) {
+    let mut raw = match load_config(config_path, &ManagedCiEnv::new(ci_context.clone())) {
         Ok(raw) => raw,
         Err(error) => {
             let _ = store.mark_cleanup_pending("config.load", &error.to_string());
             return Err(config_error(error));
         }
     };
+    raw.override_execution_image(execution_image)
+        .map_err(AppError::Config)?;
     let pipeline = match requested_pipeline.or_else(|| raw.default_pipeline().map(str::to_owned)) {
         Some(pipeline) => pipeline,
         None => {

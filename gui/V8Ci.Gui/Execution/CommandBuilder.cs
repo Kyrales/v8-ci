@@ -9,7 +9,7 @@ using V8Ci.Gui.Projects;
 
 namespace V8Ci.Gui.Execution;
 
-public sealed class CommandBuilder(string executable)
+public sealed class CommandBuilder(string executable, V8Ci.Gui.Servers.LocalImageSettingsStore? localImages = null, V8Ci.Gui.Servers.LocalImageBinding? runImage = null)
 {
     public OperationSnapshot Create(ProjectIdentity project, DocumentSet documents, CliRequest request,
         IReadOnlyDictionary<string, string> environment, IReadOnlyList<string>? sensitiveValues = null, string? dockerContext = null, Runs.StageSelectionSnapshot? stageSelection = null)
@@ -123,10 +123,14 @@ public sealed class CommandBuilder(string executable)
             Option("--sonar-docker-context", documents.ReadYamlScalar(documents.ConfigurationPath, ["sonar", "scanner", "context"]) ?? dockerContext);
         }
         string? image = null;
+        V8Ci.Gui.Servers.LocalImageBinding? working=null;
         if (request is RunRequest or ValidateRequest or PlanRequest { CatalogOnly: false } && !sonarOnly && documents.ReadYamlScalar(documents.ConfigurationPath, [.. executorKeys, "type"]) == "docker")
         {
             image = documents.ReadYamlScalar(documents.ConfigurationPath, [.. executorKeys, "image"]) ?? "";
             image = Regex.Replace(image, @"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", match => environment.GetValueOrDefault(match.Groups[1].Value) ?? match.Value, RegexOptions.CultureInvariant);
+            working=runImage??localImages?.FindWorkingImage(V8Ci.Gui.Servers.LocalProjectKey.From(documents));
+            if(working is not null)
+            {image=working.Image.Reference;Option("--execution-image",image);}
             if (sensitiveValues?.Any(secret => secret.Length != 0 && image.Contains(secret, StringComparison.Ordinal)) == true)
                 throw new InvalidOperationException("Образ Docker ссылается на секретное значение.");
         }
@@ -158,8 +162,12 @@ public sealed class CommandBuilder(string executable)
             }
             // CLI staged preflight verifies manifest/index/generation/artifacts; this preview grants no trust.
         }
-        if (request is RunRequest or ValidateRequest && image is not null &&
-            V8Ci.Gui.Docker.ImageSettings.AppliedImage(documents, profile, image) is { } applied)
+        var localBinding = working ?? (request is RunRequest or ValidateRequest && image is not null
+            ? localImages?.FindBinding(V8Ci.Gui.Servers.LocalProjectKey.From(documents), profile, image) : null);
+        var expectation = request is not (RunRequest or ValidateRequest)?null:localBinding is { } binding
+            ? new DockerExpectation(binding.Image.Context, binding.Image.Endpoint, binding.Image.Id)
+            : request is RunRequest or ValidateRequest && image is not null ? V8Ci.Gui.Docker.ImageSettings.AppliedImage(documents, profile, image) : null;
+        if (expectation is { } applied)
         {
             if (dockerContext is not null && dockerContext != applied.Context)
                 throw new InvalidOperationException("Образ применён для другого Docker context. Выберите и примените образ для нужного context.");

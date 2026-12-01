@@ -64,7 +64,7 @@ public static class PipelineGraphLayout
         var states = observed.Where(s => expected.Contains(s.Id)).Select(s => s.State).ToArray();
         if (states.Length > 0 && states.All(state => state == "not-selected")) return "not-selected";
         states = states.Where(state => state != "not-selected").ToArray();
-        foreach (var state in new[] { "infra-failed", "test-failed", "running", "cancelled", "ready" })
+        foreach (var state in new[] { "infra-failed", "test-failed", "interrupted", "running", "cancelled", "ready" })
             if (states.Contains(state)) return state;
         return states.Length == expected.Length && states.All(s => s == "succeeded") ? "succeeded" :
             states.Length > 0 && states.All(s => s is "succeeded" or "skipped") ? "skipped" : "waiting";

@@ -329,6 +329,39 @@ public sealed class ReadinessTests
     }
 
     [Fact]
+    public async Task ExternalRebuildOfCurrentPcImageUpdatesUserStoreWithoutLegacy()
+    {
+        await WithReadyProject(async (project, documents, root) =>
+        {
+            const string reference = "local/project:8.5.4.2072_no-edt_dt";
+            const string endpoint = "npipe:////./pipe/dockerDesktopLinuxEngine";
+            var oldId = "sha256:" + new string('a', 64); var newId = "sha256:" + new string('b', 64);
+            documents.SetYamlValue(documents.ConfigurationPath, ["profiles", "local", "executor", "type"], "docker");
+            documents.SetYamlValue(documents.ConfigurationPath, ["profiles", "local", "executor", "image"], reference);
+            documents.HostPolicy!.SelectProfile("local");
+            foreach (var file in documents.Documents.Where(file => file.NeedsDiffApproval)) documents.ApproveRewrite(file.Path, file.DraftHash);
+            Assert.True((await new SaveCoordinator(Path.Combine(root, "backups")).SaveAsync(documents, new HashSet<string>(), default)).Success);
+            var reloaded = await DocumentSet.LoadAsync(project, default);
+            var environment = await EnvironmentWorkspace.LoadAsync(reloaded, Path.Combine(root, "environment"), default);
+            await PolicyWorkspace.LoadAsync(reloaded, environment, Path.Combine(root, "policies"), default);
+            var store = new V8Ci.Gui.Servers.LocalImageSettingsStore(Path.Combine(root, "local-preferences"));
+            await store.SaveAsync(V8Ci.Gui.Servers.LocalProjectKey.From(reloaded), new(new(), [new("local", new(reference, oldId, 1, "desktop-linux", endpoint, "fingerprint"), "desktop-engine")]), default);
+            var state = Path.Combine(root, "rebuilt.json");
+            await File.WriteAllTextAsync(state, JsonSerializer.Serialize(new { context = "desktop-linux", endpoint, imageId = newId }));
+            using var model = new V8Ci.Gui.Views.RunViewModel(reloaded, environment, TestExecutable,
+                new ReadinessService(new DockerRuntime(TestExecutable, new Dictionary<string,string> { ["V8CI_TEST_DOCKER_STATE"] = state })),
+                () => new Dictionary<string,string>(), localImages: store);
+            model.SelectedProfile = model.Profiles.Single(value => value.Name == "local"); model.SelectedPipeline = "ci";
+            model.ConfirmUpdatedDockerImage = _ => Task.FromResult(true);
+            model.SaveUpdatedDockerImage = _ => throw new InvalidOperationException("Legacy saving must not be called");
+            Assert.True(await model.CheckAsync(default), model.Error);
+            Assert.Equal(newId, store.Read(V8Ci.Gui.Servers.LocalProjectKey.From(reloaded))!.WorkingImage!.Image.Id);
+            Assert.Equal(oldId, store.Read(V8Ci.Gui.Servers.LocalProjectKey.From(reloaded))!.PreviousImage!.Image.Id);
+            Assert.DoesNotContain(reloaded.Documents, document => document.Role == DocumentRole.DockerPreferences);
+        });
+    }
+
+    [Fact]
     public async Task StagedPreflightDoesNotStartRun()
     {
         await WithReadyProject(async (project, documents, root) =>

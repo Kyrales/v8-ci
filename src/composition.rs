@@ -540,7 +540,8 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                     return infra(&self.config.redactions, "prepare.primary-record", error);
                 }
                 let _ = store.with(|store| {
-                    store.mark_cleanup_pending(
+                    store.record_error(
+                        Some("v8.prepare"),
                         "prepare.workspace",
                         &self.config.redactions.redact(&message),
                     )

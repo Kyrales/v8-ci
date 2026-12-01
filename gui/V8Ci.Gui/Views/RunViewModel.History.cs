@@ -36,9 +36,11 @@ public sealed partial class RunViewModel
         get
         {
             long? milliseconds = CurrentRun?.DurationMs ?? HistoryResult?.DurationMs;
-            if (CurrentRun is { State: "running" or "cleanup-pending" or "terminalizing" } &&
+            if (CurrentRun is { ExecutionStopped: false, State: "running" or "cleanup-pending" or "terminalizing" } &&
                 (CurrentRun.StartedAt ?? HistoryResult?.StartedAt) is { } start)
                 milliseconds = Math.Max(0, (long)(DateTimeOffset.UtcNow - start).TotalMilliseconds);
+            else if (CurrentRun is { ExecutionStopped: true, StartedAt: { } stoppedStart } stopped && milliseconds is null or 0)
+                milliseconds = Math.Max(0, (long)(stopped.ExecutionEnd - stoppedStart).TotalMilliseconds);
             if (milliseconds is null) return "Длительность: Нет данных";
             var seconds = milliseconds.Value / 1000;
             return $"Длительность: {seconds / 3600:00}:{seconds / 60 % 60:00}:{seconds % 60:00}";
@@ -52,7 +54,8 @@ public sealed partial class RunViewModel
         .ThenBy(group => group.Key.StartsWith("results/tests/", StringComparison.OrdinalIgnoreCase) ? 0 : 1)
         .ThenBy(group => group.Key, StringComparer.OrdinalIgnoreCase).Select(group =>
         {
-            var available = group.Any(artifact => new ResultLinks().ResolveArtifact(run.Root, artifact.RelativePath) is not null);
+            var available = group.Any(artifact => new ResultLinks().ResolveArtifact(run.Root, artifact.RelativePath) is not null ||
+                IsRemoteMode && RemoteArtifactLoader is not null && artifact.RelativePath.StartsWith("results/",StringComparison.Ordinal) && artifact.Sha256.Length == 64 && artifact.Size <= 64 * 1024 * 1024);
             var name = group.Key switch
             {
                 "results/tests/syntax" => "Синтаксическая проверка · результаты", "results/diagnostics/syntax" => "Синтаксическая проверка · диагностика",
@@ -61,7 +64,7 @@ public sealed partial class RunViewModel
                 "results/publications/report.publish" => "Отчёты", "results/publications/release.publish" => "Публикация релиза",
                 "." => "Каталог сборки", "results" => "Результаты и файлы сборки", _ => group.Key
             };
-            return new ResultArtifact(MaskResult(name), group.Key, group.Count(), available, available ? "Открыть папку" : "Папка или файлы недоступны");
+            return new ResultArtifact(MaskResult(name), group.Key, group.Count(), available, available ? IsRemoteMode ? "Получить и открыть" : "Открыть папку" : "Папка или файлы недоступны");
         }).ToArray();
     private static int ArtifactStageOrder(RunObservation run, string folder)
     {

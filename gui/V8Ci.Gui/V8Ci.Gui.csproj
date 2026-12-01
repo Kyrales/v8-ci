@@ -26,10 +26,12 @@
     <Error Condition="!Exists('$(CiImageRuntimePath)')" Text="Build Linux musl v8-ci first with build-release.ps1; missing CiImageRuntimePath." />
   </Target>
   <ItemGroup><EmbeddedResource Include="Assets/Schemas/*.json" /><EmbeddedResource Include="Assets/Docker/*.template" WithCulture="false" /><EmbeddedResource Include="Assets/Docker/*.ps1" WithCulture="false" /></ItemGroup>
+  <ItemGroup><EmbeddedResource Include="Assets/Offline/*" LogicalName="V8Ci.Gui.Offline.%(Filename)%(Extension)" /></ItemGroup>
 
   <ItemGroup>
     <InternalsVisibleTo Include="V8Ci.Gui.Tests" />
     <PackageReference Include="JsonSchema.Net" Version="9.4.0" />
+    <PackageReference Include="SSH.NET" Version="2026.0.0" />
     <PackageReference Include="YamlDotNet" Version="18.1.0" />
   </ItemGroup>
 </Project>

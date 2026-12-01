@@ -26,6 +26,7 @@ public sealed class PolicyWorkspace
     private readonly Func<IReadOnlyDictionary<string, string>> inheritedEnvironment;
     private string? approvedHash;
     private string? approvedPath;
+    private IReadOnlyList<PolicyGrant> approvedGrants = [];
     private string? reviewedHash;
     private string? selectedProfile;
     private long selectionRevision;
@@ -155,18 +156,20 @@ public sealed class PolicyWorkspace
         var inputHashes = documents.Documents.ToDictionary(document => document.Path, document => document.DraftHash, StringComparer.OrdinalIgnoreCase);
         if (reviewedHash != draft.ContentHash && !trust.IsTrusted(documents.Project.Id, draft.ContentHash, draft.Path))
         {
-            string[] before;
+            var grants = PolicyGrant.Read(draft.Text,draft.Path);
+            var previousGrants = trust.ApprovedGrants(documents.Project.Id);
+            var additions = grants.Where(grant => !grant.IsCoveredBy(previousGrants)).ToArray();
             var corrupt = false;
-            try { before = generated.OriginalText.Length == 0 ? [] : ParsePermissions(generated.OriginalText); }
+            try { if (generated.OriginalText.Length != 0) _ = ParsePermissions(generated.OriginalText); }
             catch (Exception error) when (error is YamlDotNet.Core.YamlException or InvalidOperationException or ArgumentException or IndexOutOfRangeException)
-            { before = []; corrupt = true; }
-            var changes = draft.Permissions.Except(before).Select(value => "+ " + value)
-                .Concat(before.Except(draft.Permissions).Select(value => "− " + value)).ToArray();
+            { corrupt = true; }
+            var changes = additions.Select(grant => "+ " + grant.Display).ToArray();
             if (corrupt) changes = ["Существующая автополитика повреждена и будет пересоздана.", .. changes];
-            var choice = await Review(draft with { TrustChanges = changes });
+            var choice = additions.Length == 0 ? PolicyReviewChoice.Accept : await Review(draft with { TrustChanges = changes });
             if (choice == PolicyReviewChoice.Cancel) { Diagnostic = "Сохранение политики отменено."; return false; }
             reviewedHash = draft.ContentHash;
-            if (choice == PolicyReviewChoice.Accept) { approvedHash = draft.ContentHash; approvedPath = draft.Path; }
+            if (choice == PolicyReviewChoice.Accept)
+            { approvedHash = draft.ContentHash; approvedPath = draft.Path; approvedGrants = previousGrants.Concat(grants).Distinct().ToArray(); }
         }
         await RefreshAsync(ct);
         if (Preview?.ContentHash != draft.ContentHash || Preview.Path != draft.Path || documents.Documents.Count != inputHashes.Count || documents.Documents.Any(document =>
@@ -179,7 +182,7 @@ public sealed class PolicyWorkspace
     {
         if (!documents.IsDirty && Preview is { } draft && approvedHash == draft.ContentHash && approvedPath == draft.Path && PreviewMatchesDisk(draft))
         {
-            try { trust.Accept(documents.Project.Id, draft.ContentHash, draft.Path); approvedHash = null; }
+            try { trust.AcceptPermissions(documents.Project.Id, draft.ContentHash, draft.Path, approvedGrants); approvedHash = null; }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException)
             { Diagnostic = "Настройки сохранены, но не удалось сохранить подтверждение доступов."; Updated?.Invoke(this, EventArgs.Empty); return false; }
         }

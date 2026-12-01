@@ -15,8 +15,10 @@
 `v8-runner` всегда внешний процесс; не добавляйте его как Rust-зависимость.
 
 Домашние GitHub runners и передача артефактов по LAN описаны в
-[tools/ci/README.md](../tools/ci/README.md). До завершения приёмки controller
-остаётся в режиме `observe`; локальные изменения workflow ещё не опубликованы.
+[tools/ci/README.md](../tools/ci/README.md).
+
+Внутренние контракты: [архитектура](architecture.md) и
+[протокол взаимодействия GUI и CLI](development/gui-cli-protocol.md).
 
 ## Разработка через тесты
 
@@ -59,18 +61,8 @@ Designer-копию один раз. Затем проверяются разн�
 cargo test --locked --features live-1c --test live_file_acceptance -- --nocapture --test-threads=1
 ```
 
-2026-08-24 Docker preflight, двойной EDT acceptance и Designer acceptance прошли. Конфигурация
-проекта `example-project` и file migration evidence закрыты в Step 10; server acceptance
-закрыт 2026-08-26 в Step 11. Остался Step 12: переключение entrypoints проекта требует отдельной
-авторизации и не выполняется автоматически.
-Перед Step 12 закрыта доработка VA Allure: private VAParams и output используются во всех
-профилях, результаты регистрируются в RunStore и передаются `report.publish`, private output
-очищается. Публичный E2E и contract tests защищают этот lifecycle; перед изменением entrypoints
-проекта `example-project` выполняется отдельный `sol high` review/fix.
-
 Для EDT image обязательны исполняемый `1cedtcli` **и** доступный ему JRE/JDK. Проверяйте оба
 до acceptance: `1cedtcli --help` не должен сообщать `No Java virtual machine was found`.
-Проверка 2026-08-24 подтвердила Docker, runner, `ibcmd`, `rac`, client и JDK в production image.
 Для запуска клиента 1С image также должен поднимать Xvfb, задавать `DISPLAY`, создавать
 `nethasp.ini` из `ONEC_HASP_SERVER` и разрешать безопасный запуск CI-обработок. Designer contour
 копирует VA EPF, VAParams и features только во временную Designer-копию; её `src` монтируется rw,

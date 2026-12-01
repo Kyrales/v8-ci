@@ -4,6 +4,7 @@ use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Debug)]
 pub struct StagedPreflightRequest {
+    pub execution_image: Option<String>,
     pub config_path: PathBuf,
     pub policy_path: Option<PathBuf>,
     pub profile: Option<String>,
@@ -24,6 +25,14 @@ pub async fn validate_staged(
     port: &dyn ProcessPort,
     cancellation: CancellationToken,
 ) -> Result<(), AppError> {
+    if request.execution_image.is_some()
+        && (request.handoff_in.is_some()
+            || request.handoff_out.is_none() && request.boundary.is_cleanup())
+    {
+        return Err(AppError::Config(
+            "execution-image cannot override a continuation or cleanup handoff".into(),
+        ));
+    }
     if cancellation.is_cancelled() {
         return Err(AppError::Cancelled("preflight cancelled".into()));
     }
@@ -73,8 +82,10 @@ pub async fn validate_staged(
     if request.handoff_out.is_none() && request.boundary.is_cleanup() {
         return validate_indexed_cleanup(&request, &policy, &context, port, cancellation).await;
     }
-    let raw = config::load_config(&request.config_path, &crate::ManagedCiEnv::new(context))
+    let mut raw = config::load_config(&request.config_path, &crate::ManagedCiEnv::new(context))
         .map_err(crate::config_error)?;
+    raw.override_execution_image(request.execution_image.as_deref())
+        .map_err(AppError::Config)?;
     let pipeline = request
         .pipeline
         .clone()
@@ -592,6 +603,35 @@ mod sonar_tests {
         process::{ProcessError, ProcessOutput, ProcessRequest},
     };
     use std::sync::Mutex;
+    #[tokio::test]
+    async fn execution_image_rejected_for_staged_continuation_and_indexed_cleanup() {
+        for handoff in [None, Some(PathBuf::from("handoff"))] {
+            let request = StagedPreflightRequest {
+                execution_image: Some("local/project:new".into()),
+                config_path: PathBuf::from("unused"),
+                policy_path: None,
+                profile: None,
+                pipeline: None,
+                context: None,
+                ci_context: None,
+                boundary: crate::cli::SegmentBoundary::Through("v8.cleanup".into()),
+                handoff_in: handoff,
+                handoff_out: None,
+                docker_context: None,
+                expected_image_id: None,
+                expected_endpoint: None,
+                sonar_options: None,
+            };
+            let error = validate_staged(
+                request,
+                &crate::process::SystemProcessPort::new(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+            assert!(error.to_string().contains("execution-image"));
+        }
+    }
     #[derive(Clone)]
     struct Environment;
     impl EnvSource for Environment {
@@ -656,6 +696,7 @@ mod sonar_tests {
             )
             .unwrap();
             let request = StagedPreflightRequest {
+                execution_image: None,
                 config_path: root.join("v8ci.yaml"),
                 policy_path: None,
                 profile: None,

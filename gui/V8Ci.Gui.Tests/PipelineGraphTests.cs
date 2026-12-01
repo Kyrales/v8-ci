@@ -102,6 +102,25 @@ public sealed class PipelineGraphTests
     }
 
     [Fact]
+    public void FailedInvocationAndCleanupPendingFreezeIncompleteStageClocks()
+    {
+        var start = DateTimeOffset.FromUnixTimeMilliseconds(1000000);
+        var running = new RunObservation("run", "root", "cleanup-pending", false,
+            [new ObservedStage("va", "running", [], null)], [Stage("va", 0), Stage("pending", 1)])
+        { UpdatedAt = start.AddSeconds(97), StartedAt = start, DurationMs = 0,
+            StageLogs = [new ObservedStageLog("va", "va.log", "active") { StartedAt = start }] };
+        foreach (var stopped in new[] { running with { InvocationExit = 3 }, running with { TerminalExit = "infra" } })
+        {
+            var nodes = StageGraph.Build(stopped, false);
+            var node = nodes.Single(stage => stage.Id == "va");
+            Assert.Equal("interrupted", node.State);
+            Assert.Equal(97000L, StageGraph.ElapsedMilliseconds(nodes, start.AddHours(1)));
+            Assert.Equal(97000L, StageGraph.ElapsedMilliseconds(nodes, start.AddHours(2)));
+            Assert.Equal(97000L, node.DurationMs);
+        }
+    }
+
+    [Fact]
     public void StageGraphCarriesPersistedClockAcrossRefreshes()
     {
         var start = DateTimeOffset.FromUnixTimeMilliseconds(1000000);

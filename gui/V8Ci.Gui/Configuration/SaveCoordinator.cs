@@ -8,6 +8,7 @@ public sealed class SaveCoordinator
 {
     private static readonly SemaphoreSlim SaveGate = new(1, 1);
     private readonly string backupRoot;
+    internal string BackupRoot => backupRoot;
     private readonly Func<string, string, CancellationToken, Task> replace;
 
     public SaveCoordinator(string? backupRoot = null, Func<string, string, CancellationToken, Task>? replace = null)
@@ -16,17 +17,60 @@ public sealed class SaveCoordinator
         this.replace = replace ?? ReplaceAsync;
     }
 
-    public async Task<SaveResult> SaveAsync(DocumentSet documents, IReadOnlySet<string> lockedPaths, CancellationToken ct)
+    public Task<SaveResult> SaveAsync(DocumentSet documents, IReadOnlySet<string> lockedPaths, CancellationToken ct) =>
+        SaveCoreAsync(documents, lockedPaths, null, false, false, ct);
+
+    public Task<SaveResult> SaveOnlyAsync(DocumentSet documents, IReadOnlySet<string> lockedPaths, IReadOnlySet<string> selectedPaths, CancellationToken ct) =>
+        SaveCoreAsync(documents, lockedPaths, selectedPaths, false, false, ct);
+
+    internal async Task<string> PrepareOnlyAsync(DocumentSet documents, IReadOnlySet<string> lockedPaths, IReadOnlySet<string> selectedPaths, CancellationToken ct)
+    {
+        if (documents.HasUnresolvedWrites) throw new IOException("Сначала завершите восстановление предыдущего сохранения.");
+        var result = await SaveCoreAsync(documents, lockedPaths, selectedPaths, true, true, ct);
+        if (!result.Success || documents.RecoveryPath is null) throw new IOException(string.Join("; ", result.Diagnostics.DefaultIfEmpty("Нет подготовленных изменений профиля.")));
+        return documents.RecoveryPath;
+    }
+
+    internal Task<SaveResult> WritePreparedAsync(DocumentSet documents, CancellationToken ct)
+    {
+        if (documents.Recovery is not { } packet) throw new IOException("Не найден пакет сохранения профиля.");
+        foreach (var file in packet.Files)
+            if (ConfigurationDocument.Hash(documents.Get(file.Path).EncodeDraft()) != ConfigurationDocument.Hash(file.Desired))
+                return Task.FromResult(new SaveResult(false, [], ["Черновик профиля изменился после подготовки."]));
+        return SaveCoreAsync(documents, new HashSet<string>(), packet.Files.Select(file => file.Path).ToHashSet(StringComparer.OrdinalIgnoreCase), false, true, ct);
+    }
+
+    internal async Task CompletePreparedAsync(DocumentSet documents, CancellationToken ct)
+    {
+        await SaveGate.WaitAsync(ct);
+        try
+        {
+            if (documents.Recovery is not { } packet) throw new IOException("Не найден пакет сохранения профиля.");
+            foreach (var file in packet.Files)
+                if (RecoveryJournal.Hash(await DocumentSet.ReadBytesAsync(file.Path, ct)) != RecoveryJournal.Hash(file.Desired))
+                    throw new IOException("Профиль изменился после сохранения. Восстановление сохранено.");
+            RecoveryJournal.Archive(documents);
+        }
+        finally { SaveGate.Release(); }
+    }
+
+    private async Task<SaveResult> SaveCoreAsync(DocumentSet documents, IReadOnlySet<string> lockedPaths,
+        IReadOnlySet<string>? selectedPaths, bool prepareOnly, bool retainJournal, CancellationToken ct)
     {
         await SaveGate.WaitAsync(ct);
         var written = new List<string>();
         try
         {
-            if (!await documents.RefreshRunnerReferencesAsync(ct, retainDetachedDrafts: true).ConfigureAwait(false))
+            if (selectedPaths is null && !await documents.RefreshRunnerReferencesAsync(ct, retainDetachedDrafts: true).ConfigureAwait(false))
                 return Failure(documents, written, "Проверьте исходный текст и несохранённые связанные документы.");
             if (documents.HostPolicy is { } policy && !await policy.PrepareSaveAsync(ct).ConfigureAwait(false))
                 return Failure(documents, written, policy.Diagnostic ?? "Проверьте настройки политики.");
-            var dirty = documents.Documents.Where(d => d.IsDirty).OrderBy(d => d.Role)
+            var selected = selectedPaths?.Select(DocumentPaths.Canonical).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            if (selected is not null && (selected.Count == 0 || selected.Any(path => !documents.Documents.Any(document => document.Path.Equals(path, StringComparison.OrdinalIgnoreCase)))))
+                return Failure(documents, written, "Не определён целевой документ профиля.");
+            if (selected is not null && documents.Recovery is { } prior && prior.Files.Any(file => !selected.Contains(file.Path)))
+                return Failure(documents, written, "Пакет восстановления относится к другой операции.");
+            var dirty = documents.Documents.Where(d => d.IsDirty && (selected is null || selected.Contains(d.Path))).OrderBy(d => d.Role)
                 .ThenBy(d => d.Path, StringComparer.OrdinalIgnoreCase).ToArray();
             if (documents.HasUnresolvedWrites && dirty.Length == 0)
                 return Failure(documents, written, "Пакет записан не полностью. Восстановите файлы или согласуйте изменения.");
@@ -38,7 +82,7 @@ public sealed class SaveCoordinator
                     if (string.Equals(DocumentPaths.Canonical(locked), document.Path, StringComparison.OrdinalIgnoreCase))
                         return Failure(documents, written, "Файл используется выполняющейся операцией: " + document.Path);
             }
-            foreach (var document in documents.Documents)
+            foreach (var document in documents.Documents.Where(document => selected is null || selected.Contains(document.Path)))
                 if (!await MatchesOriginalAsync(document, ct).ConfigureAwait(false))
                 { document.MarkConflict(); return Failure(documents, written, "Файл изменён вне приложения: " + document.Path); }
             if (documents.HasUnresolvedWrites && documents.Recovery is null)
@@ -59,6 +103,7 @@ public sealed class SaveCoordinator
                     snapshots[document.Path]);
             await RecoveryJournal.WriteAsync(documents, new(1, documents.Project.Id, documents.ConfigurationPath,
                 recoveryEntries.Values.ToArray()), backupRoot, ct).ConfigureAwait(false);
+            if (prepareOnly) return new(true, [], []);
             foreach (var document in dirty)
             {
                 ct.ThrowIfCancellationRequested();
@@ -97,10 +142,10 @@ public sealed class SaveCoordinator
                     return Failure(documents, written, "Файл изменён во время сохранения: " + entry.Path);
             if (documents.HostPolicy?.ExternalMatchesPreview == false)
                 return Failure(documents, written, "Внешняя политика изменилась во время сохранения.");
-            RecoveryJournal.Archive(documents);
+            if (!retainJournal) RecoveryJournal.Archive(documents);
             // The packet is already verified and committed. Cancellation during this
             // read-only refresh must not turn it into an unresolved write without a journal.
-            await documents.RefreshRunnerReferencesAsync(CancellationToken.None).ConfigureAwait(false);
+            if (selectedPaths is null) await documents.RefreshRunnerReferencesAsync(CancellationToken.None).ConfigureAwait(false);
             if (documents.HostPolicy?.AfterSave() == false) return new(false, written.AsReadOnly(), [documents.HostPolicy.Diagnostic!]);
             return new(true, written.AsReadOnly(), []);
         }

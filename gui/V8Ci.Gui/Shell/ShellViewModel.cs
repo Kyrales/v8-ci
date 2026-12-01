@@ -17,7 +17,8 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
 {
     public string WindowTitle { get; } = "v8-ci " + typeof(ShellViewModel).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()!.InformationalVersion;
     public string BrandTitle => "v8-ci";
-    public IReadOnlyList<string> Sections { get; } = ["Запуск", "Проект", "Базы и профили", "Конвейер", "Тесты", "Docker", "Интеграции", "История"];
+    public const int ServersSection = 8;
+    public IReadOnlyList<string> Sections { get; } = ["Запуск", "Проект", "Базы и профили", "Конвейер", "Тесты", "Docker (Legacy)", "Интеграции", "История", "Серверы"];
     public ObservableCollection<BuildCardViewModel> ActiveBuilds { get; } = [];
     public IEnumerable<BuildCardViewModel> VisibleBuilds => ActiveBuilds.Take(2);
     public int ActiveBuildCount => ActiveBuilds.Count;
@@ -28,10 +29,10 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
     public ProjectIdentity? SelectedProject => selectedProject;
     public string RepositoryPath => selectedProject?.RepositoryPath ?? "Проект не выбран";
     public bool HasProject => selectedProject is not null;
-    public bool IsEmpty => !HasProject;
+    public bool IsEmpty => !HasProject && SelectedSection != ServersSection && !ShowRemoteRun && !ShowRemoteHistory;
     private int selectedSection;
-    public int SelectedSection { get => selectedSection; set { if (value < 0 || value >= Sections.Count) return; selectedSection = value; Changed(); Changed(nameof(SectionTitle)); } }
-    public string SectionTitle => Sections[SelectedSection];
+    public int SelectedSection { get => selectedSection; set { if (value < 0 || value >= Sections.Count) return; selectedSection = value; Changed(); Changed(nameof(SectionTitle)); NotifyRemoteNavigation(); if (value == 5) LegacySectionSelected(); } }
+    public string SectionTitle => SelectedSection == ServersSection ? ServersPageTitle : Sections[SelectedSection];
     private string? error;
     public string? Error { get => error; set { error = value; Changed(); } }
 
@@ -55,7 +56,7 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
         var previous = Run;
         if (previous.IsActive) retainedRuns.Add(previous);
         else { previous.PropertyChanged -= RunStateChanged; previous.Dispose(); }
-        Run = new(Documents, EnvironmentSettings, previous.ExecutablePath, operations: Operations);
+        Run = new(Documents, EnvironmentSettings, previous.ExecutablePath, operations: Operations, localImages: LocalImages);
         Run.SelectedProfile = Run.Profiles.FirstOrDefault(profile => profile.Name == previous.SelectedProfile?.Name);
         Run.SelectedPipeline = previous.SelectedPipeline; Run.DockerContext = previous.DockerContext;
         Run.ConfirmUpdatedDockerImage = previous.ConfirmUpdatedDockerImage;
@@ -71,7 +72,7 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
         if (Documents is null || EnvironmentSettings is null) return;
         if (!runModels.TryGetValue(Documents.Project.Id, out var model))
         {
-            model = new RunViewModel(Documents, EnvironmentSettings, operations: Operations);
+            model = new RunViewModel(Documents, EnvironmentSettings, operations: Operations, localImages: LocalImages);
             model.PropertyChanged += RunStateChanged;
             runModels[Documents.Project.Id] = model;
         }
@@ -105,9 +106,12 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
     public bool CanSave => !IsBusy && !OperationBlocksSave && Documents?.CanSave == true;
     public Func<DocumentSet, CancellationToken, Task<DirtySwitchChoice>> ResolveDirty { get; set; } = (_, _) => Task.FromResult(DirtySwitchChoice.Cancel);
     public Func<IReadOnlySet<string>> LockedPaths { get; set; } = () => new HashSet<string>();
-    public ShellViewModel(SaveCoordinator? saver = null, string? environmentRoot = null, string? policyRoot = null, OperationRegistry? operations = null)
+    public V8Ci.Gui.Servers.LocalImageSettingsStore LocalImages { get; }
+    public ShellViewModel(SaveCoordinator? saver = null, string? environmentRoot = null, string? policyRoot = null, OperationRegistry? operations = null,
+        V8Ci.Gui.Servers.LocalImageSettingsStore? localImages = null)
     {
         this.environmentRoot = environmentRoot;
+        LocalImages = localImages ?? new V8Ci.Gui.Servers.LocalImageSettingsStore(environmentRoot is null ? null : Path.Combine(environmentRoot, "local-images"));
         configurationPaths = new(environmentRoot);
         this.policyRoot = policyRoot ?? (environmentRoot is null ? null : Path.Combine(environmentRoot, "policies"));
         this.saver = saver ?? new SaveCoordinator();
@@ -167,11 +171,12 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
         Changed(nameof(PolicySettings));
         SelectedDocument = loaded.Get(loaded.ConfigurationPath);
         Documents.Changed += DocumentsChanged;
+        DisconnectForProjectChange();
         selectedProject = project;
         GitBranchName = null; Changed(nameof(GitBranchName)); Changed(nameof(HasGitBranch));
         await RefreshGitBranchAsync();
         BindRun();
-        await BindDockerAsync(ct);
+        await BindDockerIfVisibleAsync(ct);
         await BindRecoveredAsync(ct);
         var restored = navigation.GetValueOrDefault(project.Id);
         SelectedSection = SelectedSection == 7 ? 7 : restored?.Section ?? 0;
@@ -180,7 +185,7 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
         Changed(nameof(RunDisplay));
         UpdateBuildSelection();
         Error = null;
-        Changed(nameof(SelectedProject)); Changed(nameof(RepositoryPath)); Changed(nameof(HasProject)); Changed(nameof(IsEmpty));
+        Changed(nameof(SelectedProject)); Changed(nameof(RepositoryPath)); Changed(nameof(HasProject)); NotifyRemoteNavigation();
         Changed(nameof(SelectedOperationId)); Changed(nameof(IsDockerOperationSelected)); Changed(nameof(IsRecoveredDockerSelected)); Changed(nameof(RecoveredDockerBlocksControls)); Changed(nameof(CanDetachRecoveredDocker)); Changed(nameof(RecoveredDockerMessage));
         DocumentsChanged(this, EventArgs.Empty);
         return true;
@@ -230,7 +235,7 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
             Documents = loaded;
             EnvironmentSettings = environment; Changed(nameof(EnvironmentSettings));
             BindRun();
-            await BindDockerAsync(ct);
+            await BindDockerIfVisibleAsync(ct);
             Changed(nameof(PolicySettings));
             Documents.Changed += DocumentsChanged;
             SelectedDocument = loaded.Get(loaded.ConfigurationPath);
@@ -345,7 +350,7 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
         if (Documents is not null) Documents.Changed -= DocumentsChanged;
         Documents = loaded; EnvironmentSettings = environment;
         BindRun();
-        await BindDockerAsync(ct);
+        await BindDockerIfVisibleAsync(ct);
         SelectedDocument = loaded.Get(loaded.ConfigurationPath);
         loaded.Changed += DocumentsChanged;
         Changed(nameof(EnvironmentSettings)); Changed(nameof(PolicySettings));
@@ -388,7 +393,9 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
         if (!isDocker && selectedLiveDisplay is null && Run?.ActiveOperationId != build.OperationId && selectedRecord is { } record)
             await Run!.ObserveRecoveredAsync(record, ct);
         UpdateBuildSelection();
-        SelectedSection = isDocker ? 5 : 0;
+        var currentPcBuild = selectedRecord?.ComponentBuild?.CandidateReference.StartsWith("v8-ci-current-pc:", StringComparison.Ordinal) == true;
+        SelectedSection = isDocker ? currentPcBuild ? ServersSection : 5 : 0;
+        if(currentPcBuild)OpenCurrentPcImages(operationId:build.OperationId);
         Changed(nameof(SelectedOperationId)); Changed(nameof(IsDockerOperationSelected)); Changed(nameof(IsRecoveredDockerSelected)); Changed(nameof(RecoveredDockerBlocksControls)); Changed(nameof(CanDetachRecoveredDocker)); Changed(nameof(RecoveredDockerMessage));
     }
 
@@ -406,17 +413,21 @@ public sealed class BuildCardViewModel(ProjectIdentity project, Guid operationId
 {
     public string KindLabel => kindLabel;
     internal void Update(string newState, string newStage, string newDuration, Guid? newRunId)
-    { state = newState; stage = newStage; duration = newDuration; runId = newRunId; foreach (var name in new[] { nameof(Detail), nameof(FullDescription), nameof(ShortId), nameof(RunIdText), nameof(CanCopyRunId) }) PropertyChanged?.Invoke(this, new(name)); }
+    { state = newState; stage = newStage; duration = newDuration; runId = newRunId; foreach (var name in new[] { nameof(Detail), nameof(FullDescription), nameof(ShortId), nameof(ShortIdCaption), nameof(RunIdText), nameof(CanCopyRunId) }) PropertyChanged?.Invoke(this, new(name)); }
     private bool isSelected;
     public bool IsSelected { get => isSelected; internal set { isSelected = value; PropertyChanged?.Invoke(this, new(nameof(IsSelected))); PropertyChanged?.Invoke(this, new(nameof(SelectedCaption))); } }
     public string SelectedCaption => IsSelected ? "Выбрана" : "";
     public event PropertyChangedEventHandler? PropertyChanged;
     public ProjectIdentity Project { get; } = project;
     public Guid OperationId { get; } = operationId;
-    public bool CanCopyRunId => runId is not null;
-    public string RunIdText => runId?.ToString() ?? "";
-    public string ShortId => runId?.ToString("N")[..8] ?? "ещё не получен";
+    private Guid? DisplayId => kindLabel == "Docker" ? OperationId : runId;
+    public string IdCaption => kindLabel == "Docker" ? "ID операции" : "ID сборки";
+    public string ShortIdCaption => $"{IdCaption}: {ShortId}";
+    public string CopyIdCaption => $"Копировать {IdCaption}";
+    public bool CanCopyRunId => DisplayId is not null;
+    public string RunIdText => DisplayId?.ToString() ?? "";
+    public string ShortId => DisplayId?.ToString("N")[..8] ?? "ещё не получен";
     public string Heading => $"{Project.Name} · {pipeline}";
     public string Detail => $"{state} · {stage} · {duration}";
-    public string FullDescription => $"{Project.RepositoryPath}\n{Heading}\n{Detail}\nID сборки: {(CanCopyRunId ? RunIdText : "ещё не получен")}";
+    public string FullDescription => $"{Project.RepositoryPath}\n{Heading}\n{Detail}\n{IdCaption}: {(CanCopyRunId ? RunIdText : "ещё не получен")}";
 }

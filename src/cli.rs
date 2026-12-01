@@ -6,6 +6,36 @@ mod sonar_tests {
     use super::*;
 
     #[test]
+    fn managed_sonar_requires_complete_identity_and_only_supports_fresh_runs() {
+        assert!(
+            Cli::try_parse_from([
+                "v8-ci",
+                "run",
+                "--managed-sonar-scanner-image",
+                "sonarsource/sonar-scanner-cli:latest"
+            ])
+            .is_err()
+        );
+        let cli = Cli::try_parse_from([
+            "v8-ci",
+            "run",
+            "--managed-sonar-scanner-image",
+            "sonarsource/sonar-scanner-cli:latest",
+            "--sonar-docker-context",
+            "default",
+            "--expected-sonar-docker-endpoint",
+            "unix:///var/run/docker.sock",
+            "--expected-sonar-docker-image-id",
+            "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ])
+        .unwrap();
+        assert_eq!(
+            cli.managed_sonar_image().unwrap(),
+            Some("sonarsource/sonar-scanner-cli:latest")
+        );
+    }
+
+    #[test]
     fn scanner_identity_is_independent_from_runner() {
         for command in ["run", "validate"] {
             let cli = Cli::try_parse_from([
@@ -60,6 +90,9 @@ mod sonar_tests {
 #[derive(Parser)]
 #[command(name = "v8-ci", version)]
 pub struct Cli {
+    /// Override the main Docker executor image for a fresh invocation; never rewrites YAML.
+    #[arg(long, global = true)]
+    pub execution_image: Option<String>,
     #[arg(long, default_value = "v8ci.yaml")]
     pub config: PathBuf,
     #[arg(long, env = "V8_CI_POLICY")]
@@ -84,6 +117,9 @@ pub struct DockerContextArgs {
 
 #[derive(Args, Clone, Default)]
 pub struct DockerArgs {
+    /// Use the separately managed scanner; requires the selected daemon and immutable scanner ID.
+    #[arg(long, value_parser = ["sonarsource/sonar-scanner-cli:latest"], requires_all = ["sonar_docker_context", "expected_sonar_docker_endpoint", "expected_sonar_docker_image_id"])]
+    pub managed_sonar_scanner_image: Option<String>,
     #[command(flatten)]
     pub context: DockerContextArgs,
     #[arg(long)]
@@ -97,6 +133,39 @@ pub struct DockerArgs {
 }
 
 impl Cli {
+    pub fn managed_sonar_image(&self) -> Result<Option<&str>, String> {
+        let (args, allowed) = match &self.command {
+            Command::Run {
+                docker,
+                handoff_out,
+                ..
+            } => (docker, handoff_out.is_none()),
+            Command::Validate { docker, staged, .. } => (docker, !staged),
+            Command::Continue { docker, .. } => (docker, false),
+            _ => return Ok(None),
+        };
+        if let Some(image) = args.managed_sonar_scanner_image.as_deref() {
+            let id = args.expected_sonar_docker_image_id.as_deref().unwrap_or("");
+            if !allowed
+                || image != "sonarsource/sonar-scanner-cli:latest"
+                || args
+                    .sonar_docker_context
+                    .as_deref()
+                    .is_none_or(str::is_empty)
+                || args
+                    .expected_sonar_docker_endpoint
+                    .as_deref()
+                    .is_none_or(str::is_empty)
+                || !id.strip_prefix("sha256:").is_some_and(|hash| {
+                    hash.len() == 64 && hash.bytes().all(|value| value.is_ascii_hexdigit())
+                })
+            {
+                return Err("managed Sonar Scanner requires a fresh run and a complete daemon/image identity".into());
+            }
+        }
+        Ok(args.managed_sonar_scanner_image.as_deref())
+    }
+
     pub fn sonar_options(&self) -> crate::executor::DockerExecutionOptions {
         let docker = self.docker_options();
         let args = match &self.command {

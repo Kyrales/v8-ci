@@ -430,7 +430,7 @@ public sealed class DockerImageTests
                 return (await new SaveCoordinator(Path.Combine(root, "backups")).SaveAsync(documents, registry.GetLockedPaths(), token)).Success;
             };
             model.Reference = Reference;
-            Assert.True(await model.PullAsync(CancellationToken.None));
+            Assert.True(await model.PullAsync(CancellationToken.None),model.Status+"; "+model.Error+"; "+string.Join(" | ",model.Log.Select(line=>line.Text)));
             Assert.True(model.ImageReady); Assert.Equal(save, model.EnvironmentApplied);
             Assert.Equal(save ? "Образ готов, настройки сохранены" : "Образ готов · настройки не сохранены; нажмите «Сохранить»", model.Status);
             if (save) Assert.Equal(Reference, EnvDocument.Parse(await File.ReadAllTextAsync(envFile))["CI_IMAGE"]);

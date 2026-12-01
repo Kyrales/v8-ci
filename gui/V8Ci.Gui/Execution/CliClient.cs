@@ -111,6 +111,19 @@ public sealed class CliInvocation
             throw new IOException("Не удалось полностью завершить дерево процессов проверки CLI.", stopFailure);
     }
 
+    internal async Task WriteInputAsync(string value, CancellationToken ct)
+    {
+        await controlGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if(processDisposed || Completion.IsCompleted)throw new IOException("Процесс завершился до передачи данных.");
+            await process.StandardInput.WriteAsync(value.AsMemory(),ct).ConfigureAwait(false);
+            await process.StandardInput.FlushAsync(ct).ConfigureAwait(false);
+            process.StandardInput.Close();
+        }
+        finally{controlGate.Release();}
+    }
+
     public async Task SendCancelAsync()
     {
         if (!CanCancel) throw new InvalidOperationException("Команда не поддерживает отмену.");

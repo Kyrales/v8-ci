@@ -12,6 +12,47 @@ namespace V8Ci.Gui.Views;
 
 public partial class RunView : UserControl
 {
+    private bool replacingRunImages,loadingRunImages;
+    private CancellationTokenSource imageChoiceLifetime=new();
+    private void CancelImageChoices()
+    {
+        imageChoiceLifetime.Cancel();imageChoiceLifetime.Dispose();imageChoiceLifetime=new();
+        replacingRunImages=true;
+        try{RunImagePicker.ItemsSource=null;}finally{replacingRunImages=false;}
+    }
+    private async void LoadRunImages(object? sender,EventArgs args)
+    {
+        if(loadingRunImages||Model is not {} model)return;
+        loadingRunImages=true;var ct=imageChoiceLifetime.Token;
+        try
+        {
+            var images=await model.ReadImageChoicesAsync(ct);
+            if(ct.IsCancellationRequested||Model!=model)return;
+            replacingRunImages=true;
+            try{RunImagePicker.ItemsSource=images;RunImagePicker.SelectedItem=images.FirstOrDefault(model.IsConfirmedRunImage);}
+            finally{replacingRunImages=false;}
+        }
+        catch(OperationCanceledException){}
+        catch(Exception error) when(error is IOException or InvalidOperationException or System.Text.Json.JsonException or TimeoutException){ShowLogError(error.Message);}
+        finally{loadingRunImages=false;}
+    }
+    private async void SelectRunImage(object sender,SelectionChangedEventArgs args)
+    {
+        if(replacingRunImages||loadingRunImages||RunImagePicker.SelectedItem is not Servers.ServerImage image||Model is not {} model)return;
+        var ct=imageChoiceLifetime.Token;
+        try{await model.SelectRunImageAsync(image,ct);}
+        catch(OperationCanceledException){}
+        catch(Exception error) when(error is IOException or InvalidOperationException or System.Text.Json.JsonException or TimeoutException){ShowLogError(error.Message);}
+        finally
+        {
+            if(!ct.IsCancellationRequested&&Model==model)
+            {
+            replacingRunImages=true;
+            try{RunImagePicker.SelectedItem=(RunImagePicker.ItemsSource as IEnumerable<Servers.ServerImage>)?.FirstOrDefault(model.IsConfirmedRunImage);}
+            finally{replacingRunImages=false;}
+            }
+        }
+    }
     public event EventHandler? DockerRequested;
     private void OpenDocker(object sender, RoutedEventArgs args) => DockerRequested?.Invoke(this, EventArgs.Empty);
     public event EventHandler? DetachRequested;
@@ -35,17 +76,18 @@ public partial class RunView : UserControl
         try { Process.Start(new ProcessStartInfo(report.AbsoluteUri) { UseShellExecute = true }); }
         catch (Win32Exception) { ShowLogError("Не удалось открыть браузер."); }
     }
-    private void OpenArtifactFolder(object sender, RoutedEventArgs args)
+    private async void OpenArtifactFolder(object sender, RoutedEventArgs args)
     {
         if (sender is not FrameworkElement { DataContext: ResultArtifact artifact } || Model is not { } model) return;
-        var folder = model.GetArtifactFolder(artifact);
-        if (folder is null) { ShowLogError("Артефакт не найден или его путь изменился."); return; }
         try
         {
+            var folder = await model.GetArtifactFolderAsync(artifact,refreshLifetime?.Token ?? CancellationToken.None);
+            if (folder is null) { ShowLogError("Артефакт не найден или его путь изменился."); return; }
             var start = new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe")) { UseShellExecute = false };
             start.ArgumentList.Add(folder); Process.Start(start);
         }
-        catch (Exception error) when (error is Win32Exception or IOException or UnauthorizedAccessException) { ShowLogError("Не удалось открыть папку артефакта."); }
+        catch (Exception error) when (error is Win32Exception or IOException or UnauthorizedAccessException or TimeoutException or Renci.SshNet.Common.SshException) { ShowLogError("Не удалось открыть папку артефакта."); }
+        catch (OperationCanceledException) { }
     }
     private void DetachRecovered(object sender, RoutedEventArgs args) => DetachRequested?.Invoke(this, EventArgs.Empty);
     private readonly DispatcherTimer freshness = new() { Interval = TimeSpan.FromSeconds(1) };
@@ -53,9 +95,15 @@ public partial class RunView : UserControl
     private RunViewModel? subscribedModel;
     private RunLogViewModel? subscribedLog;
     private DateTime nextReadinessCheck;
+    private bool cliScrollQueued;
     public RunView()
     {
         InitializeComponent();
+        Unloaded+=(_,_)=>CancelImageChoices();
+        DataContextChanged+=(_,_)=>CancelImageChoices();
+        IsVisibleChanged+=(_,_)=>{if(!IsVisible)CancelImageChoices();};
+        StageLogList.RequestBringIntoView+=KeepLogScrollInside;
+        CliLog.RequestBringIntoView+=KeepLogScrollInside;
         Loaded += (_, _) => { refreshLifetime ??= new(); AttachLog(); freshness.Start(); };
         Unloaded += (_, _) => { freshness.Stop(); DetachLog(); refreshLifetime?.Cancel(); refreshLifetime?.Dispose(); refreshLifetime = null; };
         DataContextChanged += (_, _) => { if (IsLoaded) AttachLog(); };
@@ -64,7 +112,7 @@ public partial class RunView : UserControl
     }
     private async Task RefreshReadinessAsync()
     {
-        if (!IsVisible || Model is not { } model || refreshLifetime is not { } lifetime) return;
+        if (!IsVisible || Model is not { } model || model.IsRemoteMode || refreshLifetime is not { } lifetime) return;
         try
         {
             if (model.CanRun && DateTime.UtcNow >= nextReadinessCheck)
@@ -80,17 +128,18 @@ public partial class RunView : UserControl
     private void AttachLog()
     {
         DetachLog(); subscribedModel = Model; subscribedLog = Model?.RunLog;
-        if (subscribedModel is not null) subscribedModel.PropertyChanged += ModelChanged;
-        if (subscribedLog is not null) subscribedLog.RowsChanged += ScrollLogToLatest;
+        if (subscribedModel is not null) { subscribedModel.PropertyChanged += ModelChanged; subscribedModel.Log.CollectionChanged += CliRowsChanged; }
+        if (subscribedLog is not null) { subscribedLog.RowsChanged += ScrollLogToLatest; subscribedLog.PropertyChanged += StageLogChanged; }
     }
     private void DetachLog()
     {
-        if (subscribedModel is not null) subscribedModel.PropertyChanged -= ModelChanged;
-        if (subscribedLog is not null) subscribedLog.RowsChanged -= ScrollLogToLatest;
+        if (subscribedModel is not null) { subscribedModel.PropertyChanged -= ModelChanged; subscribedModel.Log.CollectionChanged -= CliRowsChanged; }
+        if (subscribedLog is not null) { subscribedLog.RowsChanged -= ScrollLogToLatest; subscribedLog.PropertyChanged -= StageLogChanged; }
         subscribedModel = null; subscribedLog = null;
     }
     private async void ModelChanged(object? sender, PropertyChangedEventArgs args)
     {
+        if(args.PropertyName==nameof(RunViewModel.RepositoryPath))CancelImageChoices();
         if (args.PropertyName == nameof(RunViewModel.RunLog)) AttachLog();
         if (args.PropertyName == nameof(RunViewModel.IsPartialPipeline) && Model is { IsPartialPipeline: true, StageSelection: null, CanPrepare: true } model)
         {
@@ -106,9 +155,37 @@ public partial class RunView : UserControl
                 StageLogList.ScrollIntoView(StageLogList.Items[^1]);
         }, DispatcherPriority.Background);
     }
+    private void KeepLogScrollInside(object sender,RequestBringIntoViewEventArgs args)=>args.Handled=true;
     private void StageSelected(object? sender, PipelineStageSelectedEventArgs args)
     { if (Model is { } model) model.RunLog.SelectedStageId = args.StageId; }
+    private async void StageLogChanged(object? sender,PropertyChangedEventArgs args)
+    {
+        if(args.PropertyName!=nameof(RunLogViewModel.SelectedStageId) || Model?.RemoteRefreshRequested is not { } refresh) return;
+        try { await refresh(); }
+        catch(OperationCanceledException) { }
+        catch(Exception error) when(error is IOException or TimeoutException or Renci.SshNet.Common.SshException) { ShowLogError(error.Message); }
+    }
     private void LogWheel(object sender, MouseWheelEventArgs args) { if (args.Delta > 0) Model?.RunLog.UserScrolledUp(); }
+    private void CliWheel(object sender,MouseWheelEventArgs args) { if(args.Delta>0) CliFollow.IsChecked=false; }
+    private void CliKey(object sender,KeyEventArgs args) { if(args.Key is Key.Up or Key.PageUp or Key.Home) CliFollow.IsChecked=false; }
+    private void CliScrolled(object sender,ScrollChangedEventArgs args)
+    { if(args.VerticalChange<0 && args.ExtentHeightChange==0) CliFollow.IsChecked=false; }
+    private void CliRowsChanged(object? sender,System.Collections.Specialized.NotifyCollectionChangedEventArgs args)
+    {
+        if(cliScrollQueued) return;
+        cliScrollQueued=true;
+        Dispatcher.BeginInvoke(()=>
+        {
+            cliScrollQueued=false;
+            if(IsLoaded && CliFollow.IsChecked==true && CliLog.Items.Count>0) CliLog.ScrollIntoView(CliLog.Items[^1]);
+        },DispatcherPriority.Background);
+    }
+    private void CopyCliLog(object sender,RoutedEventArgs args)
+    {
+        if(Model is not { } model || model.Log.Count==0) return;
+        try { Clipboard.SetText(string.Join(Environment.NewLine,model.Log.Select(line=>line.Text))); }
+        catch(System.Runtime.InteropServices.ExternalException) { ShowLogError("Буфер обмена занят. Повторите копирование."); }
+    }
     private void LogKey(object sender, KeyEventArgs args) { if (args.Key is Key.Up or Key.PageUp or Key.Home) Model?.RunLog.UserScrolledUp(); }
     private void LogScrolled(object sender, ScrollChangedEventArgs args)
     { if (args.VerticalChange < 0 && StageLogList.IsMouseCaptureWithin) Model?.RunLog.UserScrolledUp(); }
@@ -136,6 +213,7 @@ public partial class RunView : UserControl
     private async void RefreshLog(object sender, RoutedEventArgs args)
     {
         if (Model is not { } model) return;
+        if(model.IsRemoteMode && model.RemoteRefreshRequested is { } refresh) { await refresh(); return; }
         await model.RefreshRunAsync(CancellationToken.None); await model.RunLog.ReadNextPageAsync(CancellationToken.None);
     }
     private void ShowLogError(string message) => MessageBox.Show(Window.GetWindow(this), message, "Журнал", MessageBoxButton.OK, MessageBoxImage.Information);

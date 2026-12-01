@@ -1,0 +1,88 @@
+using System.IO;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+
+namespace V8Ci.Gui.Servers;
+
+internal static class ServerProjectProfiles
+{
+    private static readonly string[] Fields=[nameof(ServerProfile.CiProvider),nameof(ServerProfile.ProjectUrl),nameof(ServerProfile.CiProjectId),
+        nameof(ServerProfile.WorkingImage),nameof(ServerProfile.LastBuiltImage),nameof(ServerProfile.ImageRepository),nameof(ServerProfile.RollbackImage),
+        nameof(ServerProfile.RollbackImageId),nameof(ServerProfile.RollbackImageDigest),nameof(ServerProfile.PendingImageChange),nameof(ServerProfile.PendingMaintenance),
+        nameof(ServerProfile.Registry),nameof(ServerProfile.GitLabActivationLockPath),nameof(ServerProfile.LaunchRunnerName),nameof(ServerProfile.ImageOperationId),
+        nameof(ServerProfile.ImageInputs),nameof(ServerProfile.PendingImageInputs)];
+    internal static string Key(LocalProjectKey project)
+    {
+        var key=project.Canonical();return JsonSerializer.Serialize(new[]{key.ProjectId,key.ConfigurationPath});
+    }
+    internal static ServerProfile ForProject(ServerProfile profile,LocalProjectKey project)
+    {
+        var key=Key(project);
+        if(profile.ProjectScope==key)return profile;
+        var json=JsonSerializer.SerializeToNode(profile)!.AsObject();
+        var defaults=JsonSerializer.SerializeToNode(new ServerProfile())!.AsObject();
+        profile.ProjectBindings.TryGetValue(key,out var binding);
+        foreach(var field in Fields)json[field]=(binding?[field]??defaults[field])?.DeepClone();
+        return json.Deserialize<ServerProfile>()! with {ProjectScope=key,LegacyProfile=profile.LegacyProfile??profile};
+    }
+    internal static ServerProfile Persist(ServerProfile profile,ServerProfile? latest)
+    {
+        if(profile.ProjectScope is not {} key)return profile;
+        var json=JsonSerializer.SerializeToNode(profile)!.AsObject();
+        if(latest is not null&&(!latest.Host.Equals(profile.Host,StringComparison.OrdinalIgnoreCase)||latest.Port!=profile.Port))
+        {
+            if(HasOperations(latest))throw new IOException("Сначала завершите или восстановите операции всех проектов на этом сервере.");
+            latest=null;
+        }
+        var original=JsonSerializer.SerializeToNode(latest??new ServerProfile())!.AsObject();
+        var binding=new JsonObject();
+        foreach(var field in Fields)
+        {
+            binding[field]=json[field]?.DeepClone();
+            json[field]=original[field]?.DeepClone();
+        }
+        var bindings=latest?.ProjectBindings.ToDictionary(pair=>pair.Key,pair=>(JsonObject)pair.Value.DeepClone())??[];
+        bindings[key]=binding;
+        var result=json.Deserialize<ServerProfile>()!;
+        var direct=new Dictionary<string,ServerRunImage>(latest?.DirectImages??[]);
+        foreach(var pair in profile.DirectImages)direct[pair.Key]=pair.Value;
+        return result with {ProjectBindings=bindings,DirectImages=direct};
+    }
+    internal static IEnumerable<ServerProfile> Configurations(ServerProfile profile)
+    {
+        yield return profile;
+        if(profile.LegacyProfile is {} legacy)yield return legacy;
+        foreach(var binding in profile.ProjectBindings.Values)
+        {
+            var json=JsonSerializer.SerializeToNode(new ServerProfile())!.AsObject();
+            foreach(var field in Fields)if(binding.TryGetPropertyValue(field,out var value))json[field]=value?.DeepClone();
+            yield return json.Deserialize<ServerProfile>()!;
+        }
+    }
+    internal static IReadOnlyList<string> ProtectedImages(ServerProfile profile)=>Configurations(profile).SelectMany(item=>new[]{item.WorkingImage,item.RollbackImage,
+        item.RollbackImageId,item.RollbackImageDigest,item.PendingImageChange?.PreviousReference,item.PendingImageChange?.PreviousId,item.PendingImageChange?.PreviousDigest,
+        item.PendingImageChange?.NextReference,item.PendingImageChange?.NextId,item.PendingImageChange?.NextDigest})
+        .Concat(profile.DirectImages.Values.SelectMany(value=>new[]{value.Reference,value.Id})).OfType<string>().Where(value=>value.Length>0).Distinct(StringComparer.Ordinal).ToArray();
+
+    internal static bool HasOperations(ServerProfile profile)=>Configurations(profile).Any(item=>
+        item.PendingMaintenance is not null||item.PendingImageChange is not null||item.ImageOperationId is not null);
+
+    internal static ServerProfile ApplyLegacyRecovery(ServerProfile updated,ServerProfile latest)
+    {
+        var json=JsonSerializer.SerializeToNode(latest)!.AsObject();
+        var changes=JsonSerializer.SerializeToNode(updated)!.AsObject();
+        foreach(var field in Fields)json[field]=changes[field]?.DeepClone();
+        return json.Deserialize<ServerProfile>()!;
+    }
+
+    internal static void RequireUnsharedBuildTarget(ServerProfile profile,string reference)
+    {
+        var others=profile.ProjectBindings.Where(pair=>pair.Key!=profile.ProjectScope).Select(pair=>pair.Value).ToArray();
+        var check=new ServerProfile {ProjectBindings=others.Select((value,index)=>(value,index)).ToDictionary(pair=>pair.index.ToString(),pair=>pair.value),
+            DirectImages=profile.DirectImages.Where(pair=>pair.Key!=profile.ProjectScope).ToDictionary(pair=>pair.Key,pair=>pair.Value),
+            LegacyProfile=profile.ProjectScope is not null?profile.LegacyProfile:null};
+        static string Normalize(string value)=>value.Contains('@')||value.LastIndexOf(':')>value.LastIndexOf('/')?value:value+":latest";
+        if(ProtectedImages(check).Any(value=>Normalize(value)==Normalize(reference)))
+            throw new IOException("Итоговый тег закреплён за другим репозиторием или прежней настройкой сервера. Укажите другое имя образа.");
+    }
+}

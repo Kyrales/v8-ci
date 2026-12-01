@@ -18,6 +18,7 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
     private DocumentSet documents;
     private readonly ReadinessService checker;
     private readonly OperationRegistry? operations;
+    private readonly V8Ci.Gui.Servers.LocalImageSettingsStore? localImages;
     private Guid? activeOperationId;
     public Guid? ActiveOperationId => activeOperationId;
     private readonly Func<IReadOnlyDictionary<string, string>> inheritedEnvironment;
@@ -55,7 +56,7 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
     private Guid? displayedOperationId;
     public Guid? DisplayOperationId => displayedOperationId ?? recoveredOperationId;
     public bool IsActive => active || recoveredAlive;
-    public bool InputsEditable => !IsHistoryMode && !busy && !IsActive;
+    public bool InputsEditable => !IsRemoteMode && !IsHistoryMode && !busy && !IsActive;
     public bool CanPrepare => InputsEditable && !WorkspaceBlocked && !documents.IsDirty && File.Exists(executable);
     public bool CanCheck => InputsEditable && !WorkspaceBlocked && SelectionValid && documents.CanExecute && documents.HostPolicy?.IsTrusted == true && File.Exists(executable);
     private bool WorkspaceBlocked => operations?.Diagnostic is not null || operations?.Active.Any(record => record.Id != activeOperationId &&
@@ -73,7 +74,7 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
     public string ExecutablePath { get => executable; set { if (!InputsEditable || executable == value) return; executable = value; Invalidate(); Changed(); } }
     public bool NeedsPolicyReview => documents.HostPolicy is { IsTrusted: false } && InputsEditable;
     public string? SelectedPipeline { get => pipeline; set { if (refreshingChoices || !InputsEditable || pipeline == value) return; pipelineSelectedExplicitly = true; pipeline = value; InvalidateCatalog(); Changed(); SegmentChoicesChanged(); } }
-    public RunProfileChoice? SelectedProfile { get => profile; set { if (refreshingChoices || !InputsEditable || profile == value) return; profileSelectedExplicitly = true; profile = value; documents.HostPolicy?.SelectProfile(profile?.Name); InvalidateCatalog(); Changed(); Changed(nameof(IsDocker)); Changed(nameof(EffectiveProfileName)); } }
+    public RunProfileChoice? SelectedProfile { get => profile; set { if (refreshingChoices || !InputsEditable || profile == value) return; profileSelectedExplicitly = true; profile = value; documents.HostPolicy?.SelectProfile(profile?.Name); InvalidateCatalog(); Changed(); Changed(nameof(IsDocker)); Changed(nameof(EffectiveProfileName)); Changed(nameof(RunImageSummary)); Changed(nameof(RunImageReference)); } }
     public bool IsStaged { get => staged; set { if (!InputsEditable || staged == value) return; staged = value; Invalidate(); Changed(); SegmentChoicesChanged(); } }
     public bool IsContinuation { get => continuing; set { if (!InputsEditable || continuing == value) return; continuing = value; if (!value) handoffIn = ""; Invalidate(); Changed(); Changed(nameof(HandoffIn)); SegmentChoicesChanged(); } }
     public bool KeepFailed { get => keepFailed; set { if (!InputsEditable || keepFailed == value) return; keepFailed = value; Invalidate(); Changed(); } }
@@ -103,12 +104,14 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
         (!continuing ? !string.IsNullOrWhiteSpace(handoffOut) : !string.IsNullOrWhiteSpace(handoffIn)));
 
     public RunViewModel(DocumentSet documents, EnvironmentWorkspace environment, string? executable = null, ReadinessService? checker = null,
-        Func<IReadOnlyDictionary<string, string>>? inheritedEnvironment = null, OperationRegistry? operations = null)
+        Func<IReadOnlyDictionary<string, string>>? inheritedEnvironment = null, OperationRegistry? operations = null,
+        V8Ci.Gui.Servers.LocalImageSettingsStore? localImages = null)
     {
         this.documents = documents; EnvironmentSettings = environment;
         this.executable = executable ?? Path.Combine(AppContext.BaseDirectory, "v8-ci.exe");
         this.checker = checker ?? new();
         this.operations = operations;
+        this.localImages = localImages;
         if (operations is not null) operations.Changed += AvailabilityChanged;
         this.inheritedEnvironment = inheritedEnvironment ?? (() => Environment.GetEnvironmentVariables().Cast<System.Collections.DictionaryEntry>()
             .ToDictionary(entry => (string)entry.Key, entry => (string)entry.Value!, StringComparer.OrdinalIgnoreCase));
@@ -117,7 +120,7 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
 
     public void SetWorkspace(DocumentSet next, EnvironmentWorkspace environment)
     {
-        Unsubscribe(); documents = next; EnvironmentSettings = environment; Subscribe(); if (!active) RefreshChoices(false); InvalidateCatalog();
+        oneRunImage=null; Unsubscribe(); documents = next; EnvironmentSettings = environment; Subscribe(); if (!active) RefreshChoices(false); InvalidateCatalog();
         Changed(nameof(RepositoryPath));
     }
     private void Subscribe() { documents.Changed += ConfigurationChanged; if (documents.HostPolicy is { } policy) policy.Updated += PolicyChanged; }
@@ -151,7 +154,7 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
         }
         catch (Exception exception) when (exception is InvalidOperationException or JsonException) { Profiles.Clear(); Pipelines.Clear(); profile = null; pipeline = null; }
         documents.HostPolicy?.SelectProfile(profile?.Name);
-        Changed(nameof(SelectedProfile)); Changed(nameof(SelectedPipeline)); Changed(nameof(IsDocker)); Changed(nameof(EffectiveProfileName)); SegmentChoicesChanged(); AvailabilityChanged();
+        Changed(nameof(SelectedProfile)); Changed(nameof(SelectedPipeline)); Changed(nameof(IsDocker)); Changed(nameof(EffectiveProfileName)); Changed(nameof(RunImageSummary)); Changed(nameof(RunImageReference)); SegmentChoicesChanged(); AvailabilityChanged();
         refreshingChoices = false;
     }
     private void Input(ref string field, string value, [CallerMemberName] string? name = null)
@@ -171,7 +174,7 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
             var options = staged ? new StagedOptions(through, Empty(context), Empty(provider), continuing ? Empty(handoffIn) : null, Empty(handoffOut)) : null;
             request = continuing && staged ? new ContinueRequest(options!) : new RunRequest(new(profile!.Name, pipeline!, keepFailed), options, OnlyStageIds: OnlyStageIds);
         }
-        return new CommandBuilder(executable).Create(documents.Project, documents, request, environment, sensitive, Empty(dockerContext), catalogOnly ? null : SelectionSnapshot);
+        return new CommandBuilder(executable, localImages, oneRunImage).Create(documents.Project, documents, request, environment, sensitive, Empty(dockerContext), catalogOnly ? null : SelectionSnapshot);
     }
     private static string? Empty(string value) => string.IsNullOrWhiteSpace(value) ? null : value;
 
@@ -192,7 +195,7 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
         refreshingReadiness = true;
         try
         {
-            var current = SelectionIsCurrent() && await ready.IsCurrentAsync(ready.PreparedSnapshot, ct) && await AllureProjectIsCurrentAsync(ready.PreparedSnapshot);
+            var current = WorkingImageIsCurrent(ready.PreparedSnapshot) && SelectionIsCurrent() && await ready.IsCurrentAsync(ready.PreparedSnapshot, ct) && await AllureProjectIsCurrentAsync(ready.PreparedSnapshot);
             if (!ReferenceEquals(readiness, ready) || disposed || busy || active) return false;
             if (!current)
             {
@@ -223,17 +226,41 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
                 !await ReadinessService.FilesMatchAsync(result.PreparedSnapshot, ct) ||
                 !await checker.IsDockerImageCurrentAsync(result.PreparedSnapshot, updated, ct))
             { Invalidate(); Error = "Образ или настройки изменились во время подтверждения. Повторите проверку."; return false; }
-            var settings = await V8Ci.Gui.Docker.ImageSettings.LoadAsync(documents, ct);
             var image = new V8Ci.Gui.Docker.DockerImage(updated.ImageReference, updated.ImageId, 0, updated.Context, updated.Endpoint, updated.ContextFingerprint);
-            foreach (var name in Profiles.Select(choice => choice.Name).Append(EffectiveProfileName).Distinct().ToArray())
+            var localKey = V8Ci.Gui.Servers.LocalProjectKey.From(documents);
+            var preferences = localImages?.Read(localKey);
+            var localProfile = SelectedProfile?.Name ?? documents.ReadYamlScalar(documents.ConfigurationPath, ["default_profile"]);
+            var localBinding = preferences?.Bindings.SingleOrDefault(value => value.Profile == localProfile && value.Image.Reference == updated.ImageReference);
+            if(oneRunImage is {} temporary)
+                oneRunImage=temporary with{Image=image};
+            else if(preferences?.WorkingImage is { } working && working.Image.Reference==updated.ImageReference)
             {
-                var previous = V8Ci.Gui.Docker.ImageSettings.AppliedImage(documents, name, updated.ImageReference);
-                if (previous is not null && previous.Context == updated.Context && previous.Endpoint == updated.Endpoint)
-                    settings.RecordAppliedImage(name, image);
+                if(working.Image.Id!=ReadinessService.Argument(result.PreparedSnapshot.Arguments,"--expected-docker-image-id"))
+                    throw new IOException("Рабочий образ изменился во время подтверждения.");
+                await localImages!.SaveAsync(localKey,preferences with{WorkingImage=working with{Image=image},PreviousImage=V8Ci.Gui.Docker.LocalImageApplication.RollbackImage(working)},ct);
             }
-            if (settings.Document.NeedsDiffApproval) documents.ApproveRewrite(settings.Document.Path, settings.Document.DraftHash);
-            if (!await SaveUpdatedDockerImage(ct) || documents.IsDirty)
-            { Error = "Не удалось сохранить выбор новой сборки. Сохраните настройки и повторите проверку."; return false; }
+            else if (localBinding is not null)
+            {
+                var expected = ReadinessService.Argument(result.PreparedSnapshot.Arguments, "--expected-docker-image-id");
+                if (preferences!.PendingApply is not null || localBinding.Image.Id != expected || localBinding.Image.Context != updated.Context || localBinding.Image.Endpoint != updated.Endpoint)
+                    throw new IOException("Локальная привязка образа изменена во время подтверждения.");
+                await localImages!.SaveAsync(localKey, preferences with { Bindings = preferences.Bindings.Select(value =>
+                    value.EngineId == localBinding.EngineId && value.Image.Reference == updated.ImageReference && value.Image.Context == updated.Context &&
+                    value.Image.Endpoint == updated.Endpoint && value.Image.Id == expected ? value with { Image = image } : value).ToArray() }, ct);
+            }
+            else
+            {
+                var settings = await V8Ci.Gui.Docker.ImageSettings.LoadAsync(documents, ct);
+                foreach (var name in Profiles.Select(choice => choice.Name).Append(EffectiveProfileName).Distinct().ToArray())
+                {
+                    var previous = V8Ci.Gui.Docker.ImageSettings.AppliedImage(documents, name, updated.ImageReference);
+                    if (previous is not null && previous.Context == updated.Context && previous.Endpoint == updated.Endpoint)
+                        settings.RecordAppliedImage(name, image);
+                }
+                if (settings.Document.NeedsDiffApproval) documents.ApproveRewrite(settings.Document.Path, settings.Document.DraftHash);
+                if (!await SaveUpdatedDockerImage(ct) || documents.IsDirty)
+                { Error = "Не удалось сохранить выбор новой сборки. Сохраните настройки и повторите проверку."; return false; }
+            }
         }
         catch (OperationCanceledException) { Status = "Проверка отменена"; return false; }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidOperationException or JsonException or ArgumentException)
@@ -432,12 +459,13 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
             var ready = readiness;
             var startingRevision = revision;
             var branch = await V8Ci.Gui.Projects.GitBranch.ReadAsync(documents.Project.RepositoryPath);
-            if (!SelectionIsCurrent() || !await ready.IsCurrentAsync(ready.PreparedSnapshot, ct) || !await AllureProjectIsCurrentAsync(ready.PreparedSnapshot) || startingRevision != revision || !documents.CanExecute || documents.HostPolicy?.IsTrusted != true)
+            if (!WorkingImageIsCurrent(ready.PreparedSnapshot) || !SelectionIsCurrent() || !await ready.IsCurrentAsync(ready.PreparedSnapshot, ct) || !await AllureProjectIsCurrentAsync(ready.PreparedSnapshot) || startingRevision != revision || !documents.CanExecute || documents.HostPolicy?.IsTrusted != true)
             { Invalidate(); Error = "Настройки, CLI или Docker изменились. Повторите проверку."; return null; }
             var launch = ready.PreparedSnapshot.WithOperation(Guid.NewGuid()) with
                 { GitBranchName = branch };
             resultBranch = branch; Changed(nameof(ResultBranchLabel));
             if (operations is not null) activeOperationId = operations.Reserve(launch).Id;
+            if(!WorkingImageIsCurrent(launch))throw new InvalidOperationException("Рабочий образ изменился. Повторите проверку.");
             displayedOperationId = launch.Id;
             invocation = await new CliClient().StartAsync(launch, ct);
             activeSnapshot = launch; active = true; Status = "Выполняется";
@@ -445,6 +473,7 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
                 try { operations!.AttachProcess(operationId, invocation.Identity); }
                 catch (IOException) { Error = "CLI запущен, но не удалось обновить реестр операций. Не закрывайте GUI до завершения."; }
             Observation = ObserveAsync(invocation);
+            oneRunImage=null;Changed(nameof(RunImageSummary));Changed(nameof(RunImageReference));
             return invocation;
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException)

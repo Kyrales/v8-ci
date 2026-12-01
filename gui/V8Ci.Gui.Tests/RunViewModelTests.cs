@@ -551,7 +551,7 @@ public sealed class RunViewModelTests
         });
     }
     [Fact]
-    public async Task RunStartedLoadsStageGraphAndKeepsRunStateAfterInvocationExit()
+    public async Task RunStartedKeepsRecordedStateAndMarksUnfinishedStageInterruptedAfterInvocationExit()
     {
         await WithRun(async (model, documents, root) =>
         {
@@ -564,7 +564,7 @@ public sealed class RunViewModelTests
             Assert.Equal(0, model.InvocationExitCode);
             Assert.Equal("running", model.CurrentRun!.State);
             Assert.Equal(runRoot, model.CurrentRun.Root);
-            Assert.Equal("running", Assert.Single(model.Stages).State);
+            Assert.Equal("interrupted", Assert.Single(model.Stages).State);
             Assert.Contains("В работе", model.RunStatus);
             Assert.Equal("Команда CLI завершена: код 0", model.InvocationStatus);
             var statePath = Path.Combine(runRoot, "run.json");
@@ -1340,6 +1340,7 @@ public sealed class RunViewModelTests
             try
             {
                 Assert.True(await shell.SelectProjectAsync(documents.Project, CancellationToken.None));
+                await shell.EnsureLegacyDockerAsync(CancellationToken.None);
                 Assert.NotNull(shell.DockerSettings);
                 shell.DockerSettings.Context = "desktop-linux";
                 Assert.Equal("desktop-linux", shell.Run!.DockerContext);
@@ -1372,7 +1373,7 @@ public sealed class RunViewModelTests
                 Assert.True(shell.Documents!.IsDirty);
                 foreach (var file in shell.Documents.Documents.Where(file => file.NeedsDiffApproval)) shell.Documents.ApproveRewrite(file.Path, file.DraftHash);
                 Assert.True((await new SaveCoordinator(Path.Combine(root, "backups")).SaveAsync(shell.Documents, new HashSet<string>(), CancellationToken.None)).Success);
-                Sta.Run(() =>
+                await Sta.RunAsync(async () =>
                 {
                     var window = new MainWindow(shell, new ProjectCatalog(Path.Combine(root, "projects.json"))) { ShowActivated = false };
                     try
@@ -1405,10 +1406,12 @@ public sealed class RunViewModelTests
                         var runView = Assert.Single(Descendants(window).OfType<RunView>());
                         Assert.Empty(Descendants(runView).OfType<DockerOperationView>());
                         Assert.DoesNotContain(Descendants(runView).OfType<TextBox>(), field => System.Windows.Automation.AutomationProperties.GetName(field) == "Docker context для запуска");
-                        var openDocker = Assert.Single(Descendants(runView).OfType<Button>(), button => Equals(button.Content, "Открыть настройки Docker"));
+                        var openDocker = Assert.Single(Descendants(runView).OfType<Button>(), button => Equals(button.Content, "Управление образом"));
                         Assert.True(openDocker.IsVisible);
                         openDocker.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); window.UpdateLayout();
-                        Assert.Equal(5, shell.SelectedSection);
+                        Assert.Equal(ShellViewModel.ServersSection, shell.SelectedSection);
+                        var servers = Assert.Single(Descendants(window).OfType<ServersView>(), item => item.IsVisible);
+                        await servers.LocalCardObservation;
                         Assert.Equal("another-context", shell.DockerSettings.Context);
                         Assert.Equal("another-context", shell.Run.DockerContext);
                     }
@@ -1419,7 +1422,7 @@ public sealed class RunViewModelTests
         });
     }
     [Fact]
-    public async Task RunDockerLinkOpensSelectedRunProfileAndPreservesConnection()
+    public async Task RunImageLinkOpensServersAndPreservesProfileAndConnection()
     {
         await WithRun(async (_, documents, root) =>
         {
@@ -1431,22 +1434,26 @@ public sealed class RunViewModelTests
             try
             {
                 Assert.True(await shell.SelectProjectAsync(documents.Project, CancellationToken.None));
-                shell.DockerSettings!.Context = "desktop-linux";
-                shell.DockerSettings.SelectedProfile = shell.DockerSettings.Profiles.Single(profile => profile.Name == "server");
+                shell.Run!.DockerContext = "desktop-linux";
+                Assert.Null(shell.DockerSettings);
                 Sta.Run(() =>
                 {
-                    // Activation starts a Git subprocess in the temporary project.
                     var window = new MainWindow(shell, new ProjectCatalog(Path.Combine(root, "projects.json"))) { ShowActivated = false };
                     try
                     {
-                        window.Show(); window.Dispatcher.Invoke(() => { }, DispatcherPriority.ContextIdle); window.UpdateLayout();
-                        var runView = Descendants(window).OfType<RunView>().Single();
+                        var rootContent=(FrameworkElement)window.Content;
+                        rootContent.Measure(new Size(1366,900));rootContent.Arrange(new Rect(0,0,1366,900));
+                        window.Dispatcher.Invoke(() => { }, DispatcherPriority.ContextIdle); window.UpdateLayout();
+                        var runView = Descendants(rootContent).OfType<RunView>().Single();
                         Assert.Contains(Descendants(runView).OfType<TextBlock>(), block => block.Text.Contains("registry.example/runtime:one"));
-                        var button = Descendants(runView).OfType<Button>().Single(item => Equals(item.Content, "Открыть настройки Docker"));
+                        var button = Descendants(runView).OfType<Button>().Single(item => Equals(item.Content, "Управление образом"));
+                        var imageRow = Assert.IsType<WrapPanel>(button.Parent);
+                        Assert.Equal(1,imageRow.Children.IndexOf(button));
+                        Assert.Contains(imageRow.Children.OfType<TextBlock>(), text => text.Text.Contains("registry.example/runtime:one"));
                         if (Environment.GetEnvironmentVariable("V8_CI_GUI_RENDER_DIR") is { } output)
                         {
                             Directory.CreateDirectory(output);
-                            foreach (var size in new[] { new Size(1024, 720), new Size(1366, 900) })
+                            foreach (var size in new[] { new Size(1024, 720), new Size(1366, 900), new Size(2560,1440) })
                             {
                                 window.Width = size.Width; window.Height = size.Height;
                                 var content = (FrameworkElement)window.Content;
@@ -1457,10 +1464,13 @@ public sealed class RunViewModelTests
                             }
                         }
                         button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); window.UpdateLayout();
-                        Assert.Equal(5, shell.SelectedSection);
-                        Assert.Equal("local", shell.DockerSettings.SelectedProfile?.Name);
-                        Assert.Equal("registry.example/runtime:one", shell.DockerSettings.Reference);
+                        Assert.Equal(ShellViewModel.ServersSection, shell.SelectedSection);
+                        Assert.Null(shell.DockerSettings);
+                        Assert.Equal("local",shell.Run.SelectedProfile?.Name);
                         Assert.Equal("desktop-linux", shell.Run!.DockerContext);
+                        shell.OpenCurrentPcImages("server");
+                        Assert.Equal("server",shell.Run.SelectedProfile?.Name);
+                        Assert.Contains("registry.example/other:two",shell.Run.RunImageSummary);
                     }
                     finally { foreach (var file in shell.Documents!.Documents) file.Draft = file.OriginalText; window.Close(); }
                 });
@@ -1972,7 +1982,7 @@ public sealed class RunViewModelTests
         try
         {
             await File.WriteAllTextAsync(Path.Combine(project, "v8ci.yaml"), "version: 2\ndefault_pipeline: ci\ndefault_profile: local\ninfobase: {type: file}\nprofiles:\n  local:\n    executor: {type: local}\npipelines: {ci: [v8.prepare, v8.cleanup], unit: [v8.prepare, v8.cleanup]}\n");
-            await File.WriteAllTextAsync(Path.Combine(project, "v8project.yaml"), "workPath: build\ninfobase: {connection: File=placeholder}\n");
+            await File.WriteAllTextAsync(Path.Combine(project, "v8project.yaml"), "basePath: .\nformat: DESIGNER\nsource-set: [{name: main, type: CONFIGURATION, path: .}]\nworkPath: build\ninfobase: {connection: File=placeholder}\n");
             var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(project), CancellationToken.None);
             var environment = await EnvironmentWorkspace.LoadAsync(documents, Path.Combine(root, "environment"), CancellationToken.None);
             var policy = await PolicyWorkspace.LoadAsync(documents, environment, Path.Combine(root, "policies"), CancellationToken.None);

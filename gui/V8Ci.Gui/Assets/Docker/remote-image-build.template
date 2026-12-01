@@ -1,0 +1,153 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+cd -P -- "$(dirname -- "$0")"
+secret=$1
+id={{ID}}
+reference={{REFERENCE}}
+base_image={{BASE_IMAGE}}
+image=- digest=- commit=- version=- runner_sha=- stage=inputs
+promoted=()
+backups=()
+prepared=()
+inputs_base={{INPUTS_BASE}}
+input_owner={{INPUT_OWNER}}
+input_lock={{INPUT_LOCK}}
+docker_cmd() { {{DOCKER}} "$@"; }
+
+state() {
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$stage" "$image" "$digest" "$commit" "$version" "$runner_sha" > status.tmp
+    mv -f -- status.tmp status
+}
+finish() {
+    code=$?
+    set +e
+    trap - EXIT
+    if [[ $secret != - ]]; then rm -f -- "$secret"; fi
+    if (( code != 0 )); then
+        # Undo in reverse order while the project lock is still held. A failed
+        # restore deliberately keeps its backup for recovery.
+        for ((index=${#promoted[@]}-1; index>=0; index--)); do
+            if [[ -n ${backups[index]} ]]; then
+                mv -fT -- "${backups[index]}" "${promoted[index]}" || true
+            else
+                rm -f -- "${promoted[index]}" || true
+            fi
+        done
+        printf 'Ошибка на этапе %s, код %s.\n' "$stage" "$code" >&2
+        state failed || true
+    fi
+    if (( code == 0 && ${#backups[@]} != 0 )); then
+        for backup in "${backups[@]}"; do
+            if [[ -n $backup ]]; then rm -f -- "$backup" || true; fi
+        done
+    fi
+    if ((${#prepared[@]} != 0)); then rm -f -- "${prepared[@]}" || true; fi
+    if [[ ${system_image:-} == local/v8-ci-offline-system:*-use-$id ]]; then docker_cmd image rm -- "$system_image" >/dev/null 2>&1 || true; fi
+    rm -rf -- context builder runner-out overlay system || true
+    date +%s > finished-at.tmp && mv -f -- finished-at.tmp finished-at
+    exit "$code"
+}
+trap finish EXIT
+trap 'exit 130' INT TERM
+state running
+# Docker maintenance creates this root-owned, readable gate before checking worker locks.
+# A worker holds worker.lock before it reaches here, so there is no unchecked start window.
+if test -e /run/v8-ci-docker-update.lock; then
+    test ! -L /run/v8-ci-docker-update.lock
+    exec 8</run/v8-ci-docker-update.lock
+    flock -s 8
+fi
+sha256sum -- context/inputs/* context/v8-ci > inputs.sha256
+
+stage=runner; state running
+commit={{RUNNER_COMMIT}}
+expected_version={{RUNNER_VERSION}}
+expected_sha={{RUNNER_SHA}}
+[[ $commit == - || $commit =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]
+test -s context/inputs/v8-runner
+chmod 0700 context/inputs/v8-runner
+runner_sha=$(sha256sum -- context/inputs/v8-runner | cut -d' ' -f1)
+[[ $expected_sha == - || $runner_sha == "$expected_sha" ]]
+actual=$(context/inputs/v8-runner --version)
+[[ $actual =~ ^v8-runner\ ([0-9]+\.[0-9]+\.[0-9]+([-+][a-zA-Z0-9.-]+)*)$ ]]
+version=${BASH_REMATCH[1]}
+[[ $expected_version == - || $version == "$expected_version" ]]
+printf '%s\n' "$actual · $commit"
+sed -i "s/{{RUNNER_PLACEHOLDER}}/$version/g" context/Dockerfile
+
+{{OFFLINE_SYSTEM}}
+stage=image; state running
+docker_cmd build --platform linux/amd64 {{BUILD_ARGUMENTS}} --tag "$base_image" --label v8-ci.build-operation="$id" --label v8-ci.runner-sha256="$runner_sha" context
+{{OVERLAY}}
+
+stage=verify; state running
+identity=$({{IMAGE_IDENTITY}})
+[[ $identity =~ ^(sha256:[0-9a-f]{64})\ $id$ ]]
+image=${BASH_REMATCH[1]}
+docker_cmd run --rm --network none --cap-drop ALL --security-opt no-new-privileges "$image" \
+    /bin/bash -ec {{VERIFY_IMAGE}} -- "$version" "$runner_sha"
+{{VERIFY_BASE}}
+{{SONAR_SCANNER}}
+{{PUBLISH}}
+[[ $({{IMAGE_IDENTITY}}) == "$image $id" ]]
+
+physical_directory() {
+    local directory=$1
+    [[ $directory == /* && $(realpath -m -- "$directory") == "$directory" ]]
+    mkdir -p -- "$directory"
+    [[ $(realpath -e -- "$directory") == "$directory" ]]
+}
+claim_project() {
+    local project=$1 marker="$1/.v8-ci-owner" temporary
+    physical_directory "$project"
+    [[ ! -L $marker ]]
+    if [[ ! -e $marker ]]; then
+        temporary=$(mktemp -- "$project/.input.XXXXXXXXXX")
+        prepared+=("$temporary")
+        printf '%s\n' "$input_owner" > "$temporary"
+        # Different scopes use different locks. The hardlink is the atomic
+        # ownership claim when their readable project names happen to collide.
+        ln -- "$temporary" "$marker" 2>/dev/null || [[ -f $marker ]]
+        rm -f -- "$temporary"
+    fi
+    [[ ! -L $marker && -f $marker && $(cat -- "$marker") == "$input_owner" ]]
+}
+promote() {
+    local source=$1 destination=$2 mode=${3:-600} parent=${2%/*}
+    local relative project temporary backup=
+    [[ $destination == "$inputs_base/"* ]]
+    relative=${destination#"$inputs_base/"}
+    [[ $relative == */* ]]
+    project="$inputs_base/${relative%%/*}"
+    claim_project "$project"
+    physical_directory "$parent"
+    [[ ! -L $destination && ( ! -e $destination || -f $destination ) ]]
+    [[ -f $source && ! -L $source ]]
+    temporary=$(mktemp -- "$parent/.input.XXXXXXXXXX")
+    prepared+=("$temporary")
+    rm -- "$temporary"
+    if ! ln -- "$source" "$temporary" 2>/dev/null; then
+        cp --reflink=auto -- "$source" "$temporary"
+    fi
+    chmod "$mode" -- "$temporary"
+    if [[ -e $destination ]]; then
+        backup=$(mktemp -- "$parent/.input.XXXXXXXXXX")
+        rm -- "$backup"
+        ln -- "$destination" "$backup"
+    fi
+    # Register before rename so a signal between the two cannot lose an old file.
+    backups+=("$backup")
+    promoted+=("$destination")
+    mv -fT -- "$temporary" "$destination"
+}
+stage=save-inputs; state running
+physical_directory "$inputs_base"
+[[ $input_owner =~ ^[0-9a-f]{64}$ ]]
+physical_directory "${input_lock%/*}"
+[[ ! -L $input_lock && ( ! -e $input_lock || -f $input_lock ) ]]
+# The launcher keeps worker.lock on fd 9; fd 8 is the Docker maintenance gate.
+exec 7>>"$input_lock"
+flock -x 7
+{{PROMOTE}}
+stage=complete; state succeeded

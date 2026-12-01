@@ -32,8 +32,8 @@ public sealed class StageNode(string id, string? parent, string name, string sta
     public string GroupHeading => Parent == "tests" ? "Параллельная тестовая группа" : "";
     public string StatusText => State switch {
         "running" => "В работе", "ready" => "Ожидает", "succeeded" => "Успешно", "test-failed" => "Тесты не пройдены",
-        "infra-failed" => "Ошибка инфраструктуры", "cancelled" => "Отменён", "skipped" => "Пропущен", "not-selected" => "Не выбран", _ => "Ожидает" };
-    public string Symbol => State switch { "running" => "▶", "succeeded" => "✓", "test-failed" or "infra-failed" => "!", "cancelled" => "■", _ => "○" };
+        "infra-failed" => "Ошибка инфраструктуры", "interrupted" => "Прерван", "cancelled" => "Отменён", "skipped" => "Пропущен", "not-selected" => "Не выбран", _ => "Ожидает" };
+    public string Symbol => State switch { "running" => "▶", "succeeded" => "✓", "test-failed" or "infra-failed" or "interrupted" => "!", "cancelled" => "■", _ => "○" };
     public string TimingText => DurationMs is { } duration ? $"{duration / 3600000:00}:{duration / 60000 % 60:00}:{duration / 1000 % 60:00}" : "—";
     public string DetailsText => Id + (GroupDetails.Length == 0 ? "" : "\n" + GroupDetails) + (Dependencies.Length == 0 ? "" : "\nЗависимости: " + Dependencies);
     public string AttemptText => Attempt <= 1 ? "" : $"Попытка {Attempt}";
@@ -47,7 +47,7 @@ public static class StageGraph
         var timed = nodes.Where(s => s.StartedAt is not null).ToArray();
         if (timed.Length == 0) return nodes.Select(s => s.DurationMs).DefaultIfEmpty(null).Max();
         var start = timed.Min(s => s.StartedAt!.Value);
-        var end = nodes.Any(s => s.State is "running" or "ready" or "waiting") ? now :
+        var end = nodes.Any(s => s.FinishedAt is null && s.State is "running" or "ready" or "waiting") ? now :
             timed.Max(s => s.FinishedAt ?? s.StartedAt!.Value.AddMilliseconds(s.DurationMs ?? 0));
         return Math.Max(0, (long)(end - start).TotalMilliseconds);
     }
@@ -74,9 +74,13 @@ public static class StageGraph
                 };
             var grouped = !stage.IsVaBarrier && (stage.VaGroupIndex is not null && observation.VaGroupsParallel || parallelCapability && stage.Id.StartsWith("v8.test.", StringComparison.Ordinal));
             var clock = observation.StageLogs.FirstOrDefault(log => log.StepId == stage.Id);
+            var finishedAt = clock?.FinishedAt ?? (observation.ExecutionStopped ? observation.ExecutionEnd : (DateTimeOffset?)null);
+            if (observation.ExecutionStopped && observedState == "running") observedState = "interrupted";
+            var duration = attempt?.DurationMs ?? (finishedAt is { } end && clock?.StartedAt is { } start
+                ? Math.Max(0, (long)(end - start).TotalMilliseconds) : (long?)null);
             var node = new StageNode(stage.Id, grouped ? "tests" : null, stage.Name,
                 observedState is { } value ? value is "pending" ? "waiting" : value : "waiting",
-                attempt?.Number ?? 0, attempt?.DurationMs, stage.Dependencies, clock?.StartedAt, clock?.FinishedAt);
+                attempt?.Number ?? 0, duration, stage.Dependencies, clock?.StartedAt, finishedAt);
             var execution = observed?.Executions.LastOrDefault();
             node.SetGroupDetails(stage.GroupDetails + (execution?.Container is { } container ? " · Контейнер: " + container : ""));
             return node;

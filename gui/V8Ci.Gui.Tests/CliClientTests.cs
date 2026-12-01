@@ -13,6 +13,92 @@ namespace V8Ci.Gui.Tests;
 public sealed class CliClientTests
 {
     [Fact]
+    public async Task OneRunImageOverridesSavedSelectionWithoutWritingPreferences()
+    {
+        await WithProject(async(project,documents)=>
+        {
+            documents.SetYamlValue(documents.ConfigurationPath,["executor"],System.Text.Json.Nodes.JsonNode.Parse("{\"type\":\"docker\",\"image\":\"local/default:tag\"}"));
+            var image=new V8Ci.Gui.Docker.DockerImage("local/saved:tag","sha256:"+new string('c',64),1,"desktop-linux","npipe:////./pipe/dockerDesktopLinuxEngine",new string('a',64));
+            var temporary=image with{Reference="local/temporary:tag",Id="sha256:"+new string('d',64)};
+            var store=new V8Ci.Gui.Servers.LocalImageSettingsStore(Path.Combine(project.RepositoryPath,"preferences"));
+            var key=V8Ci.Gui.Servers.LocalProjectKey.From(documents);
+            await store.SaveAsync(key,new(new(),[]){WorkingImage=new(null,image,"engine")},default);
+            foreach(var request in new CliRequest[]{new RunRequest(new(null,"ci",false)),new ValidateRequest(new(null,"ci",false)),new PlanRequest("ci",null)})
+            {
+                var snapshot=new CommandBuilder(TestExecutable,store,new(null,temporary,"engine")).Create(project,documents,request,new Dictionary<string,string>());
+                Assert.Equal(temporary.Reference,ReadinessService.Argument(snapshot.Arguments,"--execution-image"));
+                if(request is not PlanRequest)Assert.Equal(temporary.Id,ReadinessService.Argument(snapshot.Arguments,"--expected-docker-image-id"));
+            }
+            Assert.Equal(image,store.Read(key)!.WorkingImage!.Image);
+            var next=new CommandBuilder(TestExecutable,store).Create(project,documents,new RunRequest(new(null,"ci",false)),new Dictionary<string,string>());
+            Assert.Equal(image.Reference,ReadinessService.Argument(next.Arguments,"--execution-image"));
+        });
+    }
+
+    [Fact]
+    public async Task ProjectWorkingImageOverridesBothDockerProfilesButNotNativeOrYaml()
+    {
+        await WithProject(async(project,documents)=>
+        {
+            documents.SetYamlValue(documents.ConfigurationPath,["profiles"],new System.Text.Json.Nodes.JsonObject
+            {
+                ["a"]=System.Text.Json.Nodes.JsonNode.Parse("{\"executor\":{\"type\":\"docker\",\"image\":\"local/old:a\"}}"),
+                ["b"]=System.Text.Json.Nodes.JsonNode.Parse("{\"executor\":{\"type\":\"docker\",\"image\":\"local/old:b\"}}"),
+                ["native"]=System.Text.Json.Nodes.JsonNode.Parse("{\"executor\":{\"type\":\"local\"}}")
+            });
+            var draft=documents.Get(documents.ConfigurationPath).Draft;
+            var image=new V8Ci.Gui.Docker.DockerImage("local/chosen:tag","sha256:"+new string('c',64),1,"desktop-linux","npipe:////./pipe/dockerDesktopLinuxEngine",new string('a',64));
+            var store=new V8Ci.Gui.Servers.LocalImageSettingsStore(Path.Combine(project.RepositoryPath,"preferences"));
+            await store.SaveAsync(V8Ci.Gui.Servers.LocalProjectKey.From(documents),new(new(),[]){WorkingImage=new(null,image,"engine")},default);
+            var builder=new CommandBuilder(TestExecutable,store);
+            foreach(var profile in new[]{"a","b","native"})
+            foreach(var request in new CliRequest[]{new RunRequest(new(profile,"ci",false)),new ValidateRequest(new(profile,"ci",false)),new PlanRequest("ci",profile)})
+            {
+                var snapshot=builder.Create(project,documents,request,new Dictionary<string,string>());
+                Assert.Equal(profile!="native",snapshot.Arguments.Contains("--execution-image"));
+                if(profile!="native")Assert.Equal(image.Reference,ReadinessService.Argument(snapshot.Arguments,"--execution-image"));
+                if(request is PlanRequest)
+                {Assert.DoesNotContain("--docker-context",snapshot.Arguments);Assert.DoesNotContain("--expected-docker-image-id",snapshot.Arguments);}
+            }
+            Assert.Equal(draft,documents.Get(documents.ConfigurationPath).Draft);
+            var environment=await EnvironmentWorkspace.LoadAsync(documents,Path.Combine(project.RepositoryPath,"runtime-env"),default);
+            using var model=new V8Ci.Gui.Views.RunViewModel(documents,environment,localImages:store);
+            var prepared=builder.Create(project,documents,new RunRequest(new("a","ci",false)),new Dictionary<string,string>());
+            Assert.True(model.WorkingImageIsCurrent(prepared));
+            var external=new V8Ci.Gui.Servers.LocalImageSettingsStore(Path.Combine(project.RepositoryPath,"preferences"));
+            var key=V8Ci.Gui.Servers.LocalProjectKey.From(documents);var value=external.Read(key)!;
+            await external.SaveAsync(key,value with{WorkingImage=new(null,image with{Reference="local/different:tag"},"engine")},default);
+            Assert.False(model.WorkingImageIsCurrent(prepared));
+        });
+    }
+    [Fact]
+    public async Task CurrentPcBindingPinsRunAndValidationWithoutLegacyPreferences()
+    {
+        await WithProject(async (project, documents) =>
+        {
+            documents.SetYamlValue(documents.ConfigurationPath, ["executor", "type"], "docker");
+            documents.SetYamlValue(documents.ConfigurationPath, ["executor", "image"], "local/fixture:8.5.4.2072_no-edt_dt");
+            var store = new V8Ci.Gui.Servers.LocalImageSettingsStore(Path.Combine(project.RepositoryPath, "user-preferences"));
+            var image = new V8Ci.Gui.Docker.DockerImage("local/fixture:8.5.4.2072_no-edt_dt", "sha256:" + new string('a', 64), 1,
+                "desktop-linux", "npipe:////./pipe/dockerDesktopLinuxEngine", new string('b', 64));
+            await store.SaveAsync(V8Ci.Gui.Servers.LocalProjectKey.From(documents), new(new(), [new(null, image, "current-engine")]), default);
+            var builder = new CommandBuilder(TestExecutable, store);
+            foreach (var request in new CliRequest[] { new RunRequest(new(null, "ci", false)), new ValidateRequest(new(null, "ci", false)) })
+            {
+                var snapshot = builder.Create(project, documents, request, new Dictionary<string, string>());
+                Assert.Equal(image.Id, snapshot.Arguments[snapshot.Arguments.ToList().IndexOf("--expected-docker-image-id") + 1]);
+                Assert.Equal(image.Endpoint, snapshot.Arguments[snapshot.Arguments.ToList().IndexOf("--expected-docker-endpoint") + 1]);
+                Assert.Equal("desktop-linux", snapshot.Arguments[snapshot.Arguments.ToList().IndexOf("--docker-context") + 1]);
+            }
+            Assert.DoesNotContain(documents.Documents, document => document.Role == DocumentRole.DockerPreferences);
+            var legacy = Path.Combine(project.RepositoryPath, ".v8-ci", "gui", "docker.json");
+            Directory.CreateDirectory(Path.GetDirectoryName(legacy)!);
+            await File.WriteAllTextAsync(legacy, "{changed Legacy file is not a dependency");
+            Assert.Contains(image.Id, builder.Create(project, documents, new RunRequest(new(null, "ci", false)), new Dictionary<string, string>()).Arguments);
+        });
+    }
+
+    [Fact]
     public async Task SelectedServerScopeDoesNotLockUnselectedTestBases()
     {
         await WithProject((project, documents) => {
