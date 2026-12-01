@@ -59,9 +59,7 @@ Linux runner можно запустить через Docker Compose:
 `v8-ci-linux-runner.service` отключена. `v8-ci-runner-docker.service`
 запускает Compose после Docker, controller и подключения тома артефактов.
 Controller и retention продолжают работать на хосте.
-Подключение Sample описано в shared-vm207-deployment.md (local deployment notes),
-разделение доступа и миграция артефактов — в [publication-isolation.md](publication-isolation.md).
-Эти инструкции применяются поверх исходных установщиков ниже.
+Разделение доступа и миграция артефактов описаны в [publication-isolation.md](publication-isolation.md).
 
 Dockerfile использует официальный `ghcr.io/actions/actions-runner:latest`
 и добавляет зависимости сборки. Отдельного загрузчика runner нет.

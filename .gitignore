@@ -9,9 +9,18 @@ docs/superpowers/
 AGENTS.md
 
 .playwright-cli/
-deploy-v8-*.ps1
-deploy-v8-*.cmd
-deploy-v8-*.md
 
 **/__pycache__/
 **/TestResults/
+
+# Local deployment and historical acceptance notes
+deploy-v8-ci-*.*
+docs/plans/
+docs/deploy-*.md
+docs/*acceptance*.md
+tools/ci/shared-vm*-deployment.md
+examples/sonarqube/*.ps1
+examples/sonarqube/*.sh
+examples/sonarqube/*.py
+examples/sonarqube/*acceptance*.yml
+examples/sonarqube/README.md
