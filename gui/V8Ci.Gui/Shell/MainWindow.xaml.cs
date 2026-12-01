@@ -105,9 +105,9 @@ public partial class MainWindow : Window
         panel.Children.Add(new TextBlock { Text = "Сохранить изменения проекта?", FontSize = 18, Margin = new Thickness(0, 0, 0, 18) });
         var buttons = new StackPanel { Orientation = Orientation.Horizontal };
         panel.Children.Add(buttons);
-        var dialog = new Window { Owner = OwnedWindows.OfType<Window>().FirstOrDefault(window => window.IsActive) ?? this, Title = "Несохранённые настройки", Width = 500, SizeToContent = SizeToContent.Height,
+        var dialog = new Window { Owner = OwnedWindows.OfType<Window>().FirstOrDefault(window => window.IsActive) ?? this, Title = "Несохранённые настройки", Width = 620, SizeToContent = SizeToContent.Height,
             Content = panel, WindowStartupLocation = WindowStartupLocation.CenterOwner, Background = Background, Foreground = Foreground };
-        foreach (var (text, action) in new[] { ("Сохранить", DirtySwitchChoice.Save), ("Отбросить", DirtySwitchChoice.Discard), ("Отмена", DirtySwitchChoice.Cancel) })
+        foreach (var (text, action) in new[] { ("Сохранить", DirtySwitchChoice.Save), ("Отменить", DirtySwitchChoice.Discard), ("Продолжить редактирование", DirtySwitchChoice.Cancel) })
         {
             var button = new Button { Content = text, Margin = new Thickness(0, 0, 10, 0), Padding = new Thickness(12, 8, 12, 8) };
             button.Click += (_, _) => { if (action == DirtySwitchChoice.Save && !ReviewChanges(documents)) return; choice = action; dialog.Close(); };
@@ -140,6 +140,38 @@ public partial class MainWindow : Window
         return true;
     }
 
+    private async void CancelChanges(object sender, RoutedEventArgs e)
+    {
+        if (!Model.CanReviewSave) return;
+        await Model.ReloadDocumentsAsync(CancellationToken.None);
+    }
+
+    private void PreviewChanges(object sender, RoutedEventArgs e)
+    {
+        if (!Model.CanReviewSave || Model.Documents is not { } documents) return;
+        var tabs = new TabControl();
+        foreach (var document in documents.Documents.Where(d => d.IsDirty))
+        {
+            var grid = new Grid { Margin = new Thickness(8) };
+            grid.ColumnDefinitions.Add(new ColumnDefinition());
+            grid.ColumnDefinitions.Add(new ColumnDefinition());
+            grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            grid.RowDefinitions.Add(new RowDefinition());
+            for (var column = 0; column < 2; column++)
+            {
+                var heading = new TextBlock { Text = column == 0 ? "Было" : "Стало", FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 8) };
+                var text = new TextBox { Text = document.ReviewText(column == 0 ? document.OriginalText : document.Draft), IsReadOnly = true,
+                    AcceptsReturn = true, FontFamily = new System.Windows.Media.FontFamily("Consolas"), VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                    HorizontalScrollBarVisibility = ScrollBarVisibility.Auto, Margin = new Thickness(0, 0, column == 0 ? 8 : 0, 0) };
+                Grid.SetColumn(heading, column); grid.Children.Add(heading);
+                Grid.SetColumn(text, column); Grid.SetRow(text, 1); grid.Children.Add(text);
+            }
+            tabs.Items.Add(new TabItem { Header = Path.GetFileName(document.Path), ToolTip = document.Path, Content = grid });
+        }
+        new Window { Owner = this, Title = "Несохранённые изменения · Было → Стало", Width = 1050, Height = 650,
+            MinWidth = 650, MinHeight = 400, Content = tabs, Background = Background, Foreground = Foreground,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner }.ShowDialog();
+    }
     private async void SaveDocuments(object sender, RoutedEventArgs e)
     {
         if (Model.Documents is not { } documents || !ReviewChanges(documents)) return;
@@ -195,31 +227,10 @@ public partial class MainWindow : Window
             return await Model.SaveDocumentsAsync(CancellationToken.None);
         }) { Owner = this }.ShowDialog();
     }
-    private void OpenRunDocker(object? sender, EventArgs args)
-    {
-        if (Model.DockerSettings is { } docker && Model.RunDisplay is { } run)
-        {
-            var target = docker.Profiles.FirstOrDefault(profile => profile.Name == run.EffectiveProfileName);
-            if (target is not null && docker.SelectedProfile != target)
-            {
-                if (docker.InputsEditable) docker.SelectedProfile = target;
-                else Model.Error = "Дождитесь завершения операции Docker, чтобы открыть настройки другого профиля.";
-            }
-        }
-        Model.SelectedSection = 5;
-    }
+    private void OpenRunDocker(object? sender, EventArgs args) => Model.OpenCurrentPcImages();
     private void DetachRecoveredDocker(object sender, RoutedEventArgs args)
     { if (Model.CanDetachRecoveredDocker && Model.SelectedOperationId is { } id) ConfirmDetach(id); }
-    private void ProfileDocker(object? sender, EventArgs args)
-    {
-        if (Model.DockerSettings is not { } docker) return;
-        var profile = (sender as ConfigurationFormView)?.EditingProfile;
-        var target = docker.Profiles.FirstOrDefault(item => item.Name == profile);
-        if (target is null) { Model.Error = "Для выбранного профиля настройки Docker недоступны."; return; }
-        docker.SelectedProfile = target;
-        if (docker.SelectedProfile?.Name != target.Name) { Model.Error = "Дождитесь завершения операции Docker, чтобы сменить профиль."; return; }
-        Model.SelectedSection = 5;
-    }
+    private void ProfileDocker(object? sender, EventArgs args) => Model.OpenCurrentPcImages((sender as ConfigurationFormView)?.EditingProfile);
     private void OpenSourceEditor(object sender, RoutedEventArgs args)
     {
         if (Model.Documents is not { } documents) return;
@@ -305,7 +316,7 @@ public partial class MainWindow : Window
 
     private async void ReloadDocuments(object sender, RoutedEventArgs e)
     {
-        if (Model.Documents?.IsDirty == true && MessageBox.Show(this, "Отбросить черновики и перечитать файлы?", "Перезагрузка настроек", MessageBoxButton.OKCancel) != MessageBoxResult.OK) return;
+        if (Model.Documents?.IsDirty == true && MessageBox.Show(this, "Отменить несохранённые изменения и перечитать файлы?", "Перезагрузка настроек", MessageBoxButton.OKCancel) != MessageBoxResult.OK) return;
         await Model.ReloadDocumentsAsync(CancellationToken.None);
     }
 
@@ -364,6 +375,7 @@ public partial class MainWindow : Window
         var copy = new Button { Content = "Копировать ID сборки", IsEnabled = false, Margin = new Thickness(16, 0, 16, 8), HorizontalAlignment = HorizontalAlignment.Left };
         DockPanel.SetDock(copy, Dock.Bottom); panel.Children.Add(copy);
         copy.SetBinding(IsEnabledProperty, new System.Windows.Data.Binding("SelectedItem.CanCopyRunId") { Source = list, FallbackValue = false, TargetNullValue = false });
+        copy.SetBinding(ContentProperty, new System.Windows.Data.Binding("SelectedItem.CopyIdCaption") { Source = list, FallbackValue = "Копировать ID", TargetNullValue = "Копировать ID" });
         copy.Click += (_, _) => { if (list.SelectedItem is BuildCardViewModel build) CopyBuildIdToClipboard(build); };
         var detach = new Button { Content = "Отвязать неизвестную операцию…", IsEnabled = false, Margin = new Thickness(16, 0, 16, 16), HorizontalAlignment = HorizontalAlignment.Left };
         DockPanel.SetDock(detach, Dock.Bottom); panel.Children.Add(detach); panel.Children.Add(list);

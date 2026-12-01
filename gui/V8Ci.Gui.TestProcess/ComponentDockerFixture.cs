@@ -24,12 +24,20 @@ internal static class ComponentDockerFixture
         }
         async Task Save() => await File.WriteAllTextAsync(path, state.ToJsonString());
         if (args.SequenceEqual(new[] { "context", "show" })) { Console.WriteLine(context); return 0; }
+        if (args.SequenceEqual(new[] { "context", "ls", "--format", "{{json .}}" }))
+        { Console.WriteLine(JsonSerializer.Serialize(new { Name = context })); return 0; }
         if (args.SequenceEqual(new[] { "context", "inspect", context }))
         { Console.WriteLine(JsonSerializer.Serialize(new[] { new { Name = context, Endpoints = new { docker = new { Host = endpoint } }, TLSMaterial = new { docker = Array.Empty<string>() }, Storage = new { TLSPath = "" } } })); return 0; }
         if (args.Length < 3 || args[0] != "--context" || args[1] != context) return 3;
+        if (args.SequenceEqual(new[] { "--context", context, "info", "--format", "{{json .}}" }))
+        {
+            Console.WriteLine(JsonSerializer.Serialize(new { OSType = state["engineOs"]?.GetValue<string>() ?? "linux",
+                Architecture = state["engineArch"]?.GetValue<string>() ?? "amd64", ID = state["engineId"]?.GetValue<string>() ?? "fixture-engine",
+                ServerVersion = state["serverVersion"]?.GetValue<string>() ?? "29.1.1" })); return 0;
+        }
         if (args[2] == "image" && args[3] == "ls")
         {
-            foreach (var row in images.Where(row => args.Length != 9 || row!["reference"]!.GetValue<string>() == args[8]["reference=".Length..]))
+            foreach (var row in (state["imageListRows"]?.AsArray()??images).Where(row => args.Length != 9 || row!["reference"]!.GetValue<string>() == args[8]["reference=".Length..]))
             {
                 var reference = row!["reference"]!.GetValue<string>(); var digest = reference.IndexOf('@');
                 var name = digest < 0 ? reference : reference[..digest]; var colon = name.LastIndexOf(':');
@@ -39,14 +47,27 @@ internal static class ComponentDockerFixture
         }
         if (args[2] == "image" && args[3] == "inspect")
         {
+            if(args[^1].Contains(".Metadata",StringComparison.Ordinal))
+            {
+                if(state["metadataWait"] is {} marker)
+                {var name=marker.GetValue<string>();await File.WriteAllTextAsync(name+".tmp",Environment.ProcessId.ToString());File.Move(name+".tmp",name);await Task.Delay(Timeout.Infinite);}
+                foreach(var reference in args.Skip(4).TakeWhile(value=>value!="--format"))
+                {
+                    var inspected=Find(reference);if(inspected is null)return 4;
+                    Console.WriteLine(JsonSerializer.Serialize(new{Id=inspected["id"]!.GetValue<string>(),Size=inspected["size"]!.GetValue<long>(),Created="2026-11-29T10:00:00Z",
+                        Metadata=new{LastTagTime="2026-11-29T11:00:00Z"},Labels=inspected["labels"],RepoDigests=Array.Empty<string>()}));
+                }
+                return 0;
+            }
             if (args[4] == target && scenario == "promotion-inspect" && state["targetWasPromoted"]?.GetValue<bool>() == true && state["targetInspectFailed"]?.GetValue<bool>() != true)
             { state["targetInspectFailed"] = true; await Save(); return 9; }
             var row = Find(args[4]); if (row is null) return 4;
             if (args[6] == "{{json .Id}}") Console.WriteLine(JsonSerializer.Serialize(row["id"]!.GetValue<string>()));
-            else if (args[6].Contains(".Config.Labels", StringComparison.Ordinal)) Console.WriteLine(JsonSerializer.Serialize(new { Id = row["id"]!.GetValue<string>(), Os = "linux", Architecture = "amd64", Labels = row["labels"] }));
+            else if (args[6].Contains(".Architecture", StringComparison.Ordinal)) Console.WriteLine(JsonSerializer.Serialize(new { Id = row["id"]!.GetValue<string>(), Os = "linux", Architecture = "amd64", Labels = row["labels"] }));
             else Console.WriteLine(JsonSerializer.Serialize(new { Id = row["id"]!.GetValue<string>(), Size = row["size"]!.GetValue<long>() }));
             return 0;
         }
+        if(args[2]=="ps")return 0;
         if (args[2] == "image" && args[3] == "tag")
         {
             var row = Find(args[4]); if (row is null) return 4; Tag(row, args[5]);

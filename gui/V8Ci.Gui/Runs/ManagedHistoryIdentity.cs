@@ -45,23 +45,28 @@ public static class ManagedHistoryIdentity
             var projectKey = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(binding.CiProjectIdentity))).ToLowerInvariant();
             var expected = Path.GetFullPath(Path.Combine(binding.RootPath, projectKey, pipeline, i.GetProperty("run_id").GetString()!));
             if (!runRoot.Equals(expected, StringComparison.OrdinalIgnoreCase)) return false;
+            return MatchesContextHash(c,i.GetProperty("ci_context_sha256").GetString());
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or KeyNotFoundException or ArgumentException)
+        { return false; }
+    }
+
+    internal static bool MatchesContextHash(JsonElement context,string? expected)
+    {
             using var output = new MemoryStream();
             using (var writer = new Utf8JsonWriter(output, new JsonWriterOptions { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping }))
             {
                 writer.WriteStartObject();
                 foreach (var field in ContextFields)
                 {
-                    var value = c.GetProperty(field); writer.WritePropertyName(field);
+                    var value = context.GetProperty(field); writer.WritePropertyName(field);
                     if (value.ValueKind == JsonValueKind.Null) writer.WriteNullValue();
                     else if (value.ValueKind == JsonValueKind.String) writer.WriteStringValue(value.GetString());
                     else throw new JsonException();
                 }
                 writer.WriteEndObject();
             }
-            return Convert.ToHexString(SHA256.HashData(output.ToArray())).Equals(i.GetProperty("ci_context_sha256").GetString(), StringComparison.OrdinalIgnoreCase);
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or KeyNotFoundException or ArgumentException)
-        { return false; }
+            return Convert.ToHexString(SHA256.HashData(output.ToArray())).Equals(expected, StringComparison.OrdinalIgnoreCase);
     }
     private static bool Hash(string? value) => value?.Length == 64 && value.All(Uri.IsHexDigit);
     private static JsonDocument Read(string root, string relative)

@@ -1,0 +1,74 @@
+<UserControl x:Class="V8Ci.Gui.Views.RemoteRunsView"
+ xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+ xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+ xmlns:views="clr-namespace:V8Ci.Gui.Views">
+<UserControl.Resources><BooleanToVisibilityConverter x:Key="HistoryBoolToVisibility"/><Style x:Key="OptionalText" TargetType="TextBlock"><Style.Triggers><Trigger Property="Text" Value=""><Setter Property="Visibility" Value="Collapsed"/></Trigger><Trigger Property="Text" Value="{x:Null}"><Setter Property="Visibility" Value="Collapsed"/></Trigger></Style.Triggers></Style><Style x:Key="CopyDetailButton" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}"><Setter Property="Width" Value="34"/><Setter Property="Height" Value="30"/><Setter Property="Padding" Value="0"/><Setter Property="Margin" Value="8,0,0,0"/><Setter Property="VerticalAlignment" Value="Top"/><Style.Triggers><Trigger Property="Tag" Value="{x:Null}"><Setter Property="IsEnabled" Value="False"/></Trigger><Trigger Property="Tag" Value=""><Setter Property="IsEnabled" Value="False"/></Trigger></Style.Triggers></Style></UserControl.Resources> <Grid><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+  <DockPanel Margin="0,0,0,8">
+   <Button x:Name="LocalModeButton" DockPanel.Dock="Right" Content="Локальный режим" Click="Local"/>
+   <TextBlock Text="{Binding RemoteServerLabel}" VerticalAlignment="Center" TextWrapping="Wrap"/>
+  </DockPanel>
+  <ContentControl Grid.Row="1" x:Name="DirectHost" Visibility="Collapsed"/>
+  <Grid Grid.Row="1" x:Name="ProviderPanel"><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+  <WrapPanel x:Name="ProviderImageHeader" Margin="0,0,0,14"><TextBlock x:Name="ProviderImageSummary" TextWrapping="Wrap" VerticalAlignment="Center" Margin="0,0,12,0"/><Button Content="Управление образом" Click="ManageImages" VerticalAlignment="Center"/></WrapPanel>
+  <WrapPanel x:Name="ProviderLaunchActions" Grid.Row="1" Margin="0,0,0,8">
+   <StackPanel x:Name="LaunchPanel" Orientation="Horizontal">
+    <ComboBox x:Name="References" DisplayMemberPath="Label" Width="240" AutomationProperties.Name="Ветка или тег" Margin="0,0,8,0"/>
+    <Button x:Name="LaunchButton" Content="Запустить CI" Click="Launch" Style="{DynamicResource PrimaryButton}" Margin="0,0,8,0"/>
+   </StackPanel>
+   <Button Content="Обновить" Click="Refresh" Margin="0,0,8,0"/>
+   <Button x:Name="Older" Content="Показать более ранние" Click="LoadOlder" Visibility="Collapsed"/>
+  </WrapPanel>
+  <TextBlock Grid.Row="2" x:Name="Status" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" Margin="0,0,0,8"/>
+  <ComboBox Grid.Row="3" x:Name="ActivePipelines" DisplayMemberPath="Label" SelectionChanged="SelectActive" Visibility="Collapsed"
+            AutomationProperties.Name="Текущая сборка CI" Margin="0,0,0,8"/>
+  <DataGrid Grid.Row="4" x:Name="Pipelines" AutoGenerateColumns="False" IsReadOnly="True" SelectionMode="Single" Visibility="Collapsed"
+            SelectionChanged="SelectPipeline" MouseDoubleClick="OpenHistoryResultDoubleClick" KeyDown="OpenHistoryResultKey" MaxHeight="270" AutomationProperties.Name="История удалённых запусков">
+   <DataGrid.Columns>
+    <DataGridTextColumn Header="Запуск" Binding="{Binding LocalId}" Width="105"/>
+    <DataGridTextColumn Header="Ветка или тег" Binding="{Binding Ref}" Width="*"/>
+    <DataGridTextColumn Header="Состояние CI" Binding="{Binding Status}" Width="150"/>
+    <DataGridTextColumn Header="Дата" Binding="{Binding CreatedAtLocal, StringFormat=dd.MM.yyyy HH:mm:ss}" Width="175"/>
+   </DataGrid.Columns>
+  </DataGrid>
+  <Grid Grid.Row="4" x:Name="ProviderHistoryLayout" Visibility="Collapsed">
+   <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+   <DockPanel Margin="0,0,0,6"><Button DockPanel.Dock="Right" Content="Обновить" Click="Refresh" Margin="12,0,0,0"/><Button x:Name="HistoryOlder" DockPanel.Dock="Right" Content="Показать более ранние" Click="LoadOlder" Visibility="Collapsed" Margin="12,0,0,0"/><ComboBox x:Name="ProviderHistoryStatus" DockPanel.Dock="Right" Width="155" Margin="12,0,0,0" SelectionChanged="FilterProviderHistory" AutomationProperties.Name="Статус CI"/><TextBox x:Name="ProviderHistorySearch" TextChanged="FilterProviderHistory" ToolTip="Запуск, ветка или коммит" AutomationProperties.Name="Поиск в истории CI"/></DockPanel>
+   <Grid Grid.Row="1"><Grid.ColumnDefinitions><ColumnDefinition Width="2*" MinWidth="240"/><ColumnDefinition Width="10"/><ColumnDefinition Width="3*"/></Grid.ColumnDefinitions><ListBox x:Name="ProviderHistory" SelectionChanged="SelectProviderHistory" MouseDoubleClick="OpenHistoryResultDoubleClick" KeyDown="OpenHistoryResultKey" VirtualizingPanel.ScrollUnit="Pixel" Background="{DynamicResource RaisedBrush}" Foreground="{DynamicResource TextBrush}" BorderBrush="{DynamicResource BorderBrush}" ScrollViewer.HorizontalScrollBarVisibility="Disabled" AutomationProperties.Name="История CI провайдера">
+    <ListBox.ItemContainerStyle><Style TargetType="ListBoxItem"><Setter Property="HorizontalContentAlignment" Value="Stretch"/><Setter Property="Foreground" Value="{DynamicResource TextBrush}"/><Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ListBoxItem"><Border x:Name="Row" CornerRadius="6" BorderThickness="1" BorderBrush="Transparent" Margin="4,2" Padding="2"><ContentPresenter/></Border><ControlTemplate.Triggers><Trigger Property="IsSelected" Value="True"><Setter TargetName="Row" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/><Setter TargetName="Row" Property="Background" Value="{DynamicResource SurfaceBrush}"/></Trigger><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Row" Property="Background" Value="{DynamicResource BorderBrush}"/></Trigger></ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter></Style></ListBox.ItemContainerStyle>
+    <ListBox.ItemTemplate><DataTemplate><StackPanel Margin="6,4"><DockPanel><TextBlock DockPanel.Dock="Right" Text="{Binding DurationLabel}" Foreground="{DynamicResource MutedBrush}" FontSize="12" Margin="6,0,0,0"/><TextBlock Text="{Binding LocalId}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/></DockPanel><TextBlock Text="{Binding Ref, StringFormat=Ветка: {0}}" Style="{StaticResource OptionalText}" Foreground="{DynamicResource MutedBrush}" FontSize="12" TextTrimming="CharacterEllipsis" ToolTip="{Binding Ref}"/><TextBlock Text="{Binding StartedLabel}" Foreground="{DynamicResource MutedBrush}" FontSize="12" Margin="0,2,0,0"/><TextBlock Text="{Binding StatusLabel}" FontSize="12" Margin="0,2,0,0"/><TextBlock Text="{Binding Id}" FontFamily="Consolas" FontSize="10" TextTrimming="CharacterEllipsis" ToolTip="{Binding Id}" Margin="0,2,0,0"/></StackPanel></DataTemplate></ListBox.ItemTemplate></ListBox><Border Grid.Column="2" Background="{DynamicResource RaisedBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="8" Padding="12" x:Name="ProviderHistoryDetails" Visibility="Collapsed"><ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"><StackPanel>
+    <TextBlock Text="{Binding StatusLabel}" FontSize="18" FontWeight="SemiBold"/><TextBlock Text="{Binding RunIdLabel}" FontFamily="Consolas" TextWrapping="Wrap" Margin="0,4,0,0"/>
+    <WrapPanel Margin="0,8,0,0"><Button Content="Открыть результаты" x:Name="OpenHistoryResult" Click="OpenHistoryResultClick" Style="{DynamicResource PrimaryButton}" Margin="0,0,6,6"/><Button Content="Копировать ID" Click="CopyProviderId" Margin="0,0,6,6"/></WrapPanel>
+    <TextBlock Text="Pipeline" Foreground="{DynamicResource MutedBrush}" Margin="0,8,0,2"/><TextBlock Text="{Binding PipelineLabel}"/><TextBlock Text="Профиль" Foreground="{DynamicResource MutedBrush}" Margin="0,6,0,2"/><TextBlock Text="{Binding ProfileLabel}"/><TextBlock Text="Ветка" Foreground="{DynamicResource MutedBrush}" Margin="0,6,0,2"/><DockPanel><Button DockPanel.Dock="Right" Content="⧉" Tag="{Binding GitBranchLabel}" Click="CopyProviderDetail" Style="{StaticResource CopyDetailButton}" ToolTip="Копировать ветку" AutomationProperties.Name="Копировать ветку"/><TextBlock Text="{Binding GitBranchLabel}" TextWrapping="Wrap" VerticalAlignment="Center"/></DockPanel>
+    <TextBlock Text="Коммит" Foreground="{DynamicResource MutedBrush}" Margin="0,6,0,2"/><TextBlock Text="{Binding CommitLabel}" TextWrapping="Wrap"/>
+    <TextBlock Text="Образ" Foreground="{DynamicResource MutedBrush}" Margin="0,6,0,2"/><DockPanel><Button DockPanel.Dock="Right" Content="⧉" Tag="{Binding ImageLabel}" Click="CopyProviderDetail" Style="{StaticResource CopyDetailButton}" ToolTip="Копировать имя образа" AutomationProperties.Name="Копировать имя образа"/><TextBlock Text="{Binding ImageLabel}" TextWrapping="Wrap" ToolTip="{Binding ImageLabel}" VerticalAlignment="Center"/></DockPanel>
+    <TextBlock Text="Дата запуска" Foreground="{DynamicResource MutedBrush}" Margin="0,6,0,2"/><TextBlock Text="{Binding StartedLabel}"/><TextBlock Text="Длительность" Foreground="{DynamicResource MutedBrush}" Margin="0,6,0,2"/><TextBlock Text="{Binding DurationLabel}"/>
+    <TextBlock Text="Размер артефактов" Foreground="{DynamicResource MutedBrush}" Margin="0,6,0,2"/><TextBlock Text="{Binding ArtifactsSizeLabel}"/>
+    <TextBlock Text="Каталог результатов" Foreground="{DynamicResource MutedBrush}" Margin="0,6,0,2"/>
+    <DockPanel><Button DockPanel.Dock="Right" Content="⧉" Tag="{Binding ResultsPath}" Click="CopyProviderDetail" Style="{StaticResource CopyDetailButton}" ToolTip="Копировать путь к результатам" AutomationProperties.Name="Копировать путь к результатам"/><TextBlock Text="{Binding ResultsPath}" TextWrapping="Wrap" ToolTip="{Binding ResultsPath}" FontFamily="Consolas" FontSize="12" VerticalAlignment="Center"/></DockPanel>
+
+   </StackPanel></ScrollViewer></Border></Grid></Grid>
+  <Button Grid.Row="5" x:Name="ResolveUnknown" Content="Это нужный запуск · продолжить наблюдение" Click="ConfirmUnknown"
+          Visibility="Collapsed" HorizontalAlignment="Left" Margin="0,8"/>
+  <StackPanel Grid.Row="6" x:Name="RunDetailsPanel">
+  <TextBlock x:Name="RunStatus" TextWrapping="Wrap" Margin="0,8,0,8"/>
+  <ComboBox x:Name="ManagedRuns" DisplayMemberPath="Label" SelectionChanged="SelectManagedRun" Visibility="Collapsed"
+            AutomationProperties.Name="Запуск v8-ci внутри pipeline" Margin="0,0,0,8"/>
+  <ContentControl x:Name="RunDisplayHost"/>
+  <Expander x:Name="CiDetails" Header="Задания CI" Margin="0,12,0,0">
+   <DataGrid x:Name="Jobs" IsReadOnly="True" AutoGenerateColumns="False" MaxHeight="220" AutomationProperties.Name="Задания CI по времени запуска">
+    <DataGrid.Columns>
+     <DataGridTextColumn Header="Задание" Binding="{Binding Name}" Width="*"/>
+     <DataGridTextColumn Header="Начало" Binding="{Binding StartedAtLocal, StringFormat=dd.MM.yyyy HH:mm:ss}" Width="175"/>
+     <DataGridTextColumn Header="Состояние" Binding="{Binding Status}" Width="150"/>
+     <DataGridTextColumn Header="Runner" Binding="{Binding Runner}" Width="175"/>
+    </DataGrid.Columns>
+   </DataGrid>
+  </Expander>
+  <StackPanel x:Name="ConsoleChoice" Margin="0,8,0,0">
+   <TextBlock Text="Источник журнала команды CLI" Foreground="{DynamicResource MutedBrush}"/>
+   <ComboBox x:Name="ConsoleJobs" DisplayMemberPath="Label" SelectionChanged="SelectConsole" AutomationProperties.Name="Задание CI для консоли"/>
+  </StackPanel>
+  </StackPanel>
+  </Grid>
+ </Grid>
+</UserControl>

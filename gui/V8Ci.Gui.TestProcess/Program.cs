@@ -1,4 +1,4 @@
-﻿using System.Security.Cryptography;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.IO;
@@ -11,10 +11,11 @@ if (args.Contains("DESIGNER") && args.Contains("/DumpIB"))
     var source = Path.Combine(Value("/F"), "1Cv8.1CD");
     var mode = await File.ReadAllTextAsync(source);
     var secret = args.Contains("/P") ? Value("/P") : "";
+    if (mode == "wait-before-ready") await Task.Delay(TimeSpan.FromSeconds(5));
     Console.WriteLine("designer-ready"); Console.Error.WriteLine("password=" + secret);
     await File.WriteAllTextAsync(Value("/Out"), "Designer log password=" + secret);
     await File.WriteAllTextAsync(source, "modified by designer fixture");
-    if (mode == "wait") await Task.Delay(TimeSpan.FromMinutes(1));
+    if (mode is "wait" or "wait-before-ready") await Task.Delay(TimeSpan.FromMinutes(1));
     if (mode == "fail") return 9;
     await File.WriteAllTextAsync(Value("/DumpIB"), mode == "empty" ? "" : "fixture-dt");
     return 0;
@@ -92,6 +93,8 @@ if (Environment.GetEnvironmentVariable("V8CI_TEST_DOCKER_STATE") is { } dockerSt
     if (state.RootElement.TryGetProperty("components", out var components) && components.GetBoolean())
         return await ComponentDockerFixture.RunAsync(args, dockerState);
     var context = state.RootElement.GetProperty("context").GetString();
+    if(args.Length==7&&args[0]=="--context"&&args[2]=="login"&&args[3]=="--username"&&args[5]=="--password-stdin")
+    {var password=await Console.In.ReadToEndAsync();if(password.Length<2)return 2;Console.WriteLine("Login Succeeded");return 0;}
     if (args.SequenceEqual(new[] { "context", "show" })) Console.WriteLine(context);
     else if (args.Length == 3 && args[0] == "context" && args[1] == "inspect" && args[2] == context)
     {
@@ -100,6 +103,10 @@ if (Environment.GetEnvironmentVariable("V8CI_TEST_DOCKER_STATE") is { } dockerSt
             TLSMaterial = new { docker = tls is null ? Array.Empty<string>() : new[] { "ca.pem" } }, Storage = new { TLSPath = tls ?? "" } } }, new JsonSerializerOptions { WriteIndented = true }));
     }
     else if (args.SequenceEqual(new[] { "context", "ls", "--format", "{{json .}}" })) Console.WriteLine(JsonSerializer.Serialize(new { Name = context }));
+    else if (args.SequenceEqual(new[] { "--context", context!, "info", "--format", "{{json .}}" }))
+        Console.WriteLine(JsonSerializer.Serialize(new { OSType = state.RootElement.GetProperty("engineOs").GetString(),
+            Architecture = state.RootElement.GetProperty("engineArch").GetString(), ID = state.RootElement.GetProperty("engineId").GetString(),
+            ServerVersion = state.RootElement.GetProperty("serverVersion").GetString() }));
     else if (args.Length is 7 or 9 && args[0] == "--context" && args[1] == context && args[2] == "image" && args[3] == "ls")
     {
         if (state.RootElement.TryGetProperty("imageListExit", out var listExit) && listExit.GetInt32() != 0) return listExit.GetInt32();
@@ -125,7 +132,7 @@ if (Environment.GetEnvironmentVariable("V8CI_TEST_DOCKER_STATE") is { } dockerSt
                 await File.WriteAllTextAsync(dockerState, changed.ToJsonString());
             }
         }
-        else if (args[6].Contains(".Config.Labels", StringComparison.Ordinal))
+        else if (args[6].Contains(".Config.Labels", StringComparison.Ordinal)||args[6].Contains(".Architecture",StringComparison.Ordinal))
         {
             var image = state.RootElement.GetProperty("images").EnumerateArray().Single(item => item.GetProperty("id").GetString() == args[4] || item.GetProperty("reference").GetString() == args[4]);
             Console.WriteLine(JsonSerializer.Serialize(new { Id = image.GetProperty("id").GetString(), Os = "linux", Architecture = "amd64", Labels = image.GetProperty("labels") }));
@@ -187,7 +194,7 @@ if (args.Contains("--version"))
 }
 if (args.Contains("--help"))
 {
-    var flags = new[] { "config", "policy", "gui-events", "gui-control", "profile", "pipeline", "staged", "through", "context", "ci-context", "handoff-in", "handoff-out", "handoff", "keep-failed-infobase", "docker-context", "expected-docker-endpoint", "expected-docker-image-id", "sonar-docker-context", "expected-sonar-docker-endpoint", "expected-sonar-docker-image-id", "run-id", "root-id", "json", "older-than", "dry-run", "only-stage", "catalog-only" };
+    var flags = new[] { "config", "policy", "gui-events", "gui-control", "execution-image", "profile", "pipeline", "staged", "through", "context", "ci-context", "handoff-in", "handoff-out", "handoff", "keep-failed-infobase", "docker-context", "expected-docker-endpoint", "expected-docker-image-id", "sonar-docker-context", "expected-sonar-docker-endpoint", "expected-sonar-docker-image-id", "run-id", "root-id", "json", "older-than", "dry-run", "only-stage", "catalog-only" };
     foreach (var flag in flags.Where(flag => flag != Environment.GetEnvironmentVariable("V8CI_TEST_MISSING_FLAG"))) Console.WriteLine("      --" + flag + " <VALUE>");
     return 0;
 }

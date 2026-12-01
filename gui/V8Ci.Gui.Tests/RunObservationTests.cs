@@ -8,6 +8,28 @@ namespace V8Ci.Gui.Tests;
 public sealed class RunObservationTests
 {
     [Fact]
+    public async Task OldFailedRunClockUsesLastStageLogInsteadOfLaterReconciliation()
+    {
+        await WithFixture(async root=>
+        {
+            var start=DateTimeOffset.Parse("2026-11-30T09:20:35+03:00");
+            var runPath=Path.Combine(root,"run.json");var run=JsonNode.Parse(await File.ReadAllTextAsync(runPath))!;
+            run["lifecycle"]=JsonNode.Parse("{\"phase\":\"cleanup-pending\"}");run["terminal_exit"]="infra";
+            run["started_unix_ms"]=start.ToUnixTimeMilliseconds();run["duration_ms"]=0;
+            run["stage_logs"]=JsonSerializer.SerializeToNode(new Dictionary<string,object>{["v8.test.yaxunit"]=new
+                {step_id="v8.test.yaxunit",plan_position=0,relative_path="stage.log",lifecycle="active",started_unix_ms=start.ToUnixTimeMilliseconds()}});
+            await File.WriteAllTextAsync(runPath,run.ToJsonString());await File.WriteAllTextAsync(Path.Combine(root,"stage.log"),"failure");
+            File.SetLastWriteTimeUtc(Path.Combine(root,"stage.log"),start.AddSeconds(97).UtcDateTime);
+            File.SetLastWriteTimeUtc(runPath,start.AddHours(1).UtcDateTime);
+            var observation=await new RunReader().ReadAsync(root,CancellationToken.None);
+            Assert.False(observation.IsStale);
+            Assert.Equal(start.AddSeconds(97),observation.ExecutionEnd);
+            var stage=StageGraph.Build(observation,false).Single(node=>node.Id=="v8.test.yaxunit");
+            Assert.Equal(97000L,StageGraph.ElapsedMilliseconds([stage],start.AddHours(2)));
+        });
+    }
+
+    [Fact]
     public async Task SelectedRunKeepsFullGraphAndMarksUnselectedNodes()
     {
         await WithFixture(async root =>

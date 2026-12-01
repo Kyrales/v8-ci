@@ -146,8 +146,15 @@ public sealed partial class RunLogViewModel : INotifyPropertyChanged
         var desired = lines.Where(line => (selectedStage is null || line.StageId == selectedStage) &&
             (selectedAttempt is null || line.Attempt == selectedAttempt) && (search.Length == 0 || line.Text.Contains(search, StringComparison.OrdinalIgnoreCase))).ToArray();
         if (VisibleLines.SequenceEqual(desired)) return;
-        VisibleLines.Clear();
-        foreach (var line in desired) VisibleLines.Add(line);
+        if (VisibleLines.Count<=desired.Length && VisibleLines.SequenceEqual(desired.Take(VisibleLines.Count)))
+        {
+            foreach (var line in desired.Skip(VisibleLines.Count)) VisibleLines.Add(line);
+        }
+        else
+        {
+            VisibleLines.Clear();
+            foreach (var line in desired) VisibleLines.Add(line);
+        }
         RowsChanged?.Invoke();
     }
 

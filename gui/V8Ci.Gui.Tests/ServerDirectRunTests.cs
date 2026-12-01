@@ -1,0 +1,264 @@
+using System.Formats.Tar;
+using System.IO;
+using System.IO.Compression;
+using System.Text.Json;
+using V8Ci.Gui.Servers;
+
+namespace V8Ci.Gui.Tests;
+
+public sealed class ServerDirectRunTests
+{
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ManagedScannerUsesLatestOnlyForSelectedSonarAndPreservesLocalYaml(bool skipSonar)
+    {
+        var directory=Directory.CreateTempSubdirectory();
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(directory.FullName,"v8project.yaml"),"format: EDT\n");
+            const string original="version: 2\nprofiles: {file: {executor: {type: local, env: [DOCKER_CONFIG]}}}\nsonar: {server_url: 'http://sonar', scanner: {image: 'old@sha256:abc', context: wrong, timeout: 10m, transport: copy}}\npipelines: {ci: [v8.prepare, sonar.scan]}\n";
+            var config=Path.Combine(directory.FullName,"v8ci.yaml");await File.WriteAllTextAsync(config,original);
+            var ssh=new FakeSsh();
+            await new ServerDirectRun(ssh,new(){WorkingImage="ci:ready",DockerConfigPath="/srv/registry"},directory.FullName).StartAsync(new(directory.FullName,config,"ci","file",skipSonar?["v8.prepare"]:null,new Dictionary<string,string>{{"DOCKER_CONFIG","/srv/wrong"}},"ci:ready"),default);
+            using var launch=JsonDocument.Parse(ssh.LaunchPayload);
+            Assert.Equal("/srv/registry",launch.RootElement.GetProperty("environment").GetProperty("DOCKER_CONFIG").GetString());
+            using var effective=JsonDocument.Parse(ssh.Files["v8ci.yaml.direct.json"]);
+            if(skipSonar){Assert.False(effective.RootElement.TryGetProperty("sonar",out _));Assert.DoesNotContain("--managed-sonar",ssh.LaunchPayload);}
+            else
+            {
+                var scanner=effective.RootElement.GetProperty("sonar").GetProperty("scanner");
+                Assert.Equal(SonarScannerDownload.Reference,scanner.GetProperty("image").GetString());
+                Assert.Equal("default",scanner.GetProperty("context").GetString());Assert.Equal("copy",scanner.GetProperty("transport").GetString());
+                Assert.Contains("--managed-sonar-scanner-image",ssh.LaunchPayload);Assert.Contains("--expected-sonar-docker-image-id",ssh.LaunchPayload);
+            }
+            Assert.Equal(original,await File.ReadAllTextAsync(config));
+        }
+        finally {directory.Delete(true);}
+    }
+    [Theory]
+    [InlineData(null,"SONAR_TOKEN")]
+    [InlineData("CUSTOM_SONAR_TOKEN","CUSTOM_SONAR_TOKEN")]
+    public void SonarNamedTokenIsIncludedWithoutTransferringUnrelatedSecrets(string? configured,string expected)
+    {
+        var sonar=new System.Text.Json.Nodes.JsonObject();
+        if(configured is not null) sonar["token_env"]=configured;
+        var config=new System.Text.Json.Nodes.JsonObject { ["sonar"]=sonar };
+        var environment=new Dictionary<string,string> { ["SONAR_TOKEN"]="one",["CUSTOM_SONAR_TOKEN"]="two",["UNRELATED_SECRET"]="never" };
+        var result=ServerDirectRun.ReferencedEnvironment(config,environment);
+        Assert.Equal(expected,Assert.Single(result).Key);
+    }
+    [Theory]
+    [InlineData("${ALLURE_LOCK_ROOT}")]
+    [InlineData("F:/1C/Projects/v8_ci_gitlab/.v8-ci/locks")]
+    public async Task SharedLockEnvironmentPathBecomesStableApprovedServerDirectory(string requestedRoot)
+    {
+        var directory=Directory.CreateTempSubdirectory();
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(directory.FullName,"src"));
+            await File.WriteAllTextAsync(Path.Combine(directory.FullName,"v8project.yaml"),"source-set: [{name: main, type: CONFIGURATION, path: src}]\n");
+            var config=Path.Combine(directory.FullName,"v8ci.yaml");
+            var original="version: 2\nprofiles: {server: {executor: {type: local}, infobase: {type: server, locks: {mode: local, root: build/server-locks}}}}\npipelines: {ci: [v8.prepare, report.publish]}\nreport: {publish: {allure: {locks: {mode: shared, root: '"+requestedRoot+"'}}}}\n";
+            await File.WriteAllTextAsync(config,original);
+            var ssh=new FakeSsh();
+            var service=new ServerDirectRun(ssh,new ServerProfile {StateRoot="/srv/state"},directory.FullName);
+            var request=new DirectRunRequest(directory.FullName,config,"ci","server",null,
+                new Dictionary<string,string> { ["ALLURE_LOCK_ROOT"]="F:/1C/Projects/v8_ci_gitlab/.v8-ci/locks" },"ci:ready");
+            await service.StartAsync(request,default);
+            var effective=ServerDirectRun.ParseConfiguration(ssh.Files["v8ci.yaml.direct.json"]);
+            var shared=effective["report"]!["publish"]!["allure"]!["locks"]!["root"]!.GetValue<string>();
+            Assert.StartsWith("/srv/state/direct-locks/",shared);
+            Assert.DoesNotContain("${",shared);
+            Assert.DoesNotContain("F:",shared);
+            Assert.Contains("approved_shared_lock_roots",ssh.LaunchPayload);
+            Assert.DoesNotContain("ALLURE_LOCK_ROOT",ssh.LaunchPayload);
+            await service.StartAsync(request,default);
+            var second=ServerDirectRun.ParseConfiguration(ssh.Files["v8ci.yaml.direct.json"]);
+            Assert.Equal(shared,second["report"]!["publish"]!["allure"]!["locks"]!["root"]!.GetValue<string>());
+            Assert.Equal(original,await File.ReadAllTextAsync(config));
+        }
+        finally { directory.Delete(true); }
+    }
+    [Fact]
+    public async Task ExplicitImageIdRejectsRetaggedSelectionBeforeUpload()
+    {
+        var directory=Directory.CreateTempSubdirectory();
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(directory.FullName,"src"));
+            await File.WriteAllTextAsync(Path.Combine(directory.FullName,"v8project.yaml"),"source-set: [{name: main, type: CONFIGURATION, path: src}]\n");
+            var config=Path.Combine(directory.FullName,"v8ci.yaml");
+            await File.WriteAllTextAsync(config,"profiles: {server: {executor: {type: docker}}}\npipelines: {ci: [v8.prepare]}\n");
+            var ssh=new FakeSsh();var service=new ServerDirectRun(ssh,new(){StateRoot="/srv/state"},directory.FullName);
+            await Assert.ThrowsAsync<InvalidOperationException>(()=>service.StartAsync(new(directory.FullName,config,"ci","server",null,new Dictionary<string,string>(),"ci:ready")
+                {ExpectedImageId="sha256:"+new string('f',64)},default));
+            Assert.Empty(ssh.Files);
+        }
+        finally{directory.Delete(true);}
+    }
+    [Theory]
+    [InlineData(".git/config")]
+    [InlineData(".env.production")]
+    [InlineData(".ssh/id_rsa")]
+    [InlineData(".v8-ci/gui/environment.json")]
+    [InlineData("build/v8-ci/run.json")]
+    [InlineData("tools/secret.pem")]
+    [InlineData("v8project.local.yaml")]
+    public void PackageExcludesMachineCredentialsAndGeneratedFiles(string path)=>Assert.True(ServerDirectRun.Excluded(path));
+
+    [Fact]
+    public void EnvironmentOnlyContainsExplicitReferences()
+    {
+        var selected=ServerDirectRun.ParseConfiguration("password: ${DB_PASSWORD}\nimage: ${IMAGE}\n");
+        var result=ServerDirectRun.ReferencedEnvironment(selected,new Dictionary<string,string> { ["DB_PASSWORD"]="secret",["UNRELATED_SECRET"]="never" });
+        Assert.Equal("secret",Assert.Single(result).Value);
+        Assert.DoesNotContain("UNRELATED_SECRET",result.Keys);
+    }
+
+    [Fact]
+    public async Task StartPackagesSourcesAndPreservesSelectedProfileWithoutEditingOriginal()
+    {
+        var directory=Directory.CreateTempSubdirectory();
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(directory.FullName,"src"));
+            Directory.CreateDirectory(Path.Combine(directory.FullName,".git"));
+            await File.WriteAllTextAsync(Path.Combine(directory.FullName,"src","module.bsl"),"source");
+            await File.WriteAllTextAsync(Path.Combine(directory.FullName,".env"),"unrelated-secret");
+            await File.WriteAllTextAsync(Path.Combine(directory.FullName,".git","config"),"credential");
+            await File.WriteAllTextAsync(Path.Combine(directory.FullName,"runner.yaml"),"source-set: [{name: main, type: CONFIGURATION, path: src}]\n");
+            await File.WriteAllTextAsync(Path.Combine(directory.FullName,"v8project.yaml"),"unused: ${NO_COPY}\n");
+            const string original="version: 2\nproject: runner.yaml\nexecutor: {type: local, env: [NO_COPY]}\ninfobase: {password: '${NO_COPY}'}\nrelease: {publish: {gitlab: {token: '${NO_COPY}'}}}\nprofiles:\n  file:\n    executor: {type: local, env: [LICENSE]}\n    infobase: {type: file, seed: 'image:/opt/base.dt'}\n  other:\n    infobase: {password: not-selected}\npipelines: {ci: [v8.prepare], release: [{step: release.publish, token: '${NO_COPY}'}]}\n";
+            var config=Path.Combine(directory.FullName,"v8ci.yaml"); await File.WriteAllTextAsync(config,original);
+            var ssh=new FakeSsh();
+            var service=new ServerDirectRun(ssh,new ServerProfile {StateRoot="/srv/state",WorkingImage="ci:ready"},directory.FullName);
+            var submission=await service.StartAsync(new(directory.FullName,config,"ci","file",["v8.prepare"],new Dictionary<string,string> { ["LICENSE"]="license",["NO_COPY"]="secret" },"ci:ready"),default);
+            Assert.Equal(original,await File.ReadAllTextAsync(config));
+            Assert.Equal("ci:ready",submission.ImageReference);
+            Assert.Equal("sha256:"+new string('a',64),submission.ImageId);
+            Assert.Contains("src/module.bsl",ssh.Files.Keys);
+            Assert.StartsWith("{",ssh.Files["runner.yaml"]);
+            Assert.DoesNotContain(".env",ssh.Files.Keys); Assert.DoesNotContain(".git/config",ssh.Files.Keys);
+            using var effective=JsonDocument.Parse(ssh.Files["v8ci.yaml.direct.json"]);
+            var profile=effective.RootElement.GetProperty("profiles");
+            Assert.Single(profile.EnumerateObject());
+            Assert.Single(effective.RootElement.GetProperty("pipelines").EnumerateObject());
+            Assert.False(effective.RootElement.TryGetProperty("release",out _));
+            Assert.False(effective.RootElement.TryGetProperty("infobase",out _));
+            Assert.Equal("docker",profile.GetProperty("file").GetProperty("executor").GetProperty("type").GetString());
+            Assert.Contains("\"LICENSE\":\"license\"",ssh.LaunchPayload);
+            Assert.DoesNotContain("NO_COPY",ssh.LaunchPayload);
+            Assert.Equal(submission.Root+"/policy.json",submission.PolicyPath);
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Fact]
+    public async Task ExternalDependencyFailsBeforeAnyRemoteMutation()
+    {
+        var directory=Directory.CreateTempSubdirectory();
+        try
+        {
+            var config=Path.Combine(directory.FullName,"v8ci.yaml");
+            await File.WriteAllTextAsync(config,"project: ../external/v8project.yaml\nprofiles: {file: {executor: {type: local}}}\npipelines: {ci: [v8.prepare]}\n");
+            var ssh=new FakeSsh();
+            await Assert.ThrowsAsync<IOException>(()=>new ServerDirectRun(ssh,new(),directory.FullName).StartAsync(new(directory.FullName,config,"ci","file",null,new Dictionary<string,string>(),"ci:ready"),default));
+            Assert.Equal(0,ssh.Calls);
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Fact]
+    public async Task ExplicitSourceDependencyCannotBeSilentlyDropped()
+    {
+        var directory=Directory.CreateTempSubdirectory();
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(directory.FullName,"src","bin"));
+            await File.WriteAllTextAsync(Path.Combine(directory.FullName,"src","bin","required.dll"),"dependency");
+            await File.WriteAllTextAsync(Path.Combine(directory.FullName,"v8project.yaml"),"source-set: [{name: main, type: CONFIGURATION, path: src}]\n");
+            var config=Path.Combine(directory.FullName,"v8ci.yaml");
+            await File.WriteAllTextAsync(config,"profiles: {file: {executor: {type: local}}}\npipelines: {ci: [v8.prepare]}\n");
+            var ssh=new FakeSsh();
+            await Assert.ThrowsAsync<IOException>(()=>new ServerDirectRun(ssh,new(),directory.FullName).StartAsync(new(directory.FullName,config,"ci","file",null,new Dictionary<string,string>(),"ci:ready"),default));
+            Assert.Equal(0,ssh.Calls);
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Fact]
+    public async Task CancellationRejectsForeignSubmissionWithoutSsh()
+    {
+        var ssh=new FakeSsh();
+        var service=new ServerDirectRun(ssh,new(),Path.GetTempPath());
+        await Assert.ThrowsAsync<IOException>(()=>service.CancelAsync(new(Guid.NewGuid().ToString(),"/srv/foreign","/srv/foreign/workspace/v8ci.json","ci","file"),default));
+        Assert.Equal(0,ssh.Calls);
+    }
+
+    [Theory]
+    [InlineData(true,false,true)]
+    [InlineData(false,true,false)]
+    public async Task FailedTransferRemovesOnlyUndispatchedStaging(bool failUpload,bool failLaunch,bool shouldClean)
+    {
+        var directory=Directory.CreateTempSubdirectory();
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(directory.FullName,"v8project.yaml"),"format: EDT\n");
+            var config=Path.Combine(directory.FullName,"v8ci.yaml");
+            await File.WriteAllTextAsync(config,"profiles: {file: {executor: {type: local}}}\npipelines: {ci: [v8.prepare]}\n");
+            var ssh=new FakeSsh { FailUpload=failUpload, FailLaunch=failLaunch };
+            await Assert.ThrowsAsync<IOException>(()=>new ServerDirectRun(ssh,new(){WorkingImage="ci:ready"},directory.FullName)
+                .StartAsync(new(directory.FullName,config,"ci","file",null,new Dictionary<string,string>(),"ci:ready"),default));
+            Assert.Equal(shouldClean,ssh.CleanupRequested);
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Fact]
+    public void OrdinaryRunMetadataMapsToExistingRemoteSnapshotAndRejectsForeignLogs()
+    {
+        var submission=new DirectRunSubmission(Guid.NewGuid().ToString(),"/srv/submission","/srv/submission/workspace/v8ci.json","ci","file");
+        var id=Guid.NewGuid().ToString();
+        const string plan="""{"nodes":[{"id":"v8.prepare","ordinal":0,"step":{"type":"built-in","kind":"v8.prepare"},"dependencies":[]}]}""";
+        const string state="""{"lifecycle":{"phase":"running"},"states":{"v8.prepare":{"state":"running"}},"stage_logs":{"v8.prepare":{"step_id":"v8.prepare","plan_position":0,"relative_path":"v8_prepare.log"}}}""";
+        var root="/srv/submission/workspace/build/v8-ci/"+id;
+        var parsed=ServerDirectRun.ParseRun(submission,id,root,plan,state);
+        Assert.Equal(submission.Id,parsed.PipelineId);
+        Assert.Equal("v8_prepare.log",parsed.Logs["v8.prepare"]);
+        Assert.Throws<IOException>(()=>ServerDirectRun.ParseRun(submission,id,root,plan,state.Replace("v8_prepare.log","../credentials")));
+        Assert.Throws<IOException>(()=>ServerDirectRun.ParseRun(submission,id,"/srv/foreign/"+id,plan,state));
+    }
+
+    private sealed class FakeSsh:IServerSsh
+    {
+        internal int Calls; internal string LaunchPayload="";
+        internal bool FailUpload, FailLaunch, CleanupRequested;
+        internal Dictionary<string,string> Files=new();
+        public Task<ServerCommandResult> RunAsync(string command,CancellationToken ct,string? standardInput=null,TimeSpan? timeout=null)
+        {
+            Calls++;
+            if(standardInput?.Contains("# managed-scanner-probe")==true)return Task.FromResult(new ServerCommandResult(0,JsonSerializer.Serialize(new {Context="default",Endpoint="unix:///var/run/docker.sock",ImageId="sha256:"+new string('b',64)}),""));
+            if(standardInput?.Contains("# discard-staging")==true) CleanupRequested=true;
+            var hash="sha256:"+new string('a',64);
+            if(command.Contains("image ls --digests")) return Task.FromResult(new ServerCommandResult(0,"ci\tready\t"+hash+"\t<none>",""));
+            if(command.Contains("label=v8-ci.runtime")) return Task.FromResult(new ServerCommandResult(0,hash,""));
+            if(standardInput?.Contains("tarfile.open")==true)
+            {
+                if(FailLaunch) throw new IOException("SSH response lost after launch dispatch");
+                using var document=JsonDocument.Parse(standardInput.Split('\n')[1]["p=json.loads(".Length..^1]);
+                LaunchPayload=document.RootElement.GetString()!;
+            }
+            return Task.FromResult(new ServerCommandResult(0,"started",""));
+        }
+        public async Task UploadAsync(Stream source,string remotePath,CancellationToken ct)
+        {
+            if(FailUpload) throw new IOException("Transfer interrupted");
+            using var gzip=new GZipStream(source,CompressionMode.Decompress,leaveOpen:true);
+            using var tar=new TarReader(gzip);
+            while(await tar.GetNextEntryAsync(cancellationToken:ct) is { } entry)
+            { using var reader=new StreamReader(entry.DataStream!); Files[entry.Name]=await reader.ReadToEndAsync(ct); }
+        }
+        public Task DownloadAsync(string remotePath,Stream target,CancellationToken ct)=>throw new NotSupportedException();
+    }
+}

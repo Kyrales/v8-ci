@@ -3061,6 +3061,9 @@ impl RunStore {
         if !self.workspace_pending() {
             return Ok(false);
         }
+        if self.record.terminal_exit.is_none() {
+            self.record.duration_ms = self.notification_duration_ms();
+        }
         self.record.lifecycle = RunLifecycle::CleanupPending;
         self.record.terminal_exit = Some(AppExitCode::Infra);
         self.persist()?;

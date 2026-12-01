@@ -1,0 +1,34 @@
+FROM {{BASE_REFERENCE}}
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+ENV DEBIAN_FRONTEND=noninteractive
+RUN --mount=type=bind,source=02_SystemPackages,target=/packages,readonly \
+    mkdir -p /var/cache/apt/archives/partial \
+    && rm -f /etc/apt/sources.list.d/* \
+    && printf 'deb [trusted=yes] file:/packages ./\n' > /etc/apt/sources.list \
+    && apt-get update -o Acquire::Languages=none -o APT::Sandbox::User=root \
+    && cp /packages/*.deb /var/cache/apt/archives/ \
+    && apt-get -o Dir::Cache::archives=/var/cache/apt/archives/ install -y --no-download --no-install-recommends \
+       locales ca-certificates libgtk-3-0 libglib2.0-0 libwebkit2gtk-4.0-37 \
+       fonts-liberation fontconfig libfontconfig1 libodbc2 libgsf-1-114 libsm6 \
+       libglu1-mesa libxtst6 dbus-x11 iproute2 xvfb xkb-data libimlib2 \
+       libxcomposite1 libxfixes3 libxinerama1 cabextract \
+    && localedef -i ru_RU -c -f UTF-8 ru_RU.UTF-8 \
+    && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*
+RUN --mount=type=bind,source=03_Scrot,target=/scrot,readonly \
+    mkdir /tmp/scrot \
+    && tar -xzf /scrot/scrot-linux-x64.tar.gz -C /tmp/scrot \
+    && cp -a /tmp/scrot/usr/local/. /usr/local/ \
+    && mkdir -p /usr/share/doc/v8-ci/scrot \
+    && cp /tmp/scrot/COPYING /tmp/scrot/scrot-source.tar.gz /usr/share/doc/v8-ci/scrot/ \
+    && scrot --version && rm -rf /tmp/scrot
+RUN --mount=type=bind,source=04_Fonts,target=/fonts,readonly \
+    mkdir -p /tmp/fonts /usr/share/fonts/truetype/msttcorefonts /usr/share/doc/v8-ci/corefonts \
+    && for file in /fonts/*.exe; do cabextract -q -d /tmp/fonts "$file"; done \
+    && find /tmp/fonts -type f -iname '*.ttf' -exec cp -t /usr/share/fonts/truetype/msttcorefonts/ '{}' + \
+    && find /tmp/fonts -type f -iname '*.txt' -exec cp -t /usr/share/doc/v8-ci/corefonts/ '{}' + \
+    && fc-cache -f \
+    && test "$(fc-match -f '%{family}' Arial)" = Arial \
+    && test "$(fc-match -f '%{family}' 'Times New Roman')" = 'Times New Roman' \
+    && test "$(fc-match -f '%{family}' 'Courier New')" = 'Courier New' \
+    && rm -rf /tmp/fonts
+LABEL v8-ci.offline-recipe="{{RECIPE_REVISION}}"

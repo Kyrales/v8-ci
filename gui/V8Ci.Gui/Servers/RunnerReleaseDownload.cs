@@ -1,0 +1,166 @@
+using System.Formats.Tar;
+using System.IO;
+using System.IO.Compression;
+using System.Net;
+using System.Net.Http;
+using System.Security.Cryptography;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using V8Ci.Gui.Docker;
+
+namespace V8Ci.Gui.Servers;
+
+internal sealed class RunnerDownload(string localPath,string commit,string version,string sha256,IDisposable? lease=null):IDisposable
+{
+    internal string LocalPath=>localPath;
+    internal string Commit=>commit;
+    internal string Version=>version;
+    internal string Sha256=>sha256;
+    public void Dispose()=>lease?.Dispose();
+}
+
+// HTTP and archive extraction run on the workstation; no Docker/Rust process is needed.
+internal static class RunnerReleaseDownload
+{
+    private const long MaximumArchive=64L*1024*1024,MaximumBinary=128L*1024*1024;
+    internal static async Task<RunnerDownload> PrepareAsync(RemoteImageInputs inputs,CancellationToken ct,IProgress<OfflinePreparationProgress>? progress=null)
+    {
+        var directory=inputs.ServerWithoutInternet?inputs.ImageFilesDirectory:
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"v8-ci-gui","image-files");
+        using var http=new HttpClient(new GitHubApiAuthorizationHandler()){Timeout=TimeSpan.FromMinutes(10)};
+        http.DefaultRequestHeaders.UserAgent.ParseAdd("v8-ci-GUI");
+        return await PrepareAsync(inputs,directory,http,ct,progress);
+    }
+
+    internal static async Task<RunnerDownload> PrepareAsync(RemoteImageInputs inputs,string directory,HttpClient http,CancellationToken ct,
+        IProgress<OfflinePreparationProgress>? progress=null)
+    {
+        try{return await PrepareCoreAsync(inputs,directory,http,ct,progress);}
+        catch(Exception error) when(error is JsonException or KeyNotFoundException or InvalidOperationException or FormatException or OverflowException)
+        {throw new IOException("Некорректные метаданные артефакта v8-runner.",error);}
+    }
+
+    private static async Task<RunnerDownload> PrepareCoreAsync(RemoteImageInputs inputs,string directory,HttpClient http,CancellationToken ct,
+        IProgress<OfflinePreparationProgress>? progress)
+    {
+        ct.ThrowIfCancellationRequested();
+        if(!Uri.TryCreate(inputs.RunnerRepository.TrimEnd('/'),UriKind.Absolute,out var repository) || repository.Scheme!="https" ||
+            repository.Host!="github.com" || repository.UserInfo.Length!=0 || repository.Query.Length!=0 || repository.Fragment.Length!=0 || repository.Segments.Length!=3)
+            throw new IOException("Укажите репозиторий GitHub с готовым Linux x64 musl v8-runner.");
+        var slug=repository.AbsolutePath.Trim('/');if(slug.EndsWith(".git",StringComparison.OrdinalIgnoreCase))slug=slug[..^4];
+        if(!Regex.IsMatch(slug,@"\A[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\z"))throw new IOException("Неверный адрес репозитория v8-runner.");
+        var revision=inputs.RunnerRevision;
+        if(string.IsNullOrWhiteSpace(revision)||revision.Length>200)throw new IOException("Укажите версию или ветку v8-runner.");
+        var isVersion=Regex.IsMatch(revision,@"\Av?\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)*\z");
+        var reference=isVersion&&!revision.StartsWith('v')?"v"+revision:revision;
+        progress?.Report(new("05_v8-runner",revision,"Проверка версии"));
+        using var commitJson=await JsonAsync(http,$"https://api.github.com/repos/{slug}/commits/{Uri.EscapeDataString(reference)}",ct);
+        var commit=commitJson.RootElement.GetProperty("sha").GetString()!;
+        if(!Regex.IsMatch(commit,@"\A[0-9a-f]{40}\z"))throw new IOException("GitHub вернул неверный коммит v8-runner.");
+        using var releases=await JsonAsync(http,"https://api.github.com/repos/"+slug+(isVersion?"/releases/tags/"+Uri.EscapeDataString(reference):"/releases?per_page=100"),ct);
+        var candidates=isVersion?new[]{releases.RootElement}:releases.RootElement.EnumerateArray().ToArray();
+        foreach(var release in candidates)
+        {
+            if(release.TryGetProperty("draft",out var draft)&&draft.GetBoolean())continue;
+            var tag=release.GetProperty("tag_name").GetString()!;
+            var prefix=$"https://github.com/{slug}/releases/download/{Uri.EscapeDataString(tag)}/";
+            JsonDocument manifest;
+            try{manifest=await JsonAsync(http,prefix+"v8-runner-assets.json",ct);}
+            catch(HttpRequestException error) when(error.StatusCode==HttpStatusCode.NotFound){continue;}
+            using(manifest)
+            {
+                var root=manifest.RootElement;
+                if(root.GetProperty("schemaVersion").GetInt32()!=2)throw new IOException("Неподдерживаемый manifest v8-runner.");
+                var provenance=root.GetProperty("release");
+                if(provenance.GetProperty("sourceCommit").GetString()!=commit)continue;
+                if(provenance.GetProperty("repository").GetString()?.TrimEnd('/')!="https://github.com/"+slug || provenance.GetProperty("sourceTag").GetString()!=tag)
+                    throw new IOException("Происхождение v8-runner не соответствует репозиторию/релизу.");
+                var assets=root.GetProperty("assets").EnumerateArray().Where(item=>item.TryGetProperty("targetTriple",out var target)&&target.GetString()=="x86_64-unknown-linux-musl").ToArray();
+                if(assets.Length!=1)throw new IOException("В релизе отсутствует однозначный Linux x64 musl v8-runner.");
+                var asset=assets[0];var name=asset.GetProperty("name").GetString()!;
+                var bytes=asset.GetProperty("size").GetInt64();var sha=asset.GetProperty("sha256").GetString()!;
+                var executable=asset.GetProperty("binary");var binaryPath=executable.GetProperty("path").GetString()!;
+                var binaryBytes=executable.GetProperty("size").GetInt64();var binaryHash=executable.GetProperty("sha256").GetString()!;
+                if(!Regex.IsMatch(name,@"\Av8-runner[-A-Za-z0-9._]+\.tar\.gz\z")||asset.GetProperty("format").GetString()!="tar.gz" ||
+                    bytes<=0||bytes>MaximumArchive||binaryBytes<64||binaryBytes>MaximumBinary||!Regex.IsMatch(binaryHash,@"\A[0-9a-f]{64}\z"))
+                    throw new IOException("Неверный размер или формат артефакта v8-runner.");
+                var version=tag.StartsWith('v')?tag[1..]:tag;
+                // Branch artifacts carry the actual package version independently of their immutable tag.
+                if(provenance.TryGetProperty("version",out var packageVersion))version=packageVersion.GetString()!;
+                if(!Regex.IsMatch(version,@"\A\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)*\z"))throw new IOException("В manifest отсутствует версия v8-runner.");
+                var cache=new OfflineComponentCache(new OfflineHttpSource(http).OpenAsync);
+                var lease=await cache.PrepareAsync(directory,"05_v8-runner",version+"-"+commit[..12],[new(name,prefix+name,sha,bytes)],ct,progress,
+                    async(paths,token)=>
+                    {
+                        var check=Path.Combine(Path.GetDirectoryName(paths[0])!,".validate-"+Guid.NewGuid().ToString("N"));
+                        try{await ExtractAsync(paths[0],binaryPath,binaryBytes,binaryHash,check,token);}
+                        finally{if(File.Exists(check))File.Delete(check);}
+                    });
+                try
+                {
+                    var path=await lease.FindDerivedAsync("v8-runner",ct);
+                    if(path is null)
+                    {
+                        path=Path.Combine(lease.DirectoryPath,"v8-runner");
+                        await ExtractAsync(lease.Files.Single(),binaryPath,binaryBytes,binaryHash,path,ct);
+                        await lease.RegisterDerivedAsync(path,ct);
+                    }
+                    await using(var source=File.OpenRead(path))
+                        if(source.Length!=binaryBytes||Convert.ToHexStringLower(await SHA256.HashDataAsync(source,ct))!=binaryHash)
+                            throw new IOException("Бинарник v8-runner не соответствует manifest.");
+                    var provenancePath=Path.Combine(lease.DirectoryPath,"provenance.json");
+                    var provenanceJson=JsonSerializer.Serialize(new{Repository="https://github.com/"+slug,Revision=revision,
+                        Commit=commit,Version=version,BinarySha256=binaryHash,ArchiveSha256=sha});
+                    if(File.Exists(provenancePath))SeedPreparation.RequireRegular(provenancePath);
+                    if(!File.Exists(provenancePath)||await File.ReadAllTextAsync(provenancePath,ct)!=provenanceJson)
+                        await File.WriteAllTextAsync(provenancePath,provenanceJson,ct);
+                    await lease.RegisterDerivedAsync(provenancePath,ct);
+                    return new(path,commit,version,binaryHash,lease);
+                }
+                catch{lease.Dispose();throw;}
+            }
+        }
+        throw new IOException($"Для {revision} ({commit[..12]}) нет готового Linux musl артефакта. Старый релиз вместо него не используется.");
+    }
+
+    private static async Task<JsonDocument> JsonAsync(HttpClient http,string url,CancellationToken ct)
+    {
+        using var response=await http.GetAsync(url,HttpCompletionOption.ResponseHeadersRead,ct);
+        if(response.StatusCode==HttpStatusCode.TooManyRequests ||
+            response.StatusCode==HttpStatusCode.Forbidden && response.Headers.TryGetValues("X-RateLimit-Remaining",out var remaining) && remaining.Contains("0"))
+            throw new IOException("Исчерпан лимит запросов GitHub при подготовке v8-runner. Войдите в GitHub на этом ПК командой gh auth login или дождитесь восстановления лимита и повторите сборку.");
+        response.EnsureSuccessStatusCode();
+        await using var source=await response.Content.ReadAsStreamAsync(ct);using var output=new MemoryStream();
+        var buffer=new byte[16384];int count;
+        while((count=await source.ReadAsync(buffer,ct))!=0)
+        {if(output.Length+count>2*1024*1024)throw new IOException("Слишком большой manifest v8-runner.");await output.WriteAsync(buffer.AsMemory(0,count),ct);}
+        try{return JsonDocument.Parse(output.ToArray());}catch(JsonException error){throw new IOException("Повреждён manifest v8-runner.",error);}
+    }
+
+    private static async Task ExtractAsync(string archive,string expectedPath,long expectedBytes,string expectedHash,string destination,CancellationToken ct)
+    {
+        var temporary=destination+"."+Guid.NewGuid().ToString("N")+".partial";
+        try
+        {
+            await using var source=File.OpenRead(archive);using var gzip=new GZipStream(source,CompressionMode.Decompress);
+            using var reader=new TarReader(gzip);long total=0;var found=false;
+            while(await reader.GetNextEntryAsync(cancellationToken:ct) is {} entry)
+            {
+                total=checked(total+entry.Length);if(total>MaximumBinary)throw new IOException("Распакованный архив v8-runner слишком большой.");
+                if(entry.Name!=expectedPath)continue;
+                if(found||entry.Length!=expectedBytes||entry.EntryType is not(TarEntryType.RegularFile or TarEntryType.V7RegularFile)||entry.DataStream is null)
+                    throw new IOException("Неверный бинарник в архиве v8-runner.");
+                found=true;
+                await using(var output=new FileStream(temporary,FileMode.CreateNew,FileAccess.Write,FileShare.None))await entry.DataStream.CopyToAsync(output,ct);
+                await using var check=File.OpenRead(temporary);var header=new byte[24];await check.ReadExactlyAsync(header,ct);
+                if(!header.AsSpan(0,7).SequenceEqual(new byte[]{127,69,76,70,2,1,1})||header[18]!=62||header[19]!=0)
+                    throw new IOException("В архиве должен быть Linux x64 v8-runner.");
+                check.Position=0;if(Convert.ToHexStringLower(await SHA256.HashDataAsync(check,ct))!=expectedHash)throw new IOException("Контрольная сумма v8-runner не совпала.");
+            }
+            if(!found)throw new IOException("В архиве отсутствует v8-runner.");
+            File.Move(temporary,destination,true);
+        }
+        catch(InvalidDataException error){throw new IOException("Повреждён архив v8-runner.",error);}
+        finally{if(File.Exists(temporary))File.Delete(temporary);}
+    }
+}

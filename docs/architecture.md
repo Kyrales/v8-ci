@@ -559,12 +559,8 @@ connections (`Admin`, без password), отсутствие `1Cv8.1CD`, `.dt` �
 ID. Run ID harness получает из JSON stdout публичной команды `run`, а не выводит из
 содержимого build-каталога.
 
-2026-08-24 opt-in harness успешно выполнил два EDT run и Designer prepare против локально
-проверенного image с OpenJDK 17, Xvfb и сетевой HASP-лицензией. 2026-08-26 реальный server
-acceptance прошёл с кластером, PostgreSQL и local locks. Непроверенными внешними воротами остаются
-shared lock FS, `Live`-публикации в Allure/GitFlic/Telegram и отдельно авторизуемое переключение
-entrypoints проекта `otus_JenkinsExample_EDT`. Обычные E2E с фейками доказывают composition и
-dispatch, но не заменяют эти внешние проверки.
+Обычные E2E с фейками проверяют composition и dispatch, но не заменяют проверки
+конкретного окружения: файловой системы общих блокировок, сервера 1С и внешних сервисов.
 
 ## Syntax и граф выполнения
 

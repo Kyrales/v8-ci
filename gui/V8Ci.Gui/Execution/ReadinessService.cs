@@ -59,7 +59,7 @@ public sealed class ReadinessService(DockerRuntime? dockerRuntime = null)
                 docker = dockerRuntime ?? new DockerRuntime(DockerRuntime.LocateExecutable(snapshot.Environment));
                 identity = await docker.InspectAsync(snapshot, Argument(snapshot.Arguments, "--docker-context"), image, ct).ConfigureAwait(false);
                 if (Argument(snapshot.Arguments, "--expected-docker-endpoint") is { } expectedEndpoint && identity.Endpoint != expectedEndpoint)
-                    return Failed("Изменилось подключение Docker. Откройте настройки Docker и выберите образ в нужном подключении.");
+                    return Failed("Изменилось подключение Docker. Откройте раздел «Серверы» и выберите образ в нужном подключении.");
                 if (Argument(snapshot.Arguments, "--expected-docker-image-id") is { } expectedImage && identity.ImageId != expectedImage)
                     return new(snapshot, false, ["Образ под этим именем пересобран или обновлён вне GUI. Подтвердите использование новой сборки при проверке запуска."], executableHash)
                     { UpdatedDockerImage = identity };
