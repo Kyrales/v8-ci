@@ -292,6 +292,7 @@ impl PrepareOperations for FakePrepare {
 
     async fn migrate(
         &self,
+        _store: &mut v8_ci::run_store::RunStoreAccess<'_>,
         argv: &[OsString],
         _cancellation: CancellationToken,
     ) -> Result<CommandOutcome, PrepareError> {
