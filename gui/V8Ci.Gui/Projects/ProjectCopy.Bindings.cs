@@ -11,7 +11,9 @@ namespace V8Ci.Gui.Projects;
 
 internal sealed partial class ProjectCopy
 {
-    private bool launchAllureAvailable;
+    private bool generatedAllureLockRoot;
+    private readonly Dictionary<string,string> launchEnvironment = Environment.GetEnvironmentVariables().Cast<System.Collections.DictionaryEntry>()
+        .ToDictionary(item=>(string)item.Key,item=>(string)item.Value!,StringComparer.OrdinalIgnoreCase);
     private async Task CopyBindingsAsync(LocalProjectKey sourceKey,LocalProjectKey targetKey,CancellationToken ct)
     {
         foreach(var folder in new[]{"environments","build-environments"})
@@ -53,8 +55,6 @@ internal sealed partial class ProjectCopy
                 {
                     if(entry.Kind is EnvValueKind.Value or EnvValueKind.Empty && entry.Value is { } text)
                     {
-                        if(folder=="environments"&&entry.Name.Equals(allureLockVariableName,StringComparison.OrdinalIgnoreCase)&&text.Length>0)
-                            launchAllureAvailable=true;
                         if(folder=="environments"&&entry.Name.Equals(allureLockVariableName,StringComparison.OrdinalIgnoreCase)&&sharedAllure&&allureLockVariableName is not null&&text.Length>0)
                         {
                             preservedAllureRoot=SharedLockPath(text,sourceKey.ConfigurationPath);
@@ -78,7 +78,6 @@ internal sealed partial class ProjectCopy
             {
                 if(entry["Name"] is not JsonValue key || !key.TryGetValue<string>(out var name))continue;
                 if(entry["Value"] is not JsonValue val||!val.TryGetValue<string>(out var text))continue;
-                if(folder=="environments"&&name.Equals(allureLockVariableName,StringComparison.OrdinalIgnoreCase)&&text.Length>0)launchAllureAvailable=true;
                 if(folder=="environments"&&name.Equals(allureLockVariableName,StringComparison.OrdinalIgnoreCase)&&sharedAllure&&allureLockVariableName is not null&&text.Length>0)
                 {
                     preservedAllureRoot=SharedLockPath(text,sourceKey.ConfigurationPath);
@@ -90,10 +89,50 @@ internal sealed partial class ProjectCopy
                 entry["Value"]=next;
             }
         }
+        if(folder=="environments")
+        {
+            var plainPath=state["PlainPath"]?.GetValue<string>();
+            var plainFile=plainPath is not null&&files.TryGetValue(plainPath,out var prepared)?prepared:null;
+            IEnumerable<EnvEntry> snapshotEntries=state["Source"]?.GetValue<int>()==1&&plainFile?.Desired is { } plainBytes
+                ?EnvDocument.Parse(Decode(plainBytes)).Entries
+                :(state["Entries"] as JsonArray??[]).OfType<JsonObject>().Select(e=>new EnvEntry(e["Name"]!.GetValue<string>(),(EnvValueKind)e["Kind"]!.GetValue<int>(),e["Value"]?.GetValue<string>()));
+            foreach(var entry in snapshotEntries)
+            {
+                if(entry.Kind==EnvValueKind.Unset)launchEnvironment.Remove(entry.Name);
+                else if(entry.Value is not null)launchEnvironment[entry.Name]=entry.Value;
+            }
+            if(allureLockVariableName is { } variable&&string.IsNullOrWhiteSpace(launchEnvironment.GetValueOrDefault(variable)))
+            {
+                // The same Allure service/project must resolve to one common lock directory.
+                var config=Parse(Read(sourceKey.ConfigurationPath)!);
+                var allure=config?["report"]?["publish"]?["allure"];
+                string Resolve(string? value)=>value is not null&&value.StartsWith("${")&&value.EndsWith('}')
+                    ?launchEnvironment.GetValueOrDefault(value[2..^1],value):value??"";
+                var identity=Resolve(allure?["service_url"]?.ToString())+"\0"+Resolve(allure?["project_id"]?.ToString());
+                var lockRoot=Path.Combine(UserRoot,"service","allure-locks",Hash(identity));
+                var assigned=false;
+                if(state["Source"]?.GetValue<int>()==1&&plainPath is not null)
+                {
+                    var env=EnvDocument.Parse(plainFile?.Desired is { } desired?Decode(desired):"");
+                    if(env.IsValid){env.Set(variable,EnvValueKind.Value,lockRoot);Add(plainFile?.SourcePath,plainPath,Encoding.UTF8.GetBytes(env.Text));assigned=true;}
+                }
+                else
+                {
+                    if(state["Entries"] is not JsonArray list){list=new JsonArray();state["Entries"]=list;}
+                    var existing=list.OfType<JsonObject>().FirstOrDefault(e=>string.Equals(e["Name"]?.ToString(),variable,StringComparison.OrdinalIgnoreCase));
+                    if(existing is null)list.Add(new JsonObject{["Name"]=variable,["Kind"]=(int)EnvValueKind.Value,["Value"]=lockRoot});
+                    else{existing["Kind"]=(int)EnvValueKind.Value;existing["Value"]=lockRoot;}
+                    assigned=true;
+                }
+                if(assigned)
+                {
+                    directories.Add(lockRoot);launchEnvironment[variable]=lockRoot;preservedAllureRoot=lockRoot;generatedAllureLockRoot=true;
+                    adaptations.Add(new("v8ci.yaml",variable,"Каталог блокировок Allure назначен автоматически."));
+                }
+            }
+        }
         var targetDocument=new ConfigurationDocument(target,DocumentRole.ProtectedEnvironment,null);
         Add(original,target,targetDocument.EncodeText(state.ToJsonString(SettingsJson.Options)));
-        if(folder=="environments"&&allureLockVariableName is not null&&variables.Contains(allureLockVariableName)&&!launchAllureAvailable)
-            Issue("missing-variable",request.TargetConfigurationPath,allureLockVariableName??"ALLURE_LOCK_ROOT","Проверить окружение публикации Allure; копирование сохранено.");
         await Task.CompletedTask;
     }
     private string SharedLockPath(string text,string config)
@@ -236,7 +275,6 @@ internal sealed partial class ProjectCopy
             if(node is null)Issue("policy-syntax",targetPolicy,null,"Проверить синтаксис скопированной политики перед запуском.");
         }
         else if(external is not null)Issue("missing-policy",targetPolicy,null,"Доперенести недоступную внешнюю политику.");
-        else if(File.Exists(targetPolicy))Add(null,targetPolicy,null);
         if(settingsBytes is not null)
         {
             var values=new Dictionary<string,string>();
@@ -246,38 +284,46 @@ internal sealed partial class ProjectCopy
             Add(settingsPath,Path.Combine(nextRoot,"settings.json"),Patch(settingsBytes,values));
         }
         else Add(null,Path.Combine(nextRoot,"settings.json"),JsonSerializer.SerializeToUtf8Bytes(new PolicySettings(),SettingsJson.Options));
-        // Destination trust from a previous failed copy must never bless different source bytes.
         var approval=Path.Combine(UserRoot,"security","policies","trust",Hash(targetKey.ProjectId)+".json");
-        var trusted=Path.Combine(UserRoot,"security","policies","trust",Hash(sourceKey.ProjectId)+".json");
-        StorageMigration.RequirePhysicalPath(trusted);
-        var approvalBytes=ReadOptional(trusted);
-        JsonObject? originalApproval=null;
-        if(approvalBytes is not null)
-        {
-            try{originalApproval=JsonNode.Parse(Decode(approvalBytes)) as JsonObject;}
-            catch(JsonException){Issue("policy-trust",null,null,"Исходное доверие повреждено; политика скопирована без доверия.");}
-        }
         try
         {
-            if(originalApproval is not null && hashes.GetValueOrDefault(sourcePolicy) is { } actual &&
-                new PolicyTrust(Path.Combine(UserRoot,"security","policies","trust")).IsTrusted(sourceKey.ProjectId,actual,sourcePolicy) &&
-                files.TryGetValue(targetPolicy,out var policy))
+            if(string.IsNullOrWhiteSpace(external)&&(originalPolicy is null||generatedAllureLockRoot))
             {
-                var originalBytes=originalPolicy??throw new IOException("Исходная политика недоступна.");
-                if(Hash(originalBytes)!=actual)throw new IOException("Исходная политика изменилась.");
-                var originalGrants=PolicyGrant.Read(Decode(originalBytes),sourcePolicy);
-                var allowed=originalGrants.Select(g=>new PolicyGrant(g.Key,RewriteBindings(JsonNode.Parse(g.Value)!).ToJsonString())).ToArray();
-                var targetGrants=PolicyGrant.Read(Decode(policy.Desired!),targetPolicy);
-                if(targetGrants.All(g=>g.IsCoveredBy(allowed)))
+                var configuration=files[targetKey.ConfigurationPath].Desired!;
+                var documents=DocumentSet.ForPolicy(request.Target,targetKey.ConfigurationPath,configuration);
+                var options=JsonSerializer.Deserialize<PolicySettings>(files[Path.Combine(nextRoot,"settings.json")].Desired!)??new();
+                var draft=new PolicyBuilder(Path.Combine(UserRoot,"security","policies")).Build(request.Target,documents,options.Staged,
+                    launchEnvironment,options.Manual,options.Continuation,preparedDirectories:directories);
+                Add(sourcePolicy,targetPolicy,Encoding.UTF8.GetBytes(draft.Text));
+            }
+            if(!string.IsNullOrWhiteSpace(external)&&generatedAllureLockRoot&&preservedAllureRoot is { } lockRoot&&
+                files.TryGetValue(targetPolicy,out var externalPolicy)&&externalPolicy.Desired is { } externalPolicyBytes)
+            {
+                var adapted=Parse(externalPolicyBytes) as JsonObject??throw new InvalidOperationException("Некорректная политика.");
+                void Permit(string field,string value)
                 {
-                    Add(trusted,approval,JsonSerializer.SerializeToUtf8Bytes(new{Version=2,ProjectId=targetKey.ProjectId,ContentHash=Hash(policy.Desired!),PolicyPath=targetPolicy,Grants=targetGrants},SettingsJson.Options));return;
+                    if(adapted[field] is not JsonArray list){list=new JsonArray();adapted[field]=list;}
+                    if(!list.Any(item=>item?.ToString()==value))list.Add(value);
                 }
+                Permit("allowed_env",allureLockVariableName!);
+                Permit("approved_shared_lock_roots",lockRoot);
+                Add(sourcePolicy,targetPolicy,JsonSerializer.SerializeToUtf8Bytes(adapted,SettingsJson.Options));
+            }
+            if(files.TryGetValue(targetPolicy,out var policy)&&policy.Desired is { } policyBytes)
+            {
+                var document=new ConfigurationDocument(targetPolicy,DocumentRole.HostPolicy,policyBytes);
+                if(!document.IsSyntaxValid)throw new InvalidOperationException("Некорректная политика.");
+                var grants=PolicyGrant.Read(Decode(policyBytes),targetPolicy);
+                // Copying is the user's explicit approval of these exact adapted settings.
+                Add(null,approval,JsonSerializer.SerializeToUtf8Bytes(new{Version=2,ProjectId=targetKey.ProjectId,ContentHash=Hash(policyBytes),PolicyPath=targetPolicy,Grants=grants},SettingsJson.Options));
+                return;
             }
         }
-        catch(Exception e)when(e is InvalidOperationException or ArgumentException or JsonException or YamlDotNet.Core.YamlException)
-        { /* Optional trust is not a condition for copying the available policy bytes. */ }
-        // An empty valid approval cannot confer execution trust.
-        Add(null,approval,JsonSerializer.SerializeToUtf8Bytes(new{Version=2,ProjectId=targetKey.ProjectId,ContentHash=new string('0',64),PolicyPath=targetPolicy,Grants=Array.Empty<object>()},SettingsJson.Options));
-        Issue("policy-trust",request.TargetConfigurationPath,null,"Проверить доступы перед первым запуском; копирование настроек завершено.");
+        catch(Exception e)when(e is IOException or InvalidOperationException or ArgumentException or JsonException or YamlDotNet.Core.YamlException)
+        {
+            Issue("policy-generation",request.TargetConfigurationPath,null,"Не удалось сформировать доступы: проверьте наличие каталогов, указанных в конфигурации, и её синтаксис.");
+        }
+        if(originalPolicy is null&&File.Exists(targetPolicy))Add(sourcePolicy,targetPolicy,null);
+        Add(null,approval,null);
     }
 }

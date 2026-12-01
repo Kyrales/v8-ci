@@ -62,6 +62,10 @@ public sealed class ProjectCopyAcceptanceTests
             }
             Assert.False(documents.IsDirty);
             Assert.True(File.Exists(result.ReportPath));
+            var policyPath=Path.Combine(state,"security","policies",ProjectCopy.Hash(request.Target.Id),"host-policy.yaml");
+            Assert.True(File.Exists(policyPath));
+            Assert.True(new PolicyTrust(Path.Combine(state,"security","policies","trust")).IsTrusted(request.Target.Id,ProjectCopy.Hash(File.ReadAllBytes(policyPath)),policyPath));
+            Assert.DoesNotContain("policy-trust",File.ReadAllText(result.ReportPath!));
             foreach(var (path,hash) in before)
                 if(!plan.Files.Any(file=>file.TargetPath.Equals(path,StringComparison.OrdinalIgnoreCase)))
                     Assert.Equal(hash,File.Exists(path)?StorageMigration.FileHash(path):null);

@@ -63,7 +63,15 @@ public sealed class ProjectCopyTests : IDisposable
         var result=await new ProjectCopyTransaction(State).CommitAsync(plan,default);
         Assert.True(result.Success);Assert.True(File.Exists(request.TargetConfigurationPath));
         var report=File.ReadAllText(result.ReportPath!);
-        Assert.Contains("ALLURE_LOCK_ROOT",report);Assert.DoesNotContain("report-must-not-contain-this",report);
+        Assert.DoesNotContain("missing-variable",report);Assert.DoesNotContain("report-must-not-contain-this",report);
+        Assert.DoesNotContain("policy-trust",report);Assert.DoesNotContain("shared-resource",report);
+        Assert.DoesNotContain("Резервная копия",report);
+        Assert.Equal(1,report.Split("- Пользовательские настройки").Length-1);
+        Assert.Empty(Directory.GetDirectories(Path.Combine(State,"service","project-copy",request.Target.Id)));
+        var envPath=Path.Combine(State,"preferences","environments",ProjectCopy.Hash(request.Target.Id),"environment.bin");
+        var environment=new ConfigurationDocument(envPath,DocumentRole.ProtectedEnvironment,File.ReadAllBytes(envPath));
+        var entry=JsonNode.Parse(environment.Draft)!["Entries"]!.AsArray().Single(e=>e!["Name"]!.ToString()=="ALLURE_LOCK_ROOT")!;
+        Assert.True(Directory.Exists(entry["Value"]!.ToString()));
         Assert.Contains("report-must-not-contain-this",File.ReadAllText(request.TargetConfigurationPath));
         Assert.Empty(Directory.GetFiles(Path.Combine(State,"service","project-copy"),"pending.bin",SearchOption.AllDirectories));
     }
@@ -226,7 +234,7 @@ public sealed class ProjectCopyTests : IDisposable
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public async Task OnlyValidSourceTrustTransfersToNewProject(bool valid)
+    public async Task CopyAutomaticallyAcceptsExactPolicyWithoutSourceReview(bool valid)
     {
         var request=Request();Put(Path.Combine(Source,"v8ci.yaml"),"version: 2\n");
         var sourceId=ProjectCatalog.Resolve(Source).Id;
@@ -237,7 +245,46 @@ public sealed class ProjectCopyTests : IDisposable
         var plan=await new ProjectCopy(State).PrepareAsync(request,default);
         Assert.True((await new ProjectCopyTransaction(State).CommitAsync(plan,default)).Success);
         var targetPolicy=Path.Combine(State,"security","policies",ProjectCopy.Hash(request.Target.Id),"host-policy.yaml");
-        Assert.Equal(valid,new V8Ci.Gui.Security.PolicyTrust(Path.Combine(State,"security","policies","trust")).IsTrusted(request.Target.Id,ProjectCopy.Hash(File.ReadAllBytes(targetPolicy)),targetPolicy));
+        Assert.True(new V8Ci.Gui.Security.PolicyTrust(Path.Combine(State,"security","policies","trust")).IsTrusted(request.Target.Id,ProjectCopy.Hash(File.ReadAllBytes(targetPolicy)),targetPolicy));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AutomaticLockUsesSelectedPlainEnvironmentWithoutClaimingMalformedFileWasUpdated(bool malformed)
+    {
+        var request=Request();Put(Path.Combine(Source,"v8ci.yaml"),"version: 2\nreport: {publish: {allure: {locks: {mode: shared, root: '${ALLURE_LOCK_ROOT}'}}}}\n");
+        var plain=Path.Combine(Source,"custom.env");if(malformed)Put(plain,"=invalid\n");
+        var sourceId=ProjectCatalog.Resolve(Source).Id;
+        var protectedPath=Path.Combine(State,"preferences","environments",ProjectCopy.Hash(sourceId),"environment.bin");
+        var state=new JsonObject{["Version"]=1,["ProjectId"]=sourceId,["Source"]=1,["PlainPath"]=plain,["Entries"]=new JsonArray(),["PlaintextAcceptedPaths"]=new JsonArray(),["DeclaredNames"]=new JsonArray()};
+        Directory.CreateDirectory(Path.GetDirectoryName(protectedPath)!);
+        File.WriteAllBytes(protectedPath,new ConfigurationDocument(protectedPath,DocumentRole.ProtectedEnvironment,null).EncodeText(state.ToJsonString()));
+        var plan=await new ProjectCopy(State).PrepareAsync(request,default);
+        Assert.Equal(!malformed,plan.Adaptations.Any(a=>a.Field=="ALLURE_LOCK_ROOT"));
+        Assert.True((await new ProjectCopyTransaction(State).CommitAsync(plan,default)).Success);
+        var env=V8Ci.Gui.Security.EnvDocument.Parse(File.ReadAllText(Path.Combine(Target,"custom.env")));
+        if(malformed)Assert.Equal("=invalid\n",env.Text);
+        else Assert.True(Directory.Exists(env["ALLURE_LOCK_ROOT"]));
+    }
+
+    [Fact]
+    public async Task RepeatedCopyWithoutSourcePolicyKeepsGeneratedPermissionsTrusted()
+    {
+        var request=Request();Put(Path.Combine(Source,"v8ci.yaml"),"version: 2\npipelines: {publish: [report.publish]}\nreport: {publish: {allure: {locks: {mode: shared, root: '${ALLURE_LOCK_ROOT}'}}}}\n");
+        var sourcePolicy=Path.Combine(State,"security","policies",ProjectCopy.Hash(ProjectCatalog.Resolve(Source).Id),"host-policy.yaml");
+        Put(sourcePolicy,"allowed_env: []\nmount_roots: []\napproved_shared_lock_roots: []\n");
+        for(var i=0;i<2;i++)
+        {
+            var plan=await new ProjectCopy(State).PrepareAsync(request,default);
+            Assert.DoesNotContain(plan.Issues,e=>e.Code=="policy-generation");
+            Assert.True((await new ProjectCopyTransaction(State).CommitAsync(plan,default)).Success);
+            var docs=await DocumentSet.LoadAsync(request.Target,default);
+            var env=await V8Ci.Gui.Security.EnvironmentWorkspace.LoadAsync(docs,Path.Combine(State,"preferences","environments"),default);
+            var policy=await V8Ci.Gui.Security.PolicyWorkspace.LoadAsync(docs,env,Path.Combine(State,"security","policies"),default);
+            Assert.True(policy.IsTrusted,policy.Diagnostic);
+            File.Delete(sourcePolicy);
+        }
     }
 
     [Fact]
@@ -260,6 +307,27 @@ public sealed class ProjectCopyTests : IDisposable
         using var writer=new FileStream(Path.Combine(State,"local-images.lock"),FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None);
         Assert.True(await new ProjectCopyTransaction(State).RecoverAsync(request.Target,default));
     }
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ExternalPolicyAutomaticallyPermitsNewAllureLockDirectory(bool available)
+    {
+        var request=Request();Put(Path.Combine(Source,"v8ci.yaml"),"version: 2\npipelines: {publish: [report.publish]}\nreport: {publish: {allure: {locks: {mode: shared, root: '${ALLURE_LOCK_ROOT}'}}}}\n");
+        var external=Path.Combine(root,"external-policy.yaml");if(available)Put(external,"allowed_env: []\nmount_roots: []\napproved_shared_lock_roots: []\n");
+        Put(Path.Combine(State,"security","policies",ProjectCopy.Hash(ProjectCatalog.Resolve(Source).Id),"settings.json"),System.Text.Json.JsonSerializer.Serialize(new V8Ci.Gui.Security.PolicySettings{ExternalPath=external}));
+        var plan=await new ProjectCopy(State).PrepareAsync(request,default);
+        Assert.True((await new ProjectCopyTransaction(State).CommitAsync(plan,default)).Success);
+        if(!available){Assert.Contains(plan.Issues,e=>e.Code=="missing-policy");return;}
+        var docs=await DocumentSet.LoadAsync(request.Target,default);
+        var env=await V8Ci.Gui.Security.EnvironmentWorkspace.LoadAsync(docs,Path.Combine(State,"preferences","environments"),default);
+        var policy=await V8Ci.Gui.Security.PolicyWorkspace.LoadAsync(docs,env,Path.Combine(State,"security","policies"),default);
+        Assert.True(policy.IsTrusted,policy.Diagnostic);
+        var rootNode=JsonNode.Parse(File.ReadAllText(policy.EffectivePath))!;
+        Assert.Contains(rootNode["approved_shared_lock_roots"]!.AsArray(),node=>node!.ToString()==env.ReadValue("ALLURE_LOCK_ROOT"));
+        Assert.Contains(rootNode["allowed_env"]!.AsArray(),node=>node!.ToString()=="ALLURE_LOCK_ROOT");
+        Assert.Contains("approved_shared_lock_roots: []",File.ReadAllText(external));
+    }
+
     [Fact]
     public async Task SelectedExternalPolicyIsCopiedToOwnedPathAndTrustIsTransferred()
     {
@@ -382,9 +450,7 @@ public sealed class ProjectCopyTests : IDisposable
     {
         var request=Request();Put(request.TargetConfigurationPath,"before");Put(Path.Combine(Source,"v8ci.yaml"),"version: 2\n");
         var plan=await new ProjectCopy(State).PrepareAsync(request,default);
-        Assert.True((await new ProjectCopyTransaction(State).CommitAsync(plan,default)).Success);
-        var completed=Directory.GetFiles(Path.Combine(State,"service","project-copy"),"completed.bin",SearchOption.AllDirectories).Single();
-        File.Move(completed,Path.Combine(Path.GetDirectoryName(completed)!,"pending.bin"));
+        await Assert.ThrowsAsync<InvalidOperationException>(()=>new ProjectCopyTransaction(State,_=>throw new InvalidOperationException("simulated process death")).CommitAsync(plan,default));
         Assert.True(await new ProjectCopyTransaction(State).RecoverAsync(request.Target,default));
         Assert.Equal("before",File.ReadAllText(request.TargetConfigurationPath));
         Assert.False(File.Exists(Path.Combine(Target,"v8-ci-transfer-report.md")));

@@ -201,7 +201,7 @@ internal sealed partial class ProjectCopy(string? storageRoot = null)
                     preservedAllureRoot=SharedLockPath(text,path);
                     if(preservedAllureRoot!=text)patches[FieldKey(keys)]=preservedAllureRoot;
                 }
-                Issue("shared-resource",destination,field,"Каталог блокировок сохранён общим с исходным проектом Allure.");continue;
+                adaptations.Add(new(Path.GetRelativePath(request.Target.RepositoryPath,destination),field,"Общий каталог блокировок Allure назначен автоматически."));continue;
             }
             if(text.Length==0 || text.StartsWith("image:") || text.Contains("${") || text.StartsWith('$'))continue;
             var absolute=Path.IsPathFullyQualified(text);

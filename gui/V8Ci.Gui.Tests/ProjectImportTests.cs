@@ -22,10 +22,26 @@ public sealed class ProjectImportTests
         try
         {
             Assert.True(await shell.SelectProjectAsync(ProjectCatalog.Resolve(target),default));
-            var model=new ImportSettingsViewModel(shell){SourceRepository=source};
+            var model=new ImportSettingsViewModel(shell);
+            Sta.Run(()=>
+            {
+                var window=new ImportSettingsView(model);
+                try
+                {
+                    var button=(Button)window.FindName("CopyButton");
+                    var panel=(FrameworkElement)window.Content;panel.Measure(new Size(760,340));panel.Arrange(new Rect(0,0,760,340));panel.UpdateLayout();
+                    System.Windows.Threading.Dispatcher.CurrentDispatcher.Invoke(()=>{},System.Windows.Threading.DispatcherPriority.DataBind);
+                    Assert.False(model.CanAct);Assert.False(button.IsEnabled);
+                    model.SourceRepository=source;
+                    System.Windows.Threading.Dispatcher.CurrentDispatcher.Invoke(()=>{},System.Windows.Threading.DispatcherPriority.DataBind);
+                    Assert.True(button.IsEnabled);
+                }
+                finally{window.Close();}
+            });
             shell.ResolveDirty=(_,_)=>throw new Exception("Copy must not ask about drafts");
             shell.ReviewPolicy=_=>throw new Exception("Copy must not ask for policy review");
             Assert.True(await model.CopyAsync(default),model.Status);
+            Assert.True(model.IsCompleted);Assert.Equal("Закрыть",model.ActionLabel);Assert.True(model.CanAct);
             Assert.Contains("keep-me",await File.ReadAllTextAsync(Path.Combine(target,"v8ci.yaml")));
             Assert.False(shell.Documents!.IsDirty);
             Assert.Empty(shell.ImportDiagnostics);
@@ -37,7 +53,7 @@ public sealed class ProjectImportTests
                 {
                     var content=(FrameworkElement)window.Content;content.Measure(new Size(760,340));content.Arrange(new Rect(0,0,760,340));content.UpdateLayout();
                     var buttons=Children(content).OfType<Button>().Select(button=>button.Content?.ToString()).ToArray();
-                    Assert.Contains("Копировать",buttons);Assert.DoesNotContain("Применить черновики",buttons);
+                    Assert.Contains("Закрыть",buttons);Assert.DoesNotContain("Применить черновики",buttons);
                     Assert.Empty(Children(window).OfType<CheckBox>());Assert.Empty(Children(window).OfType<ComboBox>());
                     Assert.Empty(Children(window).OfType<Expander>());
                 }
