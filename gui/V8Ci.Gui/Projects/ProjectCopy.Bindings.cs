@@ -209,8 +209,17 @@ internal sealed partial class ProjectCopy
                 if(child is not null)obj[key]=RewriteBindings(child.DeepClone());
             }
         }
-        else if(node is JsonArray array)for(var i=0;i<array.Count;i++)if(array[i] is { } child)array[i]=RewriteBindings(child.DeepClone());
-        else if(node is JsonValue value&&value.TryGetValue<string>(out var text))return JsonValue.Create(Rebase(text))!;
+        else if(node is JsonArray array)
+        {
+            for(var i=0;i<array.Count;i++)
+            {
+                if(array[i] is { } child)array[i]=RewriteBindings(child.DeepClone());
+            }
+        }
+        else if(node is JsonValue value&&value.TryGetValue<string>(out var text))
+        {
+            return JsonValue.Create(Rebase(text))!;
+        }
         return node;
     }
     private void CopyLocalImages(LocalProjectKey sourceKey,LocalProjectKey targetKey)
