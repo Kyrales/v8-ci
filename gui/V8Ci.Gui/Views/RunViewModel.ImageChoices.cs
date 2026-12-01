@@ -7,7 +7,11 @@ namespace V8Ci.Gui.Views;
 public sealed partial class RunViewModel
 {
     private LocalImageBinding? oneRunImage;
-    internal bool IsConfirmedRunImage(ServerImage image)=>(oneRunImage??localImages?.FindWorkingImage(LocalProjectKey.From(documents)))?.Image is {} saved&&saved.Reference==image.Reference&&saved.Id==image.Id;
+    internal bool IsCurrentRunImage(ServerImage image)
+    {
+        var saved=(oneRunImage??localImages?.FindWorkingImage(LocalProjectKey.From(documents)))?.Image;
+        return saved is not null ? saved.Reference==image.Reference&&saved.Id==image.Id : image.Reference==RunImageReference;
+    }
     private OperationSnapshot ImageOwner(string executable)=>new(Guid.NewGuid(),documents.Project,OperationKind.DockerBuild,
         executable,[],documents.Project.RepositoryPath,inheritedEnvironment(),documents.Documents.Select(file=>file.Path).ToArray(),[],
         documents.Documents.ToDictionary(file=>file.Path,file=>file.OriginalHash,StringComparer.OrdinalIgnoreCase));

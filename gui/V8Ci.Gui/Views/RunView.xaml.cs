@@ -27,9 +27,9 @@ public partial class RunView : UserControl
         try
         {
             var images=await model.ReadImageChoicesAsync(ct);
-            if(ct.IsCancellationRequested||Model!=model)return;
+            if(ct.IsCancellationRequested||Model!=model||!model.InputsEditable)return;
             replacingRunImages=true;
-            try{RunImagePicker.ItemsSource=images;RunImagePicker.SelectedItem=images.FirstOrDefault(model.IsConfirmedRunImage);}
+            try{RunImagePicker.ItemsSource=images;RunImagePicker.SelectedItem=images.FirstOrDefault(model.IsCurrentRunImage);}
             finally{replacingRunImages=false;}
         }
         catch(OperationCanceledException){}
@@ -48,7 +48,7 @@ public partial class RunView : UserControl
             if(!ct.IsCancellationRequested&&Model==model)
             {
             replacingRunImages=true;
-            try{RunImagePicker.SelectedItem=(RunImagePicker.ItemsSource as IEnumerable<Servers.ServerImage>)?.FirstOrDefault(model.IsConfirmedRunImage);}
+            try{RunImagePicker.SelectedItem=(RunImagePicker.ItemsSource as IEnumerable<Servers.ServerImage>)?.FirstOrDefault(model.IsCurrentRunImage);}
             finally{replacingRunImages=false;}
             }
         }
@@ -140,6 +140,7 @@ public partial class RunView : UserControl
     private async void ModelChanged(object? sender, PropertyChangedEventArgs args)
     {
         if(args.PropertyName==nameof(RunViewModel.RepositoryPath))CancelImageChoices();
+        if(args.PropertyName==nameof(RunViewModel.RunImageReference))CancelImageChoices();
         if (args.PropertyName == nameof(RunViewModel.RunLog)) AttachLog();
         if (args.PropertyName == nameof(RunViewModel.IsPartialPipeline) && Model is { IsPartialPipeline: true, StageSelection: null, CanPrepare: true } model)
         {

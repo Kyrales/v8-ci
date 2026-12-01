@@ -23,11 +23,22 @@ public sealed class ProjectImageCompatibilityTests
     [Theory]
     [InlineData("local/example-ci:old",null,true)]
     [InlineData("registry.test/team/example-ci:old",null,true)]
-    [InlineData("local/example-other:old",null,false)]
+    [InlineData("local/example-other:old",null,true)]
     [InlineData("local/other:old","example",true)]
     [InlineData("local/example-ci:old","other",false)]
     public void ProjectMatchIsBoundedAndPrefersExplicitLabel(string reference,string? label,bool matches)
         =>Assert.Equal(matches,ProjectImages.Matches(new(reference,Id,[],true){ProjectName=label is null?null:ProjectImages.Identity(label)},"example",[]));
+
+    [Theory]
+    [InlineData("registry.example/team/otus-jenkinsexample-xml-ci:tag", true)]
+    [InlineData("registry.example/team/otus_JenkinsExample-edt-ci:tag", true)]
+    [InlineData("registry.example/team/otus-jenkinsexample:tag", true)]
+    [InlineData("local/prefix-otus-jenkinsexample-ci:tag", true)]
+    [InlineData("local/otus-jenkinsexample2-ci:tag", false)]
+    [InlineData("local/nototus-jenkinsexample-ci:tag", false)]
+    [InlineData("registry.example/otus-jenkinsexample/another-project:tag", false)]
+    public void ProjectNameFilterMatchesBoundedNamesWithEquivalentSeparators(string reference, bool matches)
+        => Assert.Equal(matches, ProjectImages.Matches(new(reference, Id, [], true), "otus_JenkinsExample", []));
 
     [Fact]
     public void PortableProjectLabelsPreserveUnicodeAndAvoidSlugCollisions()
