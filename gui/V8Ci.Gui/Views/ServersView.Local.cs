@@ -136,13 +136,15 @@ public partial class ServersView
         var registry=reference is null or "" or "Не задан" or "[скрыто]"
             ?preferences?.Composition.TargetRepository?.Split('/')[0]:ServerImageTarget.Registry(new ServerProfile{WorkingImage=reference});
         var host=registry is null or "local"?"":registry;
-        var query=new LocalRegistryCatalog();
+        var config=RegistryDockerConfig.ForDesktop(owner);
+        var query=new LocalRegistryCatalog(config);
         var form=new RegistryPullView(host,null,ct,async reference=>
         {
             await catalog.PullAsync(owner,desktop,reference,ct);
             ShowResult("Образ загружен на текущий ПК.");await ShowLocalImagesAsync(ct);
         },()=>ShowLocalImagesAsync(ct),query.ListRepositoriesAsync,query.ListTagsAsync,
-            (registry,user,password,token)=>catalog.LoginAsync(owner,desktop,registry,user,password,token));
+            (registry,user,password,token)=>catalog.LoginAsync(owner,desktop,registry,user,password,token),
+            history:new RegistryLoginHistory(),connectionKey:System.Text.Json.JsonSerializer.Serialize(new[]{desktop.Identity.Endpoint,config}));
         ContentPanel.Children.Add(form);await form.InitializeAsync();
     }
     internal async Task ShowLocalImageBuildAsync(CancellationToken ct)
@@ -155,6 +157,8 @@ public partial class ServersView
         Shell.ServersPageTitle = "Обновить CI-образ";
         ServerToolbar.Visibility = Visibility.Collapsed;
         ContentPanel.Children.Clear();
+        if(preferences.LastRegistryPublicationBuildId is {} publicationBuild&&preferences.LastRegistryPublicationReference is {} publicationReference)
+            ContentPanel.Children.Add(Text(ReadLocalPublication(publicationBuild,publicationReference).Message));
         var composition = new ImageCompositionView(this, preferences.Composition, false);
         composition.BasePassword.Password = await Shell.LocalImages.ReadBasePasswordAsync(key) ?? "";
         ContentPanel.Children.Add(composition);
@@ -186,9 +190,17 @@ public partial class ServersView
         }
         composition.Changed += (_, _) => RefreshDestination();
         ContentPanel.Children.Add(destination); RefreshDestination();
+        var registryOwner=LocalOwner(documents);
+        try
+        {
+            var registryDesktop=await new LocalDesktop(DockerExecutable(),Shell.Operations).ProbeAsync(registryOwner,ct);
+            destination.SetKnownRegistries(KnownRegistries(DesktopRegistryKey(registryDesktop,RegistryDockerConfig.ForDesktop(registryOwner))));
+        }
+        catch(Exception error) when(TransferError(error))
+        { StatusText.Text="Список registry недоступен. Проверьте Docker Desktop перед сборкой."; }
         var check = Button("Проверить состав", async () =>
         {
-            var inputs = composition.ReadInputs() with { TargetRepository = repository };
+            var inputs = composition.ReadInputs() with { TargetRepository = repository,UpdateRegistry=destination.Publication.IsChecked==true };
             var reference = LocalImageBuild.Reference(inputs, repository);
             _ = ServerImageBuild.GenerateRecipe(inputs, RecipeBuilder.RuntimeRunnerVersion);
             foreach (var input in new[] { inputs.Base, inputs.Platform, inputs.Edt }.OfType<RemoteImageInput>())
@@ -198,6 +210,9 @@ public partial class ServersView
                 if (!File.Exists(path) || new FileInfo(path).Length == 0) throw new IOException("Не найден исходный файл: " + path);
             }
             var desktop = await new LocalDesktop(DockerExecutable(), Shell.Operations).ProbeAsync(LocalOwner(documents), ct);
+            inputs=await CheckRegistryPublicationAsync(inputs,null,null,desktop,ct);
+            if(repository!=inputs.TargetRepository||destination.Publication.IsChecked!=inputs.UpdateRegistry||Shell.Documents!=documents)
+                throw new IOException("Настройки изменились во время проверки registry. Проверьте состав повторно.");
             var oldForm = ContentPanel.Children.Cast<UIElement>().ToArray();
             ContentPanel.Children.Clear();
             ContentPanel.Children.Add(Row("Исходная база", inputs.Base.LocalPath));
@@ -214,6 +229,9 @@ public partial class ServersView
                 {
                     if (Shell.Documents != documents || selected is not null) throw new IOException("Проект или цель изменились; откройте мастер заново.");
                     if (!Shell.Operations.CanUseProject(documents.Project)) throw new IOException("Проект занят другой операцией.");
+                    await RequirePublicationConnectionAsync(inputs,null,null,desktop,ct);
+                    if(inputs.UpdateRegistry==true&&RegistryDockerConfig.ForDesktop(LocalOwner(documents))!=inputs.RegistryDockerConfigDirectory)
+                        throw new IOException("Каталог авторизации Docker изменился. Проверьте состав повторно.");
                     var latest = Shell.LocalImages.Read(key)!;
                     if (latest.PendingApply is not null) throw new IOException("Предыдущее применение не завершено.");
                     await Shell.LocalImages.SaveAsync(key, latest with { Composition = inputs, Notices = [] }, ct);
@@ -264,6 +282,22 @@ public partial class ServersView
                 }, session.Cancellation.Token);
             if (result.Application?.Applied == true && Shell.Documents == documents && Shell.Run is { InputsEditable: true } run)
             { run.DockerContext = target.Desktop.Identity.Context;run.ImageSelectionChanged(); }
+            if(inputs.UpdateRegistry==true&&result is {Verified:true,Uncertain:false,Application.Applied:true}&&result.Candidate is {} candidate)
+            {
+                try
+                {
+                var preferences=Shell.LocalImages.Read(target.Project)!;
+                await Shell.LocalImages.SaveAsync(target.Project,preferences with{LastRegistryPublicationBuildId=target.Owner.Id,
+                    LastRegistryPublicationReference=target.FinalReference},CancellationToken.None);
+                session.Publication=await PublishLocalImageAsync(target.Owner,target.Desktop,inputs,target.FinalReference,
+                    candidate.Id,target.Owner.Id,session.Cancellation.Token);
+                }
+                catch(Exception error) when(TransferError(error))
+                {
+                    session.Publication=new(RegistryPublicationStatus.Warning,
+                        Warning:"Не удалось сохранить или выполнить публикацию. Собранный образ сохранён.");
+                }
+            }
             session.Finish(result);
         }
         catch (Exception error) when (error is IOException or InvalidOperationException or ArgumentException or OperationCanceledException or UnauthorizedAccessException or TimeoutException or System.Net.Http.HttpRequestException)
@@ -323,6 +357,8 @@ public partial class ServersView
             if (result is null) return;
             var success = session.Successful;
             var message=session.DeliveryError??(session.ServerTarget is not null&&success?"CI-образ готов на ПК и на сервере":null);
+            if(session.Publication is {} publication)
+                message=(message is null?"":message+"\n")+publication.Message;
             progress.LocalResult(session.Progress, result, success, message, session.DeliveryUncertain);
             if (!session.Notified)
             { session.Notified = true; ShowResult(message ?? result.Error ?? result.Application?.Message ?? "Сборка завершена.", success, showBanner:false); }

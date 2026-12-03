@@ -6,6 +6,83 @@ namespace V8Ci.Gui.Tests;
 
 public sealed class RemoteImageBuildTests
 {
+    [Theory]
+    [InlineData(RegistryPublicationStatus.Published,true)]
+    [InlineData(RegistryPublicationStatus.Warning,false)]
+    [InlineData(RegistryPublicationStatus.Unconfirmed,false)]
+    public void ExplicitPublicationResultControlsActivationEvenWithALegacyDigest(RegistryPublicationStatus status,bool eligible)
+    {
+        var digest="sha256:"+new string('a',64);
+        var legacy=new RemoteImageBuildState(Operation,"succeeded","complete","registry.example/ci:tag",
+            digest,digest,null,null,"",true);
+        Assert.True(legacy.IsActivationEligible);
+        var current=legacy with{Publication=new(status,digest)};
+        Assert.Equal(eligible,current.IsActivationEligible);
+        Assert.Equal(eligible?digest:null,current.PublishedDigest);
+    }
+
+    [Theory]
+    [InlineData("warning", RegistryPublicationStatus.Warning)]
+    [InlineData("unconfirmed", RegistryPublicationStatus.Unconfirmed)]
+    [InlineData("published sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", RegistryPublicationStatus.Published)]
+    public async Task ReopeningPublicationOnlyReadsItsReceipt(string receipt, RegistryPublicationStatus expected)
+    {
+        var ssh = new FixtureSsh { PublicationReceipt = receipt };
+        var reopened = new ServerImageBuild(ssh, Profile);
+        var result = await reopened.ReadPublicationAsync(Operation, default);
+        Assert.Equal(expected, result!.Status);
+        Assert.Single(ssh.Commands);
+        Assert.DoesNotContain(ssh.Commands, command => command.Command == "bash -s" ||
+            command.Command.Contains("docker push", StringComparison.Ordinal));
+        Assert.Empty(ssh.Uploads);
+    }
+
+    [Fact]
+    public async Task PublicationReadTimeoutIsUnconfirmed()
+    {
+        var builder=new ServerImageBuild(new FixtureSsh{PublicationReadTimeout=true},Profile);
+        var result=await builder.ReadPublicationAsync(Operation,default);
+        Assert.Equal(RegistryPublicationStatus.Unconfirmed,result!.Status);
+    }
+
+    [Theory]
+    [InlineData("warning",RegistryPublicationStatus.Warning)]
+    [InlineData("unconfirmed",RegistryPublicationStatus.Unconfirmed)]
+    public async Task PublicationFailurePreservesVerifiedBuild(string receipt,RegistryPublicationStatus expected)
+    {
+        var ssh=new FixtureSsh{PublicationReceipt=receipt};
+        var builder=new ServerImageBuild(ssh,Profile);
+        var inputs=Inputs() with{TargetRepository="registry.example/ci",UpdateRegistry=true,RegistryDockerConfigDirectory="/auth",RegistryDockerEngineId="expected-engine"};
+        var reference=builder.Preview(Operation,inputs).Reference;
+        var state=new RemoteImageBuildState(Operation,"succeeded","complete",reference,
+            "sha256:"+new string('a',64),null,null,"0.1.0","",true);
+        var publication=await builder.PublishFinalizedAsync(state,inputs,default);
+        Assert.Equal(expected,publication.Status);
+        Assert.True(state.Verified);
+        Assert.Equal("succeeded",state.Status);
+        var script=ssh.Commands.Single(item=>item.Command=="bash -s").Input!;
+        Assert.Contains("docker --config '/auth' push",script);
+        Assert.Contains("info --format '{{.ID}}'",script);
+        Assert.Contains("'expected-engine'",script);
+        Assert.DoesNotContain("image rm",script);
+        Assert.DoesNotContain("docker_cmd tag",script);
+        Assert.Contains("if [[ -e \"$op/publication\" ]]; then exit 0; fi",script);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ExplicitPublicationDoesNotCouplePushToFinalTagPromotion(bool publish)
+    {
+        var inputs=Inputs() with{TargetRepository="registry.example/ci",UpdateRegistry=publish};
+        var plan=new ServerImageBuild(new FixtureSsh(),Profile).Preview(Operation,inputs);
+        Assert.False(plan.RequiresPush);
+        Assert.Equal(publish,plan.PublishAfterBuild);
+        Assert.Equal(publish,plan.IsActivationEligible);
+        var legacy=new ServerImageBuild(new FixtureSsh(),Profile).Preview(Operation,inputs with{UpdateRegistry=null});
+        Assert.True(legacy.RequiresPush);
+    }
+
     private static readonly Guid Operation = Guid.Parse("41eec743-44ce-461d-8b79-12a95b080b26");
     private static readonly ServerProfile Profile = new() { Host = "build.example" };
 
@@ -561,6 +638,8 @@ public sealed class RemoteImageBuildTests
 
     private sealed class FixtureSsh : IServerSsh
     {
+        public string? PublicationReceipt {get;init;}
+        public bool PublicationReadTimeout {get;init;}
         public long StoredBytes {get;init;}=123;
         public string? ImageMetadata {get;init;}
         public bool ImageListMissing {get;init;}
@@ -581,6 +660,9 @@ public sealed class RemoteImageBuildTests
             string? standardInput = null, TimeSpan? timeout = null)
         {
             Commands.Add((command, standardInput));
+            if(command.Contains("/publication'")&&PublicationReadTimeout)throw new TimeoutException("SSH timed out");
+            if(command.Contains("/publication'")&&PublicationReceipt is not null)
+                return Task.FromResult(new ServerCommandResult(0,PublicationReceipt,""));
             if(command.StartsWith("# v8-ci-system-storage describe",StringComparison.Ordinal))return Task.FromResult(new ServerCommandResult(44,"",""));
             if(command.StartsWith("# v8-ci-input-sha",StringComparison.Ordinal))return Task.FromResult(new ServerCommandResult(0,new string('a',64),""));
             if (command.Contains("rm -rf -- \"$op/context\"",StringComparison.Ordinal))

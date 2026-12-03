@@ -71,7 +71,11 @@ public sealed record ServerProfile
 public sealed record PendingImageChange(string PreviousReference,string PreviousId,string PreviousDigest,
     string NextReference,string NextId,string NextDigest);
 public sealed record PendingServerMaintenance(string Owner,long RunnerId,bool InitiallyPaused,string LockPath,bool ImageAccessOnly = false,
-    string? ExpectedBinaryHash = null,string? PreviousBinaryHash = null,bool ImageSwitch = false);
+    string? ExpectedBinaryHash = null,string? PreviousBinaryHash = null,bool ImageSwitch = false)
+{
+    public Guid? LocalPublicationOperationId {get;init;}
+    public Guid? RemotePublicationOperationId {get;init;}
+}
 
 public sealed partial class ServerProfileStore(string? root = null, SecretStore? secrets = null)
 {

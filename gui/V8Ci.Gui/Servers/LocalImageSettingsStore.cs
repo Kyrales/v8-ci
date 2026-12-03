@@ -34,6 +34,8 @@ public sealed record LocalApplyCheckpoint(Guid OperationId, LocalProjectKey Proj
 }
 public sealed record LocalImagePreferences(RemoteImageInputs Composition, IReadOnlyList<LocalImageBinding> Bindings)
 {
+    public Guid? LastRegistryPublicationBuildId {get;init;}
+    public string? LastRegistryPublicationReference {get;init;}
     public LocalImageBinding? WorkingImage { get; init; }
     public LocalImageBinding? PreviousImage { get; init; }
     public IReadOnlyList<string> Notices { get; init; } = [];

@@ -204,6 +204,10 @@ internal sealed partial class ProjectCopy
         {
             foreach(var (key,child) in obj.ToArray())
             {
+                if(key is "RegistryDockerConfigDirectory" or "RegistryDockerEndpoint" or "RegistryDockerEngineId")
+                {obj[key]=null;continue;}
+                if(key=="UpdateRegistry"){obj[key]=false;continue;}
+                if(key is "LastRegistryPublicationBuildId" or "LastRegistryPublicationReference"){obj[key]=null;continue;}
                 if(key is "PendingApply" or "PendingMaintenance" or "PendingImageChange" or "ImageOperationId" or "PendingImageInputs")
                 {if(child is not null)Issue("pending-state",null,key,"Незавершённая операция остаётся у исходного проекта.");obj[key]=null;continue;}
                 if(child is not null)obj[key]=RewriteBindings(child.DeepClone());

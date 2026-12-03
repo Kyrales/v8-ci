@@ -17,6 +17,10 @@ public sealed record RemoteImageInput(string LocalPath, string? ExistingServerPa
 
 public sealed record RemoteImageInputs
 {
+    public bool? UpdateRegistry {get;init;}
+    public string? RegistryDockerConfigDirectory {get;init;}
+    public string? RegistryDockerEndpoint {get;init;}
+    public string? RegistryDockerEngineId {get;init;}
     public string? ProjectName { get; init; }
     public const string DefaultRunnerRepository = "https://github.com/Kyrales/v8-runner-rust.git";
     public RemoteBaseFormat BaseFormat { get; init; }
@@ -49,7 +53,8 @@ public sealed record RemoteImageBuildPlan(string Reference, string BasePath, str
     public string StorageScope { get; init; } = "";
     public string CandidateReference { get; init; } = "";
     public string? ActivationUnavailableReason { get; init; }
-    public bool IsActivationEligible => RequiresPush && ActivationUnavailableReason is null;
+    public bool PublishAfterBuild {get;init;}
+    public bool IsActivationEligible => (RequiresPush||PublishAfterBuild) && ActivationUnavailableReason is null;
 
     public RemoteImageInputs Promote(RemoteImageInputs inputs) => inputs with
     {
@@ -63,10 +68,13 @@ public sealed record RemoteImageBuildPlan(string Reference, string BasePath, str
 public sealed record RemoteImageBuildState(Guid OperationId, string Status, string Stage, string Reference,
     string? ImageId, string? Digest, string? RunnerCommit, string? RunnerVersion, string Log, bool Verified)
 {
+    public RegistryPublicationResult? Publication {get;init;}
+    public string? PublishedDigest => Publication is null?Digest:
+        Publication.Status==RegistryPublicationStatus.Published?Publication.Digest:null;
     public TimeSpan? Duration { get; init; }
     public string? RunnerSha256 { get; init; }
     internal SharedInputHashes? InputHashes { get; init; }
-    public bool IsActivationEligible => Status == "succeeded" && Verified && Digest is not null;
+    public bool IsActivationEligible => Status == "succeeded" && Verified && PublishedDigest is not null;
 }
 
 public sealed partial class ServerImageBuild
@@ -124,8 +132,9 @@ public sealed partial class ServerImageBuild
             BaseDestination(inputs,baseName),
             Destination(inputs.Platform,"platform","platform.run","platform/"+ReadableSegment(inputs.PlatformVersion)+"/platform.run"),
             inputs.Edt is { } edt ? Destination(edt,"edt","edt.tar.gz","edt/"+ReadableSegment(inputs.EdtVersion)+"/edt.tar.gz") : null,
-            repository != "v8-ci-remote" && !repository.StartsWith("local/", StringComparison.Ordinal))
+            inputs.UpdateRegistry is null && repository != "v8-ci-remote" && !repository.StartsWith("local/", StringComparison.Ordinal))
             { CandidateReference=Reference(operationId,repository),StorageScope=InputStorageScope,
+                PublishAfterBuild=inputs.UpdateRegistry==true&&!repository.StartsWith("local/",StringComparison.Ordinal),
                 RunnerPath=Destination(new RemoteImageInput("",inputs.RunnerServerPath){StorageScope=inputs.RunnerStorageScope,ContentSha256=inputs.RunnerSha256},"v8-runner","v8-runner","v8-runner/"+ReadableSegment(inputs.RunnerRevision)+"/v8-runner") };
     }
 
@@ -180,6 +189,7 @@ public sealed partial class ServerImageBuild
         preview=Preview(operationId,inputs);
         files=Files(inputs,preview).ToArray();
         var reusable=await FindReusableImageAsync(inputs,ct,runner?.LocalPath);
+        if(inputs.UpdateRegistry is not null&&reusable is not null)reusable=reusable with{Digest=null};
         var plan = reusable is null?preview with {Reference=preview.CandidateReference}:preview;
         using var offline=reusable is null&&inputs.ServerWithoutInternet
             ?await FindInstalledSystemAsync(ct)??await TryReadServerSystemBundleAsync(ct)??await prepareOffline(inputs,ct,preparationProgress):null;

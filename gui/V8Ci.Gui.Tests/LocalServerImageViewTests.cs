@@ -12,8 +12,10 @@ namespace V8Ci.Gui.Tests;
 
 public sealed class LocalServerImageViewTests
 {
-    [Fact]
-    public async Task BackgroundPreparationLeavesCancelUsableAndCancellationClearsCheckpoint()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task BackgroundPreparationLeavesCancelUsableAndRejectsStalePreview(bool stale)
     {
         var root=Directory.CreateTempSubdirectory("local-transfer-view-").FullName;
         try
@@ -41,7 +43,15 @@ public sealed class LocalServerImageViewTests
                     typeof(ServersView).GetField("store",BindingFlags.Instance|BindingFlags.NonPublic)!.SetValue(view,store);
                     typeof(ServersView).GetField("selected",BindingFlags.Instance|BindingFlags.NonPublic)!.SetValue(view,profile);
                     var preview=typeof(ServersView).GetMethod("ShowLocalTransferPreviewAsync",BindingFlags.Instance|BindingFlags.NonPublic)!;
-                    await (Task)preview.Invoke(view,[profile,transport,inputs,new PasswordBox(),Array.Empty<UIElement>(),CancellationToken.None])!;
+                    var preparation=(Task)preview.Invoke(view,[profile,transport,inputs,new PasswordBox(),Array.Empty<UIElement>(),CancellationToken.None,(Func<bool>)(()=>!stale)])!;
+                    if(stale)
+                    {
+                        await Assert.ThrowsAsync<IOException>(()=>preparation);
+                        Assert.Null(store.Load(key).Single().LocalImageDelivery);
+                        Assert.Empty(shell.LocalImageTransfers);
+                        return;
+                    }
+                    await preparation;
                     var panel=(StackPanel)view.FindName("ContentPanel");
                     Walk(panel).OfType<Button>().Single(button=>Equals(button.Content,"Собрать на ПК и передать"))
                         .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));

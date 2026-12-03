@@ -15,7 +15,7 @@ public sealed record CliProcessIdentity(int ProcessId, DateTimeOffset? CreationT
 
 public sealed class CliClient
 {
-    public Task<CliInvocation> StartAsync(OperationSnapshot snapshot, CancellationToken ct)
+    public Task<CliInvocation> StartAsync(OperationSnapshot snapshot, CancellationToken ct, Action? processStarted = null)
     {
         ct.ThrowIfCancellationRequested();
         var start = new ProcessStartInfo(snapshot.Executable)
@@ -38,6 +38,7 @@ public sealed class CliClient
         }
         catch (Exception error) when (error is Win32Exception or InvalidOperationException or IOException)
         { process.Dispose(); throw new IOException("Не удалось запустить CLI. Проверьте файл приложения и рабочий каталог."); }
+        processStarted?.Invoke();
         DateTimeOffset? creationTime = null;
         try { creationTime = new DateTimeOffset(process.StartTime.ToUniversalTime()); }
         catch (Exception error) when (error is Win32Exception or InvalidOperationException) { /* An already exited process has no recoverable live identity. */ }

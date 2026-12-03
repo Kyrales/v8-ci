@@ -14,7 +14,7 @@ public partial class ServersView
     internal Func<CancellationToken,Task<LocalDesktopInfo>>? LocalTransferDesktopProbe {get;init;}
     internal string? LocalTransferCacheRoot {get;init;}
     private async Task ShowLocalTransferPreviewAsync(ServerProfile profile, IServerSsh transport, RemoteImageInputs inputs,
-        PasswordBox password, UIElement[] form, CancellationToken ct)
+        PasswordBox password, UIElement[] form, CancellationToken ct,Func<bool>? stillCurrent=null)
     {
         var documents = Shell.Documents ?? throw new IOException("Откройте проект перед сборкой.");
         var environment = Shell.EnvironmentSettings ?? throw new IOException("Настройки проекта ещё не загружены.");
@@ -23,6 +23,9 @@ public partial class ServersView
             await new LocalDesktop(DockerExecutable(), Shell.Operations).ProbeAsync(LocalOwner(documents), ct);
         var engine = await new ServerImageBuild(transport, profile).ProbeTransferEngineAsync(ct);
         var reference = LocalImageBuild.Reference(inputs, inputs.TargetRepository!);
+        inputs=await CheckRegistryPublicationAsync(inputs,profile,transport,desktop,ct);
+        if(Shell.Documents!=documents||selected?.Id!=profile.Id||stillCurrent?.Invoke()==false)
+            throw new IOException("Проект или сервер изменился. Проверьте состав повторно.");
         ContentPanel.Children.Clear();
         ContentPanel.Children.Add(Row("Сборка", "Текущий ПК → " + profile.Name));
         ContentPanel.Children.Add(Row("Исходная база", inputs.Base.LocalPath));
@@ -34,6 +37,9 @@ public partial class ServersView
         {
             if (Shell.Documents != documents || selected?.Id != profile.Id) throw new IOException("Проект или сервер изменились. Откройте мастер заново.");
             if (!Shell.Operations.CanUseProject(documents.Project)) throw new IOException("Проект занят другой операцией.");
+            await RequirePublicationConnectionAsync(inputs,profile,transport,desktop,ct);
+            if(inputs.UpdateRegistry==true&&RegistryDockerConfig.ForDesktop(LocalOwner(documents))!=inputs.RegistryDockerConfigDirectory)
+                throw new IOException("Каталог авторизации Docker изменился. Проверьте состав повторно.");
             await using var inputLease=await AcquireServerInputLeaseAsync(profile,ct);
             var previousRemoteId=await new ServerImageBuild(transport,profile).ReadTransferTargetIdAsync(reference,ct);
             var id = Guid.NewGuid();
@@ -153,6 +159,8 @@ public partial class ServersView
         using var preparationCheck=artifact is null?AcquireTransferLease(checkpoint.DeliveryId):null;
         var reference=artifact?.Image.Reference ?? LocalImageBuild.Reference(checkpoint.Inputs,checkpoint.Inputs.TargetRepository!);
         var session=new LocalImageBuildSession(reference) {ServerTarget=current,ServerTransport=transport};
+        if(checkpoint.Inputs.UpdateRegistry==true)
+            session.Publication=ReadLocalPublication(checkpoint.DeliveryId,reference);
         Shell.LocalImageTransfers[(key,profile.Id)]=session;
         ShowLocalBuildStatus(key,session);
         if (artifact is null)
@@ -230,6 +238,15 @@ public partial class ServersView
         }
         catch (Exception error) when (TransferError(error))
         { session.DeliveryError="Локальный образ сохранён. Доставка требует проверки: "+error.Message; session.DeliveryUncertain=true; }
+        if(artifact.Inputs.UpdateRegistry==true&&!ct.IsCancellationRequested&&session.Publication is null)
+        {
+            var owner=LocalOwnerForArtifact(artifact,key,checkpoint.RepositoryPath);
+            Task<RegistryPublicationResult> Publish(CancellationToken token)=>PublishLocalImageAsync(owner,artifact.Desktop,
+                artifact.Inputs,artifact.Image.Reference,artifact.Image.Id,checkpoint.DeliveryId,token,profile);
+            session.Publication=profile.CiProvider=="GitLab"
+                ?await WithProtectedRegistryPushAsync(profile,session.ServerTransport!,artifact.Image.Reference,Publish,ct)
+                :await Publish(ct);
+        }
         session.Finish(local with {Duration=session.Clock.Elapsed});
     }
 

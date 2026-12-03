@@ -340,7 +340,9 @@ public partial class ServersView
     {
         Shell.ServersPageTitle="Получить из registry";
         ContentPanel.Children.Clear();
-        var form=new RegistryPullView(transport,profile,ct,async reference=>
+        var config=await RegistryDockerConfig.ForServerAsync(transport,profile,ct);
+        var registryProfile=profile with {DockerConfigPath=config};
+        var form=new RegistryPullView(transport,registryProfile,ct,async reference=>
         {
             await WithCurrentImages(profile,transport,async verified=>
             {
@@ -351,7 +353,7 @@ public partial class ServersView
             ShowResult($"Образ {reference} получен на сервере.");
             await RefreshImageCount(profile,transport,ct);
             await ShowImagesAsync(profile,transport,ct);
-        },()=>ShowImagesAsync(profile,transport,ct));
+        },()=>ShowImagesAsync(profile,transport,ct),new RegistryLoginHistory(),RegistryDockerConfig.ServerKey(profile,config));
         ContentPanel.Children.Add(form);
         await form.InitializeAsync();
     }

@@ -12,6 +12,35 @@ namespace V8Ci.Gui.Tests;
 
 public sealed class CliClientTests
 {
+    [Theory]
+    [InlineData("success")]
+    [InlineData("working-directory")]
+    [InlineData("cancel")]
+    public async Task ProcessStartedSignalIsRaisedOnlyAfterSuccessfulStart(string scenario)
+    {
+        var root=Directory.CreateTempSubdirectory("cli-start-signal-").FullName;
+        try
+        {
+            var snapshot=new OperationSnapshot(Guid.NewGuid(),ProjectCatalog.Resolve(root),OperationKind.Plan,
+                TestExecutable,["--version"],scenario=="working-directory"?Path.Combine(root,"missing"):root,
+                new Dictionary<string,string>(),[],[]);
+            var started=false;
+            using var cancel=new CancellationTokenSource();
+            if(scenario=="cancel")cancel.Cancel();
+            Task<CliInvocation> Start()=>new CliClient().StartAsync(snapshot,cancel.Token,()=>started=true);
+            if(scenario=="working-directory")await Assert.ThrowsAsync<IOException>(Start);
+            else if(scenario=="cancel")await Assert.ThrowsAnyAsync<OperationCanceledException>(Start);
+            else
+            {
+                var invocation=await Start();
+                await foreach(var line in invocation.Output.ReadAllAsync()) { }
+                Assert.Equal(0,await invocation.Completion);
+            }
+            Assert.Equal(scenario=="success",started);
+        }
+        finally{Directory.Delete(root,true);}
+    }
+
     [Fact]
     public async Task OneRunImageOverridesSavedSelectionWithoutWritingPreferences()
     {
