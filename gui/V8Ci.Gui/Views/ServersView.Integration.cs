@@ -158,14 +158,15 @@ public partial class ServersView
         return (verified,token);
     }
 
-    private async Task CoordinateGitLab(ServerProfile profile, IServerSsh transport, Func<CancellationToken,Task> apply, CancellationToken ct,bool imageSwitch=false)
+    private async Task CoordinateGitLab(ServerProfile profile, IServerSsh transport, Func<CancellationToken,Task> apply, CancellationToken ct,bool imageSwitch=false,
+        Action<PendingServerMaintenance?>? saveMaintenance=null)
     {
         var (project,token) = await OpenProviderAsync(provider,profile,ct);
-        await CoordinateGitLab(profile,transport,project,token,apply,ct,imageSwitch);
+        await CoordinateGitLab(profile,transport,project,token,apply,ct,imageSwitch,saveMaintenance);
     }
 
     private async Task CoordinateGitLab(ServerProfile profile, IServerSsh transport, CiProjectLink project, string token,
-        Func<CancellationToken,Task> apply, CancellationToken ct,bool imageSwitch = false)
+        Func<CancellationToken,Task> apply, CancellationToken ct,bool imageSwitch = false,Action<PendingServerMaintenance?>? saveMaintenance=null)
     {
         if (string.IsNullOrWhiteSpace(profile.LaunchRunnerName)) throw new InvalidOperationException("Настройте Runner проекта перед обновлением.");
         var eligible = (await provider.ListProjectRunnersAsync(project,token,ct)).Where(runner =>
@@ -174,8 +175,12 @@ public partial class ServersView
         var path = MaintenanceLock(profile);
         if (profile.PendingMaintenance is not null) throw new InvalidOperationException("Сначала проверьте незавершённое обслуживание.");
         await new GitLabMaintenance(provider,project,token,transport,path).ApplyAsync(eligible[0],apply,ct,
-            pending => SaveProfile(CurrentProfile(profile) with
-            { PendingMaintenance = pending is null ? null : pending with { ImageSwitch = imageSwitch } }));
+            pending =>
+            {
+                var value=pending is null ? null : pending with { ImageSwitch = imageSwitch };
+                if(saveMaintenance is not null)saveMaintenance(value);
+                else SaveProfile(CurrentProfile(profile) with { PendingMaintenance=value });
+            });
     }
 
     private static string MaintenanceLock(ServerProfile profile)

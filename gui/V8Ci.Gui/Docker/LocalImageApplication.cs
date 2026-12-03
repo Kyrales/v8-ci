@@ -11,7 +11,8 @@ public sealed class LocalImageApplication
 {
     internal static void RequireUnboundTarget(IEnumerable<LocalImageBinding> bindings, string engineId, string reference, string imageId)
     {
-        if (bindings.Any(binding => binding.EngineId == engineId && binding.Image.Reference == reference && binding.Image.Id != imageId))
+        if (bindings.Any(binding => binding.EngineId == engineId &&
+            DockerResourceIdentity.Key(binding.Image.Endpoint,binding.Image.Reference)==DockerResourceIdentity.Key(binding.Image.Endpoint,reference) && binding.Image.Id != imageId))
             throw new IOException("Итоговый тег уже выбран для локального запуска другого образа. Выберите другое имя образа.");
     }
 

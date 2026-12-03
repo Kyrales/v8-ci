@@ -303,13 +303,14 @@ public partial class ServersView
         if(current && string.IsNullOrWhiteSpace(profile.CiProvider) && DataContext is V8Ci.Gui.Shell.ShellViewModel && Shell.Documents is {} document)
             current=(image.IsCiImage || approved) && ServerRunImages.Direct(profile,LocalProjectKey.From(document))?.Id==image.Id;
         var actions=new List<Button>();
+        var pendingCandidate=profile.LocalImageDelivery?.Artifact?.Image.Id==image.Id;
         if(!current && (image.IsCiImage || approved) && string.IsNullOrWhiteSpace(profile.CiProvider))
-            actions.Add(Button("Использовать для CI",use));
+            actions.Add(Button("Использовать для CI",use,!pendingCandidate));
         if (!image.IsCiImage && !approved && approve is not null && string.IsNullOrWhiteSpace(profile.CiProvider))
             actions.Add(Button("Проверить для CI", approve));
         if(!current && image.IsCiImage && profile.CiProvider=="GitLab")
         {
-            var action=Button("Использовать в "+profile.CiProvider,use,PublishedDigest(image) is not null && profile.WorkingImage is not null);
+            var action=Button("Использовать в "+profile.CiProvider,use,!pendingCandidate&&PublishedDigest(image) is not null && profile.WorkingImage is not null);
             if(!action.IsEnabled)action.ToolTip="Для переключения подтвердите рабочий образ и публикацию выбранного образа в registry.";
             actions.Add(action);
         }

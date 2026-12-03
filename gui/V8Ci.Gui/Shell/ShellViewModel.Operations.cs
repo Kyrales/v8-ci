@@ -13,8 +13,8 @@ public sealed partial class ShellViewModel
     private readonly HashSet<Guid> managedCards = [];
     private bool OperationBlocksSave => Operations.Diagnostic is not null || Documents is not null && Operations.Active.Any(record =>
         record.Project.Id == Documents.Project.Id || record.LockedPaths.Intersect(Documents.Documents.Select(document => document.Path), StringComparer.OrdinalIgnoreCase).Any());
-    public bool HasOwnedOperations => AllRunModels.Any(model => model.IsBusy || model.ActiveOperationId is not null) || dockerModels.Values.Any(model => model.IsBusy || model.ActiveOperationId is not null);
-    public bool HasUncancellableOperations => Operations.Active.Any(record => !AllRunModels.Any(model => model.ActiveOperationId == record.Id) && !dockerModels.Values.Any(model => model.ActiveOperationId == record.Id));
+    public bool HasOwnedOperations => AllRunModels.Any(model => model.IsBusy || model.ActiveOperationId is not null) || dockerModels.Values.Any(model => model.IsBusy || model.ActiveOperationId is not null) || LocalImageTransfers.Values.Any(session=>session.Result is null);
+    public bool HasUncancellableOperations => Operations.Active.Any(record => !LocalImageOperations.Contains(record.Id) && !AllRunModels.Any(model => model.ActiveOperationId == record.Id) && !dockerModels.Values.Any(model => model.ActiveOperationId == record.Id));
     private void RunStateChanged(object? sender, PropertyChangedEventArgs args)
     {
         if (sender is RunViewModel selected && ReferenceEquals(selected, Run) && args.PropertyName is nameof(RunViewModel.SelectedProfile) or nameof(RunViewModel.IsContinuation) or nameof(RunViewModel.IsStaged)) DockerSettings?.RefreshTarget();
@@ -50,7 +50,7 @@ public sealed partial class ShellViewModel
         reconciling = true;
         try
         {
-            var owned = AllRunModels.Select(model => model.ActiveOperationId).Concat(dockerModels.Values.Select(model => model.ActiveOperationId)).OfType<Guid>().ToHashSet();
+            var owned = AllRunModels.Select(model => model.ActiveOperationId).Concat(dockerModels.Values.Select(model => model.ActiveOperationId)).OfType<Guid>().Concat(LocalImageOperations).ToHashSet();
             await new OperationRecovery(Operations).ReconcileAsync(ct, owned);
             foreach (var record in Operations.Records) recovered[record.Id] = record;
             foreach (var record in Operations.Records)
@@ -62,6 +62,9 @@ public sealed partial class ShellViewModel
     }
     public async Task CancelOwnedAndWaitAsync()
     {
+        var transfers=LocalImageTransfers.Values.Where(session=>session.Result is null).ToArray();
+        foreach(var session in transfers)session.Cancellation.Cancel();
+        foreach(var session in transfers)if(session.Observation is {} task)await task;
         var models = AllRunModels.Where(model => model.IsBusy || model.ActiveOperationId is not null).ToArray();
         foreach (var model in models)
         {

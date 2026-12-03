@@ -1,6 +1,7 @@
 using System.IO;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using V8Ci.Gui.Docker;
 
 namespace V8Ci.Gui.Servers;
@@ -9,9 +10,13 @@ namespace V8Ci.Gui.Servers;
 public sealed record LocalServerImageArtifact(Guid BuildOperationId, LocalDesktopInfo Desktop, DockerImage Image,
     RemoteImageInputs Inputs, string Fingerprint)
 {
-    internal static async Task<string> FingerprintAsync(string preparedContext, CancellationToken ct)
+    internal static async Task<string> FingerprintAsync(string preparedContext, CancellationToken ct, RemoteImageInputs? inputs = null)
     {
         using var digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        if (inputs is not null)
+            digest.AppendData(JsonSerializer.SerializeToUtf8Bytes(new { inputs.BaseFormat, inputs.BaseLogin, inputs.PlatformVersion,
+                Edt = inputs.Edt is not null, inputs.EdtVersion, inputs.RunnerRepository, inputs.RunnerRevision,
+                inputs.RunnerCommit, inputs.RunnerVersion, inputs.RunnerSha256 }));
         foreach (var file in Directory.EnumerateFiles(preparedContext, "*", SearchOption.AllDirectories)
                      .OrderBy(path => Path.GetRelativePath(preparedContext, path), StringComparer.Ordinal))
         {
@@ -29,7 +34,17 @@ public sealed record LocalServerImageCheckpoint(Guid DeliveryId, LocalProjectKey
     LocalServerImageArtifact? Artifact, string Stage)
 {
     public RemoteImageInputs Inputs { get; init; } = new();
+    public string? RepositoryPath { get; init; }
+    public Guid? LocalReservationId { get; init; }
+    public Guid? LocalBuildOperationId { get; init; }
+    public string? CiProvider { get; init; }
+    public string? ProjectUrl { get; init; }
+    public string? CiProjectId { get; init; }
+    public bool RemoteTargetCaptured { get; init; }
+    public string? PreviousRemoteImageId { get; init; }
     internal bool Matches(ServerProfile profile, LocalProjectKey project) => Project.Canonical() == project.Canonical() &&
+        (profile.ProjectScope is null || profile.ProjectScope==ServerProjectProfiles.Key(project)) &&
         Host.Equals(profile.Host, StringComparison.OrdinalIgnoreCase) && Port == profile.Port && Username == profile.Username &&
-        HostKeyFingerprint == profile.HostKeyFingerprint && DockerConfigPath == profile.DockerConfigPath;
+        HostKeyFingerprint == profile.HostKeyFingerprint && DockerConfigPath == profile.DockerConfigPath &&
+        (CiProvider??"")==profile.CiProvider && ProjectUrl==profile.ProjectUrl && CiProjectId==profile.CiProjectId;
 }

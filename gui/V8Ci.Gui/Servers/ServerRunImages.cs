@@ -39,8 +39,21 @@ internal static class ServerRunImages
         ?Direct(profile,project)?.Reference:profile.WorkingImage;
     internal static ServerProfile WithSelection(ServerProfile profile,LocalProjectKey project,string reference,string id="")
     {
+        RequireNoPendingDelivery(profile,reference,id);
         var images=new Dictionary<string,ServerRunImage>(profile.DirectImages){[Key(project)]=new(reference,id)};
         return profile with{DirectImages=images};
+    }
+    internal static void RequireNoPendingDelivery(ServerProfile profile,string reference,string id)
+    {
+        foreach(var pending in ServerProjectProfiles.Configurations(profile).Select(item=>item.LocalImageDelivery).OfType<LocalServerImageCheckpoint>())
+        {
+            var artifact=pending.Artifact;
+            var inputs=artifact?.Inputs??pending.Inputs;
+            var repository=inputs.TargetRepository;
+            if(artifact?.Image.Id==id || artifact is not null && Docker.DockerResourceIdentity.Key("server",artifact.Image.Reference)==Docker.DockerResourceIdentity.Key("server",reference) ||
+                repository is not null && Docker.DockerResourceIdentity.Key("server",Docker.LocalImageBuild.Reference(inputs,repository))==Docker.DockerResourceIdentity.Key("server",reference))
+                throw new System.IO.IOException("Для этого образа ещё выполняется доставка. Завершите её перед выбором образа.");
+        }
     }
     internal static bool IsProtected(ServerProfile profile,ServerImage image)=>ServerProjectProfiles.ProtectedImages(profile).Any(value=>
         value==image.Id||value==image.Reference||image.Digests.Contains(value,StringComparer.Ordinal));

@@ -26,7 +26,7 @@ public sealed partial class ServerImageBuild
     }
 
     private async Task StageScannerAsync(RegistryImageBundle? bundle,string operation,CancellationToken ct,
-        IProgress<RemoteImageTransferProgress>? transfers,IProgress<string>? progress)
+        IProgress<RemoteImageTransferProgress>? transfers,IProgress<string>? progress,bool checkStorage=false)
     {
         var metadata=bundle?.Metadata;
         string? archive=null;
@@ -44,6 +44,6 @@ public sealed partial class ServerImageBuild
             else progress?.Report("Sonar Scanner: уже подготовлен");
         }
         await UploadTextAsync(ScannerWorkerSource,operation+"/scanner.py",ct);
-        await UploadTextAsync(JsonSerializer.Serialize(new {Docker=docker,Reference=SonarScannerDownload.Reference,Archive=archive,Metadata=metadata}),operation+"/scanner.json",ct);
+        await UploadTextAsync(JsonSerializer.Serialize(new {Docker=docker,Reference=SonarScannerDownload.Reference,Archive=archive,Metadata=metadata,CheckStorage=checkStorage}),operation+"/scanner.json",ct);
     }
 }

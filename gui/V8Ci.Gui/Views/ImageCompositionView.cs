@@ -11,11 +11,11 @@ namespace V8Ci.Gui.Views;
 internal sealed class ImageCompositionView : StackPanel
 {
     private readonly Func<RemoteImageInputs> readInputs;
-    private readonly Action<RemoteImageBuildPlan> setPaths;
+    private readonly Action<RemoteImageBuildPlan,bool> setPaths;
     internal PasswordBox BasePassword { get; }
     internal event EventHandler? Changed;
     internal RemoteImageInputs ReadInputs() => readInputs();
-    internal void SetServerPaths(RemoteImageBuildPlan layout) => setPaths(layout);
+    internal void SetServerPaths(RemoteImageBuildPlan layout,bool distributionsOnServer=true) => setPaths(layout,distributionsOnServer);
 
     internal ImageCompositionView(ServersView owner, RemoteImageInputs? saved, bool showServerPaths, RemoteImageInputs? draft = null,
         Func<IReadOnlyList<RemoteImageInputs>>? pathHistory = null)
@@ -152,9 +152,23 @@ internal sealed class ImageCompositionView : StackPanel
         }
         readInputs = Read;
         BasePassword = basePassword;
-        setPaths = layout =>
+        setPaths = (layout,distributionsOnServer) =>
         {
             if (!showServerPaths) return;
+            baseDirectory.Visibility=distributionsOnServer?Visibility.Visible:Visibility.Collapsed;
+            if(!distributionsOnServer)
+            {
+                var selected=Read();
+                foreach(var (block,path) in new[]{(baseLocation,selected.Base.ExistingServerPath),(platformLocation,selected.Platform.ExistingServerPath),
+                    (edtLocation,selected.Edt?.ExistingServerPath),(runnerLocation,selected.RunnerServerPath)})
+                {
+                    block.Text=path??"";
+                    block.ToolTip=path is null?null:"Сохранённый файл будет использован для сборки на ПК: "+path;
+                    ((FrameworkElement)block.Parent).Visibility=path is null?Visibility.Collapsed:Visibility.Visible;
+                }
+                return;
+            }
+            foreach(var block in new[]{baseLocation,platformLocation,runnerLocation})((FrameworkElement)block.Parent).Visibility=Visibility.Visible;
             baseDirectory.SetPath(layout.BasePath,Read().BaseFormat);
             platformLocation.Text = layout.PlatformPath;
             edtLocation.Text = layout.EdtPath ?? "";

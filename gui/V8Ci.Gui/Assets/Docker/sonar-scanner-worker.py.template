@@ -73,7 +73,7 @@ def metadata_latest():
     config = json.loads(raw_config)
     if config['os'] != 'linux' or config['architecture'] != 'amd64':
         raise RuntimeError('wrong scanner platform')
-    return {'RootFsDiffIds': config['rootfs']['diff_ids'], 'ManifestDigest': digest(raw), 'ConfigDigest': descriptor['digest'], 'RuntimeConfig': config.get('config', {})}
+    return {'RootFsDiffIds': config['rootfs']['diff_ids'], 'ManifestDigest': digest(raw), 'ConfigDigest': descriptor['digest'], 'RuntimeConfig': config.get('config', {}), 'LayerBytes': sum(layer['size'] for layer in manifest['layers'])}
 
 
 def main():
@@ -107,6 +107,16 @@ def main():
                     subprocess.run(docker + ['tag', available['Id'], reference], check=True)
                     installed = available
                     break
+        if args.get('CheckStorage') and not matches(installed):
+            required = max(512 * 1024 * 1024, expected.get('ArchiveBytes', expected.get('LayerBytes', 0)) * 4)
+            docker_root = subprocess.run(docker + ['info', '--format', '{{.DockerRootDir}}'], capture_output=True, text=True, check=True).stdout.strip()
+            if not docker_root or not os.path.isdir(docker_root):
+                raise RuntimeError('cannot check Docker storage for Sonar Scanner')
+            for directory in [docker_root, '/var/lib/containerd']:
+                if os.path.isdir(directory):
+                    space = os.statvfs(directory)
+                    if space.f_bavail * space.f_frsize < required:
+                        raise RuntimeError('not enough space for Sonar Scanner in ' + directory)
         if matches(installed):
             print('Sonar Scanner: Уже подготовлен', flush=True)
         elif args['Metadata']:

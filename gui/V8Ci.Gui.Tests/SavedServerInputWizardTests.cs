@@ -36,6 +36,8 @@ public sealed class SavedServerInputWizardTests
                     typeof(ServersView).GetField("store",BindingFlags.Instance|BindingFlags.NonPublic)!.SetValue(view,store);
                     await (Task)typeof(ServersView).GetMethod("ShowImageBuild",BindingFlags.Instance|BindingFlags.NonPublic)!.Invoke(view,[stale,new NoSsh(),CancellationToken.None])!;
                     var panel=(StackPanel)view.FindName("ContentPanel");
+                    var localBuild = Walk(panel).OfType<CheckBox>().Single(value => Equals(value.Content, "Собирать образ на текущем ПК"));
+                    Assert.False(localBuild.IsChecked);
                     var text=string.Join("\n",Walk(panel).OfType<TextBlock>().Select(value=>new System.Windows.Documents.TextRange(value.ContentStart,value.ContentEnd).Text));
                     if(invalidScope||invalidBaseName)
                     {

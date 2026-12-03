@@ -182,6 +182,8 @@ public partial class ServersView : UserControl
         imagePoll.Stop();
         ContentPanel.Children.Clear();
         if (DataContext is not ShellViewModel { HasProject: true }) return;
+        if(selected is {} stale && Shell.Documents is {} currentDocuments)
+            selected=store.Load(LocalProjectKey.From(currentDocuments)).FirstOrDefault(value=>value.Id==stale.Id)??stale;
         if (selected is not { } profile)
         {
             if (IsVisible) LocalCardObservation = ShowLocalCardAsync(ConnectionToken);
@@ -198,7 +200,7 @@ public partial class ServersView : UserControl
         var transport = ssh;
         var token = ConnectionToken;
         AppendIntegration(profile);
-        var image = Button(profile.ImageOperationId is null ? "Обновить CI-образ" : "Открыть сборку",
+        var image = Button(profile.ImageOperationId is null && profile.LocalImageDelivery is null ? "Обновить CI-образ" : "Открыть сборку",
             () => ShowImageBuild(profile, transport, token), info.DockerStatus == ServerDockerStatus.Running);
         image.SetResourceReference(StyleProperty, "PrimaryButton");
         var imageActions = profile.RollbackImage is not null && profile.CiProvider == "GitLab"

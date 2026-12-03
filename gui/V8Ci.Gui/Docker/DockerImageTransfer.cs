@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO;
+using System.Security.Cryptography;
 using V8Ci.Gui.Execution;
 using V8Ci.Gui.Servers;
 
@@ -12,7 +13,7 @@ internal static class DockerImageTransfer
 
     internal static async Task SendAsync(string executable, OperationSnapshot owner, LocalDesktopInfo desktop,
         string sourceTag, string expectedId, IServerSsh ssh, string command,
-        IProgress<LocalBuildProgress>? progress, CancellationToken ct)
+        IProgress<LocalBuildProgress>? progress, CancellationToken ct, OperationRegistry? registry=null)
     {
         ComponentImageRecipe.ValidateReference(sourceTag);
         var client = new DockerClient(executable, owner);
@@ -26,13 +27,23 @@ internal static class DockerImageTransfer
         foreach (var item in DockerRuntime.CreateHostEnvironment(owner.Environment)) start.Environment[item.Key] = item.Value;
         foreach (var argument in new[] { "--context", desktop.Identity.Context, "image", "save", sourceTag })
             start.ArgumentList.Add(argument);
+        string hash;
+        using(var file=File.OpenRead(executable)) hash=Convert.ToHexString(SHA256.HashData(file));
+        CliProcessIdentity? identity=null;
+        var stage=new OperationSnapshot(owner.Id,owner.Project,OperationKind.DockerBuild,executable,start.ArgumentList.ToArray(),
+            owner.WorkingDirectory,owner.Environment,[],owner.SensitiveValues,dockerEndpoint:desktop.Identity.Endpoint,dockerContext:desktop.Identity.Context);
         await RunProducerAsync(start, (source, token) => ssh.RunBinaryAsync(command, source, token, TransferTimeout),
-            progress, timeout.Token).ConfigureAwait(false);
+            progress, timeout.Token,
+            process=>
+            {
+                identity=new(process.Id,new DateTimeOffset(process.StartTime.ToUniversalTime()),executable,hash);
+                registry?.AttachComponentProcess(owner.Id,stage,identity);
+            },_=>{if(identity is not null)registry?.ObserveComponentProcessExit(owner.Id,identity);}).ConfigureAwait(false);
     }
 
     internal static async Task RunProducerAsync(ProcessStartInfo start,
         Func<Stream, CancellationToken, Task<ServerCommandResult>> receive,
-        IProgress<LocalBuildProgress>? progress, CancellationToken ct)
+        IProgress<LocalBuildProgress>? progress, CancellationToken ct,Action<Process>? started=null,Action<Process>? exited=null)
     {
         ct.ThrowIfCancellationRequested();
         start.UseShellExecute = false; start.CreateNoWindow = true;
@@ -49,6 +60,7 @@ internal static class DockerImageTransfer
         using var source = new TransferStream(process.StandardOutput.BaseStream, progress);
         try
         {
+            started?.Invoke(process);
             var result = await receive(source, stop.Token).ConfigureAwait(false);
             if (result.ExitCode != 0) throw new IOException("Docker сервера не подтвердил загрузку образа (код " + result.ExitCode + "). Проверьте состояние доставки.");
             if (!source.EndOfStream) throw new IOException("Получатель завершил загрузку до конца потока образа.");
@@ -63,6 +75,7 @@ internal static class DockerImageTransfer
             try { await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false); }
             catch (TimeoutException) { }
             try { await stderr.ConfigureAwait(false); } catch (OperationCanceledException) { }
+            if(process.HasExited)exited?.Invoke(process);
         }
     }
 

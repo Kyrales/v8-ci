@@ -22,13 +22,14 @@ internal sealed class RemoteImageBuildProgressView : StackPanel
     private readonly bool offline;
     private readonly bool local;
     private bool localUpdateStarted;
-    internal RemoteImageBuildProgressView(string reference,bool offline=false,bool requiresPush=true,bool local=false)
+    internal RemoteImageBuildProgressView(string reference,bool offline=false,bool requiresPush=true,bool local=false,bool transfer=false)
     {
         this.offline=offline;
         this.local=local;
         names=local?["Проверка файлов на ПК","Подготовка контекста и v8-runner","Сборка Docker-образа","Проверка и применение"]:offline?["Проверка файлов на ПК","Актуализация файлов на ПК","Проверка файлов на сервере","Передача изменённых файлов","Подготовка системного образа","Сборка без интернета","Проверка"]:
             ["Передача файлов","Проверка файлов и v8-runner","Сборка Docker-образа",requiresPush?"Проверка и публикация":"Проверка"];
         if(offline&&requiresPush)names=[..names,"Публикация"];
+        if(local&&transfer)names=[..names,"Передача на сервер"];
         AutomationProperties.SetName(bar,"Выполнение сборки CI-образа");
         Children.Add(heading);
         var identity=new DockPanel{Margin=new(0,0,0,12)};
@@ -87,7 +88,7 @@ internal sealed class RemoteImageBuildProgressView : StackPanel
     }
     internal void Update(string stage,string message,string status="running",bool verified=false)
     {
-        var index=local?stage switch {"validate"=>0,"prepare"=>1,"build"=>2,"verify" or "apply" or "complete"=>3,_=>-1}:offline?stage switch {"prepare-check"=>0,"prepare-update"=>1,"server-check"=>2,"transfer" or "start" or "inputs" or "runner"=>3,
+        var index=local?stage switch {"validate"=>0,"prepare"=>1,"build"=>2,"verify" or "apply"=>3,"transfer"=>names.Length-1,"complete"=>names.Length-1,_=>-1}:offline?stage switch {"prepare-check"=>0,"prepare-update"=>1,"server-check"=>2,"transfer" or "start" or "inputs" or "runner"=>3,
             "system" or "import"=>4,"image" or "overlay"=>5,"verify" or "sonar-scanner"=>6,"publish" or "save-inputs" or "complete" or "reused"=>names.Length-1,_=>-1}:
             stage switch {"prepare-check" or "prepare-update" or "server-check" or "transfer" or "start"=>0,"inputs" or "runner"=>1,"image" or "overlay"=>2,"verify" or "sonar-scanner" or "publish" or "save-inputs" or "complete" or "reused"=>3,_=>-1};
         var failed=status=="failed";
@@ -112,10 +113,11 @@ internal sealed class RemoteImageBuildProgressView : StackPanel
         if(value.TotalBytes is >0 && value.Bytes is {} bytes)
         {bar.IsIndeterminate=false;bar.Value=Math.Clamp(100d*bytes/value.TotalBytes.Value,0,100);ShowPercentage();}
     }
-    internal void LocalResult(V8Ci.Gui.Docker.LocalBuildProgress value,V8Ci.Gui.Docker.LocalImageBuildResult result)
+    internal void LocalResult(V8Ci.Gui.Docker.LocalBuildProgress value,V8Ci.Gui.Docker.LocalImageBuildResult result,
+        bool? successful=null,string? message=null,bool unknown=false)
     {
-        var success=result.Verified && result.Application?.Applied==true && !result.Uncertain;
-        Update(success?"complete":value.Stage,result.Error??result.Application?.Message??"",
-            success?"succeeded":result.Uncertain?"unknown":"failed",success);
+        var success=successful??(result.Verified && result.Application?.Applied==true && !result.Uncertain);
+        Update(success?"complete":value.Stage,message??result.Error??result.Application?.Message??"",
+            success?"succeeded":result.Uncertain||unknown?"unknown":"failed",success);
     }
 }

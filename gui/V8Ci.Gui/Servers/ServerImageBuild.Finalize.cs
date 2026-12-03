@@ -10,7 +10,7 @@ public sealed partial class ServerImageBuild
     internal async Task RequireFinalizationIdleAsync(Guid operationId,CancellationToken ct)
     {
         var op=Quote(OperationPath(operationId));
-        var result=await ssh.RunAsync($"op={op}; test \"$(realpath -e -- \"$op\")\" = \"$op\" || exit 45; if [ -f \"$op/finalize.lock\" ]; then exec 9< \"$op/finalize.lock\"; flock -n 9 || exit 75; fi",ct);
+        var result=await ssh.RunAsync($"op={op}; test \"$(realpath -e -- \"$op\")\" = \"$op\" || exit 45; if [ -f \"$op/worker.lock\" ]; then test ! -L \"$op/worker.lock\" || exit 45; exec 8< \"$op/worker.lock\"; flock -n 8 || exit 75; fi; if [ -f \"$op/finalize.lock\" ]; then exec 9< \"$op/finalize.lock\"; flock -n 9 || exit 75; fi",ct);
         if(result.ExitCode!=0) throw new IOException("Финализация образа ещё выполняется либо её состояние недоступно. Повторите проверку позже.");
     }
     internal async Task<RemoteImageBuildState> FinalizeAsync(RemoteImageBuildState candidate,RemoteImageInputs inputs,
@@ -25,16 +25,36 @@ public sealed partial class ServerImageBuild
         if(latest is not {Verified:true} || latest.ImageId!=candidate.ImageId || latest.Reference!=candidate.Reference)
             throw new IOException("Состояние кандидата изменилось. Обновите сборку.");
         var imported = await ReadImportReceiptAsync(latest, ct);
+        if(imported is {TargetCaptured:true}&&imported.FinalReference!=plan.Reference)
+            throw new IOException("Итоговый тег не соответствует записи доставки.");
         var artifactOperation = imported?.BuildOperationId ?? candidate.OperationId;
         var target=Quote(plan.Reference);
         var id=Quote(candidate.ImageId);
         var operation=Quote(OperationPath(candidate.OperationId));
         var repository=plan.Reference[..plan.Reference.LastIndexOf(':')];
         string? previousDigest=null;
+        string? recordedDigest=null;
+        var recoveringPromotion=false;
+        if(imported is not null)
+        {
+            var marker=OperationPath(candidate.OperationId)+"/promotion-started";
+            var journal=await ssh.RunAsync($"if test -e {Quote(marker)}; then test ! -L {Quote(marker)} && test -f {Quote(marker)} && cat -- {Quote(marker)}; else exit 44; fi",ct);
+            if(journal.ExitCode is not(0 or 44))throw new IOException("Запись финализации недоступна. Состояние доставки сохранено.");
+            if(journal.ExitCode==0&&!string.IsNullOrEmpty(journal.Output))
+            {
+                var lines=journal.Output.Replace("\r\n","\n").Split('\n');
+                if(lines.Length<3||lines[0]!=(imported.PreviousImageId??"")||lines[2]!=candidate.ImageId||
+                    lines[1].Length>0&&!Hash.IsMatch(lines[1]))throw new IOException("Запись финализации изменилась. Нужна сверка.");
+                recordedDigest=lines[1].Length==0?null:lines[1];
+                recoveringPromotion=true;
+            }
+        }
         if(plan.RequiresPush)
         {
             try { previousDigest=await new ServerRegistry(ssh,null,plan.Reference,profile.DockerConfigPath).GetManifestDigestAsync(plan.Reference,ct); }
             catch(ServerRegistryException error) when(error.HttpStatus==404) { }
+            if(recoveringPromotion&&previousDigest!=recordedDigest)
+                throw new IOException("Публикация могла завершиться: registry изменился после начала финализации. Доставка сохранена для сверки.");
         }
         if(beforeReplace is not null) await beforeReplace(previousDigest is null?"":repository+"@"+previousDigest);
         var backup=Quote(repository+":v8ci-backup-"+candidate.OperationId.ToString("N"));
@@ -78,10 +98,19 @@ public sealed partial class ServerImageBuild
             fi
             tag_lock={{tagLock}}; [[ ! -L $tag_lock ]] || exit 45
             exec 7> "$tag_lock"; flock -n 7 || exit 75
+            resumed=0
+            {{(imported is not {TargetCaptured:true}?"":$$"""
+              if [[ -f $op/promotion-started && ! -L $op/promotion-started ]]; then
+                [[ $(sed -n '1p' "$op/promotion-started") == {{Quote(imported.PreviousImageId??"")}} && $(sed -n '2p' "$op/promotion-started") == {{Quote(previousDigest??"")}} && $(sed -n '3p' "$op/promotion-started") == "$expected" ]] || exit 45
+                [[ $(docker_cmd image inspect --format {{Quote("{{.Id}}")}} -- "$target" 2>/dev/null || true) == "$expected" ]] && resumed=1
+              fi
+              """)}}
             {{registryGuard}}
+            {{(imported is not {TargetCaptured:true}?"":"[[ $resumed == 1 || $(docker_cmd image inspect --format "+Quote("{{.Id}}")+" -- \"$target\" 2>/dev/null || true) == "+Quote(imported.PreviousImageId??"")+" ]] || exit 45")}}
             {{(imported is null ? "" : "[[ $(" + docker + " info --format " + Quote("{{.ID}}") + ") == " + Quote(imported.RemoteEngineId) + " ]] || exit 45")}}
             [[ $({{ImageIdentity(candidate.Reference)}}) == {{Quote(candidate.ImageId+" "+artifactOperation.ToString("N"))}} ]] || exit 45
             old=$(docker_cmd image inspect --format {{Quote("{{.Id}}")}} -- "$target" 2>/dev/null || true)
+            {{(imported is not {TargetCaptured:true}?"":"if [[ $resumed == 1 ]]; then old="+Quote(imported.PreviousImageId??"")+"; fi")}}
             if [[ -n $old ]]; then docker_cmd tag "$old" "$backup"; fi
             changed=0; publication_started=0
             restore() {
@@ -93,12 +122,15 @@ public sealed partial class ServerImageBuild
                 {{rollback}}
                 if [[ $restored == 1 ]]; then
                   if [[ -n $old ]]; then docker_cmd image rm --no-prune -- "$backup" >> "$op/finalize.log" 2>&1 || true; fi
+                  rm -f -- "$op/promotion-started"
                   printf 'restored\n'; exit 0
                 fi
               fi
               exit "$code"
             }
             trap restore EXIT
+            printf '%s\n%s\n%s\n' "$old" {{Quote(previousDigest??"")}} "$expected" > "$op/promotion-started.tmp"
+            mv -f -- "$op/promotion-started.tmp" "$op/promotion-started"
             changed=1
             docker_cmd tag "$expected" "$target"
             {{publish}}
@@ -107,8 +139,13 @@ public sealed partial class ServerImageBuild
             mv -f -- "$op/finalized.tmp" "$op/finalized"
             date +%s > "$op/finished-at.tmp" && mv -f -- "$op/finished-at.tmp" "$op/finished-at"
             trap - EXIT
-            docker_cmd image rm --no-prune -- "$candidate" >> "$op/finalize.log" 2>&1 || true
-            if [[ -n $old ]]; then docker_cmd image rm --no-prune -- "$backup" >> "$op/finalize.log" 2>&1 || true; fi
+            rm -f -- "$op/promotion-started"
+            if [[ $({{ImageIdentity(candidate.Reference)}} 2>/dev/null || true) == {{Quote(candidate.ImageId+" "+artifactOperation.ToString("N"))}} ]]; then
+              docker_cmd image rm --no-prune -- "$candidate" >> "$op/finalize.log" 2>&1 || true
+            fi
+            if [[ -n $old && $(docker_cmd image inspect --format {{Quote("{{.Id}}")}} -- "$backup" 2>/dev/null || true) == "$old" ]]; then
+              docker_cmd image rm --no-prune -- "$backup" >> "$op/finalize.log" 2>&1 || true
+            fi
             printf 'published\n'
             """),TimeSpan.FromMinutes(30));
         if(result.ExitCode!=0) throw new IOException("Итоговый тег не подтверждён. Сверьте состояние обслуживания перед повтором.");

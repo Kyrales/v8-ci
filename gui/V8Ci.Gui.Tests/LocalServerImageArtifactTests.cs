@@ -34,6 +34,8 @@ public sealed class LocalServerImageArtifactTests : IDisposable
         Assert.Throws<IOException>(() => LocalImageApplication.RequireUnboundTarget([binding], "engine", image.Reference, "sha256:"+new string('b',64)));
         LocalImageApplication.RequireUnboundTarget([binding], "other-engine", image.Reference, "sha256:"+new string('b',64));
         LocalImageApplication.RequireUnboundTarget([binding], "engine", image.Reference, image.Id);
+        var aliased=binding with{Image=image with{Reference="namespace/app:tag"}};
+        Assert.Throws<IOException>(()=>LocalImageApplication.RequireUnboundTarget([aliased],"engine","docker.io/namespace/app:tag","sha256:"+new string('b',64)));
     }
 
     [Fact]
@@ -55,4 +57,20 @@ public sealed class LocalServerImageArtifactTests : IDisposable
         Assert.Equal(artifact.Fingerprint, store.Load().Single().LastLocalImage!.Fingerprint);
     }
     public void Dispose() => Directory.Delete(root, true);
+
+    [Fact]
+    public void PendingDeliveryPreventsSelectingOldFinalTagFromAnotherProject()
+    {
+        var first=new LocalProjectKey("one",Path.Combine(root,"one.yaml"));
+        var second=new LocalProjectKey("two",Path.Combine(root,"two.yaml"));
+        var profile=ServerProjectProfiles.ForProject(new(){Host="test"},first);
+        var delivery=new LocalServerImageCheckpoint(Guid.NewGuid(),first,profile.Host,profile.Port,profile.Username,profile.HostKeyFingerprint,null,"engine",null,"prepare")
+            {Inputs=new(){TargetRepository="local/ci",PlatformVersion="8.3.25.1"}};
+        profile=ServerProjectProfiles.Persist(profile with{LocalImageDelivery=delivery},null);
+        var other=ServerProjectProfiles.ForProject(profile,second);
+        Assert.Throws<IOException>(()=>ServerRunImages.WithSelection(other,second,"local/ci:8.3.25.1_no-edt_dt","old-id"));
+        Assert.NotNull(ServerRunImages.WithSelection(other,second,"local/ci:other-tag","old-id"));
+        Assert.NotNull(ServerRunImages.WithSelection(other,second,"local/unrelated:tag","old-id"));
+        Assert.False(delivery.Matches(profile with{CiProvider="GitLab",ProjectUrl="https://test/project"},first));
+    }
 }

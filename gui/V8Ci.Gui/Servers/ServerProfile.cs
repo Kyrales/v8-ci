@@ -119,7 +119,10 @@ public sealed class ServerProfileStore(string? root = null, SecretStore? secrets
                 profiles[index].DockerConfigPath != connected.DockerConfigPath)
                 throw new IOException("Настройки подключения к серверу изменились.");
             var latest = profiles[index];
-            result = update(ServerProjectProfiles.ForProject(latest, project));
+            var scoped=ServerProjectProfiles.ForProject(latest,project);
+            result = update(scoped);
+            if(scoped.LocalImageDelivery is not null && (result.CiProvider!=scoped.CiProvider||result.ProjectUrl!=scoped.ProjectUrl||result.CiProjectId!=scoped.CiProjectId))
+                throw new IOException("Сначала завершите доставку перед изменением привязки CI-проекта.");
             profiles[index] = ServerProjectProfiles.Persist(result, latest, updateConnectedFields: true);
             Write(profiles);
         });
@@ -144,6 +147,18 @@ public sealed class ServerProfileStore(string? root = null, SecretStore? secrets
 
     private static void CheckSnapshot(ServerProfile profile, ServerProfile? current)
     {
+        if(current is not null)
+        {
+            var scoped=profile.ProjectScope is {} key
+                ?current.ProjectBindings.GetValueOrDefault(key)?.Deserialize<ServerProfile>():current;
+            if(scoped?.LocalImageDelivery is {} delivery &&
+                (JsonSerializer.Serialize(delivery)!=JsonSerializer.Serialize(profile.LocalImageDelivery)||
+                 scoped.ProjectUrl!=profile.ProjectUrl||scoped.CiProjectId!=profile.CiProjectId||scoped.CiProvider!=profile.CiProvider))
+                throw new IOException("Состояние доставки изменилось. Обновите карточку сервера.");
+            if(ServerProjectProfiles.HasOperations(current)&&(!SameEndpoint(current,profile)||current.DockerConfigPath!=profile.DockerConfigPath||
+                current.StateRoot!=profile.StateRoot||current.BinaryPath!=profile.BinaryPath||current.PolicyPath!=profile.PolicyPath))
+                throw new IOException("Сначала завершите операции с образами перед изменением подключения или путей.");
+        }
         if (profile.LegacyProfile is { } original && current is not null &&
             (!SameEndpoint(original, current) || original.DockerConfigPath != current.DockerConfigPath ||
              original.BinaryPath != current.BinaryPath || original.PolicyPath != current.PolicyPath || original.StateRoot != current.StateRoot))

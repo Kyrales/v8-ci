@@ -272,9 +272,10 @@ public partial class ServersView
 
     private void ShowLocalBuildStatus(LocalProjectKey key, LocalImageBuildSession session)
     {
+        imagePoll.Stop();
         ++localPageRevision; Shell.ServersPageTitle = "Обновить CI-образ"; ServerToolbar.Visibility = Visibility.Collapsed;
         ContentPanel.Children.Clear();
-        var progress = new RemoteImageBuildProgressView(session.Reference, local: true);
+        var progress = new RemoteImageBuildProgressView(session.Reference, local: true, transfer: session.ServerTarget is not null);
         var follow = new CheckBox { Content = "Автопрокрутка", IsChecked = true, Margin = new Thickness(0, 8, 0, 8) };
         var log = new TextBox { IsReadOnly = true, AcceptsReturn = true, Height = 300,
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
@@ -283,23 +284,48 @@ public partial class ServersView
         ContentPanel.Children.Add(progress); ContentPanel.Children.Add(follow); ContentPanel.Children.Add(log);
         var actions = new WrapPanel(); ContentPanel.Children.Add(actions);
         var cancel = Button("Отменить", () => session.Cancellation.Cancel());
-        var fresh = Button("Новая сборка", () => { Shell.LocalImageBuilds.Remove(key); return ShowLocalImageBuildAsync(ConnectionToken); });
-        actions.Children.Add(Button("В карточку", () => ShowLocalCardAsync(ConnectionToken)));
+        var fresh = Button("Новая сборка", () =>
+        {
+            if (session.ServerTarget is { } server)
+            {
+                Shell.LocalImageTransfers.Remove((key,server.Id));
+                return ShowImageBuild(server,session.ServerTransport!,ConnectionToken);
+            }
+            Shell.LocalImageBuilds.Remove(key); return ShowLocalImageBuildAsync(ConnectionToken);
+        });
+        actions.Children.Add(Button("В карточку", async () =>
+        { if(session.ServerTarget is null)await ShowLocalCardAsync(ConnectionToken);else ShowCard(); }));
+        var retry = Button("Повторить передачу", () => ResumeLocalTransferAsync(selected??session.ServerTarget!, ssh??session.ServerTransport!, key, ConnectionToken));
+        retry.Visibility = Visibility.Collapsed;
+        actions.Children.Add(retry);
+        var review=Button("Проверить прежнюю сборку",()=>ReviewLocalPreparationAsync(selected??session.ServerTarget!,key,ConnectionToken));
+        review.Visibility=Visibility.Collapsed;actions.Children.Add(review);
+        var change=Button("Изменить состав",()=>ChangeLocalTransferCompositionAsync(selected??session.ServerTarget!,ssh??session.ServerTransport!,key,ConnectionToken));
+        change.Visibility=Visibility.Collapsed;actions.Children.Add(change);
         actions.Children.Add(cancel); actions.Children.Add(fresh);
         void Refresh()
         {
-            if (!ContentPanel.Children.Contains(progress) || selected is not null) return;
+            if (!ContentPanel.Children.Contains(progress) || Shell.Documents is not { } documents || LocalProjectKey.From(documents) != key ||
+                (session.ServerTarget is null ? selected is not null : selected?.Id != session.ServerTarget.Id)) return;
             progress.LocalProgress(session.Progress);
             if (log.Text != session.Log) UpdateImageBuildLog(log, session.Log, follow.IsChecked == true);
             var result = session.Result;
             cancel.Visibility = result is null ? Visibility.Visible : Visibility.Collapsed;
-            fresh.Visibility = result is not null && !result.Uncertain ? Visibility.Visible : Visibility.Collapsed;
+            fresh.Visibility = result is not null && !result.Uncertain &&
+                (session.ServerTarget is null || session.DeliveryError is null) ? Visibility.Visible : Visibility.Collapsed;
+            retry.Visibility = result is not null && session.ServerTarget is not null && session.LocalReadyResult is not null &&
+                session.DeliveryError is not null ? Visibility.Visible : Visibility.Collapsed;
+            review.Visibility=result is not null&&session.ServerTarget is not null&&(result.Uncertain||
+                session.DeliveryUncertain&&Shell.Operations.Active.Any(record=>record.Project.Id==key.ProjectId))
+                ?Visibility.Visible:Visibility.Collapsed;
+            change.Visibility=retry.Visibility;
             progress.Elapsed(result?.Duration ?? session.Clock.Elapsed, result is not null);
             if (result is null) return;
-            var success = result.Verified && result.Application?.Applied == true && !result.Uncertain;
-            progress.LocalResult(session.Progress, result);
+            var success = session.Successful;
+            var message=session.DeliveryError??(session.ServerTarget is not null&&success?"CI-образ готов на ПК и на сервере":null);
+            progress.LocalResult(session.Progress, result, success, message, session.DeliveryUncertain);
             if (!session.Notified)
-            { session.Notified = true; ShowResult(result.Error ?? result.Application?.Message ?? "Сборка завершена.", success, showBanner:false); }
+            { session.Notified = true; ShowResult(message ?? result.Error ?? result.Application?.Message ?? "Сборка завершена.", success, showBanner:false); }
         }
         session.Changed += Refresh;
         progress.Unloaded += (_, _) => session.Changed -= Refresh;

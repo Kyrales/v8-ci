@@ -23,6 +23,9 @@ public sealed class LocalImageBuildOperationTests : IDisposable
     [InlineData("http-failure")]
     [InlineData("rate-limit")]
     [InlineData("timeout")]
+    [InlineData("reuse")]
+    [InlineData("reuse-changed")]
+    [InlineData("reuse-save")]
     public async Task CandidateIsVerifiedUnderOneReservationWithoutReplacingFinalTag(string scenario)
     {
         var project = ProjectCatalog.Resolve(root);
@@ -70,6 +73,18 @@ public sealed class LocalImageBuildOperationTests : IDisposable
         });
         const string password = "synthetic-local-base-password-912";
         using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(40));
+        LocalServerImageArtifact? reusable = null;
+        if (scenario is "reuse" or "reuse-changed" or "reuse-save")
+        {
+            var prepared = await LocalImageBuild.PrepareContextAsync(project, inputs, runner, "0.11.3", default);
+            try
+            {
+                reusable = new(Guid.NewGuid(), target.Desktop, new(final, oldId, 1, identity.Context, identity.Endpoint, identity.Fingerprint),
+                    inputs, await LocalServerImageArtifact.FingerprintAsync(prepared, default, inputs));
+            }
+            finally { await BuildContext.ClearPreparedAsync(prepared, new HashSet<string>(), default); }
+            if (scenario == "reuse-changed") await File.WriteAllTextAsync(seed, "changed base must be rebuilt");
+        }
         var building = operation.BuildAndApplyAsync(target, inputs, fileBase ? password : null, new Progress<LocalBuildProgress>(), (candidate, _) =>
         {
             invoked = true;
@@ -87,25 +102,33 @@ public sealed class LocalImageBuildOperationTests : IDisposable
             }
             if (scenario == "apply-success") return new LocalImageApplication(store, registry, executable, new SaveCoordinator(Path.Combine(root, "recovery")), probe)
                 .ApplyAsync(candidate.Target, candidate, docs, environment, default);
+            if (scenario == "reuse-save") return new LocalImageApplication(store, registry, executable, probeEnvironment: probe)
+                .SaveTagAsync(candidate.Target, candidate, default);
             return Task.FromResult(new LocalApplyResult(false, false, "Fixture leaves the verified candidate unapplied."));
-        }, cancellation.Token);
+        }, cancellation.Token, reusable);
         if (scenario == "cancel")
         {
             while (!File.Exists(marker)) { cancellation.Token.ThrowIfCancellationRequested(); await Task.Delay(30, cancellation.Token); }
             cancellation.Cancel();
         }
         var result = await building;
-        Assert.True((scenario is "success" or "apply-success" or "file-password")==invoked,result.Error);
-        Assert.True((scenario is "success" or "apply-success" or "file-password")==result.Verified,result.Error);
+        Assert.True((scenario is "success" or "apply-success" or "file-password" or "reuse" or "reuse-changed" or "reuse-save")==invoked,result.Error);
+        Assert.True((scenario is "success" or "apply-success" or "file-password" or "reuse" or "reuse-changed" or "reuse-save")==result.Verified,result.Error);
         Assert.True((scenario == "cancel") == result.Uncertain, result.Error);
         Assert.Single(registry.Records);
         if (scenario == "cancel") Assert.Single(registry.Active); else Assert.Empty(registry.Active);
         Assert.Equal(scenario == "apply-success" ? "sha256:" + new string('d', 64) : oldId, (await new DockerClient(executable, owner, probe).FindTagAsync("desktop-linux", final, default))!.Id);
         var commands = await File.ReadAllTextAsync(calls);
-        if(scenario is "rate-limit" or "http-failure" or "timeout")
+        if(scenario is "rate-limit" or "http-failure" or "timeout" or "reuse" or "reuse-save")
         {
             Assert.DoesNotContain("\"build\"",commands);
             Assert.DoesNotContain("\"run\"",commands);
+        }
+        if (scenario == "reuse") Assert.Equal(reusable!.BuildOperationId, result.BuildOperationId);
+        if (scenario == "reuse-changed")
+        {
+            Assert.Equal(owner.Id, result.BuildOperationId);
+            Assert.Contains("\"build\"", commands);
         }
         Assert.DoesNotContain("push", commands);
         Assert.DoesNotContain("postPush", commands);
