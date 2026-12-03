@@ -351,7 +351,7 @@ public sealed class RemoteNavigationTests
                         .Single(item=>System.Windows.Automation.AutomationProperties.GetName(item)==name);
                     void HasPath(string suffix) => Assert.Contains(Walk(view).OfType<System.Windows.Controls.TextBlock>(),
                         item=>item.Text=="/srv/v8-ci/inputs/"+(suffix.StartsWith("base/",StringComparison.Ordinal)?"v8_ci_gitlab/":"software/")+suffix);
-                    HasPath("v8-runner/develop/v8-runner");
+                    HasPath("v8-runner/v8-runner");
                     foreach (var selector in selectors) selector.SelectedIndex=1;
                     var localBase=Walk((DependencyObject)selectors[0].Parent).OfType<System.Windows.Controls.TextBox>()
                         .Single(item=>System.Windows.Automation.AutomationProperties.GetName(item)=="Путь на ПК");
@@ -365,16 +365,16 @@ public sealed class RemoteNavigationTests
                     Field("Версия EDT").Text="2026.2.3";
                     HasPath("edt/2026_2_3/edt.tar.gz");
                     Field("Версия / ветка").Text="release/next";
-                    HasPath("v8-runner/release_next/v8-runner");
+                    HasPath("v8-runner/v8-runner");
                     Field("Репозиторий").Text="https://github.com/example/another-runner";
-                    HasPath("v8-runner/release_next/v8-runner");
+                    HasPath("v8-runner/v8-runner");
                     foreach (var selector in selectors) selector.SelectedIndex=0;
-                    HasPath("v8-runner/develop/v8-runner");
+                    HasPath("v8-runner/v8-runner");
                     source.SelectedIndex=2;
                     var check = Walk(view).OfType<System.Windows.Controls.Button>().Single(button=>Equals(button.Content,"Проверить состав"));
                     check.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
                     Assert.Contains(Walk(view).OfType<System.Windows.Controls.TextBlock>(),item=>item.Text=="Без EDT");
-                    HasPath("v8-runner/develop/v8-runner");
+                    HasPath("v8-runner/v8-runner");
                     Assert.Equal(3,Walk(view).OfType<System.Windows.Controls.Button>().Count(item=>
                         System.Windows.Automation.AutomationProperties.GetName(item)=="Копировать путь на сервере"));
                     Assert.Equal(2,Walk(view).OfType<System.Windows.Controls.Button>().Count(item=>item.IsVisible &&

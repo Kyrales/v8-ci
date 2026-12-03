@@ -55,6 +55,11 @@ public partial class ServersView
         steps.FontWeight = FontWeights.SemiBold;
         steps.Margin = new Thickness(0, 10, 0, 6);
         ContentPanel.Children.Add(steps);
+        if(store.Load().Any(item=>item.Id==profile.Id))
+        {
+            await ServerRunnerStorage.NormalizeAsync(transport,store,profile,ct);
+            profile=CurrentProfile(profile);
+        }
         var serverSoftware=await new ServerImageBuild(transport,profile).ReadSoftwareCatalogAsync(ct);
         var composition = new ImageCompositionView(this, profile.ImageInputs, true, imageDrafts.GetValueOrDefault(profile.Id),serverHistory:()=>serverSoftware);
         ContentPanel.Children.Add(composition);

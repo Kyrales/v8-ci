@@ -126,7 +126,10 @@ promote() {
     physical_directory "$parent"
     [[ ! -L $destination && ( ! -e $destination || -f $destination ) ]]
     [[ -f $source && ! -L $source ]]
-    if [[ $project == "$inputs_base/software" ]]; then
+    if [[ $destination == "$inputs_base/software/v8-runner/v8-runner" && -e $destination ]] && cmp -s -- "$source" "$destination"; then
+        return
+    fi
+    if [[ $project == "$inputs_base/software" && $destination != "$inputs_base/software/v8-runner/v8-runner" ]]; then
         local checksum=${parent##*/}
         [[ $checksum =~ ^[0-9a-f]{64}$ && $(sha256sum -- "$source" | cut -d' ' -f1) == "$checksum" ]]
         if [[ -e $destination ]]; then
@@ -137,7 +140,7 @@ promote() {
     temporary=$(mktemp -- "$parent/.input.XXXXXXXXXX")
     prepared+=("$temporary")
     rm -- "$temporary"
-    if [[ $project == "$inputs_base/software" ]]; then
+    if [[ $project == "$inputs_base/software" && $destination != "$inputs_base/software/v8-runner/v8-runner" ]]; then
         while IFS= read -r -d '' shared; do
             [[ $(stat -c %a -- "$shared") == "$mode" ]] || continue
             cmp -s -- "$source" "$shared" || continue
@@ -149,9 +152,13 @@ promote() {
     fi
     chmod "$mode" -- "$temporary"
     if [[ -e $destination ]]; then
-        backup=$(mktemp -- "$parent/.input.XXXXXXXXXX")
+        if [[ $destination == "$inputs_base/software/v8-runner/v8-runner" ]]; then
+            backup=$(mktemp -- context/inputs/.runner-backup.XXXXXXXXXX)
+        else
+            backup=$(mktemp -- "$parent/.input.XXXXXXXXXX")
+        fi
         rm -- "$backup"
-        ln -- "$destination" "$backup"
+        ln -- "$destination" "$backup" 2>/dev/null || cp --reflink=auto -- "$destination" "$backup"
     fi
     # Register before rename so a signal between the two cannot lose an old file.
     backups+=("$backup")

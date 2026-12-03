@@ -202,7 +202,7 @@ public sealed class RemoteImageBuildTests
         Assert.Contains(ssh.Uploads,item=>item.Contents=="runner contents");
         Assert.DoesNotContain("{{INPUT_",script);
         Assert.DoesNotContain("{{INPUTS_",script);
-        Assert.Contains("/v8-runner/develop/",script);
+        Assert.Contains("/v8-runner/",script);
         Assert.Contains("/v8-runner' 700",script);
         Assert.Contains("exec 7>>\"$input_lock\"",script);
         Assert.DoesNotContain("exec 9>>\"$input_lock\"",script);

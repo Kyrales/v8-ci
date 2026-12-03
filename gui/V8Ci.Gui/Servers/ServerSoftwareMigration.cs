@@ -10,6 +10,16 @@ internal sealed record SoftwareInputMigration(string Source,string Destination,s
 
 internal static class ServerSoftwareMigration
 {
+    internal static IEnumerable<ServerProfile> StoredConfigurations(ServerProfile profile)
+    {
+        yield return profile with{ProjectBindings=[]};
+        foreach(var binding in profile.ProjectBindings)
+        {
+            var key=JsonSerializer.Deserialize<string[]>(binding.Key)??throw new IOException("Некорректная привязка проекта.");
+            if(key.Length!=2)throw new IOException("Некорректная привязка проекта.");
+            yield return ServerProjectProfiles.ForProject(profile,new(key[0],key[1]));
+        }
+    }
     // Caller holds the endpoint input lease through publication, local save and unlink.
     internal static async Task<ServerProfile> RunAsync(IServerSsh ssh,ServerProfileStore store,ServerProfile connected,CancellationToken ct)
     {
@@ -34,14 +44,7 @@ internal static class ServerSoftwareMigration
         var sources=new HashSet<string>(StringComparer.Ordinal);
         foreach(var profile in profiles)
         {
-            var configurations=new List<ServerProfile>{profile with{ProjectBindings=[]}};
-            foreach(var binding in profile.ProjectBindings)
-            {
-                var key=JsonSerializer.Deserialize<string[]>(binding.Key)??throw new IOException("Некорректная привязка проекта.");
-                if(key.Length!=2)throw new IOException("Некорректная привязка проекта.");
-                configurations.Add(ServerProjectProfiles.ForProject(profile,new(key[0],key[1])));
-            }
-            foreach(var configuration in configurations)
+            foreach(var configuration in StoredConfigurations(profile))
             foreach(var inputs in new[]{configuration.ImageInputs,configuration.PendingImageInputs,configuration.LocalImageDelivery?.Inputs,
                 configuration.LocalImageDelivery?.Artifact?.Inputs}.Concat(configuration.DistributionCleanupInputs).OfType<RemoteImageInputs>())
             {
@@ -50,7 +53,6 @@ internal static class ServerSoftwareMigration
                 _=builder.Describe(Guid.NewGuid(),inputs);
                 Add(inputs.Platform,"platform",inputs.PlatformVersion);
                 Add(inputs.Edt,"edt",inputs.EdtVersion);
-                Add(new("",inputs.RunnerServerPath){StorageScope=inputs.RunnerStorageScope,ContentSha256=inputs.RunnerSha256},"v8-runner",inputs.RunnerRevision);
                 void Add(RemoteImageInput? input,string component,string version)
                 {
                     if(input?.ExistingServerPath is not {} path||input.StorageScope==ServerImageBuild.SoftwareStorageScope||!sources.Add(path))return;
@@ -76,7 +78,7 @@ internal static class ServerSoftwareMigration
         // The saved references are durable before any old link can disappear.
         var cleanup=await Execute("cleanup",new{Migrations=migrations},[]);
         if(cleanup.ExitCode is not (0 or 75))throw new IOException("Общие пути сохранены; удаление прежних копий будет повторено: "+cleanup.Error);
-        return root;
+        return await ServerRunnerStorage.NormalizeAsync(ssh,store,connected,ct);
 
         Task<ServerCommandResult> Execute(string mode,object payload,IEnumerable<string> ownershipChecks)
         {

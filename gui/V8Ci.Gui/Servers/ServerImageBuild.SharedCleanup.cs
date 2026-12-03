@@ -34,11 +34,14 @@ public sealed partial class ServerImageBuild
             marker=root/'.v8-ci-owner'
             if owned(root,stat.S_ISDIR) and not os.path.ismount(root) and owned(marker,stat.S_ISREG) and marker.read_text().strip()=='v8-ci-software-v1':
                 for component,name in [('platform','platform.run'),('edt','edt.tar.gz'),('v8-runner','v8-runner')]:
-                    for p in (root/component).glob('*/*/'+name):
-                        if not re.fullmatch('[0-9a-f]{64}',p.parent.name) or not owned(p,stat.S_ISREG):continue
+                    candidates=list((root/component).glob('*/*/'+name))
+                    if component=='v8-runner':candidates.append(root/component/name)
+                    for p in candidates:
+                        flat=p==root/'v8-runner/v8-runner'
+                        if (not flat and not re.fullmatch('[0-9a-f]{64}',p.parent.name)) or not owned(p,stat.S_ISREG):continue
                         if mounted(p):continue
                         with p.open('rb') as f:sha=hashlib.file_digest(f,'sha256').hexdigest()
-                        if sha!=p.parent.name:continue
+                        if not flat and sha!=p.parent.name:continue
                         p.unlink();removed.append(str(p))
             print(json.dumps(removed))
             """;

@@ -10,11 +10,13 @@ namespace V8Ci.Gui.Servers;
 public sealed partial class ServerImageBuild
 {
     internal const string SoftwareStorageScope="v8-ci-software-v1";
+    internal const string SharedRunnerPath="/srv/v8-ci/inputs/software/v8-runner/v8-runner";
     internal static string SharedSoftwarePath(string component,string version,string sha256)
     {
         if(component is not ("platform" or "edt" or "v8-runner")||!Regex.IsMatch(sha256,@"\A[0-9a-f]{64}\z"))
             throw new ArgumentException("Неверный компонент или SHA-256 общего файла.");
-        var name=component switch{"platform"=>"platform.run","edt"=>"edt.tar.gz",_=>"v8-runner"};
+        if(component=="v8-runner")return SharedRunnerPath;
+        var name=component=="platform"?"platform.run":"edt.tar.gz";
         return "/srv/v8-ci/inputs/software/"+component+"/"+ReadableSegment(version)+"/"+sha256+"/"+name;
     }
     internal string CheckStoredSoftwareInput(RemoteImageInput input,string path)=>StoredInputCheck(input,path);
@@ -83,10 +85,12 @@ public sealed partial class ServerImageBuild
 
     private string Destination(RemoteImageInput input,string component,string name,string relative)
     {
-        var destination=component=="ci-image-inputs"?ReadableInputRoot+"/"+relative:
+        var destination=component=="v8-runner"?SharedRunnerPath:component=="ci-image-inputs"?ReadableInputRoot+"/"+relative:
             input.ContentSha256 is {} hash?SharedSoftwarePath(component,relative.Split('/')[1],hash):root+"/inputs/software/"+relative;
         if(input.ExistingServerPath is not { } existing)return destination;
         ValidateAbsolutePath(existing);
+        if(component=="v8-runner"&&input.StorageScope==SoftwareStorageScope&&
+            (existing==SharedRunnerPath||Regex.IsMatch(existing,@"\A/srv/v8-ci/inputs/software/v8-runner/[^/]+/(?:[0-9a-f]{64}/)?v8-runner\z")))return destination;
         if(component!="ci-image-inputs"&&input.StorageScope==SoftwareStorageScope&&input.ContentSha256 is {} checksum&&
             existing==SharedSoftwarePath(component,relative.Split('/')[1],checksum))return destination;
         if(component!="ci-image-inputs"&&input.StorageScope==SoftwareStorageScope&&existing==root+"/inputs/software/"+relative)return destination;
@@ -119,7 +123,7 @@ public sealed partial class ServerImageBuild
         {
             if(!path.StartsWith(root+"/inputs/software/",StringComparison.Ordinal)||path.Split('/').Any(part=>part is "." or "..")||
                 input.ContentSha256 is {} hash&&(!Regex.IsMatch(hash,@"\A[0-9a-f]{64}\z")||
-                !path.Contains("/"+hash+"/",StringComparison.Ordinal)&&!Regex.IsMatch(path,@"\A/srv/v8-ci/inputs/software/(platform|edt|v8-runner)/[^/]+/(platform\.run|edt\.tar\.gz|v8-runner)\z")))
+                path!=SharedRunnerPath&&!path.Contains("/"+hash+"/",StringComparison.Ordinal)&&!Regex.IsMatch(path,@"\A/srv/v8-ci/inputs/software/(platform|edt|v8-runner)/[^/]+/(platform\.run|edt\.tar\.gz|v8-runner)\z")))
                 throw new ArgumentException("Неверный путь или SHA-256 общего компонента.");
             var softwareMarker=root+"/inputs/software/.v8-ci-owner";
             return check+" && "+RegularFile(softwareMarker)+" && test \"$(cat -- "+Quote(softwareMarker)+")\" = "+Quote(SoftwareStorageScope)+
@@ -157,7 +161,7 @@ public sealed partial class ServerImageBuild
         ComponentImageRecipe.ValidateReference(imageReference);
         if(!Hash.IsMatch(imageId))throw new IOException("Не подтверждён ID итогового образа.");
         var checks=new[]{(Path:platform,Input:inputs.Platform),(Path:edt,Input:inputs.Edt),
-            (Path:runner,Input:new RemoteImageInput("",runner){StorageScope=inputs.RunnerStorageScope,ContentSha256=inputs.RunnerSha256})}
+            (Path:runner,Input:new RemoteImageInput("",runner){StorageScope=inputs.RunnerStorageScope,ContentSha256=runner==SharedRunnerPath?null:inputs.RunnerSha256})}
             .Where(item=>item.Path is not null)
             .Select(item=>$"if test -e {Quote(item.Path!)} || test -L {Quote(item.Path!)}; then {StoredInputCheck(item.Input!,item.Path!)}; fi");
         var targets=new[]{platform,edt,runner}.OfType<string>().Select(Quote);

@@ -76,7 +76,7 @@ public sealed class ReadableInputPathsTests
         Assert.Equal("/srv/v8-ci/inputs/software/platform/8_5_4_2072/platform.run",first.PlatformPath);
         Assert.Equal("/srv/v8-ci/inputs/software/edt/2026_2_2/edt.tar.gz",first.EdtPath);
         Assert.Equal(first.BasePath,again.BasePath);Assert.Equal(first.PlatformPath,again.PlatformPath);Assert.Equal(first.EdtPath,again.EdtPath);
-        Assert.Equal("/srv/v8-ci/inputs/software/v8-runner/develop/v8-runner",first.RunnerPath);
+        Assert.Equal("/srv/v8-ci/inputs/software/v8-runner/v8-runner",first.RunnerPath);
     }
 
     [Fact]
@@ -113,10 +113,10 @@ public sealed class ReadableInputPathsTests
     }
 
     [Fact]
-    public void RunnerVersionsAndBranchNamesHaveReadableFolders()
+    public void RunnerVersionsAndBranchesShareOneServerFile()
     {
         var builder=new ServerImageBuild(null!,Profile);
-        Assert.EndsWith("/v8-runner/0_11_2/v8-runner",builder.Preview(Guid.NewGuid(),Inputs with {RunnerRevision="0.11.2"}).RunnerPath);
-        Assert.EndsWith("/v8-runner/feature_new_runner/v8-runner",builder.Preview(Guid.NewGuid(),Inputs with {RunnerRevision="feature/new.runner"}).RunnerPath);
+        Assert.EndsWith("/v8-runner/v8-runner",builder.Preview(Guid.NewGuid(),Inputs with {RunnerRevision="0.11.2"}).RunnerPath);
+        Assert.EndsWith("/v8-runner/v8-runner",builder.Preview(Guid.NewGuid(),Inputs with {RunnerRevision="feature/new.runner"}).RunnerPath);
     }
 }

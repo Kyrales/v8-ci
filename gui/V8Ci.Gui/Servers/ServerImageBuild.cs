@@ -645,7 +645,7 @@ public sealed partial class ServerImageBuild
             ["PUBLISH"] = "", // Only a verified image is published under its final component tag.
             ["INPUTS_BASE"]=Quote(root+"/inputs"),["INPUT_OWNER"]=Quote(InputStorageScope),
             ["INPUT_LOCK"]=Quote(root+"/.input-store.lock"),
-            ["PROMOTE"] = string.Join('\n', promotions)+"\n"+CatalogPublication(plan.Promote(inputs))
+            ["PROMOTE"] = string.Join('\n', promotions)+"\n"+CatalogPublication(plan.Promote(inputs))+"\n"+ServerRunnerStorage.PruneScript
         };
         return Regex.Replace(script, @"\{\{([A-Z_]+)\}\}", match => replacements[match.Groups[1].Value]);
     }
