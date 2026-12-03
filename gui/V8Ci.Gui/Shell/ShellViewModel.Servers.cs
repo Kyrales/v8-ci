@@ -13,22 +13,38 @@ public sealed partial class ShellViewModel
         Changed(nameof(RemoteImagesRequest));
     }
     internal async Task SelectRemoteImageAsync(ServerImage image,CancellationToken ct,ServerProfileStore? targetStore=null,bool persist=true)
+        => await CheckRemoteImageAsync(image,ct,targetStore,persist,select:true);
+
+    internal Task ApproveRemoteImageAsync(ServerImage image,CancellationToken ct,ServerProfileStore targetStore)
+        => CheckRemoteImageAsync(image,ct,targetStore,persist:true,select:false);
+
+    private async Task CheckRemoteImageAsync(ServerImage image,CancellationToken ct,ServerProfileStore? targetStore,bool persist,bool select)
     {
         if(RemoteWorkspace is not {} workspace||Documents is not {} documents)throw new System.IO.IOException("Подключитесь к серверу.");
         if(!string.IsNullOrWhiteSpace(workspace.Profile.CiProvider))throw new System.IO.IOException("Образ управляется подключённым CI-провайдером.");
         if(!Operations.CanUseProject(documents.Project))throw new System.IO.IOException("Проект занят операцией.");
         using var lifetime=CancellationTokenSource.CreateLinkedTokenSource(ct,workspace.Connection);
-        await Docker.ImageCompatibility.CheckRemoteAsync(workspace.Ssh,image.Id,Docker.ImageCompatibility.RequiresEdt(documents),lifetime.Token);
-        var current=await workspace.Ssh.RunAsync("docker image inspect --format '{{.Id}}' -- "+ServerSsh.Quote(image.Reference),lifetime.Token);
+        var configPath = workspace.Profile.DockerConfigPath;
+        var executionProfile = documents.ReadYamlScalar(documents.ConfigurationPath, ["default_profile"]);
+        var requiresEdt = System.IO.File.Exists(documents.ConfigurationPath)
+            ? ServerDirectRun.RequiresEdt(documents.ConfigurationPath, executionProfile) == true
+            : Docker.ImageCompatibility.RequiresEdt(documents);
+        var edtChecked = await Docker.ImageCompatibility.CheckRemoteAsync(workspace.Ssh,image.Id,requiresEdt,lifetime.Token,configPath);
+        var current=await workspace.Ssh.RunAsync(ServerRegistry.DockerCommand(configPath)+" image inspect --format '{{.Id}}' -- "+ServerSsh.Quote(image.Reference),lifetime.Token);
         if(current.ExitCode!=0||current.Output.Trim()!=image.Id)throw new System.IO.IOException("Образ изменился во время проверки. Обновите список.");
         lifetime.Token.ThrowIfCancellationRequested();
-        if(RemoteWorkspace!=workspace||Documents!=documents||!Operations.CanUseProject(documents.Project))throw new System.IO.IOException("Проект или подключение изменились.");
+        if(RemoteWorkspace!=workspace||Documents!=documents||!Operations.CanUseProject(documents.Project))
+            throw new System.IO.IOException("Проект или подключение изменились.");
         if(!persist)return;
-        var store=targetStore??new ServerProfileStore();var profiles=store.Load(LocalProjectKey.From(documents)).ToList();
-        var index=profiles.FindIndex(value=>value.Id==workspace.Profile.Id);
-        if(index<0||!profiles[index].Host.Equals(workspace.Profile.Host,StringComparison.OrdinalIgnoreCase)||profiles[index].Port!=workspace.Profile.Port||!string.IsNullOrWhiteSpace(profiles[index].CiProvider))throw new System.IO.IOException("Настройки сервера изменились.");
-        var updated=ServerRunImages.WithSelection(profiles[index],LocalProjectKey.From(documents),image.Reference,image.Id);
-        profiles[index]=updated;store.Save(profiles);RefreshConnectedProfile(updated);
+        var store=targetStore??new ServerProfileStore();
+        var key=LocalProjectKey.From(documents);
+        var updated=store.UpdateConnected(workspace.Profile,key,profile =>
+        {
+            if(!string.IsNullOrWhiteSpace(profile.CiProvider))throw new System.IO.IOException("Настройки сервера изменились.");
+            if(!image.IsCiImage || !select) profile=ServerRunImages.WithApproval(profile,key,image,edtChecked);
+            return select ? ServerRunImages.WithSelection(profile,key,image.Reference,image.Id) : profile;
+        });
+        RefreshConnectedProfile(updated);
     }
     internal int CurrentPcImagesRequest { get; private set; }
     internal Guid? RequestedCurrentPcBuild { get; private set; }

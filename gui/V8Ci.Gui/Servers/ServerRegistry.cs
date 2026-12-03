@@ -41,8 +41,11 @@ public sealed class ServerRegistry
         this.dockerConfigPath = string.IsNullOrWhiteSpace(dockerConfigPath) ? null : ValidateAbsolutePath(dockerConfigPath);
         RegistryHost = string.Equals(registry?.Trim(), "local", StringComparison.OrdinalIgnoreCase) ? null :
             string.IsNullOrWhiteSpace(registry) ? RegistryFromImage(this.workingImage) : NormalizeHost(registry);
-        docker = this.dockerConfigPath is null ? "docker" : "docker --config " + Quote(this.dockerConfigPath);
+        docker = DockerCommand(this.dockerConfigPath);
     }
+
+    internal static string DockerCommand(string? configPath) => string.IsNullOrWhiteSpace(configPath)
+        ? "docker" : "docker --config " + Quote(ValidateAbsolutePath(configPath));
 
     public string? RegistryHost { get; }
 

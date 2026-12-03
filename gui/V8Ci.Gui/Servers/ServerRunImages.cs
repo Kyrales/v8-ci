@@ -3,6 +3,7 @@ using System.Text.Json;
 namespace V8Ci.Gui.Servers;
 
 public sealed record ServerRunImage(string Reference, string Id);
+public sealed record ServerImageApproval(string Reference, string Id, bool EdtChecked, string Endpoint);
 
 internal static class ServerRunImages
 {
@@ -12,6 +13,28 @@ internal static class ServerRunImages
         return JsonSerializer.Serialize(new[]{key.ProjectId,key.ConfigurationPath});
     }
     internal static ServerRunImage? Direct(ServerProfile profile,LocalProjectKey project)=>profile.DirectImages.GetValueOrDefault(Key(project));
+    private static string Endpoint(ServerProfile profile) => JsonSerializer.Serialize(new object?[]
+    {
+        profile.Host.ToUpperInvariant(), profile.Port, profile.HostKeyFingerprint, profile.Username, profile.DockerConfigPath
+    });
+
+    internal static bool IsApproved(ServerProfile profile, LocalProjectKey project, ServerImage image, bool requiresEdt) =>
+        string.IsNullOrWhiteSpace(profile.CiProvider) &&
+        profile.ImageApprovals.GetValueOrDefault(Key(project)) is { } approvals &&
+        approvals.Any(approval => approval.Endpoint == Endpoint(profile) &&
+            approval.Reference == image.Reference && approval.Id == image.Id && (!requiresEdt || approval.EdtChecked));
+
+    internal static ServerProfile WithApproval(ServerProfile profile, LocalProjectKey project, ServerImage image, bool edtChecked)
+    {
+        var key = Key(project);
+        var endpoint = Endpoint(profile);
+        var approvals = new Dictionary<string, ServerImageApproval[]>(profile.ImageApprovals);
+        var current = approvals.GetValueOrDefault(key) ?? [];
+        edtChecked |= IsApproved(profile, project, image, requiresEdt: true);
+        approvals[key] = [..current.Where(item => item.Endpoint == endpoint && item.Reference != image.Reference),
+            new(image.Reference, image.Id, edtChecked, endpoint)];
+        return profile with { ImageApprovals = approvals };
+    }
     internal static string? Get(ServerProfile profile,LocalProjectKey project)=>string.IsNullOrWhiteSpace(profile.CiProvider)
         ?Direct(profile,project)?.Reference:profile.WorkingImage;
     internal static ServerProfile WithSelection(ServerProfile profile,LocalProjectKey project,string reference,string id="")

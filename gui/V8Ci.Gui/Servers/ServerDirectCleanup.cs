@@ -25,7 +25,7 @@ internal static class ServerDirectCleanup
             $"ExecStart=/usr/bin/python3 {scriptPath}\nTimeoutStartSec=30min\n";
         var timer = $"[Unit]\nDescription=v8-ci direct SSH run retention\n[Timer]\nOnCalendar=*-*-* 06,18:00:00 Europe/Moscow\n" +
             $"Persistent=true\nUnit={unit}.service\n[Install]\nWantedBy=timers.target\n";
-        var payload = JsonSerializer.Serialize(new { unit, scriptPath, script, service, timer });
+        var payload = JsonSerializer.Serialize(new { unit, scriptPath, script, service, timer, root });
         var result = await ServerAutoClean.RunSetupAsync(ssh,
             "import json\np=json.loads(" + JsonSerializer.Serialize(payload) + ")\n" + Install, "v8-ci-direct-clean-install-" + id, ct);
         if (result.ExitCode != 0) throw new IOException("Не удалось настроить очистку SSH-запусков. " + result.Error.Trim());
@@ -85,7 +85,7 @@ for project in sorted(base.iterdir()):
 """;
 
     private const string Install = """
-import os,pathlib,subprocess,tempfile,fcntl
+import os,pathlib,subprocess,tempfile,fcntl,json,re,shlex
 os.umask(0o022)
 def checked(*args):
  result=subprocess.run(args,text=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=60)
@@ -95,6 +95,31 @@ with open('/run/lock/v8-ci-direct-clean-install.lock','a') as lock:
  fcntl.flock(lock,fcntl.LOCK_EX)
  directory=pathlib.Path('/etc/v8-ci'); directory.mkdir(mode=0o755,exist_ok=True)
  if str(directory.resolve())!=str(directory): raise RuntimeError('Redirected service directory')
+ helpers=[]
+ for row in checked('systemctl','list-unit-files','--type=timer','--no-legend','--no-pager').splitlines():
+  name=row.split()[0]
+  if name==p['unit']+'.timer' or not re.fullmatch(r'[A-Za-z0-9_.@:-]+\.timer',name): continue
+  for target in checked('systemctl','show',name,'--property=Triggers','--value').split():
+   if not target.endswith('.service'): continue
+   content=checked('systemctl','cat',target,'--no-pager')
+   commands=[]
+   for line in content.replace(chr(92)+chr(10),' ').splitlines():
+    line=line.strip()
+    if line=='ExecStart=': commands=[]
+    elif line.startswith('ExecStart='): commands.append(line[10:])
+   for command in commands:
+    if 'v8-ci-direct-clean-' not in command: continue
+    args=shlex.split(command)
+    found=[arg for arg in args if re.fullmatch(r'/etc/v8-ci/v8-ci-direct-clean-[a-f0-9]{16}\.py',arg)]
+    if len(found)!=1: raise RuntimeError('Cannot confirm existing direct cleanup scope: '+name)
+    helpers.append((name,pathlib.Path(found[0])))
+ for name,other in helpers:
+  if not other.is_file() or other.is_symlink() or other.stat().st_uid!=0:
+   raise RuntimeError('Cannot confirm existing direct cleanup scope: '+name)
+  with other.open() as source: first=source.readline(4096)
+  if not first.startswith('ROOT='): raise RuntimeError('Cannot confirm existing direct cleanup scope: '+name)
+  left,right=os.path.realpath(json.loads(first[5:])),os.path.realpath(p['root'])
+  if os.path.commonpath([left,right]) in (left,right): raise RuntimeError('Conflicting direct cleanup schedule: '+name)
  targets={pathlib.Path(p['scriptPath']):p['script'],pathlib.Path('/etc/systemd/system',p['unit']+'.service'):p['service'],
           pathlib.Path('/etc/systemd/system',p['unit']+'.timer'):p['timer']}
  if all(path.is_file() and not path.is_symlink() and path.read_text()==text for path,text in targets.items()):

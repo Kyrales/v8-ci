@@ -187,6 +187,7 @@ public partial class ServersView
 
     private async Task WithCurrentImages(ServerProfile profile,IServerSsh transport,Func<ServerProfile,Task> apply,CancellationToken ct)
     {
+        profile = CurrentProfile(profile);
         if (profile.CiProvider != "GitLab")
         {
             if (profile.CiProvider == "GitFlic")

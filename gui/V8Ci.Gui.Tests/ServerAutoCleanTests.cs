@@ -82,12 +82,15 @@ public sealed class ServerAutoCleanTests
     [InlineData(false,"n/a",false)]
     [InlineData(false,"0",false)]
     [InlineData(false,"garbage",false)]
-    public async Task RealProbeRecognizesEffectiveCleanupAndRejectsAnotherPolicy(bool preview,string next,bool active)
+    [InlineData(false,"Fri 2026-11-27 18:00:00 MSK",true,true)]
+    public async Task RealProbeRecognizesEffectiveCleanupAndRejectsAnotherPolicy(bool preview,string next,bool active,bool conflict=false)
     {
         string? probe = null;
         var ssh = new FakeSsh((_, input) => { probe = input; return new(0,"[]",""); });
         await new ServerAutoClean(ssh,new()).InspectAsync(default);
         var shim = """
+            def managed_roots(policy_path,root_id=None,retention='24h'):
+                return [os.path.realpath('/another/state' if not CONFLICT and policy_path.startswith('/another/') else '/srv/v8-ci')]
             def checked(*args):
                 if 'list-unit-files' in args: return 'v8-ci-state-retention.timer enabled enabled\nother.timer enabled enabled'
                 name=args[2]
@@ -95,15 +98,21 @@ public sealed class ServerAutoCleanTests
                 if '--property=NextElapseUSecRealtime' in args: return NEXT
                 if name.endswith('.service'):
                     policy_path=policy if name.startswith('v8-ci-state') else '/another/policy.yaml'
-                    return 'ExecStart='+binary+' --policy '+policy_path+' clean --older-than 24h --root-id primary'+PREVIEW
+                    return 'ExecStart='+binary+' --policy '+policy_path+' clean --older-than 24h'+PREVIEW
                 return 'OnCalendar=06,18:00:00'
             def run(*args):
                 class Result: pass
                 result=Result(); result.stdout='enabled' if 'is-enabled' in args else 'active'
                 return result
             """;
-        shim=shim.Replace("NEXT",System.Text.Json.JsonSerializer.Serialize(next)).Replace("PREVIEW",preview ? "' --dry-run'" : "''");
+        shim=shim.Replace("NEXT",System.Text.Json.JsonSerializer.Serialize(next)).Replace("PREVIEW",preview ? "' --dry-run'" : "''")
+            .Replace("CONFLICT",conflict ? "True" : "False");
         var executable = probe!.Replace("# inspect-auto-clean",shim + "\n# inspect-auto-clean");
+        if (conflict)
+        {
+            Assert.Contains("Conflicting cleanup schedule", Assert.ThrowsAny<Xunit.Sdk.XunitException>(() => RunPython(executable)).Message);
+            return;
+        }
         var result = System.Text.Json.JsonSerializer.Deserialize<ServerAutoCleanStatus[]>(RunPython(executable));
         var status = Assert.Single(result!);
         Assert.Equal("v8-ci-state-retention.timer",status.Unit);

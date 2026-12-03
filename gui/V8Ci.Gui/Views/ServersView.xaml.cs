@@ -134,6 +134,7 @@ public partial class ServersView : UserControl
         ssh = null;
         inspection = null;
         imageCount = null;
+        observedImages = null;
         sessionCredential = null;
         StatusText.Text = "";
         if (DataContext is ShellViewModel shell)
@@ -148,14 +149,9 @@ public partial class ServersView : UserControl
     {
         var scope=Shell.Documents is {} documents?ServerProjectProfiles.Key(LocalProjectKey.From(documents)):null;
         if(profile.ProjectScope!=scope)throw new IOException("Проект изменился. Откройте настройки сервера заново.");
-        var storedProfiles=LoadProfiles();
-        profiles.Clear();profiles.AddRange(storedProfiles);
-        var latest=storedProfiles.FirstOrDefault(value=>value.Id==profile.Id);
-        if(latest is not null&&latest.Host.Equals(profile.Host,StringComparison.OrdinalIgnoreCase)&&latest.Port==profile.Port)profile=profile with{DirectImages=latest.DirectImages};
-        var index = profiles.FindIndex(item => item.Id == profile.Id);
-        var next = profiles.ToList();
-        if (index < 0) next.Add(profile); else next[index] = profile;
-        store.Save(next);
+        store.SaveOne(profile);
+        var next = LoadProfiles();
+        profile = next.First(item => item.Id == profile.Id);
         profiles.Clear();
         profiles.AddRange(next);
         if(DataContext is ShellViewModel model)model.RefreshConnectedProfile(profile);
@@ -167,8 +163,11 @@ public partial class ServersView : UserControl
     }
     private ServerProfile CurrentProfile(ServerProfile profile)
     {
-        var current=profiles.FirstOrDefault(item=>item.Id==profile.Id)??profile;
-        if(current.ProjectScope!=profile.ProjectScope||!current.Host.Equals(profile.Host,StringComparison.OrdinalIgnoreCase)||current.Port!=profile.Port)
+        var current=LoadProfiles().FirstOrDefault(item=>item.Id==profile.Id);
+        if (current is null && DataContext is ShellViewModel { Documents: not null })
+            throw new IOException("Профиль сервера удалён. Обновите список серверов.");
+        current ??= profiles.FirstOrDefault(item=>item.Id==profile.Id) ?? profile;
+        if(current.ProjectScope!=profile.ProjectScope||!current.Host.Equals(profile.Host,StringComparison.OrdinalIgnoreCase)||current.Port!=profile.Port||current.HostKeyFingerprint!=profile.HostKeyFingerprint||current.Username!=profile.Username||current.DockerConfigPath!=profile.DockerConfigPath)
             throw new IOException("Проект или подключение изменились. Откройте настройки сервера заново.");
         return current;
     }
@@ -210,7 +209,7 @@ public partial class ServersView : UserControl
         if (profile.PendingImageChange is not null || profile.PendingMaintenance is not null)
             ContentPanel.Children.Add(Row("Переключение CI-образа","Проверьте фактическое состояние GitLab и Runner.",
                 Button("Проверить результат",() => ReviewMaintenanceAsync(profile,transport,token))));
-        ContentPanel.Children.Add(Row("Рабочий CI-образ", EffectiveServerImage(profile) ?? "Рабочий образ не определён",imageActions));
+        ContentPanel.Children.Add(Row("Рабочий CI-образ", WorkingImageDescription(profile),imageActions));
         var paths = new StackPanel();
         var stateRoot = Input(paths,"Путь к состоянию",profile.StateRoot,true);
         var binary = Input(paths,"Путь к v8-ci",profile.BinaryPath,true);
@@ -345,7 +344,8 @@ public partial class ServersView : UserControl
             ? await Registry(profile,candidate).ListImagesAsync(token) : null;
         token.ThrowIfCancellationRequested();
         DisconnectCore();
-        imageCount = connectedImages?.Where(item => item.IsCiImage).Select(item => item.Id).Distinct().Count();
+        imageCount = connectedImages?.Where(item => IsProjectCiImage(profile, item)).Select(item => item.Id).Distinct().Count();
+        observedImages = connectedImages;
         selected = profile;
         ssh = candidate;
         sessionCredential = credential;
@@ -476,5 +476,35 @@ public partial class ServersView : UserControl
         copy.ToolTip = "Копировать путь: " + label;
         AutomationProperties.SetName(copy,"Копировать путь: " + label);
         return copy;
+    }
+
+    private void AddSavedFilePaths(TextBox field, string label, Func<IEnumerable<string>> paths)
+    {
+        var button = Button("▼", () => { });
+        button.Width = 34;
+        button.Padding = new Thickness(0);
+        button.ToolTip = "Выбрать сохранённый путь";
+        AutomationProperties.SetName(button, "Сохранённые пути: " + label);
+        button.Click += (_, _) =>
+        {
+            var menu = new ContextMenu
+            {
+                MaxHeight = 360, MaxWidth = 900, PlacementTarget = field,
+                Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom
+            };
+            foreach (var path in paths())
+            {
+                var item = new MenuItem { Header = new TextBlock { Text = path, TextTrimming = TextTrimming.CharacterEllipsis }, ToolTip = path };
+                item.Click += (_, _) => field.Text = path;
+                menu.Items.Add(item);
+            }
+            if (menu.Items.Count == 0)
+                menu.Items.Add(new MenuItem { Header = "Нет сохранённых путей", IsEnabled = false });
+            button.ContextMenu = menu;
+            menu.IsOpen = true;
+        };
+        var row = (DockPanel)field.Parent;
+        DockPanel.SetDock(button, Dock.Right);
+        row.Children.Insert(row.Children.IndexOf(field), button);
     }
 }

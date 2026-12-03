@@ -33,6 +33,7 @@ public sealed record ServerProfile
     public string? CiProjectId { get; init; }
     public string? WorkingImage { get; init; }
     public Dictionary<string, ServerRunImage> DirectImages { get; init; } = [];
+    public Dictionary<string, ServerImageApproval[]> ImageApprovals { get; init; } = [];
     public string? LastBuiltImage { get; init; }
     public string? ImageRepository { get; init; }
     public string? RollbackImage { get; init; }
@@ -90,8 +91,61 @@ public sealed class ServerProfileStore(string? root = null, SecretStore? secrets
         WithWriteLock(() =>
         {
             var latest=Load();
-            Write(profiles.Select(profile=>ServerProjectProfiles.Persist(profile,latest.FirstOrDefault(item=>item.Id==profile.Id))).ToArray());
+            Write(profiles.Select(profile =>
+            {
+                var current = latest.FirstOrDefault(item => item.Id == profile.Id);
+                if (profile.ProjectScope is null) return profile;
+                var saved = ServerProjectProfiles.Persist(profile, current);
+                if (current is null || !SameEndpoint(current, profile) || profile.LegacyProfile is not { } original) return saved;
+                var direct = new Dictionary<string, ServerRunImage>(saved.DirectImages);
+                foreach (var pair in profile.DirectImages)
+                    if (original.DirectImages.GetValueOrDefault(pair.Key) != pair.Value) direct[pair.Key] = pair.Value;
+                return saved with { DirectImages = direct };
+            }).ToArray());
         });
+    }
+
+    internal ServerProfile UpdateConnected(ServerProfile connected, LocalProjectKey project,
+        Func<ServerProfile, ServerProfile> update)
+    {
+        ServerProfile? result = null;
+        WithWriteLock(() =>
+        {
+            var profiles = Load().ToArray();
+            var index = Array.FindIndex(profiles, profile => profile.Id == connected.Id);
+            if (index < 0 || !SameEndpoint(profiles[index], connected) ||
+                profiles[index].DockerConfigPath != connected.DockerConfigPath)
+                throw new IOException("Настройки подключения к серверу изменились.");
+            var latest = profiles[index];
+            result = update(ServerProjectProfiles.ForProject(latest, project));
+            profiles[index] = ServerProjectProfiles.Persist(result, latest, updateConnectedFields: true);
+            Write(profiles);
+        });
+        return result!;
+    }
+
+    internal void SaveOne(ServerProfile profile)
+    {
+        WithWriteLock(() =>
+        {
+            var latest = Load().ToList();
+            var index = latest.FindIndex(item => item.Id == profile.Id);
+            var current = index < 0 ? null : latest[index];
+            CheckSnapshot(profile, current);
+            var saved = ServerProjectProfiles.Persist(profile, current);
+            if (index < 0) latest.Add(saved);
+            else latest[index] = saved;
+            ValidateIdentities(latest);
+            Write(latest);
+        });
+    }
+
+    private static void CheckSnapshot(ServerProfile profile, ServerProfile? current)
+    {
+        if (profile.LegacyProfile is { } original && current is not null &&
+            (!SameEndpoint(original, current) || original.DockerConfigPath != current.DockerConfigPath ||
+             original.BinaryPath != current.BinaryPath || original.PolicyPath != current.PolicyPath || original.StateRoot != current.StateRoot))
+            throw new IOException("Профиль был переподключён. Обновите список серверов.");
     }
 
     internal void UpdateLegacyRecovery(ServerProfile original, ServerProfile updated)

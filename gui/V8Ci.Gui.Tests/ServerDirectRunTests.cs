@@ -8,6 +8,38 @@ namespace V8Ci.Gui.Tests;
 
 public sealed class ServerDirectRunTests
 {
+    [Fact]
+    public async Task ApprovedLegacyImageUsesExactIdAndChecksActualProfileEdtRequirement()
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            var root = directory.FullName;
+            var config = Path.Combine(root, "v8ci.yaml");
+            var runner = Path.Combine(root, "profile.yaml");
+            await File.WriteAllTextAsync(config, "project: root.yaml\nprofiles: {file: {project: profile.yaml}}\npipelines: {ci: [v8.prepare]}\n");
+            await File.WriteAllTextAsync(Path.Combine(root, "root.yaml"), "format: DESIGNER\n");
+            await File.WriteAllTextAsync(runner, "format: DESIGNER\n");
+            var key = new LocalProjectKey("project", config);
+            var id = "sha256:" + new string('a', 64);
+            var profile = ServerRunImages.WithApproval(new(), key, new("ci:ready", id, [], false), false);
+            var ssh = new FakeSsh { LegacyImage = true };
+            var service = new ServerDirectRun(ssh, profile, root);
+            var request = new DirectRunRequest(root, config, "ci", "file", null, new Dictionary<string, string>(), "ci:ready")
+                { ExpectedImageId = id, ProjectKey = key };
+
+            var run = await service.StartAsync(request, default);
+            Assert.Equal(id, run.ImageId);
+            Assert.Contains("\"--expected-docker-image-id\",\"" + id + "\"", ssh.LaunchPayload);
+            ssh.History = JsonSerializer.Serialize(new[] { run });
+            Assert.Equal(id, Assert.Single(await service.ListAsync(default)).ImageId);
+            await File.WriteAllTextAsync(runner, "format: EDT\n");
+            ssh.Files.Clear();
+            await Assert.ThrowsAsync<InvalidOperationException>(() => service.StartAsync(request, default));
+            Assert.Empty(ssh.Files);
+        }
+        finally { directory.Delete(true); }
+    }
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -233,16 +265,19 @@ public sealed class ServerDirectRunTests
     private sealed class FakeSsh:IServerSsh
     {
         internal int Calls; internal string LaunchPayload="";
-        internal bool FailUpload, FailLaunch, CleanupRequested;
+        internal bool FailUpload, FailLaunch, CleanupRequested, LegacyImage;
+        internal string? History;
         internal Dictionary<string,string> Files=new();
         public Task<ServerCommandResult> RunAsync(string command,CancellationToken ct,string? standardInput=null,TimeSpan? timeout=null)
         {
             Calls++;
+            if (History is not null && standardInput?.Contains("result=[]")==true)
+                return Task.FromResult(new ServerCommandResult(0,History,""));
             if(standardInput?.Contains("# managed-scanner-probe")==true)return Task.FromResult(new ServerCommandResult(0,JsonSerializer.Serialize(new {Context="default",Endpoint="unix:///var/run/docker.sock",ImageId="sha256:"+new string('b',64)}),""));
             if(standardInput?.Contains("# discard-staging")==true) CleanupRequested=true;
             var hash="sha256:"+new string('a',64);
             if(command.Contains("image ls --digests")) return Task.FromResult(new ServerCommandResult(0,"ci\tready\t"+hash+"\t<none>",""));
-            if(command.Contains("label=v8-ci.runtime")) return Task.FromResult(new ServerCommandResult(0,hash,""));
+            if(command.Contains("label=v8-ci.runtime")) return Task.FromResult(new ServerCommandResult(0,LegacyImage ? "" : hash,""));
             if(standardInput?.Contains("tarfile.open")==true)
             {
                 if(FailLaunch) throw new IOException("SSH response lost after launch dispatch");

@@ -25,9 +25,14 @@ internal static class ServerProjectProfiles
         foreach(var field in Fields)json[field]=(binding?[field]??defaults[field])?.DeepClone();
         return json.Deserialize<ServerProfile>()! with {ProjectScope=key,LegacyProfile=profile.LegacyProfile??profile};
     }
-    internal static ServerProfile Persist(ServerProfile profile,ServerProfile? latest)
+    internal static ServerProfile Persist(ServerProfile profile,ServerProfile? latest,bool updateConnectedFields = false)
     {
-        if(profile.ProjectScope is not {} key)return profile;
+        if(profile.ProjectScope is not {} key)
+            return latest is null ? profile : profile with
+            {
+                ProjectBindings = latest.ProjectBindings, DirectImages = latest.DirectImages,
+                ImageApprovals = latest.ImageApprovals, LocalBinaryPath = latest.LocalBinaryPath
+            };
         var json=JsonSerializer.SerializeToNode(profile)!.AsObject();
         if(latest is not null&&(!latest.Host.Equals(profile.Host,StringComparison.OrdinalIgnoreCase)||latest.Port!=profile.Port))
         {
@@ -44,9 +49,10 @@ internal static class ServerProjectProfiles
         var bindings=latest?.ProjectBindings.ToDictionary(pair=>pair.Key,pair=>(JsonObject)pair.Value.DeepClone())??[];
         bindings[key]=binding;
         var result=json.Deserialize<ServerProfile>()!;
-        var direct=new Dictionary<string,ServerRunImage>(latest?.DirectImages??[]);
-        foreach(var pair in profile.DirectImages)direct[pair.Key]=pair.Value;
-        return result with {ProjectBindings=bindings,DirectImages=direct};
+        var direct = updateConnectedFields || latest is null ? profile.DirectImages : latest.DirectImages;
+        var approvals = updateConnectedFields || latest is null ? profile.ImageApprovals : latest.ImageApprovals;
+        var binaryPath = updateConnectedFields || latest is null ? profile.LocalBinaryPath : latest.LocalBinaryPath;
+        return result with { ProjectBindings = bindings, DirectImages = direct, ImageApprovals = approvals, LocalBinaryPath = binaryPath };
     }
     internal static IEnumerable<ServerProfile> Configurations(ServerProfile profile)
     {

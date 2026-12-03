@@ -131,8 +131,11 @@ public partial class ServersView
         ContentPanel.Children.Clear();
         Shell.ServersPageTitle="Получить из registry";
         var key=LocalProjectKey.From(Shell.Documents!);
-        var repository=Shell.LocalImages.Read(key)?.Composition.TargetRepository??"local";
-        var host=repository.StartsWith("local/",StringComparison.Ordinal)?"":repository.Split('/')[0];
+        var preferences=Shell.LocalImages.Read(key);
+        var reference=preferences?.WorkingImage?.Image.Reference??Shell.Run?.RunImageReference;
+        var registry=reference is null or "" or "Не задан" or "[скрыто]"
+            ?preferences?.Composition.TargetRepository?.Split('/')[0]:ServerImageTarget.Registry(new ServerProfile{WorkingImage=reference});
+        var host=registry is null or "local"?"":registry;
         var query=new LocalRegistryCatalog();
         var form=new RegistryPullView(host,null,ct,async reference=>
         {

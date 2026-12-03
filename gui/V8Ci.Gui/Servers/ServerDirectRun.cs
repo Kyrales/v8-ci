@@ -13,7 +13,10 @@ namespace V8Ci.Gui.Servers;
 
 internal sealed record DirectRunRequest(string ProjectRoot, string ConfigurationPath, string Pipeline, string Profile,
     IReadOnlyList<string>? OnlyStages, IReadOnlyDictionary<string,string> Environment, string ImageReference)
-{ public string? ExpectedImageId { get; init; } }
+{
+    public string? ExpectedImageId { get; init; }
+    public LocalProjectKey? ProjectKey { get; init; }
+}
 internal sealed record DirectRunSubmission(string Id, string Root, string ConfigurationPath, string Pipeline, string Profile)
 {
     public string? ImageReference { get; init; }
@@ -50,6 +53,26 @@ internal sealed partial class ServerDirectRun(IServerSsh ssh, ServerProfile prof
     internal string ProjectRoot => ServerSsh.ValidateAbsolutePath(profile.StateRoot).TrimEnd('/') + "/direct/" +
         Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(Path.GetFullPath(localProjectId).TrimEnd('\\','/').ToUpperInvariant())));
 
+    private static string RunnerReference(JsonObject config, JsonObject? selected)
+        => (selected?["project"] ?? config["project"])?.GetValue<string>() ?? "v8project.yaml";
+
+    internal static bool? RequiresEdt(string configurationPath, string? profileName)
+    {
+        try
+        {
+        var config = ParseConfiguration(File.ReadAllText(configurationPath));
+        var selected = profileName is null ? null : config["profiles"]?[profileName] as JsonObject;
+        var runner = RunnerReference(config, selected);
+        if (runner.Contains("${", StringComparison.Ordinal)) return null;
+        return RunnerSourceRequirements.NeedsEdt(ParseConfiguration(File.ReadAllText(
+            Path.GetFullPath(runner, Path.GetDirectoryName(configurationPath)!))));
+        }
+        catch (YamlDotNet.Core.YamlException error)
+        {
+            throw new IOException("Проверьте синтаксис настроек runner.", error);
+        }
+    }
+
     internal async Task<DirectRunSubmission> StartAsync(DirectRunRequest request, CancellationToken ct)
     {
         var implicitProfile=string.IsNullOrWhiteSpace(request.Profile);
@@ -85,7 +108,7 @@ internal sealed partial class ServerDirectRun(IServerSsh ssh, ServerProfile prof
         foreach(var (section,stage) in new[]{("release","release.publish"),("report","report.publish"),("notify","notify.send"),("sonar","sonar.scan")})
             if(!steps.Contains(stage) || request.OnlyStages is { } only && !only.Contains(stage)) effective.Remove(section);
         var scannerIdentity=effective["sonar"] is JsonObject sonar?await PrepareScannerAsync(sonar,ct):null;
-        var runnerValue=(selected["project"]??effective["project"])?.GetValue<string>()??"v8project.yaml";
+        var runnerValue=RunnerReference(effective, selected);
         runnerValue=Regex.Replace(runnerValue,@"\$\{([A-Za-z_][A-Za-z0-9_]*)\}",match=>
             request.Environment.TryGetValue(match.Groups[1].Value,out var value)?value:throw new IOException("Не задана переменная пути проекта: "+match.Groups[1].Value));
         var runnerPath=Path.GetFullPath(runnerValue,Path.GetDirectoryName(config)!);
@@ -112,8 +135,14 @@ internal sealed partial class ServerDirectRun(IServerSsh ssh, ServerProfile prof
             // Resolve the tag on the target daemon, then pin both configuration and invocation.
             var images = await new ServerRegistry(ssh,profile.Registry,profile.WorkingImage,profile.DockerConfigPath).ListImagesAsync(ct);
             var image = images.FirstOrDefault(value=>value.Reference==request.ImageReference || value.Id==request.ImageReference || value.Digests.Contains(request.ImageReference,StringComparer.Ordinal));
-            if(image is null || request.ExpectedImageId is {} expected && image.Id!=expected || !image.IsCiImage || !Regex.IsMatch(image.Id,@"\Asha256:[a-f0-9]{64}\z"))
+            if(image is null || request.ExpectedImageId is {} expected && image.Id!=expected || !Regex.IsMatch(image.Id,@"\Asha256:[a-f0-9]{64}\z"))
                 throw new InvalidOperationException("Выберите проверенный CI-образ, установленный на сервере.");
+            if (!image.IsCiImage)
+            {
+                if (request.ProjectKey is not { } key || request.ExpectedImageId != image.Id ||
+                    !ServerRunImages.IsApproved(profile, key, image, RunnerSourceRequirements.NeedsEdt(runnerConfig)))
+                    throw new InvalidOperationException("Требуется повторная проверка совместимости CI-образа.");
+            }
             submission=submission with {ImageReference=image.Reference,ImageId=image.Id};
             var preparation = await ssh.RunAsync("python3 -",ct,PythonParameters(new { project=ProjectRoot, root })+Prepare);
             Require(preparation,"Не удалось подготовить изолированный каталог SSH-запуска.");

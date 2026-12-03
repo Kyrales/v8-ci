@@ -168,7 +168,7 @@ public partial class ServersView
             })));
         });
         check.SetResourceReference(StyleProperty, "PrimaryButton");
-        ContentPanel.Children.Add(Buttons(check, Button("Назад", () => { basePassword.Clear(); ShowCard(); })));
+        ContentPanel.Children.Add(Buttons(check, Button("Отмена", () => { basePassword.Clear(); ShowCard(); })));
         Refresh();
         await Task.CompletedTask;
     }
@@ -450,7 +450,7 @@ public partial class ServersView
                 throw new IOException("Опубликованный образ изменился. Переключение остановлено.");
             rollback = new(previous.Value,previousImage.Id,previousDigest,reference,expectedId,expectedDigest);
             if(Shell.Documents is not {} documents)throw new IOException("Откройте проект перед выбором образа.");
-            await CheckImageCompatibilityAsync(()=>V8Ci.Gui.Docker.ImageCompatibility.CheckRemoteAsync(transport,expectedId,V8Ci.Gui.Docker.ImageCompatibility.RequiresEdt(documents),operationCt));
+            await CheckImageCompatibilityAsync(()=>V8Ci.Gui.Docker.ImageCompatibility.CheckRemoteAsync(transport,expectedId,V8Ci.Gui.Docker.ImageCompatibility.RequiresEdt(documents),operationCt,profile.DockerConfigPath));
             var checkedTag=await transport.RunAsync("docker image inspect --format '{{.Id}}' -- "+ServerSsh.Quote(reference),operationCt);
             if(checkedTag.ExitCode!=0||checkedTag.Output.Trim()!=expectedId||await published.GetManifestDigestAsync(reference,operationCt)!=expectedDigest)
                 throw new IOException("Образ изменился во время проверки. Рабочий образ не изменён.");
