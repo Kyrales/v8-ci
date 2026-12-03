@@ -44,7 +44,7 @@ public sealed class ImageCompositionViewTests
     }
 
     [Fact]
-    public void ServerChoicesSurviveDraftRecreationAndLocalHistoryExplicitlyClearsSamePath()
+    public void DraftSurvivesRecreationAndLocalHistoryExplicitlyClearsSamePath()
     {
         Sta.Run(()=>
         {
@@ -57,14 +57,8 @@ public sealed class ImageCompositionViewTests
                 RunnerRepository="https://example.test/runner.git",RunnerRevision="stable",RunnerCommit=new string('a',40),
                 RunnerVersion="1.2.3",RunnerSha256=new string('b',64)
             };
-            var view=new ImageCompositionView(new ServersView(),saved,true,serverHistory:()=>[choice]);
-            foreach(var label in new[]{"Платформа 1С","EDT","v8-runner"})
-            {
-                var button=Walk(view).OfType<Button>().Single(item=>AutomationProperties.GetName(item)=="Выбрать на сервере: "+label);
-                button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                try{Assert.Single(button.ContextMenu!.Items.Cast<MenuItem>()).RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));}
-                finally{button.ContextMenu!.IsOpen=false;}
-            }
+            var view=new ImageCompositionView(new ServersView(),saved,true,choice);
+            Assert.DoesNotContain(Walk(view).OfType<Button>(),button=>Equals(button.Content,"Выбрать на сервере"));
             var draft=view.ReadInputs();
             Assert.Equal(choice.Platform,draft.Platform);Assert.Equal(choice.Edt,draft.Edt);
             Assert.Equal(choice.RunnerServerPath,draft.RunnerServerPath);

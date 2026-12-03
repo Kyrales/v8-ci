@@ -18,7 +18,7 @@ internal sealed class ImageCompositionView : StackPanel
     internal void SetServerPaths(RemoteImageBuildPlan layout,bool distributionsOnServer=true) => setPaths(layout,distributionsOnServer);
 
     internal ImageCompositionView(ServersView owner, RemoteImageInputs? saved, bool showServerPaths, RemoteImageInputs? draft = null,
-        Func<IReadOnlyList<RemoteImageInputs>>? pathHistory = null,Func<IReadOnlyList<RemoteImageInputs>>? serverHistory = null)
+        Func<IReadOnlyList<RemoteImageInputs>>? pathHistory = null)
     {
         var current = draft ?? saved ?? new RemoteImageInputs();
         var hasBase = saved is not null && (showServerPaths || File.Exists(saved.Base.LocalPath));
@@ -264,39 +264,6 @@ internal sealed class ImageCompositionView : StackPanel
         { selectLocal[platform](); platformVersion.Text = item.Version ?? ""; platform.Text = item.Path; });
         AddSavedPaths(edtFile, ImageInputKind.Edt, "EDT", item =>
         { selectLocal[edtFile](); edtVersion.Text = item.Version ?? ""; edtFile.Text = item.Path; });
-        void AddServerChoice(Panel section,string label,Func<RemoteImageInputs,(string? Path,string? Version)> describe,Action<RemoteImageInputs> choose)
-        {
-            if(!showServerPaths)return;
-            Button? pick=null;
-            pick=Button("Выбрать на сервере",()=>
-            {
-                var menu=new ContextMenu{PlacementTarget=pick};
-                var choices=(serverHistory??owner.ReadServerSoftwareInputs)().Select(input=>(Input:input,Description:describe(input)))
-                    .Where(item=>item.Description.Path is not null).DistinctBy(item=>item.Description.Path,StringComparer.Ordinal);
-                foreach(var choice in choices)
-                {
-                    var option=new MenuItem{Header=choice.Description.Version+" · "+choice.Description.Path,ToolTip=choice.Description.Path};
-                    option.Click+=(_,_)=>{choose(choice.Input);Refresh();};
-                    menu.Items.Add(option);
-                }
-                if(menu.Items.Count==0)menu.Items.Add(new MenuItem{Header="Нет сохранённых компонентов на сервере",IsEnabled=false});
-                pick!.ContextMenu=menu;menu.IsOpen=true;
-            });
-            AutomationProperties.SetName(pick,"Выбрать на сервере: "+label);
-            section.Children.Add(pick);
-        }
-        AddServerChoice(platformSection,"Платформа 1С",input=>(input.Platform.StorageScope==ServerImageBuild.SoftwareStorageScope?input.Platform.ExistingServerPath:null,input.PlatformVersion),input=>
-        {
-            platformMode.SelectedIndex=1;platform.Text=input.Platform.LocalPath;platformVersion.Text=input.PlatformVersion;selectedServerPlatform=input;
-        });
-        AddServerChoice(edtSection,"EDT",input=>(input.Edt?.StorageScope==ServerImageBuild.SoftwareStorageScope?input.Edt.ExistingServerPath:null,input.EdtVersion),input=>
-        {
-            edtMode.SelectedIndex=1;edtFile.Text=input.Edt!.LocalPath;edtVersion.Text=input.EdtVersion;selectedServerEdt=input;
-        });
-        AddServerChoice(runnerSection,"v8-runner",input=>(input.RunnerStorageScope==ServerImageBuild.SoftwareStorageScope?input.RunnerServerPath:null,input.RunnerVersion??input.RunnerRevision),input=>
-        {
-            runnerMode.SelectedIndex=1;runner.Text=DisplayRepository(input.RunnerRepository);revision.Text=input.RunnerRevision;selectedServerRunner=input;
-        });
         Refresh();
     }
 }

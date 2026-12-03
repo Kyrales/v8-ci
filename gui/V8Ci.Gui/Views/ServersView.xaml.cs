@@ -488,15 +488,6 @@ public partial class ServersView : UserControl
         return SavedImagePaths.Read(DataContext is ShellViewModel model ? model.LocalImages : new LocalImageSettingsStore(), store);
     }
 
-    internal IReadOnlyList<RemoteImageInputs> ReadServerSoftwareInputs()
-    {
-        if(selected is not {} server)return [];
-        var root=store.Load().FirstOrDefault(profile=>profile.Id==server.Id);
-        return root is null?[]:ServerProjectProfiles.Configurations(root)
-            .SelectMany(profile=>new[]{profile.ImageInputs}.Concat(profile.DistributionCleanupInputs))
-            .OfType<RemoteImageInputs>().ToArray();
-    }
-
     internal TextBox FileInput(Panel panel, string label, string value, string filter)
     {
         var row = new DockPanel();

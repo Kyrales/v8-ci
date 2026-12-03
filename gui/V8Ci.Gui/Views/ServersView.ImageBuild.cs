@@ -60,8 +60,7 @@ public partial class ServersView
             await ServerRunnerStorage.NormalizeAsync(transport,store,profile,ct);
             profile=CurrentProfile(profile);
         }
-        var serverSoftware=await new ServerImageBuild(transport,profile).ReadSoftwareCatalogAsync(ct);
-        var composition = new ImageCompositionView(this, profile.ImageInputs, true, imageDrafts.GetValueOrDefault(profile.Id),serverHistory:()=>serverSoftware);
+        var composition = new ImageCompositionView(this, profile.ImageInputs, true, imageDrafts.GetValueOrDefault(profile.Id));
         ContentPanel.Children.Add(composition);
         var basePassword = composition.BasePassword;
         var id = Guid.NewGuid();
