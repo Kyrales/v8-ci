@@ -104,6 +104,12 @@ public sealed class ServerRegistry
     public Task<IReadOnlyList<string>> ListRepositoriesAsync(CancellationToken ct) =>
         ReadRegistryAsync("/v2/_catalog?n=100", "repositories", ct);
 
+    public async Task VerifyPushAccessAsync(string repository,CancellationToken ct)
+    {
+        if(!Repository.IsMatch(repository))throw new ArgumentException("Укажите репозиторий registry без тега.");
+        await QueryRegistryAsync("/v2/"+repository+"/blobs/uploads/","push-probe",ct);
+    }
+
     public Task<IReadOnlyList<string>> ListTagsAsync(string repository, CancellationToken ct)
     {
         if (repository.Length > 255 || !Repository.IsMatch(repository))
@@ -373,11 +379,14 @@ public sealed class ServerRegistry
                 raise ValueError()
             return uri.hostname.lower(), uri.port or 443
 
-        def get(url, authorization=None, accept='application/json'):
+        def get(url, authorization=None, accept='application/json', method='GET', data=None):
             headers = {'Accept': accept}
-            if authorization:
+            if authorization and not authorization.startswith('Refresh '):
                 headers['Authorization'] = authorization
-            request = urllib.request.Request(url, headers=headers)
+            if data is not None:
+                headers['Content-Type'] = 'application/x-www-form-urlencoded'
+            request = urllib.request.Request(url, headers=headers, method=method,
+                                             data=data if data is not None else b'' if method in ('POST', 'DELETE') else None)
             try:
                 return opener.open(request, timeout=15)
             except urllib.error.HTTPError as response:
@@ -391,7 +400,7 @@ public sealed class ServerRegistry
 
         def authorization(user, secret):
             if user == '<token>':
-                return 'Bearer ' + secret
+                return 'Refresh ' + secret
             return 'Basic ' + base64.b64encode((user + ':' + secret).encode()).decode('ascii')
 
         def docker_credentials():
@@ -421,6 +430,8 @@ public sealed class ServerRegistry
                 if server in (key, host) or address.netloc.lower() == host.lower():
                     if values.get('registrytoken'):
                         return 'Bearer ' + values['registrytoken']
+                    if values.get('identitytoken'):
+                        return 'Refresh ' + values['identitytoken']
                     if values.get('auth'):
                         auth = values['auth']
                         base64.b64decode(auth, validate=True)
@@ -436,6 +447,8 @@ public sealed class ServerRegistry
         def bearer(challenge, credentials):
             params = {key.lower(): re.sub(r'\\(.)', r'\1', value)
                       for key, value in re.findall(r'(\w+)\s*=\s*"((?:[^"\\]|\\.)*)"', challenge)}
+            if field == 'push-probe':
+                params['scope'] = 'repository:' + path[len('/v2/'):-len('/blobs/uploads/')] + ':pull,push'
             realm = params['realm']
             origin(realm)
             uri = urllib.parse.urlsplit(realm)
@@ -444,7 +457,10 @@ public sealed class ServerRegistry
             token_url = urllib.parse.urlunsplit(uri._replace(query=urllib.parse.urlencode(query)))
             # A verified registry can delegate authentication to a separate HTTPS token service.
             # Redirects stay disabled, so credentials cannot follow another hop.
-            with get(token_url, credentials) as response:
+            refresh = credentials and credentials.startswith('Refresh ')
+            form = urllib.parse.urlencode({'grant_type': 'refresh_token', 'refresh_token': credentials[len('Refresh '):],
+                                           'service': params.get('service', ''), 'scope': params.get('scope', '')}).encode() if refresh else None
+            with get(token_url, None if refresh else credentials, method='POST' if refresh else 'GET', data=form) as response:
                 if response.status != 200:
                     fail(response.status)
                 data = json.loads(read_body(response))
@@ -465,6 +481,33 @@ public sealed class ServerRegistry
                 print('registry-credentials', file=sys.stderr)
                 sys.exit(1)
             auth = credentials
+            if field == 'push-probe':
+                if not credentials:
+                    fail(401)
+                response = get(url, auth, method='POST')
+                if response.status == 401:
+                    with response:
+                        challenge = next((item for item in response.headers.get_all('WWW-Authenticate', [])
+                                          if item.lower().startswith('bearer ')), None)
+                    if challenge:
+                        auth = bearer(challenge, credentials)
+                        response = get(url, auth, method='POST')
+                    else:
+                        fail(401)
+                with response:
+                    if response.status != 202:
+                        fail(response.status)
+                    location = response.headers.get('Location')
+                    upload = urllib.parse.urljoin(url, location or '')
+                    upload_path = urllib.parse.urlsplit(upload).path
+                    if (not location or origin(upload) != origin(base)
+                            or not upload_path.startswith(expected_path)
+                            or not re.fullmatch(r'[a-zA-Z0-9_.=-]+', upload_path[len(expected_path):])):
+                        raise ValueError()
+                with get(upload, auth, method='DELETE') as cancelled:
+                    if cancelled.status not in (204, 404):
+                        fail(cancelled.status)
+                return []
             seen = set()
             result = []
             for page in range(200):
