@@ -137,6 +137,7 @@ public partial class ServersView
                 {
                     if(current.LocalImageDelivery is not null||current.ImageOperationId is not null||current.PendingMaintenance is not null||current.PendingImageChange is not null)
                         throw new IOException("Сначала завершите текущую операцию с образом.");
+                    ServerProjectProfiles.RequireUnsharedBuildTarget(current,preview.Reference);
                     return current with{ImageOperationId=id,PendingImageInputs=inputs,ImageRepository=profile.ImageRepository};
                 });
                 selected=profile;
@@ -294,14 +295,16 @@ public partial class ServersView
                 publishing.Update(requiresPush?"publish":"verify",requiresPush?"Публикация итогового тега образа":"Сохранение имени образа на сервере");
                 ContentPanel.Children.Clear();
                 ContentPanel.Children.Add(publishing);
-                ServerProfile Update(Func<ServerProfile,ServerProfile> change)
-                {
-                    SaveProfile(change(CurrentProfile(profile)));
-                    return profile=CurrentProfile(profile);
-                }
-                (profile,result)=await FinalizeImageCandidateAsync(profile,transport,composition,result,Update,ct);
-                ContentPanel.Children.Clear();
             }
+            ServerProfile Update(Func<ServerProfile,ServerProfile> change)
+            {
+                profile=store.UpdateConnected(CurrentProfile(profile),LocalProjectKey.From(Shell.Documents!),change);
+                selected=profile;
+                Shell.RefreshConnectedProfile(profile);
+                return profile;
+            }
+            (profile,result)=await FinalizeImageCandidateAsync(profile,transport,composition,result,Update,ct);
+            ContentPanel.Children.Clear();
         }
         var snapshot=profile.PendingImageInputs??profile.ImageInputs;
         var displayPlan=snapshot is null?null:new ServerImageBuild(transport,profile).Describe(operation,ServerImageBuild.OperationInputs(result,snapshot));

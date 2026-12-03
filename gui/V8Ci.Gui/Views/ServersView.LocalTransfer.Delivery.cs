@@ -87,9 +87,6 @@ public partial class ServersView
         var finalizer=new ServerImageBuild(transport,profile);
         var plan=finalizer.Preview(checkpoint.DeliveryId,composition);
         var result=before;
-        if(string.IsNullOrWhiteSpace(profile.CiProvider)&&ServerRunImages.Direct(profile,key) is {} active &&
-            DockerResourceIdentity.Key("server",active.Reference)==DockerResourceIdentity.Key("server",plan.Reference)&&active.Id!=before.ImageId)
-            throw new IOException("Итоговый тег выбран для прямого запуска другого образа. Сначала выберите другой образ для запуска либо измените итоговый тег; прежняя привязка сохранена.");
         if(profile.PendingMaintenance is {} maintenance)
         {
             await finalizer.RestoreInterruptedImportTargetAsync(checkpoint,before,ct);

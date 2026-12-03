@@ -87,10 +87,13 @@ internal static class ServerProjectProfiles
     {
         var others=profile.ProjectBindings.Where(pair=>pair.Key!=profile.ProjectScope).Select(pair=>pair.Value).ToArray();
         var check=new ServerProfile {ProjectBindings=others.Select((value,index)=>(value,index)).ToDictionary(pair=>pair.index.ToString(),pair=>pair.value),
-            DirectImages=profile.DirectImages.Where(pair=>pair.Key!=profile.ProjectScope).ToDictionary(pair=>pair.Key,pair=>pair.Value),
-            LegacyProfile=profile.ProjectScope is not null?profile.LegacyProfile:null};
+            // Direct SSH selections follow a verified tag replacement. They do not own the mutable tag.
+            LegacyProfile=profile.ProjectScope is not null&&profile.LegacyProfile is {} legacy
+                ?legacy with{ProjectBindings=[],DirectImages=[]}:null};
         static string Normalize(string value)=>V8Ci.Gui.Docker.DockerResourceIdentity.Key("server",value);
-        if(ProtectedImages(check).Any(value=>Normalize(value)==Normalize(reference)))
+        var coordinated=Configurations(check).SelectMany(item=>new[]{item.WorkingImage,item.RollbackImage,
+            item.PendingImageChange?.PreviousReference,item.PendingImageChange?.NextReference}).OfType<string>();
+        if(coordinated.Any(value=>Normalize(value)==Normalize(reference)))
             throw new IOException("Итоговый тег закреплён за другим репозиторием или прежней настройкой сервера. Укажите другое имя образа.");
     }
 }

@@ -13,7 +13,7 @@ public sealed class RemoteImageFinalizationTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task FinalizationCannotReplaceAnotherRepositoryWorkingTag(bool direct)
+    public async Task FinalizationReplacesSharedDirectTagButPreservesProviderMaintenanceGuard(bool direct)
     {
         var a=new LocalProjectKey("a",Path.Combine(Path.GetTempPath(),"a.yaml"));
         var b=new LocalProjectKey("b",Path.Combine(Path.GetTempPath(),"b.yaml"));
@@ -23,8 +23,18 @@ public sealed class RemoteImageFinalizationTests
         else raw=ServerProjectProfiles.Persist(ServerProjectProfiles.ForProject(raw,a) with {WorkingImage=reference},raw);
         var ssh=new FakeSsh();var builder=new ServerImageBuild(ssh,ServerProjectProfiles.ForProject(raw,b));
         var candidate=(await builder.GetStatusAsync(Operation,default))!;
-        await Assert.ThrowsAsync<IOException>(()=>builder.FinalizeAsync(candidate,Inputs,default));
-        Assert.Empty(ssh.Scripts);
+        if(direct)
+        {
+            var result=await builder.FinalizeAsync(candidate,Inputs,default);
+            Assert.True(result.Verified);
+            Assert.Equal(reference,result.Reference);
+            Assert.Single(ssh.Scripts);
+        }
+        else
+        {
+            await Assert.ThrowsAsync<IOException>(()=>builder.FinalizeAsync(candidate,Inputs,default));
+            Assert.Empty(ssh.Scripts);
+        }
     }
 
     [Fact]
@@ -94,6 +104,31 @@ public sealed class RemoteImageFinalizationTests
         var candidate=(await builder.GetStatusAsync(Operation,default))!;
         await Assert.ThrowsAsync<TimeoutException>(()=>builder.FinalizeAsync(candidate,Inputs,default));
     }
+    [Fact]
+    public async Task VerifiedFinalizedRecoveryUpdatesSharedSelectionsWithoutRetagging()
+    {
+        await Sta.RunAsync(async()=>
+        {
+            var first=new LocalProjectKey("first",Path.Combine(Path.GetTempPath(),"first.yaml"));
+            var other=first with{ProjectId="copy"};
+            const string target="local/v8-ci:8.5.1.1522_no-edt_dt";
+            var old="sha256:"+new string('d',64);
+            var profile=ServerRunImages.WithSelection(new(){Host="recovery-"+Guid.NewGuid().ToString("N")},first,target,old);
+            profile=ServerRunImages.WithSelection(profile,other,target,old);
+            var ssh=new FakeSsh{Finalized=true};
+            var before=(await new ServerImageBuild(ssh,profile).GetStatusAsync(Operation,default))!;
+            var view=new V8Ci.Gui.Views.ServersView();
+            var method=typeof(V8Ci.Gui.Views.ServersView).GetMethod("FinalizeImageCandidateAsync",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic)!;
+            ServerProfile Update(Func<ServerProfile,ServerProfile> change)=>profile=change(profile);
+            var task=(Task<(ServerProfile Profile,RemoteImageBuildState State)>)method.Invoke(view,
+                [profile,ssh,Inputs,before,(Func<Func<ServerProfile,ServerProfile>,ServerProfile>)Update,CancellationToken.None])!;
+            var result=await task;
+            Assert.True(result.State.Verified);
+            Assert.Equal(Image,ServerRunImages.Direct(profile,first)!.Id);
+            Assert.Equal(Image,ServerRunImages.Direct(profile,other)!.Id);
+            Assert.Empty(ssh.Scripts);
+        });
+    }
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -112,7 +147,7 @@ public sealed class RemoteImageFinalizationTests
     }
     private sealed class FakeSsh : IServerSsh
     {
-        private bool final;
+        public bool Finalized;
         public bool Restore,LostResponse;
         public bool UnknownCommit;
         public string? RunnerHash;
@@ -126,14 +161,14 @@ public sealed class RemoteImageFinalizationTests
             {
                 Scripts.Add(standardInput!);
                 if(LostResponse) throw new TimeoutException();
-                final=!Restore;
+                Finalized=!Restore;
                 if(Environment.GetEnvironmentVariable("V8_CI_FINALIZE_SCRIPT_DIR") is { } output)
                 {Directory.CreateDirectory(output);File.WriteAllText(Path.Combine(output,"finalize.sh"),standardInput);}
                 return Task.FromResult(new ServerCommandResult(0,Restore?"restored":"published",""));
             }
             if(command.Contains("head -c 2048",StringComparison.Ordinal))
             {
-                var reference=Repository+":"+(final?"8.5.1.1522_no-edt_dt":Operation.ToString("N"));
+                var reference=Repository+":"+(Finalized?"8.5.1.1522_no-edt_dt":Operation.ToString("N"));
                 return Task.FromResult(new ServerCommandResult(0,$"{reference}\nsucceeded\tcomplete\t{Image}\t-\t{(UnknownCommit?"-":Commit)}\t0.12.0{(RunnerHash is {} hash?"\t"+hash:"")}\nlog",""));
             }
             return Task.FromResult(new ServerCommandResult(0,"",""));

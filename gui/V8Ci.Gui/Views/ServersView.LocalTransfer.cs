@@ -23,7 +23,6 @@ public partial class ServersView
             await new LocalDesktop(DockerExecutable(), Shell.Operations).ProbeAsync(LocalOwner(documents), ct);
         var engine = await new ServerImageBuild(transport, profile).ProbeTransferEngineAsync(ct);
         var reference = LocalImageBuild.Reference(inputs, inputs.TargetRepository!);
-        var previousRemoteId=await new ServerImageBuild(transport,profile).ReadTransferTargetIdAsync(reference,ct);
         ContentPanel.Children.Clear();
         ContentPanel.Children.Add(Row("Сборка", "Текущий ПК → " + profile.Name));
         ContentPanel.Children.Add(Row("Исходная база", inputs.Base.LocalPath));
@@ -31,10 +30,11 @@ public partial class ServersView
         ContentPanel.Children.Add(Row("EDT", inputs.Edt is null ? "Без EDT" : inputs.EdtVersion));
         ContentPanel.Children.Add(Row("Итоговый образ", reference));
         ContentPanel.Children.Add(Text("Готовый образ останется в Docker на ПК и будет передан на сервер по SSH. Дистрибутивы для сборки на сервер не передаются."));
-        var start = Button("Собрать на ПК и передать", () =>
+        var start = Button("Собрать на ПК и передать", async () =>
         {
             if (Shell.Documents != documents || selected?.Id != profile.Id) throw new IOException("Проект или сервер изменились. Откройте мастер заново.");
             if (!Shell.Operations.CanUseProject(documents.Project)) throw new IOException("Проект занят другой операцией.");
+            var previousRemoteId=await new ServerImageBuild(transport,profile).ReadTransferTargetIdAsync(reference,ct);
             var id = Guid.NewGuid();
             var checkpoint = new LocalServerImageCheckpoint(id,key,profile.Host,profile.Port,profile.Username,
                 profile.HostKeyFingerprint,profile.DockerConfigPath,engine,null,"prepare") { Inputs = inputs, RepositoryPath=documents.Project.RepositoryPath,
@@ -45,6 +45,7 @@ public partial class ServersView
                 if(!checkpoint.Matches(current,key))throw new IOException("Настройки сервера или CI изменились. Откройте мастер заново.");
                 if (current.LocalImageDelivery is not null || current.ImageOperationId is not null || current.PendingImageChange is not null || current.PendingMaintenance is not null)
                     throw new IOException("Сначала завершите текущую операцию с образом.");
+                ServerProjectProfiles.RequireUnsharedBuildTarget(current,reference);
                 return current with { LocalImageDelivery = checkpoint };
             });
             var secret = password.Password; password.Clear();
@@ -209,7 +210,7 @@ public partial class ServersView
             },ct);
             profile=UpdateTransfer(profile,key,checkpoint.DeliveryId,current=>
             {
-                var updated=current with { LastBuiltImage=result.Reference,ImageInputs=artifact.Inputs,LocalImageDelivery=null };
+                var updated=current with{ LastBuiltImage=result.Reference,ImageInputs=artifact.Inputs,LocalImageDelivery=null };
                 return updated;
             });
             session.DeliveryResult=result;

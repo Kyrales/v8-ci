@@ -57,4 +57,16 @@ internal static class ServerRunImages
     }
     internal static bool IsProtected(ServerProfile profile,ServerImage image)=>ServerProjectProfiles.ProtectedImages(profile).Any(value=>
         value==image.Id||value==image.Reference||image.Digests.Contains(value,StringComparer.Ordinal));
+
+    internal static ServerProfile WithVerifiedReplacement(ServerProfile profile,RemoteImageBuildState result,string finalReference)
+    {
+        if(!result.Verified||result.Reference!=finalReference||result.ImageId is null)return profile;
+        static bool Same(string left,string right)=>Docker.DockerResourceIdentity.Key("server",left)==Docker.DockerResourceIdentity.Key("server",right);
+        var selections=profile.DirectImages.ToDictionary(pair=>pair.Key,pair=>Same(pair.Value.Reference,finalReference)
+            ?pair.Value with{Id=result.ImageId}:pair.Value);
+        // Compatibility approvals belong to an immutable image; a new ID needs its own check.
+        var approvals=profile.ImageApprovals.ToDictionary(pair=>pair.Key,pair=>pair.Value
+            .Where(item=>!Same(item.Reference,finalReference)||item.Id==result.ImageId).ToArray());
+        return profile with{DirectImages=selections,ImageApprovals=approvals};
+    }
 }
