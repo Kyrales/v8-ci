@@ -137,6 +137,7 @@ public sealed class LocalImageCatalog(string executable, OperationRegistry regis
         await EnsureAsync(owner,desktop,ct);
         var environment=DockerRuntime.CreateHostEnvironment(owner.Environment);
         if(probeEnvironment is not null)foreach(var pair in probeEnvironment)environment[pair.Key]=pair.Value;
+        environment["DOCKER_CONFIG"]=RegistryDockerConfig.ForDesktop(owner);
         var snapshot=new OperationSnapshot(Guid.NewGuid(),owner.Project,OperationKind.DockerBuild,executable,
             ["--context",desktop.Identity.Context,"login","--username",user,"--password-stdin",host],owner.WorkingDirectory,environment,[],
             owner.SensitiveValues.Append(password).ToArray(),resourceKeys:["docker-login|"+host],dockerEndpoint:desktop.Identity.Endpoint,dockerContext:desktop.Identity.Context);
