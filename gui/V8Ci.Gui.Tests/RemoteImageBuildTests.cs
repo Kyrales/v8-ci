@@ -202,7 +202,8 @@ public sealed class RemoteImageBuildTests
         Assert.Contains(ssh.Uploads,item=>item.Contents=="runner contents");
         Assert.DoesNotContain("{{INPUT_",script);
         Assert.DoesNotContain("{{INPUTS_",script);
-        Assert.Contains("/v8-runner/develop/v8-runner' 700",script);
+        Assert.Contains("/v8-runner/develop/",script);
+        Assert.Contains("/v8-runner' 700",script);
         Assert.Contains("exec 7>>\"$input_lock\"",script);
         Assert.DoesNotContain("exec 9>>\"$input_lock\"",script);
         Assert.DoesNotContain(ssh.Uploads,item=>item.Path.EndsWith("/builder/Dockerfile"));
@@ -474,7 +475,7 @@ public sealed class RemoteImageBuildTests
         Assert.Contains("infobase --db-path",script);
         Assert.DoesNotContain("--password=",script);
         Assert.Contains("требуется доступная лицензия",script);
-        Assert.Equal(!ready&&!baseReady,ssh.Uploads.Any(item=>item.Contents=="base archive"));
+        Assert.Equal(!ready,ssh.Uploads.Any(item=>item.Contents=="base archive"));
         Assert.Contains(ssh.Uploads,item=>item.Contents.StartsWith("ARG V8_CI_SYSTEM_IMAGE"));
     }
 
@@ -580,6 +581,8 @@ public sealed class RemoteImageBuildTests
             string? standardInput = null, TimeSpan? timeout = null)
         {
             Commands.Add((command, standardInput));
+            if(command.StartsWith("# v8-ci-system-storage describe",StringComparison.Ordinal))return Task.FromResult(new ServerCommandResult(44,"",""));
+            if(command.StartsWith("# v8-ci-input-sha",StringComparison.Ordinal))return Task.FromResult(new ServerCommandResult(0,new string('a',64),""));
             if (command.Contains("rm -rf -- \"$op/context\"",StringComparison.Ordinal))
             {
                 ct.ThrowIfCancellationRequested();

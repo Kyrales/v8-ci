@@ -9,7 +9,18 @@ namespace V8Ci.Gui.Servers;
 
 public sealed partial class ServerImageBuild
 {
-    private string InputStorageScope=>Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(scope)));
+    internal const string SoftwareStorageScope="v8-ci-software-v1";
+    internal static string SharedSoftwarePath(string component,string version,string sha256)
+    {
+        if(component is not ("platform" or "edt" or "v8-runner")||!Regex.IsMatch(sha256,@"\A[0-9a-f]{64}\z"))
+            throw new ArgumentException("Неверный компонент или SHA-256 общего файла.");
+        var name=component switch{"platform"=>"platform.run","edt"=>"edt.tar.gz",_=>"v8-runner"};
+        return "/srv/v8-ci/inputs/software/"+component+"/"+ReadableSegment(version)+"/"+sha256+"/"+name;
+    }
+    internal string CheckStoredSoftwareInput(RemoteImageInput input,string path)=>StoredInputCheck(input,path);
+    private string LegacyInputStorageScope=>Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(scope)));
+    private string InputStorageScope=>string.IsNullOrWhiteSpace(profile.ProjectUrl)&&profile.ProjectScope is {} project
+        ?Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(scope+"/"+project))):LegacyInputStorageScope;
     private string ReadableInputRoot
     {
         get
@@ -20,6 +31,9 @@ public sealed partial class ServerImageBuild
             if(label.EndsWith(".git",StringComparison.OrdinalIgnoreCase))label=label[..^4];
             label=Regex.Replace(label.ToLowerInvariant(),"[^a-z0-9_-]+","_").Trim('_','-');
             if(label.Length==0)label="server";
+            if(label=="software")label="software-project";
+            if(string.IsNullOrWhiteSpace(profile.ProjectUrl)&&profile.ProjectScope is not null)
+                label=label[..Math.Min(50,label.Length)]+"-"+InputStorageScope[..12];
             return root+"/inputs/"+label[..Math.Min(64,label.Length)];
         }
     }
@@ -69,16 +83,21 @@ public sealed partial class ServerImageBuild
 
     private string Destination(RemoteImageInput input,string component,string name,string relative)
     {
-        if(input.ExistingServerPath is not { } existing)return ReadableInputRoot+"/"+relative;
+        var destination=component=="ci-image-inputs"?ReadableInputRoot+"/"+relative:
+            input.ContentSha256 is {} hash?SharedSoftwarePath(component,relative.Split('/')[1],hash):root+"/inputs/software/"+relative;
+        if(input.ExistingServerPath is not { } existing)return destination;
         ValidateAbsolutePath(existing);
+        if(component!="ci-image-inputs"&&input.StorageScope==SoftwareStorageScope&&input.ContentSha256 is {} checksum&&
+            existing==SharedSoftwarePath(component,relative.Split('/')[1],checksum))return destination;
+        if(component!="ci-image-inputs"&&input.StorageScope==SoftwareStorageScope&&existing==root+"/inputs/software/"+relative)return destination;
         var oldPrefix=$"{root}/{component}/{scope}/";
         var oldPath=existing.StartsWith(oldPrefix,StringComparison.Ordinal) &&
             Regex.IsMatch(existing[oldPrefix.Length..],@"\A[0-9a-f]{32}/"+Regex.Escape(name)+@"\z");
         var storageKey=InputStorageScope[..12];
         var shortPath=Regex.IsMatch(existing,"\\A"+Regex.Escape(root+"/inputs/")+"[a-z0-9_-]{1,36}-"+storageKey+"/[0-9a-f]{12}/"+Regex.Escape(name)+"\\z");
-        var readable=input.StorageScope==InputStorageScope && ReadableStoredPath(existing,component,name,relative);
+        var readable=(input.StorageScope==InputStorageScope||input.StorageScope==LegacyInputStorageScope) && ReadableStoredPath(existing,component,name,relative);
         if(!oldPath && !shortPath && !readable)throw new ArgumentException("Сохранённый вход не принадлежит этому серверу и CI-проекту.");
-        return existing;
+        return component=="ci-image-inputs"?existing:destination;
     }
     private bool ReadableStoredPath(string path,string component,string name,string expectedRelative)
     {
@@ -96,9 +115,21 @@ public sealed partial class ServerImageBuild
     {
         var check=RegularFile(path);
         if(input.StorageScope is null)return check;
+        if(input.StorageScope==SoftwareStorageScope)
+        {
+            if(!path.StartsWith(root+"/inputs/software/",StringComparison.Ordinal)||path.Split('/').Any(part=>part is "." or "..")||
+                input.ContentSha256 is {} hash&&(!Regex.IsMatch(hash,@"\A[0-9a-f]{64}\z")||
+                !path.Contains("/"+hash+"/",StringComparison.Ordinal)&&!Regex.IsMatch(path,@"\A/srv/v8-ci/inputs/software/(platform|edt|v8-runner)/[^/]+/(platform\.run|edt\.tar\.gz|v8-runner)\z")))
+                throw new ArgumentException("Неверный путь или SHA-256 общего компонента.");
+            var softwareMarker=root+"/inputs/software/.v8-ci-owner";
+            return check+" && "+RegularFile(softwareMarker)+" && test \"$(cat -- "+Quote(softwareMarker)+")\" = "+Quote(SoftwareStorageScope)+
+                (input.ContentSha256 is {} expected?" && test \"$(sha256sum -- "+Quote(path)+" | cut -d' ' -f1)\" = "+Quote(expected):"");
+        }
         var project=path[(root+"/inputs/").Length..].Split('/')[0];
         var marker=root+"/inputs/"+project+"/.v8-ci-owner";
-        return check+" && "+RegularFile(marker)+" && test \"$(cat -- "+Quote(marker)+")\" = "+Quote(InputStorageScope);
+        if(input.StorageScope!=InputStorageScope&&input.StorageScope!=LegacyInputStorageScope)
+            throw new ArgumentException("Сохранённый вход не принадлежит этому проекту.");
+        return check+" && "+RegularFile(marker)+" && test \"$(cat -- "+Quote(marker)+")\" = "+Quote(input.StorageScope);
     }
 
     internal async Task<RemoteImageInputs> RemoveStoredDistributionsAsync(RemoteImageInputs inputs,string imageReference,string imageId,CancellationToken ct)
@@ -126,19 +157,27 @@ public sealed partial class ServerImageBuild
         ComponentImageRecipe.ValidateReference(imageReference);
         if(!Hash.IsMatch(imageId))throw new IOException("Не подтверждён ID итогового образа.");
         var checks=new[]{(Path:platform,Input:inputs.Platform),(Path:edt,Input:inputs.Edt),
-            (Path:runner,Input:new RemoteImageInput("",runner){StorageScope=inputs.RunnerStorageScope})}
+            (Path:runner,Input:new RemoteImageInput("",runner){StorageScope=inputs.RunnerStorageScope,ContentSha256=inputs.RunnerSha256})}
             .Where(item=>item.Path is not null)
             .Select(item=>$"if test -e {Quote(item.Path!)} || test -L {Quote(item.Path!)}; then {StoredInputCheck(item.Input!,item.Path!)}; fi");
         var targets=new[]{platform,edt,runner}.OfType<string>().Select(Quote);
-        var inputLock=Quote(root+"/.input-store-"+InputStorageScope+".lock");
-        await RequireAsync($$"""
+        var inputLock=Quote(root+"/.input-store.lock");
+        var idleCheck=DockerRecipeTemplate.Render("remote-distribution-idle.py",new Dictionary<string,string>(),false);
+        var removal=await ssh.RunAsync(LinuxText($$"""
+            # v8-ci-distribution-removal
             set -eu
             test ! -L {{inputLock}}
             exec 7>>{{inputLock}}; flock -x 7
+            python3 - {{Quote(root+"/ci-image-builds")}} <<'V8CI_DISTRIBUTION_IDLE'
+            {{idleCheck}}
+            V8CI_DISTRIBUTION_IDLE
+            {{DistributionMountCheck(new[]{platform,edt,runner}.OfType<string>())}}
             test "$({{docker}} image inspect --format '{{"{{.Id}}"}}' -- {{Quote(imageReference)}})" = {{Quote(imageId)}}
             {{string.Join("\n",checks)}}
             rm -f -- {{string.Join(" ",targets)}}
-            ""","Итоговый образ сохранён, но не удалось удалить дистрибутивы из inputs.",ct);
+            """),ct);
+        if(removal.ExitCode==75)return inputs;
+        if(removal.ExitCode!=0)throw new IOException("Итоговый образ сохранён, но не удалось удалить дистрибутивы из inputs.");
         return inputs with
         {
             Platform=platform is null?inputs.Platform:inputs.Platform with{ExistingServerPath=null,StorageScope=null},

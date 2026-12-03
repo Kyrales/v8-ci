@@ -55,7 +55,8 @@ public partial class ServersView
         steps.FontWeight = FontWeights.SemiBold;
         steps.Margin = new Thickness(0, 10, 0, 6);
         ContentPanel.Children.Add(steps);
-        var composition = new ImageCompositionView(this, profile.ImageInputs, true, imageDrafts.GetValueOrDefault(profile.Id));
+        var serverSoftware=await new ServerImageBuild(transport,profile).ReadSoftwareCatalogAsync(ct);
+        var composition = new ImageCompositionView(this, profile.ImageInputs, true, imageDrafts.GetValueOrDefault(profile.Id),serverHistory:()=>serverSoftware);
         ContentPanel.Children.Add(composition);
         var basePassword = composition.BasePassword;
         var id = Guid.NewGuid();
@@ -367,6 +368,8 @@ public partial class ServersView
                 await using var tagLease=await AcquireServerTagLeaseAsync(profile,result.Reference,ct);
                 profile=CurrentProfile(profile);
                 SaveProfile(profile = profile with { ImageInputs = savedInputs, PendingImageInputs = null });
+                if(!profile.DoNotStoreDistributions)await ServerSoftwareMigration.RunAsync(transport,store,profile,ct);
+                profile=CurrentProfile(profile);
                 await ServerDistributionCleanup.RunAsync(transport,store,profile,result.Reference,result.ImageId!,ct);
                 profile=CurrentProfile(profile);
                 imageDrafts.Remove(profile.Id);

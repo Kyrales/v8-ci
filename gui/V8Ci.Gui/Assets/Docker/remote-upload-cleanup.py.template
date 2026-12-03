@@ -42,20 +42,84 @@ def remove_file(path):
 
 
 def remove_system_inputs():
+    # The caller holds root/.system-inputs.lock through inherited fd 7.
+    import hashlib
+    import json
     system = root / 'inputs' / 'software' / 'system'
     if not owned(system, stat.S_ISDIR):
         return
     marker = system / '.v8-ci-managed'
-    if not owned(marker, stat.S_ISREG) or marker.read_text().strip() != 'v8-ci-system-inputs-v1':
+    if not owned(marker, stat.S_ISREG) or marker.read_text() != 'v8-ci-system-inputs-v1\n':
         return
     with open('/proc/self/mountinfo') as mounts:
         if any(row.split()[4] == str(system) or row.split()[4].startswith(str(system) + '/') for row in mounts):
             return
-    for parent, dirs, files in os.walk(system):
-        if any(not owned(Path(parent) / name, stat.S_ISDIR) for name in dirs):
+    # A marker never grants ownership of arbitrary files added beside managed sets.
+    if {path.name for path in system.iterdir()} != {'.v8-ci-managed', 'objects', 'astra'}:
+        return
+    objects, versions = system / 'objects', system / 'astra'
+    if not owned(objects, stat.S_ISDIR) or not owned(versions, stat.S_ISDIR):
+        return
+    verified_inodes = {}
+    def digest(path):
+        if not owned(path, stat.S_ISREG):
+            return None
+        info = path.stat()
+        key = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+        if key not in verified_inodes:
+            with path.open('rb') as source:
+                verified_inodes[key] = hashlib.file_digest(source, 'sha256').hexdigest()
+        return verified_inodes[key]
+    for obj in objects.iterdir():
+        if not re.fullmatch('[0-9a-f]{64}', obj.name) or digest(obj) != obj.name:
             return
-        if any(not owned(Path(parent) / name, stat.S_ISREG) for name in files):
+    for version in versions.iterdir():
+        if not re.fullmatch('[0-9a-f]{64}', version.name) or not owned(version, stat.S_ISDIR):
             return
+        for registered in version.iterdir():
+            if not re.fullmatch('[0-9a-f]{64}', registered.name) or not owned(registered, stat.S_ISDIR):
+                return
+            manifest = registered / '.manifest.json'
+            if not owned(manifest, stat.S_ISREG) or manifest.stat().st_size > 1024 * 1024 or digest(manifest) != registered.name:
+                return
+            try:
+                description = json.loads(manifest.read_text())
+                entries = description['entries'] if isinstance(description, dict) else description
+                if not isinstance(entries, list):
+                    return
+                expected_files, expected_dirs = {'.manifest.json'}, set()
+                for item in entries:
+                    relative, checksum, size = item['path'], item['sha256'], item['bytes']
+                    parts = relative.split('/')
+                    if len(parts) != 2 or not re.fullmatch('[0-9]{2}_[A-Za-z]+', parts[0]):
+                        return
+                    if parts[1] in ('', '.', '..') or '\\' in parts[1] or '\n' in parts[1] or not re.fullmatch('[0-9a-f]{64}', checksum):
+                        return
+                    if relative in expected_files or not isinstance(size, int) or size < 0:
+                        return
+                    source = registered / relative
+                    if digest(source) != checksum or source.stat().st_size != size:
+                        return
+                    if not owned(objects / checksum, stat.S_ISREG) or source.stat().st_ino != (objects / checksum).stat().st_ino:
+                        return
+                    expected_files.add(relative)
+                    expected_dirs.add(parts[0])
+                found_files, found_dirs = set(), set()
+                for parent, dirs, files in os.walk(registered):
+                    for name in dirs:
+                        path = Path(parent) / name
+                        if not owned(path, stat.S_ISDIR):
+                            return
+                        found_dirs.add(str(path.relative_to(registered)))
+                    for name in files:
+                        path = Path(parent) / name
+                        if not owned(path, stat.S_ISREG):
+                            return
+                        found_files.add(str(path.relative_to(registered)))
+                if found_files != expected_files or found_dirs != expected_dirs:
+                    return
+            except (ValueError, KeyError, TypeError):
+                return
     docker, reference, expected_id = sys.argv[2:5]
     observed = subprocess.check_output(shlex.split(docker) + ['image', 'inspect', '--format', '{{.Id}}', '--', reference], text=True)
     if observed.strip() == expected_id:

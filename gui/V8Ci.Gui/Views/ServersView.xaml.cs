@@ -355,6 +355,14 @@ public partial class ServersView : UserControl
         var cleanupTag=cleanupSource?.LastBuiltImage;
         await using var cleanupTagLease=cleanupTag is null?null:await AcquireServerTagLeaseAsync(profile,cleanupTag,token);
         string? cleanupError=null;
+        if(cleanStoredDistributions&&!profile.DoNotStoreDistributions)
+        {
+            SaveProfile(profile);
+            try { await ServerSoftwareMigration.RunAsync(candidate,store,profile,token); }
+            catch(Exception error)when(error is IOException or TimeoutException or ArgumentException or Renci.SshNet.Common.SshException)
+            { cleanupError=error.Message; }
+            finally { profile=CurrentProfile(profile); }
+        }
         if(cleanStoredDistributions)
         {
             try
@@ -478,6 +486,15 @@ public partial class ServersView : UserControl
     internal IReadOnlyList<RemoteImageInputs> ReadSavedImageInputs()
     {
         return SavedImagePaths.Read(DataContext is ShellViewModel model ? model.LocalImages : new LocalImageSettingsStore(), store);
+    }
+
+    internal IReadOnlyList<RemoteImageInputs> ReadServerSoftwareInputs()
+    {
+        if(selected is not {} server)return [];
+        var root=store.Load().FirstOrDefault(profile=>profile.Id==server.Id);
+        return root is null?[]:ServerProjectProfiles.Configurations(root)
+            .SelectMany(profile=>new[]{profile.ImageInputs}.Concat(profile.DistributionCleanupInputs))
+            .OfType<RemoteImageInputs>().ToArray();
     }
 
     internal TextBox FileInput(Panel panel, string label, string value, string filter)

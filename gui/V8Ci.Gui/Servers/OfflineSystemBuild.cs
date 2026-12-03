@@ -15,10 +15,10 @@ internal sealed class OfflineSystemBuild
     private const string BaseIdentity="{{.Id}} {{.Architecture}} {{.Os}} {{join .RootFS.Layers \" \"}}";
     private const string SystemIdentity="{{.Id}} {{.Architecture}} {{.Os}} {{index .Config.Labels \"v8-ci.offline-recipe\"}}";
     private const string EngineIdentity="{{.ID}}";
-    internal OfflineSystemBuild(string revision,string baseReference,string sourceManifest,IReadOnlyList<string> baseLayers)
+    internal OfflineSystemBuild(string revision,string baseReference,string sourceManifest,IReadOnlyList<string> baseLayers,bool installedSystemOnly=false)
     {
         if(!Regex.IsMatch(revision,@"\A[0-9a-f]{64}\z")||!Regex.IsMatch(sourceManifest,@"\Asha256:[0-9a-f]{64}\z")||
-            !Regex.IsMatch(baseReference,@"\Alocal/v8-ci-offline-astra:[0-9a-f]{12}\z")||baseLayers.Count==0||
+            !Regex.IsMatch(baseReference,@"\Alocal/v8-ci-offline-astra:[0-9a-f]{12}\z")||baseLayers.Count==0&&!installedSystemOnly||
             baseLayers.Any(layer=>!Regex.IsMatch(layer,@"\Asha256:[0-9a-f]{64}\z")))throw new IOException("Неверная идентичность автономного системного образа.");
         Revision=revision;BaseReference=baseReference;manifest=sourceManifest;layers=string.Join(' ',baseLayers);
     }
@@ -47,6 +47,7 @@ internal sealed class OfflineSystemBuild
         }
         offline_astra_ready() {
           local saved actual
+          {{(layers.Length==0?"return 1":"true")}}
           offline_receipt "$offline_images/base-{{manifest[7..]}}.image" || return 1
           actual=$(docker_cmd image inspect --format {{Quote(BaseIdentity)}} "$saved" 2>/dev/null) || return 1
           [[ $actual == "$saved amd64 linux {{layers}}" ]] || return 1

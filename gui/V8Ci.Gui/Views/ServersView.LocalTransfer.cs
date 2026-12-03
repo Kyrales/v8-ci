@@ -220,6 +220,7 @@ public partial class ServersView
                         ?[..current.DistributionCleanupInputs,old]:current.DistributionCleanupInputs };
                 return updated;
             });
+            if(!profile.DoNotStoreDistributions)await ServerSoftwareMigration.RunAsync(session.ServerTransport!,store,profile,ct);
             await ServerDistributionCleanup.RunAsync(session.ServerTransport!,store,profile,result.Reference,result.ImageId!,ct);
             profile=UpdateTransfer(profile,key,checkpoint.DeliveryId,current=>current with{LocalImageDelivery=null});
             session.DeliveryResult=result;

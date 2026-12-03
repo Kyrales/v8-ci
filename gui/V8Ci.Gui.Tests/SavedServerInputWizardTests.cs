@@ -64,7 +64,8 @@ public sealed class SavedServerInputWizardTests
     }
     private sealed class NoSsh:IServerSsh
     {
-        public Task<ServerCommandResult> RunAsync(string command,CancellationToken ct,string? standardInput=null,TimeSpan? timeout=null)=>throw new InvalidOperationException("No SSH expected");
+        public Task<ServerCommandResult> RunAsync(string command,CancellationToken ct,string? standardInput=null,TimeSpan? timeout=null)=>
+            command.Contains("V8CI_CATALOG",StringComparison.Ordinal)?Task.FromResult(new ServerCommandResult(0,"[]","")):throw new InvalidOperationException("No SSH expected");
         public Task UploadAsync(Stream source,string path,CancellationToken ct)=>throw new NotSupportedException();
         public Task DownloadAsync(string path,Stream target,CancellationToken ct)=>throw new NotSupportedException();
     }

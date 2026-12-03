@@ -350,7 +350,7 @@ public sealed class RemoteNavigationTests
                     System.Windows.Controls.TextBox Field(string name) => Walk(view).OfType<System.Windows.Controls.TextBox>()
                         .Single(item=>System.Windows.Automation.AutomationProperties.GetName(item)==name);
                     void HasPath(string suffix) => Assert.Contains(Walk(view).OfType<System.Windows.Controls.TextBlock>(),
-                        item=>item.Text=="/srv/v8-ci/inputs/v8_ci_gitlab/"+suffix);
+                        item=>item.Text=="/srv/v8-ci/inputs/"+(suffix.StartsWith("base/",StringComparison.Ordinal)?"v8_ci_gitlab/":"software/")+suffix);
                     HasPath("v8-runner/develop/v8-runner");
                     foreach (var selector in selectors) selector.SelectedIndex=1;
                     var localBase=Walk((DependencyObject)selectors[0].Parent).OfType<System.Windows.Controls.TextBox>()
@@ -436,7 +436,8 @@ public sealed class RemoteNavigationTests
 
     private sealed class UnusedSsh : IServerSsh
     {
-        public Task<ServerCommandResult> RunAsync(string command,CancellationToken ct,string? standardInput=null,TimeSpan? timeout=null) => throw new InvalidOperationException("Wizard layout must not access SSH.");
+        public Task<ServerCommandResult> RunAsync(string command,CancellationToken ct,string? standardInput=null,TimeSpan? timeout=null) =>
+            command.Contains("V8CI_CATALOG",StringComparison.Ordinal)?Task.FromResult(new ServerCommandResult(0,"[]","")):throw new InvalidOperationException("Wizard layout must not access SSH.");
         public Task UploadAsync(Stream source,string remotePath,CancellationToken ct) => throw new NotSupportedException();
         public Task DownloadAsync(string remotePath,Stream target,CancellationToken ct) => throw new NotSupportedException();
     }

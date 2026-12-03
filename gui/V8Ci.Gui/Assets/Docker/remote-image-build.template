@@ -100,19 +100,20 @@ physical_directory() {
     [[ $(realpath -e -- "$directory") == "$directory" ]]
 }
 claim_project() {
-    local project=$1 marker="$1/.v8-ci-owner" temporary
+    local project=$1 marker="$1/.v8-ci-owner" temporary owner=$input_owner
+    if [[ $project == "$inputs_base/software" ]]; then owner=v8-ci-software-v1; fi
     physical_directory "$project"
     [[ ! -L $marker ]]
     if [[ ! -e $marker ]]; then
         temporary=$(mktemp -- "$project/.input.XXXXXXXXXX")
         prepared+=("$temporary")
-        printf '%s\n' "$input_owner" > "$temporary"
+        printf '%s\n' "$owner" > "$temporary"
         # Different scopes use different locks. The hardlink is the atomic
         # ownership claim when their readable project names happen to collide.
         ln -- "$temporary" "$marker" 2>/dev/null || [[ -f $marker ]]
         rm -f -- "$temporary"
     fi
-    [[ ! -L $marker && -f $marker && $(cat -- "$marker") == "$input_owner" ]]
+    [[ ! -L $marker && -f $marker && $(cat -- "$marker") == "$owner" ]]
 }
 promote() {
     local source=$1 destination=$2 mode=${3:-600} parent=${2%/*}
@@ -125,10 +126,25 @@ promote() {
     physical_directory "$parent"
     [[ ! -L $destination && ( ! -e $destination || -f $destination ) ]]
     [[ -f $source && ! -L $source ]]
+    if [[ $project == "$inputs_base/software" ]]; then
+        local checksum=${parent##*/}
+        [[ $checksum =~ ^[0-9a-f]{64}$ && $(sha256sum -- "$source" | cut -d' ' -f1) == "$checksum" ]]
+        if [[ -e $destination ]]; then
+            cmp -s -- "$source" "$destination"
+            return
+        fi
+    fi
     temporary=$(mktemp -- "$parent/.input.XXXXXXXXXX")
     prepared+=("$temporary")
     rm -- "$temporary"
-    if ! ln -- "$source" "$temporary" 2>/dev/null; then
+    if [[ $project == "$inputs_base/software" ]]; then
+        while IFS= read -r -d '' shared; do
+            [[ $(stat -c %a -- "$shared") == "$mode" ]] || continue
+            cmp -s -- "$source" "$shared" || continue
+            ln -- "$shared" "$temporary" 2>/dev/null && break
+        done < <(find "$inputs_base/software/platform" "$inputs_base/software/edt" "$inputs_base/software/v8-runner" -xdev -type f -path "*/$checksum/*" -print0 2>/dev/null)
+    fi
+    if [[ ! -e $temporary ]] && ! ln -- "$source" "$temporary" 2>/dev/null; then
         cp --reflink=auto -- "$source" "$temporary"
     fi
     chmod "$mode" -- "$temporary"

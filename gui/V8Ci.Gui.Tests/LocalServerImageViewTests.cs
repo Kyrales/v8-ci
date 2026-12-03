@@ -77,6 +77,7 @@ public sealed class LocalServerImageViewTests
         public Task<ServerCommandResult> RunAsync(string command,CancellationToken ct,string? standardInput=null,TimeSpan? timeout=null)
         {
             if(command.Contains("v8-ci-transfer-engine"))return Task.FromResult(new ServerCommandResult(0,"{\"ID\":\"remote-engine\",\"OSType\":\"linux\",\"Architecture\":\"amd64\"}",""));
+            if(command.StartsWith("# v8-ci-local-input-read",StringComparison.Ordinal))return Task.FromResult(new ServerCommandResult(0,"",""));
             if(command.Contains("sha256sum"))return Task.FromResult(new ServerCommandResult(0,new string('b',64)+"\t1\n",""));
             return Task.FromResult(new ServerCommandResult(44,"",""));
         }

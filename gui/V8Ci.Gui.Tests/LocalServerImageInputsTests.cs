@@ -25,6 +25,7 @@ public sealed class LocalServerImageInputsTests : IDisposable
         Assert.Equal(first.Base.LocalPath, again.Base.LocalPath);
         Assert.Equal(1, ssh.Downloads);
         Assert.Empty(Directory.GetFiles(root, "*.part", SearchOption.AllDirectories));
+        Assert.Equal(new[]{"start","ready","start","ready"},ssh.Reservations);
     }
 
     [Fact]
@@ -35,6 +36,7 @@ public sealed class LocalServerImageInputsTests : IDisposable
         await Assert.ThrowsAsync<IOException>(() => service.PrepareLocalInputsAsync(Inputs(service, ""), root, default));
         Assert.Empty(Directory.GetFiles(root, "*.part", SearchOption.AllDirectories));
         Assert.Empty(Directory.GetFiles(root, "base.dt", SearchOption.AllDirectories));
+        Assert.Equal(new[]{"start","failed"},ssh.Reservations);
     }
 
     [Fact]
@@ -45,6 +47,7 @@ public sealed class LocalServerImageInputsTests : IDisposable
         var local = Path.Combine(root, "base.dt"); await File.WriteAllTextAsync(local, "old");
         await Assert.ThrowsAsync<IOException>(() => service.PrepareLocalInputsAsync(Inputs(service, local), root, default));
         Assert.Equal(0, ssh.Downloads);
+        Assert.Equal(new[]{"start","failed"},ssh.Reservations);
     }
 
     [Fact]
@@ -57,6 +60,18 @@ public sealed class LocalServerImageInputsTests : IDisposable
         Assert.Equal(inputs.Base, prepared.Base);
         Assert.Null(prepared.Base.ExistingServerPath);
         Assert.Equal(0, ssh.Downloads);
+        Assert.Empty(ssh.Reservations);
+    }
+
+    [Fact]
+    public async Task CancelledDownloadClosesServerReadReservation()
+    {
+        using var cancellation=new CancellationTokenSource();
+        var ssh=new InputSsh("server bytes"u8.ToArray()){OnDownload=cancellation.Cancel};
+        var service=Service(ssh);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(()=>service.PrepareLocalInputsAsync(Inputs(service,""),root,cancellation.Token));
+        Assert.Equal(new[]{"start","failed"},ssh.Reservations);
+        Assert.Empty(Directory.GetFiles(root,"*.part",SearchOption.AllDirectories));
     }
 
     [Fact]
@@ -88,10 +103,24 @@ public sealed class LocalServerImageInputsTests : IDisposable
         internal bool Available = true;
         internal byte[]? DownloadBytes;
         internal int Downloads;
+        internal Action? OnDownload;
+        internal List<string> Reservations {get;}=[];
         public Task<ServerCommandResult> RunAsync(string command, CancellationToken ct, string? standardInput = null, TimeSpan? timeout = null)
-            => Task.FromResult(new ServerCommandResult(Available ? 0 : 1, Hash(bytes) + "\t" + bytes.Length + "\n", ""));
+        {
+            ct.ThrowIfCancellationRequested();
+            if(command.StartsWith("# v8-ci-local-input-read-start",StringComparison.Ordinal))
+            {
+                Assert.Contains(".input-store.lock",command);
+                Assert.Contains("flock -s 7",command);
+                Reservations.Add("start");
+            }
+            if(command.StartsWith("# v8-ci-local-input-read-finish",StringComparison.Ordinal))
+                Reservations.Add(command.Contains("'ready",StringComparison.Ordinal)?"ready":"failed");
+            return Task.FromResult(new ServerCommandResult(
+                command.StartsWith("# v8-ci-local-input-read",StringComparison.Ordinal)||Available?0:1,Hash(bytes)+"\t"+bytes.Length+"\n",""));
+        }
         public async Task DownloadAsync(string remotePath, Stream target, CancellationToken ct)
-        { Downloads++; await target.WriteAsync(DownloadBytes ?? bytes, ct); }
+        { Downloads++; Assert.Equal("start",Reservations.LastOrDefault()); OnDownload?.Invoke(); await target.WriteAsync(DownloadBytes ?? bytes, ct); }
         public Task UploadAsync(Stream source, string remotePath, CancellationToken ct) => throw new InvalidOperationException("Must not upload build distributions");
     }
 }

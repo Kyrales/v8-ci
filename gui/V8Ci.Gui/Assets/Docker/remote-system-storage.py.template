@@ -1,0 +1,186 @@
+import base64
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import sys
+import tempfile
+from pathlib import Path
+
+root, operation, revision, mode, payload = sys.argv[1:]
+root, operation = Path(root), Path(operation)
+uid = os.geteuid()
+assert re.fullmatch('[0-9a-f]{64}', revision) and mode in ('reuse', 'publish', 'describe')
+request = json.loads(base64.b64decode(payload))
+entries = request if isinstance(request, list) else request['entries']
+metadata = None if isinstance(request, list) else request['metadata']
+assert len({item['path'] for item in entries}) == len(entries)
+for item in entries:
+    parts = item['path'].split('/')
+    assert len(parts) == 2 and re.fullmatch('[0-9]{2}_[A-Za-z]+', parts[0])
+    assert parts[1] not in ('', '.', '..')
+    assert '/' not in parts[1] and '\\' not in parts[1] and '\n' not in parts[1]
+    assert re.fullmatch('[0-9a-f]{64}', item['sha256']) and item['bytes'] >= 0
+
+
+def owned(path, kind):
+    info = path.lstat()
+    assert info.st_uid == uid and kind(info.st_mode) and path.resolve() == path, str(path)
+
+
+def directory(path, create=False):
+    if create:
+        path.mkdir(mode=0o700, exist_ok=True)
+    owned(path, stat.S_ISDIR)
+
+
+def checked(path, item):
+    owned(path, stat.S_ISREG)
+    assert path.stat().st_size == item['bytes'], str(path)
+    with path.open('rb') as source:
+        assert hashlib.file_digest(source, 'sha256').hexdigest() == item['sha256'], str(path)
+
+
+if mode == 'describe' and not root.exists():
+    sys.exit(44)
+directory(root)
+if mode != 'describe':
+    directory(operation)
+    assert operation.is_relative_to(root / 'ci-image-builds')
+    directory(operation / 'system')
+    assert not (operation / 'launch').exists(), 'Operation is closed'
+lock_fd = os.open(root / '.system-inputs.lock', os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600)
+with os.fdopen(lock_fd, 'r+') as lock:
+    owned(root / '.system-inputs.lock', stat.S_ISREG)
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    assert not (operation / 'launch').exists(), 'Operation is closed'
+    storage = root / 'inputs' / 'software' / 'system'
+    if mode != 'publish' and not storage.exists():
+        sys.exit(44 if mode == 'describe' else 0)
+    for path in (root / 'inputs', root / 'inputs' / 'software', storage):
+        directory(path, mode == 'publish')
+    marker = storage / '.v8-ci-managed'
+    if not marker.exists():
+        assert mode == 'publish' and not any(storage.iterdir()), 'Unregistered system storage'
+        with marker.open('x') as output:
+            output.write('v8-ci-system-inputs-v1\n')
+    owned(marker, stat.S_ISREG)
+    assert marker.read_text() == 'v8-ci-system-inputs-v1\n'
+    # Only object temp files and set temp directories are registered interrupted writes.
+    objects = storage / 'objects'
+    astra = storage / 'astra'
+    recoverable = []
+    if objects.exists():
+        directory(objects)
+        recoverable += [(path, False) for path in objects.iterdir() if re.fullmatch(r'\.publish-[a-z0-9_]{8}',path.name)]
+    if astra.exists():
+        directory(astra)
+        for version in astra.iterdir():
+            if not re.fullmatch('[0-9a-f]{64}',version.name):
+                continue
+            directory(version)
+            recoverable += [(path, True) for path in version.iterdir() if re.fullmatch(r'\.publish-[a-z0-9_]{8}',path.name)]
+    for path, is_set in recoverable:
+        if is_set:
+            for current, children, leaves in os.walk(path):
+                directory(Path(current))
+                for leaf in leaves:
+                    owned(Path(current) / leaf, stat.S_ISREG)
+            directory(path)
+            shutil.rmtree(path)
+        else:
+            owned(path, stat.S_ISREG)
+            path.unlink()
+    objects = storage / 'objects'
+    if mode != 'publish' and not objects.exists():
+        sys.exit(44 if mode == 'describe' else 0)
+    directory(objects, mode == 'publish')
+    if mode == 'describe':
+        version = storage / 'astra' / revision
+        if not version.exists():
+            sys.exit(44)
+        directory(version)
+        for candidate in sorted(version.iterdir()):
+            if not re.fullmatch('[0-9a-f]{64}', candidate.name):
+                continue
+            directory(candidate)
+            manifest = candidate / '.manifest.json'
+            owned(manifest, stat.S_ISREG)
+            assert manifest.stat().st_size <= 1024*1024
+            contents = manifest.read_bytes()
+            assert hashlib.sha256(contents).hexdigest() == candidate.name
+            description = json.loads(contents)
+            if not isinstance(description, dict) or not description.get('metadata'):
+                continue
+            for item in description['entries']:
+                parts = item['path'].split('/')
+                assert len(parts)==2 and re.fullmatch('[0-9]{2}_[A-Za-z]+',parts[0]) and parts[1] not in ('','.','..')
+                assert re.fullmatch('[0-9a-f]{64}',item['sha256'])
+                checked(candidate / item['path'], item)
+                checked(objects / item['sha256'], item)
+            assert any(item['path']=='01_AstraLinux/base-image.tar' for item in description['entries'])
+            print(contents.decode())
+            sys.exit(0)
+        sys.exit(44)
+    # One physical object per hash, even when recipe revisions have different sets.
+    for item in entries:
+        obj = objects / item['sha256']
+        assert not obj.is_symlink(), str(obj)
+        destination = operation / 'system' / item['path']
+        directory(destination.parent)
+        if mode == 'reuse':
+            if not obj.exists():
+                continue
+            checked(obj, item)
+            assert not destination.exists() and not destination.is_symlink()
+            # Consumers get private copies: Docker contexts can never mutate shared sources.
+            with destination.open('xb') as target, obj.open('rb') as source:
+                shutil.copyfileobj(source, target)
+            checked(destination, item)
+            print(item['path'])
+        else:
+            if not destination.exists() and obj.exists():
+                checked(obj, item)
+                continue
+            checked(destination, item)
+            if obj.exists():
+                checked(obj, item)
+                continue
+            fd, temporary = tempfile.mkstemp(prefix='.publish-', dir=objects)
+            try:
+                with os.fdopen(fd, 'wb') as target, destination.open('rb') as source:
+                    shutil.copyfileobj(source, target)
+                    target.flush()
+                    os.fsync(target.fileno())
+                checked(Path(temporary), item)
+                os.rename(temporary, obj)
+            finally:
+                Path(temporary).unlink(missing_ok=True)
+    if mode == 'publish':
+        directory(storage / 'astra', True)
+        version = storage / 'astra' / revision
+        directory(version, True)
+        contents = json.dumps({'entries':entries,'metadata':metadata}, sort_keys=True, separators=(',', ':')).encode()
+        identity = hashlib.sha256(contents).hexdigest()
+        final = version / identity
+        if final.exists():
+            directory(final)
+            owned(final / '.manifest.json', stat.S_ISREG)
+            assert (final / '.manifest.json').read_bytes() == contents
+            for item in entries:
+                checked(final / item['path'], item)
+        else:
+            temporary = Path(tempfile.mkdtemp(prefix='.publish-', dir=version))
+            try:
+                for item in entries:
+                    target = temporary / item['path']
+                    directory(target.parent, True)
+                    os.link(objects / item['sha256'], target)
+                (temporary / '.manifest.json').write_bytes(contents)
+                os.rename(temporary, final)
+            finally:
+                if temporary.exists():
+                    shutil.rmtree(temporary)

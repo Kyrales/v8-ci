@@ -51,7 +51,8 @@ public sealed partial class ServerImageBuild
         var runnerPath=inputs.RunnerServerPath??saved.RunnerServerPath;
         if(runnerPath is null)return null;
         serverFiles["v8-runner"]=runnerPath;
-        serverChecks.Add(StoredInputCheck(new("",runnerPath){StorageScope=inputs.RunnerServerPath is null?saved.RunnerStorageScope:inputs.RunnerStorageScope},runnerPath));
+        serverChecks.Add(StoredInputCheck(new("",runnerPath){StorageScope=inputs.RunnerServerPath is null?saved.RunnerStorageScope:inputs.RunnerStorageScope,
+            ContentSha256=inputs.RunnerServerPath is null?saved.RunnerSha256:inputs.RunnerSha256},runnerPath));
         if(runnerLocalPath is not null)
         {
             SeedPreparation.RequireRegular(runnerLocalPath);

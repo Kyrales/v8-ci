@@ -73,7 +73,7 @@ public sealed record PendingImageChange(string PreviousReference,string Previous
 public sealed record PendingServerMaintenance(string Owner,long RunnerId,bool InitiallyPaused,string LockPath,bool ImageAccessOnly = false,
     string? ExpectedBinaryHash = null,string? PreviousBinaryHash = null,bool ImageSwitch = false);
 
-public sealed class ServerProfileStore(string? root = null, SecretStore? secrets = null)
+public sealed partial class ServerProfileStore(string? root = null, SecretStore? secrets = null)
 {
     private static readonly JsonSerializerOptions JsonOptions = new(V8Ci.Gui.Storage.SettingsJson.Options);
     private readonly string directory = Path.GetFullPath(root ?? V8Ci.Gui.Storage.UserStorage.Root);
@@ -158,25 +158,29 @@ public sealed class ServerProfileStore(string? root = null, SecretStore? secrets
             var index=Array.FindIndex(profiles,item=>item.Id==connected.Id);
             if(index<0||!SameEndpoint(profiles[index],connected)||profiles[index].DockerConfigPath!=connected.DockerConfigPath)
                 throw new IOException("Подключение к серверу изменилось во время очистки.");
-            var latest=profiles[index];
-            var bindings=latest.ProjectBindings.ToDictionary(pair=>pair.Key,pair=>(System.Text.Json.Nodes.JsonObject)pair.Value.DeepClone());
-            foreach(var binding in bindings.Values)
+            for(var i=0;i<profiles.Length;i++)
             {
-                if(binding[nameof(ServerProfile.ImageInputs)]?.Deserialize<RemoteImageInputs>() is {} inputs)
-                    binding[nameof(ServerProfile.ImageInputs)]=JsonSerializer.SerializeToNode(ServerImageBuild.ClearRemovedDistributionPaths(inputs,removed));
-                if(binding[nameof(ServerProfile.DistributionCleanupInputs)]?.Deserialize<RemoteImageInputs[]>() is {} pending)
-                    binding[nameof(ServerProfile.DistributionCleanupInputs)]=JsonSerializer.SerializeToNode(ClearPending(pending));
+                var latest=profiles[i];
+                if(!ServerDistributionCleanup.SameServer(latest,connected))continue;
+                var bindings=latest.ProjectBindings.ToDictionary(pair=>pair.Key,pair=>(System.Text.Json.Nodes.JsonObject)pair.Value.DeepClone());
+                foreach(var binding in bindings.Values)
+                {
+                    if(binding[nameof(ServerProfile.ImageInputs)]?.Deserialize<RemoteImageInputs>() is {} inputs)
+                        binding[nameof(ServerProfile.ImageInputs)]=JsonSerializer.SerializeToNode(ServerImageBuild.ClearRemovedDistributionPaths(inputs,removed));
+                    if(binding[nameof(ServerProfile.DistributionCleanupInputs)]?.Deserialize<RemoteImageInputs[]>() is {} pending)
+                        binding[nameof(ServerProfile.DistributionCleanupInputs)]=JsonSerializer.SerializeToNode(ClearPending(pending));
+                }
+                profiles[i]=latest with
+                {
+                    ImageInputs=latest.ImageInputs is {} legacy?ServerImageBuild.ClearRemovedDistributionPaths(legacy,removed):null,
+                    DistributionCleanupInputs=ClearPending(latest.DistributionCleanupInputs),
+                    ProjectBindings=bindings
+                };
             }
             RemoteImageInputs[] ClearPending(RemoteImageInputs[] pending)=>pending
                 .Select(inputs=>ServerImageBuild.ClearRemovedDistributionPaths(inputs,removed))
                 .Where(inputs=>inputs.Platform.ExistingServerPath is not null||inputs.Edt?.ExistingServerPath is not null||inputs.RunnerServerPath is not null).ToArray();
-            result=latest with
-            {
-                ImageInputs=latest.ImageInputs is {} legacy?ServerImageBuild.ClearRemovedDistributionPaths(legacy,removed):null,
-                DistributionCleanupInputs=ClearPending(latest.DistributionCleanupInputs),
-                ProjectBindings=bindings
-            };
-            profiles[index]=result;
+            result=profiles[index];
             Write(profiles);
         });
         return result!;

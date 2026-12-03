@@ -78,6 +78,8 @@ public sealed partial class ServerImageBuild
             [[ $(realpath -m -- "$parent") == "$parent" ]]
             mkdir -p -- "$parent"
             [[ $(realpath -e -- "$parent") == "$parent" ]]
+            [[ ! -L {{Quote(root+"/.input-store.lock")}} ]]
+            exec 7>>{{Quote(root+"/.input-store.lock")}}; flock -s 7
             if ! mkdir -m 700 -- "$op"; then [[ -d $op && $(realpath -e -- "$op") == "$op" && -O $op ]]; fi
             [[ ! -L $op/worker.lock ]]
             exec 9> "$op/worker.lock"; flock -n 9 || exit 75

@@ -11,11 +11,74 @@ public sealed partial class ServerImageBuild
     // Keep ExistingServerPath/StorageScope: the physical local cache does not change provenance.
     internal async Task<RemoteImageInputs> PrepareLocalInputsAsync(RemoteImageInputs inputs, string cacheRoot, CancellationToken ct)
     {
-        var plan = Preview(Guid.NewGuid(), inputs); // Includes ownership/path checks for every saved input.
-        var prepared = inputs;
-        foreach (var (input, name, _) in Files(inputs, plan))
+        var id=Guid.NewGuid();
+        var plan=Preview(id,inputs); // Includes ownership/path checks for every saved input.
+        var files=Files(inputs,plan).ToArray();
+        if(inputs.RunnerServerPath is null&&files.All(file=>file.Input.ExistingServerPath is null))
+            return await MaterializeLocalInputsAsync(inputs,files,cacheRoot,"",ct);
+
+        var operation=OperationPath(id);
+        var inputLock=Quote(root+"/.input-store.lock");
+        var completed=false;
+        try
         {
-            var materialized = await MaterializeLocalInputAsync(input, name, cacheRoot, ct);
+            await RequireAsync(LinuxText($$"""
+                # v8-ci-local-input-read-start
+                set -eu
+                umask 077; op={{Quote(operation)}}; parent=${op%/*}
+                test "$(realpath -m -- "$parent")" = "$parent"
+                mkdir -p -- "$parent"
+                test "$(realpath -e -- "$parent")" = "$parent"
+                test ! -L {{inputLock}}
+                exec 7>>{{inputLock}}; flock -s 7
+                pending=$(mktemp -d -- "$parent/.read-preparing.XXXXXXXX")
+                trap 'rm -f -- "$pending/reference" "$pending/started-at" "$pending/status"; rmdir -- "$pending"' EXIT
+                printf '%s\n' {{Quote(plan.Reference)}} > "$pending/reference"
+                date +%s > "$pending/started-at"
+                printf '%s\n' {{Quote(EmptyState)}} > "$pending/status"
+                test ! -e "$op" && test ! -L "$op"
+                mv -T -- "$pending" "$op"
+                trap - EXIT
+                exec 7>&-
+                {{WatchStaging(operation,DiscardStagingCommand(operation),"grep -q '^staging' -- \"$1/status\"")}}
+                """),"Не удалось зарегистрировать чтение файлов на сервере.",ct);
+            // Refresh before each remote read. Every individual SSH read or SFTP download is bounded.
+            var status=Quote(operation+"/status");
+            var heartbeat=$"grep -q '^staging' -- {status} && touch -- {status} && ";
+            var prepared=await MaterializeLocalInputsAsync(inputs,files,cacheRoot,heartbeat,ct);
+            completed=true;
+            return prepared;
+        }
+        finally
+        {
+            using var cleanup=new CancellationTokenSource(TimeSpan.FromMinutes(2));
+            try
+            {
+                var terminal=(completed?"ready":"failed")+"\tlocal-inputs\t-\t-\t-\t-";
+                await RequireAsync(LinuxText($$"""
+                    # v8-ci-local-input-read-finish
+                    set -eu
+                    op={{Quote(operation)}}
+                    test -e "$op" || exit 0
+                    test "$(realpath -e -- "$op")" = "$op" && test -O "$op" && test ! -L "$op/worker.lock"
+                    exec 9> "$op/worker.lock"; flock -x 9
+                    test ! -f "$op/status" || grep -q '^staging' -- "$op/status" || exit 0
+                    printf '%s\n' {{Quote(terminal)}} > "$op/status.tmp"
+                    mv -- "$op/status.tmp" "$op/status"
+                    """),"Не удалось завершить чтение файлов на сервере.",cleanup.Token);
+            }
+            catch(Exception error) when(!completed&&(error is IOException or TimeoutException or OperationCanceledException or Renci.SshNet.Common.SshException))
+            { /* Preserve the read failure. The server watchdog will close the abandoned reservation. */ }
+        }
+    }
+
+    private async Task<RemoteImageInputs> MaterializeLocalInputsAsync(RemoteImageInputs inputs,
+        IReadOnlyList<(RemoteImageInput Input,string Name,string Destination)> files,string cacheRoot,string heartbeat,CancellationToken ct)
+    {
+        var prepared = inputs;
+        foreach (var (input, name, _) in files)
+        {
+            var materialized = await MaterializeLocalInputAsync(input, name, cacheRoot, heartbeat, ct);
             prepared = name switch
             {
                 "base.dt" or "1Cv8.1CD" => prepared with { Base = materialized },
@@ -25,12 +88,13 @@ public sealed partial class ServerImageBuild
         }
         if (inputs.RunnerServerPath is { } runnerPath)
         {
-            var runner = await MaterializeLocalInputAsync(new("", runnerPath) { StorageScope = inputs.RunnerStorageScope }, "v8-runner", cacheRoot, ct);
+            var runnerInput=new RemoteImageInput("",runnerPath){StorageScope=inputs.RunnerStorageScope,ContentSha256=inputs.RunnerSha256};
+            var runner = await MaterializeLocalInputAsync(runnerInput, "v8-runner", cacheRoot, heartbeat, ct);
             var hash = await FileHashAsync(runner.LocalPath, ct);
             var version = inputs.RunnerVersion;
             if (version is null)
             {
-                var probe = await ssh.RunAsync(StoredInputCheck(new("", runnerPath) { StorageScope = inputs.RunnerStorageScope }, runnerPath) +
+                var probe = await ssh.RunAsync(heartbeat+StoredInputCheck(runnerInput, runnerPath) +
                     " && " + Quote(runnerPath) + " --version", ct);
                 var text = probe.Output.Trim();
                 if (probe.ExitCode != 0 || !text.StartsWith("v8-runner ") || !Version.IsMatch(text[10..]))
@@ -44,14 +108,14 @@ public sealed partial class ServerImageBuild
         return prepared;
     }
 
-    private async Task<RemoteImageInput> MaterializeLocalInputAsync(RemoteImageInput input, string name, string cacheRoot, CancellationToken ct)
+    private async Task<RemoteImageInput> MaterializeLocalInputAsync(RemoteImageInput input, string name, string cacheRoot,string heartbeat,CancellationToken ct)
     {
         if (input.ExistingServerPath is not { } path)
         {
             ValidateLocalFile(input.LocalPath, name);
             return input;
         }
-        var command = StoredInputCheck(input, path) + " && printf '%s\\t%s\\n' \"$(sha256sum -- " + Quote(path) +
+        var command = heartbeat+StoredInputCheck(input, path) + " && printf '%s\\t%s\\n' \"$(sha256sum -- " + Quote(path) +
             " | cut -d' ' -f1)\" \"$(stat -c %s -- " + Quote(path) + ")\"";
         async Task<(string Hash, long Bytes)> Inspect()
         {

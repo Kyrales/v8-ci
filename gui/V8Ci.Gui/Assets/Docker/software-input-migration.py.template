@@ -1,0 +1,243 @@
+import base64
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import sys
+import tempfile
+
+root = Path('/srv/v8-ci')
+software = root / 'inputs/software'
+uid = os.geteuid()
+envelope = json.loads(base64.b64decode(sys.argv[2]))
+client_identity = envelope['ClientIdentity']
+if not re.fullmatch('[0-9a-f]{64}', client_identity):
+    raise ValueError('Invalid migration client identity')
+request = envelope['Payload']
+
+
+def owned(path, kind):
+    info = path.lstat()
+    if info.st_uid != uid or not kind(info.st_mode) or path.resolve() != path:
+        raise ValueError('Unowned or unsafe input: ' + str(path))
+    return info
+
+
+def digest(path):
+    owned(path, stat.S_ISREG)
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def directory(path):
+    if not path.exists():
+        directory(path.parent)
+        path.mkdir(mode=0o700)
+    owned(path, stat.S_ISDIR)
+
+
+def atomic_json(path, value):
+    if path.exists() or path.is_symlink():
+        owned(path, stat.S_ISREG)
+    with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        json.dump(value, stream)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temporary, path)
+    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def source_path(text):
+    path = Path(text)
+    if path == software or software in path.parents or root not in path.parents or path.name not in ('platform.run', 'edt.tar.gz', 'v8-runner'):
+        raise ValueError('Invalid legacy software path')
+    if '/base/' in str(path) or '..' in path.parts:
+        raise ValueError('A base is not a software input')
+    return path
+
+
+def destination_path(text, sha):
+    if not re.fullmatch(r'/srv/v8-ci/inputs/software/(platform|edt|v8-runner)/[^/]+/' + sha + r'/(platform\.run|edt\.tar\.gz|v8-runner)', text):
+        raise ValueError('Invalid shared software path')
+    return Path(text)
+
+
+def publish_file(source, target, sha, size):
+    directory(target.parent)
+    if not target.exists():
+        # Reuse identical bytes across versions; never replace a published object.
+        equivalent = next((p for p in software.glob('*/*/' + sha + '/*') if p != target and p.name in ('platform.run', 'edt.tar.gz', 'v8-runner') and digest(p) == sha), source)
+        try:
+            os.link(equivalent, target)
+        except OSError as error:
+            if error.errno != 18:  # EXDEV only: the legacy tree may use another filesystem.
+                raise
+            with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as stream:
+                temporary = Path(stream.name)
+                with source.open('rb') as original:
+                    shutil.copyfileobj(original, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+            try:
+                if digest(temporary) != sha:
+                    raise ValueError('Copy checksum changed')
+                os.link(temporary, target)
+            finally:
+                temporary.unlink(missing_ok=True)
+    if digest(target) != sha or target.stat().st_size != size or digest(source) != sha:
+        raise ValueError('Software input changed while publishing')
+    fd = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+with contextlib.ExitStack() as locks:
+    owned(root, stat.S_ISDIR)
+    fd = os.open(root / '.input-store.lock', os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600)
+    lock = locks.enter_context(os.fdopen(fd, 'r+'))
+    owned(root / '.input-store.lock', stat.S_ISREG)
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    operations = root / 'ci-image-builds'
+    if operations.exists():
+        owned(operations, stat.S_ISDIR)
+        for operation in operations.glob('*/*/*'):
+            relative = operation.relative_to(operations).parts
+            if not all(re.fullmatch('[0-9a-f]{' + str(length) + '}', part) for part, length in zip(relative, (32, 64, 32))):
+                continue
+            owned(operation, stat.S_ISDIR)
+            status = operation / 'status'
+            if not status.exists():
+                sys.exit(75)
+            owned(status, stat.S_ISREG)
+            for name in ('worker.lock', 'finalize.lock'):
+                path = operation / name
+                fd = os.open(path, os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600)
+                handle = locks.enter_context(os.fdopen(fd, 'r+'))
+                owned(path, stat.S_ISREG)
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    sys.exit(75)
+            # Read after acquiring both leases: a worker can change status while
+            # we wait for its lease, even if the earlier status was terminal.
+            owned(status, stat.S_ISREG)
+            if status.read_text().split('\t', 1)[0] not in ('succeeded', 'failed', 'ready'):
+                sys.exit(75)
+    directory(software)
+    marker = software / '.v8-ci-owner'
+    if not marker.exists():
+        fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, 'w') as stream:
+            stream.write('v8-ci-software-v1\n')
+    owned(marker, stat.S_ISREG)
+    if marker.read_text().strip() != 'v8-ci-software-v1':
+        raise ValueError('Foreign software store')
+    journal = software / ('.migration-' + client_identity + '.json')
+    pending = []
+    confirmed = []
+    if journal.exists():
+        owned(journal, stat.S_ISREG)
+        saved = json.loads(journal.read_text())
+        pending = saved['Migrations']
+        confirmed = saved['Confirmed']
+
+    def save_journal():
+        atomic_json(journal, dict(Migrations=pending, Confirmed=confirmed))
+    if sys.argv[1] == 'publish':
+        for item in request['Candidates']:
+            source = source_path(item['Source'])
+            if item['Marker'] is not None:
+                owner = Path(item['Marker'])
+                owned(owner, stat.S_ISREG)
+                if owner.read_text().strip() != item['Scope']:
+                    raise ValueError('Legacy ownership changed')
+            sha = digest(source)
+            if item['ExpectedHash'] is not None and item['ExpectedHash'] != sha:
+                raise ValueError('Legacy checksum changed')
+            size = source.stat().st_size
+            target = destination_path(item['Template'].replace('0' * 64, sha), sha)
+            publish_file(source, target, sha, size)
+            record = dict(Source=str(source), Destination=str(target), Sha256=sha, Size=size, Marker=item['Marker'], Scope=item['Scope'])
+            pending = [p for p in pending if p['Source'] != str(source)] + [record]
+            confirmed = [p for p in confirmed if p != str(source)]
+            save_journal()
+        # A lost connection before local save replays the complete durable publication list.
+        for item in list(pending):
+            target = destination_path(item['Destination'], item['Sha256'])
+            if not target.exists() and not target.is_symlink():
+                source = source_path(item['Source'])
+                if not source.exists() and not source.is_symlink():
+                    # A server-wide sweep can remove both files after clearing
+                    # all references. There is no publication left to recover.
+                    pending.remove(item)
+                    confirmed = [p for p in confirmed if p != item['Source']]
+                    save_journal()
+                    continue
+                if item['Marker'] is not None:
+                    owner = Path(item['Marker'])
+                    owned(owner, stat.S_ISREG)
+                    if owner.read_text().strip() != item['Scope']:
+                        raise ValueError('Legacy ownership changed during recovery')
+                if digest(source) != item['Sha256'] or source.stat().st_size != item['Size']:
+                    raise ValueError('Legacy software changed during recovery')
+                publish_file(source, target, item['Sha256'], item['Size'])
+            if digest(target) != item['Sha256'] or target.stat().st_size != item['Size']:
+                raise ValueError('Unconfirmed journal publication')
+        print(json.dumps(pending))
+    elif sys.argv[1] == 'cleanup':
+        # This request is sent only after the client's settings were durably
+        # saved. Publication by another PC alone never authorizes deletion.
+        for item in request['Migrations']:
+            if item not in pending:
+                raise ValueError('Unregistered migration')
+            if item['Source'] not in confirmed:
+                confirmed.append(item['Source'])
+        save_journal()
+        foreign_unconfirmed = set()
+        for peer in software.glob('.migration*.json'):
+            if peer == journal or not (peer.name == '.migration.json' or re.fullmatch(r'\.migration-[0-9a-f]{64}\.json', peer.name)):
+                continue
+            owned(peer, stat.S_ISREG)
+            saved = json.loads(peer.read_text())
+            # The old global journal has no client acknowledgement. Keep its
+            # source paths until that old migration is explicitly recovered.
+            if isinstance(saved, list):
+                entries, acknowledgements = saved, []
+            else:
+                entries, acknowledgements = saved['Migrations'], saved['Confirmed']
+            foreign_unconfirmed.update(item['Source'] for item in entries if item['Source'] not in acknowledgements)
+        for item in request['Migrations']:
+            if item not in pending:
+                raise ValueError('Unregistered migration')
+            if item['Source'] in foreign_unconfirmed:
+                continue
+            source = source_path(item['Source'])
+            target = destination_path(item['Destination'], item['Sha256'])
+            if digest(target) != item['Sha256'] or target.stat().st_size != item['Size']:
+                raise ValueError('Shared file changed')
+            if source.exists() or source.is_symlink():
+                if item['Marker'] is not None:
+                    owner = Path(item['Marker'])
+                    owned(owner, stat.S_ISREG)
+                    if owner.read_text().strip() != item['Scope']:
+                        raise ValueError('Legacy ownership changed before unlink')
+                if digest(source) != item['Sha256'] or source.stat().st_size != item['Size']:
+                    raise ValueError('Legacy file changed')
+                source.unlink()
+            pending.remove(item)
+            confirmed = [p for p in confirmed if p != item['Source']]
+            save_journal()
+    else:
+        raise ValueError('Unknown migration action')
