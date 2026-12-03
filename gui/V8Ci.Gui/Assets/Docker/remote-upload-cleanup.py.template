@@ -130,6 +130,9 @@ def process(op):
     status = op / 'status'
     if not owned(status, stat.S_ISREG):
         return recent(op)
+    # Creating the lock after a reboot changes the directory mtime. It is
+    # maintenance activity, not an uploader heartbeat.
+    had_recent_activity = recent(op)
     lock_path = op / 'worker.lock'
     fd = os.open(lock_path, os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600)
     with os.fdopen(fd, 'r+') as lock:
@@ -142,7 +145,7 @@ def process(op):
         if state == 'staging' and imported and not any(op.glob('scanner-*')):
             # A delivery waiting for docker load has no upload-cache consumer.
             return False
-        if state in ('staging', 'running') and recent(op):
+        if state in ('staging', 'running') and had_recent_activity:
             return True
         if state in ('staging', 'running', 'failed', 'succeeded', 'ready') and not imported:
             # Close the operation before cleanup so a delayed uploader cannot start a worker.
