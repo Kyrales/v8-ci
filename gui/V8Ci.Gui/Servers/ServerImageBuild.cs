@@ -360,6 +360,8 @@ public sealed partial class ServerImageBuild
     {
         if (state.ImageId is null || state.RunnerCommit is null && state.RunnerSha256 is null || state.RunnerVersion is null) return false;
         var originalOperation=state.OperationId;
+        var imported = await ReadImportReceiptAsync(state, ct);
+        if (imported is not null) originalOperation = imported.BuildOperationId;
         if(state.Stage=="reused")
         {
             var receiptPath=OperationPath(state.OperationId)+"/reuse.json";
@@ -375,6 +377,8 @@ public sealed partial class ServerImageBuild
         }
         var identity = ImageIdentity(state.Reference);
         var command = $"test \"$({identity})\" = {Quote(state.ImageId + " " + originalOperation.ToString("N"))}";
+        if (imported is not null)
+            command += $" && test \"$({docker} info --format {Quote("{{.ID}}")})\" = {Quote(imported.RemoteEngineId)}";
         if(state.RunnerSha256 is {} runnerHash)
             command+=$" && test \"$({docker} image inspect --format {Quote("{{index .Config.Labels \"v8-ci.runner-sha256\"}}") } {Quote(state.Reference)})\" = {Quote(runnerHash)}";
         if (state.Digest is { } digest)

@@ -24,6 +24,8 @@ public sealed partial class ServerImageBuild
         var latest=await GetStatusAsync(candidate.OperationId,ct);
         if(latest is not {Verified:true} || latest.ImageId!=candidate.ImageId || latest.Reference!=candidate.Reference)
             throw new IOException("Состояние кандидата изменилось. Обновите сборку.");
+        var imported = await ReadImportReceiptAsync(latest, ct);
+        var artifactOperation = imported?.BuildOperationId ?? candidate.OperationId;
         var target=Quote(plan.Reference);
         var id=Quote(candidate.ImageId);
         var operation=Quote(OperationPath(candidate.OperationId));
@@ -77,7 +79,8 @@ public sealed partial class ServerImageBuild
             tag_lock={{tagLock}}; [[ ! -L $tag_lock ]] || exit 45
             exec 7> "$tag_lock"; flock -n 7 || exit 75
             {{registryGuard}}
-            [[ $({{ImageIdentity(candidate.Reference)}}) == {{Quote(candidate.ImageId+" "+candidate.OperationId.ToString("N"))}} ]] || exit 45
+            {{(imported is null ? "" : "[[ $(" + docker + " info --format " + Quote("{{.ID}}") + ") == " + Quote(imported.RemoteEngineId) + " ]] || exit 45")}}
+            [[ $({{ImageIdentity(candidate.Reference)}}) == {{Quote(candidate.ImageId+" "+artifactOperation.ToString("N"))}} ]] || exit 45
             old=$(docker_cmd image inspect --format {{Quote("{{.Id}}")}} -- "$target" 2>/dev/null || true)
             if [[ -n $old ]]; then docker_cmd tag "$old" "$backup"; fi
             changed=0; publication_started=0
