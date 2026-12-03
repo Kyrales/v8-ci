@@ -30,6 +30,7 @@ public sealed record RemoteImageInputs
     public string? BaseName { get; init; }
     public string? TargetRepository { get; init; }
     public string? RunnerServerPath { get; init; }
+    public string? RunnerLocalPath { get; init; }
     public string? RunnerStorageScope { get; init; }
     public string? RunnerCommit { get; init; }
     public string? RunnerVersion { get; init; }
@@ -169,7 +170,7 @@ public sealed partial class ServerImageBuild
             if (input.ExistingServerPath is null) ValidateLocalFile(input.LocalPath, name);
         progress?.Report("Проверка состава готового CI-образа");
         using var runner=inputs.RunnerServerPath is null?await prepareRunner(inputs,ct,preparationProgress):null;
-        if(runner is not null)inputs=inputs with{RunnerCommit=runner.Commit,RunnerVersion=runner.Version,RunnerSha256=runner.Sha256};
+        if(runner is not null)inputs=inputs with{RunnerCommit=string.IsNullOrEmpty(runner.Commit)?null:runner.Commit,RunnerVersion=runner.Version,RunnerSha256=runner.Sha256,RunnerLocalPath=runner.LocalPath};
         var reusable=await FindReusableImageAsync(inputs,ct,runner?.LocalPath);
         var plan = reusable is null?preview with {Reference=preview.CandidateReference}:preview;
         using var offline=reusable is null&&inputs.ServerWithoutInternet?await prepareOffline(inputs,ct,preparationProgress):null;

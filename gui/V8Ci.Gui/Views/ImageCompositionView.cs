@@ -114,6 +114,7 @@ internal sealed class ImageCompositionView : StackPanel
                 RunnerRepository = runnerMode.SelectedIndex == 0 ? saved!.RunnerRepository : runner.Text.Trim(),
                 RunnerRevision = runnerMode.SelectedIndex == 0 ? saved!.RunnerRevision : revision.Text.Trim(),
                 RunnerServerPath = runnerMode.SelectedIndex == 0 ? saved!.RunnerServerPath : null,
+                RunnerLocalPath = runnerMode.SelectedIndex == 0 ? saved!.RunnerLocalPath : null,
                 RunnerStorageScope = runnerMode.SelectedIndex == 0 ? saved!.RunnerStorageScope : null,
                 RunnerCommit=runnerMode.SelectedIndex==0?saved!.RunnerCommit:null,
                 RunnerVersion=runnerMode.SelectedIndex==0?saved!.RunnerVersion:null,

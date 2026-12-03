@@ -20,6 +20,7 @@ public sealed record LocalImageBuildResult(DockerImage? Candidate, string FinalR
     public LocalApplyResult? Application { get; init; }
     public LocalBuildTarget? Target { get; init; }
     public RemoteImageInputs? Composition { get; init; }
+    public string? InputFingerprint { get; init; }
 }
 
 public sealed class LocalImageBuild
@@ -43,6 +44,7 @@ public sealed class LocalImageBuild
         var reserved = false; var uncertain = false; var verified = false;
         DockerImage? candidate = null;
         LocalApplyResult? applied = null;
+        string? inputFingerprint = null;
         ComponentBuildCheckpoint? checkpoint = null;
         void Stage(string stage, string message) { progress.Report(new(stage, message)); Output?.Invoke(new(CliOutputStream.StandardOutput, message)); }
         void Save(ComponentBuildCheckpoint value) { registry.RecordComponentCheckpoint(target.Owner.Id, value); checkpoint = value; }
@@ -82,9 +84,11 @@ public sealed class LocalImageBuild
                 ct, new Progress<OfflinePreparationProgress>(value => progress.Report(new("prepare", value.State, value.Bytes, value.Total > 0 ? value.Total : null))));
             if (inputs.RunnerCommit is not null && (runner.Commit != inputs.RunnerCommit || runner.Version != inputs.RunnerVersion || runner.Sha256 != inputs.RunnerSha256))
                 throw new IOException("Выбранный v8-runner не соответствует сохранённой версии и контрольной сумме.");
-            inputs = inputs with { RunnerCommit = runner.Commit, RunnerVersion = runner.Version, RunnerSha256 = runner.Sha256 };
+            inputs = inputs with { RunnerCommit = string.IsNullOrEmpty(runner.Commit) ? null : runner.Commit,
+                RunnerVersion = runner.Version, RunnerSha256 = runner.Sha256, RunnerLocalPath = runner.LocalPath };
             await registry.AddComponentInputLeasesAsync(owner.Id, new Dictionary<string,string?> { [runner.LocalPath] = runner.Sha256 }, ct);
             var context = await PrepareContextAsync(owner.Project, inputs, runner.LocalPath, runner.Version, ct, workspace);
+            inputFingerprint = await LocalServerImageArtifact.FingerprintAsync(context, ct);
             await File.AppendAllTextAsync(Path.Combine(context, "Dockerfile"), $"\nLABEL v8-ci.build-operation=\"{owner.Id:N}\" v8-ci.runner-sha256=\"{runner.Sha256}\"\n", ct);
             Save(checkpoint! with { Phase = ComponentBuildPhase.Building });
             Stage("build", "Сборка Docker-образа");
@@ -107,7 +111,8 @@ public sealed class LocalImageBuild
                     catch (LocalDockerCommandException error) when (!error.Uncertain)
                     { knownRuntimeFailure = true; Save(checkpoint! with { RuntimeContainerName = null }); throw; }
                     verified = true;
-                    var completed = new LocalImageBuildResult(image, target.FinalReference, true, false, null, watch.Elapsed) { Target = target, Composition = inputs };
+                    var completed = new LocalImageBuildResult(image, target.FinalReference, true, false, null, watch.Elapsed)
+                        { Target = target, Composition = inputs, InputFingerprint = inputFingerprint };
                     applied = await apply(completed, token);
                     if (applied.Uncertain) throw new IOException(applied.Message);
                     if (!applied.Applied) return image;
@@ -121,7 +126,8 @@ public sealed class LocalImageBuild
                 return new(candidate, target.FinalReference, verified, uncertain, applied?.Message ?? result.FailureMessage ??
                     (knownRuntimeFailure ? "Проверка содержимого образа не прошла. Подробности в журнале." : "Docker не подтвердил завершение сборки."), watch.Elapsed) { Application = applied, Target = target };
             }
-            return new(candidate, target.FinalReference, verified, false, null, watch.Elapsed) { Application = applied, Target = target };
+            return new(candidate, target.FinalReference, verified, false, null, watch.Elapsed)
+                { Application = applied, Target = target, Composition = inputs, InputFingerprint = inputFingerprint };
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or OperationCanceledException or TimeoutException or System.Net.Http.HttpRequestException or System.Text.Json.JsonException)
         {

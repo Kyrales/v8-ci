@@ -48,6 +48,8 @@ public sealed record ServerProfile
     public Guid? ImageOperationId { get; init; }
     public RemoteImageInputs? ImageInputs { get; init; }
     public RemoteImageInputs? PendingImageInputs { get; init; }
+    public LocalServerImageArtifact? LastLocalImage { get; init; }
+    public LocalServerImageCheckpoint? LocalImageDelivery { get; init; }
 
     internal void ValidateConnection()
     {

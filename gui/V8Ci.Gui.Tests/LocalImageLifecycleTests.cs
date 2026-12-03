@@ -14,6 +14,23 @@ public sealed class LocalImageLifecycleTests : IDisposable
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public async Task BuildForServerSavesOnlyUnboundLocalTagAndNeverChangesYamlOrBindings(bool bound)
+    {
+        var (target, built, docs, store, _, probe) = await Setup();
+        if (!bound) await store.SaveAsync(target.Project, store.Read(target.Project)! with { Bindings = [], WorkingImage = null }, default);
+        var before = await File.ReadAllBytesAsync(docs.ConfigurationPath);
+        var preferences = System.Text.Json.JsonSerializer.Serialize(store.Read(target.Project));
+        var result = await new LocalImageApplication(store, registry!, Fixture, probeEnvironment: probe).SaveTagAsync(target, built, default);
+        if (bound) Assert.False(result.Applied); else Assert.True(result.Applied, result.Message);
+        Assert.False(result.Uncertain);
+        Assert.Equal(before, await File.ReadAllBytesAsync(docs.ConfigurationPath));
+        Assert.Equal(preferences, System.Text.Json.JsonSerializer.Serialize(store.Read(target.Project)));
+        var current = await new DockerClient(Fixture, target.Owner, probe).InspectAsync(target.Desktop.Identity.Context, target.FinalReference, default);
+        Assert.Equal(bound ? target.OldFinalImageId : built.Candidate!.Id, current.Id);
+    }
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public async Task ProjectBuildSelectsImageWithoutEditingYamlAndKeepsRollback(bool dirty)
     {
         var(target,built,docs,store,environment,probe)=await Setup();

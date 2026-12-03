@@ -10,7 +10,7 @@ internal static class ServerProjectProfiles
         nameof(ServerProfile.WorkingImage),nameof(ServerProfile.LastBuiltImage),nameof(ServerProfile.ImageRepository),nameof(ServerProfile.RollbackImage),
         nameof(ServerProfile.RollbackImageId),nameof(ServerProfile.RollbackImageDigest),nameof(ServerProfile.PendingImageChange),nameof(ServerProfile.PendingMaintenance),
         nameof(ServerProfile.Registry),nameof(ServerProfile.GitLabActivationLockPath),nameof(ServerProfile.LaunchRunnerName),nameof(ServerProfile.ImageOperationId),
-        nameof(ServerProfile.ImageInputs),nameof(ServerProfile.PendingImageInputs)];
+        nameof(ServerProfile.ImageInputs),nameof(ServerProfile.PendingImageInputs),nameof(ServerProfile.LastLocalImage),nameof(ServerProfile.LocalImageDelivery)];
     internal static string Key(LocalProjectKey project)
     {
         var key=project.Canonical();return JsonSerializer.Serialize(new[]{key.ProjectId,key.ConfigurationPath});
@@ -71,7 +71,7 @@ internal static class ServerProjectProfiles
         .Concat(profile.DirectImages.Values.SelectMany(value=>new[]{value.Reference,value.Id})).OfType<string>().Where(value=>value.Length>0).Distinct(StringComparer.Ordinal).ToArray();
 
     internal static bool HasOperations(ServerProfile profile)=>Configurations(profile).Any(item=>
-        item.PendingMaintenance is not null||item.PendingImageChange is not null||item.ImageOperationId is not null);
+        item.PendingMaintenance is not null||item.PendingImageChange is not null||item.ImageOperationId is not null||item.LocalImageDelivery is not null);
 
     internal static ServerProfile ApplyLegacyRecovery(ServerProfile updated,ServerProfile latest)
     {
