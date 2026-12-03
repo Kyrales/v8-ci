@@ -38,7 +38,15 @@ public sealed class ServerAutoClean
     public async Task<ServerAutoCleanStatus?> InspectAsync(CancellationToken ct)
     {
         const string probePython = "if [ \"$(id -u)\" != 0 ] && command -v sudo >/dev/null 2>&1 && sudo -n true; then exec sudo -n python3 -; else exec python3 -; fi";
-        var result = await ssh.RunAsync(probePython, ct, Parameters() + Probe + "\n# inspect-auto-clean\nprint(json.dumps(inspect()))\n");
+        var result = await ssh.RunAsync(probePython, ct, Parameters() + Probe + """
+
+            # inspect-auto-clean
+            try:
+                print(json.dumps(inspect()))
+            except (RuntimeError,ValueError,OSError,subprocess.SubprocessError) as error:
+                print(str(error),file=sys.stderr)
+                sys.exit(1)
+            """);
         Check(result, "Не удалось проверить автоматическую очистку");
         var found = JsonSerializer.Deserialize<ServerAutoCleanStatus[]>(result.Output, Json) ?? [];
         if (found.Length > 1) throw new InvalidOperationException("Найдено несколько таймеров очистки для этих бинарника и политики. Проверьте расписания на сервере.");

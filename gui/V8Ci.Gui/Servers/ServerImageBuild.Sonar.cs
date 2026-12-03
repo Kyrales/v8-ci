@@ -39,7 +39,7 @@ public sealed partial class ServerImageBuild
                 if(bundle.ArchivePath.Length==0)throw new IOException("Sonar Scanner изменился после проверки. Повторите обновление CI-образа.");
                 archive=operation+"/scanner.tar";
                 await using var input=File.OpenRead(bundle.ArchivePath);
-                await StageCachedAsync(input,"06_SonarScanner",archive,ct,transfers,progress);
+                await StageUploadAsync(input,"06_SonarScanner",archive,ct,transfers,progress);
             }
             else progress?.Report("Sonar Scanner: уже подготовлен");
         }

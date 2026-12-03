@@ -247,18 +247,36 @@ public partial class ServersView
                     else await ActivateImageAsync(profile,transport,image.Reference,image.Id,PublishedDigest(image),ct);
                 },async () =>
             {
-                if (!Confirm($"Удалить образ {image.Reference} с {profile.Name}?\n{image.Id}", "Удалить образ")) return;
+                var projectKey=LocalProjectKey.From(Shell.Documents!);
+                await using var inputLease=await AcquireServerInputLeaseAsync(profile,ct);
+                await using var tagLease=await AcquireServerTagLeaseAsync(profile,image.Reference,ct);
+                profile=CurrentProfile(profile);
+                var affected=ServerRunImages.RemovalProjects(profile,image);
+                var warning=affected.Count==0?"":"\nБудет снят выбор этого образа для проектов:\n"+string.Join("\n",affected);
+                if (!Confirm($"Удалить образ {image.Reference} с {profile.Name}?\n{image.Id}{warning}", "Удалить образ")) return;
                 await WithCurrentImages(profile,transport,async verified =>
                 {
-                    if(ServerRunImages.IsProtected(verified,image))throw new IOException("Образ выбран для прямого SSH-запуска. Сначала выберите другой образ.");
-                    var guarded = Registry(verified,transport);
+                    var providerWorkingImage=verified.WorkingImage;
+                    var removable=ServerRunImages.WithoutDirectSelectionProtection(verified);
+                    if(ServerRunImages.IsProtected(removable,image))throw new IOException("Образ используется в CI, для отката или незавершённой операции.");
+                    var guarded = Registry(removable,transport);
                     var refreshed = await guarded.ListImagesAsync(ct);
                     if (!refreshed.Any(item => item.Reference == image.Reference && item.Id == image.Id))
                         throw new InvalidOperationException("Образ изменился. Обновите список перед удалением.");
                     verified = CurrentProfile(verified);
-                    if (ServerRunImages.IsProtected(verified,image)) throw new IOException("Образ выбран для прямого SSH-запуска.");
-                    guarded = Registry(verified,transport);
-                    await guarded.RemoveAsync(image.Reference,verified.WorkingImage,verified.RollbackImage,ct,image.Id);
+                    var currentSelection=ServerRunImages.Direct(verified,projectKey)?.Reference;
+                    if(currentSelection is not null&&(SameImageTag(currentSelection,image.Reference)||currentSelection==image.Id||image.Digests.Contains(currentSelection,StringComparer.Ordinal)))
+                        throw new IOException("Этот образ уже выбран для текущего проекта. Сначала выберите другой образ.");
+                    removable=ServerRunImages.WithoutDirectSelectionProtection(verified);
+                    if (ServerRunImages.IsProtected(removable,image)) throw new IOException("Образ используется в CI, для отката или незавершённой операции.");
+                    guarded = new ServerRegistry(transport,ServerImageTarget.Registry(removable),removable.WorkingImage,
+                        removable.DockerConfigPath,removable.RollbackImage,
+                        ServerProjectProfiles.ProtectedImages(removable).Concat(new[]{currentSelection}.OfType<string>()).ToArray());
+                    await guarded.RemoveAsync(image.Reference,providerWorkingImage,verified.RollbackImage,ct,image.Id);
+                    profile=store.UpdateConnected(verified,projectKey,
+                        current=>ServerRunImages.WithoutDeletedImage(current,image));
+                    selected=profile;
+                    Shell.RefreshConnectedProfile(profile);
                 },ct);
                 await RefreshImageCount(profile,transport,ct);
                 await ShowImagesAsync(profile,transport,ct);
@@ -314,7 +332,7 @@ public partial class ServersView
             if(!action.IsEnabled)action.ToolTip="Для переключения подтвердите рабочий образ и публикацию выбранного образа в registry.";
             actions.Add(action);
         }
-        actions.Add(Button("Удалить",remove,!current&&!ServerRunImages.IsProtected(profile,image)));
+        actions.Add(Button("Удалить",remove,!current&&!ServerRunImages.IsProtected(ServerRunImages.WithoutDirectSelectionProtection(profile),image)));
         return RenderImageRow(image,current,profile.CiProvider is "GitLab" or "GitFlic"?"Используется в "+profile.CiProvider:"Используется для CI",actions.ToArray());
     }
 

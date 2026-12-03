@@ -193,7 +193,8 @@ public sealed class RemoteImageBuildTests
 
         Assert.Equal("running", result.Status);
         Assert.Contains(ssh.Uploads, item => item.Contents == "runtime");
-        Assert.Contains(ssh.Uploads, item => item.Contents == "base contents");
+        Assert.EndsWith("/context/inputs/base.dt", Assert.Single(ssh.Uploads, item => item.Contents == "base contents").Path);
+        Assert.EndsWith("/context/inputs/platform.run", Assert.Single(ssh.Uploads, item => item.Contents == "platform contents").Path);
         var script = Assert.Single(ssh.Uploads, item => item.Path.EndsWith("/build.sh")).Contents;
         Assert.DoesNotContain("git -C", script);
         Assert.DoesNotContain("buildx build", script);
@@ -300,6 +301,54 @@ public sealed class RemoteImageBuildTests
     {
         internal readonly List<RemoteImageTransferProgress> Values=[];
         public void Report(RemoteImageTransferProgress value)=>Values.Add(value);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task InterruptedUploadDiscardsRemoteStagingWithIndependentToken(bool cancel)
+    {
+        using var files=new LocalInputs();
+        using var stop=new CancellationTokenSource();
+        var ssh=new FixtureSsh { InterruptUpload=cancel ? () => { stop.Cancel(); stop.Token.ThrowIfCancellationRequested(); }
+            : () => throw new IOException("Connection lost") };
+
+        var error=await Record.ExceptionAsync(()=>Builder(ssh).BuildAsync(Operation,files.Inputs,null,stop.Token));
+
+        if(cancel)Assert.IsAssignableFrom<OperationCanceledException>(error);
+        else Assert.IsType<IOException>(error);
+        Assert.True(ssh.DiscardedStaging);
+        Assert.DoesNotContain(ssh.Commands,item=>item.Command.Contains("nohup timeout"));
+    }
+
+    [Theory]
+    [InlineData(false,false)]
+    [InlineData(true,false)]
+    [InlineData(true,true)]
+    public async Task SavedDistributionsAreClearedOnlyForAnEnabledPolicyAndMatchingImage(bool enabled,bool changed)
+    {
+        var ssh=new FixtureSsh{VerificationExit=changed?1:0};
+        var builder=new ServerImageBuild(ssh,Profile with{DoNotStoreDistributions=enabled});
+        var inputs=Inputs() with{Edt=new(@"C:\data\edt.tar.gz")};
+        var plan=builder.Describe(Operation,inputs);
+        var saved=plan.Promote(inputs);
+        var imageId="sha256:"+new string('a',64);
+        if(changed)
+        {
+            await Assert.ThrowsAsync<IOException>(()=>builder.RemoveStoredDistributionsAsync(saved,plan.Reference,imageId,default));
+            return;
+        }
+        var remaining=await builder.RemoveStoredDistributionsAsync(saved,plan.Reference,imageId,default);
+        Assert.Equal(saved.Base,remaining.Base);
+        if(!enabled) { Assert.Equal(saved,remaining); Assert.Empty(ssh.Commands); return; }
+        Assert.Null(remaining.Platform.ExistingServerPath);
+        Assert.Null(remaining.Edt!.ExistingServerPath);
+        Assert.Null(remaining.RunnerServerPath);
+        var remove=Assert.Single(ssh.Commands).Command.Split('\n').Last();
+        Assert.Contains(plan.PlatformPath,remove);
+        Assert.Contains(plan.EdtPath!,remove);
+        Assert.DoesNotContain(plan.BasePath,remove);
+        Assert.Contains(plan.RunnerPath,remove);
     }
 
     [Theory]
@@ -521,6 +570,8 @@ public sealed class RemoteImageBuildTests
         public string? MissingPath { get; set; }
         public bool SystemReady;
         public bool BaseReady;
+        public Action? InterruptUpload { get; init; }
+        public bool DiscardedStaging { get; private set; }
         private bool launched;
         public List<(string Command, string? Input)> Commands { get; } = [];
         public List<(string Path, string Contents)> Uploads { get; } = [];
@@ -529,6 +580,11 @@ public sealed class RemoteImageBuildTests
             string? standardInput = null, TimeSpan? timeout = null)
         {
             Commands.Add((command, standardInput));
+            if (command.Contains("rm -rf -- \"$op/context\"",StringComparison.Ordinal))
+            {
+                ct.ThrowIfCancellationRequested();
+                DiscardedStaging=true;
+            }
             if(command.StartsWith("# v8-ci-storage-image-list"))return Task.FromResult(new ServerCommandResult(ImageListMissing?1:0,"{\"ID\":\"sha256:"+new string('a',64)+"\",\"Size\":\"10.7GB\"}",""));
             if(command.StartsWith("# v8-ci-storage-image"))return Task.FromResult(ImageMetadata is null?new ServerCommandResult(1,"",""):new(0,ImageMetadata,""));
             if(command.StartsWith("# v8-ci-offline-probe",StringComparison.Ordinal))
@@ -553,6 +609,7 @@ public sealed class RemoteImageBuildTests
         {
             using var reader = new StreamReader(source, Encoding.UTF8, leaveOpen: true);
             Uploads.Add((remotePath, await reader.ReadToEndAsync(ct)));
+            InterruptUpload?.Invoke();
         }
 
         public Task DownloadAsync(string remotePath, Stream target, CancellationToken ct) => throw new NotSupportedException();

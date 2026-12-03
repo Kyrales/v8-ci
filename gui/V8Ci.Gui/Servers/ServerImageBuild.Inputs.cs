@@ -2,6 +2,7 @@ using System.IO;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
+using V8Ci.Gui.Docker;
 using static V8Ci.Gui.Servers.ServerSsh;
 
 namespace V8Ci.Gui.Servers;
@@ -99,4 +100,62 @@ public sealed partial class ServerImageBuild
         var marker=root+"/inputs/"+project+"/.v8-ci-owner";
         return check+" && "+RegularFile(marker)+" && test \"$(cat -- "+Quote(marker)+")\" = "+Quote(InputStorageScope);
     }
+
+    internal async Task<RemoteImageInputs> RemoveStoredDistributionsAsync(RemoteImageInputs inputs,string imageReference,string imageId,CancellationToken ct)
+    {
+        if(!profile.DoNotStoreDistributions)return inputs;
+        var platform=inputs.Platform.ExistingServerPath;
+        var edt=inputs.Edt?.ExistingServerPath;
+        var runner=inputs.RunnerServerPath;
+        var prefix=root+"/inputs/";
+        if(platform?.StartsWith(prefix,StringComparison.Ordinal)!=true)platform=null;
+        if(edt?.StartsWith(prefix,StringComparison.Ordinal)!=true)edt=null;
+        if(runner?.StartsWith(prefix,StringComparison.Ordinal)!=true)runner=null;
+        if(platform is null&&edt is null&&runner is null)return inputs;
+        var referenced=ServerProjectProfiles.Configurations(profile)
+            .SelectMany(configuration=>new[]{configuration.PendingImageInputs,configuration.LocalImageDelivery?.Inputs,configuration.LocalImageDelivery?.Artifact?.Inputs})
+            .OfType<RemoteImageInputs>()
+            .SelectMany(value=>new[]{value.Platform.ExistingServerPath,value.Edt?.ExistingServerPath,value.RunnerServerPath})
+            .OfType<string>().ToHashSet(StringComparer.Ordinal);
+        if(platform is not null&&referenced.Contains(platform))platform=null;
+        if(edt is not null&&referenced.Contains(edt))edt=null;
+        if(runner is not null&&referenced.Contains(runner))runner=null;
+        if(platform is null&&edt is null&&runner is null)return inputs;
+        // Validate the saved path and its project scope before using either value in a removal command.
+        _=Describe(Guid.NewGuid(),inputs);
+        ComponentImageRecipe.ValidateReference(imageReference);
+        if(!Hash.IsMatch(imageId))throw new IOException("Не подтверждён ID итогового образа.");
+        var checks=new[]{(Path:platform,Input:inputs.Platform),(Path:edt,Input:inputs.Edt),
+            (Path:runner,Input:new RemoteImageInput("",runner){StorageScope=inputs.RunnerStorageScope})}
+            .Where(item=>item.Path is not null)
+            .Select(item=>$"if test -e {Quote(item.Path!)} || test -L {Quote(item.Path!)}; then {StoredInputCheck(item.Input!,item.Path!)}; fi");
+        var targets=new[]{platform,edt,runner}.OfType<string>().Select(Quote);
+        var inputLock=Quote(root+"/.input-store-"+InputStorageScope+".lock");
+        await RequireAsync($$"""
+            set -eu
+            test ! -L {{inputLock}}
+            exec 7>>{{inputLock}}; flock -x 7
+            test "$({{docker}} image inspect --format '{{"{{.Id}}"}}' -- {{Quote(imageReference)}})" = {{Quote(imageId)}}
+            {{string.Join("\n",checks)}}
+            rm -f -- {{string.Join(" ",targets)}}
+            ""","Итоговый образ сохранён, но не удалось удалить дистрибутивы из inputs.",ct);
+        return inputs with
+        {
+            Platform=platform is null?inputs.Platform:inputs.Platform with{ExistingServerPath=null,StorageScope=null},
+            Edt=edt is null?inputs.Edt:inputs.Edt! with{ExistingServerPath=null,StorageScope=null},
+            RunnerServerPath=runner is null?inputs.RunnerServerPath:null,
+            RunnerStorageScope=runner is null?inputs.RunnerStorageScope:null
+        };
+    }
+
+    internal static RemoteImageInputs ClearRemovedDistributionPaths(RemoteImageInputs inputs,IReadOnlySet<string> removed)
+        =>inputs with
+        {
+            Platform=inputs.Platform.ExistingServerPath is {} platform&&removed.Contains(platform)
+                ?inputs.Platform with{ExistingServerPath=null,StorageScope=null}:inputs.Platform,
+            Edt=inputs.Edt?.ExistingServerPath is {} edt&&removed.Contains(edt)
+                ?inputs.Edt with{ExistingServerPath=null,StorageScope=null}:inputs.Edt,
+            RunnerServerPath=inputs.RunnerServerPath is {} runner&&removed.Contains(runner)?null:inputs.RunnerServerPath,
+            RunnerStorageScope=inputs.RunnerServerPath is {} path&&removed.Contains(path)?null:inputs.RunnerStorageScope
+        };
 }

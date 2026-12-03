@@ -318,9 +318,15 @@ public sealed class RemoteNavigationTests
                     typeof(ServersView).GetField("store",System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Instance)!
                         .SetValue(view,new ServerProfileStore(serverSettings));
                     var profile = new ServerProfile { Name="dockerhost",Host="192.0.2.59",ProjectUrl="https://gitlab.example.test/otus/v8_ci_gitlab" };
+                    var platformInput=Path.Combine(root,"server64_8_5_1_1522.zip");
+                    var edtInput=Path.Combine(root,"1c_edt_distr_offline_2026.2.2_21_linux_x86_64.tar.gz");
+                    if(!uploaded)
+                    {
+                        File.WriteAllText(platformInput,"platform fixture");
+                        File.WriteAllText(edtInput,"EDT fixture");
+                    }
                     var inputs = new RemoteImageInputs { Base=new(@"C:\Projects\v8_ci_gitlab\build\seed\base.dt"),
-                        Platform=new(@"C:\Projects\example-org\onec-images\distr\server64_8_5_1_1522.zip"),
-                        Edt=new(@"C:\Projects\example-org\onec-images\distr\1c_edt_distr_offline_2026.2.2_21_linux_x86_64.tar.gz"),EdtVersion="2026.2.2" };
+                        Platform=new(platformInput),Edt=new(edtInput),EdtVersion="2026.2.2" };
                     profile = profile with { ImageInputs = uploaded ? new ServerImageBuild(new UnusedSsh(),profile).Preview(Guid.NewGuid(),inputs).Promote(inputs) : inputs };
                     var method = typeof(ServersView).GetMethod("ShowImageBuild",System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Instance)!;
                     await (Task)method.Invoke(view,[profile,new UnusedSsh(),CancellationToken.None])!;

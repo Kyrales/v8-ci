@@ -13,8 +13,8 @@ state() {
 }
 finish() {
   code=$?; trap - EXIT
-  if ((code!=0)); then state failed; fi
-  rm -f -- scanner.tar
+  rm -f -- scanner.tar || true
+  if ((code!=0)); then state failed || true; fi
   date +%s > finished-at.tmp; mv -f -- finished-at.tmp finished-at
   exit "$code"
 }

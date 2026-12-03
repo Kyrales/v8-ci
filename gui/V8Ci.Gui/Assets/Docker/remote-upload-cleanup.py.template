@@ -1,0 +1,131 @@
+import fcntl
+import os
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+root = Path(sys.argv[1])
+uid = os.geteuid()
+cutoff = time.time() - 3 * 3600
+
+
+def owned(path, kind):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    return info.st_uid == uid and kind(info.st_mode) and path.resolve() == path
+
+
+def recent(directory):
+    if directory.stat().st_mtime > cutoff:
+        return True
+    for parent, dirs, files in os.walk(directory):
+        for name in dirs + files:
+            try:
+                if (Path(parent) / name).lstat().st_mtime > cutoff:
+                    return True
+            except FileNotFoundError:
+                continue
+    return False
+
+
+def remove_file(path):
+    if owned(path, stat.S_ISREG):
+        path.unlink(missing_ok=True)
+
+
+def remove_system_inputs():
+    system = root / 'inputs' / 'software' / 'system'
+    if not owned(system, stat.S_ISDIR):
+        return
+    marker = system / '.v8-ci-managed'
+    if not owned(marker, stat.S_ISREG) or marker.read_text().strip() != 'v8-ci-system-inputs-v1':
+        return
+    with open('/proc/self/mountinfo') as mounts:
+        if any(row.split()[4] == str(system) or row.split()[4].startswith(str(system) + '/') for row in mounts):
+            return
+    for parent, dirs, files in os.walk(system):
+        if any(not owned(Path(parent) / name, stat.S_ISDIR) for name in dirs):
+            return
+        if any(not owned(Path(parent) / name, stat.S_ISREG) for name in files):
+            return
+    docker, reference, expected_id = sys.argv[2:5]
+    observed = subprocess.check_output(shlex.split(docker) + ['image', 'inspect', '--format', '{{.Id}}', '--', reference], text=True)
+    if observed.strip() == expected_id:
+        shutil.rmtree(system)
+
+
+def process(op):
+    status = op / 'status'
+    if not owned(status, stat.S_ISREG):
+        return recent(op)
+    lock_path = op / 'worker.lock'
+    fd = os.open(lock_path, os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600)
+    with os.fdopen(fd, 'r+') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        state = status.read_text().split('\t', 1)[0]
+        imported = owned(op / 'import.json', stat.S_ISREG)
+        if state == 'staging' and imported and not any(op.glob('scanner-*')):
+            # A delivery waiting for docker load has no upload-cache consumer.
+            return False
+        if state in ('staging', 'running') and recent(op):
+            return True
+        if state in ('staging', 'running', 'failed', 'succeeded', 'ready') and not imported:
+            # Close the operation before cleanup so a delayed uploader cannot start a worker.
+            (op / 'launch').mkdir(mode=0o700, exist_ok=True)
+            for directory in ('context', 'builder', 'runner-out', 'overlay', 'system'):
+                target = op / directory
+                if owned(target, stat.S_ISDIR):
+                    shutil.rmtree(target)
+            if state in ('staging', 'running'):
+                with tempfile.NamedTemporaryFile(mode='w', dir=op, prefix='status.cleanup.', delete=False) as f:
+                    f.write('failed\ttransfer\t-\t-\t-\t-\n')
+                os.replace(f.name, status)
+        if state in ('staging', 'running', 'failed', 'succeeded', 'ready'):
+            remove_file(op / 'scanner.tar')
+            for attempt in op.glob('scanner-*'):
+                if not re.fullmatch(r'scanner-[0-9a-f]{32}', attempt.name) or not owned(attempt, stat.S_ISDIR):
+                    continue
+                for name in ('scanner.tar', 'scanner.py', 'scanner.json', 'scanner-installed.json', 'scanner-installed.json.tmp'):
+                    remove_file(attempt / name)
+                for partial in attempt.glob('scanner.tar.*.partial'):
+                    if re.fullmatch(r'scanner\.tar\.[0-9a-f]{32}\.partial', partial.name):
+                        remove_file(partial)
+                if not any(attempt.iterdir()):
+                    attempt.rmdir()
+        return False
+
+
+if owned(root, stat.S_ISDIR):
+    active = False
+    for op in (root / 'ci-image-builds').glob('*/*/*'):
+        if not re.fullmatch(r'[0-9a-f]{32}', op.name) or not owned(op, stat.S_ISDIR):
+            continue
+        try:
+            active = process(op) or active
+        except FileNotFoundError:
+            continue
+
+    cache = root / 'offline-cache' / 'files'
+    if not active and owned(cache, stat.S_ISDIR):
+        fd = os.open(cache / '.publish.lock', os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600)
+        with os.fdopen(fd, 'r+') as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                sys.exit(0)
+            for entry in cache.iterdir():
+                if re.fullmatch(r'[0-9a-f]{64}(?:\.manifest(?:\.[0-9a-f]{32})?|\.[0-9a-f]{32}\.partial)?', entry.name):
+                    remove_file(entry)
+    if not active and len(sys.argv) == 5:
+        remove_system_inputs()

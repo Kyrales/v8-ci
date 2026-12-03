@@ -5,12 +5,18 @@ namespace V8Ci.Gui.Views;
 
 public partial class ServersView
 {
-    internal static async Task<FileStream> AcquireServerTagLeaseAsync(ServerProfile profile,string reference,CancellationToken ct)
+    internal static Task<FileStream> AcquireServerTagLeaseAsync(ServerProfile profile,string reference,CancellationToken ct)
+        =>AcquireServerImageLeaseAsync(profile,Docker.DockerResourceIdentity.NormalizeReference(reference),ct);
+
+    private static Task<FileStream> AcquireServerInputLeaseAsync(ServerProfile profile,CancellationToken ct)
+        =>AcquireServerImageLeaseAsync(profile,null,ct);
+
+    private static async Task<FileStream> AcquireServerImageLeaseAsync(ServerProfile profile,string? reference,CancellationToken ct)
     {
         var directory=Storage.UserStorage.PathFor("service/image-replacements");
         Directory.CreateDirectory(directory);
         var identity=System.Text.Json.JsonSerializer.Serialize(new object?[]{profile.Host.ToUpperInvariant(),profile.Port,
-            profile.DockerConfigPath,Docker.DockerResourceIdentity.NormalizeReference(reference)});
+            reference is null?null:profile.DockerConfigPath,reference});
         var name=Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(identity)));
         while(true)
         {

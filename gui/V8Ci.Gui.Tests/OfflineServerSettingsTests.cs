@@ -22,9 +22,19 @@ public sealed class OfflineServerSettingsTests
         {
             var control=new OfflineServerSettings(new(){ImageFilesDirectory=@"Z:\not-created\offline"});
             Assert.False(control.DirectoryRow.IsEnabled);
+            Assert.True(control.DoNotStoreDistributions.IsEnabled);
+            Assert.False(control.DoNotStoreSystemDistributions.IsEnabled);
+            Assert.Same(control.DoNotStoreDistributions,control.Children[0]);
+            Assert.Same(control.Mode.Parent,control.DoNotStoreSystemDistributions.Parent);
+            Assert.Contains("/srv/v8-ci/inputs/software/system/",Assert.IsType<string>(control.DoNotStoreSystemDistributions.ToolTip));
             control.Mode.IsChecked=true;
             Assert.True(control.DirectoryRow.IsEnabled);
+            Assert.True(control.DoNotStoreSystemDistributions.IsEnabled);
+            control.DoNotStoreSystemDistributions.IsChecked=true;
+            Assert.True(control.Apply(new()).DoNotStoreSystemDistributions);
             control.Mode.IsChecked=false;
+            Assert.False(control.DoNotStoreSystemDistributions.IsEnabled);
+            Assert.False(control.Apply(new()).DoNotStoreSystemDistributions);
             Assert.Equal(@"Z:\not-created\offline",control.Apply(new()).ImageFilesDirectory);
             Assert.False(control.Apply(new()).ServerWithoutInternet);
         });

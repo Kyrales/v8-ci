@@ -58,6 +58,26 @@ internal static class ServerRunImages
     internal static bool IsProtected(ServerProfile profile,ServerImage image)=>ServerProjectProfiles.ProtectedImages(profile).Any(value=>
         value==image.Id||value==image.Reference||image.Digests.Contains(value,StringComparer.Ordinal));
 
+    internal static ServerProfile WithoutDirectSelectionProtection(ServerProfile profile)=>profile with{DirectImages=[]};
+
+    private static bool UsesDeletedReference(string reference,ServerImage image)=>
+        Docker.DockerResourceIdentity.Key("server",reference)==Docker.DockerResourceIdentity.Key("server",image.Reference);
+
+    internal static IReadOnlyList<string> RemovalProjects(ServerProfile profile,ServerImage image)=>profile.DirectImages
+        .Where(pair=>UsesDeletedReference(pair.Value.Reference,image))
+        .Select(pair=>JsonSerializer.Deserialize<string[]>(pair.Key)?.ElementAtOrDefault(1) is {} path
+            ?System.IO.Path.GetDirectoryName(path)??path:pair.Key)
+        .Distinct(StringComparer.OrdinalIgnoreCase)
+        .Order(StringComparer.OrdinalIgnoreCase).ToArray();
+
+    internal static ServerProfile WithoutDeletedImage(ServerProfile profile,ServerImage image)=>profile with
+    {
+        DirectImages=profile.DirectImages.Where(pair=>!UsesDeletedReference(pair.Value.Reference,image))
+            .ToDictionary(pair=>pair.Key,pair=>pair.Value),
+        ImageApprovals=profile.ImageApprovals.ToDictionary(pair=>pair.Key,pair=>pair.Value
+            .Where(approval=>!UsesDeletedReference(approval.Reference,image)).ToArray())
+    };
+
     internal static ServerProfile WithVerifiedReplacement(ServerProfile profile,RemoteImageBuildState result,string finalReference)
     {
         if(!result.Verified||result.Reference!=finalReference||result.ImageId is null)return profile;

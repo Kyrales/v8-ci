@@ -193,7 +193,8 @@ public sealed partial class ServerImageBuild
             printf '%s\n' "$(( $(date +%s) - {{(long)preparationClock.Elapsed.TotalSeconds}} ))" > "$op/started-at" || exit 45;
             printf '%s\n' {{Quote(plan.Reference)}} > "$op/reference" &&
             printf '%s\n' {{Quote(EmptyState)}} > "$op/status.tmp" && mv -- "$op/status.tmp" "$op/status" &&
-            mkdir -p -- "$op/context/inputs" "$op/context/scripts" || exit 45
+            mkdir -p -- "$op/context/inputs" "$op/context/scripts" || exit 45;
+            {{WatchStaging(operation,DiscardStagingCommand(operation),"grep -q '^staging' -- \"$1/status\"")}}
             """, ct);
         if (created.ExitCode == 44)
             return await GetStatusAsync(operationId, ct) ?? throw new IOException("Операция сборки уже зарезервирована на сервере.");
@@ -219,11 +220,11 @@ public sealed partial class ServerImageBuild
                         "Сохранённый вход недоступен: " + input.ExistingServerPath, ct, TimeSpan.FromMinutes(30));
                 }
                 progress?.Report("Передача рецепта и встроенного v8-ci");
-                await StageCachedAsync(runtime!,"v8-ci",context+"/v8-ci",ct,transferProgress,progress);
+                await StageUploadAsync(runtime!,"v8-ci",context+"/v8-ci",ct,transferProgress,progress);
                 foreach (var (path, contents) in GenerateRecipe(inputs, RecipeBuilder.RuntimeRunnerVersion))
                 {
                     using var text=new MemoryStream(Encoding.UTF8.GetBytes(LinuxText(contents)));
-                    await StageCachedAsync(text,path,context+"/"+path,ct,transferProgress,progress);
+                    await StageUploadAsync(text,path,context+"/"+path,ct,transferProgress,progress);
                 }
                 if(runner is not null)
                     await UploadInputAsync(runner.LocalPath,"v8-runner",context+"/inputs/v8-runner",ct,transferProgress,progress);
@@ -238,19 +239,8 @@ public sealed partial class ServerImageBuild
                 await StageScannerAsync(scanner,operation,ct,transferProgress,progress);
                 await UploadTextAsync(BuildScript(operationId, inputs, plan, files,systemScript), operation + "/build.sh", ct);
             }
-        }
-        catch (Exception error) when (!ct.IsCancellationRequested)
-        {
-            try
-            {
-                await DiscardStagingAsync(operationId,ct);
-            }
-            catch (Exception saveError) when (saveError is not OperationCanceledException) { }
-            throw new IOException("Не удалось подготовить удалённую сборку. " + error.Message, error);
-        }
-
-        progress?.Report("Запуск сборки на сервере");
-        var launch = await ssh.RunAsync($"""
+            progress?.Report("Запуск сборки на сервере");
+            var launch = await ssh.RunAsync($"""
             umask 077; op={Quote(operation)};
             test "$(realpath -e -- "$op")" = "$op" || exit 45;
             exec 9> "$op/worker.lock";
@@ -268,27 +258,71 @@ public sealed partial class ServerImageBuild
             if test "$secret" != -; then nohup bash -c 'sleep 8h; rm -f -- "$1"' -- "$secret" </dev/null >/dev/null 2>&1 9>&- & fi;
             trap - EXIT;
             """, ct, credentials);
-        if (launch.ExitCode is not (0 or 44)) throw new IOException("Сервер не подтвердил запуск сборки. Сверьте состояние операции.");
+            if (launch.ExitCode is not (0 or 44)) throw new IOException("Сервер не подтвердил запуск сборки. Сверьте состояние операции.");
+        }
+        catch (Exception error)
+        {
+            using var cleanup = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+            try { await DiscardStagingAsync(operationId,cleanup.Token); }
+            catch (Exception saveError) when(saveError is IOException or TimeoutException or OperationCanceledException or Renci.SshNet.Common.SshException)
+            { throw new IOException("Не удалось очистить подготовку на сервере. Обновите состояние операции. "+error.Message,saveError); }
+            if(error is OperationCanceledException)throw;
+            throw new IOException("Не удалось подготовить удалённую сборку. " + error.Message, error);
+        }
         return await GetStatusAsync(operationId, ct) ?? throw new IOException("Сервер не подтвердил состояние сборки.");
     }
 
     public async Task DiscardStagingAsync(Guid operationId,CancellationToken ct)
+        => await RequireAsync(DiscardStagingCommand(OperationPath(operationId)),
+            "Операция уже запущена либо каталог подготовки недоступен. Обновите состояние.",ct,TimeSpan.FromMinutes(2));
+
+    internal async Task CleanUnusedUploadsAsync(CancellationToken ct,string? verifiedReference=null,string? verifiedId=null)
     {
-        var operation = Quote(OperationPath(operationId));
-        var command = $$"""
+        var script=DockerRecipeTemplate.Render("remote-upload-cleanup.py",new Dictionary<string,string>(),false);
+        var command="python3 - "+Quote(root);
+        if(profile.ServerWithoutInternet&&profile.DoNotStoreSystemDistributions&&verifiedReference is not null&&verifiedId is not null)
+        {
+            ComponentImageRecipe.ValidateReference(verifiedReference);
+            if(!Hash.IsMatch(verifiedId))throw new IOException("Не подтверждён ID итогового образа.");
+            // The software-system publisher and readers must take this same lock before using managed sets.
+            var gate=Quote(root+"/.system-inputs.lock");
+            command=$"if test ! -d {Quote(root)}; then exit 0; fi; test \"$(realpath -e -- {Quote(root)})\" = {Quote(root)} && test -O {Quote(root)} && test ! -L {gate} || exit 45; umask 077; exec 7>>{gate}; if flock -n 7; then exec {command} {Quote(docker)} {Quote(verifiedReference)} {Quote(verifiedId)}; fi; exec {command}";
+        }
+        var result=await ssh.RunAsync(command,ct,script,TimeSpan.FromMinutes(2));
+        if(result.ExitCode!=0)throw new IOException("Сервер не подтвердил очистку временных файлов загрузки.");
+    }
+
+    private static string DiscardStagingCommand(string operation)
+    {
+        return $$"""
             set -eu
-            op={{operation}}
+            op={{Quote(operation)}}
             test "$(realpath -e -- "$op")" = "$op" && test -O "$op"
             exec 9> "$op/worker.lock"
             flock -n 9
             IFS= read -r current < "$op/status"
-            case "$current" in staging*) ;; *) exit 45;; esac
+            tab=$(printf '\t')
+            case "$current" in staging*|failed"$tab"transfer"$tab"*) ;; *) exit 45;; esac
             if [ ! -d "$op/launch" ]; then mkdir -- "$op/launch"; fi
+            rm -rf -- "$op/context" "$op/builder" "$op/system"
+            rm -f -- "$op/scanner.tar"
             printf 'failed\ttransfer\t-\t-\t-\t-\n' > "$op/status.tmp"
             mv -- "$op/status.tmp" "$op/status"
-            rm -rf -- "$op/context" "$op/builder"
             """;
-        await RequireAsync(command,"Операция уже запущена либо каталог подготовки недоступен. Обновите состояние.",ct,TimeSpan.FromMinutes(2));
+    }
+
+    private static string WatchStaging(string directory,string discard,string pending="true")
+    {
+        // One upload can take two hours. Refreshing files keeps active transfers out of the idle cleanup.
+        var script = $$"""
+            while [[ -d $1 ]] && {{pending}}; do
+              if [[ -z $(find "$1" -xdev -newermt '3 hours ago' -print -quit) ]]; then
+                bash -c {{Quote(discard)}} && exit 0
+              fi
+              sleep 60
+            done
+            """;
+        return $"nohup bash -c {Quote(script)} -- {Quote(directory)} </dev/null >/dev/null 2>&1 &";
     }
 
     public async Task<RemoteImageBuildState?> GetStatusAsync(Guid operationId, CancellationToken ct)
@@ -465,9 +499,25 @@ public sealed partial class ServerImageBuild
                 128 * 1024, FileOptions.Asynchronous | FileOptions.DeleteOnClose);
             await BuildContext.CopyZipInstallerAsync(source, extracted, ct);
             extracted.Position = 0;
-            await StageCachedAsync(extracted,name,target,ct,progress,status);
+            await StageUploadAsync(extracted,name,target,ct,progress,status);
         }
-        else await StageCachedAsync(source,name,target,ct,progress,status);
+        else await StageUploadAsync(source,name,target,ct,progress,status);
+    }
+
+    internal async Task StageUploadAsync(Stream source,string name,string target,CancellationToken ct,
+        IProgress<RemoteImageTransferProgress>? progress=null,IProgress<string>? status=null)
+    {
+        if(!source.CanSeek||source.Length<=0)throw new IOException("Для передачи нужен непустой файл с известным размером: "+name);
+        if(!target.StartsWith(root+"/ci-image-builds/",StringComparison.Ordinal))throw new IOException("Файл должен принадлежать операции сборки.");
+        _=ValidateAbsolutePath(target);
+        source.Position=0;
+        var hash=Convert.ToHexStringLower(await SHA256.HashDataAsync(source,ct));
+        source.Position=0;
+        status?.Report("Передаётся: "+name);
+        // The operation context is private and its worker starts only after every upload has passed verification.
+        await UploadWithProgressAsync(source,name,target,ct,progress);
+        await RequireAsync($"{RegularFile(target)} && test \"$(sha256sum -- {Quote(target)} | cut -d' ' -f1)\" = {Quote(hash)}",
+            "Переданный файл не прошёл серверную проверку: "+name,ct,TimeSpan.FromMinutes(10));
     }
 
     private async Task UploadWithProgressAsync(Stream source,string name,string target,CancellationToken ct,IProgress<RemoteImageTransferProgress>? progress)

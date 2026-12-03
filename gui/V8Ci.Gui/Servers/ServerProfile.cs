@@ -23,6 +23,8 @@ public sealed record ServerProfile
     public string BinaryPath { get; init; } = "/usr/local/bin/v8-ci";
     public string PolicyPath { get; init; } = "/srv/v8-ci/policy.yaml";
     public bool ServerWithoutInternet { get; init; }
+    public bool DoNotStoreDistributions { get; init; }
+    public bool DoNotStoreSystemDistributions { get; init; }
     public string ImageFilesDirectory { get; init; } = "";
     public string LocalBinaryPath { get; init; } = "";
     public Dictionary<string,System.Text.Json.Nodes.JsonObject> ProjectBindings { get; init; } = [];
@@ -35,6 +37,7 @@ public sealed record ServerProfile
     public Dictionary<string, ServerRunImage> DirectImages { get; init; } = [];
     public Dictionary<string, ServerImageApproval[]> ImageApprovals { get; init; } = [];
     public string? LastBuiltImage { get; init; }
+    public string? LastBuiltImageId { get; init; }
     public string? ImageRepository { get; init; }
     public string? RollbackImage { get; init; }
     public string? RollbackImageId { get; init; }
@@ -47,6 +50,7 @@ public sealed record ServerProfile
     public string? LaunchRunnerName { get; init; }
     public Guid? ImageOperationId { get; init; }
     public RemoteImageInputs? ImageInputs { get; init; }
+    public RemoteImageInputs[] DistributionCleanupInputs { get; init; } = [];
     public RemoteImageInputs? PendingImageInputs { get; init; }
     public LocalServerImageArtifact? LastLocalImage { get; init; }
     public LocalServerImageCheckpoint? LocalImageDelivery { get; init; }
@@ -143,6 +147,39 @@ public sealed class ServerProfileStore(string? root = null, SecretStore? secrets
             ValidateIdentities(latest);
             Write(latest);
         });
+    }
+
+    internal ServerProfile ClearRemovedDistributionPaths(ServerProfile connected,IReadOnlySet<string> removed)
+    {
+        ServerProfile? result=null;
+        WithWriteLock(()=>
+        {
+            var profiles=Load().ToArray();
+            var index=Array.FindIndex(profiles,item=>item.Id==connected.Id);
+            if(index<0||!SameEndpoint(profiles[index],connected)||profiles[index].DockerConfigPath!=connected.DockerConfigPath)
+                throw new IOException("Подключение к серверу изменилось во время очистки.");
+            var latest=profiles[index];
+            var bindings=latest.ProjectBindings.ToDictionary(pair=>pair.Key,pair=>(System.Text.Json.Nodes.JsonObject)pair.Value.DeepClone());
+            foreach(var binding in bindings.Values)
+            {
+                if(binding[nameof(ServerProfile.ImageInputs)]?.Deserialize<RemoteImageInputs>() is {} inputs)
+                    binding[nameof(ServerProfile.ImageInputs)]=JsonSerializer.SerializeToNode(ServerImageBuild.ClearRemovedDistributionPaths(inputs,removed));
+                if(binding[nameof(ServerProfile.DistributionCleanupInputs)]?.Deserialize<RemoteImageInputs[]>() is {} pending)
+                    binding[nameof(ServerProfile.DistributionCleanupInputs)]=JsonSerializer.SerializeToNode(ClearPending(pending));
+            }
+            RemoteImageInputs[] ClearPending(RemoteImageInputs[] pending)=>pending
+                .Select(inputs=>ServerImageBuild.ClearRemovedDistributionPaths(inputs,removed))
+                .Where(inputs=>inputs.Platform.ExistingServerPath is not null||inputs.Edt?.ExistingServerPath is not null||inputs.RunnerServerPath is not null).ToArray();
+            result=latest with
+            {
+                ImageInputs=latest.ImageInputs is {} legacy?ServerImageBuild.ClearRemovedDistributionPaths(legacy,removed):null,
+                DistributionCleanupInputs=ClearPending(latest.DistributionCleanupInputs),
+                ProjectBindings=bindings
+            };
+            profiles[index]=result;
+            Write(profiles);
+        });
+        return result!;
     }
 
     private static void CheckSnapshot(ServerProfile profile, ServerProfile? current)

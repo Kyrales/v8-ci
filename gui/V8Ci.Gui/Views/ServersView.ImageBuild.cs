@@ -129,6 +129,7 @@ public partial class ServersView
             var build = Button("Собрать на сервере", async () =>
             {
                 if (!Confirm($"Скопировать выбранные файлы и собрать {preview.Reference} на {profile.Name}?", "Собрать CI-образ")) return;
+                await using var inputLease=await AcquireServerInputLeaseAsync(profile,ct);
                 var missing = await service.VerifyInputsAsync(inputs, ct);
                 if (missing.Length > 0) throw new IOException("Сохранённые файлы недоступны: " + string.Join(", ", missing) + ". Выберите соответствующие компоненты заново; для v8-runner выберите репозиторий или версию.");
                 // BuildAsync selects reuse versus rebuild before checking the corresponding storage budget.
@@ -140,13 +141,14 @@ public partial class ServersView
                     ServerProjectProfiles.RequireUnsharedBuildTarget(current,preview.Reference);
                     return current with{ImageOperationId=id,PendingImageInputs=inputs,ImageRepository=profile.ImageRepository};
                 });
+                await inputLease.DisposeAsync();
                 selected=profile;
                 var password = basePassword.Password;
                 basePassword.Clear();
                 var progressView=new RemoteImageBuildProgressView(preview.Reference,inputs.ServerWithoutInternet,preview.RequiresPush);
                 ContentPanel.Children.Clear();
                 ContentPanel.Children.Add(progressView);
-                if(inputs.ServerWithoutInternet)AddImageSummary("Каталог файлов для образа",inputs.ImageFilesDirectory,"/srv/v8-ci/offline-cache");
+                if(inputs.ServerWithoutInternet)ContentPanel.Children.Add(Row(OfflineServerSettings.DirectoryLabel,inputs.ImageFilesDirectory));
                 StatusText.Text = "";
                 try { await service.BuildAsync(id, inputs, password, ct,
                     new Progress<string>(value =>
@@ -348,7 +350,8 @@ public partial class ServersView
         }
         if (result.Verified)
         {
-            if(profile.LastBuiltImage!=result.Reference) SaveProfile(profile=CurrentProfile(profile) with {LastBuiltImage=result.Reference});
+            if(profile.LastBuiltImage!=result.Reference||profile.LastBuiltImageId!=result.ImageId)
+                SaveProfile(profile=CurrentProfile(profile) with {LastBuiltImage=result.Reference,LastBuiltImageId=result.ImageId});
             if (profile.PendingImageInputs is { } pending)
             {
                 pending=ServerImageBuild.OperationInputs(result,pending) with
@@ -356,8 +359,16 @@ public partial class ServersView
                 var previous = new ServerImageBuild(transport,profile).Preview(operation,pending);
                 // Reuse does not promote files: keep their previously verified server locations,
                 // including older runner storage paths when the same runner was reselected locally.
-                SaveProfile(profile = profile with { ImageInputs = result.Stage=="reused"&&profile.ImageInputs is {} original
-                    ?original:previous.Promote(pending), PendingImageInputs = null });
+                var savedInputs = result.Stage=="reused"&&profile.ImageInputs is {} original ? original : previous.Promote(pending);
+                SaveProfile(profile=profile with {ImageInputs=savedInputs,
+                    DistributionCleanupInputs=profile.ImageInputs is {} old&&old!=savedInputs
+                        ?[..profile.DistributionCleanupInputs,old]:profile.DistributionCleanupInputs});
+                await using var inputLease=await AcquireServerInputLeaseAsync(profile,ct);
+                await using var tagLease=await AcquireServerTagLeaseAsync(profile,result.Reference,ct);
+                profile=CurrentProfile(profile);
+                SaveProfile(profile = profile with { ImageInputs = savedInputs, PendingImageInputs = null });
+                await ServerDistributionCleanup.RunAsync(transport,store,profile,result.Reference,result.ImageId!,ct);
+                profile=CurrentProfile(profile);
                 imageDrafts.Remove(profile.Id);
             }
             await RefreshImageCount(profile,transport,ct);

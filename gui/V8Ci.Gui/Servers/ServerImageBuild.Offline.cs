@@ -33,16 +33,16 @@ public sealed partial class ServerImageBuild
             if(file.RelativePath!=file.Component+"/"+Path.GetFileName(file.LocalPath))throw new IOException("Неверный путь компонента системного набора.");
             SeedPreparation.RequireRegular(file.LocalPath);
             await using var source=File.OpenRead(file.LocalPath);
-            await StageCachedAsync(source,file.RelativePath,system+"/"+file.RelativePath,ct,transfers,progress);
+            await StageUploadAsync(source,file.RelativePath,system+"/"+file.RelativePath,ct,transfers,progress);
             checksums.Append(file.Sha256).Append("  ").Append(file.RelativePath).Append('\n');
         }
         var recipe=DockerRecipeTemplate.Render("offline-system.Dockerfile",new Dictionary<string,string>
             {["BASE_REFERENCE"]=definition.BaseReference,["RECIPE_REVISION"]=definition.Revision},false);
         using(var source=new MemoryStream(Encoding.UTF8.GetBytes(recipe)))
-            await StageCachedAsync(source,"Системный рецепт",system+"/Dockerfile",ct,transfers,progress);
+            await StageUploadAsync(source,"Системный рецепт",system+"/Dockerfile",ct,transfers,progress);
         checksums.Append(Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(recipe)))).Append("  Dockerfile\n");
         var bytes=Encoding.UTF8.GetBytes(checksums.ToString());
-        using(var source=new MemoryStream(bytes))await StageCachedAsync(source,"Состав системного набора",system+"/.checksums",ct,transfers,progress);
+        using(var source=new MemoryStream(bytes))await StageUploadAsync(source,"Состав системного набора",system+"/.checksums",ct,transfers,progress);
         return Convert.ToHexStringLower(SHA256.HashData(bytes));
     }
 }

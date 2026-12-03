@@ -24,6 +24,7 @@ public sealed partial class ShellViewModel
         if(!string.IsNullOrWhiteSpace(workspace.Profile.CiProvider))throw new System.IO.IOException("Образ управляется подключённым CI-провайдером.");
         if(!Operations.CanUseProject(documents.Project))throw new System.IO.IOException("Проект занят операцией.");
         using var lifetime=CancellationTokenSource.CreateLinkedTokenSource(ct,workspace.Connection);
+        await using var tagLease=await Views.ServersView.AcquireServerTagLeaseAsync(workspace.Profile,image.Reference,lifetime.Token);
         var configPath = workspace.Profile.DockerConfigPath;
         var executionProfile = documents.ReadYamlScalar(documents.ConfigurationPath, ["default_profile"]);
         var requiresEdt = System.IO.File.Exists(documents.ConfigurationPath)

@@ -45,6 +45,7 @@ finish() {
     if ((${#prepared[@]} != 0)); then rm -f -- "${prepared[@]}" || true; fi
     if [[ ${system_image:-} == local/v8-ci-offline-system:*-use-$id ]]; then docker_cmd image rm -- "$system_image" >/dev/null 2>&1 || true; fi
     rm -rf -- context builder runner-out overlay system || true
+    rm -f -- scanner.tar || true
     date +%s > finished-at.tmp && mv -f -- finished-at.tmp finished-at
     exit "$code"
 }

@@ -7,10 +7,10 @@ namespace V8Ci.Gui.Servers;
 internal static class ServerProjectProfiles
 {
     private static readonly string[] Fields=[nameof(ServerProfile.CiProvider),nameof(ServerProfile.ProjectUrl),nameof(ServerProfile.CiProjectId),
-        nameof(ServerProfile.WorkingImage),nameof(ServerProfile.LastBuiltImage),nameof(ServerProfile.ImageRepository),nameof(ServerProfile.RollbackImage),
+        nameof(ServerProfile.WorkingImage),nameof(ServerProfile.LastBuiltImage),nameof(ServerProfile.LastBuiltImageId),nameof(ServerProfile.ImageRepository),nameof(ServerProfile.RollbackImage),
         nameof(ServerProfile.RollbackImageId),nameof(ServerProfile.RollbackImageDigest),nameof(ServerProfile.PendingImageChange),nameof(ServerProfile.PendingMaintenance),
         nameof(ServerProfile.Registry),nameof(ServerProfile.GitLabActivationLockPath),nameof(ServerProfile.LaunchRunnerName),nameof(ServerProfile.ImageOperationId),
-        nameof(ServerProfile.ImageInputs),nameof(ServerProfile.PendingImageInputs),nameof(ServerProfile.LastLocalImage),nameof(ServerProfile.LocalImageDelivery)];
+        nameof(ServerProfile.ImageInputs),nameof(ServerProfile.DistributionCleanupInputs),nameof(ServerProfile.PendingImageInputs),nameof(ServerProfile.LastLocalImage),nameof(ServerProfile.LocalImageDelivery)];
     internal static string Key(LocalProjectKey project)
     {
         var key=project.Canonical();return JsonSerializer.Serialize(new[]{key.ProjectId,key.ConfigurationPath});
@@ -65,6 +65,7 @@ internal static class ServerProjectProfiles
             yield return json.Deserialize<ServerProfile>()!;
         }
     }
+
     internal static IReadOnlyList<string> ProtectedImages(ServerProfile profile)=>Configurations(profile).SelectMany(item=>new[]{item.WorkingImage,item.RollbackImage,
         item.RollbackImageId,item.RollbackImageDigest,item.PendingImageChange?.PreviousReference,item.PendingImageChange?.PreviousId,item.PendingImageChange?.PreviousDigest,
         item.PendingImageChange?.NextReference,item.PendingImageChange?.NextId,item.PendingImageChange?.NextDigest})

@@ -165,11 +165,32 @@ public sealed partial class ServerImageBuild
         }
         progress?.Report(new("transfer", "Образ загружен; подготовка Sonar Scanner и проверка"));
         var attempt = operation + "/scanner-" + Guid.NewGuid().ToString("N");
-        await RequireAsync("umask 077; mkdir -m 700 -- " + Quote(attempt), "Не удалось подготовить Sonar Scanner.", ct);
-        using var scanner = artifact.Inputs.ServerWithoutInternet ? await prepareScanner(artifact.Inputs, ct, null) : null;
-        if(scanner is not null&&!await IsScannerInstalledAsync(scanner.Metadata,ct))
-            await RequireComponentStorageAsync(Math.Max(512L<<20,checked(scanner.ArchiveBytes*3)),ct);
-        await StageScannerAsync(scanner, attempt, ct, null, null,checkStorage:true);
+        var discardScanner = $$"""
+            set -eu
+            op={{Quote(operation)}}; scanner={{Quote(attempt)}}
+            test -d "$scanner" || exit 0
+            test "$(realpath -e -- "$scanner")" = "$scanner" && test -O "$scanner"
+            test ! -L "$op/worker.lock"
+            exec 9> "$op/worker.lock"; flock -n 9
+            rm -f -- "$scanner/scanner.tar" "$scanner/scanner.py" "$scanner/scanner.json"
+            rmdir -- "$scanner"
+            """;
+        try
+        {
+            using var scanner = artifact.Inputs.ServerWithoutInternet ? await prepareScanner(artifact.Inputs, ct, null) : null;
+            if(scanner is not null&&!await IsScannerInstalledAsync(scanner.Metadata,ct))
+                await RequireComponentStorageAsync(Math.Max(512L<<20,checked(scanner.ArchiveBytes*3)),ct);
+            await RequireAsync("umask 077; mkdir -m 700 -- " + Quote(attempt) + " || exit 45;\n" + WatchStaging(attempt,discardScanner),
+                "Не удалось подготовить Sonar Scanner.",ct);
+            await StageScannerAsync(scanner, attempt, ct, null, null,checkStorage:true);
+        }
+        catch
+        {
+            using var cleanup = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+            try { await RequireAsync(discardScanner,"Не удалось очистить временные файлы Sonar Scanner.",cleanup.Token); }
+            catch(Exception error)when(error is IOException or TimeoutException or OperationCanceledException or Renci.SshNet.Common.SshException) { }
+            throw;
+        }
         var scan = await ssh.RunAsync("bash -s", ct, LinuxText($$"""
             # v8-ci-transfer-scanner
             set -euo pipefail

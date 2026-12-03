@@ -22,8 +22,8 @@ internal sealed class ImageCompositionView : StackPanel
     {
         var current = draft ?? saved ?? new RemoteImageInputs();
         var hasBase = saved is not null && (showServerPaths || File.Exists(saved.Base.LocalPath));
-        var hasPlatform = saved is not null && (showServerPaths || File.Exists(saved.Platform.LocalPath));
-        var hasEdt = saved is not null && (showServerPaths || saved.Edt is null || File.Exists(saved.Edt.LocalPath));
+        var hasPlatform = saved is not null && (showServerPaths && saved.Platform.ExistingServerPath is not null || File.Exists(saved.Platform.LocalPath));
+        var hasEdt = saved is not null && (saved.Edt is null || showServerPaths && saved.Edt.ExistingServerPath is not null || File.Exists(saved.Edt.LocalPath));
         var hasRunner = saved is not null && (showServerPaths || saved.RunnerCommit is not null);
         Panel ImageSection(string title, string? hint = null) => owner.ImageSection(title, hint, this);
         TextBlock PathSummary(Panel panel, string location) => owner.PathSummary(panel, location);

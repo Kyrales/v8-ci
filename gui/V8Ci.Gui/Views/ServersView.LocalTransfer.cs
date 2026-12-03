@@ -34,6 +34,7 @@ public partial class ServersView
         {
             if (Shell.Documents != documents || selected?.Id != profile.Id) throw new IOException("Проект или сервер изменились. Откройте мастер заново.");
             if (!Shell.Operations.CanUseProject(documents.Project)) throw new IOException("Проект занят другой операцией.");
+            await using var inputLease=await AcquireServerInputLeaseAsync(profile,ct);
             var previousRemoteId=await new ServerImageBuild(transport,profile).ReadTransferTargetIdAsync(reference,ct);
             var id = Guid.NewGuid();
             var checkpoint = new LocalServerImageCheckpoint(id,key,profile.Host,profile.Port,profile.Username,
@@ -48,6 +49,7 @@ public partial class ServersView
                 ServerProjectProfiles.RequireUnsharedBuildTarget(current,reference);
                 return current with { LocalImageDelivery = checkpoint };
             });
+            await inputLease.DisposeAsync();
             var secret = password.Password; password.Clear();
             var session = new LocalImageBuildSession(reference) { ServerTarget=profile, ServerTransport=transport };
             selected=profile;
@@ -208,11 +210,18 @@ public partial class ServersView
                 await service.ImportLocalAsync(checkpoint,(_,_,_)=>throw new IOException("Итоговый образ уже должен быть загружен."),null,ct);
                 return finalized;
             },ct);
+            await using var inputLease=await AcquireServerInputLeaseAsync(profile,ct);
+            await using var tagLease=await AcquireServerTagLeaseAsync(profile,result.Reference,ct);
+            profile=UpdateTransfer(profile,key,checkpoint.DeliveryId,current=>current with{LastBuiltImage=result.Reference,LastBuiltImageId=result.ImageId});
             profile=UpdateTransfer(profile,key,checkpoint.DeliveryId,current=>
             {
-                var updated=current with{ LastBuiltImage=result.Reference,ImageInputs=artifact.Inputs,LocalImageDelivery=null };
+                var updated=current with{ ImageInputs=artifact.Inputs,
+                    DistributionCleanupInputs=current.ImageInputs is {} old&&old!=artifact.Inputs
+                        ?[..current.DistributionCleanupInputs,old]:current.DistributionCleanupInputs };
                 return updated;
             });
+            await ServerDistributionCleanup.RunAsync(session.ServerTransport!,store,profile,result.Reference,result.ImageId!,ct);
+            profile=UpdateTransfer(profile,key,checkpoint.DeliveryId,current=>current with{LocalImageDelivery=null});
             session.DeliveryResult=result;
             session.Report(new("complete","CI-образ готов на ПК и на сервере"));
             if (Shell.Documents is { } documents && LocalProjectKey.From(documents)==key && selected?.Id==profile.Id)

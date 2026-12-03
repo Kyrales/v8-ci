@@ -42,7 +42,7 @@ internal sealed class OfflineImageBundle:IDisposable
 
     internal static async Task<OfflineImageBundle> PrepareAsync(string directory,CancellationToken ct,IProgress<OfflinePreparationProgress>? progress=null)
     {
-        if(string.IsNullOrWhiteSpace(directory))throw new IOException("Укажите «Каталог файлов для образа» в настройках SSH.");
+        if(string.IsNullOrWhiteSpace(directory))throw new IOException("Укажите «Каталог файлов для образа на текущем ПК» в настройках SSH.");
         var result=new OfflineImageBundle();
         try
         {

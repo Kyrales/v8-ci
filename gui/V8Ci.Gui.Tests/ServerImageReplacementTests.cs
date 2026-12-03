@@ -7,6 +7,42 @@ namespace V8Ci.Gui.Tests;
 public sealed class ServerImageReplacementTests
 {
     [Fact]
+    public void DeletedImageCanReleaseSelectionsOfMissingProjectsWithoutChangingOtherImages()
+    {
+        var root=Directory.CreateTempSubdirectory("deleted-server-image-").FullName;
+        try
+        {
+            var key=new LocalProjectKey("missing",Path.Combine(root,"removed-project","v8ci.yaml"));
+            var other=new LocalProjectKey("other",Path.Combine(root,"other","v8ci.yaml"));
+            const string reference="local/ci:old";
+            const string id="sha256:old";
+            var image=new ServerImage(reference,id,[],true);
+            var profile=ServerRunImages.WithSelection(new(),key,"docker.io/"+reference,id);
+            profile=ServerRunImages.WithSelection(profile,other,"local/ci:new","sha256:new");
+            var alias=other with{ProjectId="alias"};
+            profile=ServerRunImages.WithSelection(profile,alias,"local/ci:alias",id);
+            var digest=other with{ProjectId="digest"};
+            profile=ServerRunImages.WithSelection(profile,digest,"local/ci@sha256:"+new string('a',64),id);
+            profile=ServerRunImages.WithApproval(profile,key,image,true);
+            Assert.False(Directory.Exists(Path.GetDirectoryName(key.ConfigurationPath)));
+            Assert.Single(ServerRunImages.RemovalProjects(profile,image));
+            Assert.Equal(Path.GetDirectoryName(key.Canonical().ConfigurationPath),ServerRunImages.RemovalProjects(profile,image)[0]);
+            Assert.False(ServerRunImages.IsProtected(ServerRunImages.WithoutDirectSelectionProtection(profile),image));
+            var store=new ServerProfileStore(root);
+            store.Save([profile]);
+            store.UpdateConnected(store.Load(other).Single(),other,current=>ServerRunImages.WithoutDeletedImage(current,image));
+            var remaining=store.Load().Single();
+            Assert.Null(ServerRunImages.Direct(remaining,key));
+            Assert.Equal("local/ci:new",ServerRunImages.Direct(remaining,other)!.Reference);
+            Assert.NotNull(ServerRunImages.Direct(remaining,alias));
+            Assert.NotNull(ServerRunImages.Direct(remaining,digest));
+            Assert.Empty(remaining.ImageApprovals[ServerProjectProfiles.Key(key)]);
+            Assert.True(ServerRunImages.IsProtected(ServerRunImages.WithoutDirectSelectionProtection(profile with{RollbackImage=reference}),image));
+        }
+        finally { Directory.Delete(root,true); }
+    }
+
+    [Fact]
     public void SharedDirectTagCanBeReplacedAndAllMatchingSelectionsFollowVerifiedId()
     {
         var first=new LocalProjectKey("first",Path.Combine(Path.GetTempPath(),"first.yaml"));

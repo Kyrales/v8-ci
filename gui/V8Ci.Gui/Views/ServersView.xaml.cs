@@ -192,7 +192,7 @@ public partial class ServersView : UserControl
         ContentPanel.Children.Add(Row(profile.Name, $"{profile.Host}:{profile.Port} · {profile.Username}",
             Button(ssh is null ? "Подключиться" : "Отключиться", async () =>
             {
-                if (ssh is null) await ConnectAsync(profile, sessionCredential, false);
+                if (ssh is null) await ConnectAsync(profile, sessionCredential, false, cleanStoredDistributions:true);
                 else { DisconnectCore(); StatusText.Text = "Сервер отключён."; ShowCard(); }
             }),
             Button("Настроить SSH", () => EditConnection(profile, false), CanRebind(profile))));
@@ -315,10 +315,13 @@ public partial class ServersView : UserControl
         ContentPanel.Children.Add(Buttons(Button("Проверить",()=>Submit(true)),Button("Сохранить",()=>Submit(false)),Button("Отменить",ShowCard)));
     }
 
-    private async Task<ServerProfile?> ConnectAsync(ServerProfile profile, string? credential, bool remember, bool preserveStoredCredential = true, bool checkOnly = false)
+    private async Task<ServerProfile?> ConnectAsync(ServerProfile profile, string? credential, bool remember, bool preserveStoredCredential = true,
+        bool checkOnly = false, bool cleanStoredDistributions = false)
     {
         if (DataContext is not ShellViewModel { HasProject: true }) throw new InvalidOperationException("Выберите проект вверху.");
         var token = ConnectionToken;
+        await using var inputLease=cleanStoredDistributions?await AcquireServerInputLeaseAsync(profile,token):null;
+        if(cleanStoredDistributions)profile=CurrentProfile(profile);
         StatusText.Text=$"Подключение к {profile.Host}:{profile.Port} по SSH… Ожидание ответа до 5 секунд.";
         var saved = profiles.FirstOrDefault(item => item.Id == profile.Id);
         var candidate = new ServerSsh(profile, store, credential);
@@ -344,6 +347,40 @@ public partial class ServersView : UserControl
         }
         var connectedImages = result.DockerStatus == ServerDockerStatus.Running
             ? await Registry(profile,candidate).ListImagesAsync(token) : null;
+        var cleanupSource=cleanStoredDistributions
+            ?ServerProjectProfiles.Configurations(store.Load().Single(item=>item.Id==profile.Id))
+                .FirstOrDefault(item=>item.LastBuiltImage is {} reference&&item.LastBuiltImageId is {} id&&
+                    connectedImages?.Any(image=>SameImageTag(image.Reference,reference)&&image.Id==id)==true)
+            :null;
+        var cleanupTag=cleanupSource?.LastBuiltImage;
+        await using var cleanupTagLease=cleanupTag is null?null:await AcquireServerTagLeaseAsync(profile,cleanupTag,token);
+        string? cleanupError=null;
+        if(cleanStoredDistributions)
+        {
+            try
+            {
+                var service=new ServerImageBuild(candidate,profile);
+                string? confirmedReference=null;
+                string? confirmedId=null;
+                if((profile.DoNotStoreDistributions||profile.ServerWithoutInternet&&profile.DoNotStoreSystemDistributions)
+                    &&profile.PendingImageChange is null&&profile.PendingMaintenance is null
+                    &&cleanupTag is {} reference&&cleanupSource?.LastBuiltImageId is {} expectedId&&connectedImages is not null)
+                {
+                    confirmedReference=reference;
+                    confirmedId=expectedId;
+                }
+                if(confirmedReference is not null&&confirmedId is not null)
+                {
+                    // Persist edited endpoint settings before the sweep re-reads all server bindings.
+                    SaveProfile(profile);
+                    try { await ServerDistributionCleanup.RunAsync(candidate,store,profile,confirmedReference,confirmedId,token); }
+                    finally { profile=CurrentProfile(profile); }
+                }
+                else await service.CleanUnusedUploadsAsync(token);
+            }
+            catch(Exception error)when(error is IOException or TimeoutException or ArgumentException or Renci.SshNet.Common.SshException)
+            { cleanupError=error.Message; }
+        }
         token.ThrowIfCancellationRequested();
         DisconnectCore();
         imageCount = connectedImages?.Where(item => IsProjectCiImage(profile, item)).Select(item => item.Id).Distinct().Count();
@@ -357,6 +394,7 @@ public partial class ServersView : UserControl
         ResetFeedback();
         StatusText.Text="";
         ShowCard();
+        if(cleanupError is not null)ShowResult(cleanupError,false);
         return profile;
     }
 
