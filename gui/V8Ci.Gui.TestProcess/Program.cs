@@ -5,6 +5,16 @@ using System.IO;
 
 Console.OutputEncoding = new UTF8Encoding(false);
 Console.InputEncoding = new UTF8Encoding(false);
+if (args.Length == 2 && args[0] == "--binary-image-producer")
+{
+    var data = Enumerable.Range(0, 65536).Select(i => (byte)i).ToArray();
+    using var output = Console.OpenStandardOutput();
+    for (var block = 0; args[1] == "forever" || block < 16; block++)
+        await output.WriteAsync(data);
+    await output.FlushAsync();
+    Console.Error.WriteLine("binary producer completed");
+    return args[1] == "nonzero" ? 8 : 0;
+}
 if (args.Contains("DESIGNER") && args.Contains("/DumpIB"))
 {
     string Value(string name) => args[Array.IndexOf(args, name) + 1];

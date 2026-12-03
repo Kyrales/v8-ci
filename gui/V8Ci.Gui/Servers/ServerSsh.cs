@@ -11,6 +11,8 @@ public sealed record ServerCommandResult(int ExitCode, string Output, string Err
 
 public interface IServerSsh
 {
+    Task<ServerCommandResult> RunBinaryAsync(string command, Stream input, CancellationToken ct, TimeSpan timeout)
+        => throw new NotSupportedException("SSH-транспорт не поддерживает бинарную передачу образа.");
     Task<ServerCommandResult> RunAsync(string command, CancellationToken ct, string? standardInput = null, TimeSpan? timeout = null);
     Task UploadAsync(Stream source, string remotePath, CancellationToken ct);
     Task DownloadAsync(string remotePath, Stream target, CancellationToken ct);
@@ -35,6 +37,57 @@ public sealed class ServerSsh(ServerProfile profile, ServerProfileStore? store =
     public Task<ServerCommandResult> RunAsync(string command, CancellationToken ct, string? standardInput = null, TimeSpan? timeout = null) =>
         WithClientAsync(info => new SshClient(info), (client, token) => RunCommandAsync(client, command, standardInput, token),
             timeout ?? CommandTimeout, ct);
+
+    public Task<ServerCommandResult> RunBinaryAsync(string command, Stream input, CancellationToken ct, TimeSpan timeout) =>
+        WithClientAsync(info => new SshClient(info), (client, token) => RunBinaryCommandAsync(client, command, input, token), timeout, ct);
+
+    private static async Task<ServerCommandResult> RunBinaryCommandAsync(SshClient client, string command, Stream source, CancellationToken ct)
+    {
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        using var request = client.CreateCommand(LinuxText(command));
+        var execute = request.ExecuteAsync(stop.Token);
+        var output = ReadBoundedAsync(request.OutputStream, stop);
+        var error = ReadBoundedAsync(request.ExtendedOutputStream, stop);
+        using var input = request.CreateInputStream();
+        try
+        {
+            await PumpInputAsync(source, input, execute, stop.Token).ConfigureAwait(false);
+            await Task.WhenAll(execute, output, error).ConfigureAwait(false);
+            return new(request.ExitStatus ?? throw new IOException("SSH-сервер не подтвердил завершение загрузки."),
+                await output.ConfigureAwait(false), await error.ConfigureAwait(false));
+        }
+        catch
+        {
+            stop.Cancel();
+            input.Dispose(); // Close the channel input and send EOF, including on cancellation.
+            try { await Task.WhenAll(execute, output, error).ConfigureAwait(false); } catch (Exception) { }
+            throw;
+        }
+    }
+
+    internal static async Task PumpInputAsync(Stream source, Stream input, Task execute, CancellationToken ct)
+    {
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var pump = source.CopyToAsync(input, 128 * 1024, stop.Token);
+        try
+        {
+            var first = await Task.WhenAny(execute, pump).ConfigureAwait(false);
+            if (first == execute && !pump.IsCompleted)
+            {
+                stop.Cancel();
+                input.Dispose();
+                throw new IOException("SSH-команда завершилась до окончания передачи образа.");
+            }
+            await pump.ConfigureAwait(false);
+            input.Dispose(); // SSH.NET input stream sends EOF on Dispose; Flush alone does not.
+            await execute.WaitAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            stop.Cancel();
+            try { await pump.ConfigureAwait(false); } catch (Exception) { }
+        }
+    }
 
     public Task UploadAsync(Stream source, string remotePath, CancellationToken ct)
     {
