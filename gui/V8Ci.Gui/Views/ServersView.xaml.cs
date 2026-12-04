@@ -358,14 +358,6 @@ public partial class ServersView : UserControl
         var cleanupTag=cleanupSource?.LastBuiltImage;
         await using var cleanupTagLease=cleanupTag is null?null:await AcquireServerTagLeaseAsync(profile,cleanupTag,token);
         string? cleanupError=null;
-        if(cleanStoredDistributions&&!profile.DoNotStoreDistributions)
-        {
-            SaveProfile(profile);
-            try { await ServerSoftwareMigration.RunAsync(candidate,store,profile,token); }
-            catch(Exception error)when(error is IOException or TimeoutException or ArgumentException or Renci.SshNet.Common.SshException)
-            { cleanupError=error.Message; }
-            finally { profile=CurrentProfile(profile); }
-        }
         if(cleanStoredDistributions)
         {
             try

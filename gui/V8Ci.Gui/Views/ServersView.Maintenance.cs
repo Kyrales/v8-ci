@@ -65,6 +65,13 @@ public partial class ServersView
             throw new InvalidOperationException("Сначала завершите текущую сборку и закройте её результат, затем измените registry.");
     }
 
+    internal static string LocalUpdateBinaryPath(string selected,string baseDirectory)
+    {
+        if(!string.IsNullOrWhiteSpace(selected))return selected;
+        var bundled=Path.GetFullPath(Path.Combine(baseDirectory,"..","linux","musl","v8-ci"));
+        return File.Exists(bundled)?bundled:"";
+    }
+
     private async Task ShowBinaryUpdate(ServerProfile profile, IServerSsh transport, CancellationToken ct)
     {
         var cleaner = new ServerAutoClean(transport,profile);
@@ -77,7 +84,7 @@ public partial class ServersView
         ct.ThrowIfCancellationRequested();
         ContentPanel.Children.Clear();
         ContentPanel.Children.Add(Row(inspection?.V8CiVersion is null ? "Установить v8-ci" : "Обновить v8-ci", profile.Name));
-        var local = FileInput(ContentPanel,"Файл v8-ci на ПК",profile.LocalBinaryPath,"Linux v8-ci|v8-ci|Все файлы|*");
+        var local = FileInput(ContentPanel,"Файл v8-ci на ПК",LocalUpdateBinaryPath(profile.LocalBinaryPath,AppContext.BaseDirectory),"Linux v8-ci|v8-ci|Все файлы|*");
         AddSavedFilePaths(local, "Файл v8-ci на ПК", () => store.Load()
             .Select(item => item.LocalBinaryPath.Trim()).Where(path => path.Length != 0)
             .Distinct(StringComparer.OrdinalIgnoreCase));
@@ -114,6 +121,11 @@ public partial class ServersView
                 return;
             }
             var file = local.Text.Trim();
+            if(!Path.IsPathFullyQualified(file)||Path.GetFileName(file)!="v8-ci"||!File.Exists(file))
+            {
+                ShowResult("Выберите существующий Linux-файл v8-ci на текущем ПК по полному пути.",false);
+                local.Focus();return;
+            }
             try
             {
                 var manifest = profile.BinaryPath.EndsWith("/tools/v8-ci",StringComparison.Ordinal) && profile.CiProvider == "GitLab"

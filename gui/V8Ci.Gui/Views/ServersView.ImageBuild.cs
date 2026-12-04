@@ -79,7 +79,14 @@ public partial class ServersView
         ContentPanel.Children.Add(steps);
         if(store.Load().Any(item=>item.Id==profile.Id))
         {
-            await ServerRunnerStorage.NormalizeAsync(transport,store,profile,ct);
+            await using var inputLease=await AcquireServerInputLeaseAsync(profile,ct);
+            try
+            {
+                if(!profile.DoNotStoreDistributions)await ServerSoftwareMigration.RunAsync(transport,store,profile,ct);
+                else await ServerRunnerStorage.NormalizeAsync(transport,store,profile,ct);
+            }
+            catch(Exception error) when(error is IOException or TimeoutException or ArgumentException or Renci.SshNet.Common.SshException)
+            { StatusText.Text="Не удалось проверить сохранённые дистрибутивы. Выберите доступные исходные файлы. "+error.Message; }
             profile=CurrentProfile(profile);
         }
         var composition = new ImageCompositionView(this, profile.ImageInputs, true, imageDrafts.GetValueOrDefault(profile.Id));
