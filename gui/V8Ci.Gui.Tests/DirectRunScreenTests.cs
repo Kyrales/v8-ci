@@ -12,6 +12,25 @@ namespace V8Ci.Gui.Tests;
 
 public sealed class DirectRunScreenTests
 {
+    [Fact]
+    public void TransferShowsTotalRemainingSpeedAndPreparationWithoutInventedSize()
+    {
+        Sta.Run(()=>
+        {
+            var view=new DirectRunsView();
+            var bar=Assert.IsType<ProgressBar>(view.FindName("ProjectTransferBar"));
+            var status=Assert.IsType<TextBlock>(view.FindName("Status"));
+            Assert.Equal(Visibility.Collapsed,bar.Visibility);
+            view.UpdateLaunchProgress(new("Упаковка файлов проекта…",0,0),TimeSpan.Zero);
+            Assert.True(bar.IsIndeterminate);
+            Assert.Contains("Упаковка",status.Text);
+            view.UpdateLaunchProgress(new("Передача проекта",120_000_000,300_000_000),TimeSpan.FromSeconds(4));
+            Assert.False(bar.IsIndeterminate);
+            Assert.Equal(40d,bar.Value);
+            Assert.Equal($"Передача проекта: {120m:N1} / {300m:N1} МБ · осталось {180m:N1} МБ · {30d:N1} МБ/с",status.Text);
+        });
+    }
+
     [Theory]
     [InlineData(null,"",true)]
     [InlineData("https://gitlab.example/a/b","",true)]

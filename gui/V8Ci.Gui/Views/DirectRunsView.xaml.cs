@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
@@ -88,6 +89,7 @@ public partial class DirectRunsView : UserControl
     private void Reset()
     {
         ++generation;
+        ProjectTransferBar.Visibility=Visibility.Collapsed;
         choices?.Dispose(); display?.Dispose(); choices=display=null;confirmedImage=oneRunImage=submittedImage=null;
         workspace=null; documents=null; client=null; snapshot=null; selected=null; active=false; secrets=[];
         Choices.DataContext=null; RunHost.Content=null; History.ItemsSource=null; historyRows=[]; HistoryDetails.Visibility=Visibility.Collapsed; Images.ItemsSource=null;
@@ -275,6 +277,14 @@ public partial class DirectRunsView : UserControl
         var profile=choices.SelectedProfile?.Name ?? project.ReadYamlScalar(project.ConfigurationPath,["default_profile"]) ?? "";
         var version=++generation;
         working=true; UpdateButtons();
+        UpdateLaunchProgress(new("Подготовка SSH-запуска…",0,0),TimeSpan.Zero);
+        var transferClock=new Stopwatch();
+        var progress=new Progress<RemoteImageTransferProgress>(value=>
+        {
+            if(!working || !Current(connected,project,version)) return;
+            if(value.TotalBytes>0 && !transferClock.IsRunning) transferClock.Start();
+            UpdateLaunchProgress(value,transferClock.Elapsed);
+        });
         try
         {
             var inherited=InheritedEnvironment();
@@ -286,7 +296,7 @@ public partial class DirectRunsView : UserControl
                 await ServerDirectCleanup.EnsureAsync(connected.Ssh,connected.Profile,days,connected.Connection);
             if(!Current(connected,project,version) || project.IsDirty || project.HasUnresolvedWrites) return;
             var submission=await client!.StartAsync(new(project.Project.RepositoryPath,project.ConfigurationPath,pipeline,profile,null,values,image.Reference)
-                { ExpectedImageId=image.Id, ProjectKey=LocalProjectKey.From(project) },connected.Connection);
+                { ExpectedImageId=image.Id, ProjectKey=LocalProjectKey.From(project) },connected.Connection,progress);
             if(!Current(connected,project,version)) return;
             selected=submission; active=true;submittedImage=image;oneRunImage=null;forceImageRefresh=true;
             display!.ClearRemoteRun();
@@ -294,7 +304,18 @@ public partial class DirectRunsView : UserControl
         }
         catch(OperationCanceledException) { }
         catch(Exception error) when(Expected(error)) { if(Current(connected,project,version)) { Status.Text=error.Message; Status.Visibility=Visibility.Visible; } }
-        finally { working=false; UpdateButtons(); }
+        finally { working=false; ProjectTransferBar.Visibility=Visibility.Collapsed; UpdateButtons(); }
+    }
+    internal void UpdateLaunchProgress(RemoteImageTransferProgress value,TimeSpan elapsed)
+    {
+        ProjectTransferBar.Visibility=Visibility.Visible;
+        ProjectTransferBar.IsIndeterminate=value.TotalBytes<=0;
+        Status.Visibility=Visibility.Visible;
+        if(value.TotalBytes<=0) { Status.Text=value.FileName; return; }
+        var copied=Math.Clamp(value.BytesRead,0,value.TotalBytes);
+        ProjectTransferBar.Value=100d*copied/value.TotalBytes;
+        var speed=elapsed.TotalSeconds>0?copied/elapsed.TotalSeconds/1_000_000:0;
+        Status.Text=$"Передача проекта: {copied/1_000_000m:N1} / {value.TotalBytes/1_000_000m:N1} МБ · осталось {(value.TotalBytes-copied)/1_000_000m:N1} МБ · {speed:N1} МБ/с";
     }
     private async void Cancel(object sender,RoutedEventArgs e)
     {

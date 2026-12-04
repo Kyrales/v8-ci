@@ -25,6 +25,7 @@
    <Button x:Name="CancelButton" Content="Отменить запуск" Click="Cancel" Margin="0,0,8,0" IsEnabled="False"/>
    <Button Content="Обновить" Click="Refresh"/>
   </WrapPanel>
+  <ProgressBar x:Name="ProjectTransferBar" Visibility="Collapsed" Height="6" Margin="0,0,0,8" Maximum="100" AutomationProperties.Name="Передача файлов проекта на сервер"/>
   <TextBlock x:Name="Status" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" Margin="0,0,0,8"/>
   </StackPanel>
   <Grid x:Name="HistoryLayout" Grid.Row="1" Visibility="Collapsed">

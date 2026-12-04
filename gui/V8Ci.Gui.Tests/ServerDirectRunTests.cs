@@ -8,6 +8,38 @@ namespace V8Ci.Gui.Tests;
 
 public sealed class ServerDirectRunTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ProjectTransferReportsArchiveSizeAndCompletesOnlyAfterSuccessfulUpload(bool fail)
+    {
+        var directory=Directory.CreateTempSubdirectory();
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(directory.FullName,"v8project.yaml"),"format: DESIGNER\n");
+            var config=Path.Combine(directory.FullName,"v8ci.yaml");
+            await File.WriteAllTextAsync(config,"profiles: {file: {}}\npipelines: {ci: [v8.prepare]}\n");
+            var updates=new List<RemoteImageTransferProgress>();
+            var ssh=new FakeSsh { FailUploadAfterRead=fail, SlowUpload=true };
+            var run=new ServerDirectRun(ssh,new(),directory.FullName).StartAsync(
+                new(directory.FullName,config,"ci","file",null,new Dictionary<string,string>(),"ci:ready"),
+                default,new InlineProgress(updates.Add));
+            if(fail) await Assert.ThrowsAsync<IOException>(()=>run); else await run;
+            Assert.Contains(updates,p=>p.TotalBytes==0 && p.FileName.Contains("Упаковка"));
+            var transfer=updates.Where(p=>p.TotalBytes>0).ToArray();
+            Assert.NotEmpty(transfer);
+            Assert.Equal(0,transfer[0].BytesRead);
+            Assert.True(transfer[0].TotalBytes>0);
+            Assert.All(transfer,p=>Assert.Equal(transfer[0].TotalBytes,p.TotalBytes));
+            Assert.Contains(transfer,p=>p.BytesRead>0 && !p.Completed);
+            Assert.Equal(!fail,transfer.Any(p=>p.Completed));
+            if(!fail) Assert.Equal(transfer[^1].TotalBytes,transfer[^1].BytesRead);
+        }
+        finally { directory.Delete(true); }
+    }
+    private sealed class InlineProgress(Action<RemoteImageTransferProgress> report):IProgress<RemoteImageTransferProgress>
+    { public void Report(RemoteImageTransferProgress value)=>report(value); }
+
     [Fact]
     public async Task ApprovedLegacyImageUsesExactIdAndChecksActualProfileEdtRequirement()
     {
@@ -282,7 +314,7 @@ public sealed class ServerDirectRunTests
     private sealed class FakeSsh:IServerSsh
     {
         internal int Calls; internal string LaunchPayload="";
-        internal bool FailUpload, FailLaunch, CleanupRequested, LegacyImage;
+        internal bool FailUpload, FailUploadAfterRead, SlowUpload, FailLaunch, CleanupRequested, LegacyImage;
         internal string? History;
         internal Dictionary<string,string> Files=new();
         public Task<ServerCommandResult> RunAsync(string command,CancellationToken ct,string? standardInput=null,TimeSpan? timeout=null)
@@ -315,10 +347,12 @@ public sealed class ServerDirectRunTests
         public async Task UploadAsync(Stream source,string remotePath,CancellationToken ct)
         {
             if(FailUpload) throw new IOException("Transfer interrupted");
+            if(SlowUpload) await Task.Delay(250,ct);
             using var gzip=new GZipStream(source,CompressionMode.Decompress,leaveOpen:true);
             using var tar=new TarReader(gzip);
             while(await tar.GetNextEntryAsync(cancellationToken:ct) is { } entry)
             { using var reader=new StreamReader(entry.DataStream!); Files[entry.Name]=await reader.ReadToEndAsync(ct); }
+            if(FailUploadAfterRead) throw new IOException("Transfer interrupted after reading archive");
         }
         public Task DownloadAsync(string remotePath,Stream target,CancellationToken ct)=>throw new NotSupportedException();
     }

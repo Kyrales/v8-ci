@@ -74,8 +74,10 @@ internal sealed partial class ServerDirectRun(IServerSsh ssh, ServerProfile prof
         }
     }
 
-    internal async Task<DirectRunSubmission> StartAsync(DirectRunRequest request, CancellationToken ct)
+    internal async Task<DirectRunSubmission> StartAsync(DirectRunRequest request, CancellationToken ct,
+        IProgress<RemoteImageTransferProgress>? progress=null)
     {
+        progress?.Report(new("Подготовка проекта для SSH-запуска…",0,0));
         var implicitProfile=string.IsNullOrWhiteSpace(request.Profile);
         if(implicitProfile) request=request with { Profile="__direct" };
         var id = Guid.NewGuid().ToString("D");
@@ -149,7 +151,9 @@ internal sealed partial class ServerDirectRun(IServerSsh ssh, ServerProfile prof
             foreach (var name in executor["env"] as JsonArray ?? [])
                 if (name?.GetValue<string>() is { } key && request.Environment.TryGetValue(key,out var value)) referenced[key]=value;
             if(profile.DockerConfigPath is {} dockerConfig)referenced["DOCKER_CONFIG"]=ServerSsh.ValidateAbsolutePath(dockerConfig);
-            await CreateArchiveAsync(local,config,relative+".direct.json",effective,archive,runnerPath,runnerConfig,requiredDirectories,ct);
+            progress?.Report(new("Упаковка файлов проекта…",0,0));
+            await Task.Run(()=>CreateArchiveAsync(local,config,relative+".direct.json",effective,archive,runnerPath,runnerConfig,requiredDirectories,ct),ct);
+            progress?.Report(new("Проверка образа на сервере…",0,0));
             // Resolve the tag on the target daemon, then pin both configuration and invocation.
             var images = await new ServerRegistry(ssh,profile.Registry,profile.WorkingImage,profile.DockerConfigPath).ListImagesAsync(ct);
             var image = images.FirstOrDefault(value=>value.Reference==request.ImageReference || value.Id==request.ImageReference || value.Digests.Contains(request.ImageReference,StringComparer.Ordinal));
@@ -162,7 +166,14 @@ internal sealed partial class ServerDirectRun(IServerSsh ssh, ServerProfile prof
                     throw new InvalidOperationException("Требуется повторная проверка совместимости CI-образа.");
             }
             submission=submission with {ImageReference=image.Reference,ImageId=image.Id};
-            await using (var input=File.OpenRead(archive)) await ssh.UploadAsync(input,root+"/project.tar.gz",ct);
+            await using (var input=File.OpenRead(archive))
+            {
+                progress?.Report(new("Передача проекта",0,input.Length));
+                using var measured=progress is null?null:new ImageTransferStream(input,"Передача проекта",progress);
+                await ssh.UploadAsync(measured ?? (Stream)input,root+"/project.tar.gz",ct);
+                progress?.Report(new("Передача проекта",input.Length,input.Length,true));
+            }
+            progress?.Report(new("Файлы переданы. Запуск проекта на сервере…",0,0));
             var args = new List<string> { profile.BinaryPath,"--config",remoteConfig,"--policy",submission.PolicyPath,"--gui-events","--gui-control","run",request.Pipeline,"--profile",request.Profile,"--expected-docker-image-id",image.Id };
             if(scannerIdentity is {} scanner)
                 args.AddRange(["--managed-sonar-scanner-image",SonarScannerDownload.Reference,"--sonar-docker-context",scanner.Context,
