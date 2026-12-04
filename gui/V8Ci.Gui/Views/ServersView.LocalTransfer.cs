@@ -228,7 +228,15 @@ public partial class ServersView
                 return updated;
             });
             if(!profile.DoNotStoreDistributions)await ServerSoftwareMigration.RunAsync(session.ServerTransport!,store,profile,ct);
-            await ServerDistributionCleanup.RunAsync(session.ServerTransport!,store,profile,result.Reference,result.ImageId!,ct);
+            try
+            {
+                await ServerDistributionCleanup.RunAsync(session.ServerTransport!,store,profile,result.Reference,result.ImageId!,ct);
+            }
+            catch(Exception cleanupError) when(!ct.IsCancellationRequested&&cleanupError is not OperationCanceledException&&TransferError(cleanupError))
+            {
+                session.DeliveryWarning="Образ доставлен и проверен. Предупреждение: не удалось завершить очистку временных файлов. "+cleanupError.Message;
+                session.Append(session.DeliveryWarning);
+            }
             profile=UpdateTransfer(profile,key,checkpoint.DeliveryId,current=>current with{LocalImageDelivery=null});
             session.DeliveryResult=result;
             session.Report(new("complete","CI-образ готов на ПК и на сервере"));

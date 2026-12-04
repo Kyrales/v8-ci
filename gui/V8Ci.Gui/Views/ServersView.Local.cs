@@ -371,7 +371,7 @@ public partial class ServersView
             progress.Elapsed(result?.Duration ?? session.Clock.Elapsed, result is not null);
             if (result is null) return;
             var success = session.Successful;
-            var message=session.DeliveryError??(session.ServerTarget is not null&&success?"CI-образ готов на ПК и на сервере":null);
+            var message=session.DeliveryError??session.DeliveryWarning??(session.ServerTarget is not null&&success?"CI-образ готов на ПК и на сервере":null);
             if(session.Publication is {} publication)
                 message=(message is null?"":message+"\n")+publication.Message;
             progress.LocalResult(session.Progress, result, success, message, session.DeliveryUncertain);

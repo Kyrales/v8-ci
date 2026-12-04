@@ -11,6 +11,7 @@ internal sealed class LocalImageBuildSession(string reference)
     internal LocalImageBuildResult? LocalReadyResult { get; set; }
     internal V8Ci.Gui.Servers.RemoteImageBuildState? DeliveryResult { get; set; }
     internal string? DeliveryError { get; set; }
+    internal string? DeliveryWarning { get; set; }
     internal bool DeliveryUncertain { get; set; }
     internal V8Ci.Gui.Servers.RegistryPublicationResult? Publication {get;set;}
     internal bool Successful => Result is { Verified: true, Uncertain: false, Application.Applied: true } &&

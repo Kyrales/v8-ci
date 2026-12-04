@@ -1,4 +1,5 @@
 import fcntl
+import json
 import os
 import re
 import shlex
@@ -309,8 +310,10 @@ if owned(root, stat.S_ISDIR):
     operations=root / 'ci-image-builds'
     candidates=list(operations.glob('*/*/*'))+[record.parent for record in operations.glob('*/*/operation.json')]
     for op in candidates:
+        if not owned(op, stat.S_ISDIR):
+            continue
         readable=owned(op/'operation.json',stat.S_ISREG) and json.loads((op/'operation.json').read_text()).get('Version')==1
-        if (not readable and not re.fullmatch(r'[0-9a-f]{32}', op.name)) or not owned(op, stat.S_ISDIR):
+        if not readable and not re.fullmatch(r'[0-9a-f]{32}', op.name):
             continue
         try:
             active = process(op) or active
