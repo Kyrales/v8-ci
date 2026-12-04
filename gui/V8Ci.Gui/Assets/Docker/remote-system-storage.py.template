@@ -17,13 +17,20 @@ assert re.fullmatch('[0-9a-f]{64}', revision) and mode in ('reuse', 'publish', '
 request = json.loads(base64.b64decode(payload))
 entries = request if isinstance(request, list) else request['entries']
 metadata = None if isinstance(request, list) else request['metadata']
-assert len({item['path'] for item in entries}) == len(entries)
-for item in entries:
-    parts = item['path'].split('/')
-    assert len(parts) == 2 and re.fullmatch('[0-9]{2}_[A-Za-z]+', parts[0])
-    assert parts[1] not in ('', '.', '..')
-    assert '/' not in parts[1] and '\\' not in parts[1] and '\n' not in parts[1]
-    assert re.fullmatch('[0-9a-f]{64}', item['sha256']) and item['bytes'] >= 0
+groups = ('01_AstraLinux', '02_SystemPackages', '03_Scrot', '04_Fonts')
+
+
+def validate(items):
+    assert isinstance(items, list) and len({item['path'] for item in items}) == len(items)
+    for item in items:
+        parts = item['path'].split('/')
+        assert len(parts) == 2 and parts[0] in groups and parts[1] not in ('', '.', '..')
+        assert '\\' not in parts[1] and '\n' not in parts[1] and '\r' not in parts[1]
+        assert re.fullmatch('[0-9a-f]{64}', item['sha256'])
+        assert isinstance(item['bytes'], int) and item['bytes'] >= 0
+
+
+validate(entries)
 
 
 def owned(path, kind):
@@ -44,6 +51,67 @@ def checked(path, item):
         assert hashlib.file_digest(source, 'sha256').hexdigest() == item['sha256'], str(path)
 
 
+def atomic(path, write):
+    fd, temporary = tempfile.mkstemp(prefix='.publish-', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'wb') as target:
+            write(target)
+            target.flush()
+            os.fsync(target.fileno())
+        os.replace(temporary, path)
+        sync = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(sync)
+        finally:
+            os.close(sync)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def copy(source, target, item):
+    checked(source, item)
+    def write(output):
+        with source.open('rb') as stream:
+            shutil.copyfileobj(stream, output)
+    atomic(target, write)
+    checked(target, item)
+
+
+def active_operation():
+    for status in (root / 'ci-image-builds').glob('*/*/*/status'):
+        op = status.parent
+        if mode != 'describe' and op == operation:
+            continue
+        owned(status, stat.S_ISREG)
+        gate = op / 'worker.lock'
+        if gate.exists():
+            owned(gate, stat.S_ISREG)
+            with gate.open('r+') as worker:
+                try:
+                    fcntl.flock(worker, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return True
+        if status.read_text().split('\t', 1)[0].strip() in ('staging', 'running'):
+            return True
+    return False
+
+
+def recover(directory_path):
+    for path in directory_path.iterdir():
+        if re.fullmatch(r'\.publish-[a-z0-9_]{8}', path.name):
+            if path.is_dir() and not path.is_symlink():
+                for current, dirs, leaves in os.walk(path):
+                    directory(Path(current))
+                    for name in dirs:
+                        directory(Path(current) / name)
+                    for name in leaves:
+                        owned(Path(current) / name, stat.S_ISREG)
+                shutil.rmtree(path)
+            else:
+                owned(path, stat.S_ISREG)
+                path.unlink()
+
+
 if mode == 'describe' and not root.exists():
     sys.exit(44)
 directory(root)
@@ -57,11 +125,17 @@ with os.fdopen(lock_fd, 'r+') as lock:
     owned(root / '.system-inputs.lock', stat.S_ISREG)
     fcntl.flock(lock, fcntl.LOCK_EX)
     assert not (operation / 'launch').exists(), 'Operation is closed'
-    storage = root / 'inputs' / 'software' / 'system'
+    software = root / 'inputs' / 'software'
+    storage = software / 'system'
     if mode != 'publish' and not storage.exists():
         sys.exit(44 if mode == 'describe' else 0)
-    for path in (root / 'inputs', root / 'inputs' / 'software', storage):
+    for path in (root / 'inputs', software, storage):
         directory(path, mode == 'publish')
+    # Never traverse or unlink a bind mount, including a mounted regular file.
+    with open('/proc/self/mountinfo') as mounts:
+        for row in mounts:
+            mount = re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), row.split()[4])
+            assert mount != str(storage) and not mount.startswith(str(storage) + '/'), 'Mounted system input'
     marker = storage / '.v8-ci-managed'
     if not marker.exists():
         assert mode == 'publish' and not any(storage.iterdir()), 'Unregistered system storage'
@@ -69,118 +143,237 @@ with os.fdopen(lock_fd, 'r+') as lock:
             output.write('v8-ci-system-inputs-v1\n')
     owned(marker, stat.S_ISREG)
     assert marker.read_text() == 'v8-ci-system-inputs-v1\n'
-    # Only object temp files and set temp directories are registered interrupted writes.
-    objects = storage / 'objects'
-    astra = storage / 'astra'
-    recoverable = []
-    if objects.exists():
-        directory(objects)
-        recoverable += [(path, False) for path in objects.iterdir() if re.fullmatch(r'\.publish-[a-z0-9_]{8}',path.name)]
-    if astra.exists():
-        directory(astra)
-        for version in astra.iterdir():
-            if not re.fullmatch('[0-9a-f]{64}',version.name):
-                continue
-            directory(version)
-            recoverable += [(path, True) for path in version.iterdir() if re.fullmatch(r'\.publish-[a-z0-9_]{8}',path.name)]
-    for path, is_set in recoverable:
-        if is_set:
-            for current, children, leaves in os.walk(path):
-                directory(Path(current))
-                for leaf in leaves:
-                    owned(Path(current) / leaf, stat.S_ISREG)
-            directory(path)
-            shutil.rmtree(path)
-        else:
-            owned(path, stat.S_ISREG)
-            path.unlink()
-    objects = storage / 'objects'
-    if mode != 'publish' and not objects.exists():
-        sys.exit(44 if mode == 'describe' else 0)
-    directory(objects, mode == 'publish')
-    if mode == 'describe':
-        version = storage / 'astra' / revision
-        if not version.exists():
-            sys.exit(44)
-        directory(version)
-        for candidate in sorted(version.iterdir()):
-            if not re.fullmatch('[0-9a-f]{64}', candidate.name):
-                continue
-            directory(candidate)
-            manifest = candidate / '.manifest.json'
-            owned(manifest, stat.S_ISREG)
-            assert manifest.stat().st_size <= 1024*1024
-            contents = manifest.read_bytes()
-            assert hashlib.sha256(contents).hexdigest() == candidate.name
-            description = json.loads(contents)
-            if not isinstance(description, dict) or not description.get('metadata'):
-                continue
-            for item in description['entries']:
-                parts = item['path'].split('/')
-                assert len(parts)==2 and re.fullmatch('[0-9]{2}_[A-Za-z]+',parts[0]) and parts[1] not in ('','.','..')
-                assert re.fullmatch('[0-9a-f]{64}',item['sha256'])
-                checked(candidate / item['path'], item)
-                checked(objects / item['sha256'], item)
-            assert any(item['path']=='01_AstraLinux/base-image.tar' for item in description['entries'])
-            print(contents.decode())
-            sys.exit(0)
-        sys.exit(44)
-    # One physical object per hash, even when recipe revisions have different sets.
-    for item in entries:
-        obj = objects / item['sha256']
-        assert not obj.is_symlink(), str(obj)
-        destination = operation / 'system' / item['path']
-        directory(destination.parent)
-        if mode == 'reuse':
-            if not obj.exists():
-                continue
-            checked(obj, item)
-            assert not destination.exists() and not destination.is_symlink()
-            # Consumers get private copies: Docker contexts can never mutate shared sources.
-            with destination.open('xb') as target, obj.open('rb') as source:
-                shutil.copyfileobj(source, target)
-            checked(destination, item)
-            print(item['path'])
-        else:
-            if not destination.exists() and obj.exists():
-                checked(obj, item)
-                continue
-            checked(destination, item)
-            if obj.exists():
-                checked(obj, item)
-                continue
-            fd, temporary = tempfile.mkstemp(prefix='.publish-', dir=objects)
-            try:
-                with os.fdopen(fd, 'wb') as target, destination.open('rb') as source:
-                    shutil.copyfileobj(source, target)
-                    target.flush()
-                    os.fsync(target.fileno())
-                checked(Path(temporary), item)
-                os.rename(temporary, obj)
-            finally:
-                Path(temporary).unlink(missing_ok=True)
-    if mode == 'publish':
-        directory(storage / 'astra', True)
-        version = storage / 'astra' / revision
-        directory(version, True)
-        contents = json.dumps({'entries':entries,'metadata':metadata}, sort_keys=True, separators=(',', ':')).encode()
-        identity = hashlib.sha256(contents).hexdigest()
-        final = version / identity
-        if final.exists():
-            directory(final)
-            owned(final / '.manifest.json', stat.S_ISREG)
-            assert (final / '.manifest.json').read_bytes() == contents
-            for item in entries:
-                checked(final / item['path'], item)
-        else:
-            temporary = Path(tempfile.mkdtemp(prefix='.publish-', dir=version))
-            try:
-                for item in entries:
-                    target = temporary / item['path']
+    assert not (storage / '.cleanup.json').exists(), 'System cleanup must finish before publication'
+    # Always take the shared lock after the private system lock, including migration.
+    shared_fd = os.open(root / '.software-manifest.lock', os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600)
+    with os.fdopen(shared_fd, 'r+') as shared_lock:
+        owned(root / '.software-manifest.lock', stat.S_ISREG)
+        fcntl.flock(shared_lock, fcntl.LOCK_EX)
+        manifest_path = software / '.manifest.json'
+        manifest = {'Version': 1, 'Files': {}}
+        if manifest_path.exists() or manifest_path.is_symlink():
+            owned(manifest_path, stat.S_ISREG)
+            assert manifest_path.stat().st_size <= 16 * 1024 * 1024
+            manifest = json.loads(manifest_path.read_text())
+            assert manifest['Version'] == 1 and isinstance(manifest.get('Files'), dict)
+        current = manifest.get('System')
+        if current is not None:
+            validate(current['entries'])
+        def save(description):
+            manifest['System'] = description
+            atomic(manifest_path, lambda target: target.write(json.dumps(manifest, sort_keys=True, separators=(',', ':')).encode()))
+        # Temporary transaction contains a complete copy before any direct file changes.
+        # A ready transaction rolls forward after a disconnect, even if its uploader vanished.
+        transaction = storage / '.system-publish'
+        def finish_transaction():
+            directory(transaction)
+            receipt = transaction / '.manifest.json'
+            owned(receipt, stat.S_ISREG)
+            pending = json.loads(receipt.read_text())
+            validate(pending['next']['entries'])
+            validate(pending['previous'])
+            staged = pending['next']['entries']
+            expected = {'.manifest.json', '.ready'} | {item['path'] for item in staged}
+            for parent, dirs, leaves in os.walk(transaction):
+                directory(Path(parent))
+                for name in dirs:
+                    directory(Path(parent) / name)
+                recover(Path(parent))
+                for name in leaves:
+                    path = Path(parent) / name
+                    if not path.exists():
+                        continue
+                    owned(path, stat.S_ISREG)
+                    assert str(path.relative_to(transaction)) in expected, str(path)
+            ready = transaction / '.ready'
+            if ready.exists() or ready.is_symlink():
+                owned(ready, stat.S_ISREG)
+                for item in staged:
+                    prepared = transaction / item['path']
+                    checked(prepared if prepared.exists() or prepared.is_symlink() else storage / item['path'], item)
+                for item in staged:
+                    target = storage / item['path']
                     directory(target.parent, True)
-                    os.link(objects / item['sha256'], target)
-                (temporary / '.manifest.json').write_bytes(contents)
-                os.rename(temporary, final)
-            finally:
-                if temporary.exists():
-                    shutil.rmtree(temporary)
+                    if target.exists() or target.is_symlink():
+                        old_item = next((old for old in pending['previous'] if old['path'] == item['path']), item)
+                        try:
+                            checked(target, item)
+                        except AssertionError:
+                            checked(target, old_item)
+                    prepared = transaction / item['path']
+                    if prepared.exists():
+                        os.replace(prepared, target)
+                        for parent in (target.parent, prepared.parent):
+                            sync = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+                            try:
+                                os.fsync(sync)
+                            finally:
+                                os.close(sync)
+                save(pending['next'])
+                new_paths = {item['path'] for item in staged}
+                for item in pending['previous']:
+                    old = storage / item['path']
+                    if item['path'] not in new_paths and old.exists():
+                        try:
+                            checked(old, item)
+                        except AssertionError:
+                            continue  # Foreign changes never grant permission to unlink.
+                        old.unlink()
+            for item in staged:
+                path = transaction / item['path']
+                if path.exists() or path.is_symlink():
+                    checked(path, item)
+                    path.unlink()
+            for group in groups:
+                folder = transaction / group
+                if folder.exists():
+                    folder.rmdir()
+            ready.unlink(missing_ok=True)
+            receipt.unlink()
+            transaction.rmdir()
+        if transaction.exists() or transaction.is_symlink():
+            directory(transaction)
+            recover(transaction)
+            if not any(transaction.iterdir()):
+                transaction.rmdir()
+        if transaction.exists() or transaction.is_symlink():
+            finish_transaction()
+            current = manifest.get('System')
+        # Legacy manifests authenticate their own names and all files before migration.
+        legacy = []
+        astra, objects = storage / 'astra', storage / 'objects'
+        has_legacy = astra.exists() or objects.exists()
+        if has_legacy:
+            assert not active_operation(), 'Active operation prevents system migration'
+        recover(software)
+        for group in groups:
+            folder = storage / group
+            if folder.exists() or folder.is_symlink():
+                directory(folder)
+                recover(folder)
+        if objects.exists() or objects.is_symlink():
+            directory(objects)
+            recover(objects)
+        if astra.exists() or astra.is_symlink():
+            directory(astra)
+            for version in sorted(astra.iterdir()):
+                if not re.fullmatch('[0-9a-f]{64}', version.name):
+                    continue
+                directory(version)
+                recover(version)
+                for candidate in sorted(version.iterdir()):
+                    if not re.fullmatch('[0-9a-f]{64}', candidate.name):
+                        continue
+                    directory(candidate)
+                    old_manifest = candidate / '.manifest.json'
+                    if not old_manifest.exists() and not old_manifest.is_symlink():
+                        continue  # Foreign remnants of an already migrated set.
+                    owned(old_manifest, stat.S_ISREG)
+                    assert old_manifest.stat().st_size <= 1024 * 1024
+                    contents = old_manifest.read_bytes()
+                    assert hashlib.sha256(contents).hexdigest() == candidate.name
+                    description = json.loads(contents)
+                    if isinstance(description, list):
+                        description = {'entries': description, 'metadata': None}
+                    validate(description['entries'])
+                    for item in description['entries']:
+                        source = candidate / item['path']
+                        obj = objects / item['sha256']
+                        if source.exists() or source.is_symlink() or current is None:
+                            checked(source, item)
+                        if obj.exists() or obj.is_symlink() or current is None:
+                            checked(obj, item)
+                    legacy.append((version.name, candidate, description))
+        if current is None and legacy:
+            selected = next((record for record in legacy if record[0] == revision), legacy[0])
+            current = selected[2]
+            for item in current['entries']:
+                destination = storage / item['path']
+                directory(destination.parent, True)
+                if destination.exists() or destination.is_symlink():
+                    checked(destination, item)
+                else:
+                    copy(selected[1] / item['path'], destination, item)
+            save(current)
+        # A committed manifest plus verified direct files is the recovery boundary.
+        if current is not None and legacy:
+            for item in current['entries']:
+                checked(storage / item['path'], item)
+            for _, candidate, description in legacy:
+                for item in description['entries']:
+                    (candidate / item['path']).unlink(missing_ok=True)
+                (candidate / '.manifest.json').unlink(missing_ok=True)
+                for group in groups:
+                    folder = candidate / group
+                    if folder.exists() and not any(folder.iterdir()):
+                        folder.rmdir()
+                if not any(candidate.iterdir()):
+                    candidate.rmdir()
+            for version in astra.iterdir():
+                if re.fullmatch('[0-9a-f]{64}', version.name) and not any(version.iterdir()):
+                    version.rmdir()
+            if not any(astra.iterdir()):
+                astra.rmdir()
+        if current is not None and objects.exists():
+            for obj in objects.iterdir():
+                if re.fullmatch('[0-9a-f]{64}', obj.name):
+                    owned(obj, stat.S_ISREG)
+                    with obj.open('rb') as source:
+                        assert hashlib.file_digest(source, 'sha256').hexdigest() == obj.name
+                    obj.unlink()
+            if not any(objects.iterdir()):
+                objects.rmdir()
+        if mode == 'describe':
+            if not current or not current.get('metadata') or current['metadata'].get('RecipeRevision') != revision:
+                sys.exit(44)
+            for item in current['entries']:
+                checked(storage / item['path'], item)
+            assert any(item['path'] == '01_AstraLinux/base-image.tar' for item in current['entries'])
+            print(json.dumps(current, separators=(',', ':')))
+            sys.exit(0)
+        previous = {item['path']: item for item in current['entries']} if current else {}
+        for item in entries:
+            stored = storage / item['path']
+            destination = operation / 'system' / item['path']
+            directory(destination.parent)
+            if mode == 'reuse':
+                if not stored.exists() and not stored.is_symlink():
+                    continue
+                # A different selected version is a cache miss, corruption is an error.
+                if item['path'] in previous:
+                    checked(stored, previous[item['path']])
+                    if previous[item['path']] != item:
+                        continue
+                checked(stored, item)
+                assert not destination.exists() and not destination.is_symlink()
+                copy(stored, destination, item)
+                print(item['path'])
+            else:
+                directory(stored.parent, True)
+                if stored.exists() or stored.is_symlink():
+                    checked(stored, previous.get(item['path'], item))
+                    if previous.get(item['path'], item) == item:
+                        checked(stored, item)
+                        continue
+                checked(destination, item)
+        if mode == 'publish':
+            if current is not None and current['entries'] == entries and all((storage / item['path']).exists() for item in entries):
+                if current.get('metadata') != metadata:
+                    save({'entries': entries, 'metadata': metadata})
+                sys.exit(0)
+            directory(transaction, True)
+            pending = {'next': {'entries': entries, 'metadata': metadata}, 'previous': list(previous.values())}
+            atomic(transaction / '.manifest.json', lambda target: target.write(json.dumps(pending).encode()))
+            for item in entries:
+                target = transaction / item['path']
+                directory(target.parent, True)
+                source = operation / 'system' / item['path']
+                if not source.exists():
+                    source = storage / item['path']
+                copy(source, target, item)
+            atomic(transaction / '.ready', lambda target: target.write(b'ready\n'))
+            finish_transaction()
+            for group in groups:
+                folder = storage / group
+                if folder.exists() and not any(folder.iterdir()):
+                    folder.rmdir()

@@ -18,6 +18,11 @@ def matching_entries(parent, length):
 
 
 def idle(operation):
+    if not (operation / 'status').exists():
+        entries=list(operation.iterdir())
+        names={p.name for p in entries}
+        if 'publication' in names and names <= {'publication','publication.log','publication.tmp','finalize.lock'}:
+            return all(stat.S_ISREG(p.lstat().st_mode) and p.resolve()==p and p.stat().st_uid==os.geteuid() for p in entries)
     for name in ('worker.lock', 'finalize.lock'):
         try:
             fd = os.open(operation / name, os.O_NOFOLLOW | os.O_RDONLY | os.O_NONBLOCK)

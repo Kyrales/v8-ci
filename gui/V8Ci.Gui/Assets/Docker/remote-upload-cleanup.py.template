@@ -41,7 +41,7 @@ def remove_file(path):
         path.unlink(missing_ok=True)
 
 
-def remove_system_inputs():
+def remove_system_inputs_legacy():
     # The caller holds root/.system-inputs.lock through inherited fd 7.
     import hashlib
     import json
@@ -52,7 +52,66 @@ def remove_system_inputs():
     if not owned(marker, stat.S_ISREG) or marker.read_text() != 'v8-ci-system-inputs-v1\n':
         return
     with open('/proc/self/mountinfo') as mounts:
-        if any(row.split()[4] == str(system) or row.split()[4].startswith(str(system) + '/') for row in mounts):
+        for row in mounts:
+            mount = re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), row.split()[4])
+            if mount == str(system) or mount.startswith(str(system) + '/'):
+                return
+    manifest_path = system.parent / '.manifest.json'
+    if owned(manifest_path, stat.S_ISREG):
+        manifest = json.loads(manifest_path.read_text())
+        description = manifest.get('System')
+        if description is not None:
+            if manifest.get('Version') != 1 or not isinstance(manifest.get('Files'), dict):
+                return
+            expected_files, expected_dirs = {'.v8-ci-managed'}, set()
+            try:
+                for item in description['entries']:
+                    parts = item['path'].split('/')
+                    if len(parts) != 2 or parts[0] not in ('01_AstraLinux', '02_SystemPackages', '03_Scrot', '04_Fonts') or parts[1] in ('', '.', '..'):
+                        return
+                    if '\\' in parts[1] or '\n' in parts[1] or '\r' in parts[1] or item['path'] in expected_files:
+                        return
+                    path = system / item['path']
+                    if not owned(path, stat.S_ISREG) or path.stat().st_size != item['bytes']:
+                        return
+                    with path.open('rb') as source:
+                        if hashlib.file_digest(source, 'sha256').hexdigest() != item['sha256']:
+                            return
+                    expected_files.add(item['path'])
+                    expected_dirs.add(parts[0])
+                found_files, found_dirs = set(), set()
+                for parent, dirs, leaves in os.walk(system):
+                    for name in dirs:
+                        path = Path(parent) / name
+                        if not owned(path, stat.S_ISDIR):
+                            return
+                        found_dirs.add(str(path.relative_to(system)))
+                    for name in leaves:
+                        path = Path(parent) / name
+                        if not owned(path, stat.S_ISREG):
+                            return
+                        found_files.add(str(path.relative_to(system)))
+                if found_files != expected_files or found_dirs != expected_dirs:
+                    return
+            except (ValueError, KeyError, TypeError):
+                return
+            docker, reference, expected_id = sys.argv[2:5]
+            observed = subprocess.check_output(shlex.split(docker) + ['image', 'inspect', '--format', '{{.Id}}', '--', reference], text=True)
+            if observed.strip() != expected_id:
+                return
+            # Remove manifest authority first. A crash can leave known files, never a dangling set.
+            # Keep a deletion receipt until every verified managed file is gone.
+            receipt = system / '.cleanup.json'
+            with receipt.open('x') as output:
+                json.dump(description, output)
+                output.flush()
+                os.fsync(output.fileno())
+            sync = os.open(system, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(sync)
+            finally:
+                os.close(sync)
+            finish_system_cleanup(system)
             return
     # A marker never grants ownership of arbitrary files added beside managed sets.
     if {path.name for path in system.iterdir()} != {'.v8-ci-managed', 'objects', 'astra'}:
@@ -124,6 +183,78 @@ def remove_system_inputs():
     observed = subprocess.check_output(shlex.split(docker) + ['image', 'inspect', '--format', '{{.Id}}', '--', reference], text=True)
     if observed.strip() == expected_id:
         shutil.rmtree(system)
+
+
+def finish_system_cleanup(system):
+    import hashlib
+    import json
+    receipt = system / '.cleanup.json'
+    if not owned(receipt, stat.S_ISREG):
+        return
+    with open('/proc/self/mountinfo') as mounts:
+        for row in mounts:
+            mount = re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), row.split()[4])
+            if mount == str(system) or mount.startswith(str(system) + '/'):
+                return
+    description = json.loads(receipt.read_text())
+    files, dirs = [], set()
+    for item in description['entries']:
+        parts = item['path'].split('/')
+        if len(parts) != 2 or parts[0] not in ('01_AstraLinux', '02_SystemPackages', '03_Scrot', '04_Fonts') or parts[1] in ('', '.', '..') or '\\' in parts[1] or '\n' in parts[1] or '\r' in parts[1]:
+            return
+        path = system / item['path']
+        if path.exists() or path.is_symlink():
+            if not owned(path, stat.S_ISREG) or path.stat().st_size != item['bytes']:
+                return
+            with path.open('rb') as source:
+                if hashlib.file_digest(source, 'sha256').hexdigest() != item['sha256']:
+                    return
+            files.append(path)
+        dirs.add(system / parts[0])
+    manifest_path = system.parent / '.manifest.json'
+    if not owned(manifest_path, stat.S_ISREG):
+        return
+    manifest = json.loads(manifest_path.read_text())
+    if manifest.get('System') is not None and manifest['System'] != description:
+        return
+    if manifest.pop('System', None) is not None:
+        with tempfile.NamedTemporaryFile(mode='w', dir=system.parent, prefix='.publish-', delete=False) as output:
+            json.dump(manifest, output)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(output.name, manifest_path)
+        fd = os.open(system.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    for path in files:
+        path.unlink()
+    for folder in dirs:
+        if owned(folder, stat.S_ISDIR) and not any(folder.iterdir()):
+            folder.rmdir()
+    receipt.unlink()
+    marker = system / '.v8-ci-managed'
+    if owned(marker, stat.S_ISREG) and {path.name for path in system.iterdir()} == {marker.name}:
+        marker.unlink()
+        system.rmdir()
+
+
+def remove_system_inputs():
+    # The shell holds .system-inputs.lock; acquire the manifest lock second.
+    fd = os.open(root / '.software-manifest.lock', os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600)
+    with os.fdopen(fd, 'r+') as lock:
+        if not owned(root / '.software-manifest.lock', stat.S_ISREG):
+            return
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        system = root / 'inputs/software/system'
+        if owned(system / '.cleanup.json', stat.S_ISREG):
+            docker, reference, expected_id = sys.argv[2:5]
+            observed = subprocess.check_output(shlex.split(docker) + ['image', 'inspect', '--format', '{{.Id}}', '--', reference], text=True)
+            if observed.strip() == expected_id:
+                finish_system_cleanup(system)
+        else:
+            remove_system_inputs_legacy()
 
 
 def process(op):

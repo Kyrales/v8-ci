@@ -19,30 +19,41 @@ public sealed partial class ServerImageBuild
         ComponentImageRecipe.ValidateReference(reference);
         if(!Hash.IsMatch(imageId))throw new IOException("Не подтверждён ID итогового образа.");
         var idle=DockerRecipeTemplate.Render("remote-distribution-idle.py",new Dictionary<string,string>(),false);
-        var script="""
-            import hashlib,json,os,pathlib,re,stat
-            root=pathlib.Path('/srv/v8-ci/inputs/software')
-            def owned(p,kind):
-                try:
-                    s=p.lstat()
-                    return p.resolve()==p and s.st_uid==os.geteuid() and kind(s.st_mode)
-                except FileNotFoundError:return False
+        var script=ManifestPython+"\n"+"""
             removed=[]
             mounts=[re.sub(r'\\([0-7]{3})',lambda m:chr(int(m[1],8)),row.split()[4]) for row in open('/proc/self/mountinfo')]
             def mounted(p):
                 return any((m=='/srv/v8-ci/inputs' or m.startswith('/srv/v8-ci/inputs/')) and (str(p)==m or str(p).startswith(m+'/')) for m in mounts)
-            marker=root/'.v8-ci-owner'
-            if owned(root,stat.S_ISDIR) and not os.path.ismount(root) and owned(marker,stat.S_ISREG) and marker.read_text().strip()=='v8-ci-software-v1':
+            if managed() and not os.path.ismount(root):
+                value=load_manifest();files=value['Files'];candidates={};protected=pending_paths(value)
+                for rel,meta in files.items():
+                    if not isinstance(meta,dict):continue
+                    p=root/rel
+                    if relative(meta.get('Component'),p)==rel:candidates[p]=meta.get('Sha256')
+                for _,entry in legacy_records():
+                    for component,p,sha,_ in sources(entry):
+                        if legacy_source(component,p,sha):candidates.setdefault(p,sha)
                 for component,name in [('platform','platform.run'),('edt','edt.tar.gz'),('v8-runner','v8-runner')]:
-                    candidates=list((root/component).glob('*/*/'+name))
-                    if component=='v8-runner':candidates.append(root/component/name)
-                    for p in candidates:
-                        flat=p==root/'v8-runner/v8-runner'
-                        if (not flat and not re.fullmatch('[0-9a-f]{64}',p.parent.name)) or not owned(p,stat.S_ISREG):continue
-                        if mounted(p):continue
-                        with p.open('rb') as f:sha=hashlib.file_digest(f,'sha256').hexdigest()
-                        if not flat and sha!=p.parent.name:continue
-                        p.unlink();removed.append(str(p))
+                    for p in (root/component).glob('*/*/'+name):
+                        if re.fullmatch('[0-9a-f]{64}',p.parent.name):candidates.setdefault(p,p.parent.name)
+                for p,sha in candidates.items():
+                    if str(p) in protected or mounted(p) or not verified(p,sha):continue
+                    p.unlink();removed.append(str(p))
+                    files.pop(str(p.relative_to(root)),None)
+                    parent=p.parent
+                    while parent!=root:
+                        if not owned(parent,stat.S_ISDIR) or mounted(parent):break
+                        try:parent.rmdir()
+                        except OSError:break
+                        parent=parent.parent
+                write_manifest(value)
+                for record,entry in legacy_records():
+                    paths=[str(p) for _,p,_,_ in sources(entry)]
+                    if paths and all(p in removed for p in paths):record.unlink()
+                catalog=root/'.catalog'
+                if owned(catalog,stat.S_ISDIR):
+                    try:catalog.rmdir()
+                    except OSError:pass
             print(json.dumps(removed))
             """;
         var result=await ssh.RunAsync(LinuxText($$"""
@@ -50,6 +61,8 @@ public sealed partial class ServerImageBuild
             set -eu
             test ! -L /srv/v8-ci/.input-store.lock
             exec 7>>/srv/v8-ci/.input-store.lock; flock -x 7
+            test ! -L /srv/v8-ci/.software-manifest.lock
+            exec 8>>/srv/v8-ci/.software-manifest.lock; flock -x 8
             python3 - /srv/v8-ci/ci-image-builds <<'V8CI_IDLE'
             {{idle}}
             V8CI_IDLE

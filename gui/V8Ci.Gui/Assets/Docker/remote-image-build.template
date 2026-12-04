@@ -34,6 +34,7 @@ finish() {
                 rm -f -- "${promoted[index]}" || true
             fi
         done
+        {{ROLLBACK_MANIFEST}}
         printf 'Ошибка на этапе %s, код %s.\n' "$stage" "$code" >&2
         state failed || true
     fi
@@ -122,37 +123,63 @@ promote() {
     relative=${destination#"$inputs_base/"}
     [[ $relative == */* ]]
     project="$inputs_base/${relative%%/*}"
-    claim_project "$project"
-    physical_directory "$parent"
     [[ ! -L $destination && ( ! -e $destination || -f $destination ) ]]
     [[ -f $source && ! -L $source ]]
-    if [[ $destination == "$inputs_base/software/v8-runner/v8-runner" && -e $destination ]] && cmp -s -- "$source" "$destination"; then
-        return
+    if [[ $project == "$inputs_base/software" ]]; then
+        # The input-store lock keeps Files stable; System may atomically replace the manifest.
+        python3 - "$inputs_base" "$source" "$destination" <<'V8CI_PROMOTION_GUARD'
+import filecmp,hashlib,json,os,re,stat,sys
+from pathlib import Path
+inputs,source,target=map(Path,sys.argv[1:])
+for row in open('/proc/self/mountinfo'):
+    mount=re.sub(r'\\([0-7]{3})',lambda m:chr(int(m[1],8)),row.split()[4])
+    if (mount==str(inputs) or mount.startswith(str(inputs)+'/')) and (str(target)==mount or str(target).startswith(mount+'/')):
+        raise ValueError('Mounted software input cannot be published')
+if target.exists():
+    if filecmp.cmp(source,target,shallow=False):
+        sys.exit(0)  # Identical bytes are reused without changing the existing file.
+    def owned(path):
+        info=path.lstat()
+        if path.resolve()!=path or not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid():
+            raise ValueError('Unowned software input: '+str(path))
+        return info
+    owned(target)
+    manifest=inputs/'software/.manifest.json'
+    if owned(manifest).st_size>16*1024*1024:
+        raise ValueError('Unsafe software manifest')
+    document=json.loads(manifest.read_bytes())
+    if document.get('Version')!=1 or not isinstance(document.get('Files'),dict):
+        raise ValueError('Invalid software manifest')
+    relative=target.relative_to(inputs/'software').as_posix()
+    entry=document['Files'].get(relative)
+    if not isinstance(entry,dict) or entry.get('Component')!=relative.split('/')[0] or entry.get('Bytes')!=target.stat().st_size or not re.fullmatch('[0-9a-f]{64}',str(entry.get('Sha256',''))):
+        raise ValueError('Unregistered software replacement: '+str(target))
+    with target.open('rb') as stream:
+        if hashlib.file_digest(stream,'sha256').hexdigest()!=entry['Sha256']:
+            raise ValueError('Software input changed outside v8-ci: '+str(target))
+V8CI_PROMOTION_GUARD
     fi
-    if [[ $project == "$inputs_base/software" && $destination != "$inputs_base/software/v8-runner/v8-runner" ]]; then
-        local checksum=${parent##*/}
-        [[ $checksum =~ ^[0-9a-f]{64}$ && $(sha256sum -- "$source" | cut -d' ' -f1) == "$checksum" ]]
-        if [[ -e $destination ]]; then
-            cmp -s -- "$source" "$destination"
-            return
-        fi
+    claim_project "$project"
+    physical_directory "$parent"
+    if [[ $project == "$inputs_base/software" && -e $destination ]] && cmp -s -- "$source" "$destination"; then
+        return
     fi
     temporary=$(mktemp -- "$parent/.input.XXXXXXXXXX")
     prepared+=("$temporary")
     rm -- "$temporary"
-    if [[ $project == "$inputs_base/software" && $destination != "$inputs_base/software/v8-runner/v8-runner" ]]; then
+    if [[ $project == "$inputs_base/software" ]]; then
         while IFS= read -r -d '' shared; do
             [[ $(stat -c %a -- "$shared") == "$mode" ]] || continue
             cmp -s -- "$source" "$shared" || continue
             ln -- "$shared" "$temporary" 2>/dev/null && break
-        done < <(find "$inputs_base/software/platform" "$inputs_base/software/edt" "$inputs_base/software/v8-runner" -xdev -type f -path "*/$checksum/*" -print0 2>/dev/null)
+        done < <(find "$inputs_base/software/platform" "$inputs_base/software/edt" "$inputs_base/software/v8-runner" -xdev -type f \( -name platform.run -o -name edt.tar.gz -o -name v8-runner \) -print0 2>/dev/null)
     fi
     if [[ ! -e $temporary ]] && ! ln -- "$source" "$temporary" 2>/dev/null; then
         cp --reflink=auto -- "$source" "$temporary"
     fi
     chmod "$mode" -- "$temporary"
     if [[ -e $destination ]]; then
-        if [[ $destination == "$inputs_base/software/v8-runner/v8-runner" ]]; then
+        if [[ $project == "$inputs_base/software" ]]; then
             backup=$(mktemp -- context/inputs/.runner-backup.XXXXXXXXXX)
         else
             backup=$(mktemp -- "$parent/.input.XXXXXXXXXX")

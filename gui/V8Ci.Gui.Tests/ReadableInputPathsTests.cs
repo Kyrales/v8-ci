@@ -6,7 +6,7 @@ namespace V8Ci.Gui.Tests;
 public sealed class ReadableInputPathsTests
 {
     [Fact]
-    public void SharedContentHasOnePathAcrossProjectsAndDifferentHashesCannotOverwriteIt()
+    public void SharedContentHasOneReadablePathPerVersionAcrossProjects()
     {
         var inputs=Inputs with{Platform=Inputs.Platform with{ContentSha256=new string('a',64)},RunnerSha256=new string('b',64)};
         var first=new ServerImageBuild(null!,Profile).Preview(Guid.NewGuid(),inputs);
@@ -15,7 +15,8 @@ public sealed class ReadableInputPathsTests
         Assert.Equal(first.RunnerPath,second.RunnerPath);
         Assert.NotEqual(first.BasePath,second.BasePath);
         var changed=new ServerImageBuild(null!,Profile).Preview(Guid.NewGuid(),inputs with{Platform=inputs.Platform with{ContentSha256=new string('c',64)}});
-        Assert.NotEqual(first.PlatformPath,changed.PlatformPath);
+        Assert.Equal(first.PlatformPath,changed.PlatformPath);
+        Assert.Equal("/srv/v8-ci/inputs/software/platform/8_5_4_2072/platform.run",first.PlatformPath);
     }
 
     [Fact]

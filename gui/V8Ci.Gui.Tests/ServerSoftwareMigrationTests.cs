@@ -141,8 +141,8 @@ public sealed class ServerSoftwareMigrationTests : IDisposable
         internal Action? OnPublish,OnCleanup;
         public Task<ServerCommandResult> RunAsync(string command,CancellationToken ct,string? standardInput=null,TimeSpan? timeout=null)
         {
-            if(command.Contains("V8CI_CATALOG",StringComparison.Ordinal))return Task.FromResult(new ServerCommandResult(0,"[]",""));
-            if(command.Contains("catalog_tmp",StringComparison.Ordinal))
+            if(command.Contains("\nprint(json.dumps(read_entries()))",StringComparison.Ordinal))return Task.FromResult(new ServerCommandResult(0,"[]",""));
+            if(command.Contains("\npublish(json.loads",StringComparison.Ordinal)||command.Contains("\nconsolidate()",StringComparison.Ordinal))
             {
                 CatalogCalls++;
                 return Task.FromResult(new ServerCommandResult(0,"",""));

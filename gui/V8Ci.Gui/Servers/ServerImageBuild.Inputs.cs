@@ -17,7 +17,7 @@ public sealed partial class ServerImageBuild
             throw new ArgumentException("Неверный компонент или SHA-256 общего файла.");
         if(component=="v8-runner")return SharedRunnerPath;
         var name=component=="platform"?"platform.run":"edt.tar.gz";
-        return "/srv/v8-ci/inputs/software/"+component+"/"+ReadableSegment(version)+"/"+sha256+"/"+name;
+        return "/srv/v8-ci/inputs/software/"+component+"/"+ReadableSegment(version)+"/"+name;
     }
     internal string CheckStoredSoftwareInput(RemoteImageInput input,string path)=>StoredInputCheck(input,path);
     private string LegacyInputStorageScope=>Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(scope)));
@@ -92,7 +92,8 @@ public sealed partial class ServerImageBuild
         if(component=="v8-runner"&&input.StorageScope==SoftwareStorageScope&&
             (existing==SharedRunnerPath||Regex.IsMatch(existing,@"\A/srv/v8-ci/inputs/software/v8-runner/[^/]+/(?:[0-9a-f]{64}/)?v8-runner\z")))return destination;
         if(component!="ci-image-inputs"&&input.StorageScope==SoftwareStorageScope&&input.ContentSha256 is {} checksum&&
-            existing==SharedSoftwarePath(component,relative.Split('/')[1],checksum))return destination;
+            (existing==SharedSoftwarePath(component,relative.Split('/')[1],checksum)||
+             existing==root+"/inputs/software/"+component+"/"+relative.Split('/')[1]+"/"+checksum+"/"+name))return destination;
         if(component!="ci-image-inputs"&&input.StorageScope==SoftwareStorageScope&&existing==root+"/inputs/software/"+relative)return destination;
         var oldPrefix=$"{root}/{component}/{scope}/";
         var oldPath=existing.StartsWith(oldPrefix,StringComparison.Ordinal) &&

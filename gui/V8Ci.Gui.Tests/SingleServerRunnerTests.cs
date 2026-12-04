@@ -38,7 +38,7 @@ public sealed class SingleServerRunnerTests
         var template=DockerRecipeTemplate.Render("remote-image-build",new Dictionary<string,string>(),false);
         var functions=template[template.IndexOf("physical_directory()",StringComparison.Ordinal)..template.IndexOf("stage=save-inputs",StringComparison.Ordinal)];
         var script="functions="+JsonSerializer.Serialize(functions)+"\nprune="+JsonSerializer.Serialize(ServerRunnerStorage.PruneScript)+"\n"+"""
-            import hashlib,pathlib,subprocess,tempfile
+            import hashlib,json,pathlib,subprocess,tempfile
             with tempfile.TemporaryDirectory(prefix='single-runner-') as directory:
                 root=pathlib.Path(directory)
                 (root/'context/inputs').mkdir(parents=True)
@@ -48,7 +48,11 @@ public sealed class SingleServerRunnerTests
                 old=runner.parent/'develop'/hashlib.sha256(first.read_bytes()).hexdigest()/'v8-runner'
                 old.parent.mkdir(parents=True);old.write_bytes(first.read_bytes())
                 shell='set -euo pipefail\ninputs_base='+str(root/'inputs')+'\ninput_owner='+('a'*64)+'\nprepared=();backups=();promoted=()\n'+functions
-                shell+='\npromote '+str(first)+' '+str(runner)+' 700\npromote '+str(second)+' '+str(runner)+' 700\npromote '+str(second)+' '+str(runner)+' 700\n'
+                first_shell=shell+'\npromote '+str(first)+' '+str(runner)+' 700\n'
+                subprocess.run(['bash','-c',first_shell],check=True,cwd=root)
+                manifest=runner.parent.parent/'.manifest.json'
+                manifest.write_text(json.dumps(dict(Version=1,Files={'v8-runner/v8-runner':dict(Component='v8-runner',Version='1',Sha256=hashlib.sha256(first.read_bytes()).hexdigest(),Bytes=len(first.read_bytes()))},System=dict(entries=[],metadata=None))))
+                shell+='\npromote '+str(second)+' '+str(runner)+' 700\npromote '+str(second)+' '+str(runner)+' 700\n'
                 shell+='for backup in "${backups[@]}"; do if [[ -n $backup ]]; then rm -f -- "$backup"; fi; done\n'
                 shell+=prune.replace('/srv/v8-ci/inputs/software/v8-runner',str(runner.parent))
                 subprocess.run(['bash','-c',shell],check=True,cwd=root)

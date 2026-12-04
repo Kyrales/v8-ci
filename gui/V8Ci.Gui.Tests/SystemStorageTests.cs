@@ -66,13 +66,14 @@ public sealed class SystemStorageTests
         Assert.Contains("fcntl.LOCK_EX",script);
         Assert.Contains("hashlib.file_digest",script);
         Assert.Contains("Operation is closed",script);
-        Assert.Contains("os.link",script);
+        Assert.Contains(".software-manifest.lock",script);
+        Assert.Contains(".manifest.json",script);
         Assert.Contains("describe",script); // Stored sets also support recovery after Docker image loss.
     }
 
     [Fact]
     [Trait("Category","Workstation")]
-    public async Task LinuxStorageDeduplicatesConcurrentProjectsAndRejectsCorruptionAndForeignTrees()
+    public async Task LinuxStorageUsesDirectFilesAndRejectsCorruptionAndForeignTrees()
     {
         var template=DockerRecipeTemplate.Render("remote-system-storage.py",new Dictionary<string,string>(),false);
         var cleanup=DockerRecipeTemplate.Render("remote-upload-cleanup.py",new Dictionary<string,string>(),false).Split("\n\ndef process(op):",StringSplitOptions.None)[0];
@@ -100,10 +101,11 @@ with tempfile.TemporaryDirectory(prefix='v8ci-system-storage-') as temporary:
         _, error = process.communicate()
         assert process.returncode == 0, error
     storage = root / 'inputs/software/system'
-    obj = storage / 'objects' / sha
-    assert list((storage / 'objects').iterdir()) == [obj]
-    sets = list((storage / 'astra').glob('*/*/02_SystemPackages/test.deb'))
-    assert len(sets) == 2 and all(path.stat().st_ino == obj.stat().st_ino for path in sets)
+    obj = storage / manifest[0]['path']
+    assert obj.read_bytes() == data
+    assert not (storage / 'objects').exists() and not (storage / 'astra').exists()
+    shared = root / 'inputs/software/.manifest.json'
+    assert json.loads(shared.read_text())['System']['entries'] == manifest
     third = operation('three',False)
     result = subprocess.run(command(third,'reuse'),capture_output=True,text=True)
     assert result.returncode == 0, result.stderr
@@ -111,13 +113,10 @@ with tempfile.TemporaryDirectory(prefix='v8ci-system-storage-') as temporary:
     copied = third / 'system' / manifest[0]['path']
     assert copied.read_bytes() == data and copied.stat().st_ino != obj.stat().st_ino
     # An interrupted publisher may leave only tightly named temporary paths.
-    partial = storage / 'objects' / '.publish-abcdefgh'
+    partial = obj.parent / '.publish-abcdefgh'
     partial.write_bytes(b'interrupted')
-    incomplete = storage / 'astra' / ('c'*64) / '.publish-abcdefgh'
-    incomplete.mkdir(parents=True)
-    (incomplete / 'temporary').write_bytes(b'interrupted')
     assert subprocess.run(command(first,'publish'),capture_output=True).returncode == 0
-    assert not partial.exists() and not incomplete.exists()
+    assert not partial.exists()
     # Persist base import + metadata and recover a verified complete bundle without a PC.
     base = {'path':'01_AstraLinux/base-image.tar','sha256':sha,'bytes':len(data)}
     complete = manifest + [base]
@@ -142,7 +141,8 @@ with tempfile.TemporaryDirectory(prefix='v8ci-system-storage-') as temporary:
     (fourth / 'system' / manifest[0]['path']).write_bytes(b'different')
     result = subprocess.run(command(fourth,'publish'),capture_output=True,text=True)
     assert result.returncode == 0, result.stderr
-    assert len(list((storage / 'objects').iterdir())) == 2
+    assert obj.read_bytes() == b'different'
+    assert not (storage / 'objects').exists()
     # Corruption must never silently overwrite a published source.
     manifest[0]['sha256'], manifest[0]['bytes'] = sha, len(data)
     payload = base64.b64encode(json.dumps(manifest).encode()).decode()
@@ -160,7 +160,7 @@ with tempfile.TemporaryDirectory(prefix='v8ci-system-storage-') as temporary:
     assert subprocess.run(command(first,'publish'),capture_output=True).returncode != 0
     assert foreign.read_text() == 'keep' and not marker.exists()
     marker.write_text('v8-ci-system-inputs-v1\n')
-    obj.write_bytes(data)
+    obj.write_bytes(b'different')
     docker = root / 'fake-docker.py'
     docker.write_text("print('sha256:' + 'd'*64)")
     cleanup_code = cleanup_script + '''
@@ -176,7 +176,7 @@ with os.fdopen(fd, 'r+') as gate:
     assert foreign.read_text() == 'keep' and storage.exists()
     foreign.unlink()
     # Foreign nested files are preserved, too; root marker alone is insufficient.
-    nested = sets[0].parent / 'foreign.txt'
+    nested = obj.parent / 'foreign.txt'
     nested.write_text('keep nested')
     clean()
     assert nested.read_text() == 'keep nested'
@@ -186,6 +186,171 @@ with os.fdopen(fd, 'r+') as gate:
     clean()
     assert not storage.exists()
     clean()  # Repeated successful cleanup is harmless.
+# Legacy tree migration, interrupted migration, active operation and foreign remnants.
+for trigger in ('describe', 'reuse', 'publish', 'cleanup'):
+    with tempfile.TemporaryDirectory(prefix='v8ci-system-legacy-') as temporary:
+        root = pathlib.Path(temporary)
+        storage = root / 'inputs/software/system'
+        (storage / 'objects').mkdir(parents=True)
+        (storage / '.v8-ci-managed').write_text('v8-ci-system-inputs-v1\n')
+        manifest = [{'path':'02_SystemPackages/test.deb','sha256':sha,'bytes':len(data)},
+                    {'path':'01_AstraLinux/base-image.tar','sha256':sha,'bytes':len(data)}]
+        description = {'entries':manifest,'metadata':metadata}
+        content = json.dumps(description,sort_keys=True,separators=(',',':')).encode()
+        candidate = storage / 'astra' / ('a'*64) / hashlib.sha256(content).hexdigest()
+        obj = storage / 'objects' / sha
+        obj.write_bytes(data)
+        for item in manifest:
+            path = candidate / item['path']
+            path.parent.mkdir(parents=True,exist_ok=True)
+            os.link(obj,path)
+        (candidate / '.manifest.json').write_bytes(content)
+        unknown = candidate / 'keep.txt'
+        unknown.write_text('foreign')
+        shared = storage.parent / '.manifest.json'
+        files = {'platform/8.3/platform.run':{'Sha256':'b'*64,'Bytes':7}}
+        shared.write_text(json.dumps({'Version':1,'Files':files}))
+        payload = base64.b64encode(json.dumps(description).encode()).decode()
+        if trigger == 'cleanup':
+            unknown.unlink()
+            docker = root / 'fake-docker.py'
+            docker.write_text("print('sha256:' + 'd'*64)")
+            clean()
+            assert not storage.exists() and json.loads(shared.read_text()) == {'Version':1,'Files':files}
+            continue
+        op = operation('migration',False)
+        (op / 'system/01_AstraLinux').mkdir()
+        for item in manifest:
+            (op / 'system' / item['path']).write_bytes(data)
+        busy = root / 'ci-image-builds/proj/build' / ('e'*32)
+        busy.mkdir(parents=True)
+        (busy / 'status').write_text('running\tbuild')
+        result = subprocess.run(command(op,trigger),capture_output=True,text=True)
+        assert result.returncode != 0 and 'Active operation' in result.stderr
+        assert obj.exists() and not (storage / manifest[0]['path']).exists()
+        (busy / 'status').write_text('succeeded\tbuild')
+        # A disconnect after direct copies and durable manifest must still remove old names.
+        if trigger == 'reuse':
+            for item in manifest:
+                path = storage / item['path']
+                path.parent.mkdir(exist_ok=True)
+                path.write_bytes(data)
+            shared.write_text(json.dumps({'Version':1,'Files':files,'System':description}))
+            (candidate / manifest[0]['path']).unlink()
+            for item in manifest:
+                (op / 'system' / item['path']).unlink()
+        result = subprocess.run(command(op,trigger),capture_output=True,text=True)
+        assert result.returncode == 0, result.stderr
+        assert json.loads(shared.read_text()) == {'Version':1,'Files':files,'System':description}
+        assert not obj.exists() and not (storage / 'objects').exists()
+        assert unknown.read_text() == 'foreign'
+        assert not (candidate / '.manifest.json').exists()
+        before = {item['path']:(storage / item['path']).stat().st_mtime_ns for item in manifest}
+        result = subprocess.run(command(root,'describe'),capture_output=True,text=True)
+        assert result.returncode == 0, result.stderr
+        if trigger == 'publish':
+            repeated = subprocess.run(command(op,'publish'),capture_output=True,text=True)
+            assert repeated.returncode == 0, repeated.stderr
+        assert before == {item['path']:(storage / item['path']).stat().st_mtime_ns for item in manifest}
+        assert json.loads(result.stdout) == description
+        # All legacy hash folders disappear when there are no foreign files to retain.
+        unknown.unlink()
+        for path in (candidate,candidate.parent,storage / 'astra'):
+            path.rmdir()
+        docker = root / 'fake-docker.py'
+        docker.write_text("print('sha256:' + 'd'*64)")
+        clean()
+        assert not storage.exists() and json.loads(shared.read_text()) == {'Version':1,'Files':files}
+# A shared manifest update must wait for Files' lock and retain the other section.
+with tempfile.TemporaryDirectory(prefix='v8ci-system-lock-') as temporary:
+    import fcntl
+    root = pathlib.Path(temporary)
+    manifest = [{'path':'02_SystemPackages/test.deb','sha256':sha,'bytes':len(data)}]
+    payload = base64.b64encode(json.dumps(manifest).encode()).decode()
+    op = operation('locked')
+    with (root / '.software-manifest.lock').open('w') as gate:
+        fcntl.flock(gate,fcntl.LOCK_EX)
+        publisher = subprocess.Popen(command(op,'publish'),stderr=subprocess.PIPE)
+        # Synchronize with the child having taken its private lock, rather than a fixed sleep.
+        import time
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            private = root / '.system-inputs.lock'
+            if private.exists():
+                with private.open('r+') as probe:
+                    try:
+                        fcntl.flock(probe,fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        break
+            time.sleep(.01)
+        else:
+            raise AssertionError('Publisher did not acquire its private lock')
+        assert publisher.poll() is None
+        shared = root / 'inputs/software/.manifest.json'
+        shared.parent.mkdir(parents=True,exist_ok=True)
+        files = {'v8-runner/v8-runner':{'Component':'v8-runner','Bytes':5}}
+        shared.write_text(json.dumps({'Version':1,'Files':files}))
+        fcntl.flock(gate,fcntl.LOCK_UN)
+        _, error = publisher.communicate(timeout=10)
+        assert publisher.returncode == 0, error
+    assert json.loads(shared.read_text())['Files'] == files
+    storage = shared.parent / 'system'
+    # Symlinked files and mounted paths must be rejected without touching their targets.
+    original = storage / manifest[0]['path']
+    outside = root / 'keep.deb'
+    original.rename(outside)
+    original.symlink_to(outside)
+    consumer = operation('symlink',False)
+    result = subprocess.run(command(consumer,'reuse'),capture_output=True,text=True)
+    assert result.returncode != 0 and outside.read_bytes() == data
+    original.unlink()
+    outside.rename(original)
+    mounts = root / 'mountinfo'
+    mounts.write_text('1 0 0:1 / ' + str(original) + ' rw - ext4 /dev/x rw\n')
+    mounted_script = storage_script.replace("open('/proc/self/mountinfo')",'open('+repr(str(mounts))+')')
+    args = command(consumer,'reuse')
+    args[2] = mounted_script
+    result = subprocess.run(args,capture_output=True,text=True)
+    assert result.returncode != 0 and 'Mounted system input' in result.stderr
+    assert original.read_bytes() == data
+# Durable prepared transaction recovers without the original upload operation.
+with tempfile.TemporaryDirectory(prefix='v8ci-system-recovery-') as temporary:
+    root = pathlib.Path(temporary)
+    manifest = [{'path':'02_SystemPackages/test.deb','sha256':sha,'bytes':len(data)}]
+    payload = base64.b64encode(json.dumps(manifest).encode()).decode()
+    op = operation('initial')
+    assert subprocess.run(command(op,'publish'),capture_output=True).returncode == 0
+    storage = root / 'inputs/software/system'
+    shared = storage.parent / '.manifest.json'
+    transaction = storage / '.system-publish'
+    transaction.mkdir()
+    (transaction / '.publish-abcdefgh').write_bytes(b'interrupted receipt')
+    result = subprocess.run(command(root,'describe'),capture_output=True,text=True)
+    assert result.returncode == 44, result.stderr
+    assert not transaction.exists() and (storage / manifest[0]['path']).read_bytes() == data
+    (transaction / '02_SystemPackages').mkdir(parents=True)
+    replacement = b'replacement'
+    changed = [{'path':manifest[0]['path'],'sha256':hashlib.sha256(replacement).hexdigest(),'bytes':len(replacement)}]
+    pending = {'previous':manifest,'next':{'entries':changed,'metadata':None}}
+    (transaction / '.manifest.json').write_text(json.dumps(pending))
+    (transaction / changed[0]['path']).write_bytes(replacement)
+    (transaction / '.ready').write_text('ready')
+    # Simulate crash between direct file replacement and manifest rename.
+    (storage / changed[0]['path']).write_bytes(replacement)
+    (transaction / changed[0]['path']).unlink()
+    result = subprocess.run(command(root,'describe'),capture_output=True,text=True)
+    assert result.returncode == 44, result.stderr
+    assert not transaction.exists()
+    assert json.loads(shared.read_text())['System'] == pending['next']
+    # Pending deletion can resume after the shared manifest was cleared.
+    (storage / '.cleanup.json').write_text(json.dumps(pending['next']))
+    doc = json.loads(shared.read_text())
+    doc.pop('System')
+    shared.write_text(json.dumps(doc))
+    docker = root / 'fake-docker.py'
+    docker.write_text("print('sha256:' + 'd'*64)")
+    clean()
+    assert not storage.exists()
 print('System storage behavior passed')
 """;
         using var process=Process.Start(new ProcessStartInfo("wsl.exe","--exec python3 -")
