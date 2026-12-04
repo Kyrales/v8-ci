@@ -18,6 +18,7 @@ public sealed class LocalImageBuildOperationTests : IDisposable
     [InlineData("build-failure")]
     [InlineData("layout")]
     [InlineData("apply-success")]
+    [InlineData("apply-cleanup-failure")]
     [InlineData("cancel")]
     [InlineData("file-password")]
     [InlineData("http-failure")]
@@ -28,6 +29,8 @@ public sealed class LocalImageBuildOperationTests : IDisposable
     [InlineData("reuse-save")]
     public async Task CandidateIsVerifiedUnderOneReservationWithoutReplacingFinalTag(string scenario)
     {
+        var cleanupFailure=scenario=="apply-cleanup-failure";
+        if(cleanupFailure)scenario="apply-success";
         var project = ProjectCatalog.Resolve(root);
         var config = Path.Combine(root, "v8ci.yaml"); await File.WriteAllTextAsync(config, "version: 2\nexecutor: {type: docker, image: 'local/previous:tag'}\n");
         var platform = Path.Combine(root, "platform.run"); await File.WriteAllTextAsync(platform, "installer");
@@ -42,6 +45,7 @@ public sealed class LocalImageBuildOperationTests : IDisposable
             ["endpoint"] = "npipe:////./pipe/dockerDesktopLinuxEngine", ["engineId"] = "fixture-engine", ["targetReference"] = final,
             ["scenario"] = scenario, ["candidateId"] = "sha256:" + new string('d', 64), ["images"] = new JsonArray(
                 new JsonObject { ["reference"] = final, ["id"] = oldId, ["size"] = 1L, ["labels"] = new JsonObject() }) };
+        state["temporaryCleanupFailure"]=cleanupFailure;
         var marker = Path.Combine(root, "build-started");
         if (scenario == "cancel") state["buildWait"] = marker;
         await File.WriteAllTextAsync(statePath, state.ToJsonString());
@@ -71,6 +75,7 @@ public sealed class LocalImageBuildOperationTests : IDisposable
             _ => Task.FromResult(new RunnerDownload(runner, new string('c', 40), "0.11.3", runnerHash))
             };
         });
+        var output=new List<CliOutput>();operation.Output+=output.Add;
         const string password = "synthetic-local-base-password-912";
         using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(40));
         LocalServerImageArtifact? reusable = null;
@@ -119,6 +124,13 @@ public sealed class LocalImageBuildOperationTests : IDisposable
         if (scenario == "cancel") Assert.Single(registry.Active); else Assert.Empty(registry.Active);
         Assert.Equal(scenario == "apply-success" ? "sha256:" + new string('d', 64) : oldId, (await new DockerClient(executable, owner, probe).FindTagAsync("desktop-linux", final, default))!.Id);
         var commands = await File.ReadAllTextAsync(calls);
+        if(scenario=="apply-success")
+        {
+            var images=JsonNode.Parse(await File.ReadAllTextAsync(statePath))!["images"]!.AsArray();
+            Assert.Equal(cleanupFailure,images.Any(row=>row!["reference"]!.GetValue<string>().StartsWith("v8-ci-current-pc:",StringComparison.Ordinal)));
+            if(cleanupFailure)Assert.Contains(output,line=>line.Text.Contains("не очищен",StringComparison.Ordinal));
+            Assert.Contains(images,row=>row!["reference"]!.GetValue<string>()==final);
+        }
         if(scenario is "rate-limit" or "http-failure" or "timeout" or "reuse" or "reuse-save")
         {
             Assert.DoesNotContain("\"build\"",commands);

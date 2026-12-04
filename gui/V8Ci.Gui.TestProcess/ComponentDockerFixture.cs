@@ -63,7 +63,8 @@ internal static class ComponentDockerFixture
             if (args[4] == target && scenario == "promotion-inspect" && state["targetWasPromoted"]?.GetValue<bool>() == true && state["targetInspectFailed"]?.GetValue<bool>() != true)
             { state["targetInspectFailed"] = true; await Save(); return 9; }
             var row = Find(args[4]); if (row is null) return 4;
-            if (args[6] == "{{json .Id}}") Console.WriteLine(JsonSerializer.Serialize(row["id"]!.GetValue<string>()));
+            if(args[6]=="{{index .Config.Labels \"v8-ci.build-operation\"}}")Console.WriteLine(row["labels"]?["v8-ci.build-operation"]?.GetValue<string>()??"");
+            else if (args[6] == "{{json .Id}}") Console.WriteLine(JsonSerializer.Serialize(row["id"]!.GetValue<string>()));
             else if (args[6].Contains(".Architecture", StringComparison.Ordinal)) Console.WriteLine(JsonSerializer.Serialize(new { Id = row["id"]!.GetValue<string>(), Os = "linux", Architecture = "amd64", Labels = row["labels"] }));
             else Console.WriteLine(JsonSerializer.Serialize(new { Id = row["id"]!.GetValue<string>(), Size = row["size"]!.GetValue<long>() }));
             return 0;
@@ -83,6 +84,8 @@ internal static class ComponentDockerFixture
         }
         if (args[2] == "image" && args[3] == "rm")
         {
+            if(args[4]=="--no-prune")args=[..args.Take(4),..args.Skip(5),"--no-prune"];
+            if(state["temporaryCleanupFailure"]?.GetValue<bool>()==true&&args.Contains("--no-prune")&&args.Any(value=>value.StartsWith("v8-ci-current-pc:",StringComparison.Ordinal)))return 9;
             if (scenario == "delete-failure") return 9;
             if (scenario == "cleanup" && args[4].StartsWith("v8-ci-component-build:", StringComparison.Ordinal)) return 9;
             var row = images.FirstOrDefault(row => row!["reference"]!.GetValue<string>() == args[4]); if (row is null) return 4;
@@ -99,6 +102,7 @@ internal static class ComponentDockerFixture
             { await File.WriteAllTextAsync(marker.GetValue<string>(), "started"); await Task.Delay(Timeout.Infinite); }
             var reference = args[Array.IndexOf(args, "--tag") + 1];
             var row = new JsonObject { ["reference"] = reference, ["id"] = candidateId, ["size"] = 456L, ["labels"] = new JsonObject() };
+            if(reference.StartsWith("v8-ci-current-pc:",StringComparison.Ordinal))row["labels"]!["v8-ci.build-operation"]=reference["v8-ci-current-pc:".Length..];
             Tag(row, reference); store[candidateId] = row.DeepClone(); await Save();
             await File.WriteAllTextAsync(args[Array.IndexOf(args, "--iidfile") + 1], candidateId + "\n");
             Console.WriteLine("candidate-built"); return 0;

@@ -80,7 +80,7 @@ public sealed class DockerRuntime(string executable, IReadOnlyDictionary<string,
         args.SequenceEqual(new[] { "context", "ls", "--format", "{{json .}}" }) ||
         args.Count == 3 && args[0] == "context" && args[1] == "inspect" ||
         args.Count == 7 && args[0] == "--context" && args[2] == "ps" && args[3] == "-aq" && args[4] == "--no-trunc" && args[5] == "--filter" && args[6].StartsWith("ancestor=sha256:", StringComparison.Ordinal) ||
-        args.Count == 7 && args[0] == "--context" && args[2] == "image" && args[3] == "inspect" && args[5] == "--format" && args[6] is "{{json .Id}}" or V8Ci.Gui.Docker.DockerClient.InspectFormat or V8Ci.Gui.Docker.DockerClient.ComponentFormat or V8Ci.Gui.Docker.LocalImageCatalog.MetadataFormat ||
+        args.Count == 7 && args[0] == "--context" && args[2] == "image" && args[3] == "inspect" && args[5] == "--format" && args[6] is "{{json .Id}}" or "{{index .Config.Labels \"v8-ci.build-operation\"}}" or V8Ci.Gui.Docker.DockerClient.InspectFormat or V8Ci.Gui.Docker.DockerClient.ComponentFormat or V8Ci.Gui.Docker.LocalImageCatalog.MetadataFormat ||
         args.Count is >= 8 and <= 22 && args[0] == "--context" && args[2] == "image" && args[3] == "inspect" &&
         args[^2] == "--format" && args[^1] == V8Ci.Gui.Docker.LocalImageCatalog.MetadataFormat &&
         args.Skip(4).Take(args.Count-6).All(id=>Regex.IsMatch(id,@"\Asha256:[a-f0-9]{64}\z",RegexOptions.CultureInvariant)) ||

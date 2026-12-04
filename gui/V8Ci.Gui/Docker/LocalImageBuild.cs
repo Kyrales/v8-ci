@@ -147,15 +147,25 @@ public sealed class LocalImageBuild
                     if (applied.Uncertain) throw new IOException(applied.Message);
                     if (!applied.Applied) return image;
                     var promoted = await client.InspectAsync(desktop.Identity.Context, target.FinalReference, token);
-                    if(target.ForServer)
+                    if(promoted.Id!=image.Id)throw new IOException("Итоговый тег изменился после сохранения.");
+                    if(reference!=target.FinalReference)
                     {
-                        if(promoted.Id!=image.Id)throw new IOException("Итоговый тег изменился после сохранения.");
-                        var temporary=await client.InspectAsync(desktop.Identity.Context,reference,token);
-                        var label=await new DockerRuntime(executable,probeEnvironment).ProbeAsync(owner,
-                            ["--context",desktop.Identity.Context,"image","inspect",reference,"--format","{{index .Config.Labels \"v8-ci.build-operation\"}}"],token);
-                        if(temporary.Id!=image.Id || label.Trim()!=owner.Id.ToString("N"))
-                            throw new IOException("Временный тег сборки изменился. Очистка остановлена.");
-                        await LocalDockerCommand.RunAsync(executable,registry,owner,desktop,["image","rm","--no-prune",reference],token,probeEnvironment);
+                        var cleanupStarted=false;
+                        try
+                        {
+                            var temporary=await client.InspectAsync(desktop.Identity.Context,reference,token);
+                            var label=await new DockerRuntime(executable,probeEnvironment).ProbeAsync(owner,
+                                ["--context",desktop.Identity.Context,"image","inspect",reference,"--format","{{index .Config.Labels \"v8-ci.build-operation\"}}"],token);
+                            if(temporary.Id!=image.Id || label.Trim()!=owner.Id.ToString("N"))
+                                throw new IOException("Временный тег сборки изменился. Очистка остановлена.");
+                            cleanupStarted=true;
+                            await LocalDockerCommand.RunAsync(executable,registry,owner,desktop,["image","rm","--no-prune",reference],token,probeEnvironment);
+                        }
+                        catch(Exception error) when(error is IOException and not LocalDockerCommandException {Uncertain:true} ||
+                            error is TimeoutException&&!cleanupStarted)
+                        {
+                            Output?.Invoke(new(CliOutputStream.StandardError,"Образ применён, но временный тег "+reference+" не очищен: "+error.Message));
+                        }
                     }
                     Save(checkpoint! with { Phase = ComponentBuildPhase.Promoted });
                     return promoted;
