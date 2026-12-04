@@ -4,6 +4,7 @@ use camino::Utf8Component;
 use uuid::Uuid;
 
 const DOCKER_TIMEOUT: Duration = Duration::from_secs(30);
+const ENDPOINT_RETRY_TIMEOUT: Duration = Duration::from_secs(5);
 const RUNNER_PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 const CLEANUP_BUDGET: Duration = Duration::from_secs(60);
@@ -215,22 +216,55 @@ pub async fn verify_docker_endpoint(
     cwd: &Path,
     cancellation: CancellationToken,
 ) -> Result<(), ExecutorError> {
-    let endpoint = docker_identity_query(
-        port,
-        executable,
-        cwd,
-        &[
-            "--context",
-            &identity.context,
-            "context",
-            "inspect",
-            "--format",
-            "{{.Endpoints.docker.Host}}",
-            &identity.context,
-        ],
-        cancellation,
-    )
-    .await?;
+    check_docker_endpoint(identity, port, executable, cwd, cancellation, None).await
+}
+
+async fn check_docker_endpoint(
+    identity: &DockerIdentity,
+    port: &dyn ProcessPort,
+    executable: &Path,
+    cwd: &Path,
+    cancellation: CancellationToken,
+    retry_timeout: Option<Duration>,
+) -> Result<(), ExecutorError> {
+    let args = [
+        "--context",
+        &identity.context,
+        "context",
+        "inspect",
+        "--format",
+        "{{.Endpoints.docker.Host}}",
+        &identity.context,
+    ];
+    let query = |timeout| {
+        docker_identity_query_with_timeout(
+            port,
+            executable,
+            cwd,
+            &args,
+            cancellation.clone(),
+            timeout,
+        )
+    };
+    let mut timeout = DOCKER_TIMEOUT;
+    let mut result = query(timeout).await;
+    if let (Err(ExecutorError::Process(ProcessError::Timeout)), Some(retry)) =
+        (&result, retry_timeout)
+    {
+        if cancellation.is_cancelled() {
+            return Err(ProcessError::Cancelled.into());
+        }
+        timeout = retry;
+        result = query(timeout).await;
+    }
+    let endpoint = result.map_err(|error| match error {
+        ExecutorError::Process(ProcessError::Timeout) => {
+            ExecutorError::DockerEndpointCheckTimeout {
+                seconds: timeout.as_secs(),
+            }
+        }
+        other => other,
+    })?;
     if endpoint != identity.endpoint {
         return Err(ExecutorError::DockerEndpointMismatch);
     }
@@ -457,12 +491,24 @@ async fn docker_identity_query(
     args: &[&str],
     cancellation: CancellationToken,
 ) -> Result<String, ExecutorError> {
+    docker_identity_query_with_timeout(port, executable, cwd, args, cancellation, DOCKER_TIMEOUT)
+        .await
+}
+
+async fn docker_identity_query_with_timeout(
+    port: &dyn ProcessPort,
+    executable: &Path,
+    cwd: &Path,
+    args: &[&str],
+    cancellation: CancellationToken,
+    timeout: Duration,
+) -> Result<String, ExecutorError> {
     let request = docker_process_request(
         executable.to_owned(),
         args.iter().map(OsString::from).collect(),
         cwd.to_owned(),
         BTreeMap::new(),
-        DOCKER_TIMEOUT,
+        timeout,
         ProcessSensitivity::normal(RedactionSet::default()),
     )?;
     let output = port.run(request, cancellation).await?;
@@ -814,7 +860,17 @@ impl<'a> DockerExecutor<'a> {
         command: ExecutorCommand,
         cancellation: CancellationToken,
     ) -> Result<ProcessOutput, ExecutorError> {
-        self.verify_endpoint(cancellation.clone()).await?;
+        if let Some(identity) = &self.docker_identity {
+            check_docker_endpoint(
+                identity,
+                self.port,
+                &self.layout.docker_executable,
+                &self.layout.project_root,
+                cancellation.clone(),
+                Some(ENDPOINT_RETRY_TIMEOUT),
+            )
+            .await?;
+        }
         if let Some(workspace) = &self.prepare_workspace {
             workspace
                 .sync_private_inputs(self, cancellation.clone())

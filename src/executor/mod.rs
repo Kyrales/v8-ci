@@ -351,6 +351,8 @@ pub enum ExecutorError {
     DockerControlEnvironment,
     #[error("Docker context or identity query is unavailable")]
     DockerContextUnavailable,
+    #[error("docker context inspect timed out after {seconds} s while verifying the Docker endpoint")]
+    DockerEndpointCheckTimeout { seconds: u64 },
     #[error("Docker image differs from the verified image ID")]
     DockerImageMismatch,
     #[error("Docker context endpoint differs from the verified endpoint")]
