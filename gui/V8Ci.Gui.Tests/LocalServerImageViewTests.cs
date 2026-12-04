@@ -15,7 +15,7 @@ public sealed class LocalServerImageViewTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task BackgroundPreparationLeavesCancelUsableAndRejectsStalePreview(bool stale)
+    public async Task MissingLocalSourceFailsWithoutDownloadingAndRejectsStalePreview(bool stale)
     {
         var root=Directory.CreateTempSubdirectory("local-transfer-view-").FullName;
         try
@@ -38,8 +38,7 @@ public sealed class LocalServerImageViewTests
                     var plan=service.Describe(Guid.NewGuid(),inputs);
                     inputs=inputs with{Base=inputs.Base with{ExistingServerPath=plan.BasePath,StorageScope=plan.StorageScope}};
                     var view=new ServersView{DataContext=shell,
-                        LocalTransferDesktopProbe=_=>Task.FromResult(new LocalDesktopInfo(new("desktop-linux","endpoint",new string('a',64)),"engine","version")),
-                        LocalTransferCacheRoot=Path.Combine(root,"cache")};
+                        LocalTransferDesktopProbe=_=>Task.FromResult(new LocalDesktopInfo(new("desktop-linux","endpoint",new string('a',64)),"engine","version"))};
                     typeof(ServersView).GetField("store",BindingFlags.Instance|BindingFlags.NonPublic)!.SetValue(view,store);
                     typeof(ServersView).GetField("selected",BindingFlags.Instance|BindingFlags.NonPublic)!.SetValue(view,profile);
                     var preview=typeof(ServersView).GetMethod("ShowLocalTransferPreviewAsync",BindingFlags.Instance|BindingFlags.NonPublic)!;
@@ -55,19 +54,13 @@ public sealed class LocalServerImageViewTests
                     var panel=(StackPanel)view.FindName("ContentPanel");
                     Walk(panel).OfType<Button>().Single(button=>Equals(button.Content,"Собрать на ПК и передать"))
                         .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                    await transport.DownloadStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
-                    Assert.True(view.IsEnabled);
-                    var cancel=Walk(panel).OfType<Button>().Single(button=>Equals(button.Content,"Отменить"));
-                    Assert.True(cancel.IsEnabled);
                     var session=Assert.Single(shell.LocalImageTransfers).Value;
-                    Assert.Null(session.Result);
-                    Assert.NotNull(store.Load(key).Single().LocalImageDelivery);
-                    cancel.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                     await session.Observation!.WaitAsync(TimeSpan.FromSeconds(10));
                     Assert.NotNull(session.Result);
                     Assert.False(session.Result.Uncertain);
+                    Assert.Contains("локальный путь",session.Result.Error);
                     Assert.Null(store.Load(key).Single().LocalImageDelivery);
-                    Assert.Empty(Directory.GetFiles(Path.Combine(root,"cache"),"*.part",SearchOption.AllDirectories));
+                    Assert.False(Directory.Exists(Path.Combine(root,"cache")));
                 }
                 finally{shell.DisposeOperations();}
             });
@@ -83,16 +76,13 @@ public sealed class LocalServerImageViewTests
     }
     private sealed class WaitingSsh:IServerSsh
     {
-        internal TaskCompletionSource DownloadStarted {get;}=new(TaskCreationOptions.RunContinuationsAsynchronously);
         public Task<ServerCommandResult> RunAsync(string command,CancellationToken ct,string? standardInput=null,TimeSpan? timeout=null)
         {
             if(command.Contains("v8-ci-transfer-engine"))return Task.FromResult(new ServerCommandResult(0,"{\"ID\":\"remote-engine\",\"OSType\":\"linux\",\"Architecture\":\"amd64\"}",""));
-            if(command.StartsWith("# v8-ci-local-input-read",StringComparison.Ordinal))return Task.FromResult(new ServerCommandResult(0,"",""));
-            if(command.Contains("sha256sum"))return Task.FromResult(new ServerCommandResult(0,new string('b',64)+"\t1\n",""));
             return Task.FromResult(new ServerCommandResult(44,"",""));
         }
-        public async Task DownloadAsync(string remotePath,Stream target,CancellationToken ct)
-        {DownloadStarted.TrySetResult();await Task.Delay(Timeout.Infinite,ct);}
+        public Task DownloadAsync(string remotePath,Stream target,CancellationToken ct)
+            =>throw new InvalidOperationException("Local builds must not download server inputs");
         public Task UploadAsync(Stream source,string remotePath,CancellationToken ct)=>throw new InvalidOperationException("No remote changes during preparation");
     }
 }

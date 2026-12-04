@@ -12,7 +12,6 @@ namespace V8Ci.Gui.Views;
 public partial class ServersView
 {
     internal Func<CancellationToken,Task<LocalDesktopInfo>>? LocalTransferDesktopProbe {get;init;}
-    internal string? LocalTransferCacheRoot {get;init;}
     private async Task ShowLocalTransferPreviewAsync(ServerProfile profile, IServerSsh transport, RemoteImageInputs inputs,
         PasswordBox password, UIElement[] form, CancellationToken ct,Func<bool>? stillCurrent=null)
     {
@@ -88,8 +87,7 @@ public partial class ServersView
         {
             using var preparationLease=AcquireTransferLease(checkpoint.DeliveryId);
             session.Report(new("prepare","Подготовка выбранных файлов для сборки на ПК"));
-            var prepared = await new ServerImageBuild(session.ServerTransport!,profile).PrepareLocalInputsAsync(checkpoint.Inputs,
-                LocalTransferCacheRoot??V8Ci.Gui.Storage.UserStorage.PathFor("cache/local-server-inputs"),ct);
+            var prepared = await new ServerImageBuild(session.ServerTransport!,profile).PrepareLocalInputsAsync(checkpoint.Inputs,ct);
             LocalBuildStorage.RequireContextSpace(prepared);
             var host = HostEnvironment();
             var resolved = await environment.CreateSnapshotAsync(host);

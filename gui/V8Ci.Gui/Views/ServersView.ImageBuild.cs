@@ -417,7 +417,8 @@ public partial class ServersView
                 var previous = new ServerImageBuild(transport,profile).Preview(operation,pending);
                 // Reuse does not promote files: keep their previously verified server locations,
                 // including older runner storage paths when the same runner was reselected locally.
-                var savedInputs = result.Stage=="reused"&&profile.ImageInputs is {} original ? original : previous.Promote(pending);
+                var savedInputs = result.Stage=="reused"&&profile.ImageInputs is {} original
+                    ? ServerImageBuild.RememberLocalPaths(original,pending) : previous.Promote(pending);
                 savedInputs=savedInputs with{UpdateRegistry=pending.UpdateRegistry,
                     RegistryDockerConfigDirectory=pending.RegistryDockerConfigDirectory,
                     RegistryDockerEndpoint=pending.RegistryDockerEndpoint,RegistryDockerEngineId=pending.RegistryDockerEngineId};
