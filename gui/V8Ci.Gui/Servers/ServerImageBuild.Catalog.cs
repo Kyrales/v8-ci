@@ -185,14 +185,15 @@ public sealed partial class ServerImageBuild
         """;
 
     private static string ManifestCommand(string action)=>
-        "test ! -L /srv/v8-ci/.software-manifest.lock\n( flock -x 8\npython3 - <<'V8CI_MANIFEST'\n"+
-        ManifestPython+"\n"+action+"\nV8CI_MANIFEST\n) 8>>/srv/v8-ci/.software-manifest.lock\n";
+        "test ! -L /srv/v8-ci/locks/software-manifest.lock\n( flock -x 8\npython3 - <<'V8CI_MANIFEST'\n"+
+        ManifestPython+"\n"+action+"\nV8CI_MANIFEST\n) 8>>/srv/v8-ci/locks/software-manifest.lock\n";
 
     private static string CatalogPublication(RemoteImageInputs inputs,bool rollback=false)=>ManifestCommand(
         "import base64\npublish(json.loads(base64.b64decode("+Quote(Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(inputs)))+")), "+(rollback?"True":"False")+")");
 
     internal async Task PublishSoftwareCatalogAsync(RemoteImageInputs inputs,CancellationToken ct)
     {
+        await EnsureStorageLocksAsync(ct);
         bool Current(RemoteImageInput? input,string component,string version)=>input is
             {StorageScope:SoftwareStorageScope,ExistingServerPath:{} path,ContentSha256:{} sha}&&
             System.Text.RegularExpressions.Regex.IsMatch(sha,@"\A[0-9a-f]{64}\z")&&path==SharedSoftwarePath(component,version,sha);
@@ -204,21 +205,23 @@ public sealed partial class ServerImageBuild
                 inputs.RunnerSha256 is {} runnerSha&&System.Text.RegularExpressions.Regex.IsMatch(runnerSha,@"\A[0-9a-f]{64}\z")?inputs.RunnerServerPath:null
         };
         if(inputs.Platform.ExistingServerPath is null&&inputs.Edt is null&&inputs.RunnerServerPath is null)return;
-        var result=await ssh.RunAsync("set -eu\ntest ! -L /srv/v8-ci/.input-store.lock\nexec 7>>/srv/v8-ci/.input-store.lock; flock -x 7\n"+
+        var result=await ssh.RunAsync("set -eu\ntest ! -L /srv/v8-ci/locks/inputs.lock\nexec 7>>/srv/v8-ci/locks/inputs.lock; flock -x 7\n"+
             CatalogPublication(inputs),ct,timeout:TimeSpan.FromMinutes(10));
         if(result.ExitCode!=0)throw new IOException("Не удалось сохранить манифест серверных компонентов.");
     }
 
     internal async Task ConsolidateLegacyCatalogAsync(CancellationToken ct)
     {
-        var result=await ssh.RunAsync("set -eu\ntest ! -L /srv/v8-ci/.input-store.lock\nexec 7>>/srv/v8-ci/.input-store.lock; flock -x 7\n"+
+        await EnsureStorageLocksAsync(ct);
+        var result=await ssh.RunAsync("set -eu\ntest ! -L /srv/v8-ci/locks/inputs.lock\nexec 7>>/srv/v8-ci/locks/inputs.lock; flock -x 7\n"+
             ManifestCommand("consolidate()"),ct,timeout:TimeSpan.FromMinutes(10));
         if(result.ExitCode!=0)throw new IOException("Не удалось обновить манифест серверных компонентов.");
     }
 
     internal async Task<IReadOnlyList<RemoteImageInputs>> ReadSoftwareCatalogAsync(CancellationToken ct)
     {
-        var result=await ssh.RunAsync("set -eu\nmkdir -p /srv/v8-ci; test ! -L /srv/v8-ci/.input-store.lock\nexec 7>>/srv/v8-ci/.input-store.lock; flock -s 7\n"+
+        await EnsureStorageLocksAsync(ct);
+        var result=await ssh.RunAsync("set -eu\nmkdir -p /srv/v8-ci; test ! -L /srv/v8-ci/locks/inputs.lock\nexec 7>>/srv/v8-ci/locks/inputs.lock; flock -s 7\n"+
             ManifestCommand("print(json.dumps(read_entries()))"),ct,timeout:TimeSpan.FromMinutes(10));
         if(result.ExitCode!=0)throw new IOException("Не удалось прочитать манифест серверных компонентов.");
         return JsonSerializer.Deserialize<RemoteImageInputs[]>(result.Output)??[];

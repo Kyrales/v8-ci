@@ -62,11 +62,11 @@ public sealed class SystemStorageTests
     {
         var script=ServerImageBuild.SystemStorageScript("/srv/v8-ci","/srv/v8-ci/ci-image-builds/a",new string('a',64),"reuse",
             [new("01_AstraLinux","base-image.tar","01_AstraLinux/base-image.tar",new string('b',64),1)]);
-        Assert.Contains(".system-inputs.lock",script);
+        Assert.Contains("locks/system-inputs.lock",script);
         Assert.Contains("fcntl.LOCK_EX",script);
         Assert.Contains("hashlib.file_digest",script);
         Assert.Contains("Operation is closed",script);
-        Assert.Contains(".software-manifest.lock",script);
+        Assert.Contains("locks/software-manifest.lock",script);
         Assert.Contains(".manifest.json",script);
         Assert.Contains("describe",script); // Stored sets also support recovery after Docker image loss.
     }
@@ -164,7 +164,8 @@ with tempfile.TemporaryDirectory(prefix='v8ci-system-storage-') as temporary:
     docker = root / 'fake-docker.py'
     docker.write_text("print('sha256:' + 'd'*64)")
     cleanup_code = cleanup_script + '''
-fd = os.open(root / '.system-inputs.lock', os.O_CREAT | os.O_RDWR, 0o600)
+(root / 'locks').mkdir(exist_ok=True)
+fd = os.open(root / 'locks/system-inputs.lock', os.O_CREAT | os.O_RDWR, 0o600)
 with os.fdopen(fd, 'r+') as gate:
     fcntl.flock(gate, fcntl.LOCK_EX)
     remove_system_inputs()
@@ -268,14 +269,15 @@ with tempfile.TemporaryDirectory(prefix='v8ci-system-lock-') as temporary:
     manifest = [{'path':'02_SystemPackages/test.deb','sha256':sha,'bytes':len(data)}]
     payload = base64.b64encode(json.dumps(manifest).encode()).decode()
     op = operation('locked')
-    with (root / '.software-manifest.lock').open('w') as gate:
+    (root / 'locks').mkdir(exist_ok=True)
+    with (root / 'locks/software-manifest.lock').open('w') as gate:
         fcntl.flock(gate,fcntl.LOCK_EX)
         publisher = subprocess.Popen(command(op,'publish'),stderr=subprocess.PIPE)
         # Synchronize with the child having taken its private lock, rather than a fixed sleep.
         import time
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
-            private = root / '.system-inputs.lock'
+            private = root / 'locks/system-inputs.lock'
             if private.exists():
                 with private.open('r+') as probe:
                     try:

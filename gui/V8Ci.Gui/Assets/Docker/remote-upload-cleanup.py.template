@@ -42,7 +42,7 @@ def remove_file(path):
 
 
 def remove_system_inputs_legacy():
-    # The caller holds root/.system-inputs.lock through inherited fd 7.
+    # The caller holds root/locks/system-inputs.lock through inherited fd 7.
     import hashlib
     import json
     system = root / 'inputs' / 'software' / 'system'
@@ -242,9 +242,9 @@ def finish_system_cleanup(system):
 
 def remove_system_inputs():
     # The shell holds .system-inputs.lock; acquire the manifest lock second.
-    fd = os.open(root / '.software-manifest.lock', os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600)
+    fd = os.open(root / 'locks/software-manifest.lock', os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600)
     with os.fdopen(fd, 'r+') as lock:
-        if not owned(root / '.software-manifest.lock', stat.S_ISREG):
+        if not owned(root / 'locks/software-manifest.lock', stat.S_ISREG):
             return
         fcntl.flock(lock, fcntl.LOCK_EX)
         system = root / 'inputs/software/system'
@@ -306,8 +306,11 @@ def process(op):
 
 if owned(root, stat.S_ISDIR):
     active = False
-    for op in (root / 'ci-image-builds').glob('*/*/*'):
-        if not re.fullmatch(r'[0-9a-f]{32}', op.name) or not owned(op, stat.S_ISDIR):
+    operations=root / 'ci-image-builds'
+    candidates=list(operations.glob('*/*/*'))+[record.parent for record in operations.glob('*/*/operation.json')]
+    for op in candidates:
+        readable=owned(op/'operation.json',stat.S_ISREG) and json.loads((op/'operation.json').read_text()).get('Version')==1
+        if (not readable and not re.fullmatch(r'[0-9a-f]{32}', op.name)) or not owned(op, stat.S_ISDIR):
             continue
         try:
             active = process(op) or active

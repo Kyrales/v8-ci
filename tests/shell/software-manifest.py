@@ -22,8 +22,8 @@ cleanup_source = (repo / 'gui/V8Ci.Gui/Servers/ServerImageBuild.SharedCleanup.cs
 match = re.search(r'var script=ManifestPython\+"\\n"\+"""\n(.*?)\n            """;', cleanup_source, re.S)
 assert match, 'cleanup helper missing'
 cleanup = '\n'.join(line[12:] for line in match[1].splitlines())
-assert source.index('.input-store.lock', source.index('internal async Task Publish')) < source.index('CatalogPublication(inputs),ct')
-assert '.software-manifest.lock' in source and 'flock -x 8' in source
+assert source.index('locks/inputs.lock', source.index('internal async Task Publish')) < source.index('CatalogPublication(inputs),ct')
+assert 'locks/software-manifest.lock' in source and 'flock -x 8' in source
 
 
 def run():
@@ -86,7 +86,8 @@ def run():
         unknown.write_text('leave me')
 
         # Every writer acquires the same manifest lock after its private storage lock.
-        lock = pathlib.Path(tmp) / '.software-manifest.lock'
+        lock = pathlib.Path(tmp) / 'locks/software-manifest.lock'
+        lock.parent.mkdir(exist_ok=True)
         def writer(which):
             for i in range(12):
                 with lock.open('a') as gate:
@@ -192,7 +193,7 @@ def run():
         finish = finish.replace('{{ROLLBACK_MANIFEST}}', 'flock -x ' + shlex.quote(str(lock)) + ' ' + shlex.quote(sys.executable) + ' ' + shlex.quote(str(rollback_script)))
         shell = 'set -euo pipefail\nsecret=-;id=test;stage=fixture;image=-;digest=-;commit=-;version=-;runner_sha=-\n'
         shell += 'promoted=();backups=();prepared=()\n' + finish + '\ntrap finish EXIT\n'
-        shell += 'exec 7>' + shlex.quote(str(pathlib.Path(tmp) / '.input-store.lock')) + ';flock -x 7\n'
+        shell += 'exec 7>' + shlex.quote(str(pathlib.Path(tmp) / 'locks/inputs.lock')) + ';flock -x 7\n'
         backup = op / 'context/inputs/.backup'
         shell += 'ln ' + shlex.quote(str(p)) + ' ' + shlex.quote(str(backup)) + '\n'
         shell += 'promoted+=(' + shlex.quote(str(p)) + ');backups+=(' + shlex.quote(str(backup)) + ')\n'

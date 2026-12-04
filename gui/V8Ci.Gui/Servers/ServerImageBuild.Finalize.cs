@@ -9,7 +9,7 @@ public sealed partial class ServerImageBuild
 {
     internal async Task RequireFinalizationIdleAsync(Guid operationId,CancellationToken ct)
     {
-        var op=Quote(OperationPath(operationId));
+        var op=Quote((await ResolveOperationPathAsync(operationId,ct)));
         var result=await ssh.RunAsync($"op={op}; test \"$(realpath -e -- \"$op\")\" = \"$op\" || exit 45; if [ -f \"$op/worker.lock\" ]; then test ! -L \"$op/worker.lock\" || exit 45; exec 8< \"$op/worker.lock\"; flock -n 8 || exit 75; fi; if [ -f \"$op/finalize.lock\" ]; then exec 9< \"$op/finalize.lock\"; flock -n 9 || exit 75; fi",ct);
         if(result.ExitCode!=0) throw new IOException("Финализация образа ещё выполняется либо её состояние недоступно. Повторите проверку позже.");
     }
@@ -30,14 +30,14 @@ public sealed partial class ServerImageBuild
         var artifactOperation = imported?.BuildOperationId ?? candidate.OperationId;
         var target=Quote(plan.Reference);
         var id=Quote(candidate.ImageId);
-        var operation=Quote(OperationPath(candidate.OperationId));
+        var operation=Quote((await ResolveOperationPathAsync(candidate.OperationId,ct)));
         var repository=plan.Reference[..plan.Reference.LastIndexOf(':')];
         string? previousDigest=null;
         string? recordedDigest=null;
         var recoveringPromotion=false;
         if(imported is not null)
         {
-            var marker=OperationPath(candidate.OperationId)+"/promotion-started";
+            var marker=(await ResolveOperationPathAsync(candidate.OperationId,ct))+"/promotion-started";
             var journal=await ssh.RunAsync($"if test -e {Quote(marker)}; then test ! -L {Quote(marker)} && test -f {Quote(marker)} && cat -- {Quote(marker)}; else exit 44; fi",ct);
             if(journal.ExitCode is not(0 or 44))throw new IOException("Запись финализации недоступна. Состояние доставки сохранено.");
             if(journal.ExitCode==0&&!string.IsNullOrEmpty(journal.Output))
@@ -58,7 +58,8 @@ public sealed partial class ServerImageBuild
         }
         if(beforeReplace is not null) await beforeReplace(previousDigest is null?"":repository+"@"+previousDigest);
         var backup=Quote(repository+":v8ci-backup-"+candidate.OperationId.ToString("N"));
-        var tagLock=Quote(root+"/.image-tag-"+Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(plan.Reference)))+".lock");
+        await EnsureStorageLocksAsync(ct,plan.Reference);
+        var tagLock=Quote(root+"/"+ImageLockRelativePath(plan.Reference));
         var publish=plan.RequiresPush?$$"""
             publication_started=1
             docker_cmd push "$target" > "$op/push-final.log" 2>&1 || exit 71

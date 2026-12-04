@@ -59,10 +59,10 @@ public sealed partial class ServerImageBuild
         var result=await ssh.RunAsync(LinuxText($$"""
             # v8-ci-shared-distribution-sweep
             set -eu
-            test ! -L /srv/v8-ci/.input-store.lock
-            exec 7>>/srv/v8-ci/.input-store.lock; flock -x 7
-            test ! -L /srv/v8-ci/.software-manifest.lock
-            exec 8>>/srv/v8-ci/.software-manifest.lock; flock -x 8
+            test ! -L /srv/v8-ci/locks/inputs.lock
+            exec 7>>/srv/v8-ci/locks/inputs.lock; flock -x 7
+            test ! -L /srv/v8-ci/locks/software-manifest.lock
+            exec 8>>/srv/v8-ci/locks/software-manifest.lock; flock -x 8
             python3 - /srv/v8-ci/ci-image-builds <<'V8CI_IDLE'
             {{idle}}
             V8CI_IDLE

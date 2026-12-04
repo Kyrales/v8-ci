@@ -31,7 +31,7 @@ public sealed class RemoteImageBuildTests
         var reopened = new ServerImageBuild(ssh, Profile);
         var result = await reopened.ReadPublicationAsync(Operation, default);
         Assert.Equal(expected, result!.Status);
-        Assert.Single(ssh.Commands);
+        Assert.Single(ssh.Commands,command=>!command.Command.StartsWith("# v8-ci-operation-path",StringComparison.Ordinal));
         Assert.DoesNotContain(ssh.Commands, command => command.Command == "bash -s" ||
             command.Command.Contains("docker push", StringComparison.Ordinal));
         Assert.Empty(ssh.Uploads);
@@ -251,7 +251,7 @@ public sealed class RemoteImageBuildTests
         Assert.Equal("running", result.Status);
         Assert.Equal("runner", result.Stage);
         Assert.Equal("runner is compiling", result.Log);
-        Assert.Single(ssh.Commands);
+        Assert.Single(ssh.Commands,command=>!command.Command.StartsWith("# v8-ci-operation-path",StringComparison.Ordinal));
         Assert.Empty(ssh.Uploads);
     }
 
@@ -357,7 +357,7 @@ public sealed class RemoteImageBuildTests
 
         Assert.All(ssh.Commands, item => Assert.DoesNotContain(secret, item.Command));
         Assert.All(ssh.Uploads, item => Assert.DoesNotContain(secret, item.Contents));
-        Assert.Contains("/P \"" + secret + "\"", Assert.Single(ssh.Commands, item => item.Input is not null).Input);
+        Assert.Contains("/P \"" + secret + "\"", Assert.Single(ssh.Commands, item => item.Input is not null && !item.Command.StartsWith("# v8-ci-",StringComparison.Ordinal)).Input);
     }
 
     [Fact]

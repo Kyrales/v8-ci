@@ -1,0 +1,20 @@
+import base64,fcntl,json,os,pathlib,stat,sys
+p=json.loads(base64.b64decode(sys.argv[1]));root=pathlib.Path(p['Root'])
+def directory(path):
+ path.mkdir(mode=0o700,parents=True,exist_ok=True)
+ if path.resolve()!=path or not path.is_dir() or path.stat().st_uid!=os.geteuid():raise ValueError('Unsafe lock directory')
+def regular(path):
+ s=path.lstat()
+ if not stat.S_ISREG(s.st_mode) or s.st_uid!=os.geteuid() or path.resolve()!=path:raise ValueError('Unsafe lock file')
+directory(root);directory(root/'locks')
+for old,new in p['Locks']:
+ source=root/old;target=root/new;directory(target.parent)
+ if source.exists() or source.is_symlink():
+  regular(source)
+  if not target.exists():
+   try:os.link(source,target)
+   except FileExistsError:pass
+  regular(target)
+  if source.stat().st_ino!=target.stat().st_ino or source.stat().st_dev!=target.stat().st_dev:raise ValueError('Lock layout differs; finish prior operations before migration')
+ else:
+  fd=os.open(target,os.O_CREAT|os.O_NOFOLLOW|os.O_RDWR,0o600);os.close(fd);regular(target)

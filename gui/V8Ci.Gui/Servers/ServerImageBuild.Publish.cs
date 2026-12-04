@@ -9,7 +9,7 @@ public sealed partial class ServerImageBuild
 {
     internal async Task<RegistryPublicationResult?> ReadPublicationAsync(Guid operation,CancellationToken ct)
     {
-        var path=Quote(OperationPath(operation)+"/publication");
+        var path=Quote((await ResolveOperationPathAsync(operation,ct))+"/publication");
         ServerCommandResult result;
         try {result=await ssh.RunAsync($"if test -f {path} && test ! -L {path}; then cat -- {path}; else exit 44; fi",ct);}
         catch(Exception error) when(error is IOException or TimeoutException or OperationCanceledException or Renci.SshNet.Common.SshException)
@@ -29,12 +29,13 @@ public sealed partial class ServerImageBuild
             throw new InvalidOperationException("Сначала требуется проверить итоговый образ и включить публикацию.");
         var config=inputs.RegistryDockerConfigDirectory??throw new IOException("Повторите проверку доступа к registry.");
         var publishDocker=ServerRegistry.DockerCommand(config);
-        var tagLock=root+"/.image-tag-"+Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(finalized.Reference)))+".lock";
+        await EnsureStorageLocksAsync(ct,finalized.Reference);
+        var tagLock=root+"/"+ImageLockRelativePath(finalized.Reference);
         try
         {
             var result=await ssh.RunAsync("bash -s",ct,LinuxText($$"""
                 set -euo pipefail
-                op={{Quote(OperationPath(finalized.OperationId))}}
+                op={{Quote((await ResolveOperationPathAsync(finalized.OperationId,ct)))}}
                 [[ $(realpath -e -- "$op") == "$op" ]]
                 exec 8> "$op/finalize.lock"; flock -n 8 || exit 75
                 [[ ! -L {{Quote(tagLock)}} ]]

@@ -21,6 +21,7 @@ public sealed partial class ServerImageBuild
 
     internal async Task<OfflineImageBundle?> TryReadServerSystemBundleAsync(CancellationToken ct)
     {
+        await EnsureStorageLocksAsync(ct);
         var expected=OfflineImageBundle.InstalledSystemDescription();
         var result=await ssh.RunAsync(SystemStorageScript(root,root,expected.RecipeRevision,"describe",[]),ct,timeout:TimeSpan.FromMinutes(10));
         if(result.ExitCode==44)return null;
@@ -57,6 +58,7 @@ public sealed partial class ServerImageBuild
     private async Task<HashSet<string>> ReuseSystemSourcesAsync(string operation,OfflineSystemBuild definition,
         IReadOnlyList<OfflineComponentFile> files,CancellationToken ct)
     {
+        await EnsureStorageLocksAsync(ct);
         var result=await ssh.RunAsync(SystemStorageScript(root,operation,definition.Revision,"reuse",files),ct,
             timeout:TimeSpan.FromMinutes(10));
         if(result.ExitCode!=0)throw new IOException("Не удалось проверить общие системные источники: "+result.Error);

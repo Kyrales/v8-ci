@@ -67,6 +67,9 @@ public sealed class ServerAutoCleanTests
             return new(1, "", "unit validation failed");
         });
         await Assert.ThrowsAsync<IOException>(() => new ServerAutoClean(ssh, new()).EnsureAsync(3, default));
+        Assert.Contains("/auto-clean/exports", Transaction(script!));
+        Assert.DoesNotContain("/.v8-ci-auto-clean/", Transaction(script!));
+        Assert.Contains("Unit=v8-ci-clean.service", Transaction(script!));
         Assert.Contains("runner_instance_id", script);
         Assert.Contains("process_lease", script);
         Assert.Contains("trusted_tool_roots", script);
@@ -197,6 +200,57 @@ public sealed class ServerAutoCleanTests
         var result=RunPython(harness.Replace("SCRIPT",System.Text.Json.JsonSerializer.Serialize(Transaction(install!))));
         Assert.Contains("legacy.timer",result);
         Assert.Contains("24h",result);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ManagedTimerMigrationPreservesPolicyAndRollsBackBeforeDisablingLegacy(bool fail)
+    {
+        string? install=null;
+        var ssh=new FakeSsh((_,input)=>
+        {
+            if(input!.Contains("# inspect-auto-clean")) return new(0,"[]","");
+            if(input.Contains("# read-auto-clean-policy")) return new(0,"continuation:\n  managed_state_roots: {primary: /srv/v8-ci}\n","");
+            install=input; return new(1,"","captured");
+        });
+        await Assert.ThrowsAsync<IOException>(()=>new ServerAutoClean(ssh,new()).EnsureAsync(3,default));
+        var harness="""
+import tempfile,sys,types,os,json,hashlib
+sys.modules['fcntl']=types.SimpleNamespace(LOCK_EX=1,LOCK_NB=2,flock=lambda *args:None)
+with tempfile.TemporaryDirectory() as root:
+ root=root.replace('\\','/')
+ script=SCRIPT.replace('/srv/v8-ci',root+'/state').replace('/run/lock',root+'/lock').replace('/etc/systemd/system/',root+'/units/')
+ os.makedirs(root+'/units');os.makedirs(root+'/state')
+ boundary=script.index('import fcntl,hashlib,tempfile'); ns={};exec(script[:boundary],ns)
+ payload=ns['payload']; assert payload['unit']=='v8-ci-clean'
+ with open(ns['policy'],'w',newline='') as f:f.write(payload['policyText'])
+ payload['policyHash']=hashlib.sha256(payload['policyText'].encode()).hexdigest()
+ old=ns['legacy_unit']+'.timer'; calls=[]; enabled=False
+ def status(unit):return dict(Unit=unit,Enabled=True,Active=True,Retention='24h',Calendar='custom',Next='tomorrow')
+ def inspect():return [status(old)]+([status('v8-ci-clean.timer')] if enabled else [])
+ def checked(*args):
+  global enabled
+  calls.append(args)
+  if 'cat' in args:return payload['service'] if args[2].endswith('.service') else payload['timer'].replace('v8-ci-clean',ns['legacy_unit'])
+  if 'is-active' in args:return 'inactive'
+  if 'enable' in args:
+   if FAIL:raise RuntimeError('activation failed')
+   enabled=True
+  return ''
+ ns['inspect']=inspect;ns['checked']=checked;ns['run']=lambda *args:types.SimpleNamespace(stdout='inactive')
+ try:exec(script[boundary:],ns)
+ except RuntimeError as error:assert FAIL and 'activation failed' in str(error),str(error)
+ else:assert not FAIL,'Expected activation failure'
+ assert open(ns['policy']).read()==payload['policyText'],'Policy changed during migration'
+ disabled=[call for call in calls if 'disable' in call and old in call]
+ if FAIL:
+  assert not disabled,'Old timer disabled before replacement verified'
+  assert not os.listdir(root+'/units'),'New units not rolled back'
+ else:assert disabled,'Matching previous timer remains enabled'
+ print('passed')
+""";
+        Assert.Contains("passed",RunPython(harness.Replace("SCRIPT",System.Text.Json.JsonSerializer.Serialize(Transaction(install!))).Replace("FAIL",fail?"True":"False")));
     }
 
     private static string Transaction(string launcher)

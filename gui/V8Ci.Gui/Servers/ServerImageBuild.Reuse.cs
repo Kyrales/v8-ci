@@ -61,7 +61,7 @@ public sealed partial class ServerImageBuild
         }
         var permission=await ssh.RunAsync(string.Join(" && ",serverChecks),ct);
         if(permission.ExitCode!=0)return null;
-        var payload=JsonSerializer.Serialize(new {Docker=docker,Reference=reference,Operations=OperationPath(Guid.NewGuid())[..^32],ServerFiles=serverFiles,LocalHashes=localHashes,
+        var payload=JsonSerializer.Serialize(new {Docker=docker,Reference=reference,Operations=root+"/ci-image-builds/"+scope+"/",OperationRoot=root+"/ci-image-builds",Scope=OperationProjectIdentity,ServerFiles=serverFiles,LocalHashes=localHashes,
             inputs.PlatformVersion,EdtVersion=inputs.Edt is null?null:inputs.EdtVersion});
         var result=await ssh.RunAsync("python3 -",ct,"import json\np=json.loads("+JsonSerializer.Serialize(payload)+")\n"+ReuseProbe,TimeSpan.FromMinutes(10));
         if(result.ExitCode==44)return null;

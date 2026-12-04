@@ -437,7 +437,7 @@ public sealed class RemoteNavigationTests
     private sealed class UnusedSsh : IServerSsh
     {
         public Task<ServerCommandResult> RunAsync(string command,CancellationToken ct,string? standardInput=null,TimeSpan? timeout=null) =>
-            command.Contains("\nprint(json.dumps(read_entries()))",StringComparison.Ordinal)?Task.FromResult(new ServerCommandResult(0,"[]","")):throw new InvalidOperationException("Wizard layout must not access SSH.");
+            command.StartsWith("# v8-ci-storage-locks",StringComparison.Ordinal)?Task.FromResult(new ServerCommandResult(0,"","")):command.Contains("\nprint(json.dumps(read_entries()))",StringComparison.Ordinal)?Task.FromResult(new ServerCommandResult(0,"[]","")):throw new InvalidOperationException("Wizard layout must not access SSH.");
         public Task UploadAsync(Stream source,string remotePath,CancellationToken ct) => throw new NotSupportedException();
         public Task DownloadAsync(string remotePath,Stream target,CancellationToken ct) => throw new NotSupportedException();
     }

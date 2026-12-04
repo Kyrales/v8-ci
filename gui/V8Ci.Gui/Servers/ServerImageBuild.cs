@@ -117,7 +117,7 @@ public sealed partial class ServerImageBuild
 
     public RemoteImageBuildPlan Preview(Guid operationId, RemoteImageInputs inputs)
     {
-        _ = OperationPath(operationId);
+        if(operationId==Guid.Empty)throw new ArgumentException("Не указан идентификатор сборки.");
         _ = GenerateRecipe(inputs, RecipeBuilder.RuntimeRunnerVersion);
         return Describe(operationId,inputs);
     }
@@ -176,7 +176,6 @@ public sealed partial class ServerImageBuild
         IProgress<OfflinePreparationProgress>? preparationProgress=null)
     {
         var preparationClock = System.Diagnostics.Stopwatch.StartNew();
-        var operation = OperationPath(operationId);
         if (await GetStatusAsync(operationId, ct) is { } recovered) return recovered;
         var preview = Preview(operationId, inputs);
         var files = Files(inputs, preview).ToArray();
@@ -203,18 +202,23 @@ public sealed partial class ServerImageBuild
         progress?.Report("Проверка файлов на сервере");
         var credentials = reusable is null&&inputs.BaseFormat == RemoteBaseFormat.File ? DesignerArguments(inputs.BaseLogin, basePassword) : null;
         using var runtime = reusable is null?await openRuntime(ct):null;
+        var operation = await ResolveOperationPathAsync(operationId,ct,true);
         var context = operation + "/context";
         var created = await ssh.RunAsync($$"""
             umask 077; op={{Quote(operation)}}; parent=${op%/*};
             test "$(realpath -m -- "$parent")" = "$parent" && mkdir -p -- "$parent" || exit 45;
             test "$(realpath -e -- "$parent")" = "$parent" || exit 45;
-            test ! -L {{Quote(root+"/.input-store.lock")}} || exit 45;
-            exec 7>>{{Quote(root+"/.input-store.lock")}}; flock -s 7 || exit 45;
-            mkdir -m 700 -- "$op" || { test -d "$op" && exit 44; exit 45; };
+            test ! -L {{Quote(root+"/locks/inputs.lock")}} || exit 45;
+            exec 7>>{{Quote(root+"/locks/inputs.lock")}}; flock -s 7 || exit 45;
+            test ! -L "$op/worker.lock" || exit 45;
+            exec 9>>"$op/worker.lock"; flock -x 9 || exit 45;
+            if test -f "$op/operation.json"; then test ! -f "$op/status" || exit 44;
+            else mkdir -m 700 -- "$op" || { test -d "$op" && exit 44; exit 45; }; fi;
             printf '%s\n' "$(( $(date +%s) - {{(long)preparationClock.Elapsed.TotalSeconds}} ))" > "$op/started-at" || exit 45;
             printf '%s\n' {{Quote(plan.Reference)}} > "$op/reference" &&
             printf '%s\n' {{Quote(EmptyState)}} > "$op/status.tmp" && mv -- "$op/status.tmp" "$op/status" &&
             mkdir -p -- "$op/context/inputs" "$op/context/scripts" || exit 45;
+            exec 9>&-;
             exec 7>&-;
             {{WatchStaging(operation,DiscardStagingCommand(operation),"grep -q '^staging' -- \"$1/status\"")}}
             """, ct);
@@ -239,7 +243,7 @@ public sealed partial class ServerImageBuild
                     progress?.Report((input.ExistingServerPath is null?"Проверка файла: ":"Использование файла на сервере: ")+name);
                     var staged = context + "/inputs/" + name;
                     if (input.ExistingServerPath is null) await UploadInputAsync(input.LocalPath, name, staged, ct,transferProgress,progress);
-                    else await RequireAsync($"test ! -L {Quote(root+"/.input-store.lock")} && (umask 077; exec 6>>{Quote(root+"/.input-store.lock")}; flock -s 6; {StoredInputCheck(input,input.ExistingServerPath)} && (ln -- {Quote(input.ExistingServerPath)} {Quote(staged)} 2>/dev/null || cp --reflink=auto -- {Quote(input.ExistingServerPath)} {Quote(staged)}))",
+                    else await RequireAsync($"test ! -L {Quote(root+"/locks/inputs.lock")} && (umask 077; exec 6>>{Quote(root+"/locks/inputs.lock")}; flock -s 6; {StoredInputCheck(input,input.ExistingServerPath)} && (ln -- {Quote(input.ExistingServerPath)} {Quote(staged)} 2>/dev/null || cp --reflink=auto -- {Quote(input.ExistingServerPath)} {Quote(staged)}))",
                         "Сохранённый вход недоступен: " + input.ExistingServerPath, ct, TimeSpan.FromMinutes(30));
                 }
                 progress?.Report("Передача рецепта и встроенного v8-ci");
@@ -254,7 +258,7 @@ public sealed partial class ServerImageBuild
                 else
                 {
                     var kept=new RemoteImageInput("",inputs.RunnerServerPath){StorageScope=inputs.RunnerStorageScope,ContentSha256=inputs.RunnerSha256};
-                    await RequireAsync($"test ! -L {Quote(root+"/.input-store.lock")} && (umask 077; exec 6>>{Quote(root+"/.input-store.lock")}; flock -s 6; {StoredInputCheck(kept,inputs.RunnerServerPath!)} && (ln -- {Quote(inputs.RunnerServerPath!)} {Quote(context+"/inputs/v8-runner")} 2>/dev/null || cp --reflink=auto -- {Quote(inputs.RunnerServerPath!)} {Quote(context+"/inputs/v8-runner")}))",
+                    await RequireAsync($"test ! -L {Quote(root+"/locks/inputs.lock")} && (umask 077; exec 6>>{Quote(root+"/locks/inputs.lock")}; flock -s 6; {StoredInputCheck(kept,inputs.RunnerServerPath!)} && (ln -- {Quote(inputs.RunnerServerPath!)} {Quote(context+"/inputs/v8-runner")} 2>/dev/null || cp --reflink=auto -- {Quote(inputs.RunnerServerPath!)} {Quote(context+"/inputs/v8-runner")}))",
                         "Сохранённый v8-runner недоступен. Выберите версию или ветку заново.",ct,TimeSpan.FromMinutes(5));
                 }
                 var systemScript=offlineDefinition is null?"":offlineDefinition.WorkerScript(systemReady?"-":
@@ -296,11 +300,12 @@ public sealed partial class ServerImageBuild
     }
 
     public async Task DiscardStagingAsync(Guid operationId,CancellationToken ct)
-        => await RequireAsync(DiscardStagingCommand(OperationPath(operationId)),
+        => await RequireAsync(DiscardStagingCommand((await ResolveOperationPathAsync(operationId,ct))),
             "Операция уже запущена либо каталог подготовки недоступен. Обновите состояние.",ct,TimeSpan.FromMinutes(2));
 
     internal async Task CleanUnusedUploadsAsync(CancellationToken ct,string? verifiedReference=null,string? verifiedId=null)
     {
+        await EnsureStorageLocksAsync(ct);
         var script=DockerRecipeTemplate.Render("remote-upload-cleanup.py",new Dictionary<string,string>(),false);
         var command="python3 - "+Quote(root);
         if(profile.ServerWithoutInternet&&profile.DoNotStoreSystemDistributions&&verifiedReference is not null&&verifiedId is not null)
@@ -308,7 +313,7 @@ public sealed partial class ServerImageBuild
             ComponentImageRecipe.ValidateReference(verifiedReference);
             if(!Hash.IsMatch(verifiedId))throw new IOException("Не подтверждён ID итогового образа.");
             // The software-system publisher and readers must take this same lock before using managed sets.
-            var gate=Quote(root+"/.system-inputs.lock");
+            var gate=Quote(root+"/locks/system-inputs.lock");
             command=$"if test ! -d {Quote(root)}; then exit 0; fi; test \"$(realpath -e -- {Quote(root)})\" = {Quote(root)} && test -O {Quote(root)} && test ! -L {gate} || exit 45; umask 077; exec 7>>{gate}; if flock -n 7; then exec {command} {Quote(docker)} {Quote(verifiedReference)} {Quote(verifiedId)}; fi; exec {command}";
         }
         var systemSweep=profile.ServerWithoutInternet&&profile.DoNotStoreSystemDistributions&&verifiedReference is not null&&verifiedId is not null;
@@ -351,7 +356,7 @@ public sealed partial class ServerImageBuild
 
     public async Task<RemoteImageBuildState?> GetStatusAsync(Guid operationId, CancellationToken ct)
     {
-        var operation = OperationPath(operationId);
+        var operation = (await ResolveOperationPathAsync(operationId,ct));
         var result = await ssh.RunAsync($"""
             op={Quote(operation)}; test -e "$op" || exit 44;
             test "$(realpath -e -- "$op")" = "$op" && test -O "$op" || exit 45;
@@ -422,7 +427,7 @@ public sealed partial class ServerImageBuild
         if (imported is not null) originalOperation = imported.BuildOperationId;
         if(state.Stage=="reused")
         {
-            var receiptPath=OperationPath(state.OperationId)+"/reuse.json";
+            var receiptPath=(await ResolveOperationPathAsync(state.OperationId,ct))+"/reuse.json";
             var receipt=await ssh.RunAsync($"{RegularFile(receiptPath)} && head -c 16384 -- {Quote(receiptPath)}",ct);
             if(receipt.ExitCode!=0)return false;
             try
@@ -465,8 +470,6 @@ public sealed partial class ServerImageBuild
         return recipe;
     }
 
-    private string OperationPath(Guid operationId) => operationId != Guid.Empty
-        ? $"{root}/ci-image-builds/{scope}/{operationId:N}" : throw new ArgumentException("Не указан идентификатор сборки.");
 
     private static IEnumerable<(RemoteImageInput Input, string Name, string Destination)> Files(RemoteImageInputs inputs, RemoteImageBuildPlan plan)
     {
@@ -654,7 +657,7 @@ public sealed partial class ServerImageBuild
             ["VERIFY_IMAGE"] = Quote(check), ["IMAGE_IDENTITY"] = ImageIdentity(plan.Reference),
             ["PUBLISH"] = "", // Only a verified image is published under its final component tag.
             ["INPUTS_BASE"]=Quote(root+"/inputs"),["INPUT_OWNER"]=Quote(InputStorageScope),
-            ["INPUT_LOCK"]=Quote(root+"/.input-store.lock"),
+            ["INPUT_LOCK"]=Quote(root+"/locks/inputs.lock"),
             ["ROLLBACK_MANIFEST"]=ManifestCommand("rollback_publication()"),
             ["PROMOTE"] = string.Join('\n', promotions)+"\n"+CatalogPublication(plan.Promote(inputs),true)+"\n"+ServerRunnerStorage.PruneScript
         };

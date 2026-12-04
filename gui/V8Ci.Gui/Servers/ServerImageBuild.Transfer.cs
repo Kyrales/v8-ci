@@ -67,7 +67,7 @@ public sealed partial class ServerImageBuild
             return recovered;
         }
         ServerProjectProfiles.RequireUnsharedBuildTarget(profile, plan.Reference);
-        var operation = OperationPath(checkpoint.DeliveryId);
+        var operation = await ResolveOperationPathAsync(checkpoint.DeliveryId,ct,true);
         var receipt = new ImportedCiImage(checkpoint.DeliveryId, artifact.BuildOperationId, artifact.Image.Id, artifact.Inputs.RunnerCommit,
             runnerVersion, runnerHash, engine) { TargetCaptured=checkpoint.RemoteTargetCaptured,PreviousImageId=checkpoint.PreviousRemoteImageId,FinalReference=plan.Reference };
         var payload = JsonSerializer.Serialize(receipt);
@@ -79,8 +79,8 @@ public sealed partial class ServerImageBuild
             [[ $(realpath -m -- "$parent") == "$parent" ]]
             mkdir -p -- "$parent"
             [[ $(realpath -e -- "$parent") == "$parent" ]]
-            [[ ! -L {{Quote(root+"/.input-store.lock")}} ]]
-            exec 7>>{{Quote(root+"/.input-store.lock")}}; flock -s 7
+            [[ ! -L {{Quote(root+"/locks/inputs.lock")}} ]]
+            exec 7>>{{Quote(root+"/locks/inputs.lock")}}; flock -s 7
             if ! mkdir -m 700 -- "$op"; then [[ -d $op && $(realpath -e -- "$op") == "$op" && -O $op ]]; fi
             [[ ! -L $op/worker.lock ]]
             exec 9> "$op/worker.lock"; flock -n 9 || exit 75
@@ -223,7 +223,7 @@ public sealed partial class ServerImageBuild
 
     private async Task<ImportedCiImage?> ReadImportReceiptAsync(RemoteImageBuildState state, CancellationToken ct)
     {
-        var path = OperationPath(state.OperationId) + "/import.json";
+        var path = (await ResolveOperationPathAsync(state.OperationId,ct)) + "/import.json";
         var result = await ssh.RunAsync($"# v8-ci-import-receipt\nif test -e {Quote(path)}; then {RegularFile(path)} && head -c 16384 -- {Quote(path)}; fi", ct);
         if (result.ExitCode != 0) throw new IOException("Не удалось проверить запись импорта CI-образа.");
         if (string.IsNullOrWhiteSpace(result.Output)) return null;
@@ -259,7 +259,7 @@ public sealed partial class ServerImageBuild
             artifact.Image.Id,null,artifact.Inputs.RunnerCommit,artifact.Inputs.RunnerVersion,"",false){RunnerSha256=artifact.Inputs.RunnerSha256};
         var receipt=await ReadImportReceiptAsync(expected,ct);
         if(receipt is not null&&receipt.BuildOperationId!=artifact.BuildOperationId)throw new IOException("Не удалось подтвердить принадлежность временного образа.");
-        var op=OperationPath(checkpoint.DeliveryId);
+        var op=(await ResolveOperationPathAsync(checkpoint.DeliveryId,ct));
         var result=await ssh.RunAsync("bash -s",ct,LinuxText($$"""
             # v8-ci-discard-local-transfer
             set -euo pipefail
@@ -308,7 +308,7 @@ public sealed partial class ServerImageBuild
         var cleanup=await ssh.RunAsync("bash -s",ct,LinuxText($$"""
             # v8-ci-completed-import-cleanup
             set -euo pipefail
-            op={{Quote(OperationPath(checkpoint.DeliveryId))}}
+            op={{Quote((await ResolveOperationPathAsync(checkpoint.DeliveryId,ct)))}}
             [[ $(realpath -e -- "$op") == "$op" && -O $op && -f $op/finalized && ! -L $op/finalize.lock ]]
             exec 8> "$op/finalize.lock"; flock -n 8 || exit 75
             if test -e /run/v8-ci-docker-update.lock; then
@@ -329,7 +329,9 @@ public sealed partial class ServerImageBuild
 
     internal async Task RestoreInterruptedImportTargetAsync(LocalServerImageCheckpoint checkpoint,RemoteImageBuildState candidate,CancellationToken ct)
     {
-        var op=OperationPath(checkpoint.DeliveryId);
+        if(checkpoint.Inputs.TargetRepository is {} repository)
+            await EnsureStorageLocksAsync(ct,LocalImageBuild.Reference(checkpoint.Inputs,repository));
+        var op=(await ResolveOperationPathAsync(checkpoint.DeliveryId,ct));
         var marker=op+"/promotion-started";
         var read=await ssh.RunAsync($"if test -e {Quote(marker)}; then {RegularFile(marker)} && cat -- {Quote(marker)}; else exit 44; fi",ct);
         if(read.ExitCode==44||read.ExitCode==0&&string.IsNullOrEmpty(read.Output))return;
@@ -352,7 +354,7 @@ public sealed partial class ServerImageBuild
               test ! -L /run/v8-ci-docker-update.lock
               exec 7</run/v8-ci-docker-update.lock; flock -s 7
             fi
-            tag_lock={{Quote(root+"/.image-tag-"+Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(plan.Reference)))+".lock")}}
+            tag_lock={{Quote(root+"/"+ImageLockRelativePath(plan.Reference))}}
             [[ ! -L $tag_lock ]]; exec 6> "$tag_lock"; flock -n 6 || exit 75
             [[ $({{docker}} info --format {{Quote("{{.ID}}")}}) == {{Quote(checkpoint.RemoteEngineId!)}} ]]
             printf '%s' {{Quote(read.Output)}} | cmp -s - "$op/promotion-started"

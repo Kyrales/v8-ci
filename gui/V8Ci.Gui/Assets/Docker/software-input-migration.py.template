@@ -132,22 +132,31 @@ def publish_file(source, target, sha, size, allowed=()):
 
 with contextlib.ExitStack() as locks:
     owned(root, stat.S_ISDIR)
-    fd = os.open(root / '.input-store.lock', os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600)
+    directory(root/'locks')
+    fd = os.open(root / 'locks/inputs.lock', os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600)
     lock = locks.enter_context(os.fdopen(fd, 'r+'))
-    owned(root / '.input-store.lock', stat.S_ISREG)
+    owned(root / 'locks/inputs.lock', stat.S_ISREG)
     fcntl.flock(lock, fcntl.LOCK_EX)
     operations = root / 'ci-image-builds'
     if operations.exists():
         owned(operations, stat.S_ISDIR)
-        for operation in operations.glob('*/*/*'):
+        candidates=list(operations.glob('*/*/*'))+[record.parent for record in operations.glob('*/*/operation.json')]
+        for operation in candidates:
             relative = operation.relative_to(operations).parts
-            if not all(re.fullmatch('[0-9a-f]{' + str(length) + '}', part) for part, length in zip(relative, (32, 64, 32))):
+            readable=len(relative)==2 and (operation/'operation.json').is_file()
+            if not readable and not all(re.fullmatch('[0-9a-f]{' + str(length) + '}', part) for part, length in zip(relative, (32, 64, 32))):
                 continue
+            if readable:
+                owned(operation/'operation.json',stat.S_ISREG)
+                metadata=json.loads((operation/'operation.json').read_text())
+                if metadata.get('Version')!=1 or not re.fullmatch('[0-9a-f]{32}',metadata.get('Id','')):sys.exit(75)
             owned(operation, stat.S_ISDIR)
             status = operation / 'status'
             if not status.exists():
                 # Registry publication has its own receipt, no input/build context.
                 names={p.name for p in operation.iterdir()}
+                if readable and names <= {'operation.json','worker.lock'}:
+                    continue
                 if 'publication' in names and names <= {'publication','publication.log','publication.tmp','finalize.lock'}:
                     for p in operation.iterdir():
                         owned(p, stat.S_ISREG)
@@ -179,9 +188,9 @@ with contextlib.ExitStack() as locks:
         raise ValueError('Foreign software store')
     journal = software / ('.migration-' + client_identity + '.json')
     manifest_path = software / '.manifest.json'
-    manifest_fd = os.open(root / '.software-manifest.lock', os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600)
+    manifest_fd = os.open(root / 'locks/software-manifest.lock', os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600)
     manifest_lock = locks.enter_context(os.fdopen(manifest_fd, 'r+'))
-    owned(root / '.software-manifest.lock', stat.S_ISREG)
+    owned(root / 'locks/software-manifest.lock', stat.S_ISREG)
     fcntl.flock(manifest_lock, fcntl.LOCK_EX)
     manifest = dict(Version=1, Files={})
     if manifest_path.exists() or manifest_path.is_symlink():

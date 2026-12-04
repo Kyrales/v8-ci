@@ -100,7 +100,7 @@ public sealed class ServerDirectRunTests
             await service.StartAsync(request,default);
             var effective=ServerDirectRun.ParseConfiguration(ssh.Files["v8ci.yaml.direct.json"]);
             var shared=effective["report"]!["publish"]!["allure"]!["locks"]!["root"]!.GetValue<string>();
-            Assert.StartsWith("/srv/state/direct-locks/",shared);
+            Assert.StartsWith("/srv/state/locks/direct/locks",shared);
             Assert.DoesNotContain("${",shared);
             Assert.DoesNotContain("F:",shared);
             Assert.Contains("approved_shared_lock_roots",ssh.LaunchPayload);
@@ -182,6 +182,7 @@ public sealed class ServerDirectRunTests
             Assert.Contains("\"LICENSE\":\"license\"",ssh.LaunchPayload);
             Assert.DoesNotContain("NO_COPY",ssh.LaunchPayload);
             Assert.Equal(submission.Root+"/policy.json",submission.PolicyPath);
+            Assert.Matches(@"/direct/[^/]+/\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}(?:-\d+)?$",submission.Root);
         }
         finally { directory.Delete(true); }
     }
@@ -217,6 +218,22 @@ public sealed class ServerDirectRunTests
             Assert.Equal(0,ssh.Calls);
         }
         finally { directory.Delete(true); }
+    }
+
+    [Fact]
+    public async Task HistoryKeepsStoredLegacyAndReadableRootsAndRejectsTraversal()
+    {
+        var ssh=new FakeSsh();
+        var service=new ServerDirectRun(ssh,new(){StateRoot="/srv/state"},Path.GetTempPath());
+        DirectRunSubmission Entry(string root,string id)=>new(id,root,root+"/workspace/v8ci.json","ci","file") {PolicyPath=root+"/policy.json"};
+        var oldId=Guid.NewGuid().ToString();
+        var old=Entry(service.ProjectRoot+"/"+oldId,oldId);
+        var current=Entry("/srv/state/direct/project/2026-12-04_12-00-00-2",Guid.NewGuid().ToString());
+        var traversal=Entry("/srv/state/direct/../2026-12-04_12-00-00",Guid.NewGuid().ToString());
+        ssh.History=JsonSerializer.Serialize(new[]{old,current,traversal});
+        Assert.Equal(new[]{old,current},await service.ListAsync(default));
+        await service.CancelAsync(old,default);
+        await service.CancelAsync(current,default);
     }
 
     [Fact]
@@ -273,6 +290,15 @@ public sealed class ServerDirectRunTests
             Calls++;
             if (History is not null && standardInput?.Contains("result=[]")==true)
                 return Task.FromResult(new ServerCommandResult(0,History,""));
+            if(standardInput?.Contains("def allocate(")==true)
+            {
+                using var encoded=JsonDocument.Parse(standardInput.Split('\n')[1]["p=json.loads(".Length..^1]);
+                using var payload=JsonDocument.Parse(encoded.RootElement.GetString()!);
+                var value=payload.RootElement;
+                if(value.TryGetProperty("identities",out var identities))
+                    return Task.FromResult(new ServerCommandResult(0,JsonSerializer.Serialize(identities.EnumerateArray().ToDictionary(v=>v.GetString()!,v=>value.GetProperty("home").GetString()+"/"+v.GetString()!.Split('/')[^1].ToLowerInvariant())),""));
+                return Task.FromResult(new ServerCommandResult(0,JsonSerializer.Serialize(value.GetProperty("home").GetString()+"/"+value.GetProperty("name").GetString()+"/2026-12-04_12-00-00"),""));
+            }
             if(standardInput?.Contains("# managed-scanner-probe")==true)return Task.FromResult(new ServerCommandResult(0,JsonSerializer.Serialize(new {Context="default",Endpoint="unix:///var/run/docker.sock",ImageId="sha256:"+new string('b',64)}),""));
             if(standardInput?.Contains("# discard-staging")==true) CleanupRequested=true;
             var hash="sha256:"+new string('a',64);

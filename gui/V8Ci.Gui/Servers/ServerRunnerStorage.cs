@@ -45,8 +45,8 @@ internal static class ServerRunnerStorage
         var destination=ServerImageBuild.SharedRunnerPath;
         var result=await ssh.RunAsync($$"""
             set -eu
-            test ! -L /srv/v8-ci/.input-store.lock
-            exec 7>>/srv/v8-ci/.input-store.lock; flock -x 7
+            test ! -L /srv/v8-ci/locks/inputs.lock
+            exec 7>>/srv/v8-ci/locks/inputs.lock; flock -x 7
             python3 - /srv/v8-ci/ci-image-builds <<'V8CI_RUNNER_IDLE'
             {{idle}}
             V8CI_RUNNER_IDLE
@@ -79,7 +79,7 @@ internal static class ServerRunnerStorage
                 {StorageScope=entry.Inputs.RunnerStorageScope,ContentSha256=entry.Inputs.RunnerSha256},old)+" && rm -f -- "+Quote(old)+"; fi");
         }
         var updated=store.UpdateSharedRunner(connected,choice);
-        var cleanup=await ssh.RunAsync("set -eu\nexec 7>>/srv/v8-ci/.input-store.lock; flock -x 7\n"+
+        var cleanup=await ssh.RunAsync("set -eu\nexec 7>>/srv/v8-ci/locks/inputs.lock; flock -x 7\n"+
             "python3 - /srv/v8-ci/ci-image-builds <<'V8CI_RUNNER_IDLE'\n"+idle+"\nV8CI_RUNNER_IDLE\n"+PruneScript+string.Join("\n",legacy),ct);
         if(cleanup.ExitCode is not (0 or 75))throw new IOException("Общий v8-runner сохранён; удаление прежних копий нужно повторить.");
         return updated;

@@ -166,7 +166,7 @@ public sealed partial class ServerImageBuild
             .Where(item=>item.Path is not null)
             .Select(item=>$"if test -e {Quote(item.Path!)} || test -L {Quote(item.Path!)}; then {StoredInputCheck(item.Input!,item.Path!)}; fi");
         var targets=new[]{platform,edt,runner}.OfType<string>().Select(Quote);
-        var inputLock=Quote(root+"/.input-store.lock");
+        var inputLock=Quote(root+"/locks/inputs.lock");
         var idleCheck=DockerRecipeTemplate.Render("remote-distribution-idle.py",new Dictionary<string,string>(),false);
         var removal=await ssh.RunAsync(LinuxText($$"""
             # v8-ci-distribution-removal

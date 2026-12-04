@@ -147,6 +147,7 @@ public sealed class ServerSoftwareMigrationTests : IDisposable
                 CatalogCalls++;
                 return Task.FromResult(new ServerCommandResult(0,"",""));
             }
+            if(command.StartsWith("# v8-ci-storage-locks",StringComparison.Ordinal)||command.StartsWith("# v8-ci-operation-path",StringComparison.Ordinal))return Task.FromResult(new ServerCommandResult(0,"",""));
             Calls++;
             if(StatusMissing)return Task.FromResult(new ServerCommandResult(44,"",""));
             if(TerminalStatus is not null&&command.Contains("tail -c 65536",StringComparison.Ordinal))

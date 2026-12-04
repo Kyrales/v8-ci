@@ -57,7 +57,7 @@ public sealed partial class ServerImageBuild
 
     private async Task<SharedInputHashes?> ReadSharedInputHashesAsync(Guid operation,CancellationToken ct)
     {
-        var path=OperationPath(operation)+"/input-hashes.json";
+        var path=(await ResolveOperationPathAsync(operation,ct))+"/input-hashes.json";
         var result=await ssh.RunAsync($"if test -e {Quote(path)}; then {RegularFile(path)} && head -c 1024 -- {Quote(path)}; fi",ct);
         if(result.ExitCode!=0)throw new IOException("Не удалось прочитать контрольные суммы входов сборки.");
         if(string.IsNullOrWhiteSpace(result.Output))return null;

@@ -78,7 +78,9 @@ def copy(source, target, item):
 
 
 def active_operation():
-    for status in (root / 'ci-image-builds').glob('*/*/*/status'):
+    operation_root=root / 'ci-image-builds'
+    statuses=list(operation_root.glob('*/*/*/status'))+list(operation_root.glob('*/*/status'))
+    for status in statuses:
         op = status.parent
         if mode != 'describe' and op == operation:
             continue
@@ -120,9 +122,10 @@ if mode != 'describe':
     assert operation.is_relative_to(root / 'ci-image-builds')
     directory(operation / 'system')
     assert not (operation / 'launch').exists(), 'Operation is closed'
-lock_fd = os.open(root / '.system-inputs.lock', os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600)
+directory(root/'locks',True)
+lock_fd = os.open(root / 'locks/system-inputs.lock', os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600)
 with os.fdopen(lock_fd, 'r+') as lock:
-    owned(root / '.system-inputs.lock', stat.S_ISREG)
+    owned(root / 'locks/system-inputs.lock', stat.S_ISREG)
     fcntl.flock(lock, fcntl.LOCK_EX)
     assert not (operation / 'launch').exists(), 'Operation is closed'
     software = root / 'inputs' / 'software'
@@ -145,9 +148,9 @@ with os.fdopen(lock_fd, 'r+') as lock:
     assert marker.read_text() == 'v8-ci-system-inputs-v1\n'
     assert not (storage / '.cleanup.json').exists(), 'System cleanup must finish before publication'
     # Always take the shared lock after the private system lock, including migration.
-    shared_fd = os.open(root / '.software-manifest.lock', os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600)
+    shared_fd = os.open(root / 'locks/software-manifest.lock', os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600)
     with os.fdopen(shared_fd, 'r+') as shared_lock:
-        owned(root / '.software-manifest.lock', stat.S_ISREG)
+        owned(root / 'locks/software-manifest.lock', stat.S_ISREG)
         fcntl.flock(shared_lock, fcntl.LOCK_EX)
         manifest_path = software / '.manifest.json'
         manifest = {'Version': 1, 'Files': {}}

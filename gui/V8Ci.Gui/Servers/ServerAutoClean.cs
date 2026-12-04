@@ -59,7 +59,7 @@ public sealed class ServerAutoClean
         if (await InspectAsync(ct) is { } existing)
         {
             if (!existing.Enabled || !existing.Active) throw new InvalidOperationException(existing.Description);
-            return existing;
+            if (!StandardInstallation || existing.Unit != "v8-ci-clean-" + identity + ".timer") return existing;
         }
         var read = await ssh.RunAsync(RootPython, ct, Parameters() + """
             # read-auto-clean-policy
@@ -71,11 +71,11 @@ public sealed class ServerAutoClean
         if (read.ExitCode != 0 && read.ExitCode != 44) Check(read, "Не удалось прочитать политику очистки");
         if (read.Output.Length > 1048576) throw new IOException("Политика слишком велика.");
         var bootstrap = read.ExitCode == 44;
-        var privateRoot = profile.PolicyPath[..profile.PolicyPath.LastIndexOf('/')] + "/.v8-ci-auto-clean/" + identity;
+        var privateRoot = profile.PolicyPath[..profile.PolicyPath.LastIndexOf('/')] + (StandardInstallation ? "/auto-clean" : "/.v8-ci-auto-clean/" + identity);
         var policyText = bootstrap ? BootstrapPolicy(privateRoot) : read.Output;
         var roots = ReadRoots(policyText);
         var args = roots.Select(id => new[] { profile.BinaryPath, "--policy", profile.PolicyPath, "clean", "--older-than", (days * 24) + "h", "--root-id", id }).ToArray();
-        var unit = "v8-ci-clean-" + identity;
+        var unit = StandardInstallation ? "v8-ci-clean" : "v8-ci-clean-" + identity;
         var service = "[Unit]\nDescription=v8-ci managed state retention\n[Service]\nType=oneshot\n" +
             string.Join("", args.Select(a => "ExecStart=" + string.Join(" ", a.Select(SystemdQuote)) + "\n"));
         var timer = $"[Unit]\nDescription=v8-ci managed state retention\n[Timer]\nOnCalendar=*-*-* 06,18:00:00 Europe/Moscow\nPersistent=true\nUnit={unit}.service\n[Install]\nWantedBy=timers.target\n";
@@ -94,8 +94,10 @@ public sealed class ServerAutoClean
         return ssh.RunAsync(RootPython, ct, launch, TimeSpan.FromMinutes(5));
     }
 
+    private bool StandardInstallation => profile.BinaryPath == "/usr/local/bin/v8-ci" && profile.PolicyPath == "/srv/v8-ci/policy.yaml" && profile.StateRoot == "/srv/v8-ci";
+
     private string Parameters() => "binary=" + JsonSerializer.Serialize(profile.BinaryPath) + "\npolicy=" + JsonSerializer.Serialize(profile.PolicyPath) +
-        "\nstate_root=" + JsonSerializer.Serialize(profile.StateRoot) + "\n";
+        "\nstate_root=" + JsonSerializer.Serialize(profile.StateRoot) + "\nlegacy_unit=" + JsonSerializer.Serialize("v8-ci-clean-" + identity) + "\n";
     private static string SystemdQuote(string value) => "\"" + value.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("$", "$$") + "\"";
     private static void Check(ServerCommandResult result, string message)
     {
@@ -233,6 +235,8 @@ public sealed class ServerAutoClean
                     legacy=name=='v8-ci-state-retention.timer' and policy=='/srv/v8-ci/policy.yaml' and other=='/srv/gitflic-runner/secrets/v8-ci-policy.yaml'
                     if (legacy and not have_policy) or overlaps(roots,managed_roots(other,root_id)):
                         raise RuntimeError('Conflicting cleanup schedule: '+name+' uses a different binary or policy.')
+            if any(item['Unit']=='v8-ci-clean.timer' and item['Enabled'] and item['Active'] for item in result):
+                result=[item for item in result if item['Unit']!=legacy_unit+'.timer' or item['Enabled'] or item['Active']]
             return result
         """;
 
@@ -295,11 +299,20 @@ public sealed class ServerAutoClean
         with open('/run/lock/v8-ci-auto-clean.lock','w') as lock:
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
             existing=inspect()
+            migration=None
             if existing:
                 if len(existing)!=1 or not existing[0]['Enabled'] or not existing[0]['Active']: raise RuntimeError('Existing cleanup timer needs manual inspection')
-                print(json.dumps(existing[0])); sys.exit(0)
+                if payload['unit']=='v8-ci-clean' and existing[0]['Unit']==legacy_unit+'.timer':
+                    migration=existing[0]['Unit']
+                    if run('systemctl','is-active',legacy_unit+'.service').stdout.strip() in ('active','activating','deactivating'): raise RuntimeError('Previous cleanup service is running')
+                    # Copy its effective schedule and retention, keeping the existing policy and locks intact.
+                    payload['service']='\n'.join(line for line in checked('systemctl','cat',legacy_unit+'.service','--no-pager').splitlines() if not line.startswith('#'))+'\n'
+                    payload['timer']='\n'.join(line for line in checked('systemctl','cat',migration,'--no-pager').splitlines() if not line.startswith('#')).replace(legacy_unit,payload['unit'])+'\n'
+                else:
+                    print(json.dumps(existing[0])); sys.exit(0)
             created=[]
             new_policy=False
+            disabling_legacy=False
             private_dirs=[]
             os.umask(0o077)
             unit=payload['unit']
@@ -341,8 +354,12 @@ public sealed class ServerAutoClean
                 final=[item for item in final if item['Unit']==unit+'.timer']
                 if len(final)!=1 or not final[0]['Enabled'] or not final[0]['Active'] or not final[0]['Next'] or final[0]['Next']=='n/a':
                     raise RuntimeError('Timer next activation was not confirmed')
+                if migration:
+                    disabling_legacy=True
+                    checked('systemctl','disable','--now',migration)
                 print(json.dumps(final[0]))
             except BaseException:
+                if disabling_legacy: run('systemctl','enable','--now',migration)
                 if timer in created: run('systemctl','disable','--now',unit+'.timer')
                 for path in reversed(created): os.unlink(path)
                 if created: run('systemctl','daemon-reload')
