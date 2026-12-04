@@ -1,4 +1,5 @@
 using V8Ci.Gui.Servers;
+using System.IO;
 using System.Text.Json;
 
 namespace V8Ci.Gui.Tests;
@@ -22,8 +23,9 @@ public sealed class ReadableInputPathsTests
     [Fact]
     public void ProjectsWithoutProviderHaveSeparateStableBaseOwnership()
     {
-        var firstProfile=ServerProjectProfiles.ForProject(Profile with{ProjectUrl=null},new("one",@"F:\one\v8ci.yaml"));
-        var secondProfile=ServerProjectProfiles.ForProject(Profile with{ProjectUrl=null},new("two",@"F:\two\v8ci.yaml"));
+        var root=Path.Combine(Path.GetTempPath(),Guid.NewGuid().ToString("N"));
+        var firstProfile=ServerProjectProfiles.ForProject(Profile with{ProjectUrl=null},new("one",Path.Combine(root,"one","v8ci.yaml")));
+        var secondProfile=ServerProjectProfiles.ForProject(Profile with{ProjectUrl=null},new("two",Path.Combine(root,"two","v8ci.yaml")));
         var first=new ServerImageBuild(null!,firstProfile).Preview(Guid.NewGuid(),Inputs);
         var second=new ServerImageBuild(null!,secondProfile).Preview(Guid.NewGuid(),Inputs);
         Assert.NotEqual(first.BasePath,second.BasePath);
