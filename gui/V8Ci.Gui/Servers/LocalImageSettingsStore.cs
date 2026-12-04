@@ -82,9 +82,10 @@ public sealed class LocalImageSettingsStore
     }
     internal IReadOnlyList<RemoteImageInputs> ReadCompositions() => Load().State.Entries.Select(entry => entry.Value.Composition).ToArray();
 
-    internal IReadOnlyList<LocalImageBinding> ProtectedBindings(bool includeSelections = true) => Load().State.Entries.SelectMany(entry =>
-        (includeSelections && entry.Value.WorkingImage is null?entry.Value.Bindings:[]).Concat(new[]{includeSelections?entry.Value.WorkingImage:null,entry.Value.PreviousImage}.OfType<LocalImageBinding>()).Concat(entry.Value.PendingApply is { } pending
-            ? new[] { pending.PreviousBinding, pending.DesiredBinding, pending.PreviousWorkingImage,pending.PreviousProjectImage, new LocalImageBinding(pending.Profile, pending.Candidate, pending.Desktop.EngineId) }.OfType<LocalImageBinding>()
+    internal IReadOnlyList<LocalImageBinding> ProtectedBindings(bool includeSelections = true, bool includeRollback = true) => Load().State.Entries.SelectMany(entry =>
+        (includeSelections && entry.Value.WorkingImage is null?entry.Value.Bindings:[]).Concat(new[]{includeSelections?entry.Value.WorkingImage:null,includeRollback?entry.Value.PreviousImage:null}.OfType<LocalImageBinding>()).Concat(entry.Value.PendingApply is { } pending
+            ? new[] { pending.PreviousBinding, pending.DesiredBinding, pending.PreviousWorkingImage,pending.PreviousProjectImage, new LocalImageBinding(pending.Profile, pending.Candidate, pending.Desktop.EngineId),
+                pending.OldFinalImageId is {} old ? new LocalImageBinding(pending.Profile,pending.Candidate with{Reference=old,Id=old},pending.Desktop.EngineId) : null }.OfType<LocalImageBinding>()
             : [])).ToArray();
 
     public async Task SaveAsync(LocalProjectKey key, LocalImagePreferences value, CancellationToken ct)
@@ -104,27 +105,29 @@ public sealed class LocalImageSettingsStore
         lock (observed) observed[key] = Fingerprint(value);
     }
 
-    private static bool MatchesDeletion(LocalImageBinding binding, LocalDesktopInfo desktop, DockerImage image) =>
+    private static bool MatchesDeletion(LocalImageBinding binding, LocalDesktopInfo desktop, DockerImage image, bool imageIdRemoved = true) =>
         binding.EngineId == desktop.EngineId && binding.Image.Endpoint == desktop.Identity.Endpoint &&
         (DockerResourceIdentity.Key("local", binding.Image.Reference) == DockerResourceIdentity.Key("local", image.Reference) ||
-            image.Reference == image.Id && binding.Image.Id == image.Id);
+            (image.Reference == image.Id || imageIdRemoved && binding.Image.Reference == binding.Image.Id) && binding.Image.Id == image.Id);
 
-    internal IReadOnlyList<string> RemovalProjects(LocalDesktopInfo desktop, DockerImage image) => Load().State.Entries
+    internal IReadOnlyList<string> RemovalProjects(LocalDesktopInfo desktop, DockerImage image, bool imageIdRemoved = true) => Load().State.Entries
         .Where(entry => entry.Value.Bindings.Concat(new[]{entry.Value.WorkingImage}.OfType<LocalImageBinding>())
-            .Any(binding => MatchesDeletion(binding, desktop, image)))
+            .Any(binding => MatchesDeletion(binding, desktop, image, imageIdRemoved)) ||
+            entry.Value.PreviousImage is {} previous && MatchesDeletion(previous, desktop, image, imageIdRemoved))
         .Select(entry => Path.GetDirectoryName(entry.Key.ConfigurationPath) ?? entry.Key.ConfigurationPath)
         .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
 
-    internal async Task ClearDeletedImageAsync(LocalDesktopInfo desktop, DockerImage image, CancellationToken ct)
+    internal async Task ClearDeletedImageAsync(LocalDesktopInfo desktop, DockerImage image, CancellationToken ct, bool imageIdRemoved = true)
     {
         Directory.CreateDirectory(directory);
         await using var lease = await AcquireWriterAsync(ct).ConfigureAwait(false);
         var loaded = Load();
         var entries = loaded.State.Entries.Select(entry => entry with { Value = entry.Value with
         {
-            Bindings = entry.Value.Bindings.Where(binding => !MatchesDeletion(binding, desktop, image)).ToArray(),
-            SuppressLegacySelection = entry.Value.SuppressLegacySelection || entry.Value.WorkingImage is {} selected && MatchesDeletion(selected, desktop, image),
-            WorkingImage = entry.Value.WorkingImage is {} working && MatchesDeletion(working, desktop, image) ? null : entry.Value.WorkingImage
+            Bindings = entry.Value.Bindings.Where(binding => !MatchesDeletion(binding, desktop, image, imageIdRemoved)).ToArray(),
+            SuppressLegacySelection = entry.Value.SuppressLegacySelection || entry.Value.WorkingImage is {} selected && MatchesDeletion(selected, desktop, image, imageIdRemoved),
+            WorkingImage = entry.Value.WorkingImage is {} working && MatchesDeletion(working, desktop, image, imageIdRemoved) ? null : entry.Value.WorkingImage,
+            PreviousImage = entry.Value.PreviousImage is {} previous && MatchesDeletion(previous, desktop, image, imageIdRemoved) ? null : entry.Value.PreviousImage
         }}).ToArray();
         await WriteAsync(new State(1, entries), loaded.Hash, ct).ConfigureAwait(false);
     }

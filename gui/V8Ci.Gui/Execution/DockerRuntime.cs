@@ -84,6 +84,7 @@ public sealed class DockerRuntime(string executable, IReadOnlyDictionary<string,
         args.Count is >= 8 and <= 22 && args[0] == "--context" && args[2] == "image" && args[3] == "inspect" &&
         args[^2] == "--format" && args[^1] == V8Ci.Gui.Docker.LocalImageCatalog.MetadataFormat &&
         args.Skip(4).Take(args.Count-6).All(id=>Regex.IsMatch(id,@"\Asha256:[a-f0-9]{64}\z",RegexOptions.CultureInvariant)) ||
+        args.Count == 8 && args[0] == "--context" && args[2] == "image" && args[3] == "ls" && args[4] == "--all" && args[5] == "--no-trunc" && args[6] == "--format" && args[7] == "{{.ID}}" ||
         args.Count == 8 && args[0] == "--context" && args[2] == "image" && args[3] == "ls" && args[4] == "--no-trunc" && args[5] == "--digests" && args[6] == "--format" && args[7] == "{{json .}}" ||
         (args.Count == 7 || args.Count == 9 && args[7] == "--filter" && args[8].StartsWith("reference=", StringComparison.Ordinal)) &&
         args[0] == "--context" && args[2] == "image" && args[3] == "ls" && args[4] == "--no-trunc" && args[5] == "--format" && args[6] == "{{json .}}";

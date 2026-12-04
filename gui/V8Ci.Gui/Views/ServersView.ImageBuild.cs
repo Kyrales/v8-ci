@@ -17,6 +17,28 @@ public partial class ServersView
     private readonly Dictionary<Guid,RemoteImageInputs> imageDrafts = [];
     private bool imageTimerRegistered;
 
+    private async Task StartNewServerBuildAsync(ServerProfile profile,IServerSsh transport,CancellationToken ct)
+    {
+        await using(var lease=await AcquireServerInputLeaseAsync(profile,ct))
+        {
+            profile=CurrentProfile(profile);
+            if(profile.LocalImageDelivery is not null||profile.PendingMaintenance is not null||profile.PendingImageChange is not null)
+                throw new IOException("Сначала завершите текущую операцию с образом.");
+            if(profile.ImageOperationId is {} operation)
+            {
+                var builder=new ServerImageBuild(transport,profile);
+                var state=await builder.GetStatusAsync(operation,ct);
+                if(state is null||!(state.Verified||state.Status is "failed" or "succeeded" or "ready"))
+                    throw new IOException("Прежняя сборка ещё не завершена. Откройте сборку и проверьте состояние.");
+                if(profile.PendingImageInputs is not null&&state.Status!="failed")
+                    throw new IOException("Прежний образ ещё требует применения. Откройте сборку и завершите обновление образа.");
+                await builder.RequireFinalizationIdleAsync(operation,ct);
+                SaveProfile(profile=profile with{ImageOperationId=null,PendingImageInputs=null});
+            }
+        }
+        await ShowImageBuild(profile,transport,ct);
+    }
+
     private async Task ShowImageBuild(ServerProfile profile, IServerSsh transport, CancellationToken ct)
     {
         // Card buttons may capture a profile before a completed build saved its inputs.

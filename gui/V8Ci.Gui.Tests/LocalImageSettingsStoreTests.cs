@@ -32,8 +32,23 @@ public sealed class LocalImageSettingsStoreTests : IDisposable
         Assert.Equal(pending.OperationId, reopened.Read(Key())!.PendingApply!.OperationId);
         Assert.Throws<IOException>(() => reopened.FindBinding(Key(), "server", image.Reference));
         Assert.Throws<IOException>(() => reopened.FindBinding(Key(), "server", "local/other:tag"));
+        Assert.Contains(reopened.ProtectedBindings(includeSelections:false,includeRollback:false),item=>item.Image.Id==pending.OldFinalImageId);
         await reopened.SaveAsync(Key(), reopened.Read(Key())! with { PendingApply = null }, default);
         Assert.Equal(image.Id, reopened.FindBinding(Key(), "server", image.Reference)!.Image.Id);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task IdPinnedSelectionsFollowActualImageRemoval(bool imageIdRemoved)
+    {
+        var image=Image();var desktop=new LocalDesktopInfo(new(image.Context,image.Endpoint,image.ContextFingerprint),"engine-one","29.1");
+        var pinned=new LocalImageBinding(null,image with{Reference=image.Id},desktop.EngineId);
+        var store=new LocalImageSettingsStore(Settings);
+        await store.SaveAsync(Key(),Preferences() with{WorkingImage=pinned,PreviousImage=pinned},default);
+        await store.ClearDeletedImageAsync(desktop,image,default,imageIdRemoved);
+        Assert.Equal(!imageIdRemoved,store.Read(Key())!.WorkingImage is not null);
+        Assert.Equal(!imageIdRemoved,store.Read(Key())!.PreviousImage is not null);
     }
 
     [Fact]

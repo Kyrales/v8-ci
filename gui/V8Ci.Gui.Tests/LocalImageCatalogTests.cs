@@ -10,7 +10,7 @@ namespace V8Ci.Gui.Tests;
 public sealed class LocalImageCatalogTests : IDisposable
 {
     [Fact]
-    public async Task SelectExistingImageRejectsStaleIdAndKeepsRollbackImage()
+    public async Task SelectExistingImageRejectsStaleIdAndAllowsDeletingRollbackImage()
     {
         const string endpoint="npipe:////./pipe/dockerDesktopLinuxEngine";const string reference="local/project:new";
         var id="sha256:"+new string('a',64);var oldId="sha256:"+new string('b',64);
@@ -31,9 +31,9 @@ public sealed class LocalImageCatalogTests : IDisposable
         Assert.Equal(oldId,store.Read(key)!.WorkingImage!.Image.Id);
         await catalog.SelectAsync(owner,desktop,key,selected,default);
         Assert.Equal(id,store.Read(key)!.WorkingImage!.Image.Id);Assert.Equal(oldId,store.Read(key)!.PreviousImage!.Image.Reference);
-        await Assert.ThrowsAsync<IOException>(()=>catalog.RemoveAsync(owner,desktop,original.Reference,oldId,default));
-        await catalog.SelectAsync(owner,desktop,key,store.Read(key)!.PreviousImage!.Image,default);
-        Assert.Equal(oldId,store.Read(key)!.WorkingImage!.Image.Id);
+        await catalog.RemoveAsync(owner,desktop,original.Reference,oldId,default);
+        Assert.Null(store.Read(key)!.PreviousImage);
+        Assert.Equal(id,store.Read(key)!.WorkingImage!.Image.Id);
         Assert.Empty(registry.Active);
         var busy=new OperationSnapshot(Guid.NewGuid(),project,OperationKind.Run,executable,[],root,probe,[],[]);
         await registry.ReserveAsync(busy,default);
@@ -80,9 +80,11 @@ public sealed class LocalImageCatalogTests : IDisposable
         Assert.False(File.Exists(key.ConfigurationPath));Assert.Empty(registry.Active);
     }
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task DeletesImageAndClearsBindingFromOtherProject(bool bound)
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(false, true, true)]
+    public async Task DeletesImageAndClearsBindingFromOtherProject(bool bound, bool rollback, bool alias)
     {
         const string reference = "local/fixture:8.5.4.2072_no-edt_dt";
         const string endpoint = "npipe:////./pipe/dockerDesktopLinuxEngine";
@@ -91,6 +93,11 @@ public sealed class LocalImageCatalogTests : IDisposable
         await File.WriteAllTextAsync(state,new JsonObject { ["components"]=true,["context"]="desktop-linux",["endpoint"]=endpoint,
             ["targetReference"]=reference,["candidateId"]=id,["scenario"]="success",["images"]=new JsonArray(new JsonObject
             { ["reference"]=reference,["id"]=id,["size"]=1024L,["labels"]=new JsonObject { ["onec.version"]="8.5.4.2072" } }) }.ToJsonString());
+        if(alias) {
+            var data=JsonNode.Parse(await File.ReadAllTextAsync(state))!;
+            data["images"]!.AsArray().Add(new JsonObject{["reference"]="local/fixture:alias",["id"]=id,["size"]=1024L,["labels"]=new JsonObject{["onec.version"]="8.5.4.2072"}});
+            await File.WriteAllTextAsync(state,data.ToJsonString());
+        }
         var probe = new Dictionary<string,string> { ["V8CI_TEST_DOCKER_STATE"]=state };
         var executable = Path.Combine(AppContext.BaseDirectory,"TestProcess","V8Ci.Gui.TestProcess.exe");
         var project = ProjectCatalog.Resolve(root);
@@ -98,16 +105,20 @@ public sealed class LocalImageCatalogTests : IDisposable
         using var registry = new OperationRegistry(Path.Combine(root,"operations"));
         var desktop = await new LocalDesktop(executable,registry,probe).ProbeAsync(owner,default);
         var store = new LocalImageSettingsStore(Path.Combine(root,"preferences"));
-        if(bound) await store.SaveAsync(new("other-project",Path.Combine(root,"other.yaml")),new(new(),[new("server",
-            new(reference,id,1024,"desktop-linux",endpoint,desktop.Identity.Fingerprint),desktop.EngineId)]),default);
+        var binding=new LocalImageBinding("server",new(reference,id,1024,"desktop-linux",endpoint,desktop.Identity.Fingerprint),desktop.EngineId);
+        var other=new LocalProjectKey("other-project",Path.Combine(root,"other","other.yaml"));
+        if(bound||rollback) await store.SaveAsync(other,new(new(),bound?[binding]:[])
+            {PreviousImage=rollback?binding with{Image=binding.Image with{Reference=id}}:null},default);
+        if(rollback&&!alias) Assert.Contains(Path.GetDirectoryName(other.ConfigurationPath)!.ToUpperInvariant(),store.RemovalProjects(desktop,binding.Image));
+        if(alias) Assert.Empty(store.RemovalProjects(desktop,binding.Image,false));
         var catalog = new LocalImageCatalog(executable,registry,store,probe);
         var listed = await catalog.ListAsync(owner,desktop,default);
-        Assert.Equal(reference,Assert.Single(listed).Reference);
-        Assert.True(listed[0].IsCiImage);
+        Assert.Contains(listed,image=>image.Reference==reference);
+        Assert.True(listed.Single(image=>image.Reference==reference).IsCiImage);
         await catalog.RemoveAsync(owner,desktop,reference,id,default);
-        if(bound) Assert.Null(store.Read(new("other-project",Path.Combine(root,"other.yaml")))!.WorkingImage);
+        if(bound||rollback) { Assert.Null(store.Read(other)!.WorkingImage);Assert.Equal(alias,store.Read(other)!.PreviousImage is not null); }
         var remaining = JsonNode.Parse(await File.ReadAllTextAsync(state))!["images"]!.AsArray();
-        Assert.Empty(remaining);
+        Assert.Equal(alias?1:0,remaining.Count);
         Assert.Empty(registry.Active);
     }
     [Fact]

@@ -205,6 +205,9 @@ public partial class ServersView : UserControl
         image.SetResourceReference(StyleProperty, "PrimaryButton");
         var imageActions = profile.RollbackImage is not null && profile.CiProvider == "GitLab"
             ? new[] { image,Button("Откатить образ",() => RollBackImageAsync(profile,transport,token)) } : [image];
+        if(profile.ImageOperationId is not null)
+            imageActions=[..imageActions,Button("Обновить CI-образ",()=>StartNewServerBuildAsync(profile,transport,token),
+                info.DockerStatus==ServerDockerStatus.Running&&profile.LocalImageDelivery is null&&profile.PendingMaintenance is null&&profile.PendingImageChange is null)];
         ContentPanel.Children.Add(Row("v8-ci", info.V8CiVersion is { Length: > 0 } version ? version : "Можно установить из релиза",
             Button(info.V8CiVersion is null ? "Установить" : "Обновить", () => ShowBinaryUpdate(profile, transport, token))));
         AppendDocker(profile, transport, info, token);

@@ -45,6 +45,8 @@ public partial class ServersView
             update.SetResourceReference(StyleProperty, "PrimaryButton");
             var configuredImage=Shell.Run?.RunImageReference;
             var actions=new List<Button>{update};
+            if(hasSession)
+                actions.Add(Button("Обновить CI-образ",()=>StartNewLocalImageBuildAsync(key,ct),localDesktop is not null));
             if(preferences.PreviousImage is {} previous && localDesktop is {} rollbackDesktop)
                 actions.Add(Button("Откатить образ",async()=>
                 {
@@ -64,6 +66,16 @@ public partial class ServersView
         catch (OperationCanceledException) { }
         catch (Exception error) when (error is IOException or InvalidOperationException or UnauthorizedAccessException or System.Text.Json.JsonException)
         { if (revision == localPageRevision && selected is null) ShowResult(error.Message, false); }
+    }
+
+    internal Task StartNewLocalImageBuildAsync(LocalProjectKey key,CancellationToken ct)
+    {
+        if(Shell.Documents is not {} documents||LocalProjectKey.From(documents)!=key||
+            !Shell.LocalImageBuilds.TryGetValue(key,out var session)||session.Result is not {Uncertain:false}||
+            Shell.LocalImages.Read(key)?.PendingApply is not null||!Shell.Operations.CanUseProject(documents.Project))
+            throw new IOException("Прежняя сборка ещё не завершена или требует проверки. Откройте сборку и проверьте состояние.");
+        Shell.LocalImageBuilds.Remove(key);
+        return ShowLocalImageBuildAsync(ct);
     }
 
     private static Dictionary<string,string> HostEnvironment() => Environment.GetEnvironmentVariables().Cast<System.Collections.DictionaryEntry>()
@@ -106,7 +118,7 @@ public partial class ServersView
             var delete=Button("Удалить",async()=>
             {
                 var affected=Shell.LocalImages.RemovalProjects(desktop,new(image.Reference,image.Id,0,desktop.Identity.Context,desktop.Identity.Endpoint,desktop.Identity.Fingerprint));
-                var warning=affected.Count==0?"":"\nБудет снят выбор этого образа для проектов:\n"+string.Join("\n",affected);
+                var warning=affected.Count==0?"":"\nСвязанные проекты (при удалении образа привязки будут сняты):\n"+string.Join("\n",affected);
                 if(!Confirm("Удалить образ "+image.Reference+" с текущего ПК?"+warning,"Удалить образ"))return;
                 await catalog.RemoveAsync(owner,desktop,image.Reference,image.Id,ct);
                 Shell.Run?.ImageSelectionChanged();

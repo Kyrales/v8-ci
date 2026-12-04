@@ -40,6 +40,7 @@ internal static class ComponentDockerFixture
             foreach (var row in (state["imageListRows"]?.AsArray()??images).Where(row => args.Length != 9 || row!["reference"]!.GetValue<string>() == args[8]["reference=".Length..]))
             {
                 var reference = row!["reference"]!.GetValue<string>(); var digest = reference.IndexOf('@');
+                if(args[^1]=="{{.ID}}") {Console.WriteLine(row["id"]!.GetValue<string>());continue;}
                 var name = digest < 0 ? reference : reference[..digest]; var colon = name.LastIndexOf(':');
                 Console.WriteLine(JsonSerializer.Serialize(new { ID = row["id"]!.GetValue<string>(), Repository = colon < 0 ? name : name[..colon], Tag = colon < 0 ? "<none>" : name[(colon + 1)..], Digest = digest < 0 ? "<none>" : reference[(digest + 1)..] }));
             }
@@ -84,7 +85,11 @@ internal static class ComponentDockerFixture
         {
             if (scenario == "delete-failure") return 9;
             if (scenario == "cleanup" && args[4].StartsWith("v8-ci-component-build:", StringComparison.Ordinal)) return 9;
-            var row = images.FirstOrDefault(row => row!["reference"]!.GetValue<string>() == args[4]); if (row is null) return 4; images.Remove(row); await Save(); return 0;
+            var row = images.FirstOrDefault(row => row!["reference"]!.GetValue<string>() == args[4]); if (row is null) return 4;
+            var removedId=row!["id"]!.GetValue<string>();images.Remove(row);await Save();
+            Console.WriteLine("Untagged: "+args[4]);
+            if(!images.Any(item=>item!["id"]!.GetValue<string>()==removedId))Console.WriteLine("Deleted: "+removedId);
+            return 0;
         }
         if (args[2] == "build")
         {
