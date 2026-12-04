@@ -212,7 +212,8 @@ public partial class ServersView
                     await LocalDockerCommand.RunAsync(DockerExecutable(),Shell.Operations,owner,desktop,["image","tag",artifact.Image.Id,tag],token);
                     await DockerImageTransfer.SendAsync(DockerExecutable(),owner,desktop,tag,artifact.Image.Id,session.ServerTransport!,command,
                         new Progress<LocalBuildProgress>(session.Report),token,Shell.Operations);
-                },new Progress<LocalBuildProgress>(session.Report),ct);
+                },new Progress<LocalBuildProgress>(session.Report),ct,
+                    token=>LocalImageLayers.ReadAsync(artifact.Desktop,artifact.Image.Id,token));
                 var finalized=await FinalizeTransferredImageAsync(profile,session.ServerTransport!,key,checkpoint,imported,ct);
                 // Verify and retry owned cleanup even when the first finalizer lost a cleanup acknowledgement.
                 await service.ImportLocalAsync(checkpoint,(_,_,_)=>throw new IOException("Итоговый образ уже должен быть загружен."),null,ct);

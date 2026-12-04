@@ -67,7 +67,7 @@ internal static class ComponentDockerFixture
             else Console.WriteLine(JsonSerializer.Serialize(new { Id = row["id"]!.GetValue<string>(), Size = row["size"]!.GetValue<long>() }));
             return 0;
         }
-        if(args[2]=="ps")return 0;
+        if(args[2]=="ps"){if(state["imageContainer"]?.GetValue<bool>()==true)Console.WriteLine("fixture-container");return 0;}
         if (args[2] == "image" && args[3] == "tag")
         {
             var row = Find(args[4]); if (row is null) return 4; Tag(row, args[5]);
@@ -82,6 +82,7 @@ internal static class ComponentDockerFixture
         }
         if (args[2] == "image" && args[3] == "rm")
         {
+            if (scenario == "delete-failure") return 9;
             if (scenario == "cleanup" && args[4].StartsWith("v8-ci-component-build:", StringComparison.Ordinal)) return 9;
             var row = images.FirstOrDefault(row => row!["reference"]!.GetValue<string>() == args[4]); if (row is null) return 4; images.Remove(row); await Save(); return 0;
         }

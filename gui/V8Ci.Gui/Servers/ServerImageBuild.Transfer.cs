@@ -44,7 +44,8 @@ public sealed partial class ServerImageBuild
     }
 
     internal async Task<RemoteImageBuildState> ImportLocalAsync(LocalServerImageCheckpoint checkpoint,
-        Func<string, string, CancellationToken, Task> send, IProgress<LocalBuildProgress>? progress, CancellationToken ct)
+        Func<string, string, CancellationToken, Task> send, IProgress<LocalBuildProgress>? progress, CancellationToken ct,
+        Func<CancellationToken,Task<IReadOnlyList<ImageLayer>?>>? readLayers=null)
     {
         if (!checkpoint.Matches(profile, checkpoint.Project) || checkpoint.Artifact is not { } artifact || checkpoint.RemoteEngineId is not { } engine ||
             artifact.BuildOperationId == Guid.Empty || !Hash.IsMatch(artifact.Image.Id) || artifact.Inputs.RunnerVersion is not { } runnerVersion ||
@@ -133,8 +134,8 @@ public sealed partial class ServerImageBuild
             """;
         if (probe.ExitCode != 0)
         {
-            await RequireComponentStorageAsync(checked(Math.Max(artifact.Image.SizeBytes * 2, 512L << 20)), ct,includeStateStorage:false,component:"CI-образа");
-            progress?.Report(new("transfer", "Передача готового CI-образа на сервер"));
+            var space=await CheckTransferStorageAsync(artifact.Image.SizeBytes,readLayers is null?null:await readLayers(ct),ct);
+            progress?.Report(new("transfer", "Передача готового CI-образа на сервер. "+space.Detail));
             var load = LinuxText($$"""
                 set -euo pipefail
                 umask 077

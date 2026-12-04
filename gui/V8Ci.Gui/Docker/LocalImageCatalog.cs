@@ -84,7 +84,7 @@ public sealed class LocalImageCatalog(string executable, OperationRegistry regis
         if(image.Id!=expectedId)throw new IOException("Образ изменился. Обновите список.");
         void ProtectBinding()
         {
-            if(store.ProtectedBindings().Any(binding=>binding.EngineId==desktop.EngineId&&binding.Image.Endpoint==desktop.Identity.Endpoint&&
+            if(store.ProtectedBindings(includeSelections: false).Any(binding=>binding.EngineId==desktop.EngineId&&binding.Image.Endpoint==desktop.Identity.Endpoint&&
                 (binding.Image.Id==image.Id||binding.Image.Reference==reference)))throw new IOException("Образ используется для локального запуска или применения.");
             if(registry.Active.Any(record=>record.DockerEndpoint==desktop.Identity.Endpoint&&record.DockerImageId==image.Id))
                 throw new IOException("Образ используется выполняющейся операцией.");
@@ -109,6 +109,7 @@ public sealed class LocalImageCatalog(string executable, OperationRegistry regis
             await foreach(var _ in child.Output.ReadAllAsync(ct)){}
             var exit=await child.Completion;
             if(exit!=0){registry.FinishFailedDockerOperation(snapshot.Id,child);throw new IOException("Docker не удалил образ. Проверьте используемые контейнеры.");}
+            await store.ClearDeletedImageAsync(desktop,image,CancellationToken.None);
             registry.Release(snapshot.Id,0);
         }
         catch

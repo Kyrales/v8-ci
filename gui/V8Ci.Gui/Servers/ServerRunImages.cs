@@ -60,11 +60,25 @@ internal static class ServerRunImages
 
     internal static ServerProfile WithoutDirectSelectionProtection(ServerProfile profile)=>profile with{DirectImages=[]};
 
-    private static bool UsesDeletedReference(string reference,ServerImage image)=>
-        Docker.DockerResourceIdentity.Key("server",reference)==Docker.DockerResourceIdentity.Key("server",image.Reference);
+    internal static bool IsRemovalProtected(ServerProfile profile, ServerImage image) =>
+        ServerProjectProfiles.HasOperations(profile) || ServerProjectProfiles.ProtectedImages(profile, includeSelections: false)
+            .Any(value => Docker.DockerResourceIdentity.Key("server",value)==Docker.DockerResourceIdentity.Key("server",image.Reference) ||
+                value==image.Id || image.Digests.Contains(value,StringComparer.Ordinal));
+
+    internal static async Task RemoveAsync(ServerProfile profile, ServerImage image, IServerSsh transport, CancellationToken ct)
+    {
+        if(IsRemovalProtected(profile,image))throw new System.IO.IOException("Образ используется для отката или незавершённой операции.");
+        var registry = new ServerRegistry(transport,ServerImageTarget.Registry(profile),null,profile.DockerConfigPath,null,
+            ServerProjectProfiles.ProtectedImages(profile,includeSelections:false));
+        await registry.RemoveAsync(image.Reference,null,null,ct,image.Id);
+    }
+
+    private static bool UsesDeletedReference(string reference,ServerImage image,string id="")=>
+        Docker.DockerResourceIdentity.Key("server",reference)==Docker.DockerResourceIdentity.Key("server",image.Reference) ||
+        image.Reference==image.Id && id==image.Id;
 
     internal static IReadOnlyList<string> RemovalProjects(ServerProfile profile,ServerImage image)=>profile.DirectImages
-        .Where(pair=>UsesDeletedReference(pair.Value.Reference,image))
+        .Where(pair=>UsesDeletedReference(pair.Value.Reference,image,pair.Value.Id))
         .Select(pair=>JsonSerializer.Deserialize<string[]>(pair.Key)?.ElementAtOrDefault(1) is {} path
             ?System.IO.Path.GetDirectoryName(path)??path:pair.Key)
         .Distinct(StringComparer.OrdinalIgnoreCase)
@@ -72,10 +86,10 @@ internal static class ServerRunImages
 
     internal static ServerProfile WithoutDeletedImage(ServerProfile profile,ServerImage image)=>profile with
     {
-        DirectImages=profile.DirectImages.Where(pair=>!UsesDeletedReference(pair.Value.Reference,image))
+        DirectImages=profile.DirectImages.Where(pair=>!UsesDeletedReference(pair.Value.Reference,image,pair.Value.Id))
             .ToDictionary(pair=>pair.Key,pair=>pair.Value),
         ImageApprovals=profile.ImageApprovals.ToDictionary(pair=>pair.Key,pair=>pair.Value
-            .Where(approval=>!UsesDeletedReference(approval.Reference,image)).ToArray())
+            .Where(approval=>!UsesDeletedReference(approval.Reference,image,approval.Id)).ToArray())
     };
 
     internal static ServerProfile WithVerifiedReplacement(ServerProfile profile,RemoteImageBuildState result,string finalReference)

@@ -117,7 +117,6 @@ public partial class ServersView
         buildHere = new CheckBox { Content = "Собирать образ на текущем ПК", IsChecked = false, Margin = new Thickness(0, 8, 0, 8) };
         async Task ChangeBuildLocationAsync()
         {
-            destination.Publication.IsChecked=false;
             if(buildHere.IsChecked==true)
             {
                 destination.SetKnownRegistries([]);

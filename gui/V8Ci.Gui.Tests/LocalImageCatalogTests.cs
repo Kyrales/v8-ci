@@ -10,7 +10,7 @@ namespace V8Ci.Gui.Tests;
 public sealed class LocalImageCatalogTests : IDisposable
 {
     [Fact]
-    public async Task SelectExistingImageRejectsStaleIdAndProtectsWorkingAndRollbackImages()
+    public async Task SelectExistingImageRejectsStaleIdAndKeepsRollbackImage()
     {
         const string endpoint="npipe:////./pipe/dockerDesktopLinuxEngine";const string reference="local/project:new";
         var id="sha256:"+new string('a',64);var oldId="sha256:"+new string('b',64);
@@ -31,7 +31,7 @@ public sealed class LocalImageCatalogTests : IDisposable
         Assert.Equal(oldId,store.Read(key)!.WorkingImage!.Image.Id);
         await catalog.SelectAsync(owner,desktop,key,selected,default);
         Assert.Equal(id,store.Read(key)!.WorkingImage!.Image.Id);Assert.Equal(oldId,store.Read(key)!.PreviousImage!.Image.Reference);
-        await Assert.ThrowsAsync<IOException>(()=>catalog.RemoveAsync(owner,desktop,reference,id,default));
+        await Assert.ThrowsAsync<IOException>(()=>catalog.RemoveAsync(owner,desktop,original.Reference,oldId,default));
         await catalog.SelectAsync(owner,desktop,key,store.Read(key)!.PreviousImage!.Image,default);
         Assert.Equal(oldId,store.Read(key)!.WorkingImage!.Image.Id);
         Assert.Empty(registry.Active);
@@ -82,7 +82,7 @@ public sealed class LocalImageCatalogTests : IDisposable
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task DeletesUnusedImageButProtectsBindingFromOtherProject(bool bound)
+    public async Task DeletesImageAndClearsBindingFromOtherProject(bool bound)
     {
         const string reference = "local/fixture:8.5.4.2072_no-edt_dt";
         const string endpoint = "npipe:////./pipe/dockerDesktopLinuxEngine";
@@ -104,10 +104,10 @@ public sealed class LocalImageCatalogTests : IDisposable
         var listed = await catalog.ListAsync(owner,desktop,default);
         Assert.Equal(reference,Assert.Single(listed).Reference);
         Assert.True(listed[0].IsCiImage);
-        if(bound) await Assert.ThrowsAsync<IOException>(()=>catalog.RemoveAsync(owner,desktop,reference,id,default));
-        else await catalog.RemoveAsync(owner,desktop,reference,id,default);
+        await catalog.RemoveAsync(owner,desktop,reference,id,default);
+        if(bound) Assert.Null(store.Read(new("other-project",Path.Combine(root,"other.yaml")))!.WorkingImage);
         var remaining = JsonNode.Parse(await File.ReadAllTextAsync(state))!["images"]!.AsArray();
-        Assert.Equal(bound?1:0,remaining.Count);
+        Assert.Empty(remaining);
         Assert.Empty(registry.Active);
     }
     [Fact]

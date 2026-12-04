@@ -163,11 +163,12 @@ public sealed class ServerRegistry
         var target = await InspectImageAsync(image, ct) ?? throw new ServerRegistryException("Образ отсутствует на сервере.");
         if (confirmedId is not null && target.Id != confirmedId)
             throw new ServerRegistryException("Тег образа изменился. Обновите список образов перед удалением.");
+        var removingTag = !Digest.IsMatch(image) && !image.Contains('@') && image.LastIndexOf(':') > image.LastIndexOf('/');
         foreach (var protectedImage in new[] { activeImage, rollbackImage, workingImage, this.rollbackImage }.Concat(protectedImages)
                      .Where(value => !string.IsNullOrWhiteSpace(value)).Distinct())
         {
             if (SameReference(protectedImage, image) || protectedImage == target.Id || target.Digests.Contains(protectedImage!, StringComparer.Ordinal) ||
-                (await InspectImageAsync(protectedImage!, ct))?.Id == target.Id)
+                (!removingTag && (await InspectImageAsync(protectedImage!, ct))?.Id == target.Id))
                 throw new ServerRegistryException("Образ используется как рабочий или сохранён для отката.");
         }
         var containers = Lines(await RunDockerAsync("ps -aq --no-trunc", ct)).ToArray();

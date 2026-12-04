@@ -191,6 +191,41 @@ public sealed class RemoteMaintenanceTests
         Assert.Contains("контейнером", failure.Message);
     }
 
+    [Theory]
+    [InlineData("alias", false)]
+    [InlineData("working-tag", true)]
+    [InlineData("image-id", true)]
+    [InlineData("short-image-id", true)]
+    [InlineData("digest", true)]
+    public async Task WorkingImageProtectionDistinguishesAnotherTagFromImageDeletion(string selection, bool blocked)
+    {
+        const string working="local/project:working";
+        const string alias="registry.example/test:old";
+        var id="sha256:"+new string('a',64);
+        var reference=selection switch {"working-tag"=>working,"image-id"=>id,"short-image-id"=>id[7..19],"digest"=>"registry.example/test@"+id,_=>alias};
+        var removed=new List<string>();
+        var ssh=new FixtureSsh((command,_)=>
+        {
+            if(command.Contains("image inspect --format '{{.Id}}'"))return Ok(id);
+            if(command.Contains("image inspect"))return Ok(System.Text.Json.JsonSerializer.Serialize(new{Id=id,RepoDigests=Array.Empty<string>()}));
+            if(command.Contains("ps -aq"))return Ok();
+            if(command.Contains("image rm")){removed.Add(command);return Ok();}
+            throw new InvalidOperationException(command);
+        });
+        var registry=new ServerRegistry(ssh,"registry.example",working);
+        if(blocked)
+        {
+            await Assert.ThrowsAsync<ServerRegistryException>(()=>registry.RemoveAsync(reference,working,null,default,id));
+            Assert.Empty(removed);
+        }
+        else
+        {
+            await registry.RemoveAsync(reference,working,null,default,id);
+            Assert.Contains("image rm --no-prune -- '"+alias+"'",Assert.Single(removed));
+            Assert.DoesNotContain("--force",removed[0]);
+        }
+    }
+
     [Fact]
     public async Task ImageRemovalRejectsTagChangedAfterConfirmation()
     {

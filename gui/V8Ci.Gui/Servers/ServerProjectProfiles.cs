@@ -66,12 +66,12 @@ internal static class ServerProjectProfiles
         }
     }
 
-    internal static IReadOnlyList<string> ProtectedImages(ServerProfile profile)=>Configurations(profile).SelectMany(item=>new[]{item.WorkingImage,item.RollbackImage,
+    internal static IReadOnlyList<string> ProtectedImages(ServerProfile profile, bool includeSelections = true)=>Configurations(profile).SelectMany(item=>new[]{includeSelections?item.WorkingImage:null,item.RollbackImage,
         item.RollbackImageId,item.RollbackImageDigest,item.PendingImageChange?.PreviousReference,item.PendingImageChange?.PreviousId,item.PendingImageChange?.PreviousDigest,
         item.PendingImageChange?.NextReference,item.PendingImageChange?.NextId,item.PendingImageChange?.NextDigest})
         .Concat(Configurations(profile).SelectMany(item=>new[]{item.LocalImageDelivery?.Artifact?.Image.Id,item.LocalImageDelivery?.Artifact?.Image.Reference,
             item.LocalImageDelivery is {} delivery&&delivery.Artifact?.Inputs.TargetRepository is {} repository?repository+":"+delivery.DeliveryId.ToString("N"):null}))
-        .Concat(profile.DirectImages.Values.SelectMany(value=>new[]{value.Reference,value.Id})).OfType<string>().Where(value=>value.Length>0).Distinct(StringComparer.Ordinal).ToArray();
+        .Concat(includeSelections?profile.DirectImages.Values.SelectMany(value=>new[]{value.Reference,value.Id}):[]).OfType<string>().Where(value=>value.Length>0).Distinct(StringComparer.Ordinal).ToArray();
 
     internal static bool HasOperations(ServerProfile profile)=>Configurations(profile).Any(item=>
         item.PendingMaintenance is not null||item.PendingImageChange is not null||item.ImageOperationId is not null||item.LocalImageDelivery is not null);

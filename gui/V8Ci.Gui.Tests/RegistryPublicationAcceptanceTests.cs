@@ -14,7 +14,104 @@ namespace V8Ci.Gui.Tests;
 public sealed class RegistryPublicationAcceptanceTests
 {
     [Fact]
-    public async Task SwitchingBuildHostClearsPublicationAndRefreshesChoices()
+    public async Task SelectedTemporaryTagsCanBeDeletedOnPcAndServer88()
+    {
+        if(Environment.GetEnvironmentVariable("V8CI_SELECTED_IMAGE_DELETE_ACCEPTANCE")!="1")return;
+        using var timeout=new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        var documents=await DocumentSet.LoadAsync(ProjectCatalog.Resolve(@"F:\1C\Projects\v8_ci_gitlab"),timeout.Token);
+        var key=LocalProjectKey.From(documents);
+        var profiles=new ServerProfileStore();
+        var profile=profiles.Load(key).Single(item=>item.Host=="192.168.1.88");
+        var environment=Environment.GetEnvironmentVariables().Cast<System.Collections.DictionaryEntry>()
+            .ToDictionary(item=>(string)item.Key,item=>(string)item.Value!,StringComparer.OrdinalIgnoreCase);
+        var executable=DockerRuntime.LocateExecutable(environment);
+        var owner=new OperationSnapshot(Guid.NewGuid(),documents.Project,OperationKind.Plan,executable,[],documents.Project.RepositoryPath,environment,[],[]);
+        var root=Directory.CreateTempSubdirectory("selected-delete-acceptance-").FullName;
+        const string source="local/v8_ci_gitlab:8.5.1.1522_2026.2.2_1cd";
+        var tag="registry2.kpkrs.ru/v8-ci-acceptance/selected-delete:"+Guid.NewGuid().ToString("N");
+        try
+        {
+            using var operations=new OperationRegistry(Path.Combine(root,"operations"));
+            var desktop=await new LocalDesktop(executable,operations).ProbeAsync(owner,timeout.Token);
+            var client=new DockerClient(executable,owner);
+            var image=await client.InspectAsync(desktop.Identity.Context,source,timeout.Token);
+            var start=new ProcessStartInfo(executable){UseShellExecute=false,CreateNoWindow=true};
+            foreach(var argument in new[]{"--context",desktop.Identity.Context,"image","tag",image.Id,tag})start.ArgumentList.Add(argument);
+            using(var process=Process.Start(start)!){await process.WaitForExitAsync(timeout.Token);Assert.Equal(0,process.ExitCode);}
+            var settings=new LocalImageSettingsStore(Path.Combine(root,"preferences"));
+            await settings.SaveAsync(key,new(new(),[]){WorkingImage=new(null,image with{Reference=tag},desktop.EngineId)},timeout.Token);
+            await new LocalImageCatalog(executable,operations,settings).RemoveAsync(owner,desktop,tag,image.Id,timeout.Token);
+            Assert.Null(settings.Read(key)!.WorkingImage);
+            Assert.Null(await client.FindTagAsync(desktop.Identity.Context,tag,timeout.Token));
+            Assert.Equal(image.Id,(await client.InspectAsync(desktop.Identity.Context,source,timeout.Token)).Id);
+
+            var ssh=new ServerSsh(profile,profiles);
+            var remoteSource=await new ServerImageBuild(ssh,profile).ReadTransferTargetIdAsync(source,timeout.Token);
+            Assert.NotNull(remoteSource);
+            Assert.Equal(0,(await ssh.RunAsync("docker image tag "+ServerSsh.Quote(source)+" "+ServerSsh.Quote(tag),timeout.Token)).ExitCode);
+            var remote=new ServerImage(tag,remoteSource,[],true);
+            var isolated=ServerRunImages.WithSelection(new(){Host=profile.Host,DockerConfigPath=profile.DockerConfigPath},key,tag,remoteSource);
+            await ServerRunImages.RemoveAsync(isolated,remote,ssh,timeout.Token);
+            Assert.Null(ServerRunImages.Direct(ServerRunImages.WithoutDeletedImage(isolated,remote),key));
+            Assert.Null(await new ServerImageBuild(ssh,profile).ReadTransferTargetIdAsync(tag,timeout.Token));
+            Assert.Equal(remoteSource,await new ServerImageBuild(ssh,profile).ReadTransferTargetIdAsync(source,timeout.Token));
+        }
+        finally{Directory.Delete(root,true);}
+    }
+
+    [Fact]
+    public async Task Server88StorageEstimateUsesTheRealPcImageLayers()
+    {
+        if(Environment.GetEnvironmentVariable("V8CI_IMAGE_LAYER_STORAGE_ACCEPTANCE")!="1")return;
+        using var timeout=new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        var documents=await DocumentSet.LoadAsync(ProjectCatalog.Resolve(@"F:\1C\Projects\v8_ci_gitlab"),timeout.Token);
+        var store=new ServerProfileStore();
+        var profile=store.Load(LocalProjectKey.From(documents)).Single(item=>item.Host=="192.168.1.88");
+        var environment=Environment.GetEnvironmentVariables().Cast<System.Collections.DictionaryEntry>()
+            .ToDictionary(item=>(string)item.Key,item=>(string)item.Value!,StringComparer.OrdinalIgnoreCase);
+        var executable=DockerRuntime.LocateExecutable(environment);
+        var owner=new OperationSnapshot(Guid.NewGuid(),documents.Project,OperationKind.Plan,executable,[],documents.Project.RepositoryPath,environment,[],[]);
+        var root=Directory.CreateTempSubdirectory("layer-storage-acceptance-").FullName;
+        try
+        {
+            using var operations=new OperationRegistry(root);
+            var desktop=await new LocalDesktop(executable,operations).ProbeAsync(owner,timeout.Token);
+            var image=await new DockerClient(executable,owner).InspectAsync(desktop.Identity.Context,"local/v8_ci_gitlab:8.5.1.1522_2026.2.2_1cd",timeout.Token);
+            var layers=await LocalImageLayers.ReadAsync(desktop,image.Id,timeout.Token);
+            Assert.NotNull(layers);
+            Assert.NotEmpty(layers);
+            var estimate=await new ServerImageBuild(new ServerSsh(profile,store),profile).CheckTransferStorageAsync(image.SizeBytes,layers,timeout.Token);
+            Assert.True(estimate.RequiredBytes<image.SizeBytes*2,$"Expected shared layers: {estimate.Detail}");
+            Assert.DoesNotContain("без данных",estimate.Detail);
+        }
+        finally{Directory.Delete(root,true);}
+    }
+
+    [Fact]
+    public async Task RemovingTemporaryAliasOnServer88PreservesItsWorkingTag()
+    {
+        if(Environment.GetEnvironmentVariable("V8CI_IMAGE_DELETE_ALIAS_ACCEPTANCE")!="1")return;
+        using var timeout=new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        var documents=await DocumentSet.LoadAsync(ProjectCatalog.Resolve(@"F:\1C\Projects\v8_ci_gitlab"),timeout.Token);
+        var store=new ServerProfileStore();
+        var profile=store.Load(LocalProjectKey.From(documents)).Single(item=>item.Host=="192.168.1.88");
+        var ssh=new ServerSsh(profile,store);
+        var working=ServerRunImages.Direct(profile,LocalProjectKey.From(documents))?.Reference
+            ??throw new IOException("No selected working image on server .88");
+        var registry=new ServerRegistry(ssh,"registry2.kpkrs.ru",working,profile.DockerConfigPath);
+        var original=Assert.Single(await registry.ListImagesAsync(timeout.Token),item=>item.Reference==working);
+        var alias="registry2.kpkrs.ru/v8-ci-acceptance/delete-alias-test:"+Guid.NewGuid().ToString("N");
+        Assert.Equal(0,(await ssh.RunAsync("docker image tag "+ServerSsh.Quote(original.Id)+" "+ServerSsh.Quote(alias),timeout.Token)).ExitCode);
+        await registry.RemoveAsync(alias,working,null,timeout.Token,original.Id);
+        var remaining=await registry.ListImagesAsync(timeout.Token);
+        Assert.DoesNotContain(remaining,item=>item.Reference==alias);
+        Assert.Equal(original.Id,Assert.Single(remaining,item=>item.Reference==working).Id);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SwitchingBuildHostPreservesPublicationAndRefreshesChoices(bool publish)
     {
         if(Environment.GetEnvironmentVariable("V8CI_REGISTRY_WIZARD_ACCEPTANCE")!="1")return;
         var root=Directory.CreateTempSubdirectory("registry-host-switch-").FullName;
@@ -40,16 +137,16 @@ public sealed class RegistryPublicationAcceptanceTests
                     var original=choices.ItemsSource.Cast<string>().ToArray();
                     var buildHere=panel.Children.OfType<System.Windows.Controls.CheckBox>().Single(item=>Equals(item.Content,"Собирать образ на текущем ПК"));
                     destination.SetKnownRegistries(["stale-server.example"]);
-                    destination.Publication.IsChecked=true;
+                    destination.Publication.IsChecked=publish;
                     buildHere.IsChecked=true;
-                    Assert.False(destination.Publication.IsChecked);
+                    Assert.Equal(publish,destination.Publication.IsChecked);
                     while(!panel.Children.OfType<System.Windows.Controls.TextBlock>().Any(item=>item.Text.Contains("Сборка на ПК и передача",StringComparison.Ordinal)))
                         await Task.Delay(20,timeout.Token);
                     Assert.DoesNotContain("stale-server.example",choices.ItemsSource.Cast<string>());
+                    Assert.Equal(publish,destination.Publication.IsChecked);
                     destination.SetKnownRegistries(["stale-pc.example"]);
-                    destination.Publication.IsChecked=true;
                     buildHere.IsChecked=false;
-                    Assert.False(destination.Publication.IsChecked);
+                    Assert.Equal(publish,destination.Publication.IsChecked);
                     Assert.Equal(original,choices.ItemsSource.Cast<string>());
                 }
                 finally{shell.DisposeOperations();}

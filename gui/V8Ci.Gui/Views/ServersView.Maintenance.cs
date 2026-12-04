@@ -253,31 +253,14 @@ public partial class ServersView
                 profile=CurrentProfile(profile);
                 var affected=ServerRunImages.RemovalProjects(profile,image);
                 var warning=affected.Count==0?"":"\nБудет снят выбор этого образа для проектов:\n"+string.Join("\n",affected);
+                if(!string.IsNullOrWhiteSpace(profile.CiProvider))warning+="\nУдаляется только образ Docker на этом сервере. Настройки CI и registry сохраняются; CI может загрузить образ повторно.";
                 if (!Confirm($"Удалить образ {image.Reference} с {profile.Name}?\n{image.Id}{warning}", "Удалить образ")) return;
-                await WithCurrentImages(profile,transport,async verified =>
-                {
-                    var providerWorkingImage=verified.WorkingImage;
-                    var removable=ServerRunImages.WithoutDirectSelectionProtection(verified);
-                    if(ServerRunImages.IsProtected(removable,image))throw new IOException("Образ используется в CI, для отката или незавершённой операции.");
-                    var guarded = Registry(removable,transport);
-                    var refreshed = await guarded.ListImagesAsync(ct);
-                    if (!refreshed.Any(item => item.Reference == image.Reference && item.Id == image.Id))
-                        throw new InvalidOperationException("Образ изменился. Обновите список перед удалением.");
-                    verified = CurrentProfile(verified);
-                    var currentSelection=ServerRunImages.Direct(verified,projectKey)?.Reference;
-                    if(currentSelection is not null&&(SameImageTag(currentSelection,image.Reference)||currentSelection==image.Id||image.Digests.Contains(currentSelection,StringComparer.Ordinal)))
-                        throw new IOException("Этот образ уже выбран для текущего проекта. Сначала выберите другой образ.");
-                    removable=ServerRunImages.WithoutDirectSelectionProtection(verified);
-                    if (ServerRunImages.IsProtected(removable,image)) throw new IOException("Образ используется в CI, для отката или незавершённой операции.");
-                    guarded = new ServerRegistry(transport,ServerImageTarget.Registry(removable),removable.WorkingImage,
-                        removable.DockerConfigPath,removable.RollbackImage,
-                        ServerProjectProfiles.ProtectedImages(removable).Concat(new[]{currentSelection}.OfType<string>()).ToArray());
-                    await guarded.RemoveAsync(image.Reference,providerWorkingImage,verified.RollbackImage,ct,image.Id);
-                    profile=store.UpdateConnected(verified,projectKey,
-                        current=>ServerRunImages.WithoutDeletedImage(current,image));
-                    selected=profile;
-                    Shell.RefreshConnectedProfile(profile);
-                },ct);
+                profile=CurrentProfile(profile);
+                await ServerRunImages.RemoveAsync(profile,image,transport,ct);
+                profile=store.UpdateConnected(profile,projectKey,
+                    current=>ServerRunImages.WithoutDeletedImage(current,image));
+                selected=profile;
+                Shell.RefreshConnectedProfile(profile);
                 await RefreshImageCount(profile,transport,ct);
                 await ShowImagesAsync(profile,transport,ct);
                 ShowResult($"Образ {image.Reference} удалён с сервера.");
@@ -332,7 +315,7 @@ public partial class ServersView
             if(!action.IsEnabled)action.ToolTip="Для переключения подтвердите рабочий образ и публикацию выбранного образа в registry.";
             actions.Add(action);
         }
-        actions.Add(Button("Удалить",remove,!current&&!ServerRunImages.IsProtected(ServerRunImages.WithoutDirectSelectionProtection(profile),image)));
+        actions.Add(Button("Удалить",remove,!ServerRunImages.IsRemovalProtected(profile,image)));
         return RenderImageRow(image,current,profile.CiProvider is "GitLab" or "GitFlic"?"Используется в "+profile.CiProvider:"Используется для CI",actions.ToArray());
     }
 

@@ -105,10 +105,13 @@ public partial class ServersView
             var used=image.Reference==activeReference;
             var delete=Button("Удалить",async()=>
             {
-                if(!Confirm("Удалить образ "+image.Reference+" с текущего ПК?","Удалить образ"))return;
+                var affected=Shell.LocalImages.RemovalProjects(desktop,new(image.Reference,image.Id,0,desktop.Identity.Context,desktop.Identity.Endpoint,desktop.Identity.Fingerprint));
+                var warning=affected.Count==0?"":"\nБудет снят выбор этого образа для проектов:\n"+string.Join("\n",affected);
+                if(!Confirm("Удалить образ "+image.Reference+" с текущего ПК?"+warning,"Удалить образ"))return;
                 await catalog.RemoveAsync(owner,desktop,image.Reference,image.Id,ct);
+                Shell.Run?.ImageSelectionChanged();
                 ShowResult("Образ удалён с текущего ПК.");await ShowLocalImagesAsync(ct);
-            },!used);
+            },preferences.PendingApply is null&&Shell.Operations.CanUseProject(documents.Project));
             var actions=new List<Button>();
             if(!used)actions.Add(Button("Использовать для CI",async()=>
             {
