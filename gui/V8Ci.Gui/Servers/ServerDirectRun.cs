@@ -16,6 +16,11 @@ internal sealed record DirectRunRequest(string ProjectRoot, string Configuration
 {
     public string? ExpectedImageId { get; init; }
     public LocalProjectKey? ProjectKey { get; init; }
+    public string? ExpectedConfigurationHash { get; init; }
+}
+internal sealed class DirectStageSelectionException(string message, bool configurationChanged = false) : IOException(message)
+{
+    public bool ConfigurationChanged { get; } = configurationChanged;
 }
 internal sealed record DirectRunSubmission(string Id, string Root, string ConfigurationPath, string Pipeline, string Profile)
 {
@@ -76,33 +81,33 @@ internal sealed partial class ServerDirectRun(IServerSsh ssh, ServerProfile prof
     }
 
     internal async Task<DirectRunSubmission> StartAsync(DirectRunRequest request, CancellationToken ct,
-        IProgress<RemoteImageTransferProgress>? progress=null)
+        IProgress<RemoteImageTransferProgress>? progress=null, bool ensureAutoCleanup=false)
     {
         progress?.Report(new("Подготовка проекта для SSH-запуска…",0,0));
-        var implicitProfile=string.IsNullOrWhiteSpace(request.Profile);
-        if(implicitProfile) request=request with { Profile="__direct" };
         var id = Guid.NewGuid().ToString("D");
         var local = Path.GetFullPath(request.ProjectRoot);
         var config = Path.GetFullPath(request.ConfigurationPath, local);
         var relative = Relative(local, config);
         var git = await CaptureGitAsync(local, ct);
-        var effective = ParseConfiguration(await File.ReadAllTextAsync(config,ct));
-        var selected=effective["profiles"]?[request.Profile] as JsonObject;
-        if(implicitProfile) selected=new JsonObject();
-        if (selected is null || effective["pipelines"] is not JsonObject pipelines || !pipelines.ContainsKey(request.Pipeline))
-            throw new InvalidOperationException("Выберите существующие профиль и конвейер проекта.");
-        var executor = (selected["executor"] ?? effective["executor"])?.DeepClone() as JsonObject ?? new JsonObject();
-        executor["type"] = "docker";
-        executor["image"] = request.ImageReference;
-        selected["executor"] = executor;
-        // Only the selected profile is executed; removing others avoids shipping their credentials.
-        effective["profiles"] = new JsonObject { [request.Profile] = selected.DeepClone() };
-        effective.Remove("executor");
-        if(selected["infobase"] is not null) effective.Remove("infobase");
-        var selectedPipeline=pipelines[request.Pipeline]!.DeepClone();
-        effective["pipelines"]=new JsonObject { [request.Pipeline]=selectedPipeline };
-        effective["default_pipeline"]=request.Pipeline;
-        effective["default_profile"]=request.Profile;
+        var (configuration, hash) = await ReadDirectConfigurationAsync(config, ct);
+        if (request.ExpectedConfigurationHash is { } expectedConfig && expectedConfig != hash)
+            throw new DirectStageSelectionException("Конфигурация изменилась. Выключите и снова включите выбор этапов.", configurationChanged: true);
+        if (request.OnlyStages is { } stageIds)
+        {
+            if (stageIds.Count == 0) throw new DirectStageSelectionException("Выберите хотя бы один этап.");
+            await CheckStageSelectionSupportAsync(ct);
+        }
+        var effective = ProjectConfiguration(configuration, request.Pipeline, request.Profile, request.ImageReference);
+        request = request with { Profile = effective["default_profile"]!.GetValue<string>() };
+        var selected = (JsonObject)effective["profiles"]![request.Profile]!;
+        var executor = (JsonObject)selected["executor"]!;
+        var selectedPipeline = effective["pipelines"]![request.Pipeline];
+        if (ensureAutoCleanup)
+        {
+            var cleanup = await new ServerAutoClean(ssh, profile).InspectAsync(ct);
+            if (cleanup is { Enabled: true, Active: true } && int.TryParse(cleanup.RetentionDaysDisplay, out var days))
+                await ServerDirectCleanup.EnsureAsync(ssh, profile, days, ct);
+        }
         var steps=(selectedPipeline as JsonArray??(selectedPipeline as JsonObject)?["steps"] as JsonArray??[])
             .Select(step=>step is JsonObject specification?specification["step"]?.GetValue<string>():step?.GetValue<string>()).OfType<string>().ToArray();
         foreach(var (section,stage) in new[]{("release","release.publish"),("report","report.publish"),("notify","notify.send"),("sonar","sonar.scan")})
@@ -168,6 +173,9 @@ internal sealed partial class ServerDirectRun(IServerSsh ssh, ServerProfile prof
                     throw new InvalidOperationException("Требуется повторная проверка совместимости CI-образа.");
             }
             submission=submission with {ImageReference=image.Reference,ImageId=image.Id};
+            if (request.ExpectedConfigurationHash is { } catalogHash &&
+                (await ReadDirectConfigurationAsync(config, ct)).Hash != catalogHash)
+                throw new DirectStageSelectionException("Конфигурация изменилась. Выключите и снова включите выбор этапов.", configurationChanged: true);
             await using (var input=File.OpenRead(archive))
             {
                 progress?.Report(new("Передача проекта",0,input.Length));

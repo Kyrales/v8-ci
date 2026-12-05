@@ -18,6 +18,7 @@ public partial class MainWindow : Window
     private readonly ProjectCatalog catalog;
     public ObservableCollection<ProjectIdentity> Projects => catalog.Projects;
     public ShellViewModel Model { get; }
+    private void ShowServerRunMode(object sender, RoutedEventArgs e) => Model.ShowServerRunMode();
     private bool closeConfirmed;
     private bool closeWaiting;
     private readonly Func<bool> confirmCloseWithRecordedOperations;

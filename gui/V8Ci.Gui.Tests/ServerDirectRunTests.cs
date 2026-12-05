@@ -193,11 +193,11 @@ public sealed class ServerDirectRunTests
             await File.WriteAllTextAsync(Path.Combine(directory.FullName,".git","config"),"credential");
             await File.WriteAllTextAsync(Path.Combine(directory.FullName,"runner.yaml"),"source-set: [{name: main, type: CONFIGURATION, path: src}]\n");
             await File.WriteAllTextAsync(Path.Combine(directory.FullName,"v8project.yaml"),"unused: ${NO_COPY}\n");
-            const string original="version: 2\nproject: runner.yaml\nexecutor: {type: local, env: [NO_COPY]}\ninfobase: {password: '${NO_COPY}'}\nrelease: {publish: {gitlab: {token: '${NO_COPY}'}}}\nprofiles:\n  file:\n    executor: {type: local, env: [LICENSE]}\n    infobase: {type: file, seed: 'image:/opt/base.dt'}\n  other:\n    infobase: {password: not-selected}\npipelines: {ci: [v8.prepare], release: [{step: release.publish, token: '${NO_COPY}'}]}\n";
+            const string original="version: 2\nproject: runner.yaml\nexecutor: {type: local, env: [NO_COPY]}\ninfobase: {password: '${NO_COPY}'}\nrelease: {publish: {gitlab: {token: '${NO_COPY}'}}}\nprofiles:\n  file:\n    executor: {type: local, env: [LICENSE]}\n    infobase: {type: file, seed: 'image:/opt/base.dt'}\n  other:\n    infobase: {password: not-selected}\npipelines: {ci: [v8.prepare, {step: v8.test.va, include_tags: [A]}, {step: v8.test.va, include_tags: [B]}, release.publish], release: [{step: release.publish, token: '${NO_COPY}'}]}\n";
             var config=Path.Combine(directory.FullName,"v8ci.yaml"); await File.WriteAllTextAsync(config,original);
             var ssh=new FakeSsh();
             var service=new ServerDirectRun(ssh,new ServerProfile {StateRoot="/srv/state",WorkingImage="ci:ready"},directory.FullName);
-            var submission=await service.StartAsync(new(directory.FullName,config,"ci","file",["v8.prepare"],new Dictionary<string,string> { ["LICENSE"]="license",["NO_COPY"]="secret" },"ci:ready"),default);
+            var submission=await service.StartAsync(new(directory.FullName,config,"ci","file",["v8.prepare","v8.test.va.3"],new Dictionary<string,string> { ["LICENSE"]="license" },"ci:ready"),default);
             Assert.Equal(original,await File.ReadAllTextAsync(config));
             Assert.Equal("ci:ready",submission.ImageReference);
             Assert.Equal("sha256:"+new string('a',64),submission.ImageId);
@@ -213,6 +213,9 @@ public sealed class ServerDirectRunTests
             Assert.Equal("docker",profile.GetProperty("file").GetProperty("executor").GetProperty("type").GetString());
             Assert.Contains("\"LICENSE\":\"license\"",ssh.LaunchPayload);
             Assert.DoesNotContain("NO_COPY",ssh.LaunchPayload);
+            using var launch = JsonDocument.Parse(ssh.LaunchPayload);
+            var args = launch.RootElement.GetProperty("args").EnumerateArray().Select(value => value.GetString()).ToArray();
+            Assert.Equal(new[] { "v8.prepare", "v8.test.va.3" }, args.Where((_, index) => index > 0 && args[index - 1] == "--only-stage"));
             Assert.Equal(submission.Root+"/policy.json",submission.PolicyPath);
             Assert.Matches(@"/direct/[^/]+/\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}(?:-\d+)?$",submission.Root);
         }
@@ -311,15 +314,72 @@ public sealed class ServerDirectRunTests
         Assert.Throws<IOException>(()=>ServerDirectRun.ParseRun(submission,id,"/srv/foreign/"+id,plan,state));
     }
 
+    [Theory]
+    [InlineData(false, "--only-stage", 1)]
+    [InlineData(true, "Конфигурация изменилась", 0)]
+    public async Task PartialLaunchRejectsLegacyCliOrStaleConfigurationBeforeUpload(bool stale, string message, int sshCalls)
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            var config = Path.Combine(directory.FullName, "v8ci.yaml");
+            await File.WriteAllTextAsync(config, "version: 1\nprofiles: {file: {}}\npipelines: {ci: [v8.prepare]}\n");
+            var (_, originalHash) = await ServerDirectRun.ReadDirectConfigurationAsync(config, default);
+            if (stale) await File.AppendAllTextAsync(config, "# changed after stage selection\n");
+            var ssh = new FakeSsh { LegacyCli = true };
+            var service = new ServerDirectRun(ssh, new ServerProfile { BinaryPath = "/opt/custom/v8-ci" }, directory.FullName);
+            var error = await Assert.ThrowsAsync<DirectStageSelectionException>(() => service.StartAsync(
+                new(directory.FullName, config, "ci", "file", ["v8.prepare"], new Dictionary<string, string>(), "ci:ready")
+                { ExpectedConfigurationHash = originalHash }, default, ensureAutoCleanup: true));
+            Assert.Contains(message, error.Message);
+            Assert.Equal(stale ? null : "'/opt/custom/v8-ci' run --help", ssh.HelpCommand);
+            Assert.Equal(sshCalls, ssh.Calls);
+            Assert.Empty(ssh.Files);
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Fact]
+    public async Task PartialLaunchDiscardsStagingIfConfigurationChangesDuringServerChecks()
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            var config = Path.Combine(directory.FullName, "v8ci.yaml");
+            await File.WriteAllTextAsync(config, "version: 1\nproject: v8project.yaml\nprofiles: {file: {}}\npipelines: {ci: [v8.prepare]}\n");
+            await File.WriteAllTextAsync(Path.Combine(directory.FullName, "v8project.yaml"), "format: DESIGNER\n");
+            var (_, hash) = await ServerDirectRun.ReadDirectConfigurationAsync(config, default);
+            var ssh = new FakeSsh { OnCapabilityProbe = () => File.AppendAllText(config, "# changed during probe\n") };
+            var service = new ServerDirectRun(ssh, new ServerProfile { WorkingImage = "ci:ready" }, directory.FullName);
+            var error = await Assert.ThrowsAsync<DirectStageSelectionException>(() => service.StartAsync(
+                new(directory.FullName, config, "ci", "file", ["v8.prepare"], new Dictionary<string, string>(), "ci:ready")
+                { ExpectedConfigurationHash = hash }, default));
+            Assert.True(error.ConfigurationChanged);
+            Assert.True(ssh.CleanupRequested);
+            Assert.Empty(ssh.Files);
+            Assert.Empty(ssh.LaunchPayload);
+        }
+        finally { directory.Delete(true); }
+    }
+
     private sealed class FakeSsh:IServerSsh
     {
         internal int Calls; internal string LaunchPayload="";
         internal bool FailUpload, FailUploadAfterRead, SlowUpload, FailLaunch, CleanupRequested, LegacyImage;
         internal string? History;
+        internal bool LegacyCli;
+        internal Action? OnCapabilityProbe;
+        internal string? HelpCommand;
         internal Dictionary<string,string> Files=new();
         public Task<ServerCommandResult> RunAsync(string command,CancellationToken ct,string? standardInput=null,TimeSpan? timeout=null)
         {
             Calls++;
+            if (command.EndsWith(" run --help", StringComparison.Ordinal))
+            {
+                HelpCommand = command;
+                OnCapabilityProbe?.Invoke();
+                return Task.FromResult(new ServerCommandResult(0, LegacyCli ? "Usage: run" : "Options:\n    --only-stage <ONLY_STAGE>\n", ""));
+            }
             if (History is not null && standardInput?.Contains("result=[]")==true)
                 return Task.FromResult(new ServerCommandResult(0,History,""));
             if(standardInput?.Contains("def allocate(")==true)

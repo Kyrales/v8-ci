@@ -67,6 +67,7 @@ public sealed partial class ShellViewModel
     private int localSection;
     private int lastLocalSection;
     private Guid? remoteProfileId;
+    private RemoteWorkspace? connectedWorkspace;
     public event EventHandler? ServerDisconnectRequested;
     public ServerProfile? ConnectedServer { get; private set; }
     public bool IsServerConnected => ConnectedServer is not null;
@@ -80,13 +81,16 @@ public sealed partial class ShellViewModel
     internal void SetConnectedServer(ServerProfile? profile)
     {
         ConnectedServer = profile;
+        if (profile is null) connectedWorkspace = null;
         Changed(nameof(ConnectedServer));
         Changed(nameof(IsServerConnected));
         Changed(nameof(ConnectedServerLabel));
+        Changed(nameof(CanEnterServerRun));
     }
     internal void SetConnectedWorkspace(RemoteWorkspace workspace)
     {
         if(workspace.Connection.IsCancellationRequested)return;
+        connectedWorkspace=workspace;
         if(RemoteServer is null)localSection=SelectedSection==ServersSection?lastLocalSection:SelectedSection;
         RemoteWorkspace=workspace;
         RemoteServer=workspace.Profile;
@@ -100,8 +104,11 @@ public sealed partial class ShellViewModel
     {
         if(ConnectedServer?.Id!=profile.Id)return;
         SetConnectedServer(profile);
+        if (connectedWorkspace is { } retained && retained.Profile != profile)
+            connectedWorkspace = retained with { Profile = profile };
         if(RemoteWorkspace is not {} workspace || workspace.Profile==profile)return;
-        RemoteWorkspace=workspace with {Profile=profile};
+        RemoteWorkspace=connectedWorkspace is { } current && current.Ssh == workspace.Ssh && current.Connection == workspace.Connection
+            ? current : workspace with {Profile=profile};
         RemoteServer=profile;
         Changed(nameof(RemoteServer));Changed(nameof(RemoteServerLabel));
     }
@@ -127,6 +134,15 @@ public sealed partial class ShellViewModel
         return request.Id;
     }
     public bool ShowRemoteRun => SelectedSection == 0 && RemoteServer is not null;
+    public bool CanEnterServerRun => SelectedSection == 0 && RemoteServer is null &&
+        connectedWorkspace is { } connected && !connected.Connection.IsCancellationRequested;
+    internal void ShowServerRunMode()
+    {
+        if (CanEnterServerRun && connectedWorkspace is { } connected)
+            OpenRemoteSection(connected, 0);
+    }
+
+    internal void ShowLocalRunMode() => ReturnToLocal(0);
     public bool ShowRemoteHistory => SelectedSection == 7 && RemoteServer is not null;
     public bool ShowLocalRun => SelectedSection == 0 && RemoteServer is null && HasProject;
     public bool ShowLocalHistory => SelectedSection == 7 && RemoteServer is null && HasProject;
@@ -145,12 +161,17 @@ public sealed partial class ShellViewModel
 
     internal void OpenRemoteSection(RemoteWorkspace workspace, int section)
     {
+        if (connectedWorkspace is { } connected && connected.Profile.Id == workspace.Profile.Id &&
+            connected.Ssh == workspace.Ssh && connected.Connection == workspace.Connection)
+            workspace = connected;
         if(!ReferenceEquals(RemoteWorkspace,workspace))requestedRemoteResult=null;
         RemoteWorkspace = workspace;
         OpenRemoteSection(workspace.Profile, section);
     }
 
-    public void ReturnToLocal()
+    public void ReturnToLocal() => ReturnToLocal(localSection);
+
+    private void ReturnToLocal(int section)
     {
         if (RemoteServer is null) return;
         RemoteServer = null;
@@ -159,16 +180,17 @@ public sealed partial class ShellViewModel
         remoteProfileId = null;
         Changed(nameof(RemoteServer));
         Changed(nameof(RemoteServerLabel));
-        SelectedSection = localSection;
+        SelectedSection = section;
     }
 
     internal void NotifyServerDisconnected(Guid? profileId)
     {
+        if (profileId is not null && connectedWorkspace?.Profile.Id == profileId)
+            SetConnectedServer(null);
         if (profileId is not null && profileId == remoteProfileId)
         {
             var section = SelectedSection;
-            ReturnToLocal();
-            if (section == ServersSection) SelectedSection = ServersSection;
+            ReturnToLocal(section is 0 or ServersSection ? section : localSection);
         }
     }
 
@@ -178,6 +200,7 @@ public sealed partial class ShellViewModel
         Changed(nameof(ShowRemoteRun));
         Changed(nameof(ShowRemoteHistory));
         Changed(nameof(ShowLocalRun));
+        Changed(nameof(CanEnterServerRun));
         Changed(nameof(ShowLocalHistory));
         Changed(nameof(IsEmpty));
     }

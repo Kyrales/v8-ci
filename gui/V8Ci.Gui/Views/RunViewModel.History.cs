@@ -29,7 +29,9 @@ public sealed partial class RunViewModel
     public bool ShowAllureControl => HasAllureReport || allurePublicationStatus is not null;
     public string ResultRunId => CurrentRun?.RunId ?? "";
     private string? resultBranch;
-    public string ResultBranchLabel => "Ветка: " + (resultBranch is null ? "Не зафиксирована" : MaskResult(resultBranch));
+    public string ResultBranchLabel => IsRemoteMode && remoteSourceLabel is { } source
+        ? MaskResult(source)
+        : "Ветка: " + (resultBranch is null ? "Не зафиксирована" : MaskResult(resultBranch));
     public string ResultStartedLabel => "Начало: " + ((CurrentRun?.StartedAt ?? HistoryResult?.StartedAt)?.ToLocalTime().ToString("dd.MM.yyyy HH:mm:ss") ?? "Нет данных");
     public string ResultDurationLabel
     {

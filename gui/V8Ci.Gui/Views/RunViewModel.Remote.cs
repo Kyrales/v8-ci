@@ -6,6 +6,7 @@ namespace V8Ci.Gui.Views;
 public sealed partial class RunViewModel
 {
     public bool IsRemoteMode { get; private set; }
+    private string? remoteSourceLabel;
     public string? StageLogUnavailableMessage { get; private set; }
     public bool HasStageLogData=>StageLogUnavailableMessage is null;
     private void SetStageLogMessage(string? message)
@@ -21,7 +22,7 @@ public sealed partial class RunViewModel
     internal Func<Task>? RemoteRefreshRequested { get; set; }
     internal Func<RunObservation,ResultArtifact,CancellationToken,Task<string>>? RemoteArtifactLoader { get; set; }
 
-    internal async Task ObserveRemoteAsync(string root,string branch,IReadOnlyList<string> secrets,CancellationToken ct,bool resetLogs=false)
+    internal async Task ObserveRemoteAsync(string root,string branch,IReadOnlyList<string> secrets,CancellationToken ct,bool resetLogs=false,string? sourceLabel=null)
     {
         SetStageLogMessage(null);
         var selected=resetLogs?RunLog.SelectedStageId:null;
@@ -40,6 +41,7 @@ public sealed partial class RunViewModel
         }
         else if(resetLogs) { RunLog=new(operationSecrets); Changed(nameof(RunLog)); }
         resultBranch = branch;
+        remoteSourceLabel = sourceLabel;
         await RefreshRunAsync(ct);
         if(resetLogs) { RunLog.SelectedStageId=selected; RunLog.AutoScroll=follow; }
         await RunLog.ReadNextPageAsync(ct);
@@ -47,6 +49,7 @@ public sealed partial class RunViewModel
 
     internal void ClearRemoteRun(bool keepConsole=false)
     {
+        remoteSourceLabel = null;
         SetStageLogMessage(null);
         ClearDisplayedRun();
         IsRemoteMode = true;

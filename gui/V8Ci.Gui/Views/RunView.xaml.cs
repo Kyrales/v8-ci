@@ -12,6 +12,9 @@ namespace V8Ci.Gui.Views;
 
 public partial class RunView : UserControl
 {
+    internal void SetRunGraphVisible(bool visible) =>
+        RunGraphHost.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
+
     private bool replacingRunImages,loadingRunImages;
     private CancellationTokenSource imageChoiceLifetime=new();
     private void CancelImageChoices()

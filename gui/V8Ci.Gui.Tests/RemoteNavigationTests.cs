@@ -11,6 +11,62 @@ namespace V8Ci.Gui.Tests;
 public sealed class RemoteNavigationTests
 {
     [Fact]
+    public void RunModeSwitchKeepsConnectionAndCurrentSection()
+    {
+        var shell = new ShellViewModel { SelectedSection = 1 };
+        var workspace = new RemoteWorkspace(new ServerProfile { Host = "example.test" }, new UnusedSsh(), default);
+        shell.SetConnectedWorkspace(workspace);
+        shell.SelectedSection = 0;
+        shell.ShowLocalRunMode();
+        Assert.Equal(0, shell.SelectedSection);
+        Assert.True(shell.CanEnterServerRun);
+        Assert.Null(shell.RemoteWorkspace);
+        var updated = workspace.Profile with { CiProvider = "GitLab" };
+        shell.RefreshConnectedProfile(updated);
+        shell.ShowServerRunMode();
+        Assert.Same(workspace.Ssh, shell.RemoteWorkspace!.Ssh);
+        Assert.Equal(updated, shell.RemoteWorkspace.Profile);
+        shell.SetConnectedServer(null);
+        shell.NotifyServerDisconnected(updated.Id);
+        Assert.Equal(0, shell.SelectedSection);
+        Assert.False(shell.CanEnterServerRun);
+        Assert.False(shell.ShowRemoteRun);
+    }
+
+    [Fact]
+    public async Task RunModeButtonsWorkWithAnActiveConnectionAndNoLocalProject()
+    {
+        var root = Directory.CreateTempSubdirectory();
+        try
+        {
+            await Sta.RunAsync(async () =>
+            {
+                var shell = new ShellViewModel(environmentRoot: root.FullName);
+                var workspace = new RemoteWorkspace(new ServerProfile { Host = "example.test" }, new UnusedSsh(), default);
+                shell.SetConnectedWorkspace(workspace);
+                var window = new MainWindow(shell, new ProjectCatalog(Path.Combine(root.FullName, "projects.json")))
+                { ShowInTaskbar = false, Left = -20000, Top = -20000, WindowStartupLocation = WindowStartupLocation.Manual };
+                try
+                {
+                    window.Show();
+                    await System.Windows.Threading.Dispatcher.Yield();
+                    Button("Локальный режим").RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
+                    Assert.False(shell.HasProject);
+                    await System.Windows.Threading.Dispatcher.Yield();
+                    Button("Серверный режим").RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
+                    Assert.Same(workspace, shell.RemoteWorkspace);
+                    Assert.True(shell.ShowRemoteRun);
+                }
+                finally { window.Close(); }
+
+                System.Windows.Controls.Button Button(string label) => Assert.Single(Walk(window)
+                    .OfType<System.Windows.Controls.Button>(), button => button.IsVisible && Equals(button.Content, label));
+            });
+        }
+        finally { root.Delete(true); }
+    }
+
+    [Fact]
     public void ConnectingInServersMakesSidebarRunAndHistoryRemoteUntilExplicitLocalMode()
     {
         var shell=new ShellViewModel();

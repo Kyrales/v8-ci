@@ -13,6 +13,49 @@ namespace V8Ci.Gui.Tests;
 public sealed class DirectRunScreenTests
 {
     [Fact]
+    public void FinishedPartialRunKeepsItsResultUntilParametersAreReopened()
+    {
+        Sta.Run(() =>
+        {
+            var view = new DirectRunsView();
+            var parameters = Assert.IsType<Expander>(view.FindName("LaunchParameters"));
+            var selector = Assert.IsType<CheckBox>(view.FindName("PartialPipeline"));
+            var host = Assert.IsType<ContentControl>(view.FindName("RunHost"));
+            var run = new RunView();
+            host.Content = run;
+            parameters.IsExpanded = true;
+            selector.IsChecked = true;
+
+            var apply = typeof(DirectRunsView).GetMethod("UpdateRunActivity", BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert.NotNull(apply);
+            apply.Invoke(view, [true]);
+            apply.Invoke(view, [false]);
+
+            var resultGraph = Assert.IsType<Border>(run.FindName("RunGraphHost"));
+            Assert.True(selector.IsChecked);
+            Assert.False(parameters.IsExpanded);
+            Assert.Equal(Visibility.Visible, resultGraph.Visibility);
+            parameters.IsExpanded = true;
+            Assert.Equal(Visibility.Collapsed, resultGraph.Visibility);
+        });
+    }
+
+    [Fact]
+    public void LaunchParametersShowPartialPipelineAndHideDuplicatePaths()
+    {
+        Sta.Run(() =>
+        {
+            var view = new DirectRunsView();
+            var selector = Assert.IsType<System.Windows.Controls.CheckBox>(view.FindName("PartialPipeline"));
+            Assert.Equal("Выполнить часть pipeline", selector.Content);
+            Assert.Null(view.FindName("ProjectPath"));
+            Assert.Null(view.FindName("ConfigurationPath"));
+            Assert.Null(view.FindName("ProjectLabel"));
+            Assert.Equal(Visibility.Collapsed, Assert.IsType<System.Windows.Controls.Button>(view.FindName("CancelButton")).Visibility);
+        });
+    }
+
+    [Fact]
     public void TransferShowsTotalRemainingSpeedAndPreparationWithoutInventedSize()
     {
         Sta.Run(()=>

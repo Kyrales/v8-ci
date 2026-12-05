@@ -116,7 +116,7 @@ public sealed class RemoteRunScreenTests
                     Set("pinnedPipeline","53");
                     var method=typeof(RemoteRunsView).GetMethod("DisplayAsync",flags)!;
                     var pipeline=new CiPipeline("53","53","p","develop","failed",null,null,DateTimeOffset.Now);
-                    async Task Refresh()=>await (Task)method.Invoke(view,[workspace,new[]{pipeline},new[]{ssh.Run()}])!;
+                    async Task Refresh()=>await (Task)method.Invoke(view,[workspace,new[]{pipeline},workspace.Connection,new[]{ssh.Run()}])!;
                     await Refresh();
                     var common=Assert.IsType<RunView>(view.FindName("RunDisplay"));
                     var model=Assert.IsType<RunViewModel>(common.DataContext);

@@ -43,6 +43,8 @@
    </StackPanel></DataTemplate></TabControl.ItemTemplate>
    <TabControl.ContentTemplate><DataTemplate><Grid><ScrollViewer VerticalScrollBarVisibility="Auto"><ScrollViewer.Style><Style TargetType="ScrollViewer"><Style.Triggers><DataTrigger Binding="{Binding DataContext.SelectedSection, RelativeSource={RelativeSource AncestorType=Window}}" Value="2"><Setter Property="Visibility" Value="Collapsed"/></DataTrigger><DataTrigger Binding="{Binding DataContext.SelectedSection, RelativeSource={RelativeSource AncestorType=Window}}" Value="7"><Setter Property="Visibility" Value="Collapsed"/></DataTrigger></Style.Triggers></Style></ScrollViewer.Style><StackPanel DataContext="{Binding DataContext, RelativeSource={RelativeSource AncestorType=Window}}">
     <TextBlock Text="{Binding SectionTitle}" FontSize="20" FontWeight="SemiBold" Margin="0,0,0,8"/>
+    <Button Content="Серверный режим" Click="ShowServerRunMode" HorizontalAlignment="Right" Margin="0,0,0,8"
+            Visibility="{Binding CanEnterServerRun, Converter={StaticResource BoolToVisibility}}"/>
     <views:ServersView>
      <views:ServersView.Style><Style TargetType="views:ServersView"><Setter Property="Visibility" Value="Collapsed"/><Style.Triggers><DataTrigger Binding="{Binding SelectedSection}" Value="8"><Setter Property="Visibility" Value="Visible"/></DataTrigger></Style.Triggers></Style></views:ServersView.Style>
     </views:ServersView>

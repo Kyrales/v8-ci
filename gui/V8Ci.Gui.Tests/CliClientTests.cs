@@ -415,9 +415,10 @@ public sealed class CliClientTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task StopProbeWaitsForRunningOrAlreadyDisposedProcess(bool exitsNaturally)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task StopProbeWaitsForRunningOrAlreadyDisposedProcess(bool exitsNaturally, bool catalogOnly)
     {
         await WithProject(async (project, _) =>
         {
@@ -435,8 +436,11 @@ public sealed class CliClientTests
             var disposed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             using var process = new PausedDisposalProcess(disposed, allowCompletion) { StartInfo = start };
             Assert.True(process.Start());
+            IReadOnlyList<string> arguments = catalogOnly
+                ? ["--config", "config.json", "plan", "ci", "--profile", "file", "--catalog-only"]
+                : ["--version"];
             var snapshot = new OperationSnapshot(Guid.NewGuid(), project, OperationKind.Plan,
-                TestExecutable, ["--version"], project.RepositoryPath, new Dictionary<string, string>(), []);
+                TestExecutable, arguments, project.RepositoryPath, new Dictionary<string, string>(), []);
             var invocation = new CliInvocation(process, snapshot, new(process.Id, null, TestExecutable, ""));
             try
             {
