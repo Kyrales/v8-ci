@@ -211,7 +211,6 @@ public partial class ServersView
                 });
                 await inputLease.DisposeAsync();
                 selected=profile;
-                if(inputs.UpdateRegistry==true)pendingRegistryPublications.Add(id);
                 var password = basePassword.Password;
                 basePassword.Clear();
                 var progressView=new RemoteImageBuildProgressView(preview.Reference,inputs.ServerWithoutInternet,preview.RequiresPush);
@@ -378,7 +377,8 @@ public partial class ServersView
             if(composition.UpdateRegistry==true&&result.Verified&&result.Reference==target)
             {
                 var publication=await finalizer.ReadPublicationAsync(operation,ct);
-                if(publication is null&&pendingRegistryPublications.Remove(operation))
+                if(publication is null && profile.ImageOperationId==operation &&
+                    profile.PendingImageInputs?.UpdateRegistry==true && profile.PendingMaintenance is null)
                     publication=await WithProtectedRegistryPushAsync(profile,transport,target,
                         token=>
                         {

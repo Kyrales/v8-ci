@@ -50,13 +50,12 @@ public partial class ServersView
             new(RegistryPublicationStatus.Warning,Warning:"Отправка не запущена. Собранный образ сохранён."); }
     }
 
-    private readonly HashSet<Guid> pendingRegistryPublications=[];
-
-    private RegistryPublicationResult ReadLocalPublication(Guid buildOperation,string reference)
+    private RegistryPublicationResult? ReadLocalPublication(Guid buildOperation,string reference)
     {
         Shell.Operations.Refresh();
         var record=Shell.Operations.Records.LastOrDefault(item=>item.Kind==OperationKind.DockerPush&&
             item.BuildOperationId==buildOperation&&item.DockerImageReference==reference);
+        if(record is null)return null;
         if(record?.State==OperationState.Succeeded&&record.PublishedDigest is {} digest)
             return new(RegistryPublicationStatus.Published,digest);
         if(record?.State==OperationState.Failed)

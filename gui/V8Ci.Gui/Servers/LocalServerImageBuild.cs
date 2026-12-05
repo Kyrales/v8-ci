@@ -42,6 +42,7 @@ public sealed record LocalServerImageCheckpoint(Guid DeliveryId, LocalProjectKey
     public string? CiProjectId { get; init; }
     public bool RemoteTargetCaptured { get; init; }
     public string? PreviousRemoteImageId { get; init; }
+    public RemoteImageBuildState? DeliveredImage { get; init; }
     internal bool Matches(ServerProfile profile, LocalProjectKey project) => Project.Canonical() == project.Canonical() &&
         (profile.ProjectScope is null || profile.ProjectScope==ServerProjectProfiles.Key(project)) &&
         Host.Equals(profile.Host, StringComparison.OrdinalIgnoreCase) && Port == profile.Port && Username == profile.Username &&

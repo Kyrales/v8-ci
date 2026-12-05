@@ -412,7 +412,7 @@ public sealed class RemoteNavigationTests
                     var localBase=Walk((DependencyObject)selectors[0].Parent).OfType<System.Windows.Controls.TextBox>()
                         .Single(item=>System.Windows.Automation.AutomationProperties.GetName(item)=="Путь на ПК");
                     localBase.Text=@"F:\exports\new seed.dt";
-                    HasPath("base/new_seed.dt");
+                    HasPath(uploaded?"base/base.dt":"base/new_seed.dt");
                     selectors[0].SelectedIndex=2;
                     localBase.Text=@"F:\databases\daily-base\1Cv8.1CD";
                     HasPath("base/daily-base/1Cv8.1CD");

@@ -11,8 +11,7 @@ public partial class ServersView
         LocalServerImageCheckpoint checkpoint,Func<OperationSnapshot,Task<RemoteImageBuildState>> action,CancellationToken ct)
     {
         var artifact=checkpoint.Artifact!;
-        // Cross-GUI ownership, also between Docker child processes; released by the OS on a crash.
-        await using var lease=AcquireTransferLease(checkpoint.DeliveryId);
+        // The caller holds the delivery lease through delivery and registry publication.
         var registry=Shell.Operations;
         registry.Refresh();
         var staleId=store.Load(key).Single(item=>item.Id==profile.Id).LocalImageDelivery?.LocalReservationId;

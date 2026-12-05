@@ -173,7 +173,8 @@ public partial class ServersView
         ServerToolbar.Visibility = Visibility.Collapsed;
         ContentPanel.Children.Clear();
         if(preferences.LastRegistryPublicationBuildId is {} publicationBuild&&preferences.LastRegistryPublicationReference is {} publicationReference)
-            ContentPanel.Children.Add(Text(ReadLocalPublication(publicationBuild,publicationReference).Message));
+            ContentPanel.Children.Add(Text((ReadLocalPublication(publicationBuild,publicationReference)??
+                new(RegistryPublicationStatus.Unconfirmed)).Message));
         var composition = new ImageCompositionView(this, preferences.Composition, false);
         composition.BasePassword.Password = await Shell.LocalImages.ReadBasePasswordAsync(key) ?? "";
         ContentPanel.Children.Add(composition);

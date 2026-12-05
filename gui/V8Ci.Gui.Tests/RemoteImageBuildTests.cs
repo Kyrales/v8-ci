@@ -47,6 +47,17 @@ public sealed class RemoteImageBuildTests
     }
 
     [Theory]
+    [InlineData(44, true)]
+    [InlineData(45, false)]
+    public async Task OnlyAnAbsentPublicationReceiptCanBeRetried(int exit, bool absent)
+    {
+        var builder=new ServerImageBuild(new FixtureSsh{PublicationReadExit=exit},Profile);
+        var result=await builder.ReadPublicationAsync(Operation,default);
+        if(absent)Assert.Null(result);
+        else Assert.Equal(RegistryPublicationStatus.Unconfirmed,result?.Status);
+    }
+
+    [Theory]
     [InlineData("warning",RegistryPublicationStatus.Warning)]
     [InlineData("unconfirmed",RegistryPublicationStatus.Unconfirmed)]
     public async Task PublicationFailurePreservesVerifiedBuild(string receipt,RegistryPublicationStatus expected)
@@ -689,6 +700,7 @@ public sealed class RemoteImageBuildTests
     {
         public string? PublicationReceipt {get;init;}
         public bool PublicationReadTimeout {get;init;}
+        public int? PublicationReadExit {get;init;}
         public long StoredBytes {get;init;}=123;
         public string? ImageMetadata {get;init;}
         public bool ImageListMissing {get;init;}
@@ -713,6 +725,8 @@ public sealed class RemoteImageBuildTests
             if(command.StartsWith("# v8-ci-reuse-local-base",StringComparison.Ordinal))
                 return Task.FromResult(new ServerCommandResult(BaseReuseExit,"",""));
             if(command.Contains("/publication'")&&PublicationReadTimeout)throw new TimeoutException("SSH timed out");
+            if(command.Contains("/publication'")&&PublicationReadExit is {} exit)
+                return Task.FromResult(new ServerCommandResult(exit,"",""));
             if(command.Contains("/publication'")&&PublicationReceipt is not null)
                 return Task.FromResult(new ServerCommandResult(0,PublicationReceipt,""));
             if(command.StartsWith("# v8-ci-system-storage describe",StringComparison.Ordinal))return Task.FromResult(new ServerCommandResult(44,"",""));

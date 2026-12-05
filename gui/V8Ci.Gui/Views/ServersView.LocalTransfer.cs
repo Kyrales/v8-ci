@@ -178,7 +178,7 @@ public partial class ServersView
         var local=new LocalImageBuildResult(artifact.Image,reference,true,false,null,TimeSpan.Zero)
             {Application=new(true,false,"Локальный образ готов."),Composition=artifact.Inputs,InputFingerprint=artifact.Fingerprint,BuildOperationId=artifact.BuildOperationId};
         session.LocalReadyResult=local;
-        if (observeOnly)
+        if (observeOnly && checkpoint.DeliveredImage is null)
         {
             session.DeliveryError="Локальный образ готов. Проверьте и продолжите передачу на сервер.";
             session.DeliveryUncertain=true;
@@ -193,68 +193,92 @@ public partial class ServersView
         var checkpoint=profile.LocalImageDelivery!;
         var artifact=checkpoint.Artifact!;
         var ct=session.Cancellation.Token;
+        FileStream? deliveryLease=null;
         try
         {
-            var desktop=await new LocalDesktop(DockerExecutable(),Shell.Operations).ProbeAsync(LocalOwnerForArtifact(artifact,key,checkpoint.RepositoryPath),ct);
-            if (desktop.EngineId!=artifact.Desktop.EngineId || desktop.Identity!=artifact.Desktop.Identity)
-                throw new IOException("Docker на ПК изменился после сборки.");
-            session.Report(new("transfer","Проверка и передача готового образа на сервер"));
-            var service=new ServerImageBuild(session.ServerTransport!,profile);
-            var result=await WithLocalTransferReservationAsync(profile,key,checkpoint,async owner=>
+            deliveryLease=AcquireTransferLease(checkpoint.DeliveryId);
+            profile=UpdateTransfer(profile,key,checkpoint.DeliveryId,current=>current);
+            checkpoint=profile.LocalImageDelivery!;
+            if(checkpoint.DeliveredImage is {} delivered)
+                session.DeliveryResult=delivered;
+            else
             {
-                var imported=await service.ImportLocalAsync(checkpoint,async(tag,command,token)=>
+                var desktop=await new LocalDesktop(DockerExecutable(),Shell.Operations).ProbeAsync(LocalOwnerForArtifact(artifact,key,checkpoint.RepositoryPath),ct);
+                if (desktop.EngineId!=artifact.Desktop.EngineId || desktop.Identity!=artifact.Desktop.Identity)
+                    throw new IOException("Docker на ПК изменился после сборки.");
+                session.Report(new("transfer","Проверка и передача готового образа на сервер"));
+                var service=new ServerImageBuild(session.ServerTransport!,profile);
+                var result=await WithLocalTransferReservationAsync(profile,key,checkpoint,async owner=>
                 {
-                    var client=new DockerClient(DockerExecutable(),owner);
-                    var old=await client.FindTagAsync(desktop.Identity.Context,tag,token);
-                    if (old is not null && old.Id!=artifact.Image.Id) throw new IOException("Временный тег передачи занят другим образом.");
-                    await LocalDockerCommand.RunAsync(DockerExecutable(),Shell.Operations,owner,desktop,["image","tag",artifact.Image.Id,tag],token);
-                    await DockerImageTransfer.SendAsync(DockerExecutable(),owner,desktop,tag,artifact.Image.Id,session.ServerTransport!,command,
-                        new Progress<LocalBuildProgress>(session.Report),token,Shell.Operations);
-                },new Progress<LocalBuildProgress>(session.Report),ct,
-                    token=>LocalImageLayers.ReadAsync(artifact.Desktop,artifact.Image.Id,token));
-                var finalized=await FinalizeTransferredImageAsync(profile,session.ServerTransport!,key,checkpoint,imported,ct);
-                // Verify and retry owned cleanup even when the first finalizer lost a cleanup acknowledgement.
-                await service.ImportLocalAsync(checkpoint,(_,_,_)=>throw new IOException("Итоговый образ уже должен быть загружен."),null,ct);
-                return finalized;
-            },ct);
-            await using var inputLease=await AcquireServerInputLeaseAsync(profile,ct);
-            await using var tagLease=await AcquireServerTagLeaseAsync(profile,result.Reference,ct);
-            profile=UpdateTransfer(profile,key,checkpoint.DeliveryId,current=>current with{LastBuiltImage=result.Reference,LastBuiltImageId=result.ImageId});
-            profile=UpdateTransfer(profile,key,checkpoint.DeliveryId,current=>
-            {
-                var updated=current with{ ImageInputs=artifact.Inputs,
-                    DistributionCleanupInputs=current.ImageInputs is {} old&&old!=artifact.Inputs
-                        ?[..current.DistributionCleanupInputs,old]:current.DistributionCleanupInputs };
-                return updated;
-            });
-            if(!profile.DoNotStoreDistributions)await ServerSoftwareMigration.RunAsync(session.ServerTransport!,store,profile,ct);
-            try
-            {
-                await ServerDistributionCleanup.RunAsync(session.ServerTransport!,store,profile,result.Reference,result.ImageId!,ct);
+                    var imported=await service.ImportLocalAsync(checkpoint,async(tag,command,token)=>
+                    {
+                        var client=new DockerClient(DockerExecutable(),owner);
+                        var old=await client.FindTagAsync(desktop.Identity.Context,tag,token);
+                        if (old is not null && old.Id!=artifact.Image.Id) throw new IOException("Временный тег передачи занят другим образом.");
+                        await LocalDockerCommand.RunAsync(DockerExecutable(),Shell.Operations,owner,desktop,["image","tag",artifact.Image.Id,tag],token);
+                        await DockerImageTransfer.SendAsync(DockerExecutable(),owner,desktop,tag,artifact.Image.Id,session.ServerTransport!,command,
+                            new Progress<LocalBuildProgress>(session.Report),token,Shell.Operations);
+                    },new Progress<LocalBuildProgress>(session.Report),ct,
+                        token=>LocalImageLayers.ReadAsync(artifact.Desktop,artifact.Image.Id,token));
+                    var finalized=await FinalizeTransferredImageAsync(profile,session.ServerTransport!,key,checkpoint,imported,ct);
+                    // Verify and retry owned cleanup even when the first finalizer lost a cleanup acknowledgement.
+                    await service.ImportLocalAsync(checkpoint,(_,_,_)=>throw new IOException("Итоговый образ уже должен быть загружен."),null,ct);
+                    return finalized;
+                },ct);
+                await using var inputLease=await AcquireServerInputLeaseAsync(profile,ct);
+                await using var tagLease=await AcquireServerTagLeaseAsync(profile,result.Reference,ct);
+                profile=UpdateTransfer(profile,key,checkpoint.DeliveryId,current=>current with{LastBuiltImage=result.Reference,LastBuiltImageId=result.ImageId});
+                profile=UpdateTransfer(profile,key,checkpoint.DeliveryId,current=>
+                {
+                    var updated=current with{ ImageInputs=artifact.Inputs,
+                        DistributionCleanupInputs=current.ImageInputs is {} old&&old!=artifact.Inputs
+                            ?[..current.DistributionCleanupInputs,old]:current.DistributionCleanupInputs };
+                    return updated;
+                });
+                if(!profile.DoNotStoreDistributions)await ServerSoftwareMigration.RunAsync(session.ServerTransport!,store,profile,ct);
+                try
+                {
+                    await ServerDistributionCleanup.RunAsync(session.ServerTransport!,store,profile,result.Reference,result.ImageId!,ct);
+                }
+                catch(Exception cleanupError) when(!ct.IsCancellationRequested&&cleanupError is not OperationCanceledException&&TransferError(cleanupError))
+                {
+                    session.DeliveryWarning="Образ доставлен и проверен. Предупреждение: не удалось завершить очистку временных файлов. "+cleanupError.Message;
+                    session.Append(session.DeliveryWarning);
+                }
+                profile=UpdateTransfer(profile,key,checkpoint.DeliveryId,current=>current with
+                {
+                    LocalImageDelivery=artifact.Inputs.UpdateRegistry==true
+                        ? current.LocalImageDelivery! with { Stage="delivered",DeliveredImage=result with { Log="" } } : null
+                });
+                session.DeliveryResult=result;
+                session.Report(new("complete","CI-образ готов на ПК и на сервере"));
+                if (Shell.Documents is { } documents && LocalProjectKey.From(documents)==key && selected?.Id==profile.Id)
+                { profiles.Clear(); profiles.AddRange(LoadProfiles()); selected=profile; Shell.RefreshConnectedProfile(profile); }
             }
-            catch(Exception cleanupError) when(!ct.IsCancellationRequested&&cleanupError is not OperationCanceledException&&TransferError(cleanupError))
-            {
-                session.DeliveryWarning="Образ доставлен и проверен. Предупреждение: не удалось завершить очистку временных файлов. "+cleanupError.Message;
-                session.Append(session.DeliveryWarning);
-            }
-            profile=UpdateTransfer(profile,key,checkpoint.DeliveryId,current=>current with{LocalImageDelivery=null});
-            session.DeliveryResult=result;
-            session.Report(new("complete","CI-образ готов на ПК и на сервере"));
-            if (Shell.Documents is { } documents && LocalProjectKey.From(documents)==key && selected?.Id==profile.Id)
-            { profiles.Clear(); profiles.AddRange(LoadProfiles()); selected=profile; Shell.RefreshConnectedProfile(profile); }
         }
         catch (Exception error) when (TransferError(error))
         { session.DeliveryError="Локальный образ сохранён. Доставка требует проверки: "+error.Message; session.DeliveryUncertain=true; }
         try
         {
-            if (artifact.Inputs.UpdateRegistry == true && !ct.IsCancellationRequested && session.Publication is null)
+            if (deliveryLease is not null && artifact.Inputs.UpdateRegistry == true && !ct.IsCancellationRequested)
             {
-                var owner = LocalOwnerForArtifact(artifact, key, checkpoint.RepositoryPath);
-                Task<RegistryPublicationResult> Publish(CancellationToken token) => PublishLocalImageAsync(owner, artifact.Desktop,
-                    artifact.Inputs, artifact.Image.Reference, artifact.Image.Id, checkpoint.DeliveryId, token, profile);
-                session.Publication = profile.CiProvider == "GitLab"
-                    ? await WithProtectedRegistryPushAsync(profile, session.ServerTransport!, artifact.Image.Reference, Publish, ct)
-                    : await Publish(ct);
+                profile=store.Load(key).SingleOrDefault(item=>item.Id==profile.Id)??throw new IOException("Профиль доставки недоступен.");
+                if(profile.LocalImageDelivery?.DeliveryId!=checkpoint.DeliveryId) return;
+                if(!checkpoint.Matches(profile,key))throw new IOException("Подключение изменилось.");
+                session.Publication=ReadLocalPublication(checkpoint.DeliveryId,artifact.Image.Reference)??session.Publication;
+                if(session.Publication is null && profile.PendingMaintenance is null)
+                {
+                    var owner = LocalOwnerForArtifact(artifact, key, checkpoint.RepositoryPath);
+                    Task<RegistryPublicationResult> Publish(CancellationToken token) => PublishLocalImageAsync(owner, artifact.Desktop,
+                        artifact.Inputs, artifact.Image.Reference, artifact.Image.Id, checkpoint.DeliveryId, token, profile);
+                    session.Publication = profile.CiProvider == "GitLab"
+                        ? await WithProtectedRegistryPushAsync(profile, session.ServerTransport!, artifact.Image.Reference, Publish, ct)
+                        : await Publish(ct);
+                }
+                if(profile.LocalImageDelivery.DeliveredImage is not null &&
+                    session.Publication?.Status is RegistryPublicationStatus.Published or RegistryPublicationStatus.Warning)
+                    UpdateTransfer(profile,key,checkpoint.DeliveryId,current=>current.PendingMaintenance is null
+                        ? current with{LocalImageDelivery=null} : current);
             }
         }
         catch (Exception error) when (TransferError(error))
@@ -264,6 +288,7 @@ public partial class ServersView
         }
         finally
         {
+            deliveryLease?.Dispose();
             session.Finish(local with { Duration = session.Clock.Elapsed });
         }
     }

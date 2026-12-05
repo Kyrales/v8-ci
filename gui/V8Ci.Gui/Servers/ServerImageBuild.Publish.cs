@@ -9,9 +9,12 @@ public sealed partial class ServerImageBuild
 {
     internal async Task<RegistryPublicationResult?> ReadPublicationAsync(Guid operation,CancellationToken ct)
     {
-        var path=Quote((await ResolveOperationPathAsync(operation,ct))+"/publication");
+        var directory=await ResolveOperationPathAsync(operation,ct);
+        var path=Quote(directory+"/publication");
+        var parent=Quote(directory);
         ServerCommandResult result;
-        try {result=await ssh.RunAsync($"if test -f {path} && test ! -L {path}; then cat -- {path}; else exit 44; fi",ct);}
+        try {result=await ssh.RunAsync($"test -d {parent} && test -r {parent} && test -x {parent} || exit 45; "+
+            $"if test -L {path}; then exit 45; elif test -f {path}; then cat -- {path}; elif test -e {path}; then exit 45; else exit 44; fi",ct);}
         catch(Exception error) when(error is IOException or TimeoutException or OperationCanceledException or Renci.SshNet.Common.SshException)
         { return new(RegistryPublicationStatus.Unconfirmed); }
         if(result.ExitCode==44)return null;
@@ -40,6 +43,7 @@ public sealed partial class ServerImageBuild
                 exec 8> "$op/finalize.lock"; flock -n 8 || exit 75
                 [[ ! -L {{Quote(tagLock)}} ]]
                 exec 7> {{Quote(tagLock)}}; flock -n 7 || exit 75
+                [[ ! -L "$op/publication" ]]
                 if [[ -e "$op/publication" ]]; then exit 0; fi
                 {{(inputs.RegistryDockerEngineId is {} engine?"[[ $("+publishDocker+" info --format "+Quote("{{.ID}}")+") == "+Quote(engine)+" ]] || exit 45":"")}}
                 [[ $({{publishDocker}} image inspect --format {{Quote("{{.Id}}")}} -- {{Quote(finalized.Reference)}}) == {{Quote(finalized.ImageId)}} ]] || exit 45
