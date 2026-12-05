@@ -1,5 +1,6 @@
 import base64
 import contextlib
+import errno
 import fcntl
 import hashlib
 import json
@@ -82,46 +83,44 @@ def destination_path(text, sha):
     return Path(text)
 
 
+def link_or_copy(source, target, sha):
+    try:
+        os.link(source, target)
+    except OSError as error:
+        if error.errno != errno.EXDEV:
+            raise
+        with source.open('rb') as original, target.open('xb') as output:
+            shutil.copyfileobj(original, output)
+            output.flush()
+            os.fchmod(output.fileno(), os.fstat(original.fileno()).st_mode & 0o777)
+            os.fsync(output.fileno())
+    if digest(target) != sha:
+        raise ValueError('Software copy checksum changed')
+
+
 def publish_file(source, target, sha, size, allowed=()):
     mounts=[re.sub(r'\\([0-7]{3})',lambda m:chr(int(m[1],8)),row.split()[4]) for row in open('/proc/self/mountinfo')]
     if any(str(target)==m or str(target).startswith(m+'/') for m in mounts if m==str(root/'inputs') or m.startswith(str(root/'inputs')+'/')):
         raise ValueError('Refusing to publish inside mounted inputs')
     directory(target.parent)
-    if target.exists() and digest(target) != sha:
+    replace = target.exists() and digest(target) != sha
+    if replace:
         previous = digest(target)
         registered = manifest.get('Files', {}).get(str(target.relative_to(software)), {})
         if previous not in allowed and registered.get('Sha256') != previous:
             raise ValueError('Refusing to replace unregistered software')
-        with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as stream:
-            temporary = Path(stream.name)
-        try:
-            temporary.unlink()
-            os.link(source, temporary)
-            if digest(temporary) != sha:
-                raise ValueError('Replacement checksum changed')
-            os.replace(temporary, target)
-        finally:
-            temporary.unlink(missing_ok=True)
-    if not target.exists():
-        # Reuse identical bytes across versions; never replace a published object.
-        equivalent = next((p for p in software.glob('*/*/' + sha + '/*') if p != target and p.name in ('platform.run', 'edt.tar.gz', 'v8-runner') and digest(p) == sha), source)
-        try:
-            os.link(equivalent, target)
-        except OSError as error:
-            if error.errno != 18:  # EXDEV only: the legacy tree may use another filesystem.
-                raise
-            with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as stream:
-                temporary = Path(stream.name)
-                with source.open('rb') as original:
-                    shutil.copyfileobj(original, stream)
-                stream.flush()
-                os.fsync(stream.fileno())
-            try:
-                if digest(temporary) != sha:
-                    raise ValueError('Copy checksum changed')
+    if replace or not target.exists():
+        # A private directory on the destination filesystem keeps partial copies hidden.
+        with tempfile.TemporaryDirectory(prefix='.migration-', dir=target.parent) as staging:
+            temporary = Path(staging) / target.name
+            equivalent = source if replace else next(
+                (p for p in software.glob('*/*/' + sha + '/*')
+                 if p != target and p.name in ('platform.run', 'edt.tar.gz', 'v8-runner') and digest(p) == sha), source)
+            link_or_copy(equivalent, temporary, sha)
+            if replace:
+                os.replace(temporary, target)
+            else:
                 os.link(temporary, target)
-            finally:
-                temporary.unlink(missing_ok=True)
     if digest(target) != sha or target.stat().st_size != size or digest(source) != sha:
         raise ValueError('Software input changed while publishing')
     fd = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)

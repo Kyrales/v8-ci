@@ -4,9 +4,11 @@ Run: python3 tests/shell/software-migration.py
 All writes stay in TemporaryDirectory; no server or Docker access is used.
 """
 
+import ast
 import base64
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -150,7 +152,41 @@ def recognized_orphans_and_foreign_files():
     print('PASS recognized short/readable duplicates, base and foreign preservation, repeat')
 
 
+def cross_filesystem_publish():
+    # Exercise the actual publisher on two devices without mounting over inputs.
+    module = ast.parse(TEMPLATE)
+    functions = [node for node in module.body if isinstance(node, ast.FunctionDef)
+                 and node.name in ('physical_directory', 'owned', 'digest', 'directory', 'link_or_copy', 'publish_file')]
+    with tempfile.TemporaryDirectory() as work, tempfile.TemporaryDirectory(dir='/dev/shm') as other:
+        store = Store(work)
+        source = Path(other) / 'platform.run'
+        source.write_bytes(b'new')
+        source.chmod(0o700)
+        assert source.stat().st_dev != store.software.stat().st_dev
+        target = store.software / 'platform.run'
+        namespace = dict(root=store.root, software=store.software, uid=os.geteuid(), digests={})
+        exec('import errno, hashlib, os, re, shutil, stat, tempfile\nfrom pathlib import Path', namespace)
+        exec(compile(ast.Module(body=functions, type_ignores=[]), '<migration>', 'exec'), namespace)
+        publish = namespace['publish_file']
+        publish(source, target, checksum(b'new'), 3)
+        assert target.read_bytes() == b'new' and target.stat().st_mode & 0o777 == 0o700
+        source.write_bytes(b'updated')
+        namespace['manifest'] = {'Files': {target.name: {'Sha256': checksum(b'new')}}}
+        try:
+            publish(source, target, checksum(b'wrong'), 7)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('bad checksum was accepted')
+        assert target.read_bytes() == b'new'
+        publish(source, target, checksum(b'updated'), 7)
+        assert target.read_bytes() == b'updated' and target.stat().st_mode & 0o777 == 0o700
+        assert not list(store.software.glob('.migration-*'))
+    print('PASS EXDEV create and replace with mode preservation and checksum rollback')
+
+
 if __name__ == '__main__':
     collisions_and_replay()
     recognized_orphans_and_foreign_files()
+    cross_filesystem_publish()
     print('Software migration Linux regressions passed')
