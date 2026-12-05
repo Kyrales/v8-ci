@@ -9,6 +9,39 @@ namespace V8Ci.Gui.Docker;
 
 public sealed class LocalImageApplication
 {
+    internal static void RequireUnboundTarget(IEnumerable<LocalImageBinding> bindings, string engineId, string reference, string imageId)
+    {
+        if (bindings.Any(binding => binding.EngineId == engineId &&
+            DockerResourceIdentity.Key(binding.Image.Endpoint,binding.Image.Reference)==DockerResourceIdentity.Key(binding.Image.Endpoint,reference) && binding.Image.Id != imageId))
+            throw new IOException("Итоговый тег уже выбран для локального запуска другого образа. Выберите другое имя образа.");
+    }
+
+    // Used by build-for-server: publish a local tag without selecting a local execution target.
+    internal async Task<LocalApplyResult> SaveTagAsync(LocalBuildTarget target, LocalImageBuildResult built, CancellationToken ct)
+    {
+        var changed = false;
+        try
+        {
+            if (!built.Verified || built.Uncertain || built.Candidate is not { } image || built.FinalReference != target.FinalReference)
+                throw new IOException("Локальный образ ещё не проверен.");
+            RequireUnboundTarget(store.ProtectedBindings(), target.Desktop.EngineId, target.FinalReference, image.Id);
+            await EnsureDesktopAsync(target, ct);
+            var client = new DockerClient(executable, target.Owner, probeEnvironment);
+            if ((await client.FindTagAsync(target.Desktop.Identity.Context, target.FinalReference, ct))?.Id != target.OldFinalImageId ||
+                (await client.InspectAsync(target.Desktop.Identity.Context, image.Reference, ct)).Id != image.Id ||
+                !await ReadinessService.FilesMatchAsync(target.Owner, ct))
+                throw new IOException("Локальный тег или входы изменились во время сборки.");
+            changed = true;
+            await LocalDockerCommand.RunAsync(executable, registry, target.Owner, target.Desktop,
+                ["image", "tag", image.Id, target.FinalReference], ct, probeEnvironment);
+            await EnsureDesktopAsync(target, ct);
+            if ((await client.InspectAsync(target.Desktop.Identity.Context, target.FinalReference, ct)).Id != image.Id)
+                throw new IOException("Итоговый локальный тег не подтверждён.");
+            return new(true, false, "Локальный образ готов; настройки запуска сохранены.");
+        }
+        catch (Exception error) when (error is IOException or InvalidOperationException or OperationCanceledException or TimeoutException)
+        { return new(false, changed, error.Message); }
+    }
     private readonly LocalImageSettingsStore store;
     private readonly OperationRegistry registry;
     private readonly string executable;

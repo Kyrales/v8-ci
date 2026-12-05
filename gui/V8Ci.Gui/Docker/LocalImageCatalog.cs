@@ -84,7 +84,7 @@ public sealed class LocalImageCatalog(string executable, OperationRegistry regis
         if(image.Id!=expectedId)throw new IOException("Образ изменился. Обновите список.");
         void ProtectBinding()
         {
-            if(store.ProtectedBindings().Any(binding=>binding.EngineId==desktop.EngineId&&binding.Image.Endpoint==desktop.Identity.Endpoint&&
+            if(store.ProtectedBindings(includeSelections: false, includeRollback: false).Any(binding=>binding.EngineId==desktop.EngineId&&binding.Image.Endpoint==desktop.Identity.Endpoint&&
                 (binding.Image.Id==image.Id||binding.Image.Reference==reference)))throw new IOException("Образ используется для локального запуска или применения.");
             if(registry.Active.Any(record=>record.DockerEndpoint==desktop.Identity.Endpoint&&record.DockerImageId==image.Id))
                 throw new IOException("Образ используется выполняющейся операцией.");
@@ -93,7 +93,7 @@ public sealed class LocalImageCatalog(string executable, OperationRegistry regis
         var environment=DockerRuntime.CreateHostEnvironment(owner.Environment);
         if(probeEnvironment is not null)foreach(var pair in probeEnvironment)environment[pair.Key]=pair.Value;
         var snapshot=new OperationSnapshot(Guid.NewGuid(),owner.Project,OperationKind.DockerBuild,executable,
-            ["--context",desktop.Identity.Context,"image","rm",reference],owner.WorkingDirectory,environment,[],owner.SensitiveValues,
+            ["--context",desktop.Identity.Context,"image","rm",reference,"--no-prune"],owner.WorkingDirectory,environment,[],owner.SensitiveValues,
             dockerImageReference:reference,resourceKeys:[DockerResourceIdentity.Key(desktop.Identity.Endpoint,reference),DockerResourceIdentity.Key(desktop.Identity.Endpoint,image.Id)],
             dockerEndpoint:desktop.Identity.Endpoint,dockerContext:desktop.Identity.Context);
         await registry.ReserveAsync(snapshot,ct);
@@ -109,6 +109,18 @@ public sealed class LocalImageCatalog(string executable, OperationRegistry regis
             await foreach(var _ in child.Output.ReadAllAsync(ct)){}
             var exit=await child.Completion;
             if(exit!=0){registry.FinishFailedDockerOperation(snapshot.Id,child);throw new IOException("Docker не удалил образ. Проверьте используемые контейнеры.");}
+            var imageIdRemoved=false;
+            try
+            {
+                await EnsureAsync(owner,desktop,CancellationToken.None);
+                var all=await runtime.ProbeAsync(owner,["--context",desktop.Identity.Context,"image","ls","--all","--no-trunc","--format","{{.ID}}"],CancellationToken.None);
+                var ids=all.Split('\n',StringSplitOptions.RemoveEmptyEntries|StringSplitOptions.TrimEntries);
+                await EnsureAsync(owner,desktop,CancellationToken.None);
+                imageIdRemoved=!ids.Contains(image.Id,StringComparer.Ordinal);
+            }
+            catch(Exception error) when(error is IOException or TimeoutException or JsonException or UnauthorizedAccessException)
+            { /* The tag is gone; retain ID pins until Docker confirms the ID is gone too. */ }
+            await store.ClearDeletedImageAsync(desktop,image,CancellationToken.None,imageIdRemoved);
             registry.Release(snapshot.Id,0);
         }
         catch
@@ -137,6 +149,7 @@ public sealed class LocalImageCatalog(string executable, OperationRegistry regis
         await EnsureAsync(owner,desktop,ct);
         var environment=DockerRuntime.CreateHostEnvironment(owner.Environment);
         if(probeEnvironment is not null)foreach(var pair in probeEnvironment)environment[pair.Key]=pair.Value;
+        environment["DOCKER_CONFIG"]=RegistryDockerConfig.ForDesktop(owner);
         var snapshot=new OperationSnapshot(Guid.NewGuid(),owner.Project,OperationKind.DockerBuild,executable,
             ["--context",desktop.Identity.Context,"login","--username",user,"--password-stdin",host],owner.WorkingDirectory,environment,[],
             owner.SensitiveValues.Append(password).ToArray(),resourceKeys:["docker-login|"+host],dockerEndpoint:desktop.Identity.Endpoint,dockerContext:desktop.Identity.Context);

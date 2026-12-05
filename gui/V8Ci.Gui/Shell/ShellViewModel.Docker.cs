@@ -11,6 +11,8 @@ public sealed partial class ShellViewModel
     private readonly Dictionary<string, DockerViewModel> dockerModels = [];
     public DockerViewModel? DockerSettings { get; private set; }
     internal Dictionary<V8Ci.Gui.Servers.LocalProjectKey, LocalImageBuildSession> LocalImageBuilds { get; } = [];
+    internal Dictionary<(V8Ci.Gui.Servers.LocalProjectKey Project, Guid Server), LocalImageBuildSession> LocalImageTransfers { get; } = [];
+    internal HashSet<Guid> LocalImageOperations { get; } = [];
     private DocumentSet? boundDockerDocuments;
     private Task legacyBindingTask = Task.CompletedTask;
     public Task EnsureLegacyDockerAsync(CancellationToken ct)

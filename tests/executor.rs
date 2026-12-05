@@ -18,6 +18,97 @@ use v8_ci::executor::{
 };
 
 #[tokio::test]
+async fn stage_retries_endpoint_timeout_once_and_runs_only_on_verified_endpoint() {
+    const ENDPOINT: &str = "npipe:////./pipe/test";
+    for (first, retry, expected) in [
+        (Err(ProcessError::Timeout), output(ENDPOINT), "run"),
+        (
+            Err(ProcessError::Timeout),
+            Err(ProcessError::Timeout),
+            "timeout",
+        ),
+        (
+            Err(ProcessError::Timeout),
+            output("tcp://other-daemon:2375"),
+            "mismatch",
+        ),
+        (Err(ProcessError::Cancelled), output(ENDPOINT), "cancelled"),
+        (
+            output("tcp://other-daemon:2375"),
+            output(ENDPOINT),
+            "mismatch-first",
+        ),
+    ] {
+        let harness = Harness::new();
+        let port = RecordingPort::new([
+            output(ENDPOINT),
+            output("sha256:image"),
+            output(
+                r#"{"Name":"test-context","Endpoints":{"docker":{"Host":"npipe:////./pipe/test","SkipTLSVerify":false}},"TLSMaterial":{}}"#,
+            ),
+            output(version_json()),
+            first,
+            retry,
+            output(""),
+        ]);
+        let executor = DockerExecutor::prepare_with_options(
+            docker_config(),
+            harness.policy(),
+            harness.layout(),
+            &port,
+            CancellationToken::new(),
+            DockerExecutionOptions {
+                context: Some("test-context".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let result = executor
+            .run(
+                ExecutorCommand {
+                    executable: PathBuf::from("/usr/bin/tool"),
+                    args: vec![],
+                    cwd: harness.project.clone(),
+                    env: BTreeMap::new(),
+                    timeout: Duration::from_secs(60),
+                    sensitivity: ProcessSensitivity::normal(RedactionSet::default()),
+                    id: ExecutionId::new("example-stage", 1),
+                    log: None,
+                },
+                CancellationToken::new(),
+            )
+            .await;
+        match expected {
+            "run" => assert!(result.is_ok(), "{result:?}"),
+            "timeout" => assert!(matches!(
+                result,
+                Err(ExecutorError::DockerEndpointCheckTimeout { seconds: 5 })
+            )),
+            "cancelled" => assert!(matches!(
+                result,
+                Err(ExecutorError::Process(ProcessError::Cancelled))
+            )),
+            _ => assert!(matches!(result, Err(ExecutorError::DockerEndpointMismatch))),
+        }
+        let requests = port.requests();
+        let stage_requests = &requests[4..];
+        assert_eq!(stage_requests[0].timeout, Duration::from_secs(30));
+        match expected {
+            "cancelled" | "mismatch-first" => assert_eq!(stage_requests.len(), 1),
+            _ => {
+                assert_eq!(stage_requests[0].args, stage_requests[1].args);
+                assert_eq!(stage_requests[1].timeout, Duration::from_secs(5));
+                assert_eq!(stage_requests.len(), if expected == "run" { 3 } else { 2 });
+                if expected == "run" {
+                    assert!(stage_requests[2].args.iter().any(|arg| arg == "run"));
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn all_docker_calls_use_selected_context_including_cancel_cleanup() {
     let harness = Harness::new();
     let port = RecordingPort::new([

@@ -39,13 +39,14 @@ public sealed class PolicyWorkspace
         selectionRevision++;
         Preview = null; approvedHash = null; reviewedHash = null;
         Diagnostic = null;
-        Updated?.Invoke(this, EventArgs.Empty);
+        NotifyUpdated();
     }
     private PolicyWorkspace(DocumentSet documents, ConfigurationDocument preferences, ConfigurationDocument generated,
         PolicyBuilder builder, PolicyTrust trust, EnvironmentWorkspace environment, Func<IReadOnlyDictionary<string, string>> inheritedEnvironment)
     { this.documents = documents; this.preferences = preferences; this.generated = generated; this.builder = builder; this.trust = trust; this.environment = environment; this.inheritedEnvironment = inheritedEnvironment; }
 
     public event EventHandler? Updated;
+    private void NotifyUpdated() => documents.DispatchNotification(() => Updated?.Invoke(this, EventArgs.Empty));
     public event EventHandler? InputsChanged { add => documents.Changed += value; remove => documents.Changed -= value; }
 
     public Func<PolicyDraft, Task<PolicyReviewChoice>> Review { get; set; } = _ => Task.FromResult(PolicyReviewChoice.SaveUntrusted);
@@ -130,7 +131,7 @@ public sealed class PolicyWorkspace
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or JsonException)
         { Preview = null; Diagnostic = error is IOException or UnauthorizedAccessException ? "Не удалось прочитать файл политики." : error.Message; }
-        Updated?.Invoke(this, EventArgs.Empty);
+        NotifyUpdated();
     }
 
     public async Task RefreshSavedAsync(CancellationToken ct)
@@ -146,7 +147,7 @@ public sealed class PolicyWorkspace
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or JsonException)
         { Preview = null; Diagnostic = error.Message; }
-        Updated?.Invoke(this, EventArgs.Empty);
+        NotifyUpdated();
     }
 
     internal async Task<bool> PrepareSaveAsync(CancellationToken ct)
@@ -186,9 +187,9 @@ public sealed class PolicyWorkspace
         {
             try { trust.AcceptPermissions(documents.Project.Id, draft.ContentHash, draft.Path, approvedGrants); approvedHash = null; }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-            { Diagnostic = "Настройки сохранены, но не удалось сохранить подтверждение доступов."; Updated?.Invoke(this, EventArgs.Empty); return false; }
+            { Diagnostic = "Настройки сохранены, но не удалось сохранить подтверждение доступов."; NotifyUpdated(); return false; }
         }
-        Updated?.Invoke(this, EventArgs.Empty);
+        NotifyUpdated();
         return true;
     }
 

@@ -7,6 +7,27 @@ namespace V8Ci.Gui.Tests;
 
 public sealed class ServerRegistryQueryTests
 {
+    [Theory]
+    [InlineData(0, "", null)]
+    [InlineData(1, "registry-http:403", 403)]
+    public async Task PushProbeUsesTheServerCredentialsAndReportsDeniedWrites(int exit,string error,int? expectedStatus)
+    {
+        var registry=new ServerRegistry(new FakeSsh((command,input)=>
+        {
+            Assert.Contains("'/v2/team/image/blobs/uploads/'",command);
+            Assert.Contains("'push-probe'",command);
+            Assert.Contains("method='POST'",input);
+            Assert.Contains("method='DELETE'",input);
+            return new(exit,"[]",error);
+        }),"registry.example",null,"/auth");
+        if(expectedStatus is null)await registry.VerifyPushAccessAsync("team/image",default);
+        else
+        {
+            var failure=await Assert.ThrowsAsync<ServerRegistryException>(()=>registry.VerifyPushAccessAsync("team/image",default));
+            Assert.Equal(expectedStatus,failure.HttpStatus);
+        }
+    }
+
     [Fact]
     public async Task LocalRegistryNeverFallsBackToWorkingImage()
     {

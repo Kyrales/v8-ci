@@ -57,10 +57,14 @@ public sealed partial class OperationRegistry
             State = identity.CreationTime is null ? OperationState.Unknown : OperationState.Running };
     });
 
-    public void ObserveComponentProcessExit(Guid id, CliInvocation invocation) => Update(id, record =>
+    public void ObserveComponentProcessExit(Guid id, CliInvocation invocation)
     {
-        var identity = invocation.Identity;
-        if (record.ComponentBuild is null || !IsBlocking(record) || !invocation.Completion.IsCompletedSuccessfully ||
+        if(!invocation.Completion.IsCompletedSuccessfully)throw new IOException("Процесс этапа ещё не завершён.");
+        ObserveComponentProcessExit(id,invocation.Identity);
+    }
+    internal void ObserveComponentProcessExit(Guid id, CliProcessIdentity identity) => Update(id, record =>
+    {
+        if (record.ComponentBuild is null || !IsBlocking(record) ||
             record.ProcessId != identity.ProcessId || record.ProcessCreationTime != identity.CreationTime ||
             record.ExecutableIdentity != identity.ExecutableHash ||
             !record.Executable.Equals(Path.GetFullPath(identity.Executable), StringComparison.OrdinalIgnoreCase))

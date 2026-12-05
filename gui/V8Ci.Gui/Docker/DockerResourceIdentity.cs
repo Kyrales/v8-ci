@@ -9,7 +9,7 @@ internal static class DockerResourceIdentity
         var separator = key.LastIndexOf('|');
         return separator <= "docker-tag|".Length ? key : key[..(separator + 1)] + NormalizeReference(key[(separator + 1)..]);
     }
-    private static string NormalizeReference(string reference)
+    internal static string NormalizeReference(string reference)
     {
         if (System.Text.RegularExpressions.Regex.IsMatch(reference, @"\Asha256:[a-f0-9]{64}\z")) return reference;
         var digest = reference.IndexOf('@');

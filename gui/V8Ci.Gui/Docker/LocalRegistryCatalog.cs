@@ -15,10 +15,59 @@ public sealed class LocalRegistryCatalog
     private readonly HttpClient http;
     private readonly Func<string,CancellationToken,Task<(string User,string Secret)?>> credentials;
     public LocalRegistryCatalog() : this(new HttpClient(new HttpClientHandler { AllowAutoRedirect=false }) { Timeout=TimeSpan.FromSeconds(30) },ReadDockerCredentialsAsync) { }
+    internal LocalRegistryCatalog(string configDirectory) : this(
+        new HttpClient(new HttpClientHandler { AllowAutoRedirect=false }) { Timeout=TimeSpan.FromSeconds(30) },
+        (host,ct)=>ReadDockerCredentialsAsync(host,ct,configDirectory)) { }
     internal LocalRegistryCatalog(HttpClient http,Func<string,CancellationToken,Task<(string,string)?>> credentials)
     {this.http=http;this.credentials=credentials;}
 
     public Task<IReadOnlyList<string>> ListRepositoriesAsync(string registry,CancellationToken ct)=>ListAsync(registry,"/v2/_catalog?n=100","repositories",ct);
+    public async Task VerifyPushAccessAsync(string registry,string repository,CancellationToken ct)
+    {
+        registry=ServerRegistry.NormalizeHost(registry);
+        if(!Regex.IsMatch(repository,@"\A[a-z0-9]+(?:[._-][a-z0-9]+)*(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)*\z"))
+            throw new ArgumentException("Укажите репозиторий registry без тега.");
+        var saved=await credentials(registry,ct);
+        if(saved is null)throw new ServerRegistryException("Выполните вход в registry на машине сборки.",401);
+        var login=saved.Value;
+        AuthenticationHeaderValue? authorization=login.User=="<registrytoken>"?new("Bearer",login.Secret):login.User=="<token>"?null:
+            new("Basic",Convert.ToBase64String(Encoding.UTF8.GetBytes(login.User+":"+login.Secret)));
+        var uri=new Uri("https://"+registry+"/v2/"+repository+"/blobs/uploads/");
+        using var first=await UploadRequestAsync(HttpMethod.Post,uri,authorization,ct);
+        HttpResponseMessage? retry=null;
+        try
+        {
+            var response=first;
+            if(first.StatusCode==HttpStatusCode.Unauthorized &&
+                first.Headers.WwwAuthenticate.FirstOrDefault(value=>value.Scheme.Equals("Bearer",StringComparison.OrdinalIgnoreCase)) is {} challenge)
+            {
+                authorization=await BearerAsync(challenge.Parameter??"",saved,ct,"repository:"+repository+":pull,push");
+                retry=await UploadRequestAsync(HttpMethod.Post,uri,authorization,ct);response=retry;
+            }
+            if(response.StatusCode!=HttpStatusCode.Accepted)
+                throw new ServerRegistryException("Registry не разрешил запись в выбранный репозиторий.",(int)response.StatusCode);
+            var location=response.Headers.Location;
+            var upload=location is null?null:new Uri(uri,location);
+            var prefix=uri.AbsolutePath;
+            if(upload is null || upload.Scheme!="https" || upload.Authority!=uri.Authority ||
+                upload.UserInfo.Length!=0 || upload.Fragment.Length!=0 || !upload.AbsolutePath.StartsWith(prefix,StringComparison.Ordinal) ||
+                !Regex.IsMatch(upload.AbsolutePath[prefix.Length..],@"\A[a-zA-Z0-9_.=-]+\z"))
+                throw new IOException("Registry вернул некорректный адрес сессии загрузки.");
+            using var cleanup=new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            using var cancelled=await UploadRequestAsync(HttpMethod.Delete,upload,authorization,cleanup.Token);
+            if(cancelled.StatusCode is not(HttpStatusCode.NoContent or HttpStatusCode.NotFound))
+                throw new IOException("Проверка записи выполнена, но registry не подтвердил отмену тестовой загрузки.");
+        }
+        finally {retry?.Dispose();}
+    }
+
+    private async Task<HttpResponseMessage> UploadRequestAsync(HttpMethod method,Uri uri,AuthenticationHeaderValue? authorization,CancellationToken ct)
+    {
+        using var request=new HttpRequestMessage(method,uri);
+        request.Headers.Authorization=authorization;
+        request.Content=new ByteArrayContent([]);
+        return await http.SendAsync(request,HttpCompletionOption.ResponseHeadersRead,ct);
+    }
     public Task<IReadOnlyList<string>> ListTagsAsync(string registry,string repository,CancellationToken ct)
     {
         if(!Regex.IsMatch(repository,@"\A[a-z0-9]+(?:[._-][a-z0-9]+)*(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)*\z"))throw new ArgumentException("Укажите имя repository без registry и тега.");
@@ -33,7 +82,8 @@ public sealed class LocalRegistryCatalog
         try { secret=await credentials(host,ct); }
         catch(Exception error) when(error is System.ComponentModel.Win32Exception or FormatException or KeyNotFoundException)
         { throw new IOException("Не удалось прочитать авторизацию Docker. Выполните вход в registry заново.",error); }
-        AuthenticationHeaderValue? authorization=secret is {} login&&login.User!="<token>"?new("Basic",Convert.ToBase64String(Encoding.UTF8.GetBytes(login.User+":"+login.Secret))):null;
+        AuthenticationHeaderValue? authorization=secret is {User:"<registrytoken>"} token?new("Bearer",token.Secret):
+            secret is {} login&&login.User!="<token>"?new("Basic",Convert.ToBase64String(Encoding.UTF8.GetBytes(login.User+":"+login.Secret))):null;
         var seen=new HashSet<string>();var values=new HashSet<string>(StringComparer.Ordinal);
         for(var page=0;page<100;page++)
         {
@@ -66,9 +116,10 @@ public sealed class LocalRegistryCatalog
         }
         throw new IOException("В каталоге registry слишком много страниц. Укажите образ вручную.");
     }
-    private async Task<AuthenticationHeaderValue> BearerAsync(string challenge,(string User,string Secret)? secret,CancellationToken ct)
+    private async Task<AuthenticationHeaderValue> BearerAsync(string challenge,(string User,string Secret)? secret,CancellationToken ct,string? scope=null)
     {
         var parameters=Regex.Matches(challenge,"([a-zA-Z_]+)=\"([^\"]*)\"").ToDictionary(match=>match.Groups[1].Value,match=>match.Groups[2].Value,StringComparer.OrdinalIgnoreCase);
+        if(scope is not null)parameters["scope"]=scope;
         if(!parameters.TryGetValue("realm",out var realm)||!Uri.TryCreate(realm,UriKind.Absolute,out var uri)||uri.Scheme!="https"||uri.UserInfo.Length!=0)
             throw new IOException("Registry вернул неподдерживаемый адрес авторизации.");
         var query=new List<string>();
@@ -102,9 +153,11 @@ public sealed class LocalRegistryCatalog
         return JsonDocument.Parse(data.ToArray());
     }
 
-    private static async Task<(string,string)?> ReadDockerCredentialsAsync(string host,CancellationToken ct)
+    private static Task<(string,string)?> ReadDockerCredentialsAsync(string host,CancellationToken ct)
+        =>ReadDockerCredentialsAsync(host,ct,null);
+    private static async Task<(string,string)?> ReadDockerCredentialsAsync(string host,CancellationToken ct,string? configDirectory)
     {
-        var config=Environment.GetEnvironmentVariable("DOCKER_CONFIG")??Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),".docker");
+        var config=configDirectory??Environment.GetEnvironmentVariable("DOCKER_CONFIG")??Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),".docker");
         var path=Path.Combine(config,"config.json");if(!File.Exists(path))return null;
         if(new FileInfo(path).Length>2*1024*1024)throw new IOException("Файл авторизации Docker слишком велик.");
         using var json=JsonDocument.Parse(await File.ReadAllTextAsync(path,ct));var root=json.RootElement;
@@ -134,6 +187,7 @@ public sealed class LocalRegistryCatalog
         foreach(var key in keys)
             if(root.TryGetProperty("auths",out var auths)&&auths.TryGetProperty(key,out var auth))
             {
+                if(auth.TryGetProperty("registrytoken",out var access)&&!string.IsNullOrEmpty(access.GetString()))return("<registrytoken>",access.GetString()!);
                 if(auth.TryGetProperty("identitytoken",out var token)&&!string.IsNullOrEmpty(token.GetString()))return("<token>",token.GetString()!);
                 if(auth.TryGetProperty("auth",out var encoded)&&!string.IsNullOrEmpty(encoded.GetString()))
                 {var value=Encoding.UTF8.GetString(Convert.FromBase64String(encoded.GetString()!));var colon=value.IndexOf(':');if(colon>=0)return(value[..colon],value[(colon+1)..]);}

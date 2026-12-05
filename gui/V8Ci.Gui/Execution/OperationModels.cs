@@ -68,6 +68,8 @@ public sealed record OperationRecord(Guid Id, ProjectIdentity Project, Operation
     string? ExecutableIdentity, Guid? RunId, string? RunRoot, string? DockerContext,
     string? DockerEndpoint, OperationState State, DateTimeOffset CreatedAt)
 {
+    public Guid? BuildOperationId {get;init;}
+    public string? PublishedDigest {get;init;}
     public string? GitBranchName { get; init; }
     public IReadOnlyList<string> ResourceKeys { get; init; } = [];
     public string Pipeline { get; init; } = "";

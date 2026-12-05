@@ -41,6 +41,7 @@ public partial class ServersView
     }
 
     private int? imageCount;
+    private IReadOnlyList<ServerImage>? observedImages;
     private async Task RefreshImageCount(ServerProfile profile, IServerSsh transport, CancellationToken ct)
     {
         imageCount = null;
@@ -49,7 +50,8 @@ public partial class ServersView
         {
             var images = await Registry(profile,transport).ListImagesAsync(ct);
             ct.ThrowIfCancellationRequested();
-            imageCount = images.Where(item => item.IsCiImage || item.Reference == profile.WorkingImage).Select(item => item.Id).Distinct().Count();
+            observedImages = images;
+            imageCount = images.Where(item => IsProjectCiImage(profile, item)).Select(item => item.Id).Distinct().Count();
         }
         catch (IOException) { }
     }
@@ -61,6 +63,13 @@ public partial class ServersView
     {
         if(profile.ImageOperationId is not null && (profile.PendingImageInputs??profile.ImageInputs)?.TargetRepository is null)
             throw new InvalidOperationException("Сначала завершите текущую сборку и закройте её результат, затем измените registry.");
+    }
+
+    internal static string LocalUpdateBinaryPath(string selected,string baseDirectory)
+    {
+        if(!string.IsNullOrWhiteSpace(selected))return selected;
+        var bundled=Path.GetFullPath(Path.Combine(baseDirectory,"..","linux","musl","v8-ci"));
+        return File.Exists(bundled)?bundled:"";
     }
 
     private async Task ShowBinaryUpdate(ServerProfile profile, IServerSsh transport, CancellationToken ct)
@@ -75,7 +84,10 @@ public partial class ServersView
         ct.ThrowIfCancellationRequested();
         ContentPanel.Children.Clear();
         ContentPanel.Children.Add(Row(inspection?.V8CiVersion is null ? "Установить v8-ci" : "Обновить v8-ci", profile.Name));
-        var local = FileInput(ContentPanel,"Файл v8-ci на ПК",profile.LocalBinaryPath,"Linux v8-ci|v8-ci|Все файлы|*");
+        var local = FileInput(ContentPanel,"Файл v8-ci на ПК",LocalUpdateBinaryPath(profile.LocalBinaryPath,AppContext.BaseDirectory),"Linux v8-ci|v8-ci|Все файлы|*");
+        AddSavedFilePaths(local, "Файл v8-ci на ПК", () => store.Load()
+            .Select(item => item.LocalBinaryPath.Trim()).Where(path => path.Length != 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase));
         ServerPath(ContentPanel).Text = profile.BinaryPath;
         var autoClean = new CheckBox { Content = "Автоматически очищать старые данные v8-ci", IsChecked = true, Margin = new Thickness(0,8,0,8) };
         AutomationProperties.SetName(autoClean,"Автоматическая очистка v8-ci");
@@ -109,8 +121,11 @@ public partial class ServersView
                 return;
             }
             var file = local.Text.Trim();
-            if (Path.IsPathFullyQualified(file) && Path.GetFileName(file) == "v8-ci")
-                SaveProfile(profile = profile with { LocalBinaryPath = file });
+            if(!Path.IsPathFullyQualified(file)||Path.GetFileName(file)!="v8-ci"||!File.Exists(file))
+            {
+                ShowResult("Выберите существующий Linux-файл v8-ci на текущем ПК по полному пути.",false);
+                local.Focus();return;
+            }
             try
             {
                 var manifest = profile.BinaryPath.EndsWith("/tools/v8-ci",StringComparison.Ordinal) && profile.CiProvider == "GitLab"
@@ -132,11 +147,32 @@ public partial class ServersView
                 if (result.Succeeded || result.Inspection.DockerStatus != ServerDockerStatus.Unknown) inspection = result.Inspection;
                 var succeeded=result.Succeeded;
                 StatusText.Text = result.Succeeded ? $"v8-ci установлен. На сервере {result.Inspection.V8CiVersion}." : result.Error ?? "Не удалось обновить v8-ci.";
-                if (result.Succeeded && autoClean.IsChecked == true)
+                if (result.Succeeded)
                 {
                     try
                     {
-                        var cleanStatus = await cleaner.EnsureAsync(retentionDays,ct);
+                        if (Shell.Documents is not { } documents)
+                            throw new IOException("Проект закрыт.");
+                        var saved = store.UpdateConnected(profile, LocalProjectKey.From(documents),
+                            current => current with { LocalBinaryPath = file });
+                        if (selected?.Id == saved.Id) selected = saved;
+                        Shell.RefreshConnectedProfile(saved);
+                    }
+                    catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException or System.Text.Json.JsonException)
+                    {
+                        StatusText.Text += " Не удалось сохранить путь на ПК. " + error.Message;
+                        succeeded = false;
+                    }
+                }
+                if (result.Succeeded && (autoClean.IsChecked == true || existingClean is not null || cleanInspectionError is not null))
+                {
+                    try
+                    {
+                        var cleanStatus = autoClean.IsChecked == true
+                            ? await cleaner.EnsureAsync(retentionDays,ct)
+                            : await cleaner.InspectAsync(ct);
+                        if (cleanStatus is null || !cleanStatus.Enabled || !cleanStatus.Active)
+                            throw new InvalidOperationException(cleanStatus?.Description ?? cleanInspectionError ?? "Расписание не найдено.");
                         StatusText.Text += " Автоматическая очистка: " + cleanStatus.Description;
                     }
                     catch (Exception error) when (error is IOException or InvalidOperationException or ArgumentException or
@@ -168,6 +204,19 @@ public partial class ServersView
     private string? EffectiveServerImage(ServerProfile profile)=>Shell.Documents is {} documents
         ?ServerRunImages.Get(profile,LocalProjectKey.From(documents)):profile.WorkingImage;
 
+    private string WorkingImageDescription(ServerProfile profile)
+    {
+        var reference = EffectiveServerImage(profile);
+        if (reference is null) return "Рабочий образ не определён";
+        if (observedImages is null || !string.IsNullOrWhiteSpace(profile.CiProvider) || Shell.Documents is not { } documents)
+            return reference;
+        var binding = ServerRunImages.Direct(profile, LocalProjectKey.From(documents));
+        var image = observedImages.FirstOrDefault(item => item.Reference == reference);
+        if (image is null) return reference + " · Образ недоступен";
+        return image.Id != binding?.Id || !IsProjectCiImage(profile, image)
+            ? reference + " · Требуется повторная проверка" : reference;
+    }
+
     private async Task ShowImagesAsync(ServerProfile profile, IServerSsh transport, CancellationToken ct)
     {
         Shell.ServersPageTitle="Образы на сервере";
@@ -188,20 +237,17 @@ public partial class ServersView
         var registry = Registry(profile,transport);
         var images = await registry.ListImagesAsync(ct);
         ct.ThrowIfCancellationRequested();
+        observedImages = images;
         ContentPanel.Children.Clear();
         RenderImageNavigation(()=>{ShowCard();return Task.CompletedTask;},
             Button("Обновить список",()=>ShowImagesAsync(profile,transport,ct)),
             DockerUpdateButton(profile,transport,ct),
             Button("Получить из registry", () => ShowPullAsync(profile,transport,ct)));
-        ContentPanel.Children.Add(new ImageRegistryEditor("Registry",ServerImageTarget.Registry(profile),"",async value=>
-        {
-            RequireRegistryEditable(profile);
-            SaveProfile(profile=CurrentProfile(profile) with {Registry=value});
-            await ShowImagesAsync(profile,transport,ct);
-            ShowResult("Адрес registry сохранён.");
-        }));
         if (images.Count == 0) ContentPanel.Children.Add(Text("На сервере нет образов."));
-        RenderImageSearch(profile.Id.ToString(),images,image=>ImageRow(profile,image,
+        bool Approved(ServerImage image) => !image.IsCiImage && IsProjectCiImage(profile, image);
+        var activeReference=EffectiveServerImage(profile);
+        RenderImageSearch(profile.Id+":"+Shell.Documents?.Project.Id,
+            images.OrderByDescending(image=>image.Reference==activeReference||image.Digests.Contains(activeReference??"",StringComparer.Ordinal)).ToArray(),image=>ImageRow(profile,image,
                 async () =>
                 {
                     if(string.IsNullOrWhiteSpace(profile.CiProvider))
@@ -213,21 +259,47 @@ public partial class ServersView
                     else await ActivateImageAsync(profile,transport,image.Reference,image.Id,PublishedDigest(image),ct);
                 },async () =>
             {
-                if (!Confirm($"Удалить образ {image.Reference} с {profile.Name}?\n{image.Id}", "Удалить образ")) return;
-                await WithCurrentImages(profile,transport,async verified =>
-                {
-                    if(ServerRunImages.IsProtected(verified,image))throw new IOException("Образ выбран для прямого SSH-запуска. Сначала выберите другой образ.");
-                    var guarded = Registry(verified,transport);
-                    var refreshed = await guarded.ListImagesAsync(ct);
-                    if (!refreshed.Any(item => item.Reference == image.Reference && item.Id == image.Id))
-                        throw new InvalidOperationException("Образ изменился. Обновите список перед удалением.");
-                    await guarded.RemoveAsync(image.Reference,verified.WorkingImage,verified.RollbackImage,ct,image.Id);
-                },ct);
+                var projectKey=LocalProjectKey.From(Shell.Documents!);
+                await using var inputLease=await AcquireServerInputLeaseAsync(profile,ct);
+                await using var tagLease=await AcquireServerTagLeaseAsync(profile,image.Reference,ct);
+                profile=CurrentProfile(profile);
+                var affected=ServerRunImages.RemovalProjects(profile,image);
+                var warning=affected.Count==0?"":"\nБудет снят выбор этого образа для проектов:\n"+string.Join("\n",affected);
+                if(!string.IsNullOrWhiteSpace(profile.CiProvider))warning+="\nУдаляется только образ Docker на этом сервере. Настройки CI и registry сохраняются; CI может загрузить образ повторно.";
+                if (!Confirm($"Удалить образ {image.Reference} с {profile.Name}?\n{image.Id}{warning}", "Удалить образ")) return;
+                profile=CurrentProfile(profile);
+                await ServerRunImages.RemoveAsync(profile,image,transport,ct);
+                profile=store.UpdateConnected(profile,projectKey,
+                    current=>ServerRunImages.WithoutDeletedImage(current,image));
+                selected=profile;
+                Shell.RefreshConnectedProfile(profile);
                 await RefreshImageCount(profile,transport,ct);
                 await ShowImagesAsync(profile,transport,ct);
                 ShowResult($"Образ {image.Reference} удалён с сервера.");
-            }),image=>image.IsCiImage||image.Reference==EffectiveServerImage(profile),
-            image=>ProjectImages.Matches(image,Shell.Documents?.Project.Name??"",new[]{EffectiveServerImage(profile)}));
+            }, Approved(image), async () =>
+            {
+                await CheckImageCompatibilityAsync(() => Shell.ApproveRemoteImageAsync(image, ct, store));
+                var updated = CurrentProfile(profile);
+                selected = updated;
+                await RefreshImageCount(updated, transport, ct);
+                await ShowImagesAsync(updated, transport, ct);
+                ShowResult("Образ проверен для текущего проекта.");
+            }),image=>image.IsCiImage||Approved(image),
+            image=>Approved(image)||ProjectImages.Matches(image,Shell.Documents?.Project.Name??"",new[]{EffectiveServerImage(profile)}));
+    }
+
+    private bool IsProjectCiImage(ServerProfile profile, ServerImage image)
+    {
+        if (image.IsCiImage) return true;
+        if (Shell.Documents is not { } documents) return false;
+        if (!ServerRunImages.IsApproved(profile, LocalProjectKey.From(documents), image, false)) return false;
+        try
+        {
+            var executionProfile = documents.ReadYamlScalar(documents.ConfigurationPath, ["default_profile"]);
+            return ServerRunImages.IsApproved(profile, LocalProjectKey.From(documents), image,
+                ServerDirectRun.RequiresEdt(documents.ConfigurationPath, executionProfile) == true);
+        }
+        catch (Exception error) when (error is IOException or InvalidOperationException or ArgumentException) { return false; }
     }
 
     private static string? PublishedDigest(ServerImage image)
@@ -236,30 +308,36 @@ public partial class ServersView
         catch(IOException){return null;}
     }
 
-    internal Border ImageRow(ServerProfile profile,ServerImage image,Func<Task> use,Func<Task> remove)
+    internal Border ImageRow(ServerProfile profile,ServerImage image,Func<Task> use,Func<Task> remove,
+        bool approved = false, Func<Task>? approve = null)
     {
         var reference=DataContext is V8Ci.Gui.Shell.ShellViewModel ? EffectiveServerImage(profile):profile.WorkingImage;
         var current=image.Reference==reference || image.Digests.Contains(reference??"",StringComparer.Ordinal);
         if(current && string.IsNullOrWhiteSpace(profile.CiProvider) && DataContext is V8Ci.Gui.Shell.ShellViewModel && Shell.Documents is {} document)
-            current=ServerRunImages.Direct(profile,LocalProjectKey.From(document))?.Id==image.Id;
+            current=(image.IsCiImage || approved) && ServerRunImages.Direct(profile,LocalProjectKey.From(document))?.Id==image.Id;
         var actions=new List<Button>();
-        if(!current && image.IsCiImage && string.IsNullOrWhiteSpace(profile.CiProvider))
-            actions.Add(Button("Использовать для CI",use));
+        var pendingCandidate=profile.LocalImageDelivery?.Artifact?.Image.Id==image.Id;
+        if(!current && (image.IsCiImage || approved) && string.IsNullOrWhiteSpace(profile.CiProvider))
+            actions.Add(Button("Использовать для CI",use,!pendingCandidate));
+        if (!image.IsCiImage && !approved && approve is not null && string.IsNullOrWhiteSpace(profile.CiProvider))
+            actions.Add(Button("Проверить для CI", approve));
         if(!current && image.IsCiImage && profile.CiProvider=="GitLab")
         {
-            var action=Button("Использовать в "+profile.CiProvider,use,PublishedDigest(image) is not null && profile.WorkingImage is not null);
+            var action=Button("Использовать в "+profile.CiProvider,use,!pendingCandidate&&PublishedDigest(image) is not null && profile.WorkingImage is not null);
             if(!action.IsEnabled)action.ToolTip="Для переключения подтвердите рабочий образ и публикацию выбранного образа в registry.";
             actions.Add(action);
         }
-        actions.Add(Button("Удалить",remove,!current&&!ServerRunImages.IsProtected(profile,image)));
+        actions.Add(Button("Удалить",remove,!ServerRunImages.IsRemovalProtected(profile,image)));
         return RenderImageRow(image,current,profile.CiProvider is "GitLab" or "GitFlic"?"Используется в "+profile.CiProvider:"Используется для CI",actions.ToArray());
     }
 
     private async Task ShowPullAsync(ServerProfile profile, IServerSsh transport, CancellationToken ct)
     {
-        Shell.ServersPageTitle="Получить образ из registry";
+        Shell.ServersPageTitle="Получить из registry";
         ContentPanel.Children.Clear();
-        var form=new RegistryPullView(transport,profile,ct,async reference=>
+        var config=await RegistryDockerConfig.ForServerAsync(transport,profile,ct);
+        var registryProfile=profile with {DockerConfigPath=config};
+        var form=new RegistryPullView(transport,registryProfile,ct,async reference=>
         {
             await WithCurrentImages(profile,transport,async verified=>
             {
@@ -270,7 +348,7 @@ public partial class ServersView
             ShowResult($"Образ {reference} получен на сервере.");
             await RefreshImageCount(profile,transport,ct);
             await ShowImagesAsync(profile,transport,ct);
-        },()=>ShowImagesAsync(profile,transport,ct));
+        },()=>ShowImagesAsync(profile,transport,ct),new RegistryLoginHistory(),RegistryDockerConfig.ServerKey(profile,config));
         ContentPanel.Children.Add(form);
         await form.InitializeAsync();
     }

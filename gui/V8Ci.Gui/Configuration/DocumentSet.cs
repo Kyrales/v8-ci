@@ -425,11 +425,12 @@ public sealed class DocumentSet
         catch (DirectoryNotFoundException) { return null; }
     }
     internal void Notify()
+        => DispatchNotification(() => Changed?.Invoke(this, EventArgs.Empty));
+
+    internal void DispatchNotification(Action notify)
     {
-        var handler = Changed;
-        if (handler is null) return;
         if (notificationContext is null || Environment.CurrentManagedThreadId == notificationThreadId)
-            handler(this, EventArgs.Empty);
-        else notificationContext.Post(_ => handler(this, EventArgs.Empty), null);
+            notify();
+        else notificationContext.Post(_ => notify(), null);
     }
 }

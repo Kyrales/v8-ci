@@ -3263,6 +3263,11 @@ impl RunStore {
                 }
             };
             for project in projects {
+                // SSH submissions use a different layout and their own retention worker.
+                // Managed continuation project keys are SHA-256 identities, never "direct".
+                if project.file_name().is_some_and(|name| name == "direct") {
+                    continue;
+                }
                 let pipelines = match scan(&project) {
                     Ok(value) => value,
                     Err(_) => {
@@ -6057,6 +6062,76 @@ mod tests {
         assert!(index.exists());
         assert!(!pipeline.join(LEASES_DIR).exists());
         assert!(!temp.path().join("locks").exists());
+    }
+
+    #[test]
+    fn managed_cleanup_leaves_direct_ssh_submissions_to_their_retention_worker() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("state");
+        let run_id = Uuid::new_v4().to_string();
+        let run = root.join("direct/project").join(&run_id);
+        fs::create_dir_all(&run).unwrap();
+        let run = run.canonicalize().unwrap();
+        let policy = ContinuationPolicy {
+            managed_state_roots: BTreeMap::from([("default".into(), root)]),
+            ci_export_roots: vec![temp.path().join("exports")],
+            trusted_tool_roots: vec![temp.path().join("tools")],
+            runner_instance_id: "test-runner".into(),
+            durable_lock_root: temp.path().join("locks"),
+            process_lease: std::time::Duration::from_secs(30),
+            max_handoff_bytes: 1048576,
+            max_handoff_files: 64,
+            max_handoff_file_bytes: 524288,
+        };
+        for dry_run in [true, false] {
+            fs::write(run.join("submission.json"), "{interrupted upload").unwrap();
+            let report = RunStore::clean_managed(
+                &policy,
+                &CleanOptions {
+                    run_id: None,
+                    completed_before_unix_ms: u128::MAX,
+                    root_id: None,
+                    dry_run,
+                },
+            )
+            .unwrap();
+            assert_eq!(report.failed, 0);
+            assert_eq!(report.examined, 0);
+            assert_eq!(report.removed, 0);
+            assert!(run.join("submission.json").is_file());
+            assert!(!run.parent().unwrap().join(LEASES_DIR).exists());
+            fs::remove_file(run.join("submission.json")).unwrap();
+            let report = RunStore::clean_managed(
+                &policy,
+                &CleanOptions {
+                    run_id: None,
+                    completed_before_unix_ms: u128::MAX,
+                    root_id: None,
+                    dry_run,
+                },
+            )
+            .unwrap();
+            assert_eq!(report.failed, 0);
+            assert!(run.exists());
+        }
+        let managed = policy.managed_state_roots["default"]
+            .join("a".repeat(64))
+            .join("pipeline")
+            .join(Uuid::new_v4().to_string());
+        fs::create_dir_all(&managed).unwrap();
+        fs::write(managed.join("run.json"), "{invalid run").unwrap();
+        let report = RunStore::clean_managed(
+            &policy,
+            &CleanOptions {
+                run_id: None,
+                completed_before_unix_ms: u128::MAX,
+                root_id: None,
+                dry_run: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(report.failed, 1);
+        assert!(managed.exists());
     }
     #[test]
     fn scan_error_disables_delete_preview() {

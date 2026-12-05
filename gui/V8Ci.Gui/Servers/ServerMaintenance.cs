@@ -330,6 +330,11 @@ public sealed partial class ServerMaintenance
         version=$("$state/new" --version)
         printf '%s\n' "$version" | grep -Eq '^v8-ci [0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$'
         if [ -f "$bin" ]; then
+            mode=$(stat -c '%a' -- "$bin")
+            if [ "$((0$mode & 06022))" -ne 0 ]; then
+                printf '%s\n' 'Existing v8-ci has unsafe permissions.' >&2
+                exit 65
+            fi
             old_version=$("$bin" --version 2>/dev/null) || old_version=''
             old_sha=$(sha256sum -- "$bin")
             old_sha=${old_sha%% *}
@@ -345,6 +350,10 @@ public sealed partial class ServerMaintenance
             fi
             cp -a -- "$bin" "$state/previous"
             had_bin=1
+            owner=$(stat -c '%u:%g' -- "$bin")
+            [ "$(stat -c '%u:%g' -- "$state/new")" = "$owner" ] || chown -- "$owner" "$state/new"
+            chmod -- "$mode" "$state/new"
+            [ "$(stat -c '%u:%g' -- "$state/new")" = "$owner" ]
         fi
         if [ -n "$manifest" ]; then
             if [ -f "$manifest" ]; then

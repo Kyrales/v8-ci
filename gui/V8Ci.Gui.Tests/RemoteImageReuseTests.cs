@@ -70,7 +70,7 @@ public sealed class RemoteImageReuseTests
             var path=Path.Combine(directory.FullName,"runner");await File.WriteAllTextAsync(path,"same runner");
             var hash=Convert.ToHexStringLower(SHA256.HashData("same runner"u8));
             var ssh=new ReuseSsh {RunnerHash=hash};var (profile,inputs)=Profile();
-            profile=profile with {ImageInputs=inputs with {RunnerSha256=hash}};
+            profile=profile with {ImageInputs=inputs with {RunnerSha256=hash,RunnerServerPath=ServerImageBuild.SharedSoftwarePath("v8-runner",inputs.RunnerRevision,hash)}};
             inputs=inputs with {RunnerServerPath=null,RunnerSha256=null};
             var builder=new ServerImageBuild(ssh,profile,_=>throw new Exception("Must not rebuild"),
                 (_,_)=>Task.FromResult(new RunnerDownload(path,new string('c',40),"0.11.3",hash)));
@@ -83,7 +83,7 @@ public sealed class RemoteImageReuseTests
     internal static (ServerProfile,RemoteImageInputs) Profile()
     {
         var raw=new ServerProfile {Host="reuse.test",ImageRepository="project",LastBuiltImage="local/project:8.5.1.1522_no-edt_dt"};
-        var inputs=new RemoteImageInputs {Base=new("C:/seed.dt"),Platform=new("C:/platform.run"),TargetRepository="local/project",RunnerCommit=new string('c',40),RunnerVersion="0.11.3",RunnerSha256=new string('d',64)};
+        var inputs=new RemoteImageInputs {Base=new("C:/seed.dt"),Platform=new("C:/platform.run"){ContentSha256=new string('b',64)},TargetRepository="local/project",RunnerCommit=new string('c',40),RunnerVersion="0.11.3",RunnerSha256=new string('d',64)};
         inputs=new ServerImageBuild(new ReuseSsh(),raw).Preview(Guid.NewGuid(),inputs).Promote(inputs);
         return(raw with {ImageInputs=inputs},inputs);
     }

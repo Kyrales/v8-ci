@@ -8,6 +8,42 @@ namespace V8Ci.Gui.Tests;
 
 public sealed class ImageRegistryEditorTests
 {
+    [Fact]
+    public async Task PublicationIsDisabledForLocalAndResetWhenDestinationChanges()
+    {
+        await Sta.RunAsync(()=>
+        {
+            var view=new ImageRegistryEditor("Образ","local","/project:tag",_=>Task.CompletedTask);
+            Assert.False(view.Publication.IsEnabled);
+            view.SetReference("registry.example","/project:tag");
+            Assert.True(view.Publication.IsEnabled);
+            view.Publication.IsChecked=true;
+            view.SetReference("other.example","/project:tag");
+            Assert.False(view.Publication.IsChecked);
+            view.SetReference("local","/project:tag");
+            Assert.False(view.Publication.IsEnabled);
+            return Task.CompletedTask;
+        });
+    }
+
+    [Fact]
+    public async Task KnownRegistriesAreSelectableAndManualInputIsPreserved()
+    {
+        await Sta.RunAsync(()=>
+        {
+            var view=new ImageRegistryEditor("Образ","local","/project:tag",_=>Task.CompletedTask);
+            view.SetKnownRegistries(["registry.example","registry.example"]);
+            var editor=view.Children.OfType<StackPanel>().Single().Children.OfType<ComboBox>().Single();
+            Assert.True(editor.IsEditable);
+            Assert.Equal(new[]{"local","registry.example"},editor.ItemsSource.Cast<string>());
+            editor.Text="manual.example";
+            view.SetKnownRegistries(["other.example"]);
+            Assert.Equal("manual.example",editor.Text);
+            Assert.Equal(new[]{"local","other.example"},editor.ItemsSource.Cast<string>());
+            return Task.CompletedTask;
+        });
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -24,8 +60,8 @@ public sealed class ImageRegistryEditorTests
             var text=view.Children.OfType<TextBlock>().Single(item=>item.Inlines.OfType<Hyperlink>().Any());
             text.Inlines.OfType<Hyperlink>().Single().RaiseEvent(new RoutedEventArgs(Hyperlink.ClickEvent));
             var panel=view.Children.OfType<StackPanel>().Single();
-            Assert.Equal("local",panel.Children.OfType<TextBox>().Single().Text);
-            panel.Children.OfType<TextBox>().Single().Text="https://registry.example:5443/";
+            Assert.Equal("local",panel.Children.OfType<ComboBox>().Single().Text);
+            panel.Children.OfType<ComboBox>().Single().Text="https://registry.example:5443/";
             panel.Children.OfType<Button>().Single().RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
             if(fail)

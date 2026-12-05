@@ -15,6 +15,7 @@ public partial class RemoteRunsView : UserControl
     private readonly RemoteLaunchStore launches = new();
     private readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromSeconds(5) };
     private RemoteWorkspace? workspace;
+    private CancellationTokenSource? observationRequest;
     private CiProjectLink? project;
     private string? token;
     private string? focusedPipeline;
@@ -97,11 +98,11 @@ public partial class RemoteRunsView : UserControl
         Loaded+=async(_,_)=> { BindRoutingShell(); await ObserveAsync(true); StartTimerIfCurrent(); };
         IsVisibleChanged += async (_, _) =>
         {
-            if (!IsVisible) { timer.Stop(); ++detailsVersion; ++observationVersion; CancelProviderHistoryDetails(); return; }
+            if (!IsVisible) { timer.Stop(); observationRequest?.Cancel(); ++detailsVersion; ++observationVersion; CancelProviderHistoryDetails(); return; }
             await ObserveAsync(true);
             StartTimerIfCurrent();
         };
-        Unloaded += (_,_) => { timer.Stop(); ++detailsVersion; ++observationVersion; CancelProviderHistoryDetails(); display?.Dispose(); display=null; workspace=null; if(routingShell is not null) routingShell.PropertyChanged-=RoutingChanged; routingShell=null; };
+        Unloaded += (_,_) => { timer.Stop(); observationRequest?.Cancel(); ++detailsVersion; ++observationVersion; CancelProviderHistoryDetails(); display?.Dispose(); display=null; workspace=null; if(routingShell is not null) routingShell.PropertyChanged-=RoutingChanged; routingShell=null; };
         timer.Tick += async (_,_) => await ObserveAsync(false);
     }
 
@@ -122,13 +123,21 @@ public partial class RemoteRunsView : UserControl
     private async void RoutingChanged(object? sender,System.ComponentModel.PropertyChangedEventArgs e)
     {
         if(e.PropertyName!=nameof(ShellViewModel.RemoteServer)) return;
-        if(!ReferenceEquals(workspace,routingShell?.RemoteWorkspace))CancelProviderHistoryDetails();
+        if(!ReferenceEquals(workspace,routingShell?.RemoteWorkspace))
+        {
+            observationRequest?.Cancel();
+            CancelProviderHistoryDetails();
+        }
         if(!IsVisible)return;
         await ObserveAsync(true);
         StartTimerIfCurrent();
     }
 
-    private void Local(object sender,RoutedEventArgs e) => Shell.ReturnToLocal();
+    private void Local(object sender,RoutedEventArgs e)
+    {
+        if (HistoryMode) Shell.ReturnToLocal();
+        else Shell.ShowLocalRunMode();
+    }
     private async void Refresh(object sender,RoutedEventArgs e) => await ObserveAsync(true);
     private async void LoadOlder(object sender,RoutedEventArgs e)
     {
@@ -162,6 +171,8 @@ public partial class RemoteRunsView : UserControl
         if (DataContext is not ShellViewModel shell || shell.RemoteWorkspace is not { } connected || working || observing) return;
         if(RouteDirect(connected)) return;
         observing=true;
+        using var request = CancellationTokenSource.CreateLinkedTokenSource(connected.Connection);
+        observationRequest = request;
         var version=observationVersion;
         bool ObservationCurrent()=>Current(connected) && version==observationVersion;
         try
@@ -210,7 +221,7 @@ public partial class RemoteRunsView : UserControl
             {
                 try
                 {
-                    var pair=await ServersView.OpenProviderAsync(client,connected.Profile,connected.Connection);
+                    var pair=await ServersView.OpenProviderAsync(client,connected.Profile,request.Token);
                     if(!ObservationCurrent()) return;
                     (project,token)=pair;
                     source=new(connected.Ssh,connected.Profile.StateRoot,RemoteRunSource.CanonicalProject(project),project.Provider.ToString().ToLowerInvariant());
@@ -219,9 +230,9 @@ public partial class RemoteRunsView : UserControl
                 {
                     var link=CiProjectLink.Resolve(connected.Profile.ProjectUrl,CiProvider.GitLab);
                     source=new(connected.Ssh,connected.Profile.StateRoot,RemoteRunSource.CanonicalProject(link),"gitlab");
-                    var runs=await source.ListAsync(null,connected.Connection);
+                    var runs=await source.ListAsync(null,request.Token);
                     if(!ObservationCurrent()) return;
-                    await DisplayAsync(connected,RemoteRunSource.HistoryPipelines(runs),runs);
+                    await DisplayAsync(connected,RemoteRunSource.HistoryPipelines(runs),request.Token,runs);
                     if(ObservationCurrent()) Status.Text="История v8-ci с сервера · GitLab API недоступен.";
                     return;
                 }
@@ -229,24 +240,24 @@ public partial class RemoteRunsView : UserControl
             if(project is null || token is null) { Status.Text="Подключите проект GitLab или GitFlic в карточке сервера."; return; }
             if(!HistoryMode && connected.Profile.CiProvider=="GitLab" && (loadReferences||providerImage is null))
             {
-                try{await ReadProviderImageAsync(connected);}
+                try{await ReadProviderImageAsync(connected,request.Token);}
                 catch(Exception error) when(Expected(error)){if(ObservationCurrent())Status.Text=error.Message;}
                 if(!ObservationCurrent())return;
             }
             if(!HistoryMode && (loadReferences || References.ItemsSource is null))
             {
-                var references=await client.ListRefsAsync(project,token,connected.Connection);
+                var references=await client.ListRefsAsync(project,token,request.Token);
                 if(!ObservationCurrent()) return;
                 var prior=References.SelectedItem as CiRef;
                 References.ItemsSource=references;
                 References.SelectedItem=references.FirstOrDefault(item=>item==prior) ?? references.FirstOrDefault(item=>!item.IsTag && item.Name==project.DefaultBranch) ?? references.FirstOrDefault();
             }
-            var pipelines=await client.ListPipelinesAsync(project,token,connected.Connection,HistoryMode?historyPages:1);
+            var pipelines=await client.ListPipelinesAsync(project,token,request.Token,HistoryMode?historyPages:1);
             if(!ObservationCurrent()) return;
             var pinned=pinnedPipeline ?? (HistoryMode?focusedPipeline:null);
             if(pinned is not null && !pipelines.Any(item=>item.Id==pinned))
             {
-                var found=await client.GetPipelineAsync(project,token,pinned,connected.Connection);
+                var found=await client.GetPipelineAsync(project,token,pinned,request.Token);
                 if(!ObservationCurrent()) return;
                 if(found is not null) pipelines=[found,..pipelines];
                 else if(!HistoryMode){ClearDetails();Status.Text="Выбранный pipeline недоступен. Откройте другой запуск из истории.";return;}
@@ -255,7 +266,7 @@ public partial class RemoteRunsView : UserControl
             Older.Visibility=Visibility.Collapsed;
             var visible=RemoteRunSelection.Visible(pipelines,HistoryMode,launchUnknown,pinnedPipeline);
             if(HistoryMode)Status.Text="";
-            var selected=await DisplayAsync(connected,visible);
+            var selected=await DisplayAsync(connected,visible,request.Token);
             if(!ObservationCurrent()) return;
             updated=DateTimeOffset.Now;
             if(!HistoryMode||selected is null)Status.Text=launchUnknown?"Исход запуска неизвестен. Выберите нужный pipeline и подтвердите его. Повторный запуск заблокирован.":
@@ -268,14 +279,15 @@ public partial class RemoteRunsView : UserControl
         }
         finally
         {
-            observing=false;
+            observationRequest=null; observing=false;
             if(!working && ObservationCurrent()) LaunchButton.IsEnabled=!launchUnknown && project is not null && References.SelectedItem is CiRef && (connected.Profile.CiProvider!="GitLab"||providerImage is not null);
-            if(IsLoaded && IsVisible && DataContext is ShellViewModel currentShell && !ReferenceEquals(connected,currentShell.RemoteWorkspace))
+            if(IsLoaded && IsVisible && DataContext is ShellViewModel { RemoteWorkspace: { } current } &&
+                !current.Connection.IsCancellationRequested && (request.IsCancellationRequested || !ReferenceEquals(connected,current)))
                 _=Dispatcher.BeginInvoke(new Action(async()=>await ObserveAsync(true)));
         }
     }
 
-    private async Task<CiPipeline?> DisplayAsync(RemoteWorkspace connected,IReadOnlyList<CiPipeline> rows,IReadOnlyList<RemoteRun>? runs=null)
+    private async Task<CiPipeline?> DisplayAsync(RemoteWorkspace connected,IReadOnlyList<CiPipeline> rows,CancellationToken ct,IReadOnlyList<RemoteRun>? runs=null)
     {
         if(HistoryMode)
         {
@@ -298,15 +310,15 @@ public partial class RemoteRunsView : UserControl
         if(selected is null) { focusedPipeline=null; ClearDetails(); return null; }
         if(focusedPipeline!=selected.Id) ClearDetails();
         focusedPipeline=selected.Id;
-        await LoadDetailsAsync(connected,selected,runs);
+        await LoadDetailsAsync(connected,selected,ct,runs);
         return selected;
     }
 
-    private async Task LoadDetailsAsync(RemoteWorkspace connected,CiPipeline pipeline,IReadOnlyList<RemoteRun>? prefetched=null)
+    private async Task LoadDetailsAsync(RemoteWorkspace connected,CiPipeline pipeline,CancellationToken ct,IReadOnlyList<RemoteRun>? prefetched=null)
     {
         if(HistoryMode) return;
         var version=++detailsVersion;
-        var jobs=project is not null && token is not null?await client.ListJobsAsync(project,token,pipeline,connected.Connection):[];
+        var jobs=project is not null && token is not null?await client.ListJobsAsync(project,token,pipeline,ct):[];
         if(!DetailsCurrent(connected,version)) return;
         var ordered=RemoteRunSelection.Chronological(jobs);
         replacingRows=true;
@@ -319,13 +331,13 @@ public partial class RemoteRunsView : UserControl
         ConsoleChoice.Visibility=jobs.Count>1?Visibility.Visible:Visibility.Collapsed;
         CiDetails.Visibility=jobs.Count>0?Visibility.Visible:Visibility.Collapsed;
         RunStatus.Text=$"Сборка #{pipeline.LocalId} · {pipeline.Ref} · CI: {pipeline.Status}";
-        try { await LoadConsoleAsync(connected,selectedJob,version); }
+        try { await LoadConsoleAsync(connected,selectedJob,version,ct); }
         catch(Exception error) when(Expected(error)) { if(DetailsCurrent(connected,version)) display?.SetRemoteConsole(error.Message,selectedJob?.Name ?? "CI"); }
         if(!DetailsCurrent(connected,version)) return;
         IReadOnlyList<RemoteRun> runs=[];
         if(source is not null)
         {
-            try { runs=prefetched?.Where(run=>run.PipelineId==pipeline.Id).ToArray() ?? await source.ListAsync(pipeline.Id,connected.Connection); }
+            try { runs=prefetched?.Where(run=>run.PipelineId==pipeline.Id).ToArray() ?? await source.ListAsync(pipeline.Id,ct); }
             catch(Exception error) when(Expected(error))
             {
                 if(DetailsCurrent(connected,version))
@@ -350,9 +362,10 @@ public partial class RemoteRunsView : UserControl
             selectedRun=run.Id;
             try
             {
-                var local=await snapshot.RefreshAsync(run,display.RunLog.SelectedStageId,connected.Connection);
+                var local=await snapshot.RefreshAsync(run,display.RunLog.SelectedStageId,ct);
                 if(!DetailsCurrent(connected,version)) return;
-                await display.ObserveRemoteAsync(local,pipeline.Ref,token is null?[]:[token],connected.Connection,snapshot.LogsReset);
+                await display.ObserveRemoteAsync(local,pipeline.Ref,token is null?[]:[token],ct,snapshot.LogsReset);
+                if(!DetailsCurrent(connected,version)) return;
                 if(display.ResultIssues.FirstOrDefault(issue=>!issue.Warning) is { } failure)
                     RunStatus.Text+=$" · {failure.Step}: {failure.Message}";
             }
@@ -376,12 +389,12 @@ public partial class RemoteRunsView : UserControl
         }
         if(!DetailsCurrent(connected,version)) return;
         // Clearing a missing managed run must not clear the independent CI console.
-        if(display?.Log.Count==0) await LoadConsoleAsync(connected,selectedJob,version);
+        if(display?.Log.Count==0) await LoadConsoleAsync(connected,selectedJob,version,ct);
     }
 
-    private async Task LoadConsoleAsync(RemoteWorkspace connected,CiJob? job,long version)
+    private async Task LoadConsoleAsync(RemoteWorkspace connected,CiJob? job,long version,CancellationToken? ct=null)
     {
-        var text=job is not null && project is not null && token is not null?await client.GetJobLogAsync(project,token,job,connected.Connection):null;
+        var text=job is not null && project is not null && token is not null?await client.GetJobLogAsync(project,token,job,ct ?? connected.Connection):null;
         if(!DetailsCurrent(connected,version) || consoleJob!=job?.Id) return;
         text=text is null?"Журнал команды CLI ещё недоступен. Ожидаем запуск задания CI.":text;
         if(token is not null) text=text.Replace(token,"[скрыто]",StringComparison.Ordinal);
@@ -399,7 +412,7 @@ public partial class RemoteRunsView : UserControl
             if(focusedPipeline!=pipeline.Id) ClearDetails();
             focusedPipeline=pipeline.Id;
             if(!HistoryMode) pinnedPipeline=pipeline.Id;
-            await LoadDetailsAsync(connected,pipeline);
+            await LoadDetailsAsync(connected,pipeline,connected.Connection);
         }
         catch(OperationCanceledException) { }
         catch(Exception error) when(Expected(error)) { if(Current(connected)) Status.Text=error.Message; }
@@ -456,13 +469,13 @@ public partial class RemoteRunsView : UserControl
         finally { working=false; }
     }
 
-    private async Task ReadProviderImageAsync(RemoteWorkspace connected)
+    private async Task ReadProviderImageAsync(RemoteWorkspace connected,CancellationToken? ct=null)
     {
         providerImage=null;ProviderImageSummary.Text="Образ запуска CI: не задан · из GitLab";
         if(project is null||token is null)throw new IOException("Подключите проект GitLab.");
-        var variable=await client.ReadImageVariableAsync(project,token,"*",connected.Connection);
+        var variable=await client.ReadImageVariableAsync(project,token,"*",ct ?? connected.Connection);
         if(string.IsNullOrWhiteSpace(variable.Value))throw new IOException("В GitLab не задана переменная CI-образа.");
-        if(!Current(connected))return;
+        if(!Current(connected) || ct?.IsCancellationRequested == true)return;
         providerImage=variable.Value;ProviderImageSummary.Text="Образ запуска CI: "+providerImage+" · из GitLab";
     }
     private async void Launch(object sender,RoutedEventArgs e)

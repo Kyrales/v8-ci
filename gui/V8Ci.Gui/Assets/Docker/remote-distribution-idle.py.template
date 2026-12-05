@@ -1,0 +1,62 @@
+import fcntl
+import json
+import os
+import re
+import stat
+import sys
+from pathlib import Path
+
+# The caller holds the same exclusive input lock used by registration and staging.
+root = Path(sys.argv[1])
+
+
+def matching_entries(parent, length):
+    for path in parent.iterdir():
+        if re.fullmatch('[0-9a-f]{' + str(length) + '}', path.name):
+            if not stat.S_ISDIR(path.lstat().st_mode) or path.resolve() != path:
+                raise OSError('Unconfirmed operation directory')
+            yield path
+
+
+def idle(operation):
+    if not (operation / 'status').exists():
+        entries=list(operation.iterdir())
+        names={p.name for p in entries}
+        if names <= {'operation.json','worker.lock'} and 'operation.json' in names:return True
+        if 'publication' in names and names <= {'publication','publication.log','publication.tmp','finalize.lock'}:
+            return all(stat.S_ISREG(p.lstat().st_mode) and p.resolve()==p and p.stat().st_uid==os.geteuid() for p in entries)
+    for name in ('worker.lock', 'finalize.lock'):
+        try:
+            fd = os.open(operation / name, os.O_NOFOLLOW | os.O_RDONLY | os.O_NONBLOCK)
+        except FileNotFoundError:
+            continue
+        with os.fdopen(fd, 'rb') as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                return False
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with os.fdopen(os.open(operation / 'status', os.O_NOFOLLOW | os.O_RDONLY | os.O_NONBLOCK), 'rb') as status:
+        if not stat.S_ISREG(os.fstat(status.fileno()).st_mode):
+            return False
+        fields = status.readline(4096).rstrip(b'\n').split(b'\t')
+        return len(fields) in (6, 7) and fields[0] in (b'succeeded', b'failed', b'ready')
+
+
+try:
+    if not stat.S_ISDIR(root.lstat().st_mode) or root.resolve() != root:
+        sys.exit(75)
+except FileNotFoundError:
+    sys.exit(0)
+
+try:
+    for server in matching_entries(root, 32):
+        for project in matching_entries(server, 64):
+            for operation in matching_entries(project, 32):
+                if not idle(operation):
+                    sys.exit(75)
+    for record in root.glob('*/*/operation.json'):
+        if record.resolve()!=record or not stat.S_ISREG(record.lstat().st_mode) or record.stat().st_uid!=os.geteuid():sys.exit(75)
+        value=json.loads(record.read_text())
+        if value.get('Version')!=1 or not re.fullmatch('[0-9a-f]{32}',value.get('Id','')):sys.exit(75)
+        if not idle(record.parent):sys.exit(75)
+except OSError:
+    sys.exit(75)

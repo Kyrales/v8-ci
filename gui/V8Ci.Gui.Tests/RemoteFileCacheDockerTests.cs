@@ -9,26 +9,23 @@ public sealed class RemoteFileCacheDockerTests
 {
     [Fact]
     [Trait("Category","Workstation")]
-    public async Task ActualLinuxCommandsReuseAndRepairCacheWithNetworkDisabled()
+    public async Task ActualLinuxCommandsVerifyPrivateUploadsWithoutCreatingCache()
     {
         if(Environment.GetEnvironmentVariable("V8CI_REMOTE_CACHE_DOCKER")!="1")throw new InvalidOperationException("Set V8CI_REMOTE_CACHE_DOCKER=1.");
         var name="v8-ci-cache-test-"+Guid.NewGuid().ToString("N");
-        var created=await RunAsync(["run","--detach","--network=none","--name",name,"--entrypoint","/bin/sh",
-            "local/v8-ci-offline-astra:b62fb94cf643","-c","sleep 600"]);
-        Assert.Equal(0,created.ExitCode);
+        var image=Environment.GetEnvironmentVariable("V8CI_REMOTE_CACHE_DOCKER_IMAGE")??"local/v8-ci-offline-astra:b62fb94cf643";
+        var created=await RunAsync(["run","--detach","--pull=never","--network=none","--name",name,"--entrypoint","/bin/sh",
+            image,"-c","sleep 600"]);
+        Assert.True(created.ExitCode==0,created.Error);
         try
         {
             var ssh=new DockerSsh(name);var builder=new ServerImageBuild(ssh,new());
             const string target="/srv/v8-ci/ci-image-builds/cache-test/context/base.dt";
             Assert.Equal(0,(await ssh.RunAsync("mkdir -p /srv/v8-ci/ci-image-builds/cache-test/context",default)).ExitCode);
-            foreach(var value in new[]{"old","old","new"})
-            {using var content=new MemoryStream(Encoding.UTF8.GetBytes(value));await builder.StageCachedAsync(content,"base.dt",target,default,null);}
-            Assert.Equal(2,ssh.Uploads);Assert.Equal(6,ssh.Bytes);
+            using(var content=new MemoryStream("new"u8.ToArray()))await builder.StageUploadAsync(content,"base.dt",target,default);
+            Assert.Equal(1,ssh.Uploads);Assert.Equal(3,ssh.Bytes);
             Assert.Equal("new",(await ssh.RunAsync("cat "+target,default)).Output);
-            Assert.Equal(0,(await ssh.RunAsync("for file in /srv/v8-ci/offline-cache/files/*; do case $file in *.manifest|*.partial) continue;; esac; test -f \"$file\" && printf bad > \"$file\"; done",default)).ExitCode);
-            using(var content=new MemoryStream("new"u8.ToArray()))await builder.StageCachedAsync(content,"base.dt",target,default,null);
-            Assert.Equal(3,ssh.Uploads);Assert.Equal(9,ssh.Bytes);
-            Assert.Equal("new",(await ssh.RunAsync("cat "+target,default)).Output);
+            Assert.Equal(0,(await ssh.RunAsync("test ! -d /srv/v8-ci/offline-cache/files",default)).ExitCode);
         }
         finally{Assert.Equal(0,(await RunAsync(["rm","--force",name])).ExitCode);}
     }

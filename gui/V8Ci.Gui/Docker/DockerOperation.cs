@@ -6,6 +6,7 @@ namespace V8Ci.Gui.Docker;
 
 public sealed record DockerOperationResult(Guid? OperationId, bool Succeeded, bool Uncertain, int? ExitCode, DockerImage? Image)
 {
+    public string? PublishedDigest {get;init;}
     public string? FailureMessage { get; init; }
 }
 
@@ -27,11 +28,12 @@ public sealed class DockerOperation(string executable, OperationRegistry registr
     public static bool IsPushReference(string reference) =>
         System.Text.RegularExpressions.Regex.IsMatch(reference,
             @"\A(?:localhost|[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+|[a-zA-Z0-9-]+:[0-9]+)(?::[0-9]+)?/[a-z0-9][a-z0-9._/-]*:[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}\z");
-    public Task<DockerOperationResult> PushAsync(OperationSnapshot owner, string context, string reference, CancellationToken ct)
+    public Task<DockerOperationResult> PushAsync(OperationSnapshot owner, string context, string reference, CancellationToken ct,
+        string? expectedImageId=null,Guid? buildOperationId=null)
     {
         if (IsBusy) throw new InvalidOperationException("Дождитесь завершения операции Docker.");
         IsBusy = true; Changed?.Invoke();
-        Observation = ExecuteAsync(owner, context, reference, null, ct, push: true); return Observation;
+        Observation = ExecuteAsync(owner, context, reference, null, ct, push: true,expectedImageId:expectedImageId,buildOperationId:buildOperationId); return Observation;
     }
     public Task<DockerOperationResult> BuildAsync(OperationSnapshot owner, string context, DockerBuildRequest request, CancellationToken ct)
     {
@@ -51,10 +53,13 @@ public sealed class DockerOperation(string executable, OperationRegistry registr
         Observation = ExecuteAsync(owner, context, frozen.Reference, frozen, ct, true, finalize); return Observation;
     }
     private async Task<DockerOperationResult> ExecuteAsync(OperationSnapshot owner, string context, string reference, DockerBuildRequest? build, CancellationToken ct,
-        bool reserved = false, Func<DockerImage, CancellationToken, Task<DockerImage>>? finalize = null, bool push = false)
+        bool reserved = false, Func<DockerImage, CancellationToken, Task<DockerImage>>? finalize = null, bool push = false,
+        string? expectedImageId=null,Guid? buildOperationId=null)
     {
         cancellation = CancellationTokenSource.CreateLinkedTokenSource(ct); int? exit = null; int? releaseExit = null;
         string? iidDirectory = null; var confirmedFailure = false; var terminalBuildError = false; var registryRejected = false; var registryQuotaExceeded = false; var transportFailure = false; var componentAttached = false;
+        string? publishedDigest=null;
+        var launchAttempted=false;
         try
         {
             var client = new DockerClient(executable, owner, probeEnvironment); client.ValidateReference(reference);
@@ -108,15 +113,23 @@ public sealed class DockerOperation(string executable, OperationRegistry registr
                 hashes, dockerImageReference: reference, resourceKeys: [V8Ci.Gui.Docker.DockerResourceIdentity.Key(expected.Endpoint, reference)], dockerEndpoint: expected.Endpoint, cancelProcessTree: build?.Adapter is not null, dockerContext: context);
             if (!reserved) await registry.ReserveAsync(snapshot, cancellation.Token);
             ActiveOperationId = snapshot.Id; Changed?.Invoke();
+            if(push&&buildOperationId is {} buildId)registry.LinkDockerPush(snapshot.Id,buildId,reference);
             if (expected != await client.InspectContextAsync(context, cancellation.Token)) throw new IOException("Docker context изменился перед обновлением.");
             if (push && sourceImage != await client.InspectAsync(context, reference, cancellation.Token))
                 throw new IOException("Тег образа изменился перед отправкой.");
-            invocation = await new CliClient().StartAsync(snapshot, cancellation.Token);
+            if(push&&expectedImageId is not null&&sourceImage?.Id!=expectedImageId)
+                throw new IOException("Собранный образ изменился перед отправкой.");
+            invocation = await new CliClient().StartAsync(snapshot, cancellation.Token, () => launchAttempted=true);
             if (reserved) { registry.AttachComponentProcess(snapshot.Id, snapshot, invocation.Identity); componentAttached = true; }
             else registry.AttachProcess(snapshot.Id, invocation.Identity);
             cancellation.Token.ThrowIfCancellationRequested();
             await foreach (var line in invocation.Output.ReadAllAsync(cancellation.Token))
             {
+                if(push)
+                {
+                    var match=System.Text.RegularExpressions.Regex.Match(line.Text,@"(?:^|\s)digest:\s+(sha256:[a-f0-9]{64})(?:\s|$)");
+                    if(match.Success)publishedDigest=match.Groups[1].Value;
+                }
                 if (push && line.Stream == CliOutputStream.StandardError && line.Text.StartsWith("error from registry:", StringComparison.OrdinalIgnoreCase) &&
                     line.Text.Contains("Превышены лимиты занимаемого места", StringComparison.OrdinalIgnoreCase)) registryQuotaExceeded = true;
                 if (push && line.Stream == CliOutputStream.StandardError &&
@@ -185,18 +198,18 @@ public sealed class DockerOperation(string executable, OperationRegistry registr
                     throw new IOException("Итоговый тег не соответствует проверенному кандидату сборки.");
             }
             registry.RecordDockerImage(snapshot.Id, image);
-            releaseExit = 0; return new(snapshot.Id, true, false, exit, image);
+            releaseExit = 0; return new(snapshot.Id, true, false, exit, image){PublishedDigest=publishedDigest};
         }
         catch (OperationCanceledException)
         {
             if (invocation is { } child) { await child.SendCancelAsync(); exit = await child.Completion; }
-            return new(ActiveOperationId, false, ActiveOperationId is not null, exit, null);
+            return new(ActiveOperationId, false, ActiveOperationId is not null && (!push || launchAttempted), exit, null);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or ArgumentException or TimeoutException or KeyNotFoundException)
         {
             if (invocation is { } child && !child.Completion.IsCompleted) { await child.SendCancelAsync(); exit = await child.Completion; }
             Output?.Invoke(new(CliOutputStream.StandardError, "Не удалось подтвердить результат операции. Проверьте Docker context и состояние операции."));
-            return new(ActiveOperationId, false, ActiveOperationId is not null, exit, null);
+            return new(ActiveOperationId, false, ActiveOperationId is not null && (!push || launchAttempted), exit, null);
         }
         finally
         {
@@ -206,7 +219,8 @@ public sealed class DockerOperation(string executable, OperationRegistry registr
                     registry.ObserveComponentProcessExit(componentId, invocation);
                 if (!reserved && ActiveOperationId is { } id)
                 {
-                    if (confirmedFailure) registry.FinishFailedDockerOperation(id, invocation!);
+                    if(push&&!launchAttempted)registry.FinishUnstartedDockerPush(id);
+                    else if (confirmedFailure) registry.FinishFailedDockerOperation(id, invocation!);
                     else registry.Release(id, releaseExit);
                 }
             }

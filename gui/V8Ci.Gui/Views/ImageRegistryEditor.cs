@@ -11,10 +11,11 @@ internal sealed class ImageRegistryEditor : StackPanel
 {
     private readonly Hyperlink link=new();
     private readonly Run prefix=new(),tail=new();
-    private readonly TextBox editor=new();
+    private readonly ComboBox editor=new(){IsEditable=true};
     private readonly StackPanel editing=new(){Visibility=Visibility.Collapsed};
     private readonly TextBlock message=new(){TextWrapping=TextWrapping.Wrap};
     private readonly Func<string,Task> apply;
+    internal readonly CheckBox Publication=new(){Content="Обновить на registry",Margin=new Thickness(0,8,0,0)};
     internal ImageRegistryEditor(string label,string registry,string suffix,Func<string,Task> apply)
     {
         this.apply=apply; Margin=new Thickness(0,8,0,12);
@@ -23,16 +24,30 @@ internal sealed class ImageRegistryEditor : StackPanel
         link.Inlines.Add(prefix); link.ToolTip="Изменить registry";
         link.SetResourceReference(TextElement.ForegroundProperty,"AccentBrush");
         AutomationProperties.SetName(link,"Изменить registry образа");
-        link.Click+=(_,_)=>{editor.Text=prefix.Text;editing.Visibility=Visibility.Visible;editor.Focus();editor.SelectAll();};
+        link.Click+=(_,_)=>{editor.Text=prefix.Text;editing.Visibility=Visibility.Visible;editor.Focus();};
         text.Inlines.Add(link);text.Inlines.Add(tail);Children.Add(text);
         AutomationProperties.SetName(editor,"Registry образа");
         var save=new Button {Content="Применить",HorizontalAlignment=HorizontalAlignment.Left,Margin=new Thickness(0,6,0,0)};
         save.Click+=async(_,_)=>await Save();
         editor.KeyDown+=async(_,e)=>{if(e.Key==Key.Enter){e.Handled=true;await Save();}else if(e.Key==Key.Escape){editing.Visibility=Visibility.Collapsed;message.Text="";}};
         editing.Children.Add(editor);editing.Children.Add(save);Children.Add(editing);Children.Add(message);
+        Children.Add(Publication);
         SetReference(registry,suffix);
+        SetKnownRegistries([]);
     }
-    internal void SetReference(string registry,string suffix){prefix.Text=registry;tail.Text=suffix;}
+    internal void SetKnownRegistries(IReadOnlyList<string> hosts)
+    {
+        var previous=editor.Text;
+        editor.ItemsSource=new[]{"local"}.Concat(hosts).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        editor.Text=previous;
+    }
+    internal void SetReference(string registry,string suffix)
+    {
+        if(prefix.Text!=registry)Publication.IsChecked=false;
+        prefix.Text=registry;tail.Text=suffix;
+        Publication.IsEnabled=registry!="local";
+        if(!Publication.IsEnabled)Publication.IsChecked=false;
+    }
     private async Task Save()
     {
         editing.IsEnabled=false;

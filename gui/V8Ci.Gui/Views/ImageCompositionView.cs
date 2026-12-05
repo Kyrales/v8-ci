@@ -11,29 +11,49 @@ namespace V8Ci.Gui.Views;
 internal sealed class ImageCompositionView : StackPanel
 {
     private readonly Func<RemoteImageInputs> readInputs;
-    private readonly Action<RemoteImageBuildPlan> setPaths;
+    private readonly Action<RemoteImageBuildPlan,bool> setPaths;
     internal PasswordBox BasePassword { get; }
     internal event EventHandler? Changed;
     internal RemoteImageInputs ReadInputs() => readInputs();
-    internal void SetServerPaths(RemoteImageBuildPlan layout) => setPaths(layout);
+    internal void SetServerPaths(RemoteImageBuildPlan layout,bool distributionsOnServer=true) => setPaths(layout,distributionsOnServer);
 
     internal ImageCompositionView(ServersView owner, RemoteImageInputs? saved, bool showServerPaths, RemoteImageInputs? draft = null,
         Func<IReadOnlyList<RemoteImageInputs>>? pathHistory = null)
     {
         var current = draft ?? saved ?? new RemoteImageInputs();
         var hasBase = saved is not null && (showServerPaths || File.Exists(saved.Base.LocalPath));
-        var hasPlatform = saved is not null && (showServerPaths || File.Exists(saved.Platform.LocalPath));
-        var hasEdt = saved is not null && (showServerPaths || saved.Edt is null || File.Exists(saved.Edt.LocalPath));
+        var hasPlatform = saved is not null && (showServerPaths && saved.Platform.ExistingServerPath is not null || File.Exists(saved.Platform.LocalPath));
+        var hasEdt = saved is not null && (saved.Edt is null || showServerPaths && saved.Edt.ExistingServerPath is not null || File.Exists(saved.Edt.LocalPath));
         var hasRunner = saved is not null && (showServerPaths || saved.RunnerCommit is not null);
         Panel ImageSection(string title, string? hint = null) => owner.ImageSection(title, hint, this);
         TextBlock PathSummary(Panel panel, string location) => owner.PathSummary(panel, location);
         TextBlock ServerPath(Panel panel) => showServerPaths ? owner.ServerPath(panel) : new TextBlock();
         TextBox Input(Panel panel, string label, string value) => owner.Input(panel, label, value);
-        TextBox FileInput(Panel panel, string label, string value, string filter) => owner.FileInput(panel, label, value, filter);
+        var selectLocal=new Dictionary<TextBox,Action>();
+        TextBox FileInput(Panel panel, string label, string value, string filter)
+        {
+            var field=owner.FileInput(panel,label,value,filter);
+            var row=(DockPanel)field.Parent;
+            var original=row.Children.OfType<Button>().Single(button=>AutomationProperties.GetName(button)=="Обзор… "+label);
+            var browse=owner.Button("Обзор…",()=>
+            {
+                var dialog=new Microsoft.Win32.OpenFileDialog{Filter=(string)field.Tag,CheckFileExists=true};
+                if(Path.IsPathFullyQualified(field.Text))
+                {dialog.InitialDirectory=Path.GetDirectoryName(field.Text)??"";dialog.FileName=Path.GetFileName(field.Text);}
+                if(dialog.ShowDialog(Window.GetWindow(this))!=true)return;
+                if(selectLocal.TryGetValue(field,out var clear))clear();
+                field.Text=dialog.FileName;
+            });
+            AutomationProperties.SetName(browse,"Обзор… "+label);
+            DockPanel.SetDock(browse,Dock.Right);
+            var index=row.Children.IndexOf(original);row.Children.RemoveAt(index);row.Children.Insert(index,browse);
+            return field;
+        }
         Button Button(string title, Action action) => owner.Button(title, action);
         var baseSection = ImageSection("Исходная база");
+        var keepBase = hasBase && (draft is null || draft.Base.ExistingServerPath is not null);
         var baseMode = SourceOptions(baseSection, "Источник базы", ["Оставить текущий", "Выгрузка .dt", "Файловая база 1Cv8.1CD"],
-            hasBase, hasBase ? 0 : current.BaseFormat == RemoteBaseFormat.File ? 2 : 1);
+            hasBase, keepBase ? 0 : current.BaseFormat == RemoteBaseFormat.File ? 2 : 1);
         var baseCurrent = PathSummary(baseSection,"На ПК");
         var baseEditor = new StackPanel();
         var baseFile = FileInput(baseEditor, "Путь на ПК", current.Base.LocalPath, "Исходная база|*.dt;*.1cd|Все файлы|*");
@@ -51,7 +71,7 @@ internal sealed class ImageCompositionView : StackPanel
 
         var platformSection = ImageSection("Платформа 1С", "Linux x64 · .run или ZIP");
         var platformMode = SourceOptions(platformSection, "Источник платформы", ["Оставить текущий", "Выбрать файл на ПК"],
-            hasPlatform, hasPlatform ? 0 : 1);
+            hasPlatform, draft is not null?1:hasPlatform ? 0 : 1);
         var platformCurrent = PathSummary(platformSection,"На ПК");
         var platformCurrentVersion = Text("");
         platformSection.Children.Add(platformCurrentVersion);
@@ -63,7 +83,7 @@ internal sealed class ImageCompositionView : StackPanel
 
         var edtSection = ImageSection("EDT", "Offline Linux x64 · .tar.gz");
         var edtMode = SourceOptions(edtSection, "Источник EDT", ["Оставить текущий", "Выбрать файл на ПК", "Без EDT"],
-            hasEdt, hasEdt ? 0 : current.Edt is null ? 2 : 1);
+            hasEdt, draft is not null?(current.Edt is null?2:1):hasEdt ? 0 : current.Edt is null ? 2 : 1);
         var edtCurrent = PathSummary(edtSection,"На ПК");
         var edtCurrentVersion = Text("");
         edtSection.Children.Add(edtCurrentVersion);
@@ -77,7 +97,7 @@ internal sealed class ImageCompositionView : StackPanel
         static string DisplayRepository(string value) => value.TrimEnd('/').EndsWith(".git", StringComparison.OrdinalIgnoreCase)
             ? value.TrimEnd('/')[..^4] : value;
         var runnerMode = SourceOptions(runnerSection, "Источник v8-runner", ["Оставить текущий", "Изменить репозиторий или версию"],
-            hasRunner, hasRunner ? 0 : 1);
+            hasRunner, draft is not null?1:hasRunner ? 0 : 1);
         var runnerEditor = new StackPanel();
         var runner = Input(runnerEditor, "Репозиторий", DisplayRepository(current.RunnerRepository));
         var openRepository = Button("↗", () =>
@@ -101,29 +121,40 @@ internal sealed class ImageCompositionView : StackPanel
         runnerSection.Children.Add(repositoryRow);
         var revision = Input(runnerEditor, "Версия / ветка", current.RunnerRevision);
         var runnerLocation = ServerPath(runnerSection);
+        RemoteImageInputs? selectedServerPlatform=draft?.Platform.ExistingServerPath is not null?draft:null,
+            selectedServerEdt=draft?.Edt?.ExistingServerPath is not null?draft:null,
+            selectedServerRunner=draft?.RunnerServerPath is not null?draft:null;
         RemoteImageInputs Read()
         {
             var format = baseMode.SelectedIndex == 0 ? saved!.BaseFormat : baseMode.SelectedIndex == 2 ? RemoteBaseFormat.File : RemoteBaseFormat.Dump;
             return new RemoteImageInputs
             {
                 BaseFormat = format, Base = baseMode.SelectedIndex == 0 ? saved!.Base : new(baseFile.Text.Trim()),
-                Platform = platformMode.SelectedIndex == 0 ? saved!.Platform : new(platform.Text.Trim()),
-                Edt = edtMode.SelectedIndex == 0 ? saved!.Edt : edtMode.SelectedIndex == 2 ? null : new(edtFile.Text.Trim()),
+                BaseUploadTarget = showServerPaths && baseMode.SelectedIndex != 0 &&
+                    saved?.BaseFormat == format && saved.Base.ExistingServerPath is { } savedPath
+                        ? new(savedPath, saved.Base.StorageScope) : null,
+                Platform = platformMode.SelectedIndex == 0 ? saved!.Platform : selectedServerPlatform is {} remotePlatform&&
+                    platform.Text==remotePlatform.Platform.LocalPath&&platformVersion.Text==remotePlatform.PlatformVersion?remotePlatform.Platform:new(platform.Text.Trim()),
+                Edt = edtMode.SelectedIndex == 0 ? saved!.Edt : edtMode.SelectedIndex == 2 ? null : selectedServerEdt is {} remoteEdt&&
+                    edtFile.Text==remoteEdt.Edt!.LocalPath&&edtVersion.Text==remoteEdt.EdtVersion?remoteEdt.Edt:new(edtFile.Text.Trim()),
                 PlatformVersion = platformMode.SelectedIndex == 0 ? saved!.PlatformVersion : platformVersion.Text.Trim(),
                 EdtVersion = edtMode.SelectedIndex == 0 ? saved!.EdtVersion : edtVersion.Text.Trim(),
                 RunnerRepository = runnerMode.SelectedIndex == 0 ? saved!.RunnerRepository : runner.Text.Trim(),
                 RunnerRevision = runnerMode.SelectedIndex == 0 ? saved!.RunnerRevision : revision.Text.Trim(),
-                RunnerServerPath = runnerMode.SelectedIndex == 0 ? saved!.RunnerServerPath : null,
-                RunnerStorageScope = runnerMode.SelectedIndex == 0 ? saved!.RunnerStorageScope : null,
-                RunnerCommit=runnerMode.SelectedIndex==0?saved!.RunnerCommit:null,
-                RunnerVersion=runnerMode.SelectedIndex==0?saved!.RunnerVersion:null,
-                RunnerSha256=runnerMode.SelectedIndex==0?saved!.RunnerSha256:null,
+                RunnerServerPath = RunnerSource()?.RunnerServerPath,
+                RunnerLocalPath = RunnerSource()?.RunnerLocalPath,
+                RunnerStorageScope = RunnerSource()?.RunnerStorageScope,
+                RunnerCommit=RunnerSource()?.RunnerCommit,
+                RunnerVersion=RunnerSource()?.RunnerVersion,
+                RunnerSha256=RunnerSource()?.RunnerSha256,
                 BaseLogin = format == RemoteBaseFormat.File ? baseLogin.Text : "",
                 BaseName=baseDirectory.SelectedName,
                 TargetRepository=current.TargetRepository,
                 ServerWithoutInternet=current.ServerWithoutInternet,ImageFilesDirectory=current.ImageFilesDirectory
             };
         }
+        RemoteImageInputs? RunnerSource()=>runnerMode.SelectedIndex==0?saved:
+            selectedServerRunner is {} choice&&runner.Text==DisplayRepository(choice.RunnerRepository)&&revision.Text==choice.RunnerRevision?choice:null;
         void Refresh()
         {
             baseDirectory.SelectFormat(baseMode.SelectedIndex==0?saved!.BaseFormat:baseMode.SelectedIndex==2?RemoteBaseFormat.File:RemoteBaseFormat.Dump);
@@ -151,9 +182,23 @@ internal sealed class ImageCompositionView : StackPanel
         }
         readInputs = Read;
         BasePassword = basePassword;
-        setPaths = layout =>
+        setPaths = (layout,distributionsOnServer) =>
         {
             if (!showServerPaths) return;
+            baseDirectory.Visibility=distributionsOnServer?Visibility.Visible:Visibility.Collapsed;
+            if(!distributionsOnServer)
+            {
+                var selected=Read();
+                foreach(var (block,path) in new[]{(baseLocation,selected.Base.ExistingServerPath),(platformLocation,selected.Platform.ExistingServerPath),
+                    (edtLocation,selected.Edt?.ExistingServerPath),(runnerLocation,selected.RunnerServerPath)})
+                {
+                    block.Text=path??"";
+                    block.ToolTip=path is null?null:"Сохранённый файл будет использован для сборки на ПК: "+path;
+                    ((FrameworkElement)block.Parent).Visibility=path is null?Visibility.Collapsed:Visibility.Visible;
+                }
+                return;
+            }
+            foreach(var block in new[]{baseLocation,platformLocation,runnerLocation})((FrameworkElement)block.Parent).Visibility=Visibility.Visible;
             baseDirectory.SetPath(layout.BasePath,Read().BaseFormat);
             platformLocation.Text = layout.PlatformPath;
             edtLocation.Text = layout.EdtPath ?? "";
@@ -172,6 +217,14 @@ internal sealed class ImageCompositionView : StackPanel
         foreach (var mode in new[] { platformMode, edtMode, runnerMode }) mode.SelectionChanged += (_, _) => Refresh();
         foreach (var field in new[] { baseFile, platform, edtFile, platformVersion, edtVersion, runner, revision }) field.TextChanged += (_, _) => Refresh();
         baseDirectory.Changed = Refresh;
+        selectLocal[platform]=()=>{selectedServerPlatform=null;platformMode.SelectedIndex=1;Refresh();};
+        selectLocal[edtFile]=()=>{selectedServerEdt=null;edtMode.SelectedIndex=1;Refresh();};
+        platform.TextChanged+=(_,_)=>{selectedServerPlatform=null;Refresh();};
+        platformVersion.TextChanged+=(_,_)=>{selectedServerPlatform=null;Refresh();};
+        edtFile.TextChanged+=(_,_)=>{selectedServerEdt=null;Refresh();};
+        edtVersion.TextChanged+=(_,_)=>{selectedServerEdt=null;Refresh();};
+        runner.TextChanged+=(_,_)=>{selectedServerRunner=null;Refresh();};
+        revision.TextChanged+=(_,_)=>{selectedServerRunner=null;Refresh();};
         void AddSavedPaths(TextBox field, ImageInputKind kind, string label, Action<SavedImagePath> select)
         {
             Button? button = null;
@@ -209,9 +262,9 @@ internal sealed class ImageCompositionView : StackPanel
         AddSavedPaths(baseFile, ImageInputKind.Base, "Исходная база", item =>
         { baseMode.SelectedIndex = item.BaseFormat == RemoteBaseFormat.File ? 2 : 1; baseFile.Text = item.Path; });
         AddSavedPaths(platform, ImageInputKind.Platform, "Платформа 1С", item =>
-        { platformMode.SelectedIndex = 1; platformVersion.Text = item.Version ?? ""; platform.Text = item.Path; });
+        { selectLocal[platform](); platformVersion.Text = item.Version ?? ""; platform.Text = item.Path; });
         AddSavedPaths(edtFile, ImageInputKind.Edt, "EDT", item =>
-        { edtMode.SelectedIndex = 1; edtVersion.Text = item.Version ?? ""; edtFile.Text = item.Path; });
+        { selectLocal[edtFile](); edtVersion.Text = item.Version ?? ""; edtFile.Text = item.Path; });
         Refresh();
     }
 }

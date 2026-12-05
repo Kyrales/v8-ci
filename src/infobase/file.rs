@@ -8,6 +8,7 @@ use camino::Utf8PathBuf;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -43,6 +44,7 @@ pub trait SeedOperations: Send + Sync {
 pub struct FileInfobaseProvider<'operations> {
     scope: FileExecutionScope,
     operations: Arc<dyn SeedOperations + 'operations>,
+    copy_slots: Arc<Semaphore>,
 }
 
 impl<'operations> FileInfobaseProvider<'operations> {
@@ -50,7 +52,11 @@ impl<'operations> FileInfobaseProvider<'operations> {
         scope: FileExecutionScope,
         operations: Arc<dyn SeedOperations + 'operations>,
     ) -> Self {
-        Self { scope, operations }
+        Self {
+            scope,
+            operations,
+            copy_slots: Arc::new(Semaphore::new(1)),
+        }
     }
 
     fn ensure_active(cancellation: &CancellationToken) -> Result<(), InfobaseError> {
@@ -209,6 +215,13 @@ impl InfobaseProvider for FileInfobaseProvider<'_> {
         let PreparedInfobase::File(prepared) = prepared else {
             return Err(InfobaseError::WrongProvider);
         };
+        let copy_permit = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return Err(InfobaseError::Cancelled),
+            permit = self.copy_slots.clone().acquire_owned() => {
+                permit.expect("infobase copy semaphore is never closed")
+            }
+        };
         let directory = store
             .root()
             .join("steps")
@@ -218,7 +231,16 @@ impl InfobaseProvider for FileInfobaseProvider<'_> {
         let payload = store.with(|store| {
             store.allocate_file_infobase(DatabasePayloadKind::StepInfobase, &database)
         })?;
-        fs::copy(prepared.database(), &database)?;
+        let source = prepared.database().to_path_buf();
+        let destination = database.clone();
+        // Keep the slot occupied until the physical copy finishes, even if its waiter is dropped.
+        tokio::task::spawn_blocking(move || {
+            let _copy_permit = copy_permit;
+            fs::copy(source, destination)
+        })
+        .await
+        .map_err(std::io::Error::other)??;
+        Self::ensure_active(&cancellation)?;
         store.with(|store| store.verify_file_infobase(&database))?;
         Ok(PreparedInfobase::File(FileInfobase::new(
             database,

@@ -1,0 +1,57 @@
+import os
+import stat
+
+
+def physical_directory(path):
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or path.resolve() != path:
+        raise ValueError(f'{path}: expected a real directory without symbolic links')
+    return info
+
+
+def storage_root(path, create=False):
+    if create and not os.path.lexists(path):
+        if path.resolve() != path:
+            raise ValueError(f'{path}: expected a real directory without symbolic links')
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = physical_directory(path)
+    uid = os.geteuid()
+    if (info.st_uid == 0 and info.st_mode & 0o022) or info.st_uid not in (0, uid):
+        raise ValueError(f'{path}: expected SSH ownership or root ownership without group/other write permission')
+    if not os.access(path, os.X_OK, effective_ids=True):
+        raise PermissionError(f'{path}: SSH user needs search permission')
+
+
+def working_directory(path, create=False):
+    message = f'{path}: prepare a real directory owned by the SSH user with write and search permissions'
+    try:
+        if create and not os.path.lexists(path):
+            if path.resolve() != path:
+                raise ValueError(f'{path}: expected a real directory without symbolic links')
+            path.mkdir(mode=0o700, exist_ok=True)
+        info = physical_directory(path)
+    except OSError as error:
+        raise PermissionError(message) from error
+    if (info.st_uid != os.geteuid() or info.st_mode & 0o300 != 0o300
+            or not os.access(path, os.W_OK | os.X_OK, effective_ids=True)):
+        raise PermissionError(message)
+
+
+def check_storage_lock(path, info):
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+            or info.st_mode & 0o600 != 0o600 or path.resolve() != path):
+        raise PermissionError(f'{path}: expected a regular SSH-owned lock file with owner read and write permissions')
+
+
+def open_storage_lock(path):
+    try:
+        check_storage_lock(path, path.lstat())
+    except FileNotFoundError:
+        pass
+    fd = os.open(path, os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR | os.O_NONBLOCK, 0o600)
+    try:
+        check_storage_lock(path, os.fstat(fd))
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise

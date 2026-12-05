@@ -9,6 +9,24 @@ namespace V8Ci.Gui.Tests;
 public sealed class CurrentPcImageProgressTests
 {
     [Fact]
+    public void VerifiedDeliveryWithCleanupWarningKeepsSuccessfulStatus()
+    {
+        Sta.Run(()=>
+        {
+            var session=new LocalImageBuildSession("local/project:tag") {ServerTarget=new(),
+                DeliveryResult=new(Guid.NewGuid(),"succeeded","complete","local/project:tag",null,null,null,null,"",true),
+                DeliveryWarning="Образ доставлен. Предупреждение: очистка не завершена."};
+            var result=new LocalImageBuildResult(null,session.Reference,true,false,null,TimeSpan.Zero){Application=new(true,false,"Готово")};
+            session.Finish(result);
+            Assert.True(session.Successful);
+            var view=new RemoteImageBuildProgressView(session.Reference,local:true,transfer:true);
+            view.LocalResult(new("complete",""),result,session.Successful,session.DeliveryWarning,session.DeliveryUncertain);
+            var texts=CurrentPcServersViewTests.Walk(view).OfType<TextBlock>().Select(value=>value.Text).ToArray();
+            Assert.Contains("CI-образ готов",texts);Assert.Contains(session.DeliveryWarning,texts);
+            Assert.DoesNotContain("Результат операции требует проверки",texts);
+        });
+    }
+    [Fact]
     public void FailedPreparationDoesNotMarkBuildAndVerificationAsCompleted()
     {
         Sta.Run(()=>

@@ -1,10 +1,39 @@
 using V8Ci.Gui.Servers;
+using System.IO;
 using System.Text.Json;
 
 namespace V8Ci.Gui.Tests;
 
 public sealed class ReadableInputPathsTests
 {
+    [Fact]
+    public void SharedContentHasOneReadablePathPerVersionAcrossProjects()
+    {
+        var inputs=Inputs with{Platform=Inputs.Platform with{ContentSha256=new string('a',64)},RunnerSha256=new string('b',64)};
+        var first=new ServerImageBuild(null!,Profile).Preview(Guid.NewGuid(),inputs);
+        var second=new ServerImageBuild(null!,Profile with{ProjectUrl="https://other.example/team/another"}).Preview(Guid.NewGuid(),inputs);
+        Assert.Equal(first.PlatformPath,second.PlatformPath);
+        Assert.Equal(first.RunnerPath,second.RunnerPath);
+        Assert.NotEqual(first.BasePath,second.BasePath);
+        var changed=new ServerImageBuild(null!,Profile).Preview(Guid.NewGuid(),inputs with{Platform=inputs.Platform with{ContentSha256=new string('c',64)}});
+        Assert.Equal(first.PlatformPath,changed.PlatformPath);
+        Assert.Equal("/srv/v8-ci/inputs/software/platform/8_5_4_2072/platform.run",first.PlatformPath);
+    }
+
+    [Fact]
+    public void ProjectsWithoutProviderHaveSeparateStableBaseOwnership()
+    {
+        var root=Path.Combine(Path.GetTempPath(),Guid.NewGuid().ToString("N"));
+        var firstProfile=ServerProjectProfiles.ForProject(Profile with{ProjectUrl=null},new("one",Path.Combine(root,"one","v8ci.yaml")));
+        var secondProfile=ServerProjectProfiles.ForProject(Profile with{ProjectUrl=null},new("two",Path.Combine(root,"two","v8ci.yaml")));
+        var first=new ServerImageBuild(null!,firstProfile).Preview(Guid.NewGuid(),Inputs);
+        var second=new ServerImageBuild(null!,secondProfile).Preview(Guid.NewGuid(),Inputs);
+        Assert.NotEqual(first.BasePath,second.BasePath);
+        Assert.NotEqual(first.StorageScope,second.StorageScope);
+        Assert.Equal(first.PlatformPath,second.PlatformPath);
+        Assert.Equal(first.BasePath,new ServerImageBuild(null!,firstProfile with{Name="renamed"}).Preview(Guid.NewGuid(),first.Promote(Inputs)).BasePath);
+    }
+
     [Fact]
     public void CustomBaseNameChangesOnlyTheBasePathAndSurvivesSaving()
     {
@@ -47,10 +76,10 @@ public sealed class ReadableInputPathsTests
         var builder=new ServerImageBuild(null!,Profile);var first=builder.Preview(Guid.NewGuid(),Inputs);
         var again=builder.Preview(Guid.NewGuid(),Inputs);
         Assert.Equal("/srv/v8-ci/inputs/v8_ci_gitlab/base/base.dt",first.BasePath);
-        Assert.Equal("/srv/v8-ci/inputs/v8_ci_gitlab/platform/8_5_4_2072/platform.run",first.PlatformPath);
-        Assert.Equal("/srv/v8-ci/inputs/v8_ci_gitlab/edt/2026_2_2/edt.tar.gz",first.EdtPath);
+        Assert.Equal("/srv/v8-ci/inputs/software/platform/8_5_4_2072/platform.run",first.PlatformPath);
+        Assert.Equal("/srv/v8-ci/inputs/software/edt/2026_2_2/edt.tar.gz",first.EdtPath);
         Assert.Equal(first.BasePath,again.BasePath);Assert.Equal(first.PlatformPath,again.PlatformPath);Assert.Equal(first.EdtPath,again.EdtPath);
-        Assert.Equal("/srv/v8-ci/inputs/v8_ci_gitlab/v8-runner/develop/v8-runner",first.RunnerPath);
+        Assert.Equal("/srv/v8-ci/inputs/software/v8-runner/v8-runner",first.RunnerPath);
     }
 
     [Fact]
@@ -81,16 +110,16 @@ public sealed class ReadableInputPathsTests
         var plan=renamed.Preview(Guid.NewGuid(),stored);
         Assert.Equal(stored.Base.ExistingServerPath,plan.BasePath);
         Assert.Equal(stored.RunnerServerPath,plan.RunnerPath);
-        Assert.NotNull(stored.Base.StorageScope);Assert.Equal(stored.Base.StorageScope,stored.RunnerStorageScope);
+        Assert.NotNull(stored.Base.StorageScope);Assert.Equal(ServerImageBuild.SoftwareStorageScope,stored.RunnerStorageScope);
         Assert.Throws<ArgumentException>(()=>new ServerImageBuild(null!,Profile with {Id=Guid.NewGuid()}).Preview(Guid.NewGuid(),stored));
         Assert.Throws<ArgumentException>(()=>builder.Preview(Guid.NewGuid(),stored with {Base=stored.Base with {StorageScope=null}}));
     }
 
     [Fact]
-    public void RunnerVersionsAndBranchNamesHaveReadableFolders()
+    public void RunnerVersionsAndBranchesShareOneServerFile()
     {
         var builder=new ServerImageBuild(null!,Profile);
-        Assert.EndsWith("/v8-runner/0_11_2/v8-runner",builder.Preview(Guid.NewGuid(),Inputs with {RunnerRevision="0.11.2"}).RunnerPath);
-        Assert.EndsWith("/v8-runner/feature_new_runner/v8-runner",builder.Preview(Guid.NewGuid(),Inputs with {RunnerRevision="feature/new.runner"}).RunnerPath);
+        Assert.EndsWith("/v8-runner/v8-runner",builder.Preview(Guid.NewGuid(),Inputs with {RunnerRevision="0.11.2"}).RunnerPath);
+        Assert.EndsWith("/v8-runner/v8-runner",builder.Preview(Guid.NewGuid(),Inputs with {RunnerRevision="feature/new.runner"}).RunnerPath);
     }
 }

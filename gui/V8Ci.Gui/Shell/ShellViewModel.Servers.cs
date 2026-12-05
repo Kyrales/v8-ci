@@ -13,22 +13,39 @@ public sealed partial class ShellViewModel
         Changed(nameof(RemoteImagesRequest));
     }
     internal async Task SelectRemoteImageAsync(ServerImage image,CancellationToken ct,ServerProfileStore? targetStore=null,bool persist=true)
+        => await CheckRemoteImageAsync(image,ct,targetStore,persist,select:true);
+
+    internal Task ApproveRemoteImageAsync(ServerImage image,CancellationToken ct,ServerProfileStore targetStore)
+        => CheckRemoteImageAsync(image,ct,targetStore,persist:true,select:false);
+
+    private async Task CheckRemoteImageAsync(ServerImage image,CancellationToken ct,ServerProfileStore? targetStore,bool persist,bool select)
     {
         if(RemoteWorkspace is not {} workspace||Documents is not {} documents)throw new System.IO.IOException("Подключитесь к серверу.");
         if(!string.IsNullOrWhiteSpace(workspace.Profile.CiProvider))throw new System.IO.IOException("Образ управляется подключённым CI-провайдером.");
         if(!Operations.CanUseProject(documents.Project))throw new System.IO.IOException("Проект занят операцией.");
         using var lifetime=CancellationTokenSource.CreateLinkedTokenSource(ct,workspace.Connection);
-        await Docker.ImageCompatibility.CheckRemoteAsync(workspace.Ssh,image.Id,Docker.ImageCompatibility.RequiresEdt(documents),lifetime.Token);
-        var current=await workspace.Ssh.RunAsync("docker image inspect --format '{{.Id}}' -- "+ServerSsh.Quote(image.Reference),lifetime.Token);
+        await using var tagLease=await Views.ServersView.AcquireServerTagLeaseAsync(workspace.Profile,image.Reference,lifetime.Token);
+        var configPath = workspace.Profile.DockerConfigPath;
+        var executionProfile = documents.ReadYamlScalar(documents.ConfigurationPath, ["default_profile"]);
+        var requiresEdt = System.IO.File.Exists(documents.ConfigurationPath)
+            ? ServerDirectRun.RequiresEdt(documents.ConfigurationPath, executionProfile) == true
+            : Docker.ImageCompatibility.RequiresEdt(documents);
+        var edtChecked = await Docker.ImageCompatibility.CheckRemoteAsync(workspace.Ssh,image.Id,requiresEdt,lifetime.Token,configPath);
+        var current=await workspace.Ssh.RunAsync(ServerRegistry.DockerCommand(configPath)+" image inspect --format '{{.Id}}' -- "+ServerSsh.Quote(image.Reference),lifetime.Token);
         if(current.ExitCode!=0||current.Output.Trim()!=image.Id)throw new System.IO.IOException("Образ изменился во время проверки. Обновите список.");
         lifetime.Token.ThrowIfCancellationRequested();
-        if(RemoteWorkspace!=workspace||Documents!=documents||!Operations.CanUseProject(documents.Project))throw new System.IO.IOException("Проект или подключение изменились.");
+        if(RemoteWorkspace!=workspace||Documents!=documents||!Operations.CanUseProject(documents.Project))
+            throw new System.IO.IOException("Проект или подключение изменились.");
         if(!persist)return;
-        var store=targetStore??new ServerProfileStore();var profiles=store.Load(LocalProjectKey.From(documents)).ToList();
-        var index=profiles.FindIndex(value=>value.Id==workspace.Profile.Id);
-        if(index<0||!profiles[index].Host.Equals(workspace.Profile.Host,StringComparison.OrdinalIgnoreCase)||profiles[index].Port!=workspace.Profile.Port||!string.IsNullOrWhiteSpace(profiles[index].CiProvider))throw new System.IO.IOException("Настройки сервера изменились.");
-        var updated=ServerRunImages.WithSelection(profiles[index],LocalProjectKey.From(documents),image.Reference,image.Id);
-        profiles[index]=updated;store.Save(profiles);RefreshConnectedProfile(updated);
+        var store=targetStore??new ServerProfileStore();
+        var key=LocalProjectKey.From(documents);
+        var updated=store.UpdateConnected(workspace.Profile,key,profile =>
+        {
+            if(!string.IsNullOrWhiteSpace(profile.CiProvider))throw new System.IO.IOException("Настройки сервера изменились.");
+            if(!image.IsCiImage || !select) profile=ServerRunImages.WithApproval(profile,key,image,edtChecked);
+            return select ? ServerRunImages.WithSelection(profile,key,image.Reference,image.Id) : profile;
+        });
+        RefreshConnectedProfile(updated);
     }
     internal int CurrentPcImagesRequest { get; private set; }
     internal Guid? RequestedCurrentPcBuild { get; private set; }
@@ -50,6 +67,7 @@ public sealed partial class ShellViewModel
     private int localSection;
     private int lastLocalSection;
     private Guid? remoteProfileId;
+    private RemoteWorkspace? connectedWorkspace;
     public event EventHandler? ServerDisconnectRequested;
     public ServerProfile? ConnectedServer { get; private set; }
     public bool IsServerConnected => ConnectedServer is not null;
@@ -63,13 +81,16 @@ public sealed partial class ShellViewModel
     internal void SetConnectedServer(ServerProfile? profile)
     {
         ConnectedServer = profile;
+        if (profile is null) connectedWorkspace = null;
         Changed(nameof(ConnectedServer));
         Changed(nameof(IsServerConnected));
         Changed(nameof(ConnectedServerLabel));
+        Changed(nameof(CanEnterServerRun));
     }
     internal void SetConnectedWorkspace(RemoteWorkspace workspace)
     {
         if(workspace.Connection.IsCancellationRequested)return;
+        connectedWorkspace=workspace;
         if(RemoteServer is null)localSection=SelectedSection==ServersSection?lastLocalSection:SelectedSection;
         RemoteWorkspace=workspace;
         RemoteServer=workspace.Profile;
@@ -83,8 +104,11 @@ public sealed partial class ShellViewModel
     {
         if(ConnectedServer?.Id!=profile.Id)return;
         SetConnectedServer(profile);
+        if (connectedWorkspace is { } retained && retained.Profile != profile)
+            connectedWorkspace = retained with { Profile = profile };
         if(RemoteWorkspace is not {} workspace || workspace.Profile==profile)return;
-        RemoteWorkspace=workspace with {Profile=profile};
+        RemoteWorkspace=connectedWorkspace is { } current && current.Ssh == workspace.Ssh && current.Connection == workspace.Connection
+            ? current : workspace with {Profile=profile};
         RemoteServer=profile;
         Changed(nameof(RemoteServer));Changed(nameof(RemoteServerLabel));
     }
@@ -110,6 +134,15 @@ public sealed partial class ShellViewModel
         return request.Id;
     }
     public bool ShowRemoteRun => SelectedSection == 0 && RemoteServer is not null;
+    public bool CanEnterServerRun => SelectedSection == 0 && RemoteServer is null &&
+        connectedWorkspace is { } connected && !connected.Connection.IsCancellationRequested;
+    internal void ShowServerRunMode()
+    {
+        if (CanEnterServerRun && connectedWorkspace is { } connected)
+            OpenRemoteSection(connected, 0);
+    }
+
+    internal void ShowLocalRunMode() => ReturnToLocal(0);
     public bool ShowRemoteHistory => SelectedSection == 7 && RemoteServer is not null;
     public bool ShowLocalRun => SelectedSection == 0 && RemoteServer is null && HasProject;
     public bool ShowLocalHistory => SelectedSection == 7 && RemoteServer is null && HasProject;
@@ -128,12 +161,17 @@ public sealed partial class ShellViewModel
 
     internal void OpenRemoteSection(RemoteWorkspace workspace, int section)
     {
+        if (connectedWorkspace is { } connected && connected.Profile.Id == workspace.Profile.Id &&
+            connected.Ssh == workspace.Ssh && connected.Connection == workspace.Connection)
+            workspace = connected;
         if(!ReferenceEquals(RemoteWorkspace,workspace))requestedRemoteResult=null;
         RemoteWorkspace = workspace;
         OpenRemoteSection(workspace.Profile, section);
     }
 
-    public void ReturnToLocal()
+    public void ReturnToLocal() => ReturnToLocal(localSection);
+
+    private void ReturnToLocal(int section)
     {
         if (RemoteServer is null) return;
         RemoteServer = null;
@@ -142,16 +180,17 @@ public sealed partial class ShellViewModel
         remoteProfileId = null;
         Changed(nameof(RemoteServer));
         Changed(nameof(RemoteServerLabel));
-        SelectedSection = localSection;
+        SelectedSection = section;
     }
 
     internal void NotifyServerDisconnected(Guid? profileId)
     {
+        if (profileId is not null && connectedWorkspace?.Profile.Id == profileId)
+            SetConnectedServer(null);
         if (profileId is not null && profileId == remoteProfileId)
         {
             var section = SelectedSection;
-            ReturnToLocal();
-            if (section == ServersSection) SelectedSection = ServersSection;
+            ReturnToLocal(section is 0 or ServersSection ? section : localSection);
         }
     }
 
@@ -161,6 +200,7 @@ public sealed partial class ShellViewModel
         Changed(nameof(ShowRemoteRun));
         Changed(nameof(ShowRemoteHistory));
         Changed(nameof(ShowLocalRun));
+        Changed(nameof(CanEnterServerRun));
         Changed(nameof(ShowLocalHistory));
         Changed(nameof(IsEmpty));
     }

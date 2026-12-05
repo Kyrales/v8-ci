@@ -15,7 +15,7 @@ public sealed record CliProcessIdentity(int ProcessId, DateTimeOffset? CreationT
 
 public sealed class CliClient
 {
-    public Task<CliInvocation> StartAsync(OperationSnapshot snapshot, CancellationToken ct)
+    public Task<CliInvocation> StartAsync(OperationSnapshot snapshot, CancellationToken ct, Action? processStarted = null)
     {
         ct.ThrowIfCancellationRequested();
         var start = new ProcessStartInfo(snapshot.Executable)
@@ -38,6 +38,7 @@ public sealed class CliClient
         }
         catch (Exception error) when (error is Win32Exception or InvalidOperationException or IOException)
         { process.Dispose(); throw new IOException("Не удалось запустить CLI. Проверьте файл приложения и рабочий каталог."); }
+        processStarted?.Invoke();
         DateTimeOffset? creationTime = null;
         try { creationTime = new DateTimeOffset(process.StartTime.ToUniversalTime()); }
         catch (Exception error) when (error is Win32Exception or InvalidOperationException) { /* An already exited process has no recoverable live identity. */ }
@@ -76,6 +77,8 @@ public sealed class CliInvocation
         readOnlyProbe = snapshot.Kind == OperationKind.Plan && (snapshot.Arguments.SequenceEqual(new[] { "--version" }) ||
             snapshot.Arguments.SequenceEqual(new[] { "--help" }) || snapshot.Arguments.Count == 2 && snapshot.Arguments[1] == "--help" ||
             DockerRuntime.IsInspectionArguments(snapshot.Arguments) ||
+            snapshot.Arguments.Count == 7 && snapshot.Arguments[0] == "--config" &&
+            snapshot.Arguments[2] == "plan" && snapshot.Arguments[4] == "--profile" && snapshot.Arguments[6] == "--catalog-only" ||
             snapshot.Arguments.Count >= 6 && snapshot.Arguments[0] == "--config" &&
             snapshot.Arguments[2] == "--policy" && snapshot.Arguments[4] == "plan");
         dockerOperation = snapshot.Kind is OperationKind.DockerPull or OperationKind.DockerBuild or OperationKind.DockerPush or OperationKind.DockerUpdate;

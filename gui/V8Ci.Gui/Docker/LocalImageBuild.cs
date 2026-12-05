@@ -11,6 +11,7 @@ public sealed record LocalBuildTarget(LocalProjectKey Project, string? Profile, 
 {
     public LocalImageBinding? OriginalBinding { get; init; }
     public bool ProjectSelection { get; init; }
+    public bool ForServer { get; init; }
 }
 public sealed record LocalBuildProgress(string Stage, string Message, long? Bytes = null, long? TotalBytes = null);
 public sealed record LocalApplyResult(bool Applied, bool Uncertain, string Message);
@@ -20,6 +21,8 @@ public sealed record LocalImageBuildResult(DockerImage? Candidate, string FinalR
     public LocalApplyResult? Application { get; init; }
     public LocalBuildTarget? Target { get; init; }
     public RemoteImageInputs? Composition { get; init; }
+    public string? InputFingerprint { get; init; }
+    public Guid? BuildOperationId { get; init; }
 }
 
 public sealed class LocalImageBuild
@@ -36,13 +39,15 @@ public sealed class LocalImageBuild
     { this.executable = executable; this.registry = registry; this.probeEnvironment = probeEnvironment; this.prepareRunner = prepareRunner; }
 
     public async Task<LocalImageBuildResult> BuildAndApplyAsync(LocalBuildTarget target, RemoteImageInputs inputs, string? basePassword,
-        IProgress<LocalBuildProgress> progress, Func<LocalImageBuildResult,CancellationToken,Task<LocalApplyResult>> apply, CancellationToken ct)
+        IProgress<LocalBuildProgress> progress, Func<LocalImageBuildResult,CancellationToken,Task<LocalApplyResult>> apply, CancellationToken ct,
+        LocalServerImageArtifact? reusable = null)
     {
         var watch = System.Diagnostics.Stopwatch.StartNew();
         string? workspace = null;
         var reserved = false; var uncertain = false; var verified = false;
         DockerImage? candidate = null;
         LocalApplyResult? applied = null;
+        string? inputFingerprint = null;
         ComponentBuildCheckpoint? checkpoint = null;
         void Stage(string stage, string message) { progress.Report(new(stage, message)); Output?.Invoke(new(CliOutputStream.StandardOutput, message)); }
         void Save(ComponentBuildCheckpoint value) { registry.RecordComponentCheckpoint(target.Owner.Id, value); checkpoint = value; }
@@ -71,7 +76,7 @@ public sealed class LocalImageBuild
             var owner = new OperationSnapshot(target.Owner.Id, target.Owner.Project, OperationKind.DockerBuild, executable, [], target.Owner.WorkingDirectory,
                 environment, target.Owner.LockedPaths.Concat(sourcePaths).Distinct(StringComparer.OrdinalIgnoreCase).ToArray(),
                 target.Owner.SensitiveValues.Concat(string.IsNullOrEmpty(basePassword) ? [] : new[] { basePassword }).ToArray(), hashes,
-                dockerImageReference: reference, resourceKeys: target.Owner.ResourceKeys.Concat(new[] { reference, target.FinalReference }
+                dockerImageReference: reference, resourceKeys: target.Owner.ResourceKeys.Concat(new[] { reference, target.FinalReference, reusable?.Image.Reference }.OfType<string>()
                     .Select(value => DockerResourceIdentity.Key(desktop.Identity.Endpoint, value))).Distinct(StringComparer.Ordinal).ToArray(),
                 dockerEndpoint: desktop.Identity.Endpoint, dockerContext: desktop.Identity.Context);
             target = target with { Owner = owner };
@@ -82,9 +87,38 @@ public sealed class LocalImageBuild
                 ct, new Progress<OfflinePreparationProgress>(value => progress.Report(new("prepare", value.State, value.Bytes, value.Total > 0 ? value.Total : null))));
             if (inputs.RunnerCommit is not null && (runner.Commit != inputs.RunnerCommit || runner.Version != inputs.RunnerVersion || runner.Sha256 != inputs.RunnerSha256))
                 throw new IOException("Выбранный v8-runner не соответствует сохранённой версии и контрольной сумме.");
-            inputs = inputs with { RunnerCommit = runner.Commit, RunnerVersion = runner.Version, RunnerSha256 = runner.Sha256 };
+            inputs = inputs with { RunnerCommit = string.IsNullOrEmpty(runner.Commit) ? null : runner.Commit,
+                RunnerVersion = runner.Version, RunnerSha256 = runner.Sha256, RunnerLocalPath = runner.LocalPath };
             await registry.AddComponentInputLeasesAsync(owner.Id, new Dictionary<string,string?> { [runner.LocalPath] = runner.Sha256 }, ct);
             var context = await PrepareContextAsync(owner.Project, inputs, runner.LocalPath, runner.Version, ct, workspace);
+            if(target.ForServer||reusable is not null)
+                inputFingerprint = await LocalServerImageArtifact.FingerprintAsync(context, ct, inputs);
+            if (reusable is not null && reusable.Fingerprint == inputFingerprint && reusable.Desktop.Identity == desktop.Identity &&
+                reusable.Desktop.EngineId == desktop.EngineId &&
+                (await client.FindTagAsync(desktop.Identity.Context, reusable.Image.Reference, ct))?.Id == reusable.Image.Id)
+            {
+                candidate = reusable.Image;
+                verified = true;
+                Stage("verify", "Состав CI-образа не изменился. Используется готовый локальный образ.");
+                Save(checkpoint! with { CandidateId = candidate.Id, Phase = ComponentBuildPhase.Checking });
+                var completed = new LocalImageBuildResult(candidate, target.FinalReference, true, false, null, watch.Elapsed)
+                { Target = target, Composition = inputs, InputFingerprint = inputFingerprint, BuildOperationId = reusable.BuildOperationId };
+                applied = await apply(completed, ct);
+                uncertain = applied.Uncertain;
+                if (applied.Applied)
+                {
+                    var promoted = await client.InspectAsync(desktop.Identity.Context, target.FinalReference, ct);
+                    if (promoted.Id != candidate.Id) throw new IOException("Итоговый тег изменился при повторном использовании образа.");
+                    registry.RecordDockerImage(owner.Id, promoted);
+                    Save(checkpoint! with { Phase = ComponentBuildPhase.Promoted });
+                }
+                return completed with { Application = applied, Uncertain = uncertain, Error = applied.Applied ? null : applied.Message, Duration = watch.Elapsed };
+            }
+            if(target.ForServer)
+            {
+                Stage("prepare","Проверка места в Docker на ПК");
+                await LocalBuildStorage.RequireDockerSpaceAsync(executable,registry,owner,desktop,inputs,Save,checkpoint!,ct,probeEnvironment);
+            }
             await File.AppendAllTextAsync(Path.Combine(context, "Dockerfile"), $"\nLABEL v8-ci.build-operation=\"{owner.Id:N}\" v8-ci.runner-sha256=\"{runner.Sha256}\"\n", ct);
             Save(checkpoint! with { Phase = ComponentBuildPhase.Building });
             Stage("build", "Сборка Docker-образа");
@@ -107,11 +141,32 @@ public sealed class LocalImageBuild
                     catch (LocalDockerCommandException error) when (!error.Uncertain)
                     { knownRuntimeFailure = true; Save(checkpoint! with { RuntimeContainerName = null }); throw; }
                     verified = true;
-                    var completed = new LocalImageBuildResult(image, target.FinalReference, true, false, null, watch.Elapsed) { Target = target, Composition = inputs };
+                    var completed = new LocalImageBuildResult(image, target.FinalReference, true, false, null, watch.Elapsed)
+                        { Target = target, Composition = inputs, InputFingerprint = inputFingerprint, BuildOperationId = owner.Id };
                     applied = await apply(completed, token);
                     if (applied.Uncertain) throw new IOException(applied.Message);
                     if (!applied.Applied) return image;
                     var promoted = await client.InspectAsync(desktop.Identity.Context, target.FinalReference, token);
+                    if(promoted.Id!=image.Id)throw new IOException("Итоговый тег изменился после сохранения.");
+                    if(reference!=target.FinalReference)
+                    {
+                        var cleanupStarted=false;
+                        try
+                        {
+                            var temporary=await client.InspectAsync(desktop.Identity.Context,reference,token);
+                            var label=await new DockerRuntime(executable,probeEnvironment).ProbeAsync(owner,
+                                ["--context",desktop.Identity.Context,"image","inspect",reference,"--format","{{index .Config.Labels \"v8-ci.build-operation\"}}"],token);
+                            if(temporary.Id!=image.Id || label.Trim()!=owner.Id.ToString("N"))
+                                throw new IOException("Временный тег сборки изменился. Очистка остановлена.");
+                            cleanupStarted=true;
+                            await LocalDockerCommand.RunAsync(executable,registry,owner,desktop,["image","rm","--no-prune",reference],token,probeEnvironment);
+                        }
+                        catch(Exception error) when(error is IOException and not LocalDockerCommandException {Uncertain:true} ||
+                            error is TimeoutException&&!cleanupStarted)
+                        {
+                            Output?.Invoke(new(CliOutputStream.StandardError,"Образ применён, но временный тег "+reference+" не очищен: "+error.Message));
+                        }
+                    }
                     Save(checkpoint! with { Phase = ComponentBuildPhase.Promoted });
                     return promoted;
                 }, ct);
@@ -121,7 +176,8 @@ public sealed class LocalImageBuild
                 return new(candidate, target.FinalReference, verified, uncertain, applied?.Message ?? result.FailureMessage ??
                     (knownRuntimeFailure ? "Проверка содержимого образа не прошла. Подробности в журнале." : "Docker не подтвердил завершение сборки."), watch.Elapsed) { Application = applied, Target = target };
             }
-            return new(candidate, target.FinalReference, verified, false, null, watch.Elapsed) { Application = applied, Target = target };
+            return new(candidate, target.FinalReference, verified, false, null, watch.Elapsed)
+                { Application = applied, Target = target, Composition = inputs, InputFingerprint = inputFingerprint, BuildOperationId = owner.Id };
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or OperationCanceledException or TimeoutException or System.Net.Http.HttpRequestException or System.Text.Json.JsonException)
         {

@@ -23,6 +23,8 @@ public sealed record ServerProfile
     public string BinaryPath { get; init; } = "/usr/local/bin/v8-ci";
     public string PolicyPath { get; init; } = "/srv/v8-ci/policy.yaml";
     public bool ServerWithoutInternet { get; init; }
+    public bool DoNotStoreDistributions { get; init; }
+    public bool DoNotStoreSystemDistributions { get; init; }
     public string ImageFilesDirectory { get; init; } = "";
     public string LocalBinaryPath { get; init; } = "";
     public Dictionary<string,System.Text.Json.Nodes.JsonObject> ProjectBindings { get; init; } = [];
@@ -33,7 +35,9 @@ public sealed record ServerProfile
     public string? CiProjectId { get; init; }
     public string? WorkingImage { get; init; }
     public Dictionary<string, ServerRunImage> DirectImages { get; init; } = [];
+    public Dictionary<string, ServerImageApproval[]> ImageApprovals { get; init; } = [];
     public string? LastBuiltImage { get; init; }
+    public string? LastBuiltImageId { get; init; }
     public string? ImageRepository { get; init; }
     public string? RollbackImage { get; init; }
     public string? RollbackImageId { get; init; }
@@ -46,7 +50,10 @@ public sealed record ServerProfile
     public string? LaunchRunnerName { get; init; }
     public Guid? ImageOperationId { get; init; }
     public RemoteImageInputs? ImageInputs { get; init; }
+    public RemoteImageInputs[] DistributionCleanupInputs { get; init; } = [];
     public RemoteImageInputs? PendingImageInputs { get; init; }
+    public LocalServerImageArtifact? LastLocalImage { get; init; }
+    public LocalServerImageCheckpoint? LocalImageDelivery { get; init; }
 
     internal void ValidateConnection()
     {
@@ -64,9 +71,13 @@ public sealed record ServerProfile
 public sealed record PendingImageChange(string PreviousReference,string PreviousId,string PreviousDigest,
     string NextReference,string NextId,string NextDigest);
 public sealed record PendingServerMaintenance(string Owner,long RunnerId,bool InitiallyPaused,string LockPath,bool ImageAccessOnly = false,
-    string? ExpectedBinaryHash = null,string? PreviousBinaryHash = null,bool ImageSwitch = false);
+    string? ExpectedBinaryHash = null,string? PreviousBinaryHash = null,bool ImageSwitch = false)
+{
+    public Guid? LocalPublicationOperationId {get;init;}
+    public Guid? RemotePublicationOperationId {get;init;}
+}
 
-public sealed class ServerProfileStore(string? root = null, SecretStore? secrets = null)
+public sealed partial class ServerProfileStore(string? root = null, SecretStore? secrets = null)
 {
     private static readonly JsonSerializerOptions JsonOptions = new(V8Ci.Gui.Storage.SettingsJson.Options);
     private readonly string directory = Path.GetFullPath(root ?? V8Ci.Gui.Storage.UserStorage.Root);
@@ -90,8 +101,113 @@ public sealed class ServerProfileStore(string? root = null, SecretStore? secrets
         WithWriteLock(() =>
         {
             var latest=Load();
-            Write(profiles.Select(profile=>ServerProjectProfiles.Persist(profile,latest.FirstOrDefault(item=>item.Id==profile.Id))).ToArray());
+            Write(profiles.Select(profile =>
+            {
+                var current = latest.FirstOrDefault(item => item.Id == profile.Id);
+                if (profile.ProjectScope is null) return profile;
+                var saved = ServerProjectProfiles.Persist(profile, current);
+                if (current is null || !SameEndpoint(current, profile) || profile.LegacyProfile is not { } original) return saved;
+                var direct = new Dictionary<string, ServerRunImage>(saved.DirectImages);
+                foreach (var pair in profile.DirectImages)
+                    if (original.DirectImages.GetValueOrDefault(pair.Key) != pair.Value) direct[pair.Key] = pair.Value;
+                return saved with { DirectImages = direct };
+            }).ToArray());
         });
+    }
+
+    internal ServerProfile UpdateConnected(ServerProfile connected, LocalProjectKey project,
+        Func<ServerProfile, ServerProfile> update)
+    {
+        ServerProfile? result = null;
+        WithWriteLock(() =>
+        {
+            var profiles = Load().ToArray();
+            var index = Array.FindIndex(profiles, profile => profile.Id == connected.Id);
+            if (index < 0 || !SameEndpoint(profiles[index], connected) ||
+                profiles[index].DockerConfigPath != connected.DockerConfigPath)
+                throw new IOException("Настройки подключения к серверу изменились.");
+            var latest = profiles[index];
+            var scoped=ServerProjectProfiles.ForProject(latest,project);
+            result = update(scoped);
+            if(scoped.LocalImageDelivery is not null && (result.CiProvider!=scoped.CiProvider||result.ProjectUrl!=scoped.ProjectUrl||result.CiProjectId!=scoped.CiProjectId))
+                throw new IOException("Сначала завершите доставку перед изменением привязки CI-проекта.");
+            profiles[index] = ServerProjectProfiles.Persist(result, latest, updateConnectedFields: true);
+            Write(profiles);
+        });
+        return result!;
+    }
+
+    internal void SaveOne(ServerProfile profile)
+    {
+        WithWriteLock(() =>
+        {
+            var latest = Load().ToList();
+            var index = latest.FindIndex(item => item.Id == profile.Id);
+            var current = index < 0 ? null : latest[index];
+            CheckSnapshot(profile, current);
+            var saved = ServerProjectProfiles.Persist(profile, current);
+            if (index < 0) latest.Add(saved);
+            else latest[index] = saved;
+            ValidateIdentities(latest);
+            Write(latest);
+        });
+    }
+
+    internal ServerProfile ClearRemovedDistributionPaths(ServerProfile connected,IReadOnlySet<string> removed)
+    {
+        ServerProfile? result=null;
+        WithWriteLock(()=>
+        {
+            var profiles=Load().ToArray();
+            var index=Array.FindIndex(profiles,item=>item.Id==connected.Id);
+            if(index<0||!SameEndpoint(profiles[index],connected)||profiles[index].DockerConfigPath!=connected.DockerConfigPath)
+                throw new IOException("Подключение к серверу изменилось во время очистки.");
+            for(var i=0;i<profiles.Length;i++)
+            {
+                var latest=profiles[i];
+                if(!ServerDistributionCleanup.SameServer(latest,connected))continue;
+                var bindings=latest.ProjectBindings.ToDictionary(pair=>pair.Key,pair=>(System.Text.Json.Nodes.JsonObject)pair.Value.DeepClone());
+                foreach(var binding in bindings.Values)
+                {
+                    if(binding[nameof(ServerProfile.ImageInputs)]?.Deserialize<RemoteImageInputs>() is {} inputs)
+                        binding[nameof(ServerProfile.ImageInputs)]=JsonSerializer.SerializeToNode(ServerImageBuild.ClearRemovedDistributionPaths(inputs,removed));
+                    if(binding[nameof(ServerProfile.DistributionCleanupInputs)]?.Deserialize<RemoteImageInputs[]>() is {} pending)
+                        binding[nameof(ServerProfile.DistributionCleanupInputs)]=JsonSerializer.SerializeToNode(ClearPending(pending));
+                }
+                profiles[i]=latest with
+                {
+                    ImageInputs=latest.ImageInputs is {} legacy?ServerImageBuild.ClearRemovedDistributionPaths(legacy,removed):null,
+                    DistributionCleanupInputs=ClearPending(latest.DistributionCleanupInputs),
+                    ProjectBindings=bindings
+                };
+            }
+            RemoteImageInputs[] ClearPending(RemoteImageInputs[] pending)=>pending
+                .Select(inputs=>ServerImageBuild.ClearRemovedDistributionPaths(inputs,removed))
+                .Where(inputs=>inputs.Platform.ExistingServerPath is not null||inputs.Edt?.ExistingServerPath is not null||inputs.RunnerServerPath is not null).ToArray();
+            result=profiles[index];
+            Write(profiles);
+        });
+        return result!;
+    }
+
+    private static void CheckSnapshot(ServerProfile profile, ServerProfile? current)
+    {
+        if(current is not null)
+        {
+            var scoped=profile.ProjectScope is {} key
+                ?current.ProjectBindings.GetValueOrDefault(key)?.Deserialize<ServerProfile>():current;
+            if(scoped?.LocalImageDelivery is {} delivery &&
+                (JsonSerializer.Serialize(delivery)!=JsonSerializer.Serialize(profile.LocalImageDelivery)||
+                 scoped.ProjectUrl!=profile.ProjectUrl||scoped.CiProjectId!=profile.CiProjectId||scoped.CiProvider!=profile.CiProvider))
+                throw new IOException("Состояние доставки изменилось. Обновите карточку сервера.");
+            if(ServerProjectProfiles.HasOperations(current)&&(!SameEndpoint(current,profile)||current.DockerConfigPath!=profile.DockerConfigPath||
+                current.StateRoot!=profile.StateRoot||current.BinaryPath!=profile.BinaryPath||current.PolicyPath!=profile.PolicyPath))
+                throw new IOException("Сначала завершите операции с образами перед изменением подключения или путей.");
+        }
+        if (profile.LegacyProfile is { } original && current is not null &&
+            (!SameEndpoint(original, current) || original.DockerConfigPath != current.DockerConfigPath ||
+             original.BinaryPath != current.BinaryPath || original.PolicyPath != current.PolicyPath || original.StateRoot != current.StateRoot))
+            throw new IOException("Профиль был переподключён. Обновите список серверов.");
     }
 
     internal void UpdateLegacyRecovery(ServerProfile original, ServerProfile updated)

@@ -24,9 +24,11 @@ class BinaryInstallCleanupTests(unittest.TestCase):
             binary = root / 'v8-ci'
             manifest = root / 'v8-ci.properties'
             old = b'#!/bin/sh\nprintf "v8-ci 0.1.23\\n"\n'
-            if scenario != 'first':
+            if scenario not in ('first', 'unsafe-identical'):
                 binary.write_bytes(old)
-                binary.chmod(0o755)
+                binary.chmod(0o750 if scenario == 'owner' else 0o755)
+                if scenario == 'owner':
+                    os.chown(binary, 1234, 1234)
                 manifest.write_text('version=v0.1.23\nsha256=old\n')
             new = b'#!/bin/sh\nprintf "v8-ci 0.1.24\\n"\n'
             if scenario in ('rollback', 'rollback-failed'):
@@ -46,6 +48,14 @@ class BinaryInstallCleanupTests(unittest.TestCase):
                 return subprocess.run([bash, script.as_posix()], cwd=root, capture_output=True, text=True)
 
             result = run()
+            if scenario == 'unsafe-identical':
+                self.assertEqual(0, result.returncode, result.stderr)
+                binary.chmod(0o775)
+                result = run()
+                self.assertEqual(65, result.returncode, result.stderr)
+                self.assertEqual(0o775, binary.stat().st_mode & 0o777)
+                self.assertEqual(new, binary.read_bytes())
+                return
             if scenario == 'repeat':
                 self.assertEqual(0, result.returncode, result.stderr)
                 result = run()
@@ -59,6 +69,9 @@ class BinaryInstallCleanupTests(unittest.TestCase):
                 self.assertEqual([], transactions, 'Completed transaction retained backup files or empty directory')
                 self.assertEqual(old if scenario == 'rollback' else new, binary.read_bytes())
                 self.assertTrue((root / '.v8-ci-install.lock').is_file())
+                if scenario == 'owner':
+                    metadata = binary.stat()
+                    self.assertEqual((1234, 1234, 0o750), (metadata.st_uid, metadata.st_gid, metadata.st_mode & 0o777))
 
     def test_first_install_cleans_transaction(self):
         self.install('first')
@@ -74,6 +87,14 @@ class BinaryInstallCleanupTests(unittest.TestCase):
 
     def test_failed_rollback_keeps_recovery_copy(self):
         self.install('rollback-failed')
+
+    @unittest.skipUnless(os.name == 'posix' and os.geteuid() == 0, 'requires Linux root in a disposable container')
+    def test_upgrade_preserves_owner_group_and_restrictive_mode(self):
+        self.install('owner')
+
+    @unittest.skipUnless(os.name == 'posix', 'requires Unix mode bits')
+    def test_identical_binary_with_unsafe_permissions_is_rejected(self):
+        self.install('unsafe-identical')
 
 
 if __name__ == '__main__':

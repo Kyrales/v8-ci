@@ -61,7 +61,7 @@ public sealed class RemoteImageProgressTests
     {
         internal bool Fail;
         public Task<ServerCommandResult> RunAsync(string command,CancellationToken ct,string? standardInput=null,TimeSpan? timeout=null)=>
-            Fail?throw new IOException("Temporary SSH failure"):Task.FromResult(new ServerCommandResult(0,$"local/ci:{id:N}\nrunning\timage\t-\t-\t-\t-\nlog", ""));
+            command.StartsWith("# v8-ci-operation-path",StringComparison.Ordinal)?Task.FromResult(new ServerCommandResult(0,"","")):Fail?throw new IOException("Temporary SSH failure"):Task.FromResult(new ServerCommandResult(0,$"local/ci:{id:N}\nrunning\timage\t-\t-\t-\t-\nlog", ""));
         public Task UploadAsync(Stream source,string target,CancellationToken ct)=>throw new NotSupportedException();
         public Task DownloadAsync(string source,Stream target,CancellationToken ct)=>throw new NotSupportedException();
     }
