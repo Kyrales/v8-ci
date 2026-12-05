@@ -64,8 +64,15 @@ public sealed class SavedServerInputWizardTests
     }
     private sealed class NoSsh:IServerSsh
     {
-        public Task<ServerCommandResult> RunAsync(string command,CancellationToken ct,string? standardInput=null,TimeSpan? timeout=null)=>
-            command.StartsWith("# v8-ci-storage-locks",StringComparison.Ordinal)?Task.FromResult(new ServerCommandResult(0,"","")):command.Contains("\nprint(json.dumps(read_entries()))",StringComparison.Ordinal)?Task.FromResult(new ServerCommandResult(0,"[]","")):throw new InvalidOperationException("No SSH expected");
+        public Task<ServerCommandResult> RunAsync(string command,CancellationToken ct,string? standardInput=null,TimeSpan? timeout=null)
+        {
+            if(command.StartsWith("# v8-ci-storage-locks",StringComparison.Ordinal))return Task.FromResult(new ServerCommandResult(0,"",""));
+            if(command.Contains("\nprint(json.dumps(read_entries()))",StringComparison.Ordinal))return Task.FromResult(new ServerCommandResult(0,"[]",""));
+            // Defer migration, preserving the saved project inputs exercised by this test.
+            if(command.Contains("'publish'",StringComparison.Ordinal))return Task.FromResult(new ServerCommandResult(75,"",""));
+            if(command.StartsWith("python3 -c 'import os;",StringComparison.Ordinal))return Task.FromResult(new ServerCommandResult(0,"/home/test/.docker\n",""));
+            throw new InvalidOperationException("No SSH expected");
+        }
         public Task UploadAsync(Stream source,string path,CancellationToken ct)=>throw new NotSupportedException();
         public Task DownloadAsync(string path,Stream target,CancellationToken ct)=>throw new NotSupportedException();
     }

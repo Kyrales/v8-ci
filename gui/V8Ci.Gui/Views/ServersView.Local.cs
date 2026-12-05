@@ -205,9 +205,9 @@ public partial class ServersView
         }
         composition.Changed += (_, _) => RefreshDestination();
         ContentPanel.Children.Add(destination); RefreshDestination();
-        var registryOwner=LocalOwner(documents);
         try
         {
+            var registryOwner=LocalOwner(documents);
             var registryDesktop=await new LocalDesktop(DockerExecutable(),Shell.Operations).ProbeAsync(registryOwner,ct);
             destination.SetKnownRegistries(KnownRegistries(DesktopRegistryKey(registryDesktop,RegistryDockerConfig.ForDesktop(registryOwner))));
         }
