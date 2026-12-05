@@ -8,6 +8,18 @@ namespace V8Ci.Gui.Tests;
 public sealed class PolicyWorkspaceTests
 {
     [Fact]
+    public Task BackgroundPolicyUpdateNotifiesOnDocumentDispatcher() => Sta.RunAsync(() =>
+        WithWorkspace(async (_, workspace, _) =>
+        {
+            var dispatcher = System.Windows.Threading.Dispatcher.CurrentDispatcher;
+            var notifiedOnDispatcher = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            workspace.Updated += (_, _) => notifiedOnDispatcher.TrySetResult(dispatcher.CheckAccess());
+
+            Assert.True(await Task.Run(workspace.AfterSave));
+            Assert.True(await notifiedOnDispatcher.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        }));
+
+    [Fact]
     public async Task AutomaticGuiPolicyAcceptsGeneratedPermissionsButRespectsExternalPolicyAndLocks()
     {
         await WithWorkspace(async (documents, workspace, root) =>
