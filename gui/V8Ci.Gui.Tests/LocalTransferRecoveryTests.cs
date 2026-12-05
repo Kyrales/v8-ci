@@ -1,13 +1,58 @@
 using System.IO;
 using System.Net;
 using System.Net.Http;
+using System.Reflection;
+using V8Ci.Gui.Docker;
+using V8Ci.Gui.Projects;
 using V8Ci.Gui.Servers;
+using V8Ci.Gui.Shell;
 using V8Ci.Gui.Views;
 
 namespace V8Ci.Gui.Tests;
 
 public sealed class LocalTransferRecoveryTests
 {
+    [Fact]
+    public async Task PublicationPreparationFailureStillFinishesDeliverySession()
+    {
+        var root = Directory.CreateTempSubdirectory("transfer-publication-").FullName;
+        try
+        {
+            await Sta.RunAsync(async () =>
+            {
+                const string reference = "registry.example/project:test";
+                var key = new LocalProjectKey(ProjectCatalog.Resolve(root).Id + "-changed", Path.Combine(root, "v8ci.yaml"));
+                var desktop = new LocalDesktopInfo(new("desktop-linux", "endpoint", "fingerprint"), "engine", "version");
+                var image = new DockerImage(reference, "sha256:" + new string('a', 64), 1,
+                    desktop.Identity.Context, desktop.Identity.Endpoint, desktop.Identity.Fingerprint);
+                var artifact = new LocalServerImageArtifact(Guid.NewGuid(), desktop, image,
+                    new RemoteImageInputs { UpdateRegistry = true }, "inputs");
+                var profile = new ServerProfile { Host = "test" };
+                profile = profile with
+                {
+                    LocalImageDelivery = new(Guid.NewGuid(), key, profile.Host, profile.Port, profile.Username,
+                        profile.HostKeyFingerprint, null, null, artifact, "ready") { RepositoryPath = root }
+                };
+                var local = new LocalImageBuildResult(image, reference, true, false, null, TimeSpan.Zero);
+                var session = new LocalImageBuildSession(reference) { ServerTarget = profile, LocalReadyResult = local };
+                var deliver = typeof(ServersView).GetMethod("DeliverLocalForServerAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+
+                var shell = new ShellViewModel(environmentRoot: Path.Combine(root, "environment"));
+                try
+                {
+                    await (Task)deliver.Invoke(new ServersView { DataContext = shell }, [session, profile, key, local])!;
+                }
+                finally { shell.DisposeOperations(); }
+
+                Assert.Contains("Исходный проект доставки изменился", session.DeliveryError);
+                Assert.Equal(RegistryPublicationStatus.Warning, session.Publication?.Status);
+                Assert.Equal(image, session.Result?.Candidate);
+                Assert.False(session.Clock.IsRunning);
+            });
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
     [Theory]
     [InlineData(false,false)]
     [InlineData(true,false)]

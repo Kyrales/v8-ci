@@ -245,16 +245,27 @@ public partial class ServersView
         }
         catch (Exception error) when (TransferError(error))
         { session.DeliveryError="Локальный образ сохранён. Доставка требует проверки: "+error.Message; session.DeliveryUncertain=true; }
-        if(artifact.Inputs.UpdateRegistry==true&&!ct.IsCancellationRequested&&session.Publication is null)
+        try
         {
-            var owner=LocalOwnerForArtifact(artifact,key,checkpoint.RepositoryPath);
-            Task<RegistryPublicationResult> Publish(CancellationToken token)=>PublishLocalImageAsync(owner,artifact.Desktop,
-                artifact.Inputs,artifact.Image.Reference,artifact.Image.Id,checkpoint.DeliveryId,token,profile);
-            session.Publication=profile.CiProvider=="GitLab"
-                ?await WithProtectedRegistryPushAsync(profile,session.ServerTransport!,artifact.Image.Reference,Publish,ct)
-                :await Publish(ct);
+            if (artifact.Inputs.UpdateRegistry == true && !ct.IsCancellationRequested && session.Publication is null)
+            {
+                var owner = LocalOwnerForArtifact(artifact, key, checkpoint.RepositoryPath);
+                Task<RegistryPublicationResult> Publish(CancellationToken token) => PublishLocalImageAsync(owner, artifact.Desktop,
+                    artifact.Inputs, artifact.Image.Reference, artifact.Image.Id, checkpoint.DeliveryId, token, profile);
+                session.Publication = profile.CiProvider == "GitLab"
+                    ? await WithProtectedRegistryPushAsync(profile, session.ServerTransport!, artifact.Image.Reference, Publish, ct)
+                    : await Publish(ct);
+            }
         }
-        session.Finish(local with {Duration=session.Clock.Elapsed});
+        catch (Exception error) when (TransferError(error))
+        {
+            session.Publication = new(RegistryPublicationStatus.Warning,
+                Warning: "Не удалось выполнить публикацию в registry. Собранный образ сохранён.");
+        }
+        finally
+        {
+            session.Finish(local with { Duration = session.Clock.Elapsed });
+        }
     }
 
     private static bool TransferError(Exception error) => error is IOException or InvalidOperationException or ArgumentException or
