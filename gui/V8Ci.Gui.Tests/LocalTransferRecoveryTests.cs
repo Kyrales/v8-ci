@@ -44,7 +44,8 @@ public sealed class LocalTransferRecoveryTests
                 }
                 finally { shell.DisposeOperations(); }
 
-                Assert.Contains("Исходный проект доставки изменился", session.DeliveryError);
+                Assert.NotNull(session.DeliveryError);
+                Assert.True(session.DeliveryUncertain);
                 Assert.Equal(RegistryPublicationStatus.Warning, session.Publication?.Status);
                 Assert.Equal(image, session.Result?.Candidate);
                 Assert.False(session.Clock.IsRunning);
