@@ -27,6 +27,18 @@ with tempfile.TemporaryDirectory(prefix='readable-image-') as tmp:
  assert run(allocator,request('d'*32))==str(legacy)
  absent=request('e'*32,create=False)
  assert run(allocator,absent)==absent['Legacy'] and not pathlib.Path(absent['Legacy']).exists()
+ assert run(allocator,dict(absent,ConfirmAbsence=True))==absent['Legacy']
+ assert run(allocator,dict(request('a'*32,create=False),ConfirmAbsence=True))==str(first)
+ broken=root/'ci-image-builds/server/project'/('e'*32)
+ broken.symlink_to(root/'missing')
+ encoded=base64.b64encode(json.dumps(dict(absent,ConfirmAbsence=True)).encode()).decode()
+ assert subprocess.run([sys.executable,'-c',allocator,encoded],capture_output=True).returncode!=0
+ broken.unlink()
+ record=first/'operation.json'
+ valid=record.read_text()
+ record.write_text('{invalid')
+ assert subprocess.run([sys.executable,'-c',allocator,encoded],capture_output=True).returncode!=0
+ record.write_text(valid)
  old=root/'.input-store.lock';old.touch();inode=old.stat().st_ino
  run(lock_script,dict(Root=str(root),Locks=[['.input-store.lock','locks/inputs.lock']]))
  assert (root/'locks/inputs.lock').stat().st_ino==inode

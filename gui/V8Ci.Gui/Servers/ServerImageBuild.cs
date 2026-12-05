@@ -366,11 +366,11 @@ public sealed partial class ServerImageBuild
         return $"nohup bash -c {Quote(script)} -- {Quote(directory)} </dev/null >/dev/null 2>&1 &";
     }
 
-    public async Task<RemoteImageBuildState?> GetStatusAsync(Guid operationId, CancellationToken ct)
+    public async Task<RemoteImageBuildState?> GetStatusAsync(Guid operationId, CancellationToken ct,bool confirmAbsence=false)
     {
-        var operation = (await ResolveOperationPathAsync(operationId,ct));
+        var operation = await ResolveOperationPathAsync(operationId,ct,confirmAbsence:confirmAbsence);
         var result = await ssh.RunAsync($"""
-            op={Quote(operation)}; test -e "$op" || exit 44;
+            op={Quote(operation)}; test ! -L "$op" || exit 45; test -e "$op" || exit 44;
             test "$(realpath -e -- "$op")" = "$op" && test -O "$op" || exit 45;
             if test -f "$op/finalized"; then
               test "$(realpath -e -- "$op/finalized")" = "$op/finalized" || exit 45;

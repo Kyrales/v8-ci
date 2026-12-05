@@ -11,7 +11,7 @@ public sealed partial class ServerImageBuild
     private readonly Dictionary<Guid,string> operationPaths=[];
     private string OperationProjectIdentity=>profile.ProjectScope??profile.ProjectUrl??scope;
     private string LegacyOperationPath(Guid id)=>id!=Guid.Empty?$"{root}/ci-image-builds/{scope}/{id:N}":throw new ArgumentException("Не указан идентификатор сборки.");
-    private async Task<string> ResolveOperationPathAsync(Guid id,CancellationToken ct,bool create=false,string[]? buildDirectories=null)
+    private async Task<string> ResolveOperationPathAsync(Guid id,CancellationToken ct,bool create=false,string[]? buildDirectories=null,bool confirmAbsence=false)
     {
         if(id==Guid.Empty)throw new ArgumentException("Не указан идентификатор сборки.");
         if(operationPaths.TryGetValue(id,out var cached))return cached;
@@ -23,7 +23,7 @@ public sealed partial class ServerImageBuild
             if(parts is {Length:2})label=Path.GetFileName(Path.GetDirectoryName(parts[1].Replace('\\',Path.DirectorySeparatorChar)))??label;
         }
         if(label.EndsWith(".git",StringComparison.OrdinalIgnoreCase))label=label[..^4];
-        var payload=Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(new{Root=root,Legacy=LegacyOperationPath(id),Scope=OperationProjectIdentity,Label=label,Id=id.ToString("N"),Create=create}));
+        var payload=Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(new{Root=root,Legacy=LegacyOperationPath(id),Scope=OperationProjectIdentity,Label=label,Id=id.ToString("N"),Create=create,ConfirmAbsence=confirmAbsence}));
         var script=DockerRecipeTemplate.Render("readable-image-operation.py",new Dictionary<string,string>(),false);
         var result=await ssh.RunAsync("# v8-ci-operation-path\npython3 - "+Quote(payload),ct,script);
         if(result.ExitCode!=0)throw new IOException("Не удалось определить каталог операции образа: "+result.Error);

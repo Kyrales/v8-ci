@@ -25,18 +25,57 @@ public partial class ServersView
             if(profile.LocalImageDelivery is not null||profile.PendingMaintenance is not null||profile.PendingImageChange is not null)
                 throw new IOException("Сначала завершите текущую операцию с образом.");
             if(profile.ImageOperationId is {} operation)
-            {
-                var builder=new ServerImageBuild(transport,profile);
-                var state=await builder.GetStatusAsync(operation,ct);
-                if(state is null||!(state.Verified||state.Status is "failed" or "succeeded" or "ready"))
-                    throw new IOException("Прежняя сборка ещё не завершена. Откройте сборку и проверьте состояние.");
-                if(profile.PendingImageInputs is not null&&state.Status!="failed")
-                    throw new IOException("Прежний образ ещё требует применения. Откройте сборку и завершите обновление образа.");
-                await builder.RequireFinalizationIdleAsync(operation,ct);
-                SaveProfile(profile=profile with{ImageOperationId=null,PendingImageInputs=null});
-            }
+                profile=await ResetServerBuildAsync(profile,transport,operation,ct);
         }
         await ShowImageBuild(profile,transport,ct);
+    }
+
+    internal static FileStream AcquireServerBuildPreparation(Guid operation)
+    {
+        var directory=Storage.UserStorage.PathFor("service/server-image-preparations");
+        Directory.CreateDirectory(directory);
+        try
+        {
+            return new FileStream(Path.Combine(directory,operation.ToString("N")+".lock"),
+                FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None,1,FileOptions.DeleteOnClose);
+        }
+        catch(IOException error) when((error.HResult&0xffff) is 32 or 33)
+        {
+            throw new IOException("Подготовка прежней сборки ещё выполняется. Дождитесь её завершения.",error);
+        }
+    }
+
+    private Task<ServerProfile> ResetServerBuildAsync(ServerProfile profile,IServerSsh transport,Guid operation,CancellationToken ct)
+        => ResetServerBuildAsync(profile,transport,operation,ct,()=>ClearServerBuild(profile,operation));
+
+    internal static async Task<ServerProfile> ResetServerBuildAsync(ServerProfile profile,IServerSsh transport,Guid operation,
+        CancellationToken ct,Func<ServerProfile> clear)
+    {
+        using var preparation=AcquireServerBuildPreparation(operation);
+        var builder=new ServerImageBuild(transport,profile);
+        var state=await builder.GetStatusAsync(operation,ct,confirmAbsence:true);
+        if(state is not null)
+        {
+            if(!(state.Verified||state.Status is "failed" or "succeeded" or "ready"))
+                throw new IOException("Прежняя сборка ещё не завершена. Откройте сборку и проверьте состояние.");
+            if(profile.PendingImageInputs is not null&&state.Status!="failed")
+                throw new IOException("Прежний образ ещё требует применения. Откройте сборку и завершите обновление образа.");
+            await builder.RequireFinalizationIdleAsync(operation,ct);
+        }
+        ct.ThrowIfCancellationRequested();
+        return clear();
+    }
+
+    private ServerProfile ClearServerBuild(ServerProfile profile,Guid operation)
+    {
+        var key=LocalProjectKey.From(Shell.Documents??throw new IOException("Откройте проект перед сборкой."));
+        return store.UpdateConnected(profile,key,current=>
+        {
+            if(current.ImageOperationId!=operation || current.LocalImageDelivery is not null ||
+                current.PendingMaintenance is not null || current.PendingImageChange is not null)
+                throw new IOException("Состояние операции изменилось. Обновите карточку сервера.");
+            return current with {ImageOperationId=null,PendingImageInputs=null};
+        });
     }
 
     private async Task ShowImageBuild(ServerProfile profile, IServerSsh transport, CancellationToken ct)
@@ -202,6 +241,7 @@ public partial class ServersView
                 if (missing.Length > 0) throw new IOException("Сохранённые файлы недоступны: " + string.Join(", ", missing) + ". Выберите соответствующие компоненты заново; для v8-runner выберите репозиторий или версию.");
                 // BuildAsync selects reuse versus rebuild before checking the corresponding storage budget.
                 var projectKey=LocalProjectKey.From(Shell.Documents??throw new IOException("Откройте проект перед сборкой."));
+                using var preparation=AcquireServerBuildPreparation(id);
                 profile=store.UpdateConnected(profile,projectKey,current=>
                 {
                     if(current.LocalImageDelivery is not null||current.ImageOperationId is not null||current.PendingMaintenance is not null||current.PendingImageChange is not null)
@@ -235,12 +275,12 @@ public partial class ServersView
                     if (!ct.IsCancellationRequested)
                     {
                         // A disk/probe failure before remote staging must not leave a phantom active operation.
-                        if(await service.GetStatusAsync(id,ct) is null)
+                        if(await service.GetStatusAsync(id,ct,confirmAbsence:true) is null)
                         {
                             var current=CurrentProfile(profile);
                             if(current.ImageOperationId==id)
                             {
-                                SaveProfile(profile=current with {ImageOperationId=null,PendingImageInputs=null});
+                                profile=ClearServerBuild(current,id);
                                 imageDrafts[profile.Id]=inputs;
                                 await ShowImageBuild(profile,transport,ct);
                             }
@@ -249,6 +289,7 @@ public partial class ServersView
                     }
                     throw;
                 }
+                preparation.Dispose();
                 await ShowBuildStatusAsync(profile, transport, id, ct);
             });
             build.SetResourceReference(StyleProperty, "PrimaryButton");
@@ -350,7 +391,7 @@ public partial class ServersView
             ContentPanel.Children.Clear();
             ContentPanel.Children.Add(Row("Состояние сборки","Запись операции не найдена. Проверьте соединение перед повтором."));
             ContentPanel.Children.Add(Buttons(Button("Обновить",() => ShowBuildStatusAsync(profile,transport,operation,ct)),
-                Button("Вернуться к составу",() => { SaveProfile(profile with { ImageOperationId = null }); ShowCard(); })));
+                Button("Вернуться к составу",() => StartNewServerBuildAsync(profile,transport,ct))));
             return;
         }
         if(result.Verified && (profile.PendingImageInputs ?? profile.ImageInputs) is { } composition)

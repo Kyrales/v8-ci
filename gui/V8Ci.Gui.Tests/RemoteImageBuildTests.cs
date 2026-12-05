@@ -8,6 +8,33 @@ namespace V8Ci.Gui.Tests;
 public sealed class RemoteImageBuildTests
 {
     [Theory]
+    [InlineData(44, false, true)]
+    [InlineData(45, false, false)]
+    [InlineData(44, true, false)]
+    public async Task StartingNewBuildClearsOnlyConfirmedMissingAndIdleOperation(int statusExit, bool preparing, bool clears)
+    {
+        var id=Guid.NewGuid();
+        var profile=new ServerProfile {ImageOperationId=id,PendingImageInputs=new()};
+        var ssh=new FixtureSsh { StatusReadExit=statusExit };
+        using var preparation=preparing?V8Ci.Gui.Views.ServersView.AcquireServerBuildPreparation(id):null;
+        var cleared=false;
+        Task<ServerProfile> Reset() => V8Ci.Gui.Views.ServersView.ResetServerBuildAsync(profile,ssh,id,default,()=>
+        {
+            cleared=true;
+            return profile with {ImageOperationId=null,PendingImageInputs=null};
+        });
+        if(clears)
+        {
+            var result=await Reset();
+            Assert.Null(result.ImageOperationId);
+            Assert.Null(result.PendingImageInputs);
+        }
+        else await Assert.ThrowsAsync<IOException>(Reset);
+        Assert.Equal(clears,cleared);
+        if(preparing)Assert.Empty(ssh.Commands);
+    }
+
+    [Theory]
     [InlineData(RegistryPublicationStatus.Published,true)]
     [InlineData(RegistryPublicationStatus.Warning,false)]
     [InlineData(RegistryPublicationStatus.Unconfirmed,false)]
@@ -700,6 +727,7 @@ public sealed class RemoteImageBuildTests
     {
         public string? PublicationReceipt {get;init;}
         public bool PublicationReadTimeout {get;init;}
+        public int? StatusReadExit {get;init;}
         public int? PublicationReadExit {get;init;}
         public long StoredBytes {get;init;}=123;
         public string? ImageMetadata {get;init;}
@@ -747,6 +775,7 @@ public sealed class RemoteImageBuildTests
                 ?new ServerCommandResult(44,"","not found"):new(0,(command.Contains("seed.dt")?123:StoredBytes).ToString(System.Globalization.CultureInfo.InvariantCulture),""));
             if (command.Contains("tail -c", StringComparison.Ordinal))
             {
+                if(StatusReadExit is {} statusExit)return Task.FromResult(new ServerCommandResult(statusExit,"",""));
                 var state = Existing ?? (launched ? $"v8-ci-remote:{Operation:N}\n{FinalStatus}\trunner\t-\t-\t-\t-\nbuild log" : null);
                 return Task.FromResult(state is null ? new ServerCommandResult(44, "", "") : new(0, state, ""));
             }
