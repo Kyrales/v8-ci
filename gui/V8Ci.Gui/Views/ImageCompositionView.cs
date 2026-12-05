@@ -51,8 +51,9 @@ internal sealed class ImageCompositionView : StackPanel
         }
         Button Button(string title, Action action) => owner.Button(title, action);
         var baseSection = ImageSection("Исходная база");
+        var keepBase = hasBase && (draft is null || draft.Base.ExistingServerPath is not null);
         var baseMode = SourceOptions(baseSection, "Источник базы", ["Оставить текущий", "Выгрузка .dt", "Файловая база 1Cv8.1CD"],
-            hasBase, draft is not null?(current.BaseFormat==RemoteBaseFormat.File?2:1):hasBase ? 0 : current.BaseFormat == RemoteBaseFormat.File ? 2 : 1);
+            hasBase, keepBase ? 0 : current.BaseFormat == RemoteBaseFormat.File ? 2 : 1);
         var baseCurrent = PathSummary(baseSection,"На ПК");
         var baseEditor = new StackPanel();
         var baseFile = FileInput(baseEditor, "Путь на ПК", current.Base.LocalPath, "Исходная база|*.dt;*.1cd|Все файлы|*");
@@ -120,9 +121,6 @@ internal sealed class ImageCompositionView : StackPanel
         runnerSection.Children.Add(repositoryRow);
         var revision = Input(runnerEditor, "Версия / ветка", current.RunnerRevision);
         var runnerLocation = ServerPath(runnerSection);
-        RemoteImageInput? selectedServerBase=draft?.Base.ExistingServerPath is not null?draft.Base:null;
-        selectLocal[baseFile]=()=>selectedServerBase=null;
-        baseFile.TextChanged+=(_,_)=>selectedServerBase=null;
         RemoteImageInputs? selectedServerPlatform=draft?.Platform.ExistingServerPath is not null?draft:null,
             selectedServerEdt=draft?.Edt?.ExistingServerPath is not null?draft:null,
             selectedServerRunner=draft?.RunnerServerPath is not null?draft:null;
@@ -131,7 +129,10 @@ internal sealed class ImageCompositionView : StackPanel
             var format = baseMode.SelectedIndex == 0 ? saved!.BaseFormat : baseMode.SelectedIndex == 2 ? RemoteBaseFormat.File : RemoteBaseFormat.Dump;
             return new RemoteImageInputs
             {
-                BaseFormat = format, Base = baseMode.SelectedIndex == 0 ? saved!.Base : selectedServerBase??new(baseFile.Text.Trim()),
+                BaseFormat = format, Base = baseMode.SelectedIndex == 0 ? saved!.Base : new(baseFile.Text.Trim()),
+                BaseUploadTarget = showServerPaths && baseMode.SelectedIndex != 0 &&
+                    saved?.BaseFormat == format && saved.Base.ExistingServerPath is { } savedPath
+                        ? new(savedPath, saved.Base.StorageScope) : null,
                 Platform = platformMode.SelectedIndex == 0 ? saved!.Platform : selectedServerPlatform is {} remotePlatform&&
                     platform.Text==remotePlatform.Platform.LocalPath&&platformVersion.Text==remotePlatform.PlatformVersion?remotePlatform.Platform:new(platform.Text.Trim()),
                 Edt = edtMode.SelectedIndex == 0 ? saved!.Edt : edtMode.SelectedIndex == 2 ? null : selectedServerEdt is {} remoteEdt&&
@@ -259,7 +260,7 @@ internal sealed class ImageCompositionView : StackPanel
             DockPanel.SetDock(button, Dock.Right); row.Children.Insert(row.Children.IndexOf(field), button);
         }
         AddSavedPaths(baseFile, ImageInputKind.Base, "Исходная база", item =>
-        { selectLocal[baseFile](); baseMode.SelectedIndex = item.BaseFormat == RemoteBaseFormat.File ? 2 : 1; baseFile.Text = item.Path; });
+        { baseMode.SelectedIndex = item.BaseFormat == RemoteBaseFormat.File ? 2 : 1; baseFile.Text = item.Path; });
         AddSavedPaths(platform, ImageInputKind.Platform, "Платформа 1С", item =>
         { selectLocal[platform](); platformVersion.Text = item.Version ?? ""; platform.Text = item.Path; });
         AddSavedPaths(edtFile, ImageInputKind.Edt, "EDT", item =>

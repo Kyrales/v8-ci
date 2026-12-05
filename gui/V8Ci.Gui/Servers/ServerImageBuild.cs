@@ -15,6 +15,8 @@ public sealed record RemoteImageInput(string LocalPath, string? ExistingServerPa
     public string? ContentSha256 { get; init; }
 }
 
+public sealed record ServerBaseUploadTarget(string Path, string? StorageScope);
+
 public sealed record RemoteImageInputs
 {
     public bool? UpdateRegistry {get;init;}
@@ -25,6 +27,7 @@ public sealed record RemoteImageInputs
     public const string DefaultRunnerRepository = "https://github.com/Kyrales/v8-runner-rust.git";
     public RemoteBaseFormat BaseFormat { get; init; }
     public RemoteImageInput Base { get; init; } = new("");
+    public ServerBaseUploadTarget? BaseUploadTarget { get; init; }
     public RemoteImageInput Platform { get; init; } = new("");
     public RemoteImageInput? Edt { get; init; }
     public string PlatformVersion { get; init; } = "8.5.1.1522";
@@ -51,6 +54,7 @@ public sealed record RemoteImageBuildPlan(string Reference, string BasePath, str
 {
     public string RunnerPath { get; init; } = "";
     public string StorageScope { get; init; } = "";
+    internal ServerBaseUploadTarget? RetainedBaseUploadTarget { get; init; }
     public string CandidateReference { get; init; } = "";
     public string? ActivationUnavailableReason { get; init; }
     public bool PublishAfterBuild {get;init;}
@@ -58,7 +62,10 @@ public sealed record RemoteImageBuildPlan(string Reference, string BasePath, str
 
     public RemoteImageInputs Promote(RemoteImageInputs inputs) => inputs with
     {
-        Base = inputs.Base with { ExistingServerPath = BasePath,StorageScope=inputs.Base.ExistingServerPath!=BasePath?StorageScope:inputs.Base.StorageScope },
+        Base = inputs.Base with { ExistingServerPath = BasePath, StorageScope =
+            inputs.Base.ExistingServerPath == BasePath ? inputs.Base.StorageScope :
+            RetainedBaseUploadTarget is { } target ? target.StorageScope : StorageScope },
+        BaseUploadTarget = null,
         Platform = inputs.Platform with { ExistingServerPath = PlatformPath,StorageScope=ServerImageBuild.SoftwareStorageScope },
         Edt = inputs.Edt is { } edt ? edt with { ExistingServerPath = EdtPath,StorageScope=ServerImageBuild.SoftwareStorageScope } : null,
         RunnerServerPath=RunnerPath,RunnerStorageScope=ServerImageBuild.SoftwareStorageScope
@@ -128,12 +135,14 @@ public sealed partial class ServerImageBuild
         var repository = inputs.TargetRepository ?? ServerImageTarget.QualifiedRepository(profile);
         // Older operations used this exact bare repository before destinations were persisted.
         if (repository != "v8-ci-remote") ServerImageTarget.ValidateQualifiedRepository(repository);
+        var (basePath,retainedBase)=BaseDestination(inputs,baseName);
         return new RemoteImageBuildPlan(CombinedReference(inputs,repository),
-            BaseDestination(inputs,baseName),
+            basePath,
             Destination(inputs.Platform,"platform","platform.run","platform/"+ReadableSegment(inputs.PlatformVersion)+"/platform.run"),
             inputs.Edt is { } edt ? Destination(edt,"edt","edt.tar.gz","edt/"+ReadableSegment(inputs.EdtVersion)+"/edt.tar.gz") : null,
             inputs.UpdateRegistry is null && repository != "v8-ci-remote" && !repository.StartsWith("local/", StringComparison.Ordinal))
             { CandidateReference=Reference(operationId,repository),StorageScope=InputStorageScope,
+                RetainedBaseUploadTarget=retainedBase,
                 PublishAfterBuild=inputs.UpdateRegistry==true&&!repository.StartsWith("local/",StringComparison.Ordinal),
                 RunnerPath=Destination(new RemoteImageInput("",inputs.RunnerServerPath){StorageScope=inputs.RunnerStorageScope,ContentSha256=inputs.RunnerSha256},"v8-runner","v8-runner","v8-runner/"+ReadableSegment(inputs.RunnerRevision)+"/v8-runner") };
     }
@@ -243,7 +252,9 @@ public sealed partial class ServerImageBuild
                 {
                     progress?.Report((input.ExistingServerPath is null?"Проверка файла: ":"Использование файла на сервере: ")+name);
                     var staged = context + "/inputs/" + name;
-                    if (input.ExistingServerPath is null) await UploadInputAsync(input.LocalPath, name, staged, ct,transferProgress,progress);
+                    if (input.ExistingServerPath is null)
+                        await UploadInputAsync(input.LocalPath, name, staged, ct, transferProgress, progress,
+                            name is "base.dt" or "1Cv8.1CD" ? plan.RetainedBaseUploadTarget : null);
                     else await RequireAsync($"test ! -L {Quote(root+"/locks/inputs.lock")} && (umask 077; exec 6>>{Quote(root+"/locks/inputs.lock")}; flock -s 6; {StoredInputCheck(input,input.ExistingServerPath)} && (ln -- {Quote(input.ExistingServerPath)} {Quote(staged)} 2>/dev/null || cp --reflink=auto -- {Quote(input.ExistingServerPath)} {Quote(staged)}))",
                         "Сохранённый вход недоступен: " + input.ExistingServerPath, ct, TimeSpan.FromMinutes(30));
                 }
@@ -508,7 +519,8 @@ public sealed partial class ServerImageBuild
         SeedPreparation.RequireRegular(path);
     }
 
-    private async Task UploadInputAsync(string path, string name, string target, CancellationToken ct,IProgress<RemoteImageTransferProgress>? progress,IProgress<string>? status=null)
+    private async Task UploadInputAsync(string path, string name, string target, CancellationToken ct,IProgress<RemoteImageTransferProgress>? progress,IProgress<string>? status=null,
+        ServerBaseUploadTarget? retainedBase=null)
     {
         path = path.Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar);
         using var source = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 128 * 1024,
@@ -529,11 +541,11 @@ public sealed partial class ServerImageBuild
             extracted.Position = 0;
             await StageUploadAsync(extracted,name,target,ct,progress,status);
         }
-        else await StageUploadAsync(source,name,target,ct,progress,status);
+        else await StageUploadAsync(source,name,target,ct,progress,status,retainedBase);
     }
 
     internal async Task StageUploadAsync(Stream source,string name,string target,CancellationToken ct,
-        IProgress<RemoteImageTransferProgress>? progress=null,IProgress<string>? status=null)
+        IProgress<RemoteImageTransferProgress>? progress=null,IProgress<string>? status=null,ServerBaseUploadTarget? retainedBase=null)
     {
         if(!source.CanSeek||source.Length<=0)throw new IOException("Для передачи нужен непустой файл с известным размером: "+name);
         if(!target.StartsWith(root+"/ci-image-builds/",StringComparison.Ordinal))throw new IOException("Файл должен принадлежать операции сборки.");
@@ -541,6 +553,28 @@ public sealed partial class ServerImageBuild
         source.Position=0;
         var hash=Convert.ToHexStringLower(await SHA256.HashDataAsync(source,ct));
         source.Position=0;
+        if(retainedBase is not null)
+        {
+            var path=Quote(retainedBase.Path);
+            var destination=Quote(target);
+            var gate=Quote(root+"/locks/inputs.lock");
+            var reuse=await ssh.RunAsync($$"""
+                # v8-ci-reuse-local-base
+                set -eu
+                test -f {{gate}} && test ! -L {{gate}}
+                exec 7<{{gate}}; flock -s 7
+                {{RetainedBaseDestinationCheck(retainedBase)}} || exit 45
+                test -s {{path}} || exit 44
+                actual=$(sha256sum -- {{path}}); test "${actual%% *}" = {{Quote(hash)}} || exit 44
+                ln -- {{path}} {{destination}} 2>/dev/null || cp --reflink=auto -- {{path}} {{destination}}
+                """,ct,timeout:TimeSpan.FromMinutes(10));
+            if(reuse.ExitCode==0)
+            {
+                status?.Report("Файл совпадает с серверной копией: "+name);
+                return;
+            }
+            if(reuse.ExitCode!=44)throw new IOException("Не удалось использовать серверную копию базы: "+retainedBase.Path+" "+reuse.Error);
+        }
         status?.Report("Передаётся: "+name);
         // The operation context is private and its worker starts only after every upload has passed verification.
         await UploadWithProgressAsync(source,name,target,ct,progress);
@@ -642,8 +676,11 @@ public sealed partial class ServerImageBuild
         var edtCheck = inputs.Edt is not null ? "test -x /opt/1C/1CE/components/1cedt/1cedt;" : "test ! -e /opt/1C/1CE;";
         var seedCheck = "/opt/onec-ci/base-ib/" + files[0].Name;
         var check = $"v8-ci --version; v8-ci --help >/dev/null; test \"$(v8-runner --version)\" = \"v8-runner $1\"; test \"$(sha256sum /usr/local/bin/v8-runner | cut -d' ' -f1)\" = \"$2\"; test -x /opt/1cv8/x86_64/{inputs.PlatformVersion}/1cv8; test -s {seedCheck}; {edtCheck} test -S /tmp/.X11-unix/X99";
+        var retainedBase=plan.RetainedBaseUploadTarget;
         var promotions = files.Where(file => file.Input.ExistingServerPath != file.Destination).Select(file =>
-            $"promote {Quote("context/inputs/" + file.Name)} {Quote(file.Destination)}")
+            $"promote {Quote("context/inputs/" + file.Name)} {Quote(file.Destination)}" +
+            (retainedBase is not null && file.Name is ("base.dt" or "1Cv8.1CD")
+                ? " 600 "+Quote(RetainedBaseOwner(retainedBase)) : ""))
             .Append($"promote context/inputs/v8-runner {Quote(plan.RunnerPath)} 700");
         var replacements = new Dictionary<string, string>
         {
@@ -658,6 +695,7 @@ public sealed partial class ServerImageBuild
             ["VERIFY_IMAGE"] = Quote(check), ["IMAGE_IDENTITY"] = ImageIdentity(plan.Reference),
             ["PUBLISH"] = "", // Only a verified image is published under its final component tag.
             ["INPUTS_BASE"]=Quote(root+"/inputs"),["INPUT_OWNER"]=Quote(InputStorageScope),
+            ["LEGACY_BASE_INPUTS"]=Quote($"{root}/ci-image-inputs/{scope}"),
             ["INPUT_LOCK"]=Quote(root+"/locks/inputs.lock"),
             ["ROLLBACK_MANIFEST"]=ManifestCommand("rollback_publication()"),
             ["PROMOTE"] = string.Join('\n', promotions)+"\n"+CatalogPublication(plan.Promote(inputs),true)+"\n"+ServerRunnerStorage.PruneScript

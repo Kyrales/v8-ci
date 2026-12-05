@@ -43,6 +43,42 @@ public sealed class ImageCompositionViewTests
         });
     }
 
+    [Theory]
+    [InlineData(RemoteBaseFormat.Dump, 1, "C:/source/fresh.dt", "base.dt")]
+    [InlineData(RemoteBaseFormat.File, 2, "C:/source/new/1Cv8.1CD", "ib/1Cv8.1CD")]
+    public void ReplacingLocalBaseKeepsItsServerDestination(RemoteBaseFormat format, int mode, string fresh, string filename)
+    {
+        Sta.Run(() =>
+        {
+            var profile = new ServerProfile { Name = "СППР", ImageRepository = "sppr", ProjectScope = "direct-project" };
+            var service = new ServerImageBuild(null!, profile);
+            var original = new RemoteImageInputs { BaseFormat = format, Base = new(fresh) };
+            var plan = service.Describe(Guid.NewGuid(), original);
+            var path = "/srv/v8-ci/inputs/sppr/base/" + filename;
+            var saved = original with { Base = new("C:/source/old", path) { StorageScope = plan.StorageScope } };
+            var view = new ImageCompositionView(new ServersView(), saved, true);
+            var source = Walk(view).OfType<ComboBox>().Single(item => AutomationProperties.GetName(item) == "Источник базы");
+            source.SelectedIndex = mode;
+            Walk(view).OfType<TextBox>().First(item => AutomationProperties.GetName(item) == "Путь на ПК").Text = fresh;
+
+            var replacement = view.ReadInputs();
+            Assert.Equal(fresh, replacement.Base.LocalPath);
+            Assert.Null(replacement.Base.ExistingServerPath);
+            Assert.Equal(path, service.Preview(Guid.NewGuid(), replacement).BasePath);
+            var reopened = new ImageCompositionView(new ServersView(), saved, true, replacement);
+            Assert.Equal(path, service.Preview(Guid.NewGuid(), reopened.ReadInputs()).BasePath);
+
+            source.SelectedIndex = 0;
+            Assert.Equal(path, view.ReadInputs().Base.ExistingServerPath);
+            var keeping = new ImageCompositionView(new ServersView(), saved, true, view.ReadInputs());
+            var keepMode = Walk(keeping).OfType<ComboBox>().Single(item => AutomationProperties.GetName(item) == "Источник базы");
+            Assert.Equal(0, keepMode.SelectedIndex);
+            keepMode.SelectedIndex = mode == 1 ? 2 : 1;
+            Assert.Null(keeping.ReadInputs().Base.ExistingServerPath);
+            Assert.Null(keeping.ReadInputs().BaseUploadTarget);
+        });
+    }
+
     [Fact]
     public void DraftSurvivesRecreationAndLocalHistoryExplicitlyClearsSamePath()
     {

@@ -19,6 +19,7 @@ public sealed partial class ServerImageBuild
         return Task.FromResult(inputs with
         {
             Base = new(inputs.Base.LocalPath), Platform = new(inputs.Platform.LocalPath),
+            BaseUploadTarget = null,
             Edt = inputs.Edt is { } selectedEdt ? new(selectedEdt.LocalPath) : null,
             RunnerServerPath = null, RunnerStorageScope = null
         });

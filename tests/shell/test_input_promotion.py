@@ -3,6 +3,7 @@
 Windows: docker run --rm --network none -v "${PWD}:/repo:ro" --entrypoint python3 rust:1.98 /repo/tests/shell/test_input_promotion.py
 Linux: python3 tests/shell/test_input_promotion.py
 """
+import hashlib
 import os
 from pathlib import Path
 import shlex
@@ -32,13 +33,18 @@ class InputPromotionTests(unittest.TestCase):
         (work / "builder").mkdir()
         (work / "context/inputs/platform.run").write_text("new platform")
         (work / "context/inputs/edt.tar").write_text("new edt")
+        for name in ("base.dt", "1Cv8.1CD"):
+            (work / "context/inputs" / name).write_bytes(b"fresh base")
+        runner = work / "context/inputs/v8-runner"
+        runner.write_text("#!/bin/sh\necho 'v8-runner 1.2.3'\n")
+        runner.chmod(0o700)
         (work / "context/v8-ci").write_text("cli")
         (work / "context/Dockerfile").write_text("runner={{RUNNER_PLACEHOLDER}}")
         quote = shlex.quote
         self.platform = self.project / "platform/8.5/platform.run"
         self.edt = self.project / "edt/2026/edt.tar"
         if promotions is None:
-            promotions = f"promote context/inputs/platform.run {quote(str(self.platform))}\npromote context/inputs/edt.tar {quote(str(self.edt))}\npromote runner-out/v8-runner {quote(str(self.project / 'v8-runner/main/v8-runner'))} 700"
+            promotions = f"promote context/inputs/platform.run {quote(str(self.platform))}\npromote context/inputs/edt.tar {quote(str(self.edt))}\npromote context/inputs/v8-runner {quote(str(self.project / 'v8-runner/main/v8-runner'))} 700"
         fake = '''
 fake_docker() {
     case "$1" in
@@ -55,7 +61,10 @@ fake_docker() {
             "OVERLAY": "", "IMAGE_IDENTITY": "printf 'sha256:%064d test' 0", "VERIFY_IMAGE": "true",
             "VERIFY_BASE": "", "PUBLISH": "", "PROMOTE": promotions,
             "INPUTS_BASE": quote(str(self.inputs)), "INPUT_OWNER": quote(owner),
+            "LEGACY_BASE_INPUTS": quote(str(self.root / "legacy")),
             "INPUT_LOCK": quote(str(self.root / (".input-store-" + owner + ".lock"))),
+            "RUNNER_COMMIT": "-", "RUNNER_VERSION": "-", "RUNNER_SHA": "-",
+            "OFFLINE_SYSTEM": "", "SONAR_SCANNER": "", "BUILD_ARGUMENTS": "", "ROLLBACK_MANIFEST": "",
         }
         script = TEMPLATE.read_text()
         for name, value in replacements.items():
@@ -255,6 +264,35 @@ fake_docker() {
         self.run_script(self.script(owner="b" * 64), success=False)
         self.assertEqual(self.platform.read_text(), "keep")
         self.assertEqual((self.project / ".v8-ci-owner").read_text().strip(), OWNER)
+
+    def test_retained_base_publishes_and_rolls_back_at_the_same_path(self):
+        for relative in ("base/base.dt", "base/ib/1Cv8.1CD"):
+            with self.subTest(relative=relative):
+                destination = self.project / relative
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                marker = self.project / ".v8-ci-owner"
+                marker.write_text(OWNER)
+                destination.write_bytes(b"old base")
+                promotions = f"promote context/inputs/{destination.name} {shlex.quote(str(destination))} 600 {OWNER}"
+                failed = self.script(promotions + "\nfalse")
+                self.run_script(failed, success=False)
+                self.assertEqual(destination.read_bytes(), b"old base")
+                self.run_script(self.script(promotions))
+                self.assertEqual(hashlib.sha256(destination.read_bytes()).digest(), hashlib.sha256(b"fresh base").digest())
+                inode = destination.stat().st_ino
+                self.run_script(self.script(promotions))
+                self.assertEqual(destination.stat().st_ino, inode)
+                marker.write_text("b" * 64)
+                self.run_script(self.script(promotions), success=False)
+                self.assertEqual(destination.stat().st_ino, inode)
+
+    def test_retained_legacy_base_is_replaced_under_its_scoped_directory(self):
+        destination = self.root / "legacy" / ("a" * 32) / "base.dt"
+        destination.parent.mkdir(parents=True)
+        destination.write_bytes(b"old base")
+        promotions = f"promote context/inputs/base.dt {shlex.quote(str(destination))} 600 -"
+        self.run_script(self.script(promotions))
+        self.assertEqual(destination.read_bytes(), b"fresh base")
 
 
 if __name__ == "__main__":

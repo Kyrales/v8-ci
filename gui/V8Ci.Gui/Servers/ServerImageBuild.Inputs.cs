@@ -66,21 +66,61 @@ public sealed partial class ServerImageBuild
                 :"Укажите имя папки базы без слешей: буквы, цифры, точка, дефис или подчёркивание.");
         return value;
     }
-    private string BaseDestination(RemoteImageInputs inputs,string name)
+    private (string Path, ServerBaseUploadTarget? Retained) BaseDestination(RemoteImageInputs inputs,string name)
     {
         var selected=inputs.BaseName is null?null:ValidateBaseName(inputs.BaseName,inputs.BaseFormat);
         var relative=inputs.BaseFormat==RemoteBaseFormat.Dump
             ?"base/"+(selected??DumpName(inputs.Base.LocalPath))
             :"base/"+(selected??BaseFolder(inputs.Base.LocalPath))+"/1Cv8.1CD";
-        var original=Destination(inputs.Base,"ci-image-inputs",name,relative);
-        if(selected is null || inputs.Base.ExistingServerPath is null)return original;
+        var source=inputs.Base;
+        var retained=source.ExistingServerPath is null ? inputs.BaseUploadTarget : null;
+        if(retained is not null && InputStorageScope!=LegacyInputStorageScope &&
+            (retained.Path.StartsWith($"{root}/ci-image-inputs/{scope}/",StringComparison.Ordinal) ||
+             retained.StorageScope==LegacyInputStorageScope) &&
+            profile.ImageInputs?.Base.ExistingServerPath!=retained.Path)
+            retained=null;
+        if(retained is not null)
+        {
+            var candidate=new RemoteImageInput("",retained.Path){StorageScope=retained.StorageScope};
+            try { _=Destination(candidate,"ci-image-inputs",name,relative); source=candidate; }
+            catch(ArgumentException) { retained=null; }
+        }
+        var original=Destination(source,"ci-image-inputs",name,relative);
+        if(selected is null || source.ExistingServerPath is null)return (original,retained);
         var prefix=root+"/inputs/";
-        if(inputs.Base.StorageScope==InputStorageScope && original.StartsWith(prefix,StringComparison.Ordinal))
+        var readable=ReadableStoredPath(original,"ci-image-inputs",name,relative);
+        if(retained is not null && !readable && selected==(name=="base.dt"?"base.dt":"base"))
+            return (original,retained);
+        if(readable || retained is null && original.StartsWith(prefix,StringComparison.Ordinal))
         {
             var parts=original[prefix.Length..].Split('/');
-            parts[2]=selected;return prefix+string.Join('/',parts);
+            if(parts[2]==selected)return (original,retained);
+            if(source.StorageScope==InputStorageScope)
+            {
+                parts[2]=selected;
+                return (prefix+string.Join('/',parts),null);
+            }
         }
-        return ReadableInputRoot+"/"+relative;
+        return (ReadableInputRoot+"/"+relative,null);
+    }
+
+    private string RetainedBaseOwner(ServerBaseUploadTarget target) =>
+        ReadableStoredPath(target.Path,"ci-image-inputs",target.Path.EndsWith(".dt",StringComparison.OrdinalIgnoreCase)?"base.dt":"1Cv8.1CD","")
+            ?target.StorageScope!:"-";
+
+    private string RetainedBaseDestinationCheck(ServerBaseUploadTarget target)
+    {
+        var path=Quote(target.Path);
+        var owner=RetainedBaseOwner(target);
+        var check=$"test \"$(realpath -m -- {path})\" = {path} && test ! -L {path} && {{ test ! -e {path} || {{ test -f {path} && test -O {path}; }}; }}";
+        if(owner=="-")
+        {
+            var parent=Quote(target.Path[..target.Path.LastIndexOf('/')]);
+            return check+$" && test -d {parent} && test -O {parent}";
+        }
+        var project=target.Path[(root+"/inputs/").Length..].Split('/')[0];
+        var marker=root+"/inputs/"+project+"/.v8-ci-owner";
+        return check+" && "+RegularFile(marker)+" && test \"$(cat -- "+Quote(marker)+")\" = "+Quote(owner);
     }
 
     private string Destination(RemoteImageInput input,string component,string name,string relative)
@@ -111,7 +151,7 @@ public sealed partial class ServerImageBuild
         var parts=path[prefix.Length..].Split('/');
         if(parts.Length<3 || !Regex.IsMatch(parts[0],@"\A[a-z0-9_-]{1,64}\z") ||
             parts.Skip(1).Any(part=>part is "" or "." or ".." || !Regex.IsMatch(part,@"\A[\p{L}\p{Nd}_.-]+\z")))return false;
-        if(component=="ci-image-inputs")return parts[1]=="base" &&
+        if(component=="ci-image-inputs")return parts[0]!="software" && parts[1]=="base" &&
             (name=="base.dt"?parts.Length==3 && parts[2].EndsWith(".dt",StringComparison.OrdinalIgnoreCase):parts.Length==4 && parts[3]=="1Cv8.1CD");
         return parts.Length==4 && parts[1]==component && parts[3]==name &&
             parts[2]==expectedRelative.Split('/')[1];

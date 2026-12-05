@@ -1,4 +1,5 @@
 using System.IO;
+using System.Security.Cryptography;
 using System.Text;
 using V8Ci.Gui.Servers;
 
@@ -616,6 +617,54 @@ public sealed class RemoteImageBuildTests
         Assert.Equal(target,promoted.Base.ExistingServerPath);Assert.NotNull(promoted.Base.StorageScope);
     }
 
+    [Theory]
+    [InlineData(RemoteBaseFormat.Dump, false)]
+    [InlineData(RemoteBaseFormat.Dump, true)]
+    [InlineData(RemoteBaseFormat.File, false)]
+    [InlineData(RemoteBaseFormat.File, true)]
+    public async Task LocalBaseReusesEqualServerBytesOtherwiseUploadsToRetainedPath(RemoteBaseFormat format, bool equal)
+    {
+        using var source=new LocalInputs(format);
+        var ssh=new FixtureSsh { BaseReuseExit=equal?0:44 };
+        var builder=Builder(ssh);
+        var seed=format==RemoteBaseFormat.Dump?"base.dt":"1Cv8.1CD";
+        var original=builder.Preview(Operation,source.Inputs);
+        var path="/srv/v8-ci/inputs/previous-project/base/"+(format==RemoteBaseFormat.Dump?"base.dt":"ib/1Cv8.1CD");
+        var inputs=source.Inputs with{BaseUploadTarget=new(path,original.StorageScope)};
+        var plan=builder.Preview(Operation,inputs);
+        Assert.Equal(path,plan.BasePath);
+        Assert.Empty(await builder.VerifyInputsAsync(inputs,default));
+        await builder.BuildAsync(Operation,inputs,null,default);
+        var compare=Assert.Single(ssh.Commands,item=>item.Command.StartsWith("# v8-ci-reuse-local-base",StringComparison.Ordinal)).Command;
+        var hash=Convert.ToHexStringLower(SHA256.HashData("base contents"u8));
+        Assert.Contains(path,compare);
+        Assert.Contains(hash,compare);
+        Assert.Equal(!equal,ssh.Uploads.Any(item=>item.Path.EndsWith("/inputs/"+seed,StringComparison.Ordinal)&&item.Contents=="base contents"));
+        Assert.Equal(!equal,ssh.Commands.Any(item=>item.Command.StartsWith("test -f ")&&
+            item.Command.Contains("/context/inputs/"+seed+"'")&&item.Command.Contains(hash)));
+        Assert.Contains("promote 'context/inputs/"+seed+"' '"+path+"' 600",ssh.Uploads.Single(item=>item.Path.EndsWith("/build.sh")).Contents);
+        var saved=plan.Promote(inputs);
+        Assert.Equal(path,saved.Base.ExistingServerPath);
+        Assert.Null(saved.BaseUploadTarget);
+        Assert.Equal(original.BasePath,builder.Preview(Operation,inputs with {BaseUploadTarget=new(path,new string('0',64))}).BasePath);
+        var rename=format==RemoteBaseFormat.Dump?"renamed.dt":"renamed";
+        Assert.Equal("/srv/v8-ci/inputs/previous-project/base/"+rename+
+            (format==RemoteBaseFormat.File?"/1Cv8.1CD":""),builder.Preview(Operation,inputs with {BaseName=rename}).BasePath);
+    }
+
+    [Fact]
+    public async Task ForeignServerBaseIsRejectedBeforeUploadingTheLocalFile()
+    {
+        using var source=new LocalInputs();
+        var ssh=new FixtureSsh { BaseReuseExit=45 };
+        var builder=Builder(ssh);
+        var plan=builder.Preview(Operation,source.Inputs);
+        var input=source.Inputs with{BaseUploadTarget=new(plan.BasePath,plan.StorageScope)};
+        var error=await Assert.ThrowsAsync<IOException>(()=>builder.BuildAsync(Operation,input,null,default));
+        Assert.Contains(plan.BasePath,error.Message);
+        Assert.DoesNotContain(ssh.Uploads,item=>item.Contents=="base contents");
+    }
+
     private sealed class Messages(List<string> messages):IProgress<string>
     { public void Report(string value)=>messages.Add(value); }
 
@@ -648,6 +697,7 @@ public sealed class RemoteImageBuildTests
         public string FinalStatus { get; init; } = "running";
         public int VerificationExit { get; init; }
         public string? MissingPath { get; set; }
+        public int BaseReuseExit { get; init; } = 44;
         public bool SystemReady;
         public bool BaseReady;
         public Action? InterruptUpload { get; init; }
@@ -660,6 +710,8 @@ public sealed class RemoteImageBuildTests
             string? standardInput = null, TimeSpan? timeout = null)
         {
             Commands.Add((command, standardInput));
+            if(command.StartsWith("# v8-ci-reuse-local-base",StringComparison.Ordinal))
+                return Task.FromResult(new ServerCommandResult(BaseReuseExit,"",""));
             if(command.Contains("/publication'")&&PublicationReadTimeout)throw new TimeoutException("SSH timed out");
             if(command.Contains("/publication'")&&PublicationReceipt is not null)
                 return Task.FromResult(new ServerCommandResult(0,PublicationReceipt,""));
