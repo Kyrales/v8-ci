@@ -9,6 +9,7 @@ import stat
 import sys
 import tempfile
 from pathlib import Path
+# {{STORAGE_PERMISSIONS}}
 
 root, operation, revision, mode, payload = sys.argv[1:]
 root, operation = Path(root), Path(operation)
@@ -116,14 +117,14 @@ def recover(directory_path):
 
 if mode == 'describe' and not root.exists():
     sys.exit(44)
-directory(root)
+storage_root(root)
 if mode != 'describe':
     directory(operation)
     assert operation.is_relative_to(root / 'ci-image-builds')
     directory(operation / 'system')
     assert not (operation / 'launch').exists(), 'Operation is closed'
-directory(root/'locks',True)
-lock_fd = os.open(root / 'locks/system-inputs.lock', os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600)
+working_directory(root/'locks',create=True)
+lock_fd = open_storage_lock(root / 'locks/system-inputs.lock')
 with os.fdopen(lock_fd, 'r+') as lock:
     owned(root / 'locks/system-inputs.lock', stat.S_ISREG)
     fcntl.flock(lock, fcntl.LOCK_EX)
@@ -133,7 +134,7 @@ with os.fdopen(lock_fd, 'r+') as lock:
     if mode != 'publish' and not storage.exists():
         sys.exit(44 if mode == 'describe' else 0)
     for path in (root / 'inputs', software, storage):
-        directory(path, mode == 'publish')
+        working_directory(path, create=mode == 'publish')
     # Never traverse or unlink a bind mount, including a mounted regular file.
     with open('/proc/self/mountinfo') as mounts:
         for row in mounts:
@@ -148,7 +149,7 @@ with os.fdopen(lock_fd, 'r+') as lock:
     assert marker.read_text() == 'v8-ci-system-inputs-v1\n'
     assert not (storage / '.cleanup.json').exists(), 'System cleanup must finish before publication'
     # Always take the shared lock after the private system lock, including migration.
-    shared_fd = os.open(root / 'locks/software-manifest.lock', os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600)
+    shared_fd = open_storage_lock(root / 'locks/software-manifest.lock')
     with os.fdopen(shared_fd, 'r+') as shared_lock:
         owned(root / 'locks/software-manifest.lock', stat.S_ISREG)
         fcntl.flock(shared_lock, fcntl.LOCK_EX)

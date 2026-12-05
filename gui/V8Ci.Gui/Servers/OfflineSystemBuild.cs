@@ -70,8 +70,13 @@ internal sealed class OfflineSystemBuild
               test "$(realpath -e -- "$offline_images_root")" = "$offline_images_root" && test -O "$offline_images_root"
               test "$(realpath -m -- "$offline_images")" = "$offline_images"
               if ! test -d "$offline_images"; then mkdir -m 700 -- "$offline_images" || test -d "$offline_images"; fi
-              test "$(realpath -e -- "$offline_images")" = "$offline_images" && test -O "$offline_images"
-              test ! -L "$offline_images/.system.lock"
+              { test "$(realpath -e -- "$offline_images")" = "$offline_images" && test -O "$offline_images" && test -w "$offline_images" && test -x "$offline_images"; } ||
+                { printf '%s: нужен обычный каталог SSH-пользователя с правами записи и входа\n' "$offline_images" >&2; return 45; }
+              if test -e "$offline_images/.system.lock" || test -L "$offline_images/.system.lock"; then
+                { test ! -L "$offline_images/.system.lock" && test -f "$offline_images/.system.lock" && test -O "$offline_images/.system.lock" &&
+                  test -r "$offline_images/.system.lock" && test -w "$offline_images/.system.lock"; } ||
+                  { printf '%s: нужен обычный lock-файл SSH-пользователя с правами чтения и записи\n' "$offline_images/.system.lock" >&2; return 45; }
+              fi
               exec 6>>"$offline_images/.system.lock"
               flock 6
               if offline_system_ready; then

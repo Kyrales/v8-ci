@@ -53,8 +53,12 @@ public sealed partial class ServerImageBuild
         await RequireAsync("(cd "+Quote(system)+"; test \"$(sha256sum .checksums | cut -d' ' -f1)\" = "+Quote(checksum)+" && sha256sum -c .checksums)",
             "Не совпадают контрольные суммы системного набора.",ct);
         if(!profile.DoNotStoreSystemDistributions)
-            await RequireAsync(SystemStorageScript(root,operation,definition.Revision,"publish",bundle.Files,bundle),
-                "Не удалось сохранить общие системные источники.",ct,TimeSpan.FromMinutes(10));
+        {
+            var result=await ssh.RunAsync(SystemStorageScript(root,operation,definition.Revision,"publish",bundle.Files,bundle),
+                ct,timeout:TimeSpan.FromMinutes(10));
+            if(result.ExitCode!=0)
+                throw new IOException("Не удалось сохранить общие системные источники: "+result.Error);
+        }
         return checksum;
     }
 }

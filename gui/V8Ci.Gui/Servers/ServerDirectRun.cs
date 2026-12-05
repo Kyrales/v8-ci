@@ -51,7 +51,8 @@ internal sealed record DirectRunObservation(DirectRunSubmission Submission, Remo
 internal sealed partial class ServerDirectRun(IServerSsh ssh, ServerProfile profile, string localProjectId)
 {
     private string ProjectIdentity => Path.GetFullPath(localProjectId).TrimEnd('\\','/').ToUpperInvariant();
-    private string DirectHome => ServerSsh.ValidateAbsolutePath(profile.StateRoot).TrimEnd('/') + "/direct";
+    private string DirectStateRoot => ServerSsh.ValidateAbsolutePath(profile.StateRoot).TrimEnd('/');
+    private string DirectHome => DirectStateRoot + "/direct";
     internal string ProjectRoot => DirectHome + "/" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(ProjectIdentity)));
 
     private static string RunnerReference(JsonObject config, JsonObject? selected)
@@ -132,9 +133,10 @@ internal sealed partial class ServerDirectRun(IServerSsh ssh, ServerProfile prof
                 }
         }
         var lockDirectories=await RewriteLockRootsAsync(effective,Path.GetDirectoryName(config)!,request.Environment,ct);
-        var preparation=await ssh.RunAsync("python3 -",ct,PythonParameters(new { home=DirectHome, identity=ProjectIdentity,
-            name=Path.GetFileName(Path.TrimEndingDirectorySeparator(localProjectId)), legacy=ProjectRoot })+Prepare);
-        Require(preparation,"Не удалось подготовить изолированный каталог SSH-запуска.");
+        var preparation=await ssh.RunAsync("python3 -",ct,PythonParameters(new { stateRoot=DirectStateRoot, home=DirectHome, identity=ProjectIdentity,
+            name=Path.GetFileName(Path.TrimEndingDirectorySeparator(localProjectId)), legacy=ProjectRoot })+DirectStoragePermissions+Prepare);
+        if(preparation.ExitCode!=0)
+            throw new IOException("Не удалось подготовить изолированный каталог SSH-запуска. "+preparation.Error);
         var root=JsonSerializer.Deserialize<string>(preparation.Output)??throw new IOException("Не получен каталог SSH-запуска.");
         var project=root[..root.LastIndexOf('/')];
         var remoteConfig=root+"/workspace/"+relative+".direct.json";

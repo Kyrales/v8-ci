@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+# {{STORAGE_PERMISSIONS}}
 
 root = Path(sys.argv[1])
 uid = os.geteuid()
@@ -305,7 +306,8 @@ def process(op):
         return False
 
 
-if owned(root, stat.S_ISDIR):
+if os.path.lexists(root):
+    storage_root(root)
     active = False
     operations=root / 'ci-image-builds'
     candidates=list(operations.glob('*/*/*'))+[record.parent for record in operations.glob('*/*/operation.json')]

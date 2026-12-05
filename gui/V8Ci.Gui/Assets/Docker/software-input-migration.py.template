@@ -10,6 +10,7 @@ import shutil
 import stat
 import sys
 import tempfile
+# {{STORAGE_PERMISSIONS}}
 
 root = Path('/srv/v8-ci')
 software = root / 'inputs/software'
@@ -131,9 +132,9 @@ def publish_file(source, target, sha, size, allowed=()):
 
 
 with contextlib.ExitStack() as locks:
-    owned(root, stat.S_ISDIR)
-    directory(root/'locks')
-    fd = os.open(root / 'locks/inputs.lock', os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600)
+    storage_root(root)
+    working_directory(root/'locks',create=True)
+    fd = open_storage_lock(root / 'locks/inputs.lock')
     lock = locks.enter_context(os.fdopen(fd, 'r+'))
     owned(root / 'locks/inputs.lock', stat.S_ISREG)
     fcntl.flock(lock, fcntl.LOCK_EX)

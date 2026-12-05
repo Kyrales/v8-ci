@@ -11,11 +11,11 @@ public sealed partial class ServerImageBuild
     private readonly Dictionary<Guid,string> operationPaths=[];
     private string OperationProjectIdentity=>profile.ProjectScope??profile.ProjectUrl??scope;
     private string LegacyOperationPath(Guid id)=>id!=Guid.Empty?$"{root}/ci-image-builds/{scope}/{id:N}":throw new ArgumentException("Не указан идентификатор сборки.");
-    private async Task<string> ResolveOperationPathAsync(Guid id,CancellationToken ct,bool create=false)
+    private async Task<string> ResolveOperationPathAsync(Guid id,CancellationToken ct,bool create=false,string[]? buildDirectories=null)
     {
         if(id==Guid.Empty)throw new ArgumentException("Не указан идентификатор сборки.");
         if(operationPaths.TryGetValue(id,out var cached))return cached;
-        if(create)await EnsureStorageLocksAsync(ct);
+        if(create)await EnsureStorageLocksAsync(ct,directories:buildDirectories);
         var label=profile.ProjectUrl is {} url&&Uri.TryCreate(url,UriKind.Absolute,out var uri)?Uri.UnescapeDataString(uri.AbsolutePath.TrimEnd('/').Split('/').Last()):profile.ImageRepository??profile.Name;
         if(profile.ProjectScope is {} bound)
         {

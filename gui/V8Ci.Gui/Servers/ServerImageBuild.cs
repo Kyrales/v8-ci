@@ -202,7 +202,8 @@ public sealed partial class ServerImageBuild
         progress?.Report("Проверка файлов на сервере");
         var credentials = reusable is null&&inputs.BaseFormat == RemoteBaseFormat.File ? DesignerArguments(inputs.BaseLogin, basePassword) : null;
         using var runtime = reusable is null?await openRuntime(ct):null;
-        var operation = await ResolveOperationPathAsync(operationId,ct,true);
+        var operation = await ResolveOperationPathAsync(operationId,ct,true,offlineDefinition is not null
+            ? ["inputs","offline-cache","offline-cache/images"] : reusable is null ? ["inputs"] : null);
         var context = operation + "/context";
         var created = await ssh.RunAsync($$"""
             umask 077; op={{Quote(operation)}}; parent=${op%/*};
@@ -314,7 +315,7 @@ public sealed partial class ServerImageBuild
             if(!Hash.IsMatch(verifiedId))throw new IOException("Не подтверждён ID итогового образа.");
             // The software-system publisher and readers must take this same lock before using managed sets.
             var gate=Quote(root+"/locks/system-inputs.lock");
-            command=$"if test ! -d {Quote(root)}; then exit 0; fi; test \"$(realpath -e -- {Quote(root)})\" = {Quote(root)} && test -O {Quote(root)} && test ! -L {gate} || exit 45; umask 077; exec 7>>{gate}; if flock -n 7; then exec {command} {Quote(docker)} {Quote(verifiedReference)} {Quote(verifiedId)}; fi; exec {command}";
+            command=$"test ! -L {gate} && test -O {gate} || exit 45; umask 077; exec 7>>{gate}; if flock -n 7; then exec {command} {Quote(docker)} {Quote(verifiedReference)} {Quote(verifiedId)}; fi; exec {command}";
         }
         var systemSweep=profile.ServerWithoutInternet&&profile.DoNotStoreSystemDistributions&&verifiedReference is not null&&verifiedId is not null;
         var result=await ssh.RunAsync(command,ct,script,TimeSpan.FromMinutes(systemSweep?30:2));

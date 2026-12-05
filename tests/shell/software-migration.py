@@ -13,8 +13,9 @@ import sys
 import tempfile
 
 
-TEMPLATE = (Path(__file__).resolve().parents[2] /
-            'gui/V8Ci.Gui/Assets/Docker/software-input-migration.py.template').read_text()
+ASSETS = Path(__file__).resolve().parents[2] / 'gui/V8Ci.Gui/Assets/Docker'
+TEMPLATE = (ASSETS / 'software-input-migration.py.template').read_text().replace(
+    '# {{STORAGE_PERMISSIONS}}', (ASSETS / 'storage-permissions.py.template').read_text())
 SCOPE = 'v8-ci-software-v1'
 
 

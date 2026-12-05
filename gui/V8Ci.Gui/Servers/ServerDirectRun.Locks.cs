@@ -2,18 +2,30 @@ using System.IO;
 using System.Text.Json.Nodes;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using V8Ci.Gui.Docker;
 
 namespace V8Ci.Gui.Servers;
 
 internal sealed partial class ServerDirectRun
 {
+    private static string DirectStoragePermissions =>
+        DockerRecipeTemplate.Render("storage-permissions.py",new Dictionary<string,string>(),false)+"\n"+"""
+import pathlib
+home=pathlib.Path(p['home'])
+root=pathlib.Path(p['stateRoot'])
+storage_root(root,create=True)
+if home.parent != root:
+ working_directory(home.parent,create=True)
+working_directory(home,create=True)
+"""+"\n";
+
     private async Task<(string[] Roots, string[] SharedRoots)> RewriteLockRootsAsync(JsonNode config, string directory,
         IReadOnlyDictionary<string,string> environment,CancellationToken ct)
     {
         var locations=new List<(JsonObject Locks,string Identity)>();
         var roots=new HashSet<string>(StringComparer.Ordinal);
         var shared=new HashSet<string>(StringComparer.Ordinal);
-        var home=ServerSsh.ValidateAbsolutePath(profile.StateRoot).TrimEnd('/')+"/locks/direct/";
+        var home=DirectStateRoot+"/locks/direct";
         void Visit(JsonNode node)
         {
             if(node is JsonObject obj)
@@ -36,8 +48,9 @@ internal sealed partial class ServerDirectRun
         Visit(config);
         if(locations.Count>0)
         {
-            var allocation=await ssh.RunAsync("python3 -",ct,PythonParameters(new {home=home.TrimEnd('/'), legacyHome=ServerSsh.ValidateAbsolutePath(profile.StateRoot).TrimEnd('/')+"/direct-locks", identities=locations.Select(value=>value.Identity).Distinct().ToArray()})+AllocateDirectory+"\n"+AllocateLockDirectories);
-            Require(allocation,"Не удалось подготовить общие каталоги блокировок. Завершите операции и выполните миграцию серверных блокировок.");
+            var allocation=await ssh.RunAsync("python3 -",ct,PythonParameters(new {stateRoot=DirectStateRoot,home,legacyHome=DirectStateRoot+"/direct-locks",identities=locations.Select(value=>value.Identity).Distinct().ToArray()})+DirectStoragePermissions+AllocateDirectory+"\n"+AllocateLockDirectories);
+            if(allocation.ExitCode!=0)
+                throw new IOException("Не удалось подготовить общие каталоги блокировок. "+allocation.Error);
             var mapped=JsonSerializer.Deserialize<Dictionary<string,string>>(allocation.Output)!;
             foreach(var (locks,identity) in locations)
             {
