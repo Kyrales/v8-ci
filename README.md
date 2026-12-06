@@ -106,7 +106,7 @@ v8-ci --policy host-policy.yaml clean --dry-run             # Показать, 
 
 ## Референсы
 
-- [v8-runner-rust](https://github.com/alkoleft/v8-runner-rust) задаёт основу контракта с
+- [v8-runner-rust](https://github.com/IngvarConsulting/v8-runner-rust) задаёт основу контракта с
   платформой 1С: `v8-ci` запускает его как внешний процесс и использует публичный
   типизированный JSON-ответ.
 
