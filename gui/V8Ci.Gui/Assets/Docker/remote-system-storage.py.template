@@ -71,8 +71,24 @@ def atomic(path, write):
 
 def copy(source, target, item):
     checked(source, item)
+    # Distribution payloads are read-only cache. Staging and publication can share the inode.
+    fd, temporary = tempfile.mkstemp(prefix='.publish-', dir=target.parent)
+    os.close(fd); os.unlink(temporary)
+    try:
+        os.link(source, temporary)
+        os.replace(temporary, target)
+        checked(target, item)
+        return
+    except OSError:
+        Path(temporary).unlink(missing_ok=True)
     def write(output):
         with source.open('rb') as stream:
+            try:
+                fcntl.ioctl(output.fileno(), 0x40049409, stream.fileno())  # Linux FICLONE
+                return
+            except OSError:
+                output.seek(0); output.truncate()
+            assert shutil.disk_usage(target.parent).free >= item['bytes'], 'Недостаточно места для системного файла: ' + str(target)
             shutil.copyfileobj(stream, output)
     atomic(target, write)
     checked(target, item)

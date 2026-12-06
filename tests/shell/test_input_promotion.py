@@ -26,7 +26,7 @@ class InputPromotionTests(unittest.TestCase):
         self.project = self.inputs / "project"
         self.counter = 0
 
-    def script(self, promotions=None, owner=OWNER, fail_build=False):
+    def script(self, promotions=None, owner=OWNER, fail_build=False, cache_cleanup="", image_owner="-"):
         self.counter += 1
         work = self.root / str(self.counter)
         (work / "context/inputs").mkdir(parents=True)
@@ -51,6 +51,7 @@ fake_docker() {
         buildx) mkdir -p runner-out; printf '%040d' 0 > runner-out/commit; printf 'v8-runner 1.2.3' > runner-out/version; printf runner > runner-out/v8-runner; chmod 700 runner-out/v8-runner ;;
         build) ''' + ("return 47" if fail_build else ":") + ''' ;;
         run) : ;;
+        image) if [[ $2 == inspect ]]; then printf '%s' ''' + shlex.quote(image_owner) + '''; else touch candidate-removed; fi ;;
         *) return 99 ;;
     esac
 }
@@ -65,6 +66,7 @@ fake_docker() {
             "INPUT_LOCK": quote(str(self.root / "locks/inputs.lock")),
             "RUNNER_COMMIT": "-", "RUNNER_VERSION": "-", "RUNNER_SHA": "-",
             "OFFLINE_SYSTEM": "", "SONAR_SCANNER": "", "BUILD_ARGUMENTS": "", "ROLLBACK_MANIFEST": "",
+            "CACHE_CLEANUP": cache_cleanup,
         }
         script = TEMPLATE.read_text()
         for name, value in replacements.items():
@@ -82,6 +84,20 @@ fake_docker() {
     def seed(self):
         self.platform.parent.mkdir(parents=True, exist_ok=True)
         self.platform.write_text("old platform")
+
+    def test_cache_cleanup_runs_after_success_and_failure(self):
+        for fail in (False, True):
+            cache = self.root / "disposable-installer"
+            cache.write_bytes(b"cached installer")
+            script = self.script(fail_build=fail, cache_cleanup="rm -f -- " + shlex.quote(str(cache)))
+            self.run_script(script, success=not fail)
+            self.assertFalse(cache.exists())
+
+    def test_failed_build_removes_only_its_owned_candidate(self):
+        for owner in ('test', 'another-operation'):
+            script = self.script(fail_build=True, image_owner=owner)
+            self.run_script(script, success=False)
+            self.assertEqual((script.parent / 'candidate-removed').exists(), owner == 'test')
 
     def test_successful_repeat_replaces_same_paths_and_preserves_snapshot(self):
         script = self.script()

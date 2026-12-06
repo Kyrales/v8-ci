@@ -272,7 +272,7 @@ public partial class ServersView
                     }),new Progress<OfflinePreparationProgress>(value=>
                     {
                         if(!ct.IsCancellationRequested && ContentPanel.Children.Contains(progressView))progressView.Preparation(value);
-                    })); }
+                    }),removed=>{store.ClearRemovedDistributionPaths(profile,removed);} ); }
                 catch (Exception)
                 {
                     if (!ct.IsCancellationRequested)
@@ -435,6 +435,11 @@ public partial class ServersView
                 result=result with{Publication=publication??new(RegistryPublicationStatus.Unconfirmed)};
             }
             ContentPanel.Children.Clear();
+        }
+        if(result.RemovedDistributions.Count>0)
+        {
+            store.ClearRemovedDistributionPaths(profile,result.RemovedDistributions);
+            profile=CurrentProfile(profile);
         }
         var snapshot=profile.PendingImageInputs??profile.ImageInputs;
         var displayPlan=snapshot is null?null:new ServerImageBuild(transport,profile).Describe(operation,ServerImageBuild.OperationInputs(result,snapshot));

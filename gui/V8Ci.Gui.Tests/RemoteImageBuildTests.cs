@@ -134,94 +134,32 @@ public sealed class RemoteImageBuildTests
     }
 
     [Fact]
-    public async Task LowDiskSpaceStopsBeforeCreatingOperationOrUploadingFiles()
+    public async Task LowDiskSpaceStopsBeforeUploadingAndDiscardsReservedOperation()
     {
         using var source = new LocalInputs();
-        var ssh = new FixtureSsh { AvailableBytes = 9L << 30 };
+        var ssh = new FixtureSsh { AvailableBytes = 0 };
         var error = await Assert.ThrowsAsync<IOException>(() => Builder(ssh).BuildAsync(Operation, source.Inputs, null, default));
         Assert.Contains("Недостаточно места", error.Message);
         Assert.Contains("/srv", error.Message);
         Assert.Empty(ssh.Uploads);
-        Assert.DoesNotContain(ssh.Commands, item => item.Command.Contains("mkdir -m 700"));
+        Assert.True(ssh.DiscardedStaging);
     }
 
     [Fact]
     public async Task SavedDistributionsAreFoundBeforeSeparateSpaceFailureIncludingRunner()
     {
-        var ssh=new FixtureSsh{AvailableBytes=9L<<30};
+        var ssh=new FixtureSsh{AvailableBytes=0};
         var builder=Builder(ssh);var inputs=Inputs() with{Edt=new("C:/source/edt.tar.gz")};
         var saved=builder.Preview(Operation,inputs).Promote(inputs);
         Assert.Empty(await builder.VerifyInputsAsync(saved,default));
         Assert.Contains(ssh.Commands,value=>value.Command.Contains(saved.RunnerServerPath!,StringComparison.Ordinal));
-        var error=await Assert.ThrowsAsync<IOException>(()=>builder.EnsureStorageAsync(saved,default));
-        Assert.Contains("Сохранённые дистрибутивы найдены",error.Message);
-        Assert.Contains("контексте сборки",error.Message);
+        var error=await Assert.ThrowsAsync<IOException>(()=>builder.EnsureStorageAsync(saved,default,1024));
+        Assert.Contains("Повторно используются серверные файлы",error.Message);
+        Assert.Contains("Docker",error.Message);
         Assert.Empty(ssh.Uploads);
         ssh.MissingPath=saved.RunnerServerPath;
         var missing=await builder.VerifyInputsAsync(saved,default);
         Assert.Equal(saved.RunnerServerPath,Assert.Single(missing));
-    }
-    [Fact]
-    public void RepeatedStorageBudgetRetainsFullReplacementContextAndChangedSeedReserve()
-    {
-        var budget=ServerImageBuild.EstimateRepeatedStorageBytes(6L<<30,10L<<30,256L<<20,200L<<20);
-        Assert.Equal((28L<<30)+(1280L<<20)+(1000L<<20),budget);
-        Assert.True(budget<32L<<30);
-    }
-    [Theory]
-    [InlineData(true,true)]
-    [InlineData(false,false)]
-    public async Task RepeatedBuildUsesMeasuredInstalledImageOnlyWhenComponentsMatch(bool match,bool succeeds)
-    {
-        var reference="local/project:old";
-        var profile=Profile with{ImageRepository="project",LastBuiltImage=reference};
-        var ssh=new FixtureSsh{AvailableBytes=31L<<30,StoredBytes=2L<<30,ImageMetadata=System.Text.Json.JsonSerializer.Serialize(new
-        {
-            Id="sha256:"+new string('a',64),Size=10L<<30,Os="linux",Architecture="amd64",
-            Labels=new Dictionary<string,string>{{"onec.version",match?"8.5.1.1621":"8.5.0.1"},{"edt.version","2026.2.2"},{"v8-ci.runtime","embedded-musl"}}
-        })};
-        var builder=new ServerImageBuild(ssh,profile);
-        var inputs=Inputs() with{PlatformVersion="8.5.1.1621",EdtVersion="2026.2.2",Edt=new("C:/edt.tar.gz")};
-        var saved=builder.Preview(Operation,inputs).Promote(inputs);
-        if(succeeds)
-        {
-            var budget=await builder.EnsureStorageAsync(saved,default);
-            Assert.True(budget.RepeatedBuild);Assert.True(budget.RequiredBytes<31L<<30);
-        }
-        else await Assert.ThrowsAsync<IOException>(()=>builder.EnsureStorageAsync(saved,default));
-        Assert.Empty(ssh.Uploads);
-    }
-    [Theory]
-    [InlineData("malformed")]
-    [InlineData("architecture")]
-    [InlineData("runtime")]
-    [InlineData("edt")]
-    [InlineData("size")]
-    [InlineData("list-missing")]
-    public async Task UnconfirmedInstalledImageKeepsColdBudget(string failure)
-    {
-        var row=new System.Text.Json.Nodes.JsonObject
-        {
-            ["Id"]="sha256:"+new string('a',64),["Size"]=10L<<30,["Os"]="linux",["Architecture"]="amd64",
-            ["Labels"]=new System.Text.Json.Nodes.JsonObject{{"onec.version","8.5.1.1621"},{"edt.version","2026.2.2"},{"v8-ci.runtime","embedded-musl"}}
-        };
-        if(failure=="architecture")row["Architecture"]="arm64";
-        if(failure=="size")row["Size"]=0;
-        if(failure=="runtime")row["Labels"]!["v8-ci.runtime"]="unknown";
-        if(failure=="edt")row["Labels"]!["edt.version"]="2025.1";
-        var ssh=new FixtureSsh{AvailableBytes=31L<<30,ImageListMissing=failure=="list-missing",ImageMetadata=failure=="malformed"?"bad json":row.ToJsonString()};
-        var builder=new ServerImageBuild(ssh,Profile with{ImageRepository="project",LastBuiltImage="local/project:old"});
-        var inputs=Inputs() with{PlatformVersion="8.5.1.1621",EdtVersion="2026.2.2",Edt=new("C:/edt.tar.gz")};
-        var saved=builder.Preview(Operation,inputs).Promote(inputs);
-        var error=await Assert.ThrowsAsync<IOException>(()=>builder.EnsureStorageAsync(saved,default));
-        Assert.Contains("полной сборки",error.Message);Assert.Empty(ssh.Uploads);
-    }
-    [Fact]
-    public void StorageBudgetIncludesUnpackedDistributionsAndBuildkitLayers()
-    {
-        Assert.Equal(40L << 30, ServerImageBuild.EstimateStorageBytes(6L << 30, true));
-        Assert.Equal(60L << 30, ServerImageBuild.EstimateStorageBytes(10L << 30, true));
-        Assert.Equal(20L << 30, ServerImageBuild.EstimateStorageBytes(1L << 30, false));
     }
     private static RemoteImageInputs Inputs(RemoteBaseFormat format = RemoteBaseFormat.Dump) => new()
     {
@@ -379,7 +317,7 @@ public sealed class RemoteImageBuildTests
 
         Assert.Equal("failed", result.Status);
         Assert.False(result.Verified);
-        Assert.Contains(ssh.Commands, item => item.Command.Contains("cp --reflink=auto") &&
+        Assert.Contains(ssh.Commands, item => item.Command.Contains("cp --reflink=always") &&
             item.Command.Contains(original.Base.ExistingServerPath!));
         Assert.DoesNotContain(ssh.Uploads, item => item.Path.EndsWith("/context/inputs/base.dt"));
         Assert.DoesNotContain(original.Base.ExistingServerPath!, ssh.Uploads.Single(item => item.Path.EndsWith("/build.sh")).Contents);
@@ -547,6 +485,30 @@ public sealed class RemoteImageBuildTests
     private static ServerImageBuild Builder(FixtureSsh ssh) => new(ssh, Profile,
         _ => Task.FromResult<Stream>(new MemoryStream("runtime"u8.ToArray())),FakeRunner);
 
+    [Fact]
+    public async Task ZipInstallerIsNormalizedOnceAndReleasedAfterStaging()
+    {
+        using var source=new LocalInputs();var ssh=new FixtureSsh();
+        var directory=Path.GetDirectoryName(source.Inputs.Platform.LocalPath)!;
+        var zip=Path.Combine(directory,"platform.zip");
+        using(var archive=System.IO.Compression.ZipFile.Open(zip,System.IO.Compression.ZipArchiveMode.Create))
+        using(var writer=new StreamWriter(archive.CreateEntry("installer.run").Open()))writer.Write("platform contents");
+        var runner=Path.Combine(directory,"v8-runner");await File.WriteAllTextAsync(runner,"runner contents");
+        string? normalized=null;
+        var builder=new ServerImageBuild(ssh,Profile,_=>Task.FromResult<Stream>(new MemoryStream("runtime"u8.ToArray())),
+            (inputs,_)=>
+            {
+                normalized=inputs.Platform.LocalPath;
+                Assert.EndsWith(".run",normalized);Assert.True(File.Exists(normalized));
+                return Task.FromResult(new RunnerDownload(runner,new string('a',40),"0.11.3",
+                    Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData("runner contents"u8))));
+            });
+        var selected=source.Inputs with{Platform=new(zip)};
+        await builder.BuildAsync(Operation,selected,null,default);
+        Assert.NotNull(normalized);Assert.False(File.Exists(normalized));Assert.Equal(zip,selected.Platform.LocalPath);
+        Assert.Equal("platform contents",ssh.Uploads.Single(file=>file.Path.EndsWith("/inputs/platform.run",StringComparison.Ordinal)).Contents);
+    }
+
     private static Task<RunnerDownload> FakeRunner(RemoteImageInputs inputs,CancellationToken ct)
     {
         var path=Path.Combine(Path.GetDirectoryName(inputs.Platform.LocalPath)!,"fake-runner");
@@ -564,7 +526,7 @@ public sealed class RemoteImageBuildTests
         var saved=builder.Preview(Operation,source.Inputs).Promote(source.Inputs);
         await builder.BuildAsync(Operation,saved,null,default);
         Assert.DoesNotContain(ssh.Uploads,item=>item.Path.EndsWith("/context/inputs/v8-runner"));
-        Assert.Contains(ssh.Commands,item=>item.Command.Contains(saved.RunnerServerPath!)&&item.Command.Contains("cp --reflink=auto"));
+        Assert.Contains(ssh.Commands,item=>item.Command.Contains(saved.RunnerServerPath!)&&item.Command.Contains("cp --reflink=always"));
         Assert.DoesNotContain("buildx build",ssh.Uploads.Single(item=>item.Path.EndsWith("/build.sh")).Contents);
     }
 
@@ -598,13 +560,13 @@ public sealed class RemoteImageBuildTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public async Task OfflineReadySystemIsExcludedBeforeDefinitiveDiskGate(bool ready)
+    public async Task OfflineSystemUsesReadinessAndChecksActualUploadsWithoutAFullSetReserve(bool ready)
     {
-        using var source=new LocalInputs();var ssh=new FixtureSsh{SystemReady=ready,AvailableBytes=45L<<30};
+        using var source=new LocalInputs();var ssh=new FixtureSsh{SystemReady=ready,AvailableBytes=15L<<30};
         var path=source.Inputs.Platform.LocalPath;
         var bundle=new OfflineImageBundle{LocalReference="local/v8-ci-offline-astra:"+new string('b',12),SourceManifestDigest="sha256:"+new string('c',64),
             BaseLayers=["sha256:"+new string('d',64)],RecipeRevision=new string('a',64),
-            Files=[new("02_SystemPackages",path,"02_SystemPackages/platform.run",new string('e',64),20L<<30)]};
+            Files=[new("02_SystemPackages",path,"02_SystemPackages/platform.run",Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(path))),new FileInfo(path).Length)]};
         var builder=new ServerImageBuild(ssh,Profile,_=>Task.FromResult<Stream>(new MemoryStream("runtime"u8.ToArray())),FakeRunner,(_,_)=>Task.FromResult(bundle),prepareScanner:(_,_,_)=>Task.FromResult<RegistryImageBundle?>(null));
         var inputs=source.Inputs with{ServerWithoutInternet=true,ImageFilesDirectory="unused"};
         if(ready)
@@ -614,8 +576,9 @@ public sealed class RemoteImageBuildTests
         }
         else
         {
-            await Assert.ThrowsAsync<IOException>(()=>builder.BuildAsync(Operation,inputs,null,default));
-            Assert.Empty(ssh.Uploads);
+            await builder.BuildAsync(Operation,inputs,null,default);
+            Assert.Contains(ssh.Uploads,file=>file.Path.EndsWith("/system/02_SystemPackages/platform.run",StringComparison.Ordinal));
+            Assert.Contains(ssh.Commands,item=>item.Command.StartsWith("# v8-ci-file-storage",StringComparison.Ordinal)&&item.Command.Contains("/system/02_SystemPackages/platform.run",StringComparison.Ordinal));
         }
     }
 
@@ -645,7 +608,7 @@ public sealed class RemoteImageBuildTests
         await builder.BuildAsync(Operation,renamed,null,default,new Messages(messages));
         Assert.Contains(messages,message=>message=="Использование файла на сервере: base.dt");
         Assert.DoesNotContain(messages,message=>message=="Передача: base.dt");
-        Assert.Contains(ssh.Commands,item=>item.Command.Contains("cp --reflink=auto") && item.Command.Contains(saved.Base.ExistingServerPath!));
+        Assert.Contains(ssh.Commands,item=>item.Command.Contains("cp --reflink=always") && item.Command.Contains(saved.Base.ExistingServerPath!));
         Assert.DoesNotContain(ssh.Commands,item=>item.Command.Contains("stat -c %s") && item.Command.Contains(target));
         Assert.DoesNotContain(ssh.Uploads,item=>item.Contents=="base contents");
         var script=ssh.Uploads.Single(item=>item.Path.EndsWith("/build.sh",StringComparison.Ordinal)).Contents;
@@ -736,7 +699,7 @@ public sealed class RemoteImageBuildTests
         Assert.Equal(plan.BasePath,second.Preview(Guid.NewGuid(),saved).BasePath);
         await second.VerifyInputsAsync(saved,default);
         var read=secondSsh.Commands.Single(item=>item.Command.StartsWith("test ",StringComparison.Ordinal)&&item.Command.Contains(plan.BasePath)).Command;
-        var payload=System.Text.Json.JsonSerializer.Serialize(new{Functions=script[script.IndexOf("physical_directory()",StringComparison.Ordinal)..script.IndexOf("stage=save-inputs",StringComparison.Ordinal)],
+        var payload=System.Text.Json.JsonSerializer.Serialize(new{Functions=script[script.IndexOf("copy_file()",StringComparison.Ordinal)..script.IndexOf("state()",StringComparison.Ordinal)]+script[script.IndexOf("physical_directory()",StringComparison.Ordinal)..script.IndexOf("stage=save-inputs",StringComparison.Ordinal)],
             Promotion=promotion,Read=read,Destination=plan.BasePath,Seed=format==RemoteBaseFormat.Dump?"base.dt":"1Cv8.1CD"});
         var python="""
 import json,pathlib,subprocess,tempfile
@@ -825,6 +788,8 @@ with tempfile.TemporaryDirectory() as folder:
                 return Task.FromResult(new ServerCommandResult(0,PublicationReceipt,""));
             if(command.StartsWith("# v8-ci-system-storage describe",StringComparison.Ordinal))return Task.FromResult(new ServerCommandResult(44,"",""));
             if(command.StartsWith("# v8-ci-input-sha",StringComparison.Ordinal))return Task.FromResult(new ServerCommandResult(0,new string('a',64),""));
+            if(command.StartsWith("# v8-ci-storage-reuse"))return Task.FromResult(new ServerCommandResult(44,"",""));
+            if(command.StartsWith("# v8-ci-storage-file"))return Task.FromResult(new ServerCommandResult(0,$"{StoredBytes}\t1\t600",""));
             if (command.Contains("rm -rf -- \"$op/context\"",StringComparison.Ordinal))
             {
                 ct.ThrowIfCancellationRequested();
@@ -836,7 +801,7 @@ with tempfile.TemporaryDirectory() as folder:
                 return Task.FromResult((command.StartsWith("# v8-ci-offline-probe base")?BaseReady:SystemReady)?new ServerCommandResult(0,"sha256:"+new string('e',64)+"\n",""):new(44,"",""));
             if(command.StartsWith("# v8-ci-cache-probe",StringComparison.Ordinal))return Task.FromResult(new ServerCommandResult(44,"",""));
             if (command.Contains("v8-ci-storage-probe"))
-                return Task.FromResult(new ServerCommandResult(0, $"/srv\t{AvailableBytes}\n/var/lib/docker\t{AvailableBytes}\n", ""));
+                return Task.FromResult(new ServerCommandResult(0, $"state\t/srv\t1\t{AvailableBytes}\n", ""));
             if (command.Contains("stat -c %s")) return Task.FromResult(MissingPath is not null && command.Contains(MissingPath,StringComparison.Ordinal)
                 ?new ServerCommandResult(44,"","not found"):new(0,(command.Contains("seed.dt")?123:StoredBytes).ToString(System.Globalization.CultureInfo.InvariantCulture),""));
             if (command.Contains("tail -c", StringComparison.Ordinal))

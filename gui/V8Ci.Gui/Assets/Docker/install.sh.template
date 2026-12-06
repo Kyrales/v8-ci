@@ -2,10 +2,11 @@
 set -euo pipefail
 chmod +x /tmp/platform.run
 /tmp/platform.run --mode unattended --enable-components server,client_full,ru
+rm -f -- /tmp/platform.run
 test -x /opt/1cv8/x86_64/{{ONEC_VERSION}}/1cv8
 find /opt/1cv8 -type f -name 'libstdc++.so.6*' -exec mv '{}' '{}.bak' \;
 {{#EDT}}mkdir -p /tmp/edt
-tar -xzf /tmp/edt.tar.gz -C /tmp/edt
+tar -xzf /distr/edt.tar.gz -C /tmp/edt
 cd /tmp/edt
 installer="$(find . -type f -name 1ce-installer-cli -print -quit)"
 test -n "$installer"

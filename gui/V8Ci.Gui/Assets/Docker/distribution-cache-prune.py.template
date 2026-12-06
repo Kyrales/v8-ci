@@ -1,0 +1,143 @@
+import base64, fcntl, hashlib, json, os, pathlib, re, stat, sys, time
+
+p=json.loads(base64.b64decode(sys.argv[1]))
+root=pathlib.Path(p['Root'])
+assert root.is_absolute() and root.resolve()==root and root.is_dir()
+software=root/'inputs/software'
+removed=[]; spaces={}
+
+def physical(path):
+    return not path.is_symlink() and path.resolve()==path
+
+def hash_matches(path, expected):
+    if expected is None: return True  # Explicitly selected saved source, not a historical backup.
+    with path.open('rb') as source:
+        return hashlib.file_digest(source,'sha256').hexdigest()==expected
+
+def erase(path):
+    info=path.lstat()
+    assert stat.S_ISREG(info.st_mode) and physical(path), str(path)
+    if info.st_dev not in spaces:
+        space=os.statvfs(path.parent)
+        spaces[info.st_dev]=(path.parent,space.f_bavail*space.f_frsize)
+    path.unlink(); removed.append(str(path))
+
+mounts=[]
+for row in open('/proc/self/mountinfo'):
+    mounts.append(re.sub(r'\\([0-7]{3})',lambda m:chr(int(m[1],8)),row.split()[4]))
+
+def clean(directory, keep, names=None, preserve_marker=False):
+    if not directory.exists(): return
+    assert physical(directory) and directory.is_dir(), str(directory)
+    assert not any(m==str(directory) or m.startswith(str(directory)+'/') for m in mounts), 'Mounted cache directory'
+    for parent, directories, files in os.walk(directory,topdown=False,followlinks=False):
+        parent=pathlib.Path(parent)
+        for name in files:
+            path=parent/name
+            if preserve_marker and path==directory/'.v8-ci-managed': continue
+            if names is not None and name not in names: continue
+            assert physical(path), str(path)
+            if str(path) in keep and hash_matches(path,keep[str(path)]): continue
+            erase(path)
+        for name in directories:
+            child=parent/name
+            if not physical(child): continue
+            try: child.rmdir()
+            except OSError: pass
+    try: directory.rmdir()
+    except OSError: pass
+
+locks=[]
+for name in ('inputs.lock','system-inputs.lock','software-manifest.lock'):
+    path=root/'locks'/name
+    assert physical(path)
+    handle=open(path,'a+')
+    fcntl.flock(handle,fcntl.LOCK_EX);locks.append(handle)
+
+# A build registers its staging status under inputs.lock before pruning. Do not
+# delete a shared source while another registered build can still be reading it.
+operations=root/'ci-image-builds'
+statuses=list(operations.glob('*/*/status'))+list(operations.glob('*/*/*/status'))
+own_status=None
+for status in statuses:
+    metadata=status.parent/'operation.json'
+    identity=json.loads(metadata.read_text()).get('Id') if metadata.is_file() else status.parent.name
+    if identity==p.get('OperationId'): own_status=status
+for status in statuses:
+    operation=status.parent
+    metadata=operation/'operation.json'
+    identity=json.loads(metadata.read_text()).get('Id') if metadata.is_file() else operation.name
+    if identity==p.get('OperationId'): continue
+    fields=status.read_text().strip().split('\t')
+    state=fields[0]
+    if p.get('After') and own_status and (operation/'build.sh').is_file() and fields[1:2]!=['transfer'] and state in ('succeeded','failed') and (status.stat().st_mtime_ns,str(status))>(own_status.stat().st_mtime_ns,str(own_status)):
+        # Only the newest completed build selects the retained cache set.
+        print(json.dumps({'Removed':[],'FreedBytes':0}));sys.exit(0)
+    busy=False
+    gate=operation/'worker.lock'
+    if gate.is_file():
+        with gate.open('r+') as worker:
+            try: fcntl.flock(worker,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            except BlockingIOError: busy=state in ('staging','running')
+    if state=='staging' and not busy:
+        # Match the existing idle-upload watchdog: a transfer may take two hours.
+        busy=max((path.stat().st_mtime for path in operation.rglob('*') if not path.is_symlink()),default=status.stat().st_mtime)>time.time()-3*3600
+    if busy:
+        print(json.dumps({'Removed':[],'FreedBytes':0}));sys.exit(0)
+
+keep=p['Keep']
+for source,target in p.get('Aliases',{}).items():
+    destination=pathlib.Path(target)
+    if destination.is_file() and physical(destination) and hash_matches(destination,keep.get(target)):
+        keep.pop(source,None)
+for component,name in [('platform','platform.run'),('edt','edt.tar.gz'),('v8-runner','v8-runner')]:
+    clean(software/component,keep,{name})
+    # Historical project-scoped stores are cache too; never traverse a base directory.
+    clean(root/component,keep,{name})
+    inputs=root/'inputs'
+    if inputs.is_dir():
+        for project in inputs.iterdir():
+            if project.name!='software' and physical(project) and project.is_dir():
+                clean(project/component,keep,{name})
+
+manifest=software/'.manifest.json'
+document=None
+if manifest.exists():
+    assert physical(manifest) and manifest.stat().st_size<=16*1024*1024
+    document=json.loads(manifest.read_text())
+system_keep=p['SystemKeep']
+if system_keep is None:
+    description=(document or {}).get('System') or {}
+    if (description.get('metadata') or {}).get('RecipeRevision')==p['SystemRevision']:
+        system_keep={str(software/'system'/item['path']):item['sha256'] for item in description.get('entries',[])}
+    else: system_keep={}
+# This locked sweep intentionally discards obsolete/incomplete cache payloads,
+# including an interrupted .system-publish set. It never restores old installers;
+# the manifest below drops descriptions whose direct files no longer exist.
+clean(software/'system',system_keep,preserve_marker=True)
+if document is not None:
+    gone=set(removed)
+    document['Files']={rel:meta for rel,meta in document.get('Files',{}).items() if str(software/rel) not in gone and (software/rel).is_file()}
+    if gone:
+        def affected(saved):
+            entries=saved if isinstance(saved,list) else saved.get('Migrations',[])
+            return any(item.get('Source') in gone or item.get('Destination') in gone for item in entries)
+        migrations={key:saved for key,saved in document.get('Migrations',{}).items() if not affected(saved)}
+        if migrations: document['Migrations']=migrations
+        else: document.pop('Migrations',None)
+        for receipt in software.glob('.migration*.json'):
+            if physical(receipt) and receipt.is_file() and affected(json.loads(receipt.read_text())): erase(receipt)
+    system=document.get('System')
+    if system and any(not (software/'system'/item['path']).is_file() for item in system.get('entries',[])):
+        document.pop('System',None)
+    temporary=manifest.with_name('.cache-prune.tmp')
+    assert physical(temporary)
+    with temporary.open('w') as target: json.dump(document,target,sort_keys=True)
+    os.replace(temporary,manifest)
+freed=0
+for device,(directory,before) in spaces.items():
+    while not directory.is_dir(): directory=directory.parent
+    if directory.stat().st_dev==device:
+        space=os.statvfs(directory)
+        freed+=max(0,space.f_bavail*space.f_frsize-before)
+print(json.dumps({'Removed':removed,'FreedBytes':freed}))

@@ -15,6 +15,27 @@ internal sealed record SharedInputHashes(string Platform,string? Edt)
 
 public sealed partial class ServerImageBuild
 {
+    private sealed class PreparedPlatformInstaller(FileStream stream):IDisposable
+    {
+        public string Path=>stream.Name;
+        public void Dispose(){var path=stream.Name;stream.Dispose();File.Delete(path);}
+    }
+
+    private static async Task<PreparedPlatformInstaller?> PreparePlatformInstallerAsync(RemoteImageInput platform,CancellationToken ct)
+    {
+        if(platform.ExistingServerPath is not null||!platform.LocalPath.EndsWith(".zip",StringComparison.OrdinalIgnoreCase))return null;
+        var path=Path.Combine(Storage.UserStorage.TemporaryRoot,"v8-ci-platform-build-"+Guid.NewGuid().ToString("N")+".run");
+        try
+        {
+            await using(var source=File.OpenRead(platform.LocalPath))
+            await using(var output=new FileStream(path,FileMode.CreateNew,FileAccess.Write,FileShare.None))
+                await BuildContext.CopyZipInstallerAsync(source,output,ct);
+            // Hold the normalized installer read-only for hashing, size measurement and staging.
+            return new(new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read));
+        }
+        catch{File.Delete(path);throw;}
+    }
+
     private async Task<OfflineImageBundle?> FindInstalledSystemAsync(CancellationToken ct)
     {
         var description=OfflineImageBundle.InstalledSystemDescription();

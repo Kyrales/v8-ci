@@ -110,10 +110,10 @@ public sealed partial class ServerImageBuild
         if(rows<(includeStateStorage?2:1))throw new IOException("Не удалось проверить хранилище файлов и Docker.");
     }
 
-    private string ReuseWorkerScript(ReusableCiImage reusable,string reference)=>DockerRecipeTemplate.Render("remote-image-reuse",new Dictionary<string,string>
+    private string ReuseWorkerScript(ReusableCiImage reusable,string reference,string cacheCleanup="")=>DockerRecipeTemplate.Render("remote-image-reuse",new Dictionary<string,string>
     {
         ["DOCKER"]=docker,["REFERENCE"]=Quote(reference),["IMAGE_ID"]=Quote(reusable.ImageId),["ORIGINAL_OPERATION"]=Quote(reusable.OperationId.ToString("N")),
-        ["RUNNER_COMMIT"]=Quote(reusable.RunnerCommit??"-"),["RUNNER_VERSION"]=Quote(reusable.RunnerVersion),["RUNNER_SHA"]=Quote(reusable.RunnerSha256),["DIGEST"]=Quote(reusable.Digest??"-")
+        ["RUNNER_COMMIT"]=Quote(reusable.RunnerCommit??"-"),["RUNNER_VERSION"]=Quote(reusable.RunnerVersion),["RUNNER_SHA"]=Quote(reusable.RunnerSha256),["DIGEST"]=Quote(reusable.Digest??"-"),["CACHE_CLEANUP"]=cacheCleanup
     },false);
 
     internal static string ReuseProbe=>DockerRecipeTemplate.Render("remote-image-reuse-probe.py",new Dictionary<string,string>(),false);
