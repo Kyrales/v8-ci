@@ -15,6 +15,19 @@ namespace V8Ci.Gui.Tests;
 
 public sealed class ServerImageSelectionTests
 {
+    [Fact]
+    public void AnotherProjectSelectionDoesNotDisableDeleteButton()
+    {
+        Sta.Run(()=>
+        {
+            var project=new LocalProjectKey("deleted",Path.Combine(Path.GetTempPath(),"deleted-project","v8ci.yaml"));
+            var image=new ServerImage("local/ci:old","sha256:old",[],true);
+            var profile=ServerRunImages.WithSelection(new(),project,image.Reference,image.Id);
+            var row=new ServersView().ImageRow(profile,image,()=>Task.CompletedTask,()=>Task.CompletedTask);
+            Assert.True(Walk(row).OfType<Button>().Single(button=>Equals(button.Content,"Удалить")).IsEnabled);
+        });
+    }
+
     [Theory]
     [InlineData("GitLab")]
     [InlineData("GitFlic")]

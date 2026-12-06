@@ -51,6 +51,9 @@ public sealed class RemoteSnapshotTests
             Assert.Contains("99",display.ResultTestCounts);
             Assert.Contains("Ошибка инфраструктуры",display.ResultExecutionStatus);
             Assert.Equal("develop",display.ResultBranchLabel[7..]);
+            await display.ObserveRemoteAsync(local, "feature/saved", ["secret-token"], default,
+                sourceLabel: "Источник: рабочая копия из ветки feature/saved");
+            Assert.Equal("Источник: рабочая копия из ветки feature/saved", display.ResultBranchLabel);
             Assert.Single(display.ResultIssues);
             Assert.True(display.HasAllureReport);
             Assert.Equal("https://reports.example.test/53",display.AllureReport!.AbsoluteUri);

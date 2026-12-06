@@ -51,7 +51,8 @@ public sealed partial class ServerImageBuild
         var runnerPath=inputs.RunnerServerPath??saved.RunnerServerPath;
         if(runnerPath is null)return null;
         serverFiles["v8-runner"]=runnerPath;
-        serverChecks.Add(StoredInputCheck(new("",runnerPath){StorageScope=inputs.RunnerServerPath is null?saved.RunnerStorageScope:inputs.RunnerStorageScope},runnerPath));
+        serverChecks.Add(StoredInputCheck(new("",runnerPath){StorageScope=inputs.RunnerServerPath is null?saved.RunnerStorageScope:inputs.RunnerStorageScope,
+            ContentSha256=inputs.RunnerServerPath is null?saved.RunnerSha256:inputs.RunnerSha256},runnerPath));
         if(runnerLocalPath is not null)
         {
             SeedPreparation.RequireRegular(runnerLocalPath);
@@ -60,7 +61,7 @@ public sealed partial class ServerImageBuild
         }
         var permission=await ssh.RunAsync(string.Join(" && ",serverChecks),ct);
         if(permission.ExitCode!=0)return null;
-        var payload=JsonSerializer.Serialize(new {Docker=docker,Reference=reference,Operations=OperationPath(Guid.NewGuid())[..^32],ServerFiles=serverFiles,LocalHashes=localHashes,
+        var payload=JsonSerializer.Serialize(new {Docker=docker,Reference=reference,Operations=root+"/ci-image-builds/"+scope+"/",OperationRoot=root+"/ci-image-builds",Scope=OperationProjectIdentity,ServerFiles=serverFiles,LocalHashes=localHashes,
             inputs.PlatformVersion,EdtVersion=inputs.Edt is null?null:inputs.EdtVersion});
         var result=await ssh.RunAsync("python3 -",ct,"import json\np=json.loads("+JsonSerializer.Serialize(payload)+")\n"+ReuseProbe,TimeSpan.FromMinutes(10));
         if(result.ExitCode==44)return null;
@@ -79,7 +80,7 @@ public sealed partial class ServerImageBuild
         catch(JsonException error){throw new IOException("Неверный результат проверки состава CI-образа.",error);}
     }
 
-    private async Task RequireComponentStorageAsync(long bytes,CancellationToken ct)
+    private async Task RequireComponentStorageAsync(long bytes,CancellationToken ct,bool includeStateStorage=true,string component="Sonar Scanner",string? estimateDetail=null,long temporaryBytes=0)
     {
         var result=await ssh.RunAsync($$"""
             # v8-ci-component-storage-probe
@@ -88,22 +89,25 @@ public sealed partial class ServerImageBuild
             test -n "$docker_root"
             storage={{Quote(root)}}
             while ! test -e "$storage"; do storage=$(dirname -- "$storage"); done
-            for directory in "$storage" "$docker_root" /var/lib/containerd; do
+            for directory in {{(includeStateStorage?"\"$storage\" ":"")}}"$docker_root" /var/lib/containerd; do
               test -d "$directory" || continue
               available=$(LC_ALL=C df -B1 --output=avail -- "$directory" | tail -n 1)
               printf '%s\t%s\n' "$directory" "$available"
             done
+            {{(temporaryBytes>0?$"available=$(LC_ALL=C df -B1 --output=avail -- /tmp | tail -n 1); printf '/tmp\\t%s\\t{temporaryBytes}\\n' \"$available\"":"")}}
             """,ct);
         if(result.ExitCode!=0)throw new IOException("Не удалось проверить место для отдельных образов.");
         var rows=0;
         foreach(var line in result.Output.Split('\n',StringSplitOptions.RemoveEmptyEntries))
         {
             var fields=line.Split('\t');
-            if(fields.Length!=2||!long.TryParse(fields[1].Trim(),out var available)||available<0)throw new IOException("Неверные данные о свободном месте.");
+            if(fields.Length is not(2 or 3)||!long.TryParse(fields[1].Trim(),out var available)||available<0)throw new IOException("Неверные данные о свободном месте.");
+            var needed=bytes;
+            if(fields.Length==3&&(!long.TryParse(fields[2],out needed)||needed<0))throw new IOException("Неверные данные об объёме временного импорта.");
             rows++;
-            if(available<bytes)throw new IOException($"Недостаточно места для Sonar Scanner: {fields[0]}, нужно ориентировочно {bytes/(double)(1L<<30):F1} ГиБ. CI-образ не пересобирается.");
+            if(available<needed)throw new IOException($"Недостаточно места для {component}: {fields[0]}. Свободно {available/(double)(1L<<30):F1} ГиБ, требуется ориентировочно {needed/(double)(1L<<30):F1} ГиБ. {estimateDetail} CI-образ не пересобирается.");
         }
-        if(rows<2)throw new IOException("Не удалось проверить хранилище файлов и Docker.");
+        if(rows<(includeStateStorage?2:1))throw new IOException("Не удалось проверить хранилище файлов и Docker.");
     }
 
     private string ReuseWorkerScript(ReusableCiImage reusable,string reference)=>DockerRecipeTemplate.Render("remote-image-reuse",new Dictionary<string,string>

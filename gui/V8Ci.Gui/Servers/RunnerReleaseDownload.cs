@@ -25,11 +25,26 @@ internal static class RunnerReleaseDownload
     private const long MaximumArchive=64L*1024*1024,MaximumBinary=128L*1024*1024;
     internal static async Task<RunnerDownload> PrepareAsync(RemoteImageInputs inputs,CancellationToken ct,IProgress<OfflinePreparationProgress>? progress=null)
     {
+        if (inputs.RunnerLocalPath is { } local && inputs.RunnerSha256 is { } hash && inputs.RunnerVersion is { } version && File.Exists(local))
+        {
+            if (!Regex.IsMatch(version, @"\A[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.-]+)*\z") ||
+                inputs.RunnerCommit is { } savedCommit && !Regex.IsMatch(savedCommit, @"\A[0-9a-f]{40}\z"))
+                throw new IOException("Некорректные метаданные сохранённого v8-runner.");
+            SeedPreparation.RequireRegular(local);
+            await using var stream = File.OpenRead(local);
+            if (Convert.ToHexStringLower(await SHA256.HashDataAsync(stream, ct)) == hash)
+                return new RunnerDownload(local, inputs.RunnerCommit ?? "", version, hash);
+            throw new IOException("Сохранённый локальный v8-runner изменился. Выберите версию заново.");
+        }
+        var selected = inputs.RunnerCommit is {Length: >0} commit ? inputs with { RunnerRevision = commit } : inputs;
         var directory=inputs.ServerWithoutInternet?inputs.ImageFilesDirectory:
             V8Ci.Gui.Storage.UserStorage.PathFor("cache/downloads");
         using var http=new HttpClient(new GitHubApiAuthorizationHandler()){Timeout=TimeSpan.FromMinutes(10)};
         http.DefaultRequestHeaders.UserAgent.ParseAdd("v8-ci-GUI");
-        return await PrepareAsync(inputs,directory,http,ct,progress);
+        var result = await PrepareAsync(selected,directory,http,ct,progress);
+        if (inputs.RunnerSha256 is { } expected && (result.Sha256 != expected || inputs.RunnerVersion != result.Version))
+        { result.Dispose(); throw new IOException("Скачанный v8-runner не соответствует сохранённому составу."); }
+        return result;
     }
 
     internal static async Task<RunnerDownload> PrepareAsync(RemoteImageInputs inputs,string directory,HttpClient http,CancellationToken ct,

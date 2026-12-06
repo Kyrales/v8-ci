@@ -26,23 +26,31 @@ internal sealed class RegistryPullView : UserControl
     private int catalogRequest,tagsRequest,catalogRevision=-1;
     private string? tagsKey;
     private int revision;
+    private readonly RegistryLoginHistory? history;
+    private readonly string? connectionKey;
 
-    internal RegistryPullView(IServerSsh ssh,ServerProfile profile,CancellationToken ct,Func<string,Task> pull,Func<Task> back)
+    internal RegistryPullView(IServerSsh ssh,ServerProfile profile,CancellationToken ct,Func<string,Task> pull,Func<Task> back,
+        RegistryLoginHistory? history=null,string? connectionKey=null)
         : this(ServerImageTarget.Registry(profile),profile.WorkingImage,ct,pull,back,
             (host,token)=>new ServerRegistry(ssh,host,profile.WorkingImage,profile.DockerConfigPath,profile.RollbackImage).ListRepositoriesAsync(token),
             (host,repository,token)=>new ServerRegistry(ssh,host,profile.WorkingImage,profile.DockerConfigPath,profile.RollbackImage).ListTagsAsync(repository,token),
-            (host,user,password,token)=>new ServerRegistry(ssh,host,profile.WorkingImage,profile.DockerConfigPath,profile.RollbackImage).LoginAsync(user,password,token),false) { }
+            (host,user,password,token)=>new ServerRegistry(ssh,host,profile.WorkingImage,profile.DockerConfigPath,profile.RollbackImage).LoginAsync(user,password,token),false,history,connectionKey) { }
 
     internal RegistryPullView(string host,string? workingImage,CancellationToken ct,Func<string,Task> pull,Func<Task> back,
         Func<string,CancellationToken,Task<IReadOnlyList<string>>> listRepositories,
         Func<string,string,CancellationToken,Task<IReadOnlyList<string>>> listTags,
-        Func<string,string,string,CancellationToken,Task> login,bool local=true)
+        Func<string,string,string,CancellationToken,Task> login,bool local=true,
+        RegistryLoginHistory? history=null,string? connectionKey=null)
     {
+        this.history=history;this.connectionKey=connectionKey;
+        var saved=connectionKey is null?null:history?.List(connectionKey).FirstOrDefault();
+        if(saved is not null)host=saved.Host;
         this.pull=pull;this.listRepositories=listRepositories;this.listTags=listTags;this.login=login;this.local=local;
         if(local)authentication.Text="Используется локальный вход Docker Desktop. Можно выполнить вход заново.";
         lifetime=CancellationTokenSource.CreateLinkedTokenSource(ct);
         var panel=new StackPanel();Content=panel;
         Address.Text=host=="local"?"":host;
+        Username.Text=saved?.Username??"";
         Add(panel,"Адрес registry",Address);
         Add(panel,"Логин",Username);Add(panel,"Пароль или токен",Password);panel.Children.Add(SignIn);
         panel.Children.Add(authentication);
@@ -59,7 +67,17 @@ internal sealed class RegistryPullView : UserControl
             if(name.Contains('@') && Repository.Text.LastIndexOf(':') is var tagColon && tagColon>=0)
                 Repository.Text=Repository.Text[..tagColon];
         }
-        Address.TextChanged+=(_,_)=>{++revision;Repository.ItemsSource=null;TagSelector.ItemsSource=null;Password.Clear();authentication.Text=local?"Используется локальный вход Docker Desktop. Можно выполнить вход заново.":"Сохранённый вход на сервере используется автоматически. Можно выполнить вход заново.";Status.Text="";};
+        Address.TextChanged+=(_,_)=>
+        {
+            ++revision;Repository.ItemsSource=null;TagSelector.ItemsSource=null;Password.Clear();
+            if(connectionKey is not null)
+            {
+                var address=Address.Text.Trim().TrimEnd('/');
+                Username.Text=history?.List(connectionKey).FirstOrDefault(entry=>entry.Host.Equals(address,StringComparison.OrdinalIgnoreCase))?.Username??"";
+            }
+            authentication.Text=local?"Используется локальный вход Docker Desktop. Можно выполнить вход заново.":"Сохранённый вход на сервере используется автоматически. Можно выполнить вход заново.";
+            Status.Text="";
+        };
         Address.LostKeyboardFocus+=async(_,_)=>await LoadCatalogAsync();
         Repository.DropDownOpened+=async(_,_)=>await LoadCatalogAsync();
         TagSelector.DropDownOpened+=async(_,_)=>await LoadTagsAsync();
@@ -88,6 +106,12 @@ internal sealed class RegistryPullView : UserControl
         {
             await login(CurrentHost(),Username.Text.Trim(),Password.Password,lifetime.Token);
             Password.Clear();if(!Current(version))return;
+            try {if(connectionKey is not null)history?.Remember(connectionKey,CurrentHost(),Username.Text.Trim());}
+            catch(Exception error) when(error is System.IO.IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
+            {
+                authentication.Text="Вход выполнен, но адрес и логин не удалось запомнить. Проверьте доступ к пользовательским настройкам.";
+                await LoadCatalogAsync();return;
+            }
             authentication.Text="Вход выполнен: "+Username.Text.Trim()+".";
             await LoadCatalogAsync();if(Repository.Text.Length>0)await LoadTagsAsync();
         }

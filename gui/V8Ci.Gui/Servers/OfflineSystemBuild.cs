@@ -15,10 +15,10 @@ internal sealed class OfflineSystemBuild
     private const string BaseIdentity="{{.Id}} {{.Architecture}} {{.Os}} {{join .RootFS.Layers \" \"}}";
     private const string SystemIdentity="{{.Id}} {{.Architecture}} {{.Os}} {{index .Config.Labels \"v8-ci.offline-recipe\"}}";
     private const string EngineIdentity="{{.ID}}";
-    internal OfflineSystemBuild(string revision,string baseReference,string sourceManifest,IReadOnlyList<string> baseLayers)
+    internal OfflineSystemBuild(string revision,string baseReference,string sourceManifest,IReadOnlyList<string> baseLayers,bool installedSystemOnly=false)
     {
         if(!Regex.IsMatch(revision,@"\A[0-9a-f]{64}\z")||!Regex.IsMatch(sourceManifest,@"\Asha256:[0-9a-f]{64}\z")||
-            !Regex.IsMatch(baseReference,@"\Alocal/v8-ci-offline-astra:[0-9a-f]{12}\z")||baseLayers.Count==0||
+            !Regex.IsMatch(baseReference,@"\Alocal/v8-ci-offline-astra:[0-9a-f]{12}\z")||baseLayers.Count==0&&!installedSystemOnly||
             baseLayers.Any(layer=>!Regex.IsMatch(layer,@"\Asha256:[0-9a-f]{64}\z")))throw new IOException("Неверная идентичность автономного системного образа.");
         Revision=revision;BaseReference=baseReference;manifest=sourceManifest;layers=string.Join(' ',baseLayers);
     }
@@ -47,6 +47,7 @@ internal sealed class OfflineSystemBuild
         }
         offline_astra_ready() {
           local saved actual
+          {{(layers.Length==0?"return 1":"true")}}
           offline_receipt "$offline_images/base-{{manifest[7..]}}.image" || return 1
           actual=$(docker_cmd image inspect --format {{Quote(BaseIdentity)}} "$saved" 2>/dev/null) || return 1
           [[ $actual == "$saved amd64 linux {{layers}}" ]] || return 1
@@ -69,8 +70,13 @@ internal sealed class OfflineSystemBuild
               test "$(realpath -e -- "$offline_images_root")" = "$offline_images_root" && test -O "$offline_images_root"
               test "$(realpath -m -- "$offline_images")" = "$offline_images"
               if ! test -d "$offline_images"; then mkdir -m 700 -- "$offline_images" || test -d "$offline_images"; fi
-              test "$(realpath -e -- "$offline_images")" = "$offline_images" && test -O "$offline_images"
-              test ! -L "$offline_images/.system.lock"
+              { test "$(realpath -e -- "$offline_images")" = "$offline_images" && test -O "$offline_images" && test -w "$offline_images" && test -x "$offline_images"; } ||
+                { printf '%s: нужен обычный каталог SSH-пользователя с правами записи и входа\n' "$offline_images" >&2; return 45; }
+              if test -e "$offline_images/.system.lock" || test -L "$offline_images/.system.lock"; then
+                { test ! -L "$offline_images/.system.lock" && test -f "$offline_images/.system.lock" && test -O "$offline_images/.system.lock" &&
+                  test -r "$offline_images/.system.lock" && test -w "$offline_images/.system.lock"; } ||
+                  { printf '%s: нужен обычный lock-файл SSH-пользователя с правами чтения и записи\n' "$offline_images/.system.lock" >&2; return 45; }
+              fi
               exec 6>>"$offline_images/.system.lock"
               flock 6
               if offline_system_ready; then

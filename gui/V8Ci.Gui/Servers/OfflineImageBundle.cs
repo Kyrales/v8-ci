@@ -21,6 +21,19 @@ internal sealed class OfflineImageBundle:IDisposable
     internal IReadOnlyList<string> BaseLayers {get;set;}=[];
     internal string RecipeRevision {get;set;}="";
     internal IReadOnlyList<OfflineComponentFile> Files {get;set;}=[];
+    internal bool InstalledSystemOnly {get;set;}
+    internal bool ServerSourcesOnly {get;set;}
+    internal static OfflineImageBundle InstalledSystemDescription()
+    {
+        var catalog=Catalog();
+        return new()
+        {
+            InstalledSystemOnly=true,
+            RecipeRevision=SystemIdentity(catalog,DockerRecipeTemplate.Render("offline-system.Dockerfile",new Dictionary<string,string>(),false)),
+            LocalReference="local/v8-ci-offline-astra:"+catalog.BaseManifestDigest[7..19],
+            SourceManifestDigest=catalog.BaseManifestDigest
+        };
+    }
     internal static string SystemIdentity(OfflineBundleCatalog catalog,string recipe)
     {
         var contents=catalog.Components.OrderBy(pair=>pair.Key,StringComparer.Ordinal).Select(pair=>new
@@ -42,7 +55,7 @@ internal sealed class OfflineImageBundle:IDisposable
 
     internal static async Task<OfflineImageBundle> PrepareAsync(string directory,CancellationToken ct,IProgress<OfflinePreparationProgress>? progress=null)
     {
-        if(string.IsNullOrWhiteSpace(directory))throw new IOException("Укажите «Каталог файлов для образа» в настройках SSH.");
+        if(string.IsNullOrWhiteSpace(directory))throw new IOException("Укажите «Каталог файлов для образа на текущем ПК» в настройках SSH.");
         var result=new OfflineImageBundle();
         try
         {

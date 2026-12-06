@@ -11,6 +11,62 @@ namespace V8Ci.Gui.Tests;
 public sealed class RemoteNavigationTests
 {
     [Fact]
+    public void RunModeSwitchKeepsConnectionAndCurrentSection()
+    {
+        var shell = new ShellViewModel { SelectedSection = 1 };
+        var workspace = new RemoteWorkspace(new ServerProfile { Host = "example.test" }, new UnusedSsh(), default);
+        shell.SetConnectedWorkspace(workspace);
+        shell.SelectedSection = 0;
+        shell.ShowLocalRunMode();
+        Assert.Equal(0, shell.SelectedSection);
+        Assert.True(shell.CanEnterServerRun);
+        Assert.Null(shell.RemoteWorkspace);
+        var updated = workspace.Profile with { CiProvider = "GitLab" };
+        shell.RefreshConnectedProfile(updated);
+        shell.ShowServerRunMode();
+        Assert.Same(workspace.Ssh, shell.RemoteWorkspace!.Ssh);
+        Assert.Equal(updated, shell.RemoteWorkspace.Profile);
+        shell.SetConnectedServer(null);
+        shell.NotifyServerDisconnected(updated.Id);
+        Assert.Equal(0, shell.SelectedSection);
+        Assert.False(shell.CanEnterServerRun);
+        Assert.False(shell.ShowRemoteRun);
+    }
+
+    [Fact]
+    public async Task RunModeButtonsWorkWithAnActiveConnectionAndNoLocalProject()
+    {
+        var root = Directory.CreateTempSubdirectory();
+        try
+        {
+            await Sta.RunAsync(async () =>
+            {
+                var shell = new ShellViewModel(environmentRoot: root.FullName);
+                var workspace = new RemoteWorkspace(new ServerProfile { Host = "example.test" }, new UnusedSsh(), default);
+                shell.SetConnectedWorkspace(workspace);
+                var window = new MainWindow(shell, new ProjectCatalog(Path.Combine(root.FullName, "projects.json")))
+                { ShowInTaskbar = false, Left = -20000, Top = -20000, WindowStartupLocation = WindowStartupLocation.Manual };
+                try
+                {
+                    window.Show();
+                    await System.Windows.Threading.Dispatcher.Yield();
+                    Button("Локальный режим").RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
+                    Assert.False(shell.HasProject);
+                    await System.Windows.Threading.Dispatcher.Yield();
+                    Button("Серверный режим").RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
+                    Assert.Same(workspace, shell.RemoteWorkspace);
+                    Assert.True(shell.ShowRemoteRun);
+                }
+                finally { window.Close(); }
+
+                System.Windows.Controls.Button Button(string label) => Assert.Single(Walk(window)
+                    .OfType<System.Windows.Controls.Button>(), button => button.IsVisible && Equals(button.Content, label));
+            });
+        }
+        finally { root.Delete(true); }
+    }
+
+    [Fact]
     public void ConnectingInServersMakesSidebarRunAndHistoryRemoteUntilExplicitLocalMode()
     {
         var shell=new ShellViewModel();
@@ -318,9 +374,15 @@ public sealed class RemoteNavigationTests
                     typeof(ServersView).GetField("store",System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Instance)!
                         .SetValue(view,new ServerProfileStore(serverSettings));
                     var profile = new ServerProfile { Name="dockerhost",Host="192.0.2.59",ProjectUrl="https://gitlab.example.test/otus/v8_ci_gitlab" };
+                    var platformInput=Path.Combine(root,"server64_8_5_1_1522.zip");
+                    var edtInput=Path.Combine(root,"1c_edt_distr_offline_2026.2.2_21_linux_x86_64.tar.gz");
+                    if(!uploaded)
+                    {
+                        File.WriteAllText(platformInput,"platform fixture");
+                        File.WriteAllText(edtInput,"EDT fixture");
+                    }
                     var inputs = new RemoteImageInputs { Base=new(@"C:\Projects\v8_ci_gitlab\build\seed\base.dt"),
-                        Platform=new(@"C:\Projects\example-org\onec-images\distr\server64_8_5_1_1522.zip"),
-                        Edt=new(@"C:\Projects\example-org\onec-images\distr\1c_edt_distr_offline_2026.2.2_21_linux_x86_64.tar.gz"),EdtVersion="2026.2.2" };
+                        Platform=new(platformInput),Edt=new(edtInput),EdtVersion="2026.2.2" };
                     profile = profile with { ImageInputs = uploaded ? new ServerImageBuild(new UnusedSsh(),profile).Preview(Guid.NewGuid(),inputs).Promote(inputs) : inputs };
                     var method = typeof(ServersView).GetMethod("ShowImageBuild",System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Instance)!;
                     await (Task)method.Invoke(view,[profile,new UnusedSsh(),CancellationToken.None])!;
@@ -344,13 +406,13 @@ public sealed class RemoteNavigationTests
                     System.Windows.Controls.TextBox Field(string name) => Walk(view).OfType<System.Windows.Controls.TextBox>()
                         .Single(item=>System.Windows.Automation.AutomationProperties.GetName(item)==name);
                     void HasPath(string suffix) => Assert.Contains(Walk(view).OfType<System.Windows.Controls.TextBlock>(),
-                        item=>item.Text=="/srv/v8-ci/inputs/v8_ci_gitlab/"+suffix);
-                    HasPath("v8-runner/develop/v8-runner");
+                        item=>item.Text=="/srv/v8-ci/inputs/"+(suffix.StartsWith("base/",StringComparison.Ordinal)?"v8_ci_gitlab/":"software/")+suffix);
+                    HasPath("v8-runner/v8-runner");
                     foreach (var selector in selectors) selector.SelectedIndex=1;
                     var localBase=Walk((DependencyObject)selectors[0].Parent).OfType<System.Windows.Controls.TextBox>()
                         .Single(item=>System.Windows.Automation.AutomationProperties.GetName(item)=="Путь на ПК");
                     localBase.Text=@"F:\exports\new seed.dt";
-                    HasPath("base/new_seed.dt");
+                    HasPath(uploaded?"base/base.dt":"base/new_seed.dt");
                     selectors[0].SelectedIndex=2;
                     localBase.Text=@"F:\databases\daily-base\1Cv8.1CD";
                     HasPath("base/daily-base/1Cv8.1CD");
@@ -359,16 +421,16 @@ public sealed class RemoteNavigationTests
                     Field("Версия EDT").Text="2026.2.3";
                     HasPath("edt/2026_2_3/edt.tar.gz");
                     Field("Версия / ветка").Text="release/next";
-                    HasPath("v8-runner/release_next/v8-runner");
+                    HasPath("v8-runner/v8-runner");
                     Field("Репозиторий").Text="https://github.com/example/another-runner";
-                    HasPath("v8-runner/release_next/v8-runner");
+                    HasPath("v8-runner/v8-runner");
                     foreach (var selector in selectors) selector.SelectedIndex=0;
-                    HasPath("v8-runner/develop/v8-runner");
+                    HasPath("v8-runner/v8-runner");
                     source.SelectedIndex=2;
                     var check = Walk(view).OfType<System.Windows.Controls.Button>().Single(button=>Equals(button.Content,"Проверить состав"));
                     check.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
                     Assert.Contains(Walk(view).OfType<System.Windows.Controls.TextBlock>(),item=>item.Text=="Без EDT");
-                    HasPath("v8-runner/develop/v8-runner");
+                    HasPath("v8-runner/v8-runner");
                     Assert.Equal(3,Walk(view).OfType<System.Windows.Controls.Button>().Count(item=>
                         System.Windows.Automation.AutomationProperties.GetName(item)=="Копировать путь на сервере"));
                     Assert.Equal(2,Walk(view).OfType<System.Windows.Controls.Button>().Count(item=>item.IsVisible &&
@@ -430,7 +492,8 @@ public sealed class RemoteNavigationTests
 
     private sealed class UnusedSsh : IServerSsh
     {
-        public Task<ServerCommandResult> RunAsync(string command,CancellationToken ct,string? standardInput=null,TimeSpan? timeout=null) => throw new InvalidOperationException("Wizard layout must not access SSH.");
+        public Task<ServerCommandResult> RunAsync(string command,CancellationToken ct,string? standardInput=null,TimeSpan? timeout=null) =>
+            command.StartsWith("# v8-ci-storage-locks",StringComparison.Ordinal)?Task.FromResult(new ServerCommandResult(0,"","")):command.Contains("\nprint(json.dumps(read_entries()))",StringComparison.Ordinal)?Task.FromResult(new ServerCommandResult(0,"[]","")):throw new InvalidOperationException("Wizard layout must not access SSH.");
         public Task UploadAsync(Stream source,string remotePath,CancellationToken ct) => throw new NotSupportedException();
         public Task DownloadAsync(string remotePath,Stream target,CancellationToken ct) => throw new NotSupportedException();
     }

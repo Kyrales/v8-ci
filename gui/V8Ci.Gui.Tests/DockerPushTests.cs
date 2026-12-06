@@ -8,6 +8,64 @@ namespace V8Ci.Gui.Tests;
 
 public sealed class DockerPushTests
 {
+    [Fact]
+    public void TwoBuildsOfTheSameTagKeepSeparatePublicationResults()
+    {
+        var root = Directory.CreateTempSubdirectory("v8-ci-push-builds-").FullName;
+        var builds = new[] { Guid.NewGuid(), Guid.NewGuid() };
+        try
+        {
+            using (var registry = new OperationRegistry(root))
+            {
+                for (var index = 0; index < builds.Length; index++)
+                {
+                    var owner = new OperationSnapshot(Guid.NewGuid(), ProjectCatalog.Resolve(root), OperationKind.DockerPush,
+                        "docker", [], root, new Dictionary<string, string>(), [], []);
+                    registry.Reserve(owner);
+                    registry.LinkDockerPush(owner.Id, builds[index], Reference);
+                    if (index == 0) registry.RecordPublishedDigest(owner.Id, "sha256:" + new string('a', 64));
+                    registry.Release(owner.Id, index);
+                }
+            }
+            using var reopened = new OperationRegistry(root);
+            var successful = Assert.Single(reopened.Records, record => record.BuildOperationId == builds[0]);
+            var failed = Assert.Single(reopened.Records, record => record.BuildOperationId == builds[1]);
+            Assert.Equal(Reference, successful.DockerImageReference);
+            Assert.Equal(Reference, failed.DockerImageReference);
+            Assert.Equal(OperationState.Succeeded, successful.State);
+            Assert.Equal(OperationState.Unknown, failed.State);
+            Assert.NotNull(successful.PublishedDigest);
+            Assert.Null(failed.PublishedDigest);
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public void PublicationRecordRetainsBuildIdentityAndDigest()
+    {
+        var root=Directory.CreateTempSubdirectory("v8-ci-push-link-").FullName;
+        try
+        {
+            var build=Guid.NewGuid();
+            var id=Guid.NewGuid();
+            var digest="sha256:"+new string('a',64);
+            using(var registry=new OperationRegistry(Path.Combine(root,"operations")))
+            {
+                var owner=new OperationSnapshot(id,ProjectCatalog.Resolve(root),OperationKind.DockerPush,
+                    "docker",[],root,new Dictionary<string,string>(),[],[],resourceKeys:["docker-tag|endpoint|"+Reference]);
+                registry.Reserve(owner);
+                registry.LinkDockerPush(id,build);
+                registry.RecordPublishedDigest(id,digest);
+                registry.Release(id,0);
+            }
+            using var reopened=new OperationRegistry(Path.Combine(root,"operations"));
+            var record=Assert.Single(reopened.Records);
+            Assert.Equal(build,record.BuildOperationId);
+            Assert.Equal(digest,record.PublishedDigest);
+        }
+        finally {Directory.Delete(root,true);}
+    }
+
     private const string Reference = "registry2.kpkrs.ru/project-ci:0.1.16";
     [Fact]
     public async Task ExitedPushIsRecoveredAsUnknownAndKeepsResourceLock()
@@ -101,6 +159,7 @@ public sealed class DockerPushTests
     [InlineData("cancel")]
     [InlineData("invalid")]
     [InlineData("before-launch")]
+    [InlineData("expected-id")]
     [InlineData("missing")]
     public async Task PushUsesContextAndTracksOnlyConfirmedSuccess(string scenario)
     {
@@ -136,7 +195,8 @@ public sealed class DockerPushTests
             var output = new List<string>();
             operation.Output += line => { output.Add(line.Text); if (line.Text.StartsWith("push output") && scenario is "tag" or "context") Write(true); };
             operation.Changed += () => { if (scenario == "before-launch" && operation.ActiveOperationId is not null) Write(true); };
-            var pending = operation.PushAsync(owner, "desktop-linux", scenario == "invalid" ? "local-image:latest" : Reference, CancellationToken.None);
+            var pending = operation.PushAsync(owner, "desktop-linux", scenario == "invalid" ? "local-image:latest" : Reference, CancellationToken.None,
+                expectedImageId:scenario=="expected-id"?"sha256:"+new string('b',64):null);
             if (scenario == "cancel")
             {
                 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
@@ -153,12 +213,12 @@ public sealed class DockerPushTests
                 return; }
             var record = Assert.Single(registry.Records);
             Assert.Equal(OperationKind.DockerPush, record.Kind);
-            var rejected = scenario is "unauthorized" or "forbidden" or "denied" or "quota";
+            var rejected = scenario is "unauthorized" or "forbidden" or "denied" or "quota" or "before-launch" or "expected-id";
             Assert.Equal(scenario == "success" ? OperationState.Succeeded : rejected ? OperationState.Failed : OperationState.Unknown, record.State);
             if (rejected)
             {
                 Assert.False(result.Uncertain);
-                Assert.Equal(1, result.ExitCode);
+                if(scenario is not("before-launch" or "expected-id")) Assert.Equal(1, result.ExitCode);
                 Assert.Empty(registry.Active);
                 Assert.True(registry.CanUseProject(owner.Project));
                 using var reopened = new OperationRegistry(Path.Combine(root, "operations"));
@@ -168,7 +228,7 @@ public sealed class DockerPushTests
             var entries = File.ReadAllLines(calls).Select(line => JsonDocument.Parse(line)).ToArray();
             try
             {
-                Assert.Equal(scenario != "before-launch", entries.Any(entry => entry.RootElement.GetProperty("args").EnumerateArray().Select(value => value.GetString()).SequenceEqual(new[] { "--context", "desktop-linux", "image", "push", Reference })));
+                Assert.Equal(scenario is not("before-launch" or "expected-id"), entries.Any(entry => entry.RootElement.GetProperty("args").EnumerateArray().Select(value => value.GetString()).SequenceEqual(new[] { "--context", "desktop-linux", "image", "push", Reference })));
                 Assert.All(entries, entry => Assert.False(entry.RootElement.GetProperty("hasProjectPassword").GetBoolean()));
             }
             finally { foreach (var entry in entries) entry.Dispose(); }

@@ -120,6 +120,17 @@ public sealed partial class OperationRegistry : IDisposable
         Update(id, record => record with { RunId = runId, RunRoot = canonical });
     }
     public void MarkCancelling(Guid id) => Update(id, record => IsBlocking(record) ? record with { State = OperationState.Cancelling } : record);
+    internal void LinkDockerPush(Guid id,Guid buildOperationId,string? reference=null) =>
+        Update(id,record=>record.Kind==OperationKind.DockerPush?record with{BuildOperationId=buildOperationId,
+            DockerImageReference=reference??record.DockerImageReference}:
+            throw new IOException("Операция не является отправкой Docker."));
+    internal void RecordPublishedDigest(Guid id,string digest)
+    {
+        if(!System.Text.RegularExpressions.Regex.IsMatch(digest,@"\Asha256:[a-f0-9]{64}\z"))
+            throw new IOException("Некорректный digest публикации.");
+        Update(id,record=>record.Kind==OperationKind.DockerPush?record with{PublishedDigest=digest}:
+            throw new IOException("Операция не является отправкой Docker."));
+    }
     public void RecordDockerImage(Guid id, V8Ci.Gui.Docker.DockerImage image)
     {
         if (!System.Text.RegularExpressions.Regex.IsMatch(image.Id, @"\Asha256:[a-f0-9]{64}\z") ||
@@ -142,6 +153,10 @@ public sealed partial class OperationRegistry : IDisposable
         Update(id, record => record with { State = exitCode == 0 ? OperationState.Succeeded :
             record.Kind is OperationKind.DockerBuild or OperationKind.DockerPull or OperationKind.DockerPush or OperationKind.DockerUpdate ? OperationState.Unknown : OperationState.Failed, ExitCode = exitCode });
     }
+    internal void FinishUnstartedDockerPush(Guid id) => Update(id, record =>
+        record.Kind == OperationKind.DockerPush && record.ProcessId is null && IsBlocking(record)
+            ? record with { State = OperationState.Failed }
+            : throw new IOException("Отсутствие запуска отправки не подтверждено."));
     internal void FinishFailedDockerOperation(Guid id, CliInvocation invocation) => Update(id, record =>
         record.Kind is OperationKind.DockerBuild or OperationKind.DockerPush && record.ComponentBuild is null && IsBlocking(record) && invocation.Completion.IsCompletedSuccessfully && invocation.Completion.Result != 0 &&
         record.ProcessId == invocation.Identity.ProcessId && record.ProcessCreationTime == invocation.Identity.CreationTime &&

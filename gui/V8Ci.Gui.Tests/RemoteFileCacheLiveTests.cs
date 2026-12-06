@@ -9,7 +9,7 @@ public sealed class RemoteFileCacheLiveTests
 {
     [Fact]
     [Trait("Category","Workstation")]
-    public async Task RealSshReusesVerifiesAndRepairsContentWithoutResendingUnchangedBytes()
+    public async Task RealSshVerifiesPrivateUploadsWithoutCreatingCacheObjects()
     {
         if(Environment.GetEnvironmentVariable("V8CI_REMOTE_CACHE_LIVE_HOST")!="192.0.2.43")
             throw new InvalidOperationException("Set V8CI_REMOTE_CACHE_LIVE_HOST=192.0.2.43 for the isolated test server.");
@@ -22,21 +22,17 @@ public sealed class RemoteFileCacheLiveTests
         Assert.Equal(0,setup.ExitCode);
         try
         {
-            using(var first=new MemoryStream(value))await builder.StageCachedAsync(first,"base.dt",target,default,null);
+            using(var first=new MemoryStream(value))await builder.StageUploadAsync(first,"base.dt",target,default);
             Assert.Equal(value.Length,ssh.Bytes);Assert.Equal(1,ssh.Uploads);
-            using(var second=new MemoryStream(value))await builder.StageCachedAsync(second,"base.dt",operation+"/again.dt",default,null);
-            Assert.Equal(value.Length,ssh.Bytes);Assert.Equal(1,ssh.Uploads);
+            using(var second=new MemoryStream(value))await builder.StageUploadAsync(second,"base.dt",operation+"/again.dt",default);
+            Assert.Equal(2*value.Length,ssh.Bytes);Assert.Equal(2,ssh.Uploads);
             var checkedCopy=await ssh.RunAsync($"test \"$(sha256sum '{target}' | cut -d' ' -f1)\" = '{hash}' && test \"$(sha256sum '{operation}/again.dt' | cut -d' ' -f1)\" = '{hash}'",default);
             Assert.Equal(0,checkedCopy.ExitCode);
-            var corrupt=await ssh.RunAsync($"test -O '{cached}' && test ! -L '{cached}' && printf '%s' bad > '{cached}'",default);
-            Assert.Equal(0,corrupt.ExitCode);
-            using(var third=new MemoryStream(value))await builder.StageCachedAsync(third,"base.dt",operation+"/repaired.dt",default,null);
-            Assert.Equal(2*value.Length,ssh.Bytes);Assert.Equal(2,ssh.Uploads);
-            Console.WriteLine($"Real SSH verified: first upload {value.Length} bytes, repeat 0, corruption repaired {value.Length} bytes");
+            Assert.Equal(0,(await ssh.RunAsync($"test ! -e '{cached}'",default)).ExitCode);
         }
         finally
         {
-            await ssh.RunAsync($"test \"$(realpath -e '{operation}')\" = '{operation}' && test -O '{operation}' && rm -rf -- '{operation}'; rm -f -- '{cached}' '{cached}.manifest'",default);
+            await ssh.RunAsync($"test \"$(realpath -e '{operation}')\" = '{operation}' && test -O '{operation}' && rm -rf -- '{operation}'",default);
         }
     }
     private sealed class CountingSsh(IServerSsh inner):IServerSsh

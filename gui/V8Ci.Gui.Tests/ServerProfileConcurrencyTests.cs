@@ -8,6 +8,24 @@ namespace V8Ci.Gui.Tests;
 public sealed class ServerProfileConcurrencyTests
 {
     [Fact]
+    public void StaleCardCannotEraseActiveLocalDelivery()
+    {
+        var root=Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            var store=new ServerProfileStore(root);
+            store.Save([new(){Host="example.test"}]);
+            var key=new LocalProjectKey("project",Path.Combine(root,"v8ci.yaml"));
+            var stale=store.Load(key).Single();
+            var checkpoint=new LocalServerImageCheckpoint(Guid.NewGuid(),key,stale.Host,stale.Port,stale.Username,
+                stale.HostKeyFingerprint,stale.DockerConfigPath,null,null,"prepare");
+            store.UpdateConnected(stale,key,current=>current with{LocalImageDelivery=checkpoint});
+            Assert.Throws<IOException>(()=>store.SaveOne(stale with{PolicyPath="/different/policy.yaml"}));
+            Assert.Equal(checkpoint.DeliveryId,store.Load(key).Single().LocalImageDelivery!.DeliveryId);
+        }
+        finally{Directory.Delete(root,true);}
+    }
+    [Fact]
     public void LegacyRecoveryPreservesLatestBindingsAndGlobalSettings()
     {
         var root = Directory.CreateTempSubdirectory().FullName;

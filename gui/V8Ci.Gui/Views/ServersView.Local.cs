@@ -45,6 +45,8 @@ public partial class ServersView
             update.SetResourceReference(StyleProperty, "PrimaryButton");
             var configuredImage=Shell.Run?.RunImageReference;
             var actions=new List<Button>{update};
+            if(hasSession)
+                actions.Add(Button("Обновить CI-образ",()=>StartNewLocalImageBuildAsync(key,ct),localDesktop is not null));
             if(preferences.PreviousImage is {} previous && localDesktop is {} rollbackDesktop)
                 actions.Add(Button("Откатить образ",async()=>
                 {
@@ -64,6 +66,16 @@ public partial class ServersView
         catch (OperationCanceledException) { }
         catch (Exception error) when (error is IOException or InvalidOperationException or UnauthorizedAccessException or System.Text.Json.JsonException)
         { if (revision == localPageRevision && selected is null) ShowResult(error.Message, false); }
+    }
+
+    internal Task StartNewLocalImageBuildAsync(LocalProjectKey key,CancellationToken ct)
+    {
+        if(Shell.Documents is not {} documents||LocalProjectKey.From(documents)!=key||
+            !Shell.LocalImageBuilds.TryGetValue(key,out var session)||session.Result is not {Uncertain:false}||
+            Shell.LocalImages.Read(key)?.PendingApply is not null||!Shell.Operations.CanUseProject(documents.Project))
+            throw new IOException("Прежняя сборка ещё не завершена или требует проверки. Откройте сборку и проверьте состояние.");
+        Shell.LocalImageBuilds.Remove(key);
+        return ShowLocalImageBuildAsync(ct);
     }
 
     private static Dictionary<string,string> HostEnvironment() => Environment.GetEnvironmentVariables().Cast<System.Collections.DictionaryEntry>()
@@ -105,10 +117,13 @@ public partial class ServersView
             var used=image.Reference==activeReference;
             var delete=Button("Удалить",async()=>
             {
-                if(!Confirm("Удалить образ "+image.Reference+" с текущего ПК?","Удалить образ"))return;
+                var affected=Shell.LocalImages.RemovalProjects(desktop,new(image.Reference,image.Id,0,desktop.Identity.Context,desktop.Identity.Endpoint,desktop.Identity.Fingerprint));
+                var warning=affected.Count==0?"":"\nСвязанные проекты (при удалении образа привязки будут сняты):\n"+string.Join("\n",affected);
+                if(!Confirm("Удалить образ "+image.Reference+" с текущего ПК?"+warning,"Удалить образ"))return;
                 await catalog.RemoveAsync(owner,desktop,image.Reference,image.Id,ct);
+                Shell.Run?.ImageSelectionChanged();
                 ShowResult("Образ удалён с текущего ПК.");await ShowLocalImagesAsync(ct);
-            },!used);
+            },preferences.PendingApply is null&&Shell.Operations.CanUseProject(documents.Project));
             var actions=new List<Button>();
             if(!used)actions.Add(Button("Использовать для CI",async()=>
             {
@@ -131,15 +146,20 @@ public partial class ServersView
         ContentPanel.Children.Clear();
         Shell.ServersPageTitle="Получить из registry";
         var key=LocalProjectKey.From(Shell.Documents!);
-        var repository=Shell.LocalImages.Read(key)?.Composition.TargetRepository??"local";
-        var host=repository.StartsWith("local/",StringComparison.Ordinal)?"":repository.Split('/')[0];
-        var query=new LocalRegistryCatalog();
+        var preferences=Shell.LocalImages.Read(key);
+        var reference=preferences?.WorkingImage?.Image.Reference??Shell.Run?.RunImageReference;
+        var registry=reference is null or "" or "Не задан" or "[скрыто]"
+            ?preferences?.Composition.TargetRepository?.Split('/')[0]:ServerImageTarget.Registry(new ServerProfile{WorkingImage=reference});
+        var host=registry is null or "local"?"":registry;
+        var config=RegistryDockerConfig.ForDesktop(owner);
+        var query=new LocalRegistryCatalog(config);
         var form=new RegistryPullView(host,null,ct,async reference=>
         {
             await catalog.PullAsync(owner,desktop,reference,ct);
             ShowResult("Образ загружен на текущий ПК.");await ShowLocalImagesAsync(ct);
         },()=>ShowLocalImagesAsync(ct),query.ListRepositoriesAsync,query.ListTagsAsync,
-            (registry,user,password,token)=>catalog.LoginAsync(owner,desktop,registry,user,password,token));
+            (registry,user,password,token)=>catalog.LoginAsync(owner,desktop,registry,user,password,token),
+            history:new RegistryLoginHistory(),connectionKey:System.Text.Json.JsonSerializer.Serialize(new[]{desktop.Identity.Endpoint,config}));
         ContentPanel.Children.Add(form);await form.InitializeAsync();
     }
     internal async Task ShowLocalImageBuildAsync(CancellationToken ct)
@@ -152,6 +172,9 @@ public partial class ServersView
         Shell.ServersPageTitle = "Обновить CI-образ";
         ServerToolbar.Visibility = Visibility.Collapsed;
         ContentPanel.Children.Clear();
+        if(preferences.LastRegistryPublicationBuildId is {} publicationBuild&&preferences.LastRegistryPublicationReference is {} publicationReference)
+            ContentPanel.Children.Add(Text((ReadLocalPublication(publicationBuild,publicationReference)??
+                new(RegistryPublicationStatus.Unconfirmed)).Message));
         var composition = new ImageCompositionView(this, preferences.Composition, false);
         composition.BasePassword.Password = await Shell.LocalImages.ReadBasePasswordAsync(key) ?? "";
         ContentPanel.Children.Add(composition);
@@ -183,9 +206,17 @@ public partial class ServersView
         }
         composition.Changed += (_, _) => RefreshDestination();
         ContentPanel.Children.Add(destination); RefreshDestination();
+        try
+        {
+            var registryOwner=LocalOwner(documents);
+            var registryDesktop=await new LocalDesktop(DockerExecutable(),Shell.Operations).ProbeAsync(registryOwner,ct);
+            destination.SetKnownRegistries(KnownRegistries(DesktopRegistryKey(registryDesktop,RegistryDockerConfig.ForDesktop(registryOwner))));
+        }
+        catch(Exception error) when(TransferError(error))
+        { StatusText.Text="Список registry недоступен. Проверьте Docker Desktop перед сборкой."; }
         var check = Button("Проверить состав", async () =>
         {
-            var inputs = composition.ReadInputs() with { TargetRepository = repository };
+            var inputs = composition.ReadInputs() with { TargetRepository = repository,UpdateRegistry=destination.Publication.IsChecked==true };
             var reference = LocalImageBuild.Reference(inputs, repository);
             _ = ServerImageBuild.GenerateRecipe(inputs, RecipeBuilder.RuntimeRunnerVersion);
             foreach (var input in new[] { inputs.Base, inputs.Platform, inputs.Edt }.OfType<RemoteImageInput>())
@@ -195,6 +226,9 @@ public partial class ServersView
                 if (!File.Exists(path) || new FileInfo(path).Length == 0) throw new IOException("Не найден исходный файл: " + path);
             }
             var desktop = await new LocalDesktop(DockerExecutable(), Shell.Operations).ProbeAsync(LocalOwner(documents), ct);
+            inputs=await CheckRegistryPublicationAsync(inputs,null,null,desktop,ct);
+            if(repository!=inputs.TargetRepository||destination.Publication.IsChecked!=inputs.UpdateRegistry||Shell.Documents!=documents)
+                throw new IOException("Настройки изменились во время проверки registry. Проверьте состав повторно.");
             var oldForm = ContentPanel.Children.Cast<UIElement>().ToArray();
             ContentPanel.Children.Clear();
             ContentPanel.Children.Add(Row("Исходная база", inputs.Base.LocalPath));
@@ -211,6 +245,9 @@ public partial class ServersView
                 {
                     if (Shell.Documents != documents || selected is not null) throw new IOException("Проект или цель изменились; откройте мастер заново.");
                     if (!Shell.Operations.CanUseProject(documents.Project)) throw new IOException("Проект занят другой операцией.");
+                    await RequirePublicationConnectionAsync(inputs,null,null,desktop,ct);
+                    if(inputs.UpdateRegistry==true&&RegistryDockerConfig.ForDesktop(LocalOwner(documents))!=inputs.RegistryDockerConfigDirectory)
+                        throw new IOException("Каталог авторизации Docker изменился. Проверьте состав повторно.");
                     var latest = Shell.LocalImages.Read(key)!;
                     if (latest.PendingApply is not null) throw new IOException("Предыдущее применение не завершено.");
                     await Shell.LocalImages.SaveAsync(key, latest with { Composition = inputs, Notices = [] }, ct);
@@ -261,6 +298,22 @@ public partial class ServersView
                 }, session.Cancellation.Token);
             if (result.Application?.Applied == true && Shell.Documents == documents && Shell.Run is { InputsEditable: true } run)
             { run.DockerContext = target.Desktop.Identity.Context;run.ImageSelectionChanged(); }
+            if(inputs.UpdateRegistry==true&&result is {Verified:true,Uncertain:false,Application.Applied:true}&&result.Candidate is {} candidate)
+            {
+                try
+                {
+                var preferences=Shell.LocalImages.Read(target.Project)!;
+                await Shell.LocalImages.SaveAsync(target.Project,preferences with{LastRegistryPublicationBuildId=target.Owner.Id,
+                    LastRegistryPublicationReference=target.FinalReference},CancellationToken.None);
+                session.Publication=await PublishLocalImageAsync(target.Owner,target.Desktop,inputs,target.FinalReference,
+                    candidate.Id,target.Owner.Id,session.Cancellation.Token);
+                }
+                catch(Exception error) when(TransferError(error))
+                {
+                    session.Publication=new(RegistryPublicationStatus.Warning,
+                        Warning:"Не удалось сохранить или выполнить публикацию. Собранный образ сохранён.");
+                }
+            }
             session.Finish(result);
         }
         catch (Exception error) when (error is IOException or InvalidOperationException or ArgumentException or OperationCanceledException or UnauthorizedAccessException or TimeoutException or System.Net.Http.HttpRequestException)
@@ -269,9 +322,10 @@ public partial class ServersView
 
     private void ShowLocalBuildStatus(LocalProjectKey key, LocalImageBuildSession session)
     {
+        imagePoll.Stop();
         ++localPageRevision; Shell.ServersPageTitle = "Обновить CI-образ"; ServerToolbar.Visibility = Visibility.Collapsed;
         ContentPanel.Children.Clear();
-        var progress = new RemoteImageBuildProgressView(session.Reference, local: true);
+        var progress = new RemoteImageBuildProgressView(session.Reference, local: true, transfer: session.ServerTarget is not null);
         var follow = new CheckBox { Content = "Автопрокрутка", IsChecked = true, Margin = new Thickness(0, 8, 0, 8) };
         var log = new TextBox { IsReadOnly = true, AcceptsReturn = true, Height = 300,
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
@@ -280,23 +334,50 @@ public partial class ServersView
         ContentPanel.Children.Add(progress); ContentPanel.Children.Add(follow); ContentPanel.Children.Add(log);
         var actions = new WrapPanel(); ContentPanel.Children.Add(actions);
         var cancel = Button("Отменить", () => session.Cancellation.Cancel());
-        var fresh = Button("Новая сборка", () => { Shell.LocalImageBuilds.Remove(key); return ShowLocalImageBuildAsync(ConnectionToken); });
-        actions.Children.Add(Button("В карточку", () => ShowLocalCardAsync(ConnectionToken)));
+        var fresh = Button("Новая сборка", () =>
+        {
+            if (session.ServerTarget is { } server)
+            {
+                Shell.LocalImageTransfers.Remove((key,server.Id));
+                return ShowImageBuild(server,session.ServerTransport!,ConnectionToken);
+            }
+            Shell.LocalImageBuilds.Remove(key); return ShowLocalImageBuildAsync(ConnectionToken);
+        });
+        actions.Children.Add(Button("В карточку", async () =>
+        { if(session.ServerTarget is null)await ShowLocalCardAsync(ConnectionToken);else ShowCard(); }));
+        var retry = Button("Повторить передачу", () => ResumeLocalTransferAsync(selected??session.ServerTarget!, ssh??session.ServerTransport!, key, ConnectionToken));
+        retry.Visibility = Visibility.Collapsed;
+        actions.Children.Add(retry);
+        var review=Button("Проверить прежнюю сборку",()=>ReviewLocalPreparationAsync(selected??session.ServerTarget!,key,ConnectionToken));
+        review.Visibility=Visibility.Collapsed;actions.Children.Add(review);
+        var change=Button("Изменить состав",()=>ChangeLocalTransferCompositionAsync(selected??session.ServerTarget!,ssh??session.ServerTransport!,key,ConnectionToken));
+        change.Visibility=Visibility.Collapsed;actions.Children.Add(change);
         actions.Children.Add(cancel); actions.Children.Add(fresh);
         void Refresh()
         {
-            if (!ContentPanel.Children.Contains(progress) || selected is not null) return;
+            if (!ContentPanel.Children.Contains(progress) || Shell.Documents is not { } documents || LocalProjectKey.From(documents) != key ||
+                (session.ServerTarget is null ? selected is not null : selected?.Id != session.ServerTarget.Id)) return;
             progress.LocalProgress(session.Progress);
             if (log.Text != session.Log) UpdateImageBuildLog(log, session.Log, follow.IsChecked == true);
             var result = session.Result;
             cancel.Visibility = result is null ? Visibility.Visible : Visibility.Collapsed;
-            fresh.Visibility = result is not null && !result.Uncertain ? Visibility.Visible : Visibility.Collapsed;
+            fresh.Visibility = result is not null && !result.Uncertain &&
+                (session.ServerTarget is null || session.DeliveryError is null) ? Visibility.Visible : Visibility.Collapsed;
+            retry.Visibility = result is not null && session.ServerTarget is not null && session.LocalReadyResult is not null &&
+                session.DeliveryError is not null ? Visibility.Visible : Visibility.Collapsed;
+            review.Visibility=result is not null&&session.ServerTarget is not null&&(result.Uncertain||
+                session.DeliveryUncertain&&Shell.Operations.Active.Any(record=>record.Project.Id==key.ProjectId))
+                ?Visibility.Visible:Visibility.Collapsed;
+            change.Visibility=retry.Visibility;
             progress.Elapsed(result?.Duration ?? session.Clock.Elapsed, result is not null);
             if (result is null) return;
-            var success = result.Verified && result.Application?.Applied == true && !result.Uncertain;
-            progress.LocalResult(session.Progress, result);
+            var success = session.Successful;
+            var message=session.DeliveryError??session.DeliveryWarning??(session.ServerTarget is not null&&success?"CI-образ готов на ПК и на сервере":null);
+            if(session.Publication is {} publication)
+                message=(message is null?"":message+"\n")+publication.Message;
+            progress.LocalResult(session.Progress, result, success, message, session.DeliveryUncertain);
             if (!session.Notified)
-            { session.Notified = true; ShowResult(result.Error ?? result.Application?.Message ?? "Сборка завершена.", success, showBanner:false); }
+            { session.Notified = true; ShowResult(message ?? result.Error ?? result.Application?.Message ?? "Сборка завершена.", success, showBanner:false); }
         }
         session.Changed += Refresh;
         progress.Unloaded += (_, _) => session.Changed -= Refresh;

@@ -37,7 +37,16 @@ public sealed class ServerAutoClean
 
     public async Task<ServerAutoCleanStatus?> InspectAsync(CancellationToken ct)
     {
-        var result = await ssh.RunAsync("python3 -", ct, Parameters() + Probe + "\n# inspect-auto-clean\nprint(json.dumps(inspect()))\n");
+        const string probePython = "if [ \"$(id -u)\" != 0 ] && command -v sudo >/dev/null 2>&1 && sudo -n true; then exec sudo -n python3 -; else exec python3 -; fi";
+        var result = await ssh.RunAsync(probePython, ct, Parameters() + Probe + """
+
+            # inspect-auto-clean
+            try:
+                print(json.dumps(inspect()))
+            except (RuntimeError,ValueError,OSError,subprocess.SubprocessError) as error:
+                print(str(error),file=sys.stderr)
+                sys.exit(1)
+            """);
         Check(result, "Не удалось проверить автоматическую очистку");
         var found = JsonSerializer.Deserialize<ServerAutoCleanStatus[]>(result.Output, Json) ?? [];
         if (found.Length > 1) throw new InvalidOperationException("Найдено несколько таймеров очистки для этих бинарника и политики. Проверьте расписания на сервере.");
@@ -50,7 +59,7 @@ public sealed class ServerAutoClean
         if (await InspectAsync(ct) is { } existing)
         {
             if (!existing.Enabled || !existing.Active) throw new InvalidOperationException(existing.Description);
-            return existing;
+            if (!StandardInstallation || existing.Unit != "v8-ci-clean-" + identity + ".timer") return existing;
         }
         var read = await ssh.RunAsync(RootPython, ct, Parameters() + """
             # read-auto-clean-policy
@@ -62,11 +71,11 @@ public sealed class ServerAutoClean
         if (read.ExitCode != 0 && read.ExitCode != 44) Check(read, "Не удалось прочитать политику очистки");
         if (read.Output.Length > 1048576) throw new IOException("Политика слишком велика.");
         var bootstrap = read.ExitCode == 44;
-        var privateRoot = profile.PolicyPath[..profile.PolicyPath.LastIndexOf('/')] + "/.v8-ci-auto-clean/" + identity;
+        var privateRoot = profile.PolicyPath[..profile.PolicyPath.LastIndexOf('/')] + (StandardInstallation ? "/auto-clean" : "/.v8-ci-auto-clean/" + identity);
         var policyText = bootstrap ? BootstrapPolicy(privateRoot) : read.Output;
         var roots = ReadRoots(policyText);
         var args = roots.Select(id => new[] { profile.BinaryPath, "--policy", profile.PolicyPath, "clean", "--older-than", (days * 24) + "h", "--root-id", id }).ToArray();
-        var unit = "v8-ci-clean-" + identity;
+        var unit = StandardInstallation ? "v8-ci-clean" : "v8-ci-clean-" + identity;
         var service = "[Unit]\nDescription=v8-ci managed state retention\n[Service]\nType=oneshot\n" +
             string.Join("", args.Select(a => "ExecStart=" + string.Join(" ", a.Select(SystemdQuote)) + "\n"));
         var timer = $"[Unit]\nDescription=v8-ci managed state retention\n[Timer]\nOnCalendar=*-*-* 06,18:00:00 Europe/Moscow\nPersistent=true\nUnit={unit}.service\n[Install]\nWantedBy=timers.target\n";
@@ -85,7 +94,10 @@ public sealed class ServerAutoClean
         return ssh.RunAsync(RootPython, ct, launch, TimeSpan.FromMinutes(5));
     }
 
-    private string Parameters() => "binary=" + JsonSerializer.Serialize(profile.BinaryPath) + "\npolicy=" + JsonSerializer.Serialize(profile.PolicyPath) + "\n";
+    private bool StandardInstallation => profile.BinaryPath == "/usr/local/bin/v8-ci" && profile.PolicyPath == "/srv/v8-ci/policy.yaml" && profile.StateRoot == "/srv/v8-ci";
+
+    private string Parameters() => "binary=" + JsonSerializer.Serialize(profile.BinaryPath) + "\npolicy=" + JsonSerializer.Serialize(profile.PolicyPath) +
+        "\nstate_root=" + JsonSerializer.Serialize(profile.StateRoot) + "\nlegacy_unit=" + JsonSerializer.Serialize("v8-ci-clean-" + identity) + "\n";
     private static string SystemdQuote(string value) => "\"" + value.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("$", "$$") + "\"";
     private static void Check(ServerCommandResult result, string message)
     {
@@ -140,8 +152,29 @@ public sealed class ServerAutoClean
                     if not value: result=[]
                     else: result.append(value)
             return result
+        def managed_roots(policy_path,root_id=None,retention='24h'):
+            if not os.path.isabs(policy_path): raise RuntimeError('Cleanup policy is not an absolute path')
+            if os.geteuid()==0:
+                current=os.path.abspath(binary)
+                while True:
+                    metadata=os.lstat(current)
+                    if metadata.st_uid!=0 or metadata.st_mode & 0o022 or os.path.islink(current):
+                        raise RuntimeError('Privileged cleanup probe requires a root-owned protected binary path')
+                    parent=os.path.dirname(current)
+                    if parent==current: break
+                    current=parent
+            args=[binary,'--policy',policy_path,'clean','--older-than',retention,'--dry-run','--json']
+            if root_id is not None: args+=['--root-id',root_id]
+            data=json.loads(checked(*args))
+            roots=[os.path.realpath(row['path']) for row in data['roots'] if row['kind']=='managed']
+            if not roots: raise RuntimeError('Managed roots could not be confirmed for '+policy_path)
+            return roots
+        def overlaps(left,right):
+            return any(os.path.commonpath([a,b]) in (a,b) for a in left for b in right)
         def inspect():
             result=[]
+            conflicts=[]
+            scheduled_roots=[]
             listing=checked('systemctl','list-unit-files','--type=timer','--no-legend','--no-pager')
             for line in listing.splitlines():
                 name=line.split()[0]
@@ -155,13 +188,32 @@ public sealed class ServerAutoClean
                     preview=False
                     for command in commands:
                         try: args=shlex.split(command)
-                        except ValueError: continue
+                        except ValueError:
+                            if 'v8-ci' in command and 'clean' in command: raise RuntimeError('Ambiguous cleanup service: '+target)
+                            continue
                         # systemd dollar escaping is only emitted in quoted arguments by this installer.
                         args=[a.replace('$$','$') for a in args]
                         args=[part for a in args for part in (a.split('=',1) if a.startswith('--') and '=' in a else [a])]
-                        if len(args)>=8 and args[:4]==[binary,'--policy',policy,'clean'] and '--older-than' in args and '--root-id' in args:
-                            matched.append(args[args.index('--older-than')+1])
+                        if not args or 'clean' not in args:
+                            if re.search(r'\bv8-ci(?:\s|["\'])',command) and re.search(r'\s+clean(?:\s|["\']|$)',command):
+                                raise RuntimeError('Ambiguous cleanup service: '+target)
+                            continue
+                        recognized=os.path.basename(args[0].lstrip('-+!:@')).startswith('v8-ci') or '--policy' in args
+                        if not recognized: continue
+                        if len(args)<6 or args[1]!='--policy' or args[3]!='clean' or '--older-than' not in args:
+                            raise RuntimeError('Ambiguous cleanup service: '+target)
+                        if '--local' in args or '--run-id' in args:
+                            if args[:4]==[binary,'--policy',policy,'clean']:
+                                raise RuntimeError('Cleanup service uses local scope: '+target)
+                            continue
+                        retention=args[args.index('--older-than')+1]
+                        root_id=args[args.index('--root-id')+1] if '--root-id' in args else None
+                        if args[:4]==[binary,'--policy',policy,'clean']:
+                            scheduled_roots.extend(managed_roots(policy,root_id,retention))
+                            matched.append(retention)
                             preview=preview or '--dry-run' in args
+                        elif '--dry-run' not in args:
+                            conflicts.append((name,args[2],root_id))
                     if not matched: continue
                     if len(matched)!=len(commands): raise RuntimeError('Ambiguous cleanup service: '+target)
                     calendar='; '.join(directives(checked('systemctl','cat',name,'--no-pager'),'OnCalendar'))
@@ -176,6 +228,15 @@ public sealed class ServerAutoClean
                     except (AttributeError,ValueError): valid_next=False
                     active=active and not preview and valid_next
                     result.append(dict(Unit=name,Enabled=enabled,Active=active,Retention=', '.join(dict.fromkeys(matched)),Calendar=calendar,Next=next_run))
+            if conflicts:
+                have_policy=os.path.isfile(policy)
+                roots=scheduled_roots or (managed_roots(policy) if have_policy else [os.path.realpath(state_root)])
+                for name,other,root_id in conflicts:
+                    legacy=name=='v8-ci-state-retention.timer' and policy=='/srv/v8-ci/policy.yaml' and other=='/srv/gitflic-runner/secrets/v8-ci-policy.yaml'
+                    if (legacy and not have_policy) or overlaps(roots,managed_roots(other,root_id)):
+                        raise RuntimeError('Conflicting cleanup schedule: '+name+' uses a different binary or policy.')
+            if any(item['Unit']=='v8-ci-clean.timer' and item['Enabled'] and item['Active'] for item in result):
+                result=[item for item in result if item['Unit']!=legacy_unit+'.timer' or item['Enabled'] or item['Active']]
             return result
         """;
 
@@ -238,11 +299,20 @@ public sealed class ServerAutoClean
         with open('/run/lock/v8-ci-auto-clean.lock','w') as lock:
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
             existing=inspect()
+            migration=None
             if existing:
                 if len(existing)!=1 or not existing[0]['Enabled'] or not existing[0]['Active']: raise RuntimeError('Existing cleanup timer needs manual inspection')
-                print(json.dumps(existing[0])); sys.exit(0)
+                if payload['unit']=='v8-ci-clean' and existing[0]['Unit']==legacy_unit+'.timer':
+                    migration=existing[0]['Unit']
+                    if run('systemctl','is-active',legacy_unit+'.service').stdout.strip() in ('active','activating','deactivating'): raise RuntimeError('Previous cleanup service is running')
+                    # Copy its effective schedule and retention, keeping the existing policy and locks intact.
+                    payload['service']='\n'.join(line for line in checked('systemctl','cat',legacy_unit+'.service','--no-pager').splitlines() if not line.startswith('#'))+'\n'
+                    payload['timer']='\n'.join(line for line in checked('systemctl','cat',migration,'--no-pager').splitlines() if not line.startswith('#')).replace(legacy_unit,payload['unit'])+'\n'
+                else:
+                    print(json.dumps(existing[0])); sys.exit(0)
             created=[]
             new_policy=False
+            disabling_legacy=False
             private_dirs=[]
             os.umask(0o077)
             unit=payload['unit']
@@ -284,8 +354,12 @@ public sealed class ServerAutoClean
                 final=[item for item in final if item['Unit']==unit+'.timer']
                 if len(final)!=1 or not final[0]['Enabled'] or not final[0]['Active'] or not final[0]['Next'] or final[0]['Next']=='n/a':
                     raise RuntimeError('Timer next activation was not confirmed')
+                if migration:
+                    disabling_legacy=True
+                    checked('systemctl','disable','--now',migration)
                 print(json.dumps(final[0]))
             except BaseException:
+                if disabling_legacy: run('systemctl','enable','--now',migration)
                 if timer in created: run('systemctl','disable','--now',unit+'.timer')
                 for path in reversed(created): os.unlink(path)
                 if created: run('systemctl','daemon-reload')

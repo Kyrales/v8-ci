@@ -17,6 +17,67 @@ public partial class ServersView
     private readonly Dictionary<Guid,RemoteImageInputs> imageDrafts = [];
     private bool imageTimerRegistered;
 
+    private async Task StartNewServerBuildAsync(ServerProfile profile,IServerSsh transport,CancellationToken ct)
+    {
+        await using(var lease=await AcquireServerInputLeaseAsync(profile,ct))
+        {
+            profile=CurrentProfile(profile);
+            if(profile.LocalImageDelivery is not null||profile.PendingMaintenance is not null||profile.PendingImageChange is not null)
+                throw new IOException("Сначала завершите текущую операцию с образом.");
+            if(profile.ImageOperationId is {} operation)
+                profile=await ResetServerBuildAsync(profile,transport,operation,ct);
+        }
+        await ShowImageBuild(profile,transport,ct);
+    }
+
+    internal static FileStream AcquireServerBuildPreparation(Guid operation)
+    {
+        var directory=Storage.UserStorage.PathFor("service/server-image-preparations");
+        Directory.CreateDirectory(directory);
+        try
+        {
+            return new FileStream(Path.Combine(directory,operation.ToString("N")+".lock"),
+                FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None,1,FileOptions.DeleteOnClose);
+        }
+        catch(IOException error) when((error.HResult&0xffff) is 32 or 33)
+        {
+            throw new IOException("Подготовка прежней сборки ещё выполняется. Дождитесь её завершения.",error);
+        }
+    }
+
+    private Task<ServerProfile> ResetServerBuildAsync(ServerProfile profile,IServerSsh transport,Guid operation,CancellationToken ct)
+        => ResetServerBuildAsync(profile,transport,operation,ct,()=>ClearServerBuild(profile,operation));
+
+    internal static async Task<ServerProfile> ResetServerBuildAsync(ServerProfile profile,IServerSsh transport,Guid operation,
+        CancellationToken ct,Func<ServerProfile> clear)
+    {
+        using var preparation=AcquireServerBuildPreparation(operation);
+        var builder=new ServerImageBuild(transport,profile);
+        var state=await builder.GetStatusAsync(operation,ct,confirmAbsence:true);
+        if(state is not null)
+        {
+            if(!(state.Verified||state.Status is "failed" or "succeeded" or "ready"))
+                throw new IOException("Прежняя сборка ещё не завершена. Откройте сборку и проверьте состояние.");
+            if(profile.PendingImageInputs is not null&&state.Status!="failed")
+                throw new IOException("Прежний образ ещё требует применения. Откройте сборку и завершите обновление образа.");
+            await builder.RequireFinalizationIdleAsync(operation,ct);
+        }
+        ct.ThrowIfCancellationRequested();
+        return clear();
+    }
+
+    private ServerProfile ClearServerBuild(ServerProfile profile,Guid operation)
+    {
+        var key=LocalProjectKey.From(Shell.Documents??throw new IOException("Откройте проект перед сборкой."));
+        return store.UpdateConnected(profile,key,current=>
+        {
+            if(current.ImageOperationId!=operation || current.LocalImageDelivery is not null ||
+                current.PendingMaintenance is not null || current.PendingImageChange is not null)
+                throw new IOException("Состояние операции изменилось. Обновите карточку сервера.");
+            return current with {ImageOperationId=null,PendingImageInputs=null};
+        });
+    }
+
     private async Task ShowImageBuild(ServerProfile profile, IServerSsh transport, CancellationToken ct)
     {
         // Card buttons may capture a profile before a completed build saved its inputs.
@@ -33,6 +94,11 @@ public partial class ServersView
         }
         Shell.ServersPageTitle = "Обновить CI-образ";
         ServerToolbar.Visibility = Visibility.Collapsed;
+        if (profile.LocalImageDelivery is not null)
+        {
+            await ResumeLocalTransferAsync(profile,transport,LocalProjectKey.From(Shell.Documents!),ct,observeOnly:true);
+            return;
+        }
         if (profile.ImageOperationId is { } active)
         {
             await ShowBuildStatusAsync(profile, transport, active, ct);
@@ -44,11 +110,24 @@ public partial class ServersView
             var folder=Shell.Documents is { } documents?Path.GetFileName(documents.Project.RepositoryPath.TrimEnd('\\','/')):null;
             profile=profile with {ImageRepository=ServerImageTarget.Repository(profile,folder)};
         }
-        ContentPanel.Children.Add(Text(profile.Name + " · Сборка на сервере"));
+        var buildLocation=Text(profile.Name + " · Сборка на сервере");
+        ContentPanel.Children.Add(buildLocation);
         var steps = Text("Состав образа → Проверка");
         steps.FontWeight = FontWeights.SemiBold;
         steps.Margin = new Thickness(0, 10, 0, 6);
         ContentPanel.Children.Add(steps);
+        if(store.Load().Any(item=>item.Id==profile.Id))
+        {
+            await using var inputLease=await AcquireServerInputLeaseAsync(profile,ct);
+            try
+            {
+                if(!profile.DoNotStoreDistributions)await ServerSoftwareMigration.RunAsync(transport,store,profile,ct);
+                else await ServerRunnerStorage.NormalizeAsync(transport,store,profile,ct);
+            }
+            catch(Exception error) when(error is IOException or TimeoutException or ArgumentException or Renci.SshNet.Common.SshException)
+            { StatusText.Text="Не удалось проверить сохранённые дистрибутивы. Выберите доступные исходные файлы. "+error.Message; }
+            profile=CurrentProfile(profile);
+        }
         var composition = new ImageCompositionView(this, profile.ImageInputs, true, imageDrafts.GetValueOrDefault(profile.Id));
         ContentPanel.Children.Add(composition);
         var basePassword = composition.BasePassword;
@@ -56,6 +135,15 @@ public partial class ServersView
         var service = new ServerImageBuild(transport, profile);
         ImageRegistryEditor? destination = null;
         Button? check = null;
+        CheckBox? buildHere = null;
+        IReadOnlyList<string> serverRegistryChoices=[];
+        try
+        {
+            var registryConfig=await RegistryDockerConfig.ForServerAsync(transport,profile,ct);
+            serverRegistryChoices=KnownRegistries(RegistryDockerConfig.ServerKey(profile,registryConfig));
+        }
+        catch(Exception error) when(TransferError(error))
+        { StatusText.Text="Список сохранённых registry недоступен. Адрес можно ввести вручную."; }
         var validation = Text("");
         validation.SetResourceReference(TextBlock.ForegroundProperty,"ErrorBrush");
         AutomationProperties.SetName(validation,"Ошибка состава CI-образа");
@@ -63,6 +151,7 @@ public partial class ServersView
         RemoteImageInputs ReadInputs() => composition.ReadInputs() with
         {
             TargetRepository = ServerImageTarget.QualifiedRepository(profile),
+            UpdateRegistry=destination?.Publication.IsChecked==true,
             ProjectName = Shell.Documents?.Project.Name,
             ServerWithoutInternet = profile.ServerWithoutInternet, ImageFilesDirectory = profile.ImageFilesDirectory
         };
@@ -73,7 +162,8 @@ public partial class ServersView
                 var layout = service.Describe(id, ReadInputs());
                 var slash = layout.Reference.IndexOf('/');
                 destination?.SetReference(layout.Reference[..slash], layout.Reference[slash..]);
-                composition.SetServerPaths(layout);
+                composition.SetServerPaths(layout,buildHere?.IsChecked!=true);
+                buildLocation.Text=profile.Name+(buildHere?.IsChecked==true?" · Сборка на ПК и передача на сервер":" · Сборка на сервере");
                 validation.Text="";
                 if(check is not null)check.IsEnabled=true;
             }
@@ -91,14 +181,43 @@ public partial class ServersView
             service = new ServerImageBuild(transport, profile); Refresh(); return Task.CompletedTask;
         });
         ContentPanel.Children.Add(destination);
+        destination.SetKnownRegistries(serverRegistryChoices);
+        buildHere = new CheckBox { Content = "Собирать образ на текущем ПК", IsChecked = false, Margin = new Thickness(0, 8, 0, 8) };
+        async Task ChangeBuildLocationAsync()
+        {
+            if(buildHere.IsChecked==true)
+            {
+                destination.SetKnownRegistries([]);
+                try
+                {
+                    var owner=LocalOwner(Shell.Documents!);
+                    var desktop=await new V8Ci.Gui.Docker.LocalDesktop(DockerExecutable(),Shell.Operations).ProbeAsync(owner,ct);
+                    if(buildHere.IsChecked==true)
+                        destination.SetKnownRegistries(KnownRegistries(DesktopRegistryKey(desktop,RegistryDockerConfig.ForDesktop(owner))));
+                }
+                catch(Exception error) when(TransferError(error))
+                { StatusText.Text="Не удалось прочитать список registry на ПК. Проверьте Docker Desktop перед сборкой."; }
+            }
+            else destination.SetKnownRegistries(serverRegistryChoices);
+            Refresh();
+        }
+        buildHere.Checked+=async(_,_)=>await ChangeBuildLocationAsync();
+        buildHere.Unchecked+=async(_,_)=>await ChangeBuildLocationAsync();
+        ContentPanel.Children.Add(buildHere);
         ContentPanel.Children.Add(validation);
         composition.Changed += (_, _) => Refresh();
-        check = Button("Проверить состав", () =>
+        check = Button("Проверить состав", async () =>
         {
             var inputs = ReadInputs();
             var preview = service.Preview(id, inputs);
             imageDrafts[profile.Id] = inputs;
             var form = ContentPanel.Children.Cast<UIElement>().ToArray();
+            if (buildHere.IsChecked == true)
+            { await ShowLocalTransferPreviewAsync(profile,transport,inputs,basePassword,form,ct,
+                ()=>buildHere.IsChecked==true&&ReadInputs()==inputs); return; }
+            inputs=await CheckRegistryPublicationAsync(inputs,profile,transport,null,ct);
+            if(buildHere.IsChecked==true||ReadInputs()!=inputs with{RegistryDockerConfigDirectory=null,RegistryDockerEndpoint=null,RegistryDockerEngineId=null})
+                throw new IOException("Настройки изменились во время проверки registry. Проверьте состав повторно.");
             ContentPanel.Children.Clear();
             ContentPanel.Children.Add(Text(profile.Name + " · Проверка состава"));
             AddImageSummary("Исходная база", inputs.Base.LocalPath, preview.BasePath);
@@ -115,17 +234,29 @@ public partial class ServersView
             if (preview.ActivationUnavailableReason is { } reason) ContentPanel.Children.Add(Text(reason));
             var build = Button("Собрать на сервере", async () =>
             {
+                await RequirePublicationConnectionAsync(inputs,profile,transport,null,ct);
                 if (!Confirm($"Скопировать выбранные файлы и собрать {preview.Reference} на {profile.Name}?", "Собрать CI-образ")) return;
+                await using var inputLease=await AcquireServerInputLeaseAsync(profile,ct);
                 var missing = await service.VerifyInputsAsync(inputs, ct);
                 if (missing.Length > 0) throw new IOException("Сохранённые файлы недоступны: " + string.Join(", ", missing) + ". Выберите соответствующие компоненты заново; для v8-runner выберите репозиторий или версию.");
                 // BuildAsync selects reuse versus rebuild before checking the corresponding storage budget.
-                SaveProfile(profile = CurrentProfile(profile) with { ImageOperationId = id, PendingImageInputs = inputs,ImageRepository=profile.ImageRepository });
+                var projectKey=LocalProjectKey.From(Shell.Documents??throw new IOException("Откройте проект перед сборкой."));
+                using var preparation=AcquireServerBuildPreparation(id);
+                profile=store.UpdateConnected(profile,projectKey,current=>
+                {
+                    if(current.LocalImageDelivery is not null||current.ImageOperationId is not null||current.PendingMaintenance is not null||current.PendingImageChange is not null)
+                        throw new IOException("Сначала завершите текущую операцию с образом.");
+                    ServerProjectProfiles.RequireUnsharedBuildTarget(current,preview.Reference);
+                    return current with{ImageOperationId=id,PendingImageInputs=inputs,ImageRepository=profile.ImageRepository};
+                });
+                await inputLease.DisposeAsync();
+                selected=profile;
                 var password = basePassword.Password;
                 basePassword.Clear();
                 var progressView=new RemoteImageBuildProgressView(preview.Reference,inputs.ServerWithoutInternet,preview.RequiresPush);
                 ContentPanel.Children.Clear();
                 ContentPanel.Children.Add(progressView);
-                if(inputs.ServerWithoutInternet)AddImageSummary("Каталог файлов для образа",inputs.ImageFilesDirectory,"/srv/v8-ci/offline-cache");
+                if(inputs.ServerWithoutInternet)ContentPanel.Children.Add(Row(OfflineServerSettings.DirectoryLabel,inputs.ImageFilesDirectory));
                 StatusText.Text = "";
                 try { await service.BuildAsync(id, inputs, password, ct,
                     new Progress<string>(value =>
@@ -144,12 +275,12 @@ public partial class ServersView
                     if (!ct.IsCancellationRequested)
                     {
                         // A disk/probe failure before remote staging must not leave a phantom active operation.
-                        if(await service.GetStatusAsync(id,ct) is null)
+                        if(await service.GetStatusAsync(id,ct,confirmAbsence:true) is null)
                         {
                             var current=CurrentProfile(profile);
                             if(current.ImageOperationId==id)
                             {
-                                SaveProfile(profile=current with {ImageOperationId=null,PendingImageInputs=null});
+                                profile=ClearServerBuild(current,id);
                                 imageDrafts[profile.Id]=inputs;
                                 await ShowImageBuild(profile,transport,ct);
                             }
@@ -158,6 +289,7 @@ public partial class ServersView
                     }
                     throw;
                 }
+                preparation.Dispose();
                 await ShowBuildStatusAsync(profile, transport, id, ct);
             });
             build.SetResourceReference(StyleProperty, "PrimaryButton");
@@ -168,7 +300,7 @@ public partial class ServersView
             })));
         });
         check.SetResourceReference(StyleProperty, "PrimaryButton");
-        ContentPanel.Children.Add(Buttons(check, Button("Назад", () => { basePassword.Clear(); ShowCard(); })));
+        ContentPanel.Children.Add(Buttons(check, Button("Отмена", () => { basePassword.Clear(); ShowCard(); })));
         Refresh();
         await Task.CompletedTask;
     }
@@ -259,7 +391,7 @@ public partial class ServersView
             ContentPanel.Children.Clear();
             ContentPanel.Children.Add(Row("Состояние сборки","Запись операции не найдена. Проверьте соединение перед повтором."));
             ContentPanel.Children.Add(Buttons(Button("Обновить",() => ShowBuildStatusAsync(profile,transport,operation,ct)),
-                Button("Вернуться к составу",() => { SaveProfile(profile with { ImageOperationId = null }); ShowCard(); })));
+                Button("Вернуться к составу",() => StartNewServerBuildAsync(profile,transport,ct))));
             return;
         }
         if(result.Verified && (profile.PendingImageInputs ?? profile.ImageInputs) is { } composition)
@@ -274,41 +406,32 @@ public partial class ServersView
                 publishing.Update(requiresPush?"publish":"verify",requiresPush?"Публикация итогового тега образа":"Сохранение имени образа на сервере");
                 ContentPanel.Children.Clear();
                 ContentPanel.Children.Add(publishing);
-                var before=result;
-                PendingImageChange? replacement=null;
-                async Task Finalize(CancellationToken cancel)
-                {
-                    result=await finalizer.FinalizeAsync(before,composition,cancel,async previous=>
-                    {
-                        if(profile.CiProvider!="GitLab" || profile.WorkingImage!=target) return;
-                        if(previous.Length==0) throw new IOException("Не найден digest прежнего рабочего образа. Замена остановлена.");
-                        var images=await Registry(profile,transport).ListImagesAsync(cancel);
-                        var old=images.SingleOrDefault(image=>image.Reference==target) ?? throw new IOException("Рабочий образ отсутствует на сервере.");
-                        var digest=previous.Split('@',2)[1];
-                        if(DigestFor(old)!=digest) throw new IOException("Локальный рабочий образ отличается от registry.");
-                        replacement=new(target,old.Id,digest,target,before.ImageId!,before.Digest ?? "");
-                        SaveProfile(CurrentProfile(profile) with {PendingImageChange=replacement});
-                    });
-                    if(result.Reference==target && !result.Verified) throw new IOException("Итоговый тег не прошёл проверку.");
-                    if(replacement is not null && result.Reference==target)
-                    {
-                        replacement=replacement with {NextDigest=result.Digest!};
-                        SaveProfile(CurrentProfile(profile) with {PendingImageChange=replacement});
-                    }
-                }
-                if(profile.CiProvider=="GitLab" && finalizer.Preview(operation,composition).RequiresPush) await CoordinateGitLab(profile,transport,Finalize,ct,imageSwitch:true);
-                else await Finalize(ct);
-                profile=CurrentProfile(profile);
-                if(replacement is not null)
-                {
-                    if(result.Reference==target)
-                        profile=profile with {RollbackImage=target[..target.LastIndexOf(':')]+"@"+replacement.PreviousDigest,
-                            RollbackImageId=replacement.PreviousId,RollbackImageDigest=replacement.PreviousDigest};
-                    SaveProfile(profile=profile with {PendingImageChange=null});
-                }
-                if(result.Reference!=target) result=result with {Status="failed",Stage="publish",Verified=false};
-                ContentPanel.Children.Clear();
             }
+            ServerProfile Update(Func<ServerProfile,ServerProfile> change)
+            {
+                profile=store.UpdateConnected(CurrentProfile(profile),LocalProjectKey.From(Shell.Documents!),change);
+                selected=profile;
+                Shell.RefreshConnectedProfile(profile);
+                return profile;
+            }
+            (profile,result)=await FinalizeImageCandidateAsync(profile,transport,composition,result,Update,ct);
+            if(composition.UpdateRegistry==true&&result.Verified&&result.Reference==target)
+            {
+                var publication=await finalizer.ReadPublicationAsync(operation,ct);
+                if(publication is null && profile.ImageOperationId==operation &&
+                    profile.PendingImageInputs?.UpdateRegistry==true && profile.PendingMaintenance is null)
+                    publication=await WithProtectedRegistryPushAsync(profile,transport,target,
+                        token=>
+                        {
+                            var currentProfile=CurrentProfile(profile);
+                            if(currentProfile.PendingMaintenance is {} pending)
+                                SaveProfile(currentProfile with{PendingMaintenance=pending with{RemotePublicationOperationId=operation}});
+                            return finalizer.PublishFinalizedAsync(result,composition,token);
+                        },ct);
+                profile=CurrentProfile(profile);
+                result=result with{Publication=publication??new(RegistryPublicationStatus.Unconfirmed)};
+            }
+            ContentPanel.Children.Clear();
         }
         var snapshot=profile.PendingImageInputs??profile.ImageInputs;
         var displayPlan=snapshot is null?null:new ServerImageBuild(transport,profile).Describe(operation,ServerImageBuild.OperationInputs(result,snapshot));
@@ -317,6 +440,8 @@ public partial class ServersView
             displayPlan?.RequiresPush??false);
         if(result.Verified || result.Status=="failed")ShowResult(result.Verified?result.Stage=="reused"?"CI-образ не изменился. Отдельные образы подготовлены.":"CI-образ собран и проверен.":"Сборка образа завершилась ошибкой.",result.Verified);
         else StatusText.Text="";
+        if(result.Publication is {} publicationResult)
+            StatusText.Text=publicationResult.Message;
         progressView.Update(result.Stage,result.Status=="staging"?"Передача файлов не завершена. Состояние можно восстановить после подключения.":
             result.Status=="failed"?"Подробности ошибки в журнале ниже.":result.Stage=="sonar-scanner"?"Sonar Scanner: проверка и подготовка отдельного образа":result.Stage=="save-inputs"?"Сохранение файлов на сервере":"",
             result.Status,result.Verified);
@@ -352,7 +477,9 @@ public partial class ServersView
         }
         if (result.Verified)
         {
-            if(profile.LastBuiltImage!=result.Reference) SaveProfile(profile=CurrentProfile(profile) with {LastBuiltImage=result.Reference});
+            profile=CurrentProfile(profile);
+            if(profile.LastBuiltImage!=result.Reference||profile.LastBuiltImageId!=result.ImageId)
+                SaveProfile(profile=CurrentProfile(profile) with {LastBuiltImage=result.Reference,LastBuiltImageId=result.ImageId});
             if (profile.PendingImageInputs is { } pending)
             {
                 pending=ServerImageBuild.OperationInputs(result,pending) with
@@ -360,8 +487,22 @@ public partial class ServersView
                 var previous = new ServerImageBuild(transport,profile).Preview(operation,pending);
                 // Reuse does not promote files: keep their previously verified server locations,
                 // including older runner storage paths when the same runner was reselected locally.
-                SaveProfile(profile = profile with { ImageInputs = result.Stage=="reused"&&profile.ImageInputs is {} original
-                    ?original:previous.Promote(pending), PendingImageInputs = null });
+                var savedInputs = result.Stage=="reused"&&profile.ImageInputs is {} original
+                    ? ServerImageBuild.RememberLocalPaths(original,pending) : previous.Promote(pending);
+                savedInputs=savedInputs with{UpdateRegistry=pending.UpdateRegistry,
+                    RegistryDockerConfigDirectory=pending.RegistryDockerConfigDirectory,
+                    RegistryDockerEndpoint=pending.RegistryDockerEndpoint,RegistryDockerEngineId=pending.RegistryDockerEngineId};
+                SaveProfile(profile=profile with {ImageInputs=savedInputs,
+                    DistributionCleanupInputs=profile.ImageInputs is {} old&&old!=savedInputs
+                        ?[..profile.DistributionCleanupInputs,old]:profile.DistributionCleanupInputs});
+                await using var inputLease=await AcquireServerInputLeaseAsync(profile,ct);
+                await using var tagLease=await AcquireServerTagLeaseAsync(profile,result.Reference,ct);
+                profile=CurrentProfile(profile);
+                SaveProfile(profile = profile with { ImageInputs = savedInputs, PendingImageInputs = null });
+                if(!profile.DoNotStoreDistributions)await ServerSoftwareMigration.RunAsync(transport,store,profile,ct);
+                profile=CurrentProfile(profile);
+                await ServerDistributionCleanup.RunAsync(transport,store,profile,result.Reference,result.ImageId!,ct);
+                profile=CurrentProfile(profile);
                 imageDrafts.Remove(profile.Id);
             }
             await RefreshImageCount(profile,transport,ct);
@@ -371,7 +512,7 @@ public partial class ServersView
             {
                 ContentPanel.Children.Add(Row("Сейчас в GitLab",profile.WorkingImage));
                 ContentPanel.Children.Add(Row("Новый образ",result.Reference,Button("Использовать в GitLab",
-                    () => ActivateImageAsync(profile,transport,result.Reference,result.ImageId,result.Digest,ct))));
+                    () => ActivateImageAsync(profile,transport,result.Reference,result.ImageId,result.PublishedDigest,ct))));
             }
         }
         var finished = result.Verified || result.Status is "failed" or "succeeded" or "ready";
@@ -450,7 +591,7 @@ public partial class ServersView
                 throw new IOException("Опубликованный образ изменился. Переключение остановлено.");
             rollback = new(previous.Value,previousImage.Id,previousDigest,reference,expectedId,expectedDigest);
             if(Shell.Documents is not {} documents)throw new IOException("Откройте проект перед выбором образа.");
-            await CheckImageCompatibilityAsync(()=>V8Ci.Gui.Docker.ImageCompatibility.CheckRemoteAsync(transport,expectedId,V8Ci.Gui.Docker.ImageCompatibility.RequiresEdt(documents),operationCt));
+            await CheckImageCompatibilityAsync(()=>V8Ci.Gui.Docker.ImageCompatibility.CheckRemoteAsync(transport,expectedId,V8Ci.Gui.Docker.ImageCompatibility.RequiresEdt(documents),operationCt,profile.DockerConfigPath));
             var checkedTag=await transport.RunAsync("docker image inspect --format '{{.Id}}' -- "+ServerSsh.Quote(reference),operationCt);
             if(checkedTag.ExitCode!=0||checkedTag.Output.Trim()!=expectedId||await published.GetManifestDigestAsync(reference,operationCt)!=expectedDigest)
                 throw new IOException("Образ изменился во время проверки. Рабочий образ не изменён.");
@@ -515,7 +656,18 @@ public partial class ServersView
             var ownership = new RemoteMaintenanceLock(transport,browse.LockPath,browse.Owner);
             if (await ownership.IsOwnedAsync(ct))
             {
-                if (!Confirm("Убедитесь, что загрузка или удаление образа завершились, затем снимите блокировку операции.", "Завершить работу с образами")) return;
+                if(browse.RemotePublicationOperationId is {} remotePublication)
+                    await new ServerImageBuild(transport,profile).RequireFinalizationIdleAsync(remotePublication,ct);
+                else if(browse.LocalPublicationOperationId is {} localPublication)
+                {
+                    Shell.Operations.Refresh();
+                    var publicationRecord=Shell.Operations.Records.SingleOrDefault(item=>item.Id==localPublication)
+                        ??throw new IOException("Запись отправки недоступна. Завершение команды не подтверждено.");
+                    if(publicationRecord.State!=V8Ci.Gui.Execution.OperationState.Failed &&
+                        await V8Ci.Gui.Execution.OperationRecovery.InspectAsync(publicationRecord)!=V8Ci.Gui.Execution.ProcessObservation.Exited)
+                        throw new IOException("Сначала дождитесь подтверждённого завершения отправки.");
+                }
+                else if (!Confirm("Убедитесь, что загрузка или удаление образа завершились, затем снимите блокировку операции.", "Завершить работу с образами")) return;
                 await ownership.ReleaseAsync(ct);
             }
             else if (!await ownership.WasReleasedAsync(ct) && !await ownership.AbandonUnclaimedAsync(ct))
@@ -527,14 +679,13 @@ public partial class ServersView
         }
         async Task Verify(CancellationToken verifyCt)
         {
-            if(pending is not null && profile.ImageOperationId is { } operation)
+            if((profile.LocalImageDelivery?.DeliveryId??profile.ImageOperationId) is { } operation)
                 await new ServerImageBuild(transport,profile).RequireFinalizationIdleAsync(operation,verifyCt);
             if (pending is null)
             {
                 if (profile.PendingMaintenance is { ImageSwitch: true })
                 {
-                    var active = await provider.ReadImageVariableAsync(project,token,"*",verifyCt);
-                    if (active.Value != profile.WorkingImage) throw new IOException("Рабочий образ GitLab изменился. Нужна ручная сверка.");
+                    await VerifyUnchangedWorkingImageAsync(provider,project,token,profile.WorkingImage,verifyCt);
                     return;
                 }
                 var binary = ServerSsh.Quote(ServerSsh.ValidateAbsolutePath(profile.BinaryPath));
@@ -551,13 +702,14 @@ public partial class ServersView
                 return;
             }
             current = await provider.ReadImageVariableAsync(project,token,"*",verifyCt);
-            var actual = (await Registry(profile,transport).ListImagesAsync(verifyCt)).FirstOrDefault(image => image.Reference == current.Value);
-            var valid = actual is not null && ((current.Value == pending.NextReference && actual.Id == pending.NextId &&
+            var actual = (await Registry(profile,transport).ListImagesAsync(verifyCt)).FirstOrDefault(image => SameImageTag(image.Reference,current.Value));
+            var valid = actual is not null && ((SameImageTag(current.Value,pending.NextReference) && actual.Id == pending.NextId &&
                 (pending.NextDigest.Length==0 || DigestFor(actual) == pending.NextDigest)) ||
-                (current.Value == pending.PreviousReference && actual.Id == pending.PreviousId && DigestFor(actual) == pending.PreviousDigest));
-            if (!valid || await new ServerRegistry(transport,null,current.Value,profile.DockerConfigPath).GetManifestDigestAsync(current.Value,verifyCt) != DigestFor(actual!))
+                (SameImageTag(current.Value,pending.PreviousReference) && actual.Id == pending.PreviousId && DigestFor(actual) == pending.PreviousDigest));
+            var registryReference=actual is null?null:V8Ci.Gui.Docker.DockerResourceIdentity.NormalizeReference(actual.Reference);
+            if (!valid || await new ServerRegistry(transport,null,registryReference,profile.DockerConfigPath).GetManifestDigestAsync(registryReference!,verifyCt) != DigestFor(actual!))
                 throw new IOException("Не удалось подтвердить рабочий образ GitLab. Runner остаётся в текущем состоянии.");
-            nextConfirmed=current.Value==pending.NextReference && actual!.Id==pending.NextId;
+            nextConfirmed=SameImageTag(current.Value,pending.NextReference) && actual!.Id==pending.NextId;
         }
         await Verify(ct);
         if (profile.PendingMaintenance is { } maintenance)
@@ -566,7 +718,7 @@ public partial class ServersView
             await new GitLabMaintenance(provider,project,token,transport,MaintenanceLock(profile)).RecoverAsync(maintenance,Verify,ct);
         }
         if (pending is not null && nextConfirmed)
-            profile = profile with { WorkingImage = pending.NextReference,RollbackImage = pending.PreviousReference==pending.NextReference
+            profile = profile with { WorkingImage = current!.Value,RollbackImage = SameImageTag(pending.PreviousReference,pending.NextReference)
                     ? pending.PreviousReference[..pending.PreviousReference.LastIndexOf(':')]+"@"+pending.PreviousDigest : pending.PreviousReference,
                 RollbackImageId = pending.PreviousId,RollbackImageDigest = pending.PreviousDigest,ImageOperationId = null };
         SaveProfile(profile with { PendingMaintenance = null,PendingImageChange = null });

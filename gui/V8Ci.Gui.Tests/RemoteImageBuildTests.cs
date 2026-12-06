@@ -1,4 +1,5 @@
 using System.IO;
+using System.Security.Cryptography;
 using System.Text;
 using V8Ci.Gui.Servers;
 
@@ -6,6 +7,121 @@ namespace V8Ci.Gui.Tests;
 
 public sealed class RemoteImageBuildTests
 {
+    [Theory]
+    [InlineData(44, false, true)]
+    [InlineData(45, false, false)]
+    [InlineData(44, true, false)]
+    public async Task StartingNewBuildClearsOnlyConfirmedMissingAndIdleOperation(int statusExit, bool preparing, bool clears)
+    {
+        var id=Guid.NewGuid();
+        var profile=new ServerProfile {ImageOperationId=id,PendingImageInputs=new()};
+        var ssh=new FixtureSsh { StatusReadExit=statusExit };
+        using var preparation=preparing?V8Ci.Gui.Views.ServersView.AcquireServerBuildPreparation(id):null;
+        var cleared=false;
+        Task<ServerProfile> Reset() => V8Ci.Gui.Views.ServersView.ResetServerBuildAsync(profile,ssh,id,default,()=>
+        {
+            cleared=true;
+            return profile with {ImageOperationId=null,PendingImageInputs=null};
+        });
+        if(clears)
+        {
+            var result=await Reset();
+            Assert.Null(result.ImageOperationId);
+            Assert.Null(result.PendingImageInputs);
+        }
+        else await Assert.ThrowsAsync<IOException>(Reset);
+        Assert.Equal(clears,cleared);
+        if(preparing)Assert.Empty(ssh.Commands);
+    }
+
+    [Theory]
+    [InlineData(RegistryPublicationStatus.Published,true)]
+    [InlineData(RegistryPublicationStatus.Warning,false)]
+    [InlineData(RegistryPublicationStatus.Unconfirmed,false)]
+    public void ExplicitPublicationResultControlsActivationEvenWithALegacyDigest(RegistryPublicationStatus status,bool eligible)
+    {
+        var digest="sha256:"+new string('a',64);
+        var legacy=new RemoteImageBuildState(Operation,"succeeded","complete","registry.example/ci:tag",
+            digest,digest,null,null,"",true);
+        Assert.True(legacy.IsActivationEligible);
+        var current=legacy with{Publication=new(status,digest)};
+        Assert.Equal(eligible,current.IsActivationEligible);
+        Assert.Equal(eligible?digest:null,current.PublishedDigest);
+    }
+
+    [Theory]
+    [InlineData("warning", RegistryPublicationStatus.Warning)]
+    [InlineData("unconfirmed", RegistryPublicationStatus.Unconfirmed)]
+    [InlineData("published sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", RegistryPublicationStatus.Published)]
+    public async Task ReopeningPublicationOnlyReadsItsReceipt(string receipt, RegistryPublicationStatus expected)
+    {
+        var ssh = new FixtureSsh { PublicationReceipt = receipt };
+        var reopened = new ServerImageBuild(ssh, Profile);
+        var result = await reopened.ReadPublicationAsync(Operation, default);
+        Assert.Equal(expected, result!.Status);
+        Assert.Single(ssh.Commands,command=>!command.Command.StartsWith("# v8-ci-operation-path",StringComparison.Ordinal));
+        Assert.DoesNotContain(ssh.Commands, command => command.Command == "bash -s" ||
+            command.Command.Contains("docker push", StringComparison.Ordinal));
+        Assert.Empty(ssh.Uploads);
+    }
+
+    [Fact]
+    public async Task PublicationReadTimeoutIsUnconfirmed()
+    {
+        var builder=new ServerImageBuild(new FixtureSsh{PublicationReadTimeout=true},Profile);
+        var result=await builder.ReadPublicationAsync(Operation,default);
+        Assert.Equal(RegistryPublicationStatus.Unconfirmed,result!.Status);
+    }
+
+    [Theory]
+    [InlineData(44, true)]
+    [InlineData(45, false)]
+    public async Task OnlyAnAbsentPublicationReceiptCanBeRetried(int exit, bool absent)
+    {
+        var builder=new ServerImageBuild(new FixtureSsh{PublicationReadExit=exit},Profile);
+        var result=await builder.ReadPublicationAsync(Operation,default);
+        if(absent)Assert.Null(result);
+        else Assert.Equal(RegistryPublicationStatus.Unconfirmed,result?.Status);
+    }
+
+    [Theory]
+    [InlineData("warning",RegistryPublicationStatus.Warning)]
+    [InlineData("unconfirmed",RegistryPublicationStatus.Unconfirmed)]
+    public async Task PublicationFailurePreservesVerifiedBuild(string receipt,RegistryPublicationStatus expected)
+    {
+        var ssh=new FixtureSsh{PublicationReceipt=receipt};
+        var builder=new ServerImageBuild(ssh,Profile);
+        var inputs=Inputs() with{TargetRepository="registry.example/ci",UpdateRegistry=true,RegistryDockerConfigDirectory="/auth",RegistryDockerEngineId="expected-engine"};
+        var reference=builder.Preview(Operation,inputs).Reference;
+        var state=new RemoteImageBuildState(Operation,"succeeded","complete",reference,
+            "sha256:"+new string('a',64),null,null,"0.1.0","",true);
+        var publication=await builder.PublishFinalizedAsync(state,inputs,default);
+        Assert.Equal(expected,publication.Status);
+        Assert.True(state.Verified);
+        Assert.Equal("succeeded",state.Status);
+        var script=ssh.Commands.Single(item=>item.Command=="bash -s").Input!;
+        Assert.Contains("docker --config '/auth' push",script);
+        Assert.Contains("info --format '{{.ID}}'",script);
+        Assert.Contains("'expected-engine'",script);
+        Assert.DoesNotContain("image rm",script);
+        Assert.DoesNotContain("docker_cmd tag",script);
+        Assert.Contains("if [[ -e \"$op/publication\" ]]; then exit 0; fi",script);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ExplicitPublicationDoesNotCouplePushToFinalTagPromotion(bool publish)
+    {
+        var inputs=Inputs() with{TargetRepository="registry.example/ci",UpdateRegistry=publish};
+        var plan=new ServerImageBuild(new FixtureSsh(),Profile).Preview(Operation,inputs);
+        Assert.False(plan.RequiresPush);
+        Assert.Equal(publish,plan.PublishAfterBuild);
+        Assert.Equal(publish,plan.IsActivationEligible);
+        var legacy=new ServerImageBuild(new FixtureSsh(),Profile).Preview(Operation,inputs with{UpdateRegistry=null});
+        Assert.True(legacy.RequiresPush);
+    }
+
     private static readonly Guid Operation = Guid.Parse("41eec743-44ce-461d-8b79-12a95b080b26");
     private static readonly ServerProfile Profile = new() { Host = "build.example" };
 
@@ -174,7 +290,7 @@ public sealed class RemoteImageBuildTests
         Assert.Equal("running", result.Status);
         Assert.Equal("runner", result.Stage);
         Assert.Equal("runner is compiling", result.Log);
-        Assert.Single(ssh.Commands);
+        Assert.Single(ssh.Commands,command=>!command.Command.StartsWith("# v8-ci-operation-path",StringComparison.Ordinal));
         Assert.Empty(ssh.Uploads);
     }
 
@@ -193,7 +309,8 @@ public sealed class RemoteImageBuildTests
 
         Assert.Equal("running", result.Status);
         Assert.Contains(ssh.Uploads, item => item.Contents == "runtime");
-        Assert.Contains(ssh.Uploads, item => item.Contents == "base contents");
+        Assert.EndsWith("/context/inputs/base.dt", Assert.Single(ssh.Uploads, item => item.Contents == "base contents").Path);
+        Assert.EndsWith("/context/inputs/platform.run", Assert.Single(ssh.Uploads, item => item.Contents == "platform contents").Path);
         var script = Assert.Single(ssh.Uploads, item => item.Path.EndsWith("/build.sh")).Contents;
         Assert.DoesNotContain("git -C", script);
         Assert.DoesNotContain("buildx build", script);
@@ -201,7 +318,8 @@ public sealed class RemoteImageBuildTests
         Assert.Contains(ssh.Uploads,item=>item.Contents=="runner contents");
         Assert.DoesNotContain("{{INPUT_",script);
         Assert.DoesNotContain("{{INPUTS_",script);
-        Assert.Contains("/v8-runner/develop/v8-runner' 700",script);
+        Assert.Contains("/v8-runner/",script);
+        Assert.Contains("/v8-runner' 700",script);
         Assert.Contains("exec 7>>\"$input_lock\"",script);
         Assert.DoesNotContain("exec 9>>\"$input_lock\"",script);
         Assert.DoesNotContain(ssh.Uploads,item=>item.Path.EndsWith("/builder/Dockerfile"));
@@ -278,7 +396,7 @@ public sealed class RemoteImageBuildTests
 
         Assert.All(ssh.Commands, item => Assert.DoesNotContain(secret, item.Command));
         Assert.All(ssh.Uploads, item => Assert.DoesNotContain(secret, item.Contents));
-        Assert.Contains("/P \"" + secret + "\"", Assert.Single(ssh.Commands, item => item.Input is not null).Input);
+        Assert.Contains("/P \"" + secret + "\"", Assert.Single(ssh.Commands, item => item.Input is not null && !item.Command.StartsWith("# v8-ci-",StringComparison.Ordinal)).Input);
     }
 
     [Fact]
@@ -300,6 +418,54 @@ public sealed class RemoteImageBuildTests
     {
         internal readonly List<RemoteImageTransferProgress> Values=[];
         public void Report(RemoteImageTransferProgress value)=>Values.Add(value);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task InterruptedUploadDiscardsRemoteStagingWithIndependentToken(bool cancel)
+    {
+        using var files=new LocalInputs();
+        using var stop=new CancellationTokenSource();
+        var ssh=new FixtureSsh { InterruptUpload=cancel ? () => { stop.Cancel(); stop.Token.ThrowIfCancellationRequested(); }
+            : () => throw new IOException("Connection lost") };
+
+        var error=await Record.ExceptionAsync(()=>Builder(ssh).BuildAsync(Operation,files.Inputs,null,stop.Token));
+
+        if(cancel)Assert.IsAssignableFrom<OperationCanceledException>(error);
+        else Assert.IsType<IOException>(error);
+        Assert.True(ssh.DiscardedStaging);
+        Assert.DoesNotContain(ssh.Commands,item=>item.Command.Contains("nohup timeout"));
+    }
+
+    [Theory]
+    [InlineData(false,false)]
+    [InlineData(true,false)]
+    [InlineData(true,true)]
+    public async Task SavedDistributionsAreClearedOnlyForAnEnabledPolicyAndMatchingImage(bool enabled,bool changed)
+    {
+        var ssh=new FixtureSsh{VerificationExit=changed?1:0};
+        var builder=new ServerImageBuild(ssh,Profile with{DoNotStoreDistributions=enabled});
+        var inputs=Inputs() with{Edt=new(@"C:\data\edt.tar.gz")};
+        var plan=builder.Describe(Operation,inputs);
+        var saved=plan.Promote(inputs);
+        var imageId="sha256:"+new string('a',64);
+        if(changed)
+        {
+            await Assert.ThrowsAsync<IOException>(()=>builder.RemoveStoredDistributionsAsync(saved,plan.Reference,imageId,default));
+            return;
+        }
+        var remaining=await builder.RemoveStoredDistributionsAsync(saved,plan.Reference,imageId,default);
+        Assert.Equal(saved.Base,remaining.Base);
+        if(!enabled) { Assert.Equal(saved,remaining); Assert.Empty(ssh.Commands); return; }
+        Assert.Null(remaining.Platform.ExistingServerPath);
+        Assert.Null(remaining.Edt!.ExistingServerPath);
+        Assert.Null(remaining.RunnerServerPath);
+        var remove=Assert.Single(ssh.Commands).Command.Split('\n').Last();
+        Assert.Contains(plan.PlatformPath,remove);
+        Assert.Contains(plan.EdtPath!,remove);
+        Assert.DoesNotContain(plan.BasePath,remove);
+        Assert.Contains(plan.RunnerPath,remove);
     }
 
     [Theory]
@@ -425,7 +591,7 @@ public sealed class RemoteImageBuildTests
         Assert.Contains("infobase --db-path",script);
         Assert.DoesNotContain("--password=",script);
         Assert.Contains("требуется доступная лицензия",script);
-        Assert.Equal(!ready&&!baseReady,ssh.Uploads.Any(item=>item.Contents=="base archive"));
+        Assert.Equal(!ready,ssh.Uploads.Any(item=>item.Contents=="base archive"));
         Assert.Contains(ssh.Uploads,item=>item.Contents.StartsWith("ARG V8_CI_SYSTEM_IMAGE"));
     }
 
@@ -489,6 +655,54 @@ public sealed class RemoteImageBuildTests
         Assert.Equal(target,promoted.Base.ExistingServerPath);Assert.NotNull(promoted.Base.StorageScope);
     }
 
+    [Theory]
+    [InlineData(RemoteBaseFormat.Dump, false)]
+    [InlineData(RemoteBaseFormat.Dump, true)]
+    [InlineData(RemoteBaseFormat.File, false)]
+    [InlineData(RemoteBaseFormat.File, true)]
+    public async Task LocalBaseReusesEqualServerBytesOtherwiseUploadsToRetainedPath(RemoteBaseFormat format, bool equal)
+    {
+        using var source=new LocalInputs(format);
+        var ssh=new FixtureSsh { BaseReuseExit=equal?0:44 };
+        var builder=Builder(ssh);
+        var seed=format==RemoteBaseFormat.Dump?"base.dt":"1Cv8.1CD";
+        var original=builder.Preview(Operation,source.Inputs);
+        var path="/srv/v8-ci/inputs/previous-project/base/"+(format==RemoteBaseFormat.Dump?"base.dt":"ib/1Cv8.1CD");
+        var inputs=source.Inputs with{BaseUploadTarget=new(path,original.StorageScope)};
+        var plan=builder.Preview(Operation,inputs);
+        Assert.Equal(path,plan.BasePath);
+        Assert.Empty(await builder.VerifyInputsAsync(inputs,default));
+        await builder.BuildAsync(Operation,inputs,null,default);
+        var compare=Assert.Single(ssh.Commands,item=>item.Command.StartsWith("# v8-ci-reuse-local-base",StringComparison.Ordinal)).Command;
+        var hash=Convert.ToHexStringLower(SHA256.HashData("base contents"u8));
+        Assert.Contains(path,compare);
+        Assert.Contains(hash,compare);
+        Assert.Equal(!equal,ssh.Uploads.Any(item=>item.Path.EndsWith("/inputs/"+seed,StringComparison.Ordinal)&&item.Contents=="base contents"));
+        Assert.Equal(!equal,ssh.Commands.Any(item=>item.Command.StartsWith("test -f ")&&
+            item.Command.Contains("/context/inputs/"+seed+"'")&&item.Command.Contains(hash)));
+        Assert.Contains("promote 'context/inputs/"+seed+"' '"+path+"' 600",ssh.Uploads.Single(item=>item.Path.EndsWith("/build.sh")).Contents);
+        var saved=plan.Promote(inputs);
+        Assert.Equal(path,saved.Base.ExistingServerPath);
+        Assert.Null(saved.BaseUploadTarget);
+        Assert.Equal(original.BasePath,builder.Preview(Operation,inputs with {BaseUploadTarget=new(path,new string('0',64))}).BasePath);
+        var rename=format==RemoteBaseFormat.Dump?"renamed.dt":"renamed";
+        Assert.Equal("/srv/v8-ci/inputs/previous-project/base/"+rename+
+            (format==RemoteBaseFormat.File?"/1Cv8.1CD":""),builder.Preview(Operation,inputs with {BaseName=rename}).BasePath);
+    }
+
+    [Fact]
+    public async Task ForeignServerBaseIsRejectedBeforeUploadingTheLocalFile()
+    {
+        using var source=new LocalInputs();
+        var ssh=new FixtureSsh { BaseReuseExit=45 };
+        var builder=Builder(ssh);
+        var plan=builder.Preview(Operation,source.Inputs);
+        var input=source.Inputs with{BaseUploadTarget=new(plan.BasePath,plan.StorageScope)};
+        var error=await Assert.ThrowsAsync<IOException>(()=>builder.BuildAsync(Operation,input,null,default));
+        Assert.Contains(plan.BasePath,error.Message);
+        Assert.DoesNotContain(ssh.Uploads,item=>item.Contents=="base contents");
+    }
+
     private sealed class Messages(List<string> messages):IProgress<string>
     { public void Report(string value)=>messages.Add(value); }
 
@@ -511,6 +725,10 @@ public sealed class RemoteImageBuildTests
 
     private sealed class FixtureSsh : IServerSsh
     {
+        public string? PublicationReceipt {get;init;}
+        public bool PublicationReadTimeout {get;init;}
+        public int? StatusReadExit {get;init;}
+        public int? PublicationReadExit {get;init;}
         public long StoredBytes {get;init;}=123;
         public string? ImageMetadata {get;init;}
         public bool ImageListMissing {get;init;}
@@ -519,8 +737,11 @@ public sealed class RemoteImageBuildTests
         public string FinalStatus { get; init; } = "running";
         public int VerificationExit { get; init; }
         public string? MissingPath { get; set; }
+        public int BaseReuseExit { get; init; } = 44;
         public bool SystemReady;
         public bool BaseReady;
+        public Action? InterruptUpload { get; init; }
+        public bool DiscardedStaging { get; private set; }
         private bool launched;
         public List<(string Command, string? Input)> Commands { get; } = [];
         public List<(string Path, string Contents)> Uploads { get; } = [];
@@ -529,6 +750,20 @@ public sealed class RemoteImageBuildTests
             string? standardInput = null, TimeSpan? timeout = null)
         {
             Commands.Add((command, standardInput));
+            if(command.StartsWith("# v8-ci-reuse-local-base",StringComparison.Ordinal))
+                return Task.FromResult(new ServerCommandResult(BaseReuseExit,"",""));
+            if(command.Contains("/publication'")&&PublicationReadTimeout)throw new TimeoutException("SSH timed out");
+            if(command.Contains("/publication'")&&PublicationReadExit is {} exit)
+                return Task.FromResult(new ServerCommandResult(exit,"",""));
+            if(command.Contains("/publication'")&&PublicationReceipt is not null)
+                return Task.FromResult(new ServerCommandResult(0,PublicationReceipt,""));
+            if(command.StartsWith("# v8-ci-system-storage describe",StringComparison.Ordinal))return Task.FromResult(new ServerCommandResult(44,"",""));
+            if(command.StartsWith("# v8-ci-input-sha",StringComparison.Ordinal))return Task.FromResult(new ServerCommandResult(0,new string('a',64),""));
+            if (command.Contains("rm -rf -- \"$op/context\"",StringComparison.Ordinal))
+            {
+                ct.ThrowIfCancellationRequested();
+                DiscardedStaging=true;
+            }
             if(command.StartsWith("# v8-ci-storage-image-list"))return Task.FromResult(new ServerCommandResult(ImageListMissing?1:0,"{\"ID\":\"sha256:"+new string('a',64)+"\",\"Size\":\"10.7GB\"}",""));
             if(command.StartsWith("# v8-ci-storage-image"))return Task.FromResult(ImageMetadata is null?new ServerCommandResult(1,"",""):new(0,ImageMetadata,""));
             if(command.StartsWith("# v8-ci-offline-probe",StringComparison.Ordinal))
@@ -540,6 +775,7 @@ public sealed class RemoteImageBuildTests
                 ?new ServerCommandResult(44,"","not found"):new(0,(command.Contains("seed.dt")?123:StoredBytes).ToString(System.Globalization.CultureInfo.InvariantCulture),""));
             if (command.Contains("tail -c", StringComparison.Ordinal))
             {
+                if(StatusReadExit is {} statusExit)return Task.FromResult(new ServerCommandResult(statusExit,"",""));
                 var state = Existing ?? (launched ? $"v8-ci-remote:{Operation:N}\n{FinalStatus}\trunner\t-\t-\t-\t-\nbuild log" : null);
                 return Task.FromResult(state is null ? new ServerCommandResult(44, "", "") : new(0, state, ""));
             }
@@ -553,6 +789,7 @@ public sealed class RemoteImageBuildTests
         {
             using var reader = new StreamReader(source, Encoding.UTF8, leaveOpen: true);
             Uploads.Add((remotePath, await reader.ReadToEndAsync(ct)));
+            InterruptUpload?.Invoke();
         }
 
         public Task DownloadAsync(string remotePath, Stream target, CancellationToken ct) => throw new NotSupportedException();

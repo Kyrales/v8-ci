@@ -1,0 +1,82 @@
+import base64,datetime,fcntl,json,os,pathlib,re,stat,sys,tempfile
+# {{STORAGE_PERMISSIONS}}
+p=json.loads(base64.b64decode(sys.argv[1]))
+root=pathlib.Path(p['Root']);base=root/'ci-image-builds';legacy=pathlib.Path(p['Legacy'])
+def physical(path):
+ s=path.lstat()
+ if path.resolve()!=path or not stat.S_ISDIR(s.st_mode) or s.st_uid!=os.geteuid():raise ValueError('Unsafe operation directory')
+def metadata(path):
+ if path.is_symlink() or not path.is_file() or path.stat().st_uid!=os.geteuid() or path.stat().st_size>65536:raise ValueError('Unsafe operation metadata')
+ return json.loads(path.read_text())
+def atomic(path,value):
+ fd,name=tempfile.mkstemp(prefix='.metadata-',dir=path.parent)
+ try:
+  with os.fdopen(fd,'w') as stream:json.dump(value,stream);stream.flush();os.fsync(stream.fileno())
+  os.replace(name,path)
+ finally:
+  if os.path.exists(name):os.unlink(name)
+def records():
+ if p.get('ConfirmAbsence'):
+  for project in base.iterdir():
+   if not stat.S_ISDIR(project.lstat().st_mode):continue
+   for operation in project.iterdir():
+    if not stat.S_ISDIR(operation.lstat().st_mode):continue
+    record=operation/'operation.json'
+    try:record.lstat()
+    except FileNotFoundError:continue
+    value=metadata(record)
+    if not isinstance(value,dict):raise ValueError(f'Invalid operation metadata: {record}')
+    yield record,value
+  return
+ for record in base.glob('*/*/operation.json'):
+  try:value=metadata(record)
+  except (ValueError,OSError):continue
+  if isinstance(value,dict):yield record,value
+if p['Create']:
+ storage_root(root,create=True)
+ working_directory(base,create=True)
+ working_directory(root/'locks',create=True)
+if p.get('ConfirmAbsence'):
+ try:legacy.lstat()
+ except FileNotFoundError:pass
+ else:physical(legacy);print(legacy);sys.exit(0)
+ try:base.lstat()
+ except FileNotFoundError:print(legacy);sys.exit(0)
+ physical(base)
+elif legacy.exists():
+ physical(legacy);print(legacy);sys.exit(0)
+if not base.exists() and not p['Create']:
+ print(legacy);sys.exit(0)
+if not p['Create']:
+ for record,value in records():
+  if value.get('Id')==p['Id'] and value.get('Scope')==p['Scope']:
+   physical(record.parent);print(record.parent);sys.exit(0)
+ print(legacy);sys.exit(0)
+lockpath=root/'locks/layout.lock'
+with os.fdopen(open_storage_lock(lockpath),'r+') as lock:
+ fcntl.flock(lock,fcntl.LOCK_EX)
+ for record,value in records():
+  if value.get('Id')==p['Id'] and value.get('Scope')==p['Scope']:
+   physical(record.parent);print(record.parent);sys.exit(0)
+ label=re.sub(r'[^\w.-]+','-',p['Label']).strip('.-')[:60] or 'project'
+ project=None
+ for suffix in range(10000):
+  path=base/(label if suffix==0 else label+'-'+str(suffix+1))
+  try:
+   path.mkdir(mode=0o700)
+   atomic(path/'.project.json',{'Scope':p['Scope']});project=path;break
+  except FileExistsError:
+   physical(path)
+   marker=path/'.project.json'
+   try:
+    if marker.exists() and metadata(marker).get('Scope')==p['Scope']:project=path;break
+   except (ValueError,OSError):continue
+ if project is None:raise ValueError('Project name unavailable')
+ stamp=datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d_%H-%M-%S')
+ for suffix in range(10000):
+  operation=project/(stamp if suffix==0 else stamp+'-'+str(suffix+1))
+  try:operation.mkdir(mode=0o700);break
+  except FileExistsError:continue
+ else:raise ValueError('Operation name unavailable')
+ atomic(operation/'operation.json',{'Version':1,'Id':p['Id'],'Scope':p['Scope']})
+ print(operation)

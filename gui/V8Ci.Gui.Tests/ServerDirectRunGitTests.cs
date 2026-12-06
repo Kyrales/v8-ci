@@ -88,6 +88,12 @@ public sealed class ServerDirectRunGitTests
             var hash = "sha256:" + new string('a', 64);
             if (command.Contains("image ls --digests")) return Task.FromResult(new ServerCommandResult(0, "ci\tready\t" + hash + "\t<none>", ""));
             if (command.Contains("label=v8-ci.runtime")) return Task.FromResult(new ServerCommandResult(0, hash, ""));
+            if (standardInput?.Contains("def allocate(") == true)
+            {
+                using var encoded = JsonDocument.Parse(standardInput.Split('\n')[1]["p=json.loads(".Length..^1]);
+                using var payload = JsonDocument.Parse(encoded.RootElement.GetString()!);
+                return Task.FromResult(new ServerCommandResult(0,JsonSerializer.Serialize(payload.RootElement.GetProperty("home").GetString()+"/project/2026-12-04_12-00-00"),""));
+            }
             if (standardInput?.Contains("tarfile.open") == true)
             {
                 using var encoded = JsonDocument.Parse(standardInput.Split('\n')[1]["p=json.loads(".Length..^1]);

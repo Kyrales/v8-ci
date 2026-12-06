@@ -5,6 +5,53 @@ using System.Windows.Controls;
 namespace V8Ci.Gui.Tests;
 public sealed class ServerRunImagesTests
 {
+    [Fact]
+    public void CheckedImagesSurviveSelectionChangesAndAreScopedToExactImageAndEndpoint()
+    {
+        var key = new LocalProjectKey("project", Path.Combine(Path.GetTempPath(), "v8ci-test.yaml"));
+        var first = new ServerImage("local/project:one", "sha256:" + new string('a', 64), [], false);
+        var second = new ServerImage("local/project:two", "sha256:" + new string('b', 64), [], false);
+        var profile = new ServerProfile { Host = "server", HostKeyFingerprint = "original" };
+        profile = ServerRunImages.WithApproval(profile, key, first, false);
+        profile = ServerRunImages.WithApproval(profile, key, second, true);
+        profile = ServerRunImages.WithSelection(profile, key, second.Reference, second.Id);
+
+        Assert.True(ServerRunImages.IsApproved(profile, key, first, false));
+        Assert.True(ServerRunImages.IsApproved(profile, key, second, true));
+        Assert.False(ServerRunImages.IsApproved(profile, key, first, true));
+        Assert.False(ServerRunImages.IsApproved(profile, key, first with { Id = second.Id }, false));
+        Assert.False(ServerRunImages.IsApproved(profile with { HostKeyFingerprint = "changed" }, key, first, false));
+        Assert.False(ServerRunImages.IsApproved(profile, key with { ProjectId = "other" }, first, false));
+    }
+
+    [Fact]
+    public void SavingStaleServerFormKeepsNewApprovalsSelectionsAndBinaryPath()
+    {
+        using var directory = new TestStoreDirectory();
+        var key = new LocalProjectKey("project", Path.Combine(directory.Path, "v8ci.yaml"));
+        var image = new ServerImage("ci:old", "sha256:" + new string('a', 64), [], false);
+        var server = new ServerProfile { Host = "server" };
+        var store = new ServerProfileStore(directory.Path);
+        store.Save([server]);
+        var stale = Assert.Single(store.Load(key));
+        store.UpdateConnected(stale, key, current => ServerRunImages.WithSelection(
+            ServerRunImages.WithApproval(current, key, image, true), key, image.Reference, image.Id)
+            with { LocalBinaryPath = @"C:\linux\v8-ci" });
+        store.SaveOne(new ServerProfile { Host = "another" });
+        store.SaveOne(stale with { Name = "Renamed" });
+
+        Assert.Equal(2, store.Load().Count);
+        var saved = store.Load(key).Single(item => item.Id == server.Id);
+        Assert.Equal(@"C:\linux\v8-ci", saved.LocalBinaryPath);
+        Assert.Equal(new ServerRunImage(image.Reference, image.Id), ServerRunImages.Direct(saved, key));
+        Assert.True(ServerRunImages.IsApproved(saved, key, image, true));
+    }
+
+    private sealed class TestStoreDirectory : IDisposable
+    {
+        public string Path { get; } = Directory.CreateTempSubdirectory().FullName;
+        public void Dispose() => Directory.Delete(Path, true);
+    }
     [Fact] public void DirectSelectionIsScopedAndSurvivesProviderToggle()
     {
         var key=new LocalProjectKey("project",Path.Combine(Path.GetTempPath(),"v8ci-test.yaml"));
@@ -51,7 +98,8 @@ public sealed class ServerRunImagesTests
     [InlineData(false,false,false)]
     [InlineData(true,false)]
     [InlineData(false,true)]
-    public async Task RemoteSelectionSavesOnlyAfterSuccessfulProbeAndTagRecheck(bool incompatible,bool retagged,bool persist=true)
+    [InlineData(false,false,true,true)]
+    public async Task RemoteSelectionSavesOnlyAfterSuccessfulProbeAndTagRecheck(bool incompatible,bool retagged,bool persist=true,bool customDockerConfig=false)
     {
         var root=Directory.CreateTempSubdirectory().FullName;
         try
@@ -65,7 +113,8 @@ public sealed class ServerRunImagesTests
                     await File.WriteAllTextAsync(Path.Combine(project,"v8project.yaml"),"format: DESIGNER\nsource-set: [{name: main, type: CONFIGURATION, path: src}]\n");
                     Assert.True(await shell.SelectProjectAsync(V8Ci.Gui.Projects.ProjectCatalog.Resolve(project),default));
                     var key=LocalProjectKey.From(shell.Documents!);var id="sha256:"+new string('a',64);
-                    var profile=ServerRunImages.WithSelection(new(){Host="test",Username="ci"},key,"local/project:old","sha256:"+new string('b',64));
+                    var profile=ServerRunImages.WithSelection(new(){Host="test",Username="ci",
+                        DockerConfigPath=customDockerConfig?"/srv/registry settings":null},key,"local/project:old","sha256:"+new string('b',64));
                     var store=new ServerProfileStore(Path.Combine(root,"servers"));store.Save([profile]);
                     var ssh=new ProbeSsh(id,incompatible,retagged);shell.SetConnectedWorkspace(new(profile,ssh,default));
                     var selection=shell.SelectRemoteImageAsync(new("local/project:new",id,[],true),default,store,persist);
@@ -74,7 +123,9 @@ public sealed class ServerRunImagesTests
                     else await selection;
                     var saved=ServerRunImages.Direct(Assert.Single(store.Load()),key)!;
                     Assert.Equal(incompatible||retagged||!persist?"local/project:old":"local/project:new",saved.Reference);
-                    Assert.Contains(ssh.Commands,c=>c.StartsWith("docker rm -f"));
+                    var docker=ServerRegistry.DockerCommand(profile.DockerConfigPath);
+                    Assert.All(ssh.Commands,c=>Assert.StartsWith(docker+" ",c));
+                    Assert.Contains(ssh.Commands,c=>c.StartsWith(docker+" rm -f"));
                 }
                 finally{shell.DisposeOperations();}
             });
@@ -87,9 +138,9 @@ public sealed class ServerRunImagesTests
         public Task<ServerCommandResult> RunAsync(string command,CancellationToken ct,string? standardInput=null,TimeSpan? timeout=null)
         {
             Commands.Add(command);
-            var output=command.StartsWith("docker run")?(incompatible?"V8CI_INCOMPATIBLE:runner-missing":"V8CI_COMPATIBLE"):
+            var output=command.Contains(" run --rm")?(incompatible?"V8CI_INCOMPATIBLE:runner-missing":"V8CI_COMPATIBLE"):
                 command.Contains("'{{.Id}}'")?(retagged?"sha256:"+new string('c',64):id):
-                command.StartsWith("docker image inspect")?System.Text.Json.JsonSerializer.Serialize(new{Id=id,Os="linux",Architecture="amd64"}):"";
+                command.Contains(" image inspect")?System.Text.Json.JsonSerializer.Serialize(new{Id=id,Os="linux",Architecture="amd64"}):"";
             return Task.FromResult(new ServerCommandResult(0,output,""));
         }
         public Task UploadAsync(Stream source,string path,CancellationToken ct)=>throw new NotSupportedException();

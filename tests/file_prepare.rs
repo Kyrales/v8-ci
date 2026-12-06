@@ -528,3 +528,64 @@ async fn shared_group_materialization_uses_distinct_prepared_copies() {
     assert_ne!(fs::read(prepared_path(&second)).unwrap(), b"first-only");
     assert_ne!(fs::read(prepared_path(&prepared)).unwrap(), b"first-only");
 }
+
+#[test]
+fn waiting_copy_can_be_cancelled_before_allocating_its_database() {
+    tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let (_root, mut store) = store();
+            let provider = FileInfobaseProvider::new(
+                FileExecutionScope::Local,
+                Arc::new(FakeSeeds::default()),
+            );
+            let staged = provider
+                .stage(&mut store, &InfobaseSource::Empty, CancellationToken::new())
+                .await
+                .unwrap();
+            let prepared = provider
+                .publish_prepared(&mut store, staged, CancellationToken::new())
+                .await
+                .unwrap();
+
+            let (release, blocked) = std::sync::mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || blocked.recv());
+            let root = store.root().to_path_buf();
+            let shared = v8_ci::run_store::SharedRunStore::new(&mut store);
+            let mut first = shared.access();
+            let mut second = shared.access();
+            let cancellation = CancellationToken::new();
+            let mut running = provider.materialize_for_test_shared(
+                &mut first,
+                &prepared,
+                "v8.test.va.1/attempt-1",
+                CancellationToken::new(),
+            );
+            let mut waiting = provider.materialize_for_test_shared(
+                &mut second,
+                &prepared,
+                "v8.test.va.2/attempt-1",
+                cancellation.clone(),
+            );
+            std::future::poll_fn(|cx| {
+                assert!(running.as_mut().poll(cx).is_pending());
+                assert!(waiting.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            let second_allocated = root.join("steps/v8.test.va.2/attempt-1/infobase").exists();
+            cancellation.cancel();
+            release.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+            assert!(running.await.is_ok());
+            assert!(matches!(
+                waiting.await,
+                Err(v8_ci::infobase::InfobaseError::Cancelled)
+            ));
+            assert!(!second_allocated);
+            assert!(!root.join("steps/v8.test.va.2/attempt-1/infobase").exists());
+        });
+}

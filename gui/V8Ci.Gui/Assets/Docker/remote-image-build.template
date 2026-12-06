@@ -11,6 +11,7 @@ promoted=()
 backups=()
 prepared=()
 inputs_base={{INPUTS_BASE}}
+legacy_base_inputs={{LEGACY_BASE_INPUTS}}
 input_owner={{INPUT_OWNER}}
 input_lock={{INPUT_LOCK}}
 docker_cmd() { {{DOCKER}} "$@"; }
@@ -34,6 +35,7 @@ finish() {
                 rm -f -- "${promoted[index]}" || true
             fi
         done
+        {{ROLLBACK_MANIFEST}}
         printf 'Ошибка на этапе %s, код %s.\n' "$stage" "$code" >&2
         state failed || true
     fi
@@ -45,6 +47,7 @@ finish() {
     if ((${#prepared[@]} != 0)); then rm -f -- "${prepared[@]}" || true; fi
     if [[ ${system_image:-} == local/v8-ci-offline-system:*-use-$id ]]; then docker_cmd image rm -- "$system_image" >/dev/null 2>&1 || true; fi
     rm -rf -- context builder runner-out overlay system || true
+    rm -f -- scanner.tar || true
     date +%s > finished-at.tmp && mv -f -- finished-at.tmp finished-at
     exit "$code"
 }
@@ -99,42 +102,108 @@ physical_directory() {
     [[ $(realpath -e -- "$directory") == "$directory" ]]
 }
 claim_project() {
-    local project=$1 marker="$1/.v8-ci-owner" temporary
+    local project=$1 marker="$1/.v8-ci-owner" temporary owner=$input_owner
+    if [[ $project == "$inputs_base/software" ]]; then owner=v8-ci-software-v1; fi
     physical_directory "$project"
     [[ ! -L $marker ]]
     if [[ ! -e $marker ]]; then
         temporary=$(mktemp -- "$project/.input.XXXXXXXXXX")
         prepared+=("$temporary")
-        printf '%s\n' "$input_owner" > "$temporary"
+        printf '%s\n' "$owner" > "$temporary"
         # Different scopes use different locks. The hardlink is the atomic
         # ownership claim when their readable project names happen to collide.
         ln -- "$temporary" "$marker" 2>/dev/null || [[ -f $marker ]]
         rm -f -- "$temporary"
     fi
-    [[ ! -L $marker && -f $marker && $(cat -- "$marker") == "$input_owner" ]]
+    [[ ! -L $marker && -f $marker && $(cat -- "$marker") == "$owner" ]]
 }
 promote() {
-    local source=$1 destination=$2 mode=${3:-600} parent=${2%/*}
+    local source=$1 destination=$2 mode=${3:-600} retained_owner=${4:-} parent=${2%/*}
     local relative project temporary backup=
-    [[ $destination == "$inputs_base/"* ]]
-    relative=${destination#"$inputs_base/"}
-    [[ $relative == */* ]]
-    project="$inputs_base/${relative%%/*}"
-    claim_project "$project"
-    physical_directory "$parent"
+    if [[ $destination == "$inputs_base/"* ]]; then
+        relative=${destination#"$inputs_base/"}
+        [[ $relative == */* ]]
+        project="$inputs_base/${relative%%/*}"
+    else
+        [[ $retained_owner == - && $destination == "$legacy_base_inputs/"* ]]
+        project=$parent
+    fi
     [[ ! -L $destination && ( ! -e $destination || -f $destination ) ]]
     [[ -f $source && ! -L $source ]]
+    if [[ -n $retained_owner ]]; then
+        [[ $(realpath -m -- "$destination") == "$destination" ]]
+        [[ ! -e $destination || -O $destination ]]
+        if [[ $retained_owner != - ]]; then
+            local marker="$project/.v8-ci-owner"
+            [[ ! -L $marker && -f $marker && $(cat -- "$marker") == "$retained_owner" ]]
+        else
+            [[ -d $parent && -O $parent ]]
+        fi
+        if [[ -e $destination ]] && cmp -s -- "$source" "$destination"; then
+            return
+        fi
+    fi
+    if [[ $project == "$inputs_base/software" ]]; then
+        # The input-store lock keeps Files stable; System may atomically replace the manifest.
+        python3 - "$inputs_base" "$source" "$destination" <<'V8CI_PROMOTION_GUARD'
+import filecmp,hashlib,json,os,re,stat,sys
+from pathlib import Path
+inputs,source,target=map(Path,sys.argv[1:])
+for row in open('/proc/self/mountinfo'):
+    mount=re.sub(r'\\([0-7]{3})',lambda m:chr(int(m[1],8)),row.split()[4])
+    if (mount==str(inputs) or mount.startswith(str(inputs)+'/')) and (str(target)==mount or str(target).startswith(mount+'/')):
+        raise ValueError('Mounted software input cannot be published')
+if target.exists():
+    if filecmp.cmp(source,target,shallow=False):
+        sys.exit(0)  # Identical bytes are reused without changing the existing file.
+    def owned(path):
+        info=path.lstat()
+        if path.resolve()!=path or not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid():
+            raise ValueError('Unowned software input: '+str(path))
+        return info
+    owned(target)
+    manifest=inputs/'software/.manifest.json'
+    if owned(manifest).st_size>16*1024*1024:
+        raise ValueError('Unsafe software manifest')
+    document=json.loads(manifest.read_bytes())
+    if document.get('Version')!=1 or not isinstance(document.get('Files'),dict):
+        raise ValueError('Invalid software manifest')
+    relative=target.relative_to(inputs/'software').as_posix()
+    entry=document['Files'].get(relative)
+    if not isinstance(entry,dict) or entry.get('Component')!=relative.split('/')[0] or entry.get('Bytes')!=target.stat().st_size or not re.fullmatch('[0-9a-f]{64}',str(entry.get('Sha256',''))):
+        raise ValueError('Unregistered software replacement: '+str(target))
+    with target.open('rb') as stream:
+        if hashlib.file_digest(stream,'sha256').hexdigest()!=entry['Sha256']:
+            raise ValueError('Software input changed outside v8-ci: '+str(target))
+V8CI_PROMOTION_GUARD
+    fi
+    if [[ -z $retained_owner ]]; then claim_project "$project"; fi
+    physical_directory "$parent"
+    if [[ $project == "$inputs_base/software" && -e $destination ]] && cmp -s -- "$source" "$destination"; then
+        return
+    fi
     temporary=$(mktemp -- "$parent/.input.XXXXXXXXXX")
     prepared+=("$temporary")
     rm -- "$temporary"
-    if ! ln -- "$source" "$temporary" 2>/dev/null; then
+    if [[ $project == "$inputs_base/software" ]]; then
+        while IFS= read -r -d '' shared; do
+            [[ $(stat -c %a -- "$shared") == "$mode" ]] || continue
+            cmp -s -- "$source" "$shared" || continue
+            ln -- "$shared" "$temporary" 2>/dev/null && break
+        done < <(find "$inputs_base/software/platform" "$inputs_base/software/edt" "$inputs_base/software/v8-runner" -xdev -type f \( -name platform.run -o -name edt.tar.gz -o -name v8-runner \) -print0 2>/dev/null)
+    fi
+    if [[ ! -e $temporary ]] && ! ln -- "$source" "$temporary" 2>/dev/null; then
         cp --reflink=auto -- "$source" "$temporary"
     fi
     chmod "$mode" -- "$temporary"
     if [[ -e $destination ]]; then
-        backup=$(mktemp -- "$parent/.input.XXXXXXXXXX")
+        if [[ $project == "$inputs_base/software" ]]; then
+            backup=$(mktemp -- context/inputs/.runner-backup.XXXXXXXXXX)
+        else
+            backup=$(mktemp -- "$parent/.input.XXXXXXXXXX")
+        fi
         rm -- "$backup"
-        ln -- "$destination" "$backup"
+        ln -- "$destination" "$backup" 2>/dev/null || cp --reflink=auto -- "$destination" "$backup"
     fi
     # Register before rename so a signal between the two cannot lose an old file.
     backups+=("$backup")

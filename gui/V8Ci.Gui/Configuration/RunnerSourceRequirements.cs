@@ -30,8 +30,14 @@ public sealed record RunnerSourceRequirements(string Format, string Configuratio
         var path = configurations[0]["path"]?.GetValue<string>();
         if (string.IsNullOrWhiteSpace(path) || path.Contains("${", StringComparison.Ordinal))
             throw new InvalidOperationException("Укажите путь исходников CONFIGURATION без неразрешённых переменных.");
+        return new(format, Path.GetFullPath(path, Path.GetDirectoryName(primary)!), NeedsEdt(effective));
+    }
+
+    internal static bool NeedsEdt(JsonObject config)
+    {
+        var format = config.ContainsKey("format") ? SourceFormat(config["format"]) : "DESIGNER";
         var requiresEdt = format == "EDT";
-        var extension = effective["tools"]?["client_mcp"]?["extension"];
+        var extension = config["tools"]?["client_mcp"]?["extension"];
         if (extension?["source"] is { } source)
         {
             if (extension["artifact"] is not null)
@@ -40,7 +46,7 @@ public sealed record RunnerSourceRequirements(string Format, string Configuratio
                 ? SourceFormat(source["format"]) : format;
             requiresEdt |= toolFormat == "EDT";
         }
-        return new(format, Path.GetFullPath(path, Path.GetDirectoryName(primary)!), requiresEdt);
+        return requiresEdt;
     }
 
     private static string SourceFormat(JsonNode? value) => value?.GetValue<string>() switch

@@ -12,6 +12,11 @@ try:
  if not re.fullmatch('[0-9a-f]{32}',operation) or image['Os']!='linux' or image['Architecture']!='amd64': unavailable()
  if labels.get('onec.version')!=p['PlatformVersion'] or (labels.get('edt.version') or '')!=(p['EdtVersion'] or '') or labels.get('v8-ci.runtime')!='embedded-musl':unavailable()
  folder=pathlib.Path(p['Operations'])/operation
+ if not folder.exists() and p.get('OperationRoot'):
+  for record in pathlib.Path(p['OperationRoot']).glob('*/*/operation.json'):
+   value=json.loads(regular(record).read_text())
+   if value.get('Id')==operation and value.get('Scope')==p['Scope']:
+    folder=record.parent;break
  lines=regular(folder/'inputs.sha256').read_text().splitlines()
  hashes={}
  for line in lines:

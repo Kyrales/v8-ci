@@ -9,6 +9,20 @@ namespace V8Ci.Gui.Tests;
 
 public sealed class ServerMaintenanceScreenTests
 {
+    [Fact]
+    public void EmptyBinarySelectionResolvesExistingReleaseButKeepsUserSelection()
+    {
+        var root=Directory.CreateTempSubdirectory("server-binary-path-").FullName;
+        try
+        {
+            var windows=Path.Combine(root,"windows");Directory.CreateDirectory(windows);
+            var binary=Path.Combine(root,"linux","musl","v8-ci");Directory.CreateDirectory(Path.GetDirectoryName(binary)!);
+            File.WriteAllText(binary,"fixture");
+            Assert.Equal(binary,ServersView.LocalUpdateBinaryPath("",windows));
+            Assert.Equal("chosen-file",ServersView.LocalUpdateBinaryPath("chosen-file",windows));
+        }
+        finally{Directory.Delete(root,true);}
+    }
     [Theory]
     [InlineData(true, true)]
     [InlineData(true, false)]

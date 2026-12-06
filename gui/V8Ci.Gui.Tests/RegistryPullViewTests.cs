@@ -11,6 +11,64 @@ namespace V8Ci.Gui.Tests;
 public sealed class RegistryPullViewTests
 {
     [Fact]
+    public async Task ChangingRegistryRestoresItsLoginAndFailedLoginDoesNotReplaceHistory()
+    {
+        var root=Path.Combine(Path.GetTempPath(),Guid.NewGuid().ToString("N"));
+        try
+        {
+            var history=new RegistryLoginHistory(root);
+            history.Remember("pc","one.example","one");
+            history.Remember("pc","two.example","two");
+            await Sta.RunAsync(async()=>
+            {
+                var view=new RegistryPullView("",null,default,_=>Task.CompletedTask,()=>Task.CompletedTask,
+                    (_,_)=>Task.FromResult<IReadOnlyList<string>>([]),
+                    (_,_,_)=>Task.FromResult<IReadOnlyList<string>>([]),
+                    (_,_,_,_)=>throw new IOException("Registry отклонил вход."),
+                    history:history,connectionKey:"pc");
+                view.Address.Text="one.example";
+                Assert.Equal("one",view.Username.Text);
+                view.Username.Text="failed";view.Password.Password="secret";
+                await view.LoginAsync();
+                Assert.Equal("one",history.List("pc").Single(entry=>entry.Host=="one.example").Username);
+                view.Address.Text="unknown.example";
+                Assert.Empty(view.Username.Text);
+                Assert.Empty(view.Password.Password);
+            });
+        }
+        finally {if(Directory.Exists(root))Directory.Delete(root,true);}
+    }
+
+    [Fact]
+    public async Task ReopenUsesLastSuccessfulLoginAndLoadsCatalog()
+    {
+        var root=Path.Combine(Path.GetTempPath(),Guid.NewGuid().ToString("N"));
+        try
+        {
+            await Sta.RunAsync(async()=>
+            {
+                var requests=new List<string>();
+                RegistryPullView Open()=>new("",null,default,_=>Task.CompletedTask,()=>Task.CompletedTask,
+                    (host,_)=>{requests.Add(host);return Task.FromResult<IReadOnlyList<string>>(["project"]);},
+                    (_,_,_)=>Task.FromResult<IReadOnlyList<string>>([]),
+                    (_,_,_,_)=>Task.CompletedTask,history:new RegistryLoginHistory(root),connectionKey:"pc");
+                var first=Open();
+                first.Address.Text="registry2.kpkrs.ru";
+                first.Username.Text="v8-ci";first.Password.Password="secret";
+                await first.LoginAsync();
+                requests.Clear();
+                var reopened=Open();
+                await reopened.InitializeAsync();
+                Assert.Equal("registry2.kpkrs.ru",reopened.Address.Text);
+                Assert.Equal("v8-ci",reopened.Username.Text);
+                Assert.Empty(reopened.Password.Password);
+                Assert.Equal(new[]{"registry2.kpkrs.ru"},requests);
+            });
+        }
+        finally {if(Directory.Exists(root))Directory.Delete(root,true);}
+    }
+
+    [Fact]
     public async Task LocalCatalogUsesCallbacksAndHasNoServerWording()
     {
         await Sta.RunAsync(async()=>

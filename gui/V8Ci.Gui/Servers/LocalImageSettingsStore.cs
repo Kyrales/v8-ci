@@ -34,7 +34,10 @@ public sealed record LocalApplyCheckpoint(Guid OperationId, LocalProjectKey Proj
 }
 public sealed record LocalImagePreferences(RemoteImageInputs Composition, IReadOnlyList<LocalImageBinding> Bindings)
 {
+    public Guid? LastRegistryPublicationBuildId {get;init;}
+    public string? LastRegistryPublicationReference {get;init;}
     public LocalImageBinding? WorkingImage { get; init; }
+    public bool SuppressLegacySelection { get; init; }
     public LocalImageBinding? PreviousImage { get; init; }
     public IReadOnlyList<string> Notices { get; init; } = [];
     public LocalApplyCheckpoint? PendingApply { get; init; }
@@ -79,9 +82,10 @@ public sealed class LocalImageSettingsStore
     }
     internal IReadOnlyList<RemoteImageInputs> ReadCompositions() => Load().State.Entries.Select(entry => entry.Value.Composition).ToArray();
 
-    internal IReadOnlyList<LocalImageBinding> ProtectedBindings() => Load().State.Entries.SelectMany(entry =>
-        (entry.Value.WorkingImage is null?entry.Value.Bindings:[]).Concat(new[]{entry.Value.WorkingImage,entry.Value.PreviousImage}.OfType<LocalImageBinding>()).Concat(entry.Value.PendingApply is { } pending
-            ? new[] { pending.PreviousBinding, pending.DesiredBinding, pending.PreviousWorkingImage,pending.PreviousProjectImage, new LocalImageBinding(pending.Profile, pending.Candidate, pending.Desktop.EngineId) }.OfType<LocalImageBinding>()
+    internal IReadOnlyList<LocalImageBinding> ProtectedBindings(bool includeSelections = true, bool includeRollback = true) => Load().State.Entries.SelectMany(entry =>
+        (includeSelections && entry.Value.WorkingImage is null?entry.Value.Bindings:[]).Concat(new[]{includeSelections?entry.Value.WorkingImage:null,includeRollback?entry.Value.PreviousImage:null}.OfType<LocalImageBinding>()).Concat(entry.Value.PendingApply is { } pending
+            ? new[] { pending.PreviousBinding, pending.DesiredBinding, pending.PreviousWorkingImage,pending.PreviousProjectImage, new LocalImageBinding(pending.Profile, pending.Candidate, pending.Desktop.EngineId),
+                pending.OldFinalImageId is {} old ? new LocalImageBinding(pending.Profile,pending.Candidate with{Reference=old,Id=old},pending.Desktop.EngineId) : null }.OfType<LocalImageBinding>()
             : [])).ToArray();
 
     public async Task SaveAsync(LocalProjectKey key, LocalImagePreferences value, CancellationToken ct)
@@ -97,6 +101,39 @@ public sealed class LocalImageSettingsStore
             if (observed.TryGetValue(key, out var previous) && previous != Fingerprint(current))
                 throw new IOException("Настройки образа изменились в другом окне. Обновите форму.");
         var state = new State(1, loaded.State.Entries.Where(entry => entry.Key.Canonical() != key).Append(new(key, value)).ToArray());
+        await WriteAsync(state, loaded.Hash, ct).ConfigureAwait(false);
+        lock (observed) observed[key] = Fingerprint(value);
+    }
+
+    private static bool MatchesDeletion(LocalImageBinding binding, LocalDesktopInfo desktop, DockerImage image, bool imageIdRemoved = true) =>
+        binding.EngineId == desktop.EngineId && binding.Image.Endpoint == desktop.Identity.Endpoint &&
+        (DockerResourceIdentity.Key("local", binding.Image.Reference) == DockerResourceIdentity.Key("local", image.Reference) ||
+            (image.Reference == image.Id || imageIdRemoved && binding.Image.Reference == binding.Image.Id) && binding.Image.Id == image.Id);
+
+    internal IReadOnlyList<string> RemovalProjects(LocalDesktopInfo desktop, DockerImage image, bool imageIdRemoved = true) => Load().State.Entries
+        .Where(entry => entry.Value.Bindings.Concat(new[]{entry.Value.WorkingImage}.OfType<LocalImageBinding>())
+            .Any(binding => MatchesDeletion(binding, desktop, image, imageIdRemoved)) ||
+            entry.Value.PreviousImage is {} previous && MatchesDeletion(previous, desktop, image, imageIdRemoved))
+        .Select(entry => Path.GetDirectoryName(entry.Key.ConfigurationPath) ?? entry.Key.ConfigurationPath)
+        .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+
+    internal async Task ClearDeletedImageAsync(LocalDesktopInfo desktop, DockerImage image, CancellationToken ct, bool imageIdRemoved = true)
+    {
+        Directory.CreateDirectory(directory);
+        await using var lease = await AcquireWriterAsync(ct).ConfigureAwait(false);
+        var loaded = Load();
+        var entries = loaded.State.Entries.Select(entry => entry with { Value = entry.Value with
+        {
+            Bindings = entry.Value.Bindings.Where(binding => !MatchesDeletion(binding, desktop, image, imageIdRemoved)).ToArray(),
+            SuppressLegacySelection = entry.Value.SuppressLegacySelection || entry.Value.WorkingImage is {} selected && MatchesDeletion(selected, desktop, image, imageIdRemoved),
+            WorkingImage = entry.Value.WorkingImage is {} working && MatchesDeletion(working, desktop, image, imageIdRemoved) ? null : entry.Value.WorkingImage,
+            PreviousImage = entry.Value.PreviousImage is {} previous && MatchesDeletion(previous, desktop, image, imageIdRemoved) ? null : entry.Value.PreviousImage
+        }}).ToArray();
+        await WriteAsync(new State(1, entries), loaded.Hash, ct).ConfigureAwait(false);
+    }
+
+    private async Task WriteAsync(State state, string? originalHash, CancellationToken ct)
+    {
         var temporary = SettingsPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
@@ -106,10 +143,9 @@ public sealed class LocalImageSettingsStore
                 stream.Flush(true);
             }
             ct.ThrowIfCancellationRequested();
-            if (Load().Hash != loaded.Hash) throw new IOException("Файл настроек образов изменён во время сохранения.");
-            if (loaded.Hash is null) File.Move(temporary, SettingsPath);
+            if (Load().Hash != originalHash) throw new IOException("Файл настроек образов изменён во время сохранения.");
+            if (originalHash is null) File.Move(temporary, SettingsPath);
             else File.Replace(temporary, SettingsPath, null);
-            lock (observed) observed[key] = Fingerprint(value);
         }
         finally { File.Delete(temporary); }
     }
@@ -187,7 +223,8 @@ public sealed class LocalImageSettingsStore
         static RemoteImageInput Local(RemoteImageInput input) => new(input.LocalPath);
         var inputs = value.Composition;
         var unique=value.Bindings.Select(binding=>binding with{Profile=null}).Distinct().ToArray();
-        return value with { WorkingImage=value.WorkingImage??(unique.Length==1?unique[0]:null), Composition = inputs with { Base = Local(inputs.Base), Platform = Local(inputs.Platform),
+        return value with { WorkingImage=value.WorkingImage??(!value.SuppressLegacySelection&&unique.Length==1?unique[0]:null),
+            SuppressLegacySelection=value.WorkingImage is null&&value.SuppressLegacySelection, Composition = inputs with { Base = Local(inputs.Base), Platform = Local(inputs.Platform),
             Edt = inputs.Edt is null ? null : Local(inputs.Edt), RunnerServerPath = null, RunnerStorageScope = null,
             ServerWithoutInternet = false, ImageFilesDirectory = "" } };
     }

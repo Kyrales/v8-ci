@@ -12,14 +12,22 @@ public enum RemoteBaseFormat { Dump, File }
 public sealed record RemoteImageInput(string LocalPath, string? ExistingServerPath = null)
 {
     public string? StorageScope { get; init; }
+    public string? ContentSha256 { get; init; }
 }
+
+public sealed record ServerBaseUploadTarget(string Path, string? StorageScope);
 
 public sealed record RemoteImageInputs
 {
+    public bool? UpdateRegistry {get;init;}
+    public string? RegistryDockerConfigDirectory {get;init;}
+    public string? RegistryDockerEndpoint {get;init;}
+    public string? RegistryDockerEngineId {get;init;}
     public string? ProjectName { get; init; }
     public const string DefaultRunnerRepository = "https://github.com/Kyrales/v8-runner-rust.git";
     public RemoteBaseFormat BaseFormat { get; init; }
     public RemoteImageInput Base { get; init; } = new("");
+    public ServerBaseUploadTarget? BaseUploadTarget { get; init; }
     public RemoteImageInput Platform { get; init; } = new("");
     public RemoteImageInput? Edt { get; init; }
     public string PlatformVersion { get; init; } = "8.5.1.1522";
@@ -30,6 +38,7 @@ public sealed record RemoteImageInputs
     public string? BaseName { get; init; }
     public string? TargetRepository { get; init; }
     public string? RunnerServerPath { get; init; }
+    public string? RunnerLocalPath { get; init; }
     public string? RunnerStorageScope { get; init; }
     public string? RunnerCommit { get; init; }
     public string? RunnerVersion { get; init; }
@@ -45,25 +54,34 @@ public sealed record RemoteImageBuildPlan(string Reference, string BasePath, str
 {
     public string RunnerPath { get; init; } = "";
     public string StorageScope { get; init; } = "";
+    internal ServerBaseUploadTarget? RetainedBaseUploadTarget { get; init; }
     public string CandidateReference { get; init; } = "";
     public string? ActivationUnavailableReason { get; init; }
-    public bool IsActivationEligible => RequiresPush && ActivationUnavailableReason is null;
+    public bool PublishAfterBuild {get;init;}
+    public bool IsActivationEligible => (RequiresPush||PublishAfterBuild) && ActivationUnavailableReason is null;
 
     public RemoteImageInputs Promote(RemoteImageInputs inputs) => inputs with
     {
-        Base = inputs.Base with { ExistingServerPath = BasePath,StorageScope=inputs.Base.ExistingServerPath!=BasePath?StorageScope:inputs.Base.StorageScope },
-        Platform = inputs.Platform with { ExistingServerPath = PlatformPath,StorageScope=inputs.Platform.ExistingServerPath is null?StorageScope:inputs.Platform.StorageScope },
-        Edt = inputs.Edt is { } edt ? edt with { ExistingServerPath = EdtPath,StorageScope=edt.ExistingServerPath is null?StorageScope:edt.StorageScope } : null,
-        RunnerServerPath=RunnerPath,RunnerStorageScope=StorageScope
+        Base = inputs.Base with { ExistingServerPath = BasePath, StorageScope =
+            inputs.Base.ExistingServerPath == BasePath ? inputs.Base.StorageScope :
+            RetainedBaseUploadTarget is { } target ? target.StorageScope : StorageScope },
+        BaseUploadTarget = null,
+        Platform = inputs.Platform with { ExistingServerPath = PlatformPath,StorageScope=ServerImageBuild.SoftwareStorageScope },
+        Edt = inputs.Edt is { } edt ? edt with { ExistingServerPath = EdtPath,StorageScope=ServerImageBuild.SoftwareStorageScope } : null,
+        RunnerServerPath=RunnerPath,RunnerStorageScope=ServerImageBuild.SoftwareStorageScope
     };
 }
 
 public sealed record RemoteImageBuildState(Guid OperationId, string Status, string Stage, string Reference,
     string? ImageId, string? Digest, string? RunnerCommit, string? RunnerVersion, string Log, bool Verified)
 {
+    public RegistryPublicationResult? Publication {get;init;}
+    public string? PublishedDigest => Publication is null?Digest:
+        Publication.Status==RegistryPublicationStatus.Published?Publication.Digest:null;
     public TimeSpan? Duration { get; init; }
     public string? RunnerSha256 { get; init; }
-    public bool IsActivationEligible => Status == "succeeded" && Verified && Digest is not null;
+    internal SharedInputHashes? InputHashes { get; init; }
+    public bool IsActivationEligible => Status == "succeeded" && Verified && PublishedDigest is not null;
 }
 
 public sealed partial class ServerImageBuild
@@ -106,7 +124,7 @@ public sealed partial class ServerImageBuild
 
     public RemoteImageBuildPlan Preview(Guid operationId, RemoteImageInputs inputs)
     {
-        _ = OperationPath(operationId);
+        if(operationId==Guid.Empty)throw new ArgumentException("Не указан идентификатор сборки.");
         _ = GenerateRecipe(inputs, RecipeBuilder.RuntimeRunnerVersion);
         return Describe(operationId,inputs);
     }
@@ -117,17 +135,23 @@ public sealed partial class ServerImageBuild
         var repository = inputs.TargetRepository ?? ServerImageTarget.QualifiedRepository(profile);
         // Older operations used this exact bare repository before destinations were persisted.
         if (repository != "v8-ci-remote") ServerImageTarget.ValidateQualifiedRepository(repository);
+        var (basePath,retainedBase)=BaseDestination(inputs,baseName);
         return new RemoteImageBuildPlan(CombinedReference(inputs,repository),
-            BaseDestination(inputs,baseName),
+            basePath,
             Destination(inputs.Platform,"platform","platform.run","platform/"+ReadableSegment(inputs.PlatformVersion)+"/platform.run"),
             inputs.Edt is { } edt ? Destination(edt,"edt","edt.tar.gz","edt/"+ReadableSegment(inputs.EdtVersion)+"/edt.tar.gz") : null,
-            repository != "v8-ci-remote" && !repository.StartsWith("local/", StringComparison.Ordinal))
+            inputs.UpdateRegistry is null && repository != "v8-ci-remote" && !repository.StartsWith("local/", StringComparison.Ordinal))
             { CandidateReference=Reference(operationId,repository),StorageScope=InputStorageScope,
-                RunnerPath=Destination(new RemoteImageInput("",inputs.RunnerServerPath){StorageScope=inputs.RunnerStorageScope},"v8-runner","v8-runner","v8-runner/"+ReadableSegment(inputs.RunnerRevision)+"/v8-runner") };
+                RetainedBaseUploadTarget=retainedBase,
+                PublishAfterBuild=inputs.UpdateRegistry==true&&!repository.StartsWith("local/",StringComparison.Ordinal),
+                RunnerPath=Destination(new RemoteImageInput("",inputs.RunnerServerPath){StorageScope=inputs.RunnerStorageScope,ContentSha256=inputs.RunnerSha256},"v8-runner","v8-runner","v8-runner/"+ReadableSegment(inputs.RunnerRevision)+"/v8-runner") };
     }
 
     internal static RemoteImageInputs OperationInputs(RemoteImageBuildState state, RemoteImageInputs inputs)
     {
+        if(state.InputHashes is {} hashes)inputs=inputs with
+        {Platform=inputs.Platform with{ContentSha256=hashes.Platform},Edt=inputs.Edt is {} edt?edt with{ContentSha256=hashes.Edt}:null,
+            RunnerSha256=state.RunnerSha256??inputs.RunnerSha256};
         if (inputs.TargetRepository is not null || state.Reference == "-") return inputs;
         ComponentImageRecipe.ValidateReference(state.Reference);
         var repository = state.Reference.Split('@', 2)[0];
@@ -149,7 +173,7 @@ public sealed partial class ServerImageBuild
         }
         if(inputs.RunnerServerPath is {} runnerPath)
         {
-            var runner=new RemoteImageInput("",runnerPath){StorageScope=inputs.RunnerStorageScope};
+            var runner=new RemoteImageInput("",runnerPath){StorageScope=inputs.RunnerStorageScope,ContentSha256=inputs.RunnerSha256};
             var check=await ssh.RunAsync(StoredInputCheck(runner,runnerPath),ct);
             if(check.ExitCode!=0)missing.Add(runnerPath);
         }
@@ -161,7 +185,6 @@ public sealed partial class ServerImageBuild
         IProgress<OfflinePreparationProgress>? preparationProgress=null)
     {
         var preparationClock = System.Diagnostics.Stopwatch.StartNew();
-        var operation = OperationPath(operationId);
         if (await GetStatusAsync(operationId, ct) is { } recovered) return recovered;
         var preview = Preview(operationId, inputs);
         var files = Files(inputs, preview).ToArray();
@@ -169,30 +192,45 @@ public sealed partial class ServerImageBuild
             if (input.ExistingServerPath is null) ValidateLocalFile(input.LocalPath, name);
         progress?.Report("Проверка состава готового CI-образа");
         using var runner=inputs.RunnerServerPath is null?await prepareRunner(inputs,ct,preparationProgress):null;
-        if(runner is not null)inputs=inputs with{RunnerCommit=runner.Commit,RunnerVersion=runner.Version,RunnerSha256=runner.Sha256};
+        if(runner is not null)inputs=inputs with{RunnerCommit=string.IsNullOrEmpty(runner.Commit)?null:runner.Commit,RunnerVersion=runner.Version,RunnerSha256=runner.Sha256,RunnerLocalPath=runner.LocalPath};
+        inputs=await ResolveSoftwareHashesAsync(inputs,ct);
+        preview=Preview(operationId,inputs);
+        files=Files(inputs,preview).ToArray();
         var reusable=await FindReusableImageAsync(inputs,ct,runner?.LocalPath);
+        if(inputs.UpdateRegistry is not null&&reusable is not null)reusable=reusable with{Digest=null};
         var plan = reusable is null?preview with {Reference=preview.CandidateReference}:preview;
-        using var offline=reusable is null&&inputs.ServerWithoutInternet?await prepareOffline(inputs,ct,preparationProgress):null;
+        using var offline=reusable is null&&inputs.ServerWithoutInternet
+            ?await FindInstalledSystemAsync(ct)??await TryReadServerSystemBundleAsync(ct)??await prepareOffline(inputs,ct,preparationProgress):null;
         using var scanner=inputs.ServerWithoutInternet?await prepareScanner(inputs,ct,preparationProgress):null;
-        var offlineDefinition=offline is null?null:new OfflineSystemBuild(offline.RecipeRevision,offline.LocalReference,offline.SourceManifestDigest,offline.BaseLayers);
+        var offlineDefinition=offline is null?null:new OfflineSystemBuild(offline.RecipeRevision,offline.LocalReference,offline.SourceManifestDigest,offline.BaseLayers,offline.InstalledSystemOnly);
         var systemReady=offlineDefinition is not null&&await IsOfflineImageReadyAsync(offlineDefinition,false,ct);
         var baseReady=offlineDefinition is not null&&!systemReady&&await IsOfflineImageReadyAsync(offlineDefinition,true,ct);
-        var systemBytes=offline is null||systemReady?0:offline.Files.Where(file=>!baseReady||file.Component!="01_AstraLinux").Sum(file=>file.Bytes);
+        var systemBytes=offline is null||systemReady?0:offline.Files.Where(file=>!baseReady||!profile.DoNotStoreSystemDistributions||file.Component!="01_AstraLinux").Sum(file=>file.Bytes);
         if(reusable is null)await EnsureStorageAsync(inputs, ct,checked(systemBytes+(scanner?.ArchiveBytes??0)*3));
         else await RequireComponentStorageAsync(inputs.ServerWithoutInternet?Math.Max(512L<<20,(scanner?.ArchiveBytes??0)*3):8L<<30,ct);
         progress?.Report("Проверка файлов на сервере");
         var credentials = reusable is null&&inputs.BaseFormat == RemoteBaseFormat.File ? DesignerArguments(inputs.BaseLogin, basePassword) : null;
         using var runtime = reusable is null?await openRuntime(ct):null;
+        var operation = await ResolveOperationPathAsync(operationId,ct,true,offlineDefinition is not null
+            ? ["inputs","offline-cache","offline-cache/images"] : reusable is null ? ["inputs"] : null);
         var context = operation + "/context";
         var created = await ssh.RunAsync($$"""
             umask 077; op={{Quote(operation)}}; parent=${op%/*};
             test "$(realpath -m -- "$parent")" = "$parent" && mkdir -p -- "$parent" || exit 45;
             test "$(realpath -e -- "$parent")" = "$parent" || exit 45;
-            mkdir -m 700 -- "$op" || { test -d "$op" && exit 44; exit 45; };
+            test ! -L {{Quote(root+"/locks/inputs.lock")}} || exit 45;
+            exec 7>>{{Quote(root+"/locks/inputs.lock")}}; flock -s 7 || exit 45;
+            test ! -L "$op/worker.lock" || exit 45;
+            exec 9>>"$op/worker.lock"; flock -x 9 || exit 45;
+            if test -f "$op/operation.json"; then test ! -f "$op/status" || exit 44;
+            else mkdir -m 700 -- "$op" || { test -d "$op" && exit 44; exit 45; }; fi;
             printf '%s\n' "$(( $(date +%s) - {{(long)preparationClock.Elapsed.TotalSeconds}} ))" > "$op/started-at" || exit 45;
             printf '%s\n' {{Quote(plan.Reference)}} > "$op/reference" &&
             printf '%s\n' {{Quote(EmptyState)}} > "$op/status.tmp" && mv -- "$op/status.tmp" "$op/status" &&
-            mkdir -p -- "$op/context/inputs" "$op/context/scripts" || exit 45
+            mkdir -p -- "$op/context/inputs" "$op/context/scripts" || exit 45;
+            exec 9>&-;
+            exec 7>&-;
+            {{WatchStaging(operation,DiscardStagingCommand(operation),"grep -q '^staging' -- \"$1/status\"")}}
             """, ct);
         if (created.ExitCode == 44)
             return await GetStatusAsync(operationId, ct) ?? throw new IOException("Операция сборки уже зарезервирована на сервере.");
@@ -200,6 +238,7 @@ public sealed partial class ServerImageBuild
 
         try
         {
+            await UploadTextAsync(System.Text.Json.JsonSerializer.Serialize(new SharedInputHashes(inputs.Platform.ContentSha256!,inputs.Edt?.ContentSha256)),operation+"/input-hashes.json",ct);
             if(reusable is not null)
             {
                 progress?.Report("CI-образ не изменился. Подготовка только отдельных образов");
@@ -213,23 +252,25 @@ public sealed partial class ServerImageBuild
                 {
                     progress?.Report((input.ExistingServerPath is null?"Проверка файла: ":"Использование файла на сервере: ")+name);
                     var staged = context + "/inputs/" + name;
-                    if (input.ExistingServerPath is null) await UploadInputAsync(input.LocalPath, name, staged, ct,transferProgress,progress);
-                    else await RequireAsync($"{StoredInputCheck(input,input.ExistingServerPath)} && (umask 077; cp --reflink=auto -- {Quote(input.ExistingServerPath)} {Quote(staged)})",
+                    if (input.ExistingServerPath is null)
+                        await UploadInputAsync(input.LocalPath, name, staged, ct, transferProgress, progress,
+                            name is "base.dt" or "1Cv8.1CD" ? plan.RetainedBaseUploadTarget : null);
+                    else await RequireAsync($"test ! -L {Quote(root+"/locks/inputs.lock")} && (umask 077; exec 6>>{Quote(root+"/locks/inputs.lock")}; flock -s 6; {StoredInputCheck(input,input.ExistingServerPath)} && (ln -- {Quote(input.ExistingServerPath)} {Quote(staged)} 2>/dev/null || cp --reflink=auto -- {Quote(input.ExistingServerPath)} {Quote(staged)}))",
                         "Сохранённый вход недоступен: " + input.ExistingServerPath, ct, TimeSpan.FromMinutes(30));
                 }
                 progress?.Report("Передача рецепта и встроенного v8-ci");
-                await StageCachedAsync(runtime!,"v8-ci",context+"/v8-ci",ct,transferProgress,progress);
+                await StageUploadAsync(runtime!,"v8-ci",context+"/v8-ci",ct,transferProgress,progress);
                 foreach (var (path, contents) in GenerateRecipe(inputs, RecipeBuilder.RuntimeRunnerVersion))
                 {
                     using var text=new MemoryStream(Encoding.UTF8.GetBytes(LinuxText(contents)));
-                    await StageCachedAsync(text,path,context+"/"+path,ct,transferProgress,progress);
+                    await StageUploadAsync(text,path,context+"/"+path,ct,transferProgress,progress);
                 }
                 if(runner is not null)
                     await UploadInputAsync(runner.LocalPath,"v8-runner",context+"/inputs/v8-runner",ct,transferProgress,progress);
                 else
                 {
-                    var kept=new RemoteImageInput("",inputs.RunnerServerPath){StorageScope=inputs.RunnerStorageScope};
-                    await RequireAsync($"{StoredInputCheck(kept,inputs.RunnerServerPath!)} && (umask 077; cp --reflink=auto -- {Quote(inputs.RunnerServerPath!)} {Quote(context+"/inputs/v8-runner")})",
+                    var kept=new RemoteImageInput("",inputs.RunnerServerPath){StorageScope=inputs.RunnerStorageScope,ContentSha256=inputs.RunnerSha256};
+                    await RequireAsync($"test ! -L {Quote(root+"/locks/inputs.lock")} && (umask 077; exec 6>>{Quote(root+"/locks/inputs.lock")}; flock -s 6; {StoredInputCheck(kept,inputs.RunnerServerPath!)} && (ln -- {Quote(inputs.RunnerServerPath!)} {Quote(context+"/inputs/v8-runner")} 2>/dev/null || cp --reflink=auto -- {Quote(inputs.RunnerServerPath!)} {Quote(context+"/inputs/v8-runner")}))",
                         "Сохранённый v8-runner недоступен. Выберите версию или ветку заново.",ct,TimeSpan.FromMinutes(5));
                 }
                 var systemScript=offlineDefinition is null?"":offlineDefinition.WorkerScript(systemReady?"-":
@@ -237,19 +278,8 @@ public sealed partial class ServerImageBuild
                 await StageScannerAsync(scanner,operation,ct,transferProgress,progress);
                 await UploadTextAsync(BuildScript(operationId, inputs, plan, files,systemScript), operation + "/build.sh", ct);
             }
-        }
-        catch (Exception error) when (!ct.IsCancellationRequested)
-        {
-            try
-            {
-                await DiscardStagingAsync(operationId,ct);
-            }
-            catch (Exception saveError) when (saveError is not OperationCanceledException) { }
-            throw new IOException("Не удалось подготовить удалённую сборку. " + error.Message, error);
-        }
-
-        progress?.Report("Запуск сборки на сервере");
-        var launch = await ssh.RunAsync($"""
+            progress?.Report("Запуск сборки на сервере");
+            var launch = await ssh.RunAsync($"""
             umask 077; op={Quote(operation)};
             test "$(realpath -e -- "$op")" = "$op" || exit 45;
             exec 9> "$op/worker.lock";
@@ -267,34 +297,80 @@ public sealed partial class ServerImageBuild
             if test "$secret" != -; then nohup bash -c 'sleep 8h; rm -f -- "$1"' -- "$secret" </dev/null >/dev/null 2>&1 9>&- & fi;
             trap - EXIT;
             """, ct, credentials);
-        if (launch.ExitCode is not (0 or 44)) throw new IOException("Сервер не подтвердил запуск сборки. Сверьте состояние операции.");
+            if (launch.ExitCode is not (0 or 44)) throw new IOException("Сервер не подтвердил запуск сборки. Сверьте состояние операции.");
+        }
+        catch (Exception error)
+        {
+            using var cleanup = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+            try { await DiscardStagingAsync(operationId,cleanup.Token); }
+            catch (Exception saveError) when(saveError is IOException or TimeoutException or OperationCanceledException or Renci.SshNet.Common.SshException)
+            { throw new IOException("Не удалось очистить подготовку на сервере. Обновите состояние операции. "+error.Message,saveError); }
+            if(error is OperationCanceledException)throw;
+            throw new IOException("Не удалось подготовить удалённую сборку. " + error.Message, error);
+        }
         return await GetStatusAsync(operationId, ct) ?? throw new IOException("Сервер не подтвердил состояние сборки.");
     }
 
     public async Task DiscardStagingAsync(Guid operationId,CancellationToken ct)
+        => await RequireAsync(DiscardStagingCommand((await ResolveOperationPathAsync(operationId,ct))),
+            "Операция уже запущена либо каталог подготовки недоступен. Обновите состояние.",ct,TimeSpan.FromMinutes(2));
+
+    internal async Task CleanUnusedUploadsAsync(CancellationToken ct,string? verifiedReference=null,string? verifiedId=null)
     {
-        var operation = Quote(OperationPath(operationId));
-        var command = $$"""
+        await EnsureStorageLocksAsync(ct);
+        var script=DockerRecipeTemplate.Render("remote-upload-cleanup.py",new Dictionary<string,string>(),false);
+        var command="python3 - "+Quote(root);
+        if(profile.ServerWithoutInternet&&profile.DoNotStoreSystemDistributions&&verifiedReference is not null&&verifiedId is not null)
+        {
+            ComponentImageRecipe.ValidateReference(verifiedReference);
+            if(!Hash.IsMatch(verifiedId))throw new IOException("Не подтверждён ID итогового образа.");
+            // The software-system publisher and readers must take this same lock before using managed sets.
+            var gate=Quote(root+"/locks/system-inputs.lock");
+            command=$"test ! -L {gate} && test -O {gate} || exit 45; umask 077; exec 7>>{gate}; if flock -n 7; then exec {command} {Quote(docker)} {Quote(verifiedReference)} {Quote(verifiedId)}; fi; exec {command}";
+        }
+        var systemSweep=profile.ServerWithoutInternet&&profile.DoNotStoreSystemDistributions&&verifiedReference is not null&&verifiedId is not null;
+        var result=await ssh.RunAsync(command,ct,script,TimeSpan.FromMinutes(systemSweep?30:2));
+        if(result.ExitCode!=0)throw new IOException("Сервер не подтвердил очистку временных файлов загрузки.");
+    }
+
+    private static string DiscardStagingCommand(string operation)
+    {
+        return $$"""
             set -eu
-            op={{operation}}
+            op={{Quote(operation)}}
             test "$(realpath -e -- "$op")" = "$op" && test -O "$op"
             exec 9> "$op/worker.lock"
             flock -n 9
             IFS= read -r current < "$op/status"
-            case "$current" in staging*) ;; *) exit 45;; esac
+            tab=$(printf '\t')
+            case "$current" in staging*|failed"$tab"transfer"$tab"*) ;; *) exit 45;; esac
             if [ ! -d "$op/launch" ]; then mkdir -- "$op/launch"; fi
+            rm -rf -- "$op/context" "$op/builder" "$op/system"
+            rm -f -- "$op/scanner.tar"
             printf 'failed\ttransfer\t-\t-\t-\t-\n' > "$op/status.tmp"
             mv -- "$op/status.tmp" "$op/status"
-            rm -rf -- "$op/context" "$op/builder"
             """;
-        await RequireAsync(command,"Операция уже запущена либо каталог подготовки недоступен. Обновите состояние.",ct,TimeSpan.FromMinutes(2));
     }
 
-    public async Task<RemoteImageBuildState?> GetStatusAsync(Guid operationId, CancellationToken ct)
+    private static string WatchStaging(string directory,string discard,string pending="true")
     {
-        var operation = OperationPath(operationId);
+        // One upload can take two hours. Refreshing files keeps active transfers out of the idle cleanup.
+        var script = $$"""
+            while [[ -d $1 ]] && {{pending}}; do
+              if [[ -z $(find "$1" -xdev -newermt '3 hours ago' -print -quit) ]]; then
+                bash -c {{Quote(discard)}} && exit 0
+              fi
+              sleep 60
+            done
+            """;
+        return $"nohup bash -c {Quote(script)} -- {Quote(directory)} </dev/null >/dev/null 2>&1 &";
+    }
+
+    public async Task<RemoteImageBuildState?> GetStatusAsync(Guid operationId, CancellationToken ct,bool confirmAbsence=false)
+    {
+        var operation = await ResolveOperationPathAsync(operationId,ct,confirmAbsence:confirmAbsence);
         var result = await ssh.RunAsync($"""
-            op={Quote(operation)}; test -e "$op" || exit 44;
+            op={Quote(operation)}; test ! -L "$op" || exit 45; test -e "$op" || exit 44;
             test "$(realpath -e -- "$op")" = "$op" && test -O "$op" || exit 45;
             if test -f "$op/finalized"; then
               test "$(realpath -e -- "$op/finalized")" = "$op/finalized" || exit 45;
@@ -352,16 +428,18 @@ public sealed partial class ServerImageBuild
         var state = new RemoteImageBuildState(operationId, fields[0], fields[1], reference,
             Present(fields[2]), Present(fields[3]), Present(fields[4]), Present(fields[5]), log, false)
             {RunnerSha256=fields.Length==7?Present(fields[6]):null,Duration=duration};
-        return state.Status == "succeeded" ? state with { Verified = await VerifyImageAsync(state, ct) } : state;
+        return state.Status == "succeeded" ? state with { Verified = await VerifyImageAsync(state, ct),InputHashes=await ReadSharedInputHashesAsync(operationId,ct) } : state;
     }
 
     private async Task<bool> VerifyImageAsync(RemoteImageBuildState state, CancellationToken ct)
     {
         if (state.ImageId is null || state.RunnerCommit is null && state.RunnerSha256 is null || state.RunnerVersion is null) return false;
         var originalOperation=state.OperationId;
+        var imported = await ReadImportReceiptAsync(state, ct);
+        if (imported is not null) originalOperation = imported.BuildOperationId;
         if(state.Stage=="reused")
         {
-            var receiptPath=OperationPath(state.OperationId)+"/reuse.json";
+            var receiptPath=(await ResolveOperationPathAsync(state.OperationId,ct))+"/reuse.json";
             var receipt=await ssh.RunAsync($"{RegularFile(receiptPath)} && head -c 16384 -- {Quote(receiptPath)}",ct);
             if(receipt.ExitCode!=0)return false;
             try
@@ -374,6 +452,8 @@ public sealed partial class ServerImageBuild
         }
         var identity = ImageIdentity(state.Reference);
         var command = $"test \"$({identity})\" = {Quote(state.ImageId + " " + originalOperation.ToString("N"))}";
+        if (imported is not null)
+            command += $" && test \"$({docker} info --format {Quote("{{.ID}}")})\" = {Quote(imported.RemoteEngineId)}";
         if(state.RunnerSha256 is {} runnerHash)
             command+=$" && test \"$({docker} image inspect --format {Quote("{{index .Config.Labels \"v8-ci.runner-sha256\"}}") } {Quote(state.Reference)})\" = {Quote(runnerHash)}";
         if (state.Digest is { } digest)
@@ -402,8 +482,6 @@ public sealed partial class ServerImageBuild
         return recipe;
     }
 
-    private string OperationPath(Guid operationId) => operationId != Guid.Empty
-        ? $"{root}/ci-image-builds/{scope}/{operationId:N}" : throw new ArgumentException("Не указан идентификатор сборки.");
 
     private static IEnumerable<(RemoteImageInput Input, string Name, string Destination)> Files(RemoteImageInputs inputs, RemoteImageBuildPlan plan)
     {
@@ -441,7 +519,8 @@ public sealed partial class ServerImageBuild
         SeedPreparation.RequireRegular(path);
     }
 
-    private async Task UploadInputAsync(string path, string name, string target, CancellationToken ct,IProgress<RemoteImageTransferProgress>? progress,IProgress<string>? status=null)
+    private async Task UploadInputAsync(string path, string name, string target, CancellationToken ct,IProgress<RemoteImageTransferProgress>? progress,IProgress<string>? status=null,
+        ServerBaseUploadTarget? retainedBase=null)
     {
         path = path.Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar);
         using var source = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 128 * 1024,
@@ -460,9 +539,47 @@ public sealed partial class ServerImageBuild
                 128 * 1024, FileOptions.Asynchronous | FileOptions.DeleteOnClose);
             await BuildContext.CopyZipInstallerAsync(source, extracted, ct);
             extracted.Position = 0;
-            await StageCachedAsync(extracted,name,target,ct,progress,status);
+            await StageUploadAsync(extracted,name,target,ct,progress,status);
         }
-        else await StageCachedAsync(source,name,target,ct,progress,status);
+        else await StageUploadAsync(source,name,target,ct,progress,status,retainedBase);
+    }
+
+    internal async Task StageUploadAsync(Stream source,string name,string target,CancellationToken ct,
+        IProgress<RemoteImageTransferProgress>? progress=null,IProgress<string>? status=null,ServerBaseUploadTarget? retainedBase=null)
+    {
+        if(!source.CanSeek||source.Length<=0)throw new IOException("Для передачи нужен непустой файл с известным размером: "+name);
+        if(!target.StartsWith(root+"/ci-image-builds/",StringComparison.Ordinal))throw new IOException("Файл должен принадлежать операции сборки.");
+        _=ValidateAbsolutePath(target);
+        source.Position=0;
+        var hash=Convert.ToHexStringLower(await SHA256.HashDataAsync(source,ct));
+        source.Position=0;
+        if(retainedBase is not null)
+        {
+            var path=Quote(retainedBase.Path);
+            var destination=Quote(target);
+            var gate=Quote(root+"/locks/inputs.lock");
+            var reuse=await ssh.RunAsync($$"""
+                # v8-ci-reuse-local-base
+                set -eu
+                test -f {{gate}} && test ! -L {{gate}}
+                exec 7<{{gate}}; flock -s 7
+                {{RetainedBaseDestinationCheck(retainedBase)}} || exit 45
+                test -s {{path}} || exit 44
+                actual=$(sha256sum -- {{path}}); test "${actual%% *}" = {{Quote(hash)}} || exit 44
+                ln -- {{path}} {{destination}} 2>/dev/null || cp --reflink=auto -- {{path}} {{destination}}
+                """,ct,timeout:TimeSpan.FromMinutes(10));
+            if(reuse.ExitCode==0)
+            {
+                status?.Report("Файл совпадает с серверной копией: "+name);
+                return;
+            }
+            if(reuse.ExitCode!=44)throw new IOException("Не удалось использовать серверную копию базы: "+retainedBase.Path+" "+reuse.Error);
+        }
+        status?.Report("Передаётся: "+name);
+        // The operation context is private and its worker starts only after every upload has passed verification.
+        await UploadWithProgressAsync(source,name,target,ct,progress);
+        await RequireAsync($"{RegularFile(target)} && test \"$(sha256sum -- {Quote(target)} | cut -d' ' -f1)\" = {Quote(hash)}",
+            "Переданный файл не прошёл серверную проверку: "+name,ct,TimeSpan.FromMinutes(10));
     }
 
     private async Task UploadWithProgressAsync(Stream source,string name,string target,CancellationToken ct,IProgress<RemoteImageTransferProgress>? progress)
@@ -559,8 +676,11 @@ public sealed partial class ServerImageBuild
         var edtCheck = inputs.Edt is not null ? "test -x /opt/1C/1CE/components/1cedt/1cedt;" : "test ! -e /opt/1C/1CE;";
         var seedCheck = "/opt/onec-ci/base-ib/" + files[0].Name;
         var check = $"v8-ci --version; v8-ci --help >/dev/null; test \"$(v8-runner --version)\" = \"v8-runner $1\"; test \"$(sha256sum /usr/local/bin/v8-runner | cut -d' ' -f1)\" = \"$2\"; test -x /opt/1cv8/x86_64/{inputs.PlatformVersion}/1cv8; test -s {seedCheck}; {edtCheck} test -S /tmp/.X11-unix/X99";
+        var retainedBase=plan.RetainedBaseUploadTarget;
         var promotions = files.Where(file => file.Input.ExistingServerPath != file.Destination).Select(file =>
-            $"promote {Quote("context/inputs/" + file.Name)} {Quote(file.Destination)}")
+            $"promote {Quote("context/inputs/" + file.Name)} {Quote(file.Destination)}" +
+            (retainedBase is not null && file.Name is ("base.dt" or "1Cv8.1CD")
+                ? " 600 "+Quote(RetainedBaseOwner(retainedBase)) : ""))
             .Append($"promote context/inputs/v8-runner {Quote(plan.RunnerPath)} 700");
         var replacements = new Dictionary<string, string>
         {
@@ -575,8 +695,10 @@ public sealed partial class ServerImageBuild
             ["VERIFY_IMAGE"] = Quote(check), ["IMAGE_IDENTITY"] = ImageIdentity(plan.Reference),
             ["PUBLISH"] = "", // Only a verified image is published under its final component tag.
             ["INPUTS_BASE"]=Quote(root+"/inputs"),["INPUT_OWNER"]=Quote(InputStorageScope),
-            ["INPUT_LOCK"]=Quote(root+"/.input-store-"+InputStorageScope+".lock"),
-            ["PROMOTE"] = string.Join('\n', promotions)
+            ["LEGACY_BASE_INPUTS"]=Quote($"{root}/ci-image-inputs/{scope}"),
+            ["INPUT_LOCK"]=Quote(root+"/locks/inputs.lock"),
+            ["ROLLBACK_MANIFEST"]=ManifestCommand("rollback_publication()"),
+            ["PROMOTE"] = string.Join('\n', promotions)+"\n"+CatalogPublication(plan.Promote(inputs),true)+"\n"+ServerRunnerStorage.PruneScript
         };
         return Regex.Replace(script, @"\{\{([A-Z_]+)\}\}", match => replacements[match.Groups[1].Value]);
     }

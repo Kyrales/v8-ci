@@ -1,0 +1,21 @@
+import base64,json,pathlib,sys
+# {{STORAGE_PERMISSIONS}}
+p=json.loads(base64.b64decode(sys.argv[1]));root=pathlib.Path(p['Root'])
+storage_root(root,create=True);working_directory(root/'locks',create=True)
+for name in p.get('Directories',[]):
+ working_directory(root/name,create=True)
+for old,new in p['Locks']:
+ source=root/old;target=root/new
+ directory=root/'locks'
+ for part in target.parent.relative_to(directory).parts:
+  directory/=part
+  working_directory(directory,create=True)
+ if source.exists() or source.is_symlink():
+  check_storage_lock(source,source.lstat())
+  if not target.exists():
+   try:os.link(source,target)
+   except FileExistsError:pass
+  check_storage_lock(target,target.lstat())
+  if source.stat().st_ino!=target.stat().st_ino or source.stat().st_dev!=target.stat().st_dev:raise ValueError(f'{target}: lock layout differs; finish prior operations before migration')
+ else:
+  os.close(open_storage_lock(target))
