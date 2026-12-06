@@ -125,12 +125,13 @@ promote() {
         [[ $relative == */* ]]
         project="$inputs_base/${relative%%/*}"
     else
-        [[ $retained_owner == - && $destination == "$legacy_base_inputs/"* ]]
+        [[ $retained_owner == base && $destination == "${inputs_base%/inputs}/ci-image-inputs/"* ]] ||
+            [[ $retained_owner == - && $destination == "$legacy_base_inputs/"* ]]
         project=$parent
     fi
     [[ ! -L $destination && ( ! -e $destination || -f $destination ) ]]
     [[ -f $source && ! -L $source ]]
-    if [[ -n $retained_owner ]]; then
+    if [[ -n $retained_owner && $retained_owner != base ]]; then
         [[ $(realpath -m -- "$destination") == "$destination" ]]
         [[ ! -e $destination || -O $destination ]]
         if [[ $retained_owner != - ]]; then
@@ -179,6 +180,9 @@ V8CI_PROMOTION_GUARD
     fi
     if [[ -z $retained_owner ]]; then claim_project "$project"; fi
     physical_directory "$parent"
+    if [[ $retained_owner == base && -e $destination ]] && cmp -s -- "$source" "$destination"; then
+        return
+    fi
     if [[ $project == "$inputs_base/software" && -e $destination ]] && cmp -s -- "$source" "$destination"; then
         return
     fi

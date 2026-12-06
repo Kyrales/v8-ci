@@ -34,7 +34,7 @@ public sealed partial class ServerImageBuild
         {
             var baseline=input.ExistingServerPath is not null?input:stored[name];
             if(baseline.ExistingServerPath is not {} path)return null;
-            serverFiles[name]=path;serverChecks.Add(StoredInputCheck(baseline,path));
+            serverFiles[name]=path;serverChecks.Add(StoredInputCheck(baseline,path,name is "base.dt" or "1Cv8.1CD"));
             if(input.ExistingServerPath is not null)continue;
             ValidateLocalFile(input.LocalPath,name);
             SeedPreparation.RequireRegular(input.LocalPath);

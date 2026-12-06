@@ -31,7 +31,7 @@ public sealed partial class ServerImageBuild
             else
             {
                 var source=input.ExistingServerPath;
-                var size = await ssh.RunAsync($"{StoredInputCheck(input,source)} && stat -c %s -- {Quote(source)}", ct);
+                var size = await ssh.RunAsync($"{StoredInputCheck(input,source,input==inputs.Base)} && stat -c %s -- {Quote(source)}", ct);
                 if (size.ExitCode != 0 || !long.TryParse(size.Output.Trim(), out var bytes) || bytes <= 0)
                     throw new IOException("Не удалось определить размер сохранённого файла: " + source);
                 inputBytes = checked(inputBytes + bytes);

@@ -257,7 +257,7 @@ public sealed class RemoteImageBuildTests
         var oldBase = $"/srv/v8-ci/ci-image-inputs/{Profile.Id:N}/{emptyProjectHash}/{Operation:N}/base.dt";
         var legacy = inputs with { Base = inputs.Base with { ExistingServerPath = oldBase } };
         Assert.Equal(oldBase,builder.Preview(Guid.NewGuid(),legacy).BasePath);
-        Assert.Throws<ArgumentException>(() => new ServerImageBuild(new FixtureSsh(),Profile with { Id = Guid.NewGuid() }).Preview(Operation,saved));
+        Assert.Equal(saved.Base.ExistingServerPath,new ServerImageBuild(new FixtureSsh(),Profile with { Id = Guid.NewGuid() }).Preview(Operation,saved).BasePath);
     }
 
     [Fact]
@@ -684,7 +684,7 @@ public sealed class RemoteImageBuildTests
         var saved=plan.Promote(inputs);
         Assert.Equal(path,saved.Base.ExistingServerPath);
         Assert.Null(saved.BaseUploadTarget);
-        Assert.Equal(original.BasePath,builder.Preview(Operation,inputs with {BaseUploadTarget=new(path,new string('0',64))}).BasePath);
+        Assert.Equal(path,builder.Preview(Operation,inputs with {BaseUploadTarget=new(path,new string('0',64))}).BasePath);
         var rename=format==RemoteBaseFormat.Dump?"renamed.dt":"renamed";
         Assert.Equal("/srv/v8-ci/inputs/previous-project/base/"+rename+
             (format==RemoteBaseFormat.File?"/1Cv8.1CD":""),builder.Preview(Operation,inputs with {BaseName=rename}).BasePath);
@@ -701,6 +701,72 @@ public sealed class RemoteImageBuildTests
         var error=await Assert.ThrowsAsync<IOException>(()=>builder.BuildAsync(Operation,input,null,default));
         Assert.Contains(plan.BasePath,error.Message);
         Assert.DoesNotContain(ssh.Uploads,item=>item.Contents=="base contents");
+    }
+
+    [Theory]
+    [InlineData("/srv/v8-ci/inputs/old-aaaaaaaaaaaa/bbbbbbbbbbbb/base.dt")]
+    [InlineData("/srv/v8-ci/ci-image-inputs/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/cccccccccccccccccccccccccccccccc/base.dt")]
+    public async Task LegacyBaseLocationsRemainReadableAcrossUsers(string path)
+    {
+        var ssh=new FixtureSsh();var builder=Builder(ssh);
+        var inputs=Inputs() with{Base=new("base.dt",path){StorageScope="old-user"}};
+        Assert.Equal(path,builder.Preview(Operation,inputs).BasePath);
+        await builder.VerifyInputsAsync(inputs,default);
+        var read=ssh.Commands.Single(item=>item.Command.Contains(path)).Command;
+        Assert.DoesNotContain(".v8-ci-owner",read);
+        Assert.DoesNotContain("old-user",read);
+    }
+
+    [Theory]
+    [Trait("Category","Workstation")]
+    [InlineData(RemoteBaseFormat.Dump)]
+    [InlineData(RemoteBaseFormat.File)]
+    public async Task GeneratedBasePublicationAndReadWorkAcrossUsersWithLegacyMarker(RemoteBaseFormat format)
+    {
+        using var source=new LocalInputs(format);
+        var ssh=new FixtureSsh();var first=Builder(ssh);
+        var inputs=source.Inputs with{BaseProjectName="sppr"};
+        var plan=first.Preview(Operation,inputs);
+        await first.BuildAsync(Operation,inputs,null,default);
+        var script=ssh.Uploads.Single(item=>item.Path.EndsWith("/build.sh")).Contents;
+        var promotion=script.Split('\n').Single(line=>line.StartsWith("promote 'context/inputs/",StringComparison.Ordinal)&&line.Contains("/base/"));
+        var secondSsh=new FixtureSsh();
+        var second=new ServerImageBuild(secondSsh,Profile with{Id=Guid.NewGuid()});
+        var saved=plan.Promote(inputs);
+        Assert.Equal(plan.BasePath,second.Preview(Guid.NewGuid(),saved).BasePath);
+        await second.VerifyInputsAsync(saved,default);
+        var read=secondSsh.Commands.Single(item=>item.Command.StartsWith("test ",StringComparison.Ordinal)&&item.Command.Contains(plan.BasePath)).Command;
+        var payload=System.Text.Json.JsonSerializer.Serialize(new{Functions=script[script.IndexOf("physical_directory()",StringComparison.Ordinal)..script.IndexOf("stage=save-inputs",StringComparison.Ordinal)],
+            Promotion=promotion,Read=read,Destination=plan.BasePath,Seed=format==RemoteBaseFormat.Dump?"base.dt":"1Cv8.1CD"});
+        var python="""
+import json,pathlib,subprocess,tempfile
+p=json.loads(PAYLOAD)
+with tempfile.TemporaryDirectory() as folder:
+    root=pathlib.Path(folder)
+    destination=pathlib.Path(p['Destination'].replace('/srv/v8-ci',str(root)))
+    destination.parent.mkdir(parents=True)
+    marker=root/'inputs/sppr/.v8-ci-owner'
+    marker.write_text('legacy-owner')
+    destination.write_text('old base')
+    (root/'context/inputs').mkdir(parents=True)
+    source=root/'context/inputs'/p['Seed']
+    source.write_text('first user base')
+    shell='set -euo pipefail\ninputs_base='+str(root/'inputs')+'\ninput_owner='+('a'*64)+'\nprepared=();backups=();promoted=()\n'+p['Functions']+'\n'+p['Promotion'].replace('/srv/v8-ci',str(root))
+    for contents in ('first user base','second user base'):
+        source.unlink()
+        source.write_text(contents)
+        subprocess.run(['bash','-c',shell],cwd=root,check=True)
+        subprocess.run(['bash','-c',shell],cwd=root,check=True)
+        assert destination.read_text()==contents
+        subprocess.run(['bash','-c',p['Read'].replace('/srv/v8-ci',str(root))],check=True)
+        assert marker.read_text()=='legacy-owner'
+""".Replace("PAYLOAD",System.Text.Json.JsonSerializer.Serialize(payload),StringComparison.Ordinal);
+        using var process=System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("wsl.exe","--exec python3 -")
+            {UseShellExecute=false,CreateNoWindow=true,RedirectStandardInput=true,RedirectStandardError=true})!;
+        var errors=process.StandardError.ReadToEndAsync();
+        await process.StandardInput.WriteAsync(python);process.StandardInput.Close();
+        await process.WaitForExitAsync();
+        Assert.True(process.ExitCode==0,await errors);
     }
 
     private sealed class Messages(List<string> messages):IProgress<string>

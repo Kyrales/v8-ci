@@ -24,6 +24,7 @@ public sealed record RemoteImageInputs
     public string? RegistryDockerEndpoint {get;init;}
     public string? RegistryDockerEngineId {get;init;}
     public string? ProjectName { get; init; }
+    public string? BaseProjectName { get; init; }
     public const string DefaultRunnerRepository = "https://github.com/Kyrales/v8-runner-rust.git";
     public RemoteBaseFormat BaseFormat { get; init; }
     public RemoteImageInput Base { get; init; } = new("");
@@ -151,7 +152,9 @@ public sealed partial class ServerImageBuild
     {
         if(state.InputHashes is {} hashes)inputs=inputs with
         {Platform=inputs.Platform with{ContentSha256=hashes.Platform},Edt=inputs.Edt is {} edt?edt with{ContentSha256=hashes.Edt}:null,
-            RunnerSha256=state.RunnerSha256??inputs.RunnerSha256};
+            RunnerSha256=state.RunnerSha256??inputs.RunnerSha256,
+            Base=hashes.BasePath is {} basePath?inputs.Base with{ExistingServerPath=basePath,StorageScope=hashes.BaseStorageScope}:inputs.Base,
+            BaseUploadTarget=hashes.BasePath is not null?null:inputs.BaseUploadTarget};
         if (inputs.TargetRepository is not null || state.Reference == "-") return inputs;
         ComponentImageRecipe.ValidateReference(state.Reference);
         var repository = state.Reference.Split('@', 2)[0];
@@ -165,10 +168,10 @@ public sealed partial class ServerImageBuild
     {
         var plan = Preview(Guid.NewGuid(), inputs);
         var missing = new List<string>();
-        foreach (var (input, _, destination) in Files(inputs, plan))
+        foreach (var (input, name, destination) in Files(inputs, plan))
         {
             if (input.ExistingServerPath is null) continue;
-            var check = await ssh.RunAsync(StoredInputCheck(input,input.ExistingServerPath), ct);
+            var check = await ssh.RunAsync(StoredInputCheck(input,input.ExistingServerPath,name is "base.dt" or "1Cv8.1CD"), ct);
             if (check.ExitCode != 0) missing.Add(destination);
         }
         if(inputs.RunnerServerPath is {} runnerPath)
@@ -238,7 +241,9 @@ public sealed partial class ServerImageBuild
 
         try
         {
-            await UploadTextAsync(System.Text.Json.JsonSerializer.Serialize(new SharedInputHashes(inputs.Platform.ContentSha256!,inputs.Edt?.ContentSha256)),operation+"/input-hashes.json",ct);
+            var publishedBase=reusable is null?plan.Promote(inputs).Base:profile.ImageInputs!.Base;
+            await UploadTextAsync(System.Text.Json.JsonSerializer.Serialize(new SharedInputHashes(inputs.Platform.ContentSha256!,inputs.Edt?.ContentSha256)
+                {BasePath=publishedBase.ExistingServerPath,BaseStorageScope=publishedBase.StorageScope}),operation+"/input-hashes.json",ct);
             if(reusable is not null)
             {
                 progress?.Report("CI-образ не изменился. Подготовка только отдельных образов");
@@ -255,7 +260,7 @@ public sealed partial class ServerImageBuild
                     if (input.ExistingServerPath is null)
                         await UploadInputAsync(input.LocalPath, name, staged, ct, transferProgress, progress,
                             name is "base.dt" or "1Cv8.1CD" ? plan.RetainedBaseUploadTarget : null);
-                    else await RequireAsync($"test ! -L {Quote(root+"/locks/inputs.lock")} && (umask 077; exec 6>>{Quote(root+"/locks/inputs.lock")}; flock -s 6; {StoredInputCheck(input,input.ExistingServerPath)} && (ln -- {Quote(input.ExistingServerPath)} {Quote(staged)} 2>/dev/null || cp --reflink=auto -- {Quote(input.ExistingServerPath)} {Quote(staged)}))",
+                    else await RequireAsync($"test ! -L {Quote(root+"/locks/inputs.lock")} && (umask 077; exec 6>>{Quote(root+"/locks/inputs.lock")}; flock -s 6; {StoredInputCheck(input,input.ExistingServerPath,name is "base.dt" or "1Cv8.1CD")} && (ln -- {Quote(input.ExistingServerPath)} {Quote(staged)} 2>/dev/null || cp --reflink=auto -- {Quote(input.ExistingServerPath)} {Quote(staged)}))",
                         "Сохранённый вход недоступен: " + input.ExistingServerPath, ct, TimeSpan.FromMinutes(30));
                 }
                 progress?.Report("Передача рецепта и встроенного v8-ci");
@@ -676,11 +681,9 @@ public sealed partial class ServerImageBuild
         var edtCheck = inputs.Edt is not null ? "test -x /opt/1C/1CE/components/1cedt/1cedt;" : "test ! -e /opt/1C/1CE;";
         var seedCheck = "/opt/onec-ci/base-ib/" + files[0].Name;
         var check = $"v8-ci --version; v8-ci --help >/dev/null; test \"$(v8-runner --version)\" = \"v8-runner $1\"; test \"$(sha256sum /usr/local/bin/v8-runner | cut -d' ' -f1)\" = \"$2\"; test -x /opt/1cv8/x86_64/{inputs.PlatformVersion}/1cv8; test -s {seedCheck}; {edtCheck} test -S /tmp/.X11-unix/X99";
-        var retainedBase=plan.RetainedBaseUploadTarget;
         var promotions = files.Where(file => file.Input.ExistingServerPath != file.Destination).Select(file =>
             $"promote {Quote("context/inputs/" + file.Name)} {Quote(file.Destination)}" +
-            (retainedBase is not null && file.Name is ("base.dt" or "1Cv8.1CD")
-                ? " 600 "+Quote(RetainedBaseOwner(retainedBase)) : ""))
+            (file.Name is "base.dt" or "1Cv8.1CD" ? " 600 base" : ""))
             .Append($"promote context/inputs/v8-runner {Quote(plan.RunnerPath)} 700");
         var replacements = new Dictionary<string, string>
         {
