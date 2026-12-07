@@ -562,6 +562,70 @@ public sealed class ServerDirectRunEnvFileTests
     }
 
     [Fact]
+    public async Task DirectRun_EmptyLocalAllureProjectIdWithoutCiEnvFile_UsesGitBranchFallback()
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            var repo = Path.Combine(directory.FullName, "repo");
+            Directory.CreateDirectory(Path.Combine(repo, ".git"));
+            await File.WriteAllTextAsync(Path.Combine(repo, ".git", "HEAD"), "ref: refs/heads/feature/local-branch\n");
+            var config = Path.Combine(repo, "v8ci.yaml");
+            await File.WriteAllTextAsync(config,
+                "report: {allure: {project_id: '${ALLURE_PROJECT_ID}'}}\n" +
+                "profiles: {file: {}}\n" +
+                "pipelines: {ci: [v8.prepare, report.publish]}\n");
+            await File.WriteAllTextAsync(Path.Combine(repo, "v8project.yaml"), "format: DESIGNER\n");
+
+            var project = ProjectCatalog.Resolve(repo);
+            var documents = await DocumentSet.LoadAsync(project, CancellationToken.None);
+            var environment = await EnvironmentWorkspace.LoadAsync(documents, Path.Combine(directory.FullName, "env"), CancellationToken.None);
+            environment.Set("ALLURE_PROJECT_ID", EnvValueKind.Empty, "");
+
+            var snapshot = await environment.CreateSnapshotAsync(new Dictionary<string, string>(), includeAllureProjectIdFallback: false);
+            var ssh = new FakeSsh();
+            var request = new DirectRunRequest(repo, config, "ci", "file", null, snapshot, "ci:ready")
+            {
+                ResolveAllureProjectIdFallback = () => environment.ResolveAllureProjectIdFallback(snapshot, null)
+            };
+            await new ServerDirectRun(ssh, new(), repo).StartAsync(request, default);
+
+            using var payload = JsonDocument.Parse(ssh.LaunchPayload);
+            var reqEnv = payload.RootElement.GetProperty("environment").EnumerateObject().ToDictionary(p => p.Name, p => p.Value.GetString());
+            Assert.Equal("feature-local-branch", reqEnv["ALLURE_PROJECT_ID"]);
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Fact]
+    public void Read_HandlesHighlyRepetitiveLargeSecretLinearly()
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            var runDir = Path.Combine(directory.FullName, "run");
+            Directory.CreateDirectory(runDir);
+            var envPath = Path.Combine(directory.FullName, "project.env");
+            File.WriteAllText(envPath, "REP=" + new string('A', 200000) + "\n");
+            File.WriteAllText(Path.Combine(runDir, "ci_env_file.json"), JsonSerializer.Serialize(new { path = envPath }));
+            File.WriteAllText(Path.Combine(runDir, "stderr.log"), new string('A', 205000));
+
+            var script = ServerDirectRun.EnvFileParserPython + "\n" +
+                         ServerDirectRun.WorkerBuildEnvironmentPython + "\n" +
+                         ServerDirectRun.ReadConsolePython + "\n" +
+                         "import json, pathlib, sys\n" +
+                         "run_dir = pathlib.Path(sys.argv[1])\n" +
+                         "build_worker_environment({}, {'ci_env_file': sys.argv[2], 'allowed_env': []}, run_dir)\n" +
+                         "print(json.dumps(read_redacted_console(run_dir, lambda p: p.read_text(encoding='utf-8'), active=False)))\n";
+            var (code, stdout, stderr) = RunPython(script, runDir, envPath);
+            Assert.Equal(0, code);
+            Assert.Equal("", stderr);
+            Assert.Equal("[скрыто]", JsonSerializer.Deserialize<string>(stdout));
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Fact]
     public async Task SensitiveValuesCollector_DoesNotIncludeCiEnvFilePathWhenStoredAsSecret()
     {
         var directory = Directory.CreateTempSubdirectory();

@@ -107,7 +107,8 @@ internal sealed partial class ServerDirectRun(IServerSsh ssh, ServerProfile prof
             Relative(local, staticRunnerPath);
         }
         var serverEnvKeys = ciEnvFile is null ? new HashSet<string>(StringComparer.Ordinal) : await InspectEnvFileAsync(ciEnvFile, ct);
-        if (!request.Environment.ContainsKey("ALLURE_PROJECT_ID") && !serverEnvKeys.Contains("ALLURE_PROJECT_ID") &&
+        if (string.IsNullOrWhiteSpace(request.Environment.GetValueOrDefault("ALLURE_PROJECT_ID")) &&
+            !serverEnvKeys.Contains("ALLURE_PROJECT_ID") &&
             request.ResolveAllureProjectIdFallback?.Invoke() is { } fallbackAllureProjectId)
         {
             var updatedEnvironment = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);

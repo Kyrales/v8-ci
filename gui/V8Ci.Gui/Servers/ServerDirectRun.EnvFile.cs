@@ -146,24 +146,34 @@ print(json.dumps(list(values.keys())))
     }
 
     internal const string ReadConsolePython = """
-def _longest_suffix_prefix(raw, sb):
- limit = min(len(raw), len(sb) - 1)
- if limit <= 0:
+def _scan_secret_kmp(raw, sb, boundary, intervals):
+ m = len(sb)
+ n = len(raw)
+ if m == 0 or n == 0:
   return 0
- pi = [0] * limit
+ start_pos = max(0, boundary - m + 1)
+ scan_len = n - start_pos
+ if scan_len <= 0:
+  return 0
+ pi_len = m if m <= scan_len else scan_len
+ pi = [0] * pi_len
  j = 0
- for i in range(1, limit):
+ for i in range(1, pi_len):
   while j > 0 and sb[i] != sb[j]:
    j = pi[j - 1]
   if sb[i] == sb[j]:
    j += 1
   pi[i] = j
  j = 0
- for b in raw[len(raw) - limit:]:
+ for offset in range(start_pos, n):
+  b = raw[offset]
   while j > 0 and b != sb[j]:
    j = pi[j - 1]
   if b == sb[j]:
    j += 1
+   if j == m:
+    intervals.append((offset - m + 1, offset + 1))
+    j = pi[m - 1]
  return j
 
 def read_redacted_console(root, read_fn, physical_fn=lambda p: p, active=False):
@@ -207,14 +217,11 @@ def read_redacted_console(root, read_fn, physical_fn=lambda p: p, active=False):
     raw = stream.read(max(0, size - seek_pos))
     boundary = tail_start - seek_pos
    intervals = []
+   holdback = 0
    for sb in secret_bytes:
-    pos = max(0, boundary - len(sb) + 1)
-    while True:
-     idx = raw.find(sb, pos)
-     if idx < 0:
-      break
-     intervals.append((idx, idx + len(sb)))
-     pos = idx + 1
+    k = _scan_secret_kmp(raw, sb, boundary, intervals)
+    if active and k > holdback:
+     holdback = k
    intervals.sort()
    merged = []
    for start, end in intervals:
@@ -222,13 +229,7 @@ def read_redacted_console(root, read_fn, physical_fn=lambda p: p, active=False):
      merged[-1] = (merged[-1][0], max(merged[-1][1], end))
     else:
      merged.append((start, end))
-   holdback = 0
-   if active and secret_bytes and len(raw) > boundary:
-    for sb in secret_bytes:
-     k = _longest_suffix_prefix(raw, sb)
-     if k > holdback:
-      holdback = k
-   safe_end = max(boundary, len(raw) - holdback)
+   safe_end = max(boundary, len(raw) - holdback) if active else len(raw)
    for start, end in merged:
     if start < safe_end < end:
      safe_end = max(boundary, start)
