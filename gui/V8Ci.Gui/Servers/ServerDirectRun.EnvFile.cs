@@ -1,0 +1,145 @@
+using System.IO;
+using System.Text.Json;
+
+namespace V8Ci.Gui.Servers;
+
+internal sealed partial class ServerDirectRun
+{
+    internal static string? ValidateCiEnvFilePath(IReadOnlyDictionary<string, string> environment)
+    {
+        if (!environment.TryGetValue("CI_ENV_FILE", out var raw) || string.IsNullOrEmpty(raw))
+            return null;
+        try
+        {
+            var validated = ServerSsh.ValidateAbsolutePath(raw);
+            if (validated == "/")
+                throw new ArgumentException("Путь к файлу не может быть корневым каталогом «/».");
+            return validated;
+        }
+        catch (ArgumentException error)
+        {
+            throw new IOException($"Некорректный путь CI_ENV_FILE «{raw}»: {error.Message}", error);
+        }
+    }
+
+    internal const string EnvFileParserPython = """
+import os, re, stat
+
+_ENV_NAME_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
+_EXPORT_RE = re.compile(r'^export[ \t]+(.*)$')
+_MAX_ENV_FILE_BYTES = 1048576
+
+def parse_ci_env_text(text, path):
+ if '\x00' in text:
+  raise ValueError(f'{path}: файл содержит недопустимый нулевой байт.')
+ if text.startswith('\ufeff'):
+  text = text[1:]
+ result = {}
+ for number, raw_line in enumerate(text.split('\n'), 1):
+  if raw_line.endswith('\r'):
+   raw_line = raw_line[:-1]
+  stripped = raw_line.lstrip(' \t')
+  if not stripped or stripped.startswith('#'):
+   continue
+  match = _EXPORT_RE.match(stripped)
+  if match:
+   stripped = match.group(1).lstrip(' \t')
+  if '=' not in stripped:
+   raise ValueError(f'{path}:{number}: ожидается формат KEY=VALUE.')
+  raw_name, raw_rest = stripped.split('=', 1)
+  name = raw_name.strip(' \t')
+  if not _ENV_NAME_RE.match(name):
+   raise ValueError(f'{path}:{number}: некорректное имя переменной.')
+  rest = raw_rest.lstrip(' \t')
+  if not rest:
+   result[name] = ''
+   continue
+  if rest[0] in ("'", '"'):
+   quote = rest[0]
+   chars = []
+   idx = 1
+   closed = False
+   while idx < len(rest):
+    ch = rest[idx]
+    idx += 1
+    if ch == quote:
+     closed = True
+     break
+    if quote == '"' and ch == '\\':
+     if idx >= len(rest):
+      break
+     esc = rest[idx]
+     idx += 1
+     if esc == 'n':
+      chars.append('\n')
+     elif esc == 'r':
+      chars.append('\r')
+     elif esc == 't':
+      chars.append('\t')
+     elif esc in ('"', '\\'):
+      chars.append(esc)
+     else:
+      raise ValueError(f'{path}:{number}: неподдерживаемое экранирование в кавычках.')
+    else:
+     chars.append(ch)
+   if not closed:
+    raise ValueError(f'{path}:{number}: незакрытые кавычки.')
+   tail = rest[idx:].lstrip(' \t')
+   if tail and not tail.startswith('#'):
+    raise ValueError(f'{path}:{number}: неожиданный текст после закрывающей кавычки.')
+   result[name] = ''.join(chars)
+  else:
+   comment_idx = -1
+   for pos in range(1, len(rest)):
+    if rest[pos] == '#' and rest[pos - 1] in (' ', '\t'):
+     comment_idx = pos
+     break
+   unquoted = rest[:comment_idx] if comment_idx >= 0 else rest
+   result[name] = unquoted.rstrip(' \t')
+ return result
+
+def read_ci_env_file(path):
+ flags = os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0)
+ try:
+  fd = os.open(path, flags)
+ except OSError as error:
+  raise OSError(f'{path}: {error.strerror or error}') from error
+ with os.fdopen(fd, 'rb') as stream:
+  info = os.fstat(stream.fileno())
+  if not stat.S_ISREG(info.st_mode):
+   raise ValueError(f'{path}: путь не является обычным файлом.')
+  if info.st_size > _MAX_ENV_FILE_BYTES:
+   raise ValueError(f'{path}: размер файла превышает 1 МБ.')
+  raw = stream.read(_MAX_ENV_FILE_BYTES + 1)
+  if len(raw) > _MAX_ENV_FILE_BYTES:
+   raise ValueError(f'{path}: размер файла превышает 1 МБ.')
+ try:
+  text = raw.decode('utf-8', errors='strict')
+ except UnicodeDecodeError as error:
+  raise ValueError(f'{path}: файл не является корректным UTF-8 ({error.reason}).') from error
+ return parse_ci_env_text(text, path)
+""";
+
+    internal static readonly string InspectEnvFileScript = "# inspect-env-file\n" + EnvFileParserPython + "\n" + """
+import json, sys
+try:
+ values = read_ci_env_file(p['envFile'])
+except Exception as error:
+ print(str(error), file=sys.stderr)
+ sys.exit(1)
+print(json.dumps(list(values.keys())))
+""";
+
+    internal async Task<HashSet<string>> InspectEnvFileAsync(string envFilePath, CancellationToken ct)
+    {
+        var result = await ssh.RunAsync("python3 -", ct, PythonParameters(new { envFile = envFilePath }) + InspectEnvFileScript);
+        if (result.ExitCode != 0)
+        {
+            var reason = string.IsNullOrWhiteSpace(result.Error) ? result.Output.Trim() : result.Error.Trim();
+            throw new IOException($"Не удалось прочитать серверный файл CI_ENV_FILE «{envFilePath}»: {reason}");
+        }
+        var keys = JsonSerializer.Deserialize<string[]>(result.Output)
+            ?? throw new IOException($"Не получен список переменных из серверного файла CI_ENV_FILE «{envFilePath}».");
+        return new HashSet<string>(keys, StringComparer.Ordinal);
+    }
+}
