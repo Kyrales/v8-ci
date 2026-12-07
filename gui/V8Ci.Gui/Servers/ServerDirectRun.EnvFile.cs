@@ -146,6 +146,26 @@ print(json.dumps(list(values.keys())))
     }
 
     internal const string ReadConsolePython = """
+def _longest_suffix_prefix(raw, sb):
+ limit = min(len(raw), len(sb) - 1)
+ if limit <= 0:
+  return 0
+ pi = [0] * limit
+ j = 0
+ for i in range(1, limit):
+  while j > 0 and sb[i] != sb[j]:
+   j = pi[j - 1]
+  if sb[i] == sb[j]:
+   j += 1
+  pi[i] = j
+ j = 0
+ for b in raw[len(raw) - limit:]:
+  while j > 0 and b != sb[j]:
+   j = pi[j - 1]
+  if b == sb[j]:
+   j += 1
+ return j
+
 def read_redacted_console(root, read_fn, physical_fn=lambda p: p, active=False):
  secrets = []
  marker = root / 'ci_env_file.json'
@@ -205,19 +225,20 @@ def read_redacted_console(root, read_fn, physical_fn=lambda p: p, active=False):
    holdback = 0
    if active and secret_bytes and len(raw) > boundary:
     for sb in secret_bytes:
-     limit = min(len(raw), len(sb) - 1)
-     for k in range(limit, 0, -1):
-      if raw.endswith(sb[:k]):
-       if k > holdback:
-        holdback = k
-       break
+     k = _longest_suffix_prefix(raw, sb)
+     if k > holdback:
+      holdback = k
    safe_end = max(boundary, len(raw) - holdback)
+   for start, end in merged:
+    if start < safe_end < end:
+     safe_end = max(boundary, start)
+     break
    out = bytearray()
    cursor = boundary
    for start, end in merged:
     if end <= boundary:
      continue
-    if start >= safe_end or end > safe_end:
+    if start >= safe_end:
      break
     if start > cursor:
      out.extend(raw[cursor:start])
