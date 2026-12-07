@@ -397,6 +397,108 @@ public sealed class ServerDirectRunEnvFileTests
     }
 
     [Fact]
+    public void Worker_WhenCiEnvFileFailsAtLaunch_WritesStructuredError_And_ReadSurfacesPathAndReason()
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            var runDir = Path.Combine(directory.FullName, "run");
+            Directory.CreateDirectory(runDir);
+            var badEnvPath = Path.Combine(directory.FullName, "broken.env");
+            File.WriteAllText(badEnvPath, "BAD_LINE_secret_canary\n");
+            File.WriteAllText(Path.Combine(runDir, "ci_env_file.json"), JsonSerializer.Serialize(new { path = badEnvPath }));
+            File.WriteAllText(Path.Combine(runDir, "bootstrap.log"), "raw_bootstrap_should_stay_hidden");
+
+            var script = ServerDirectRun.EnvFileParserPython + "\n" +
+                         ServerDirectRun.WorkerBuildEnvironmentPython + "\n" +
+                         ServerDirectRun.ReadConsolePython + "\n" +
+                         "import json, pathlib, sys\n" +
+                         "run_dir = pathlib.Path(sys.argv[1])\n" +
+                         "try:\n" +
+                         "    build_worker_environment({}, {'ci_env_file': sys.argv[2], 'allowed_env': []}, run_dir)\n" +
+                         "except Exception:\n" +
+                         "    pass\n" +
+                         "print(json.dumps(read_redacted_console(run_dir, lambda p: p.read_text(encoding='utf-8'))))\n";
+            var (code, stdout, stderr) = RunPython(script, runDir, badEnvPath);
+            Assert.Equal(0, code);
+            Assert.Equal("", stderr);
+
+            var console = JsonSerializer.Deserialize<string>(stdout)!;
+            Assert.DoesNotContain("raw_bootstrap_should_stay_hidden", console);
+            Assert.DoesNotContain("secret_canary", console);
+            Assert.Contains(badEnvPath, console);
+            Assert.Contains("ожидается формат KEY=VALUE", console);
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Fact]
+    public void Read_WhenActive_WithholdsTrailingSecretPrefix_AndReleasesWhenInactive()
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            var runDir = Path.Combine(directory.FullName, "run");
+            Directory.CreateDirectory(runDir);
+            var envPath = Path.Combine(directory.FullName, "project.env");
+            File.WriteAllText(envPath, "TOKEN=MY_SUPER_TOKEN_99\n");
+            File.WriteAllText(Path.Combine(runDir, "ci_env_file.json"), JsonSerializer.Serialize(new { path = envPath }));
+            File.WriteAllText(Path.Combine(runDir, "stderr.log"), "output: MY_SUPER_");
+
+            var script = ServerDirectRun.EnvFileParserPython + "\n" +
+                         ServerDirectRun.WorkerBuildEnvironmentPython + "\n" +
+                         ServerDirectRun.ReadConsolePython + "\n" +
+                         "import json, pathlib, sys\n" +
+                         "run_dir = pathlib.Path(sys.argv[1])\n" +
+                         "build_worker_environment({}, {'ci_env_file': sys.argv[2], 'allowed_env': []}, run_dir)\n" +
+                         "active_out = read_redacted_console(run_dir, lambda p: p.read_text(encoding='utf-8'), active=True)\n" +
+                         "done_out = read_redacted_console(run_dir, lambda p: p.read_text(encoding='utf-8'), active=False)\n" +
+                         "print(json.dumps({'active': active_out, 'done': done_out}))\n";
+            var (code, stdout, stderr) = RunPython(script, runDir, envPath);
+            Assert.Equal(0, code);
+            Assert.Equal("", stderr);
+
+            using var doc = JsonDocument.Parse(stdout);
+            Assert.Equal("output: ", doc.RootElement.GetProperty("active").GetString());
+            Assert.Equal("output: MY_SUPER_", doc.RootElement.GetProperty("done").GetString());
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Fact]
+    public void Read_WhenActive_WithholdsOverlappingLongerSecretPrefix()
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            var runDir = Path.Combine(directory.FullName, "run");
+            Directory.CreateDirectory(runDir);
+            var envPath = Path.Combine(directory.FullName, "project.env");
+            File.WriteAllText(envPath, "SHORT=admin\nLONG=admin_super_secret\n");
+            File.WriteAllText(Path.Combine(runDir, "ci_env_file.json"), JsonSerializer.Serialize(new { path = envPath }));
+            File.WriteAllText(Path.Combine(runDir, "stderr.log"), "key=admin_super_");
+
+            var script = ServerDirectRun.EnvFileParserPython + "\n" +
+                         ServerDirectRun.WorkerBuildEnvironmentPython + "\n" +
+                         ServerDirectRun.ReadConsolePython + "\n" +
+                         "import json, pathlib, sys\n" +
+                         "run_dir = pathlib.Path(sys.argv[1])\n" +
+                         "build_worker_environment({}, {'ci_env_file': sys.argv[2], 'allowed_env': []}, run_dir)\n" +
+                         "active_out = read_redacted_console(run_dir, lambda p: p.read_text(encoding='utf-8'), active=True)\n" +
+                         "done_out = read_redacted_console(run_dir, lambda p: p.read_text(encoding='utf-8'), active=False)\n" +
+                         "print(json.dumps({'active': active_out, 'done': done_out}))\n";
+            var (code, stdout, stderr) = RunPython(script, runDir, envPath);
+            Assert.Equal(0, code);
+            Assert.Equal("", stderr);
+
+            using var doc = JsonDocument.Parse(stdout);
+            Assert.Equal("key=", doc.RootElement.GetProperty("active").GetString());
+            Assert.Equal("key=[скрыто]_super_", doc.RootElement.GetProperty("done").GetString());
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Fact]
     public async Task SensitiveValuesCollector_DoesNotIncludeCiEnvFilePathWhenStoredAsSecret()
     {
         var directory = Directory.CreateTempSubdirectory();

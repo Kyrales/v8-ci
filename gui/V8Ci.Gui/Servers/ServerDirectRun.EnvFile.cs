@@ -146,11 +146,22 @@ print(json.dumps(list(values.keys())))
     }
 
     internal const string ReadConsolePython = """
-def read_redacted_console(root, read_fn, physical_fn=lambda p: p):
+def read_redacted_console(root, read_fn, physical_fn=lambda p: p, active=False):
  secrets = []
  marker = root / 'ci_env_file.json'
  if marker.exists() or marker.is_symlink():
   snapshot = root / 'ci_env_redactions.json'
+  if not snapshot.exists() and not snapshot.is_symlink():
+   err_file = root / 'ci_env_error.json'
+   if err_file.exists() or err_file.is_symlink():
+    try:
+     err_payload = json.loads(read_fn(err_file).lstrip('\ufeff'))
+     err_path = err_payload.get('path') if isinstance(err_payload, dict) else None
+     err_msg = err_payload.get('error') if isinstance(err_payload, dict) else None
+     if isinstance(err_path, str) and err_path and isinstance(err_msg, str) and err_msg:
+      return f'[Вывод консоли скрыт: ошибка чтения CI_ENV_FILE ({err_path}): {err_msg}]'
+    except Exception:
+     pass
   try:
    if not snapshot.exists() and not snapshot.is_symlink():
     raise FileNotFoundError(str(snapshot))
@@ -161,7 +172,8 @@ def read_redacted_console(root, read_fn, physical_fn=lambda p: p):
    secrets = sorted({s for s in raw_secrets if s}, key=len, reverse=True)
   except Exception as error:
    return f'[Вывод консоли скрыт: не удалось прочитать снимок секретов CI_ENV_FILE запуска ({snapshot}): {error}]'
- overlap = max((len(s.encode('utf-8')) for s in secrets), default=0)
+ secret_bytes = [s.encode('utf-8') for s in secrets]
+ overlap = max((len(sb) for sb in secret_bytes), default=0)
  mask = '[скрыто]'.encode('utf-8')
  parts = []
  for name in ['stderr.log', 'bootstrap.log']:
@@ -175,8 +187,7 @@ def read_redacted_console(root, read_fn, physical_fn=lambda p: p):
     raw = stream.read(max(0, size - seek_pos))
     boundary = tail_start - seek_pos
    intervals = []
-   for secret in secrets:
-    sb = secret.encode('utf-8')
+   for sb in secret_bytes:
     pos = max(0, boundary - len(sb) + 1)
     while True:
      idx = raw.find(sb, pos)
@@ -184,29 +195,38 @@ def read_redacted_console(root, read_fn, physical_fn=lambda p: p):
       break
      intervals.append((idx, idx + len(sb)))
      pos = idx + 1
-   if not intervals:
-    text = raw[boundary:].decode('utf-8', errors='replace')
-   else:
-    intervals.sort()
-    merged = []
-    for start, end in intervals:
-     if merged and start <= merged[-1][1]:
-      merged[-1] = (merged[-1][0], max(merged[-1][1], end))
-     else:
-      merged.append((start, end))
-    out = bytearray()
-    cursor = boundary
-    for start, end in merged:
-     if end <= boundary:
-      continue
-     if start > cursor:
-      out.extend(raw[cursor:start])
-     out.extend(mask)
-     if end > cursor:
-      cursor = end
-    if cursor < len(raw):
-     out.extend(raw[cursor:])
-    text = bytes(out).decode('utf-8', errors='replace')
+   intervals.sort()
+   merged = []
+   for start, end in intervals:
+    if merged and start <= merged[-1][1]:
+     merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+    else:
+     merged.append((start, end))
+   holdback = 0
+   if active and secret_bytes and len(raw) > boundary:
+    for sb in secret_bytes:
+     limit = min(len(raw), len(sb) - 1)
+     for k in range(limit, 0, -1):
+      if raw.endswith(sb[:k]):
+       if k > holdback:
+        holdback = k
+       break
+   safe_end = max(boundary, len(raw) - holdback)
+   out = bytearray()
+   cursor = boundary
+   for start, end in merged:
+    if end <= boundary:
+     continue
+    if start >= safe_end or end > safe_end:
+     break
+    if start > cursor:
+     out.extend(raw[cursor:start])
+    out.extend(mask)
+    if end > cursor:
+     cursor = end
+   if cursor < safe_end:
+    out.extend(raw[cursor:safe_end])
+   text = bytes(out).decode('utf-8', errors='replace')
    if text:
     parts.append(text)
  return '\n'.join(parts)
@@ -226,21 +246,32 @@ def extract_ci_env_redactions(ci_values):
  secrets.sort(key=len, reverse=True)
  return secrets
 
-def write_ci_env_redactions(root, ci_values):
- target = root / 'ci_env_redactions.json'
- tmp = root / 'ci_env_redactions.tmp'
+def write_private_json(root, stem, payload):
+ target = root / f'{stem}.json'
+ tmp = root / f'{stem}.tmp'
  flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_NOFOLLOW', 0)
  fd = os.open(tmp, flags, 0o600)
  with os.fdopen(fd, 'w', encoding='utf-8') as stream:
-  stream.write(json.dumps({'secrets': extract_ci_env_redactions(ci_values)}))
+  stream.write(json.dumps(payload))
  os.replace(tmp, target)
+
+def write_ci_env_redactions(root, ci_values):
+ write_private_json(root, 'ci_env_redactions', {'secrets': extract_ci_env_redactions(ci_values)})
+
+def write_ci_env_error(root, path, error):
+ write_private_json(root, 'ci_env_error', {'path': str(path), 'error': str(error)})
 
 def build_worker_environment(base_env, request, root=None):
  environment = dict(base_env)
  ci_env_file = request.get('ci_env_file')
  if ci_env_file:
   allowed = set(request.get('allowed_env') or ())
-  ci_values = read_ci_env_file(ci_env_file)
+  try:
+   ci_values = read_ci_env_file(ci_env_file)
+  except Exception as error:
+   if root is not None:
+    write_ci_env_error(root, ci_env_file, error)
+   raise
   if root is not None:
    write_ci_env_redactions(root, ci_values)
   for key, value in ci_values.items():
