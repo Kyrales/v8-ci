@@ -109,6 +109,235 @@ public sealed class ServerDirectRunEnvFileTests
         finally { directory.Delete(true); }
     }
 
+    [Fact]
+    public async Task StartAsync_InvalidLocalCiEnvFile_FailsWithZeroSshCalls()
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(directory.FullName, "v8project.yaml"), "format: DESIGNER\n");
+            var config = Path.Combine(directory.FullName, "v8ci.yaml");
+            await File.WriteAllTextAsync(config, "profiles: {file: {}}\npipelines: {ci: [v8.prepare]}\n");
+            var ssh = new FakeSsh();
+            var env = new Dictionary<string, string>(StringComparer.Ordinal) { ["CI_ENV_FILE"] = "relative.env" };
+            var error = await Assert.ThrowsAsync<IOException>(() => new ServerDirectRun(ssh, new(), directory.FullName)
+                .StartAsync(new(directory.FullName, config, "ci", "file", null, env, "ci:ready"), default));
+            Assert.Contains("CI_ENV_FILE", error.Message);
+            Assert.Contains("relative.env", error.Message);
+            Assert.Equal(0, ssh.Calls);
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Fact]
+    public async Task StartAsync_StaleConfigWithCiEnvFile_FailsWithZeroSshCalls()
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(directory.FullName, "v8project.yaml"), "format: DESIGNER\n");
+            var config = Path.Combine(directory.FullName, "v8ci.yaml");
+            await File.WriteAllTextAsync(config, "profiles: {file: {}}\npipelines: {ci: [v8.prepare]}\n");
+            var (_, originalHash) = await ServerDirectRun.ReadDirectConfigurationAsync(config, default);
+            await File.AppendAllTextAsync(config, "# modified\n");
+            var ssh = new FakeSsh { RemoteEnvKeys = ["SERVER_VAR"] };
+            var env = new Dictionary<string, string>(StringComparer.Ordinal) { ["CI_ENV_FILE"] = "/etc/v8-ci/project.env" };
+            await Assert.ThrowsAsync<DirectStageSelectionException>(() => new ServerDirectRun(ssh, new(), directory.FullName)
+                .StartAsync(new(directory.FullName, config, "ci", "file", ["v8.prepare"], env, "ci:ready")
+                { ExpectedConfigurationHash = originalHash }, default));
+            Assert.Equal(0, ssh.Calls);
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Fact]
+    public async Task StartAsync_UnreachableRemoteCiEnvFile_FailsBeforePrepareAndArchive()
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(directory.FullName, "v8project.yaml"), "format: DESIGNER\n");
+            var config = Path.Combine(directory.FullName, "v8ci.yaml");
+            await File.WriteAllTextAsync(config, "profiles: {file: {}}\npipelines: {ci: [v8.prepare]}\n");
+            var ssh = new FakeSsh { InspectEnvError = "/etc/v8-ci/missing.env: No such file or directory" };
+            var env = new Dictionary<string, string>(StringComparer.Ordinal) { ["CI_ENV_FILE"] = "/etc/v8-ci/missing.env" };
+            var error = await Assert.ThrowsAsync<IOException>(() => new ServerDirectRun(ssh, new(), directory.FullName)
+                .StartAsync(new(directory.FullName, config, "ci", "file", null, env, "ci:ready"), default));
+            Assert.Contains("/etc/v8-ci/missing.env", error.Message);
+            Assert.Contains("No such file", error.Message);
+            Assert.Equal(1, ssh.Calls);
+            Assert.False(ssh.PrepareCalled);
+            Assert.False(ssh.UploadCalled);
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Fact]
+    public async Task StartAsync_PopulatesAllowedEnvFromServerKeysAndExecEnv_WithoutLeakingValuesToRequest()
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(directory.FullName, "v8project.yaml"), "format: DESIGNER\n");
+            var config = Path.Combine(directory.FullName, "v8ci.yaml");
+            await File.WriteAllTextAsync(config,
+                "prepare:\n" +
+                "  after:\n" +
+                "    - exec: echo\n" +
+                "      env: [PREP_ENV]\n" +
+                "sonar:\n" +
+                "  server_url: https://sonar.example\n" +
+                "  project_key: proj\n" +
+                "  token_env: SERVER_SONAR\n" +
+                "profiles:\n" +
+                "  file:\n" +
+                "    executor:\n" +
+                "      env: [EXEC_VAR]\n" +
+                "pipelines:\n" +
+                "  ci:\n" +
+                "    - step: exec\n" +
+                "      command: ${SERVER_ONLY}\n" +
+                "      env: [PIPE_ENV]\n" +
+                "    - sonar.scan\n");
+            var ssh = new FakeSsh
+            {
+                RemoteEnvKeys = ["SERVER_ONLY", "SERVER_SONAR", "EXEC_VAR", "PREP_ENV", "PIPE_ENV", "UNUSED_KEY"]
+            };
+            var env = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["CI_ENV_FILE"] = "/etc/v8-ci/project.env",
+                ["LOCAL_OVERRIDE"] = "local_val",
+                ["EXEC_VAR"] = "local_exec_override"
+            };
+            var profile = new ServerProfile { DockerConfigPath = "/etc/docker/ci" };
+            await new ServerDirectRun(ssh, profile, directory.FullName)
+                .StartAsync(new(directory.FullName, config, "ci", "file", null, env, "ci:ready"), default);
+
+            using var payload = JsonDocument.Parse(ssh.LaunchPayload);
+            var root = payload.RootElement;
+            Assert.Equal("/etc/v8-ci/project.env", root.GetProperty("ci_env_file").GetString());
+
+            var allowed = root.GetProperty("allowed_env").EnumerateArray().Select(e => e.GetString()!).ToHashSet(StringComparer.Ordinal);
+            Assert.Contains("SERVER_ONLY", allowed);
+            Assert.Contains("SERVER_SONAR", allowed);
+            Assert.Contains("EXEC_VAR", allowed);
+            Assert.Contains("PREP_ENV", allowed);
+            Assert.Contains("PIPE_ENV", allowed);
+            Assert.Contains("DOCKER_CONFIG", allowed);
+            Assert.DoesNotContain("UNUSED_KEY", allowed);
+
+            var reqEnv = root.GetProperty("environment").EnumerateObject().ToDictionary(p => p.Name, p => p.Value.GetString());
+            Assert.Equal("local_exec_override", reqEnv["EXEC_VAR"]);
+            Assert.Equal("/etc/docker/ci", reqEnv["DOCKER_CONFIG"]);
+            Assert.False(reqEnv.ContainsKey("SERVER_ONLY"));
+            Assert.False(reqEnv.ContainsKey("SERVER_SONAR"));
+            Assert.False(reqEnv.ContainsKey("PREP_ENV"));
+            Assert.False(reqEnv.ContainsKey("PIPE_ENV"));
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Fact]
+    public async Task StartAsync_ServerOnlyVarInProjectOrLockRoot_ReportsClearError()
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(directory.FullName, "v8project.yaml"), "format: DESIGNER\n");
+            var config = Path.Combine(directory.FullName, "v8ci.yaml");
+            await File.WriteAllTextAsync(config, "project: ${SERVER_PATH}/v8project.yaml\nprofiles: {file: {}}\npipelines: {ci: [v8.prepare]}\n");
+            var ssh = new FakeSsh { RemoteEnvKeys = ["SERVER_PATH"] };
+            var env = new Dictionary<string, string>(StringComparer.Ordinal) { ["CI_ENV_FILE"] = "/etc/v8-ci/project.env" };
+            var error = await Assert.ThrowsAsync<IOException>(() => new ServerDirectRun(ssh, new(), directory.FullName)
+                .StartAsync(new(directory.FullName, config, "ci", "file", null, env, "ci:ready"), default));
+            Assert.Contains("SERVER_PATH", error.Message);
+            Assert.Contains("CI_ENV_FILE", error.Message);
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Fact]
+    public void Worker_MergesOnlyAllowedEnv_WithLocalOverridePriority()
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            var envPath = Path.Combine(directory.FullName, "project.env");
+            File.WriteAllText(envPath,
+                "SHARED=from_file\n" +
+                "SERVER_ONLY=from_file\n" +
+                "GITLAB_CI=true\n" +
+                "PATH=/evil/bin\n", Encoding.UTF8);
+
+            var script = ServerDirectRun.EnvFileParserPython + "\n" +
+                         ServerDirectRun.WorkerBuildEnvironmentPython + "\n" +
+                         "import json, sys\n" +
+                         "base_env = {'SHARED': 'from_os', 'SERVER_ONLY': 'from_os', 'PATH': '/usr/bin'}\n" +
+                         "req = {'ci_env_file': sys.argv[1], 'allowed_env': ['SHARED', 'SERVER_ONLY'], 'environment': {'SHARED': 'from_local'}}\n" +
+                         "merged = build_worker_environment(base_env, req)\n" +
+                         "print(json.dumps(merged))\n";
+            var (code, stdout, stderr) = RunPython(script, envPath);
+            Assert.Equal(0, code);
+            Assert.Equal("", stderr);
+
+            var merged = JsonSerializer.Deserialize<Dictionary<string, string>>(stdout)!;
+            Assert.Equal("from_local", merged["SHARED"]);
+            Assert.Equal("from_file", merged["SERVER_ONLY"]);
+            Assert.Equal("/usr/bin", merged["PATH"]);
+            Assert.False(merged.ContainsKey("GITLAB_CI"));
+        }
+        finally { directory.Delete(true); }
+    }
+
+    private sealed class FakeSsh : IServerSsh
+    {
+        internal int Calls;
+        internal string LaunchPayload = "";
+        internal string[] RemoteEnvKeys = [];
+        internal string? InspectEnvError;
+        internal bool PrepareCalled, UploadCalled;
+
+        public Task<ServerCommandResult> RunAsync(string command, CancellationToken ct, string? standardInput = null, TimeSpan? timeout = null)
+        {
+            Calls++;
+            if (command.EndsWith(" run --help", StringComparison.Ordinal))
+                return Task.FromResult(new ServerCommandResult(0, "Options:\n    --only-stage <ONLY_STAGE>\n", ""));
+            if (standardInput?.Contains("# inspect-env-file") == true)
+            {
+                if (InspectEnvError is not null)
+                    return Task.FromResult(new ServerCommandResult(1, "", InspectEnvError));
+                return Task.FromResult(new ServerCommandResult(0, JsonSerializer.Serialize(RemoteEnvKeys), ""));
+            }
+            if (standardInput?.Contains("def allocate(") == true)
+            {
+                PrepareCalled = true;
+                using var encoded = JsonDocument.Parse(standardInput.Split('\n')[1]["p=json.loads(".Length..^1]);
+                using var payload = JsonDocument.Parse(encoded.RootElement.GetString()!);
+                var value = payload.RootElement;
+                return Task.FromResult(new ServerCommandResult(0, JsonSerializer.Serialize(value.GetProperty("home").GetString() + "/" + value.GetProperty("name").GetString() + "/2026-12-07_12-00-00"), ""));
+            }
+            if (standardInput?.Contains("# managed-scanner-probe") == true)
+                return Task.FromResult(new ServerCommandResult(0, JsonSerializer.Serialize(new { Context = "default", Endpoint = "unix:///var/run/docker.sock", ImageId = "sha256:" + new string('b', 64) }), ""));
+            var hash = "sha256:" + new string('a', 64);
+            if (command.Contains("image ls --digests")) return Task.FromResult(new ServerCommandResult(0, "ci\tready\t" + hash + "\t<none>", ""));
+            if (command.Contains("label=v8-ci.runtime")) return Task.FromResult(new ServerCommandResult(0, hash, ""));
+            if (standardInput?.Contains("tarfile.open") == true)
+            {
+                using var document = JsonDocument.Parse(standardInput.Split('\n')[1]["p=json.loads(".Length..^1]);
+                LaunchPayload = document.RootElement.GetString()!;
+            }
+            return Task.FromResult(new ServerCommandResult(0, "started", ""));
+        }
+
+        public Task UploadAsync(Stream source, string remotePath, CancellationToken ct)
+        {
+            UploadCalled = true;
+            return Task.CompletedTask;
+        }
+
+        public Task DownloadAsync(string remotePath, Stream target, CancellationToken ct) => throw new NotSupportedException();
+    }
+
     private static (int ExitCode, string Stdout, string Stderr) RunPython(string script, params string[] args)
     {
         var psi = new ProcessStartInfo("python")

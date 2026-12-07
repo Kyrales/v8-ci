@@ -1,5 +1,7 @@
 using System.IO;
 using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 
 namespace V8Ci.Gui.Servers;
 
@@ -141,5 +143,69 @@ print(json.dumps(list(values.keys())))
         var keys = JsonSerializer.Deserialize<string[]>(result.Output)
             ?? throw new IOException($"Не получен список переменных из серверного файла CI_ENV_FILE «{envFilePath}».");
         return new HashSet<string>(keys, StringComparer.Ordinal);
+    }
+
+    internal const string WorkerBuildEnvironmentPython = """
+def build_worker_environment(base_env, request):
+ environment = dict(base_env)
+ ci_env_file = request.get('ci_env_file')
+ if ci_env_file:
+  allowed = set(request.get('allowed_env') or ())
+  ci_values = read_ci_env_file(ci_env_file)
+  for key, value in ci_values.items():
+   if key in allowed:
+    environment[key] = value
+ environment.update(request.get('environment') or {})
+ return environment
+""";
+
+    internal static HashSet<string> CollectUsedEnvironmentNames(
+        JsonObject effective,
+        JsonObject runnerConfig,
+        string pipeline,
+        IReadOnlyList<string>? onlyStages)
+    {
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        CollectNodeReferences(effective, names);
+        CollectNodeReferences(runnerConfig, names);
+        if (effective["sonar"] is JsonObject sonar)
+            names.Add(sonar["token_env"]?.GetValue<string>() ?? "SONAR_TOKEN");
+        if (effective["default_profile"]?.GetValue<string>() is { } profileName &&
+            effective["profiles"]?[profileName]?["executor"]?["env"] is JsonArray executorEnv)
+        {
+            AddEnvArray(executorEnv, names);
+        }
+        if (effective["prepare"]?["after"] is JsonArray prepareAfter)
+        {
+            foreach (var item in prepareAfter.OfType<JsonObject>())
+                AddEnvArray(item["env"] as JsonArray, names);
+        }
+        var pipelineNode = effective["pipelines"]?[pipeline];
+        var steps = pipelineNode as JsonArray ?? (pipelineNode as JsonObject)?["steps"] as JsonArray;
+        if (steps is not null)
+        {
+            foreach (var step in steps.OfType<JsonObject>())
+            {
+                var stepName = step["step"]?.GetValue<string>();
+                if (onlyStages is not null && stepName is not null && !onlyStages.Contains(stepName, StringComparer.Ordinal))
+                    continue;
+                AddEnvArray(step["env"] as JsonArray, names);
+            }
+        }
+        return names;
+    }
+
+    private static void CollectNodeReferences(JsonNode node, HashSet<string> names)
+    {
+        foreach (Match match in Regex.Matches(node.ToJsonString(), @"\$\{([A-Za-z_][A-Za-z0-9_]*)\}"))
+            names.Add(match.Groups[1].Value);
+    }
+
+    private static void AddEnvArray(JsonArray? array, HashSet<string> names)
+    {
+        if (array is null) return;
+        foreach (var item in array)
+            if (item?.GetValue<string>() is { Length: > 0 } key)
+                names.Add(key);
     }
 }

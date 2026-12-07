@@ -20,7 +20,7 @@ working_directory(home,create=True)
 """+"\n";
 
     private async Task<(string[] Roots, string[] SharedRoots)> RewriteLockRootsAsync(JsonNode config, string directory,
-        IReadOnlyDictionary<string,string> environment,CancellationToken ct)
+        IReadOnlyDictionary<string,string> environment,CancellationToken ct, IReadOnlySet<string>? serverEnvKeys = null)
     {
         var locations=new List<(JsonObject Locks,string Identity)>();
         var roots=new HashSet<string>(StringComparer.Ordinal);
@@ -34,7 +34,9 @@ working_directory(home,create=True)
                 {
                     var expanded=Regex.Replace(original,@"\$\{([A-Za-z_][A-Za-z0-9_]*)\}",match=>
                         environment.TryGetValue(match.Groups[1].Value,out var value)?value:
-                        throw new IOException("Не задана переменная каталога блокировок: "+match.Groups[1].Value));
+                        serverEnvKeys?.Contains(match.Groups[1].Value)==true
+                            ? throw new IOException($"Переменная каталога блокировок {match.Groups[1].Value} задана только в серверном CI_ENV_FILE и не может использоваться для локального пути до упаковки.")
+                            : throw new IOException("Не задана переменная каталога блокировок: "+match.Groups[1].Value));
                     if(string.IsNullOrWhiteSpace(expanded) || expanded.Any(char.IsControl))
                         throw new IOException("Укажите корректный каталог блокировок проекта.");
                     var identity=expanded.StartsWith('/') ? expanded.TrimEnd('/') :
