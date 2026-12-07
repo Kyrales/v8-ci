@@ -626,6 +626,65 @@ public sealed class ServerDirectRunEnvFileTests
     }
 
     [Fact]
+    public async Task DirectRun_EmptyLocalAllureProjectIdWithCiEnvFile_DoesNotOverwriteServerValue()
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            var repo = Path.Combine(directory.FullName, "repo");
+            Directory.CreateDirectory(Path.Combine(repo, ".git"));
+            await File.WriteAllTextAsync(Path.Combine(repo, ".git", "HEAD"), "ref: refs/heads/feature/local-branch\n");
+            var config = Path.Combine(repo, "v8ci.yaml");
+            await File.WriteAllTextAsync(config,
+                "report: {allure: {project_id: '${ALLURE_PROJECT_ID}'}}\n" +
+                "profiles: {file: {}}\n" +
+                "pipelines: {ci: [v8.prepare, report.publish]}\n");
+            await File.WriteAllTextAsync(Path.Combine(repo, "v8project.yaml"), "format: DESIGNER\n");
+
+            var project = ProjectCatalog.Resolve(repo);
+            var documents = await DocumentSet.LoadAsync(project, CancellationToken.None);
+            var environment = await EnvironmentWorkspace.LoadAsync(documents, Path.Combine(directory.FullName, "env"), CancellationToken.None);
+            environment.Set("CI_ENV_FILE", EnvValueKind.Value, "/etc/v8-ci/project.env");
+            environment.Set("ALLURE_PROJECT_ID", EnvValueKind.Empty, "");
+
+            var snapshot = await environment.CreateSnapshotAsync(new Dictionary<string, string>(), includeAllureProjectIdFallback: false);
+            var ssh = new FakeSsh { RemoteEnvKeys = ["ALLURE_PROJECT_ID"] };
+            var request = new DirectRunRequest(repo, config, "ci", "file", null, snapshot, "ci:ready")
+            {
+                ResolveAllureProjectIdFallback = () => environment.ResolveAllureProjectIdFallback(snapshot, null)
+            };
+            await new ServerDirectRun(ssh, new(), repo).StartAsync(request, default);
+
+            using var payload = JsonDocument.Parse(ssh.LaunchPayload);
+            var allowed = payload.RootElement.GetProperty("allowed_env").EnumerateArray().Select(e => e.GetString()!).ToHashSet(StringComparer.Ordinal);
+            var reqEnv = payload.RootElement.GetProperty("environment").EnumerateObject().ToDictionary(p => p.Name, p => p.Value.GetString());
+            Assert.Contains("ALLURE_PROJECT_ID", allowed);
+            Assert.False(reqEnv.ContainsKey("ALLURE_PROJECT_ID"));
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Fact]
+    public async Task StartAsync_InvalidLocalRequiredSourceWithCiEnvFile_FailsWithZeroSshCalls()
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(directory.FullName, "src", "bin"));
+            await File.WriteAllTextAsync(Path.Combine(directory.FullName, "src", "bin", "bad.dll"), "x");
+            await File.WriteAllTextAsync(Path.Combine(directory.FullName, "v8project.yaml"), "source-set: [{name: cf, path: src}]\n");
+            var config = Path.Combine(directory.FullName, "v8ci.yaml");
+            await File.WriteAllTextAsync(config, "profiles: {file: {}}\npipelines: {ci: [v8.prepare]}\n");
+            var ssh = new FakeSsh { RemoteEnvKeys = ["SERVER_VAR"] };
+            var env = new Dictionary<string, string>(StringComparer.Ordinal) { ["CI_ENV_FILE"] = "/etc/v8-ci/project.env" };
+            await Assert.ThrowsAsync<IOException>(() => new ServerDirectRun(ssh, new(), directory.FullName)
+                .StartAsync(new(directory.FullName, config, "ci", "file", null, env, "ci:ready"), default));
+            Assert.Equal(0, ssh.Calls);
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Fact]
     public async Task SensitiveValuesCollector_DoesNotIncludeCiEnvFilePathWhenStoredAsSecret()
     {
         var directory = Directory.CreateTempSubdirectory();

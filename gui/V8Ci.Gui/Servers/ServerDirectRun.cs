@@ -100,25 +100,24 @@ internal sealed partial class ServerDirectRun(IServerSsh ssh, ServerProfile prof
         request = request with { Profile = effective["default_profile"]!.GetValue<string>() };
         var selected = (JsonObject)effective["profiles"]![request.Profile]!;
         var selectedPipeline = effective["pipelines"]![request.Pipeline];
-        var rawRunnerValue = RunnerReference(effective, selected);
-        if (!rawRunnerValue.Contains("${", StringComparison.Ordinal))
-        {
-            var staticRunnerPath = Path.GetFullPath(rawRunnerValue, Path.GetDirectoryName(config)!);
-            Relative(local, staticRunnerPath);
-        }
-        var serverEnvKeys = ciEnvFile is null ? new HashSet<string>(StringComparer.Ordinal) : await InspectEnvFileAsync(ciEnvFile, ct);
-        if (string.IsNullOrWhiteSpace(request.Environment.GetValueOrDefault("ALLURE_PROJECT_ID")) &&
-            !serverEnvKeys.Contains("ALLURE_PROJECT_ID") &&
-            request.ResolveAllureProjectIdFallback?.Invoke() is { } fallbackAllureProjectId)
-        {
-            var updatedEnvironment = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var pair in request.Environment)
-                updatedEnvironment[pair.Key] = pair.Value;
-            updatedEnvironment["ALLURE_PROJECT_ID"] = fallbackAllureProjectId;
-            request = request with { Environment = updatedEnvironment };
-        }
         if (request.OnlyStages is not null)
             await CheckStageSelectionSupportAsync(ct);
+        var rawRunnerValue = RunnerReference(effective, selected);
+        var hasDynamicRunnerPath = rawRunnerValue.Contains("${", StringComparison.Ordinal);
+        string runnerPath = "";
+        JsonObject runnerConfig = null!;
+        string[] requiredDirectories = [];
+        if (!hasDynamicRunnerPath)
+            (runnerPath, runnerConfig, requiredDirectories) = await LoadAndValidateRunnerAsync(local, config, rawRunnerValue, request.Environment, null, ct);
+        var serverEnvKeys = ciEnvFile is null ? new HashSet<string>(StringComparer.Ordinal) : await InspectEnvFileAsync(ciEnvFile, ct);
+        if (hasDynamicRunnerPath)
+            (runnerPath, runnerConfig, requiredDirectories) = await LoadAndValidateRunnerAsync(local, config, rawRunnerValue, request.Environment, serverEnvKeys, ct);
+        string? fallbackAllureProjectId = null;
+        if (string.IsNullOrWhiteSpace(request.Environment.GetValueOrDefault("ALLURE_PROJECT_ID")) &&
+            !serverEnvKeys.Contains("ALLURE_PROJECT_ID"))
+        {
+            fallbackAllureProjectId = request.ResolveAllureProjectIdFallback?.Invoke();
+        }
         if (ensureAutoCleanup)
         {
             var cleanup = await new ServerAutoClean(ssh, profile).InspectAsync(ct);
@@ -130,33 +129,6 @@ internal sealed partial class ServerDirectRun(IServerSsh ssh, ServerProfile prof
         foreach(var (section,stage) in new[]{("release","release.publish"),("report","report.publish"),("notify","notify.send"),("sonar","sonar.scan")})
             if(!steps.Contains(stage) || request.OnlyStages is { } only && !only.Contains(stage)) effective.Remove(section);
         var scannerIdentity=effective["sonar"] is JsonObject sonar?await PrepareScannerAsync(sonar,ct):null;
-        var runnerValue=RunnerReference(effective, selected);
-        runnerValue=Regex.Replace(runnerValue,@"\$\{([A-Za-z_][A-Za-z0-9_]*)\}",match=>
-            request.Environment.TryGetValue(match.Groups[1].Value,out var value)?value:
-            serverEnvKeys.Contains(match.Groups[1].Value)
-                ? throw new IOException($"Переменная пути проекта {match.Groups[1].Value} задана только в серверном CI_ENV_FILE и не может использоваться для локального пути до упаковки.")
-                : throw new IOException("Не задана переменная пути проекта: "+match.Groups[1].Value));
-        var runnerPath=Path.GetFullPath(runnerValue,Path.GetDirectoryName(config)!);
-        Relative(local,runnerPath);
-        var runnerConfig=ParseConfiguration(await File.ReadAllTextAsync(runnerPath,ct));
-        var requiredDirectories=(runnerConfig["source-set"] as JsonArray??[]).OfType<JsonObject>()
-            .Select(source=>source["path"]?.GetValue<string>()).OfType<string>()
-            .Select(path=>Path.GetFullPath(path,Path.GetDirectoryName(runnerPath)!)).ToArray();
-        foreach(var path in requiredDirectories) Relative(local,path);
-        foreach(var source in requiredDirectories)
-        {
-            if(Excluded(Relative(local,source))) throw new IOException("Объявленный источник содержит исключённую зависимость SSH-пакета: "+source);
-            var pending=new Stack<string>(); pending.Push(source);
-            while(pending.TryPop(out var folder))
-                foreach(var path in Directory.EnumerateFileSystemEntries(folder))
-                {
-                    ct.ThrowIfCancellationRequested();
-                    var relativeSource=Relative(local,path);
-                    if(Excluded(relativeSource) || (File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0)
-                        throw new IOException("Объявленный источник содержит исключённую зависимость SSH-пакета: "+relativeSource);
-                    if(Directory.Exists(path)) pending.Push(path);
-                }
-        }
         var lockDirectories=await RewriteLockRootsAsync(effective,Path.GetDirectoryName(config)!,request.Environment,ct,serverEnvKeys);
         var preparation=await ssh.RunAsync("python3 -",ct,PythonParameters(new { stateRoot=DirectStateRoot, home=DirectHome, identity=ProjectIdentity,
             name=Path.GetFileName(Path.TrimEndingDirectorySeparator(localProjectId)), legacy=ProjectRoot })+DirectStoragePermissions+Prepare);
@@ -175,8 +147,16 @@ internal sealed partial class ServerDirectRun(IServerSsh ssh, ServerProfile prof
             var usedNames = CollectUsedEnvironmentNames(effective, runnerConfig, request.Pipeline, request.OnlyStages);
             var referenced = new Dictionary<string, string>(StringComparer.Ordinal);
             foreach (var key in usedNames)
+            {
                 if (request.Environment.TryGetValue(key, out var value))
+                {
+                    if (key == "ALLURE_PROJECT_ID" && string.IsNullOrWhiteSpace(value) && serverEnvKeys.Contains("ALLURE_PROJECT_ID"))
+                        continue;
                     referenced[key] = value;
+                }
+            }
+            if (fallbackAllureProjectId is not null && usedNames.Contains("ALLURE_PROJECT_ID"))
+                referenced["ALLURE_PROJECT_ID"] = fallbackAllureProjectId;
             RewritePaths(runnerConfig,local,Path.GetDirectoryName(runnerPath)!,root+"/workspace");
             if(profile.DockerConfigPath is {} dockerConfig)referenced["DOCKER_CONFIG"]=ServerSsh.ValidateAbsolutePath(dockerConfig);
             var allowedEnv = usedNames
@@ -237,6 +217,39 @@ internal sealed partial class ServerDirectRun(IServerSsh ssh, ServerProfile prof
             throw;
         }
         finally { File.Delete(archive); }
+    }
+
+    private static async Task<(string RunnerPath, JsonObject RunnerConfig, string[] RequiredDirectories)> LoadAndValidateRunnerAsync(
+        string local, string config, string rawRunnerValue, IReadOnlyDictionary<string, string> environment,
+        IReadOnlySet<string>? serverEnvKeys, CancellationToken ct)
+    {
+        var runnerValue = Regex.Replace(rawRunnerValue, @"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", match =>
+            environment.TryGetValue(match.Groups[1].Value, out var value) ? value :
+            serverEnvKeys?.Contains(match.Groups[1].Value) == true
+                ? throw new IOException($"Переменная пути проекта {match.Groups[1].Value} задана только в серверном CI_ENV_FILE и не может использоваться для локального пути до упаковки.")
+                : throw new IOException("Не задана переменная пути проекта: " + match.Groups[1].Value));
+        var runnerPath = Path.GetFullPath(runnerValue, Path.GetDirectoryName(config)!);
+        Relative(local, runnerPath);
+        var runnerConfig = ParseConfiguration(await File.ReadAllTextAsync(runnerPath, ct));
+        var requiredDirectories = (runnerConfig["source-set"] as JsonArray ?? []).OfType<JsonObject>()
+            .Select(source => source["path"]?.GetValue<string>()).OfType<string>()
+            .Select(path => Path.GetFullPath(path, Path.GetDirectoryName(runnerPath)!)).ToArray();
+        foreach (var path in requiredDirectories) Relative(local, path);
+        foreach (var source in requiredDirectories)
+        {
+            if (Excluded(Relative(local, source))) throw new IOException("Объявленный источник содержит исключённую зависимость SSH-пакета: " + source);
+            var pending = new Stack<string>(); pending.Push(source);
+            while (pending.TryPop(out var folder))
+                foreach (var path in Directory.EnumerateFileSystemEntries(folder))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var relativeSource = Relative(local, path);
+                    if (Excluded(relativeSource) || (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+                        throw new IOException("Объявленный источник содержит исключённую зависимость SSH-пакета: " + relativeSource);
+                    if (Directory.Exists(path)) pending.Push(path);
+                }
+        }
+        return (runnerPath, runnerConfig, requiredDirectories);
     }
 
     internal static JsonObject ParseConfiguration(string text)

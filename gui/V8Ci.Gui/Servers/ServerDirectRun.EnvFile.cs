@@ -274,7 +274,7 @@ def write_private_json(root, stem, payload):
  flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_NOFOLLOW', 0)
  fd = os.open(tmp, flags, 0o600)
  with os.fdopen(fd, 'w', encoding='utf-8') as stream:
-  stream.write(json.dumps(payload))
+  stream.write(json.dumps(payload, ensure_ascii=False))
  os.replace(tmp, target)
 
 def write_ci_env_redactions(root, ci_values):
