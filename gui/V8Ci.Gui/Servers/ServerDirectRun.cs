@@ -446,7 +446,7 @@ try:
  if gate.exists() or gate.is_symlink():
   gate_fd=os.open(gate,os.O_RDONLY|os.O_NOFOLLOW); fcntl.flock(gate_fd,fcntl.LOCK_SH)
  request=json.loads((root/'request.json').read_text()); (root/'request.json').unlink()
- environment=build_worker_environment(os.environ,request)
+ environment=build_worker_environment(os.environ,request,root)
  with open(root/'stdout.log','ab',buffering=0) as output,open(root/'stderr.log','ab',buffering=0) as error:
   child=subprocess.Popen(request['args'],cwd=root/'workspace',env=environment,stdin=subprocess.PIPE,stdout=output,stderr=error)
   cancelled=False

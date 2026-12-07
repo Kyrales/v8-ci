@@ -277,12 +277,12 @@ public sealed class ServerDirectRunEnvFileTests
 
             var script = ServerDirectRun.EnvFileParserPython + "\n" +
                          ServerDirectRun.WorkerBuildEnvironmentPython + "\n" +
-                         "import json, sys\n" +
+                         "import json, pathlib, sys\n" +
                          "base_env = {'SHARED': 'from_os', 'SERVER_ONLY': 'from_os', 'PATH': '/usr/bin'}\n" +
                          "req = {'ci_env_file': sys.argv[1], 'allowed_env': ['SHARED', 'SERVER_ONLY'], 'environment': {'SHARED': 'from_local'}}\n" +
-                         "merged = build_worker_environment(base_env, req)\n" +
+                         "merged = build_worker_environment(base_env, req, pathlib.Path(sys.argv[2]))\n" +
                          "print(json.dumps(merged))\n";
-            var (code, stdout, stderr) = RunPython(script, envPath);
+            var (code, stdout, stderr) = RunPython(script, envPath, directory.FullName);
             Assert.Equal(0, code);
             Assert.Equal("", stderr);
 
@@ -312,12 +312,15 @@ public sealed class ServerDirectRunEnvFileTests
             File.WriteAllText(Path.Combine(runDir, "ci_env_file.json"), JsonSerializer.Serialize(new { path = envPath }));
             File.WriteAllText(Path.Combine(runDir, "stderr.log"), "err: abcdef and abc and line1 and line2");
             File.WriteAllText(Path.Combine(runDir, "bootstrap.log"), "boot: abcdef");
-
             var script = ServerDirectRun.EnvFileParserPython + "\n" +
+                         ServerDirectRun.WorkerBuildEnvironmentPython + "\n" +
                          ServerDirectRun.ReadConsolePython + "\n" +
                          "import json, pathlib, sys\n" +
-                         "print(json.dumps(read_redacted_console(pathlib.Path(sys.argv[1]), lambda p: p.read_text(encoding='utf-8'))))\n";
-            var (code, stdout, stderr) = RunPython(script, runDir);
+                         "run_dir = pathlib.Path(sys.argv[1])\n" +
+                         "build_worker_environment({}, {'ci_env_file': sys.argv[2], 'allowed_env': []}, run_dir)\n" +
+                         "pathlib.Path(sys.argv[2]).write_text('SHORT=rotated_new\\n', encoding='utf-8')\n" +
+                         "print(json.dumps(read_redacted_console(run_dir, lambda p: p.read_text(encoding='utf-8'))))\n";
+            var (code, stdout, stderr) = RunPython(script, runDir, envPath);
             Assert.Equal(0, code);
             Assert.Equal("", stderr);
 
@@ -349,10 +352,13 @@ public sealed class ServerDirectRunEnvFileTests
             File.WriteAllText(Path.Combine(runDir, "stderr.log"), prefix + secret + tail, Encoding.UTF8);
 
             var script = ServerDirectRun.EnvFileParserPython + "\n" +
+                         ServerDirectRun.WorkerBuildEnvironmentPython + "\n" +
                          ServerDirectRun.ReadConsolePython + "\n" +
                          "import json, pathlib, sys\n" +
-                         "print(json.dumps(read_redacted_console(pathlib.Path(sys.argv[1]), lambda p: p.read_text(encoding='utf-8'))))\n";
-            var (code, stdout, stderr) = RunPython(script, runDir);
+                         "run_dir = pathlib.Path(sys.argv[1])\n" +
+                         "build_worker_environment({}, {'ci_env_file': sys.argv[2], 'allowed_env': []}, run_dir)\n" +
+                         "print(json.dumps(read_redacted_console(run_dir, lambda p: p.read_text(encoding='utf-8'))))\n";
+            var (code, stdout, stderr) = RunPython(script, runDir, envPath);
             Assert.Equal(0, code);
             Assert.Equal("", stderr);
 
@@ -386,7 +392,6 @@ public sealed class ServerDirectRunEnvFileTests
             var console = JsonSerializer.Deserialize<string>(stdout)!;
             Assert.DoesNotContain("secret_must_not_leak", console);
             Assert.Contains("Вывод консоли скрыт", console);
-            Assert.Contains(missingPath, console);
         }
         finally { directory.Delete(true); }
     }
@@ -495,10 +500,13 @@ public sealed class ServerDirectRunEnvFileTests
             File.WriteAllBytes(Path.Combine(runDir, "stderr.log"), logBytes);
 
             var script = ServerDirectRun.EnvFileParserPython + "\n" +
+                         ServerDirectRun.WorkerBuildEnvironmentPython + "\n" +
                          ServerDirectRun.ReadConsolePython + "\n" +
                          "import json, pathlib, sys\n" +
-                         "print(json.dumps(read_redacted_console(pathlib.Path(sys.argv[1]), lambda p: p.read_text(encoding='utf-8'))))\n";
-            var (code, stdout, stderr) = RunPython(script, runDir);
+                         "run_dir = pathlib.Path(sys.argv[1])\n" +
+                         "build_worker_environment({}, {'ci_env_file': sys.argv[2], 'allowed_env': []}, run_dir)\n" +
+                         "print(json.dumps(read_redacted_console(run_dir, lambda p: p.read_text(encoding='utf-8'))))\n";
+            var (code, stdout, stderr) = RunPython(script, runDir, envPath);
             Assert.Equal(0, code);
             Assert.Equal("", stderr);
 
@@ -738,12 +746,20 @@ public sealed class ServerDirectRunEnvFileTests
             var deleteEnv = await ssh.RunAsync($"rm -f {ServerSsh.Quote(envPath)}", ct);
             Assert.Equal(0, deleteEnv.ExitCode);
 
+            var afterEnvDelete = await service.ReadAsync(submission, ct);
+            Assert.NotNull(afterEnvDelete.ExitCode);
+            Assert.NotNull(afterEnvDelete.Run);
+            Assert.DoesNotContain(secret, afterEnvDelete.Console);
+            Assert.Contains("LEAK_TEST=[скрыто]", afterEnvDelete.Console);
+
+            var deleteSnapshot = await ssh.RunAsync($"rm -f {ServerSsh.Quote(submission.Root + "/ci_env_redactions.json")}", ct);
+            Assert.Equal(0, deleteSnapshot.ExitCode);
+
             var failClosedObservation = await service.ReadAsync(submission, ct);
             Assert.NotNull(failClosedObservation.ExitCode);
             Assert.NotNull(failClosedObservation.Run);
             Assert.DoesNotContain(secret, failClosedObservation.Console);
             Assert.Contains("Вывод консоли скрыт", failClosedObservation.Console);
-            Assert.Contains(envPath, failClosedObservation.Console);
         }
         finally
         {

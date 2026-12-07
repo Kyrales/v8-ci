@@ -150,24 +150,17 @@ def read_redacted_console(root, read_fn, physical_fn=lambda p: p):
  secrets = []
  marker = root / 'ci_env_file.json'
  if marker.exists() or marker.is_symlink():
-  env_path = None
+  snapshot = root / 'ci_env_redactions.json'
   try:
-   env_path = json.loads(read_fn(marker).lstrip('\ufeff')).get('path')
-   if not isinstance(env_path, str) or not env_path:
-    raise ValueError('некорректный путь в маркере ci_env_file.json')
-   ci_values = read_ci_env_file(env_path)
+   if not snapshot.exists() and not snapshot.is_symlink():
+    raise FileNotFoundError(str(snapshot))
+   payload = json.loads(read_fn(snapshot).lstrip('\ufeff'))
+   raw_secrets = payload.get('secrets') if isinstance(payload, dict) else None
+   if not isinstance(raw_secrets, list) or not all(isinstance(item, str) for item in raw_secrets):
+    raise ValueError('некорректный формат снимка секретов запуска')
+   secrets = sorted({s for s in raw_secrets if s}, key=len, reverse=True)
   except Exception as error:
-   label = env_path or str(marker)
-   return f'[Вывод консоли скрыт: не удалось прочитать CI_ENV_FILE ({label}) для маскирования секретов: {error}]'
-  seen = set()
-  for value in ci_values.values():
-   if not value:
-    continue
-   for part in [value, *value.replace('\r\n', '\n').replace('\r', '\n').split('\n')]:
-    if part and part not in seen:
-     seen.add(part)
-     secrets.append(part)
-  secrets.sort(key=len, reverse=True)
+   return f'[Вывод консоли скрыт: не удалось прочитать снимок секретов CI_ENV_FILE запуска ({snapshot}): {error}]'
  overlap = max((len(s.encode('utf-8')) for s in secrets), default=0)
  mask = '[скрыто]'.encode('utf-8')
  parts = []
@@ -220,12 +213,36 @@ def read_redacted_console(root, read_fn, physical_fn=lambda p: p):
 """;
 
     internal const string WorkerBuildEnvironmentPython = """
-def build_worker_environment(base_env, request):
+def extract_ci_env_redactions(ci_values):
+ seen = set()
+ secrets = []
+ for value in ci_values.values():
+  if not value:
+   continue
+  for part in [value, *value.replace('\r\n', '\n').replace('\r', '\n').split('\n')]:
+   if part and part not in seen:
+    seen.add(part)
+    secrets.append(part)
+ secrets.sort(key=len, reverse=True)
+ return secrets
+
+def write_ci_env_redactions(root, ci_values):
+ target = root / 'ci_env_redactions.json'
+ tmp = root / 'ci_env_redactions.tmp'
+ flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_NOFOLLOW', 0)
+ fd = os.open(tmp, flags, 0o600)
+ with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+  stream.write(json.dumps({'secrets': extract_ci_env_redactions(ci_values)}))
+ os.replace(tmp, target)
+
+def build_worker_environment(base_env, request, root=None):
  environment = dict(base_env)
  ci_env_file = request.get('ci_env_file')
  if ci_env_file:
   allowed = set(request.get('allowed_env') or ())
   ci_values = read_ci_env_file(ci_env_file)
+  if root is not None:
+   write_ci_env_redactions(root, ci_values)
   for key, value in ci_values.items():
    if key in allowed:
     environment[key] = value
