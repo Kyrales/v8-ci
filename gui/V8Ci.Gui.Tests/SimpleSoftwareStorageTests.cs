@@ -12,7 +12,7 @@ public sealed class SimpleSoftwareStorageTests
     {
         var migration=DockerRecipeTemplate.Render("software-input-migration.py",new Dictionary<string,string>(),false);
         var template=DockerRecipeTemplate.Render("remote-image-build",new Dictionary<string,string>(),false);
-        var functions=template[template.IndexOf("physical_directory()",StringComparison.Ordinal)..template.IndexOf("stage=save-inputs",StringComparison.Ordinal)];
+        var functions=template[template.IndexOf("copy_file()",StringComparison.Ordinal)..template.IndexOf("state()",StringComparison.Ordinal)]+template[template.IndexOf("physical_directory()",StringComparison.Ordinal)..template.IndexOf("stage=save-inputs",StringComparison.Ordinal)];
         var script="migration="+JsonSerializer.Serialize(migration)+"\nfunctions="+JsonSerializer.Serialize(functions)+"\n"+"""
 import base64,hashlib,json,pathlib,subprocess,sys,tempfile
 with tempfile.TemporaryDirectory(prefix='simple-software-') as tmp:

@@ -58,7 +58,7 @@ public sealed class OfflinePreparationLiveTests
             }
             Console.WriteLine(await Docker("load","--input",archive));
             // Import may convert distribution manifests to OCI, changing ImageId but not rootfs.
-            Assert.Equal(string.Join(' ',layers)+" amd64 linux",(await Docker("image","inspect",reference,"--format","{{join .RootFS.Layers \" \"}} {{.Architecture}} {{.Os}}")).Trim());
+            Assert.Equal(string.Join(' ',layers)+" amd64 linux",(await Docker("image","inspect",reference,"--format","{{range $index, $layer := .RootFS.Layers}}{{if $index}} {{end}}{{$layer}}{{end}} {{.Architecture}} {{.Os}}")).Trim());
             var actualId=(await Docker("image","inspect",reference,"--format","{{.Id}}")).Trim();
             Assert.Matches("^sha256:[0-9a-f]{64}$",actualId);
             await File.WriteAllTextAsync(Path.Combine(directory,"imported-image-id.txt"),actualId);

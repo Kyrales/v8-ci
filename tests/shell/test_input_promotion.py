@@ -26,7 +26,7 @@ class InputPromotionTests(unittest.TestCase):
         self.project = self.inputs / "project"
         self.counter = 0
 
-    def script(self, promotions=None, owner=OWNER, fail_build=False):
+    def script(self, promotions=None, owner=OWNER, fail_build=False, cache_cleanup="", image_owner="-"):
         self.counter += 1
         work = self.root / str(self.counter)
         (work / "context/inputs").mkdir(parents=True)
@@ -51,6 +51,7 @@ fake_docker() {
         buildx) mkdir -p runner-out; printf '%040d' 0 > runner-out/commit; printf 'v8-runner 1.2.3' > runner-out/version; printf runner > runner-out/v8-runner; chmod 700 runner-out/v8-runner ;;
         build) ''' + ("return 47" if fail_build else ":") + ''' ;;
         run) : ;;
+        image) if [[ $2 == inspect ]]; then printf '%s' ''' + shlex.quote(image_owner) + '''; else touch candidate-removed; fi ;;
         *) return 99 ;;
     esac
 }
@@ -62,9 +63,10 @@ fake_docker() {
             "VERIFY_BASE": "", "PUBLISH": "", "PROMOTE": promotions,
             "INPUTS_BASE": quote(str(self.inputs)), "INPUT_OWNER": quote(owner),
             "LEGACY_BASE_INPUTS": quote(str(self.root / "legacy")),
-            "INPUT_LOCK": quote(str(self.root / (".input-store-" + owner + ".lock"))),
+            "INPUT_LOCK": quote(str(self.root / "locks/inputs.lock")),
             "RUNNER_COMMIT": "-", "RUNNER_VERSION": "-", "RUNNER_SHA": "-",
             "OFFLINE_SYSTEM": "", "SONAR_SCANNER": "", "BUILD_ARGUMENTS": "", "ROLLBACK_MANIFEST": "",
+            "CACHE_CLEANUP": cache_cleanup,
         }
         script = TEMPLATE.read_text()
         for name, value in replacements.items():
@@ -82,6 +84,20 @@ fake_docker() {
     def seed(self):
         self.platform.parent.mkdir(parents=True, exist_ok=True)
         self.platform.write_text("old platform")
+
+    def test_cache_cleanup_runs_after_success_and_failure(self):
+        for fail in (False, True):
+            cache = self.root / "disposable-installer"
+            cache.write_bytes(b"cached installer")
+            script = self.script(fail_build=fail, cache_cleanup="rm -f -- " + shlex.quote(str(cache)))
+            self.run_script(script, success=not fail)
+            self.assertFalse(cache.exists())
+
+    def test_failed_build_removes_only_its_owned_candidate(self):
+        for owner in ('test', 'another-operation'):
+            script = self.script(fail_build=True, image_owner=owner)
+            self.run_script(script, success=False)
+            self.assertEqual((script.parent / 'candidate-removed').exists(), owner == 'test')
 
     def test_successful_repeat_replaces_same_paths_and_preserves_snapshot(self):
         script = self.script()
@@ -171,7 +187,8 @@ fake_docker() {
 
         script = self.script()
         worker_lock = self.root / "worker.lock"
-        input_lock = self.root / (".input-store-" + OWNER + ".lock")
+        input_lock = self.root / "locks/inputs.lock"
+        input_lock.parent.mkdir(exist_ok=True)
         waiting = self.root / "waiting"
         entered = self.root / "promoting"
         release = self.root / "release"
@@ -264,6 +281,63 @@ fake_docker() {
         self.run_script(self.script(owner="b" * 64), success=False)
         self.assertEqual(self.platform.read_text(), "keep")
         self.assertEqual((self.project / ".v8-ci-owner").read_text().strip(), OWNER)
+
+    def test_base_replacement_ignores_existing_owner_and_keeps_marker(self):
+        for owner in (None, OWNER, "b" * 64, "legacy-owner"):
+            with self.subTest(owner=owner):
+                destination = self.project / "base/ib_extend/1Cv8.1CD"
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                marker = self.project / ".v8-ci-owner"
+                marker.unlink(missing_ok=True)
+                if owner is not None:
+                    marker.write_text(owner)
+                destination.write_bytes(b"old base")
+                promotion = f"promote context/inputs/1Cv8.1CD {shlex.quote(str(destination))} 600 base"
+                self.run_script(self.script(promotion))
+                self.assertEqual(destination.read_bytes(), b"fresh base")
+                self.assertEqual(marker.read_text() if marker.exists() else None, owner)
+                destination.write_bytes(b"previous successful base")
+                self.run_script(self.script(promotion + "\nfalse"), success=False)
+                self.assertEqual(destination.read_bytes(), b"previous successful base")
+
+    def test_base_writers_with_different_scopes_share_the_input_lock(self):
+        destination = self.project / "base/base.dt"
+        promotion = f"promote context/inputs/base.dt {shlex.quote(str(destination))} 600 base"
+        first = self.script(promotion, owner="a" * 64)
+        second = self.script(promotion, owner="b" * 64)
+        (second.parent / "context/inputs/base.dt").write_bytes(b"second user base")
+        entered = self.root / "first-entered"
+        release = self.root / "release-first"
+        first.write_text(first.read_text().replace("stage=complete; state succeeded",
+            "touch " + shlex.quote(str(entered)) + "; while [[ ! -e " + shlex.quote(str(release)) + " ]]; do sleep 0.02; done; stage=complete; state succeeded"))
+        a = subprocess.Popen(["bash", str(first), "-"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        b = None
+        try:
+            deadline = time.monotonic() + 5
+            while not entered.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(entered.exists())
+            b = subprocess.Popen(["bash", str(second), "-"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                status = second.parent / "status"
+                if status.exists() and "save-inputs" in status.read_text():
+                    break
+                time.sleep(0.02)
+            self.assertTrue(status.exists() and "save-inputs" in status.read_text())
+            time.sleep(0.1)
+            self.assertIsNone(b.poll(), "the second user's writer bypassed inputs.lock")
+            self.assertEqual(destination.read_bytes(), b"fresh base")
+            release.touch()
+            self.assertEqual(a.wait(timeout=5), 0)
+            self.assertEqual(b.wait(timeout=5), 0)
+            self.assertEqual(destination.read_bytes(), b"second user base")
+        finally:
+            release.touch()
+            for process in (a, b):
+                if process is not None and process.poll() is None:
+                    process.kill()
+                    process.wait()
 
     def test_retained_base_publishes_and_rolls_back_at_the_same_path(self):
         for relative in ("base/base.dt", "base/ib/1Cv8.1CD"):

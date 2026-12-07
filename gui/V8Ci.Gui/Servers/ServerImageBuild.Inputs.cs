@@ -23,21 +23,14 @@ public sealed partial class ServerImageBuild
     private string LegacyInputStorageScope=>Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(scope)));
     private string InputStorageScope=>string.IsNullOrWhiteSpace(profile.ProjectUrl)&&profile.ProjectScope is {} project
         ?Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(scope+"/"+project))):LegacyInputStorageScope;
-    private string ReadableInputRoot
+    private string ReadableInputRoot(string? projectName=null)
     {
-        get
-        {
-            var label=Uri.TryCreate(profile.ProjectUrl,UriKind.Absolute,out var project)
-                ?Uri.UnescapeDataString(project.AbsolutePath.TrimEnd('/').Split('/').Last())
-                :profile.ImageRepository??profile.Name;
-            if(label.EndsWith(".git",StringComparison.OrdinalIgnoreCase))label=label[..^4];
-            label=Regex.Replace(label.ToLowerInvariant(),"[^a-z0-9_-]+","_").Trim('_','-');
-            if(label.Length==0)label="server";
-            if(label=="software")label="software-project";
-            if(string.IsNullOrWhiteSpace(profile.ProjectUrl)&&profile.ProjectScope is not null)
-                label=label[..Math.Min(50,label.Length)]+"-"+InputStorageScope[..12];
-            return root+"/inputs/"+label[..Math.Min(64,label.Length)];
-        }
+        var localName=LocalProjectDirectoryName;
+        var label=projectName??RepositoryName(profile.ProjectUrl)??localName??profile.ImageRepository??profile.Name;
+        label=Regex.Replace(label.ToLowerInvariant(),"[^a-z0-9_-]+","_").Trim('_','-');
+        if(label.Length==0)label="server";
+        if(label=="software")label="software-project";
+        return root+"/inputs/"+label[..Math.Min(64,label.Length)];
     }
 
     private static string ReadableSegment(string value,bool keepDots=false)
@@ -74,58 +67,41 @@ public sealed partial class ServerImageBuild
             :"base/"+(selected??BaseFolder(inputs.Base.LocalPath))+"/1Cv8.1CD";
         var source=inputs.Base;
         var retained=source.ExistingServerPath is null ? inputs.BaseUploadTarget : null;
-        if(retained is not null && InputStorageScope!=LegacyInputStorageScope &&
-            (retained.Path.StartsWith($"{root}/ci-image-inputs/{scope}/",StringComparison.Ordinal) ||
-             retained.StorageScope==LegacyInputStorageScope) &&
-            profile.ImageInputs?.Base.ExistingServerPath!=retained.Path)
-            retained=null;
+        // New local uploads use the shared repository directory, even if an old target was saved.
+        var readableRoot=ReadableInputRoot(inputs.BaseProjectName);
+        if(retained is not null&&inputs.BaseProjectName is not null&&
+            !retained.Path.StartsWith(readableRoot+"/base/",StringComparison.Ordinal))retained=null;
         if(retained is not null)
         {
             var candidate=new RemoteImageInput("",retained.Path){StorageScope=retained.StorageScope};
-            try { _=Destination(candidate,"ci-image-inputs",name,relative); source=candidate; }
+            try { _=Destination(candidate,"ci-image-inputs",name,relative,inputs.BaseProjectName); source=candidate; }
             catch(ArgumentException) { retained=null; }
         }
-        var original=Destination(source,"ci-image-inputs",name,relative);
+        var original=Destination(source,"ci-image-inputs",name,relative,inputs.BaseProjectName);
         if(selected is null || source.ExistingServerPath is null)return (original,retained);
         var prefix=root+"/inputs/";
         var readable=ReadableStoredPath(original,"ci-image-inputs",name,relative);
         if(retained is not null && !readable && selected==(name=="base.dt"?"base.dt":"base"))
             return (original,retained);
-        if(readable || retained is null && original.StartsWith(prefix,StringComparison.Ordinal))
+        if(readable)
         {
             var parts=original[prefix.Length..].Split('/');
             if(parts[2]==selected)return (original,retained);
-            if(source.StorageScope==InputStorageScope)
-            {
-                parts[2]=selected;
-                return (prefix+string.Join('/',parts),null);
-            }
+            parts[2]=selected;
+            return (prefix+string.Join('/',parts),null);
         }
-        return (ReadableInputRoot+"/"+relative,null);
+        return (readableRoot+"/"+relative,null);
     }
-
-    private string RetainedBaseOwner(ServerBaseUploadTarget target) =>
-        ReadableStoredPath(target.Path,"ci-image-inputs",target.Path.EndsWith(".dt",StringComparison.OrdinalIgnoreCase)?"base.dt":"1Cv8.1CD","")
-            ?target.StorageScope!:"-";
 
     private string RetainedBaseDestinationCheck(ServerBaseUploadTarget target)
     {
         var path=Quote(target.Path);
-        var owner=RetainedBaseOwner(target);
-        var check=$"test \"$(realpath -m -- {path})\" = {path} && test ! -L {path} && {{ test ! -e {path} || {{ test -f {path} && test -O {path}; }}; }}";
-        if(owner=="-")
-        {
-            var parent=Quote(target.Path[..target.Path.LastIndexOf('/')]);
-            return check+$" && test -d {parent} && test -O {parent}";
-        }
-        var project=target.Path[(root+"/inputs/").Length..].Split('/')[0];
-        var marker=root+"/inputs/"+project+"/.v8-ci-owner";
-        return check+" && "+RegularFile(marker)+" && test \"$(cat -- "+Quote(marker)+")\" = "+Quote(owner);
+        return $"test \"$(realpath -m -- {path})\" = {path} && test ! -L {path} && {{ test ! -e {path} || test -f {path}; }}";
     }
 
-    private string Destination(RemoteImageInput input,string component,string name,string relative)
+    private string Destination(RemoteImageInput input,string component,string name,string relative,string? projectName=null)
     {
-        var destination=component=="v8-runner"?SharedRunnerPath:component=="ci-image-inputs"?ReadableInputRoot+"/"+relative:
+        var destination=component=="v8-runner"?SharedRunnerPath:component=="ci-image-inputs"?ReadableInputRoot(projectName)+"/"+relative:
             input.ContentSha256 is {} hash?SharedSoftwarePath(component,relative.Split('/')[1],hash):root+"/inputs/software/"+relative;
         if(input.ExistingServerPath is not { } existing)return destination;
         ValidateAbsolutePath(existing);
@@ -136,11 +112,12 @@ public sealed partial class ServerImageBuild
              existing==root+"/inputs/software/"+component+"/"+relative.Split('/')[1]+"/"+checksum+"/"+name))return destination;
         if(component!="ci-image-inputs"&&input.StorageScope==SoftwareStorageScope&&existing==root+"/inputs/software/"+relative)return destination;
         var oldPrefix=$"{root}/{component}/{scope}/";
-        var oldPath=existing.StartsWith(oldPrefix,StringComparison.Ordinal) &&
-            Regex.IsMatch(existing[oldPrefix.Length..],@"\A[0-9a-f]{32}/"+Regex.Escape(name)+@"\z");
-        var storageKey=InputStorageScope[..12];
+        var oldPath=component=="ci-image-inputs"
+            ?Regex.IsMatch(existing,"\\A"+Regex.Escape(root+"/ci-image-inputs/")+"[0-9a-f]{32}/[0-9a-f]{64}/[0-9a-f]{32}/"+Regex.Escape(name)+"\\z")
+            :existing.StartsWith(oldPrefix,StringComparison.Ordinal)&&Regex.IsMatch(existing[oldPrefix.Length..],@"\A[0-9a-f]{32}/"+Regex.Escape(name)+@"\z");
+        var storageKey=component=="ci-image-inputs"?"[0-9a-f]{12}":InputStorageScope[..12];
         var shortPath=Regex.IsMatch(existing,"\\A"+Regex.Escape(root+"/inputs/")+"[a-z0-9_-]{1,36}-"+storageKey+"/[0-9a-f]{12}/"+Regex.Escape(name)+"\\z");
-        var readable=(input.StorageScope==InputStorageScope||input.StorageScope==LegacyInputStorageScope) && ReadableStoredPath(existing,component,name,relative);
+        var readable=(component=="ci-image-inputs"||input.StorageScope==InputStorageScope||input.StorageScope==LegacyInputStorageScope) && ReadableStoredPath(existing,component,name,relative);
         if(!oldPath && !shortPath && !readable)throw new ArgumentException("Сохранённый вход не принадлежит этому серверу и CI-проекту.");
         return component=="ci-image-inputs"?existing:destination;
     }
@@ -156,9 +133,10 @@ public sealed partial class ServerImageBuild
         return parts.Length==4 && parts[1]==component && parts[3]==name &&
             parts[2]==expectedRelative.Split('/')[1];
     }
-    private string StoredInputCheck(RemoteImageInput input,string path)
+    private string StoredInputCheck(RemoteImageInput input,string path,bool baseInput=false)
     {
         var check=RegularFile(path);
+        if(baseInput)return check;
         if(input.StorageScope is null)return check;
         if(input.StorageScope==SoftwareStorageScope)
         {

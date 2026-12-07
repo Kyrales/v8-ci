@@ -177,6 +177,7 @@ public sealed class ServerSsh(ServerProfile profile, ServerProfileStore? store =
 
     private static async Task<ServerCommandResult> RunCommandAsync(SshClient client, string command, string? standardInput, CancellationToken ct)
     {
+        (command,standardInput)=PrepareScriptTransport(command,standardInput);
         using var commandCancellation = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var token = commandCancellation.Token;
         using var request = client.CreateCommand(LinuxText(command));
@@ -207,6 +208,12 @@ public sealed class ServerSsh(ServerProfile profile, ServerProfileStore? store =
     }
 
     internal static string LinuxText(string text) => text.ReplaceLineEndings("\n");
+
+    internal static (string Command,string? StandardInput) PrepareScriptTransport(string command,string? standardInput)
+        // Large offline manifests exceed SSH.NET's exec-request packet limit.
+        // Scripts without a separate input can stream through the existing stdin path.
+        =>standardInput is null&&Encoding.UTF8.GetByteCount(command)>32*1024
+            ?("bash -s",LinuxText(command)):(command,standardInput);
 
     private static async Task<string> ReadBoundedAsync(Stream stream, CancellationTokenSource cancellation)
     {

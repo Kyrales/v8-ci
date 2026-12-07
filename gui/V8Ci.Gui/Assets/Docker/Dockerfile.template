@@ -27,11 +27,10 @@ COPY --from=microsoft-fonts /usr/share/doc/ttf-mscorefonts-installer/ /usr/share
 RUN fc-cache -f && test "$(fc-match -f '%{family}' Arial)" = Arial && test "$(fc-match -f '%{family}' 'Times New Roman')" = 'Times New Roman' && test "$(fc-match -f '%{family}' 'Courier New')" = 'Courier New'
 COPY scripts/install.sh /tmp/install.sh
 {{#EDT}}COPY scripts/prune-edt-natives.sh /tmp/prune-edt-natives.sh
-{{/EDT}}RUN --mount=type=bind,source=inputs,target=/distr,readonly cp /distr/platform.run /tmp/platform.run {{#EDT}}&& cp /distr/edt.tar.gz /tmp/edt.tar.gz {{/EDT}}&& bash /tmp/install.sh && rm -rf /tmp/*
+{{/EDT}}RUN --mount=type=bind,source=inputs/platform.run,target=/distr/platform.run,readonly {{#EDT}}--mount=type=bind,source=inputs/edt.tar.gz,target=/distr/edt.tar.gz,readonly {{/EDT}}cp /distr/platform.run /tmp/platform.run && bash /tmp/install.sh && rm -rf /tmp/*
 COPY inputs/v8-runner /usr/local/bin/v8-runner
-RUN chmod 0755 /usr/local/bin/v8-runner && runner_version="$(/usr/local/bin/v8-runner --version)" && test "$runner_version" = 'v8-runner {{RUNNER_VERSION}}' && test -x /opt/1cv8/x86_64/{{ONEC_VERSION}}/1cv8{{#EDT}} && grep -Fx 'product.version={{EDT_VERSION}}' /opt/1C/1CE/components/1cedt/configuration/config.ini{{/EDT}}
-COPY inputs/{{SEED_FILE}} /opt/onec-ci/base-ib/{{SEED_FILE}}
-RUN chmod 0600 /opt/onec-ci/base-ib/{{SEED_FILE}}
+RUN chmod 0755 /usr/local/bin/v8-runner && runner_version="$(/usr/local/bin/v8-runner --version)" && test "$runner_version" = 'v8-runner {{RUNNER_VERSION}}' && test -x /opt/1cv8/x86_64/{{ONEC_VERSION}}/1cv8{{#EDT}} && grep -Fx 'product.version={{EDT_VERSION}}' /opt/1C/1CE/components/1cedt/configuration/config.ini{{/EDT}} && mkdir -p /opt/onec-ci/base-ib && chmod 0755 /opt/onec-ci /opt/onec-ci/base-ib
+COPY --chmod=0600 inputs/{{SEED_FILE}} /opt/onec-ci/base-ib/{{SEED_FILE}}
 COPY scripts/entrypoint.sh /usr/local/bin/ci-entrypoint
 RUN chmod 0755 /usr/local/bin/ci-entrypoint && mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix
 ENV LANG=ru_RU.UTF-8 LC_ALL=ru_RU.UTF-8 LANGUAGE=ru_RU:ru BASE_IB_DIR=/opt/onec-ci/base-ib XKB_CONFIG_ROOT=/usr/share/X11/xkb NO_AT_BRIDGE=1

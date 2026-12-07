@@ -7,10 +7,35 @@ using static V8Ci.Gui.Servers.ServerSsh;
 
 namespace V8Ci.Gui.Servers;
 
-internal sealed record SharedInputHashes(string Platform,string? Edt);
+internal sealed record SharedInputHashes(string Platform,string? Edt)
+{
+    public string? BasePath {get;init;}
+    public string? BaseStorageScope {get;init;}
+}
 
 public sealed partial class ServerImageBuild
 {
+    private sealed class PreparedPlatformInstaller(FileStream stream):IDisposable
+    {
+        public string Path=>stream.Name;
+        public void Dispose(){var path=stream.Name;stream.Dispose();File.Delete(path);}
+    }
+
+    private static async Task<PreparedPlatformInstaller?> PreparePlatformInstallerAsync(RemoteImageInput platform,CancellationToken ct)
+    {
+        if(platform.ExistingServerPath is not null||!platform.LocalPath.EndsWith(".zip",StringComparison.OrdinalIgnoreCase))return null;
+        var path=Path.Combine(Storage.UserStorage.TemporaryRoot,"v8-ci-platform-build-"+Guid.NewGuid().ToString("N")+".run");
+        try
+        {
+            await using(var source=File.OpenRead(platform.LocalPath))
+            await using(var output=new FileStream(path,FileMode.CreateNew,FileAccess.Write,FileShare.None))
+                await BuildContext.CopyZipInstallerAsync(source,output,ct);
+            // Hold the normalized installer read-only for hashing, size measurement and staging.
+            return new(new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read));
+        }
+        catch{File.Delete(path);throw;}
+    }
+
     private async Task<OfflineImageBundle?> FindInstalledSystemAsync(CancellationToken ct)
     {
         var description=OfflineImageBundle.InstalledSystemDescription();
@@ -65,5 +90,24 @@ public sealed partial class ServerImageBuild
         if(hashes is null||!Regex.IsMatch(hashes.Platform,@"\A[0-9a-f]{64}\z")||
             hashes.Edt is {} edt&&!Regex.IsMatch(edt,@"\A[0-9a-f]{64}\z"))throw new IOException("Некорректные контрольные суммы входов сборки.");
         return hashes;
+    }
+
+    internal async Task<bool> CanRestoreLegacyPublishedBaseAsync(Guid operation,RemoteImageInputs inputs,CancellationToken ct)
+    {
+        var plan=Preview(operation,inputs);
+        var checksums=(await ResolveOperationPathAsync(operation,ct))+"/inputs.sha256";
+        var seed=inputs.BaseFormat==RemoteBaseFormat.Dump?"base.dt":"1Cv8.1CD";
+        var result=await ssh.RunAsync($$"""
+            # v8-ci-restore-published-base
+            set -eu
+            {{RegularFile(checksums)}}
+            {{StoredInputCheck(inputs.Base,plan.BasePath,true)}}
+            expected=$(awk -v name={{Quote("context/inputs/"+seed)}} '$2 == name {print $1}' {{Quote(checksums)}})
+            printf '%s' "$expected" | grep -Eq '^[0-9a-f]{64}$'
+            actual=$(sha256sum -- {{Quote(plan.BasePath)}})
+            test "${actual%% *}" = "$expected"
+            printf verified
+            """,ct,timeout:TimeSpan.FromMinutes(10));
+        return result.ExitCode==0&&result.Output.Trim()=="verified";
     }
 }

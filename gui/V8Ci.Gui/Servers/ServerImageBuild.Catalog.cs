@@ -24,7 +24,11 @@ public sealed partial class ServerImageBuild
         def digest(p):
             info=p.stat();key=(info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns)
             if key not in digests:
-                with p.open('rb') as f:digests[key]=hashlib.file_digest(f,'sha256').hexdigest()
+                with p.open('rb') as f:
+                    checksum=hashlib.sha256()
+                    for block in iter(lambda:f.read(1024*1024),b''):
+                        checksum.update(block)
+                    digests[key]=checksum.hexdigest()
             return digests[key]
         def verified(p,sha):
             return isinstance(sha,str) and re.fullmatch('[0-9a-f]{64}',sha) and owned(p) and digest(p)==sha

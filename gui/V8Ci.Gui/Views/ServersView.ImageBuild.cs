@@ -128,6 +128,8 @@ public partial class ServersView
             { StatusText.Text="Не удалось проверить сохранённые дистрибутивы. Выберите доступные исходные файлы. "+error.Message; }
             profile=CurrentProfile(profile);
         }
+        var baseProjectName=ServerImageBuild.RepositoryName(await GitRemoteAsync(Shell.Documents?.Project.RepositoryPath,ct))
+            ??ServerImageBuild.RepositoryName(profile.ProjectUrl)??Shell.Documents?.Project.Name;
         var composition = new ImageCompositionView(this, profile.ImageInputs, true, imageDrafts.GetValueOrDefault(profile.Id));
         ContentPanel.Children.Add(composition);
         var basePassword = composition.BasePassword;
@@ -153,6 +155,7 @@ public partial class ServersView
             TargetRepository = ServerImageTarget.QualifiedRepository(profile),
             UpdateRegistry=destination?.Publication.IsChecked==true,
             ProjectName = Shell.Documents?.Project.Name,
+            BaseProjectName = baseProjectName,
             ServerWithoutInternet = profile.ServerWithoutInternet, ImageFilesDirectory = profile.ImageFilesDirectory
         };
         void Refresh()
@@ -269,7 +272,7 @@ public partial class ServersView
                     }),new Progress<OfflinePreparationProgress>(value=>
                     {
                         if(!ct.IsCancellationRequested && ContentPanel.Children.Contains(progressView))progressView.Preparation(value);
-                    })); }
+                    }),removed=>{store.ClearRemovedDistributionPaths(profile,removed);} ); }
                 catch (Exception)
                 {
                     if (!ct.IsCancellationRequested)
@@ -433,6 +436,11 @@ public partial class ServersView
             }
             ContentPanel.Children.Clear();
         }
+        if(result.RemovedDistributions.Count>0)
+        {
+            store.ClearRemovedDistributionPaths(profile,result.RemovedDistributions);
+            profile=CurrentProfile(profile);
+        }
         var snapshot=profile.PendingImageInputs??profile.ImageInputs;
         var displayPlan=snapshot is null?null:new ServerImageBuild(transport,profile).Describe(operation,ServerImageBuild.OperationInputs(result,snapshot));
         var reuse=result.Status is "running" or "staging"&&displayedImageOperation==operation&&displayedImageProgress is not null&&ContentPanel.Children.Contains(displayedImageProgress);
@@ -484,26 +492,33 @@ public partial class ServersView
             {
                 pending=ServerImageBuild.OperationInputs(result,pending) with
                 {RunnerCommit=result.RunnerCommit,RunnerVersion=result.RunnerVersion,RunnerSha256=result.RunnerSha256};
-                var previous = new ServerImageBuild(transport,profile).Preview(operation,pending);
-                // Reuse does not promote files: keep their previously verified server locations,
-                // including older runner storage paths when the same runner was reselected locally.
-                var savedInputs = result.Stage=="reused"&&profile.ImageInputs is {} original
-                    ? ServerImageBuild.RememberLocalPaths(original,pending) : previous.Promote(pending);
-                savedInputs=savedInputs with{UpdateRegistry=pending.UpdateRegistry,
-                    RegistryDockerConfigDirectory=pending.RegistryDockerConfigDirectory,
-                    RegistryDockerEndpoint=pending.RegistryDockerEndpoint,RegistryDockerEngineId=pending.RegistryDockerEngineId};
-                SaveProfile(profile=profile with {ImageInputs=savedInputs,
-                    DistributionCleanupInputs=profile.ImageInputs is {} old&&old!=savedInputs
-                        ?[..profile.DistributionCleanupInputs,old]:profile.DistributionCleanupInputs});
-                await using var inputLease=await AcquireServerInputLeaseAsync(profile,ct);
-                await using var tagLease=await AcquireServerTagLeaseAsync(profile,result.Reference,ct);
-                profile=CurrentProfile(profile);
-                SaveProfile(profile = profile with { ImageInputs = savedInputs, PendingImageInputs = null });
-                if(!profile.DoNotStoreDistributions)await ServerSoftwareMigration.RunAsync(transport,store,profile,ct);
-                profile=CurrentProfile(profile);
-                await ServerDistributionCleanup.RunAsync(transport,store,profile,result.Reference,result.ImageId!,ct);
-                profile=CurrentProfile(profile);
-                imageDrafts.Remove(profile.Id);
+                var inputBuilder=new ServerImageBuild(transport,profile);
+                var confirmed=result.Stage=="reused"||result.InputHashes?.BasePath is not null||pending.BaseProjectName is not null||
+                    await inputBuilder.CanRestoreLegacyPublishedBaseAsync(operation,pending,ct);
+                if(confirmed)
+                {
+                    var previous = inputBuilder.Preview(operation,pending);
+                    // Reuse does not promote files: keep their previously verified server locations,
+                    // including older runner storage paths when the same runner was reselected locally.
+                    var savedInputs = result.Stage=="reused"&&profile.ImageInputs is {} original
+                        ? ServerImageBuild.RememberLocalPaths(original,pending) : previous.Promote(pending);
+                    savedInputs=savedInputs with{UpdateRegistry=pending.UpdateRegistry,
+                        RegistryDockerConfigDirectory=pending.RegistryDockerConfigDirectory,
+                        RegistryDockerEndpoint=pending.RegistryDockerEndpoint,RegistryDockerEngineId=pending.RegistryDockerEngineId};
+                    SaveProfile(profile=profile with {ImageInputs=savedInputs,
+                        DistributionCleanupInputs=profile.ImageInputs is {} old&&old!=savedInputs
+                            ?[..profile.DistributionCleanupInputs,old]:profile.DistributionCleanupInputs});
+                    await using var inputLease=await AcquireServerInputLeaseAsync(profile,ct);
+                    await using var tagLease=await AcquireServerTagLeaseAsync(profile,result.Reference,ct);
+                    profile=CurrentProfile(profile);
+                    SaveProfile(profile = profile with { ImageInputs = savedInputs, PendingImageInputs = null });
+                    if(!profile.DoNotStoreDistributions)await ServerSoftwareMigration.RunAsync(transport,store,profile,ct);
+                    profile=CurrentProfile(profile);
+                    await ServerDistributionCleanup.RunAsync(transport,store,profile,result.Reference,result.ImageId!,ct);
+                    profile=CurrentProfile(profile);
+                    imageDrafts.Remove(profile.Id);
+                }
+                else StatusText.Text="Образ собран, но путь базы прежней операции не подтверждён. Сохранённые пути оставлены без изменений. Можно начать новую сборку.";
             }
             await RefreshImageCount(profile,transport,ct);
             var activationInputs=profile.ImageInputs is { } stored?ServerImageBuild.OperationInputs(result,stored):null;

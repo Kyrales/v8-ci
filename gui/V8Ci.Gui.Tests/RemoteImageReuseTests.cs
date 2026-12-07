@@ -15,7 +15,7 @@ public sealed class RemoteImageReuseTests
             (_,_)=>throw new Exception("Must not download runner"),(_,_)=>throw new Exception("Must not prepare system"));
         await builder.BuildAsync(Guid.NewGuid(),inputs,null,default);
         Assert.DoesNotContain(ssh.Commands,item=>item.Contains("v8-ci-storage-probe"));
-        Assert.Contains(ssh.Commands,item=>item.Contains("v8-ci-component-storage-probe"));
+        Assert.DoesNotContain(ssh.Commands,item=>item.Contains("v8-ci-component-storage-probe"));
         Assert.DoesNotContain(ssh.Uploads.Keys,item=>item.Contains("/context/"));
         var worker=ssh.Uploads.Single(item=>item.Key.EndsWith("/build.sh")).Value;
         Assert.Contains("scanner.py",worker);Assert.DoesNotContain("docker_cmd build",worker);
@@ -24,8 +24,8 @@ public sealed class RemoteImageReuseTests
     [Fact]
     public async Task ChangedBaseIsNotReusedAndStillRequiresRealBuildSpace()
     {
-        var ssh=new ReuseSsh {Match=false};var (profile,inputs)=Profile();
-        var builder=new ServerImageBuild(ssh,profile,_=>throw new Exception("Should stop at storage gate"));
+        var ssh=new ReuseSsh {Match=false,AvailableBytes=0};var (profile,inputs)=Profile();
+        var builder=new ServerImageBuild(ssh,profile,_=>Task.FromResult<Stream>(new MemoryStream("runtime"u8.ToArray())));
         var error=await Assert.ThrowsAsync<IOException>(()=>builder.BuildAsync(Guid.NewGuid(),inputs,null,default));
         Assert.Contains("Недостаточно места",error.Message);Assert.Empty(ssh.Uploads);
     }
@@ -93,6 +93,7 @@ public sealed class RemoteImageReuseTests
         internal bool Completed,ChangedImage;
         internal bool NoCommit;internal string? RegistryDigest;
         internal string RunnerHash=new('d',64);
+        internal long AvailableBytes=20508409856;
         private bool launched;
         internal List<string> Commands=[];internal Dictionary<string,string> Uploads=[];
         public Task<ServerCommandResult> RunAsync(string command,CancellationToken ct,string? standardInput=null,TimeSpan? timeout=null)
@@ -104,7 +105,8 @@ public sealed class RemoteImageReuseTests
                 return Task.FromResult(Match?new ServerCommandResult(0,JsonSerializer.Serialize(new {OperationId=Guid.Parse("11111111-1111-1111-1111-111111111111"),ImageId="sha256:"+new string('a',64),RunnerCommit=NoCommit?null:new string('c',40),RunnerVersion="0.11.3",RunnerSha256=RunnerHash,Digest=RegistryDigest,Checksums=new Dictionary<string,string>{{"base.dt",new string('b',64)},{"platform.run",new string('b',64)},{"v8-runner",RunnerHash}}}),""):new(44,"",""));
             }
             if(command.Contains("v8-ci-storage-image"))return Task.FromResult(new ServerCommandResult(44,"",""));
-            if(command.Contains("v8-ci-component-storage-probe")||command.Contains("v8-ci-storage-probe"))return Task.FromResult(new ServerCommandResult(0,"/srv\t20508409856\n/var/lib/docker\t20508409856\n",""));
+            if(command.StartsWith("# v8-ci-storage-file"))return Task.FromResult(new ServerCommandResult(0,"123\t1\t600",""));
+            if(command.Contains("v8-ci-storage-probe"))return Task.FromResult(new ServerCommandResult(0,$"state\t/srv\t1\t{AvailableBytes}\n",""));
             if(command.Contains("tail -c"))return Task.FromResult(Completed?new ServerCommandResult(0,"local/project:8.5.1.1522_no-edt_dt\nsucceeded\treused\tsha256:"+new string('a',64)+"\t-\t"+new string('c',40)+"\t0.11.3\t"+new string('d',64)+"\n",""):launched?new ServerCommandResult(0,"local/project:8.5.1.1522_no-edt_dt\nrunning\tsonar-scanner\t-\t-\t-\t-\n",""):new(44,"",""));
             if(command.Contains("/reuse.json"))return Task.FromResult(new ServerCommandResult(0,JsonSerializer.Serialize(new ReusableCiImage(Guid.Parse("11111111-1111-1111-1111-111111111111"),"sha256:"+new string('a',64),new string('c',40),"0.11.3",new string('d',64),new())),""));
             if(command.Contains("image inspect"))return Task.FromResult(new ServerCommandResult(ChangedImage?1:0,"",""));

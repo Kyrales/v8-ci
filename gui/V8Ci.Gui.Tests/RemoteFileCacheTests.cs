@@ -16,7 +16,8 @@ public sealed class RemoteFileCacheTests
         using(var source=new MemoryStream("same"u8.ToArray()))await builder.StageUploadAsync(source,"base.dt",first,default);
         using(var source=new MemoryStream("same"u8.ToArray()))await builder.StageUploadAsync(source,"base.dt",second,default);
         Assert.Equal(new[]{first,second},ssh.Uploads);
-        Assert.All(ssh.Commands,command=>{Assert.Contains("sha256sum",command);Assert.DoesNotContain("offline-cache",command);});
+        Assert.Equal(2,ssh.Commands.Count(command=>command.Contains("sha256sum",StringComparison.Ordinal)));
+        Assert.All(ssh.Commands,command=>Assert.DoesNotContain("offline-cache",command));
     }
 
     private sealed class UploadSsh:IServerSsh

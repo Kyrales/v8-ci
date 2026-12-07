@@ -15,6 +15,7 @@ finish() {
   code=$?; trap - EXIT
   rm -f -- scanner.tar || true
   if ((code!=0)); then state failed || true; fi
+  {{CACHE_CLEANUP}}
   date +%s > finished-at.tmp; mv -f -- finished-at.tmp finished-at
   exit "$code"
 }

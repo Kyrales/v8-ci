@@ -12,7 +12,7 @@ internal sealed class OfflineSystemBuild
     private readonly string manifest;
     private readonly string layers;
     private const string Images="/srv/v8-ci/offline-cache/images";
-    private const string BaseIdentity="{{.Id}} {{.Architecture}} {{.Os}} {{join .RootFS.Layers \" \"}}";
+    private const string BaseIdentity="{{.Id}} {{.Architecture}} {{.Os}} {{range $index, $layer := .RootFS.Layers}}{{if $index}} {{end}}{{$layer}}{{end}}";
     private const string SystemIdentity="{{.Id}} {{.Architecture}} {{.Os}} {{index .Config.Labels \"v8-ci.offline-recipe\"}}";
     private const string EngineIdentity="{{.ID}}";
     internal OfflineSystemBuild(string revision,string baseReference,string sourceManifest,IReadOnlyList<string> baseLayers,bool installedSystemOnly=false)

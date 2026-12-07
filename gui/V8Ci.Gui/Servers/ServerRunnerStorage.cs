@@ -17,7 +17,11 @@ internal static class ServerRunnerStorage
             info=source.lstat()
             if source.resolve()!=source or not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid():continue
             if any((m=='/srv/v8-ci/inputs' or m.startswith('/srv/v8-ci/inputs/')) and (str(source)==m or str(source).startswith(m+'/')) for m in mounts):continue
-            with source.open('rb') as stream:sha=hashlib.file_digest(stream,'sha256').hexdigest()
+            with source.open('rb') as stream:
+                checksum=hashlib.sha256()
+                for block in iter(lambda:stream.read(1024*1024),b''):
+                    checksum.update(block)
+                sha=checksum.hexdigest()
             if sha!=source.parent.name:continue
             source.unlink()
             for parent in (source.parent,source.parent.parent):

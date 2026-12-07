@@ -15,6 +15,15 @@ legacy_base_inputs={{LEGACY_BASE_INPUTS}}
 input_owner={{INPUT_OWNER}}
 input_lock={{INPUT_LOCK}}
 docker_cmd() { {{DOCKER}} "$@"; }
+copy_file() {
+    local source=$1 target=$2 available
+    if cp --reflink=always -- "$source" "$target" 2>/dev/null; then return; fi
+    rm -f -- "$target"
+    available=$(LC_ALL=C df -B1 --output=avail -- "${target%/*}" | tail -n 1)
+    (( available >= $(stat -c %s -- "$source") )) || { printf 'Недостаточно места для копии %s\n' "$source" >&2; return 46; }
+    printf 'Дополнительная копия: %s байт, %s\n' "$(stat -c %s -- "$source")" "$target"
+    cp --reflink=never -- "$source" "$target"
+}
 
 state() {
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$stage" "$image" "$digest" "$commit" "$version" "$runner_sha" > status.tmp
@@ -26,8 +35,9 @@ finish() {
     trap - EXIT
     if [[ $secret != - ]]; then rm -f -- "$secret"; fi
     if (( code != 0 )); then
-        # Undo in reverse order while the project lock is still held. A failed
-        # restore deliberately keeps its backup for recovery.
+        # Restore bases in reverse order while the input lock is held. Software
+        # is disposable cache: discard a failed publication, without retaining
+        # the previous installer. A failed base restore keeps its backup.
         for ((index=${#promoted[@]}-1; index>=0; index--)); do
             if [[ -n ${backups[index]} ]]; then
                 mv -fT -- "${backups[index]}" "${promoted[index]}" || true
@@ -38,6 +48,11 @@ finish() {
         {{ROLLBACK_MANIFEST}}
         printf 'Ошибка на этапе %s, код %s.\n' "$stage" "$code" >&2
         state failed || true
+        # A failed operation owns only its UUID candidate, never the selected stable tag.
+        candidate_owner=$(docker_cmd image inspect --format '{{index .Config.Labels "v8-ci.build-operation"}}' -- "$reference" 2>/dev/null || true)
+        if [[ $candidate_owner == "$id" ]]; then
+            docker_cmd image rm --no-prune -- "$reference" >/dev/null 2>&1 || true
+        fi
     fi
     if (( code == 0 && ${#backups[@]} != 0 )); then
         for backup in "${backups[@]}"; do
@@ -48,6 +63,8 @@ finish() {
     if [[ ${system_image:-} == local/v8-ci-offline-system:*-use-$id ]]; then docker_cmd image rm -- "$system_image" >/dev/null 2>&1 || true; fi
     rm -rf -- context builder runner-out overlay system || true
     rm -f -- scanner.tar || true
+    exec 7>&-
+    {{CACHE_CLEANUP}}
     date +%s > finished-at.tmp && mv -f -- finished-at.tmp finished-at
     exit "$code"
 }
@@ -89,7 +106,7 @@ identity=$({{IMAGE_IDENTITY}})
 [[ $identity =~ ^(sha256:[0-9a-f]{64})\ $id$ ]]
 image=${BASH_REMATCH[1]}
 docker_cmd run --rm --network none --cap-drop ALL --security-opt no-new-privileges "$image" \
-    /bin/bash -ec {{VERIFY_IMAGE}} -- "$version" "$runner_sha"
+    /bin/bash -exc {{VERIFY_IMAGE}} -- "$version" "$runner_sha"
 {{VERIFY_BASE}}
 {{SONAR_SCANNER}}
 {{PUBLISH}}
@@ -125,12 +142,13 @@ promote() {
         [[ $relative == */* ]]
         project="$inputs_base/${relative%%/*}"
     else
-        [[ $retained_owner == - && $destination == "$legacy_base_inputs/"* ]]
+        [[ $retained_owner == base && $destination == "${inputs_base%/inputs}/ci-image-inputs/"* ]] ||
+            [[ $retained_owner == - && $destination == "$legacy_base_inputs/"* ]]
         project=$parent
     fi
     [[ ! -L $destination && ( ! -e $destination || -f $destination ) ]]
     [[ -f $source && ! -L $source ]]
-    if [[ -n $retained_owner ]]; then
+    if [[ -n $retained_owner && $retained_owner != base ]]; then
         [[ $(realpath -m -- "$destination") == "$destination" ]]
         [[ ! -e $destination || -O $destination ]]
         if [[ $retained_owner != - ]]; then
@@ -173,12 +191,18 @@ if target.exists():
     if not isinstance(entry,dict) or entry.get('Component')!=relative.split('/')[0] or entry.get('Bytes')!=target.stat().st_size or not re.fullmatch('[0-9a-f]{64}',str(entry.get('Sha256',''))):
         raise ValueError('Unregistered software replacement: '+str(target))
     with target.open('rb') as stream:
-        if hashlib.file_digest(stream,'sha256').hexdigest()!=entry['Sha256']:
+        checksum=hashlib.sha256()
+        for block in iter(lambda:stream.read(1024*1024),b''):
+            checksum.update(block)
+        if checksum.hexdigest()!=entry['Sha256']:
             raise ValueError('Software input changed outside v8-ci: '+str(target))
 V8CI_PROMOTION_GUARD
     fi
     if [[ -z $retained_owner ]]; then claim_project "$project"; fi
     physical_directory "$parent"
+    if [[ $retained_owner == base && -e $destination ]] && cmp -s -- "$source" "$destination"; then
+        return
+    fi
     if [[ $project == "$inputs_base/software" && -e $destination ]] && cmp -s -- "$source" "$destination"; then
         return
     fi
@@ -192,18 +216,16 @@ V8CI_PROMOTION_GUARD
             ln -- "$shared" "$temporary" 2>/dev/null && break
         done < <(find "$inputs_base/software/platform" "$inputs_base/software/edt" "$inputs_base/software/v8-runner" -xdev -type f \( -name platform.run -o -name edt.tar.gz -o -name v8-runner \) -print0 2>/dev/null)
     fi
-    if [[ ! -e $temporary ]] && ! ln -- "$source" "$temporary" 2>/dev/null; then
-        cp --reflink=auto -- "$source" "$temporary"
+    if [[ ! -e $temporary ]] && ! { [[ $(stat -c %a -- "$source") == "$mode" ]] && ln -- "$source" "$temporary" 2>/dev/null; }; then
+        copy_file "$source" "$temporary"
     fi
     chmod "$mode" -- "$temporary"
-    if [[ -e $destination ]]; then
-        if [[ $project == "$inputs_base/software" ]]; then
-            backup=$(mktemp -- context/inputs/.runner-backup.XXXXXXXXXX)
-        else
-            backup=$(mktemp -- "$parent/.input.XXXXXXXXXX")
-        fi
+    if [[ -e $destination && $project != "$inputs_base/software" ]]; then
+        backup=$(mktemp -- "$parent/.input.XXXXXXXXXX")
         rm -- "$backup"
-        ln -- "$destination" "$backup" 2>/dev/null || cp --reflink=auto -- "$destination" "$backup"
+        if ! ln -- "$destination" "$backup" 2>/dev/null; then
+            copy_file "$destination" "$backup"
+        fi
     fi
     # Register before rename so a signal between the two cannot lose an old file.
     backups+=("$backup")

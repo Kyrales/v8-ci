@@ -1,126 +1,159 @@
 using System.Globalization;
 using System.IO;
-using System.Text.Json;
-using System.Text.RegularExpressions;
+using System.IO.Compression;
+using System.Security.Cryptography;
 using V8Ci.Gui.Docker;
 using static V8Ci.Gui.Servers.ServerSsh;
 
 namespace V8Ci.Gui.Servers;
 
-public sealed record ServerStorageBudget(long RequiredBytes,bool RepeatedBuild);
+internal sealed record ServerInputReuse(RemoteImageInput Input,string Path,long Bytes,string Device,string? Sha256,string Mode="600");
+public sealed record ServerStorageBudget(long RequiredBytes,bool RepeatedBuild)
+{
+    public string Detail {get;init;}="";
+    internal Dictionary<string,ServerInputReuse> ReusedInputs {get;init;}=[];
+}
 
 public sealed partial class ServerImageBuild
 {
-    public async Task<ServerStorageBudget> EnsureStorageAsync(RemoteImageInputs inputs, CancellationToken ct,long? preparedBytes=null)
+    // Known staging allocation, not the Docker peak. Image.Size does not reveal BuildKit cache hits.
+    public async Task<ServerStorageBudget> EnsureStorageAsync(RemoteImageInputs inputs,CancellationToken ct,long? preparedBytes=null,string? stagingDirectory=null)
     {
-        var plan = Preview(Guid.NewGuid(), inputs);
         if(preparedBytes<0)throw new ArgumentOutOfRangeException(nameof(preparedBytes));
-        var systemBytes=preparedBytes??(inputs.ServerWithoutInternet?OfflineImageBundle.Catalog().Components.Values.SelectMany(files=>files).Sum(file=>file.Bytes):0);
-        long inputBytes = 0;
-        long seedBytes = 0;
-        long savedBytes = 0;
-        foreach (var (input, name, destination) in Files(inputs, plan))
+        var plan=Preview(Guid.NewGuid(),inputs);
+        var probe=await ssh.RunAsync($$"""
+            # v8-ci-storage-probe
+            set -eu
+            storage={{Quote(stagingDirectory??root+"/ci-image-builds")}}
+            while ! test -e "$storage"; do storage=$(dirname -- "$storage"); done
+            available=$(LC_ALL=C df -B1 --output=avail -- "$storage" | tail -n 1)
+            device=$(stat -c %d -- "$storage")
+            printf 'state\t%s\t%s\t%s\n' "$storage" "$device" "$available"
+            """,ct);
+        if(probe.ExitCode!=0)throw new IOException("Не удалось проверить свободное место перед подготовкой сборки.");
+        var volumes=probe.Output.Split('\n',StringSplitOptions.RemoveEmptyEntries).Select(line=>line.TrimEnd('\r').Split('\t')).ToArray();
+        if(volumes.Length!=1||volumes.Any(row=>row.Length!=4||!long.TryParse(row[2],out var device)||device<0||
+            !long.TryParse(row[3].Trim(),out var available)||available<0)||volumes[0][0]!="state")
+            throw new IOException("Сервер вернул некорректные данные о хранилище сборки.");
+        var state=volumes[0];
+        long required=preparedBytes??0,reusedBytes=0,baseBytes=0,uploadBytes=0,copyBytes=0;
+        var reused=new Dictionary<string,ServerInputReuse>(StringComparer.Ordinal);
+        var files=Files(inputs,plan).ToList();
+        if(inputs.RunnerLocalPath is not null||inputs.RunnerServerPath is not null)
+            files.Add((new(inputs.RunnerLocalPath??"",inputs.RunnerServerPath){StorageScope=inputs.RunnerStorageScope,ContentSha256=inputs.RunnerSha256},"v8-runner",plan.RunnerPath));
+        foreach(var (input,name,destination) in files)
         {
-            if (input.ExistingServerPath is null)
+            var isBase=name is "base.dt" or "1Cv8.1CD";
+            ServerInputReuse? source;
+            long bytes;
+            if(input.ExistingServerPath is {} stored)
             {
-                ValidateLocalFile(input.LocalPath, name);
-                var bytes=new FileInfo(input.LocalPath).Length;
-                inputBytes = checked(inputBytes + bytes);
-                if(input==inputs.Base)seedBytes=bytes;
+                var result=await ssh.RunAsync("# v8-ci-storage-file\n"+StoredInputCheck(input,stored,isBase)+
+                    " && stat -c '%s\t%d\t%a' -- "+Quote(stored),ct,timeout:TimeSpan.FromMinutes(10));
+                if(result.ExitCode!=0)throw new IOException("Не удалось проверить сохранённый вход: "+stored);
+                var info=ReadInputStat(result.Output);
+                bytes=info.Bytes;
+                source=new(input,stored,bytes,info.Device,input.ContentSha256,info.Mode);
             }
             else
             {
-                var source=input.ExistingServerPath;
-                var size = await ssh.RunAsync($"{StoredInputCheck(input,source)} && stat -c %s -- {Quote(source)}", ct);
-                if (size.ExitCode != 0 || !long.TryParse(size.Output.Trim(), out var bytes) || bytes <= 0)
-                    throw new IOException("Не удалось определить размер сохранённого файла: " + source);
-                inputBytes = checked(inputBytes + bytes);
-                savedBytes = checked(savedBytes + bytes);
-                if(input==inputs.Base)seedBytes=bytes;
-            }
-        }
-        var installedBytes=await ReadInstalledImageSizeAsync(inputs,plan,ct);
-        var repeated=installedBytes>0;
-        var required=repeated?EstimateRepeatedStorageBytes(inputBytes,installedBytes,seedBytes,systemBytes)
-            :EstimateStorageBytes(checked(inputBytes+systemBytes),inputs.Edt is not null);
-        var probe = await ssh.RunAsync($$"""
-            # v8-ci-storage-probe
-            set -eu
-            docker_root=$({{docker}} info --format {{Quote("{{.DockerRootDir}}")}})
-            test -n "$docker_root"
-            storage={{Quote(root)}}
-            while ! test -e "$storage"; do storage=$(dirname -- "$storage"); done
-            for directory in "$storage" "$docker_root" /var/lib/containerd; do
-              test -d "$directory" || continue
-              available=$(LC_ALL=C df -B1 --output=avail -- "$directory" | tail -n 1)
-              printf '%s\t%s\n' "$directory" "$available"
-            done
-            """, ct);
-        if (probe.ExitCode != 0) throw new IOException("Не удалось проверить свободное место на сервере перед сборкой.");
-        var count = 0;
-        foreach (var line in probe.Output.Split('\n', StringSplitOptions.RemoveEmptyEntries))
-        {
-            var fields = line.Split('\t');
-            if (fields.Length != 2 || !long.TryParse(fields[1].Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var available) || available < 0)
-                throw new IOException("Сервер вернул некорректные данные о свободном месте.");
-            count++;
-            if (available < required)
-                throw new IOException($"Недостаточно места на сервере: {fields[0]} — свободно {available / (double)(1L << 30):F1} ГиБ, " +
-                    $"для {(repeated?"повторной сборки":"полной сборки без подтверждённого готового образа")} ориентировочно нужно {required / (double)(1L << 30):F1} ГиБ. " +
-                    (savedBytes>0?$"Сохранённые дистрибутивы найдены ({savedBytes / (double)(1L << 30):F1} ГиБ), повторная передача этих файлов с ПК не требуется. ":"")+
-                    "Оценка включает копии в контексте сборки, распаковку и новые слои Docker. Увеличьте диск или освободите место и повторите сборку.");
-        }
-        if (count < 2) throw new IOException("Не удалось проверить хранилище файлов и Docker на сервере.");
-        return new(required,repeated);
-    }
-
-    private async Task<long> ReadInstalledImageSizeAsync(RemoteImageInputs inputs,RemoteImageBuildPlan plan,CancellationToken ct)
-    {
-        if(inputs.Platform.ExistingServerPath is null||inputs.Edt is {ExistingServerPath:null})return 0;
-        var repository=ProjectImages.Repository(plan.Reference);
-        foreach(var reference in new[]{plan.Reference,profile.LastBuiltImage,profile.WorkingImage}.OfType<string>().Distinct())
-        {
-            if(ProjectImages.Repository(reference)!=repository)continue;
-            try{ComponentImageRecipe.ValidateReference(reference);}catch(Exception error) when(error is ArgumentException or InvalidOperationException){continue;}
-            const string format="{\"Id\":{{json .Id}},\"Size\":{{json .Size}},\"Os\":{{json .Os}},\"Architecture\":{{json .Architecture}},\"Labels\":{{if .Config}}{{json (index .Config \"Labels\")}}{{else}}null{{end}}}";
-            var result=await ssh.RunAsync("# v8-ci-storage-image\n"+docker+" image inspect --format "+Quote(format)+" -- "+Quote(reference),ct,timeout:TimeSpan.FromSeconds(20));
-            if(result.ExitCode!=0)continue;
-            try
-            {
-                using var json=JsonDocument.Parse(result.Output);var image=json.RootElement;
-                var labels=image.GetProperty("Labels");
-                string? Label(string name)=>labels.ValueKind==JsonValueKind.Object&&labels.TryGetProperty(name,out var value)&&value.ValueKind==JsonValueKind.String?value.GetString():null;
-                if(image.GetProperty("Os").GetString()!="linux"||image.GetProperty("Architecture").GetString()!="amd64"||
-                    !Regex.IsMatch(image.GetProperty("Id").GetString()??"",@"\Asha256:[a-f0-9]{64}\z")||
-                    Label("onec.version")!=inputs.PlatformVersion||Label("v8-ci.runtime")!="embedded-musl"||
-                    (inputs.Edt is null?!string.IsNullOrEmpty(Label("edt.version")):Label("edt.version")!=inputs.EdtVersion))continue;
-                if(!image.GetProperty("Size").TryGetInt64(out var bytes)||bytes<=0||bytes>=long.MaxValue/8)continue;
-                // Docker's containerd inspect Size can be packed-only; image-list Size includes unpacked usage.
-                var listed=await ssh.RunAsync("# v8-ci-storage-image-list\n"+docker+" image ls --no-trunc --format '{{json .}}' -- "+Quote(reference),ct,timeout:TimeSpan.FromSeconds(20));
-                if(listed.ExitCode!=0)continue;
-                foreach(var line in listed.Output.Split('\n',StringSplitOptions.RemoveEmptyEntries))
+                if(name=="v8-runner")SeedPreparation.RequireRegular(input.LocalPath);
+                else ValidateLocalFile(input.LocalPath,name);
+                await using var local=File.OpenRead(input.LocalPath);
+                bytes=local.Length;
+                var hash=input.ContentSha256;
+                if(name=="platform.run"&&input.LocalPath.EndsWith(".zip",StringComparison.OrdinalIgnoreCase))
                 {
-                    using var entry=JsonDocument.Parse(line);var row=entry.RootElement;
-                    if(row.GetProperty("ID").GetString()!=image.GetProperty("Id").GetString())continue;
-                    var size=Regex.Match(row.GetProperty("Size").GetString()??"",@"\A([0-9]+(?:\.[0-9]+)?)\s*(B|kB|MB|GB|TB)\z");
-                    if(!size.Success||!decimal.TryParse(size.Groups[1].Value,NumberStyles.AllowDecimalPoint,CultureInfo.InvariantCulture,out var amount))continue;
-                    var scale=size.Groups[2].Value switch{"kB"=>1_000m,"MB"=>1_000_000m,"GB"=>1_000_000_000m,"TB"=>1_000_000_000_000m,_=>1m};
-                    // Printed size is rounded; round up by one displayed increment.
-                    var precision=size.Groups[1].Value.Split('.');var increment=precision.Length==1?1m:1m/(decimal)Math.Pow(10,precision[1].Length);
-                    var rounded=(amount+increment)*scale;
-                    if(amount>0&&rounded<long.MaxValue/8)return Math.Max(bytes,(long)decimal.Ceiling(rounded));
+                    using var archive=new ZipArchive(local,ZipArchiveMode.Read,true);
+                    var installer=BuildContext.ZipInstaller(archive);
+                    bytes=installer.Length;
+                    if(hash is null){await using var extracted=installer.Open();hash=Convert.ToHexStringLower(await SHA256.HashDataAsync(extracted,ct));}
+                }
+                else if(hash is null)hash=Convert.ToHexStringLower(await SHA256.HashDataAsync(local,ct));
+                var candidate=new RemoteImageInput("",destination){StorageScope=isBase?null:SoftwareStorageScope,ContentSha256=hash};
+                var result=await ssh.RunAsync("# v8-ci-storage-reuse\nif "+StoredInputCheck(candidate,destination,isBase)+
+                    (isBase?" && test \"$(sha256sum -- "+Quote(destination)+" | cut -d' ' -f1)\" = "+Quote(hash):"")+
+                    "; then stat -c '%s\t%d\t%a' -- "+Quote(destination)+"; else exit 44; fi",ct,timeout:TimeSpan.FromMinutes(10));
+                if(result.ExitCode is not(0 or 44))throw new IOException("Не удалось сверить серверную копию: "+destination);
+                source=null;
+                if(result.ExitCode==0)
+                {
+                    var info=ReadInputStat(result.Output);
+                    if(info.Bytes==bytes)source=new(candidate,destination,bytes,info.Device,hash,info.Mode);
                 }
             }
-            catch(Exception error) when(error is JsonException or KeyNotFoundException or InvalidOperationException or FormatException){}
+            if(isBase)baseBytes=bytes;
+            if(source is not null)
+            {
+                reused[name]=source;
+                reusedBytes=checked(reusedBytes+bytes);
+                if(source.Device!=state[2]||source.Mode!=(name=="v8-runner"?"700":"600"))copyBytes=checked(copyBytes+bytes);
+            }
+            else uploadBytes=checked(uploadBytes+bytes);
         }
-        return 0;
+        // Even different st_dev values can support CoW (e.g. Btrfs subvolumes).
+        // Only the actual failed hardlink AND reflink prove a full data copy is needed.
+        required=checked(required+uploadBytes);
+        var detail=$"Известный объём размещения входов до запуска: {required/(double)(1L<<30):F3} ГиБ "+
+            $"(новые входы {uploadBytes/(double)(1L<<30):F3}, служебные файлы {(preparedBytes??0)/(double)(1L<<30):F3} ГиБ). "+
+            (copyBytes>0?$"Условные копии при отсутствии hardlink/reflink: {copyBytes/(double)(1L<<30):F3} ГиБ, в предварительное требование не включены. ":"")+
+            $"Повторно используются серверные файлы: {reusedBytes/(double)(1L<<30):F3} ГиБ. "+
+            (inputs.BaseFormat==RemoteBaseFormat.File?$"Проверка 1С создаст временную копию базы {baseBytes/(double)(1L<<30):F3} ГиБ в контейнере и check.cf. ":"")+
+            "При отказе hardlink сначала проверяется reflink, место под обычную копию — перед её записью. "+
+            "Системные дистрибутивы и Scanner проверяются по фактической загрузке или копированию после проверки серверного кэша. "+
+            "Пик и итоговый прирост Docker неизвестны до сборки: зависят от кэша, распаковки и новых слоёв. Уже занятые файлы и старый образ повторно не прибавлены.";
+        if(long.Parse(state[3].Trim(),CultureInfo.InvariantCulture)<required)
+            throw new IOException($"Недостаточно места для подготовки: {state[1]}. "+detail);
+        return new(required,reused.Count>0){Detail=detail,ReusedInputs=reused};
     }
-    // Full context, full replacement image in unpacked/compressed forms, seed growth and reserve.
-    // No credit for shared cache: old layers may be evicted before Docker reaches them.
-    internal static long EstimateRepeatedStorageBytes(long inputBytes,long installedBytes,long seedBytes,long systemBytes)=>
-        checked(inputBytes+installedBytes*2+seedBytes*5+systemBytes*5+(2L<<30));
 
-    // Include uploaded inputs, BuildKit context, unpacked distributions, layers and image export.
-    internal static long EstimateStorageBytes(long inputBytes, bool edt) =>
-        Math.Max((edt ? 40L : 20L) << 30, checked(inputBytes * 5 + (10L << 30)));
+    private static (long Bytes,string Device,string Mode) ReadInputStat(string output)
+    {
+        var fields=output.Trim().Split('\t');
+        if(fields.Length!=3||!long.TryParse(fields[0],NumberStyles.None,CultureInfo.InvariantCulture,out var bytes)||bytes<=0||
+            !long.TryParse(fields[1],NumberStyles.None,CultureInfo.InvariantCulture,out var device)||device<0||
+            fields[2].Length is <3 or >4||fields[2].Any(ch=>ch is <'0' or >'7'))
+            throw new IOException("Неверные данные о размере серверного входа.");
+        return(bytes,fields[1],fields[2]);
+    }
+
+    private async Task RequireFileStorageAsync(string destination,long bytes,CancellationToken ct)
+    {
+        var result=await ssh.RunAsync($$"""
+            # v8-ci-file-storage
+            set -eu
+            directory={{Quote(destination)}}
+            while ! test -d "$directory"; do directory=$(dirname -- "$directory"); done
+            available=$(LC_ALL=C df -B1 --output=avail -- "$directory" | tail -n 1)
+            test "$available" -ge {{bytes.ToString(CultureInfo.InvariantCulture)}}
+            """,ct);
+        if(result.ExitCode!=0)throw new IOException($"Недостаточно места для записи {bytes/(double)(1L<<30):F3} ГиБ: {destination}");
+    }
+
+    private async Task<bool> TryStageReusedInputAsync(ServerInputReuse source,string target,bool baseInput,CancellationToken ct)
+    {
+        var result=await ssh.RunAsync($$"""
+            # v8-ci-stage-reused-input
+            set -eu
+            gate={{Quote(root+"/locks/inputs.lock")}}
+            test -f "$gate" && test ! -L "$gate"
+            exec 7<"$gate"; flock -s 7
+            {{StoredInputCheck(source.Input,source.Path,baseInput)}} || exit 44
+            test "$(stat -c %s -- {{Quote(source.Path)}})" = {{source.Bytes}} || exit 44
+            {{(source.Sha256 is {} hash?"test \"$(sha256sum -- "+Quote(source.Path)+" | cut -d' ' -f1)\" = "+Quote(hash)+" || exit 44":"true")}}
+            if ! { test "$(stat -c %a -- {{Quote(source.Path)}})" = {{(target.EndsWith("/v8-runner",StringComparison.Ordinal)?"700":"600")}} && ln -- {{Quote(source.Path)}} {{Quote(target)}} 2>/dev/null; }; then
+              if ! cp --reflink=always -- {{Quote(source.Path)}} {{Quote(target)}} 2>/dev/null; then
+                rm -f -- {{Quote(target)}}
+                available=$(LC_ALL=C df -B1 --output=avail -- {{Quote(target[..target.LastIndexOf('/')])}} | tail -n 1)
+                test "$available" -ge {{source.Bytes}} || exit 46
+                cp --reflink=never -- {{Quote(source.Path)}} {{Quote(target)}}
+              fi
+              chmod {{(target.EndsWith("/v8-runner",StringComparison.Ordinal)?"700":"600")}} -- {{Quote(target)}}
+            fi
+            """,ct,timeout:TimeSpan.FromMinutes(30));
+        if(result.ExitCode==44)return false;
+        if(result.ExitCode==46)throw new IOException("Недостаточно места для копии после отказа hardlink: "+source.Path);
+        if(result.ExitCode!=0)throw new IOException("Не удалось подключить серверный вход: "+source.Path+" "+result.Error);
+        return true;
+    }
 }

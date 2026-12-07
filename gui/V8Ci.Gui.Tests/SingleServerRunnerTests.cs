@@ -36,7 +36,8 @@ public sealed class SingleServerRunnerTests
     public async Task LinuxPublicationReplacesOneFileAndRemovesPriorHashedCopies()
     {
         var template=DockerRecipeTemplate.Render("remote-image-build",new Dictionary<string,string>(),false);
-        var functions=template[template.IndexOf("physical_directory()",StringComparison.Ordinal)..template.IndexOf("stage=save-inputs",StringComparison.Ordinal)];
+        var functions=template[template.IndexOf("copy_file()",StringComparison.Ordinal)..template.IndexOf("state()",StringComparison.Ordinal)]+
+            template[template.IndexOf("physical_directory()",StringComparison.Ordinal)..template.IndexOf("stage=save-inputs",StringComparison.Ordinal)];
         var script="functions="+JsonSerializer.Serialize(functions)+"\nprune="+JsonSerializer.Serialize(ServerRunnerStorage.PruneScript)+"\n"+"""
             import hashlib,json,pathlib,subprocess,tempfile
             with tempfile.TemporaryDirectory(prefix='single-runner-') as directory:

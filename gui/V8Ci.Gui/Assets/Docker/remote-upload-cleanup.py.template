@@ -77,7 +77,10 @@ def remove_system_inputs_legacy():
                     if not owned(path, stat.S_ISREG) or path.stat().st_size != item['bytes']:
                         return
                     with path.open('rb') as source:
-                        if hashlib.file_digest(source, 'sha256').hexdigest() != item['sha256']:
+                        checksum = hashlib.sha256()
+                        for block in iter(lambda: source.read(1024 * 1024), b''):
+                            checksum.update(block)
+                        if checksum.hexdigest() != item['sha256']:
                             return
                     expected_files.add(item['path'])
                     expected_dirs.add(parts[0])
@@ -129,7 +132,10 @@ def remove_system_inputs_legacy():
         key = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
         if key not in verified_inodes:
             with path.open('rb') as source:
-                verified_inodes[key] = hashlib.file_digest(source, 'sha256').hexdigest()
+                checksum = hashlib.sha256()
+                for block in iter(lambda: source.read(1024 * 1024), b''):
+                    checksum.update(block)
+                verified_inodes[key] = checksum.hexdigest()
         return verified_inodes[key]
     for obj in objects.iterdir():
         if not re.fullmatch('[0-9a-f]{64}', obj.name) or digest(obj) != obj.name:
@@ -209,7 +215,10 @@ def finish_system_cleanup(system):
             if not owned(path, stat.S_ISREG) or path.stat().st_size != item['bytes']:
                 return
             with path.open('rb') as source:
-                if hashlib.file_digest(source, 'sha256').hexdigest() != item['sha256']:
+                checksum = hashlib.sha256()
+                for block in iter(lambda: source.read(1024 * 1024), b''):
+                    checksum.update(block)
+                if checksum.hexdigest() != item['sha256']:
                     return
             files.append(path)
         dirs.add(system / parts[0])

@@ -128,13 +128,7 @@ public static class BuildContext
     internal static async Task CopyZipInstallerAsync(Stream source, Stream target, CancellationToken ct)
     {
         using var archive = new ZipArchive(source, ZipArchiveMode.Read, leaveOpen: true);
-        if (archive.Entries.Count > 4096) throw new InvalidOperationException("В архиве платформы слишком много файлов.");
-        var installers = archive.Entries.Where(entry => entry.Name.EndsWith(".run", StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
-        if (installers.Length != 1) throw new InvalidOperationException("ZIP должен содержать один Linux-установщик .run.");
-        var installer = installers[0]; ValidateArchivePath(installer.FullName);
-        var unixType = (installer.ExternalAttributes >> 16) & 0xf000;
-        if (installer.Length is <= 0 or > 16L * 1024 * 1024 * 1024 || unixType is not (0 or 0x8000))
-            throw new InvalidOperationException("Неподдерживаемый файл установщика в ZIP.");
+        var installer = ZipInstaller(archive);
         using var input = installer.Open(); var buffer = new byte[128 * 1024]; long copied = 0; int read;
         while ((read = await input.ReadAsync(buffer, ct).ConfigureAwait(false)) != 0)
         {
@@ -143,6 +137,17 @@ public static class BuildContext
             await target.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
         }
         if (copied != installer.Length) throw new IOException("Установщик в ZIP неполный.");
+    }
+    internal static ZipArchiveEntry ZipInstaller(ZipArchive archive)
+    {
+        if (archive.Entries.Count > 4096) throw new InvalidOperationException("В архиве платформы слишком много файлов.");
+        var installers = archive.Entries.Where(entry => entry.Name.EndsWith(".run", StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
+        if (installers.Length != 1) throw new InvalidOperationException("ZIP должен содержать один Linux-установщик .run.");
+        var installer = installers[0]; ValidateArchivePath(installer.FullName);
+        var unixType = (installer.ExternalAttributes >> 16) & 0xf000;
+        if (installer.Length is <= 0 or > 16L * 1024 * 1024 * 1024 || unixType is not (0 or 0x8000))
+            throw new InvalidOperationException("Неподдерживаемый файл установщика в ZIP.");
+        return installer;
     }
     internal static async Task ValidateArchiveAsync(Stream source, CancellationToken ct)
     {

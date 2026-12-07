@@ -47,7 +47,8 @@ public sealed class SystemStorageTests
             if(command.StartsWith("# v8-ci-cache-probe"))result=new(44,"","");
             else if(command.StartsWith("# v8-ci-offline-probe"))result=new(0,"sha256:"+new string('e',64)+"\n","");
             else if(command.StartsWith("# v8-ci-storage-image"))result=new(1,"","");
-            else if(command.Contains("v8-ci-storage-probe"))result=new(0,"/srv\t1099511627776\n/var/lib/docker\t1099511627776\n","");
+            else if(command.StartsWith("# v8-ci-storage-reuse"))result=new(44,"","");
+            else if(command.Contains("v8-ci-storage-probe"))result=new(0,"state\t/srv\t1\t1099511627776\n","");
             else if(command.Contains("stat -c %s"))result=new(0,"123","");
             else if(command.Contains("tail -c"))result=launched?new(0,$"v8-ci-remote:{Operation:N}\nrunning\trunner\t-\t-\t-\t-\nbuild log",""):new(44,"","");
             if(command.Contains("nohup timeout"))launched=true;
@@ -64,7 +65,6 @@ public sealed class SystemStorageTests
             [new("01_AstraLinux","base-image.tar","01_AstraLinux/base-image.tar",new string('b',64),1)]);
         Assert.Contains("locks/system-inputs.lock",script);
         Assert.Contains("fcntl.LOCK_EX",script);
-        Assert.Contains("hashlib.file_digest",script);
         Assert.Contains("Operation is closed",script);
         Assert.Contains("locks/software-manifest.lock",script);
         Assert.Contains(".manifest.json",script);
@@ -111,7 +111,7 @@ with tempfile.TemporaryDirectory(prefix='v8ci-system-storage-') as temporary:
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == manifest[0]['path']
     copied = third / 'system' / manifest[0]['path']
-    assert copied.read_bytes() == data and copied.stat().st_ino != obj.stat().st_ino
+    assert copied.read_bytes() == data and copied.stat().st_ino == obj.stat().st_ino
     # An interrupted publisher may leave only tightly named temporary paths.
     partial = obj.parent / '.publish-abcdefgh'
     partial.write_bytes(b'interrupted')
