@@ -536,6 +536,114 @@ public sealed class ServerDirectRunEnvFileTests
         finally { directory.Delete(true); }
     }
 
+    [Trait("Category", "Workstation")]
+    [Fact]
+    public async Task Live88_CiEnvFile_EndToEnd_And_FailClosed()
+    {
+        if (Environment.GetEnvironmentVariable("V8CI_LIVE_88_ENV_TEST") != "1") return;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+        var ct = timeout.Token;
+        var profiles = new ServerProfileStore();
+        var profile = profiles.Load().Single(p => p.Host == "192.168.1.88");
+        var ssh = new ServerSsh(profile, profiles);
+
+        var images = await new ServerRegistry(ssh, profile.Registry, profile.WorkingImage, profile.DockerConfigPath).ListImagesAsync(ct);
+        var image = images.First(i => i.IsCiImage);
+
+        var envPath = $"/tmp/v8-ci-env-test-{Guid.NewGuid():N}.env";
+        var secret = "very_secret_88_canary_9911";
+        var localProject = Directory.CreateTempSubdirectory("v8ci-live88-");
+        string? remoteRunRoot = null;
+        try
+        {
+            var envBody = $"SERVER_ONLY_VAR=from_88_env_file\nOVERRIDE_VAR=from_88_env_file\nSERVER_SECRET_TEST={secret}\n";
+            var createEnv = await ssh.RunAsync("python3 -", ct,
+                $"import pathlib\npathlib.Path({JsonSerializer.Serialize(envPath)}).write_text({JsonSerializer.Serialize(envBody)}, encoding='utf-8')\n");
+            Assert.Equal(0, createEnv.ExitCode);
+
+            Directory.CreateDirectory(Path.Combine(localProject.FullName, "src", "cf"));
+            await File.WriteAllTextAsync(Path.Combine(localProject.FullName, "src", "cf", "Configuration.xml"), "<MetaDataObject/>\n", ct);
+            await File.WriteAllTextAsync(Path.Combine(localProject.FullName, "v8project.yaml"),
+                "format: DESIGNER\n" +
+                "source-set:\n" +
+                "  - name: cf\n" +
+                "    path: src/cf\n" +
+                "    type: CONFIGURATION\n", ct);
+            var config = Path.Combine(localProject.FullName, "v8ci.yaml");
+            await File.WriteAllTextAsync(config,
+                "version: 2\n" +
+                "infobase:\n" +
+                "  type: file\n" +
+                "  seed: image:/opt/onec-ci/base-ib/1Cv8.1CD\n" +
+                "profiles:\n" +
+                "  srv:\n" +
+                "    executor:\n" +
+                "      type: docker\n" +
+                $"      image: {image.Reference}\n" +
+                "      env: [SERVER_ONLY_VAR, OVERRIDE_VAR, SERVER_SECRET_TEST]\n" +
+                "pipelines:\n" +
+                "  ci:\n" +
+                "    - v8.prepare\n" +
+                "    - step: exec\n" +
+                "      command: sh\n" +
+                "      args: [\"-c\", \"echo SERVER=$SERVER_ONLY_VAR OVERRIDE=$OVERRIDE_VAR SECRET=$SERVER_SECRET_TEST >&2\"]\n" +
+                "      env: [SERVER_ONLY_VAR, OVERRIDE_VAR, SERVER_SECRET_TEST]\n" +
+                "    - v8.cleanup\n", ct);
+
+            var service = new ServerDirectRun(ssh, profile, localProject.FullName);
+            var env = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["CI_ENV_FILE"] = envPath,
+                ["OVERRIDE_VAR"] = "from_local_override"
+            };
+            var submission = await service.StartAsync(
+                new(localProject.FullName, config, "ci", "srv", null, env, image.Reference) { ExpectedImageId = image.Id }, ct);
+            remoteRunRoot = submission.Root;
+
+            DirectRunObservation observation;
+            while (true)
+            {
+                observation = await service.ReadAsync(submission, ct);
+                if (!observation.Active && observation.ExitCode is not null) break;
+                await Task.Delay(500, ct);
+            }
+
+            Assert.NotNull(observation.Run);
+            Assert.Contains("SERVER_ONLY_VAR", observation.Run!.PlanJson);
+            Assert.Contains("OVERRIDE_VAR", observation.Run.PlanJson);
+            Assert.Contains("SERVER_SECRET_TEST", observation.Run.PlanJson);
+
+            // Verify server-side Read redaction on 192.168.1.88 Python 3
+            var appendSecret = await ssh.RunAsync("python3 -", ct,
+                $"import pathlib\nwith open({JsonSerializer.Serialize(submission.Root + "/stderr.log")}, 'a', encoding='utf-8') as f: f.write('\\nLEAK_TEST={secret}\\n')\n");
+            Assert.Equal(0, appendSecret.ExitCode);
+
+            var redactedObservation = await service.ReadAsync(submission, ct);
+            Assert.DoesNotContain(secret, redactedObservation.Console);
+            Assert.Contains("LEAK_TEST=[скрыто]", redactedObservation.Console);
+
+            var deleteEnv = await ssh.RunAsync($"rm -f {ServerSsh.Quote(envPath)}", ct);
+            Assert.Equal(0, deleteEnv.ExitCode);
+
+            var failClosedObservation = await service.ReadAsync(submission, ct);
+            Assert.NotNull(failClosedObservation.ExitCode);
+            Assert.NotNull(failClosedObservation.Run);
+            Assert.DoesNotContain(secret, failClosedObservation.Console);
+            Assert.Contains("Вывод консоли скрыт", failClosedObservation.Console);
+            Assert.Contains(envPath, failClosedObservation.Console);
+        }
+        finally
+        {
+            try { await ssh.RunAsync($"rm -f {ServerSsh.Quote(envPath)}", CancellationToken.None); } catch { }
+            if (remoteRunRoot is not null)
+            {
+                var projectDir = remoteRunRoot[..remoteRunRoot.LastIndexOf('/')];
+                try { await ssh.RunAsync($"rm -rf {ServerSsh.Quote(projectDir)}", CancellationToken.None); } catch { }
+            }
+            localProject.Delete(true);
+        }
+    }
+
     private sealed class FakeSsh : IServerSsh
     {
         internal int Calls;
