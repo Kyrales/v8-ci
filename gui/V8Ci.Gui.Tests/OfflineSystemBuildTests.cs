@@ -10,6 +10,17 @@ public sealed class OfflineSystemBuildTests
         "sha256:"+new string('c',64),["sha256:"+new string('d',64)]);
 
     [Fact]
+    public void ImportAndCachedBaseProbeUseDockerCompatibleOrderedLayerFormat()
+    {
+        const string format="{{.Id}} {{.Architecture}} {{.Os}} {{range $index, $layer := .RootFS.Layers}}{{if $index}} {{end}}{{$layer}}{{end}}";
+        var definition=Definition();
+        Assert.Contains(ServerSsh.Quote(format),definition.ProbeScript("docker",true));
+        var worker=definition.WorkerScript(new string('e',64));
+        Assert.Contains("--format "+ServerSsh.Quote(format)+" \"$saved\"",worker);
+        Assert.Contains("--format "+ServerSsh.Quote(format)+" "+ServerSsh.Quote(definition.BaseReference),worker);
+    }
+
+    [Fact]
     public async Task WorkerUsesActualImageReceiptsAndNeverDownloadsDependencies()
     {
         var script="#!/bin/bash\nset -euo pipefail\ndocker_cmd(){ docker \"$@\"; }\nstate(){ :; }\n"+Definition().WorkerScript(new string('e',64));
