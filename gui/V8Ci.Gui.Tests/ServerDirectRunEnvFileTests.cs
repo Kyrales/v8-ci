@@ -289,6 +289,102 @@ public sealed class ServerDirectRunEnvFileTests
         finally { directory.Delete(true); }
     }
 
+    [Fact]
+    public void Read_RedactsCiEnvFileValuesDescendingAndMultiline_BeforeDiagnosticMessage()
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            var runDir = Path.Combine(directory.FullName, "run");
+            Directory.CreateDirectory(runDir);
+            var envPath = Path.Combine(directory.FullName, "project.env");
+            File.WriteAllText(envPath,
+                "SHORT=abc\n" +
+                "LONG=abcdef\n" +
+                "MULTI=\"line1\\nline2\"\n" +
+                "WORD=завершился\n", Encoding.UTF8);
+            File.WriteAllText(Path.Combine(runDir, "ci_env_file.json"), JsonSerializer.Serialize(new { path = envPath }));
+            File.WriteAllText(Path.Combine(runDir, "stderr.log"), "err: abcdef and abc and line1 and line2");
+            File.WriteAllText(Path.Combine(runDir, "bootstrap.log"), "boot: abcdef");
+
+            var script = ServerDirectRun.EnvFileParserPython + "\n" +
+                         ServerDirectRun.ReadConsolePython + "\n" +
+                         "import json, pathlib, sys\n" +
+                         "print(json.dumps(read_redacted_console(pathlib.Path(sys.argv[1]), lambda p: p.read_text(encoding='utf-8'))))\n";
+            var (code, stdout, stderr) = RunPython(script, runDir);
+            Assert.Equal(0, code);
+            Assert.Equal("", stderr);
+
+            var console = JsonSerializer.Deserialize<string>(stdout)!;
+            Assert.DoesNotContain("abcdef", console);
+            Assert.DoesNotContain("abc", console);
+            Assert.DoesNotContain("line1", console);
+            Assert.DoesNotContain("line2", console);
+            Assert.Equal("err: [скрыто] and [скрыто] and [скрыто] and [скрыто]\nboot: [скрыто]", console);
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Fact]
+    public void Read_RedactsSecretCrossing64KiBTailBoundary()
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            var runDir = Path.Combine(directory.FullName, "run");
+            Directory.CreateDirectory(runDir);
+            var envPath = Path.Combine(directory.FullName, "project.env");
+            var secret = "SUPER_SECRET_TOKEN_1234567890";
+            File.WriteAllText(envPath, $"TOKEN={secret}\n", Encoding.UTF8);
+            File.WriteAllText(Path.Combine(runDir, "ci_env_file.json"), JsonSerializer.Serialize(new { path = envPath }));
+
+            var prefix = new string('A', 70000 - 65536 - 10);
+            var tail = new string('B', 65536 - (secret.Length - 10));
+            File.WriteAllText(Path.Combine(runDir, "stderr.log"), prefix + secret + tail, Encoding.UTF8);
+
+            var script = ServerDirectRun.EnvFileParserPython + "\n" +
+                         ServerDirectRun.ReadConsolePython + "\n" +
+                         "import json, pathlib, sys\n" +
+                         "print(json.dumps(read_redacted_console(pathlib.Path(sys.argv[1]), lambda p: p.read_text(encoding='utf-8'))))\n";
+            var (code, stdout, stderr) = RunPython(script, runDir);
+            Assert.Equal(0, code);
+            Assert.Equal("", stderr);
+
+            var console = JsonSerializer.Deserialize<string>(stdout)!;
+            Assert.DoesNotContain("1234567890", console);
+            Assert.Contains("[скрыто]", console);
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Fact]
+    public void Read_WhenCiEnvFileMissingOrCorrupt_FailsClosedOnConsoleButPreservesRunState()
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            var runDir = Path.Combine(directory.FullName, "run");
+            Directory.CreateDirectory(runDir);
+            var missingPath = Path.Combine(directory.FullName, "deleted.env");
+            File.WriteAllText(Path.Combine(runDir, "ci_env_file.json"), JsonSerializer.Serialize(new { path = missingPath }));
+            File.WriteAllText(Path.Combine(runDir, "stderr.log"), "secret_must_not_leak", Encoding.UTF8);
+
+            var script = ServerDirectRun.EnvFileParserPython + "\n" +
+                         ServerDirectRun.ReadConsolePython + "\n" +
+                         "import json, pathlib, sys\n" +
+                         "print(json.dumps(read_redacted_console(pathlib.Path(sys.argv[1]), lambda p: p.read_text(encoding='utf-8'))))\n";
+            var (code, stdout, stderr) = RunPython(script, runDir);
+            Assert.Equal(0, code);
+            Assert.Equal("", stderr);
+
+            var console = JsonSerializer.Deserialize<string>(stdout)!;
+            Assert.DoesNotContain("secret_must_not_leak", console);
+            Assert.Contains("Вывод консоли скрыт", console);
+            Assert.Contains(missingPath, console);
+        }
+        finally { directory.Delete(true); }
+    }
+
     private sealed class FakeSsh : IServerSsh
     {
         internal int Calls;

@@ -145,6 +145,45 @@ print(json.dumps(list(values.keys())))
         return new HashSet<string>(keys, StringComparer.Ordinal);
     }
 
+    internal const string ReadConsolePython = """
+def read_redacted_console(root, read_fn, physical_fn=lambda p: p):
+ secrets = []
+ marker = root / 'ci_env_file.json'
+ if marker.exists():
+  env_path = None
+  try:
+   env_path = json.loads(read_fn(marker).lstrip('\ufeff'))['path']
+   ci_values = read_ci_env_file(env_path)
+  except Exception as error:
+   label = env_path or str(marker)
+   return f'[Вывод консоли скрыт: не удалось прочитать CI_ENV_FILE ({label}) для маскирования секретов: {error}]'
+  seen = set()
+  for value in ci_values.values():
+   if not value:
+    continue
+   for part in [value, *value.replace('\r\n', '\n').replace('\r', '\n').split('\n')]:
+    if part and part not in seen:
+     seen.add(part)
+     secrets.append(part)
+  secrets.sort(key=len, reverse=True)
+ overlap = max((len(s.encode('utf-8')) for s in secrets), default=0)
+ parts = []
+ for name in ['stderr.log', 'bootstrap.log']:
+  path = root / name
+  if path.exists():
+   with open(physical_fn(path), 'rb') as stream:
+    size = path.stat().st_size
+    stream.seek(max(0, size - 65536 - overlap))
+    text = stream.read(65536 + overlap).decode('utf-8', errors='replace')
+   for secret in secrets:
+    text = text.replace(secret, '[скрыто]')
+   if len(text) > 65536:
+    text = text[-65536:]
+   if text:
+    parts.append(text)
+ return '\n'.join(parts)
+""";
+
     internal const string WorkerBuildEnvironmentPython = """
 def build_worker_environment(base_env, request):
  environment = dict(base_env)
