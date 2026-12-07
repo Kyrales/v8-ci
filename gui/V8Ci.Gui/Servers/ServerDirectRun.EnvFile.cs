@@ -53,7 +53,7 @@ def parse_ci_env_text(text, path):
   if not _ENV_NAME_RE.match(name):
    raise ValueError(f'{path}:{number}: некорректное имя переменной.')
   rest = raw_rest.lstrip(' \t')
-  if not rest:
+  if not rest or (raw_rest[:1] in (' ', '\t') and rest.startswith('#')):
    result[name] = ''
    continue
   if rest[0] in ("'", '"'):
@@ -149,10 +149,12 @@ print(json.dumps(list(values.keys())))
 def read_redacted_console(root, read_fn, physical_fn=lambda p: p):
  secrets = []
  marker = root / 'ci_env_file.json'
- if marker.exists():
+ if marker.exists() or marker.is_symlink():
   env_path = None
   try:
-   env_path = json.loads(read_fn(marker).lstrip('\ufeff'))['path']
+   env_path = json.loads(read_fn(marker).lstrip('\ufeff')).get('path')
+   if not isinstance(env_path, str) or not env_path:
+    raise ValueError('некорректный путь в маркере ci_env_file.json')
    ci_values = read_ci_env_file(env_path)
   except Exception as error:
    label = env_path or str(marker)
@@ -241,13 +243,18 @@ def build_worker_environment(base_env, request):
         CollectNodeReferences(effective, names);
         CollectNodeReferences(runnerConfig, names);
         if (effective["sonar"] is JsonObject sonar)
-            names.Add(sonar["token_env"]?.GetValue<string>() ?? "SONAR_TOKEN");
-        if (effective["default_profile"]?.GetValue<string>() is { } profileName &&
-            effective["profiles"]?[profileName]?["executor"]?["env"] is JsonArray executorEnv)
         {
-            AddEnvArray(executorEnv, names);
+            var tokenEnv = sonar["token_env"] is JsonValue tokenVal && tokenVal.TryGetValue<string>(out var t) && t.Length > 0
+                ? t
+                : "SONAR_TOKEN";
+            names.Add(tokenEnv);
         }
-        if (effective["prepare"]?["after"] is JsonArray prepareAfter)
+        var executorEnv = effective["default_profile"] is JsonValue profVal && profVal.TryGetValue<string>(out var profileName)
+            ? effective["profiles"]?[profileName]?["executor"]?["env"] as JsonArray
+            : effective["executor"]?["env"] as JsonArray;
+        AddEnvArray(executorEnv, names);
+        if ((onlyStages is null || onlyStages.Contains("v8.prepare", StringComparer.Ordinal)) &&
+            effective["prepare"]?["after"] is JsonArray prepareAfter)
         {
             foreach (var item in prepareAfter.OfType<JsonObject>())
                 AddEnvArray(item["env"] as JsonArray, names);
@@ -279,7 +286,7 @@ def build_worker_environment(base_env, request):
     {
         if (array is null) return;
         foreach (var item in array)
-            if (item?.GetValue<string>() is { Length: > 0 } key)
+            if (item is JsonValue val && val.TryGetValue<string>(out var key) && key.Length > 0)
                 names.Add(key);
     }
 }

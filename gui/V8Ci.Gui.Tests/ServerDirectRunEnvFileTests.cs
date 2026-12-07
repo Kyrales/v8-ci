@@ -57,6 +57,7 @@ public sealed class ServerDirectRunEnvFileTests
                           "  export  SPACED = 'a $b $(whoami)' # trailing comment\n" +
                           "DQ=\"line1\\nline2\\\"\\\\\\t\"\n" +
                           "INLINE=plain_val # inline comment\n" +
+                          "EMPTY_COMMENT= # comment after space\n" +
                           "DUP=first\n" +
                           "DUP=second\n" +
                           "dup=lowercase\n";
@@ -75,6 +76,7 @@ public sealed class ServerDirectRunEnvFileTests
             Assert.Equal("a $b $(whoami)", parsed["SPACED"]);
             Assert.Equal("line1\nline2\"\\\t", parsed["DQ"]);
             Assert.Equal("plain_val", parsed["INLINE"]);
+            Assert.Equal("", parsed["EMPTY_COMMENT"]);
             Assert.Equal("second", parsed["DUP"]);
             Assert.Equal("lowercase", parsed["dup"]);
         }
@@ -532,6 +534,117 @@ public sealed class ServerDirectRunEnvFileTests
             using var payload = JsonDocument.Parse(ssh.LaunchPayload);
             var allowed = payload.RootElement.GetProperty("allowed_env").EnumerateArray().Select(e => e.GetString()!).ToHashSet(StringComparer.Ordinal);
             Assert.Contains("EXEC1_ENV", allowed);
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Fact]
+    public async Task StartAsync_ServerOnlyVarInLockRoot_ReportsClearError()
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(directory.FullName, "v8project.yaml"), "format: DESIGNER\n");
+            var config = Path.Combine(directory.FullName, "v8ci.yaml");
+            await File.WriteAllTextAsync(config,
+                "profiles: {file: {}}\n" +
+                "pipelines: {ci: [v8.prepare, report.publish]}\n" +
+                "report: {publish: {allure: {locks: {mode: shared, root: '${SERVER_LOCK}'}}}}\n");
+            var ssh = new FakeSsh { RemoteEnvKeys = ["SERVER_LOCK"] };
+            var env = new Dictionary<string, string>(StringComparer.Ordinal) { ["CI_ENV_FILE"] = "/etc/v8-ci/project.env" };
+            var error = await Assert.ThrowsAsync<IOException>(() => new ServerDirectRun(ssh, new(), directory.FullName)
+                .StartAsync(new(directory.FullName, config, "ci", "file", null, env, "ci:ready"), default));
+            Assert.Contains("SERVER_LOCK", error.Message);
+            Assert.Contains("CI_ENV_FILE", error.Message);
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Fact]
+    public async Task StartAsync_PartialRunExcludingPrepare_OmitsPrepareAfterEnv()
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(directory.FullName, "v8project.yaml"), "format: DESIGNER\n");
+            var config = Path.Combine(directory.FullName, "v8ci.yaml");
+            await File.WriteAllTextAsync(config,
+                "prepare: {after: [{exec: echo, env: [PREP_ENV]}]}\n" +
+                "profiles: {file: {}}\n" +
+                "pipelines:\n" +
+                "  ci:\n" +
+                "    - v8.prepare\n" +
+                "    - step: exec\n" +
+                "      command: echo\n" +
+                "      env: [EXEC1_ENV]\n");
+            var ssh = new FakeSsh { RemoteEnvKeys = ["PREP_ENV", "EXEC1_ENV"] };
+            var env = new Dictionary<string, string>(StringComparer.Ordinal) { ["CI_ENV_FILE"] = "/etc/v8-ci/project.env" };
+            await new ServerDirectRun(ssh, new(), directory.FullName)
+                .StartAsync(new(directory.FullName, config, "ci", "file", ["exec.1"], env, "ci:ready"), default);
+
+            using var payload = JsonDocument.Parse(ssh.LaunchPayload);
+            var allowed = payload.RootElement.GetProperty("allowed_env").EnumerateArray().Select(e => e.GetString()!).ToHashSet(StringComparer.Ordinal);
+            Assert.Contains("EXEC1_ENV", allowed);
+            Assert.DoesNotContain("PREP_ENV", allowed);
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Fact]
+    public async Task DirectRun_CyrillicBranchWithAllureInCiEnvFile_SucceedsWithoutFallbackError()
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            var repo = Path.Combine(directory.FullName, "repo");
+            Directory.CreateDirectory(Path.Combine(repo, ".git"));
+            await File.WriteAllTextAsync(Path.Combine(repo, ".git", "HEAD"), "ref: refs/heads/тест\n");
+            var config = Path.Combine(repo, "v8ci.yaml");
+            await File.WriteAllTextAsync(config,
+                "report: {allure: {project_id: '${ALLURE_PROJECT_ID}'}}\n" +
+                "profiles: {file: {}}\n" +
+                "pipelines: {ci: [v8.prepare, report.publish]}\n");
+            await File.WriteAllTextAsync(Path.Combine(repo, "v8project.yaml"), "format: DESIGNER\n");
+
+            var project = ProjectCatalog.Resolve(repo);
+            var documents = await DocumentSet.LoadAsync(project, CancellationToken.None);
+            var environment = await EnvironmentWorkspace.LoadAsync(documents, Path.Combine(directory.FullName, "env"), CancellationToken.None);
+            environment.Set("CI_ENV_FILE", EnvValueKind.Value, "/etc/v8-ci/project.env");
+
+            var snapshot = await environment.CreateSnapshotAsync(new Dictionary<string, string>(), includeAllureProjectIdFallback: false);
+            var ssh = new FakeSsh { RemoteEnvKeys = ["ALLURE_PROJECT_ID"] };
+            var request = new DirectRunRequest(repo, config, "ci", "file", null, snapshot, "ci:ready")
+            {
+                ResolveAllureProjectIdFallback = () => environment.ResolveAllureProjectIdFallback(snapshot, null)
+            };
+            await new ServerDirectRun(ssh, new(), repo).StartAsync(request, default);
+            Assert.Contains("ALLURE_PROJECT_ID", ssh.LaunchPayload);
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Fact]
+    public void Read_WhenCiEnvFileMarkerHasInvalidType_FailsClosed()
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            var runDir = Path.Combine(directory.FullName, "run");
+            Directory.CreateDirectory(runDir);
+            File.WriteAllText(Path.Combine(runDir, "ci_env_file.json"), "{\"path\": 123}");
+            File.WriteAllText(Path.Combine(runDir, "stderr.log"), "secret_must_not_leak");
+
+            var script = ServerDirectRun.EnvFileParserPython + "\n" +
+                         ServerDirectRun.ReadConsolePython + "\n" +
+                         "import json, pathlib, sys\n" +
+                         "print(json.dumps(read_redacted_console(pathlib.Path(sys.argv[1]), lambda p: p.read_text(encoding='utf-8'))))\n";
+            var (code, stdout, stderr) = RunPython(script, runDir);
+            Assert.Equal(0, code);
+            Assert.Equal("", stderr);
+
+            var console = JsonSerializer.Deserialize<string>(stdout)!;
+            Assert.DoesNotContain("secret_must_not_leak", console);
+            Assert.Contains("Вывод консоли скрыт", console);
         }
         finally { directory.Delete(true); }
     }

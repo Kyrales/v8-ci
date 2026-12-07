@@ -99,16 +99,21 @@ internal sealed partial class ServerDirectRun(IServerSsh ssh, ServerProfile prof
         var effective = ProjectConfiguration(configuration, request.Pipeline, request.Profile, request.ImageReference);
         request = request with { Profile = effective["default_profile"]!.GetValue<string>() };
         var selected = (JsonObject)effective["profiles"]![request.Profile]!;
-        var executor = (JsonObject)selected["executor"]!;
         var selectedPipeline = effective["pipelines"]![request.Pipeline];
+        var rawRunnerValue = RunnerReference(effective, selected);
+        if (!rawRunnerValue.Contains("${", StringComparison.Ordinal))
+        {
+            var staticRunnerPath = Path.GetFullPath(rawRunnerValue, Path.GetDirectoryName(config)!);
+            Relative(local, staticRunnerPath);
+        }
         var serverEnvKeys = ciEnvFile is null ? new HashSet<string>(StringComparer.Ordinal) : await InspectEnvFileAsync(ciEnvFile, ct);
         if (!request.Environment.ContainsKey("ALLURE_PROJECT_ID") && !serverEnvKeys.Contains("ALLURE_PROJECT_ID") &&
             request.ResolveAllureProjectIdFallback?.Invoke() is { } fallbackAllureProjectId)
         {
-            var updatedEnvironment = new Dictionary<string, string>(request.Environment, StringComparer.OrdinalIgnoreCase)
-            {
-                ["ALLURE_PROJECT_ID"] = fallbackAllureProjectId
-            };
+            var updatedEnvironment = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var pair in request.Environment)
+                updatedEnvironment[pair.Key] = pair.Value;
+            updatedEnvironment["ALLURE_PROJECT_ID"] = fallbackAllureProjectId;
             request = request with { Environment = updatedEnvironment };
         }
         if (request.OnlyStages is not null)
@@ -237,19 +242,6 @@ internal sealed partial class ServerDirectRun(IServerSsh ssh, ServerProfile prof
     {
         var yaml=new YamlStream(); yaml.Load(new StringReader(text));
         return FieldValidation.ToJson(yaml.Documents.Single().RootNode) as JsonObject ?? throw new IOException("Ожидался объект настроек проекта.");
-    }
-
-    internal static Dictionary<string,string> ReferencedEnvironment(JsonNode config,IReadOnlyDictionary<string,string> environment)
-    {
-        var result=new Dictionary<string,string>(StringComparer.Ordinal);
-        foreach(Match match in Regex.Matches(config.ToJsonString(),@"\$\{([A-Za-z_][A-Za-z0-9_]*)\}"))
-            if(environment.TryGetValue(match.Groups[1].Value,out var value)) result[match.Groups[1].Value]=value;
-        if(config is JsonObject obj && obj["sonar"] is JsonObject sonar)
-        {
-            var name=sonar["token_env"]?.GetValue<string>()??"SONAR_TOKEN";
-            if(environment.TryGetValue(name,out var token)) result[name]=token;
-        }
-        return result;
     }
 
     private static readonly HashSet<string> ExcludedDirectories=new(StringComparer.OrdinalIgnoreCase)

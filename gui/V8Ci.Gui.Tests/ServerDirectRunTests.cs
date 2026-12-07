@@ -109,8 +109,8 @@ public sealed class ServerDirectRunTests
         if(configured is not null) sonar["token_env"]=configured;
         var config=new System.Text.Json.Nodes.JsonObject { ["sonar"]=sonar };
         var environment=new Dictionary<string,string> { ["SONAR_TOKEN"]="one",["CUSTOM_SONAR_TOKEN"]="two",["UNRELATED_SECRET"]="never" };
-        var result=ServerDirectRun.ReferencedEnvironment(config,environment);
-        Assert.Equal(expected,Assert.Single(result).Key);
+        var names=ServerDirectRun.CollectUsedEnvironmentNames(config,new System.Text.Json.Nodes.JsonObject(),"ci",null);
+        Assert.Equal(expected,Assert.Single(names,environment.ContainsKey));
     }
     [Theory]
     [InlineData("${ALLURE_LOCK_ROOT}")]
@@ -175,9 +175,10 @@ public sealed class ServerDirectRunTests
     public void EnvironmentOnlyContainsExplicitReferences()
     {
         var selected=ServerDirectRun.ParseConfiguration("password: ${DB_PASSWORD}\nimage: ${IMAGE}\n");
-        var result=ServerDirectRun.ReferencedEnvironment(selected,new Dictionary<string,string> { ["DB_PASSWORD"]="secret",["UNRELATED_SECRET"]="never" });
-        Assert.Equal("secret",Assert.Single(result).Value);
-        Assert.DoesNotContain("UNRELATED_SECRET",result.Keys);
+        var env=new Dictionary<string,string> { ["DB_PASSWORD"]="secret",["UNRELATED_SECRET"]="never" };
+        var names=ServerDirectRun.CollectUsedEnvironmentNames((System.Text.Json.Nodes.JsonObject)selected,new System.Text.Json.Nodes.JsonObject(),"ci",null);
+        Assert.Equal("DB_PASSWORD",Assert.Single(names,env.ContainsKey));
+        Assert.DoesNotContain("UNRELATED_SECRET",names);
     }
 
     [Fact]
