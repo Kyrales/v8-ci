@@ -2,6 +2,10 @@ using System.Diagnostics;
 using System.IO;
 using System.Text;
 using System.Text.Json;
+using V8Ci.Gui.Configuration;
+using V8Ci.Gui.Execution;
+using V8Ci.Gui.Projects;
+using V8Ci.Gui.Security;
 using V8Ci.Gui.Servers;
 
 namespace V8Ci.Gui.Tests;
@@ -381,6 +385,87 @@ public sealed class ServerDirectRunEnvFileTests
             Assert.DoesNotContain("secret_must_not_leak", console);
             Assert.Contains("Вывод консоли скрыт", console);
             Assert.Contains(missingPath, console);
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Fact]
+    public async Task SensitiveValuesCollector_DoesNotIncludeCiEnvFilePathWhenStoredAsSecret()
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            var repo = Path.Combine(directory.FullName, "repo");
+            Directory.CreateDirectory(repo);
+            await File.WriteAllTextAsync(Path.Combine(repo, "v8ci.yaml"), "profiles: {file: {}}\npipelines: {ci: [v8.prepare]}\n");
+            await File.WriteAllTextAsync(Path.Combine(repo, "v8project.yaml"), "format: DESIGNER\n");
+            var project = ProjectCatalog.Resolve(repo);
+            var documents = await DocumentSet.LoadAsync(project, CancellationToken.None);
+            var environment = await EnvironmentWorkspace.LoadAsync(documents, Path.Combine(directory.FullName, "env"), CancellationToken.None);
+            environment.Set("CI_ENV_FILE", EnvValueKind.SecretReference, "/etc/v8-ci/project.env");
+            environment.Set("REAL_SECRET", EnvValueKind.SecretReference, "top_secret_token");
+
+            var snapshot = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["CI_ENV_FILE"] = "/etc/v8-ci/project.env",
+                ["REAL_SECRET"] = "top_secret_token"
+            };
+            var collected = SensitiveValuesCollector.Collect(documents, environment, snapshot);
+            Assert.DoesNotContain("/etc/v8-ci/project.env", collected);
+            Assert.Contains("top_secret_token", collected);
+            Assert.False(SensitiveValuesCollector.IsSecretVariable(documents, environment, "CI_ENV_FILE"));
+            Assert.True(SensitiveValuesCollector.IsSecretVariable(documents, environment, "REAL_SECRET"));
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task DirectRun_AllureProjectIdInCiEnvFile_NotOverwrittenByGitBranchFallback(bool definedInCiEnvFile)
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            var repo = Path.Combine(directory.FullName, "repo");
+            Directory.CreateDirectory(Path.Combine(repo, ".git"));
+            await File.WriteAllTextAsync(Path.Combine(repo, ".git", "HEAD"), "ref: refs/heads/feature/local-branch\n");
+            var config = Path.Combine(repo, "v8ci.yaml");
+            await File.WriteAllTextAsync(config,
+                "report:\n" +
+                "  allure:\n" +
+                "    project_id: ${ALLURE_PROJECT_ID}\n" +
+                "profiles: {file: {}}\n" +
+                "pipelines: {ci: [v8.prepare, report.publish]}\n");
+            await File.WriteAllTextAsync(Path.Combine(repo, "v8project.yaml"), "format: DESIGNER\n");
+
+            var project = ProjectCatalog.Resolve(repo);
+            var documents = await DocumentSet.LoadAsync(project, CancellationToken.None);
+            var environment = await EnvironmentWorkspace.LoadAsync(documents, Path.Combine(directory.FullName, "env"), CancellationToken.None);
+            environment.Set("CI_ENV_FILE", EnvValueKind.Value, "/etc/v8-ci/project.env");
+
+            var snapshot = await environment.CreateSnapshotAsync(new Dictionary<string, string>(), includeAllureProjectIdFallback: false);
+            var ssh = new FakeSsh { RemoteEnvKeys = definedInCiEnvFile ? ["ALLURE_PROJECT_ID"] : [] };
+            var request = new DirectRunRequest(repo, config, "ci", "file", null, snapshot, "ci:ready")
+            {
+                ResolveAllureProjectIdFallback = () => environment.ResolveAllureProjectIdFallback(snapshot, null)
+            };
+            await new ServerDirectRun(ssh, new(), repo).StartAsync(request, default);
+
+            using var payload = JsonDocument.Parse(ssh.LaunchPayload);
+            var root = payload.RootElement;
+            var allowed = root.GetProperty("allowed_env").EnumerateArray().Select(e => e.GetString()!).ToHashSet(StringComparer.Ordinal);
+            var reqEnv = root.GetProperty("environment").EnumerateObject().ToDictionary(p => p.Name, p => p.Value.GetString());
+
+            Assert.Contains("ALLURE_PROJECT_ID", allowed);
+            if (definedInCiEnvFile)
+            {
+                Assert.False(reqEnv.ContainsKey("ALLURE_PROJECT_ID"));
+            }
+            else
+            {
+                Assert.Equal("feature-local-branch", reqEnv["ALLURE_PROJECT_ID"]);
+            }
         }
         finally { directory.Delete(true); }
     }

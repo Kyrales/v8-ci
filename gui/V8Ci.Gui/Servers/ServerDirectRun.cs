@@ -17,6 +17,7 @@ internal sealed record DirectRunRequest(string ProjectRoot, string Configuration
     public string? ExpectedImageId { get; init; }
     public LocalProjectKey? ProjectKey { get; init; }
     public string? ExpectedConfigurationHash { get; init; }
+    public Func<string?>? ResolveAllureProjectIdFallback { get; init; }
 }
 internal sealed class DirectStageSelectionException(string message, bool configurationChanged = false) : IOException(message)
 {
@@ -101,6 +102,15 @@ internal sealed partial class ServerDirectRun(IServerSsh ssh, ServerProfile prof
         var executor = (JsonObject)selected["executor"]!;
         var selectedPipeline = effective["pipelines"]![request.Pipeline];
         var serverEnvKeys = ciEnvFile is null ? new HashSet<string>(StringComparer.Ordinal) : await InspectEnvFileAsync(ciEnvFile, ct);
+        if (!request.Environment.ContainsKey("ALLURE_PROJECT_ID") && !serverEnvKeys.Contains("ALLURE_PROJECT_ID") &&
+            request.ResolveAllureProjectIdFallback?.Invoke() is { } fallbackAllureProjectId)
+        {
+            var updatedEnvironment = new Dictionary<string, string>(request.Environment, StringComparer.OrdinalIgnoreCase)
+            {
+                ["ALLURE_PROJECT_ID"] = fallbackAllureProjectId
+            };
+            request = request with { Environment = updatedEnvironment };
+        }
         if (request.OnlyStages is not null)
             await CheckStageSelectionSupportAsync(ct);
         if (ensureAutoCleanup)

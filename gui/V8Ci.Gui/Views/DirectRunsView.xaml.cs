@@ -315,7 +315,7 @@ public partial class DirectRunsView : UserControl
         try
         {
             var inherited=InheritedEnvironment();
-            var values=await environment.CreateSnapshotAsync(inherited, stageIds);
+            var values=await environment.CreateSnapshotAsync(inherited, stageIds, includeAllureProjectIdFallback: false);
             if(!Current(connected,project,version) || project.IsDirty || project.HasUnresolvedWrites) return;
             secrets=SensitiveValuesCollector.Collect(project,environment,values);
             if (stageIds is not null && !ReferenceEquals(catalogSelection, stageSelection))
@@ -324,7 +324,8 @@ public partial class DirectRunsView : UserControl
                 return;
             }
             var submission=await client!.StartAsync(new(project.Project.RepositoryPath,project.ConfigurationPath,pipeline,profile,stageIds,values,image.Reference)
-                { ExpectedImageId=image.Id, ProjectKey=LocalProjectKey.From(project), ExpectedConfigurationHash=expectedHash },
+                { ExpectedImageId=image.Id, ProjectKey=LocalProjectKey.From(project), ExpectedConfigurationHash=expectedHash,
+                  ResolveAllureProjectIdFallback = () => environment.ResolveAllureProjectIdFallback(values, stageIds) },
                 connected.Connection,progress,ensureAutoCleanup:true);
             if(!Current(connected,project,version)) return;
             selected=submission; active=true;showingRunResult=false; submittedImage=image;oneRunImage=null;forceImageRefresh=true;
