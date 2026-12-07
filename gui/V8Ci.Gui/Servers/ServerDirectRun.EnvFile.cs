@@ -167,18 +167,51 @@ def read_redacted_console(root, read_fn, physical_fn=lambda p: p):
      secrets.append(part)
   secrets.sort(key=len, reverse=True)
  overlap = max((len(s.encode('utf-8')) for s in secrets), default=0)
+ mask = '[скрыто]'.encode('utf-8')
  parts = []
  for name in ['stderr.log', 'bootstrap.log']:
   path = root / name
   if path.exists():
    with open(physical_fn(path), 'rb') as stream:
-    size = path.stat().st_size
-    stream.seek(max(0, size - 65536 - overlap))
-    text = stream.read(65536 + overlap).decode('utf-8', errors='replace')
+    size = os.fstat(stream.fileno()).st_size
+    tail_start = max(0, size - 65536)
+    seek_pos = max(0, tail_start - overlap)
+    stream.seek(seek_pos)
+    raw = stream.read(max(0, size - seek_pos))
+    boundary = tail_start - seek_pos
+   intervals = []
    for secret in secrets:
-    text = text.replace(secret, '[скрыто]')
-   if len(text) > 65536:
-    text = text[-65536:]
+    sb = secret.encode('utf-8')
+    pos = max(0, boundary - len(sb) + 1)
+    while True:
+     idx = raw.find(sb, pos)
+     if idx < 0:
+      break
+     intervals.append((idx, idx + len(sb)))
+     pos = idx + 1
+   if not intervals:
+    text = raw[boundary:].decode('utf-8', errors='replace')
+   else:
+    intervals.sort()
+    merged = []
+    for start, end in intervals:
+     if merged and start <= merged[-1][1]:
+      merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+     else:
+      merged.append((start, end))
+    out = bytearray()
+    cursor = boundary
+    for start, end in merged:
+     if end <= boundary:
+      continue
+     if start > cursor:
+      out.extend(raw[cursor:start])
+     out.extend(mask)
+     if end > cursor:
+      cursor = end
+    if cursor < len(raw):
+     out.extend(raw[cursor:])
+    text = bytes(out).decode('utf-8', errors='replace')
    if text:
     parts.append(text)
  return '\n'.join(parts)
@@ -223,10 +256,12 @@ def build_worker_environment(base_env, request):
         var steps = pipelineNode as JsonArray ?? (pipelineNode as JsonObject)?["steps"] as JsonArray;
         if (steps is not null)
         {
-            foreach (var step in steps.OfType<JsonObject>())
+            for (var position = 0; position < steps.Count; position++)
             {
-                var stepName = step["step"]?.GetValue<string>();
-                if (onlyStages is not null && stepName is not null && !onlyStages.Contains(stepName, StringComparer.Ordinal))
+                if (steps[position] is not JsonObject step) continue;
+                var stepName = step["step"] is JsonValue stepVal && stepVal.TryGetValue<string>(out var s) ? s : null;
+                var stageId = stepName == "exec" ? $"exec.{position}" : stepName;
+                if (onlyStages is not null && stageId is not null && !onlyStages.Contains(stageId, StringComparer.Ordinal))
                     continue;
                 AddEnvArray(step["env"] as JsonArray, names);
             }

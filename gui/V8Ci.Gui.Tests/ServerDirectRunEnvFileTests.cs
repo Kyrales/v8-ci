@@ -470,6 +470,72 @@ public sealed class ServerDirectRunEnvFileTests
         finally { directory.Delete(true); }
     }
 
+    [Fact]
+    public void Read_RedactsOverlappingSecretsAndIgnoresPreBoundaryUtf8SecretPrefix()
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            var runDir = Path.Combine(directory.FullName, "run");
+            Directory.CreateDirectory(runDir);
+            var envPath = Path.Combine(directory.FullName, "project.env");
+            var cutSecret = "CUT_BEFORE_BOUNDARY_SECRET";
+            File.WriteAllText(envPath, $"CUT={cutSecret}\nS1=abcdef\nS2=defghi\n", new UTF8Encoding(false));
+            File.WriteAllText(Path.Combine(runDir, "ci_env_file.json"), JsonSerializer.Serialize(new { path = envPath }));
+
+            var headBytes = Encoding.UTF8.GetBytes("HEAD_" + cutSecret + "_TAIL_");
+            var utf8Tail = Encoding.UTF8.GetBytes(new string('Ж', 32770) + " abcdefghi ");
+            var logBytes = new byte[headBytes.Length + utf8Tail.Length];
+            Buffer.BlockCopy(headBytes, 0, logBytes, 0, headBytes.Length);
+            Buffer.BlockCopy(utf8Tail, 0, logBytes, headBytes.Length, utf8Tail.Length);
+            Assert.True(logBytes.Length > 65536);
+            Assert.True(logBytes.Length - 65536 > headBytes.Length);
+            File.WriteAllBytes(Path.Combine(runDir, "stderr.log"), logBytes);
+
+            var script = ServerDirectRun.EnvFileParserPython + "\n" +
+                         ServerDirectRun.ReadConsolePython + "\n" +
+                         "import json, pathlib, sys\n" +
+                         "print(json.dumps(read_redacted_console(pathlib.Path(sys.argv[1]), lambda p: p.read_text(encoding='utf-8'))))\n";
+            var (code, stdout, stderr) = RunPython(script, runDir);
+            Assert.Equal(0, code);
+            Assert.Equal("", stderr);
+
+            var console = JsonSerializer.Deserialize<string>(stdout)!;
+            Assert.DoesNotContain("BEFORE_BOUNDARY_SECRET", console);
+            Assert.DoesNotContain("ghi", console);
+            Assert.Contains("[скрыто]", console);
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Fact]
+    public async Task StartAsync_PartialRunOnlyStages_CollectsExecStepEnvByPositionalStageId()
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(directory.FullName, "v8project.yaml"), "format: DESIGNER\n");
+            var config = Path.Combine(directory.FullName, "v8ci.yaml");
+            await File.WriteAllTextAsync(config,
+                "profiles: {file: {}}\n" +
+                "pipelines:\n" +
+                "  ci:\n" +
+                "    - v8.prepare\n" +
+                "    - step: exec\n" +
+                "      command: echo\n" +
+                "      env: [EXEC1_ENV]\n");
+            var ssh = new FakeSsh { RemoteEnvKeys = ["EXEC1_ENV"] };
+            var env = new Dictionary<string, string>(StringComparer.Ordinal) { ["CI_ENV_FILE"] = "/etc/v8-ci/project.env" };
+            await new ServerDirectRun(ssh, new(), directory.FullName)
+                .StartAsync(new(directory.FullName, config, "ci", "file", ["v8.prepare", "exec.1"], env, "ci:ready"), default);
+
+            using var payload = JsonDocument.Parse(ssh.LaunchPayload);
+            var allowed = payload.RootElement.GetProperty("allowed_env").EnumerateArray().Select(e => e.GetString()!).ToHashSet(StringComparer.Ordinal);
+            Assert.Contains("EXEC1_ENV", allowed);
+        }
+        finally { directory.Delete(true); }
+    }
+
     private sealed class FakeSsh : IServerSsh
     {
         internal int Calls;
