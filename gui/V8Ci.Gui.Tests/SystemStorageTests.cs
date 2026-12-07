@@ -65,7 +65,6 @@ public sealed class SystemStorageTests
             [new("01_AstraLinux","base-image.tar","01_AstraLinux/base-image.tar",new string('b',64),1)]);
         Assert.Contains("locks/system-inputs.lock",script);
         Assert.Contains("fcntl.LOCK_EX",script);
-        Assert.Contains("hashlib.file_digest",script);
         Assert.Contains("Operation is closed",script);
         Assert.Contains("locks/software-manifest.lock",script);
         Assert.Contains(".manifest.json",script);

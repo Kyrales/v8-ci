@@ -12,7 +12,10 @@ def physical(path):
 def hash_matches(path, expected):
     if expected is None: return True  # Explicitly selected saved source, not a historical backup.
     with path.open('rb') as source:
-        return hashlib.file_digest(source,'sha256').hexdigest()==expected
+        digest=hashlib.sha256()
+        for block in iter(lambda:source.read(1024*1024),b''):
+            digest.update(block)
+        return digest.hexdigest()==expected
 
 def erase(path):
     info=path.lstat()

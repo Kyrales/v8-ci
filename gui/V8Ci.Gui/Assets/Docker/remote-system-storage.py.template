@@ -49,7 +49,10 @@ def checked(path, item):
     owned(path, stat.S_ISREG)
     assert path.stat().st_size == item['bytes'], str(path)
     with path.open('rb') as source:
-        assert hashlib.file_digest(source, 'sha256').hexdigest() == item['sha256'], str(path)
+        checksum = hashlib.sha256()
+        for block in iter(lambda: source.read(1024 * 1024), b''):
+            checksum.update(block)
+        assert checksum.hexdigest() == item['sha256'], str(path)
 
 
 def atomic(path, write):
@@ -339,7 +342,10 @@ with os.fdopen(lock_fd, 'r+') as lock:
                 if re.fullmatch('[0-9a-f]{64}', obj.name):
                     owned(obj, stat.S_ISREG)
                     with obj.open('rb') as source:
-                        assert hashlib.file_digest(source, 'sha256').hexdigest() == obj.name
+                        checksum = hashlib.sha256()
+                        for block in iter(lambda: source.read(1024 * 1024), b''):
+                            checksum.update(block)
+                        assert checksum.hexdigest() == obj.name
                     obj.unlink()
             if not any(objects.iterdir()):
                 objects.rmdir()

@@ -191,7 +191,10 @@ if target.exists():
     if not isinstance(entry,dict) or entry.get('Component')!=relative.split('/')[0] or entry.get('Bytes')!=target.stat().st_size or not re.fullmatch('[0-9a-f]{64}',str(entry.get('Sha256',''))):
         raise ValueError('Unregistered software replacement: '+str(target))
     with target.open('rb') as stream:
-        if hashlib.file_digest(stream,'sha256').hexdigest()!=entry['Sha256']:
+        checksum=hashlib.sha256()
+        for block in iter(lambda:stream.read(1024*1024),b''):
+            checksum.update(block)
+        if checksum.hexdigest()!=entry['Sha256']:
             raise ValueError('Software input changed outside v8-ci: '+str(target))
 V8CI_PROMOTION_GUARD
     fi
