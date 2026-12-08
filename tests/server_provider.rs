@@ -902,7 +902,7 @@ async fn server_provider_corruption_survives_session_barrier() {
             Duration::from_secs(1),
         )
         .unwrap();
-        assert!(lease.is_dirty());
+        assert!(lease.is_dirty().unwrap());
     }
 }
 
