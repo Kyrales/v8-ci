@@ -24,7 +24,7 @@ internal static class SensitiveValuesCollector
     {
         var values = new HashSet<string>(StringComparer.Ordinal);
         void Add(string? value) { if (!string.IsNullOrEmpty(value)) values.Add(value); }
-        foreach (var entry in workspace.Current.Entries.Where(entry => entry.Kind == EnvValueKind.SecretReference)) { names?.Add(entry.Name); Add(environment.GetValueOrDefault(entry.Name)); }
+        foreach (var entry in workspace.Current.Entries.Where(entry => entry.Kind == EnvValueKind.SecretReference && !entry.Name.Equals("CI_ENV_FILE", StringComparison.OrdinalIgnoreCase))) { names?.Add(entry.Name); Add(environment.GetValueOrDefault(entry.Name)); }
         foreach (var document in documents.SourceDocuments.Where(document => document.IsSyntaxValid && !document.IsReadOnly))
         {
             var format = documents.GetFormat(document); if (format is null) continue;
@@ -42,7 +42,7 @@ internal static class SensitiveValuesCollector
             {
                 var refs = Regex.Matches(value, @"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", RegexOptions.CultureInvariant);
                 if (refs.Count == 0) Add(value);
-                else foreach (Match reference in refs) { names?.Add(reference.Groups[1].Value); Add(environment.GetValueOrDefault(reference.Groups[1].Value)); }
+                else foreach (Match reference in refs) { var name = reference.Groups[1].Value; if (name.Equals("CI_ENV_FILE", StringComparison.OrdinalIgnoreCase)) continue; names?.Add(name); Add(environment.GetValueOrDefault(name)); }
             }
             else if (node is JsonObject obj) foreach (var pair in obj) Walk(pair.Value, [.. keys, pair.Key], pattern);
             else if (node is JsonArray array) for (var index = 0; index < array.Count; index++) Walk(array[index], [.. keys, index.ToString(System.Globalization.CultureInfo.InvariantCulture)], pattern);

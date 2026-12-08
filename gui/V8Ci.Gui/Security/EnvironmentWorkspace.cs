@@ -173,7 +173,7 @@ public sealed class EnvironmentWorkspace
         documents.SetDraft(stored.PlainPath!, env.WithoutLine(line));
     }
 
-    public async Task<IReadOnlyDictionary<string, string>> CreateSnapshotAsync(IReadOnlyDictionary<string, string> inherited, IReadOnlyList<string>? onlyStageIds = null)
+    public async Task<IReadOnlyDictionary<string, string>> CreateSnapshotAsync(IReadOnlyDictionary<string, string> inherited, IReadOnlyList<string>? onlyStageIds = null, bool includeAllureProjectIdFallback = true)
     {
         var stored = ReadStored();
         var secrets = stored.Source == EnvironmentSource.Protected ? stored.Entries.Where(entry => entry.Kind == EnvValueKind.SecretReference)
@@ -182,7 +182,15 @@ public sealed class EnvironmentWorkspace
         if (!string.IsNullOrWhiteSpace(preparedAllureLockRoot) && string.IsNullOrWhiteSpace(snapshot.GetValueOrDefault("ALLURE_LOCK_ROOT")))
             snapshot = new System.Collections.ObjectModel.ReadOnlyDictionary<string, string>(
                 new Dictionary<string, string>(snapshot, StringComparer.OrdinalIgnoreCase) { ["ALLURE_LOCK_ROOT"] = preparedAllureLockRoot });
-        if (!RequiresAllureFor(onlyStageIds) || !string.IsNullOrWhiteSpace(snapshot.GetValueOrDefault("ALLURE_PROJECT_ID"))) return snapshot;
+        if (!includeAllureProjectIdFallback) return snapshot;
+        if (ResolveAllureProjectIdFallback(snapshot, onlyStageIds) is not { } projectId) return snapshot;
+        return new System.Collections.ObjectModel.ReadOnlyDictionary<string, string>(
+            new Dictionary<string, string>(snapshot, StringComparer.OrdinalIgnoreCase) { ["ALLURE_PROJECT_ID"] = projectId });
+    }
+
+    public string? ResolveAllureProjectIdFallback(IReadOnlyDictionary<string, string> snapshot, IReadOnlyList<string>? onlyStageIds = null)
+    {
+        if (!RequiresAllureFor(onlyStageIds) || !string.IsNullOrWhiteSpace(snapshot.GetValueOrDefault("ALLURE_PROJECT_ID"))) return null;
         var gitPath = Path.Combine(documents.Project.RepositoryPath, ".git");
         // Linked worktrees and submodules store a pointer instead of a .git directory.
         if (File.Exists(gitPath))
@@ -197,8 +205,7 @@ public sealed class EnvironmentWorkspace
         var branch = head.StartsWith(prefix, StringComparison.Ordinal) ? head[prefix.Length..] : "local";
         var projectId = Regex.Replace(branch.ToLowerInvariant(), "[^a-z0-9]+", "-").Trim('-');
         if (projectId.Length == 0) throw new InvalidOperationException("Название Git-ветки не позволяет вычислить ALLURE_PROJECT_ID. Задайте его в переменных проекта.");
-        return new System.Collections.ObjectModel.ReadOnlyDictionary<string, string>(
-            new Dictionary<string, string>(snapshot, StringComparer.OrdinalIgnoreCase) { ["ALLURE_PROJECT_ID"] = projectId });
+        return projectId;
     }
 
     public bool RequiresAllureProjectId => documents.Get(documents.ConfigurationPath).Draft.Contains("${ALLURE_PROJECT_ID}", StringComparison.Ordinal);

@@ -149,15 +149,12 @@ for _,folder,config,entry in sorted(candidates,key=lambda value:value[0],reverse
  result.append(entry)
 print(json.dumps(result))
 """;
-    private static readonly string Read=Common+"\n"+"""
+    private static readonly string Read = Common + "\n" + ReadConsolePython + "\n" + """
 root=owned(physical(p['root'])); config=physical(p['config'])
-active=alive(root); result={'console':'','active':active}
-for name in ['stderr.log','bootstrap.log']:
- path=root/name
- if path.exists():
-  with open(physical(path),'rb') as stream:
-   stream.seek(max(0,path.stat().st_size-65536)); result['console']+=stream.read(65536).decode('utf-8',errors='replace')
-if (root/'exit.json').exists(): result['exit']=json.loads(read(root/'exit.json'))['exit']; result['active']=False
+has_exit=(root/'exit.json').exists()
+active=False if has_exit else alive(root)
+result={'console':read_redacted_console(root,lambda path:read(path,8*1048576),physical,active),'active':active}
+if has_exit or (not active and (root/'exit.json').exists()): result['exit']=json.loads(read(root/'exit.json'))['exit']; result['active']=False
 elif not active and (root/'process.json').exists():
  result['exit']=3
  result['console']+='\nПроцесс SSH-запуска завершился без подтверждённого результата. Проверьте журнал и состояние ресурсов на сервере.\n'
