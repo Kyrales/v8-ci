@@ -1829,16 +1829,21 @@ def _scan_protocol_files_privileged(dir_path):
   entries = sorted(it, key=lambda e: e.name)
  for entry in entries:
   name = entry.name
+  if name.startswith('.'):
+   continue
   if not (name.endswith('.lock') or name.endswith('.owner.json') or name.endswith('.dirty')):
    continue
-  st = os.lstat(entry.path)
+  try:
+   st = os.lstat(entry.path)
+  except FileNotFoundError:
+   continue
   if stat.S_ISLNK(st.st_mode):
    raise _StalePlanError(f'Обнаружена символическая ссылка среди файлов протокола «{entry.path}». Выполните повторную проверку.')
   if not stat.S_ISREG(st.st_mode):
    raise _StalePlanError(f'Объект протокола «{entry.path}» не является обычным файлом. Выполните повторную проверку.')
   mode = stat.S_IMODE(st.st_mode)
-  if (mode & 0o660) != 0o660 or (mode & 0o007) != 0:
-   raise _StalePlanError(f'Обнаружен несовместимый файл протокола «{entry.path}» с правами {mode:04o}. Выполните повторную проверку.')
+  if mode != 0o660:
+   raise _StalePlanError(f'Обнаружен несовместимый файл протокола «{entry.path}» с правами {mode:04o} (требуется 0660). Выполните повторную проверку.')
 
 def _open_dir_chain_nofollow(abs_dir):
  norm, err = _validate_shared_linux_path(abs_dir) if abs_dir != '/' else ('/', None)
@@ -2005,63 +2010,115 @@ def execute_shared_lock_repair(plan):
    if grant_policy_read and not shutil.which('setfacl'):
     raise RuntimeError('Утилита setfacl не найдена для выдачи точечного чтения политики без общей группы.')
 
-  if approved_to_add:
-   new_policy_text = update_host_policy_yaml(policy_text, policy_path, approved_to_add)
-   new_policy_bytes = new_policy_text.encode('utf-8')
+  if approved_to_add or grant_policy_read:
+   try:
+    import fcntl as _policy_fcntl
+   except ImportError as exc:
+    raise RuntimeError('Модуль fcntl недоступен для безопасной сериализации обновления политики.') from exc
    policy_dir_fd = _open_dir_chain_nofollow(policy_dir)
+   policy_lock_name = f'.{policy_name}.repair.lock'
+   policy_lock_fd = None
+   policy_lock_held = False
    tmp_name = f'.{policy_name}.tmp.{os.getpid()}.{uuid.uuid4().hex}'
    tmp_created = False
    try:
+    policy_lock_fd = os.open(policy_lock_name, os.O_RDWR | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0), 0o600, dir_fd=policy_dir_fd)
+    lock_stat = os.fstat(policy_lock_fd)
+    if not stat.S_ISREG(lock_stat.st_mode):
+     raise RuntimeError(f'Служебный файл блокировки политики «{posixpath.join(policy_dir, policy_lock_name)}» не является обычным файлом.')
+    _policy_fcntl.flock(policy_lock_fd, _policy_fcntl.LOCK_EX)
+    policy_lock_held = True
+
     check_fd = os.open(policy_name, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0), dir_fd=policy_dir_fd)
     acl_blob = None
+    locked_uid = orig_uid
+    locked_gid = orig_gid
+    locked_mode = orig_mode
     try:
      cur_stat = os.fstat(check_fd)
+     if not stat.S_ISREG(cur_stat.st_mode):
+      raise _StalePlanError(f'План настройки устарел: политика «{policy_path}» перестала быть обычным файлом. Выполните повторную проверку.')
      if (cur_stat.st_dev, cur_stat.st_ino) != orig_dev_ino:
       raise _StalePlanError(f'План настройки устарел: файл политики «{policy_path}» был заменён. Выполните повторную проверку.')
-     if hasattr(os, 'listxattr') and hasattr(os, 'getxattr'):
-      import errno as _errno
-      _unsupported_xattr = {code for code in (getattr(_errno, 'ENOTSUP', None), getattr(_errno, 'EOPNOTSUPP', None), getattr(_errno, 'ENODATA', None), getattr(_errno, 'ENOATTR', None)) if code is not None}
-      try:
-       xattrs = os.listxattr(check_fd)
-      except OSError as exc:
-       if exc.errno not in _unsupported_xattr:
-        raise RuntimeError(f'Не удалось прочитать список ACL/xattr файла политики «{policy_path}»: {exc.strerror or exc}') from exc
-       xattrs = ()
-      if 'system.posix_acl_access' in xattrs:
+     if cur_stat.st_size > _MAX_POLICY_BYTES:
+      raise _StalePlanError(f'План настройки устарел: размер политики «{policy_path}» изменился. Выполните повторную проверку.')
+     locked_uid = cur_stat.st_uid
+     locked_gid = cur_stat.st_gid
+     locked_mode = stat.S_IMODE(cur_stat.st_mode)
+     with os.fdopen(check_fd, 'rb') as check_stream:
+      check_fd = None
+      cur_bytes = check_stream.read(_MAX_POLICY_BYTES + 1)
+      if hashlib.sha256(cur_bytes).hexdigest() != policy_fp:
+       raise _StalePlanError(f'План настройки устарел: содержимое файла политики «{policy_path}» изменилось. Выполните повторную проверку.')
+      if approved_to_add and hasattr(os, 'listxattr') and hasattr(os, 'getxattr'):
+       import errno as _errno
+       _unsupported_xattr = {code for code in (getattr(_errno, 'ENOTSUP', None), getattr(_errno, 'EOPNOTSUPP', None), getattr(_errno, 'ENODATA', None), getattr(_errno, 'ENOATTR', None)) if code is not None}
        try:
-        acl_blob = os.getxattr(check_fd, 'system.posix_acl_access')
+        xattrs = os.listxattr(check_stream.fileno())
        except OSError as exc:
-        raise RuntimeError(f'Не удалось прочитать ACL файла политики «{policy_path}»: {exc.strerror or exc}') from exc
+        if exc.errno not in _unsupported_xattr:
+         raise RuntimeError(f'Не удалось прочитать список ACL/xattr файла политики «{policy_path}»: {exc.strerror or exc}') from exc
+        xattrs = ()
+       if 'system.posix_acl_access' in xattrs:
+        try:
+         acl_blob = os.getxattr(check_stream.fileno(), 'system.posix_acl_access')
+        except OSError as exc:
+         raise RuntimeError(f'Не удалось прочитать ACL файла политики «{policy_path}»: {exc.strerror or exc}') from exc
     finally:
-     os.close(check_fd)
+     if check_fd is not None:
+      os.close(check_fd)
 
-    tmp_fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600, dir_fd=policy_dir_fd)
-    tmp_created = True
-    try:
-     view = memoryview(new_policy_bytes)
-     while view:
-      written = os.write(tmp_fd, view)
-      view = view[written:]
-     os.fsync(tmp_fd)
-     if acl_blob is not None:
-      if not hasattr(os, 'setxattr'):
-       raise RuntimeError(f'Не удалось сохранить ACL файла политики «{policy_path}»: система не поддерживает setxattr.')
-      try:
-       os.setxattr(tmp_fd, 'system.posix_acl_access', acl_blob)
-      except OSError as exc:
-       raise RuntimeError(f'Не удалось восстановить ACL файла политики «{policy_path}» до замены файла: {exc.strerror or exc}') from exc
-     os.fchown(tmp_fd, orig_uid, orig_gid)
-     os.fchmod(tmp_fd, orig_mode)
-    finally:
-     os.close(tmp_fd)
-
-    os.replace(tmp_name, policy_name, src_dir_fd=policy_dir_fd, dst_dir_fd=policy_dir_fd)
-    tmp_created = False
-    if hasattr(os, 'fsync'):
+    if approved_to_add:
+     new_policy_text = update_host_policy_yaml(policy_text, policy_path, approved_to_add)
+     new_policy_bytes = new_policy_text.encode('utf-8')
+     tmp_fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600, dir_fd=policy_dir_fd)
+     tmp_created = True
      try:
-      os.fsync(policy_dir_fd)
-     except OSError:
-      pass
+      view = memoryview(new_policy_bytes)
+      while view:
+       written = os.write(tmp_fd, view)
+       view = view[written:]
+      os.fsync(tmp_fd)
+      if acl_blob is not None:
+       if not hasattr(os, 'setxattr'):
+        raise RuntimeError(f'Не удалось сохранить ACL файла политики «{policy_path}»: система не поддерживает setxattr.')
+       try:
+        os.setxattr(tmp_fd, 'system.posix_acl_access', acl_blob)
+       except OSError as exc:
+        raise RuntimeError(f'Не удалось восстановить ACL файла политики «{policy_path}» до замены файла: {exc.strerror or exc}') from exc
+      os.fchown(tmp_fd, locked_uid, locked_gid)
+      os.fchmod(tmp_fd, locked_mode)
+     finally:
+      os.close(tmp_fd)
+
+     os.replace(tmp_name, policy_name, src_dir_fd=policy_dir_fd, dst_dir_fd=policy_dir_fd)
+     tmp_created = False
+     if hasattr(os, 'fsync'):
+      try:
+       os.fsync(policy_dir_fd)
+      except OSError:
+       pass
+     complete_one()
+
+    if grant_policy_read:
+     p_fd = os.open(policy_name, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0), dir_fd=policy_dir_fd)
+     try:
+      p_stat = os.fstat(p_fd)
+      if not stat.S_ISREG(p_stat.st_mode):
+       raise RuntimeError(f'Политика «{policy_path}» перестала быть обычным файлом.')
+      cur_mode = stat.S_IMODE(p_stat.st_mode)
+      if target_gid is not None:
+       os.fchown(p_fd, p_stat.st_uid, target_gid)
+       os.fchmod(p_fd, (cur_mode | 0o040) & 0o640)
+      else:
+       os.fchmod(p_fd, cur_mode & 0o640)
+     finally:
+      os.close(p_fd)
+     if target_gid is None:
+      proc = subprocess.run(['setfacl', '-m', f'u:{ssh_user}:r', policy_path], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15)
+      if proc.returncode != 0:
+       raise RuntimeError(f'Не удалось выдать ACL-доступ на чтение политики «{policy_path}»: {proc.stderr.strip() or proc.stdout.strip()}')
+     complete_one()
    except BaseException:
     if tmp_created:
      try:
@@ -2070,32 +2127,14 @@ def execute_shared_lock_repair(plan):
       pass
     raise
    finally:
+    if policy_lock_held:
+     try:
+      _policy_fcntl.flock(policy_lock_fd, _policy_fcntl.LOCK_UN)
+     except OSError:
+      pass
+    if policy_lock_fd is not None:
+     os.close(policy_lock_fd)
     os.close(policy_dir_fd)
-   complete_one()
-
-  if grant_policy_read:
-   policy_dir_fd = _open_dir_chain_nofollow(policy_dir)
-   try:
-    p_fd = os.open(policy_name, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0), dir_fd=policy_dir_fd)
-    try:
-     p_stat = os.fstat(p_fd)
-     if not stat.S_ISREG(p_stat.st_mode):
-      raise RuntimeError(f'Политика «{policy_path}» перестала быть обычным файлом.')
-     cur_mode = stat.S_IMODE(p_stat.st_mode)
-     if target_gid is not None:
-      os.fchown(p_fd, p_stat.st_uid, target_gid)
-      os.fchmod(p_fd, (cur_mode | 0o040) & 0o640)
-     else:
-      os.fchmod(p_fd, cur_mode & 0o640)
-    finally:
-     os.close(p_fd)
-   finally:
-    os.close(policy_dir_fd)
-   if target_gid is None:
-    proc = subprocess.run(['setfacl', '-m', f'u:{ssh_user}:r', policy_path], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15)
-    if proc.returncode != 0:
-     raise RuntimeError(f'Не удалось выдать ACL-доступ на чтение политики «{policy_path}»: {proc.stderr.strip() or proc.stdout.strip()}')
-   complete_one()
 
   created_segments = set()
   for dp in directories:
