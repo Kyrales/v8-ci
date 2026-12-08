@@ -1603,6 +1603,7 @@ os.replace = lambda s, d, src_dir_fd=None, dst_dir_fd=None: vfs.__setitem__(reso
 os.unlink = lambda p, dir_fd=None: vfs.pop(resolve_node(p, dir_fd), None)
 os.path.realpath = lambda p: p
 os.geteuid = lambda: 0
+os.listxattr = lambda fd: []
 _lookup_user = lambda u: (1000, 1000)
 
 res = execute_shared_lock_repair({
@@ -1688,6 +1689,7 @@ def fake_unlink(p, dir_fd=None):
 os.unlink = fake_unlink
 os.path.realpath = lambda p: p
 os.geteuid = lambda: 0
+os.listxattr = lambda fd: []
 _lookup_user = lambda u: (1000, 1000)
 os.listxattr = lambda fd: ['system.posix_acl_access']
 os.getxattr = lambda fd, k: b'acl-blob'
@@ -1714,6 +1716,81 @@ print('ACL_ABORT_OK')
         var (exit, stdout, stderr) = RunPython(harness);
         Assert.Equal(0, exit);
         Assert.Contains("ACL_ABORT_OK", stdout);
+        Assert.Equal("", stderr);
+    }
+
+    [Fact]
+    public void SharedLockRepairPython_AbortsBeforeReplace_WhenPosixAclReadFailsAfterListxattr()
+    {
+        var harness = $$"""
+import errno, hashlib, io, os, stat, types
+
+{{ServerDirectRun.EnvFileParserPython}}
+{{ServerDirectRun.SharedLockPolicyParserPython}}
+{{ServerDirectRun.SharedLockRepairPython}}
+
+orig_bytes = b'allowed_env: [CI]\nmount_roots: [/work]\napproved_shared_lock_roots: []\n'
+fp = hashlib.sha256(orig_bytes).hexdigest()
+vfs = {
+    '/': {'type': 'dir', 'uid': 0, 'gid': 0, 'mode': 0o755, 'dev': 1, 'ino': 1},
+    '/srv': {'type': 'dir', 'uid': 0, 'gid': 0, 'mode': 0o755, 'dev': 1, 'ino': 2},
+    '/srv/v8-ci': {'type': 'dir', 'uid': 0, 'gid': 0, 'mode': 0o755, 'dev': 1, 'ino': 3},
+    '/srv/v8-ci/policy.yaml': {'type': 'file', 'uid': 0, 'gid': 0, 'mode': 0o640, 'dev': 1, 'ino': 10, 'data': orig_bytes},
+}
+fd_table = {}; next_fd = [10]
+replaced = [False]
+def resolve_node(path, dir_fd=None):
+    if dir_fd is not None:
+        base = fd_table[dir_fd]['path']
+        return base.rstrip('/') + '/' + path if base != '/' else '/' + path
+    return path
+def fake_lstat(path):
+    if path not in vfs: raise FileNotFoundError(2, 'No such file or directory', path)
+    n = vfs[path]
+    kind = {'dir': stat.S_IFDIR, 'file': stat.S_IFREG}[n['type']]
+    return types.SimpleNamespace(st_mode=kind | n['mode'], st_uid=n['uid'], st_gid=n['gid'], st_dev=n['dev'], st_ino=n['ino'], st_size=len(n.get('data', b'')))
+def fake_open(path, flags, mode=0o777, dir_fd=None):
+    full = resolve_node(path, dir_fd)
+    if full not in vfs: raise FileNotFoundError(2, 'No such file or directory', full)
+    fd = next_fd[0]; next_fd[0] += 1; fd_table[fd] = {'path': full}; return fd
+def fake_fdopen(fd, mode='r'):
+    bio = io.BytesIO(vfs[fd_table[fd]['path']]['data'])
+    orig_close = bio.close; bio.fileno = lambda: fd; bio.close = lambda: (fd_table.pop(fd, None), orig_close()); return bio
+
+os.lstat = fake_lstat
+os.open = fake_open
+os.fdopen = fake_fdopen
+os.fstat = lambda fd: fake_lstat(fd_table[fd]['path'])
+os.close = lambda fd: fd_table.pop(fd, None)
+os.replace = lambda *a, **kw: replaced.__setitem__(0, True)
+os.path.realpath = lambda p: p
+os.geteuid = lambda: 0
+_lookup_user = lambda u: (1000, 1000)
+os.listxattr = lambda fd: ['system.posix_acl_access']
+def _fail_getxattr(fd, k):
+    raise OSError(errno.ENODATA, 'No data available')
+os.getxattr = _fail_getxattr
+os.setxattr = lambda fd, k, v: None
+
+res = execute_shared_lock_repair({
+    'policyPath': '/srv/v8-ci/policy.yaml',
+    'policyFingerprint': fp,
+    'sshUser': 'ci_operator',
+    'approvedRootsToAdd': ['/srv/v8-ci/locks'],
+    'grantPolicyRead': False,
+    'directoriesToPrepare': [],
+    'targetGroup': None,
+    'expectedIdentities': {}
+})
+assert not res['ok'], res
+assert 'ACL' in res['error'], res
+assert not replaced[0], 'policy must not be replaced when reading detected ACL fails'
+assert vfs['/srv/v8-ci/policy.yaml']['data'] == orig_bytes
+print('ACL_READ_ABORT_OK')
+""";
+        var (exit, stdout, stderr) = RunPython(harness);
+        Assert.Equal(0, exit);
+        Assert.Contains("ACL_READ_ABORT_OK", stdout);
         Assert.Equal("", stderr);
     }
 

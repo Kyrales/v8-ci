@@ -2002,10 +2002,15 @@ def execute_shared_lock_repair(plan):
       import errno as _errno
       _unsupported_xattr = {code for code in (getattr(_errno, 'ENOTSUP', None), getattr(_errno, 'EOPNOTSUPP', None), getattr(_errno, 'ENODATA', None), getattr(_errno, 'ENOATTR', None)) if code is not None}
       try:
-       if 'system.posix_acl_access' in os.listxattr(check_fd):
-        acl_blob = os.getxattr(check_fd, 'system.posix_acl_access')
+       xattrs = os.listxattr(check_fd)
       except OSError as exc:
        if exc.errno not in _unsupported_xattr:
+        raise RuntimeError(f'Не удалось прочитать список ACL/xattr файла политики «{policy_path}»: {exc.strerror or exc}') from exc
+       xattrs = ()
+      if 'system.posix_acl_access' in xattrs:
+       try:
+        acl_blob = os.getxattr(check_fd, 'system.posix_acl_access')
+       except OSError as exc:
         raise RuntimeError(f'Не удалось прочитать ACL файла политики «{policy_path}»: {exc.strerror or exc}') from exc
     finally:
      os.close(check_fd)

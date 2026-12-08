@@ -596,6 +596,16 @@ pub fn inspect_shared_lock_dir(root: &Path) -> Result<(), LockError> {
                     ),
                 });
             }
+            if mode != 0o2770 {
+                return Err(LockError::IncompatiblePermissions {
+                    operation: "inspect shared lock root",
+                    path: root.to_path_buf(),
+                    reason: format!(
+                        "group-shared lock directory requires exact mode 2770, got {:04o}",
+                        mode
+                    ),
+                });
+            }
         } else {
             if mode != 0o700 {
                 return Err(LockError::IncompatiblePermissions {
@@ -1283,6 +1293,18 @@ mod tests {
         fs::set_permissions(&sticky, fs::Permissions::from_mode(0o3770)).unwrap();
         let err = inspect_shared_lock_dir(&sticky).expect_err("sticky bit must fail");
         assert!(err.to_string().contains("sticky"), "{err}");
+
+        let no_owner_exec = temp.path().join("no-owner-exec");
+        fs::create_dir_all(&no_owner_exec).unwrap();
+        fs::set_permissions(&no_owner_exec, fs::Permissions::from_mode(0o2670)).unwrap();
+        let err = inspect_shared_lock_dir(&no_owner_exec).expect_err("2670 must fail");
+        assert!(err.to_string().contains("2770"), "{err}");
+
+        let setuid = temp.path().join("setuid");
+        fs::create_dir_all(&setuid).unwrap();
+        fs::set_permissions(&setuid, fs::Permissions::from_mode(0o6770)).unwrap();
+        let err = inspect_shared_lock_dir(&setuid).expect_err("6770 must fail");
+        assert!(err.to_string().contains("2770"), "{err}");
 
         let single = temp.path().join("single");
         fs::create_dir_all(&single).unwrap();
