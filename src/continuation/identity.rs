@@ -153,6 +153,9 @@ pub fn verify_trusted_binary(
     if !executable_metadata.is_file() {
         return Err(TrustedBinaryError::NotRegularFile);
     }
+    #[cfg(unix)]
+    verify_platform_security(&canonical_executable, &executable_metadata)?;
+    #[cfg(not(unix))]
     verify_platform_security(executable, &executable_metadata)?;
 
     let mut digest = Sha256::new();
@@ -203,16 +206,57 @@ fn open_nofollow(path: &Path) -> Result<File, TrustedBinaryError> {
     options.open(path).map_err(TrustedBinaryError::Io)
 }
 
-#[cfg(unix)]
-fn verify_platform_security(
-    _path: &Path,
-    metadata: &fs::Metadata,
+#[cfg(any(unix, test))]
+pub(crate) fn validate_unix_security_chain(
+    file_uid: u32,
+    file_mode: u32,
+    effective_uid: u32,
+    ancestors: &[(u32, u32)],
 ) -> Result<(), TrustedBinaryError> {
-    use std::os::unix::fs::MetadataExt;
-    if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o022 != 0 {
+    if !((file_uid == 0 || file_uid == effective_uid) && (file_mode & 0o022 == 0))
+        || ancestors.is_empty()
+    {
+        return Err(TrustedBinaryError::InsecureOwnershipOrMode);
+    }
+    let ancestors_ok = if file_uid == 0 {
+        ancestors
+            .iter()
+            .all(|&(uid, mode)| uid == 0 && mode & 0o022 == 0)
+    } else {
+        ancestors.iter().all(|&(uid, mode)| {
+            (uid == 0 || uid == effective_uid)
+                && (mode & 0o022 == 0 || (uid == 0 && mode & 0o1000 != 0))
+        })
+    };
+    if !ancestors_ok {
         return Err(TrustedBinaryError::InsecureOwnershipOrMode);
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn verify_platform_security(
+    path: &Path,
+    metadata: &fs::Metadata,
+) -> Result<(), TrustedBinaryError> {
+    use std::os::unix::fs::MetadataExt;
+    let mut ancestors = Vec::new();
+    for ancestor in path.ancestors().skip(1) {
+        let dir_meta = fs::symlink_metadata(ancestor).map_err(TrustedBinaryError::Io)?;
+        if dir_meta.file_type().is_symlink() {
+            return Err(TrustedBinaryError::ReparsePoint(ancestor.to_path_buf()));
+        }
+        if !dir_meta.is_dir() {
+            return Err(TrustedBinaryError::InsecureOwnershipOrMode);
+        }
+        ancestors.push((dir_meta.uid(), dir_meta.mode()));
+    }
+    validate_unix_security_chain(
+        metadata.uid(),
+        metadata.mode(),
+        unsafe { libc::geteuid() },
+        &ancestors,
+    )
 }
 
 #[cfg(windows)]
@@ -387,4 +431,66 @@ pub enum TrustedBinaryError {
     UnsupportedPlatform,
     #[error(transparent)]
     Io(#[from] io::Error),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unix_security_chain_accepts_root_binary_with_root_protected_ancestors() {
+        assert!(
+            validate_unix_security_chain(0, 0o100755, 1000, &[(0, 0o40755), (0, 0o40755)])
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn unix_security_chain_rejects_root_binary_with_writable_or_sticky_or_nonroot_ancestors() {
+        assert!(matches!(
+            validate_unix_security_chain(0, 0o100755, 1000, &[(0, 0o40775)]),
+            Err(TrustedBinaryError::InsecureOwnershipOrMode)
+        ));
+        assert!(matches!(
+            validate_unix_security_chain(0, 0o100755, 1000, &[(0, 0o41777)]),
+            Err(TrustedBinaryError::InsecureOwnershipOrMode)
+        ));
+        assert!(matches!(
+            validate_unix_security_chain(0, 0o100755, 1000, &[(1000, 0o40755)]),
+            Err(TrustedBinaryError::InsecureOwnershipOrMode)
+        ));
+        assert!(matches!(
+            validate_unix_security_chain(0, 0o100755, 1000, &[]),
+            Err(TrustedBinaryError::InsecureOwnershipOrMode)
+        ));
+        assert!(matches!(
+            validate_unix_security_chain(0, 0o100775, 1000, &[(0, 0o40755)]),
+            Err(TrustedBinaryError::InsecureOwnershipOrMode)
+        ));
+    }
+
+    #[test]
+    fn unix_security_chain_accepts_euid_binary_under_root_sticky_tmp_and_rejects_non_sticky_or_foreign_owner() {
+        assert!(
+            validate_unix_security_chain(
+                1000,
+                0o100700,
+                1000,
+                &[(1000, 0o40755), (0, 0o41777), (0, 0o40755)],
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            validate_unix_security_chain(1000, 0o100700, 1000, &[(0, 0o40777)]),
+            Err(TrustedBinaryError::InsecureOwnershipOrMode)
+        ));
+        assert!(matches!(
+            validate_unix_security_chain(1000, 0o100700, 1000, &[(1001, 0o40755)]),
+            Err(TrustedBinaryError::InsecureOwnershipOrMode)
+        ));
+        assert!(matches!(
+            validate_unix_security_chain(1001, 0o100755, 1000, &[(0, 0o40755)]),
+            Err(TrustedBinaryError::InsecureOwnershipOrMode)
+        ));
+    }
 }

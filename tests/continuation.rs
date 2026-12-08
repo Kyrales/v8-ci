@@ -1265,6 +1265,31 @@ fn trusted_bootstrap_rejects_writable_or_symlinked_binary() {
     symlink(&binary, &link).unwrap();
     assert!(verify_trusted_binary(&link, &policy(temp.path())).is_err());
 }
+
+#[cfg(unix)]
+#[test]
+fn trusted_bootstrap_rejects_writable_parent_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    use v8_ci::continuation::TrustedBinaryError;
+
+    let temp = tempfile::tempdir().unwrap();
+    let tools = temp.path().join("tools");
+    fs::create_dir_all(&tools).unwrap();
+    let binary = tools.join("v8-ci");
+    fs::copy(std::env::current_exe().unwrap(), &binary).unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+
+    for mode in [0o775, 0o777] {
+        fs::set_permissions(&tools, fs::Permissions::from_mode(mode)).unwrap();
+        let err = verify_trusted_binary(&binary, &policy(temp.path())).unwrap_err();
+        assert!(
+            matches!(err, TrustedBinaryError::InsecureOwnershipOrMode),
+            "unexpected error for mode {mode:#o}: {err:?}"
+        );
+    }
+
+    fs::set_permissions(&tools, fs::Permissions::from_mode(0o755)).unwrap();
+}
 #[test]
 fn exact_clean_managed_removes_only_selected_fresh_terminal_run() {
     let temp = tempfile::tempdir().unwrap();
