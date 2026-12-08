@@ -1548,6 +1548,175 @@ public sealed class ServerDirectSharedLocksTests
         finally { Directory.Delete(root, true); }
     }
 
+    [Fact]
+    public void SharedLockRepairPython_Preserves0644PolicyPermissions_WhenGrantPolicyReadIsFalse()
+    {
+        var harness = $$"""
+import errno, hashlib, io, os, stat, types
+
+{{ServerDirectRun.EnvFileParserPython}}
+{{ServerDirectRun.SharedLockPolicyParserPython}}
+{{ServerDirectRun.SharedLockRepairPython}}
+
+orig_bytes = b'allowed_env: [CI]\nmount_roots: [/work]\napproved_shared_lock_roots: []\n'
+fp = hashlib.sha256(orig_bytes).hexdigest()
+vfs = {
+    '/': {'type': 'dir', 'uid': 0, 'gid': 0, 'mode': 0o755, 'dev': 1, 'ino': 1},
+    '/srv': {'type': 'dir', 'uid': 0, 'gid': 0, 'mode': 0o755, 'dev': 1, 'ino': 2},
+    '/srv/v8-ci': {'type': 'dir', 'uid': 0, 'gid': 0, 'mode': 0o755, 'dev': 1, 'ino': 3},
+    '/srv/v8-ci/policy.yaml': {'type': 'file', 'uid': 0, 'gid': 0, 'mode': 0o644, 'dev': 1, 'ino': 10, 'data': orig_bytes},
+}
+next_ino = [100]; fd_table = {}; next_fd = [10]
+def resolve_node(path, dir_fd=None):
+    if dir_fd is not None:
+        base = fd_table[dir_fd]['path']
+        return base.rstrip('/') + '/' + path if base != '/' else '/' + path
+    return path
+def fake_lstat(path):
+    if path not in vfs: raise FileNotFoundError(2, 'No such file or directory', path)
+    n = vfs[path]
+    kind = {'dir': stat.S_IFDIR, 'file': stat.S_IFREG}[n['type']]
+    return types.SimpleNamespace(st_mode=kind | n['mode'], st_uid=n['uid'], st_gid=n['gid'], st_dev=n['dev'], st_ino=n['ino'], st_size=len(n.get('data', b'')))
+def fake_open(path, flags, mode=0o777, dir_fd=None):
+    full = resolve_node(path, dir_fd)
+    if flags & os.O_CREAT:
+        if (flags & os.O_EXCL) and full in vfs: raise FileExistsError(17, 'File exists', full)
+        next_ino[0] += 1
+        vfs[full] = {'type': 'file', 'uid': 0, 'gid': 0, 'mode': mode & 0o777, 'dev': 1, 'ino': next_ino[0], 'data': b''}
+    elif full not in vfs:
+        raise FileNotFoundError(2, 'No such file or directory', full)
+    fd = next_fd[0]; next_fd[0] += 1; fd_table[fd] = {'path': full}; return fd
+def fake_fdopen(fd, mode='r'):
+    bio = io.BytesIO(vfs[fd_table[fd]['path']]['data'])
+    orig_close = bio.close; bio.fileno = lambda: fd; bio.close = lambda: (fd_table.pop(fd, None), orig_close()); return bio
+
+os.lstat = fake_lstat
+os.open = fake_open
+os.fdopen = fake_fdopen
+os.write = lambda fd, data: (vfs[fd_table[fd]['path']].__setitem__('data', vfs[fd_table[fd]['path']]['data'] + bytes(data)), len(data))[1]
+os.fstat = lambda fd: fake_lstat(fd_table[fd]['path'])
+os.fchown = lambda fd, u, g: vfs[fd_table[fd]['path']].update({'uid': u, 'gid': g})
+os.fchmod = lambda fd, m: vfs[fd_table[fd]['path']].update({'mode': m})
+os.close = lambda fd: fd_table.pop(fd, None)
+os.fsync = lambda fd: None
+os.replace = lambda s, d, src_dir_fd=None, dst_dir_fd=None: vfs.__setitem__(resolve_node(d, dst_dir_fd), vfs.pop(resolve_node(s, src_dir_fd)))
+os.unlink = lambda p, dir_fd=None: vfs.pop(resolve_node(p, dir_fd), None)
+os.path.realpath = lambda p: p
+os.geteuid = lambda: 0
+_lookup_user = lambda u: (1000, 1000)
+
+res = execute_shared_lock_repair({
+    'policyPath': '/srv/v8-ci/policy.yaml',
+    'policyFingerprint': fp,
+    'sshUser': 'ci_operator',
+    'approvedRootsToAdd': ['/srv/v8-ci/locks'],
+    'grantPolicyRead': False,
+    'directoriesToPrepare': [],
+    'targetGroup': None,
+    'expectedIdentities': {}
+})
+assert res['ok'], res
+assert vfs['/srv/v8-ci/policy.yaml']['mode'] == 0o644, oct(vfs['/srv/v8-ci/policy.yaml']['mode'])
+assert b'/srv/v8-ci/locks' in vfs['/srv/v8-ci/policy.yaml']['data']
+print('PRESERVED_0644_OK')
+""";
+        var (exit, stdout, stderr) = RunPython(harness);
+        Assert.Equal(0, exit);
+        Assert.Contains("PRESERVED_0644_OK", stdout);
+        Assert.Equal("", stderr);
+    }
+
+    [Fact]
+    public void SharedLockRepairPython_AbortsBeforeReplace_WhenPosixAclRestoreFails()
+    {
+        var harness = $$"""
+import errno, hashlib, io, os, stat, types
+
+{{ServerDirectRun.EnvFileParserPython}}
+{{ServerDirectRun.SharedLockPolicyParserPython}}
+{{ServerDirectRun.SharedLockRepairPython}}
+
+orig_bytes = b'allowed_env: [CI]\nmount_roots: [/work]\napproved_shared_lock_roots: []\n'
+fp = hashlib.sha256(orig_bytes).hexdigest()
+vfs = {
+    '/': {'type': 'dir', 'uid': 0, 'gid': 0, 'mode': 0o755, 'dev': 1, 'ino': 1},
+    '/srv': {'type': 'dir', 'uid': 0, 'gid': 0, 'mode': 0o755, 'dev': 1, 'ino': 2},
+    '/srv/v8-ci': {'type': 'dir', 'uid': 0, 'gid': 0, 'mode': 0o755, 'dev': 1, 'ino': 3},
+    '/srv/v8-ci/policy.yaml': {'type': 'file', 'uid': 0, 'gid': 0, 'mode': 0o640, 'dev': 1, 'ino': 10, 'data': orig_bytes},
+}
+next_ino = [100]; fd_table = {}; next_fd = [10]
+replaced = [False]; unlinked = []
+def resolve_node(path, dir_fd=None):
+    if dir_fd is not None:
+        base = fd_table[dir_fd]['path']
+        return base.rstrip('/') + '/' + path if base != '/' else '/' + path
+    return path
+def fake_lstat(path):
+    if path not in vfs: raise FileNotFoundError(2, 'No such file or directory', path)
+    n = vfs[path]
+    kind = {'dir': stat.S_IFDIR, 'file': stat.S_IFREG}[n['type']]
+    return types.SimpleNamespace(st_mode=kind | n['mode'], st_uid=n['uid'], st_gid=n['gid'], st_dev=n['dev'], st_ino=n['ino'], st_size=len(n.get('data', b'')))
+def fake_open(path, flags, mode=0o777, dir_fd=None):
+    full = resolve_node(path, dir_fd)
+    if flags & os.O_CREAT:
+        if (flags & os.O_EXCL) and full in vfs: raise FileExistsError(17, 'File exists', full)
+        next_ino[0] += 1
+        vfs[full] = {'type': 'file', 'uid': 0, 'gid': 0, 'mode': mode & 0o777, 'dev': 1, 'ino': next_ino[0], 'data': b''}
+    elif full not in vfs:
+        raise FileNotFoundError(2, 'No such file or directory', full)
+    fd = next_fd[0]; next_fd[0] += 1; fd_table[fd] = {'path': full}; return fd
+def fake_fdopen(fd, mode='r'):
+    bio = io.BytesIO(vfs[fd_table[fd]['path']]['data'])
+    orig_close = bio.close; bio.fileno = lambda: fd; bio.close = lambda: (fd_table.pop(fd, None), orig_close()); return bio
+
+os.lstat = fake_lstat
+os.open = fake_open
+os.fdopen = fake_fdopen
+os.write = lambda fd, data: (vfs[fd_table[fd]['path']].__setitem__('data', vfs[fd_table[fd]['path']]['data'] + bytes(data)), len(data))[1]
+os.fstat = lambda fd: fake_lstat(fd_table[fd]['path'])
+os.fchown = lambda fd, u, g: None
+os.fchmod = lambda fd, m: None
+os.close = lambda fd: fd_table.pop(fd, None)
+os.fsync = lambda fd: None
+def fake_replace(s, d, src_dir_fd=None, dst_dir_fd=None):
+    replaced[0] = True
+os.replace = fake_replace
+def fake_unlink(p, dir_fd=None):
+    full = resolve_node(p, dir_fd)
+    unlinked.append(full)
+    vfs.pop(full, None)
+os.unlink = fake_unlink
+os.path.realpath = lambda p: p
+os.geteuid = lambda: 0
+_lookup_user = lambda u: (1000, 1000)
+os.listxattr = lambda fd: ['system.posix_acl_access']
+os.getxattr = lambda fd, k: b'acl-blob'
+def _fail_setxattr(fd, k, v):
+    raise OSError(errno.EOPNOTSUPP, 'Operation not supported')
+os.setxattr = _fail_setxattr
+
+res = execute_shared_lock_repair({
+    'policyPath': '/srv/v8-ci/policy.yaml',
+    'policyFingerprint': fp,
+    'sshUser': 'ci_operator',
+    'approvedRootsToAdd': ['/srv/v8-ci/locks'],
+    'grantPolicyRead': False,
+    'directoriesToPrepare': [],
+    'targetGroup': None,
+    'expectedIdentities': {}
+})
+assert not res['ok'], res
+assert 'ACL' in res['error'], res
+assert not replaced[0], 'policy must not be replaced when ACL restoration fails'
+assert len(unlinked) == 1 and vfs['/srv/v8-ci/policy.yaml']['data'] == orig_bytes
+print('ACL_ABORT_OK')
+""";
+        var (exit, stdout, stderr) = RunPython(harness);
+        Assert.Equal(0, exit);
+        Assert.Contains("ACL_ABORT_OK", stdout);
+        Assert.Equal("", stderr);
+    }
+
     private static SharedLockRepairPlan CreateSampleRepairPlan() =>
         new(
             PolicyPath: "/srv/v8-ci/policy.yaml",

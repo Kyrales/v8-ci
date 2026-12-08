@@ -1999,11 +1999,14 @@ def execute_shared_lock_repair(plan):
      if (cur_stat.st_dev, cur_stat.st_ino) != orig_dev_ino:
       raise _StalePlanError(f'План настройки устарел: файл политики «{policy_path}» был заменён. Выполните повторную проверку.')
      if hasattr(os, 'listxattr') and hasattr(os, 'getxattr'):
+      import errno as _errno
+      _unsupported_xattr = {code for code in (getattr(_errno, 'ENOTSUP', None), getattr(_errno, 'EOPNOTSUPP', None), getattr(_errno, 'ENODATA', None), getattr(_errno, 'ENOATTR', None)) if code is not None}
       try:
        if 'system.posix_acl_access' in os.listxattr(check_fd):
         acl_blob = os.getxattr(check_fd, 'system.posix_acl_access')
-      except OSError:
-       acl_blob = None
+      except OSError as exc:
+       if exc.errno not in _unsupported_xattr:
+        raise RuntimeError(f'Не удалось прочитать ACL файла политики «{policy_path}»: {exc.strerror or exc}') from exc
     finally:
      os.close(check_fd)
 
@@ -2015,13 +2018,15 @@ def execute_shared_lock_repair(plan):
       written = os.write(tmp_fd, view)
       view = view[written:]
      os.fsync(tmp_fd)
-     if acl_blob is not None and hasattr(os, 'setxattr'):
+     if acl_blob is not None:
+      if not hasattr(os, 'setxattr'):
+       raise RuntimeError(f'Не удалось сохранить ACL файла политики «{policy_path}»: система не поддерживает setxattr.')
       try:
        os.setxattr(tmp_fd, 'system.posix_acl_access', acl_blob)
-      except OSError:
-       pass
+      except OSError as exc:
+       raise RuntimeError(f'Не удалось восстановить ACL файла политики «{policy_path}» до замены файла: {exc.strerror or exc}') from exc
      os.fchown(tmp_fd, orig_uid, orig_gid)
-     os.fchmod(tmp_fd, orig_mode & 0o640)
+     os.fchmod(tmp_fd, orig_mode)
     finally:
      os.close(tmp_fd)
 

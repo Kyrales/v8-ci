@@ -4,8 +4,8 @@ use super::{
 };
 use crate::config::{LockMode, PublishMode};
 use crate::infobase::lock::{
-    DatabaseLockKey, LockAccessMode, LockError, LockOwner, acquire_with_mode,
-    verify_exclusive_semantics_with_mode,
+    DatabaseLockKey, LockAccessMode, LockOwner, acquire_with_mode, inspect_shared_lock_dir,
+    inspect_shared_protocol_files, verify_exclusive_semantics_with_mode,
 };
 use async_trait::async_trait;
 use reqwest::Method;
@@ -109,7 +109,8 @@ impl ReportPublisher for AllurePublisher {
         let worker_cancel = lock_cancel.clone();
         let mut acquisition = tokio::task::spawn_blocking(move || {
             if access_mode == LockAccessMode::Shared {
-                validate_shared_lock_root(&lock_root)?;
+                inspect_shared_lock_dir(&lock_root)?;
+                inspect_shared_protocol_files(&lock_root)?;
                 verify_exclusive_semantics_with_mode(&lock_root, LockAccessMode::Shared)?;
             }
             acquire_with_mode(
@@ -390,40 +391,6 @@ fn allure_api_base(mut endpoint: Url) -> Url {
     endpoint
 }
 
-fn validate_shared_lock_root(root: &Path) -> Result<(), LockError> {
-    #[cfg(unix)]
-    if !root.is_absolute() {
-        return Err(LockError::Io {
-            operation: "validate shared lock root",
-            path: root.to_path_buf(),
-            source: std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "shared lock root must be an absolute path",
-            ),
-        });
-    }
-    let metadata = fs::symlink_metadata(root).map_err(|source| LockError::Io {
-        operation: "inspect shared lock root",
-        path: root.to_path_buf(),
-        source,
-    })?;
-    if metadata.file_type().is_symlink() {
-        return Err(LockError::UnsafeObject {
-            operation: "inspect shared lock root",
-            path: root.to_path_buf(),
-            reason: "shared lock root must not be a symbolic link".into(),
-        });
-    }
-    if !metadata.is_dir() {
-        return Err(LockError::UnsafeObject {
-            operation: "inspect shared lock root",
-            path: root.to_path_buf(),
-            reason: "shared lock root must be a directory".into(),
-        });
-    }
-    Ok(())
-}
-
 #[derive(Serialize)]
 struct DryRunEvidence<'a> {
     action: &'static str,
@@ -560,6 +527,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let perm_root = temp.path().join("perm-shared-locks");
             fs::create_dir_all(&perm_root).unwrap();
+            fs::set_permissions(&perm_root, fs::Permissions::from_mode(0o700)).unwrap();
             let key = DatabaseLockKey::new("allure", "shared-project").unwrap();
             let lock_file = perm_root.join(format!("{}.lock", key.file_name()));
             fs::write(&lock_file, b"").unwrap();

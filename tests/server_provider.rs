@@ -239,7 +239,7 @@ fn lock_key_is_normalized_and_collision_safe() {
 async fn server_prepare_is_locked_quiesced_dumped_and_consumers_are_isolated() {
     let temp = tempfile::tempdir().unwrap();
     let lock_root = temp.path().join("locks");
-    fs::create_dir_all(&lock_root).unwrap();
+    prepare_shared_dir(&lock_root);
     let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
     let seed = temp.path().join("seed.dt");
     fs::write(&seed, b"seed").unwrap();
@@ -311,7 +311,7 @@ async fn server_prepare_is_locked_quiesced_dumped_and_consumers_are_isolated() {
 async fn server_cf_exports_exact_prepared_ref_and_restores_durable_barrier() {
     let temp = tempfile::tempdir().unwrap();
     let lock_root = temp.path().join("locks");
-    fs::create_dir_all(&lock_root).unwrap();
+    prepare_shared_dir(&lock_root);
     let seed = temp.path().join("seed.dt");
     fs::write(&seed, b"seed").unwrap();
     let operations = Arc::new(FakeServer::default());
@@ -389,7 +389,7 @@ async fn resumed_server_cf_reuses_the_barrier_destination_and_does_not_repeat_ex
     for exported in [false, true] {
         let temp = tempfile::tempdir().unwrap();
         let lock_root = temp.path().join("locks");
-        fs::create_dir_all(&lock_root).unwrap();
+        prepare_shared_dir(&lock_root);
         let seed = temp.path().join("seed.dt");
         fs::write(&seed, b"seed").unwrap();
         let operations = Arc::new(FakeServer::default());
@@ -462,7 +462,7 @@ async fn resumed_server_cf_reuses_the_barrier_destination_and_does_not_repeat_ex
 async fn acceptance_hook_runs_only_during_export_and_cleanup_allows_sessions() {
     let temp = tempfile::tempdir().unwrap();
     let lock_root = temp.path().join("locks");
-    fs::create_dir_all(&lock_root).unwrap();
+    prepare_shared_dir(&lock_root);
     let seed = temp.path().join("seed.dt");
     fs::write(&seed, b"seed").unwrap();
     let operations = Arc::new(FakeServer::default());
@@ -531,7 +531,7 @@ async fn restart_reconciles_every_durable_server_barrier_phase_without_export() 
     ] {
         let temp = tempfile::tempdir().unwrap();
         let lock_root = temp.path().join("locks");
-        fs::create_dir_all(&lock_root).unwrap();
+        prepare_shared_dir(&lock_root);
         let operations = Arc::new(FakeServer::default());
         let provider = ServerProvider::new(config(&lock_root), operations.clone()).unwrap();
         let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
@@ -555,7 +555,7 @@ async fn restart_reconciles_every_durable_server_barrier_phase_without_export() 
 fn validation_rejects_assignment_collision_and_unverified_shared_locking() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("locks");
-    fs::create_dir_all(&root).unwrap();
+    prepare_shared_dir(&root);
     let operations = Arc::new(FakeServer::default());
 
     let mut csv_collision = config(&root);
@@ -716,7 +716,7 @@ fn database_lock_child_helper() {
 async fn protected_and_missing_refs_are_typed_prerequisite_failures() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("locks");
-    fs::create_dir_all(&root).unwrap();
+    prepare_shared_dir(&root);
     let seed = temp.path().join("seed.dt");
     fs::write(&seed, b"seed").unwrap();
     let source = InfobaseSource::DumpDt(SeedLocator::Host(seed));
@@ -768,7 +768,7 @@ async fn restore_stale_dump_activity_and_cancellation_leave_dirty_and_allow_sess
     for failure in ["restore", "stale-restore", "dump", "pre-dump", "cancel"] {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("locks");
-        fs::create_dir_all(&root).unwrap();
+        prepare_shared_dir(&root);
         let seed = temp.path().join("seed.dt");
         fs::write(&seed, b"seed").unwrap();
         let source = InfobaseSource::DumpDt(SeedLocator::Host(seed));
@@ -812,7 +812,7 @@ async fn restore_stale_dump_activity_and_cancellation_leave_dirty_and_allow_sess
 async fn session_barrier_retains_primary_and_allow_sessions_failures() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("locks");
-    fs::create_dir_all(&root).unwrap();
+    prepare_shared_dir(&root);
     let seed = temp.path().join("seed.dt");
     fs::write(&seed, b"seed").unwrap();
     let operations = Arc::new(FakeServer::default());
@@ -849,7 +849,7 @@ async fn server_provider_corruption_survives_session_barrier() {
     for cleanup_fails in [false, true] {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("locks");
-        fs::create_dir_all(&root).unwrap();
+        prepare_shared_dir(&root);
         let seed = temp.path().join("seed.dt");
         fs::write(&seed, b"seed").unwrap();
         let operations = Arc::new(FakeServer::default());
@@ -910,7 +910,7 @@ async fn server_provider_corruption_survives_session_barrier() {
 async fn successful_consumer_restore_recovers_and_clears_a_dirty_marker() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("locks");
-    fs::create_dir_all(&root).unwrap();
+    prepare_shared_dir(&root);
     let seed = temp.path().join("seed.dt");
     fs::write(&seed, b"seed").unwrap();
     let operations = Arc::new(FakeServer::default());
@@ -960,7 +960,7 @@ async fn successful_consumer_restore_recovers_and_clears_a_dirty_marker() {
 async fn multiple_va_groups_restore_their_assigned_server_databases() {
     let temp = tempfile::tempdir().unwrap();
     let lock_root = temp.path().join("locks");
-    fs::create_dir_all(&lock_root).unwrap();
+    prepare_shared_dir(&lock_root);
     let seed = temp.path().join("seed.dt");
     fs::write(&seed, b"seed").unwrap();
     let operations = Arc::new(FakeServer::default());
@@ -1011,7 +1011,7 @@ async fn common_test_executor_runs_yaxunit_on_a_prepared_server_infobase() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("locks");
     let project = temp.path().join("project");
-    fs::create_dir_all(&root).unwrap();
+    prepare_shared_dir(&root);
     fs::create_dir_all(&project).unwrap();
     fs::write(
         project.join("v8project.yaml"),
@@ -1139,6 +1139,15 @@ fn output(stdout: &str) -> ProcessOutput {
     }
 }
 
+fn prepare_shared_dir(path: &Path) {
+    fs::create_dir_all(path).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+}
+
 fn config(lock_root: &Path) -> ServerProviderConfig {
     ServerProviderConfig {
         cluster_endpoint: "host.example:1545".to_owned(),
@@ -1178,7 +1187,7 @@ fn server_ref(value: &PreparedInfobase) -> &str {
 async fn shared_yaxunit_syntax_and_va_consumers_restore_distinct_databases() {
     let temp = tempfile::tempdir().unwrap();
     let lock_root = temp.path().join("locks");
-    fs::create_dir(&lock_root).unwrap();
+    prepare_shared_dir(&lock_root);
     let seed = temp.path().join("seed.dt");
     fs::write(&seed, b"seed").unwrap();
     let operations = Arc::new(FakeServer::default());
@@ -1243,8 +1252,10 @@ async fn server_graph_continue_consumers_without_prepare_uses_verified_dump_and_
     let temp = tempfile::tempdir().unwrap();
     let state = temp.path().join("state");
     let locks = temp.path().join("locks");
+    let server_locks = temp.path().join("server-locks");
     fs::create_dir(&state).unwrap();
-    fs::create_dir(&locks).unwrap();
+    prepare_shared_dir(&locks);
+    prepare_shared_dir(&server_locks);
     let policy = ContinuationPolicy {
         managed_state_roots: BTreeMap::from([("test".into(), state)]),
         durable_lock_root: locks.clone(),
@@ -1306,7 +1317,7 @@ async fn server_graph_continue_consumers_without_prepare_uses_verified_dump_and_
         )
         .unwrap();
     let operations = Arc::new(FakeServer::default());
-    let mut settings = super_config_for_graph(&locks);
+    let mut settings = super_config_for_graph(&server_locks);
     settings.run_id = identity.run_id.clone();
     let provider = ServerProvider::new(settings, operations.clone()).unwrap();
     let seed = temp.path().join("seed.dt");
@@ -1420,7 +1431,7 @@ async fn uncertain_server_restore_keeps_only_its_barrier_and_blocks_publication(
 async fn shared_restore_failure(uncertain: bool) {
     let temp = tempfile::tempdir().unwrap();
     let lock_root = temp.path().join("locks");
-    fs::create_dir(&lock_root).unwrap();
+    prepare_shared_dir(&lock_root);
     let seed = temp.path().join("seed.dt");
     fs::write(&seed, b"seed").unwrap();
     let operations = Arc::new(FakeServer::default());
@@ -1496,12 +1507,12 @@ async fn shared_restore_failure(uncertain: bool) {
 async fn waiting_for_one_server_database_lock_does_not_block_the_other_group() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("locks");
-    fs::create_dir_all(&root).unwrap();
+    prepare_shared_dir(&root);
     let operations = Arc::new(FakeServer::default());
     let mut blocked_config = config(&root);
     blocked_config.assignments.va = "blocked_va".into();
     blocked_config.locks.timeout = Duration::from_millis(800);
-    let held = lock::acquire(
+    let held = lock::acquire_with_mode(
         &root,
         &DatabaseLockKey::new(&blocked_config.cluster_endpoint, "blocked_va").unwrap(),
         &LockOwner {
@@ -1509,6 +1520,8 @@ async fn waiting_for_one_server_database_lock_does_not_block_the_other_group() {
             host: "test-host".into(),
         },
         Duration::from_millis(100),
+        None,
+        lock::LockAccessMode::Shared,
     )
     .unwrap();
     let blocked = ServerProvider::new(blocked_config, operations.clone()).unwrap();
@@ -1605,7 +1618,7 @@ async fn shared_lock_validation_fails_before_probe_or_restore() {
     // Even if a shared directory disappears after construction, restore_prepare must fail
     // before any FakeServer call and must not silently recreate the shared directory.
     let valid = temp.path().join("valid-locks");
-    fs::create_dir_all(&valid).unwrap();
+    prepare_shared_dir(&valid);
     let provider = ServerProvider::new(config(&valid), operations.clone()).unwrap();
     fs::remove_dir_all(&valid).unwrap();
     let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
@@ -1650,7 +1663,7 @@ fn database_lock_key_matches_between_gitlab_and_direct_ssh_configs() {
     let shared_locks = temp.path().join("shared-locks");
     let gitlab_dir = temp.path().join("gitlab-builds/project-a");
     let direct_dir = temp.path().join("direct-ssh/work-99");
-    fs::create_dir_all(&shared_locks).unwrap();
+    prepare_shared_dir(&shared_locks);
     fs::create_dir_all(&gitlab_dir).unwrap();
     fs::create_dir_all(&direct_dir).unwrap();
     fs::write(gitlab_dir.join("seed.dt"), b"gitlab-seed").unwrap();

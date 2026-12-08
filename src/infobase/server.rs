@@ -696,7 +696,7 @@ impl<'operations> ServerProvider<'operations> {
         // Blocking filesystem lock waits must not stop polling sibling workers.
         let lock = tokio::task::spawn_blocking(move || {
             if access_mode == LockAccessMode::Shared {
-                ensure_existing_shared_lock_dir(&root)?;
+                lock::inspect_shared_lock_dir(&root)?;
             }
             lock::acquire_with_mode(
                 &root,
@@ -728,7 +728,7 @@ impl<'operations> ServerProvider<'operations> {
     ) -> Result<ObservedLease, ServerProviderError> {
         let (root, access_mode) = self.lock_target(run_root);
         if access_mode == LockAccessMode::Shared {
-            ensure_existing_shared_lock_dir(&root)?;
+            lock::inspect_shared_lock_dir(&root)?;
         }
         let key = DatabaseLockKey::new(&self.config.cluster_endpoint, database)?;
         let lock = lock::acquire_with_mode(
@@ -1147,7 +1147,7 @@ fn validate(config: &ServerProviderConfig) -> Result<(), ServerProviderError> {
             }
             .into());
         }
-        ensure_existing_shared_lock_dir(&config.locks.root)?;
+        lock::inspect_shared_lock_dir(&config.locks.root)?;
         let root = config
             .locks
             .root
@@ -1171,30 +1171,8 @@ fn validate(config: &ServerProviderConfig) -> Result<(), ServerProviderError> {
         if !approved {
             return Err(ServerProviderError::UnapprovedLockRoot(root));
         }
+        lock::inspect_shared_protocol_files(&root)?;
         lock::verify_exclusive_semantics_with_mode(&root, LockAccessMode::Shared)?;
-    }
-    Ok(())
-}
-
-fn ensure_existing_shared_lock_dir(root: &Path) -> Result<(), LockError> {
-    let metadata = fs::symlink_metadata(root).map_err(|source| LockError::Io {
-        operation: "inspect shared lock root",
-        path: root.to_path_buf(),
-        source,
-    })?;
-    if metadata.file_type().is_symlink() {
-        return Err(LockError::UnsafeObject {
-            operation: "inspect shared lock root",
-            path: root.to_path_buf(),
-            reason: "shared lock root must not be a symbolic link".into(),
-        });
-    }
-    if !metadata.is_dir() {
-        return Err(LockError::UnsafeObject {
-            operation: "inspect shared lock root",
-            path: root.to_path_buf(),
-            reason: "shared lock root must be a directory".into(),
-        });
     }
     Ok(())
 }

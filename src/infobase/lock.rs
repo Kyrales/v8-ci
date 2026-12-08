@@ -151,7 +151,11 @@ pub fn acquire_with_mode(
     cancellation: Option<&CancellationToken>,
     mode: LockAccessMode,
 ) -> Result<DatabaseLockLease, LockError> {
-    fs::create_dir_all(root).map_err(|error| io_err("create lock directory", root, error))?;
+    if mode == LockAccessMode::Shared {
+        inspect_shared_lock_dir(root)?;
+    } else {
+        fs::create_dir_all(root).map_err(|error| io_err("create lock directory", root, error))?;
+    }
     let lock_path = root.join(format!("{}.lock", key.file_name));
     let file = open_lock_file(&lock_path, mode)?;
     let started = Instant::now();
@@ -203,7 +207,11 @@ pub fn verify_exclusive_semantics_with_mode(
     root: &Path,
     mode: LockAccessMode,
 ) -> Result<(), LockError> {
-    fs::create_dir_all(root).map_err(|error| io_err("create lock directory", root, error))?;
+    if mode == LockAccessMode::Shared {
+        inspect_shared_lock_dir(root)?;
+    } else {
+        fs::create_dir_all(root).map_err(|error| io_err("create lock directory", root, error))?;
+    }
     let path = root.join(format!(".verify-{}.lock", Uuid::new_v4()));
     let first = open_verify_lock_file(&path, mode)?;
     let second = open_second_verify_lock_file(&path, &first, mode)?;
@@ -512,6 +520,149 @@ fn ensure_regular_non_symlink(
     Ok(())
 }
 
+pub fn inspect_shared_lock_dir(root: &Path) -> Result<(), LockError> {
+    #[cfg(unix)]
+    if !root.is_absolute() {
+        return Err(io_err(
+            "validate shared lock root",
+            root,
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "shared lock root must be an absolute path",
+            ),
+        ));
+    }
+    let metadata = fs::symlink_metadata(root)
+        .map_err(|error| io_err("inspect shared lock root", root, error))?;
+    if metadata.file_type().is_symlink() || windows_reparse(&metadata) {
+        return Err(LockError::UnsafeObject {
+            operation: "inspect shared lock root",
+            path: root.to_path_buf(),
+            reason: "shared lock root must not be a symbolic link".into(),
+        });
+    }
+    if !metadata.is_dir() {
+        return Err(LockError::UnsafeObject {
+            operation: "inspect shared lock root",
+            path: root.to_path_buf(),
+            reason: "shared lock root must be a directory".into(),
+        });
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let mode = metadata.permissions().mode() & 0o7777;
+        if (mode & 0o007) != 0 {
+            return Err(LockError::IncompatiblePermissions {
+                operation: "inspect shared lock root",
+                path: root.to_path_buf(),
+                reason: format!(
+                    "shared lock directory must not grant permissions to others (got {:04o})",
+                    mode
+                ),
+            });
+        }
+        if (mode & 0o070) != 0 {
+            if (mode & 0o2000) == 0 {
+                return Err(LockError::IncompatiblePermissions {
+                    operation: "inspect shared lock root",
+                    path: root.to_path_buf(),
+                    reason: format!(
+                        "group-shared lock directory requires setgid (2770), got {:04o}",
+                        mode
+                    ),
+                });
+            }
+            if (mode & 0o070) != 0o070 {
+                return Err(LockError::IncompatiblePermissions {
+                    operation: "inspect shared lock root",
+                    path: root.to_path_buf(),
+                    reason: format!(
+                        "group-shared lock directory requires group rwx (2770), got {:04o}",
+                        mode
+                    ),
+                });
+            }
+            if (mode & 0o1000) != 0 {
+                return Err(LockError::IncompatiblePermissions {
+                    operation: "inspect shared lock root",
+                    path: root.to_path_buf(),
+                    reason: format!(
+                        "group-shared lock directory must not set sticky bit (got {:04o})",
+                        mode
+                    ),
+                });
+            }
+        } else {
+            if mode != 0o700 {
+                return Err(LockError::IncompatiblePermissions {
+                    operation: "inspect shared lock root",
+                    path: root.to_path_buf(),
+                    reason: format!(
+                        "single-user shared lock directory requires mode 0700, got {:04o}",
+                        mode
+                    ),
+                });
+            }
+            let euid = unsafe { libc::geteuid() };
+            if metadata.uid() != euid {
+                return Err(LockError::IncompatiblePermissions {
+                    operation: "inspect shared lock root",
+                    path: root.to_path_buf(),
+                    reason: "single-user shared lock directory must be owned by the current user"
+                        .into(),
+                });
+            }
+        }
+        let c_path = CString::new(root.as_os_str().as_bytes()).map_err(|_| {
+            io_err(
+                "inspect shared lock root",
+                root,
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "shared lock root contains NUL byte",
+                ),
+            )
+        })?;
+        let rc = unsafe { libc::access(c_path.as_ptr(), libc::R_OK | libc::W_OK | libc::X_OK) };
+        if rc != 0 {
+            return Err(io_err(
+                "access shared lock root",
+                root,
+                io::Error::last_os_error(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn inspect_shared_protocol_files(root: &Path) -> Result<(), LockError> {
+    inspect_shared_lock_dir(root)?;
+    let entries =
+        fs::read_dir(root).map_err(|error| io_err("scan shared lock directory", root, error))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| io_err("scan shared lock directory", root, error))?;
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        if name.ends_with(".lock") || name.ends_with(".owner.json") || name.ends_with(".dirty") {
+            let _ = ensure_optional_existing_shared_file(
+                &entry.path(),
+                "inspect shared protocol file",
+                true,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn validate_shared_existing_permissions(
     path: &Path,
     operation: &'static str,
@@ -623,7 +774,7 @@ mod tests {
                 }
                 let temp = tempfile::tempdir().expect("tempdir");
                 let root = temp.path().join("shared-locks");
-                fs::create_dir_all(&root).expect("create root");
+                prepare_shared_test_dir(&root);
                 let foreign_verify = root.join(".verify-foreign.lock");
                 fs::write(&foreign_verify, b"keep").expect("write foreign verify");
 
@@ -717,6 +868,7 @@ mod tests {
         {
             let temp = tempfile::tempdir().expect("tempdir");
             let root = temp.path().join("shared-locks");
+            prepare_shared_test_dir(&root);
             verify_exclusive_semantics_with_mode(&root, LockAccessMode::Shared)
                 .expect("verify exclusive semantics");
             let key = test_key();
@@ -741,7 +893,7 @@ mod tests {
     fn shared_protocol_reuses_foreign_group_lock_without_chmod() {
         let temp = tempfile::tempdir().expect("tempdir");
         let root = temp.path().join("shared-locks");
-        fs::create_dir_all(&root).expect("create root");
+        prepare_shared_test_dir(&root);
         let key = test_key();
         let lock_path = root.join(format!("{}.lock", key.file_name()));
         fs::write(&lock_path, b"existing-lock").expect("seed lock file");
@@ -817,7 +969,7 @@ mod tests {
     fn shared_dirty_eacces_fails_closed_without_unlinking() {
         let temp = tempfile::tempdir().expect("tempdir");
         let root = temp.path().join("shared-locks");
-        fs::create_dir_all(&root).expect("create root");
+        prepare_shared_test_dir(&root);
         let key = test_key();
         let lease = acquire_with_mode(
             &root,
@@ -884,7 +1036,7 @@ mod tests {
     fn shared_lock_rejects_symlink_protocol_objects() {
         let temp = tempfile::tempdir().expect("tempdir");
         let root = temp.path().join("shared-locks");
-        fs::create_dir_all(&root).expect("create root");
+        prepare_shared_test_dir(&root);
         let outside = temp.path().join("outside-target.txt");
         fs::write(&outside, b"untouched").expect("write outside target");
 
@@ -1080,7 +1232,7 @@ mod tests {
 
         let temp = tempfile::tempdir().expect("tempdir");
         let root = temp.path().join("shared-locks");
-        fs::create_dir_all(&root).expect("create root");
+        prepare_shared_test_dir(&root);
         let key = DatabaseLockKey::new("tcp://1c-server:1541", "FifoLock").unwrap();
         let lock_fifo = root.join(format!("{}.lock", key.file_name()));
         let c_path = CString::new(lock_fifo.as_os_str().as_bytes()).expect("cstr");
@@ -1097,5 +1249,64 @@ mod tests {
         )
         .expect_err("FIFO .lock must fail immediately without hanging");
         assert!(err.to_string().contains(&lock_fifo.display().to_string()));
+    }
+
+    fn prepare_shared_test_dir(root: &Path) {
+        fs::create_dir_all(root).expect("create root");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(root, fs::Permissions::from_mode(0o700)).expect("set 0700");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inspect_shared_lock_dir_rejects_world_or_unsetgid_and_accepts_2770_and_0700() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let world = temp.path().join("world");
+        fs::create_dir_all(&world).unwrap();
+        fs::set_permissions(&world, fs::Permissions::from_mode(0o777)).unwrap();
+        let err = inspect_shared_lock_dir(&world).expect_err("0777 must fail");
+        assert!(err.to_string().contains("others"), "{err}");
+
+        let no_setgid = temp.path().join("no-setgid");
+        fs::create_dir_all(&no_setgid).unwrap();
+        fs::set_permissions(&no_setgid, fs::Permissions::from_mode(0o770)).unwrap();
+        let err = inspect_shared_lock_dir(&no_setgid).expect_err("0770 without setgid must fail");
+        assert!(err.to_string().contains("setgid"), "{err}");
+
+        let sticky = temp.path().join("sticky");
+        fs::create_dir_all(&sticky).unwrap();
+        fs::set_permissions(&sticky, fs::Permissions::from_mode(0o3770)).unwrap();
+        let err = inspect_shared_lock_dir(&sticky).expect_err("sticky bit must fail");
+        assert!(err.to_string().contains("sticky"), "{err}");
+
+        let single = temp.path().join("single");
+        fs::create_dir_all(&single).unwrap();
+        fs::set_permissions(&single, fs::Permissions::from_mode(0o700)).unwrap();
+        inspect_shared_lock_dir(&single).expect("0700 owned by current user must pass");
+
+        let group = temp.path().join("group");
+        fs::create_dir_all(&group).unwrap();
+        fs::set_permissions(&group, fs::Permissions::from_mode(0o2770)).unwrap();
+        inspect_shared_lock_dir(&group).expect("2770 must pass");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inspect_shared_protocol_files_rejects_incompatible_0600_lock() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("proto");
+        prepare_shared_test_dir(&root);
+        let lock = root.join("abc123.lock");
+        fs::write(&lock, b"").unwrap();
+        fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).unwrap();
+        let err = inspect_shared_protocol_files(&root).expect_err("0600 .lock must fail");
+        assert!(err.to_string().contains("abc123.lock"), "{err}");
     }
 }

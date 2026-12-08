@@ -1356,24 +1356,31 @@ fn mount_and_shared_lock_use_canonical_filesystem_identity() {
             .expect("canonical current directory")
     );
 
-    let current_dir = std::env::current_dir().expect("current directory");
+    let lock_temp = tempfile::tempdir().expect("lock tempdir");
+    let lock_dir = lock_temp.path().join("shared-locks");
+    std::fs::create_dir_all(&lock_dir).expect("create shared locks dir");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&lock_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("set 0700");
+    }
     let lock_raw: v8_ci::config::RawConfig = serde_yaml::from_str(&format!(
         "version: 1\ninfobase: {{ type: file }}\npipelines: {{ ci: [v8.prepare] }}\nallure:\n  service_url: https://allure.example\n  project_id: project\n  request_timeout: 30s\n  locks: {{ mode: shared, root: '{}' }}\n",
-        current_dir.join(".").display()
+        lock_dir.join(".").display()
     ))
     .expect("lock config");
     let mut lock_policy = HostPolicy::deny_all();
     lock_policy.approved_shared_lock_roots.insert(
-        current_dir.join("."),
+        lock_dir.join("."),
     );
     let lock_cfg = resolve_config(lock_raw, Selection::default(), &lock_policy)
         .expect("canonical lock equality");
     assert_eq!(
         lock_cfg.allure.expect("allure").locks.root,
-        std::env::current_dir()
-            .expect("current directory")
+        lock_dir
             .canonicalize()
-            .expect("canonical current directory")
+            .expect("canonical lock directory")
     );
 }
 
