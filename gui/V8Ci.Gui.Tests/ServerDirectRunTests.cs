@@ -113,36 +113,243 @@ public sealed class ServerDirectRunTests
         Assert.Equal(expected,Assert.Single(names,environment.ContainsKey));
     }
     [Theory]
-    [InlineData("${ALLURE_LOCK_ROOT}")]
-    [InlineData("C:/Projects/v8_ci_gitlab/.v8-ci/locks")]
-    public async Task SharedLockEnvironmentPathBecomesStableApprovedServerDirectory(string requestedRoot)
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SharedLockPreservesApprovedLinuxPathForDatabaseAndAllure(bool explicitAllureMode)
     {
-        var directory=Directory.CreateTempSubdirectory();
+        var directory = Directory.CreateTempSubdirectory();
         try
         {
-            Directory.CreateDirectory(Path.Combine(directory.FullName,"src"));
-            await File.WriteAllTextAsync(Path.Combine(directory.FullName,"v8project.yaml"),"source-set: [{name: main, type: CONFIGURATION, path: src}]\n");
-            var config=Path.Combine(directory.FullName,"v8ci.yaml");
-            var original="version: 2\nprofiles: {server: {executor: {type: local}, infobase: {type: server, locks: {mode: local, root: build/server-locks}}}}\npipelines: {ci: [v8.prepare, report.publish]}\nreport: {publish: {allure: {locks: {mode: shared, root: '"+requestedRoot+"'}}}}\n";
-            await File.WriteAllTextAsync(config,original);
-            var ssh=new FakeSsh();
-            var service=new ServerDirectRun(ssh,new ServerProfile {StateRoot="/srv/state"},directory.FullName);
-            var request=new DirectRunRequest(directory.FullName,config,"ci","server",null,
-                new Dictionary<string,string> { ["ALLURE_LOCK_ROOT"]="C:/Projects/v8_ci_gitlab/.v8-ci/locks" },"ci:ready");
-            await service.StartAsync(request,default);
-            var effective=ServerDirectRun.ParseConfiguration(ssh.Files["v8ci.yaml.direct.json"]);
-            var shared=effective["report"]!["publish"]!["allure"]!["locks"]!["root"]!.GetValue<string>();
-            Assert.StartsWith("/srv/state/locks/direct/locks",shared);
-            Assert.DoesNotContain("${",shared);
-            Assert.DoesNotContain("F:",shared);
-            Assert.Contains("approved_shared_lock_roots",ssh.LaunchPayload);
-            Assert.DoesNotContain("ALLURE_LOCK_ROOT",ssh.LaunchPayload);
-            await service.StartAsync(request,default);
-            var second=ServerDirectRun.ParseConfiguration(ssh.Files["v8ci.yaml.direct.json"]);
-            Assert.Equal(shared,second["report"]!["publish"]!["allure"]!["locks"]!["root"]!.GetValue<string>());
-            Assert.Equal(original,await File.ReadAllTextAsync(config));
+            Directory.CreateDirectory(Path.Combine(directory.FullName, "src"));
+            await File.WriteAllTextAsync(Path.Combine(directory.FullName, "v8project.yaml"), "source-set: [{name: main, type: CONFIGURATION, path: src}]\n");
+            var config = Path.Combine(directory.FullName, "v8ci.yaml");
+            var allureLocks = explicitAllureMode
+                ? "{mode: shared, root: '/srv/v8-ci/locks/allure'}"
+                : "{root: '/srv/v8-ci/locks/allure'}";
+            var original = "version: 2\nprofiles: {server: {executor: {type: local}, infobase: {type: server, locks: {mode: shared, root: '/srv/v8-ci/locks/db'}}}}\npipelines: {ci: [v8.prepare, report.publish]}\nreport: {publish: {allure: {locks: " + allureLocks + "}}}\n";
+            await File.WriteAllTextAsync(config, original);
+            var ssh = new FakeSsh();
+            var service = new ServerDirectRun(ssh, new ServerProfile { StateRoot = "/srv/state" }, directory.FullName);
+            var request = new DirectRunRequest(directory.FullName, config, "ci", "server", null, new Dictionary<string, string>(), "ci:ready");
+            await service.StartAsync(request, default);
+            var effective = ServerDirectRun.ParseConfiguration(ssh.Files["v8ci.yaml.direct.json"]);
+            var dbRoot = effective["profiles"]!["server"]!["infobase"]!["locks"]!["root"]!.GetValue<string>();
+            var allureRoot = effective["report"]!["publish"]!["allure"]!["locks"]!["root"]!.GetValue<string>();
+            Assert.Equal("/srv/v8-ci/locks/db", dbRoot);
+            Assert.Equal("/srv/v8-ci/locks/allure", allureRoot);
+            Assert.DoesNotContain("/srv/state/locks/direct", dbRoot);
+            Assert.DoesNotContain("/srv/state/locks/direct", allureRoot);
+            using var launch = JsonDocument.Parse(ssh.LaunchPayload);
+            Assert.Empty(launch.RootElement.GetProperty("lockRoots").EnumerateArray());
+            var approved = launch.RootElement.GetProperty("approved_shared_lock_roots").EnumerateArray().Select(item => item.GetString()).ToArray();
+            Assert.Equal(new[] { "/srv/v8-ci/locks/allure", "/srv/v8-ci/locks/db" }, approved);
+            Assert.Equal(original, await File.ReadAllTextAsync(config));
         }
         finally { directory.Delete(true); }
+    }
+
+    [Fact]
+    public async Task MissingLockModeDefaultsToSharedAndRejectsWindowsPath()
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(directory.FullName, "src"));
+            await File.WriteAllTextAsync(Path.Combine(directory.FullName, "v8project.yaml"), "source-set: [{name: main, type: CONFIGURATION, path: src}]\n");
+            var config = Path.Combine(directory.FullName, "v8ci.yaml");
+            await File.WriteAllTextAsync(config, "version: 2\nprofiles: {server: {executor: {type: local}, infobase: {type: server, locks: {root: 'C:/locks'}}}}\npipelines: {ci: [v8.prepare]}\n");
+            var ssh = new FakeSsh();
+            var service = new ServerDirectRun(ssh, new ServerProfile { StateRoot = "/srv/state" }, directory.FullName);
+            var error = await Assert.ThrowsAsync<IOException>(() => service.StartAsync(
+                new(directory.FullName, config, "ci", "server", null, new Dictionary<string, string>(), "ci:ready"), default));
+            Assert.Empty(ssh.Commands);
+            Assert.Equal(0, ssh.Calls);
+            Assert.Contains("C:/locks", error.Message);
+            Assert.Contains("Укажите абсолютный серверный путь Linux, разрешённый в политике хоста, либо переключите locks.mode на local.", error.Message);
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Theory]
+    [InlineData("C:/locks")]
+    [InlineData(@"C:\locks")]
+    [InlineData(@"\\server\share\locks")]
+    [InlineData("relative/locks")]
+    [InlineData("/")]
+    [InlineData("")]
+    [InlineData("  ")]
+    [InlineData("/srv/../etc")]
+    [InlineData("/srv/locks\0x")]
+    [InlineData("${MISSING_VAR}")]
+    [InlineData("${VAR}/sub")]
+    public async Task SharedLockInvalidPathsRejectBeforeAnySshCall(string invalidRoot)
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(directory.FullName, "src"));
+            await File.WriteAllTextAsync(Path.Combine(directory.FullName, "v8project.yaml"), "source-set: [{name: main, type: CONFIGURATION, path: src}]\n");
+            var config = Path.Combine(directory.FullName, "v8ci.yaml");
+            var env = new Dictionary<string, string> { ["VAR"] = "/srv/v8-ci/locks" };
+            var hasControlChar = invalidRoot.Any(char.IsControl);
+            if (!hasControlChar)
+            {
+                var serializedRoot = JsonSerializer.Serialize(invalidRoot);
+                await File.WriteAllTextAsync(config,
+                    "version: 2\nprofiles: {server: {executor: {type: local}, infobase: {type: server, locks: {mode: shared, root: " + serializedRoot + "}}}}\npipelines: {ci: [v8.prepare]}\n");
+                var ssh = new FakeSsh();
+                var service = new ServerDirectRun(ssh, new ServerProfile { StateRoot = "/srv/state" }, directory.FullName);
+                var startError = await Assert.ThrowsAsync<IOException>(() => service.StartAsync(
+                    new(directory.FullName, config, "ci", "server", null, env, "ci:ready"), default));
+                Assert.Empty(ssh.Commands);
+                Assert.Equal(0, ssh.Calls);
+                if (invalidRoot == "${MISSING_VAR}")
+                    Assert.Contains("MISSING_VAR", startError.Message);
+                else
+                    Assert.Contains("Укажите абсолютный серверный путь Linux, разрешённый в политике хоста, либо переключите locks.mode на local.", startError.Message);
+            }
+
+            var jsonConfig = new System.Text.Json.Nodes.JsonObject
+            {
+                ["profiles"] = new System.Text.Json.Nodes.JsonObject
+                {
+                    ["server"] = new System.Text.Json.Nodes.JsonObject
+                    {
+                        ["infobase"] = new System.Text.Json.Nodes.JsonObject
+                        {
+                            ["locks"] = new System.Text.Json.Nodes.JsonObject
+                            {
+                                ["mode"] = "shared",
+                                ["root"] = invalidRoot
+                            }
+                        }
+                    }
+                }
+            };
+            var allowDeferred = invalidRoot != "${MISSING_VAR}";
+            var directError = Assert.Throws<IOException>(() =>
+                ServerDirectRun.CollectAndValidateLockRequests(jsonConfig, directory.FullName, env, allowDeferredServerEnv: allowDeferred));
+            if (invalidRoot == "${MISSING_VAR}")
+                Assert.Contains("MISSING_VAR", directError.Message);
+            else
+                Assert.Contains("Укажите абсолютный серверный путь Linux, разрешённый в политике хоста, либо переключите locks.mode на local.", directError.Message);
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Theory]
+    [InlineData("build/server-locks")]
+    [InlineData("C:/Projects/v8_ci_gitlab/.v8-ci/locks")]
+    [InlineData("${LOCAL_LOCK_ROOT}")]
+    public async Task LocalLockModePreservesIsolatedDirectoryBehavior(string requestedRoot)
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(directory.FullName, "src"));
+            await File.WriteAllTextAsync(Path.Combine(directory.FullName, "v8project.yaml"), "source-set: [{name: main, type: CONFIGURATION, path: src}]\n");
+            var config = Path.Combine(directory.FullName, "v8ci.yaml");
+            var original = "version: 2\nprofiles: {server: {executor: {type: local}, infobase: {type: server, locks: {mode: local, root: '" + requestedRoot + "'}}}}\npipelines: {ci: [v8.prepare]}\n";
+            await File.WriteAllTextAsync(config, original);
+            var ssh = new FakeSsh();
+            var service = new ServerDirectRun(ssh, new ServerProfile { StateRoot = "/srv/state" }, directory.FullName);
+            var request = new DirectRunRequest(directory.FullName, config, "ci", "server", null,
+                new Dictionary<string, string> { ["LOCAL_LOCK_ROOT"] = "C:/Projects/v8_ci_gitlab/.v8-ci/locks" }, "ci:ready");
+            await service.StartAsync(request, default);
+            var effective = ServerDirectRun.ParseConfiguration(ssh.Files["v8ci.yaml.direct.json"]);
+            var localRoot = effective["profiles"]!["server"]!["infobase"]!["locks"]!["root"]!.GetValue<string>();
+            Assert.StartsWith("/srv/state/locks/direct/", localRoot);
+            Assert.DoesNotContain("${", localRoot);
+            using var launch = JsonDocument.Parse(ssh.LaunchPayload);
+            Assert.Equal(new[] { localRoot }, launch.RootElement.GetProperty("lockRoots").EnumerateArray().Select(item => item.GetString()).ToArray());
+            Assert.Empty(launch.RootElement.GetProperty("approved_shared_lock_roots").EnumerateArray());
+            await service.StartAsync(request, default);
+            var second = ServerDirectRun.ParseConfiguration(ssh.Files["v8ci.yaml.direct.json"]);
+            Assert.Equal(localRoot, second["profiles"]!["server"]!["infobase"]!["locks"]!["root"]!.GetValue<string>());
+            Assert.Equal(original, await File.ReadAllTextAsync(config));
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Fact]
+    public void CollectAndValidateLockRequestsSupportsDeferredServerEnvAndNormalizesTrailingSlash()
+    {
+        var config = new System.Text.Json.Nodes.JsonObject
+        {
+            ["profiles"] = new System.Text.Json.Nodes.JsonObject
+            {
+                ["server"] = new System.Text.Json.Nodes.JsonObject
+                {
+                    ["infobase"] = new System.Text.Json.Nodes.JsonObject
+                    {
+                        ["locks"] = new System.Text.Json.Nodes.JsonObject
+                        {
+                            ["mode"] = "shared",
+                            ["root"] = "/srv/V8-Ci/Locks/Db/"
+                        }
+                    }
+                }
+            },
+            ["report"] = new System.Text.Json.Nodes.JsonObject
+            {
+                ["publish"] = new System.Text.Json.Nodes.JsonObject
+                {
+                    ["allure"] = new System.Text.Json.Nodes.JsonObject
+                    {
+                        ["locks"] = new System.Text.Json.Nodes.JsonObject
+                        {
+                            ["root"] = "${SERVER_ALLURE_LOCK}"
+                        }
+                    }
+                }
+            }
+        };
+
+        var deferred = ServerDirectRun.CollectAndValidateLockRequests(
+            config,
+            Path.GetTempPath(),
+            new Dictionary<string, string>(),
+            allowDeferredServerEnv: true);
+
+        Assert.Empty(deferred.LocalLocations);
+        Assert.Equal(2, deferred.SharedRequests.Count);
+        var dbReq = Assert.Single(deferred.SharedRequests, r => r.TargetKind == "database");
+        Assert.Equal("profiles.server.infobase.locks", dbReq.FieldPath);
+        Assert.Equal("/srv/V8-Ci/Locks/Db", dbReq.ExpandedPath);
+        Assert.False(dbReq.IsDeferredServerEnv);
+        Assert.Equal("/srv/V8-Ci/Locks/Db", dbReq.LocksNode["root"]!.GetValue<string>());
+
+        var allureReq = Assert.Single(deferred.SharedRequests, r => r.TargetKind == "allure");
+        Assert.Equal("report.publish.allure.locks", allureReq.FieldPath);
+        Assert.Null(allureReq.ExpandedPath);
+        Assert.Equal("SERVER_ALLURE_LOCK", allureReq.EnvVarName);
+        Assert.True(allureReq.IsDeferredServerEnv);
+        Assert.Equal("${SERVER_ALLURE_LOCK}", allureReq.LocksNode["root"]!.GetValue<string>());
+
+        var resolvedKeys = new HashSet<string>(StringComparer.Ordinal) { "SERVER_ALLURE_LOCK" };
+        var serverKnown = ServerDirectRun.CollectAndValidateLockRequests(
+            config,
+            Path.GetTempPath(),
+            new Dictionary<string, string>(),
+            serverEnvKeys: resolvedKeys,
+            allowDeferredServerEnv: false);
+        var knownAllure = Assert.Single(serverKnown.SharedRequests, r => r.TargetKind == "allure");
+        Assert.Null(knownAllure.ExpandedPath);
+        Assert.Equal("SERVER_ALLURE_LOCK", knownAllure.EnvVarName);
+        Assert.False(knownAllure.IsDeferredServerEnv);
+    }
+
+    [Theory]
+    [InlineData("""{"infobase":{"locks":"invalid"}}""")]
+    [InlineData("""{"infobase":{"locks":{"mode":"custom","root":"/srv/locks"}}}""")]
+    [InlineData("""{"infobase":{"locks":{"mode":123,"root":"/srv/locks"}}}""")]
+    [InlineData("""{"infobase":{"locks":{"mode":"shared"}}}""")]
+    [InlineData("""{"infobase":{"locks":{"mode":"shared","root":42}}}""")]
+    public void CollectAndValidateLockRequestsRejectsMalformedLocksStructure(string json)
+    {
+        var node = System.Text.Json.Nodes.JsonNode.Parse(json)!;
+        Assert.Throws<IOException>(() =>
+            ServerDirectRun.CollectAndValidateLockRequests(node, Path.GetTempPath(), new Dictionary<string, string>()));
     }
     [Fact]
     public async Task ExplicitImageIdRejectsRetaggedSelectionBeforeUpload()
@@ -365,7 +572,7 @@ public sealed class ServerDirectRunTests
 
     private sealed class FakeSsh:IServerSsh
     {
-        internal int Calls; internal string LaunchPayload="";
+        internal int Calls; internal readonly List<string> Commands = []; internal string LaunchPayload="";
         internal bool FailUpload, FailUploadAfterRead, SlowUpload, FailLaunch, CleanupRequested, LegacyImage;
         internal string? History;
         internal bool LegacyCli;
@@ -375,6 +582,7 @@ public sealed class ServerDirectRunTests
         public Task<ServerCommandResult> RunAsync(string command,CancellationToken ct,string? standardInput=null,TimeSpan? timeout=null)
         {
             Calls++;
+            Commands.Add(command);
             if (command.EndsWith(" run --help", StringComparison.Ordinal))
             {
                 HelpCommand = command;

@@ -279,6 +279,9 @@ internal sealed partial class ServerDirectRun(IServerSsh ssh, ServerProfile prof
         if(node is JsonObject obj)
             foreach(var pair in obj.ToArray())
             {
+                if(pair.Key=="locks" && pair.Value is JsonObject locks &&
+                    (locks["mode"] is not JsonValue modeVal || !modeVal.TryGetValue<string>(out var modeText) || modeText!="local"))
+                    continue;
                 if(pair.Value is JsonValue value && value.TryGetValue<string>(out var text) &&
                     (Regex.IsMatch(text,@"\A[A-Za-z]:[\\/]") || text.StartsWith("\\\\",StringComparison.Ordinal)))
                     obj[pair.Key]=remoteRoot+"/"+Relative(root,Path.GetFullPath(text));

@@ -845,13 +845,41 @@ public sealed class ServerDirectRunEnvFileTests
             await File.WriteAllTextAsync(config,
                 "profiles: {file: {}}\n" +
                 "pipelines: {ci: [v8.prepare, report.publish]}\n" +
-                "report: {publish: {allure: {locks: {mode: shared, root: '${SERVER_LOCK}'}}}}\n");
+                "report: {publish: {allure: {locks: {mode: local, root: '${SERVER_LOCK}'}}}}\n");
             var ssh = new FakeSsh { RemoteEnvKeys = ["SERVER_LOCK"] };
             var env = new Dictionary<string, string>(StringComparer.Ordinal) { ["CI_ENV_FILE"] = "/etc/v8-ci/project.env" };
             var error = await Assert.ThrowsAsync<IOException>(() => new ServerDirectRun(ssh, new(), directory.FullName)
                 .StartAsync(new(directory.FullName, config, "ci", "file", null, env, "ci:ready"), default));
             Assert.Contains("SERVER_LOCK", error.Message);
             Assert.Contains("CI_ENV_FILE", error.Message);
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Fact]
+    public async Task StartAsync_ServerOnlyVarInSharedLockRoot_PreservesReferenceAndAllowsEnv()
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(directory.FullName, "v8project.yaml"), "format: DESIGNER\n");
+            var config = Path.Combine(directory.FullName, "v8ci.yaml");
+            await File.WriteAllTextAsync(config,
+                "profiles: {file: {}}\n" +
+                "pipelines: {ci: [v8.prepare, report.publish]}\n" +
+                "report: {publish: {allure: {locks: {mode: shared, root: '${SERVER_LOCK}'}}}}\n");
+            var ssh = new FakeSsh { RemoteEnvKeys = ["SERVER_LOCK"] };
+            var env = new Dictionary<string, string>(StringComparer.Ordinal) { ["CI_ENV_FILE"] = "/etc/v8-ci/project.env" };
+            await new ServerDirectRun(ssh, new(), directory.FullName)
+                .StartAsync(new(directory.FullName, config, "ci", "file", null, env, "ci:ready"), default);
+
+            using var payload = JsonDocument.Parse(ssh.LaunchPayload);
+            var root = payload.RootElement;
+            var allowed = root.GetProperty("allowed_env").EnumerateArray().Select(e => e.GetString()!).ToHashSet(StringComparer.Ordinal);
+            Assert.Contains("SERVER_LOCK", allowed);
+            var reqEnv = root.GetProperty("environment").EnumerateObject().ToDictionary(p => p.Name, p => p.Value.GetString());
+            Assert.False(reqEnv.ContainsKey("SERVER_LOCK"));
+            Assert.Empty(root.GetProperty("lockRoots").EnumerateArray());
         }
         finally { directory.Delete(true); }
     }
