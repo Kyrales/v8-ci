@@ -814,6 +814,52 @@ fn gitflic_tag_context_uses_exact_tag_kind_and_rejects_missing_identity() {
 }
 
 #[test]
+fn gitflic_context_ignores_ci_job_name_across_pipeline_jobs() {
+    let mut variables = std::collections::BTreeMap::from([
+        ("CI_SERVER_URL", "https://gitflic.ru"),
+        ("CI_PROJECT_NAMESPACE", "rt-vt"),
+        ("CI_PROJECT_NAME", "sppr"),
+        ("CI_PIPELINE_ID", "1831"),
+        ("CI_PIPELINE_IID", "1831"),
+        ("CI_JOB_NAME", "v8_ci"),
+        ("CI_COMMIT_SHA", "0123456789abcdef"),
+        ("CI_COMMIT_REF_NAME", "develop"),
+        ("CI_COMMIT_TAG", ""),
+        ("CI_PIPELINE_SOURCE", "push"),
+        ("GITFLIC_USER_LOGIN", "example-user"),
+    ]);
+    let initial = v8_ci::ci_context::CiContext::from_gitflic(|name| {
+        variables.get(name).map(|value| (*value).to_owned())
+    })
+    .expect("initial GitFlic context");
+    assert_eq!(
+        initial.logical_job_name, None,
+        "per-job CI_JOB_NAME must not be part of immutable pipeline context"
+    );
+
+    variables.insert("CI_JOB_NAME", "report_publish");
+    let continuation = v8_ci::ci_context::CiContext::from_gitflic(|name| {
+        variables.get(name).map(|value| (*value).to_owned())
+    })
+    .expect("continuation GitFlic context");
+    assert_eq!(initial, continuation);
+
+    variables.insert("CI_JOB_NAME", "");
+    let empty_job = v8_ci::ci_context::CiContext::from_gitflic(|name| {
+        variables.get(name).map(|value| (*value).to_owned())
+    })
+    .expect("empty job GitFlic context");
+    assert_eq!(initial, empty_job);
+
+    variables.remove("CI_JOB_NAME");
+    let unset_job = v8_ci::ci_context::CiContext::from_gitflic(|name| {
+        variables.get(name).map(|value| (*value).to_owned())
+    })
+    .expect("unset job GitFlic context");
+    assert_eq!(initial, unset_job);
+}
+
+#[test]
 fn canonical_snapshot_fingerprint_is_stable_and_contains_refs_not_secrets() {
     let first = serde_json::json!({
         "notify": { "token": "${TELEGRAM_TOKEN}" },
