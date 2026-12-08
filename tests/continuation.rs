@@ -1206,13 +1206,39 @@ fn exported_generation_is_advanced_atomically_and_legacy_state_recovers() {
     assert_eq!(store.record().unwrap().state, GenerationState::Ready);
 }
 
+#[cfg(unix)]
+fn trusted_tempdir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = if unsafe { libc::geteuid() } == 0 {
+        tempfile::tempdir_in("/root")
+            .or_else(|_| tempfile::tempdir_in("/"))
+            .unwrap()
+    } else {
+        tempfile::tempdir().unwrap()
+    };
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    dir
+}
+
+#[cfg(not(unix))]
+fn trusted_tempdir() -> tempfile::TempDir {
+    tempfile::tempdir().unwrap()
+}
+
 #[test]
 fn trusted_bootstrap_records_actual_binary_identity_and_rejects_outside_root() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = trusted_tempdir();
     let tools = temp.path().join("tools");
     fs::create_dir_all(&tools).unwrap();
     let binary = tools.join(if cfg!(windows) { "v8-ci.exe" } else { "v8-ci" });
     fs::copy(std::env::current_exe().unwrap(), &binary).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tools, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let digest = format!("{:x}", Sha256::digest(fs::read(&binary).unwrap()));
     let trusted = verify_trusted_binary(&binary, &policy(temp.path())).unwrap();
     assert_eq!(trusted.product, env!("CARGO_PKG_NAME"));
@@ -1252,9 +1278,10 @@ fn trusted_bootstrap_rejects_world_writable_acl() {
 fn trusted_bootstrap_rejects_writable_or_symlinked_binary() {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
-    let temp = tempfile::tempdir().unwrap();
+    let temp = trusted_tempdir();
     let tools = temp.path().join("tools");
     fs::create_dir_all(&tools).unwrap();
+    fs::set_permissions(&tools, fs::Permissions::from_mode(0o755)).unwrap();
     let binary = tools.join("v8-ci");
     fs::copy(std::env::current_exe().unwrap(), &binary).unwrap();
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o777)).unwrap();
@@ -1264,6 +1291,33 @@ fn trusted_bootstrap_rejects_writable_or_symlinked_binary() {
     let link = tools.join("linked-v8-ci");
     symlink(&binary, &link).unwrap();
     assert!(verify_trusted_binary(&link, &policy(temp.path())).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn trusted_bootstrap_rejects_writable_parent_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    use v8_ci::continuation::TrustedBinaryError;
+
+    let temp = trusted_tempdir();
+    let tools = temp.path().join("tools");
+    fs::create_dir_all(&tools).unwrap();
+    let binary = tools.join("v8-ci");
+    fs::copy(std::env::current_exe().unwrap(), &binary).unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&tools, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(verify_trusted_binary(&binary, &policy(temp.path())).is_ok());
+
+    for mode in [0o775, 0o777] {
+        fs::set_permissions(&tools, fs::Permissions::from_mode(mode)).unwrap();
+        let err = verify_trusted_binary(&binary, &policy(temp.path())).unwrap_err();
+        assert!(
+            matches!(err, TrustedBinaryError::InsecureOwnershipOrMode),
+            "unexpected error for mode {mode:#o}: {err:?}"
+        );
+    }
+
+    fs::set_permissions(&tools, fs::Permissions::from_mode(0o755)).unwrap();
 }
 #[test]
 fn exact_clean_managed_removes_only_selected_fresh_terminal_run() {

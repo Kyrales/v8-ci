@@ -126,6 +126,7 @@ public partial class ServersView
                 ShowResult("Выберите существующий Linux-файл v8-ci на текущем ПК по полному пути.",false);
                 local.Focus();return;
             }
+            autoCleanFeedback = null;
             try
             {
                 var manifest = profile.BinaryPath.EndsWith("/tools/v8-ci",StringComparison.Ordinal) && profile.CiProvider == "GitLab"
@@ -164,22 +165,19 @@ public partial class ServersView
                         succeeded = false;
                     }
                 }
-                if (result.Succeeded && (autoClean.IsChecked == true || existingClean is not null || cleanInspectionError is not null))
+                if (result.Succeeded && autoClean.IsChecked == true)
                 {
                     try
                     {
-                        var cleanStatus = autoClean.IsChecked == true
-                            ? await cleaner.EnsureAsync(retentionDays,ct)
-                            : await cleaner.InspectAsync(ct);
-                        if (cleanStatus is null || !cleanStatus.Enabled || !cleanStatus.Active)
-                            throw new InvalidOperationException(cleanStatus?.Description ?? cleanInspectionError ?? "Расписание не найдено.");
-                        StatusText.Text += " Автоматическая очистка: " + cleanStatus.Description;
+                        var cleanStatus = await cleaner.EnsureAsync(retentionDays,ct);
+                        if (cleanStatus is not { Enabled: true, Active: true })
+                            throw new InvalidOperationException(cleanStatus?.Description ?? "Расписание не найдено.");
+                        autoCleanFeedback = (cleanStatus.Description, true);
                     }
                     catch (Exception error) when (error is IOException or InvalidOperationException or ArgumentException or
                         System.Text.Json.JsonException or TimeoutException or Renci.SshNet.Common.SshException)
                     {
-                        StatusText.Text += " Автоматическую очистку настроить не удалось: " + error.Message;
-                        succeeded=false;
+                        autoCleanFeedback = ("Автоматическую очистку настроить не удалось: " + error.Message, false);
                     }
                 }
                 if (!result.Succeeded && result.Inspection.DockerStatus == ServerDockerStatus.Unknown)
