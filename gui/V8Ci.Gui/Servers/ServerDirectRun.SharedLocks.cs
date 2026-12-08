@@ -49,8 +49,19 @@ internal sealed record SharedLockPreflightResult(
     SharedLockRepairPlan? RepairPlan,
     SharedLockDiagnostic[] Diagnostics);
 
+internal sealed record SharedLockRepairApproval(bool Approved, string? SelectedGroupName);
+
 internal sealed partial class ServerDirectRun
 {
+    private const string RootPython = "if [ \"$(id -u)\" = 0 ]; then exec python3 -; elif command -v sudo >/dev/null 2>&1 && sudo -n true; then exec sudo -n python3 -; else printf '%s\\n' 'Нужны root или sudo без пароля.' >&2; exit 77; fi";
+
+    private sealed record SharedLockRepairExecutionResult(
+        bool Ok,
+        bool Stale,
+        string? Error,
+        string[]? CompletedActions,
+        string[]? PendingActions);
+
     private static readonly JsonSerializerOptions SharedLockJsonOptions = new()
     {
         PropertyNameCaseInsensitive = true,
@@ -146,6 +157,194 @@ internal sealed partial class ServerDirectRun
             ?? throw new IOException("Серверная проверка общих блокировок вернула пустой ответ.");
 
         return NormalizePreflightResult(parsed);
+    }
+
+    internal async Task<SharedLockPreflightResult> ApplySharedLockRepairAsync(
+        SharedLockRepairPlan plan,
+        SharedLockRepairApproval approval,
+        IReadOnlyList<SharedLockRequest> requests,
+        string? ciEnvFile,
+        IReadOnlyDictionary<string, string> localEnvironment,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(plan);
+        ArgumentNullException.ThrowIfNull(approval);
+        ArgumentNullException.ThrowIfNull(requests);
+        ArgumentNullException.ThrowIfNull(localEnvironment);
+
+        if (!approval.Approved)
+            throw new OperationCanceledException("Настройка общих блокировок отменена пользователем.");
+
+        var expectedPolicyPath = ValidateNonRootAbsoluteLinuxPath(profile.PolicyPath, nameof(profile.PolicyPath));
+        var planPolicyPath = ValidateNonRootAbsoluteLinuxPath(plan.PolicyPath, nameof(plan.PolicyPath));
+        if (!string.Equals(planPolicyPath, expectedPolicyPath, StringComparison.Ordinal))
+            throw new ArgumentException("Путь к политике хоста в плане настройки не совпадает с профилем сервера.", nameof(plan));
+
+        if (string.IsNullOrWhiteSpace(plan.PolicyFingerprint))
+            throw new ArgumentException("План настройки не содержит отпечаток политики хоста.", nameof(plan));
+
+        var selectedGroup = ResolveAndValidateRepairGroup(plan, approval);
+
+        var approvedRootsToAdd = (plan.ApprovedRootsToAdd ?? [])
+            .Select(root => ValidateNonRootAbsoluteLinuxPath(root, nameof(plan.ApprovedRootsToAdd)))
+            .ToArray();
+
+        var directoriesToPrepare = (plan.DirectoriesToPrepare ?? [])
+            .Select(dir =>
+            {
+                var validatedPath = ValidateNonRootAbsoluteLinuxPath(dir.Path, nameof(plan.DirectoriesToPrepare));
+                var validatedSegments = (dir.SegmentsToCreate ?? [])
+                    .Select(seg => ValidateNonRootAbsoluteLinuxPath(seg, nameof(dir.SegmentsToCreate)))
+                    .ToArray();
+                return dir with { Path = validatedPath, SegmentsToCreate = validatedSegments };
+            })
+            .ToArray();
+
+        var payload = new
+        {
+            policyPath = planPolicyPath,
+            policyFingerprint = plan.PolicyFingerprint,
+            sshUser = plan.SshUser,
+            approvedRootsToAdd,
+            directoriesToPrepare = directoriesToPrepare.Select(d => new
+            {
+                path = d.Path,
+                exists = d.Exists,
+                targetMode = d.TargetMode,
+                segmentsToCreate = d.SegmentsToCreate,
+                existingIdentity = d.ExistingIdentity
+            }).ToArray(),
+            grantPolicyRead = plan.GrantPolicyRead,
+            recommendedGroup = plan.RecommendedGroup,
+            groupCandidates = (plan.GroupCandidates ?? []).Select(c => new { name = c.Name, gid = c.Gid }).ToArray(),
+            selectedGroup
+        };
+
+        var script = PythonParameters(payload) + SharedLockRepairScript;
+        var repairResult = await ssh.RunAsync(RootPython, ct, script).ConfigureAwait(false);
+        ThrowIfRepairFailed(repairResult);
+
+        var recheck = await InspectSharedLocksAsync(requests, ciEnvFile, localEnvironment, ct).ConfigureAwait(false);
+        if (recheck.Status != SharedLockStatus.Ready)
+        {
+            var details = recheck.Diagnostics.Length > 0
+                ? string.Join("; ", recheck.Diagnostics.Select(d =>
+                    string.IsNullOrWhiteSpace(d.PathDisplay) ? d.Reason : $"{d.PathDisplay}: {d.Reason}"))
+                : $"итоговый статус {recheck.Status}";
+            throw new IOException($"После настройки общих блокировок повторная проверка без sudo не подтвердила готовность ({recheck.Status}): {details}");
+        }
+
+        return recheck;
+    }
+
+    private static string ValidateNonRootAbsoluteLinuxPath(string? path, string paramName)
+    {
+        var validated = ServerSsh.ValidateAbsolutePath(path ?? "");
+        if (validated == "/")
+            throw new ArgumentException("Путь не может быть корневым каталогом «/».", paramName);
+        return validated;
+    }
+
+    private static string? ResolveAndValidateRepairGroup(SharedLockRepairPlan plan, SharedLockRepairApproval approval)
+    {
+        var candidates = plan.GroupCandidates ?? [];
+        var directories = plan.DirectoriesToPrepare ?? [];
+
+        if (directories.Any(d => d.TargetMode is not ("2770" or "0700")))
+            throw new ArgumentException("План настройки содержит недопустимый целевой режим каталога.", nameof(plan));
+
+        var needsGroupMode = directories.Any(d => string.Equals(d.TargetMode, "2770", StringComparison.Ordinal));
+        var hasSingleUserMode = directories.Any(d => string.Equals(d.TargetMode, "0700", StringComparison.Ordinal));
+
+        string? selectedGroup;
+        if (candidates.Length > 1)
+        {
+            if (string.IsNullOrWhiteSpace(approval.SelectedGroupName) ||
+                !candidates.Any(c => string.Equals(c.Name, approval.SelectedGroupName, StringComparison.Ordinal)))
+            {
+                throw new ArgumentException("Выберите допустимую общую группу из списка кандидатов.", nameof(approval));
+            }
+            selectedGroup = approval.SelectedGroupName;
+        }
+        else if (candidates.Length == 1)
+        {
+            var onlyCandidate = candidates[0].Name;
+            if (approval.SelectedGroupName is not null)
+            {
+                if (!string.Equals(approval.SelectedGroupName, onlyCandidate, StringComparison.Ordinal))
+                    throw new ArgumentException($"Группа «{approval.SelectedGroupName}» отсутствует среди допустимых кандидатов.", nameof(approval));
+                selectedGroup = approval.SelectedGroupName;
+            }
+            else
+            {
+                selectedGroup = plan.RecommendedGroup ?? onlyCandidate;
+                if (!string.Equals(selectedGroup, onlyCandidate, StringComparison.Ordinal))
+                    throw new ArgumentException("Рекомендуемая группа плана не совпадает с допустимым кандидатом.", nameof(plan));
+            }
+        }
+        else
+        {
+            if (approval.SelectedGroupName is not null)
+            {
+                if (string.IsNullOrWhiteSpace(approval.SelectedGroupName) ||
+                    !string.Equals(approval.SelectedGroupName, plan.RecommendedGroup, StringComparison.Ordinal))
+                {
+                    throw new ArgumentException($"Группа «{approval.SelectedGroupName}» отсутствует среди допустимых кандидатов.", nameof(approval));
+                }
+                selectedGroup = approval.SelectedGroupName;
+            }
+            else
+            {
+                selectedGroup = plan.RecommendedGroup;
+            }
+        }
+
+        if (needsGroupMode && string.IsNullOrWhiteSpace(selectedGroup))
+            throw new ArgumentException("Для каталогов режима 2770 не определена согласованная общая группа.", nameof(approval));
+        if (hasSingleUserMode && candidates.Length == 0 && selectedGroup is not null)
+            throw new ArgumentException("Однопользовательский режим 0700 не допускает назначение сторонней группы.", nameof(approval));
+
+        return selectedGroup;
+    }
+
+    private static void ThrowIfRepairFailed(ServerCommandResult result)
+    {
+        SharedLockRepairExecutionResult? parsed = null;
+        if (!string.IsNullOrWhiteSpace(result.Output))
+        {
+            try
+            {
+                parsed = JsonSerializer.Deserialize<SharedLockRepairExecutionResult>(result.Output, SharedLockJsonOptions);
+            }
+            catch (JsonException)
+            {
+                parsed = null;
+            }
+        }
+
+        if (result.ExitCode == 0 && parsed is { Ok: true })
+            return;
+
+        if (parsed is not null && !parsed.Ok)
+        {
+            var parts = new List<string>();
+            if (parsed.Stale)
+                parts.Add("План настройки устарел — требуется повторная проверка.");
+            if (!string.IsNullOrWhiteSpace(parsed.Error))
+                parts.Add(parsed.Error.Trim());
+            if (parsed.CompletedActions is { Length: > 0 })
+                parts.Add("Выполненные действия: " + string.Join("; ", parsed.CompletedActions) + ".");
+            if (parsed.PendingActions is { Length: > 0 })
+                parts.Add("Невыполненные действия: " + string.Join("; ", parsed.PendingActions) + ".");
+            throw new IOException(string.Join(" ", parts));
+        }
+
+        var reason = string.IsNullOrWhiteSpace(result.Error)
+            ? result.Output.Trim()
+            : result.Error.Trim();
+        if (string.IsNullOrWhiteSpace(reason))
+            reason = $"код завершения {result.ExitCode}";
+        throw new IOException($"Не удалось применить настройку общих блокировок на сервере: {reason}");
     }
 
     private static SharedLockPreflightResult NormalizePreflightResult(SharedLockPreflightResult result)
@@ -648,7 +847,7 @@ def parse_and_validate_host_policy(text, policy_path):
   max_file_bytes = _expect_pos_int(cont['max_handoff_file_bytes'], 'continuation.max_handoff_file_bytes', _PROTOCOL_MAX_HANDOFF_FILE_BYTES)
   if max_file_bytes > max_bytes:
    raise ValueError('max_handoff_file_bytes превышает max_handoff_bytes')
- return {'approved_shared_lock_roots': approved_raw}
+ return {'approved_shared_lock_roots': approved_raw, 'document': doc}
 """;
 
     internal const string SharedLockInspectorPython = """"
@@ -1413,4 +1612,534 @@ def inspect_shared_locks_main():
         "_POLICY_PARSER_CODE = " + JsonSerializer.Serialize(SharedLockPolicyParserPython) + "\n" +
         SharedLockInspectorPython + "\n" +
         "inspect_shared_locks_main()\n";
+
+    internal const string SharedLockRepairPython = """
+import errno, hashlib, json, math, os, posixpath, re, shutil, stat, subprocess, sys, uuid
+
+_PRIVILEGED_GROUPS = {
+ 'root', 'sudo', 'wheel', 'adm', 'admin', 'docker', 'shadow',
+ 'staff', 'disk', 'sys', 'kmem', 'tty', 'video', 'audio',
+ 'plugdev', 'netdev', 'lxd', 'libvirt', 'systemd-journal'
+}
+_MAX_POLICY_BYTES = 1048576
+_WIN_DRIVE_RE = re.compile(r'^[A-Za-z]:')
+_YAML_BARE_KEY_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_-]*$')
+_YAML_RESERVED_WORDS = {'true', 'false', 'null', 'yes', 'no', 'on', 'off', '~'}
+_SAFE_USERNAME_RE = re.compile(r'^[A-Za-z0-9_.-]+$')
+
+class _StalePlanError(RuntimeError):
+ pass
+
+def _validate_shared_linux_path(candidate):
+ if not isinstance(candidate, str) or not candidate.strip():
+  return None, 'путь не должен быть пустым'
+ if any(ord(c) < 32 or ord(c) == 127 for c in candidate):
+  return None, 'путь содержит недопустимые управляющие символы'
+ if '\\' in candidate or _WIN_DRIVE_RE.match(candidate):
+  return None, 'путь Windows не может использоваться для общей серверной блокировки Linux'
+ if not candidate.startswith('/'):
+  return None, 'относительный путь не допускается'
+ normalized = candidate.rstrip('/')
+ if not normalized:
+  return None, 'корневой каталог «/» не допускается'
+ if '..' in normalized.split('/'):
+  return None, 'сегменты «..» не допускаются'
+ return normalized, None
+
+def _format_yaml_scalar(value):
+ if value is None:
+  return 'null'
+ if isinstance(value, bool):
+  return 'true' if value else 'false'
+ if isinstance(value, int):
+  return str(value)
+ if isinstance(value, float):
+  if not math.isfinite(value):
+   raise ValueError('некорректное числовое значение с плавающей точкой в политике')
+  return repr(value)
+ if isinstance(value, str):
+  encoded = json.dumps(value, ensure_ascii=False)
+  return encoded.replace('\u0085', '\\u0085').replace('\u2028', '\\u2028').replace('\u2029', '\\u2029')
+ raise ValueError(f'неподдерживаемый тип значения YAML: {type(value).__name__}')
+
+def _format_yaml_key(key):
+ if _YAML_BARE_KEY_RE.match(key) and key.lower() not in _YAML_RESERVED_WORDS:
+  return key
+ return _format_yaml_scalar(key)
+
+def _is_empty_or_scalar(value):
+ return not isinstance(value, (list, dict)) or len(value) == 0
+
+def _dump_yaml_inline(value):
+ if isinstance(value, list):
+  return '[]'
+ if isinstance(value, dict):
+  return '{}'
+ return _format_yaml_scalar(value)
+
+def _dump_yaml_block(value, indent=0):
+ pad = ' ' * indent
+ lines = []
+ if isinstance(value, dict):
+  if not value:
+   return pad + '{}'
+  for key, item in value.items():
+   fk = _format_yaml_key(key)
+   if _is_empty_or_scalar(item):
+    lines.append(f'{pad}{fk}: {_dump_yaml_inline(item)}')
+   else:
+    lines.append(f'{pad}{fk}:')
+    lines.append(_dump_yaml_block(item, indent + 2))
+  return '\n'.join(lines)
+ if isinstance(value, list):
+  if not value:
+   return pad + '[]'
+  for item in value:
+   if _is_empty_or_scalar(item):
+    lines.append(f'{pad}- {_dump_yaml_inline(item)}')
+   elif isinstance(item, dict):
+    entries = list(item.items())
+    first_k, first_v = entries[0]
+    if _is_empty_or_scalar(first_v):
+     lines.append(f'{pad}- {_format_yaml_key(first_k)}: {_dump_yaml_inline(first_v)}')
+     for k, v in entries[1:]:
+      fk = _format_yaml_key(k)
+      if _is_empty_or_scalar(v):
+       lines.append(f'{pad}  {fk}: {_dump_yaml_inline(v)}')
+      else:
+       lines.append(f'{pad}  {fk}:')
+       lines.append(_dump_yaml_block(v, indent + 4))
+    else:
+     lines.append(f'{pad}-')
+     lines.append(_dump_yaml_block(item, indent + 2))
+   else:
+    lines.append(f'{pad}-')
+    lines.append(_dump_yaml_block(item, indent + 2))
+  return '\n'.join(lines)
+ return pad + _format_yaml_scalar(value)
+
+def _types_match(left, right):
+ if type(left) is not type(right):
+  return False
+ if isinstance(left, dict):
+  return set(left.keys()) == set(right.keys()) and all(_types_match(left[k], right[k]) for k in left)
+ if isinstance(left, list):
+  return len(left) == len(right) and all(_types_match(a, b) for a, b in zip(left, right))
+ return True
+
+def update_host_policy_yaml(policy_text, policy_path, roots_to_add):
+ parsed = parse_and_validate_host_policy(policy_text, policy_path)
+ doc = dict(parsed['document'])
+ existing = list(parsed['approved_shared_lock_roots'])
+ updated_roots = list(existing)
+ for root in roots_to_add:
+  norm, err = _validate_shared_linux_path(root)
+  if err or norm is None:
+   raise ValueError(f'Некорректный путь для добавления в политику «{root}»: {err}')
+  if norm not in updated_roots:
+   updated_roots.append(norm)
+ doc['approved_shared_lock_roots'] = updated_roots
+ new_text = _dump_yaml_block(doc, 0) + '\n'
+ if len(new_text.encode('utf-8')) > _MAX_POLICY_BYTES:
+  raise ValueError('Обновлённый файл политики превышает допустимый размер 1 МБ.')
+ reparsed = parse_and_validate_host_policy(new_text, policy_path)
+ if reparsed['document'] != doc or not _types_match(reparsed['document'], doc):
+  raise RuntimeError('Внутренняя ошибка сериализации политики: проверка round-trip не пройдена.')
+ return new_text
+
+def _check_file_chain_no_symlinks(abs_path):
+ norm, err = _validate_shared_linux_path(abs_path)
+ if err or norm is None:
+  raise ValueError(f'Некорректный путь файла политики «{abs_path}»: {err}')
+ parts = [p for p in norm.split('/') if p]
+ cur = '/'
+ for idx, part in enumerate(parts):
+  cur = '/' + part if cur == '/' else cur + '/' + part
+  try:
+   st = os.lstat(cur)
+  except FileNotFoundError:
+   raise _StalePlanError(f'Файл политики «{norm}» отсутствует (не найден «{cur}»). Выполните повторную проверку.')
+  except OSError as exc:
+   raise RuntimeError(f'Ошибка доступа к «{cur}»: {exc.strerror or exc}.')
+  if stat.S_ISLNK(st.st_mode):
+   raise _StalePlanError(f'Обнаружена символическая ссылка в пути политики «{cur}». Выполните повторную проверку.')
+  if idx < len(parts) - 1 and not stat.S_ISDIR(st.st_mode):
+   raise _StalePlanError(f'Родительский сегмент политики «{cur}» не является каталогом. Выполните повторную проверку.')
+  if idx == len(parts) - 1 and not stat.S_ISREG(st.st_mode):
+   raise _StalePlanError(f'Файл политики «{norm}» не является обычным файлом. Выполните повторную проверку.')
+
+def _check_dir_chain_no_symlinks(abs_path):
+ parts = [p for p in abs_path.split('/') if p]
+ cur = '/'
+ existing_ancestor = '/'
+ missing_segments = []
+ st = None
+ for idx, part in enumerate(parts):
+  cur = '/' + part if cur == '/' else cur + '/' + part
+  try:
+   st = os.lstat(cur)
+  except FileNotFoundError:
+   missing_segments.append(cur)
+   rem = cur
+   for tail in parts[idx + 1:]:
+    rem = rem + '/' + tail
+    missing_segments.append(rem)
+   return {
+    'exists': False,
+    'existingAncestor': existing_ancestor,
+    'missingSegments': missing_segments,
+    'stat': None
+   }
+  except OSError as exc:
+   raise RuntimeError(f'Ошибка проверки сегмента «{cur}»: {exc.strerror or exc}.')
+  if stat.S_ISLNK(st.st_mode):
+   raise _StalePlanError(f'Обнаружена символическая ссылка «{cur}». Выполните повторную проверку.')
+  if not stat.S_ISDIR(st.st_mode):
+   raise _StalePlanError(f'Сегмент «{cur}» не является каталогом. Выполните повторную проверку.')
+  existing_ancestor = cur
+ return {
+  'exists': True,
+  'existingAncestor': existing_ancestor,
+  'missingSegments': [],
+  'stat': st
+ }
+
+def _scan_protocol_files_privileged(dir_path):
+ with os.scandir(dir_path) as it:
+  entries = sorted(it, key=lambda e: e.name)
+ for entry in entries:
+  name = entry.name
+  if not (name.endswith('.lock') or name.endswith('.owner.json') or name.endswith('.dirty')):
+   continue
+  st = os.lstat(entry.path)
+  if stat.S_ISLNK(st.st_mode):
+   raise _StalePlanError(f'Обнаружена символическая ссылка среди файлов протокола «{entry.path}». Выполните повторную проверку.')
+  if not stat.S_ISREG(st.st_mode):
+   raise _StalePlanError(f'Объект протокола «{entry.path}» не является обычным файлом. Выполните повторную проверку.')
+  mode = stat.S_IMODE(st.st_mode)
+  if (mode & 0o660) != 0o660 or (mode & 0o007) != 0:
+   raise _StalePlanError(f'Обнаружен несовместимый файл протокола «{entry.path}» с правами {mode:04o}. Выполните повторную проверку.')
+
+def _open_dir_chain_nofollow(abs_dir):
+ norm, err = _validate_shared_linux_path(abs_dir) if abs_dir != '/' else ('/', None)
+ if err or norm is None:
+  raise ValueError(f'Некорректный каталог «{abs_dir}»: {err}')
+ flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0)
+ fd = os.open('/', flags)
+ if norm == '/':
+  return fd
+ for part in [p for p in norm.split('/') if p]:
+  try:
+   next_fd = os.open(part, flags, dir_fd=fd)
+  finally:
+   os.close(fd)
+  fd = next_fd
+ return fd
+
+def _lookup_user(username):
+ import pwd
+ if not isinstance(username, str) or not _SAFE_USERNAME_RE.match(username):
+  raise ValueError(f'Некорректное имя SSH-пользователя «{username}».')
+ try:
+  pw = pwd.getpwnam(username)
+ except KeyError:
+  raise ValueError(f'SSH-пользователь «{username}» не найден в системе.')
+ return pw.pw_uid, pw.pw_gid
+
+def _lookup_group(group_name):
+ import grp
+ if not isinstance(group_name, str) or not group_name or group_name in _PRIVILEGED_GROUPS:
+  raise ValueError(f'Группа «{group_name}» недопустима для настройки общих блокировок.')
+ try:
+  gr = grp.getgrnam(group_name)
+ except KeyError:
+  raise ValueError(f'Группа «{group_name}» не найдена на сервере.')
+ if gr.gr_gid == 0:
+  raise ValueError('Группа root (gid 0) запрещена для общих блокировок.')
+ return gr.gr_gid, list(gr.gr_mem)
+
+def _build_planned_actions(plan, selected_group):
+ actions = []
+ if plan.get('approvedRootsToAdd'):
+  actions.append(f'Обновление политики «{plan["policyPath"]}» (добавление {len(plan["approvedRootsToAdd"])} корн.)')
+ if plan.get('grantPolicyRead'):
+  via = f'группе {selected_group}' if selected_group else f'ACL пользователю {plan.get("sshUser")}'
+  actions.append(f'Выдача прав чтения политики «{plan["policyPath"]}» ({via})')
+ seen_segments = set()
+ for dp in plan.get('directoriesToPrepare') or []:
+  mode = dp['targetMode']
+  if not dp.get('exists'):
+   for seg in dp.get('segmentsToCreate') or []:
+    if seg not in seen_segments:
+     seen_segments.add(seg)
+     actions.append(f'Создание каталога «{seg}» ({mode})')
+  else:
+   actions.append(f'Настройка прав каталога «{dp["path"]}» ({mode})')
+ return actions
+
+def execute_shared_lock_repair(plan):
+ policy_path = plan.get('policyPath', '')
+ policy_fp = plan.get('policyFingerprint', '')
+ selected_group = plan.get('selectedGroup')
+ approved_to_add = list(plan.get('approvedRootsToAdd') or [])
+ directories = list(plan.get('directoriesToPrepare') or [])
+ grant_policy_read = bool(plan.get('grantPolicyRead'))
+ ssh_user = plan.get('sshUser') or ''
+
+ pending_actions = _build_planned_actions(plan, selected_group)
+ completed_actions = []
+
+ def complete_one():
+  if pending_actions:
+   completed_actions.append(pending_actions.pop(0))
+
+ try:
+  _check_file_chain_no_symlinks(policy_path)
+  policy_dir = posixpath.dirname(policy_path)
+  policy_name = posixpath.basename(policy_path)
+
+  policy_dir_fd = _open_dir_chain_nofollow(policy_dir)
+  try:
+   p_fd = os.open(policy_name, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0), dir_fd=policy_dir_fd)
+   with os.fdopen(p_fd, 'rb') as stream:
+    p_stat = os.fstat(stream.fileno())
+    if not stat.S_ISREG(p_stat.st_mode):
+     raise _StalePlanError(f'Политика «{policy_path}» не является обычным файлом. Выполните повторную проверку.')
+    if p_stat.st_size > _MAX_POLICY_BYTES:
+     raise ValueError(f'Размер политики «{policy_path}» превышает 1 МБ.')
+    raw_policy = stream.read(_MAX_POLICY_BYTES + 1)
+    if len(raw_policy) > _MAX_POLICY_BYTES:
+     raise ValueError(f'Размер политики «{policy_path}» превышает 1 МБ.')
+  finally:
+   os.close(policy_dir_fd)
+
+  current_fp = hashlib.sha256(raw_policy).hexdigest()
+  if current_fp != policy_fp:
+   raise _StalePlanError(f'План настройки устарел: файл политики «{policy_path}» изменился. Выполните повторную проверку.')
+
+  policy_text = raw_policy.decode('utf-8', errors='strict')
+  parse_and_validate_host_policy(policy_text, policy_path)
+  orig_uid = p_stat.st_uid
+  orig_gid = p_stat.st_gid
+  orig_mode = stat.S_IMODE(p_stat.st_mode)
+  orig_dev_ino = (p_stat.st_dev, p_stat.st_ino)
+
+  for root in approved_to_add:
+   norm_root, root_err = _validate_shared_linux_path(root)
+   if root_err or norm_root is None:
+    raise ValueError(f'Некорректный shared-корень «{root}»: {root_err}')
+   root_chain = _check_dir_chain_no_symlinks(norm_root)
+   if root_chain['exists']:
+    if os.path.realpath(norm_root) != norm_root:
+     raise _StalePlanError(f'План настройки устарел: путь «{norm_root}» не является каноническим. Выполните повторную проверку.')
+    _scan_protocol_files_privileged(norm_root)
+
+  for dp in directories:
+   dir_path, dir_err = _validate_shared_linux_path(dp.get('path'))
+   if dir_err or dir_path is None:
+    raise ValueError(f'Некорректный путь каталога «{dp.get("path")}»: {dir_err}')
+   if dp.get('targetMode') not in ('2770', '0700'):
+    raise ValueError(f'Недопустимый целевой режим «{dp.get("targetMode")}» для каталога «{dir_path}».')
+   dir_chain = _check_dir_chain_no_symlinks(dir_path)
+   if dp.get('exists'):
+    if not dir_chain['exists']:
+     raise _StalePlanError(f'План настройки устарел: каталог «{dir_path}» был удалён. Выполните повторную проверку.')
+    if os.path.realpath(dir_path) != dir_path:
+     raise _StalePlanError(f'План настройки устарел: каталог «{dir_path}» не является каноническим. Выполните повторную проверку.')
+    st = dir_chain['stat']
+    if f'{st.st_dev}:{st.st_ino}' != dp.get('existingIdentity'):
+     raise _StalePlanError(f'План настройки устарел: физическая идентичность каталога «{dir_path}» изменилась. Выполните повторную проверку.')
+    _scan_protocol_files_privileged(dir_path)
+   else:
+    if dir_chain['exists']:
+     raise _StalePlanError(f'План настройки устарел: каталог «{dir_path}» уже создан. Выполните повторную проверку.')
+    segs = list(dp.get('segmentsToCreate') or [])
+    if not segs or segs[-1] != dir_path:
+     raise ValueError(f'Некорректный список создаваемых сегментов для «{dir_path}».')
+    for seg in segs:
+     _, seg_err = _validate_shared_linux_path(seg)
+     if seg_err:
+      raise ValueError(f'Некорректный сегмент «{seg}»: {seg_err}')
+    if dir_chain['missingSegments'] != segs:
+     raise _StalePlanError(f'План настройки устарел: родительская иерархия для «{dir_path}» изменилась. Выполните повторную проверку.')
+
+  needs_user_lookup = grant_policy_read or any(dp.get('targetMode') == '0700' for dp in directories) or selected_group is not None
+  ssh_uid = None
+  ssh_primary_gid = None
+  if needs_user_lookup:
+   ssh_uid, ssh_primary_gid = _lookup_user(ssh_user)
+
+  target_gid = None
+  if selected_group is not None:
+   cand_names = [c['name'] for c in (plan.get('groupCandidates') or [])]
+   if cand_names and selected_group not in cand_names:
+    raise ValueError(f'Выбранная группа «{selected_group}» отсутствует в плане настройки.')
+   if not cand_names and selected_group != plan.get('recommendedGroup'):
+    raise ValueError(f'Выбранная группа «{selected_group}» не согласована планом настройки.')
+   target_gid, members = _lookup_group(selected_group)
+   if ssh_primary_gid != target_gid and ssh_user not in members:
+    raise ValueError(f'Пользователь «{ssh_user}» не состоит в выбранной группе «{selected_group}».')
+  else:
+   if any(dp.get('targetMode') == '2770' for dp in directories):
+    raise ValueError('Для каталогов режима 2770 требуется согласованная группа.')
+   if grant_policy_read and not shutil.which('setfacl'):
+    raise RuntimeError('Утилита setfacl не найдена для выдачи точечного чтения политики без общей группы.')
+
+  if approved_to_add:
+   new_policy_text = update_host_policy_yaml(policy_text, policy_path, approved_to_add)
+   new_policy_bytes = new_policy_text.encode('utf-8')
+   policy_dir_fd = _open_dir_chain_nofollow(policy_dir)
+   tmp_name = f'.{policy_name}.tmp.{os.getpid()}.{uuid.uuid4().hex}'
+   tmp_created = False
+   try:
+    check_fd = os.open(policy_name, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0), dir_fd=policy_dir_fd)
+    acl_blob = None
+    try:
+     cur_stat = os.fstat(check_fd)
+     if (cur_stat.st_dev, cur_stat.st_ino) != orig_dev_ino:
+      raise _StalePlanError(f'План настройки устарел: файл политики «{policy_path}» был заменён. Выполните повторную проверку.')
+     if hasattr(os, 'listxattr') and hasattr(os, 'getxattr'):
+      try:
+       if 'system.posix_acl_access' in os.listxattr(check_fd):
+        acl_blob = os.getxattr(check_fd, 'system.posix_acl_access')
+      except OSError:
+       acl_blob = None
+    finally:
+     os.close(check_fd)
+
+    tmp_fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600, dir_fd=policy_dir_fd)
+    tmp_created = True
+    try:
+     view = memoryview(new_policy_bytes)
+     while view:
+      written = os.write(tmp_fd, view)
+      view = view[written:]
+     os.fsync(tmp_fd)
+     if acl_blob is not None and hasattr(os, 'setxattr'):
+      try:
+       os.setxattr(tmp_fd, 'system.posix_acl_access', acl_blob)
+      except OSError:
+       pass
+     os.fchown(tmp_fd, orig_uid, orig_gid)
+     os.fchmod(tmp_fd, orig_mode & 0o640)
+    finally:
+     os.close(tmp_fd)
+
+    os.replace(tmp_name, policy_name, src_dir_fd=policy_dir_fd, dst_dir_fd=policy_dir_fd)
+    tmp_created = False
+    if hasattr(os, 'fsync'):
+     try:
+      os.fsync(policy_dir_fd)
+     except OSError:
+      pass
+   except BaseException:
+    if tmp_created:
+     try:
+      os.unlink(tmp_name, dir_fd=policy_dir_fd)
+     except OSError:
+      pass
+    raise
+   finally:
+    os.close(policy_dir_fd)
+   complete_one()
+
+  if grant_policy_read:
+   policy_dir_fd = _open_dir_chain_nofollow(policy_dir)
+   try:
+    p_fd = os.open(policy_name, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0), dir_fd=policy_dir_fd)
+    try:
+     p_stat = os.fstat(p_fd)
+     if not stat.S_ISREG(p_stat.st_mode):
+      raise RuntimeError(f'Политика «{policy_path}» перестала быть обычным файлом.')
+     cur_mode = stat.S_IMODE(p_stat.st_mode)
+     if target_gid is not None:
+      os.fchown(p_fd, p_stat.st_uid, target_gid)
+      os.fchmod(p_fd, (cur_mode | 0o040) & 0o640)
+     else:
+      os.fchmod(p_fd, cur_mode & 0o640)
+    finally:
+     os.close(p_fd)
+   finally:
+    os.close(policy_dir_fd)
+   if target_gid is None:
+    proc = subprocess.run(['setfacl', '-m', f'u:{ssh_user}:r', policy_path], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15)
+    if proc.returncode != 0:
+     raise RuntimeError(f'Не удалось выдать ACL-доступ на чтение политики «{policy_path}»: {proc.stderr.strip() or proc.stdout.strip()}')
+   complete_one()
+
+  created_segments = set()
+  for dp in directories:
+   dir_path = dp['path']
+   target_mode = dp['targetMode']
+   if not dp.get('exists'):
+    for seg in dp.get('segmentsToCreate') or []:
+     if seg in created_segments:
+      continue
+     parent = posixpath.dirname(seg)
+     name = posixpath.basename(seg)
+     parent_fd = _open_dir_chain_nofollow(parent)
+     try:
+      os.mkdir(name, 0o700, dir_fd=parent_fd)
+      seg_fd = os.open(name, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0), dir_fd=parent_fd)
+      try:
+       if target_mode == '2770':
+        os.fchown(seg_fd, os.geteuid(), target_gid)
+        os.fchmod(seg_fd, 0o2770)
+       else:
+        os.fchown(seg_fd, ssh_uid, ssh_primary_gid)
+        os.fchmod(seg_fd, 0o700)
+      finally:
+       os.close(seg_fd)
+     finally:
+      os.close(parent_fd)
+     created_segments.add(seg)
+     complete_one()
+   else:
+    dir_fd = _open_dir_chain_nofollow(dir_path)
+    try:
+     d_stat = os.fstat(dir_fd)
+     if f'{d_stat.st_dev}:{d_stat.st_ino}' != dp.get('existingIdentity'):
+      raise RuntimeError(f'Физическая идентичность каталога «{dir_path}» изменилась перед изменением прав.')
+     if target_mode == '2770':
+      os.fchown(dir_fd, d_stat.st_uid, target_gid)
+      os.fchmod(dir_fd, 0o2770)
+     else:
+      os.fchown(dir_fd, ssh_uid, ssh_primary_gid)
+      os.fchmod(dir_fd, 0o700)
+    finally:
+     os.close(dir_fd)
+    complete_one()
+
+  return {
+   'ok': True,
+   'stale': False,
+   'error': None,
+   'completedActions': completed_actions,
+   'pendingActions': pending_actions
+  }
+ except _StalePlanError as err:
+  return {
+   'ok': False,
+   'stale': True,
+   'error': str(err),
+   'completedActions': completed_actions,
+   'pendingActions': pending_actions
+  }
+ except Exception as err:
+  return {
+   'ok': False,
+   'stale': False,
+   'error': str(err) or type(err).__name__,
+   'completedActions': completed_actions,
+   'pendingActions': pending_actions
+  }
+
+def apply_shared_lock_repair_main():
+ print(json.dumps(execute_shared_lock_repair(p), ensure_ascii=False))
+""";
+
+    internal static readonly string SharedLockRepairScript =
+        SharedLockPolicyParserPython + "\n" +
+        SharedLockRepairPython + "\n" +
+        "apply_shared_lock_repair_main()\n";
 }

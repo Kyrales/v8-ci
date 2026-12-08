@@ -622,6 +622,534 @@ public sealed class ServerDirectSharedLocksTests
         Assert.Equal(["v8ci", "ci-team"], names);
     }
 
+    [Fact]
+    public async Task ApplySharedLockRepair_UsesRootPythonAndReverifiesAsNormalSshUser()
+    {
+        var calls = new List<(string Command, string? Stdin)>();
+        var ssh = new FakeInspectSsh(req =>
+        {
+            calls.Add(req);
+            if (calls.Count == 1)
+            {
+                var payload = ExtractPayload(req.StandardInput!);
+                Assert.Equal("/srv/v8-ci/policy.yaml", payload.GetProperty("policyPath").GetString());
+                Assert.Equal(new string('a', 64), payload.GetProperty("policyFingerprint").GetString());
+                Assert.Equal("v8ci", payload.GetProperty("selectedGroup").GetString());
+                return new ServerCommandResult(0, JsonSerializer.Serialize(new
+                {
+                    ok = true,
+                    stale = false,
+                    error = (string?)null,
+                    completedActions = new[] { "Обновлена политика" },
+                    pendingActions = Array.Empty<string>()
+                }), "");
+            }
+
+            return new ServerCommandResult(0, JsonSerializer.Serialize(new
+            {
+                status = "Ready",
+                confirmedApprovedRoots = new[] { "/srv/v8-ci/locks/db" },
+                repairPlan = (object?)null,
+                diagnostics = Array.Empty<object>()
+            }), "");
+        });
+
+        var service = new ServerDirectRun(ssh, new ServerProfile { PolicyPath = "/srv/v8-ci/policy.yaml" }, @"C:\work\proj");
+        var plan = CreateSampleRepairPlan();
+        var requests = new[]
+        {
+            new SharedLockRequest(new JsonObject(), "infobase.locks", "database", "/srv/v8-ci/locks/db", "/srv/v8-ci/locks/db", null, false)
+        };
+
+        var result = await service.ApplySharedLockRepairAsync(
+            plan,
+            new SharedLockRepairApproval(Approved: true, SelectedGroupName: "v8ci"),
+            requests,
+            ciEnvFile: null,
+            new Dictionary<string, string>(),
+            default);
+
+        Assert.Equal(2, calls.Count);
+        Assert.Contains("sudo -n python3 -", calls[0].Command, StringComparison.Ordinal);
+        Assert.Equal("python3 -", calls[1].Command);
+        Assert.DoesNotContain("sudo", calls[1].Command, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(SharedLockStatus.Ready, result.Status);
+        Assert.Equal(["/srv/v8-ci/locks/db"], result.ConfirmedApprovedRoots);
+    }
+
+    [Fact]
+    public async Task ApplySharedLockRepair_ThrowsIOException_WhenNonPrivilegedRecheckIsNotReady()
+    {
+        var calls = 0;
+        var ssh = new FakeInspectSsh(_ =>
+        {
+            calls++;
+            if (calls == 1)
+            {
+                return new ServerCommandResult(0, JsonSerializer.Serialize(new
+                {
+                    ok = true,
+                    stale = false,
+                    error = (string?)null,
+                    completedActions = new[] { "Создан каталог" },
+                    pendingActions = Array.Empty<string>()
+                }), "");
+            }
+
+            return new ServerCommandResult(0, JsonSerializer.Serialize(new
+            {
+                status = "Blocked",
+                confirmedApprovedRoots = Array.Empty<string>(),
+                repairPlan = (object?)null,
+                diagnostics = new[]
+                {
+                    new
+                    {
+                        code = "dir_access_denied",
+                        fieldPath = "infobase.locks",
+                        pathDisplay = "/srv/v8-ci/locks/db",
+                        reason = "Обычный SSH-пользователь не имеет доступа к каталогу.",
+                        fixable = false
+                    }
+                }
+            }), "");
+        });
+
+        var service = new ServerDirectRun(ssh, new ServerProfile { PolicyPath = "/srv/v8-ci/policy.yaml" }, @"C:\work\proj");
+        var requests = new[]
+        {
+            new SharedLockRequest(new JsonObject(), "infobase.locks", "database", "/srv/v8-ci/locks/db", "/srv/v8-ci/locks/db", null, false)
+        };
+
+        var ex = await Assert.ThrowsAsync<IOException>(() => service.ApplySharedLockRepairAsync(
+            CreateSampleRepairPlan(),
+            new SharedLockRepairApproval(Approved: true, SelectedGroupName: "v8ci"),
+            requests,
+            null,
+            new Dictionary<string, string>(),
+            default));
+
+        Assert.Equal(2, calls);
+        Assert.Contains("/srv/v8-ci/locks/db", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("Обычный SSH-пользователь не имеет доступа", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ApplySharedLockRepair_RejectsStalePolicyFingerprint()
+    {
+        var calls = 0;
+        var ssh = new FakeInspectSsh(_ =>
+        {
+            calls++;
+            return new ServerCommandResult(0, JsonSerializer.Serialize(new
+            {
+                ok = false,
+                stale = true,
+                error = "План настройки устарел: файл политики изменился. Выполните повторную проверку.",
+                completedActions = Array.Empty<string>(),
+                pendingActions = new[] { "Обновление политики" }
+            }), "");
+        });
+
+        var service = new ServerDirectRun(ssh, new ServerProfile { PolicyPath = "/srv/v8-ci/policy.yaml" }, @"C:\work\proj");
+        var requests = new[]
+        {
+            new SharedLockRequest(new JsonObject(), "infobase.locks", "database", "/srv/v8-ci/locks/db", "/srv/v8-ci/locks/db", null, false)
+        };
+
+        var ex = await Assert.ThrowsAsync<IOException>(() => service.ApplySharedLockRepairAsync(
+            CreateSampleRepairPlan(),
+            new SharedLockRepairApproval(Approved: true, SelectedGroupName: "v8ci"),
+            requests,
+            null,
+            new Dictionary<string, string>(),
+            default));
+
+        Assert.Equal(1, calls);
+        Assert.Contains("повторн", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Theory]
+    [InlineData(false, "v8ci")]
+    [InlineData(true, null)]
+    [InlineData(true, "")]
+    [InlineData(true, "nonexistent")]
+    [InlineData(true, "wheel")]
+    public async Task ApplySharedLockRepair_ThrowsIfSelectedGroupInvalidOrApprovalMissing(bool approved, string? selectedGroup)
+    {
+        var ssh = new FakeInspectSsh(_ => throw new InvalidOperationException("SSH should not be called"));
+        var service = new ServerDirectRun(ssh, new ServerProfile { PolicyPath = "/srv/v8-ci/policy.yaml" }, @"C:\work\proj");
+        var plan = CreateSampleRepairPlan() with
+        {
+            RecommendedGroup = null,
+            GroupCandidates = [new SharedLockGroupCandidate("v8ci", 1050), new SharedLockGroupCandidate("ci-team", 1051)]
+        };
+        var requests = new[]
+        {
+            new SharedLockRequest(new JsonObject(), "infobase.locks", "database", "/srv/v8-ci/locks/db", "/srv/v8-ci/locks/db", null, false)
+        };
+
+        await Assert.ThrowsAnyAsync<Exception>(() => service.ApplySharedLockRepairAsync(
+            plan,
+            new SharedLockRepairApproval(approved, selectedGroup),
+            requests,
+            null,
+            new Dictionary<string, string>(),
+            default));
+
+        Assert.Equal(0, ssh.Calls);
+    }
+
+    [Fact]
+    public void ApplySharedLockRepair_PreservesExistingPolicyFieldsAndNeverGrantsWriteToSshUser()
+    {
+        var repairScript = ServerDirectRun.SharedLockRepairScript;
+        Assert.Contains("os.replace", repairScript, StringComparison.Ordinal);
+        Assert.Contains("O_NOFOLLOW", repairScript, StringComparison.Ordinal);
+        Assert.Contains("0o2770", repairScript, StringComparison.Ordinal);
+        Assert.Contains("0o700", repairScript, StringComparison.Ordinal);
+        Assert.DoesNotContain("os.walk", repairScript, StringComparison.Ordinal);
+
+        var originalYaml = """
+            sonar_mounts:
+              - endpoint: "https://sonar.example"
+                root: "/srv/sonar"
+            resource_registry_root: /legacy/registry
+            allowed_env:
+              - CI_SERVER_VAR
+              - ALLURE_TOKEN
+            mount_roots:
+              - /srv/v8-ci/work
+            approved_shared_lock_roots:
+              - locks/allure
+            continuation:
+              managed_state_roots:
+                primary: "/srv/v8-ci"
+              ci_export_roots:
+                - "/srv/v8-ci/exports"
+              durable_lock_root: "/srv/v8-ci/durable"
+              runner_instance_id: runner-01
+              process_lease: 45s
+              max_handoff_bytes: 2097152
+              max_handoff_files: 128
+              max_handoff_file_bytes: 524288
+              trusted_tool_roots:
+                - "/srv/v8-ci/tools"
+            """;
+
+        var script = ServerDirectRun.SharedLockPolicyParserPython + "\n" +
+                     ServerDirectRun.SharedLockRepairPython + "\n" + """
+            import hashlib, io, json, os, stat, types
+
+            orig_text = p['originalYaml']
+            orig_bytes = orig_text.encode('utf-8')
+            orig_fp = hashlib.sha256(orig_bytes).hexdigest()
+            orig_doc = parse_and_validate_host_policy(orig_text, '/srv/v8-ci/policy.yaml')['document']
+
+            # 1. Direct YAML update preserves every unrelated field and relative approved_shared_lock_roots entry
+            updated_yaml = update_host_policy_yaml(orig_text, '/srv/v8-ci/policy.yaml', ['/srv/v8-ci/locks/db'])
+            updated_doc = parse_and_validate_host_policy(updated_yaml, '/srv/v8-ci/policy.yaml')['document']
+            assert updated_doc['sonar_mounts'] == orig_doc['sonar_mounts']
+            assert updated_doc['resource_registry_root'] == orig_doc['resource_registry_root']
+            assert updated_doc['allowed_env'] == orig_doc['allowed_env']
+            assert updated_doc['mount_roots'] == orig_doc['mount_roots']
+            assert updated_doc['continuation'] == orig_doc['continuation']
+            assert updated_doc['approved_shared_lock_roots'] == ['locks/allure', '/srv/v8-ci/locks/db']
+
+            # 2. In-memory POSIX VFS simulation for execute_shared_lock_repair
+            def make_vfs():
+                return {
+                    '/': {'type': 'dir', 'uid': 0, 'gid': 0, 'mode': 0o755, 'dev': 1, 'ino': 1},
+                    '/srv': {'type': 'dir', 'uid': 0, 'gid': 0, 'mode': 0o755, 'dev': 1, 'ino': 2},
+                    '/srv/v8-ci': {'type': 'dir', 'uid': 0, 'gid': 2500, 'mode': 0o750, 'dev': 1, 'ino': 3},
+                    '/srv/v8-ci/policy.yaml': {'type': 'file', 'uid': 0, 'gid': 0, 'mode': 0o600, 'dev': 1, 'ino': 10, 'data': orig_bytes},
+                    '/srv/v8-ci/existing': {'type': 'dir', 'uid': 0, 'gid': 0, 'mode': 0o755, 'dev': 1, 'ino': 20},
+                    '/srv/v8-ci/existing/deadbeef.lock': {'type': 'file', 'uid': 1000, 'gid': 2500, 'mode': 0o660, 'dev': 1, 'ino': 21, 'data': b''},
+                }
+
+            vfs = make_vfs()
+            next_ino = [100]
+            fd_table = {}
+            next_fd = [10]
+            chmod_log = []
+            chown_log = []
+            unlink_log = []
+
+            def resolve_node(path, dir_fd=None):
+                if dir_fd is not None:
+                    base = fd_table[dir_fd]['path']
+                    return base.rstrip('/') + '/' + path if base != '/' else '/' + path
+                return path
+
+            def fake_lstat(path):
+                if path not in vfs:
+                    raise FileNotFoundError(2, 'No such file or directory', path)
+                n = vfs[path]
+                kind = {'dir': stat.S_IFDIR, 'file': stat.S_IFREG, 'link': stat.S_IFLNK}[n['type']]
+                return types.SimpleNamespace(
+                    st_mode=kind | n['mode'], st_uid=n['uid'], st_gid=n['gid'],
+                    st_dev=n['dev'], st_ino=n['ino'], st_size=len(n.get('data', b'')))
+
+            def fake_open(path, flags, mode=0o777, dir_fd=None):
+                full = resolve_node(path, dir_fd)
+                is_creat = bool(flags & os.O_CREAT)
+                is_excl = bool(flags & os.O_EXCL)
+                if is_creat:
+                    if is_excl and full in vfs:
+                        raise FileExistsError(17, 'File exists', full)
+                    next_ino[0] += 1
+                    vfs[full] = {'type': 'file', 'uid': 0, 'gid': 0, 'mode': mode & 0o777, 'dev': 1, 'ino': next_ino[0], 'data': b''}
+                else:
+                    if full not in vfs:
+                        raise FileNotFoundError(2, 'No such file or directory', full)
+                    if vfs[full]['type'] == 'link':
+                        raise OSError(40, 'Too many levels of symbolic links', full)
+                fd = next_fd[0]
+                next_fd[0] += 1
+                fd_table[fd] = {'path': full}
+                return fd
+
+            def fake_fdopen(fd, mode='r'):
+                node = vfs[fd_table[fd]['path']]
+                bio = io.BytesIO(node['data'])
+                orig_close = bio.close
+                bio.fileno = lambda: fd
+                bio.close = lambda: (fd_table.pop(fd, None), orig_close())
+                return bio
+
+            def fake_write(fd, data):
+                node = vfs[fd_table[fd]['path']]
+                b = bytes(data)
+                node['data'] += b
+                return len(b)
+
+            def fake_fstat(fd):
+                return fake_lstat(fd_table[fd]['path'])
+
+            def fake_fchown(fd, uid, gid):
+                p_item = fd_table[fd]['path']
+                vfs[p_item]['uid'] = uid
+                vfs[p_item]['gid'] = gid
+                chown_log.append((p_item, uid, gid))
+
+            def fake_fchmod(fd, mode):
+                p_item = fd_table[fd]['path']
+                vfs[p_item]['mode'] = mode
+                chmod_log.append((p_item, mode))
+
+            def fake_close(fd):
+                fd_table.pop(fd, None)
+
+            def fake_mkdir(path, mode=0o777, dir_fd=None):
+                full = resolve_node(path, dir_fd)
+                if full in vfs:
+                    raise FileExistsError(17, 'File exists', full)
+                next_ino[0] += 1
+                vfs[full] = {'type': 'dir', 'uid': 0, 'gid': 0, 'mode': mode & 0o777, 'dev': 1, 'ino': next_ino[0]}
+
+            def fake_replace(src, dst, src_dir_fd=None, dst_dir_fd=None):
+                s = resolve_node(src, src_dir_fd)
+                d = resolve_node(dst, dst_dir_fd)
+                vfs[d] = vfs.pop(s)
+
+            def fake_unlink(path, dir_fd=None):
+                full = resolve_node(path, dir_fd)
+                unlink_log.append(full)
+                vfs.pop(full, None)
+
+            class FakeEntry:
+                def __init__(self, name, path):
+                    self.name = name
+                    self.path = path
+            class FakeScandir:
+                def __init__(self, entries): self.entries = entries
+                def __enter__(self): return iter(self.entries)
+                def __exit__(self, *a): pass
+            def fake_scandir(path):
+                prefix = path.rstrip('/') + '/'
+                children = []
+                for k in sorted(vfs.keys()):
+                    if k.startswith(prefix) and '/' not in k[len(prefix):]:
+                        children.append(FakeEntry(k[len(prefix):], k))
+                return FakeScandir(children)
+
+            os.lstat = fake_lstat
+            os.open = fake_open
+            os.fdopen = fake_fdopen
+            os.write = fake_write
+            os.fstat = fake_fstat
+            os.fchown = fake_fchown
+            os.fchmod = fake_fchmod
+            os.close = fake_close
+            os.fsync = lambda fd: None
+            os.mkdir = fake_mkdir
+            os.replace = fake_replace
+            os.unlink = fake_unlink
+            os.scandir = fake_scandir
+            os.path.realpath = lambda path: path
+            os.geteuid = lambda: 0
+            _lookup_user = lambda u: (1000, 1000)
+            _lookup_group = lambda g: (2500, ['ci_operator'])
+
+            base_plan = {
+                'policyPath': '/srv/v8-ci/policy.yaml',
+                'policyFingerprint': orig_fp,
+                'sshUser': 'ci_operator',
+                'approvedRootsToAdd': ['/srv/v8-ci/locks/db', '/srv/v8-ci/existing'],
+                'directoriesToPrepare': [
+                    {
+                        'path': '/srv/v8-ci/locks/db',
+                        'exists': False,
+                        'targetMode': '2770',
+                        'segmentsToCreate': ['/srv/v8-ci/locks', '/srv/v8-ci/locks/db'],
+                        'existingIdentity': None
+                    },
+                    {
+                        'path': '/srv/v8-ci/existing',
+                        'exists': True,
+                        'targetMode': '2770',
+                        'segmentsToCreate': [],
+                        'existingIdentity': '1:20'
+                    }
+                ],
+                'grantPolicyRead': True,
+                'recommendedGroup': 'v8ci',
+                'groupCandidates': [{'name': 'v8ci', 'gid': 2500}],
+                'selectedGroup': 'v8ci'
+            }
+
+            # Case A: Stale fingerprint leaves VFS completely untouched
+            stale_fp_plan = dict(base_plan, policyFingerprint='f' * 64)
+            res_stale_fp = execute_shared_lock_repair(stale_fp_plan)
+            assert res_stale_fp['ok'] is False and res_stale_fp['stale'] is True
+            assert vfs['/srv/v8-ci/policy.yaml']['data'] == orig_bytes
+            assert '/srv/v8-ci/locks' not in vfs
+
+            # Case B: Foreign 0600 protocol file blocks before any mutation
+            vfs['/srv/v8-ci/existing/foreign.lock'] = {'type': 'file', 'uid': 2000, 'gid': 2000, 'mode': 0o600, 'dev': 1, 'ino': 22, 'data': b''}
+            res_foreign = execute_shared_lock_repair(base_plan)
+            assert res_foreign['ok'] is False and res_foreign['stale'] is True
+            assert vfs['/srv/v8-ci/policy.yaml']['data'] == orig_bytes
+            assert '/srv/v8-ci/locks' not in vfs
+            vfs.pop('/srv/v8-ci/existing/foreign.lock')
+
+            # Case C: Symlink in directory path blocks before any mutation
+            vfs['/srv/v8-ci/locks'] = {'type': 'link', 'uid': 0, 'gid': 0, 'mode': 0o777, 'dev': 1, 'ino': 23}
+            res_sym = execute_shared_lock_repair(base_plan)
+            assert res_sym['ok'] is False and res_sym['stale'] is True
+            assert vfs['/srv/v8-ci/policy.yaml']['data'] == orig_bytes
+            vfs.pop('/srv/v8-ci/locks')
+
+            # Case D: Successful repair
+            res_ok = execute_shared_lock_repair(base_plan)
+            assert res_ok['ok'] is True, res_ok
+            assert res_ok['pendingActions'] == []
+            assert len(res_ok['completedActions']) == 5
+
+            # Policy has preserved fields + new roots + safe mode (0640: read for group, NO g+w, NO o+rwx)
+            pol_node = vfs['/srv/v8-ci/policy.yaml']
+            assert (pol_node['mode'] & 0o027) == 0, f'Unsafe policy mode: {oct(pol_node["mode"])}'
+            assert (pol_node['mode'] & 0o040) == 0o040
+            assert pol_node['gid'] == 2500
+            reparsed_pol = parse_and_validate_host_policy(pol_node['data'].decode('utf-8'), '/srv/v8-ci/policy.yaml')['document']
+            assert reparsed_pol['continuation'] == orig_doc['continuation']
+            assert reparsed_pol['sonar_mounts'] == orig_doc['sonar_mounts']
+            assert reparsed_pol['allowed_env'] == orig_doc['allowed_env']
+            assert reparsed_pol['mount_roots'] == orig_doc['mount_roots']
+            assert reparsed_pol['approved_shared_lock_roots'] == ['locks/allure', '/srv/v8-ci/locks/db', '/srv/v8-ci/existing']
+
+            # Directories got 2770 + group 2500; existing .lock file untouched and never chmodded/unlinked
+            for d in ['/srv/v8-ci/locks', '/srv/v8-ci/locks/db', '/srv/v8-ci/existing']:
+                assert vfs[d]['mode'] == 0o2770
+                assert vfs[d]['gid'] == 2500
+            assert vfs['/srv/v8-ci/existing/deadbeef.lock']['mode'] == 0o660
+            assert all(not p_item.endswith('.lock') for p_item, _ in chmod_log)
+            assert all(not p_item.endswith('.lock') for p_item in unlink_log)
+
+            # Case E: Single-user 0700 mode sets uid/gid to ssh_user and mode 0700
+            vfs2 = make_vfs()
+            vfs.clear()
+            vfs.update(vfs2)
+            single_plan = {
+                'policyPath': '/srv/v8-ci/policy.yaml',
+                'policyFingerprint': orig_fp,
+                'sshUser': 'ci_operator',
+                'approvedRootsToAdd': ['/srv/v8-ci/locks/solo'],
+                'directoriesToPrepare': [
+                    {
+                        'path': '/srv/v8-ci/locks/solo',
+                        'exists': False,
+                        'targetMode': '0700',
+                        'segmentsToCreate': ['/srv/v8-ci/locks', '/srv/v8-ci/locks/solo'],
+                        'existingIdentity': None
+                    }
+                ],
+                'grantPolicyRead': False,
+                'recommendedGroup': None,
+                'groupCandidates': [],
+                'selectedGroup': None
+            }
+            res_solo = execute_shared_lock_repair(single_plan)
+            assert res_solo['ok'] is True, res_solo
+            assert vfs['/srv/v8-ci/locks']['mode'] == 0o700
+            assert vfs['/srv/v8-ci/locks']['uid'] == 1000
+            assert vfs['/srv/v8-ci/locks/solo']['mode'] == 0o700
+            assert vfs['/srv/v8-ci/locks/solo']['uid'] == 1000
+
+            # Case F: Partial failure stops without deleting already-created directories and reports completed vs pending
+            vfs.clear()
+            vfs.update(make_vfs())
+            orig_mkdir = os.mkdir
+            def failing_mkdir(path, mode=0o777, dir_fd=None):
+                if path == 'db':
+                    raise PermissionError(13, 'Simulated disk failure')
+                return orig_mkdir(path, mode, dir_fd=dir_fd)
+            os.mkdir = failing_mkdir
+            res_partial = execute_shared_lock_repair(base_plan)
+            assert res_partial['ok'] is False and res_partial['stale'] is False
+            assert '/srv/v8-ci/locks' in vfs  # No dangerous rollback
+            assert len(res_partial['completedActions']) == 3  # policy update + grant read + /srv/v8-ci/locks
+            assert len(res_partial['pendingActions']) == 2    # /srv/v8-ci/locks/db + /srv/v8-ci/existing
+
+            print(json.dumps({'ok': True}))
+            """;
+        var full = "import json\np=json.loads(" + JsonSerializer.Serialize(JsonSerializer.Serialize(new { originalYaml })) + ")\n" + script;
+        var (code, stdout, stderr) = RunPython(full);
+
+        Assert.Equal(0, code);
+        Assert.Equal("", stderr);
+        using var doc = JsonDocument.Parse(stdout);
+        Assert.True(doc.RootElement.GetProperty("ok").GetBoolean());
+    }
+
+    private static SharedLockRepairPlan CreateSampleRepairPlan() =>
+        new(
+            PolicyPath: "/srv/v8-ci/policy.yaml",
+            PolicyFingerprint: new string('a', 64),
+            SshUser: "ci_operator",
+            RequiresPrivilegeEscalation: true,
+            ApprovedRootsToAdd: ["/srv/v8-ci/locks/db"],
+            DirectoriesToPrepare:
+            [
+                new SharedLockDirectoryPlan(
+                    Path: "/srv/v8-ci/locks/db",
+                    Exists: false,
+                    CurrentOwner: null,
+                    CurrentGroup: null,
+                    CurrentMode: null,
+                    TargetMode: "2770",
+                    TargetGroup: "v8ci",
+                    SegmentsToCreate: ["/srv/v8-ci/locks", "/srv/v8-ci/locks/db"],
+                    ExistingIdentity: null)
+            ],
+            GrantPolicyRead: true,
+            RecommendedGroup: "v8ci",
+            GroupCandidates: [new SharedLockGroupCandidate("v8ci", 1050)],
+            Diagnostics:
+            [
+                new SharedLockDiagnostic("root_not_approved", "infobase.locks", "/srv/v8-ci/locks/db", "Не разрешён", true)
+            ]);
+
     private static JsonElement ExtractPayload(string script)
     {
         var prefix = "p=json.loads(";
