@@ -1,9 +1,16 @@
 using System.Diagnostics;
 using System.IO;
+using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Threading;
+using V8Ci.Gui.Projects;
 using V8Ci.Gui.Servers;
+using V8Ci.Gui.Shell;
+using V8Ci.Gui.Views;
 
 namespace V8Ci.Gui.Tests;
 
@@ -1120,6 +1127,425 @@ public sealed class ServerDirectSharedLocksTests
         Assert.Equal("", stderr);
         using var doc = JsonDocument.Parse(stdout);
         Assert.True(doc.RootElement.GetProperty("ok").GetBoolean());
+    }
+
+    [Fact]
+    public void ConfirmDialog_BuildsSummaryWithHostPortUserPolicyDiagnosticsRootsDirsAndWarnings()
+    {
+        var profile = new ServerProfile
+        {
+            Host = "ci-linux.example.local",
+            Port = 2222,
+            Username = "ci_operator",
+            PolicyPath = "/srv/v8-ci/policy.yaml"
+        };
+        var groupPlan = CreateSampleRepairPlan() with
+        {
+            DirectoriesToPrepare =
+            [
+                new SharedLockDirectoryPlan(
+                    Path: "/srv/v8-ci/locks/db",
+                    Exists: false,
+                    CurrentOwner: null,
+                    CurrentGroup: null,
+                    CurrentMode: null,
+                    TargetMode: "2770",
+                    TargetGroup: "v8ci",
+                    SegmentsToCreate: ["/srv/v8-ci/locks", "/srv/v8-ci/locks/db"],
+                    ExistingIdentity: null),
+                new SharedLockDirectoryPlan(
+                    Path: "/srv/v8-ci/locks/allure",
+                    Exists: true,
+                    CurrentOwner: "root",
+                    CurrentGroup: "root",
+                    CurrentMode: "0755",
+                    TargetMode: "2770",
+                    TargetGroup: "v8ci",
+                    SegmentsToCreate: [],
+                    ExistingIdentity: "1:20")
+            ],
+            Diagnostics =
+            [
+                new SharedLockDiagnostic("root_not_approved", "infobase.locks", "/srv/v8-ci/locks/db", "Не разрешён в политике.", true),
+                new SharedLockDiagnostic("dir_bad_mode", "report.publish.allure.locks", "/srv/v8-ci/locks/allure", "Каталог имеет режим 0755 вместо 2770.", true)
+            ]
+        };
+
+        var groupModel = SharedLockRepairDialogModel.Build(profile, groupPlan);
+
+        Assert.Equal("ci-linux.example.local:2222", groupModel.ServerEndpoint);
+        Assert.Equal("ci_operator", groupModel.SshUser);
+        Assert.Equal("/srv/v8-ci/policy.yaml", groupModel.PolicyPath);
+        Assert.Contains(groupModel.DiagnosticLines, line => line.Contains("infobase.locks", StringComparison.Ordinal) && line.Contains("/srv/v8-ci/locks/db", StringComparison.Ordinal) && line.Contains("Не разрешён", StringComparison.Ordinal));
+        Assert.Contains(groupModel.DiagnosticLines, line => line.Contains("report.publish.allure.locks", StringComparison.Ordinal) && line.Contains("0755", StringComparison.Ordinal));
+        Assert.Equal(["/srv/v8-ci/locks/db"], groupModel.ApprovedRootsToAdd);
+        Assert.Equal(2, groupModel.Directories.Length);
+        Assert.Contains("/srv/v8-ci/locks", groupModel.Directories[0].SegmentsToCreate);
+        Assert.Contains("2770", groupModel.Directories[0].TargetStateText, StringComparison.Ordinal);
+        Assert.Contains("v8ci", groupModel.Directories[0].TargetStateText, StringComparison.Ordinal);
+        Assert.Contains("0755", groupModel.Directories[1].CurrentStateText, StringComparison.Ordinal);
+        Assert.Contains("root", groupModel.Directories[1].CurrentStateText, StringComparison.Ordinal);
+        Assert.Contains("2770", groupModel.Directories[1].TargetStateText, StringComparison.Ordinal);
+        Assert.Contains("чтени", groupModel.PolicyReadSummary, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("без права записи", groupModel.PolicyReadSummary, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("sudo -n", groupModel.PrivilegeEscalationSummary, StringComparison.Ordinal);
+        Assert.Contains("0600", groupModel.ForeignLockFilesWarning, StringComparison.Ordinal);
+        Assert.Contains("не изменяются", groupModel.ForeignLockFilesWarning, StringComparison.OrdinalIgnoreCase);
+        Assert.Null(groupModel.SingleUserWarning);
+
+        var singleUserPlan = groupPlan with
+        {
+            DirectoriesToPrepare =
+            [
+                new SharedLockDirectoryPlan(
+                    Path: "/srv/v8-ci/locks/solo",
+                    Exists: false,
+                    CurrentOwner: null,
+                    CurrentGroup: null,
+                    CurrentMode: null,
+                    TargetMode: "0700",
+                    TargetGroup: null,
+                    SegmentsToCreate: ["/srv/v8-ci/locks/solo"],
+                    ExistingIdentity: null)
+            ],
+            GrantPolicyRead = false,
+            RequiresPrivilegeEscalation = false,
+            RecommendedGroup = null,
+            GroupCandidates = []
+        };
+
+        var singleModel = SharedLockRepairDialogModel.Build(profile, singleUserPlan);
+        Assert.NotNull(singleModel.SingleUserWarning);
+        Assert.Contains("0700", singleModel.SingleUserWarning!, StringComparison.Ordinal);
+        Assert.Contains("текущему", singleModel.SingleUserWarning!, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("не предоставляется", singleModel.PolicyReadSummary, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task ConfirmDialog_StaleGenerationCancelsLaunchWithoutRepair()
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(directory.FullName, "src"));
+            await File.WriteAllTextAsync(Path.Combine(directory.FullName, "v8project.yaml"), "source-set: [{name: main, type: CONFIGURATION, path: src}]\n");
+            var config = Path.Combine(directory.FullName, "v8ci.yaml");
+            await File.WriteAllTextAsync(config,
+                "version: 2\n" +
+                "profiles: {server: {executor: {type: local}, infobase: {type: server, locks: {mode: shared, root: '/srv/v8-ci/locks/db'}}}}\n" +
+                "pipelines: {ci: [v8.prepare]}\n");
+
+            var sshCalls = new List<string>();
+            var ssh = new FakeInspectSsh(req =>
+            {
+                if (req.Command == "python3 -" && (req.StandardInput?.Contains("inspect_shared_locks_main", StringComparison.Ordinal) == true))
+                {
+                    sshCalls.Add("inspect-shared");
+                    return new ServerCommandResult(0, JsonSerializer.Serialize(new
+                    {
+                        status = "Fixable",
+                        confirmedApprovedRoots = Array.Empty<string>(),
+                        repairPlan = CreateSampleRepairPlan(),
+                        diagnostics = CreateSampleRepairPlan().Diagnostics
+                    }), "");
+                }
+
+                sshCalls.Add(req.Command);
+                throw new InvalidOperationException($"Unexpected SSH call after stale/cancel: {req.Command}");
+            });
+
+            var service = new ServerDirectRun(ssh, new ServerProfile { Host = "ci.local", Port = 22, Username = "ci_operator", PolicyPath = "/srv/v8-ci/policy.yaml" }, directory.FullName);
+
+            // Case 1: Stale before dialog opens -> dialog is never shown and StartAsync cancels
+            var promptCalls = 0;
+            await Assert.ThrowsAsync<OperationCanceledException>(() => service.StartAsync(
+                new(directory.FullName, config, "ci", "server", null, new Dictionary<string, string>(), "ci:ready"),
+                default,
+                confirmSharedLockRepair: (plan, ct) => SharedLockRepairDialog.ConfirmWithStalenessGuardAsync(
+                    plan,
+                    isCurrent: () => false,
+                    (_, _) => { promptCalls++; return Task.FromResult(new SharedLockRepairApproval(true, "v8ci")); },
+                    ct)));
+            Assert.Equal(0, promptCalls);
+            Assert.Equal(["inspect-shared"], sshCalls);
+
+            // Case 2: Context becomes stale while waiting for user confirmation -> Approved overridden to false, no repair
+            var stillCurrent = true;
+            await Assert.ThrowsAsync<OperationCanceledException>(() => service.StartAsync(
+                new(directory.FullName, config, "ci", "server", null, new Dictionary<string, string>(), "ci:ready"),
+                default,
+                confirmSharedLockRepair: (plan, ct) => SharedLockRepairDialog.ConfirmWithStalenessGuardAsync(
+                    plan,
+                    isCurrent: () => stillCurrent,
+                    (_, _) =>
+                    {
+                        stillCurrent = false;
+                        return Task.FromResult(new SharedLockRepairApproval(true, "v8ci"));
+                    },
+                    ct)));
+            Assert.Equal(["inspect-shared", "inspect-shared"], sshCalls);
+
+            // Case 3: CancellationToken triggered while waiting for confirmation -> Approved overridden to false, no repair
+            using var cts = new CancellationTokenSource();
+            await Assert.ThrowsAsync<OperationCanceledException>(() => service.StartAsync(
+                new(directory.FullName, config, "ci", "server", null, new Dictionary<string, string>(), "ci:ready"),
+                cts.Token,
+                confirmSharedLockRepair: (plan, ct) => SharedLockRepairDialog.ConfirmWithStalenessGuardAsync(
+                    plan,
+                    isCurrent: () => true,
+                    (_, _) =>
+                    {
+                        cts.Cancel();
+                        return Task.FromResult(new SharedLockRepairApproval(true, "v8ci"));
+                    },
+                    ct)));
+            Assert.Equal(["inspect-shared", "inspect-shared", "inspect-shared"], sshCalls);
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Fact]
+    public void ConfirmDialog_MultipleGroupsRequiresExplicitSelection()
+    {
+        Sta.Run(() =>
+        {
+            var profile = new ServerProfile
+            {
+                Host = "ci-linux.example.local",
+                Port = 22,
+                Username = "ci_operator",
+                PolicyPath = "/srv/v8-ci/policy.yaml"
+            };
+            var multiGroupPlan = CreateSampleRepairPlan() with
+            {
+                RecommendedGroup = null,
+                GroupCandidates =
+                [
+                    new SharedLockGroupCandidate("v8ci", 1050),
+                    new SharedLockGroupCandidate("ci-team", 1051)
+                ]
+            };
+
+            // 1. Multiple candidates without RecommendedGroup require explicit selection before confirm is enabled
+            var confirmDialog = new SharedLockRepairDialog(profile, multiGroupPlan)
+            {
+                Left = -20000,
+                Top = -20000,
+                ShowInTaskbar = false,
+                ShowActivated = false
+            };
+            Assert.Equal(Visibility.Visible, confirmDialog.GroupSelector.Visibility);
+            Assert.False(confirmDialog.ConfirmButton.IsEnabled);
+            Assert.True(confirmDialog.ConfirmButton.IsDefault);
+            Assert.True(confirmDialog.CancelButton.IsCancel);
+            Assert.Equal("Настроить и запустить", confirmDialog.ConfirmButton.Content);
+            Assert.Equal("Отмена", confirmDialog.CancelButton.Content);
+
+            Dispatcher.CurrentDispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
+            {
+                confirmDialog.GroupSelector.SelectedIndex = 1;
+                Assert.True(confirmDialog.ConfirmButton.IsEnabled);
+                confirmDialog.ConfirmButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            }));
+            var approved = confirmDialog.ShowForApproval();
+            Assert.True(approved.Approved);
+            Assert.Equal("ci-team", approved.SelectedGroupName);
+
+            // 2. Clicking Cancel returns Approved = false
+            var cancelDialog = new SharedLockRepairDialog(profile, multiGroupPlan)
+            {
+                Left = -20000,
+                Top = -20000,
+                ShowInTaskbar = false,
+                ShowActivated = false
+            };
+            Dispatcher.CurrentDispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
+            {
+                cancelDialog.GroupSelector.SelectedIndex = 0;
+                cancelDialog.CancelButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            }));
+            var cancelled = cancelDialog.ShowForApproval();
+            Assert.False(cancelled.Approved);
+
+            // 3. Closing the window returns Approved = false
+            var closeDialog = new SharedLockRepairDialog(profile, multiGroupPlan)
+            {
+                Left = -20000,
+                Top = -20000,
+                ShowInTaskbar = false,
+                ShowActivated = false
+            };
+            Dispatcher.CurrentDispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(closeDialog.Close));
+            var closed = closeDialog.ShowForApproval();
+            Assert.False(closed.Approved);
+
+            // 4. Multiple candidates with RecommendedGroup pre-selects it
+            var recommendedPlan = multiGroupPlan with { RecommendedGroup = "v8ci" };
+            var recommendedDialog = new SharedLockRepairDialog(profile, recommendedPlan)
+            {
+                Left = -20000,
+                Top = -20000,
+                ShowInTaskbar = false,
+                ShowActivated = false
+            };
+            Assert.Equal(Visibility.Visible, recommendedDialog.GroupSelector.Visibility);
+            Assert.True(recommendedDialog.ConfirmButton.IsEnabled);
+            Assert.Equal("v8ci", Assert.IsType<SharedLockGroupOption>(recommendedDialog.GroupSelector.SelectedItem).Name);
+            Dispatcher.CurrentDispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
+            {
+                recommendedDialog.ConfirmButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            }));
+            var recommendedApproved = recommendedDialog.ShowForApproval();
+            Assert.True(recommendedApproved.Approved);
+            Assert.Equal("v8ci", recommendedApproved.SelectedGroupName);
+
+            // 5. Single candidate hides selector and pre-selects RecommendedGroup
+            var singleGroupDialog = new SharedLockRepairDialog(profile, CreateSampleRepairPlan())
+            {
+                Left = -20000,
+                Top = -20000,
+                ShowInTaskbar = false,
+                ShowActivated = false
+            };
+            Assert.Equal(Visibility.Collapsed, singleGroupDialog.GroupSelector.Visibility);
+            Assert.True(singleGroupDialog.ConfirmButton.IsEnabled);
+            Dispatcher.CurrentDispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
+            {
+                singleGroupDialog.ConfirmButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            }));
+            var singleApproved = singleGroupDialog.ShowForApproval();
+            Assert.True(singleApproved.Approved);
+            Assert.Equal("v8ci", singleApproved.SelectedGroupName);
+        });
+    }
+
+    [Fact]
+    public async Task ConfirmDialog_DirectRunsViewLaunchShowsModalAndCancelsCleanly()
+    {
+        var root = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            var projectPath = Path.Combine(root, "project");
+            Directory.CreateDirectory(Path.Combine(projectPath, "src"));
+            await File.WriteAllTextAsync(Path.Combine(projectPath, "v8project.yaml"), "source-set: [{name: main, type: CONFIGURATION, path: src}]\n");
+            var configPath = Path.Combine(projectPath, "v8ci.yaml");
+            await File.WriteAllTextAsync(configPath,
+                "version: 2\n" +
+                "project: v8project.yaml\n" +
+                "default_profile: server\n" +
+                "default_pipeline: ci\n" +
+                "profiles: {server: {executor: {type: local}, infobase: {type: server, locks: {mode: shared, root: '/srv/v8-ci/locks/db'}}}}\n" +
+                "pipelines: {ci: [v8.prepare]}\n");
+
+            await Sta.RunAsync(async () =>
+            {
+                var imageId = "sha256:" + new string('a', 64);
+                var image = new ServerImage("ci:ready", imageId, [], IsCiImage: true);
+                var projectRef = ProjectCatalog.Resolve(projectPath);
+                var shell = new ShellViewModel(environmentRoot: Path.Combine(root, "settings"));
+                Assert.True(await shell.SelectProjectAsync(projectRef, default));
+
+                var projectKey = LocalProjectKey.From(shell.Documents!);
+                var profile = new ServerProfile
+                {
+                    Host = "ci-linux.example.local",
+                    Port = 22,
+                    Username = "ci_operator",
+                    PolicyPath = "/srv/v8-ci/policy.yaml",
+                    WorkingImage = "ci:ready"
+                };
+                profile = ServerRunImages.WithSelection(profile, projectKey, "ci:ready", imageId);
+                profile = ServerRunImages.WithApproval(profile, projectKey, image, edtChecked: true);
+
+                var sshCalls = new List<string>();
+                var ssh = new FakeInspectSsh(req =>
+                {
+                    if (req.Command.StartsWith("docker image ls", StringComparison.Ordinal))
+                    {
+                        sshCalls.Add("image-ls");
+                        return new ServerCommandResult(0, $"ci\tready\t{imageId}\t<none>\t100\t2026-01-01T00:00:00Z\n", "");
+                    }
+                    if (req.Command.StartsWith("docker image inspect", StringComparison.Ordinal))
+                    {
+                        sshCalls.Add("image-inspect");
+                        return new ServerCommandResult(0, $"{imageId}\t{{}}\tnull\n", "");
+                    }
+                    if (req.Command == "python3 -" && req.StandardInput?.Contains("inspect_shared_locks_main", StringComparison.Ordinal) == true)
+                    {
+                        sshCalls.Add("inspect-shared");
+                        return new ServerCommandResult(0, JsonSerializer.Serialize(new
+                        {
+                            status = "Fixable",
+                            confirmedApprovedRoots = Array.Empty<string>(),
+                            repairPlan = CreateSampleRepairPlan(),
+                            diagnostics = CreateSampleRepairPlan().Diagnostics
+                        }), "");
+                    }
+                    if (req.Command == "python3 -")
+                    {
+                        sshCalls.Add("list");
+                        return new ServerCommandResult(0, "[]", "");
+                    }
+
+                    sshCalls.Add(req.Command);
+                    throw new InvalidOperationException($"Unexpected SSH call: {req.Command}");
+                });
+
+                shell.OpenRemoteSection(new RemoteWorkspace(profile, ssh, default), 7);
+                var view = new DirectRunsView { DataContext = shell };
+                var window = new Window
+                {
+                    Content = view,
+                    Width = 1000,
+                    Height = 700,
+                    ShowInTaskbar = false,
+                    ShowActivated = false,
+                    Left = -20000,
+                    Top = -20000,
+                    WindowStartupLocation = WindowStartupLocation.Manual
+                };
+                window.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("/v8-ci_gui;component/Theme/Colors.xaml", UriKind.Relative) });
+                window.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("/v8-ci_gui;component/Theme/Controls.xaml", UriKind.Relative) });
+                try
+                {
+                    window.Show();
+                    var startButton = Assert.IsType<Button>(view.FindName("StartButton"));
+                    var statusText = Assert.IsType<TextBlock>(view.FindName("Status"));
+                    for (var i = 0; i < 60 && !startButton.IsEnabled; i++)
+                        await Task.Delay(25);
+                    var choicesVm = typeof(DirectRunsView).GetField("choices", BindingFlags.Instance | BindingFlags.NonPublic)?.GetValue(view) as RunViewModel;
+                    var imagesCombo = Assert.IsType<ComboBox>(view.FindName("Images"));
+                    Assert.True(startButton.IsEnabled, $"Status={statusText.Text}; Calls={string.Join(",", sshCalls)}; Pipe={choicesVm?.SelectedPipeline}; Prof={choicesVm?.SelectedProfile?.Name}; Img={imagesCombo.SelectedItem}; Cnt={imagesCombo.Items.Count}");
+
+                    var modalSeen = false;
+                    var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
+                    timer.Tick += (_, _) =>
+                    {
+                        var dialog = Application.Current?.Windows.OfType<SharedLockRepairDialog>().FirstOrDefault()
+                            ?? window.OwnedWindows.OfType<SharedLockRepairDialog>().FirstOrDefault();
+                        if (dialog is null) return;
+                        modalSeen = true;
+                        timer.Stop();
+                        dialog.CancelButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    };
+                    timer.Start();
+
+                    startButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    for (var i = 0; i < 60 && !modalSeen; i++)
+                        await Task.Delay(25);
+                    await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                    timer.Stop();
+
+                    Assert.True(modalSeen);
+                    Assert.Equal("Настройка общих блокировок отменена; сервер не изменён.", statusText.Text);
+                    Assert.Equal(Visibility.Visible, statusText.Visibility);
+                    Assert.DoesNotContain(sshCalls, c => c.Contains("sudo", StringComparison.OrdinalIgnoreCase));
+                    Assert.Contains("inspect-shared", sshCalls);
+                }
+                finally { window.Close(); }
+            });
+        }
+        finally { Directory.Delete(root, true); }
     }
 
     private static SharedLockRepairPlan CreateSampleRepairPlan() =>
