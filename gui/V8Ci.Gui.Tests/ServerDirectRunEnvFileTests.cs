@@ -1,5 +1,7 @@
 using System.Diagnostics;
+using System.Formats.Tar;
 using System.IO;
+using System.IO.Compression;
 using System.Text;
 using System.Text.Json;
 using V8Ci.Gui.Configuration;
@@ -868,10 +870,17 @@ public sealed class ServerDirectRunEnvFileTests
                 "profiles: {file: {}}\n" +
                 "pipelines: {ci: [v8.prepare, report.publish]}\n" +
                 "report: {publish: {allure: {locks: {mode: shared, root: '${SERVER_LOCK}'}}}}\n");
-            var ssh = new FakeSsh { RemoteEnvKeys = ["SERVER_LOCK"] };
+            var ssh = new FakeSsh
+            {
+                RemoteEnvKeys = ["SERVER_LOCK"],
+                ConfirmedSharedRoots = ["/srv/v8-ci/locks/from-env"]
+            };
             var env = new Dictionary<string, string>(StringComparer.Ordinal) { ["CI_ENV_FILE"] = "/etc/v8-ci/project.env" };
             await new ServerDirectRun(ssh, new(), directory.FullName)
                 .StartAsync(new(directory.FullName, config, "ci", "file", null, env, "ci:ready"), default);
+
+            var directConfig = ServerDirectRun.ParseConfiguration(ssh.Files["v8ci.yaml.direct.json"]);
+            Assert.Equal("${SERVER_LOCK}", directConfig["report"]!["publish"]!["allure"]!["locks"]!["root"]!.GetValue<string>());
 
             using var payload = JsonDocument.Parse(ssh.LaunchPayload);
             var root = payload.RootElement;
@@ -880,6 +889,42 @@ public sealed class ServerDirectRunEnvFileTests
             var reqEnv = root.GetProperty("environment").EnumerateObject().ToDictionary(p => p.Name, p => p.Value.GetString());
             Assert.False(reqEnv.ContainsKey("SERVER_LOCK"));
             Assert.Empty(root.GetProperty("lockRoots").EnumerateArray());
+            var approvedShared = root.GetProperty("approved_shared_lock_roots").EnumerateArray().Select(e => e.GetString()!).ToArray();
+            Assert.Equal(["/srv/v8-ci/locks/from-env"], approvedShared);
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Fact]
+    public async Task StartAsync_IncludesSharedLockEnvVariableInAllowedEnv_WhenDefinedInCiEnvFile()
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(directory.FullName, "v8project.yaml"), "format: DESIGNER\n");
+            var config = Path.Combine(directory.FullName, "v8ci.yaml");
+            await File.WriteAllTextAsync(config,
+                "profiles: {server: {infobase: {type: server, locks: {mode: shared, root: '${SHARED_LOCKS}'}}}}\n" +
+                "pipelines: {ci: [v8.prepare]}\n");
+            var ssh = new FakeSsh
+            {
+                RemoteEnvKeys = ["SHARED_LOCKS"],
+                ConfirmedSharedRoots = ["/srv/v8-ci/locks/shared-db"]
+            };
+            var env = new Dictionary<string, string>(StringComparer.Ordinal) { ["CI_ENV_FILE"] = "/etc/v8-ci/project.env" };
+            await new ServerDirectRun(ssh, new ServerProfile { PolicyPath = "/srv/v8-ci/policy.yaml" }, directory.FullName)
+                .StartAsync(new(directory.FullName, config, "ci", "server", null, env, "ci:ready"), default);
+
+            var directConfig = ServerDirectRun.ParseConfiguration(ssh.Files["v8ci.yaml.direct.json"]);
+            Assert.Equal("${SHARED_LOCKS}", directConfig["profiles"]!["server"]!["infobase"]!["locks"]!["root"]!.GetValue<string>());
+
+            using var payload = JsonDocument.Parse(ssh.LaunchPayload);
+            var root = payload.RootElement;
+            var allowed = root.GetProperty("allowed_env").EnumerateArray().Select(e => e.GetString()!).ToHashSet(StringComparer.Ordinal);
+            Assert.Contains("SHARED_LOCKS", allowed);
+            var reqEnv = root.GetProperty("environment").EnumerateObject().ToDictionary(p => p.Name, p => p.Value.GetString());
+            Assert.False(reqEnv.ContainsKey("SHARED_LOCKS"));
+            Assert.Equal(["/srv/v8-ci/locks/shared-db"], root.GetProperty("approved_shared_lock_roots").EnumerateArray().Select(e => e.GetString()!).ToArray());
         }
         finally { directory.Delete(true); }
     }
@@ -1094,8 +1139,10 @@ public sealed class ServerDirectRunEnvFileTests
         internal int Calls;
         internal string LaunchPayload = "";
         internal string[] RemoteEnvKeys = [];
+        internal string[] ConfirmedSharedRoots = [];
         internal string? InspectEnvError;
         internal bool PrepareCalled, UploadCalled;
+        internal Dictionary<string, string> Files = new();
 
         public Task<ServerCommandResult> RunAsync(string command, CancellationToken ct, string? standardInput = null, TimeSpan? timeout = null)
         {
@@ -1107,6 +1154,16 @@ public sealed class ServerDirectRunEnvFileTests
                 if (InspectEnvError is not null)
                     return Task.FromResult(new ServerCommandResult(1, "", InspectEnvError));
                 return Task.FromResult(new ServerCommandResult(0, JsonSerializer.Serialize(RemoteEnvKeys), ""));
+            }
+            if (standardInput?.Contains("\ninspect_shared_locks_main()") == true)
+            {
+                return Task.FromResult(new ServerCommandResult(0, JsonSerializer.Serialize(new
+                {
+                    status = "Ready",
+                    confirmedApprovedRoots = ConfirmedSharedRoots,
+                    repairPlan = (object?)null,
+                    diagnostics = Array.Empty<object>()
+                }), ""));
             }
             if (standardInput?.Contains("def allocate(") == true)
             {
@@ -1129,10 +1186,16 @@ public sealed class ServerDirectRunEnvFileTests
             return Task.FromResult(new ServerCommandResult(0, "started", ""));
         }
 
-        public Task UploadAsync(Stream source, string remotePath, CancellationToken ct)
+        public async Task UploadAsync(Stream source, string remotePath, CancellationToken ct)
         {
             UploadCalled = true;
-            return Task.CompletedTask;
+            using var gzip = new GZipStream(source, CompressionMode.Decompress, leaveOpen: true);
+            using var tar = new TarReader(gzip);
+            while (await tar.GetNextEntryAsync(cancellationToken: ct) is { } entry)
+            {
+                using var reader = new StreamReader(entry.DataStream!);
+                Files[entry.Name] = await reader.ReadToEndAsync(ct);
+            }
         }
 
         public Task DownloadAsync(string remotePath, Stream target, CancellationToken ct) => throw new NotSupportedException();

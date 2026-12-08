@@ -2142,4 +2142,62 @@ def apply_shared_lock_repair_main():
         SharedLockPolicyParserPython + "\n" +
         SharedLockRepairPython + "\n" +
         "apply_shared_lock_repair_main()\n";
+
+    internal const string SharedLockLaunchVerifyPython = """
+def verify_shared_locks_at_launch(p):
+ checks = p.get('sharedLockChecks') or []
+ if not checks:
+  return
+ policy_path = p.get('policyPath') or ''
+ norm_policy, policy_err = _validate_shared_linux_path(policy_path)
+ if policy_err or norm_policy is None:
+  raise RuntimeError(f'Некорректный путь к политике хоста «{policy_path}»: {policy_err}.')
+ policy_res = _load_policy_preflight(norm_policy, False)
+ if not policy_res['ok']:
+  raise RuntimeError(policy_res['reason'])
+ policy_dir = posixpath.dirname(norm_policy)
+ approved_entries = set()
+ for raw_entry in policy_res['approvedRoots']:
+  canon, canon_err = _canonicalize_policy_entry(raw_entry, policy_dir)
+  if canon_err is not None or canon is None:
+   raise RuntimeError(f'Некорректная запись approved_shared_lock_roots в политике «{norm_policy}»: {canon_err}')
+  approved_entries.add(canon)
+ expected_confirmed = set(p.get('approved_shared_lock_roots') or [])
+ local_env = p.get('environment') or {}
+ ci_env_file = p.get('ci_env_file')
+ needs_ci = any(req.get('envVarName') and req['envVarName'] not in local_env for req in checks)
+ ci_values, ci_err = _load_ci_env_safe(ci_env_file) if needs_ci else ({}, None)
+ if needs_ci and ci_values is None:
+  raise RuntimeError(ci_err or f'Не удалось прочитать файл CI_ENV_FILE «{ci_env_file}».')
+ for req in checks:
+  target_path, err_diag = _resolve_request_path(req, local_env, ci_values, ci_env_file)
+  if err_diag is not None:
+   raise RuntimeError(err_diag['reason'])
+  env_var = req.get('envVarName')
+  from_server_env = bool(env_var and env_var not in local_env)
+  chain = _check_chain_no_symlinks(target_path)
+  if chain.get('error'):
+   code, _, reason = chain['error']
+   if from_server_env:
+    raise RuntimeError(f'Нарушение проверки пути блокировок для «${{{env_var}}} (CI_ENV_FILE)» ({code}).')
+   raise RuntimeError(reason)
+  if not chain['exists']:
+   display = f'${{{env_var}}} (CI_ENV_FILE)' if from_server_env else target_path
+   raise RuntimeError(f'Каталог общих блокировок «{display}» отсутствует перед запуском.')
+  canonical_target = os.path.realpath(target_path)
+  if canonical_target != target_path:
+   display = f'${{{env_var}}} (CI_ENV_FILE)' if from_server_env else target_path
+   raise RuntimeError(f'Путь «{display}» не совпадает с каноническим серверным путём.')
+  if canonical_target not in approved_entries:
+   display = f'${{{env_var}}} (CI_ENV_FILE)' if from_server_env else canonical_target
+   raise RuntimeError(f'Разрешение для общего каталога блокировок «{display}» отозвано из политики «{norm_policy}».')
+  if canonical_target not in expected_confirmed:
+   display = f'${{{env_var}}} (CI_ENV_FILE)' if from_server_env else canonical_target
+   raise RuntimeError(f'Общий каталог блокировок «{display}» изменился после предварительной проверки и не подтверждён.')
+  dir_stat = chain['stat']
+  dir_mode = stat.S_IMODE(dir_stat.st_mode)
+  if (dir_mode & 0o007) != 0 or not os.access(canonical_target, os.R_OK | os.W_OK | os.X_OK):
+   display = canonical_target if not from_server_env else f'${{{env_var}}} (CI_ENV_FILE)'
+   raise RuntimeError(f'Недостаточные или небезопасные права доступа к общему каталогу блокировок «{display}» перед запуском.')
+""";
 }

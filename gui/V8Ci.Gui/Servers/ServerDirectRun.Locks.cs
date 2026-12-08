@@ -69,7 +69,7 @@ working_directory(home,create=True)
 
                     if (mode == "local")
                     {
-                        var identity = ResolveLocalLockIdentity(original, directory, environment, serverEnvKeys);
+                        var identity = ResolveLocalLockIdentity(original, directory, environment, serverEnvKeys, allowDeferredServerEnv);
                         localLocations.Add((locks, identity));
                     }
                     else
@@ -127,13 +127,26 @@ working_directory(home,create=True)
         string original,
         string directory,
         IReadOnlyDictionary<string, string> environment,
-        IReadOnlySet<string>? serverEnvKeys)
+        IReadOnlySet<string>? serverEnvKeys,
+        bool allowDeferredServerEnv)
     {
+        var hasDeferredEnv = false;
         var expanded = EnvVarReferencePattern.Replace(original, match =>
-            environment.TryGetValue(match.Groups[1].Value, out var value) ? value :
-            serverEnvKeys?.Contains(match.Groups[1].Value) == true
-                ? throw new IOException($"Переменная каталога блокировок {match.Groups[1].Value} задана только в серверном CI_ENV_FILE и не может использоваться для локального пути до упаковки.")
-                : throw new IOException("Не задана переменная каталога блокировок: " + match.Groups[1].Value));
+        {
+            var key = match.Groups[1].Value;
+            if (environment.TryGetValue(key, out var value))
+                return value;
+            if (serverEnvKeys?.Contains(key) == true)
+                throw new IOException($"Переменная каталога блокировок {key} задана только в серверном CI_ENV_FILE и не может использоваться для локального пути до упаковки.");
+            if (allowDeferredServerEnv)
+            {
+                hasDeferredEnv = true;
+                return "";
+            }
+            throw new IOException("Не задана переменная каталога блокировок: " + key);
+        });
+        if (hasDeferredEnv)
+            return "";
         if (string.IsNullOrWhiteSpace(expanded) || expanded.Any(char.IsControl))
             throw new IOException("Укажите корректный каталог блокировок проекта.");
         return expanded.StartsWith('/') ? expanded.TrimEnd('/') :
@@ -235,25 +248,6 @@ working_directory(home,create=True)
             roots.Add(remote);
         }
         return roots.Order(StringComparer.Ordinal).ToArray();
-    }
-
-    private async Task<(string[] Roots, string[] SharedRoots)> RewriteLockRootsAsync(
-        JsonNode config,
-        string directory,
-        IReadOnlyDictionary<string, string> environment,
-        CancellationToken ct,
-        IReadOnlySet<string>? serverEnvKeys = null)
-    {
-        var collected = CollectAndValidateLockRequests(config, directory, environment, serverEnvKeys, allowDeferredServerEnv: false);
-        var roots = await AllocateLocalLockRootsAsync(collected.LocalLocations, ct);
-        var sharedRoots = collected.SharedRequests
-            .Select(request => request.ExpandedPath)
-            .Where(path => !string.IsNullOrEmpty(path))
-            .Cast<string>()
-            .Distinct(StringComparer.Ordinal)
-            .Order(StringComparer.Ordinal)
-            .ToArray();
-        return (roots, sharedRoots);
     }
 
     internal const string AllocateLockDirectories="""

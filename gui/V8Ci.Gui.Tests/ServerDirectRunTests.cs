@@ -148,6 +148,347 @@ public sealed class ServerDirectRunTests
         finally { directory.Delete(true); }
     }
 
+    [Theory]
+    [InlineData("C:/locks")]
+    [InlineData("relative/locks")]
+    [InlineData("${VAR}/sub")]
+    public async Task StartAsync_ValidatesSharedLocksLocallyBeforeAnySshCall(string invalidRoot)
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(directory.FullName, "src"));
+            await File.WriteAllTextAsync(Path.Combine(directory.FullName, "v8project.yaml"), "source-set: [{name: main, type: CONFIGURATION, path: src}]\n");
+            var config = Path.Combine(directory.FullName, "v8ci.yaml");
+            var serializedRoot = JsonSerializer.Serialize(invalidRoot);
+            await File.WriteAllTextAsync(config,
+                "version: 2\n" +
+                "sonar: {server_url: 'http://sonar', project_key: proj}\n" +
+                "profiles: {server: {executor: {type: local}, infobase: {type: server, locks: {root: " + serializedRoot + "}}}}\n" +
+                "pipelines: {ci: [v8.prepare, sonar.scan]}\n");
+            var ssh = new FakeSsh();
+            var env = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["CI_ENV_FILE"] = "/etc/v8-ci/project.env",
+                ["VAR"] = "/srv/v8-ci/locks"
+            };
+            var service = new ServerDirectRun(ssh, new ServerProfile { StateRoot = "/srv/state", PolicyPath = "/srv/v8-ci/policy.yaml" }, directory.FullName);
+
+            var error = await Assert.ThrowsAsync<IOException>(() => service.StartAsync(
+                new(directory.FullName, config, "ci", "server", ["v8.prepare", "sonar.scan"], env, "ci:ready"),
+                default,
+                ensureAutoCleanup: true));
+
+            Assert.Empty(ssh.Commands);
+            Assert.Equal(0, ssh.Calls);
+            Assert.Empty(ssh.Files);
+            Assert.Empty(ssh.LaunchPayload);
+            Assert.Contains(invalidRoot, error.Message);
+            Assert.Contains("Укажите абсолютный серверный путь Linux, разрешённый в политике хоста, либо переключите locks.mode на local.", error.Message);
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Fact]
+    public async Task StartAsync_UnusedAllureSectionWithInvalidSharedLock_IsIgnoredBeforeValidation()
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(directory.FullName, "src"));
+            await File.WriteAllTextAsync(Path.Combine(directory.FullName, "v8project.yaml"), "source-set: [{name: main, type: CONFIGURATION, path: src}]\n");
+            var config = Path.Combine(directory.FullName, "v8ci.yaml");
+            await File.WriteAllTextAsync(config,
+                "version: 2\n" +
+                "profiles: {server: {executor: {type: local}, infobase: {type: server, locks: {mode: local, root: 'build/locks'}}}}\n" +
+                "report: {publish: {allure: {locks: {mode: shared, root: 'C:/unused-windows-locks'}}}}\n" +
+                "pipelines: {ci: [v8.prepare, report.publish]}\n");
+            var ssh = new FakeSsh();
+            var service = new ServerDirectRun(ssh, new ServerProfile { StateRoot = "/srv/state" }, directory.FullName);
+
+            await service.StartAsync(
+                new(directory.FullName, config, "ci", "server", ["v8.prepare"], new Dictionary<string, string>(), "ci:ready"),
+                default);
+
+            Assert.DoesNotContain(ssh.Stdins, s => s.Contains("\ninspect_shared_locks_main()", StringComparison.Ordinal));
+            using var launch = JsonDocument.Parse(ssh.LaunchPayload);
+            Assert.Empty(launch.RootElement.GetProperty("approved_shared_lock_roots").EnumerateArray());
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task StartAsync_RunsSharedPreflightBeforePrepareAndArchiveAndPromptsWhenFixable(bool approveRepair)
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(directory.FullName, "src"));
+            await File.WriteAllTextAsync(Path.Combine(directory.FullName, "v8project.yaml"), "source-set: [{name: main, type: CONFIGURATION, path: src}]\n");
+            var config = Path.Combine(directory.FullName, "v8ci.yaml");
+            await File.WriteAllTextAsync(config,
+                "version: 2\n" +
+                "sonar: {server_url: 'http://sonar', project_key: proj}\n" +
+                "profiles: {server: {executor: {type: local}, infobase: {type: server, locks: {mode: shared, root: '/srv/v8-ci/locks/db'}}}}\n" +
+                "pipelines: {ci: [v8.prepare, sonar.scan]}\n");
+
+            var ssh = new FakeSsh
+            {
+                RemoteEnvKeys = ["CI_DUMMY"],
+                SharedInspectStatus = SharedLockStatus.Fixable,
+                ConfirmedSharedRoots = ["/srv/v8-ci/locks/db"]
+            };
+            var env = new Dictionary<string, string>(StringComparer.Ordinal) { ["CI_ENV_FILE"] = "/etc/v8-ci/project.env" };
+            var service = new ServerDirectRun(ssh, new ServerProfile { StateRoot = "/srv/state", PolicyPath = "/srv/v8-ci/policy.yaml" }, directory.FullName);
+            SharedLockRepairPlan? seenPlan = null;
+
+            Task<SharedLockRepairApproval> Confirm(SharedLockRepairPlan plan, CancellationToken _)
+            {
+                seenPlan = plan;
+                return Task.FromResult(new SharedLockRepairApproval(approveRepair, "v8ci"));
+            }
+
+            if (!approveRepair)
+            {
+                await Assert.ThrowsAsync<OperationCanceledException>(() => service.StartAsync(
+                    new(directory.FullName, config, "ci", "server", null, env, "ci:ready"),
+                    default,
+                    ensureAutoCleanup: true,
+                    confirmSharedLockRepair: Confirm));
+
+                Assert.NotNull(seenPlan);
+                Assert.Equal(["inspect-env", "inspect-shared"], ssh.Trace);
+                Assert.Empty(ssh.Files);
+                Assert.Empty(ssh.LaunchPayload);
+                return;
+            }
+
+            await service.StartAsync(
+                new(directory.FullName, config, "ci", "server", null, env, "ci:ready"),
+                default,
+                ensureAutoCleanup: true,
+                confirmSharedLockRepair: Confirm);
+
+            Assert.NotNull(seenPlan);
+            Assert.Equal("/srv/v8-ci/policy.yaml", seenPlan!.PolicyPath);
+
+            var inspectEnvIdx = ssh.Trace.IndexOf("inspect-env");
+            var inspectSharedIdx = ssh.Trace.IndexOf("inspect-shared");
+            var repairIdx = ssh.Trace.IndexOf("repair-shared");
+            var reinspectIdx = ssh.Trace.LastIndexOf("inspect-shared");
+            var autoCleanIdx = ssh.Trace.IndexOf("auto-clean");
+            var scannerIdx = ssh.Trace.IndexOf("scanner-probe");
+            var prepareIdx = ssh.Trace.IndexOf("prepare");
+            var uploadIdx = ssh.Trace.IndexOf("upload");
+            var launchIdx = ssh.Trace.IndexOf("launch");
+
+            Assert.True(inspectEnvIdx >= 0);
+            Assert.True(inspectSharedIdx > inspectEnvIdx);
+            Assert.True(repairIdx > inspectSharedIdx);
+            Assert.True(reinspectIdx > repairIdx);
+            Assert.True(autoCleanIdx > reinspectIdx);
+            Assert.True(scannerIdx > autoCleanIdx);
+            Assert.True(prepareIdx > scannerIdx);
+            Assert.True(uploadIdx > prepareIdx);
+            Assert.True(launchIdx > uploadIdx);
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Fact]
+    public async Task StartAsync_BlockedSharedPreflightFailsBeforeAutoCleanPrepareAndUpload()
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(directory.FullName, "src"));
+            await File.WriteAllTextAsync(Path.Combine(directory.FullName, "v8project.yaml"), "source-set: [{name: main, type: CONFIGURATION, path: src}]\n");
+            var config = Path.Combine(directory.FullName, "v8ci.yaml");
+            await File.WriteAllTextAsync(config,
+                "version: 2\n" +
+                "profiles: {server: {executor: {type: local}, infobase: {type: server, locks: {mode: shared, root: '/srv/v8-ci/locks/db'}}}}\n" +
+                "pipelines: {ci: [v8.prepare]}\n");
+
+            var ssh = new FakeSsh { SharedInspectStatus = SharedLockStatus.Blocked };
+            var service = new ServerDirectRun(ssh, new ServerProfile { StateRoot = "/srv/state", PolicyPath = "/srv/v8-ci/policy.yaml" }, directory.FullName);
+
+            var error = await Assert.ThrowsAsync<IOException>(() => service.StartAsync(
+                new(directory.FullName, config, "ci", "server", null, new Dictionary<string, string>(), "ci:ready"),
+                default,
+                ensureAutoCleanup: true));
+
+            Assert.Contains("/srv/v8-ci/locks/db", error.Message);
+            Assert.Contains("запрещён", error.Message);
+            Assert.Equal(["inspect-shared"], ssh.Trace);
+            Assert.Empty(ssh.Files);
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Fact]
+    public async Task StartAsync_FixableSharedPreflightWithoutConfirmCallbackThrowsBeforeChanges()
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(directory.FullName, "src"));
+            await File.WriteAllTextAsync(Path.Combine(directory.FullName, "v8project.yaml"), "source-set: [{name: main, type: CONFIGURATION, path: src}]\n");
+            var config = Path.Combine(directory.FullName, "v8ci.yaml");
+            await File.WriteAllTextAsync(config,
+                "version: 2\n" +
+                "profiles: {server: {executor: {type: local}, infobase: {type: server, locks: {mode: shared, root: '/srv/v8-ci/locks/db'}}}}\n" +
+                "pipelines: {ci: [v8.prepare]}\n");
+
+            var ssh = new FakeSsh { SharedInspectStatus = SharedLockStatus.Fixable };
+            var service = new ServerDirectRun(ssh, new ServerProfile { StateRoot = "/srv/state", PolicyPath = "/srv/v8-ci/policy.yaml" }, directory.FullName);
+
+            var error = await Assert.ThrowsAsync<IOException>(() => service.StartAsync(
+                new(directory.FullName, config, "ci", "server", null, new Dictionary<string, string>(), "ci:ready"),
+                default,
+                ensureAutoCleanup: true));
+
+            Assert.Contains("подтверждение", error.Message);
+            Assert.Equal(["inspect-shared"], ssh.Trace);
+            Assert.Empty(ssh.Files);
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Fact]
+    public async Task StartAsync_LaunchPayloadSeparatesLocalLockRootsAndVerifiedSharedRoots()
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(directory.FullName, "src"));
+            await File.WriteAllTextAsync(Path.Combine(directory.FullName, "v8project.yaml"), "source-set: [{name: main, type: CONFIGURATION, path: src}]\n");
+            var config = Path.Combine(directory.FullName, "v8ci.yaml");
+            await File.WriteAllTextAsync(config,
+                "version: 2\n" +
+                "profiles: {server: {executor: {type: local}, infobase: {type: server, locks: {mode: local, root: 'build/local-locks'}}}}\n" +
+                "pipelines: {ci: [v8.prepare, report.publish]}\n" +
+                "report: {publish: {allure: {locks: {mode: shared, root: '/srv/v8-ci/locks/allure'}}}}\n");
+
+            var ssh = new FakeSsh { ConfirmedSharedRoots = ["/srv/v8-ci/locks/allure"] };
+            var service = new ServerDirectRun(ssh, new ServerProfile { StateRoot = "/srv/state", PolicyPath = "/srv/v8-ci/policy.yaml" }, directory.FullName);
+
+            await service.StartAsync(
+                new(directory.FullName, config, "ci", "server", null, new Dictionary<string, string>(), "ci:ready"),
+                default);
+
+            using var launch = JsonDocument.Parse(ssh.LaunchPayload);
+            var root = launch.RootElement;
+            var lockRoots = root.GetProperty("lockRoots").EnumerateArray().Select(e => e.GetString()!).ToArray();
+            var approvedShared = root.GetProperty("approved_shared_lock_roots").EnumerateArray().Select(e => e.GetString()!).ToArray();
+
+            var localRoot = Assert.Single(lockRoots);
+            Assert.StartsWith("/srv/state/locks/direct/", localRoot);
+            Assert.Equal(["/srv/v8-ci/locks/allure"], approvedShared);
+            Assert.DoesNotContain(localRoot, approvedShared);
+            Assert.Equal("/srv/v8-ci/policy.yaml", root.GetProperty("policyPath").GetString());
+            var check = Assert.Single(root.GetProperty("sharedLockChecks").EnumerateArray());
+            Assert.Equal("/srv/v8-ci/locks/allure", check.GetProperty("expandedPath").GetString());
+
+            // Verify Launch validates folder.parent == lock_home only for lockRoots,
+            // and re-verifies PolicyPath and CI_ENV_FILE before starting Worker.
+            Assert.Contains("verify_shared_locks_at_launch(p)", ServerDirectRun.Launch, StringComparison.Ordinal);
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Fact]
+    public void LaunchVerifyPython_RejectsRevokedPolicyOrChangedCiEnvFileBeforeWorkerStart()
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            var envFile = Path.Combine(directory.FullName, "ci.env");
+            File.WriteAllText(envFile, "SHARED_VAR=/srv/v8-ci/locks/allure\n");
+
+            var script = ServerDirectRun.EnvFileParserPython + "\n" +
+                         ServerDirectRun.SharedLockPolicyParserPython + "\n" +
+                         "_POLICY_PARSER_CODE = ''\n" +
+                         ServerDirectRun.SharedLockInspectorPython + "\n" +
+                         ServerDirectRun.SharedLockLaunchVerifyPython + "\n" + """
+import json, os, stat, types
+
+def fake_stat(mode, uid=1000, gid=2500):
+    return types.SimpleNamespace(st_mode=mode, st_uid=uid, st_gid=gid, st_dev=1, st_ino=10)
+
+os.lstat = lambda path: fake_stat(stat.S_IFDIR | 0o2770)
+os.path.realpath = lambda path: path
+os.access = lambda path, mode: True
+
+approved_in_policy = ['/srv/v8-ci/locks/allure', '/srv/v8-ci/locks/other']
+_load_policy_preflight = lambda pp, sa: {
+    'ok': True, 'grantPolicyRead': False, 'fingerprint': 'a' * 64,
+    'approvedRoots': list(approved_in_policy), 'uid': 0, 'gid': 2500, 'mode': 0o640
+}
+
+payload = {
+    'policyPath': '/srv/v8-ci/policy.yaml',
+    'ci_env_file': p['envFile'],
+    'environment': {},
+    'approved_shared_lock_roots': ['/srv/v8-ci/locks/allure'],
+    'sharedLockChecks': [
+        {'fieldPath': 'report.publish.allure.locks', 'targetKind': 'allure', 'expandedPath': None, 'envVarName': 'SHARED_VAR', 'isDeferredServerEnv': True}
+    ]
+}
+
+# 1. Valid state passes
+verify_shared_locks_at_launch(payload)
+
+# 2. Policy revoked
+approved_in_policy[:] = []
+try:
+    verify_shared_locks_at_launch(payload)
+    raise AssertionError('Expected revoked policy failure')
+except RuntimeError as err:
+    assert 'отозвано' in str(err), str(err)
+
+# 3. CI_ENV_FILE changed to a different unconfirmed root (even if present in policy)
+approved_in_policy[:] = ['/srv/v8-ci/locks/allure', '/srv/v8-ci/locks/other']
+with open(p['envFile'], 'w', encoding='utf-8') as f:
+    f.write('SHARED_VAR=/srv/v8-ci/locks/other\n')
+try:
+    verify_shared_locks_at_launch(payload)
+    raise AssertionError('Expected changed CI_ENV_FILE failure')
+except RuntimeError as err:
+    assert 'SHARED_VAR' in str(err), str(err)
+    assert '/srv/v8-ci/locks/other' not in str(err), str(err)
+
+# 4. Empty sharedLockChecks skips policy check (local-only compatibility)
+verify_shared_locks_at_launch({'policyPath': '', 'sharedLockChecks': [], 'approved_shared_lock_roots': []})
+
+print(json.dumps({'ok': True}))
+""";
+            var full = "import json\np=json.loads(" + JsonSerializer.Serialize(JsonSerializer.Serialize(new { envFile })) + ")\n" + script;
+            var psi = new System.Diagnostics.ProcessStartInfo("python")
+            {
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                StandardInputEncoding = System.Text.Encoding.UTF8,
+                StandardOutputEncoding = System.Text.Encoding.UTF8,
+                StandardErrorEncoding = System.Text.Encoding.UTF8
+            };
+            psi.ArgumentList.Add("-");
+            using var proc = System.Diagnostics.Process.Start(psi)!;
+            proc.StandardInput.Write(full);
+            proc.StandardInput.Close();
+            var stdout = proc.StandardOutput.ReadToEnd();
+            var stderr = proc.StandardError.ReadToEnd();
+            proc.WaitForExit();
+            Assert.True(proc.ExitCode == 0, stderr);
+            Assert.Equal("", stderr);
+            Assert.Contains("\"ok\": true", stdout);
+        }
+        finally { directory.Delete(true); }
+    }
+
     [Fact]
     public async Task MissingLockModeDefaultsToSharedAndRejectsWindowsPath()
     {
@@ -572,22 +913,96 @@ public sealed class ServerDirectRunTests
 
     private sealed class FakeSsh:IServerSsh
     {
-        internal int Calls; internal readonly List<string> Commands = []; internal string LaunchPayload="";
+        internal int Calls; internal readonly List<string> Commands = []; internal readonly List<string> Stdins = []; internal readonly List<string> Trace = []; internal string LaunchPayload="";
         internal bool FailUpload, FailUploadAfterRead, SlowUpload, FailLaunch, CleanupRequested, LegacyImage;
         internal string? History;
         internal bool LegacyCli;
         internal Action? OnCapabilityProbe;
         internal string? HelpCommand;
+        internal string[] RemoteEnvKeys = [];
+        internal SharedLockStatus SharedInspectStatus = SharedLockStatus.Ready;
+        internal string[]? ConfirmedSharedRoots;
         internal Dictionary<string,string> Files=new();
         public Task<ServerCommandResult> RunAsync(string command,CancellationToken ct,string? standardInput=null,TimeSpan? timeout=null)
         {
             Calls++;
             Commands.Add(command);
+            if (standardInput is not null) Stdins.Add(standardInput);
             if (command.EndsWith(" run --help", StringComparison.Ordinal))
             {
                 HelpCommand = command;
+                Trace.Add("help");
                 OnCapabilityProbe?.Invoke();
                 return Task.FromResult(new ServerCommandResult(0, LegacyCli ? "Usage: run" : "Options:\n    --only-stage <ONLY_STAGE>\n", ""));
+            }
+            if (standardInput?.Contains("# inspect-env-file") == true)
+            {
+                Trace.Add("inspect-env");
+                return Task.FromResult(new ServerCommandResult(0, JsonSerializer.Serialize(RemoteEnvKeys), ""));
+            }
+            if (standardInput?.Contains("\ninspect_shared_locks_main()") == true)
+            {
+                Trace.Add("inspect-shared");
+                using var encoded = JsonDocument.Parse(standardInput.Split('\n')[1]["p=json.loads(".Length..^1]);
+                using var payload = JsonDocument.Parse(encoded.RootElement.GetString()!);
+                var reqPaths = payload.RootElement.GetProperty("requests").EnumerateArray()
+                    .Select(r => r.TryGetProperty("expandedPath", out var ep) && ep.ValueKind == JsonValueKind.String ? ep.GetString()! : null)
+                    .Where(v => v is not null)
+                    .Cast<string>()
+                    .Distinct(StringComparer.Ordinal)
+                    .OrderBy(v => v, StringComparer.Ordinal)
+                    .ToArray();
+                var roots = ConfirmedSharedRoots ?? reqPaths;
+                if (SharedInspectStatus == SharedLockStatus.Fixable)
+                {
+                    return Task.FromResult(new ServerCommandResult(0, JsonSerializer.Serialize(new
+                    {
+                        status = "Fixable",
+                        confirmedApprovedRoots = Array.Empty<string>(),
+                        repairPlan = new
+                        {
+                            policyPath = payload.RootElement.GetProperty("policyPath").GetString(),
+                            policyFingerprint = new string('a', 64),
+                            sshUser = "ci",
+                            requiresPrivilegeEscalation = true,
+                            approvedRootsToAdd = roots,
+                            directoriesToPrepare = Array.Empty<object>(),
+                            grantPolicyRead = false,
+                            recommendedGroup = "v8ci",
+                            groupCandidates = new[] { new { name = "v8ci", gid = 1000 } },
+                            diagnostics = new[] { new { code = "root_not_approved", fieldPath = "infobase.locks", pathDisplay = roots.FirstOrDefault() ?? "", reason = "Каталог не разрешён.", fixable = true } }
+                        },
+                        diagnostics = new[] { new { code = "root_not_approved", fieldPath = "infobase.locks", pathDisplay = roots.FirstOrDefault() ?? "", reason = "Каталог не разрешён.", fixable = true } }
+                    }), ""));
+                }
+                if (SharedInspectStatus == SharedLockStatus.Blocked)
+                {
+                    return Task.FromResult(new ServerCommandResult(0, JsonSerializer.Serialize(new
+                    {
+                        status = "Blocked",
+                        confirmedApprovedRoots = Array.Empty<string>(),
+                        repairPlan = (object?)null,
+                        diagnostics = new[] { new { code = "path_symlink", fieldPath = "infobase.locks", pathDisplay = roots.FirstOrDefault() ?? "/srv/v8-ci/locks/db", reason = "Запуск запрещён из-за ссылки.", fixable = false } }
+                    }), ""));
+                }
+                return Task.FromResult(new ServerCommandResult(0, JsonSerializer.Serialize(new
+                {
+                    status = "Ready",
+                    confirmedApprovedRoots = roots,
+                    repairPlan = (object?)null,
+                    diagnostics = Array.Empty<object>()
+                }), ""));
+            }
+            if (standardInput?.Contains("\napply_shared_lock_repair_main()") == true)
+            {
+                Trace.Add("repair-shared");
+                SharedInspectStatus = SharedLockStatus.Ready;
+                return Task.FromResult(new ServerCommandResult(0, JsonSerializer.Serialize(new { ok = true, stale = false, error = (string?)null, completedActions = new[] { "ok" }, pendingActions = Array.Empty<string>() }), ""));
+            }
+            if (standardInput?.Contains("# inspect-auto-clean", StringComparison.Ordinal) == true)
+            {
+                Trace.Add("auto-clean");
+                return Task.FromResult(new ServerCommandResult(0, "[]", ""));
             }
             if (History is not null && standardInput?.Contains("result=[]")==true)
                 return Task.FromResult(new ServerCommandResult(0,History,""));
@@ -597,16 +1012,25 @@ public sealed class ServerDirectRunTests
                 using var payload=JsonDocument.Parse(encoded.RootElement.GetString()!);
                 var value=payload.RootElement;
                 if(value.TryGetProperty("identities",out var identities))
+                {
+                    Trace.Add("allocate-local-locks");
                     return Task.FromResult(new ServerCommandResult(0,JsonSerializer.Serialize(identities.EnumerateArray().ToDictionary(v=>v.GetString()!,v=>value.GetProperty("home").GetString()+"/"+v.GetString()!.Split('/')[^1].ToLowerInvariant())),""));
+                }
+                Trace.Add("prepare");
                 return Task.FromResult(new ServerCommandResult(0,JsonSerializer.Serialize(value.GetProperty("home").GetString()+"/"+value.GetProperty("name").GetString()+"/2026-12-04_12-00-00"),""));
             }
-            if(standardInput?.Contains("# managed-scanner-probe")==true)return Task.FromResult(new ServerCommandResult(0,JsonSerializer.Serialize(new {Context="default",Endpoint="unix:///var/run/docker.sock",ImageId="sha256:"+new string('b',64)}),""));
+            if(standardInput?.Contains("# managed-scanner-probe")==true)
+            {
+                Trace.Add("scanner-probe");
+                return Task.FromResult(new ServerCommandResult(0,JsonSerializer.Serialize(new {Context="default",Endpoint="unix:///var/run/docker.sock",ImageId="sha256:"+new string('b',64)}),""));
+            }
             if(standardInput?.Contains("# discard-staging")==true) CleanupRequested=true;
             var hash="sha256:"+new string('a',64);
             if(command.Contains("image ls --digests")) return Task.FromResult(new ServerCommandResult(0,"ci\tready\t"+hash+"\t<none>",""));
             if(command.Contains("label=v8-ci.runtime")) return Task.FromResult(new ServerCommandResult(0,LegacyImage ? "" : hash,""));
             if(standardInput?.Contains("tarfile.open")==true)
             {
+                Trace.Add("launch");
                 if(FailLaunch) throw new IOException("SSH response lost after launch dispatch");
                 using var document=JsonDocument.Parse(standardInput.Split('\n')[1]["p=json.loads(".Length..^1]);
                 LaunchPayload=document.RootElement.GetString()!;
@@ -615,6 +1039,7 @@ public sealed class ServerDirectRunTests
         }
         public async Task UploadAsync(Stream source,string remotePath,CancellationToken ct)
         {
+            Trace.Add("upload");
             if(FailUpload) throw new IOException("Transfer interrupted");
             if(SlowUpload) await Task.Delay(250,ct);
             using var gzip=new GZipStream(source,CompressionMode.Decompress,leaveOpen:true);
