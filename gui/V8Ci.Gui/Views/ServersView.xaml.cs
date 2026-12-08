@@ -1,9 +1,10 @@
+using System.ComponentModel;
 using System.IO;
 using System.Net.Http;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
-using System.ComponentModel;
+using System.Windows.Documents;
 using Microsoft.Win32;
 using V8Ci.Gui.Servers;
 using V8Ci.Gui.Shell;
@@ -19,6 +20,7 @@ public partial class ServersView : UserControl
     private ServerInspection? inspection;
     private CancellationTokenSource connection = new();
     private string? sessionCredential;
+    private (string Text, bool Succeeded)? autoCleanFeedback;
     private bool busy;
     private ShellViewModel? subscribedShell;
     private bool refreshingList;
@@ -136,6 +138,7 @@ public partial class ServersView : UserControl
         imageCount = null;
         observedImages = null;
         sessionCredential = null;
+        autoCleanFeedback = null;
         StatusText.Text = "";
         if (DataContext is ShellViewModel shell)
         {
@@ -208,8 +211,21 @@ public partial class ServersView : UserControl
         if(profile.ImageOperationId is not null)
             imageActions=[..imageActions,Button("Обновить CI-образ",()=>StartNewServerBuildAsync(profile,transport,token),
                 info.DockerStatus==ServerDockerStatus.Running&&profile.LocalImageDelivery is null&&profile.PendingMaintenance is null&&profile.PendingImageChange is null)];
-        ContentPanel.Children.Add(Row("v8-ci", info.V8CiVersion is { Length: > 0 } version ? version : "Можно установить из релиза",
-            Button(info.V8CiVersion is null ? "Установить" : "Обновить", () => ShowBinaryUpdate(profile, transport, token))));
+        ContentPanel.Children.Add(Row("v8-ci", detail =>
+        {
+            var versionRun = new Run(info.V8CiVersion is { Length: > 0 } version ? version : "Можно установить из релиза");
+            versionRun.SetResourceReference(TextElement.ForegroundProperty, "MutedBrush");
+            detail.Inlines.Add(versionRun);
+            if (autoCleanFeedback is { } feedback)
+            {
+                var separator = new Run(" · ");
+                separator.SetResourceReference(TextElement.ForegroundProperty, "MutedBrush");
+                detail.Inlines.Add(separator);
+                var feedbackRun = new Run(feedback.Text);
+                feedbackRun.SetResourceReference(TextElement.ForegroundProperty, feedback.Succeeded ? "MutedBrush" : "ErrorBrush");
+                detail.Inlines.Add(feedbackRun);
+            }
+        }, Button(info.V8CiVersion is null ? "Установить" : "Обновить", () => ShowBinaryUpdate(profile, transport, token))));
         AppendDocker(profile, transport, info, token);
         if (profile.PendingImageChange is not null || profile.PendingMaintenance is not null)
             ContentPanel.Children.Add(Row("Переключение CI-образа","Проверьте фактическое состояние GitLab и Runner.",
@@ -434,7 +450,14 @@ public partial class ServersView : UserControl
         foreach (var button in buttons) panel.Children.Add(button);
         return panel;
     }
-    private static FrameworkElement Row(string title, string description, params Button[] buttons)
+    private static FrameworkElement Row(string title, string description, params Button[] buttons) =>
+        Row(title, detail =>
+        {
+            detail.Text = description;
+            detail.SetResourceReference(ForegroundProperty, "MutedBrush");
+        }, buttons);
+
+    private static FrameworkElement Row(string title, Action<TextBlock> describe, params Button[] buttons)
     {
         var panel = new DockPanel { Margin = new Thickness(0,6,0,6) };
         var actions = Buttons(buttons);
@@ -444,9 +467,10 @@ public partial class ServersView : UserControl
         var heading = Text(title);
         heading.FontWeight = FontWeights.SemiBold;
         content.Children.Add(heading);
-        var detail = Text(description);
+        var detail = Text("");
         detail.Margin = new Thickness(0,5,0,0);
         detail.SetResourceReference(ForegroundProperty,"MutedBrush");
+        describe(detail);
         content.Children.Add(detail);
         panel.Children.Add(content);
         var border = new Border { Child = panel, BorderThickness = new Thickness(0,0,0,1), Padding = new Thickness(0,5,0,9) };
